@@ -227,7 +227,7 @@ def _is_safe_to_reorder(
     non-reorderable subgraph nodes, functional collectives, nodes binding
     unbacked symbols, and non-OpOverload state-changing functions detected by
     no-node-arguments and no-tensor-or-symbolic-value heuristics, and opaque
-    Dynamo callables.
+    Dynamo callables and autograd engine invocations.
 
     Returning False is a graph-scale decision, not a node-scale one: barriers
     partition the graph into segments (see ``canonicalize_graph``) and pure nodes
@@ -260,6 +260,13 @@ def _is_safe_to_reorder(
     if node.op != "call_function":
         return True
     if node.is_impure():
+        return False
+    # The autograd engine can run hooks that mutate graph inputs.
+    if (
+        node.target is torch.autograd.grad
+        or node.target is torch._functorch.eager_transforms._autograd_grad
+        or node.target is torch.autograd.functional._autograd_grad
+    ):
         return False
     if isinstance(node.target, torch._ops.HigherOrderOperator):
         return _hop_effects_are_pure(
@@ -303,9 +310,10 @@ def _is_safe_to_reorder(
             and name in _IN_PLACE_OPERATORS
         ):
             return False
-        if isinstance(node.kwargs.get("out"), fx.Node):
+        if node.kwargs.get("out") is not None:
             return False
-        if node.kwargs.get("inplace") is True:
+        inplace = node.kwargs.get("inplace")
+        if type(inplace) not in (type(None), bool, int, float) or inplace:
             return False
         if node.target is F.gumbel_softmax:
             return False
@@ -324,7 +332,8 @@ def _is_safe_to_reorder(
             if normalized is None:
                 return False
             args = normalized.kwargs
-            if args.get("inplace") is True:
+            inplace = args.get("inplace")
+            if type(inplace) not in (type(None), bool, int, float) or inplace:
                 return False
             if node.target in _TRAINING_RNG_FUNCTIONS:
                 if args.get("training", args.get("train")) is not False:
@@ -349,17 +358,26 @@ def _is_safe_to_reorder(
                 p = args.get("dropout_p")
                 if not isinstance(p, (int, float)) or p != 0:
                     return False
-        if (
+        elif (
             callable(node.target)
             and getattr(node.target, "__module__", "") == "torch.nn.functional"
-            and any(arg is True for arg in node.args[1:])
+            and len(node.args) > 1
         ):
             from torch.fx.operator_schemas import normalize_function
 
-            normalized = normalize_function(
-                node.target, node.args, node.kwargs, normalize_to_only_use_kwargs=True
-            )
-            if normalized is not None and normalized.kwargs.get("inplace") is True:
+            try:
+                normalized = normalize_function(
+                    node.target,
+                    node.args,
+                    node.kwargs,
+                    normalize_to_only_use_kwargs=True,
+                )
+            except (TypeError, ValueError, RuntimeError):
+                return False
+            if normalized is None:
+                return False
+            inplace = normalized.kwargs.get("inplace")
+            if type(inplace) not in (type(None), bool, int, float) or inplace:
                 return False
         # User-kernel mutation HOPs (triton_kernel_wrapper_mutation, ...) mutate
         # tensors via kwargs but are not detected by is_impure() or
