@@ -164,24 +164,38 @@ class TestMemTracker(TestCase):
     def test_mem_consumed_rounding(self):
         """
         Tests that ``_WeakRefInfo._calculate_mem_consumed`` applies the 512-byte
-        allocation rounding only for storages on the current accelerator, and
-        reports the exact byte count for all other devices.
+        allocation rounding to storages on caching-allocator-backed devices
+        (cuda and the current accelerator), and reports the exact byte count
+        for all other devices.
         """
+        if _PYTORCH_MIN_ALLOCATE == 1:
+            raise unittest.SkipTest(
+                "Caching allocator disabled; allocation rounding is a no-op"
+            )
+
         # CPU storages must never be rounded, regardless of accelerator
         # availability or allocator settings.
         numels, element_size = 3, 4
         winfo = _WeakRefInfo(numels, element_size, torch.device("cpu"), _MemRefType.ACT)
         self.assertEqual(winfo.mem_consumed, numels * element_size)
 
-        accelerator = torch.accelerator.current_accelerator()
-        if accelerator is None:
-            raise unittest.SkipTest("No accelerator available")
-        if _PYTORCH_MIN_ALLOCATE == 1:
-            raise unittest.SkipTest(
-                "Caching allocator disabled; allocation rounding is a no-op"
-            )
+        # "cuda" storages are always rounded: the check must depend on the
+        # storage's own device, not on the process-wide accelerator, so real
+        # CUDA storages keep their rounding even when a PrivateUse1 backend
+        # is the current accelerator, and CUDA fake tensors on non-CUDA
+        # builds are accounted with the CUDA allocator's granularity.
+        winfo = _WeakRefInfo(
+            numels, element_size, torch.device("cuda"), _MemRefType.ACT
+        )
+        self.assertEqual(winfo.mem_consumed, _PYTORCH_MIN_ALLOCATE)
 
-        # Small accelerator storages are rounded up to the minimum allocation.
+        accelerator = torch.accelerator.current_accelerator()
+        if accelerator is None or accelerator.type == "cuda":
+            # The current accelerator is already covered by the "cuda" case
+            # above (or there is none); nothing more to check.
+            return
+
+        # Storages on the current non-CUDA accelerator are rounded too.
         winfo = _WeakRefInfo(numels, element_size, accelerator, _MemRefType.PARAM)
         self.assertEqual(winfo.mem_consumed, _PYTORCH_MIN_ALLOCATE)
 

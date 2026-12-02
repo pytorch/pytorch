@@ -39,15 +39,24 @@ __all__ = ["MemTracker"]
 
 
 @cache
-def _get_accelerator_type() -> str | None:
-    """Return the device type of the accelerator available at compilation time,
-    or ``None`` if there is none.
+def _get_caching_allocator_device_types() -> frozenset[str]:
+    """Return the device types whose storages are served by a caching allocator
+    with the 512-byte minimum allocation granularity
+    (:data:`_PYTORCH_MIN_ALLOCATE`).
 
-    The accelerator type is fixed at build time, so it is safe to cache this
-    query instead of issuing it for every tracked tensor storage.
+    This covers ``"cuda"`` (the in-tree CUDA caching allocator's
+    ``c10::kMinBlockSize``, which also applies to ROCm builds, where tensors
+    report ``device.type == "cuda"``) plus the device type of the current
+    accelerator, so each storage is classified by its own device rather than
+    by the process-wide accelerator alone. The accelerator type is fixed at
+    build time, so it is safe to cache this query instead of issuing it for
+    every tracked tensor storage.
     """
+    types = {"cuda"}
     accelerator = torch.accelerator.current_accelerator()
-    return accelerator.type if accelerator is not None else None
+    if accelerator is not None:
+        types.add(accelerator.type)
+    return frozenset(types)
 
 
 class _RefType(str, Enum):
@@ -165,8 +174,7 @@ class _WeakRefInfo:
             int: The memory consumed in bytes.
         """
         mem = self.size * self.element_size
-        accelerator_type = _get_accelerator_type()
-        if accelerator_type is not None and self.device.type == accelerator_type:
+        if self.device.type in _get_caching_allocator_device_types():
             return math.ceil((mem) / _PYTORCH_MIN_ALLOCATE) * _PYTORCH_MIN_ALLOCATE
         return mem
 
