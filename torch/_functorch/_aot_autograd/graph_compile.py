@@ -2138,7 +2138,7 @@ def _categorize_saved_tensors_for_backward(
         fw_metadata.bw_donated_idxs = collect_bw_donated_buffer_idxs(
             fw_module,
             bw_module,
-            inner_meta,
+            _get_compiler_meta(fw_metadata, inner_meta),
         )
         inner_meta.bw_donated_idxs = fw_metadata.bw_donated_idxs
 
@@ -2259,6 +2259,27 @@ def _compute_indices_of_inps_to_detach(
     return indices_of_inps_to_detach
 
 
+def _get_compiler_meta(
+    fw_metadata: ViewAndMutationMeta,
+    inner_meta: ViewAndMutationMeta,
+) -> ViewAndMutationMeta:
+    mutated_indices = compute_inner_mutated_inp_indices_from_subclass_meta(
+        fw_metadata, inner_meta
+    )
+    if mutated_indices == inner_meta.mutated_inp_runtime_indices:
+        return inner_meta
+
+    # Subclass expansion can add outputs for components whose own metadata
+    # would keep their mutations in the graph. Preserve state added after tracing.
+    compiler_meta = copy.copy(inner_meta)
+    compiler_meta.mutated_inp_runtime_indices = mutated_indices
+    compiler_meta.num_mutated_inp_runtime_indices = len(mutated_indices)
+    delta = len(mutated_indices) - inner_meta.num_mutated_inp_runtime_indices
+    compiler_meta.num_forward_returns += delta
+    compiler_meta.num_forward += delta
+    return compiler_meta
+
+
 def _aot_stage2a_partition(
     fx_g: torch.fx.GraphModule,
     joint_inputs: list[Any] | tuple[list[Any], list[Any]],
@@ -2310,7 +2331,7 @@ def _aot_stage2a_partition(
                 fw_module,
                 bw_module,
                 num_inner_fwd_outputs,
-                inner_meta,
+                _get_compiler_meta(fw_metadata, inner_meta),
                 aot_config,
                 inner_meta.static_input_indices,
             )
@@ -2390,8 +2411,9 @@ def _aot_stage2b_bw_compile(
             forward_saved_for_backwards_strides = None
             if fwd_output_strides is not None:
                 inner_meta = _get_inner_meta(maybe_subclass_meta, fw_metadata)
+                compiler_meta = _get_compiler_meta(fw_metadata, inner_meta)
                 forward_saved_for_backwards_strides = fwd_output_strides[
-                    inner_meta.tensors_saved_for_backwards_slice
+                    compiler_meta.tensors_saved_for_backwards_slice
                 ]
 
             # saved activations can have different stride to eager if
@@ -2889,10 +2911,12 @@ def _aot_stage2b_compile_forward_or_inference(
         )
 
         # Set tracing context
+        compiler_meta = None
         if tracing_context := torch._guards.TracingContext.try_get():
-            tracing_context.fw_metadata = _get_inner_meta(
-                maybe_subclass_meta, fw_metadata
-            )
+            inner_meta = _get_inner_meta(maybe_subclass_meta, fw_metadata)
+            tracing_context.fw_metadata = inner_meta
+            if not is_inference and maybe_subclass_meta is not None:
+                compiler_meta = _get_compiler_meta(fw_metadata, inner_meta)
 
         if config.enable_complex_wrapper:
             from .complex_decomposition import decompose_complex_in_graph
@@ -2902,7 +2926,12 @@ def _aot_stage2b_compile_forward_or_inference(
             )
 
         graph_name = get_aot_graph_name()
-        with TracingContext.report_output_strides() as fwd_output_strides:
+        with (
+            TracingContext.patch(fw_metadata=compiler_meta)
+            if compiler_meta is not None
+            else nullcontext(),
+            TracingContext.report_output_strides() as fwd_output_strides,
+        ):
             # pyrefly: ignore[not-callable]
             compiled_fw_func = compiler(fw_module, adjusted_flat_args)
         compiled_fw_func = maybe_wrap_compiled_graph(
