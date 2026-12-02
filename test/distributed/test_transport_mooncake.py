@@ -194,6 +194,7 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
         super().setUp()
         register_transport("mooncake", MooncakeTransport, replace=True)
         self.addCleanup(_mooncake._pinned_registrations.clear)
+        self.addCleanup(self._close_pinned_storage_fds)
         self.addCleanup(_Engine._by_port.clear)
         self.addCleanup(_Engine._by_name.clear)
         # The fake engine models the classic engine unless a test enables TENT.
@@ -212,6 +213,11 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
         self.assertEqual(first.connect(second.bind()), 0)
         self.assertEqual(second.connect(first.bind()), 0)
         return first, second
+
+    @staticmethod
+    def _close_pinned_storage_fds():
+        while _mooncake._pinned_storage_fds:
+            os.close(_mooncake._pinned_storage_fds.pop()[1])
 
     def test_initialize_uses_p2p_handshake(self):
         with patch.object(_mooncake, "_load_backend", return_value=_backend()):
@@ -775,6 +781,11 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
         os.fstat(fd)
         with self.assertRaisesRegex(ValueError, "not registered"):
             transport.write(view, remote)
+        engine = transport._engine
+        transport.close()
+        # Mooncake may still access pinned storage, so close keeps its fd.
+        os.fstat(fd)
+        self.assertEqual(_mooncake._pinned_storage_fds, [(engine, fd)])
 
     def test_close_releases_storage(self):
         transport = self._tent_transport()
@@ -786,6 +797,22 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
         self.assertEqual(transport._storage, {})
         with self.assertRaisesRegex(OSError, "Bad file descriptor"):
             os.fstat(fd)
+
+    def test_close_continues_after_fd_close_failure(self):
+        transport = self._tent_transport()
+        storages = [
+            transport.register_storage("FILE", self._temp_file(16).name, 16)
+            for _ in range(2)
+        ]
+        fds = [int(s._registration.path.rsplit("/", 1)[1]) for s in storages]
+        with patch.object(_mooncake.os, "close", side_effect=OSError("boom")) as close:
+            transport.close()
+        for fd in fds:
+            os.close(fd)
+        self.assertEqual(close.call_count, 2)
+        self.assertTrue(transport._closed)
+        self.assertEqual(transport._storage_fds, {})
+        self.assertNotIn(transport, _mooncake._live_transports)
 
     def test_send_notification_wait_honors_timeout(self):
         first, second = self.make_transport_pair()

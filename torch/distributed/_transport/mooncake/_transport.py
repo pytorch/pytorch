@@ -44,6 +44,8 @@ from ._work import _live_transports, _MooncakeWork
 logger = logging.getLogger(__name__)
 
 _pinned_registrations: list[tuple[Any, _Registration]] = []
+# Fds of storage pinned by timed-out transfers stay open with their engine.
+_pinned_storage_fds: list[tuple[Any, int]] = []
 
 # Payloads travel base64-encoded because Mooncake returns notify messages as
 # str. 2 KiB encodes to well under Mooncake's default 4 KiB RDMA notify slot.
@@ -182,7 +184,7 @@ class MooncakeTransport(Transport):
         self._storage: dict[int, _StorageRegistration] = {}
         # TENT caches a file handle per /proc/self/fd/N target for the engine's
         # lifetime, so storage fds stay open until close to keep N unique.
-        self._storage_fds: list[int] = []
+        self._storage_fds: dict[int, _StorageRegistration] = {}
         # In-flight transfers; each entry is pruned by a done callback when its
         # transfer settles (see _submit), so a completed work is never revisited.
         self._pending: dict[int, _MooncakeWork] = {}
@@ -467,15 +469,17 @@ class MooncakeTransport(Transport):
                 raise ValueError("FILE storage must be a regular file")
             if info.st_size < length:
                 raise ValueError(f"file holds {info.st_size} bytes, less than {length}")
-            self._storage_fds.append(fd)
+            # A random id keeps peers from forging descriptors for local storage.
+            storage_id = secrets.randbits(63)
+            while storage_id in self._storage:
+                storage_id = secrets.randbits(63)
+            registration = _StorageRegistration(
+                f"/proc/self/fd/{fd}", length, storage_id
+            )
         except BaseException:
             os.close(fd)
             raise
-        # A random id keeps peers from forging descriptors for local storage.
-        storage_id = secrets.randbits(63)
-        while storage_id in self._storage:
-            storage_id = secrets.randbits(63)
-        registration = _StorageRegistration(f"/proc/self/fd/{fd}", length, storage_id)
+        self._storage_fds[fd] = registration
         self._storage[storage_id] = registration
         _live_transports.add(self)
         return MooncakeStorage(self, registration)
@@ -958,8 +962,16 @@ class MooncakeTransport(Transport):
         for storage in self._storage.values():
             storage.active = False
         self._storage.clear()
-        while self._storage_fds:
-            os.close(self._storage_fds.pop())
+        for fd, storage in self._storage_fds.items():
+            if storage.pinned:
+                # Mooncake may still access the file through this fd.
+                _pinned_storage_fds.append((engine, fd))
+                continue
+            try:
+                os.close(fd)
+            except OSError:
+                logger.warning("failed to close storage fd %d", fd, exc_info=True)
+        self._storage_fds.clear()
         self._pending.clear()
         self._peers.clear()
         # Mooncake has no explicit shutdown
