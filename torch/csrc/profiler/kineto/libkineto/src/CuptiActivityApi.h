@@ -9,13 +9,13 @@
 #pragma once
 
 #include <atomic>
-#include <condition_variable>
 #include <cstdlib>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <string_view>
+#include <thread>
 
 #include <cupti.h>
 
@@ -49,10 +49,6 @@ inline bool isEnvVarSetToOne(const char* name) {
 class CuptiActivityApi {
  public:
   enum CorrelationFlowType { Default, User };
-  // Control Variables shared with CuptiCallbackApi for teardown
-  std::atomic<uint32_t> teardownCupti_{0};
-  std::mutex finalizeMutex_;
-  std::condition_variable finalizeCond_;
 
   CuptiActivityApi() = default;
   CuptiActivityApi(const CuptiActivityApi&) = delete;
@@ -75,7 +71,31 @@ class CuptiActivityApi {
       const std::set<ActivityType>& selected_activities);
   void clearActivities();
   void flushActivities();
-  void teardownContext();
+
+  // Claims CUPTI for a trace; until release(), Kineto's own teardown cannot
+  // finalize it. Other CUPTI users in the process are not prevented from
+  // calling cuptiFinalize(). Call before any other CUPTI use in the trace.
+  // Resubscribes if a teardown detached CUPTI. Blocks, without a timeout,
+  // while another thread is finalizing or resubscribing. No-op if already
+  // held. Not safe to call concurrently with itself or release().
+  void acquire();
+
+  // Gives CUPTI back at the end of a trace. No-op if not held. With
+  // TEARDOWN_CUPTI enabled, flushes CUPTI's buffers and arms a detach that
+  // runs in the exit callback of a later CUDA call; returns without waiting
+  // for it. Not safe to call concurrently with itself or acquire().
+  void release();
+
+  // For CuptiCallbackApi's exit callback only; safe from any thread. Returns
+  // true to exactly one caller when a teardown is armed. That caller must run
+  // cuptiFinalize() and then call finishFinalize(), or the next acquire()
+  // blocks forever. Returns false otherwise, at the cost of one atomic load.
+  [[nodiscard]] bool tryBeginFinalize();
+
+  // Ends the finalize begun by tryBeginFinalize() and wakes any waiting
+  // acquire(). Call only after cuptiFinalize() has returned and the
+  // subscriber fields are cleared.
+  void finishFinalize();
 
   virtual std::unique_ptr<CuptiActivityBufferMap> activityBuffers();
 
@@ -96,12 +116,41 @@ class CuptiActivityApi {
   static void preConfigureCUPTI();
 
  private:
+  // Lifecycle of CUPTI across traces. Traces are serialized by the profiler,
+  // so the only concurrent actors are the profiler thread, CUDA threads
+  // running the exit callback, and resubscribeThread_. Each state lists every
+  // transition out of it; any other transition is a bug.
+  enum class LifecycleState : uint8_t {
+    // No trace is running and no teardown is armed. CUPTI may or may not be
+    // subscribed.
+    //   -> InUse:         acquire()
+    //   -> Resubscribing: resubscribeThread_, after a finalize
+    Available,
+    // A trace holds CUPTI, from acquire() to release(). Kineto's teardown
+    // cannot finalize it in this state.
+    //   -> TeardownPending: release(), with TEARDOWN_CUPTI enabled
+    //   -> Available:       release(), otherwise
+    InUse,
+    // A trace ended and a teardown is armed.
+    //   -> Finalizing: tryBeginFinalize(), on the next CUDA runtime API exit
+    //   -> InUse:      acquire(), which cancels the teardown
+    TeardownPending,
+    // An exit callback is inside cuptiFinalize(). acquire() waits.
+    //   -> Available: finishFinalize()
+    Finalizing,
+    // resubscribeThread_ is resubscribing (DISABLE_CUPTI_LAZY_REINIT=1 only).
+    // acquire() waits.
+    //   -> Available: resubscribeThread_, when done
+    Resubscribing,
+  };
+
   int64_t maxGpuBufferCount_{0};
   CuptiActivityBufferMap allocatedGpuTraceBuffers_;
   std::unique_ptr<CuptiActivityBufferMap> readyGpuTraceBuffers_;
   std::mutex mutex_;
-  std::atomic<uint32_t> tracingEnabled_{0};
-  std::atomic<uint32_t> tearingDown_{0};
+  std::atomic<LifecycleState> state_{LifecycleState::Available};
+  // Resubscribes right after finalize when lazy reinit is disabled.
+  std::thread resubscribeThread_;
   std::atomic<bool> externalCorrelationEnabled_{false};
   std::atomic<bool> cudaEventActivityEnabled_{false};
 
