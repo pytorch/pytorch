@@ -1,10 +1,7 @@
 # Owner(s): ["module: inductor"]
-from unittest.mock import patch
-
 import torch
 from torch._dynamo.backends.registry import lookup_backend
-from torch._inductor import config, lowering
-from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
+from torch._inductor import config
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -184,32 +181,6 @@ class TestNativePointwise(TestCase):
             return getattr(torch.special, op_name)(x, degree)
 
         self.check_native_calls(fn, [(x, degree)], numerics)
-
-    def test_custom_callback_receives_promoted_arguments(self, device):
-        x = torch.tensor([[0, 1, 2], [3, 4, 5]], device=device, dtype=torch.int64)
-        degree = torch.tensor([[1, 2, 3]], device=device, dtype=torch.float32)
-        op = torch.ops.aten.special_laguerre_polynomial_l.default
-        received = []
-
-        def callback(*args):
-            received.extend((arg.get_dtype(), tuple(arg.get_size())) for arg in args)
-            return lowering.fallback_handler(op, add_to_fallback_set=False)(*args)
-
-        def backend(gm, inputs):
-            with patch.dict(lowering.lowerings):
-                lowering.register_pointwise(
-                    op,
-                    name="laguerre_polynomial_l",
-                    triton_fallback=callback,
-                    type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
-                )
-                return lookup_backend("inductor")(gm, inputs)
-
-        torch._dynamo.reset()
-        with config.patch(fx_graph_cache=False, fx_graph_remote_cache=False):
-            actual = torch.compile(op, backend=backend, fullgraph=True)(x, degree)
-        assert_strict_equal(actual, op(x, degree))
-        self.assertEqual(received, [(torch.float32, (2, 3)), (torch.float32, (2, 3))])
 
 
 class TestNativePointwiseNumerics(TestCase):

@@ -1439,6 +1439,7 @@ class TritonOverrides(OpOverrides):
             out_dtype = triton_compute_type(dtype)
         else:
             out_dtype = triton_store_type(dtype)
+
         if (
             src_dtype == torch.float64
             and dtype in (torch.float16, torch.bfloat16, *TRITON_FLOAT8_DTYPES)
