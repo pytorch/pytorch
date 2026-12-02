@@ -901,23 +901,6 @@ def exclusive_scan_decoupled_lookback_64(scratch_base, block_value, index, combi
 
 
 @triton.jit
-def cuda_mul_full_block(index, numel):
-    # TensorIterator recursively halves iterations whose byte offsets exceed int32.
-    index = index.to(tl.int64)
-    start = index * 0
-    size = start + numel
-    while tl.max(tl.reshape(size, (size.numel,))) > 268435456:
-        active = size > 268435456
-        half = size // 2
-        right = active & (index - start >= half)
-        start = tl.where(right, start + half, start)
-        size = tl.where(active, tl.where(right, size - half, half), size)
-    # CUDA's vectorized FP64 pointwise loop uses 128 threads and 8 elements per thread.
-    # An odd chunk start also misaligns the fresh native output pointer.
-    return (index - start < size // 1024 * 1024) & (start % 2 == 0)
-
-
-@triton.jit
 def eager_div_rn(x, y):
     # Triton's div_rn emits div.rn.ftz.f32 even when kernel FTZ is disabled.
     return tl.inline_asm_elementwise(
@@ -1247,11 +1230,3 @@ def inline_asm_unpack(x, orig, pack: tl.constexpr):
     for _ in tl.static_range(n_pad):
         result, _ = tl.split(tl.reshape(result, (result.shape[0] // 2, 2)))
     return tl.reshape(result, orig.shape)
-
-
-@triton.jit
-def round_to_odd_float32(x):
-    truncated = libdevice.double2float_rz(x)
-    inexact = truncated.to(tl.float64) != x
-    bits = truncated.to(tl.uint32, bitcast=True) | inexact.to(tl.uint32)
-    return bits.to(tl.float32, bitcast=True)
