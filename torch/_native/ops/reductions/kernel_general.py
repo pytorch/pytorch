@@ -719,7 +719,7 @@ def _try_fast_row(
             x,
             out_dtypes,
             nouts=nouts,
-            order="linear",
+            order="unordered",
             ragged_vector=True,
         )
     if rt.one_thread_row_ok(N, itemsize, M, x.device):
