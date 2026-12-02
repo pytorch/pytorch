@@ -32,8 +32,8 @@ import textwrap
 import traceback
 import weakref
 from collections.abc import Callable, Generator, MutableMapping
-from types import CellType, SimpleNamespace
-from typing import Any, TYPE_CHECKING
+from types import CellType, MemberDescriptorType, SimpleNamespace
+from typing import Any, NoReturn, TYPE_CHECKING
 
 import torch
 import torch.nn
@@ -46,6 +46,7 @@ from torch.utils._pytree import is_structseq_class
 from . import config, graph_break_hints, utils, variables
 from .bytecode_transformation import (
     bytecode_from_template,
+    create_build_tuple,
     create_call_function,
     create_call_method,
     create_instruction,
@@ -54,7 +55,17 @@ from .bytecode_transformation import (
 from .codegen import PyCodegen
 from .exc import collapse_resume_frames, get_stack_above_dynamo, unimplemented
 from .guards import GuardBuilder, install_guard
-from .source import AttrSource, GlobalSource, LocalCellSource, Source, TempLocalSource
+from .source import (
+    AttrSource,
+    GetItemSource,
+    GlobalSource,
+    is_constant_source,
+    is_from_source,
+    LocalCellSource,
+    LocalSource,
+    Source,
+    TempLocalSource,
+)
 from .utils import (
     is_frozen_dataclass,
     is_namedtuple_cls,
@@ -72,7 +83,7 @@ from .variables.base import (
     ValueMutationNew,
     VariableTracker,
 )
-from .variables.dicts import _contains_nan
+from .variables.dicts import _ATOMIC_DICT_TYPES, _contains_nan, _is_atomic_dict_value
 from .variables.user_defined import FrozenDataClassVariable
 
 
@@ -83,6 +94,33 @@ if TYPE_CHECKING:
 
 
 side_effects_log = torch._logging.getArtifactLogger(__name__, "side_effects")
+
+
+@dataclasses.dataclass(frozen=True)
+class _RawOrderedDictWrite:
+    mapping: "variables.OrderedDictVariable"
+    previous_call: torch.fx.Node | None
+    node_count: int
+
+    @staticmethod
+    def last_call(graph: torch.fx.Graph) -> torch.fx.Node | None:
+        return next((n for n in reversed(graph.nodes) if n.op.startswith("call")), None)
+
+    def guard_value(self, value: VariableTracker) -> None:
+        if not _is_atomic_dict_value(value):
+            self.refuse("replaying a container mutation may invoke user code")
+        if value.source and not is_constant_source(value.source):
+            install_guard(value.source.make_guard(GuardBuilder.TYPE_MATCH))
+
+    @staticmethod
+    def refuse(reason: str) -> NoReturn:
+        unimplemented(
+            gb_type="Interleaved dict storage mutation on OrderedDict",
+            context=reason,
+            explanation="Dynamo cannot replay this dictionary write in Python execution order.",
+            hints=["Keep the raw write outside the compiled region."],
+            cache_eager=True,
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -308,6 +346,7 @@ class SideEffects:
     ) -> None:
         super().__init__()
         self.output_graph_weakref = weakref.ref(output_graph)
+        self.raw_ordered_write: _RawOrderedDictWrite | None = None
         self.id_to_variable = id_to_variable or {}
         self.store_attr_mutations = store_attr_mutations or {}
         self.attr_mutation_kinds = attr_mutation_kinds or {}
@@ -478,7 +517,7 @@ class SideEffects:
         ref = self.output_graph_weakref()
         if ref is None:
             raise AssertionError("output_graph weakref is dead during clone")
-        return self.__class__(
+        clone = self.__class__(
             output_graph=ref,
             id_to_variable=dict(self.id_to_variable),
             mutated_dict_sources=self.mutated_dict_sources.copy(),
@@ -493,6 +532,8 @@ class SideEffects:
             save_for_backward=self.save_for_backward,
             tensor_hooks=self.tensor_hooks,
         )
+        clone.raw_ordered_write = self.raw_ordered_write
+        return clone
 
     def __contains__(self, item: object) -> bool:
         return id(item) in self.id_to_variable
@@ -777,6 +818,35 @@ class SideEffects:
         return self.is_attribute_mutation(item) and bool(
             self.store_attr_mutations.get(item)
         )
+
+    def check_slot_mutations(
+        self, cls: type, names: set[str], *, write: bool = False
+    ) -> None:
+        for base, namespace in utils.iter_mro_static_dicts(cls):
+            if base in self:
+                changes = self.store_attr_mutations.get(self[base], {})
+                for name in names & changes.keys():
+                    if write and not isinstance(
+                        changes[name], variables.MemberDescriptorVariable
+                    ):
+                        # A delete can uncover an inherited slot behind a plain attribute.
+                        bindings = utils.iter_mro_static_attrs(cls, name)
+                        if not any(
+                            type(attr) is MemberDescriptorType for attr in bindings
+                        ):
+                            continue
+                    unimplemented(
+                        gb_type="Slot lookup after a class mutation",
+                        context=f"slot={name}",
+                        explanation="Dynamo cannot resolve a slot while its descriptor or lookup hook has a pending class write.",
+                        hints=[
+                            "Move the class write outside the compiled region.",
+                            *graph_break_hints.SUPPORTABLE,
+                        ],
+                    )
+            names.difference_update(namespace)
+            if not names:
+                break
 
     def has_pending_mutation_of_attr(
         self,
@@ -1209,10 +1279,45 @@ class SideEffects:
             if is_live(k) or k in gen_reachable_new
         }
 
-    def mutation(self, var: VariableTracker) -> None:
+    def track_raw_ordered_write(
+        self, tx: "InstructionTranslatorBase", var: "variables.OrderedDictVariable"
+    ) -> None:
+        if tx.output.current_tracer is not tx.output.root_tracer:
+            _RawOrderedDictWrite.refuse("raw write in a nested graph")
+        if self.raw_ordered_write is not None:
+            if self.raw_ordered_write.mapping is not var:
+                _RawOrderedDictWrite.refuse("raw writes to multiple mappings")
+            return
+        previous_call = _RawOrderedDictWrite.last_call(tx.output.graph)
+        if previous_call is not None and any(
+            isinstance(
+                v.mutation_type, (ValueMutationExisting, AttributeMutationExisting)
+            )
+            for v in self._get_modified_vars()
+        ):
+            _RawOrderedDictWrite.refuse(
+                "external mutations before a tensor operation and a raw write"
+            )
+        self.raw_ordered_write = _RawOrderedDictWrite(
+            var, previous_call, len(tx.output.root_tracer._used_names)
+        )
+
+    def mutation(self, var: VariableTracker, *, dict_contents: bool = True) -> None:
         if var in self.ignore_mutation_on_these_variables:
             return
 
+        if self.raw_ordered_write is not None:
+            output = self.output_graph_weakref()
+            # Names are monotonic, including nodes that graph cleanup later removes.
+            # A new placeholder conservatively marks a mixed sequence as well.
+            if (
+                output is not None
+                and len(output.root_tracer._used_names)
+                != self.raw_ordered_write.node_count
+            ):
+                self.raw_ordered_write.refuse(
+                    "mutation after a raw write and a graph node"
+                )
         self.check_allowed_side_effect(var)
         # Capture user stack for this mutation
         self._capture_user_stack(var)
@@ -1221,7 +1326,7 @@ class SideEffects:
             var.mutation_type.is_modified = True
         if var.source is not None:
             self.mutated_sources.add(var.source)
-            if isinstance(var, variables.ConstDictVariable):
+            if dict_contents and isinstance(var, variables.ConstDictVariable):
                 self.mutated_dict_sources.add(var.source)
 
     def _get_modified_vars(self) -> list[VariableTracker]:
@@ -1584,19 +1689,95 @@ class SideEffects:
             ),
         )
 
+    def _replay_before_graph(
+        self,
+        cg: PyCodegen,
+        modified: list[VariableTracker],
+        write: _RawOrderedDictWrite,
+    ) -> bool:
+        raw = write.mapping
+        # A later tensor operation can raise even when fake propagation succeeded.
+        last_call = write.last_call(cg.tx.output.graph)
+        if last_call is write.previous_call:
+            return False
+        if (
+            write.previous_call is not None
+            or cg.tx.export
+            or raw.has_deleted_keys
+            or self.store_attr_mutations
+            or self.tensor_hooks
+            or self.save_for_backward
+            or cg.tx.debug_locals
+        ):
+            write.refuse("raw write interleaved with graph operations or other effects")
+        # Reconstruct all operands before mutating either container. Atomic values cannot
+        # run finalizers when the raw write and a preceding list mutation are applied.
+        overwritten: set[Source] = set()
+        for key, value in dict.items(raw.items):
+            old = raw.original_items.get(key.vt)
+            if not raw.is_new_item(old, value):
+                continue
+            write.guard_value(key.vt)
+            write.guard_value(value)
+            if old is not None:
+                write.guard_value(old)
+                if old.source:
+                    overwritten.add(old.source)
+        for var in modified:
+            # New tensors without attribute writes have no mutation bytecode to replay.
+            if var is raw or (
+                type(var) is variables.TensorVariable
+                and isinstance(var.mutation_type, AttributeMutationNew)
+            ):
+                continue
+            if type(var) is not variables.ListVariable or not isinstance(
+                var.source, LocalSource
+            ):
+                write.refuse("mutation of another external object")
+            original = cg.tx.output.resolve_source_value(var.source)
+            if type(original) is not list:
+                write.refuse("replaying a list subclass mutation")
+            for i, item in enumerate(original):
+                if not any(type(item) is cls for cls in _ATOMIC_DICT_TYPES):
+                    write.refuse("a list mutation may run a finalizer")
+                install_guard(
+                    GetItemSource(var.source, i).make_guard(GuardBuilder.TYPE_MATCH)
+                )
+            for item in var.items:
+                write.guard_value(item)
+            overwritten.add(var.source)
+        # A returned value or graph input can still read storage from before the raw write.
+        if any(
+            is_from_source(source, old)
+            for source in (*cg.uses, *(arg.source for arg in cg.tx.output.graphargs))
+            if isinstance(source, Source)
+            for old in overwritten
+        ):
+            write.refuse("retained source reads pre-mutation storage")
+        return True
+
     def codegen_update_mutated(
         self, cg: PyCodegen, log_side_effects: bool = False
     ) -> None:
+        modified = self._get_modified_vars()
+        before_graph = self.raw_ordered_write is not None and self._replay_before_graph(
+            cg, modified, self.raw_ordered_write
+        )
+        if before_graph:
+            cg = PyCodegen(cg.tx)
         side_effect_messages: list[str] = []
 
         # NOTE: should only be called once per VT - only if a side effect actually gets codegen'd!
         def _maybe_log_side_effect(var: VariableTracker) -> None:
-            if log_side_effects and self._capture_user_stacks:
+            nonlocal logged
+            if log_side_effects and self._capture_user_stacks and not logged:
+                logged = True
                 msg = self._format_side_effect_message(var)
                 side_effect_messages.append(msg)
 
         suffixes: list[list[Instruction]] = []
-        for var in self._get_modified_vars():
+        for var in modified:
+            logged = False
             # When replay_side_effects=False, only update variables with TempLocalSource
             if not config.replay_side_effects and not isinstance(
                 var.source, TempLocalSource
@@ -1618,6 +1799,9 @@ class SideEffects:
         # do all the actual mutations at the very end to handle dependencies
         for suffix in reversed(suffixes):
             cg.extend_output(suffix)
+
+        if before_graph and log_side_effects:
+            cg.tx.output.add_output_instructions(cg.get_instructions())
 
         # Send batched structured trace for all side effects in this compilation
         if log_side_effects and side_effect_messages:
@@ -1900,12 +2084,12 @@ def _codegen_ordered_dict_mutation(ctx: SideEffectReplayContext) -> None:
         for key, value in updates:
             cg(key)
             cg(value)
-            cg.append_output(create_instruction("BUILD_TUPLE", arg=2))
-        cg.append_output(create_instruction("BUILD_TUPLE", arg=len(updates)))
+            cg.append_output(create_build_tuple(2))
+        cg.append_output(create_build_tuple(len(updates)))
         if rebuild:
             for key in var.items:
                 cg(key.vt)
-            cg.append_output(create_instruction("BUILD_TUPLE", arg=len(var.items)))
+            cg.append_output(create_build_tuple(len(var.items)))
         else:
             cg(constant.create(None))
         cg(constant.create(var.has_deleted_keys))
@@ -2140,7 +2324,7 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
     if isinstance(var, variables.DefaultDictVariable) and var.default_factory_modified:
         # defaultdict.__init__ writes the C member even when a subclass shadows the name.
         cg.load_import_from("collections", "defaultdict")
-        cg.extend_output(cg.create_load_attrs("default_factory"))
+        cg.load_attr("default_factory")
         cg.load_method("__set__")
         cg(var)
         cg(var.default_factory)
@@ -2163,6 +2347,11 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
     side_effect_occurred = False
     for name, value in reversed(side_effects.store_attr_mutations.get(var, {}).items()):
         mutation_kind = side_effects.get_attr_mutation_kind(var, name)
+        if mutation_kind is AttrMutationKind.GENERIC_SETATTR and isinstance(
+            var, variables.UserDefinedObjectVariable
+        ):
+            # STORE_ATTR resolves the slot again when replaying the deferred write.
+            side_effects.check_slot_mutations(var.value_type, {name}, write=True)
         if isinstance(var, variables.NewGlobalVariable):
             if not isinstance(var.source, GlobalSource):  # type: ignore[attr-defined]
                 raise AssertionError(
