@@ -42,13 +42,10 @@ from torch._subclasses.functional_tensor import (
 )
 from torch.fx.graph import _BoxedCodeGen
 from torch.testing._internal.common_cuda import SM80OrLater
-from torch.testing._internal.common_device_type import (
-    instantiate_device_type_tests,
-    skipXPUIf,
-)
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
-    expectedIfCppFakeTensor,
     HardwareClassification,
+    parametrize,
     run_tests,
     skipIfCppFakeTensor,
     skipIfTorchDynamo,
@@ -371,6 +368,20 @@ class TestInvokeSubgraphCompile(TestCase):
         self.assertEqual(ref, res)
         self.assertEqual(x.grad, x_clone.grad)
         self.assertEqual(y.grad, y_clone.grad)
+
+    def test_no_tensor_operands(self):
+        # Called twice, so Dynamo doesn't inline the region, and Inductor lowers
+        # a subgraph call with no operands to take the device from.
+        @nested_compile_region
+        def table():
+            return torch.arange(8, dtype=torch.float32).exp()
+
+        def fn(x):
+            return x * table() + table()
+
+        x = torch.randn(8)
+        res = torch.compile(fn, backend="inductor", fullgraph=True)(x)
+        self.assertEqual(fn(x), res)
 
     def test_module_forward(self):
         class Mod(torch.nn.Module):
@@ -2791,7 +2802,7 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(x.grad, x_clone.grad)
 
         if not TEST_WITH_CROSSREF:
-            cpp_expected = """\
+            fw_expected = """\
 class GraphModule(torch.nn.Module):
     def forward(self, primals_1: "f32[s77, 16]", primals_2: "Sym(s77)"):
         partitioned_fw_subgraph_0_1 = self.partitioned_fw_subgraph_0_1
@@ -2830,12 +2841,10 @@ class GraphModule(torch.nn.Module):
             return (cos, primals_1, primals_0)"""
             self.assertExpectedInline(
                 normalize_gm(backend.fw_graphs[0].print_readable(print_output=False)),
-                expectedIfCppFakeTensor(
-                    cpp_expected, cpp_expected.replace("add_15", "add")
-                ),
+                fw_expected,
                 ignore_empty_lines=True,
             )
-            bw_cpp_expected = """\
+            bw_expected = """\
 class GraphModule(torch.nn.Module):
     def forward(self, primals_2: "Sym(s77)", getitem_17: "Sym(s77)", getitem_19: "Sym(s77)", getitem_21: "Sym(s77)", getitem_23: "Sym(s77)", getitem_16: "f32[s77, 16]", getitem_18: "f32[s77, 16]", getitem_20: "f32[s77, 16]", getitem_22: "f32[s77, 16]", cos: "f32[s77, 16]", tangents_1: "f32[]"):
         expand: "f32[s77, 16]" = torch.ops.aten.expand.default(tangents_1, [primals_2, 16]);  tangents_1 = primals_2 = None
@@ -2864,16 +2873,11 @@ class GraphModule(torch.nn.Module):
         def forward(self, primals_0: "Sym(s77)", primals_1: "f32[s77, 16]", tangents_0: "f32[s77, 16]"):
             sin: "f32[s77, 16]" = torch.ops.aten.sin.default(primals_1);  primals_1 = None
             neg: "f32[s77, 16]" = torch.ops.aten.neg.default(sin);  sin = None
-            mul_10: "f32[s77, 16]" = torch.ops.aten.mul.Tensor(tangents_0, neg);  tangents_0 = neg = None
-            return (None, mul_10)"""
-            python_expected = (
-                bw_cpp_expected.replace("add_16", "add_1")
-                .replace("mul_10", "mul")
-                .replace("mul_9", "mul")
-            )
+            mul: "f32[s77, 16]" = torch.ops.aten.mul.Tensor(tangents_0, neg);  tangents_0 = neg = None
+            return (None, mul)"""
             self.assertExpectedInline(
                 normalize_gm(backend.bw_graphs[0].print_readable(print_output=False)),
-                expectedIfCppFakeTensor(bw_cpp_expected, python_expected),
+                bw_expected,
                 ignore_empty_lines=True,
             )
 
@@ -3266,6 +3270,119 @@ class <lambda>(torch.nn.Module):
         res = opt_fn(x)
         self.assertEqual(ref, res)
 
+    @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
+    def test_autocast_state_in_identifier(self):
+        # The traced ops and output dtypes of a region depend on the autocast
+        # state, so only calls under the same state can share a subgraph.
+        def make_fn(region):
+            def fn(x):
+                a = region(x)
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    b = region(x)
+                return a, b, region(x)
+
+            return fn
+
+        # nested_compile_region stores its options on the function, so each
+        # region needs a function of its own.
+        def gn(x):
+            return x.mm(x)
+
+        def gn_with_hash(x):
+            return x.mm(x)
+
+        x = torch.randn(4, 4)
+        for name, region in (
+            ("reuse condition", nested_compile_region(gn)),
+            (
+                "reuse hash",
+                nested_compile_region(reuse_hash_fn=lambda x: 0)(gn_with_hash),
+            ),
+        ):
+            with self.subTest(name):
+                torch._dynamo.reset()
+                fn = make_fn(region)
+                backend = AotEagerAndRecordGraphs()
+                res = torch.compile(fn, backend=backend, fullgraph=True)(x)
+                self.assertEqual(res, fn(x))
+                identifiers = [
+                    node.args[1]
+                    for node in backend.graphs[0].graph.find_nodes(
+                        op="call_function",
+                        target=torch.ops.higher_order.invoke_subgraph,
+                    )
+                ]
+                self.assertEqual(
+                    identifiers, ["subgraph_0", "subgraph_1", "subgraph_0"]
+                )
+
+    @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
+    def test_autocast_set_by_region(self):
+        # The subgraph traced for the call inside the block already has the
+        # region's own autocast applied, so the outer one must not apply again.
+        @nested_compile_region
+        def gn(x):
+            with torch.autocast("cpu", enabled=False):
+                return x.mm(x)
+
+        def outside_first(x, w):
+            a = gn(x)
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                b = gn(x).mm(w)
+            return a, b
+
+        def inside_first(x, w):
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                b = gn(x).mm(w)
+            return gn(x), b
+
+        for requires_grad in (False, True):
+            x = torch.randn(4, 4, requires_grad=requires_grad)
+            w = torch.randn(4, 4, requires_grad=requires_grad)
+            for fn in (outside_first, inside_first):
+                with self.subTest(fn.__name__, requires_grad=requires_grad):
+                    torch._dynamo.reset()
+                    opt_fn = torch.compile(fn, backend="aot_eager", fullgraph=True)
+                    res, ref = opt_fn(x, w), fn(x, w)
+                    self.assertEqual(res, ref)
+                    if requires_grad:
+                        self.assertEqual(
+                            torch.autograd.grad(res[0].sum() + res[1].sum(), (x, w)),
+                            torch.autograd.grad(ref[0].sum() + ref[1].sum(), (x, w)),
+                        )
+                        with torch.autocast("cpu", dtype=torch.bfloat16):
+                            self.assertEqual(opt_fn(x, w), fn(x, w))
+
+    def test_reuse_entries_per_autocast_state(self):
+        # Each autocast state has its own max_reuse_entries budget.
+        def gn(x):
+            return x.sin() * 2
+
+        def gn_with_hash(x):
+            return x.sin() * 2
+
+        x = torch.randn(4)
+        for name, region in (
+            ("reuse condition", nested_compile_region(max_reuse_entries=1)(gn)),
+            (
+                "reuse hash",
+                nested_compile_region(reuse_hash_fn=lambda x: 0, max_reuse_entries=1)(
+                    gn_with_hash
+                ),
+            ),
+        ):
+
+            def fn(x):
+                a = region(x)
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    b = region(x)
+                return a, b
+
+            with self.subTest(name):
+                torch._dynamo.reset()
+                res = torch.compile(fn, backend="aot_eager", fullgraph=True)(x)
+                self.assertEqual(res, fn(x))
+
 
 _reuse_test_global = None
 
@@ -3274,7 +3391,27 @@ _reuse_test_global = None
 class TestInvokeSubgraphCompileDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/4819")
+    @parametrize("tracing_mode", ["fake", "symbolic"])
+    @parametrize("noncontiguous_grad", [False, True])
+    def test_make_fx_backward(self, device, tracing_mode, noncontiguous_grad):
+        from torch._higher_order_ops.invoke_subgraph import invoke_subgraph
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        subgraph = torch.fx.symbolic_trace(lambda x: (x.sin(),))
+
+        def f(x, grad):
+            (y,) = invoke_subgraph(subgraph, "sin", x)
+            return torch.autograd.grad(y, x, grad)[0]
+
+        x = torch.randn(3, 4, device=device, requires_grad=True)
+        grad = (
+            torch.randn(4, 3, device=device).t()
+            if noncontiguous_grad
+            else torch.randn_like(x)
+        )
+        gm = make_fx(f, tracing_mode=tracing_mode)(x, grad)
+        self.assertEqual(gm(x, grad), x.cos() * grad)
+
     @torch._dynamo.config.patch(canonicalize_output_graph_node_order=True)
     def test_return_none(self, device):
         from torch.nn import functional as F
@@ -5122,7 +5259,7 @@ class GraphModule(torch.nn.Module):
         subgraph_1 = self.subgraph_0
         invoke_subgraph_1 = torch.ops.higher_order.invoke_subgraph(subgraph_1, 'subgraph_0', hidden);  subgraph_1 = None
         hidden_1: "i64[]" = invoke_subgraph_1[0];  invoke_subgraph_1 = None
-        return (hidden, hidden_1)
+        return (hidden_1, hidden)
 
     class subgraph_0(torch.nn.Module):
         def forward(self, l_hidden_: "i64[]"):
@@ -5672,6 +5809,74 @@ class GraphModule(torch.nn.Module):
 
         ep = torch.export.export(M(), (x, y), strict=self.strict)
         self.assertEqual(ep.module()(x, y), M()(x, y))
+
+    @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
+    def test_autocast_state_in_identifier(self):
+        # Calls under different autocast states must not share a traced
+        # subgraph in run_decompositions(), nor an identifier in strict export.
+        @nested_compile_region
+        def gn(x):
+            return x.mm(x)
+
+        class M(torch.nn.Module):
+            def forward(self, x):
+                a = gn(x)
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    b = gn(x)
+                return a, b, gn(x)
+
+        x = torch.randn(4, 4)
+        expected = M()(x)
+        ep = torch.export.export(M(), (x,), strict=self.strict)
+        if self.strict:
+            # Non-strict export traces each call on its own, so the calls can
+            # share an identifier there. Export can move the autocast block
+            # into a submodule.
+            identifiers = {
+                node.args[1]
+                for gm in ep.graph_module.modules()
+                for node in gm.graph.find_nodes(
+                    op="call_function", target=torch.ops.higher_order.invoke_subgraph
+                )
+            }
+            self.assertEqual(len(identifiers), 2)
+        decomposed = ep.run_decompositions()
+        self.assertEqual(
+            [o.meta["val"].dtype for o in decomposed.graph.output_node().args[0]],
+            [o.dtype for o in expected],
+        )
+        self.assertEqual(decomposed.module()(x), expected)
+
+    def test_autocast_in_one_cond_branch(self):
+        # Each branch must trace the region under its own autocast state.
+        @nested_compile_region
+        def gn(x):
+            return x.mm(x)
+
+        def inside(x):
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                return gn(x)
+
+        def outside(x):
+            return gn(x).to(torch.bfloat16)
+
+        class M(torch.nn.Module):
+            def __init__(self, true_fn, false_fn):
+                super().__init__()
+                self.true_fn = true_fn
+                self.false_fn = false_fn
+
+            def forward(self, x):
+                return torch.cond(x.sum() > 0, self.true_fn, self.false_fn, (x,))
+
+        for m in (M(inside, outside), M(outside, inside)):
+            with self.subTest(m.true_fn.__name__):
+                ep = torch.export.export(m, (torch.randn(4, 4),), strict=self.strict)
+                # 1 + 2**-9 rounds to 1 in bfloat16, so a bfloat16 matmul gives
+                # 4 and a float32 one cast to bfloat16 gives 4.03125.
+                x = torch.full((4, 4), 1 + 2**-9)
+                for inp, fn in ((x, m.true_fn), (-x, m.false_fn)):
+                    self.assertEqual(ep.module()(inp), fn(inp), atol=0, rtol=0)
 
 
 class NegativeTesting(TestCase):

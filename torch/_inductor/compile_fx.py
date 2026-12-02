@@ -52,6 +52,7 @@ from torch._dynamo.utils import (
     set_feature_use,
 )
 from torch._functorch import aot_autograd, config as functorch_config
+from torch._functorch._aot_autograd.schemas import OutputType
 from torch._functorch._aot_autograd.subclass_parametrization import (
     unwrap_tensor_subclass_parameters,
 )
@@ -104,7 +105,11 @@ from torch._inductor.utils import (
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class
 from torch._logging import trace_structured
-from torch._subclasses.fake_tensor import allow_non_fake_inputs_temporarily
+from torch._subclasses.fake_tensor import (
+    allow_non_fake_inputs_temporarily,
+    CppFakeTensorMode,
+    FakeTensorMode,
+)
 from torch._utils_internal import compile_time_strobelight_meta
 from torch.fx import GraphModule
 from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols, SymExprPrinter
@@ -137,11 +142,14 @@ from .graph import GraphLowering
 from .ir import get_device_type, IRNode, is_triton
 from .triton_bundler import TritonBundler
 from .utils import (
+    _unstable_customized_partition_wrapper,
     align_inputs_from_check_idxs,
     clone_preserve_strides,
     copy_misaligned_inputs,
     get_cloned_parameter_buffer_name,
     get_first_incompatible_cudagraph_node,
+    GraphPartitionMode,
+    GraphPartitionPlan,
     maybe_get_suppress_shape_guards_ctx,
     output_node,
     remove_unaligned_input_idxs,
@@ -937,12 +945,10 @@ def maybe_disable_comprehensive_padding(
 
 
 def maybe_disable_graph_partition(
-    cpp_wrapper: bool, aot_mode: bool
+    cpp_wrapper: bool, aot_mode: bool, fx_wrapper: bool
 ) -> AbstractContextManager[None, None]:
-    """
-    graph partition does not support cpp_wrapper and aot_mode yet.
-    """
-    if cpp_wrapper or aot_mode:
+    """Graph partitioning is only supported by the non-AOT Python wrapper."""
+    if cpp_wrapper or fx_wrapper or aot_mode:
         return config.patch(graph_partition=False)
     else:
         return contextlib.nullcontext()
@@ -952,7 +958,7 @@ def fake_tensor_prop(
     gm: GraphModule,
     example_inputs: Sequence[InputType],
     force_allow_non_fake_inputs: bool = False,
-) -> torch._subclasses.FakeTensorMode:
+) -> FakeTensorMode | CppFakeTensorMode:
     """
     If we can not detect fake mode from the context of inputs, create one.
 
@@ -960,9 +966,7 @@ def fake_tensor_prop(
     """
     # Ensure that decomps that support symbolic shapes are used
     with enable_python_dispatcher():
-        fake_mode = torch._guards.require_python_fake_mode(
-            detect_fake_mode(example_inputs)
-        )
+        fake_mode = detect_fake_mode(example_inputs)
         if not fake_mode:
             fake_mode = torch._subclasses.FakeTensorMode(allow_non_fake_inputs=True)
             FakeTensorProp(gm, mode=fake_mode).propagate(*example_inputs)
@@ -1015,6 +1019,9 @@ def with_fresh_cache_if_config() -> Generator[None, None, None]:
 
 class _CompileFxKwargs(TypedDict, total=False):
     cudagraphs: BoxedBool | None
+    # CompilerConfigExtra.cudagraphs_bwd_override, in AOTAutograd's fx config
+    # (create_fx_config) only; compile_fx_inner ignores it.
+    cudagraphs_bwd_override: bool | None
     static_input_idxs: Sequence[int]
     is_backward: bool
     graph_id: int | None
@@ -1776,7 +1783,7 @@ class _InProcessFxCompile(FxCompile):
             with (
                 V.set_fake_mode(fake_mode),
                 maybe_disable_comprehensive_padding(example_inputs),
-                maybe_disable_graph_partition(cpp_wrapper, aot_mode),
+                maybe_disable_graph_partition(cpp_wrapper, aot_mode, fx_wrapper),
             ):
                 const_output_index = None
                 const_graph = None
@@ -1824,6 +1831,17 @@ class _InProcessFxCompile(FxCompile):
                             const_graph.codegen_with_cpp_wrapper()
                         )
 
+                # Per compile: override_cudagraphs can turn capture off for this
+                # graph while config.triton.cudagraphs stays on.
+                partition_plan = (
+                    GraphPartitionPlan(
+                        GraphPartitionMode.FROM_CONFIG,
+                        cudagraphs_per_partition=bool(cudagraphs)
+                        or _unstable_customized_partition_wrapper.wrapper is not None,
+                    )
+                    if config.graph_partition
+                    else GraphPartitionPlan.no_partition()
+                )
                 graph = GraphLowering(
                     gm,
                     # example_inputs will be used by AOTInductor to dry-run the generated code for Triton kernel tuning.
@@ -1848,6 +1866,7 @@ class _InProcessFxCompile(FxCompile):
                     inputs_to_check=inputs_to_check,
                     fx_wrapper=fx_wrapper,
                     get_decomp_fn=get_decomp_fn,
+                    partition_plan=partition_plan,
                 )
                 metrics_helper = metrics.CachedMetricsHelper()
 
@@ -2014,11 +2033,11 @@ class _InProcessFxCompile(FxCompile):
                     # Collect and dump collective-op schedule for external diagnostics
                     torch._inductor.debug.log_collective_schedule(graph.scheduler.nodes)
 
-                    # When graph_partition is enabled, skip this check - partitioning handles dynamic shapes
+                    # Skip when partitioning splits off cudagraph-unsafe ops: it handles dynamic shapes
                     if (
                         cudagraphs
                         and config.triton.cudagraph_skip_dynamic_graphs
-                        and not config.graph_partition
+                        and not V.graph.partition_plan.cudagraphs_per_partition
                         and not V.graph.disable_cudagraphs_reason
                         and torch._inductor.utils.any_is_symbolic(*example_inputs)
                     ):
@@ -2043,11 +2062,11 @@ class _InProcessFxCompile(FxCompile):
                         V.graph.disable_cudagraphs_reason = disable
 
                     # pyrefly: ignore [unbound-name]
-                    # When graph_partition is enabled, skip this check - partitioning handles incompatible ops
+                    # Skip when partitioning splits off cudagraph-unsafe ops: it handles incompatible ops
                     if (
                         cudagraphs
                         # pyrefly: ignore [unbound-name]
-                        and not config.graph_partition
+                        and not V.graph.partition_plan.cudagraphs_per_partition
                         # pyrefly: ignore [unbound-name]
                         and not V.graph.disable_cudagraphs_reason
                     ):
@@ -2086,7 +2105,12 @@ class _InProcessFxCompile(FxCompile):
                         V.graph.disable_cudagraphs_reason = (
                             check_lowering_disable_cudagraph(
                                 # pyrefly: ignore [unbound-name]
-                                V.graph.device_node_mapping
+                                V.graph.device_node_mapping,
+                                V.graph.device_type,
+                                cpu_nodes_partitioned_out=(
+                                    # pyrefly: ignore [unbound-name]
+                                    V.graph.partition_plan.cudagraphs_per_partition
+                                ),
                             )
                         )
 
@@ -2263,12 +2287,19 @@ def cudagraphify(
     kernel_free_cudagraph: bool = False,
     user_visible_output_idxs: tuple[int, ...] = (),
 ) -> Callable[..., Any]:
-    from torch._inductor.cudagraph_trees import (
-        cudagraphify_impl as new_cudagraphify_impl,
-    )
-
     cudagraphify_fn: Callable[..., Any]
     if config.triton.cudagraph_trees:
+        from torch._inductor.graph_tree_backend import is_graph_tree_backend_available
+
+        if not is_graph_tree_backend_available():
+            raise RuntimeError(
+                "No Graph Trees backend is available for the current accelerator"
+            )
+
+        from torch._inductor.cudagraph_trees import (
+            cudagraphify_impl as new_cudagraphify_impl,
+        )
+
         managed_input_rerecord_limit = (
             config.triton.cudagraph_managed_input_rerecord_limit
         )
@@ -2304,7 +2335,11 @@ def cudagraphify(
     def run(new_inputs: Sequence[InputType]) -> Any:
         compiled_fn = getattr(thread_local, "compiled_fn", None)
         if compiled_fn is None:
-            with dynamo_utils.preserve_rng_state():
+            accelerator = torch.accelerator.current_accelerator()
+            with dynamo_utils.preserve_rng_state(
+                device_type=None if accelerator is None else accelerator.type,
+                device_index=device_index,
+            ):
                 compiled_fn = cudagraphify_fn(model, new_inputs, static_input_idxs)  # type: ignore[arg-type]
             thread_local.compiled_fn = compiled_fn
         return compiled_fn(new_inputs)  # type: ignore[arg-type]
@@ -2643,13 +2678,17 @@ def fw_compiler_freezing(
     return wrapper
 
 
+def get_wrapper_cudagraph_skip_reason() -> str | None:
+    if config.graph_partition and (config.cpp_wrapper or config.fx_wrapper):
+        wrapper = "fx-wrapper" if config.fx_wrapper else "cpp-wrapper"
+        return f"{wrapper} does not support graph partition yet"
+    return None
+
+
 def get_cpp_wrapper_config(log_cudagraph_skip: bool = True) -> dict[str, object]:
-    if log_cudagraph_skip and config.triton.cudagraphs and config.graph_partition:
-        log_cudagraph_skip_and_bump_counter(
-            format_default_skip_message(
-                "cpp-wrapper does not support graph partition yet"
-            )
-        )
+    skip_reason = get_wrapper_cudagraph_skip_reason()
+    if log_cudagraph_skip and config.triton.cudagraphs and skip_reason:
+        log_cudagraph_skip_and_bump_counter(format_default_skip_message(skip_reason))
 
     autotune_at_compile_time = (
         config.triton.autotune_at_compile_time
@@ -2664,9 +2703,7 @@ def get_cpp_wrapper_config(log_cudagraph_skip: bool = True) -> dict[str, object]
         "triton.autotune_at_compile_time": autotune_at_compile_time,
         "triton.autotune_cublasLt": not autotune_at_compile_time,
         "triton.cudagraphs": (
-            config.triton.cudagraphs
-            and not V.aot_compilation
-            and not config.graph_partition
+            config.triton.cudagraphs and not V.aot_compilation and skip_reason is None
         ),
         "triton.store_cubin": True,
     }
@@ -2805,7 +2842,10 @@ def create_compiler_config_extra(
         and (annotation := dynamo_graph_metadata.get("cudagraph_annotation"))
         is not None
     ):
-        if annotation.fwd is not None and annotation.fwd != config.triton.cudagraphs:
+        skip_reason = get_wrapper_cudagraph_skip_reason()
+        if annotation.fwd and skip_reason:
+            log.warning("ignoring override_cudagraphs annotation: %s", skip_reason)
+        elif annotation.fwd is not None and annotation.fwd != config.triton.cudagraphs:
             cudagraphs = BoxedBool(annotation.fwd)
             if annotation.fwd:
                 cudagraphs_log.info(
@@ -2921,16 +2961,17 @@ def compile_fx_forward(
     clone_live_user_outputs = _cudagraph_trees_clone_live_user_outputs()
     model_outputs = None
     user_visible_output_idxs: list[int] = []
+    context = torch._guards.TracingContext.try_get()
+    fw_metadata = (
+        context.fw_metadata if context is not None and not is_inference else None
+    )
     if config.keep_output_stride or clone_live_user_outputs:
         model_outputs = pytree.arg_tree_leaves(*model_outputs_node.args)
         num_model_outputs = len(model_outputs)
 
-        context = torch._guards.TracingContext.try_get()
         # See Note [User Outputs in the inductor graph]
-        if context is not None and context.fw_metadata and not is_inference:
-            original_output_start_index = (
-                context.fw_metadata.num_mutated_inp_runtime_indices
-            )
+        if fw_metadata is not None:
+            original_output_start_index = fw_metadata.num_mutated_inp_runtime_indices
         else:
             original_output_start_index = 0
 
@@ -2968,10 +3009,35 @@ def compile_fx_forward(
             if isinstance(model_outputs[idx], torch.fx.Node)
         ]
 
-    if config.keep_output_stride or clone_live_user_outputs:
-        model_outputs_node.meta["user_visible_output_idxs"] = user_visible_output_idxs
-    else:
-        model_outputs_node.meta["user_visible_output_idxs"] = []
+    # AOTAutograd regenerates output aliases using both output and base layouts.
+    if fw_metadata is not None:
+        num_mutated_inputs = fw_metadata.num_mutated_inp_runtime_indices
+        intermediate_base_start = num_mutated_inputs + fw_metadata.num_outputs
+        user_visible_output_idxs.extend(
+            range(
+                intermediate_base_start,
+                intermediate_base_start + fw_metadata.num_intermediate_bases,
+            )
+        )
+        alias_of_output = OutputType.alias_of_intermediate_base_is_user_output
+        alias_types = (
+            OutputType.alias_of_intermediate,
+            OutputType.alias_of_intermediate_save_as_output,
+            alias_of_output,
+        )
+        for idx, info in enumerate(fw_metadata.output_info):
+            if info.output_type in alias_types:
+                output_idx = num_mutated_inputs + idx
+                if output_idx not in user_visible_output_idxs:
+                    user_visible_output_idxs.append(output_idx)
+            if info.output_type == alias_of_output:
+                if info.base_idx is None:
+                    raise AssertionError("Expected a user output base index")
+                base_idx = num_mutated_inputs + info.base_idx
+                if base_idx not in user_visible_output_idxs:
+                    user_visible_output_idxs.append(base_idx)
+
+    model_outputs_node.meta["user_visible_output_idxs"] = user_visible_output_idxs
 
     # We also mark the invoke_subgraph outputs as user_visible to
     # force the outputs of invoke_subgraph subgraph to follow the
@@ -3240,9 +3306,7 @@ def compile_fx(
                 if isinstance(model_, GraphModule)
                 else example_inputs_
             )
-            fake_mode = torch._guards.require_python_fake_mode(
-                detect_fake_mode(inputs_)
-            )
+            fake_mode = detect_fake_mode(inputs_)
             with _fakify_script_objects(model_, inputs_, {}, fake_mode) as (
                 patched_mod,
                 fake_args,
@@ -3460,9 +3524,9 @@ def _compile_fx_main(
 
         bw_compiler = SerializableAOTDispatchCompiler(OutputCode, bw_compiler)
 
-        fake_mode = torch._guards.require_python_fake_mode(
-            detect_fake_mode(example_inputs_)
-        ) or torch._subclasses.FakeTensorMode(allow_non_fake_inputs=True)
+        fake_mode = detect_fake_mode(example_inputs_) or FakeTensorMode(
+            allow_non_fake_inputs=True
+        )
         tracing_context = (
             torch._guards.TracingContext.try_get()
             or torch._guards.TracingContext(fake_mode)
@@ -3796,9 +3860,9 @@ def autograd_cache_key(
     #       torch._guards.tracing, compiled_autograd._disable,
     #       functorch_config.patch
 
-    fake_mode = torch._guards.require_python_fake_mode(
-        detect_fake_mode(example_inputs)
-    ) or torch._subclasses.FakeTensorMode(allow_non_fake_inputs=True)
+    fake_mode = detect_fake_mode(example_inputs) or FakeTensorMode(
+        allow_non_fake_inputs=True
+    )
     tracing_context = (
         torch._guards.TracingContext.try_get()
         or torch._guards.TracingContext(fake_mode)

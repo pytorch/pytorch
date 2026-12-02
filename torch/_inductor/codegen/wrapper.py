@@ -78,7 +78,6 @@ from ..utils import (
     IndentedBuffer,
     is_codegen_graph_partition_subgraph,
     is_gpu,
-    is_using_cudagraph_partition,
     LineContext,
     make_codegen_buffer,
     sanitize_constexpr_for_repr,
@@ -604,6 +603,13 @@ def user_defined_kernel_grid_fn_code(
     return fn_name, output.getvalue()
 
 
+def _triton_jit_decorator_for_helper(symbol) -> str:
+    # Triton helper calls only consume noinline from the callee; launch and
+    # specialization options belong to the root kernel compiled by Inductor.
+    noinline = getattr(symbol, "noinline", False)
+    return "@triton.jit(noinline=True)" if noinline else "@triton.jit"
+
+
 def _collect_namedtuple_types(
     value: Any, seen: OrderedSet[type] | None = None
 ) -> list[type]:
@@ -695,7 +701,6 @@ def user_defined_triton_kernel_transitive_closure(
 
     epilogue_fusion: Optional[(fused epilogue node, modified kernel src code)]
     """
-
     # Also include any possible kernel being called indirectly
     from triton import JITFunction  # type: ignore[name-defined, attr-defined]
     from triton.language import constexpr  # type: ignore[name-defined]
@@ -768,7 +773,7 @@ def user_defined_triton_kernel_transitive_closure(
                 if isinstance(symbol, JITFunction):
                     source = IndentedBuffer()
                     source.newline()
-                    source.writeline("@triton.jit")
+                    source.splice(_triton_jit_decorator_for_helper(symbol), strip=True)
                     source.splice(symbol.src, strip=True)
                     add_source_module(symbol, source, symbol_name)
                     symbols_included.add(symbol_name)
@@ -889,6 +894,28 @@ def user_defined_triton_kernel_transitive_closure_source_code(
         kernel, epilogue_fusion
     )
     return render_user_defined_triton_kernel_transitive_closure(source_modules)
+
+
+def user_defined_triton_kernel_specialization(
+    kernel,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Return root specialization controls that affect Inductor codegen.
+
+    The generated closure source omits the root decorator, so cache-key callers
+    must record this metadata separately.
+    """
+    do_not_specialize = tuple(p.num for p in kernel.params if p.do_not_specialize)
+    # Older Triton KernelParam instances predate do_not_specialize_on_alignment.
+    do_not_specialize_on_alignment = tuple(
+        p.num
+        for p in kernel.params
+        if getattr(p, "do_not_specialize_on_alignment", False)
+    )
+    # do_not_specialize disables both value and alignment specialization.
+    alignment_exclusions = tuple(
+        OrderedSet(do_not_specialize + do_not_specialize_on_alignment)
+    )
+    return do_not_specialize, alignment_exclusions
 
 
 def _rename_kernel_module_globals(src: str, kernel_name: str, subs_name: str) -> str:
@@ -1230,6 +1257,74 @@ class CommentLine(WrapperLine):
     @staticmethod
     def codegen_fx(converter: FxConverter) -> FxConversionFunc:
         return converter._generate_comment
+
+
+@dataclasses.dataclass
+class SizeAssertLine(WrapperLine):
+    wrapper: PythonWrapperCodegen
+    name: str
+    size: list[sympy.Expr]
+    stride: list[sympy.Expr]
+    op_name: str | None = None
+
+    def codegen(self, code: IndentedBuffer) -> None:
+        size_str = self.wrapper.codegen_python_shape_tuple(self.size)
+        stride_str = self.wrapper.codegen_python_shape_tuple(self.stride)
+        if self.op_name is not None:
+            code.writeline(
+                f"assert_size_stride({self.name}, {size_str}, {stride_str}, {self.op_name!r})"
+            )
+        else:
+            code.writeline(f"assert_size_stride({self.name}, {size_str}, {stride_str})")
+
+    @staticmethod
+    def codegen_fx(converter: FxConverter) -> FxConversionFunc:
+        return converter._generate_assert_size_stride
+
+
+@dataclasses.dataclass
+class NanAssertLine(WrapperLine):
+    """
+    Checks for both NaN and Inf values.  This matches the existing behavior of
+    PythonWrapperCodegen.codegen_input_nan_asserts() which checks both despite
+    the config flag being named ``nan_asserts``.
+    """
+
+    wrapper: PythonWrapperCodegen
+    name: str
+    tensor_name: str | None = None
+
+    def codegen(self, code: IndentedBuffer) -> None:
+        if self.tensor_name is None:
+            code.writeline(f"assert not {self.name}.isnan().any().item()")
+            code.writeline(f"assert not {self.name}.isinf().any().item()")
+        else:
+            nan_msg = f"{self.tensor_name} contains NaN"
+            inf_msg = f"{self.tensor_name} contains Inf"
+            code.writeline(f"assert not {self.name}.isnan().any().item(), {nan_msg!r}")
+            code.writeline(f"assert not {self.name}.isinf().any().item(), {inf_msg!r}")
+
+    @staticmethod
+    def codegen_fx(converter: FxConverter) -> FxConversionFunc:
+        return converter._generate_nan_assert
+
+
+@dataclasses.dataclass
+class ScalarAssertLine(WrapperLine):
+    wrapper: PythonWrapperCodegen
+    scalar: sympy.Basic
+    msg: str
+    output_name: str
+
+    def codegen(self, code: IndentedBuffer) -> None:
+        sizevar = self.wrapper.codegen_python_sizevar(self.scalar, simplify=False)
+        code.writeline(f"if not ({sizevar}):")
+        code.writeline(f"    raise RuntimeError({repr(self.msg)})")
+        code.writeline(f"{self.output_name} = None")
+
+    @staticmethod
+    def codegen_fx(converter: FxConverter) -> FxConversionFunc:
+        return converter._generate_scalar_assert
 
 
 @dataclasses.dataclass
@@ -2205,14 +2300,19 @@ class UnbackedSymbolDefsLine(WrapperLine):
 class AssertSizeStrideLine(WrapperLine):
     wrapper: PythonWrapperCodegen
     name: str
-    size: str
-    stride: str
+    size: Sequence[Expr]
+    stride: Sequence[Expr]
     op_name: str = "input"
     dtype: torch.dtype | None = None
 
     def codegen(self, code: IndentedBuffer) -> None:
         self.wrapper._codegen_assert_size_stride(
-            code, self.name, self.size, self.stride, self.op_name, self.dtype
+            code,
+            self.name,
+            self.wrapper.codegen_shape_tuple(self.size),
+            self.wrapper.codegen_shape_tuple(self.stride),
+            self.op_name,
+            self.dtype,
         )
 
     @staticmethod
@@ -2223,12 +2323,21 @@ class AssertSizeStrideLine(WrapperLine):
 @dataclasses.dataclass
 class GroupedAssertSizeStrideLine(WrapperLine):
     wrapper: PythonWrapperCodegen
-    asserts: list[tuple[str, str, str]]
+    asserts: list[tuple[str, Sequence[Expr], Sequence[Expr]]]
     op_name: str = "input"
 
     def codegen(self, code: IndentedBuffer) -> None:
         self.wrapper._codegen_assert_size_stride_grouped(
-            code, self.asserts, self.op_name
+            code,
+            [
+                (
+                    name,
+                    self.wrapper.codegen_shape_tuple(size),
+                    self.wrapper.codegen_shape_tuple(stride),
+                )
+                for name, size, stride in self.asserts
+            ],
+            self.op_name,
         )
 
     @staticmethod
@@ -2329,7 +2438,9 @@ class PythonWrapperCodegen(CodeGen):
     def __init__(self):
         super().__init__()
         self._last_default_stream_device: int | None = None
-        self._pending_input_asserts: dict[str, tuple[str, str]] = {}
+        self._pending_input_asserts: dict[
+            str, tuple[Sequence[Expr], Sequence[Expr]]
+        ] = {}
         self._pending_alignment_copies: OrderedSet[str] = OrderedSet()
         # Inputs read on more than one stream get a copy_if_misaligned per
         # consuming stream (each cloning a preserved copy of the original), so
@@ -2850,19 +2961,51 @@ class PythonWrapperCodegen(CodeGen):
             # comparing strides for 0 size tensor is tricky. Ignore them for now.
             if sympy_product(buf.get_size()) == 0:
                 continue
-            size = self.codegen_shape_tuple(buf.get_size())
-            stride = self.codegen_shape_tuple(buf.get_stride())
-            self._pending_input_asserts[name] = (size, stride)
+            self._codegen_input_size_assert(name, buf)
+
+    def _codegen_input_size_assert(self, name: str, buf: ir.IRNode) -> None:
+        self._pending_input_asserts[name] = (
+            tuple(buf.get_size()),
+            tuple(buf.get_stride()),
+        )
 
     def codegen_input_nan_asserts(self) -> None:
         self.prefix.writeline("# make sure graph inputs are not nan/inf")
         for name, buf in self.get_graph_inputs().items():
             if isinstance(buf, (sympy.Basic, ir.TorchBindObject)):
                 continue
-            line = f"assert not {name}.isnan().any().item()"
-            self.prefix.writeline(line)
-            line = f"assert not {name}.isinf().any().item()"
-            self.prefix.writeline(line)
+            self._codegen_input_nan_assert(name)
+
+    def _codegen_input_nan_assert(self, name: str) -> None:
+        NanAssertLine(self, name).codegen(self.prefix)
+
+    def codegen_nan_assert(self, name: str, tensor_name: str | None = None) -> None:
+        if V.graph.cpp_wrapper:
+            self.writeline(
+                f'AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_check_inf_and_nan("{tensor_name or name}", {name}));'
+            )
+        else:
+            self.writeline(NanAssertLine(self, name, tensor_name))
+
+    def codegen_scalar_assert(
+        self,
+        scalar: sympy.Basic,
+        msg: str,
+        output_name: str,
+        symbol: sympy.Symbol | None,
+    ) -> None:
+        if V.graph.cpp_wrapper:
+            symbol_str = (
+                f"std::to_string({symbol})"
+                if symbol is not None
+                else f'std::string("{scalar}")'
+            )
+            sizevar = self.codegen_cpp_sizevar(scalar, simplify=False)
+            self.writeline(
+                f'if (!({sizevar})) {{ throw std::runtime_error("Expected {msg} but received " + {symbol_str}); }}'
+            )
+        else:
+            self.writeline(ScalarAssertLine(self, scalar, msg, output_name))
 
     def write_async_compile_wait(self) -> None:
         # None of these lines is a use of async_compile: a module that compiles nothing
@@ -2878,7 +3021,7 @@ class PythonWrapperCodegen(CodeGen):
         self.prefix.writeline("args.clear()")
 
     def write_launcher_fn_call_get_indent(self) -> int:
-        if config.graph_partition:
+        if V.graph.partition_plan.uses_graph_partition:
             self.prefix.splice(
                 """
                 class Runner:
@@ -2931,7 +3074,7 @@ class PythonWrapperCodegen(CodeGen):
             # Under cudagraph partitioning, leave NaN/alignment checks to partitions
             # to avoid duplicates; call()-only inputs do not get these checks.
             if not (
-                is_using_cudagraph_partition()
+                V.graph.partition_plan.cudagraphs_per_partition
                 and not is_codegen_graph_partition_subgraph(self)
             ):
                 self.codegen_input_alignment_and_nan_asserts()
@@ -2964,7 +3107,7 @@ class PythonWrapperCodegen(CodeGen):
     # a block of N sequential assert calls (~1 us each) on the critical path
     # before the first GPU kernel launch. Called from the scheduler codegen loop.
     def codegen_deferred_input_asserts(self, input_names: Iterable[str]) -> None:
-        grouped_asserts: list[tuple[str, str, str]] = []
+        grouped_asserts: list[tuple[str, Sequence[Expr], Sequence[Expr]]] = []
         for name in input_names:
             if name in self._pending_input_asserts:
                 size, stride = self._pending_input_asserts.pop(name)
@@ -2978,13 +3121,15 @@ class PythonWrapperCodegen(CodeGen):
     def write_assert_size_stride(
         self,
         name: str,
-        size: str,
-        stride: str,
+        size: Sequence[Expr],
+        stride: Sequence[Expr],
         op_name: str,
         dtype: torch.dtype | None = None,
     ) -> None:
         """Queue an assert_size_stride for emission during replay."""
-        self.writeline(AssertSizeStrideLine(self, name, size, stride, op_name, dtype))
+        self.writeline(
+            AssertSizeStrideLine(self, name, tuple(size), tuple(stride), op_name, dtype)
+        )
 
     def _codegen_assert_size_stride(
         self,
@@ -3031,7 +3176,9 @@ class PythonWrapperCodegen(CodeGen):
         )
 
     def write_assert_size_stride_grouped(
-        self, asserts: list[tuple[str, str, str]], op_name: str
+        self,
+        asserts: list[tuple[str, Sequence[Expr], Sequence[Expr]]],
+        op_name: str,
     ) -> None:
         """Queue a grouped assert_size_stride for emission during replay."""
         self.writeline(GroupedAssertSizeStrideLine(self, asserts, op_name))
@@ -3341,7 +3488,7 @@ class PythonWrapperCodegen(CodeGen):
         return
 
     def generate_after_suffix(self, result: IndentedBuffer) -> None:
-        if config.graph_partition:
+        if V.graph.partition_plan.uses_graph_partition:
             all_partition_name_list = ", ".join(self.all_partition_names) + (
                 "," if len(self.all_partition_names) == 1 else ""
             )
@@ -3610,7 +3757,7 @@ class PythonWrapperCodegen(CodeGen):
             return self._generate(is_inference)
 
     def get_wrapper_call_indent(self) -> int:
-        if config.graph_partition:
+        if V.graph.partition_plan.uses_graph_partition:
             return 2
         else:
             return 1
@@ -3972,7 +4119,7 @@ class PythonWrapperCodegen(CodeGen):
         ):
             return
         else:
-            if torch._inductor.config.graph_partition:
+            if V.graph.partition_plan.uses_graph_partition:
                 pass
             else:
                 raise AssertionError(f"Unknown value type: {type(value)}")
@@ -4812,7 +4959,6 @@ class PythonWrapperCodegen(CodeGen):
         signature: list[KernelArgType] = []
         constants: dict[str, Any] = {}
         arg_indices: list[int] = []
-        equal_to_1_args: list[str] = []
 
         def add_to_signature(idx, arg):
             signature.append(arg)
@@ -4860,6 +5006,11 @@ class PythonWrapperCodegen(CodeGen):
 
         arg_names = [p.name for p in kernel.params]
         constexprs = [p.num for p in kernel.params if p.is_constexpr]
+        # Root decorator text is omitted from generated source, but the original
+        # JITFunction parameters still carry Triton's specialization controls.
+        do_not_specialize, alignment_exclusions = (
+            user_defined_triton_kernel_specialization(kernel)
+        )
         for idx, key in enumerate(arg_names):
             if idx in constexprs:
                 add_arg(idx, ConstexprArg(name=key), is_constexpr=True)
@@ -4911,11 +5062,13 @@ class PythonWrapperCodegen(CodeGen):
                         ),
                     )
                 else:
-                    equals_1 = isinstance(
-                        arg, (int, sympy.Integer)
-                    ) and V.graph.sizevars.statically_known_equals(
-                        arg,
-                        1,  # type: ignore[arg-type]
+                    equals_1 = (
+                        isinstance(arg, (int, sympy.Integer))
+                        and idx not in do_not_specialize
+                        and V.graph.sizevars.statically_known_equals(
+                            arg,
+                            1,  # type: ignore[arg-type]
+                        )
                     )
                     add_arg(idx, SizeArg(key, arg), equals_1=equals_1)
 
@@ -4925,6 +5078,7 @@ class PythonWrapperCodegen(CodeGen):
             indices=arg_indices,
             argdefs=[ArgName(x) for x in kernel.arg_names],
             use_fp64_for_python_float=False,
+            equal_to_1_exclusions=do_not_specialize,
         )
         device = V.graph.get_current_device_or_throw()
         device_props = triton_meta_device_props(device)
@@ -4938,15 +5092,14 @@ class PythonWrapperCodegen(CodeGen):
             # causes CUDA errors in test_aot_inductor.test_triton_kernel_with_none_input.
             # https://github.com/pytorch/pytorch/issues/120478#issuecomment-1962822307
             # https://github.com/triton-lang/triton/blob/231efe9ed2d200be0f69a07c298e4342b08efe3d/python/triton/runtime/jit.py#L384
-            "constants": {
-                **constants,
-                **dict.fromkeys(equal_to_1_args, 1),
-            },
+            "constants": constants,
             "configs": [
                 config_of(
                     signature,
                     indices=arg_indices,
                     pointer_range_override=(),
+                    divisible_by_16_exclusions=alignment_exclusions,
+                    equal_to_1_exclusions=do_not_specialize,
                 )
             ],
         }
@@ -6531,12 +6684,7 @@ class PythonWrapperCodegen(CodeGen):
                 if inductor_config_patches
                 else contextlib.nullcontext()
             )
-            # do not graph partition inside subgraph bodies
-            with (
-                ctx,
-                config.patch("graph_partition", False),
-                V.set_graph_handler(subgraph.graph),
-            ):
+            with ctx, V.set_graph_handler(subgraph.graph):
                 # Call the codegen of subgraph recursively
                 subgraph_code, _ = subgraph.graph.codegen()
             subgraph_name = subgraph.graph.name

@@ -552,13 +552,28 @@ class FSDPState(_State):
                 scope.ran_backward = True
                 group._training_state = TrainingState.IDLE
 
-    def _complete_grouped_forward(self, module: nn.Module, output: Any) -> Any:
-        """See ``FSDPModule.complete_grouped_forward``."""
-        if not self._modules_to_run_forward:
-            return output
-        output = self._post_forward(module, None, output)
-        self._modules_to_run_forward.clear()
-        return output
+    def _reshard(self) -> None:
+        """See ``FSDPModule.reshard``."""
+        with _spmd_no_typecheck():
+            for fsdp_param_group in self._fsdp_param_groups:
+                fsdp_param_group._to_sharded()
+            if (
+                self._modules_to_run_forward
+                or self._training_state == TrainingState.FORWARD
+                or any(
+                    group._training_state == TrainingState.FORWARD
+                    for group in self._fsdp_param_groups
+                )
+            ):
+                self._modules_to_run_forward.clear()
+                if self._training_state == TrainingState.FORWARD:
+                    self._training_state = TrainingState.IDLE
+                for fsdp_param_group in self._fsdp_param_groups:
+                    if fsdp_param_group._training_state == TrainingState.FORWARD:
+                        fsdp_param_group._training_state = TrainingState.IDLE
+                if self._state_ctx.iter_forward_root is self:
+                    self._comm_ctx.release_all_gather_state_for_comm_reuse()
+                    self._state_ctx.iter_forward_root = None
 
     def finalize_backward(self, *, wait_for_gradient_reduction: bool = True) -> None:
         if self._is_root is None:

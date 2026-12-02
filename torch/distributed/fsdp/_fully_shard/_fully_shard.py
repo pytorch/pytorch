@@ -377,40 +377,14 @@ class FSDPModule:
     def reshard(self) -> None:
         """
         Reshards the module's parameters and registers the sharded parameters
-        to the module, also while its forward is in progress (see
-        :meth:`complete_grouped_forward`). This method is *not* recursive. By
-        default, this frees the unsharded parameter storage; call
+        to the module. If a grouped forward is still in progress on this
+        module, it also clears that pending forward state and resets the
+        module to idle so subsequent forwards, :meth:`unshard` calls, and
+        graph capture start clean. This method is *not* recursive. By default,
+        this frees the unsharded parameter storage; call
         :meth:`set_keep_unsharded_storage` to preserve it.
         """
-        state = self._get_fsdp_state()
-        for fsdp_param_group in state._fsdp_param_groups:
-            fsdp_param_group._to_sharded()
-
-    def complete_grouped_forward(self, output: Any = None) -> Any:
-        """
-        Completes the forward of the parameter group that ``fully_shard``
-        made of this module and the modules passed with it, if only some of
-        them ran. FSDP completes a group's forward when its last module
-        finishes, or at the end of the root module's forward. A group whose
-        modules run on their own after that, e.g. the output projection of
-        ``fully_shard([norm, output])`` called by a chunked loss, stays in its
-        forward until this method completes it: the parameters reshard as
-        :meth:`set_reshard_after_forward` says, and the backward hooks are
-        registered on the tensors in ``output``, which is returned. Call it
-        after each such call, or once with no ``output`` to end a forward-only
-        pass, e.g. before capturing a graph. This method is a no-op if the
-        group's forward is not in progress, and is *not* recursive.
-
-        Args:
-            output (Any): The output of the module's call, whose tensors get
-                the backward hooks.
-
-        Returns:
-            Any: ``output``, as autograd needs it for the hooks.
-        """
-        return self._get_fsdp_state()._complete_grouped_forward(
-            cast(nn.Module, self), output
-        )
+        self._get_fsdp_state()._reshard()
 
     @contextmanager
     def partial_backward(self, *, outer_backward_follows: bool) -> Iterator[None]:
@@ -423,8 +397,7 @@ class FSDPModule:
 
         - The module's parameters are all-gathered once, on entry, and stay
           unsharded.
-        - Each call of the module completes its parameter group's forward (see
-          :meth:`complete_grouped_forward`).
+        - Each call of the module completes its parameter group's forward.
         - Its gradients accumulate without being reduced.
         - Backwards leave the other FSDP modules alone: their parameters,
           gradients awaiting reduction and backward prefetch order stay for the
@@ -457,56 +430,6 @@ class FSDPModule:
         """
         with self._get_fsdp_state()._partial_backward(outer_backward_follows):
             yield
-
-    def get_reshard_after_forward(self) -> bool | int:
-        """
-        Returns whether this module reshards its parameters after forward, or
-        the size of the group it reshards them to (see
-        :meth:`set_reshard_after_forward` and ``fully_shard``'s
-        ``reshard_after_forward``). The root module reports ``False`` for
-        ``fully_shard``'s default once its first forward made it the root.
-        """
-        groups = self._get_fsdp_state()._fsdp_param_groups
-        if not groups:
-            return True
-        post_forward_mesh_info = groups[0].post_forward_mesh_info
-        if post_forward_mesh_info is None:
-            return False
-        if post_forward_mesh_info is groups[0].mesh_info:
-            return True
-        return post_forward_mesh_info.shard_mesh_size
-
-    def get_reshard_after_backward(self) -> bool:
-        """
-        Returns whether this module reshards its parameters after backward
-        (see :meth:`set_reshard_after_backward`).
-        """
-        groups = self._get_fsdp_state()._fsdp_param_groups
-        return groups[0].reshard_after_backward if groups else True
-
-    def get_requires_gradient_sync(self) -> bool:
-        """
-        Returns whether this module reduces its gradients (see
-        :meth:`set_requires_gradient_sync`).
-        """
-        groups = self._get_fsdp_state()._fsdp_param_groups
-        return groups[0].reduce_grads if groups else True
-
-    def get_requires_all_reduce(self) -> bool:
-        """
-        Returns whether this module all-reduces its gradients across replicas
-        with HSDP (see :meth:`set_requires_all_reduce`), which
-        :meth:`set_requires_gradient_sync` also sets.
-        """
-        groups = self._get_fsdp_state()._fsdp_param_groups
-        return groups[0].all_reduce_grads if groups else True
-
-    def get_is_last_backward(self) -> bool:
-        """
-        Returns whether the next backward is the last one (see
-        :meth:`set_is_last_backward`).
-        """
-        return self._get_fsdp_state()._state_ctx.is_last_backward
 
     def set_keep_unsharded_storage(self, keep: bool, *, recurse: bool = True) -> None:
         """
@@ -1325,6 +1248,37 @@ class FSDPModule:
                 state = module._get_fsdp_state()
                 for fsdp_param_group in state._fsdp_param_groups:
                     fsdp_param_group.unshard_async_op = unshard_in_current_stream
+
+    def get_all_gather_copy_in_stream(self) -> torch.Stream:
+        """
+        Returns the stream FSDP issues its all-gather copy-ins on. A copy-in
+        copies the parameter shards into the all-gather input; under
+        :class:`CPUOffloadPolicy`, it first copies them host-to-device.
+
+        Waiting on this stream orders work after the copy-ins issued so far.
+        For example, FSDP issues the previous module's prefetch in each
+        pre-backward hook, so other host-to-device copies issued after that
+        hook can wait on this stream to load after FSDP's parameter shards
+        instead of sharing the bandwidth with them.
+
+        FSDP uses this stream for its pre-forward and pre-backward unshards
+        and their prefetches. With :meth:`set_unshard_in_current_stream`, or
+        with a single rank, those copy-ins run on the current stream instead,
+        and this stream carries none of them.
+
+        The stream is shared by the FSDP modules under one root, and created
+        at lazy initialization, in the root module's first forward.
+
+        Raises:
+            RuntimeError: If called before lazy initialization.
+        """
+        state = self._get_fsdp_state()
+        if state._is_root is None:
+            raise RuntimeError(
+                "The all-gather copy-in stream is created at lazy initialization. "
+                "Call this after the root FSDP module's first forward."
+            )
+        return state._comm_ctx.all_gather_copy_in_stream
 
     def _set_unshard_async_op(self, async_op: bool):
         """
