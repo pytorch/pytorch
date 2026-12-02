@@ -750,6 +750,11 @@ def _argmax_argmin_full_mesh_strategy_filter(
     a target input spec that would require retargeting those placements to a
     non-reduction shard.
     """
+    if op_schema.op not in ARGMAX_ARGMIN_OPS:
+        # The handler is only registered for the default overloads, so e.g.
+        # argmax.out takes the normal redistribute path.
+        return True
+
     args_schema = op_schema.args_schema
     input_strategy = args_schema[0]
     if not isinstance(input_strategy, OpStrategy):
@@ -1226,7 +1231,7 @@ def _pool_full_mesh_strategy_filter(
     decision: fractional pooling's ``_random_samples`` is 3-D either way.
     Upsampling inputs, which are not in POOL_SPATIAL_RANK, are always batched.
     """
-    spatial_rank = POOL_SPATIAL_RANK.get(op_schema.op)
+    spatial_rank = POOL_SPATIAL_RANK.get(op_schema.op.overloadpacket.default)
     unbatched = spatial_rank is not None and input_specs[0].ndim == spatial_rank + 1
     first = 0 if unbatched else 1
     return not any(has_empty_shard(s, range(first, s.ndim)) for s in input_specs)
@@ -1495,8 +1500,6 @@ def nll_loss_backward_single_dim_strategy(
     return strategies
 
 
-# Overloads are listed explicitly: autogen-derived .out strategies would drop the
-# full-mesh filter below (autogen's _clone_strategy_info doesn't copy it).
 _POINTWISE_LOSS_OPS = [
     aten.binary_cross_entropy.default,
     aten.binary_cross_entropy.out,
@@ -2250,7 +2253,7 @@ def _pixel_shuffle_input_granularity(
     op: torch._ops.OpOverload, factor: int
 ) -> list[int]:
     """Per-rank block size each of (C, H, W) must be a multiple of for the local op."""
-    if op == aten.pixel_shuffle.default:
+    if op.overloadpacket == aten.pixel_shuffle:
         return [factor * factor, 1, 1]
     return [1, factor, factor]
 
