@@ -11,6 +11,7 @@ import io
 import json
 import re
 import sys
+import time
 import unittest
 import urllib.parse
 from contextlib import redirect_stdout
@@ -2389,7 +2390,10 @@ class LateFake(FakeGitHub):
     def request(self, method, path, body=None, idempotent=None):
         if method == "GET" and path == "/repos/o/r/pulls/1":
             self.calls.append((method, path, body))
-            return {"head": {"sha": self.head}, "user": {"login": PR_AUTHOR}}
+            return {
+                "head": {"sha": self.head},
+                "user": {"login": PR_AUTHOR, "type": "User"},
+            }
         if path.startswith("/repos/o/r/issues/1/comments"):
             self.calls.append((method, path, body))
             if method == "POST":
@@ -2426,6 +2430,14 @@ class LateFake(FakeGitHub):
 
 def said(login, when, body="Kept fp32 on purpose: it is faster for 3 shapes."):
     return {"user": {"login": login, "type": "User"}, "body": body, "created_at": when}
+
+
+def person(login):
+    return {"login": login, "type": "User"}
+
+
+def thumbs_down(login, when):
+    return {"user": person(login), "created_at": when}
 
 
 def finding(cid, downvotes=0):
@@ -2465,13 +2477,23 @@ class TestActivityDuringTheReviewAsksForAFreshOne(unittest.TestCase):
                 "reviews": [
                     old_review(5),
                     {
-                        **old_review(6, author="jeff", body="", state="APPROVED"),
-                        "user": {"login": "jeff", "type": "User"},
+                        **old_review(
+                            6, author="jeff", body="", state="CHANGES_REQUESTED"
+                        ),
+                        "user": person("jeff"),
                         "submitted_at": AFTER,
                     },
                 ]
             },
-            {"comments": [{**comment(70, 6, author="jeff"), "created_at": AFTER}]},
+            {
+                "comments": [
+                    {
+                        **comment(70, 6, author="jeff"),
+                        "user": person("jeff"),
+                        "created_at": AFTER,
+                    }
+                ]
+            },
         ):
             gh = LateFake(maintainers={"jeff"}, **kw)
             late(gh)
@@ -2482,7 +2504,7 @@ class TestActivityDuringTheReviewAsksForAFreshOne(unittest.TestCase):
         gh = LateFake(
             reviews=[old_review(5)],
             comments=[finding(50, downvotes=1)],
-            reactions={50: [{"user": {"login": PR_AUTHOR}, "created_at": AFTER}]},
+            reactions={50: [thumbs_down(PR_AUTHOR, AFTER)]},
         )
         late(gh)
         self.assertEqual(gh.posted(), [])
@@ -2493,7 +2515,7 @@ class TestActivityDuringTheReviewAsksForAFreshOne(unittest.TestCase):
             issue_comments=[said(PR_AUTHOR, BEFORE)],
             reviews=[old_review(5)],
             comments=[finding(50, downvotes=1)],
-            reactions={50: [{"user": {"login": PR_AUTHOR}, "created_at": BEFORE}]},
+            reactions={50: [thumbs_down(PR_AUTHOR, BEFORE)]},
         )
         late(gh)
         self.assertEqual(len(gh.posted()), 1)
@@ -2503,14 +2525,75 @@ class TestActivityDuringTheReviewAsksForAFreshOne(unittest.TestCase):
         for c in (
             said("passerby", AFTER),
             said(PR_AUTHOR, AFTER, body="@pytorchbot merge\n@pytorchbot drci"),
-            said("pytorch-bot[bot]", AFTER),
+            {
+                **said("pytorch-bot[bot]", AFTER),
+                "user": {"login": "pytorch-bot[bot]", "type": "Bot"},
+            },
             {**said("dr-ci", AFTER), "user": {"login": "dr-ci", "type": "Bot"}},
             said(PR_AUTHOR, AFTER, body="  "),
         ):
-            gh = LateFake(issue_comments=[c])
+            gh = LateFake(
+                issue_comments=[c],
+                maintainers={"pytorch-bot[bot]", "dr-ci"},
+            )
             late(gh)
             self.assertEqual(len(gh.posted()), 1, c)
             self.assertEqual(gh.asked(), [], c)
+
+    def test_machine_accounts_and_bare_approvals_post_the_review(self):
+        # What fetch_pr_comments.py drops: pytorchmergebot is a plain user with
+        # write access, and a review with no body that only approves.
+        merge_started = {
+            **said("pytorchmergebot", AFTER, body="### Merge started"),
+            "user": person("pytorchmergebot"),
+        }
+        bare_approval = {
+            **old_review(6, author="jeff", body="", state="APPROVED"),
+            "user": person("jeff"),
+            "submitted_at": AFTER,
+        }
+        for kw in (
+            {"issue_comments": [merge_started]},
+            {"reviews": [old_review(5), bare_approval]},
+        ):
+            gh = LateFake(maintainers={"pytorchmergebot", "jeff"}, **kw)
+            late(gh)
+            self.assertEqual(len(gh.posted()), 1, kw)
+            self.assertEqual(gh.asked(), [], kw)
+
+    def test_a_thumbs_down_on_a_comment_that_is_not_a_finding_posts_the_review(self):
+        # Same author login, but not in one of this workflow's marked reviews.
+        gh = LateFake(
+            reviews=[old_review(5), old_review(6, body="another workflow")],
+            comments=[{**finding(60, downvotes=1), "pull_request_review_id": 6}],
+            reactions={60: [thumbs_down(PR_AUTHOR, AFTER)]},
+        )
+        late(gh)
+        self.assertEqual(len(gh.posted()), 1)
+        self.assertEqual(gh.asked(), [])
+
+    def test_a_comment_full_of_mentions_is_checked_quickly(self):
+        # The old whole-body pattern backtracked exponentially on this.
+        body = "@pytorchbot a " * 40 + "\nx"
+        for login, asked in (("passerby", 0), (PR_AUTHOR, 1)):
+            gh = LateFake(issue_comments=[said(login, AFTER, body=body)])
+            start = time.monotonic()
+            late(gh)
+            self.assertLess(time.monotonic() - start, 2, login)
+            self.assertEqual(len(gh.asked()), asked, login)
+
+    def test_only_command_lines_say_nothing(self):
+        for body, says in (
+            ("@pytorchbot merge", False),
+            ("  @pytorchmergebot merge -i\n\n@PyTorchBot drci  ", False),
+            ("@pytorchbot merge\nThanks, fixed.", True),
+            ("Fixed. @pytorchbot merge", True),
+            ("@pytorchbotx merge", True),
+            ("", False),
+            (" \n ", False),
+            (None, False),
+        ):
+            self.assertEqual(post_review._spoke(body), says, body)
 
     def test_only_once_in_a_row(self):
         request = {

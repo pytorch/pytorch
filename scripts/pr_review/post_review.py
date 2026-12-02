@@ -86,6 +86,7 @@ from extract_verdict import (
     published_findings,
     VERDICTS,
 )
+from fetch_pr_comments import human_login, MAINTAINER_PERMISSIONS
 
 
 # The first line of every review this script posts. `neutralize` escapes `<` in
@@ -1402,12 +1403,10 @@ def withdraw_opted_out(gh: GitHub, pr: int, author: str, opt_out: str) -> None:
 # Instead of posting, the run asks pytorch-bot for a fresh review, at most once
 # in a row. The first line of the request carries this tag.
 RERUN_TAG = "<!-- hardened-pr-review-rerun -->"
-# The access fetch_pr_comments.py counts as a maintainer's, so the activity
-# that triggers a re-run is activity the next review is shown.
-MAINTAINER_PERMISSIONS = ("triage", "push", "maintain", "admin")
-# A comment that is only pytorch-bot commands (`@pytorchbot merge`, ...) says
-# nothing to the review.
-_ONLY_COMMANDS = re.compile(r"(?:\s*@pytorch(?:merge)?bot\b[^\n]*)+\s*", re.IGNORECASE)
+# A line that is a pytorch-bot command (`@pytorchbot merge`, ...). A comment
+# made only of such lines says nothing to the review. Matched line by line with
+# an anchored pattern, so any comment is checked in linear time.
+_COMMAND_LINE = re.compile(r"[ \t]*@pytorch(?:merge)?bot\b", re.IGNORECASE)
 # Findings whose thumbs-downs are read back, newest first; one call each.
 MAX_REACTION_READS = 20
 
@@ -1423,29 +1422,30 @@ def _when(stamp: object) -> datetime | None:
     return when if when.tzinfo else when.replace(tzinfo=UTC)
 
 
-def _human(user: object, author: str) -> str | None:
-    """The login of a person, or None for a bot or a missing user."""
-    if not isinstance(user, dict):
-        return None
-    login = user.get("login")
-    if not isinstance(login, str) or not login or login == author:
-        return None
-    if user.get("type") == "Bot" or login.endswith("[bot]"):
-        return None
-    return login
+def _spoke(body: object) -> bool:
+    """Whether a comment body says something: not blank, and not only
+    pytorch-bot commands."""
+    if not isinstance(body, str):
+        return False
+    lines = [line for line in body.splitlines() if line.strip()]
+    return bool(lines) and not all(_COMMAND_LINE.match(line) for line in lines)
 
 
 def late_activity(gh: GitHub, pr: int, author: str, fetched_at: str) -> list[str]:
     """What the PR author or a maintainer did after `fetched_at`, the moment the
     review read the conversation: comments, reviews, and thumbs-downs on this
     workflow's inline findings. Plain descriptions with no logins, so posting
-    them pings nobody. Empty when nothing happened or `fetched_at` is unusable."""
+    them pings nobody. Empty when nothing happened or `fetched_at` is unusable.
+
+    Who counts and what counts follow fetch_pr_comments.py, which decides what
+    the next review is shown: its `human_login` and maintainer access, reviews
+    with a body or a change request, and thumbs-downs on this workflow's
+    findings. Times are checked first, and access is looked up only for
+    activity that counts."""
     since = _when(fetched_at)
     if since is None:
         return []
-    pr_author = _human(
-        (gh.request("GET", f"/repos/{gh.repo}/pulls/{pr}") or {}).get("user"), author
-    )
+    pr_author = human_login(gh.request("GET", f"/repos/{gh.repo}/pulls/{pr}") or {})
     roles: dict[str, str | None] = {}
 
     def role(login: str) -> str | None:
@@ -1474,33 +1474,40 @@ def late_activity(gh: GitHub, pr: int, author: str, fetched_at: str) -> list[str
         when = _when(stamp)
         return when is not None and when > since
 
-    def spoke(body: object) -> bool:
-        return (
-            isinstance(body, str)
-            and bool(body.strip())
-            and not (_ONLY_COMMANDS.fullmatch(body))
-        )
-
     seen: list[str] = []
 
-    def note(login: str | None, what: str) -> None:
-        who = role(login) if login else None
+    def note(obj: dict, what: str, says: bool = True) -> None:
+        login = human_login(obj)
+        if not login or login == author:
+            return
+        who = role(login) if says else None
         if who and f"{who} {what}" not in seen:
             seen.append(f"{who} {what}")
 
     stamp = since.strftime("%Y-%m-%dT%H:%M:%SZ")
     for c in gh.paged(f"/repos/{gh.repo}/issues/{pr}/comments?since={stamp}"):
-        if after(c.get("created_at")) and spoke(c.get("body")):
-            note(_human(c.get("user"), author), "commented")
-    for r in gh.paged(f"/repos/{gh.repo}/pulls/{pr}/reviews"):
-        if after(r.get("submitted_at")) and (
-            spoke(r.get("body")) or r.get("state") in ("APPROVED", "CHANGES_REQUESTED")
-        ):
-            note(_human(r.get("user"), author), "reviewed")
+        if after(c.get("created_at")):
+            note(c, "commented", _spoke(c.get("body")))
+    reviews = gh.paged(f"/repos/{gh.repo}/pulls/{pr}/reviews")
+    for r in reviews:
+        if after(r.get("submitted_at")):
+            # A review with no body is shown only when it requests changes.
+            note(
+                r,
+                "reviewed",
+                _spoke(r.get("body")) or r.get("state") == "CHANGES_REQUESTED",
+            )
+    # This workflow's reviews, whose inline comments are its findings.
+    ours = {
+        r.get("id")
+        for r in reviews
+        if (r.get("user") or {}).get("login") == author
+        and (r.get("body") or "").startswith(MARKER)
+    }
     inline = gh.paged(f"/repos/{gh.repo}/pulls/{pr}/comments")
     for c in inline:
-        if after(c.get("created_at")) and spoke(c.get("body")):
-            note(_human(c.get("user"), author), "commented on a line")
+        if after(c.get("created_at")):
+            note(c, "commented on a line", _spoke(c.get("body")))
     # A reaction does not move a comment's updated_at, so the thumbs-downs of
     # every finding that has one are read back, newest finding first.
     downvoted = sorted(
@@ -1508,6 +1515,7 @@ def late_activity(gh: GitHub, pr: int, author: str, fetched_at: str) -> list[str
             c
             for c in inline
             if (c.get("user") or {}).get("login") == author
+            and c.get("pull_request_review_id") in ours
             and isinstance(c.get("id"), int)
             and ((c.get("reactions") or {}).get("-1") or 0) > 0
         ),
@@ -1519,7 +1527,7 @@ def late_activity(gh: GitHub, pr: int, author: str, fetched_at: str) -> list[str
             f"/repos/{gh.repo}/pulls/comments/{c['id']}/reactions?content=-1"
         ):
             if after(r.get("created_at")):
-                note(_human(r.get("user"), author), "gave a finding a thumbs-down")
+                note(r, "gave a finding a thumbs-down")
     return seen
 
 
