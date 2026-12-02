@@ -285,7 +285,8 @@ void mem_eff_apply_window(Params& params,
 }
 
 // AOTriton launches batch on grid.z and query heads on grid.y (or grid.x).
-// Calls fn(b0, b1, h0, h1) for chunks of at most max_batch x max_heads. A chunk
+// Calls fn(b0, b1, h0, h1) for chunks of at most max_batch x max_heads (which
+// may be std::numeric_limits<int64_t>::max() for no limit). A chunk
 // spans either all heads or a single batch, so the chunk's dropout RNG equals
 // the full launch's shifted by philox_chunk_offset. Query-head chunks keep GQA
 // groups whole unless a single group exceeds max_heads.
@@ -293,8 +294,9 @@ template <typename F>
 void for_each_grid_chunk(int64_t batch, int64_t num_heads, int64_t num_heads_kv,
                          int64_t max_batch, int64_t max_heads, F&& fn) {
   if (num_heads <= max_heads) {
-    for (int64_t b0 = 0; b0 < batch; b0 += max_batch) {
-      fn(b0, std::min(b0 + max_batch, batch), int64_t(0), num_heads);
+    for (int64_t b0 = 0, b1 = 0; b0 < batch; b0 = b1) {
+      b1 = b0 + std::min(max_batch, batch - b0);
+      fn(b0, b1, int64_t(0), num_heads);
     }
     return;
   }

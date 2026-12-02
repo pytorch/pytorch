@@ -28,6 +28,7 @@
 #include <c10/core/SymBool.h>
 #include <c10/core/SymInt.h>
 #include <cstdint>
+#include <limits>
 
 #if USE_ROCM
 #if defined(USE_FLASH_ATTENTION) || defined(USE_MEM_EFF_ATTENTION)
@@ -701,8 +702,14 @@ bool check_cudnn_dropout(sdp_params const& params, bool debug) {
 
 bool check_flash_attention_grid_size(sdp_params const& params, bool debug) {
   // Flash forward and backward auxiliary kernels put batch/heads in grid.y/z.
-  const auto* dprops = at::cuda::getCurrentDeviceProperties();
-  const int64_t max_grid_size = std::min(dprops->maxGridSize[1], dprops->maxGridSize[2]);
+#ifdef USE_ROCM
+  if (!is_gfx12_or_later()) {
+    return true;
+  }
+  constexpr int64_t max_grid_size = kGfx12MaxGridYZ;
+#else
+  constexpr int64_t max_grid_size = 65535;
+#endif
   const auto batch_size = params.query.sym_size(0);
   const auto num_heads = params.query.sym_size(1);
   if (!(TORCH_GUARD_OR_FALSE(batch_size.sym_le(max_grid_size)) &&
@@ -722,12 +729,11 @@ bool check_flash_attention_grid_size(sdp_params const& params, bool debug) {
 bool check_mem_efficient_grid_size_ck(sdp_params const& params, bool debug) {
   // AOTriton chunks its launch grid. CK puts batch/heads in grid.z/y, and only
   // batch is chunked by _scaled_dot_product_efficient_attention, without dropout.
-  if (at::globalContext().getROCmFAPreferredBackend() != at::ROCmFABackend::Ck) {
+  if (!is_gfx12_or_later() || at::globalContext().getROCmFAPreferredBackend() != at::ROCmFABackend::Ck) {
     return true;
   }
-  const auto* dprops = at::cuda::getCurrentDeviceProperties();
-  const int64_t max_heads = dprops->maxGridSize[1];
-  const int64_t max_batch_size = dprops->maxGridSize[2];
+  constexpr int64_t max_heads = kGfx12MaxGridYZ;
+  constexpr int64_t max_batch_size = kGfx12MaxGridYZ;
   const auto batch_size = params.query.sym_size(0);
   const auto num_heads = params.query.sym_size(1);
   if (!(TORCH_GUARD_OR_FALSE(num_heads.sym_le(max_heads)) &&
@@ -1109,6 +1115,17 @@ bool check_cudnn_deterministic(const sdp_params& params, bool debug) {
 }
 
 } // namespace
+
+#ifdef USE_ROCM
+bool is_gfx12_or_later() {
+  // On ROCm, major is the gfx major version, e.g. 9 for gfx942, 12 for gfx1201.
+  return at::cuda::getCurrentDeviceProperties()->major >= 12;
+}
+
+int64_t rocm_max_grid_yz() {
+  return is_gfx12_or_later() ? kGfx12MaxGridYZ : std::numeric_limits<int64_t>::max();
+}
+#endif
 
 // See #193893 and #194927 for reasoning
 // TODO: Remove this and all associated calls/imports when fixed

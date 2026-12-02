@@ -748,15 +748,15 @@ _efficient_attention_backward(
                                                 cu_seqlens_q.has_value());
     aotriton::v3::flash::attn_options opts;
     opts.deterministic = deterministic;
-    const auto* dprops = at::cuda::getCurrentDeviceProperties();
-    TORCH_CHECK(!cu_seqlens_q.has_value() ||
-                    (lse_batch_size <= dprops->maxGridSize[2] && nH <= dprops->maxGridSize[1]),
-                "Efficient attention backward on ROCm does not support more than ", dprops->maxGridSize[2],
-                " sequences or ", dprops->maxGridSize[1], " heads with cu_seqlens_q");
+    const int64_t max_grid = sdp::rocm_max_grid_yz();
+    TORCH_CHECK(!cu_seqlens_q.has_value() || (lse_batch_size <= max_grid && nH <= max_grid),
+                "Efficient attention backward on this GPU does not support more than ", max_grid,
+                " sequences or heads with cu_seqlens_q. Got ", lse_batch_size, " sequences, ",
+                nH, " heads");
     // Match forward's chunks so each chunk replays the forward's dropout RNG.
     at::Tensor dk_acc, dv_acc;
     sdp::aotriton_adapter::for_each_grid_chunk(
-        B, nH, nHkv, dprops->maxGridSize[2], dprops->maxGridSize[1],
+        B, nH, nHkv, max_grid, max_grid,
         [&](int64_t b0, int64_t b1, int64_t h0, int64_t h1) {
           if (b0 == 0 && h0 == 0 && b1 == B && h1 == nH) {
             AT_CUDA_CHECK(aotriton::v3::flash::attn_bwd(
@@ -1184,8 +1184,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> _scaled_dot_product_e
     return std::make_tuple(Tensor{}, Tensor{}, Tensor{}, Tensor{});
   }
 #ifdef USE_ROCM
-  // CK puts batch in grid.z; AOTriton chunks its launch grid itself.
-  const int64_t MAX_BATCH_SIZE = at::cuda::getCurrentDeviceProperties()->maxGridSize[2];
+  // On gfx12+ CK cannot launch batch (grid.z) above kGfx12MaxGridYZ; AOTriton
+  // chunks its launch grid itself.
+  const int64_t MAX_BATCH_SIZE = sdp::rocm_max_grid_yz();
   int64_t batch_size = query.size(0);
   const bool chunk_batch = batch_size > MAX_BATCH_SIZE &&
       at::globalContext().getROCmFAPreferredBackend() == at::ROCmFABackend::Ck;
