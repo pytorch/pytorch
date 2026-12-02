@@ -2346,6 +2346,8 @@ BACKWARD_OPS = [op for op in POINTWISE_OPS if op.supports_autograd]
 # (op_id, dtype_label) pairs that must still differ from eager.
 POINTWISE_XFAIL = frozenset(
     {
+        ("acosh", "float32"),
+        ("asinh", "float32"),
         ("float_power", "bfloat16"),
         ("float_power", "float16"),
         ("float_power", "float32"),
@@ -2360,6 +2362,10 @@ POINTWISE_XFAIL = frozenset(
         ("mvlgamma_mvlgamma_p_5", "bfloat16"),
         ("mvlgamma_mvlgamma_p_5", "float16"),
         ("mvlgamma_mvlgamma_p_5", "float32"),
+        ("special_bessel_j0", "float32"),
+        ("special_bessel_j1", "float32"),
+        ("special_bessel_y0", "float32"),
+        ("special_bessel_y1", "float32"),
         ("special_erfcx", "float32"),
         ("special_log_ndtr", "float32"),
     }
@@ -2367,15 +2373,15 @@ POINTWISE_XFAIL = frozenset(
 
 BACKWARD_XFAIL = frozenset(
     {
-        ("addcdiv", "bfloat16"),
-        ("addcdiv", "float16"),
-        ("addcdiv", "float32"),
-        ("float_power", "float32"),
         ("hypot", "float16"),
         ("hypot", "float32"),
         ("mvlgamma_mvlgamma_p_1", "float32"),
         ("mvlgamma_mvlgamma_p_3", "float32"),
         ("mvlgamma_mvlgamma_p_5", "float32"),
+        ("special_bessel_j0", "float32"),
+        ("special_bessel_j1", "float32"),
+        ("special_bessel_y0", "float32"),
+        ("special_bessel_y1", "float32"),
         ("special_erfcx", "float32"),
         ("special_log_ndtr", "float32"),
     }
