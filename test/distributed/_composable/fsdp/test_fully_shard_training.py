@@ -520,7 +520,7 @@ class TestFullyShardCastAfterInit(FSDPTestMultiThread):
         self.assertEqual(model.weight.grad.dtype, torch.float32)
 
 
-class _FullyShard1DTrainingCoreBase:
+class TestFullyShard1DTrainingCore(FSDPTestContinuous):
     @property
     def world_size(self) -> int:
         min_world_size = 8
@@ -641,10 +641,6 @@ class _FullyShard1DTrainingCoreBase:
                     _optim.step()
                 self.assertEqual(losses[0], losses[1])
 
-
-class TestFullyShard1DTrainingCoreReshardToInt(_FullyShard1DTrainingCoreBase, FSDPTest):
-    # reshard_after_forward=2 builds new post-forward meshes per fully_shard call
-    # across all subtests and compile modes, so keep this test in fresh processes.
     @skip_if_lt_x_gpu(2)
     @unittest.skipIf(
         not hasattr(torch.get_device_module(device_type), "_sleep"),
@@ -671,8 +667,6 @@ class TestFullyShard1DTrainingCoreReshardToInt(_FullyShard1DTrainingCoreBase, FS
             self._test_train_parity_multi_group,
         )
 
-
-class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContinuous):
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_train_parity_single_group_shard_dim0(self):
         """

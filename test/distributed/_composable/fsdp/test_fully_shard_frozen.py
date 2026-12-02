@@ -16,7 +16,6 @@ from torch.distributed.fsdp._fully_shard._fsdp_param_group import (
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
     check_sharded_parity,
-    FSDPTest,
     FSDPTestContinuous,
     get_devtype,
     MLP,
@@ -34,7 +33,8 @@ from torch.testing._internal.common_utils import (
 device_type = torch.device(get_devtype())
 
 
-class _FullyShardFrozenBase:
+@instantiate_parametrized_tests
+class TestFullyShardFrozen(FSDPTestContinuous):
     @property
     def world_size(self) -> int:
         return min(4, torch.get_device_module(device_type).device_count())
@@ -121,12 +121,6 @@ class _FullyShardFrozenBase:
                 # first MLP, which does not have an input that requires grad)
                 self.assertTrue(backward_count >= num_mlps - 1)
 
-
-@instantiate_parametrized_tests
-class TestFullyShardFrozenReshardToInt(_FullyShardFrozenBase, FSDPTest):
-    # reshard_after_forward=2 makes every fully_shard call build a new post-forward
-    # mesh, and its NCCL communicators hold /dev/shm until the processes exit, so
-    # run each use_activation_checkpointing value in fresh processes.
     @skip_if_lt_x_gpu(2)
     @parametrize("use_activation_checkpointing", [False, True])
     def test_train_mixed_requires_grad_per_group_reshard_to_2(
@@ -141,8 +135,6 @@ class TestFullyShardFrozenReshardToInt(_FullyShardFrozenBase, FSDPTest):
             self._test_train_mixed_requires_grad_per_group,
         )
 
-
-class TestFullyShardFrozen(_FullyShardFrozenBase, FSDPTestContinuous):
     @skip_if_lt_x_gpu(2)
     def test_train_mixed_requires_grad_per_group(self):
         """

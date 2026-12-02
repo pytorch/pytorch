@@ -176,6 +176,52 @@ class TestFSDPCommContext(TestCase):
         self.assertIsNone(comm_ctx.all_gather_state)
 
 
+class TestPostForwardMeshReuse(TestCase):
+    def test_post_forward_mesh_cache_reuse_and_eviction(self):
+        import gc
+
+        from torch.distributed.fsdp._fully_shard import _fsdp_init
+        from torch.testing._internal.distributed.fake_pg import FakeStore
+
+        def _exercise_cache() -> None:
+            dist.init_process_group("fake", rank=0, world_size=8, store=FakeStore())
+            try:
+                mesh_a = init_device_mesh("cpu", (8,))
+                mesh_b = init_device_mesh("cpu", (8,))
+                pf_a = _get_post_forward_mesh_info(
+                    2, FSDPMeshInfo(mesh_a, shard_mesh_dim=0)
+                )
+                pf_b = _get_post_forward_mesh_info(
+                    2, FSDPMeshInfo(mesh_b, shard_mesh_dim=0)
+                )
+                pf_4 = _get_post_forward_mesh_info(
+                    4, FSDPMeshInfo(mesh_a, shard_mesh_dim=0)
+                )
+
+                self.assertIsNotNone(pf_a)
+                self.assertIsNotNone(pf_b)
+                self.assertIsNotNone(pf_4)
+                # Separate 1D meshes (as produced by mesh=None default calls) reuse
+                # the same post-forward DeviceMesh for identical (device, shape, ranks).
+                self.assertIs(pf_a.mesh, pf_b.mesh)
+                self.assertIsNot(pf_a.mesh, pf_4.mesh)
+
+                # Destroying a subgroup PG invalidates the cached mesh and rebuilds it.
+                sub_pg = pf_a.mesh.get_group(0)
+                dist.destroy_process_group(sub_pg)
+                pf_rebuilt = _get_post_forward_mesh_info(
+                    2, FSDPMeshInfo(mesh_a, shard_mesh_dim=0)
+                )
+                self.assertIsNotNone(pf_rebuilt)
+                self.assertIsNot(pf_rebuilt.mesh, pf_a.mesh)
+            finally:
+                dist.destroy_process_group()
+
+        _exercise_cache()
+        gc.collect()
+        self.assertEqual(len(_fsdp_init._post_forward_mesh_cache), 0)
+
+
 class TestFullyShardCustomAllReduceErrors(TestCase):
     def test_invalid_parameter_groups(self):
         cases = [
@@ -1987,7 +2033,8 @@ class TestFullyShardCommunication(FSDPTestContinuous):
         )
 
 
-class _FullyShardPrefetchBase:
+@instantiate_parametrized_tests
+class TestFullyShardPrefetch(FSDPTestContinuous):
     @property
     def world_size(self) -> int:
         return min(4, torch.get_device_module(device).device_count())
@@ -2197,8 +2244,6 @@ class _FullyShardPrefetchBase:
 
         return post_backward_with_record
 
-
-class TestFullyShardPrefetch(_FullyShardPrefetchBase, FSDPTestContinuous):
     @skip_if_lt_x_gpu(2)
     def test_fully_shard_backward_prefetch(self):
         # Activation checkpointing should not affect the expected FSDP events
@@ -2891,12 +2936,6 @@ class TestFullyShardPrefetch(_FullyShardPrefetchBase, FSDPTestContinuous):
             optim.step()
             self.assertEqual(ref_loss, loss)
 
-
-@instantiate_parametrized_tests
-class TestFullyShardPrefetchReshardToInt(_FullyShardPrefetchBase, FSDPTest):
-    # reshard_after_forward=2 makes every fully_shard call build a new post-forward
-    # mesh, and its NCCL communicators hold /dev/shm until the processes exit, so
-    # run each test in fresh processes.
     @skip_if_lt_x_gpu(2)
     @parametrize("checkpoint_impl", [None, "utils", "composable"], name_fn=str)
     def test_fully_shard_backward_prefetch_reshard_to_2(self, checkpoint_impl):
