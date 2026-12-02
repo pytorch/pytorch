@@ -967,7 +967,7 @@ class TestProfilerTreeCUDA(_TestProfilerTreeBase):
                       cudaLaunchKernel
                         void at::native::vectorized_elementwise_kernel<...>(...)
                 nn.Module: Linear_0
-                  <built-in method _is_tracing of PyCapsule object at 0xXXXXXXXXXXXX>
+                  <built-in function _is_tracing>
                   torch/nn/modules/linear.py(...): forward
                     torch/nn/modules/module.py(...): __getattr__
                     torch/nn/modules/module.py(...): __getattr__
