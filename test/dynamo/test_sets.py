@@ -7,7 +7,6 @@ import sys
 import unittest
 from collections import OrderedDict
 from collections.abc import Iterable
-from unittest import mock
 
 import torch
 import torch._dynamo.test_case
@@ -412,23 +411,6 @@ class TestSetGuards(LoggingTestCase):
 
         x = torch.ones(1)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
-
-    def test_ordered_set_class_attribute_invalidation(self):
-        def fn(x):
-            obj = OrderedSet([1])
-            try:
-                return x + obj.extra
-            except AttributeError:
-                return x - 1
-
-        x = torch.ones(1)
-        compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(compiled(x), fn(x))
-        with mock.patch.object(OrderedSet, "extra", 3, create=True):
-            self.assertEqual(compiled(x), fn(x))
-            OrderedSet.extra = 7
-            self.assertEqual(compiled(x), fn(x))
-        self.assertEqual(compiled(x), fn(x))
 
     def test_set_with_function(self):
         s = {

@@ -51,7 +51,7 @@ from weakref import ReferenceType
 import torch
 import torch.overrides
 import torch.utils._device
-from torch._C._dynamo import is_generic_getattr
+from torch._C._dynamo import _lookup_member_descriptor, is_generic_getattr
 from torch._C._dynamo.eval_frame import (
     _invalidate_cache_entry,
     _update_diff_guard_root_manager,
@@ -117,7 +117,6 @@ from torch._dynamo.utils import (
     CompileEventLogger,
     get_metrics_context,
     get_type_dict_no_user_code,
-    get_type_mro_no_user_code,
     has_custom_metaclass_accessor,
     iter_mro_static_attrs,
     iter_mro_static_dicts,
@@ -424,8 +423,7 @@ def install_builtin_method_guard(
         install_guard(source.make_guard(create))
     elif filtered:
         exc.unimplemented_identity(
-            f"binding prebound builtin method {source.name}: "
-            "to call it inside the compiled function, pass the receiver and bind its method there"
+            f"pass the receiver to call {source.name} in graph, or evaluate the call eagerly"
         )
     else:
         install_guard(source.make_guard(GuardBuilder.ID_MATCH))
@@ -437,23 +435,15 @@ def _mapping_proxy_mapping(value: object) -> object:
 
 
 def _slot_is_set(value: object, name: str) -> bool | None:
-    cls = type(value)
-    mro = cls.__mro__ if type(cls) is type else get_type_mro_no_user_code(cls)
-    for base in mro:
-        ns = base.__dict__ if type(base) is type else get_type_dict_no_user_code(base)
-        if (slot := ns.get(name, _MISSING_SOURCE_MEMBER)) is not _MISSING_SOURCE_MEMBER:
-            break
-    else:
-        return None
-    if type(slot) is not types.MemberDescriptorType:
+    slot = _lookup_member_descriptor(value, name)
+    if slot is None:
         return None
     try:
-        slot.__get__(value, cls)
+        slot.__get__(value)
     except AttributeError:
         return False
     except TypeError:
-        # A borrowed member descriptor does not apply to this receiver.
-        return None
+        return None  # A borrowed slot does not apply to this receiver.
     return True
 
 
@@ -5783,7 +5773,7 @@ class GuardsStatePickler(FunctionPicklerBase):
             self._retain_required_state((annotation,))
         self._prune_local_scope(local_scope)
         seen: set[int] = set()
-        pruned = dictionaries or self.missing_values or self.empty_values
+        pruned = by_id or self.missing_values or self.empty_values
         scan = pruned or modes or self._view_owners
         if scan or any(
             issubclass(type(v), torch.nn.Module) or self._can_prune_instance(v)

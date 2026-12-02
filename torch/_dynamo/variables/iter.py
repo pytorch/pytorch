@@ -41,6 +41,7 @@ from ..source import (
     GlobalSource,
     is_from_global_source,
     is_from_local_source,
+    is_from_optimizer_source,
     is_from_skip_guard_source,
     LocalSource,
     TempLocalSource,
@@ -982,13 +983,18 @@ class DictViewIterator(IteratorVariable):
     @classmethod
     def create(
         cls,
-        items: dict[HashableTracker, VariableTracker],
+        items: "dict[HashableTracker, VariableTracker] | variables.DictViewVariable",
         *,
         ordered: bool = False,
         owner: VariableTracker | None = None,
+        reverse: bool = False,
     ) -> "DictViewIterator":
-        iterator_cls = OrderedDictIterator if ordered else cls
-        return iterator_cls(items, view_type=cls.view_type, owner=owner)
+        kind = cls.view_type
+        if isinstance(items, variables.DictViewVariable):
+            owner, ordered, kind = items, items.is_ordered, cast(str, items.kv)
+            items = items.dv_dict.items
+        iterator = OrderedDictIterator if ordered else cls
+        return iterator(items, view_type=kind, owner=owner, reverse=reverse)
 
     @staticmethod
     def _reconstruction_blocker(
@@ -1000,6 +1006,7 @@ class DictViewIterator(IteratorVariable):
         def guard_distinct(left: "Source", right: "Source") -> str | None:
             if _method_identity_guards_filtered(tx) or any(
                 is_from_skip_guard_source(s)
+                or is_from_optimizer_source(s)
                 or not (is_from_local_source(s) or is_from_global_source(s))
                 for s in (left, right)
             ):
@@ -1027,8 +1034,9 @@ class DictViewIterator(IteratorVariable):
             mutations = side_effects.store_attr_mutations
             bindings = (variables.CellVariable, variables.NewGlobalVariable)
             for owner, attrs in mutations.items():
-                if attrs.get("__dict__") is not container or isinstance(
-                    owner, bindings
+                if (
+                    isinstance(owner, bindings)
+                    or attrs.get("__dict__") is not container
                 ):
                     continue
                 owner_type = guarded_type(owner)
@@ -1058,10 +1066,9 @@ class DictViewIterator(IteratorVariable):
                 if attrs and not isinstance(var, variables.CellVariable):
                     return f"possible alias of a namespace with a pending write to {next(iter(attrs))!r}"
         if isinstance(container, DunderDictVariable):
-            owner = container.items.item
             modified_sources = side_effects.mutated_dict_sources
             if modified_sources:
-                namespace = container.items.get_example_value_dict(owner)
+                namespace = container.items.get_example_value_dict(container.items.item)
                 if type(namespace) is not dict:
                     return "cannot exclude aliases of a modified namespace"
                 # Only read frame bindings here. Resolving an arbitrary attribute
@@ -1096,8 +1103,6 @@ class DictViewIterator(IteratorVariable):
         from .sets import BaseSetVariable
 
         owner = self.owner
-        if owner is None:
-            return super().reconstruct(codegen)
         container = owner.dv_dict if isinstance(owner, DictViewVariable) else owner
         if not isinstance(container, (ConstDictVariable, BaseSetVariable)):
             return super().reconstruct(codegen)
@@ -1123,17 +1128,17 @@ class DictViewIterator(IteratorVariable):
         if isinstance(owner, ConstDictVariable):
             owner = DictKeysVariable.create(owner)
             owner.is_ordered = self.linked_order
-        if isinstance(owner, (variables.SetVariable, variables.FrozensetVariable)):
-            base = "set" if isinstance(owner, variables.SetVariable) else "frozenset"
 
-            def load_iter() -> None:
-                codegen.load_import_from("builtins", base)
-                codegen.append_output(codegen.create_load_attr("__iter__"))
+        def load_iter() -> None:
+            if isinstance(owner, (variables.SetVariable, variables.FrozensetVariable)):
+                base = set if isinstance(owner, variables.SetVariable) else frozenset
+                codegen.load_import_from("builtins", base.__name__)
+                codegen.load_attr("__iter__")
+            else:
+                method = "reversed" if self.reverse else "iter"
+                codegen.load_import_from("builtins", method)
 
-            codegen.add_push_null(load_iter)
-        else:
-            method = "reversed" if self.reverse else "iter"
-            codegen.add_push_null(lambda: codegen.load_import_from("builtins", method))
+        codegen.add_push_null(load_iter)
         codegen(owner)
         codegen.extend_output(create_call_function(1, False))
 
@@ -1221,14 +1226,6 @@ class OrderedDictIterator(DictViewIterator):
     linked_order = True
     _cpython_type = _ORDERED_DICT_ITERATOR_TYPE
     view_type = "items"
-
-    @classmethod
-    def create_reversed(
-        cls, view: "variables.DictViewVariable"
-    ) -> "OrderedDictIterator":
-        return cls(
-            view.dv_dict.items, view_type=cast(str, view.kv), reverse=True, owner=view
-        )
 
     def python_type(self) -> type:
         return _ORDERED_DICT_ITERATOR_TYPE
