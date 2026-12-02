@@ -8,7 +8,6 @@ from torch.cuda._utils import _check_cuda_bindings, _cuda_bindings_runtime
 from torch.testing._internal.common_device_type import (
     deviceCountAtLeast,
     instantiate_device_type_tests,
-    onlyCUDA,
     skipCUDAIf,
 )
 from torch.testing._internal.common_utils import (
@@ -102,26 +101,6 @@ class TestCOW(TestCase):
 
     @skipCUDAIf(not TEST_CUDA_GRAPH, "requires CUDA graph support")
     @skipCUDAIf(TEST_CUDAMALLOCASYNC, "requires native allocator stream metadata")
-    @skipIfRocm
-    @onlyCUDA
-    @requires_cuda_python_bindings
-    def test_materialization_rejects_foreign_capture_before_copy(self, device):
-        with _streams(device) as (a, b):
-            x = torch.ones(8, device=device)
-            y = x._lazy_clone()
-            b.wait_stream(a)
-            with _capture(a) as graph:
-                out = torch.ones(8, device=device)
-                before = _capture_ancestors(a)
-                with torch.cuda.stream(b):
-                    with self.assertRaisesRegex(RuntimeError, "capture boundaries"):
-                        y.data_ptr()
-                self.assertEqual(_capture_ancestors(a), before)
-            graph.replay()
-            self.assertEqual(out, torch.ones_like(out))
-
-    @skipCUDAIf(not TEST_CUDA_GRAPH, "requires CUDA graph support")
-    @skipCUDAIf(TEST_CUDAMALLOCASYNC, "requires native allocator stream metadata")
     @parametrize("captured", [False, True])
     def test_readonly_sharing(self, device, captured):
         with _streams(device, 1) as (a,):
@@ -167,30 +146,6 @@ class TestCOW(TestCase):
                 self.assertEqual(x, inp + 2)
                 self.assertEqual(y, inp + (0 if pointer else 1))
                 self.assertEqual(out, (inp + (0 if pointer else 1)) * 2)
-
-    @skipCUDAIf(not TEST_CUDA_GRAPH, "requires CUDA graph support")
-    @skipCUDAIf(TEST_CUDAMALLOCASYNC, "requires native allocator stream metadata")
-    @skipIfRocm
-    @onlyCUDA
-    @requires_cuda_python_bindings
-    def test_materialization_does_not_wait_for_operation_stream(self, device):
-        with _streams(device, 2) as (a, b):
-            with _capture(a) as graph:
-                x = torch.ones(1024, device=device)
-                y = x._lazy_clone()
-                b.wait_stream(a)
-                with torch.cuda.stream(b):
-                    before = _capture_ancestors(b)
-                    late = x + 2
-                    late_nodes = _capture_ancestors(b) - before
-                    y.data_ptr()
-                self.assertTrue(late_nodes)
-                self.assertTrue(_capture_ancestors(a).isdisjoint(late_nodes))
-                a.wait_stream(b)
-            graph.replay()
-            self.assertEqual(x, torch.ones_like(x))
-            self.assertEqual(y, x)
-            self.assertEqual(late, torch.full_like(late, 3))
 
     @skipCUDAIf(not TEST_CUDA_GRAPH, "requires CUDA graph support")
     @skipCUDAIf(TEST_CUDAMALLOCASYNC, "requires native allocator stream metadata")
@@ -412,46 +367,6 @@ class TestCOW(TestCase):
 
     @skipCUDAIf(not TEST_CUDA_GRAPH, "requires CUDA graph support")
     @skipCUDAIf(TEST_CUDAMALLOCASYNC, "requires native allocator stream metadata")
-    @skipIfRocm
-    @onlyCUDA
-    @requires_cuda_python_bindings
-    @parametrize("materialize", [False, True])
-    def test_completion_does_not_wait_for_later_work(self, device, materialize):
-        with _streams(device, 3) as (a, b, c):
-            with _capture(a) as graph:
-                x = torch.ones(1024, device=device)
-                y = x._lazy_clone()
-                ptr = y.const_data_ptr()
-                b.wait_stream(a)
-                c.wait_stream(a)
-                with torch.cuda.stream(b):
-                    out = x.add_(2) if materialize else x * 3
-                    torch._C._cow_record_done(x)
-                    self.assertEqual(torch._C._is_cow_tensor(x), not materialize)
-                if not materialize:
-                    for _ in range(32):
-                        z = y._lazy_clone()
-                        self.assertTrue(torch._C._is_cow_tensor(z))
-                        torch._C._cow_record_done(z)
-                        del z
-                before = _capture_ancestors(a)
-                late = torch.ones(1024, device=device)
-                late_nodes = _capture_ancestors(a) - before
-                torch._C._cow_record_done(x)
-                del x
-                with torch.cuda.stream(c):
-                    y.add_(1)
-                self.assertTrue(late_nodes)
-                self.assertTrue(_capture_ancestors(c).isdisjoint(late_nodes))
-                self.assertEqual(y.const_data_ptr(), ptr)
-                a.wait_stream(c)
-            graph.replay()
-            self.assertEqual(out, torch.full_like(out, 3))
-            self.assertEqual(y, torch.full_like(y, 2))
-            self.assertEqual(late, torch.ones_like(late))
-
-    @skipCUDAIf(not TEST_CUDA_GRAPH, "requires CUDA graph support")
-    @skipCUDAIf(TEST_CUDAMALLOCASYNC, "requires native allocator stream metadata")
     @parametrize("captured", [False, True])
     def test_completed_references_allow_chained_clones(self, device, captured):
         with _streams(device, 1) as (a,):
@@ -558,9 +473,93 @@ class TestCOW(TestCase):
             self.assertEqual(snapshot, torch.full_like(snapshot, 2))
             self.assertEqual(out, torch.full_like(out, 6))
 
+
+class TestCOWCUDA(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
     @skipCUDAIf(not TEST_CUDA_GRAPH, "requires CUDA graph support")
     @skipCUDAIf(TEST_CUDAMALLOCASYNC, "requires native allocator stream metadata")
-    @onlyCUDA
+    @skipIfRocm
+    @requires_cuda_python_bindings
+    def test_materialization_rejects_foreign_capture_before_copy(self, device):
+        with _streams(device) as (a, b):
+            x = torch.ones(8, device=device)
+            y = x._lazy_clone()
+            b.wait_stream(a)
+            with _capture(a) as graph:
+                out = torch.ones(8, device=device)
+                before = _capture_ancestors(a)
+                with torch.cuda.stream(b):
+                    with self.assertRaisesRegex(RuntimeError, "capture boundaries"):
+                        y.data_ptr()
+                self.assertEqual(_capture_ancestors(a), before)
+            graph.replay()
+            self.assertEqual(out, torch.ones_like(out))
+
+    @skipCUDAIf(not TEST_CUDA_GRAPH, "requires CUDA graph support")
+    @skipCUDAIf(TEST_CUDAMALLOCASYNC, "requires native allocator stream metadata")
+    @skipIfRocm
+    @requires_cuda_python_bindings
+    def test_materialization_does_not_wait_for_operation_stream(self, device):
+        with _streams(device, 2) as (a, b):
+            with _capture(a) as graph:
+                x = torch.ones(1024, device=device)
+                y = x._lazy_clone()
+                b.wait_stream(a)
+                with torch.cuda.stream(b):
+                    before = _capture_ancestors(b)
+                    late = x + 2
+                    late_nodes = _capture_ancestors(b) - before
+                    y.data_ptr()
+                self.assertTrue(late_nodes)
+                self.assertTrue(_capture_ancestors(a).isdisjoint(late_nodes))
+                a.wait_stream(b)
+            graph.replay()
+            self.assertEqual(x, torch.ones_like(x))
+            self.assertEqual(y, x)
+            self.assertEqual(late, torch.full_like(late, 3))
+
+    @skipCUDAIf(not TEST_CUDA_GRAPH, "requires CUDA graph support")
+    @skipCUDAIf(TEST_CUDAMALLOCASYNC, "requires native allocator stream metadata")
+    @skipIfRocm
+    @requires_cuda_python_bindings
+    @parametrize("materialize", [False, True])
+    def test_completion_does_not_wait_for_later_work(self, device, materialize):
+        with _streams(device, 3) as (a, b, c):
+            with _capture(a) as graph:
+                x = torch.ones(1024, device=device)
+                y = x._lazy_clone()
+                ptr = y.const_data_ptr()
+                b.wait_stream(a)
+                c.wait_stream(a)
+                with torch.cuda.stream(b):
+                    out = x.add_(2) if materialize else x * 3
+                    torch._C._cow_record_done(x)
+                    self.assertEqual(torch._C._is_cow_tensor(x), not materialize)
+                if not materialize:
+                    for _ in range(32):
+                        z = y._lazy_clone()
+                        self.assertTrue(torch._C._is_cow_tensor(z))
+                        torch._C._cow_record_done(z)
+                        del z
+                before = _capture_ancestors(a)
+                late = torch.ones(1024, device=device)
+                late_nodes = _capture_ancestors(a) - before
+                torch._C._cow_record_done(x)
+                del x
+                with torch.cuda.stream(c):
+                    y.add_(1)
+                self.assertTrue(late_nodes)
+                self.assertTrue(_capture_ancestors(c).isdisjoint(late_nodes))
+                self.assertEqual(y.const_data_ptr(), ptr)
+                a.wait_stream(c)
+            graph.replay()
+            self.assertEqual(out, torch.full_like(out, 3))
+            self.assertEqual(y, torch.full_like(y, 2))
+            self.assertEqual(late, torch.ones_like(late))
+
+    @skipCUDAIf(not TEST_CUDA_GRAPH, "requires CUDA graph support")
+    @skipCUDAIf(TEST_CUDAMALLOCASYNC, "requires native allocator stream metadata")
     @unittest.skipUnless(has_triton(), "requires Triton")
     def test_compile_reduce_overhead(self, device):
         def fn(x):
@@ -612,12 +611,11 @@ class TestCOWFallback(TestCase):
         self.assertEqual(y, torch.ones_like(y))
 
 
+instantiate_device_type_tests(TestCOW, globals(), except_for="cpu", allow_xpu=True)
 instantiate_device_type_tests(
-    TestCOW, globals(), only_for=("cuda", "xpu"), allow_xpu=True
+    TestCOWFallback, globals(), except_for="cpu", allow_xpu=True
 )
-instantiate_device_type_tests(
-    TestCOWFallback, globals(), only_for=("cuda", "xpu"), allow_xpu=True
-)
+instantiate_device_type_tests(TestCOWCUDA, globals(), only_for="cuda")
 
 if __name__ == "__main__":
     run_tests()
