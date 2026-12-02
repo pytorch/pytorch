@@ -961,7 +961,9 @@ def _get_norm_reduction_op(norm_type: int | float | str) -> ReductionOpType:
 
 
 def _dim_keepdim_from_schema(
-    op: torch._ops.OpOverload, args_schema: tuple[Any, ...]
+    op: torch._ops.OpOverload,
+    args_schema: tuple[Any, ...],
+    kwargs_schema: dict[str, Any],
 ) -> tuple[Any, bool]:
     """Read dim and keepdim from the positions op's schema gives them.
 
@@ -969,8 +971,8 @@ def _dim_keepdim_from_schema(
     their schema is (self, ord, dtype), so a positional read would take dtype for dim.
     """
     names = [arg.name for arg in op._schema.arguments]
-    dim = None
-    keepdim = False
+    dim = kwargs_schema.get("dim")
+    keepdim = kwargs_schema.get("keepdim", False)
     if "dim" in names and len(args_schema) > names.index("dim"):
         dim = args_schema[names.index("dim")]
     if "keepdim" in names and len(args_schema) > names.index("keepdim"):
@@ -1004,7 +1006,7 @@ def vector_norm_single_dim_strategy(
     norm_type = args_schema[1] if len(args_schema) > 1 else 2
     if not isinstance(norm_type, (int, float, str)):
         raise AssertionError(f"Expected int, float, or str, got {type(norm_type)}")
-    dim, keepdim = _dim_keepdim_from_schema(op, args_schema)
+    dim, keepdim = _dim_keepdim_from_schema(op, args_schema, kwargs_schema)
     dims = _infer_reduction_dims(dim, ndim, op)
 
     return _reduction_single_dim_strategy(
@@ -1041,7 +1043,7 @@ def powsum_single_dim_strategy(
         raise AssertionError(f"Expected TensorMeta, got {type(input_meta)}")
     ndim = len(input_meta.shape)
 
-    dim, keepdim = _dim_keepdim_from_schema(op, args_schema)
+    dim, keepdim = _dim_keepdim_from_schema(op, args_schema, kwargs_schema)
     dims = _infer_reduction_dims(dim, ndim, op)
 
     return _reduction_single_dim_strategy(
@@ -1802,12 +1804,12 @@ def logsumexp_single_dim_strategy(
         raise AssertionError(f"Expected TensorMeta, got {type(input_meta)}")
     ndim = len(input_meta.shape)
 
-    dims = _infer_reduction_dims(args_schema[1], ndim, op)
-    keep_dim = cast(bool, kwargs_schema.get("keepdim", False))
+    dim, keepdim = _dim_keepdim_from_schema(op, args_schema, kwargs_schema)
+    dims = _infer_reduction_dims(dim, ndim, op)
     return _reduction_single_dim_strategy(
         args_schema,
         reduction_dims=dims,
-        keep_dim=keep_dim,
+        keep_dim=keepdim,
         reduction_linear=False,
         reduction_op="sum",
     )

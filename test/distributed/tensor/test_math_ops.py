@@ -500,6 +500,40 @@ class DTensorBoolReduction2DMeshTest(_DTensorBoolReductionTestBase):
         self.assertEqual(result.full_tensor(), expected)
 
 
+class DTensorLogsumexpTest(DTensorContinuousTestBase):
+    world_size = 2
+
+    @with_comms
+    @skipGPUIf(torch.accelerator.device_count() < 2, "requires two accelerator devices")
+    @parametrize(
+        "shape,dim,shard_dim,out_dim",
+        [
+            subtest(((3, 4), 0, 1, 0), name="even"),
+            subtest(((3, 5), 0, 1, 0), name="uneven"),
+            subtest(((3, 1), 0, 1, 0), name="empty_shard"),
+            subtest(((3, 5), -2, 1, 0), name="negative_dim"),
+            subtest(((2, 3, 5), (0, 1), 2, 0), name="multiple_dims"),
+            subtest(((2, 3, 5), 1, 2, 1), name="middle_dim"),
+        ],
+    )
+    @parametrize("keepdim", [False, True])
+    @parametrize("positional", [False, True])
+    def test_keepdim(self, device, shape, dim, shard_dim, out_dim, keepdim, positional):
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
+        inp = torch.randn(shape, device=mesh.device_type, requires_grad=True)
+        dt = distribute_tensor(inp, mesh, [Shard(shard_dim)])
+        expected = torch.logsumexp(inp, dim, keepdim)
+        if positional:
+            result = torch.logsumexp(dt, dim, keepdim)
+        else:
+            result = torch.logsumexp(dt, dim=dim, keepdim=keepdim)
+        self.assertEqual(result.placements, (Shard(shard_dim if keepdim else out_dim),))
+        self.assertEqual(result.full_tensor(), expected)
+        expected.sum().backward()
+        result.sum().backward()
+        self.assertEqual(dt.grad.full_tensor(), inp.grad)
+
+
 class DistMathOpsTest(DTensorContinuousTestBase):
     world_size = NUM_DEVICES
 
@@ -3088,6 +3122,7 @@ class TestPointwiseLossRegistration(TestCase):
 
 instantiate_device_type_tests(DTensorBoolReductionTest, globals())
 instantiate_device_type_tests(DTensorBoolReduction2DMeshTest, globals())
+instantiate_device_type_tests(DTensorLogsumexpTest, globals())
 instantiate_parametrized_tests(DistMathOpsTest)
 DistMathOpsTestWithLocalTensor = create_local_tensor_test_class(
     DistMathOpsTest, base_class=LocalDTensorContinuousTestBase
