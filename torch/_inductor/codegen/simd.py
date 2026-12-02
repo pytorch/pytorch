@@ -7414,6 +7414,10 @@ class SIMDScheduling(BaseScheduling):
             kernel_kwargs: dict[str, Any] = {}
             if features.indexing_node_schedule is not features.node_schedule:
                 kernel_kwargs["override_cooperative_reduction"] = False
+            if self._dual_index_dtype_plan([features]) is not None:
+                # Benchmark and debug code only: deriving the index dtype from the
+                # sizes would install the int32 guard that dual kernels avoid.
+                kernel_kwargs["override_index_dtype"] = torch.int32
             self.kernel_type.apply_feature_required_overrides(features, kernel_kwargs)
             apply_grid_split_kernel_kwargs(features, kernel_kwargs)
             kernel = self.kernel_type(

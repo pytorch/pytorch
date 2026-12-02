@@ -1351,6 +1351,40 @@ class TestInductorDynamic(DynamicShapesTestCase):
         self.assertEqual(num_tensor_args[3], num_tensor_args[256])
 
     @onlyAccelerator
+    @config.patch(benchmark_fusion=True)
+    def test_dual_index_dtype_benchmark_fusion(self, device):
+        """benchmark_fusion generates the fused kernels to time them; that codegen
+        does not install the int32 guard either."""
+        from torch._inductor.codegen.simd import SIMDScheduling
+
+        def fn(x):
+            y = x.sin() + 1
+            return y.sum(-1), (y * 3).amax(-1)
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, dynamic=True)
+        generate = SIMDScheduling.generate_kernel_code_from_nodes
+        with (
+            config.patch(dual_index_dtype_kernels=True),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(
+                SIMDScheduling,
+                "generate_kernel_code_from_nodes",
+                autospec=True,
+                side_effect=generate,
+            ) as benchmark_codegen,
+        ):
+            x = torch.randn(64, 512, device=device)
+            self.assertEqual(compiled(x), fn(x))
+            self.assertTrue(benchmark_codegen.called)
+            for rows in [256, 3]:
+                y = torch.randn(rows, 512, device=device)
+                self._assert_dual_launch(compiled, fn, (y,), y.numel())
+        self.assertEqual(counter.frame_count, 1)
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertNotIn("2147483647", str(entry.guard_manager))
+
+    @onlyAccelerator
     def test_dual_index_dtype_multi_kernel(self, device):
         """dual_index_dtype_kernels with triton.multi_kernel: each side of the
         int32/int64 dispatch is itself a multi-kernel (persistent and looped variants),
