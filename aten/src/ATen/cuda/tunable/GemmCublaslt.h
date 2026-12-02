@@ -25,7 +25,7 @@
 
 namespace at::cuda::tunable {
 
-namespace {
+namespace detail {
 
 template <typename T>
 int64_t CublasltBatchCount(const GemmParams<T>* /*params*/) {
@@ -979,7 +979,7 @@ GetCublasltHeuristicCandidates(const ProblemT& problem, bool exclude_splitk) {
   return ret;
 }
 
-} // anonymous namespace
+} // namespace detail
 
 template <typename ParamsT, typename ProblemFactory>
 class CublasltMatmulTunableOp : public TunableOp<ParamsT> {
@@ -997,12 +997,12 @@ class CublasltMatmulTunableOp : public TunableOp<ParamsT> {
 
     std::vector<std::string> candidate_names{"Default"};
     auto problem = problem_factory_(params);
-    for (auto&& [name, config] :
-         GetCublasltHeuristicCandidates(problem, CublasltExcludesSplitK(params))) {
+    const bool exclude_splitk = detail::CublasltExcludesSplitK(params);
+    for (auto&& [name, config] : detail::GetCublasltHeuristicCandidates(problem, exclude_splitk)) {
       if (!this->HasOp(name)) {
         this->RegisterOp(
             name,
-            std::make_unique<CublasltMatmulOp<ParamsT, ProblemFactory>>(
+            std::make_unique<detail::CublasltMatmulOp<ParamsT, ProblemFactory>>(
                 name, config));
       }
       candidate_names.emplace_back(std::move(name));
@@ -1024,10 +1024,10 @@ class CublasltMatmulTunableOp : public TunableOp<ParamsT> {
       const ResultEntry& result,
       const ParamsT* params) override {
     const auto name = result.GetKey();
-    const auto config = CublasltAlgoConfigFromName(name);
+    const auto config = detail::CublasltAlgoConfigFromName(name);
     // A stored Split-K entry that is now excluded falls back to Default.
     if (config.has_value() && config->splitk > 1 &&
-        CublasltExcludesSplitK(params)) {
+        detail::CublasltExcludesSplitK(params)) {
       return false;
     }
     if (this->HasOp(name)) {
@@ -1038,7 +1038,7 @@ class CublasltMatmulTunableOp : public TunableOp<ParamsT> {
     }
     this->RegisterOp(
         name,
-        std::make_unique<CublasltMatmulOp<ParamsT, ProblemFactory>>(name));
+        std::make_unique<detail::CublasltMatmulOp<ParamsT, ProblemFactory>>(name));
     return true;
   }
 
@@ -1053,13 +1053,13 @@ template <typename T, typename ParamsT>
 class CublasltGemmTunableOp
     : public CublasltMatmulTunableOp<
           ParamsT,
-          CublasltStandardGemmProblemFactory<T>> {};
+          detail::CublasltStandardGemmProblemFactory<T>> {};
 
 template <typename AT, typename BT, typename CT, typename ParamsT>
 class CublasltScaledGemmTunableOp
     : public CublasltMatmulTunableOp<
           ParamsT,
-          CublasltScaledGemmProblemFactory<CT>> {};
+          detail::CublasltScaledGemmProblemFactory<CT>> {};
 
 } // namespace at::cuda::tunable
 
