@@ -99,14 +99,14 @@ min(T a, U b) {
 
 template <>
 inline bfloat min(bfloat a, bfloat b) {
-  return bfloat(
-      ::metal::isunordered(a, b) ? NAN : ::metal::min(float(b), float(a)));
+  const float fa = float(a), fb = float(b);
+  return ::metal::isunordered(fa, fb) ? bfloat(NAN) : (fb < fa ? b : a);
 }
 
 template <>
 inline bfloat max(bfloat a, bfloat b) {
-  return bfloat(
-      ::metal::isunordered(a, b) ? NAN : ::metal::max(float(b), float(a)));
+  const float fa = float(a), fb = float(b);
+  return ::metal::isunordered(fa, fb) ? bfloat(NAN) : (fb > fa ? b : a);
 }
 
 // Less-than that sorts NaNs last. Uses a != a instead of metal::isnan,
