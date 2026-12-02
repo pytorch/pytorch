@@ -2709,10 +2709,17 @@ class TritonTemplateKernel(TritonKernel):
                 )
             )
             indexing = self.indexing(index, block_ptr=False)
+            mask = indexing.mask_str
+            if columns:
+                # A column partial's slot is its row tile. A 2-CTA cluster
+                # rounds the row tile count up to even, so a phantom tile past
+                # the last row must not store into the next region's first slot.
+                in_rows = f"({origin[0]} < {m})"
+                mask = in_rows if mask == "None" else f"{mask} & {in_rows}"
             self.post_loop_store.writeline(
                 f"tl.store(({ws_ptr} + {offset}).to(tl.pointer_type(tl.float32)) + "
                 f"{size} * ({tile_idx}) + {indexing.index_str}, "
-                f"{value}, {indexing.mask_str})"
+                f"{value}, {mask})"
             )
 
         tile_syms = [tree.index_sym() for tree in range_trees]
