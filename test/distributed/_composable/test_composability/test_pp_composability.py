@@ -76,22 +76,21 @@ class MLPModuleEven(torch.nn.Module):
         return x
 
 
-class ComposabilityTestBase(MultiProcContinuousTest):
+class ComposabilityTest(MultiProcContinuousTest):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    world_size = 8
+
     @classmethod
     def backend_str(cls, device) -> str:
-        return torch.distributed.get_default_backend_for_device(cls.device_type)
+        device_type = torch.device(device).type
+        return torch.distributed.get_default_backend_for_device(device_type)
 
     def _rank_device(self, device: str) -> torch.device:
         # `device` is the framework-injected primary device ("{type}:0",
         # rank-0); resolve to this worker's per-rank device for self.rank.
         device_type = torch.device(device).type
         return torch.device(device_type, self.rank)
-
-
-class ComposabilityTest(ComposabilityTestBase):
-    hw_classification = HardwareClassification.ACCELERATOR
-
-    world_size = 8
 
     # The workers are reused for every test in this class, and each new mesh adds
     # NCCL communicators that hold /dev/shm until the workers exit, so build each
