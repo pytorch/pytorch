@@ -19,15 +19,14 @@ class MPSStream {
     return torch::headeronly::DeviceType::MPS;
   }
 
+  // Shares ownership of the opaque stream handle.
   accelerator::Stream unwrap() const {
     return stream_;
   }
 
-  operator accelerator::Stream() const {
-    return unwrap();
-  }
-
  private:
+  // Constructed only from a pool handle. The native MPSStream(Stream)
+  // constructor creates a new Metal command queue.
   explicit MPSStream(accelerator::Stream stream) : stream_(std::move(stream)) {}
 
   friend MPSStream getStreamFromPool();
@@ -35,6 +34,8 @@ class MPSStream {
   accelerator::Stream stream_;
 };
 
+// at::mps returns a borrowed MPSStream*. This value wraps its stream identity
+// so the native MPS type stays behind the ABI. The pool owns the native stream.
 inline MPSStream getStreamFromPool() {
   StreamHandle handle = nullptr;
   STABLE_TORCH_ERROR_CODE_CHECK(torch_get_mps_stream_from_pool(&handle));

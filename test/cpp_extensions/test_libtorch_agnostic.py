@@ -19,7 +19,6 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyCPU,
     onlyCUDA,
-    onlyXPU,
 )
 from torch.testing._internal.common_dtype import all_types_and
 from torch.testing._internal.common_utils import (
@@ -1321,35 +1320,24 @@ class TestLibtorchAgnostic(TestCase):
 
     @skipIfTorchVersionLessThan(2, 17)
     @onlyCUDA
-    @parametrize("high_priority", [False, True])
-    def test_get_cuda_stream_from_pool(self, device, high_priority):
+    @parametrize("priority", [False, True, -1, 1])
+    def test_get_cuda_stream_from_pool(self, device, priority):
         import libtorch_agn_2_17 as libtorch_agnostic
 
         device_index = torch.device(device).index
         previous = torch.cuda.current_stream(device_index)
-        handle = libtorch_agnostic.ops.get_cuda_stream_from_pool(
-            high_priority, device_index
-        )
+        if isinstance(priority, bool):
+            get_stream = libtorch_agnostic.ops.get_cuda_stream_from_pool
+            expected = torch.cuda.Stream.priority_range()[1] if priority else 0
+        else:
+            get_stream = libtorch_agnostic.ops.get_cuda_stream_from_pool_with_priority
+            expected = torch.cuda.Stream(device, priority=priority).priority
+        handle = get_stream(priority, device_index)
         self.assertNotEqual(handle, 0)
-        self.assertEqual(torch.cuda.ExternalStream(handle, device).cuda_stream, handle)
+        stream = torch.cuda.ExternalStream(handle, device)
+        self.assertEqual(stream.cuda_stream, handle)
+        self.assertEqual(stream.priority, expected)
         self.assertEqual(torch.cuda.current_stream(device_index), previous)
-
-    @skipIfTorchVersionLessThan(2, 17)
-    @onlyXPU
-    @parametrize("high_priority", [False, True])
-    def test_get_xpu_stream_from_pool(self, device, high_priority):
-        import libtorch_agn_2_17 as libtorch_agnostic
-
-        device_index = torch.device(device).index
-        with torch.xpu.device(device_index):
-            previous = torch.xpu.current_stream(device_index)
-            handle = libtorch_agnostic.ops.get_xpu_stream_from_pool(
-                high_priority, device_index
-            )
-            self.assertNotEqual(handle, 0)
-            stream = torch.xpu.get_stream_from_external(handle, device_index)
-            self.assertEqual(stream.sycl_queue, handle)
-            self.assertEqual(torch.xpu.current_stream(device_index), previous)
 
     @skipIfTorchVersionLessThan(2, 13)
     @onlyCUDA
@@ -3643,15 +3631,6 @@ class TestLibtorchAgnosticMetal(TestCase):
                 extension_root=base_dir / "libtorch_agn_2_14_extension"
             )
 
-        if not _torchVersionLessThan(2, 16):
-            try:
-                importlib.import_module("libtorch_agn_2_16")
-            except ImportError:
-                install_cpp_extension(
-                    extension_root=base_dir / "libtorch_agn_2_16_extension"
-                )
-                importlib.import_module("libtorch_agn_2_16")
-
         if not _torchVersionLessThan(2, 17):
             try:
                 importlib.import_module("libtorch_agn_2_17")
@@ -3718,6 +3697,49 @@ class TestLibtorchAgnosticMetal(TestCase):
 
 instantiate_device_type_tests(
     TestLibtorchAgnosticMetal, globals(), allow_mps=True, only_for="mps"
+)
+
+
+@unittest.skipIf(
+    sysconfig.get_config_var("Py_GIL_DISABLED") == 1,
+    "Cpython limited API not available, see https://github.com/python/cpython/issues/111506",
+)
+@skipIfTorchVersionLessThan(2, 17)
+class TestLibtorchAgnosticXPU(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import libtorch_agn_2_17  # noqa: F401
+        except ImportError:
+            install_cpp_extension(
+                extension_root=Path(__file__).parent / "libtorch_agn_2_17_extension"
+            )
+
+    @parametrize("priority", [False, True, -1, 1])
+    def test_get_xpu_stream_from_pool(self, device, priority):
+        import libtorch_agn_2_17 as libtorch_agnostic
+
+        device_index = torch.device(device).index
+        with torch.xpu.device(device_index):
+            previous = torch.xpu.current_stream(device_index)
+            if isinstance(priority, bool):
+                get_stream = libtorch_agnostic.ops.get_xpu_stream_from_pool
+                expected = torch.xpu.Stream.priority_range()[1] if priority else 0
+            else:
+                get_stream = (
+                    libtorch_agnostic.ops.get_xpu_stream_from_pool_with_priority
+                )
+                expected = torch.xpu.Stream(device, priority=priority).priority
+            handle = get_stream(priority, device_index)
+            self.assertNotEqual(handle, 0)
+            stream = torch.xpu.get_stream_from_external(handle, device_index)
+            self.assertEqual(stream.sycl_queue, handle)
+            self.assertEqual(stream.priority, expected)
+            self.assertEqual(torch.xpu.current_stream(device_index), previous)
+
+
+instantiate_device_type_tests(
+    TestLibtorchAgnosticXPU, globals(), allow_xpu=True, only_for="xpu"
 )
 
 instantiate_device_type_tests(TestLibtorchAgnostic, globals(), except_for=None)

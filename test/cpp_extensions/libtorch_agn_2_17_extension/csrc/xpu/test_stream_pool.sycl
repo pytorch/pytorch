@@ -1,17 +1,32 @@
 #include <torch/csrc/stable/xpu.h>
 #include <torch/csrc/stable/library.h>
 
+#include "../stream_test.h"
+
 namespace {
-void* get_xpu_stream_from_pool(bool is_high_priority, int32_t device_index) {
-  auto stream = torch::stable::xpu::getStreamFromPool(is_high_priority, device_index);
-  return &stream.queue();
+template <typename Priority>
+void* get_xpu_stream_from_pool(Priority priority, int32_t device_index) {
+  const auto xpu_stream =
+      torch::stable::xpu::getStreamFromPool(priority, device_index);
+  sycl::queue* handle = xpu_stream;
+  sycl::queue& queue = xpu_stream;
+  STD_TORCH_CHECK(handle == &queue);
+  STD_TORCH_CHECK(handle == &xpu_stream.queue());
+  check_stream_conversions(
+      xpu_stream, torch::headeronly::DeviceType::XPU, handle);
+  const torch::stable::accelerator::Stream generic = xpu_stream;
+  const torch::stable::xpu::XPUStream rewrapped(generic);
+  STD_TORCH_CHECK(&rewrapped.queue() == handle);
+  return handle;
 }
 } // namespace
 
 STABLE_TORCH_LIBRARY_FRAGMENT(STABLE_LIB_NAME, m) {
   m.def("get_xpu_stream_from_pool(bool is_high_priority, int device_index) -> int");
+  m.def("get_xpu_stream_from_pool.priority(int priority, int device_index) -> int");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(STABLE_LIB_NAME, CompositeExplicitAutograd, m) {
-  m.impl("get_xpu_stream_from_pool", TORCH_BOX(&get_xpu_stream_from_pool));
+  m.impl("get_xpu_stream_from_pool", TORCH_BOX(&get_xpu_stream_from_pool<bool>));
+  m.impl("get_xpu_stream_from_pool.priority", TORCH_BOX(&get_xpu_stream_from_pool<int>));
 }

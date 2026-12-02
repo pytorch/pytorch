@@ -13,6 +13,19 @@ HIDDEN_NAMESPACE_BEGIN(torch, stable, cuda)
 
 class CUDAStream {
  public:
+  enum Unchecked { UNCHECKED };
+
+  // Shares the handle with the generic stream and checks its backend.
+  explicit CUDAStream(accelerator::Stream stream) : stream_(std::move(stream)) {
+    STD_TORCH_CHECK(
+        stream_.device_type() == torch::headeronly::DeviceType::CUDA,
+        "Expected CUDA stream");
+  }
+
+  // Shares the handle. The caller must supply a CUDA stream.
+  explicit CUDAStream(Unchecked /*unused*/, accelerator::Stream stream)
+      : stream_(std::move(stream)) {}
+
   accelerator::StreamId id() const {
     return stream_.id();
   }
@@ -21,6 +34,7 @@ class CUDAStream {
     return torch::headeronly::DeviceType::CUDA;
   }
 
+  // Borrows the native CUDA stream.
   cudaStream_t stream() const {
     return static_cast<cudaStream_t>(stream_.nativeHandle());
   }
@@ -29,6 +43,7 @@ class CUDAStream {
     return stream();
   }
 
+  // Both conversions share ownership of the opaque stream handle.
   accelerator::Stream unwrap() const {
     return stream_;
   }
@@ -38,13 +53,6 @@ class CUDAStream {
   }
 
  private:
-  explicit CUDAStream(accelerator::Stream stream)
-      : stream_(std::move(stream)) {}
-
-  friend CUDAStream getStreamFromPool(
-      bool is_high_priority,
-      accelerator::DeviceIndex device_index);
-
   accelerator::Stream stream_;
 };
 
@@ -54,13 +62,18 @@ inline CUDAStream getStreamFromPool(
   StreamHandle handle = nullptr;
   STABLE_TORCH_ERROR_CODE_CHECK(torch_get_cuda_stream_handle_from_pool(
       is_high_priority, device_index, &handle));
-  return CUDAStream(accelerator::Stream(handle));
+  return CUDAStream(CUDAStream::UNCHECKED, accelerator::Stream(handle));
 }
 
-// The stable pool shim supports only the boolean priority selector.
 inline CUDAStream getStreamFromPool(
     int priority,
-    accelerator::DeviceIndex device_index = -1) = delete;
+    accelerator::DeviceIndex device_index = -1) {
+  StreamHandle handle = nullptr;
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch_get_cuda_stream_handle_from_pool_with_priority(
+          priority, device_index, &handle));
+  return CUDAStream(CUDAStream::UNCHECKED, accelerator::Stream(handle));
+}
 
 HIDDEN_NAMESPACE_END(torch, stable, cuda)
 

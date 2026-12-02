@@ -13,6 +13,19 @@ HIDDEN_NAMESPACE_BEGIN(torch, stable, xpu)
 
 class XPUStream {
  public:
+  enum Unchecked { UNCHECKED };
+
+  // Shares the handle with the generic stream and checks its backend.
+  explicit XPUStream(accelerator::Stream stream) : stream_(std::move(stream)) {
+    STD_TORCH_CHECK(
+        stream_.device_type() == torch::headeronly::DeviceType::XPU,
+        "Expected XPU stream");
+  }
+
+  // Shares the handle. The caller must supply a stream for an XPU.
+  explicit XPUStream(Unchecked /*unused*/, accelerator::Stream stream)
+      : stream_(std::move(stream)) {}
+
   accelerator::StreamId id() const {
     return stream_.id();
   }
@@ -21,6 +34,7 @@ class XPUStream {
     return torch::headeronly::DeviceType::XPU;
   }
 
+  // Borrows the native SYCL queue.
   sycl::queue& queue() const {
     return *static_cast<sycl::queue*>(stream_.nativeHandle());
   }
@@ -33,6 +47,7 @@ class XPUStream {
     return &queue();
   }
 
+  // Both conversions share ownership of the opaque stream handle.
   accelerator::Stream unwrap() const {
     return stream_;
   }
@@ -42,12 +57,6 @@ class XPUStream {
   }
 
  private:
-  explicit XPUStream(accelerator::Stream stream) : stream_(std::move(stream)) {}
-
-  friend XPUStream getStreamFromPool(
-      bool is_high_priority,
-      accelerator::DeviceIndex device_index);
-
   accelerator::Stream stream_;
 };
 
@@ -57,11 +66,17 @@ inline XPUStream getStreamFromPool(
   StreamHandle handle = nullptr;
   STABLE_TORCH_ERROR_CODE_CHECK(
       torch_get_xpu_stream_from_pool(is_high_priority, device_index, &handle));
-  return XPUStream(accelerator::Stream(handle));
+  return XPUStream(XPUStream::UNCHECKED, accelerator::Stream(handle));
 }
 
-// The stable pool shim supports only the boolean priority selector.
-inline XPUStream getStreamFromPool(int, accelerator::DeviceIndex = -1) = delete;
+inline XPUStream getStreamFromPool(
+    int priority,
+    accelerator::DeviceIndex device_index = -1) {
+  StreamHandle handle = nullptr;
+  STABLE_TORCH_ERROR_CODE_CHECK(torch_get_xpu_stream_from_pool_with_priority(
+      priority, device_index, &handle));
+  return XPUStream(XPUStream::UNCHECKED, accelerator::Stream(handle));
+}
 
 HIDDEN_NAMESPACE_END(torch, stable, xpu)
 

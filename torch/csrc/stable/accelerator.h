@@ -1,6 +1,7 @@
 #pragma once
 
 #include <torch/csrc/stable/c/shim.h>
+#include <torch/csrc/stable/device_type.h>
 #include <torch/csrc/stable/macros.h>
 #include <torch/csrc/stable/version.h>
 #include <torch/headeronly/core/DeviceType.h>
@@ -108,7 +109,7 @@ class Stream {
     int32_t device_type = 0;
     STABLE_TORCH_ERROR_CODE_CHECK(
         torch_stream_device_type(stream_.get(), &device_type));
-    return static_cast<torch::headeronly::DeviceType>(device_type);
+    return torch::stable::detail::device_type_from_shim(device_type);
   }
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
 

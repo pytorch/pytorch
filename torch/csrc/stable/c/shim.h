@@ -630,13 +630,22 @@ AOTI_TORCH_EXPORT bool torch_is_inference_mode_enabled();
 
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
 
-// Uses the same device type encoding as aoti_torch_device_type_*().
+// Borrows stream. The result uses the aoti_torch_device_type_*() encoding.
 AOTI_TORCH_EXPORT AOTITorchError
 torch_stream_device_type(StreamHandle stream, int32_t* ret_device_type);
 
-// Pool shims return an owned StreamHandle. The backend owns the pooled stream.
+// Each pool shim below returns an owned StreamHandle on success. Release it
+// with aoti_torch_delete_stream or transfer it to
+// torch::stable::accelerator::Stream. The backend retains ownership of the
+// pooled stream.
 AOTI_TORCH_EXPORT AOTITorchError torch_get_cuda_stream_handle_from_pool(
     bool is_high_priority,
+    int32_t device_index,
+    StreamHandle* ret_stream);
+
+AOTI_TORCH_EXPORT AOTITorchError
+torch_get_cuda_stream_handle_from_pool_with_priority(
+    int32_t priority,
     int32_t device_index,
     StreamHandle* ret_stream);
 
@@ -648,6 +657,11 @@ torch_get_mps_stream_from_pool(StreamHandle* ret_stream);
 #ifdef USE_XPU
 AOTI_TORCH_EXPORT AOTITorchError torch_get_xpu_stream_from_pool(
     bool is_high_priority,
+    int32_t device_index,
+    StreamHandle* ret_stream);
+
+AOTI_TORCH_EXPORT AOTITorchError torch_get_xpu_stream_from_pool_with_priority(
+    int32_t priority,
     int32_t device_index,
     StreamHandle* ret_stream);
 #endif // USE_XPU

@@ -1,13 +1,16 @@
 #include <torch/csrc/stable/mps.h>
 #include <torch/csrc/stable/library.h>
 
+#include "../stream_test.h"
+
 namespace {
 int64_t get_mps_stream_from_pool(bool native_handle) {
-  auto stream = torch::stable::mps::getStreamFromPool();
+  const auto mps_stream = torch::stable::mps::getStreamFromPool();
+  check_stream_conversions(mps_stream, torch::headeronly::DeviceType::MPS);
   if (native_handle) {
-    return reinterpret_cast<intptr_t>(stream.unwrap().nativeHandle());
+    return reinterpret_cast<intptr_t>(mps_stream.unwrap().nativeHandle());
   }
-  return stream.id();
+  return mps_stream.id();
 }
 } // namespace
 

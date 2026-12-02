@@ -24,10 +24,24 @@ def get_cuda_stream_from_pool(is_high_priority: bool, device_index: int) -> int:
     )
 
 
+def get_cuda_stream_from_pool_with_priority(priority: int, device_index: int) -> int:
+    """Get the borrowed CUDA stream handle using the integer-priority overload."""
+    return torch.ops.libtorch_agn_2_17.get_cuda_stream_from_pool.priority(
+        priority, device_index
+    )
+
+
 def get_xpu_stream_from_pool(is_high_priority: bool, device_index: int) -> int:
     """Return a borrowed SYCL queue pointer from the requested priority pool."""
     return torch.ops.libtorch_agn_2_17.get_xpu_stream_from_pool.default(
         is_high_priority, device_index
+    )
+
+
+def get_xpu_stream_from_pool_with_priority(priority: int, device_index: int) -> int:
+    """Get the borrowed SYCL queue pointer using the integer-priority overload."""
+    return torch.ops.libtorch_agn_2_17.get_xpu_stream_from_pool.priority(
+        priority, device_index
     )
 
 
