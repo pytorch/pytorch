@@ -1495,6 +1495,13 @@ class BuiltinVariable(TypeVariable):
                 args: list[VariableTracker],
                 kwargs: dict[str, VariableTracker],
             ) -> VariableTracker:
+                from ..trace_rules import is_builtin_callable
+
+                # Preserve keyword-aware initializers and exception-group __new__ validation.
+                if is_builtin_callable(fn) and not issubclass(
+                    fn, (ImportError, AttributeError, NameError, BaseExceptionGroup)
+                ):
+                    no_keywords(tx, fn.__name__, kwargs)
                 return variables.ExceptionVariable.create(fn, args, kwargs)
 
             return create_exception_class_object
@@ -2141,11 +2148,14 @@ class BuiltinVariable(TypeVariable):
             fail(args, kwargs)
 
         if check_constant_args(args[1:], kwargs):
-            const_args = [a.as_python_constant() for a in args[1:]]
+            const_args, const_kwargs = self.unwrap_unspec_args_kwargs(
+                list(args[1:]), kwargs
+            )
             try:
                 r = builtins.__build_class__(
                     fn,  # type: ignore[possibly-undefined]
                     *const_args,
+                    **const_kwargs,
                 )
             except Exception as exc:
                 # A class body that fails CPython's own validation (e.g. an
@@ -3674,9 +3684,14 @@ class ListBuiltinVariable(TypeVariable):
                     install_guard(
                         obj.source.make_guard(GuardBuilder.MAPPING_KEYS_CHECK)
                     )
-                elif not isinstance(obj, variables.UnspecializedNNModuleVariable) and (
-                    obj.tp_as_sequence.sq_length is not None
-                    or obj.tp_as_mapping.mp_length is not None
+                elif (
+                    not isinstance(obj, variables.UnspecializedNNModuleVariable)
+                    # len() raises on 0-d tensors.
+                    and not (isinstance(obj, TensorVariable) and obj.ndim == 0)
+                    and (
+                        obj.tp_as_sequence.sq_length is not None
+                        or obj.tp_as_mapping.mp_length is not None
+                    )
                 ):
                     # Iterables need not be Sized. Unsized user-defined objects
                     # are guarded through the state read while tracing iteration.
@@ -3802,7 +3817,10 @@ class ByteArrayBuiltinVariable(TypeVariable):
             raise_observed_exception(type(exc), tx, args=list(exc.args))
         return VariableTracker.build(tx, table)
 
-    tp_methods = {"maketrans": Method(maketrans)}
+    tp_methods = {
+        "maketrans": Method(maketrans),
+        "fromhex": _constant_fold_classmethod("fromhex"),
+    }
 
     def call_function(
         self,
