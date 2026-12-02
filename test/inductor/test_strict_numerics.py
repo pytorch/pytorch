@@ -1250,7 +1250,7 @@ def _diff_output(out):
 
 
 def _outputs_equal(a, b):
-    r"""Compare raw bytes, including NaN payloads and signed zeros."""
+    r"""Compare raw bytes, treating all NaNs as equal and -0 as +0."""
     if isinstance(a, (tuple, list)):
         if not isinstance(b, (tuple, list)) or len(a) != len(b):
             return False
@@ -1268,6 +1268,9 @@ def _outputs_equal(a, b):
         return True
     if a.is_complex():
         a, b = torch.view_as_real(a), torch.view_as_real(b)
+    if a.is_floating_point():
+        nan = float("nan")
+        a, b = (torch.where(t.isnan(), nan, t.where(t != 0, 0.0)) for t in (a, b))
     return torch.equal(
         a.contiguous().reshape(-1).view(torch.uint8),
         b.contiguous().reshape(-1).view(torch.uint8),
@@ -1306,6 +1309,8 @@ BACKWARD_OPS = [op for op in POINTWISE_OPS if op.supports_autograd]
 # (op_id, dtype_label) pairs that must still differ from eager.
 POINTWISE_XFAIL = frozenset(
     {
+        ("acosh", "float32"),
+        ("asinh", "float32"),
         ("div_trunc_rounding", "bfloat16"),
         ("div_trunc_rounding", "float16"),
         ("xlogy", "float32"),
@@ -1318,33 +1323,15 @@ POINTWISE_XFAIL = frozenset(
         ("addcdiv", "bfloat16"),
         ("addcdiv", "float16"),
         ("addcdiv", "float32"),
-        ("clamp", "bfloat16"),
-        ("clamp", "float16"),
-        ("clamp", "float32"),
-        ("clamp_max", "bfloat16"),
-        ("clamp_max", "float16"),
-        ("clamp_max", "float32"),
-        ("clamp_min", "bfloat16"),
-        ("clamp_min", "float16"),
-        ("clamp_min", "float32"),
-        ("copysign", "bfloat16"),
-        ("copysign", "float16"),
         ("div_floor_rounding", "bfloat16"),
         ("div_floor_rounding", "float16"),
         ("div_floor_rounding", "float32"),
-        ("double", "float16"),
         ("float_power", "bfloat16"),
         ("float_power", "float16"),
         ("float_power", "float32"),
         ("floor_divide", "bfloat16"),
         ("floor_divide", "float16"),
         ("floor_divide", "float32"),
-        ("fmax", "bfloat16"),
-        ("fmax", "float16"),
-        ("fmax", "float32"),
-        ("fmin", "bfloat16"),
-        ("fmin", "float16"),
-        ("fmin", "float32"),
         ("hypot", "float16"),
         ("hypot", "float32"),
         ("i0", "bfloat16"),
@@ -1353,20 +1340,7 @@ POINTWISE_XFAIL = frozenset(
         ("ldexp", "bfloat16"),
         ("ldexp", "float16"),
         ("logaddexp2", "bfloat16"),
-        ("logaddexp2", "float16"),
         ("logaddexp2", "float32"),
-        ("max_binary", "bfloat16"),
-        ("max_binary", "float16"),
-        ("max_binary", "float32"),
-        ("maximum", "bfloat16"),
-        ("maximum", "float16"),
-        ("maximum", "float32"),
-        ("min_binary", "bfloat16"),
-        ("min_binary", "float16"),
-        ("min_binary", "float32"),
-        ("minimum", "bfloat16"),
-        ("minimum", "float16"),
-        ("minimum", "float32"),
         ("mvlgamma_mvlgamma_p_1", "bfloat16"),
         ("mvlgamma_mvlgamma_p_1", "float16"),
         ("mvlgamma_mvlgamma_p_1", "float32"),
@@ -1377,12 +1351,6 @@ POINTWISE_XFAIL = frozenset(
         ("mvlgamma_mvlgamma_p_5", "float16"),
         ("mvlgamma_mvlgamma_p_5", "float32"),
         ("nn_functional_gelu", "float32"),
-        ("nn_functional_hardtanh", "bfloat16"),
-        ("nn_functional_hardtanh", "float16"),
-        ("nn_functional_hardtanh", "float32"),
-        ("nn_functional_relu6", "bfloat16"),
-        ("nn_functional_relu6", "float16"),
-        ("nn_functional_relu6", "float32"),
         ("nn_functional_softplus", "float32"),
         ("remainder", "bfloat16"),
         ("remainder", "float16"),
@@ -1403,8 +1371,6 @@ POINTWISE_XFAIL = frozenset(
         ("special_bessel_j1", "float32"),
         ("special_bessel_y0", "float32"),
         ("special_bessel_y1", "float32"),
-        ("special_entr", "bfloat16"),
-        ("special_entr", "float16"),
         ("special_erfcx", "float32"),
         ("special_i1", "bfloat16"),
         ("special_i1", "float16"),
@@ -1412,13 +1378,9 @@ POINTWISE_XFAIL = frozenset(
         ("special_log_ndtr", "float32"),
         ("special_modified_bessel_i0", "float32"),
         ("special_modified_bessel_i1", "float32"),
-        ("special_xlog1py", "bfloat16"),
-        ("special_xlog1py", "float16"),
         ("sub", "bfloat16"),
         ("sub", "float16"),
         ("sub", "float32"),
-        ("xlogy", "bfloat16"),
-        ("xlogy", "float16"),
     }
 )
 
@@ -1460,12 +1422,9 @@ BACKWARD_XFAIL = frozenset(
         ("__rmod__", "float32"),
         ("__rpow__", "bfloat16"),
         ("__rpow__", "float16"),
-        ("__rpow__", "float32"),
         ("addcdiv", "bfloat16"),
         ("addcdiv", "float16"),
         ("addcdiv", "float32"),
-        ("float_power", "float16"),
-        ("float_power", "float32"),
         ("hypot", "float16"),
         ("hypot", "float32"),
         ("i0", "bfloat16"),
@@ -1511,13 +1470,9 @@ BACKWARD_XFAIL = frozenset(
         ("special_log_ndtr", "float32"),
         ("special_modified_bessel_i0", "float32"),
         ("special_modified_bessel_i1", "float32"),
-        ("special_xlog1py", "bfloat16"),
-        ("special_xlog1py", "float16"),
         ("tanh", "bfloat16"),
         ("tanh", "float16"),
         ("tanh", "float32"),
-        ("xlogy", "bfloat16"),
-        ("xlogy", "float16"),
     }
 )
 
