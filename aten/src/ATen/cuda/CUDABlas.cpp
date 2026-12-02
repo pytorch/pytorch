@@ -1749,7 +1749,7 @@ bool gemm_and_bias(
 
   TORCH_CUDABLAS_CHECK(query_heuristic());
   bool found_algo = algoCount > 0;
-#if !defined(USE_ROCM) && CUDA_VERSION < 13040
+#ifndef USE_ROCM
   // With Split-K algorithms, the bias epilogue is applied after the reduced
   // A @ B is rounded to the output dtype. For fp16 (same for bf16) this computes
   //   f16(f32(f16(A @ B)) + f32(bias)),
@@ -1759,7 +1759,7 @@ bool gemm_and_bias(
   // instead, which computes
   //   f16(f32(A @ B) + f32(bias)),
   // with a single rounding at the end.
-  // cuBLAS fixed this in 13.6.0.2 (CTK 13.3.1); we gate on CUDA < 13.4 to be safe.
+  // cuBLAS fixed this in 13.6.0.2 (CTK 13.3.1), see cublasLtNeedsSplitKBiasWorkaround.
   // Explicit FP16 accumulation keeps its requested semantics and is excluded.
   // TODO: the TunableOp cuBLASLt path (tunable/GemmCublaslt.h) can still select
   // SplitK algorithms with the bias epilogue and is not covered by this workaround.
@@ -1782,9 +1782,9 @@ bool gemm_and_bias(
     // is no A @ B to round, and with alpha == 0, beta == 1 and distinct C and D
     // cuBLASLt may skip writing D (see the distinct-C/D path in addmm).
     // The algo is queried last.
-    if (found_algo && bias != nullptr && alpha_val != static_cast<opmath_t>(0) &&
+    if (cublasLtNeedsSplitKBiasWorkaround() && bias != nullptr && alpha_val != static_cast<opmath_t>(0) &&
         beta == static_cast<opmath_t>(1) && computeType != CUBLAS_COMPUTE_16F &&
-        is_splitk_algo()) {
+        found_algo && is_splitk_algo()) {
       const auto epilogue_result = heuristicResult;
       computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_EPILOGUE, detail::cublasLtEpilogue(activation, nullptr));
       computeDesc.setAttribute<const Dtype*>(CUBLASLT_MATMUL_DESC_BIAS_POINTER, nullptr);

@@ -21,6 +21,19 @@
 
 namespace at::cuda::blas {
 
+// cuBLASLt before 13.6.0.2 (CTK 13.3.1) rounds A @ B to the output dtype before
+// the bias epilogue of Split-K algorithms. cublasLtGetVersion() does not report
+// the build number, so 13.6.0.x is treated as unfixed and only >= 13.6.1 is
+// known to be fixed.
+inline bool cublasLtNeedsSplitKBiasWorkaround() {
+#ifdef USE_ROCM
+  return false;
+#else
+  static const bool needed = cublasLtGetVersion() < 130601;
+  return needed;
+#endif
+}
+
 inline bool useBF16x9() {
   // NoTF32Guard is the existing force-IEEE override for CUDA FP32 matmul, so
   // it must also suppress other non-IEEE modes.
