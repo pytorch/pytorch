@@ -131,6 +131,11 @@ class MetalShaderLibrary {
       const std::string& fname) {
     return getLibraryPipelineState(fname).first;
   }
+  inline MTLComputePipelineState_t getPipelineStateForFunc(
+      const std::string& fname,
+      const std::vector<int32_t>& constants) {
+    return getLibraryPipelineState(fname, nullptr, constants).first;
+  }
   MTLComputePipelineState_t getPipelineStateForFunc(
       const std::string& fname,
       const std::initializer_list<std::string>& params) {
@@ -234,7 +239,8 @@ class MetalShaderLibrary {
  private:
   std::pair<MTLComputePipelineState_t, MTLFunction_t> getLibraryPipelineState(
       const std::string& fname,
-      MTLLibrary_t lib = nullptr);
+      MTLLibrary_t lib = nullptr,
+      const std::vector<int32_t>& constants = {});
   MTLLibrary_t compileLibrary(const std::string& src);
   std::string shaderSource;
   unsigned nparams;

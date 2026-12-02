@@ -33,6 +33,7 @@
 #include <c10/util/env.h>
 #include <c10/util/safe_conv.h>
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -102,15 +103,47 @@ std::optional<GemvConfig> normalize_gemv_config(GemvConfig config,
                                                 c10::ScalarType dt,
                                                 bool use_t,
                                                 bool matrix_contiguous,
-                                                int64_t align) {
+                                                bool idx64,
+                                                int64_t align,
+                                                int64_t vec_xs,
+                                                int64_t vec_offset) {
+  const int vec16 = static_cast<int>(16 / c10::elementSize(dt));
   if (config.kernel == GemvKernel::T2D) {
-    const int t2d_vec = static_cast<int>(16 / c10::elementSize(dt));
-    if (!use_t || !matrix_contiguous || (align & (t2d_vec - 1))) {
+    if (!use_t || !matrix_contiguous || idx64 || (align & (vec16 - 1))) {
       return std::nullopt;
     }
     return config;
   }
+  if (config.kernel == GemvKernel::NtSk) {
+    if (use_t || !matrix_contiguous || idx64 || (align & (vec16 - 1)) || vec_xs != 1 || (vec_offset & (vec16 - 1))) {
+      return std::nullopt;
+    }
+    return config;
+  }
+  if (!use_t && config.kernel == GemvKernel::Standard && (config.nsimd == 1 || config.nsimd == 2)) {
+    if (!matrix_contiguous || idx64 || (align & (vec16 - 1)) || vec_xs != 1 || (vec_offset & (vec16 - 1))) {
+      config.nsimd = 4;
+    } else {
+      return config;
+    }
+  }
+  if (use_t && config.kernel == GemvKernel::Standard && config.vec > 2 &&
+      (!matrix_contiguous || idx64 || (align & (config.vec - 1)))) {
+    config.vec = 2;
+  }
   return GemvPolicy::clamp_vec(config, align);
+}
+
+// gemv_nt over the rows of A on Apple7 and Apple8: 4 simdgroups, 8-byte loads
+// (4-byte for 8 rows).
+GemvConfig gemv_nt_rows_config(int64_t rows) {
+  return GemvConfig{4, rows > 4 ? 2 : 4};
+}
+
+constexpr int64_t kGemvRowsMin = 2, kGemvRowsMax = 4;
+
+int64_t gemv_kernel_rows(int64_t rows) {
+  return std::max<int64_t>(kGemvRowsMin, std::bit_ceil(static_cast<uint64_t>(rows)));
 }
 
 std::string gemv_kernel_name(c10::ScalarType dt,
@@ -120,25 +153,33 @@ std::string gemv_kernel_name(c10::ScalarType dt,
                              bool matrix_contiguous,
                              bool idx64,
                              int64_t vec_xs,
-                             int64_t vec_offset) {
+                             int64_t vec_offset,
+                             int64_t rows = 1,
+                             int64_t vec_rs = 0) {
   using namespace std::string_view_literals;
 
   const auto dt_str = scalarToMetalTypeString(dt);
   const bool use_t2d = use_t && config.kernel == GemvKernel::T2D;
-  // Vectorized x loads need x unit-stride and VEC-aligned (nt only).
-  const bool xc = !use_t && config.vec > 1 && vec_xs == 1 && (vec_offset % config.vec) == 0;
+  // Vectorized x loads need x unit-stride and VEC-aligned (nt only), its rows
+  // too when there are several.
+  const bool xc =
+      !use_t && config.vec > 1 && vec_xs == 1 && (vec_offset % config.vec) == 0 && (vec_rs % config.vec) == 0;
   const auto epi_str = epi == GemmEpilogue::Bias ? "ab" : "none";
   const auto matrix_str = matrix_contiguous ? "" : "_strided";
   const auto idx_str = idx64 ? "_i64" : "";
   const auto x_str = xc ? "xc"sv : "xs"sv;
+  const auto rows_str = rows > 1 ? fmt::format("_r{}", use_t ? gemv_kernel_rows(rows) : (rows > 4 ? 8 : 4)) : "";
   if (use_t2d) {
-    return fmt::format("gemv_t2d_{}_{}_{}_{}", dt_str, config.nsimd, config.kq, epi_str);
+    return fmt::format("gemv_t2d_{}_{}_{}_{}{}", dt_str, config.nsimd, config.kq, epi_str, rows_str);
+  }
+  if (!use_t && config.kernel == GemvKernel::NtSk) {
+    return fmt::format("gemv_nt_sk_{}_{}_{}", dt_str, config.nsimd, epi_str);
   }
   if (use_t) {
     return fmt::format("gemv_t_{}_{}_{}_{}{}{}", dt_str, config.nsimd, config.vec, epi_str, matrix_str, idx_str);
   }
   return fmt::format(
-      "gemv_nt_{}_{}_{}_{}_{}{}{}", dt_str, config.nsimd, config.vec, epi_str, x_str, matrix_str, idx_str);
+      "gemv_nt_{}_{}_{}_{}_{}{}{}{}", dt_str, config.nsimd, config.vec, epi_str, x_str, matrix_str, idx_str, rows_str);
 }
 
 GemvLaunch prepare_gemv_launch(c10::ScalarType dt,
@@ -149,13 +190,16 @@ GemvLaunch prepare_gemv_launch(c10::ScalarType dt,
                                bool idx64,
                                int64_t outlen,
                                int64_t vec_xs,
-                               int64_t vec_offset) {
+                               int64_t vec_offset,
+                               int64_t rows = 1,
+                               int64_t vec_rs = 0) {
   const bool use_t2d = use_t && config.kernel == GemvKernel::T2D;
-  auto kernel = gemv_kernel_name(dt, config, epi, use_t, matrix_contiguous, idx64, vec_xs, vec_offset);
+  auto kernel = gemv_kernel_name(dt, config, epi, use_t, matrix_contiguous, idx64, vec_xs, vec_offset, rows, vec_rs);
   const int t2d_vec = static_cast<int>(16 / c10::elementSize(dt));
-  const int64_t rows_per_tg = use_t2d ? (c10::metal::simdgroup_size / config.kq) * t2d_vec
-      : use_t                         ? c10::metal::simdgroup_size * config.vec
-                                      : config.nsimd;
+  const int64_t rows_per_tg = use_t2d               ? (c10::metal::simdgroup_size / config.kq) * t2d_vec
+      : !use_t && config.kernel == GemvKernel::NtSk ? 1
+      : use_t                                       ? c10::metal::simdgroup_size * config.vec
+                                                    : config.nsimd;
   auto pso = lib.getPipelineStateForFunc(kernel);
   return {std::move(kernel),
           pso,
@@ -180,8 +224,7 @@ void encode_gemv_launch(at::mps::MPSStream* stream,
   getMPSProfiler().endProfileKernel(launch.pso, stream);
 }
 
-// Rank-1 GEMV launch. Matrix orientation selects gemv_t vs gemv_nt; one
-// GemvDims packing handles all four mat/vec layouts.
+// Rank-1 GEMV launch (or over 2 to 8 rows of A when rows > 1).
 void dispatch_gemv(const Tensor& A,
                    const Tensor& B,
                    const Tensor& out,
@@ -193,12 +236,12 @@ void dispatch_gemv(const Tensor& A,
                    const GemvPolicy& policy,
                    bool m_is_one,
                    int64_t outlen,
-                   bool idx64) {
+                   bool idx64,
+                   int64_t rows = 1) {
   const auto dt = out.scalar_type();
   constexpr int64_t r = 0, c = 1;
   const auto K = A.size(1);
 
-  // gemv_t when the output runs along the matrix's columns; else gemv_nt.
   const bool gemv_use_t = m_is_one ? !matrix.transposed : matrix.transposed;
   const bool matrix_contiguous = matrix.stride == 1;
   const int64_t align = matrix_contiguous ? matrix.ld | matrix.tensor.storage_offset() : 0;
@@ -216,7 +259,6 @@ void dispatch_gemv(const Tensor& A,
     expanded_bias = matrix.tensor; // dummy binding for buffer(4); never dereferenced
   }
 
-  // gemv_t indexes bias at (0,n); gemv_nt indexes it at (row,0).
   GemvDims dims;
   dims.n = outlen;
   dims.K = K;
@@ -225,29 +267,34 @@ void dispatch_gemv(const Tensor& A,
   dims.xs = vec_xs;
   dims.bias_r = gemv_use_t ? 0 : out_stride;
   dims.bias_c = gemv_use_t ? out_stride : 0;
+  dims.rows = rows;
+  dims.xr = rows > 1 ? A.stride(r) : 0;
+  dims.yr = rows > 1 ? out.stride(r) : 0;
+  dims.bias_t = rows > 1 && epi == GemmEpilogue::Bias ? expanded_bias.stride(r) : 0;
   const std::array<float, 2> alpha_beta = {static_cast<float>(alpha.toDouble()), static_cast<float>(beta.toDouble())};
 
   GemvConfig config;
-  if (idx64) {
-    // Offsets overflow int32: such operands are DRAM-bound, so skip the
-    // policy and use the fixed configs the _i64 variants are built at.
+  if (rows > 1) {
+    config = gemv_use_t ? policy.pick_t_rows(dt) : gemv_nt_rows_config(rows);
+  } else if (idx64) {
     config = gemv_use_t ? GemvConfig{16, 2} : GemvConfig{8, dt == at::kFloat ? 4 : 8};
   } else {
     config = gemv_use_t ? policy.pick_t(dt, outlen, K, align) : policy.pick_nt(dt, outlen, K, align);
   }
-  // T2D loads a full 16 bytes per lane; misaligned matrices fall back to the
-  // scalar-column standard kernel.
-  auto normalized = normalize_gemv_config(config, dt, gemv_use_t, matrix_contiguous, align);
+  auto normalized = normalize_gemv_config(config, dt, gemv_use_t, matrix_contiguous, idx64, align, vec_xs, vec_offset);
   if (normalized.has_value()) {
     config = *normalized;
-  } else {
+  } else if (gemv_use_t) {
     config.kernel = GemvKernel::Standard;
     config.vec = matrix_contiguous ? 1 : 2;
+  } else {
+    const GemvTuning t = gemv_tuning(dt);
+    config = GemvPolicy::clamp_vec({t.nt_nsimd_lo, t.nt_vec}, align);
   }
 
   auto stream = getCurrentMPSStream();
-  const auto launch =
-      prepare_gemv_launch(dt, config, epi, gemv_use_t, matrix_contiguous, idx64, outlen, vec_xs, vec_offset);
+  const auto launch = prepare_gemv_launch(
+      dt, config, epi, gemv_use_t, matrix_contiguous, idx64, outlen, vec_xs, vec_offset, rows, dims.xr);
   dispatch_sync_with_rethrow(stream->queue(), ^() {
     @autoreleasepool {
       encode_gemv_launch(stream, launch, matrix.tensor, vvec, out, dims, expanded_bias, alpha_beta);
@@ -255,9 +302,56 @@ void dispatch_gemv(const Tensor& A,
   });
 }
 
-// Rank-1 GEMV gate for mm/addmm: dispatch when out is rank-1 (M==1 xor N==1)
-// and unit-stride along its length, otherwise return false to fall back to MPSGraph
-// A=(M,K), B=(K,N).
+constexpr int kGemvRowsSimdgroups = 4;
+constexpr int64_t kGemvRowsLoadBytes = 16;
+
+void dispatch_gemv_rows(const Tensor& A,
+                        const Tensor& out,
+                        const std::optional<Tensor>& bias,
+                        const ResolvedMatrix& matrix,
+                        const Scalar& alpha,
+                        const Scalar& beta,
+                        GemmEpilogue epi) {
+  const auto dt = out.scalar_type();
+  const int64_t rows = A.size(0), K = A.size(1), N = out.size(1);
+  Tensor expanded_bias = matrix.tensor; // dummy binding for buffer(4); never dereferenced
+  if (epi == GemmEpilogue::Bias) {
+    TORCH_INTERNAL_ASSERT(bias.has_value());
+    expanded_bias = bias->expand_as(out);
+  }
+  const GemvDims dims{.n = N,
+                      .K = K,
+                      .ld = matrix.ld,
+                      .ms = 1,
+                      .xs = 1,
+                      .bias_r = epi == GemmEpilogue::Bias ? expanded_bias.stride(1) : 0,
+                      .bias_c = 0,
+                      .rows = rows,
+                      .xr = A.stride(0),
+                      .yr = out.stride(0),
+                      .bias_t = epi == GemmEpilogue::Bias ? expanded_bias.stride(0) : 0};
+  const std::array<float, 2> alpha_beta = {static_cast<float>(alpha.toDouble()), static_cast<float>(beta.toDouble())};
+  const auto name = fmt::format("gemv_rows_{}_{}_{}_{}",
+                                scalarToMetalTypeString(dt),
+                                kGemvRowsSimdgroups,
+                                gemv_kernel_rows(rows),
+                                epi == GemmEpilogue::Bias ? "ab" : "none");
+  const auto pso = lib.getPipelineStateForFunc(name);
+  auto stream = getCurrentMPSStream();
+  dispatch_sync_with_rethrow(stream->queue(), ^() {
+    @autoreleasepool {
+      getMPSProfiler().beginProfileKernel(pso, "gemm_gemv/" + name, {matrix.tensor, A}, stream);
+      auto enc = stream->commandEncoder();
+      [enc setComputePipelineState:pso];
+      mtl_setArgs(enc, matrix.tensor, A, out, dims, expanded_bias, alpha_beta);
+      [enc dispatchThreadgroups:MTLSizeMake(at::ceil_div(N, int64_t{kGemvRowsCols}), 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(kGemvRowsSimdgroups * c10::metal::simdgroup_size, 1, 1)];
+      getMPSProfiler().endProfileKernel(pso, stream);
+    }
+  });
+}
+
+// Rank-1 and few-row GEMV gate for mm/addmm. A=(M,K), B=(K,N).
 bool try_mps_gemv(const Tensor& A,
                   const Tensor& B,
                   const Tensor& out,
@@ -272,21 +366,38 @@ bool try_mps_gemv(const Tensor& A,
   const auto M = A.size(0);
   const auto N = B.size(1);
   const auto K = A.size(1);
-  if (M != 1 && N != 1) {
+  static const bool apple9 = at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_9_PLUS);
+  const bool rows_nt = M >= kGemvRowsMin && M <= kGemvRows && N != 1 && K >= 16 &&
+      (apple9 ? M <= kGemvRowsMax : dtype != at::kFloat && (M <= 4 || dtype == at::kBFloat16));
+  const bool rows_t = M >= kGemvRowsMin && M <= kGemvRowsMax && N != 1 && K >= 16;
+  if (M != 1 && N != 1 && !rows_nt && !rows_t) {
     return false;
   }
-  const auto m_is_one = (M == 1);
+  const auto m_is_one = M == 1 || rows_nt || rows_t;
   const auto outlen = m_is_one ? N : M;
-  // Output must be unit-stride along its length for the flat store.
   const auto out_unit = m_is_one ? (out.stride(1) == 1) : (out.stride(0) == 1);
   if (!out_unit) {
     return false;
   }
   const auto matrix = resolve_matrix(m_is_one ? B : A);
-  // Dispatch 64-bit-index variants when numel or storage offsets exceed int32.
   const bool idx64 = !offsetsFitIn<int32_t>(A, B, out) || (bias.has_value() && !offsetsFitIn<int32_t>(*bias));
+  const bool rows = M != 1 && m_is_one;
+  const int64_t rows_vec =
+      apple9 || !matrix.transposed ? kGemvRowsLoadBytes / c10::elementSize(dtype) : gemv_nt_rows_config(M).vec;
+  if (rows &&
+      ((matrix.transposed ? !rows_nt : !rows_t) || matrix.stride != 1 ||
+       (matrix.ld | matrix.tensor.storage_offset()) % rows_vec != 0 || idx64)) {
+    return false;
+  }
+  if (rows && matrix.transposed && apple9) {
+    if (A.stride(1) != 1 || (A.stride(0) | A.storage_offset()) % rows_vec != 0) {
+      return false;
+    }
+    dispatch_gemv_rows(A, out, bias, matrix, alpha, beta, epi);
+    return true;
+  }
   const GemvPolicy policy = GemvPolicy::current();
-  dispatch_gemv(A, B, out, bias, matrix, alpha, beta, epi, policy, m_is_one, outlen, idx64);
+  dispatch_gemv(A, B, out, bias, matrix, alpha, beta, epi, policy, m_is_one, outlen, idx64, rows ? M : 1);
   return true;
 }
 
@@ -844,6 +955,14 @@ static Tensor& addbmm_or_baddbmm_out_mps_impl(const Tensor& input,
   }
   check_matmul_dtype(batch1.scalar_type(), opType == ADDBMM_OP_TYPE ? "addbmm" : "baddbmm");
 
+  if (batch1.size(0) == 1) {
+    const auto out_2d = opType == BADDBMM_OP_TYPE ? result[0] : result;
+    const auto bias_2d = opType == BADDBMM_OP_TYPE ? input.expand_as(result)[0] : input;
+    if (try_mps_gemv(batch1[0], batch2[0], out_2d, bias_2d, alpha, beta, GemmEpilogue::Bias)) {
+      return result;
+    }
+  }
+
   // Use Metal kernels for integer and complex types
   if (c10::isIntegralType(batch1.scalar_type(), true) || c10::isComplexType(batch1.scalar_type())) {
     return do_metal_addbmm_or_baddbmm(input, batch1, batch2, alpha, beta, result, opType == BADDBMM_OP_TYPE);
@@ -1188,6 +1307,10 @@ static Tensor& bmm_out_mps_impl(const Tensor& batch1, const Tensor& batch2, Tens
     return result;
   }
   check_matmul_dtype(batch1.scalar_type(), "bmm");
+
+  if (batch1.size(0) == 1 && try_mps_gemv(batch1[0], batch2[0], result[0], std::nullopt, 1, 0, GemmEpilogue::None)) {
+    return result;
+  }
 
   if (c10::isIntegralType(batch1.scalar_type(), true)) {
     return do_metal_bmm(batch1, batch2, result);
