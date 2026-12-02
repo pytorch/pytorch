@@ -44,7 +44,8 @@ if TYPE_CHECKING:
 # sender's name, at 8 KiB.
 _MAX_NOTIFICATION_SIZE = 4 << 10
 
-_STORAGE_TYPES = ("FILE", "OBJ", "BLOCK")
+# Storage memory types and the NIXL segment type plugins advertise for each.
+_STORAGE_TYPES = {"FILE": "FILE_SEG", "OBJ": "OBJ_SEG", "BLOCK": "BLK_SEG"}
 
 
 def _load_backend() -> Any:
@@ -380,8 +381,8 @@ class NIXLTransport(Transport):
     ) -> NIXLStorage:
         agent = self._ensure_open()
         if memory_type not in _STORAGE_TYPES:
-            raise ValueError(f"memory_type must be one of {_STORAGE_TYPES}")
-        if f"{memory_type}_SEG" not in agent.get_backend_mem_types(self._plugin):
+            raise ValueError(f"memory_type must be one of {tuple(_STORAGE_TYPES)}")
+        if _STORAGE_TYPES[memory_type] not in agent.get_backend_mem_types(self._plugin):
             raise NotImplementedError(f"{self._plugin} does not support {memory_type}")
         if type(length) is not int:
             raise TypeError("length must be an int")
@@ -436,8 +437,8 @@ class NIXLTransport(Transport):
                     "storage has pending transfers; wait before unregistering"
                 )
             agent.deregister_memory(registration.descs, backends=[self._plugin])
-            registration.release()
             del self._storage[registration.memory_type, registration.device_id]
+            registration.release()
             if not self._registrations and not self._storage and not self._transfers:
                 _live_transports.discard(self)
 
@@ -807,8 +808,8 @@ class NIXLTransport(Transport):
             del self._registrations[key]
         for key, storage in list(self._storage.items()):
             agent.deregister_memory(storage.descs, backends=[self._plugin])
-            storage.release()
             del self._storage[key]
+            storage.release()
         for name in list(self._remote_agents):
             agent.remove_remote_agent(name)
             self._remote_agents.remove(name)
