@@ -591,6 +591,38 @@ def threshold(
     return torch.where(a <= bound, torch.full_like(a, value), a)
 
 
+def _strict_integral_clamp(
+    x: torch.Tensor, lo: int | None, hi: int | None
+) -> torch.Tensor | NotImplementedType:
+    """Under strict CUDA numerics, clamp an integral tensor by int scalars as native
+    kernels do: bounds saturate to the dtype's range. Returns NotImplemented otherwise,
+    including bounds that leave no representable result (eager raises)."""
+    integral = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
+    if not is_strict_cuda_triton(x.device) or x.dtype not in integral:
+        return NotImplemented
+    if not all(v is None or type(v) is int for v in (lo, hi)):
+        return NotImplemented
+    limits, scalar_limits = torch.iinfo(x.dtype), torch.iinfo(torch.int64)
+    if any(
+        v is not None and not scalar_limits.min <= v <= scalar_limits.max
+        for v in (lo, hi)
+    ):
+        return NotImplemented
+    if (lo is not None and lo > limits.max) or (hi is not None and hi < limits.min):
+        return NotImplemented
+    lower = None if lo is None else max(lo, limits.min)
+    upper = None if hi is None else min(hi, limits.max)
+    return torch.clamp(
+        x,
+        *(
+            None
+            if v is None
+            else torch.scalar_tensor(v, dtype=x.dtype, device=x.device)
+            for v in (lower, upper)
+        ),
+    )
+
+
 @register_decomposition(aten.hardtanh.default)
 def hardtanh(
     a: torch.Tensor,
@@ -598,28 +630,14 @@ def hardtanh(
     max_val: torch.types.Number = 1,
 ) -> torch.Tensor:
     if (
-        is_strict_cuda_triton(a.device)
-        and a.dtype in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
+        not a.dtype.is_floating_point
         and isinstance(min_val, (int, float))
         and isinstance(max_val, (int, float))
     ):
         # Native hardtanh truncates scalar bounds before integral clamp.
-        lo, hi = int(min_val), int(max_val)
-        scalar_limits = torch.iinfo(torch.int64)
-        limits = torch.iinfo(a.dtype)
-        if (
-            scalar_limits.min <= lo <= scalar_limits.max
-            and scalar_limits.min <= hi <= scalar_limits.max
-            and lo <= limits.max
-            and hi >= limits.min
-        ):
-            lower = torch.scalar_tensor(
-                max(lo, limits.min), dtype=a.dtype, device=a.device
-            )
-            upper = torch.scalar_tensor(
-                min(hi, limits.max), dtype=a.dtype, device=a.device
-            )
-            return torch.clamp(a, lower, upper)
+        result = _strict_integral_clamp(a, int(min_val), int(max_val))
+        if result is not NotImplemented:
+            return result
     return cast(torch.Tensor, decomp_hardtanh(a, min_val=min_val, max_val=max_val))
 
 
@@ -682,8 +700,27 @@ def _clamp_opmath(
     return x
 
 
+def _clamp_fallback(
+    x: torch.Tensor,
+    min: torch.types.Number | torch.Tensor | None = None,
+    max: torch.types.Number | torch.Tensor | None = None,
+) -> torch.Tensor:
+    result = _strict_integral_clamp(x, min, max)  # type: ignore[arg-type]
+    return _clamp_opmath(x, min, max) if result is NotImplemented else result
+
+
+@register_decomposition(aten.clamp_min.default)
+def clamp_min(x: torch.Tensor, min: torch.types.Number) -> torch.Tensor:
+    return _strict_integral_clamp(x, min, None)  # type: ignore[arg-type,return-value]
+
+
+@register_decomposition(aten.clamp_max.default)
+def clamp_max(x: torch.Tensor, max: torch.types.Number) -> torch.Tensor:
+    return _strict_integral_clamp(x, None, max)  # type: ignore[arg-type,return-value]
+
+
 @register_decomposition([aten.clamp])
-@_strict_pw_cast(_clamp_opmath)
+@_strict_pw_cast(_clamp_fallback)
 def clamp(
     x: torch.Tensor,
     min: torch.types.Number | torch.Tensor | None = None,
