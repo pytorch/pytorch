@@ -31,7 +31,6 @@ class _DisabledGraph:
 
 class _CacheEntry:
     def check_fn(self, *args: object, **kwargs: object) -> bool: ...
-    def update_diff_guard_root_manager(self) -> None: ...
     code: types.CodeType
     compile_id: CompileId
     # If we run into circular issues, just use object
@@ -41,11 +40,6 @@ class _CacheEntry:
 
 class _PrecompileEntry:
     guard_manager: GuardManagerWrapper
-
-class _ExtraState:
-    def invalidate(
-        self, cache_entry: _CacheEntry, guard_manager: GuardManagerWrapper
-    ) -> None: ...
 
 class _FrameAction(enum.IntEnum):
     DEFAULT = 0
@@ -82,6 +76,10 @@ def _get_cache_entries_for_region(
 ) -> list[_CacheEntry]: ...
 def _get_total_cache_entry_count(code: types.CodeType) -> int: ...
 def _set_lru_cache(enabled: bool) -> bool: ...
+def _invalidate_cache_entry(
+    guard_manager: GuardManagerWrapper, deleted_guard_manager: GuardManagerWrapper
+) -> bool: ...
+def _update_diff_guard_root_manager(guard_manager: GuardManagerWrapper) -> None: ...
 def _get_frame_value_stack_with_depth(
     frame: types.FrameType, depth: int
 ) -> list[object]: ...
