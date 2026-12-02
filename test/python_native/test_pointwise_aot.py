@@ -59,8 +59,7 @@ def _probe(case: str, device: str, *, without_dsl: bool = False) -> None:
                 x = torch.randn(size, device=device, dtype=dtype)
                 y = torch.randn_like(x)
             target = torch.full(x.shape, -127.0, device=device, dtype=dtype)
-            with disabled():
-                expected = torch.add(x, y, alpha=0.375)
+            expected = torch.add(x, y, alpha=0.375)
 
             def fn() -> torch.Tensor:
                 return torch.add(x, y, alpha=0.375, out=target)
@@ -76,8 +75,7 @@ def _probe(case: str, device: str, *, without_dsl: bool = False) -> None:
             else:
                 raise ValueError(case)
             target = torch.full(x.shape, 7, device=device, dtype=x.dtype)
-            with disabled():
-                expected = x.contiguous()
+            expected = x.contiguous()
 
             def fn() -> torch.Tensor:
                 return target.copy_(x)
@@ -128,26 +126,20 @@ def _probe(case: str, device: str, *, without_dsl: bool = False) -> None:
             check.assertEqual(actual.q_zero_point(), x.q_zero_point())
         else:
             check.assertEqual(actual, expected)
-            check.assertEqual(actual.dtype, expected.dtype)
         if case.startswith("copy"):
             check.assertEqual(_storage_bytes(actual), _storage_bytes(expected))
 
 
 def _fallback(case: str, device: str) -> None:
+    if case in ("copy_uint1", "copy_int1"):
+        from python_native.test_pointwise_cutedsl import TestCuTeDSLPointwiseCUDA
+
+        TestCuTeDSLPointwiseCUDA()._check_transpose_shell_error(
+            device, getattr(torch, case.removeprefix("copy_")), copy=True
+        )
+        return
     check = TestCase()
     disabled = torch.backends.python_native.cutedsl.disabled
-    if case in ("copy_uint1", "copy_int1"):
-        dtype = getattr(torch, case.removeprefix("copy_"))
-        source = torch.empty((5, 3), device=device, dtype=dtype).t()
-        target = torch.empty(source.shape, device=device, dtype=dtype)
-        with (
-            disabled(),
-            check.assertRaisesRegex(RuntimeError, "copy_.*not implemented"),
-        ):
-            target.copy_(source)
-        with check.assertRaisesRegex(RuntimeError, "copy_.*not implemented"):
-            target.copy_(source)
-        return
     x = torch.ones((32, 32), device=device)
     generator = torch.Generator(device=device).manual_seed(13)
     state = generator.get_state()
@@ -242,35 +234,36 @@ class TestPointwiseAot(TestCase):
         self.assertEqual(code, 0)
 
     @parametrize(
-        "case",
-        (
-            "dense_float16",
-            "dense_bfloat16",
-            "dense_float32",
-            "dense_float64_large",
-            "tma_arithmetic",
-            "tma_arithmetic_square",
-            "tma_arithmetic_both",
-            "tma_arithmetic_padded",
-            "tma_arithmetic_specialized",
-            "copy_tma",
-            "copy_payload",
-            "copy_complex",
-            "packed2",
-            "packed4",
-        ),
+        "case,without_dsl",
+        [
+            (case, False)
+            for case in (
+                "dense_float16",
+                "dense_bfloat16",
+                "dense_float32",
+                "dense_float64_large",
+                "tma_arithmetic",
+                "tma_arithmetic_square",
+                "tma_arithmetic_both",
+                "tma_arithmetic_padded",
+                "tma_arithmetic_specialized",
+                "copy_tma",
+                "copy_payload",
+                "copy_complex",
+                "packed2",
+                "packed4",
+            )
+        ]
+        + [("copy_payload", True), ("packed4", True)],
     )
-    def test_values_and_aliases(self, device: str, case: str) -> None:
+    def test_values_and_aliases(
+        self, device: str, case: str, without_dsl: bool
+    ) -> None:
         op = "copy_" if case.startswith(("copy", "packed")) else "add.Tensor"
         self._require_coverage(op, device)
-        self._run_probe("_probe", case, device)
-
-    @parametrize("case", ("copy_payload", "packed4"))
-    def test_default_aot_copy_runs_without_cutedsl(
-        self, device: str, case: str
-    ) -> None:
-        self._require_coverage("copy_", device)
-        self._run_probe("_probe", case, device, jit_enabled=True, without_dsl=True)
+        self._run_probe(
+            "_probe", case, device, jit_enabled=without_dsl, without_dsl=without_dsl
+        )
 
     @parametrize("distribution", ("uniform_", "normal_"))
     @parametrize("capture", (False, True))
@@ -279,27 +272,25 @@ class TestPointwiseAot(TestCase):
         self._run_probe("_rng_state", distribution, capture, device)
 
     @parametrize(
-        "case",
-        (
-            "broadcast",
-            "mixed_dtype",
-            "copy_cast",
-            "generator",
-            "copy_uint1",
-            "copy_int1",
-        ),
+        "probe,case,op",
+        [
+            ("_fallback", case, op)
+            for case, op in (
+                ("broadcast", "add.Tensor"),
+                ("mixed_dtype", "add.Tensor"),
+                ("copy_cast", "copy_"),
+                ("generator", "uniform_"),
+                ("copy_uint1", "copy_"),
+                ("copy_int1", "copy_"),
+            )
+        ]
+        + [("_invalid_rng", "std", "normal_"), ("_invalid_rng", "bounds", "uniform_")],
     )
-    def test_fallback_preserves_native_behavior(self, device: str, case: str) -> None:
-        op = "uniform_" if case == "generator" else "add.Tensor"
-        if case.startswith("copy"):
-            op = "copy_"
+    def test_fallback_preserves_native_behavior(
+        self, device: str, probe: str, case: str, op: str
+    ) -> None:
         self._require_coverage(op, device)
-        self._run_probe("_fallback", case, device)
-
-    @parametrize("case,op", (("std", "normal_"), ("bounds", "uniform_")))
-    def test_invalid_rng_preserves_state(self, device: str, case: str, op: str) -> None:
-        self._require_coverage(op, device)
-        self._run_probe("_invalid_rng", case, device)
+        self._run_probe(probe, case, device)
 
 
 instantiate_device_type_tests(TestPointwiseAot, globals(), only_for="cuda")

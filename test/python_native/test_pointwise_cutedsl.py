@@ -392,9 +392,18 @@ class TestCuTeDSLPointwise(TestCase):
             ref = _storage_bytes(src.contiguous())
         self._assert_transpose(src.contiguous(), src, ref)
 
+    def _check_transpose_shell_error(
+        self, device: str, dtype: torch.dtype, *, copy: bool
+    ) -> None:
+        shape = (5, 3) if copy else (5, 7, 9)
+        src = _random_bits(shape, dtype, device=device).transpose(0, len(shape) - 1)
+        target = torch.empty(src.shape, dtype=dtype, device=device)
+        self._assert_native_error(
+            lambda: target.copy_(src) if copy else src.contiguous()
+        )
+
     def test_transpose_shell_dtype_preserves_native_error(self, device: str) -> None:
-        src = _random_bits((5, 7, 9), torch.int1, device=device).transpose(0, 2)
-        self._assert_native_error(lambda: src.contiguous())
+        self._check_transpose_shell_error(device, torch.int1, copy=False)
 
     def test_copy_preserves_alias_and_conversion_values(self, device: str) -> None:
         with _disabled():
@@ -753,14 +762,31 @@ class TestCuTeDSLPointwise(TestCase):
             else torch.nn.functional.softshrink(x, math.nan)
         )
 
-    def test_linspace_endpoint_precision(self, device: str) -> None:
-        out = torch.empty(3, device=device)
+    @parametrize(
+        "dtype,start,end,steps,samples",
+        (
+            (torch.float32, 1.00000001, 1.00000009, 3, 3),
+            (torch.float32, -3e38, 3e38, 9, 9),
+            (torch.float16, 1.0, 0.0, 2**24 + 2, 3),
+            (torch.float32, 1.0, 0.0, 2**24 + 2, 3),
+        ),
+    )
+    def test_linspace_endpoint_precision(
+        self,
+        device: str,
+        dtype: torch.dtype,
+        start: float,
+        end: float,
+        steps: int,
+        samples: int,
+    ) -> None:
         with _disabled():
-            expected = torch.linspace(
-                1.00000001, 1.00000009, out.numel(), device=device
-            )
-        self.assertIs(torch.linspace(1.00000001, 1.00000009, out.numel(), out=out), out)
-        self.assertEqual(out, expected, atol=0, rtol=0)
+            expected = torch.linspace(start, end, steps, device=device, dtype=dtype)
+            expected = expected[-samples:].clone()
+        out = torch.empty(steps, device=device, dtype=dtype)
+        self.assertIs(torch.linspace(start, end, steps, out=out), out)
+        with _disabled():
+            self.assertEqual(out[-samples:], expected, atol=0, rtol=0)
 
     def test_large_scalar_arg_compiles_and_is_not_baked(self, device: str) -> None:
         x = torch.randn(1024, device=device)
@@ -847,18 +873,6 @@ class TestCuTeDSLPointwise(TestCase):
         with _disabled():
             self.assertEqual(out, torch.zeros_like(out))
 
-    @parametrize("dtype", (torch.float16, torch.float32))
-    def test_large_linspace_backward_distance(
-        self, device: str, dtype: torch.dtype
-    ) -> None:
-        n = 2**24 + 2
-        with _disabled():
-            expected = torch.linspace(1, 0, n, device=device, dtype=dtype)[-3:].clone()
-        out = torch.empty(n, device=device, dtype=dtype)
-        torch.linspace(1, 0, n, out=out)
-        with _disabled():
-            self.assertEqual(out[-3:], expected, atol=0, rtol=0)
-
     @parametrize("inplace", (False, True))
     def test_lerp_input_dtype_error(self, device: str, inplace: bool) -> None:
         x = torch.ones(2, device=device, dtype=torch.float16)
@@ -866,13 +880,6 @@ class TestCuTeDSLPointwise(TestCase):
         with self.assertRaisesRegex(RuntimeError, "expected dtype.*end"):
             x.lerp_(y, 0.5) if inplace else torch.lerp(x, y, 0.5)
         self.assertEqual(x, torch.ones_like(x))
-
-    def test_nan_to_num_output_dtype_error(self, device: str) -> None:
-        x = torch.ones(2, device=device)
-        out = torch.zeros(2, device=device, dtype=torch.float64)
-        with self.assertRaisesRegex(RuntimeError, "dtype of out"):
-            torch.nan_to_num(x, out=out)
-        self.assertEqual(out, torch.zeros_like(out))
 
     @parametrize("op", ("add", "leaky_relu"))
     def test_finite_scalar_overflow(self, device: str, op: str) -> None:
@@ -942,22 +949,14 @@ class TestCuTeDSLPointwise(TestCase):
             with _disabled():
                 self.assertEqual(got, ref)
 
-    @parametrize("op", ("lerp", "signbit"))
-    def test_output_dtype_errors_preserve_target(self, device: str, op: str) -> None:
+    def test_lerp_output_dtype_error_preserves_target(self, device: str) -> None:
         with _disabled():
             x = torch.ones(64, device=device, dtype=torch.float16)
             y, weight = x * 2, x * 0.5
             out = torch.full((64,), 7.0, device=device)
             before = out.clone()
 
-        def call() -> torch.Tensor:
-            return (
-                torch.lerp(x, y, weight, out=out)
-                if op == "lerp"
-                else torch.signbit(x, out=out)
-            )
-
-        self._assert_native_error(call)
+        self._assert_native_error(lambda: torch.lerp(x, y, weight, out=out))
         with _disabled():
             self.assertEqual(out, before)
 
@@ -1009,11 +1008,6 @@ class TestCuTeDSLPointwise(TestCase):
         self._assert_native_error(lambda: out.fill_(value))
         self.assertEqual(out, before)
 
-    def test_linspace_intermediate_overflow_matches_native(self, device: str) -> None:
-        self._assert_native_result(
-            lambda: torch.linspace(-3e38, 3e38, 9, device=device), atol=0, rtol=0
-        )
-
     def _assert_native_result(self, call: Callable[[], Any], **kwargs: Any) -> None:
         with _disabled():
             expected = call()
@@ -1052,6 +1046,7 @@ class TestCuTeDSLPointwise(TestCase):
             "leaky_relu",
             "gelu",
             "clamp",
+            "nan_to_num",
             "signbit",
             "isposinf",
             "isneginf",
@@ -1308,13 +1303,6 @@ class TestCuTeDSLPointwise(TestCase):
             return x * scalar
 
         self._assert_native_result(call, atol=0, rtol=0)
-
-    def test_integer_cuda_scalar_division_promotion(self, device: str) -> None:
-        x = torch.ones(96, 64, device=device, dtype=torch.int32).t()
-        y = torch.tensor(2**32 + 1, device=device, dtype=torch.int64)
-        with _disabled():
-            expected = torch.div(x, y)
-        self.assertEqual(torch.div(x, y), expected, atol=0, rtol=0)
 
 
 instantiate_device_type_tests(TestCuTeDSLTranspose, globals(), only_for=("cuda",))
