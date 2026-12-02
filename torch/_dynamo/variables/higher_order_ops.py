@@ -2453,6 +2453,23 @@ class CustomFunctionHigherOrderOperatorVariable(TorchHigherOrderOperatorVariable
         ).call_function(tx, args, kwargs)
 
 
+def _wrap_autocast_regions(body_gmod: GraphModule) -> GraphModule:
+    from torch._export.passes.replace_autocast_with_hop_pass import (
+        replace_autocast_with_hop_pass,
+    )
+
+    # The export pass reads val; Dynamo records example_value instead.
+    for module in body_gmod.modules():
+        if isinstance(module, GraphModule):
+            for node in module.graph.nodes:
+                if "example_value" in node.meta:
+                    node.meta.setdefault("val", node.meta["example_value"])
+    # Autocast HOPs unwind state if forward or recomputation raises.
+    safe_gmod, _ = replace_autocast_with_hop_pass(body_gmod, None)
+    safe_gmod.meta.update(body_gmod.meta)
+    return safe_gmod
+
+
 class CondHigherOrderVariable(TorchHigherOrderOperatorVariable):
     _HOP_NAME = "torch.cond"
     _ALLOW_FALLBACK_TO_EAGER = False
@@ -2654,11 +2671,11 @@ class CondHigherOrderVariable(TorchHigherOrderOperatorVariable):
 
         true_name = tx.output.install_subgraph(
             "cond_true",
-            torch.fx.GraphModule(true_nn_modules, true_graph),
+            _wrap_autocast_regions(torch.fx.GraphModule(true_nn_modules, true_graph)),
         )
         false_name = tx.output.install_subgraph(
             "cond_false",
-            torch.fx.GraphModule(false_nn_modules, false_graph),
+            _wrap_autocast_regions(torch.fx.GraphModule(false_nn_modules, false_graph)),
         )
 
         true_node = make_attr(tx, true_name)
@@ -4598,6 +4615,19 @@ class CheckpointHigherOrderVariable(WrapHigherOrderVariable):
             torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint
         )
 
+    def install_subgraph_in_output_graph(
+        self,
+        tx: "InstructionTranslatorBase",
+        fn_vt: VariableTracker,
+        fn_args_vt: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+        body_gmod: GraphModule,
+        attr_name: str = "wrap_body",
+    ) -> str:
+        return super().install_subgraph_in_output_graph(
+            tx, fn_vt, fn_args_vt, kwargs, _wrap_autocast_regions(body_gmod), attr_name
+        )
+
     def _call_function(
         self,
         tx: "InstructionTranslatorBase",
@@ -4649,8 +4679,8 @@ class CheckpointHigherOrderVariable(WrapHigherOrderVariable):
             _,
             example_value,
             _body_r,
-            checkpointed_gmod,
             _,
+            body_name,
             body_graph_output_vts,
             _,
         ) = self.create_wrapped_node(
@@ -4661,7 +4691,7 @@ class CheckpointHigherOrderVariable(WrapHigherOrderVariable):
             "torch.utils.checkpoint.checkpoint",
         )
         if context_fn is not None:
-            checkpointed_gmod.meta["_checkpoint_context_fn"] = context_fn
+            tx.output.nn_modules[body_name].meta["_checkpoint_context_fn"] = context_fn
 
         _, checkpoint_kwargs = proxy_args_kwargs([], checkpoint_kwargs)
 

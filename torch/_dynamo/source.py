@@ -1383,6 +1383,27 @@ class ShapeEnvSource(Source):
 
 
 @dataclass_with_cached_hash(frozen=True)
+class AutocastDtypeSource(Source):
+    device_type: str
+
+    @functools.cached_property
+    def _name_template(self) -> str:
+        device = _esc_str(self.device_type, apply_repr=True)
+        return f"__import__('torch').get_autocast_dtype({device})"
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.add_push_null(
+            lambda: codegen(AttrSource(ImportSource("torch"), "get_autocast_dtype"))
+        )
+        codegen.append_output(codegen.create_load_const(self.device_type))
+        codegen.extend_output(create_call_function(1, False))
+
+    @property
+    def guard_source(self) -> GuardSource:
+        return GuardSource.GLOBAL
+
+
+@dataclass_with_cached_hash(frozen=True)
 class CurrentStreamSource(Source):
     device: device_type
     # Distinguishes separate queries of one device; guards and

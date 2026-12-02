@@ -2651,6 +2651,11 @@ def generic_getattr(
     # Side effects: check for pending attribute mutations.
     if tx.output.side_effects.has_pending_mutation_of_attr(obj, name):
         if not isinstance(obj, variables.UserDefinedObjectVariable):
+            from .ctx_manager import AutocastModeVariable
+
+            if isinstance(obj, AutocastModeVariable) and obj.source is not None:
+                source = AttrSource(obj.source, name)
+                tx.output.current_tracer.traced_sources.add(source)
             is_module = isinstance(obj, variables.PythonModuleVariable)
             value = tx.output.side_effects.load_attr(obj, name, deleted_ok=is_module)
             if isinstance(value, variables.DeletedVariable):
@@ -2939,6 +2944,13 @@ def object_generic_setattr_str(
                     raise_missing_attr()
             elif not obj.get_dict_vt(tx).contains(name):
                 raise_missing_attr()
+
+        from .ctx_manager import AutocastModeVariable
+
+        if isinstance(obj, AutocastModeVariable):
+            obj.check_saved_state_mutation(
+                tx, name, variables.DeletedVariable() if value is None else value
+            )
 
         se.store_attr(
             obj,
