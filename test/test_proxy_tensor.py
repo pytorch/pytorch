@@ -10,6 +10,7 @@ from torch.testing._internal.common_utils import (
 )
 import torch
 import torch._dynamo
+from torch._dynamo.test_case import _restore_autocast_state, _snapshot_autocast_state
 import unittest
 import warnings
 import operator
@@ -241,6 +242,123 @@ def forward(self, x_1):
         self.assertEqual(inner[0](torch.randn(2, 2)).dtype, torch.bfloat16)
         autocast_fns = (torch.amp._enter_autocast, torch.amp._exit_autocast)
         self.assertFalse(any(n.target in autocast_fns for n in outer.graph.nodes))
+
+    def test_pre_dispatch_autocast_restored_after_error(self):
+        # Strict export traces _enter_autocast from a Dynamo graph, which has no
+        # finally block to exit it when the traced code raises.
+        def raise_in_open_autocast():
+            # A disabled CUDA autocast still sets the CUDA dtype, also without a GPU.
+            torch.amp.autocast_mode._enter_autocast("cuda", torch.float16, False, None)
+            torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
+            raise RuntimeError("error inside autocast")
+
+        def alone(x):
+            raise_in_open_autocast()
+
+        def inside_with(x):
+            # A dtype other than the start one, so that a cleanup that restores
+            # the state saved when the inner autocast was entered fails.
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                raise_in_open_autocast()
+
+        def two_open(x):
+            torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
+            raise_in_open_autocast()
+
+        def exit_out_of_order(x):
+            outer = torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
+            torch.amp.autocast_mode._enter_autocast("cpu", torch.float16, True, None)
+            torch.amp.autocast_mode._exit_autocast(outer)
+
+        def exit_inside_with(x):
+            ctx = torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
+            with torch.autocast("cpu", enabled=False):
+                torch.amp.autocast_mode._exit_autocast(ctx)
+            return x
+
+        def exited_twice(x):
+            ctx = torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
+            ctx.__exit__(None, None, None)
+            ctx.__exit__(None, None, None)
+
+        def caught(x):
+            # Tracing then ends normally with the autocasts still open.
+            try:
+                raise_in_open_autocast()
+            except RuntimeError:
+                pass
+            return x
+
+        # A leaked state would become the starting state of later tests.
+        self.addCleanup(_restore_autocast_state, _snapshot_autocast_state())
+
+        # Start from dtypes other than the defaults, with autocast on and off, so
+        # that a cleanup that resets the enabled flag or a dtype fails.
+        for enabled in (True, False):
+            with (
+                torch.autocast("cpu", dtype=torch.float16, enabled=enabled),
+                torch.autocast("cuda", dtype=torch.bfloat16, enabled=False),
+            ):
+                # Set directly, since torch.autocast keeps CUDA off without a GPU.
+                torch.set_autocast_enabled("cuda", enabled)
+                start = _snapshot_autocast_state()
+                for f, error, message in (
+                    (alone, RuntimeError, "error inside autocast"),
+                    (inside_with, RuntimeError, "error inside autocast"),
+                    (two_open, RuntimeError, "error inside autocast"),
+                    (exit_out_of_order, RuntimeError, "latest open autocast"),
+                    (exit_inside_with, RuntimeError, "latest open autocast"),
+                    (exited_twice, RuntimeError, "latest open autocast"),
+                    (caught, None, None),
+                ):
+                    with self.subTest(f.__name__, enabled=enabled):
+                        trace = make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)
+                        if error is None:
+                            trace(torch.randn(2))
+                        else:
+                            with self.assertRaisesRegex(error, message):
+                                trace(torch.randn(2))
+                        self.assertEqual(_snapshot_autocast_state(), start)
+
+    @unittest.skipIf(not torch._dynamo.is_dynamo_supported(), "Cond requires dynamo")
+    def test_pre_dispatch_autocast_across_cond(self):
+        def f(x, w):
+            ctx = torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
+            y = torch.cond(x.sum() > 0, lambda x: x.mm(x), lambda x: x.mm(x).neg(), (x,))
+            out = torch.mm(y.float(), w)
+            torch.amp.autocast_mode._exit_autocast(ctx)
+            return out
+
+        before = _snapshot_autocast_state()
+        self.addCleanup(_restore_autocast_state, before)
+        gm = make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)(
+            torch.randn(2, 2), torch.randn(2, 2)
+        )
+        self.assertEqual(_snapshot_autocast_state(), before)
+        for graph in (gm.true_graph_0.graph, gm.false_graph_0.graph, gm.graph):
+            (mm,) = graph.find_nodes(op="call_function", target=torch.ops.aten.mm.default)
+            self.assertEqual(mm.meta["val"].dtype, torch.bfloat16)
+
+    def test_pre_dispatch_autocast_exit_entered_directly(self):
+        # An autocast entered with __enter__ instead of _enter_autocast can
+        # still be passed to _exit_autocast.
+        def f(x):
+            ctx = torch.autocast("cpu", dtype=torch.bfloat16)
+            ctx.__enter__()
+            y = x.mm(x)
+            torch.amp.autocast_mode._exit_autocast(ctx)
+            return y, x.mm(x)
+
+        before = _snapshot_autocast_state()
+        self.addCleanup(_restore_autocast_state, before)
+        gm = make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)(torch.randn(2, 2))
+        self.assertEqual(_snapshot_autocast_state(), before)
+        mms = gm.graph.find_nodes(op="call_function", target=torch.ops.aten.mm.default)
+        self.assertEqual([mm.meta["val"].dtype for mm in mms], [torch.bfloat16, torch.float32])
+        (enter,) = gm.graph.find_nodes(op="call_function", target=torch.amp._enter_autocast)
+        (exit_,) = gm.graph.find_nodes(op="call_function", target=torch.amp._exit_autocast)
+        self.assertEqual(enter.args, ("cpu", torch.bfloat16, True, False))
+        self.assertEqual(exit_.args, (enter,))
 
     def test_make_fx_simple(self):
         def f(x):
@@ -896,6 +1014,48 @@ class TestRealProxyTensor(TestCase):
             "torch_fn" not in n.meta for n in gm_without.graph.nodes if n.op == "call_function"
         )
         self.assertTrue(torch_fn_absent, "torch_fn metadata should be absent when mode is disabled")
+
+    def test_pre_dispatch_autocast_replay_keeps_cast_cache_off(self):
+        # A weight cast cached while tracing would become a constant of a later
+        # trace inside the same outer autocast. The node must also keep the
+        # omitted dtype and the cache flag, which apply when the graph runs.
+        for cache_enabled in (True, False):
+
+            def f(x, w):
+                ctx = torch.amp.autocast_mode._enter_autocast("cpu", None, True, cache_enabled)
+                y = torch.mm(x, w)
+                torch.amp.autocast_mode._exit_autocast(ctx)
+                return y
+
+            x = torch.randn(2, 4)
+            w = nn.Parameter(torch.randn(4, 4))
+            other = nn.Parameter(torch.randn(4, 4))
+            with self.subTest(cache_enabled=cache_enabled):
+                with torch.autocast("cpu", dtype=torch.bfloat16, cache_enabled=True):
+                    pre = make_fx(f, pre_dispatch=True)(x, w)
+                    post = make_fx(pre)(x, w)
+                (enter,) = pre.graph.find_nodes(op="call_function", target=torch.amp.autocast_mode._enter_autocast)
+                self.assertEqual(enter.args, ("cpu", None, True, cache_enabled))
+                self.assertEqual(post(x, other), f(x, other))
+
+    def test_pre_dispatch_autocast_cache_cleared_after_error(self):
+        # When the cleanup leaves the last autocast, it must also drop the casts
+        # cached inside it, or a later autocast reuses a stale cast of a weight.
+        self.addCleanup(_restore_autocast_state, _snapshot_autocast_state())
+        w = nn.Parameter(torch.ones(2, 2))
+
+        def f(x):
+            torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
+            with torch.autocast("cpu", dtype=torch.bfloat16, cache_enabled=True):
+                torch.mm(x, w)
+            raise RuntimeError("error inside autocast")
+
+        with self.assertRaisesRegex(RuntimeError, "error inside autocast"):
+            make_fx(f, pre_dispatch=True)(torch.ones(2, 2))
+        with torch.no_grad():
+            w.zero_()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            self.assertEqual(torch.mm(torch.ones(2, 2), w).sum().item(), 0)
 
 class TestFakeProxyTensor(TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -2229,7 +2389,6 @@ fake_tensor_failures = set()
 
 symbolic_tensor_failures = {
     xfail('geqrf', ''),  # aten.geqrf.default - couldn't find symbolic meta function/decomposition
-    xfail('histogram', ''),  # Could not run 'aten::histogram.bin_ct' with arguments from the 'Meta' backend. This c...
     xfail('nn.functional.ctc_loss'),  # aten._ctc_loss.Tensor - couldn't find symbolic meta function/decomposition
 }
 symbolic_tensor_segfaults = {
@@ -2343,6 +2502,24 @@ class TestProxyTensorOpInfo(TestCase):
     @skipOps(make_fx_failures | fake_tensor_failures | symbolic_tensor_failures)
     def test_make_fx_symbolic_exhaustive(self, device, dtype, op):
         _test_make_fx_helper(self, device, dtype, op, "symbolic")
+
+    def test_histogram_dynamic_symbolic_shape(self, device):
+        def fn(value):
+            return torch.histogram(value, 4)
+
+        traced = make_fx(fn, tracing_mode="symbolic")(torch.randn(5, device=device))
+        for size in (3, 11):
+            value = torch.randn(size, device=device)
+            self.assertEqual(traced(value), fn(value))
+
+    def test_histogram_symbolic_weight_shape_error(self, device):
+        def fn(value, weight):
+            return torch.histogram(value, 4, weight=weight)
+
+        with self.assertRaisesRegex(RuntimeError, "same shape as the input tensor"):
+            make_fx(fn, tracing_mode="symbolic")(
+                torch.randn(5, device=device), torch.randn(4, device=device)
+            )
 
     @ops([op for op in op_db + custom_op_db if op.get_inplace()], allowed_dtypes=(torch.float,))
     @skipOps(make_fx_failures | fake_tensor_failures | symbolic_tensor_failures | inplace_symbolic_tensor_failures)
