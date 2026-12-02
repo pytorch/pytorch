@@ -616,6 +616,16 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
             first.read(memory.to_mutable_view(), remote, async_op=True).wait()
         self.assertFalse(first._cuda_streams)
 
+    def test_stream_transfers_after_close_raise(self):
+        first, second, memory, remote = self.registered_pair()
+        view, mutable_view = memory.to_view(), memory.to_mutable_view()
+        first.close()
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            first.write_stream(view, remote, stream=MagicMock())
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            first.read_stream(mutable_view, remote, stream=MagicMock())
+        self.assertFalse(first._cuda_streams)
+
     def test_native_setup_runs_on_calling_thread(self):
         first, second = self.make_transport_pair()
         self.assertFalse(hasattr(first, "_work_queue"))
