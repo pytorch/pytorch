@@ -120,16 +120,17 @@ def _probe(case: str, device: str, *, without_dsl: bool = False) -> None:
         sys.meta_path.insert(0, NoCuTeRuntime())
     actual = fn()
     torch.cuda.synchronize()
-    check.assertIs(actual, target)
-    if case.startswith("packed"):
-        check.assertEqual(_quantized_storage_bytes(actual), expected)
-        check.assertEqual(actual.q_scale(), x.q_scale())
-        check.assertEqual(actual.q_zero_point(), x.q_zero_point())
-    else:
-        check.assertEqual(actual, expected)
-        check.assertEqual(actual.dtype, expected.dtype)
-    if case.startswith("copy"):
-        check.assertEqual(_storage_bytes(actual), _storage_bytes(expected))
+    with disabled():
+        check.assertIs(actual, target)
+        if case.startswith("packed"):
+            check.assertEqual(_quantized_storage_bytes(actual), expected)
+            check.assertEqual(actual.q_scale(), x.q_scale())
+            check.assertEqual(actual.q_zero_point(), x.q_zero_point())
+        else:
+            check.assertEqual(actual, expected)
+            check.assertEqual(actual.dtype, expected.dtype)
+        if case.startswith("copy"):
+            check.assertEqual(_storage_bytes(actual), _storage_bytes(expected))
 
 
 def _fallback(case: str, device: str) -> None:
