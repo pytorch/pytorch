@@ -2,9 +2,9 @@
 
 # Getting Started
 
-Before you read this section, make sure to read the {ref}`torch.compiler_overview`
+Before you read this section, make sure to read the {ref}`torch.compiler_overview`.
 
-let's start by looking at a simple `torch.compile` example that demonstrates
+Let's start by looking at a simple `torch.compile` example that demonstrates
 how to use `torch.compile` for inference. This example demonstrates the
 `torch.cos()` and `torch.sin()` features which are examples of pointwise
 operators as they operate element by element on a vector. This example might
