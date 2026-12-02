@@ -108,6 +108,7 @@ class RemoteBuffer(Protocol):
     descriptor class's ``deserialize()``. Decoders validate their schema and
     version without executing code or importing classes named by the payload.
     Descriptors grant memory access: exchange them only with authorized peers.
+    :class:`Storage` descriptors are local-only and must never be exchanged.
     """
 
     @property
@@ -158,14 +159,20 @@ class Memory(Protocol):
 class Storage(Protocol):
     """A file, object, or block range registered with a transport.
 
-    Its remote buffer addresses byte offsets in the storage. Backends must
-    accept a storage descriptor only if it carries the unguessable secret of a
-    live storage registration on the same transport. Descriptors are bearer
-    tokens: anyone who can submit one to the registering transport can use it,
-    so never send them to peers.
+    Its remote buffer addresses byte offsets in the storage. A storage
+    descriptor carries the unguessable secret of a live storage registration on
+    the transport that created it. Backends must use the secret to select the
+    local registration, take the target, memory type and bounds only from that
+    registration, and reject descriptors naming a storage memory type they
+    support without a live local secret. Storage descriptors report the local peer and are
+    exempt from the connected-peer check. Descriptors are bearer tokens: anyone
+    who can submit one to the registering transport can use it, so never send
+    them to peers.
     """
 
-    def to_remote_buffer(self, *, timeout: float | None = None) -> RemoteBuffer: ...
+    def to_remote_buffer(self, *, timeout: float | None = None) -> RemoteBuffer:
+        """Return a local-only descriptor addressing this storage."""
+        ...
 
 
 class Transport(ABC):
@@ -253,7 +260,7 @@ class Transport(ABC):
         Connecting to additional peers keeps existing connections; reconnecting
         with the same connection bytes is a no-op. There is no per-peer
         disconnect; ``close`` releases all peers. Transfers to descriptors naming
-        an unconnected peer raise ``ValueError``.
+        an unconnected peer raise ``ValueError``; storage descriptors are exempt.
 
         Peers are addressed by opaque connection bytes; ``connect_rank``
         exchanges them through a Store by rank.
@@ -456,8 +463,9 @@ class Transport(ABC):
         byte offset and ``read`` loads from it. Backends must reject
         notifications on storage transfers. Keep a file descriptor open until
         the storage is released with ``unregister_storage``. Backends raise
-        ``ValueError`` for unsupported memory types and ``NotImplementedError``
-        without storage support.
+        ``ValueError`` for memory types other than these and
+        ``NotImplementedError`` for types the backend or its configuration does
+        not support.
         """
         raise NotImplementedError("transport does not support storage")
 
@@ -468,9 +476,11 @@ class Transport(ABC):
 
         Wait for locally submitted transfers using this storage first,
         including stream transfers, which the transport does not track, and do
-        not replay CUDA graphs that captured them afterwards. The storage and
-        its descriptors become invalid. Repeating unregistration
-        on the same handle is a no-op while open.
+        not replay CUDA graphs that captured them afterwards; a stream or graph
+        transfer that runs after unregistration fails and terminates the
+        process. The storage and its descriptors become invalid. Repeating
+        unregistration on the same handle is a no-op while open. Backends
+        without storage support raise ``NotImplementedError``.
         """
         raise NotImplementedError("transport does not support storage")
 
@@ -501,7 +511,8 @@ class Transport(ABC):
         """Write a local view; return Work for async_op=True, otherwise zero.
 
         A ``notification`` is sent to the destination after the write succeeds;
-        the transfer completes once it has been sent.
+        the transfer completes once it has been sent. Storage transfers reject
+        notifications.
         """
 
     @abstractmethod
@@ -517,7 +528,8 @@ class Transport(ABC):
         """Read into a local view; return Work for async_op=True, otherwise zero.
 
         A ``notification`` is sent to the source after the read succeeds; the
-        transfer completes once it has been sent.
+        transfer completes once it has been sent. Storage transfers reject
+        notifications.
         """
 
     def write_stream(
