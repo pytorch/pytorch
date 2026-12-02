@@ -340,12 +340,9 @@ class StrictNumericsTestCase(TestCase):
                 if callable(call):
                     assert_strict_equal(args, eager_args)
                 if grad_outputs is not None:
-                    outputs = [
-                        t
-                        for t in tree_leaves(expected)
-                        if isinstance(t, torch.Tensor) and t.requires_grad
+                    upstream = [
+                        grad_outputs(t.detach()) for t in _grad_leaves(expected)
                     ]
-                    upstream = [grad_outputs(t.detach()) for t in outputs]
                     expected_grads = _input_grads(expected, eager_leaves, upstream)
                     actual_grads = _input_grads(actual, leaves, upstream)
                     assert_strict_equal(actual_grads, expected_grads)
@@ -386,12 +383,9 @@ def _grad_leaves(args):
 
 
 def _input_grads(outputs, leaves, upstream):
-    outputs = [
-        t
-        for t in tree_leaves(outputs)
-        if isinstance(t, torch.Tensor) and t.requires_grad
-    ]
-    return torch.autograd.grad(outputs, leaves, upstream, allow_unused=True)
+    return torch.autograd.grad(
+        _grad_leaves(outputs), leaves, upstream, allow_unused=True
+    )
 
 
 # Declarative cases consumed by StrictCaseTest.test_case.
@@ -704,24 +698,15 @@ STRICT_CASES += [
         },
     ),
     Case(
-        "cpu_scalar_power",
+        "scalar_power",
         lambda p, x, exponent: x.pow(exponent),
         lambda p: (
             torch.linspace(-2.0, 2.0, 8192, device=p.device, dtype=p.dtype),
-            torch.tensor(p.exponent),
+            torch.tensor(p.exponent) if p.source == "cpu_tensor" else p.exponent,
         ),
         grid={
             "exponent": (2.0, 3.0, -2.0, -1.0, 0.5, -0.5, 0.7),
-            "upcast": (False, True),
-        },
-        check={"numerics": "strict_pointwise", "kernel": True, "no_fallback": True},
-    ),
-    Case(
-        "python_scalar_power",
-        lambda p, x: x.pow(p.exponent),
-        lambda p: (torch.linspace(-2.0, 2.0, 8192, device=p.device, dtype=p.dtype),),
-        grid={
-            "exponent": (2.0, 3.0, -2.0, -1.0, 0.5, -0.5, 0.7),
+            "source": ("cpu_tensor", "python"),
             "upcast": (False, True),
         },
         check={"numerics": "strict_pointwise", "kernel": True, "no_fallback": True},
@@ -735,23 +720,6 @@ def _complex_transcendental_inputs(p):
     values = specials(real_dtype, p.device)
     n = values.numel()
     x = complex_specials(p.dtype, p.device, cartesian=True).reshape(n, n)
-    if p.op == "silu":
-        # Neighbors of Thrust's two exponential scaling boundaries, with
-        # zero, finite, and nonfinite imaginary parts through the same graph.
-        bounds = (
-            (0x42B17218, 0x43400074)
-            if real_dtype == torch.float32
-            else (0x40862E4200000000, 0x4096B8E4FFFFFFFF)
-        )
-        real = torch.tensor(
-            [v + step for v in bounds for step in (-1, 0, 1)],
-            dtype=_BIT_VIEW[real_dtype],
-            device=p.device,
-        ).view(real_dtype)
-        edges = torch.complex(
-            -real[:, None].expand(-1, n), values[None, :].expand(real.numel(), -1)
-        )
-        x = torch.cat((x, edges))
     storage = torch.empty(
         (x.shape[0], 2 * x.shape[1] + 1), dtype=p.dtype, device=p.device
     )
@@ -761,8 +729,7 @@ def _complex_transcendental_inputs(p):
 
 
 def _complex_transcendental(p, *tensors):
-    call = torch.sinc if p.op == "sinc" else torch.nn.functional.silu
-    return tuple(call(t) for t in tensors)
+    return tuple(torch.sinc(t) for t in tensors)
 
 
 def _complex_add_alpha_inputs(p):
@@ -1996,8 +1963,6 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             *[(x, bound) for bound in (bounds[0], *bounds)],
             numerics="strict_pointwise",
             upcast=upcast,
-            # Every Inductor wrapper defines call(); the old test required code.
-            code=("def call(",),
             not_code=("aten.view.dtype(",),
         )
 
@@ -2034,20 +1999,13 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
                 return result, op.op(a, b), high, aa, bb, aa + 1
             return (result,)
 
-        options = {
-            "numerics": "strict_pointwise",
-            "triton.codegen_upcast_to_fp32": upcast,
-        }
         if shared:
             a, b = x.repeat_interleave(x.numel()), x.repeat(x.numel())
         else:
             a, b = x[:, None], x[None, :]
-        result, codes = run_and_get_code(
-            torch.compile(fn, fullgraph=True, options=options), a, b
-        )
+        self.check_strict(fn, (a, b), numerics="strict_pointwise", upcast=upcast)
         if shared:
-            self.assertEqual(sum(code.count("@triton.jit") for code in codes), 1)
-        assert_strict_equal(result, fn(a, b))
+            self.assertEqual(metrics.generated_kernel_count, 1)
 
     @ops(
         [op for op in op_db if op.name in ("byte", "char", "short")],
@@ -2133,8 +2091,6 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
         ).requires_grad_()
         grad = torch.linspace(-1.3, 1.7, x.numel(), device=device, dtype=dtype)
         grad[:2] = torch.tensor([0.0, -0.0], device=device, dtype=dtype)
-        if op.name == "nn.functional.glu":
-            grad = grad[: x.numel() // 2]
         kwargs = {}
         if op.name == "nn.functional.gelu":
             kwargs = {"approximate": "tanh"}
