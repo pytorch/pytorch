@@ -2732,8 +2732,9 @@ test_torchtitan() {
 
   # torchtitan loads checkpoints from a RUNNER_TEMP path but saves them to
   # OUTPUT_DIR, which defaults relative to cwd. Point both at the same directory.
+  # ROCm jobs inherit the host RUNNER_TEMP but don't mount it into the container.
   export NGPU=8
-  if [[ -n "${RUNNER_TEMP:-}" ]]; then
+  if [[ -n "${RUNNER_TEMP:-}" && -w "${RUNNER_TEMP}" ]]; then
     export OUTPUT_DIR="${RUNNER_TEMP}/artifacts-to-be-uploaded"
   fi
 
