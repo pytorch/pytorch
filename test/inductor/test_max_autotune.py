@@ -862,12 +862,56 @@ class TestMaxAutotune(TestCase):
                 torch.compile(lambda x, y: torch.bmm(x, y)), a, b
             )
 
-        # The rank-3 descriptor and the persistent loop are what these templates add;
-        # a plain pointer fallback would still be numerically correct.
+        # Per-batch descriptor loads, the tile loop, and the rank-3 descriptor
+        # store; a pointer store would still be numerically correct.
         FileCheck().check("triton_tem_fused_bmm").check(
             "tl.make_tensor_descriptor"
-        ).check("tl.load_tensor_descriptor").run(code[0])
+        ).check("for tile_id in tl.range(").check("tl.load_tensor_descriptor").check(
+            "tma_descriptor0.store(["
+        ).run(code[0])
+        FileCheck().check_not("tl.store(out_ptr").run(code[0])
         torch.testing.assert_close(c_actual, torch.bmm(a, b), atol=1e-2, rtol=1e-2)
+
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    @parametrize("template", ("bmm_xpu_persistent", "bmm_xpu_non_persistent"))
+    @parametrize("inp_shape", ("full", "row", "matrix"))
+    def test_max_autotune_xpu_baddbmm_templates(self, template: str, inp_shape: str):
+        from torch.xpu._utils import XPUArch
+
+        B, M, N, K = 8, 128, 256, 128
+        a = torch.randn((B, M, K), dtype=torch.bfloat16, device=GPU_TYPE)
+        b = torch.randn((B, K, N), dtype=torch.bfloat16, device=GPU_TYPE)
+        # inp broadcasts to [B, M, N] from each of these.
+        inp = torch.randn(
+            {"full": (B, M, N), "row": (N,), "matrix": (M, N)}[inp_shape],
+            dtype=torch.bfloat16,
+            device=GPU_TYPE,
+        )
+
+        def baddbmm(z, x, y):
+            return torch.baddbmm(z, x, y, beta=0.5, alpha=2.0)
+
+        with (
+            fresh_cache(),
+            mock.patch(
+                "torch.xpu._utils.get_xpu_arch",
+                return_value=XPUArch.Xe2,
+            ),
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "triton.native_matmul": False,
+                    "test_configs.autotune_choice_name_regex": template,
+                }
+            ),
+        ):
+            c_actual, code = run_and_get_code(torch.compile(baddbmm), inp, a, b)
+
+        FileCheck().check("triton_tem_fused_baddbmm").check(
+            "tl.load_tensor_descriptor"
+        ).run(code[0])
+        torch.testing.assert_close(c_actual, baddbmm(inp, a, b), atol=5e-2, rtol=2e-2)
 
     @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")

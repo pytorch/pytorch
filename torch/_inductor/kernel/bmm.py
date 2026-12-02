@@ -559,6 +559,9 @@ def tuned_baddbmm(inp, mat1, mat2, *, alpha=1, beta=1, layout=None):
 
     if use_triton_template(layout, check_max_autotune=False):
         templates_to_use.append(bmm_template)
+        if use_triton_xpu_bmm_template(mat1, mat2, layout=layout):
+            templates_to_use.append(xpu_persistent_bmm_template)
+            templates_to_use.append(xpu_non_persistent_bmm_template)
         if beta == 0:
             # bmm_template reads inp, and autotuning benchmarks every baddbmm
             # choice on the same inputs, so ATen gets the zeros too.

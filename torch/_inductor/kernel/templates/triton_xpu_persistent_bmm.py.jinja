@@ -47,14 +47,17 @@
         pid_n = (batch_tile_id % width) // group_size
 
         # Rank-2 per batch: the batch offset lives in the base pointer, not a 3D descriptor.
+        # Clamped: a pipeliner-peeled prefetch for the next tile can run past the last
+        # batch, and the descriptor bound-checks offsets, not its base.
+        load_batch = tl.minimum(batch, BATCH - 1)
         a_desc = tl.make_tensor_descriptor(
-            base=A + batch * stride_ab,
+            base=A + load_batch * stride_ab,
             shape=[M, K] if A_ROW_MAJOR else [K, M],
             strides=[stride_am, 1] if A_ROW_MAJOR else [stride_ak, 1],
             block_shape=[BLOCK_M, BLOCK_K] if A_ROW_MAJOR else [BLOCK_K, BLOCK_M],
         )
         b_desc = tl.make_tensor_descriptor(
-            base=B + batch * stride_bb,
+            base=B + load_batch * stride_bb,
             shape=[K, N] if B_ROW_MAJOR else [N, K],
             strides=[stride_bk, 1] if B_ROW_MAJOR else [stride_bn, 1],
             block_shape=[BLOCK_K, BLOCK_N] if B_ROW_MAJOR else [BLOCK_N, BLOCK_K],
