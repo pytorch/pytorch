@@ -901,6 +901,27 @@ Halve halving_dim(const Tensor& A, const Tensor& B, const GemmOperand& a, const 
 }
 
 constexpr int64_t kThinACopyRows = 32;
+constexpr int64_t kRowAlignBytes = 64;
+constexpr int64_t kRepackMinSide = 256;
+
+bool rows_aligned(const Tensor& t, const GemmOperand& op) {
+  const int64_t align = kRowAlignBytes / t.element_size();
+  return (op.ld | t.storage_offset() | (op.plane_rows * op.ld)) % align == 0;
+}
+
+Tensor repacked(const Tensor& t, const GemmOperand& op) {
+  if (t.dim() == 3 && op.plane_rows == 0 && t.size(0) > 1) {
+    return repacked(t[0], op).expand_as(t);
+  }
+  const int64_t line = kRowAlignBytes / t.element_size();
+  const auto src = op.trans ? t.mT() : t;
+  auto sizes = src.sizes().vec();
+  const int64_t cols = sizes.back();
+  sizes.back() = at::ceil_div(cols, line) * line;
+  const auto dst = at::empty(sizes, t.options()).narrow(-1, 0, cols);
+  dst.copy_(src);
+  return op.trans ? dst.mT() : dst;
+}
 
 bool try_mpp_gemm(const Tensor& A,
                   const Tensor& B,
@@ -937,6 +958,14 @@ bool try_mpp_gemm(const Tensor& A,
   if (copy_a || !b) {
     return try_mpp_gemm(
         copy_a ? A.clone(MemoryFormat::Contiguous) : A, b ? B : B.contiguous(), out, with_bias(bias_), alpha, beta);
+  }
+  static const bool repacks = !at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_9_PLUS);
+  if (repacks && M >= kRepackMinSide && N >= kRepackMinSide) {
+    const bool repack_a = a->trans && !rows_aligned(A, *a), repack_b = !b->trans && !rows_aligned(B, *b);
+    if (repack_a || repack_b) {
+      return try_mpp_gemm(
+          repack_a ? repacked(A, *a) : A, repack_b ? repacked(B, *b) : B, out, with_bias(bias_), alpha, beta);
+    }
   }
   if (!offsetsFitIn<int32_t>(A, B, out, bias_)) {
     const Halve dim = halving_dim(A, B, *a, *b, batch);
