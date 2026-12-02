@@ -2164,18 +2164,79 @@ class DistributeWithStridedShardTest(DTensorContinuousTestBase):
         with self.assertRaises(RuntimeError):
             src_dt.redistribute(mesh_2d, [Partial("sum"), Replicate()])
 
-        # Retaining _StridedShard after replacing its inner shard makes the
-        # greedy planner's logical shape inconsistent with the local shard.
-        src_dt = distribute_tensor(
-            input_2d,
-            mesh_2d,
+    def test_strided_shard_not_shard_order_redistribution(self):
+        # Split factors that are not a shard order (2 or 3 here, the inner mesh
+        # dim has size 4) are planned one mesh dim at a time: each mesh dim
+        # splits the piece left by the mesh dims before it.
+        mesh = init_device_mesh(self.device_type, (2, 4))
+        not_shard_orders = [
             [_StridedShard(0, split_factor=2), Shard(0)],
-        )
-        with self.assertRaises(RuntimeError):
-            src_dt.redistribute(
-                mesh_2d,
-                [_StridedShard(0, split_factor=2), Partial("sum")],
+            [_StridedShard(0, split_factor=3), Shard(0)],
+            [_StridedShard(0, split_factor=2), _StridedShard(0, split_factor=2)],
+        ]
+        others = [
+            [Replicate(), Replicate()],
+            [Shard(0), Replicate()],
+            [Replicate(), Shard(0)],
+            [Shard(0), Shard(0)],
+            [Shard(1), Shard(0)],
+        ]
+        for num_rows in (13, 16):
+            input_tensor = torch.arange(num_rows * 3, device=self.device_type)
+            input_tensor = input_tensor.reshape(num_rows, 3)
+            for src, dst in itertools.permutations(not_shard_orders + others, 2):
+                if src in others and dst in others:
+                    continue
+                src_dt = distribute_tensor(input_tensor, mesh, src, src_data_rank=None)
+                result = src_dt.redistribute(mesh, dst)
+                expected = distribute_tensor(
+                    input_tensor, mesh, dst, src_data_rank=None
+                )
+                self.assertEqual(result.to_local(), expected.to_local())
+                self.assertEqual(result.full_tensor(), input_tensor)
+
+        # Resharding another tensor dim under a _StridedShard needs no
+        # collective, and a layout that is not a shard order is gathered with
+        # one all-gather per mesh dim.
+        input_tensor = torch.arange(16 * 6, device=self.device_type).reshape(16, 6)
+        strided_3 = _StridedShard(0, split_factor=3)
+        for src, dst, all_gathers in (
+            ([strided_3, Replicate()], [strided_3, Shard(1)], 0),
+            (not_shard_orders[0], [Replicate(), Replicate()], 2),
+        ):
+            src_dt = distribute_tensor(input_tensor, mesh, src, src_data_rank=None)
+            comm_mode = CommDebugMode()
+            with comm_mode:
+                result = src_dt.redistribute(mesh, dst)
+            self.assertEqual(comm_mode.get_total_counts(), all_gathers)
+            self.assertEqual(
+                comm_mode.get_comm_counts()[funcol.all_gather_into_tensor], all_gathers
             )
+            self.assertEqual(result.full_tensor(), input_tensor)
+
+        # Partial(max) on mesh dim 0 over a _StridedShard on mesh dim 1, as amax
+        # over the sharded dim leaves it. Mesh dim 1 has to be undone before
+        # mesh dim 0 is reduced into the target's outer _StridedShard.
+        dense = torch.arange(64.0, device=self.device_type).reshape(8, 8)
+        strided = _StridedShard(0, split_factor=2)
+        partial_dt = distribute_tensor(
+            dense, mesh, [Shard(0), _StridedShard(1, split_factor=2)]
+        ).amax(0)
+        self.assertEqual(partial_dt.placements, (Partial("max"), strided))
+        result = partial_dt.redistribute(mesh, [strided, strided])
+        expected = distribute_tensor(
+            dense.amax(0), mesh, [strided, strided], src_data_rank=None
+        )
+        self.assertEqual(result.to_local(), expected.to_local())
+
+        # Shard(0) -> Partial("sum") on mesh dim 1 under a _StridedShard of the
+        # same tensor dim on mesh dim 0: the zero-filled local tensor has the
+        # logical size that the _StridedShard leaves.
+        mesh_2d = init_device_mesh(self.device_type, (4, 2))
+        input_2d = torch.arange(24 * 8.0, device=self.device_type).reshape(24, 8)
+        src_dt = distribute_tensor(input_2d, mesh_2d, [strided, Shard(0)])
+        result = src_dt.redistribute(mesh_2d, [strided, Partial("sum")])
+        self.assertEqual(result.full_tensor(), input_2d)
 
 
 class TransformInfoTest(TestCase):
@@ -2420,6 +2481,24 @@ class OptimizeFlattenedReductionsTest(TestCase):
 
         self.assertEqual(len(result), 1)
         self.assertIsInstance(result[0], _TransformInfo)
+
+    def test_strided_shard_not_flattened(self):
+        """_StridedShard transforms are not merged, even when a flattened mesh exists."""
+        mesh = init_device_mesh("cpu", (2, 2, 2), mesh_dim_names=("A", "B", "C"))
+        mesh["B", "C"]._flatten("B_C")
+        strided = _StridedShard(0, split_factor=2)
+        # Orders that would otherwise flatten: all_gather groups go inner mesh
+        # dim first, reduce_scatter groups outer mesh dim first, and 8 rows
+        # divide evenly over the flattened mesh.
+        for (src, dst), dims in (
+            ((strided, Replicate()), (2, 1)),
+            ((Partial("sum"), strided), (1, 2)),
+        ):
+            infos = [_TransformInfo(d, (src, dst), [8, 8]) for d in dims]
+            result = _optimize_transform_infos(
+                infos, mesh, (Replicate(), src, src), (Replicate(), dst, dst)
+            )
+            self.assertEqual(result, infos)
 
     def test_redistribute_with_submesh_flattened(self):
         """Test that redistribute works correctly with a flattened submesh.
@@ -3125,6 +3204,33 @@ class MultiDimRedistributeOptimizationTest(DTensorContinuousTestBase):
             make_full_tensor(result_reduce_scatter), expected_reduce_scatter
         )
 
+    def test_strided_shard_with_flattened_mesh(self):
+        """Gathering _StridedShard placements runs one all_gather per mesh dim.
+
+        Flattening a Shard(1) tensor dim with view gives _StridedShard(0)
+        placements, which must not be fused into one all_gather on a flattened
+        mesh.
+        """
+        mesh_2d = init_device_mesh(self.device_type, (2, 4), mesh_dim_names=("A", "B"))
+        mesh_2d["A", "B"]._flatten("A_B")
+        mesh_3d = init_device_mesh(
+            self.device_type, (2, 2, 2), mesh_dim_names=("A", "B", "C")
+        )
+        mesh_3d["B", "C"]._flatten("B_C")
+        for mesh, placements, shape in (
+            (mesh_2d, (Shard(1), Shard(1)), (2, 16)),
+            (mesh_3d, (Shard(0), Shard(1), Shard(1)), (4, 8)),
+        ):
+            global_tensor = torch.arange(32.0, device=self.device_type).reshape(shape)
+            dt = distribute_tensor(global_tensor, mesh, placements).view(-1)
+            self.assertEqual(dt.placements[-1], _StridedShard(0, split_factor=2))
+            comm_mode = CommDebugMode()
+            with comm_mode:
+                result = dt.full_tensor()
+            self.assertEqual(result, global_tensor.view(-1))
+            counts = comm_mode.get_comm_counts()
+            self.assertEqual(counts[funcol.all_gather_into_tensor], mesh.ndim)
+
 
 class FlattenedReductionIntegrationTest(DTensorContinuousTestBase):
     """Integration tests for flattened reduction optimization.
@@ -3332,6 +3438,19 @@ MultiDimRedistributeOptimizationTestWithLocalTensor = create_local_tensor_test_c
 DistributeWithDeviceOrderTestWithLocalTensor = create_local_tensor_test_class(
     DistributeWithDeviceOrderTest,
     base_class=LocalDTensorContinuousTestBase,
+)
+
+DistributeWithStridedShardTestWithLocalTensor = create_local_tensor_test_class(
+    DistributeWithStridedShardTest,
+    base_class=LocalDTensorContinuousTestBase,
+)
+# Under LocalTensorMode, _StridedShard._to_replicate_tensor builds rank 0's
+# offsets on every rank, and ranks whose logical sizes differ return offset
+# lists that LocalTensor cannot merge.
+DistributeWithStridedShardTestWithLocalTensor.test_strided_shard_redistribution = (
+    unittest.expectedFailure(
+        DistributeWithStridedShardTestWithLocalTensor.test_strided_shard_redistribution
+    )
 )
 
 
