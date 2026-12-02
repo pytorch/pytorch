@@ -1078,7 +1078,7 @@ class _StridedShard(torch._C._distributed.StridedShard):
         self,
         tensor: torch.Tensor,
         num_chunks: int,
-        index: IntLikeType,
+        index: RankType,
         *,
         with_padding: bool = True,
         contiguous: bool = True,
@@ -1089,21 +1089,45 @@ class _StridedShard(torch._C._distributed.StridedShard):
 
         This function splits a tensor into num_chunks shards along the _StridedShard
         placement dimension and returns only the shard at the specified index.
+        A symbolic index (e.g., under compile_on_one_rank) is supported when
+        ``with_padding=False``.
 
         Keyword args:
             with_padding (bool, optional): when True, we pad the tensor on the last
                 few ranks before calling the collectives (i.e. scatter/all_gather, etc.).
                 This is because collectives usually require equal size tensor inputs.
             contiguous (bool, optional): when True, the returned shard is made contiguous.
-            clone (bool, optional): when True, the returned shard is cloned.
+            clone (bool, optional): when True, the returned shard does not alias ``tensor``.
         """
-        shards, _ = self._split_tensor(
-            tensor, num_chunks, with_padding=with_padding, contiguous=False
-        )
-        result = shards[index]
-        if clone:
-            result = result.clone()
-        elif contiguous:
+        if with_padding:
+            shards, _ = self._split_tensor(
+                tensor, num_chunks, with_padding=True, contiguous=False
+            )
+            result = shards[index]
+        else:
+            if self.dim > tensor.ndim:
+                raise AssertionError(
+                    f"Sharding dim {self.dim} greater than tensor ndim {tensor.ndim}"
+                )
+            # Compute only the requested shard instead of concatenating all
+            # num_chunks shards; also supports a symbolic index (the mesh
+            # coordinate under compile_on_one_rank).
+            shard = Shard(self.dim)
+            pieces = [
+                shard._select_split_tensor(
+                    group,
+                    num_chunks,
+                    index,
+                    with_padding=False,
+                    contiguous=False,
+                    clone=False,
+                )
+                for group in Shard._custom_chunk(tensor, self.split_factor, self.dim)
+            ]
+            result = torch.cat(pieces, dim=self.dim)
+        # Both branches produce a fresh non-aliasing tensor via torch.cat, so
+        # no extra clone() is needed even when clone=True.
+        if contiguous and not result.is_contiguous():
             result = result.contiguous()
         return result
 
