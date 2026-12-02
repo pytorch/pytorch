@@ -2056,6 +2056,7 @@ class TestFullyShardPrefetch(FSDPTest):
         )
         self._test_backward_prefetch_pipelined_ffbb()
         self._test_backward_prefetch_multi_param_group_grad_accum()
+        self._test_backward_prefetch_reentrant_ac()
 
     def _test_backward_prefetch_with_gradient_accumulation(
         self,
@@ -2070,16 +2071,13 @@ class TestFullyShardPrefetch(FSDPTest):
                 super().__init__()
                 self.layers = nn.ModuleList(nn.Linear(dim, dim) for _ in range(3))
                 self.unused = nn.Linear(dim, dim)
-                self.no_grad_aux = nn.Linear(dim, dim)
                 self.run_unused = False
 
             def forward(self, x):
                 if self.run_unused:
                     # Detach so `unused` records a post-forward index that is
-                    # never popped; also run a no_grad module after it.
+                    # never popped.
                     _ = self.unused(x).detach()
-                    with torch.no_grad():
-                        _ = self.no_grad_aux(x)
                 for layer in self.layers:
                     x = layer(x)
                 return x
@@ -2088,7 +2086,6 @@ class TestFullyShardPrefetch(FSDPTest):
         for layer in model.layers:
             fully_shard(layer, reshard_after_forward=False)
         fully_shard(model.unused, reshard_after_forward=False)
-        fully_shard(model.no_grad_aux, reshard_after_forward=False)
         fully_shard(model, reshard_after_forward=False)
         if explicit_backward_prefetch:
             model.layers[2].set_modules_to_backward_prefetch([model.layers[1]])
@@ -2099,6 +2096,11 @@ class TestFullyShardPrefetch(FSDPTest):
 
         num_microbatches = 3
         for microbatch in range(num_microbatches):
+            if with_unused_module and microbatch == 1:
+                # An outer no-grad eval forward between microbatches must not
+                # record into post_forward_order or re-trigger stale prefetch.
+                with torch.no_grad():
+                    _ = model(inp)
             is_last = microbatch == num_microbatches - 1
             model.run_unused = with_unused_module and microbatch == 0
             model.set_is_last_backward(is_last)
@@ -2133,8 +2135,7 @@ class TestFullyShardPrefetch(FSDPTest):
 
             if with_unused_module and microbatch == 0:
                 # On microbatch 0, `unused` immediately precedes `layers.0` in
-                # post_forward_order and still holds its unpopped index;
-                # `no_grad_aux` must not be recorded in post_forward_order.
+                # post_forward_order and still holds its unpopped index.
                 self.assertEqual(bwd_prefetches, ["layers.1", "layers.0", "unused"])
             else:
                 self.assertEqual(bwd_prefetches, ["layers.1", "layers.0"])
@@ -2249,6 +2250,51 @@ class TestFullyShardPrefetch(FSDPTest):
                 msg=f"microbatch={microbatch}, bwd_prefetches={bwd_prefetches}",
             )
             self.assertEqual(sharded_unshards, [])
+
+    def _test_backward_prefetch_reentrant_ac(self):
+        # Reentrant activation checkpointing runs inner FSDP modules under
+        # torch.no_grad() during forward. Recording post_forward_order must
+        # follow the root forward's grad mode so inner modules keep backward
+        # prefetching while still skipping stale cross-microbatch targets.
+        dim = 8
+
+        class CheckpointedModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = nn.ModuleList(nn.Linear(dim, dim) for _ in range(3))
+
+            def forward(self, x):
+                for layer in self.layers:
+                    x = torch.utils.checkpoint.checkpoint(layer, x, use_reentrant=True)
+                return x
+
+        model = CheckpointedModel()
+        for layer in model.layers:
+            fully_shard(layer, reshard_after_forward=True)
+        fully_shard(model, reshard_after_forward=True)
+        inp = torch.randn((4, dim), device=device.type, requires_grad=True)
+        orig_prefetch_unshard = FSDPParamGroup._prefetch_unshard
+
+        for microbatch in range(2):
+            is_last = microbatch == 1
+            model.set_is_last_backward(is_last)
+            model.set_requires_gradient_sync(is_last)
+            loss = model(inp).sum()
+
+            bwd_prefetches: list[str] = []
+
+            def prefetch_with_record(target_group, pass_type):
+                if pass_type == "backward":
+                    bwd_prefetches.append(target_group._module_fqn)
+                return orig_prefetch_unshard(target_group, pass_type)
+
+            with patch.object(
+                FSDPParamGroup,
+                "_prefetch_unshard",
+                staticmethod(prefetch_with_record),
+            ):
+                loss.backward()
+            self.assertEqual(bwd_prefetches, ["layers.1", "layers.0"])
 
     @skip_if_lt_x_gpu(2)
     def test_backward_prefetch_shared_comm_ctx_interleaved_roots(self):

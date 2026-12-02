@@ -48,6 +48,12 @@ class FSDPStateContext(Generic[_StateType]):
         # may not be the overall root set by lazy initialization in cases where
         # only a submodule runs forward (e.g. encoder-only for eval)
         self.iter_forward_root: _StateType | None = None
+        # Whether grad was enabled when iter_forward_root entered forward.
+        # Captured once at the root so inner modules wrapped in reentrant
+        # activation checkpointing (which runs forward under torch.no_grad())
+        # still record into post_forward_order, while outer no-grad forwards
+        # (e.g. eval) do not.
+        self.iter_forward_grad_enabled: bool = True
         # Final callback should only be queued once per backward
         self.post_backward_final_callback_queued: bool = False
         # Whether to finalize backward in this backward's final callback
@@ -150,6 +156,7 @@ class FSDPState(_State):
             return args, kwargs
         logger.debug("FSDP::root_pre_forward")
         self._state_ctx.iter_forward_root = self
+        self._state_ctx.iter_forward_grad_enabled = torch.is_grad_enabled()
         with torch.profiler.record_function("FSDP::root_pre_forward"):
             # Wait for optimizer before implicitly prefetched all-gathers
             if (event := self._state_ctx.post_optim_event) is not None:
@@ -358,7 +365,12 @@ class FSDPState(_State):
             if self._training_state == TrainingState.PRE_BACKWARD:
                 return self._cast_output_dtype(output)
             for fsdp_param_group in self._fsdp_param_groups:
-                output = fsdp_param_group.post_forward(module, input, output)
+                output = fsdp_param_group.post_forward(
+                    module,
+                    input,
+                    output,
+                    record_post_forward=self._state_ctx.iter_forward_grad_enabled,
+                )
             output = self._register_pre_backward_hook(output)
             self._training_state = TrainingState.IDLE
             if self._state_ctx.iter_forward_root is self:
@@ -367,6 +379,7 @@ class FSDPState(_State):
                 # [Note: Overlapping all-gather copy-in and all-gather].
                 self._comm_ctx.release_all_gather_state_for_comm_reuse()
                 self._state_ctx.iter_forward_root = None
+                self._state_ctx.iter_forward_grad_enabled = True
             return self._cast_output_dtype(output)
 
     def _cast_forward_inputs(
@@ -396,7 +409,12 @@ class FSDPState(_State):
                 continue
             logger.debug("FSDP::force_complete_post_forward")
             for fsdp_param_group in state._fsdp_param_groups:
-                output = fsdp_param_group.post_forward(None, None, output)
+                output = fsdp_param_group.post_forward(
+                    None,
+                    None,
+                    output,
+                    record_post_forward=self._state_ctx.iter_forward_grad_enabled,
+                )
             output = state._register_pre_backward_hook(output)
             state._training_state = TrainingState.IDLE
             output = state._cast_output_dtype(output)
@@ -434,6 +452,7 @@ class FSDPState(_State):
             # modules run; clear both here so the next iteration starts
             # fresh.
             self._state_ctx.iter_forward_root = None
+            self._state_ctx.iter_forward_grad_enabled = True
             for state in self._state_ctx.all_states:
                 state._modules_to_run_forward.clear()
                 # Reverse so that the last param group (which gates the
@@ -450,6 +469,7 @@ class FSDPState(_State):
                             fsdp_param_group.post_backward()
                     fsdp_param_group._training_state = TrainingState.IDLE
                 state._training_state = TrainingState.IDLE
+            self._comm_ctx._backward_epoch += 1
             if self._state_ctx.is_last_backward and not manual_finalization:
                 self.wait_for_gradient_reduction()
             else:
@@ -554,6 +574,7 @@ class FSDPState(_State):
                 fsdp_param_group.finalize_backward()
         self._comm_ctx.release_all_gather_state_on_current_stream()
         self._comm_ctx.post_forward_order.clear()
+        self._comm_ctx._post_forward_epochs.clear()
         # Wait on and release any retained reduce-scatter input buffers:
         # the last module's (which no later module's rs_wait clears) and,
         # when set_reduce_scatter_max_input_buffers retains more than
@@ -655,12 +676,14 @@ class FSDPState(_State):
             current_stream.wait_event(event)
         self._comm_ctx._last_post_reduce_events.clear()
         self._comm_ctx.post_forward_order.clear()
+        self._comm_ctx._post_forward_epochs.clear()
         for state in self._state_ctx.all_states:
             state._modules_to_run_forward.clear()
             state._training_state = TrainingState.IDLE
             for fsdp_param_group in state._fsdp_param_groups:
                 fsdp_param_group._reset_iter_state()
         self._state_ctx.iter_forward_root = None
+        self._state_ctx.iter_forward_grad_enabled = True
         self._state_ctx.post_backward_final_callback_queued = False
         self._state_ctx.manual_backward_finalization_active = None
         self._state_ctx.gradient_reduction_pending = False
