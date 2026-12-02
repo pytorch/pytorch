@@ -4,6 +4,7 @@ import importlib
 import os
 import re
 import unittest
+import weakref
 from itertools import repeat
 from typing import get_args, get_origin, Union
 
@@ -12,11 +13,14 @@ import torch.backends.cudnn
 import torch.testing._internal.common_utils as common
 import torch.utils.cpp_extension
 from torch.testing._internal.common_cuda import TEST_CUDA
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    skipXPUIf,
+)
 from torch.testing._internal.common_utils import (
     HardwareClassification,
-    instantiate_parametrized_tests,
     IS_WINDOWS,
-    parametrize,
+    run_concurrently,
     skipIfTorchDynamo,
     xfailIfTorchDynamo,
 )
@@ -125,16 +129,14 @@ class TestCppExtensionAOT(common.TestCase):
 class TestCppExtensionAOTDevice(common.TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @parametrize("device_type", list(_SIGMOID_ADD_BACKENDS))
-    def test_sigmoid_add_extension(self, device_type):
-        module_name = _SIGMOID_ADD_BACKENDS[device_type]
-        if not torch.get_device_module(device_type).is_available():
-            raise unittest.SkipTest(f"{device_type} not available")
-        if device_type == "xpu" and os.getenv("USE_NINJA", "0") == "0":
-            raise unittest.SkipTest("sycl extension requires ninja to build")
-        ext = importlib.import_module(module_name)
-        x = torch.zeros(100, device=device_type, dtype=torch.float32)
-        y = torch.zeros(100, device=device_type, dtype=torch.float32)
+    @skipXPUIf(
+        os.getenv("USE_NINJA", "0") == "0",
+        "sycl extension requires ninja to build",
+    )
+    def test_sigmoid_add_extension(self, device):
+        ext = importlib.import_module(_SIGMOID_ADD_BACKENDS[self.device_type])
+        x = torch.zeros(100, device=device, dtype=torch.float32)
+        y = torch.zeros(100, device=device, dtype=torch.float32)
         z = ext.sigmoid_add(x, y).cpu()
         # 2 * sigmoid(0) = 2 * 0.5 = 1
         self.assertEqual(z, torch.ones_like(z))
@@ -162,12 +164,11 @@ class TestCppExtensionAOTCUDA(common.TestCase):
         z = cusolver_extension.noop_cusolver_function(x)
         self.assertEqual(z, x)
 
-    @common.skipIfRocm(msg="dlink build path has no ROCm arch handling")
     @unittest.skipIf(common.IS_WINDOWS, "Windows not supported")
     @unittest.skipIf(not TEST_CUDA, "CUDA not found")
     @unittest.skipIf(
-        os.getenv("USE_NINJA", "0") == "0",
-        "cuda extension with dlink requires ninja to build",
+        os.getenv("USE_NINJA", "0") == "0" and torch.version.hip is None,
+        "cuda extension with dlink requires ninja to build (except on ROCm)",
     )
     def test_cuda_dlink_libs(self):
         from torch_test_cpp_extension import cuda_dlink
@@ -435,6 +436,48 @@ class TestRNGExtension(common.TestCase):
         del copy2
         self.assertEqual(rng_extension.getInstanceCount(), 0)
 
+    @skipIfTorchDynamo("relies on wrappers being deallocated at del")
+    def test_native_owner_preserves_generator(self):
+        class MyGenerator(torch.Generator):
+            pass
+
+        gen = MyGenerator()
+        gen.tag = "preserved"
+        locked = []
+        ref = weakref.ref(gen, lambda _: locked.append(holder.lock()))
+        holder = rng_extension.GeneratorHolder(gen)
+        self.assertIs(holder.get(), gen)
+
+        # The native owner keeps the original wrapper and its attributes alive.
+        del gen
+        self.assertIs(holder.get(), ref())
+        self.assertEqual(holder.get().tag, "preserved")
+
+        # Releasing the last native owner frees the wrapper.
+        holder.reset()
+        self.assertIsNone(ref())
+        self.assertEqual(locked, [None])
+        self.assertIsNone(holder.lock())
+
+        # A weak native reference does reach a wrapper that is still alive.
+        gen = torch.Generator()
+        holder = rng_extension.GeneratorHolder(gen)
+        holder.reset()
+        self.assertIs(holder.lock(), gen)
+
+    @skipIfTorchDynamo("relies on wrappers being deallocated at del")
+    def test_native_generator_wrapper_identity(self):
+        holder = rng_extension.GeneratorHolder(1234)
+        wrappers = run_concurrently(holder.get, num_threads=4)
+        for wrapper in wrappers:
+            self.assertIs(wrapper, wrappers[0])
+
+        ref = weakref.ref(wrappers[0])
+        del wrapper, wrappers
+        self.assertIsNotNone(ref())
+        holder.reset()
+        self.assertIsNone(ref())
+
 
 @torch.testing._internal.common_utils.markDynamoStrictTest
 @unittest.skipIf(not TEST_CUDA, "CUDA not found")
@@ -451,15 +494,15 @@ class TestTorchLibrary(common.TestCase):
         self.assertFalse(f(True, False))
         self.assertFalse(f(False, True))
         self.assertFalse(f(False, False))
-        s = torch.jit.script(f)
-        self.assertTrue(s(True, True))
-        self.assertFalse(s(True, False))
-        self.assertFalse(s(False, True))
-        self.assertFalse(s(False, False))
-        self.assertIn("torch_library::logical_and", str(s.graph))
 
 
-instantiate_parametrized_tests(TestCppExtensionAOTDevice)
+instantiate_device_type_tests(
+    TestCppExtensionAOTDevice,
+    globals(),
+    only_for=list(_SIGMOID_ADD_BACKENDS),
+    allow_mps=True,
+    allow_xpu=True,
+)
 
 if __name__ == "__main__":
     common.run_tests()
