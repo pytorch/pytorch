@@ -3099,6 +3099,20 @@ def compile_fx_backward(
         # Record AOT output strides before fake_tensor_prop in compile_fx_inner,
         # which can already be channels-last for convolution_backward (#197514).
         _recursive_record_original_output_strides(gm)
+        if config.strict_pointwise:
+            # A backward input returned as a gradient keeps its runtime layout.
+            input_strides = {
+                node: arg.stride()
+                for node, arg in zip(placeholders, example_inputs)
+                if isinstance(arg, torch.Tensor)
+            }
+            output_strides = model_outputs_node.meta["original_output_strides"].copy()
+            for idx, node in enumerate(
+                pytree.arg_tree_leaves(*model_outputs_node.args)
+            ):
+                if node in input_strides:
+                    output_strides[idx] = input_strides[node]
+            model_outputs_node.meta["original_output_strides"] = output_strides
 
         with (
             config.patch(get_cpp_wrapper_config())
@@ -3604,6 +3618,7 @@ def _compile_fx_main(
                     ignore_shape_env=ignore_shape_env,
                     pre_grad_passes=run_pre_grad_passes,
                     compile_region_name=compile_region_name,
+                    preserve_tangent_layout=config.strict_pointwise,
                 )(model_, example_inputs_)
             except ShortenTraceback as e:
                 # We will also shorten the traceback inside dynamo.
@@ -3862,4 +3877,5 @@ def autograd_cache_key(
             decompositions=decompositions,
             compiler_config_extra=compiler_config_extra,
             keep_inference_input_mutations=True,
+            preserve_tangent_layout=config.strict_pointwise,
         )

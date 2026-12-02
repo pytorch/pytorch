@@ -2135,6 +2135,12 @@ def _fused_rms_norm_backward(
     )
 
 
+def _is_strict_cuda(device: torch.device) -> bool:
+    from torch._inductor.utils import is_strict_cuda_triton
+
+    return is_strict_cuda_triton(device)
+
+
 def native_batch_norm_helper(
     input: Tensor,
     weight: Tensor | None,
@@ -2164,6 +2170,9 @@ def native_batch_norm_helper(
         save_rstd = torch.squeeze(rstd, reduction_dims)
         if running_mean is not None:
             new_running_mean = momentum * save_mean + (1 - momentum) * running_mean
+            if _is_strict_cuda(input.device):
+                # Eager updates the running stats in their own dtype.
+                new_running_mean = new_running_mean.to(running_mean.dtype)
             if not functional:
                 running_mean.copy_(new_running_mean)
         if running_var is not None:
@@ -2174,6 +2183,8 @@ def native_batch_norm_helper(
             squeezed_var = torch.squeeze(biased_var, reduction_dims)
             unbiased_var = squeezed_var * (n / (n - 1))
             new_running_var = momentum * unbiased_var + (1 - momentum) * running_var
+            if _is_strict_cuda(input.device):
+                new_running_var = new_running_var.to(running_var.dtype)
             if not functional:
                 running_var.copy_(new_running_var)
     else:
@@ -2181,10 +2192,17 @@ def native_batch_norm_helper(
             raise AssertionError(
                 "running_mean and running_var must not be None in eval mode"
             )
-        running_mean = running_mean.to(dtype=computation_dtype, copy=True)
-        new_running_mean = running_mean
-        running_var = running_var.to(dtype=computation_dtype, copy=True)
-        new_running_var = running_var
+        running_mean_cast = running_mean.to(dtype=computation_dtype, copy=True)
+        running_var_cast = running_var.to(dtype=computation_dtype, copy=True)
+        if _is_strict_cuda(input.device):
+            # Eager returns the running stats unchanged, in their own dtype.
+            new_running_mean, new_running_var = (
+                running_mean.clone(),
+                running_var.clone(),
+            )
+        else:
+            new_running_mean, new_running_var = running_mean_cast, running_var_cast
+        running_mean, running_var = running_mean_cast, running_var_cast
         mean = running_mean
         invstd = torch.rsqrt(running_var + eps)
         # Very annoying inconsistency where CPU and CUDA give different shapes
@@ -2642,7 +2660,21 @@ def batch_norm_backward(
     eps: float,
     output_mask: list[bool],
     reserve: Tensor,
-) -> tuple[Tensor, Tensor | None, Tensor | None]:
+) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
+    if not all(output_mask) and _is_strict_cuda(input.device):
+        # The CUDA wrapper selects cuDNN/MIOpen with a defined dummy bias;
+        # those backends return every gradient regardless of output_mask.
+        backend = torch._C._select_batch_norm_backend(  # type: ignore[attr-defined]
+            input,
+            weight,
+            torch.empty(1, device="cpu"),
+            running_mean,
+            running_var,
+            True,
+            eps,
+        )
+        if backend != torch._C._BatchNormBackend.Native:  # type: ignore[attr-defined]
+            output_mask = [True, True, True]
     return native_batch_norm_backward(
         grad_out,
         input,
@@ -2669,7 +2701,7 @@ def native_batch_norm_backward(
     train: bool,
     eps: float,
     output_mask: list[bool],
-) -> tuple[Tensor, Tensor | None, Tensor | None]:
+) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
     input_dtype = input.dtype
     if weight is not None:
         weight_dtype = weight.dtype
@@ -2701,6 +2733,7 @@ def native_batch_norm_backward(
     if input_rank < 2:
         raise AssertionError(f"rank of the input must be at least 2, got {input_rank}")
 
+    strict = _is_strict_cuda(input.device)
     axis = 1
     num_features = prod(list(input_shape)) / input_shape[axis]
     mean = save_mean_cast
@@ -2760,7 +2793,7 @@ def native_batch_norm_backward(
         grad_bias = None  # "None" doesn't work with vjp, should use zeros for vjp
 
     return (
-        grad_input.to(input_dtype),
+        _maybe_cast(grad_input if output_mask[0] or not strict else None, input_dtype),
         _maybe_cast(grad_weight, weight_dtype),
         _maybe_cast(grad_bias, weight_dtype),
     )
