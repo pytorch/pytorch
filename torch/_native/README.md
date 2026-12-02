@@ -259,7 +259,7 @@ Register a given implementation to a library.
 * `impl`: implementation callable; its signature matches the aten op.
 * `unconditional_override`: apply `impl` to every call, bypassing the cond check.
 
-`cutedsl_utils.register_op_override` also takes an optional keyword-only `try_initialize_runtime`, run on eager calls after `cond` matches; returning `False` declines the call, e.g. when the runtime fails to import. Other DSLs' wrappers do not take it (Triton's supplies its own driver check to every conditional override).
+`cutedsl_utils.register_op_override` also takes an optional keyword-only `try_initialize_runtime`, run on eager calls after `cond` matches; returning `False` skips this override for the call (the next matching one, or ATen, serves it), e.g. when the runtime fails to import. Passing it with `unconditional_override=True` raises `ValueError` when the runtime is available. Other DSLs' wrappers do not take it (Triton's supplies its own driver check to every conditional override).
 
 For full argument details see the docstring for `register_op_override` in [registry.py](registry.py).
 
