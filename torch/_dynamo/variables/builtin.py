@@ -2903,13 +2903,7 @@ class BuiltinVariable(TypeVariable):
     def call_super(
         self, tx: "InstructionTranslatorBase", a: VariableTracker, b: VariableTracker
     ) -> VariableTracker:
-        inst = tx.current_instruction
-        return variables.SuperVariable.create(
-            a,
-            b,
-            direct_method=inst.opname == "LOAD_SUPER_ATTR"
-            and bool((inst.arg or 0) & 1),
-        )
+        return variables.SuperVariable.create(tx, a, b)
 
     def call_classmethod(
         self, tx: "InstructionTranslatorBase", func: VariableTracker

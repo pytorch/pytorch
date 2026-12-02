@@ -741,19 +741,6 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(result, fn(x, keys))
         self.assertEqual(counter.frame_count, 2)
 
-    @parametrize("mapping_type", [OrderedDict, defaultdict])
-    @parametrize("name", ["__or__", "__ror__"])
-    def test_mutable_union_descriptors(self, mapping_type, name):
-        def fn(x):
-            return getattr(mapping_type, name)(
-                mapping_type(a=x), builtins.frozendict(b=x + 1)
-            )
-
-        x = torch.randn(3)
-        result = torch.compile(fn, backend="eager", fullgraph=True)(x)
-        self.assertIs(type(result), mapping_type)
-        self.assertEqual(list(result.items()), list(fn(x).items()))
-
     @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
     @parametrize("name", ["__eq__", "__ne__", "__or__", "__ror__"])
     def test_dict_descriptors(self, mapping_type, name):
@@ -763,10 +750,16 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
                 x + 1,
                 op(mapping_type(a=x), builtins.frozendict(a=x)),
                 op(mapping_type(a=x), builtins.frozendict(b=x)),
+                op(mapping_type(a=x), builtins.frozendict(b=x + 1)),
             )
 
         x = torch.randn(3)
-        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+        expected = fn(x)
+        actual = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        if mapping_type is not dict and name in ("__or__", "__ror__"):
+            self.assertIs(type(actual[-1]), mapping_type)
+            self.assertEqual(list(actual[-1].items()), list(expected[-1].items()))
 
     @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
     @parametrize("name", ["__eq__", "__ne__", "__or__", "__ror__"])

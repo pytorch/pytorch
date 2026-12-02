@@ -153,10 +153,7 @@ class TestIterators(torch._dynamo.test_case.TestCase):
     @parametrize("call_method", [False, True])
     def test_iterable_missing_attributes(self, factory, call_method):
         def fn(x, iterator):
-            if factory is zip:
-                obj = zip([1], [2])
-            else:
-                obj = next(iterator) if factory is None else factory()
+            obj = next(iterator) if factory is None else factory()
             names = ("__name__", "__qualname__", "__mro__", "mro", "missing")
             try:
                 if call_method:
@@ -169,10 +166,9 @@ class TestIterators(torch._dynamo.test_case.TestCase):
                     return x + 1, found, err.name, err.obj is obj
                 return x + 1, str(err)
 
-        x = torch.ones(1)
+        x, items = torch.ones(1), (bytearray(b"a"),)
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        actual = compiled(x, iter((bytearray(b"a"),)))
-        self.assertEqual(actual, fn(x, iter((bytearray(b"a"),))))
+        self.assertEqual(compiled(x, iter(items)), fn(x, iter(items)))
 
     @parametrize("kind", ["dict", "values", "items", "ordered", "set", "reversed"])
     def test_escaped_iterator_attribute_error(self, kind):
@@ -185,18 +181,14 @@ class TestIterators(torch._dynamo.test_case.TestCase):
                 return x + 1, iterator, error
 
         owner = {1, 2} if kind == "set" else {1: 10, 2: 20}
-        if kind == "ordered":
-            owner = OrderedDict(owner)
-        elif kind == "reversed":
+        if kind in ("ordered", "reversed"):
             owner = OrderedDict(a=1, b=2, c=3)
             owner.move_to_end("a")
         x = torch.ones(1)
-        compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        result, iterator, error = compiled(x, owner)
-        self.assertEqual(result, x + 1)
+        iterator, error = self._run_iterator(fn, x, owner)
+        self.assertEqual(error.name, "missing")
         eager_iterator = fn(x, owner)[1]
         self.assertIs(type(iterator), type(eager_iterator))
-        self.assertEqual(error.name, "missing")
         self.assertIs(error.obj, iterator)
         if kind == "reversed":
             owner["a"] = 4
@@ -209,27 +201,14 @@ class TestIterators(torch._dynamo.test_case.TestCase):
             next(iterator)
         self.assertEqual(actual.exception.args, expected.exception.args)
 
-    def _assert_iterator_fallback(
-        self, fn, *args, reason="Cannot reconstruct a live container iterator"
-    ):
-        with self.assertRaisesRegex(Unsupported, reason):
-            torch.compile(fn, backend="eager", fullgraph=True)(*args)
-
-    @parametrize("kind", ["instance", "class", "module"])
-    def test_escape_namespace_iterator_after_attribute_write(self, kind):
-        def fn(x, obj):
-            obj.second = 2
-            return x + 1, iter(obj.__dict__)
-
-        obj = type("Owner", (), {}) if kind == "class" else NamespaceOwner()
-        if kind == "module":
-            obj = types.ModuleType("mod")
-        obj.first = 1
-        expected_keys = [*vars(obj), "second"]
-        x = torch.zeros(1)
-        self._assert_iterator_fallback(fn, x, obj)
-        result, keys = torch.compile(fn, backend="eager")(x, obj)
-        self.assertEqual((result, obj.second, list(keys)), (x + 1, 2, expected_keys))
+    def _run_iterator(self, fn, x, *args, reason=None):
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        if reason is not None:
+            self.assertRaisesRegex(Unsupported, reason, compiled, x, *args)
+            compiled = torch.compile(fn, backend="eager")
+        tensor, *outputs = compiled(x, *args)
+        self.assertEqual(tensor, x + 1)
+        return outputs
 
     def test_escape_new_namespace_values_iterator(self):
         def fn(x):
@@ -238,14 +217,11 @@ class TestIterators(torch._dynamo.test_case.TestCase):
             return x + 1, obj, iter(obj.__dict__.values())
 
         x = torch.ones(1)
-        self._assert_iterator_fallback(fn, x, reason="new instance namespace")
-        result, obj, values = torch.compile(fn, backend="eager")(x)
-        self.assertEqual(result, x + 1)
+        obj, values = self._run_iterator(fn, x, reason="new instance namespace")
         obj.a = 5
         self.assertEqual(next(values), 5)
         obj.b = 2
-        with self.assertRaisesRegex(RuntimeError, "changed size"):
-            next(values)
+        self.assertRaisesRegex(RuntimeError, "changed size", next, values)
 
     @parametrize("kind", ["input", "local", "chained"])
     def test_escape_rebound_namespace_iterator(self, kind):
@@ -261,117 +237,111 @@ class TestIterators(torch._dynamo.test_case.TestCase):
 
         x, obj = torch.zeros(1), NamespaceOwner()
         previous = vars(obj)
-        compiled = torch.compile(fn, backend="eager", fullgraph=True)
         if kind == "input":
-            target_cls = type("Target", (), {})
-            for target in (NamespaceOwner(), types.SimpleNamespace(), target_cls):
+            compiled = torch.compile(fn, backend="eager", fullgraph=True)
+            cls = type("Target", (), {})
+            for target in (NamespaceOwner(), types.SimpleNamespace(), cls):
                 result, keys = compiled(x, obj, target)
                 self.assertEqual((result, vars(obj), target.b), (x + 1, {"a": 1}, 2))
                 obj.c = 3
-                with self.assertRaisesRegex(RuntimeError, "changed size"):
-                    next(keys)
+                self.assertRaisesRegex(RuntimeError, "changed size", next, keys)
                 report = torch._dynamo.explain(fn)(x, obj, target)
                 names = {t for g in report.out_guards for t in g.guard_types or ()}
-                self.assertEqual(
-                    "NOT_DUPLICATE_INPUT" in names, type(obj) is type(target)
-                )
+                guarded = "NOT_DUPLICATE_INPUT" in names
+                self.assertEqual(guarded, type(target) is NamespaceOwner)
             torch._dynamo.reset()
+            reason = "cannot guard against an alias"
             with torch._dynamo.config.patch(caching_precompile=True):
-                self._assert_iterator_fallback(
-                    fn, x, obj, target_cls, reason="cannot guard against an alias"
-                )
-            with self.assertRaisesRegex(Unsupported, "cannot guard against an alias"):
-                torch.compile(fn, backend="aot_eager", fullgraph=True).aot_compile(
-                    ((x, obj, target_cls), {})
-                )
+                strict = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertRaisesRegex(Unsupported, reason, strict, x, obj, cls)
+            aot = torch.compile(fn, backend="aot_eager", fullgraph=True).aot_compile
+            self.assertRaisesRegex(Unsupported, reason, aot, ((x, obj, cls), {}))
         target = NamespaceOwner() if kind == "chained" else obj
-        reason = "'__dict__'" if kind == "chained" else "rebound instance namespace"
-        with self.assertRaisesRegex(Unsupported, reason):
-            compiled(x, obj, target)
-        result, keys = torch.compile(fn, backend="eager")(x, obj, target)
-        self.assertEqual((result, list(keys)), (x + 1, ["a", "b"]))
+        reason = "rebound=True" if kind == "chained" else "rebound instance namespace"
+        (keys,) = self._run_iterator(fn, x, obj, target, reason=reason)
+        self.assertEqual(list(keys), ["a", "b"])
         self.assertEqual(previous, {})
         if kind == "chained":
             self.assertIs(vars(obj), vars(target))
             self.assertEqual(vars(obj), {"a": 1, "b": 2})
 
-    @parametrize(
-        "kind",
-        ["module", "instance", "ordered_instance", "globals", "mapping_write", "cond"],
-    )
-    def test_escape_iterator_aliasing_namespace(self, kind):
-        writes_mapping = kind in ("mapping_write", "cond")
-
-        def fn(x, mod, namespace):
-            if writes_mapping:
-                namespace["second"] = 2
-                if kind == "cond":
-                    x = torch.cond(x.sum() > 0, torch.clone, torch.neg, (x,))
-                return x + 1, iter(mod.__dict__)
-            mod.second = 2
-            return x + 1, iter(namespace)
-
-        def write_global(x, mod, namespace):
+    @parametrize("kind", ["instance", "class", "module", "ordered_instance", "globals"])
+    def test_escape_namespace_iterator_after_attribute_write(self, kind):
+        def fn(x, obj, mapping):
             global second
-            second = 2
-            return x + 1, iter(namespace)
+            if kind == "globals":
+                second = 2
+            else:
+                obj.second = 2
+            return x + 1, iter(obj.__dict__ if mapping is None else mapping)
 
-        is_module = kind in ("module", "globals")
-        mod = types.ModuleType("mod") if is_module else NamespaceOwner()
+        obj = type("Owner", (), {}) if kind == "class" else NamespaceOwner()
+        if kind in ("module", "globals"):
+            obj = types.ModuleType("mod")
         if kind == "ordered_instance":
-            mod.__dict__ = OrderedDict()
-        namespace = vars(mod)
-        namespace["first"] = 1
+            obj.__dict__ = OrderedDict(first=1)
+        else:
+            obj.first = 1
+        namespace = vars(obj)
         if kind == "globals":
             namespace["__builtins__"] = __builtins__
-            fn = types.FunctionType(write_global.__code__, namespace)
+            fn = types.FunctionType(fn.__code__, namespace, closure=fn.__closure__)
+        mappings = [None] if kind == "class" else [namespace.copy(), namespace]
+        if kind in ("module", "instance"):
+            mappings.append(None)
         x = torch.ones(1)
-        mappings = namespace.copy(), namespace
-        if writes_mapping:
-            compiled = torch.compile(fn, backend="eager", fullgraph=True)
-            result, keys = compiled(x, mod, mappings[0])
-            self.assertEqual((result, list(keys)), (x + 1, list(namespace)))
-            self.assertEqual(mappings[0].pop("second"), 2)
-            with self.assertRaisesRegex(
-                Unsupported, "Cannot reconstruct a live container iterator"
-            ):
-                compiled(x, mod, namespace)
-        else:
-            for mapping in mappings:
-                self._assert_iterator_fallback(
-                    fn, x, mod, mapping, reason="pending write to 'second'"
-                )
         for mapping in mappings:
             torch._dynamo.reset()
-            result, keys = torch.compile(fn, backend="eager")(x, mod, mapping)
-            self.assertEqual(result, x + 1)
-            self.assertEqual(list(keys), list(namespace if writes_mapping else mapping))
-            if writes_mapping:
-                mapping.pop("second")
-            else:
-                del mod.second
+            reason = "container iterator" if mapping is None else "write to 'second'"
+            (keys,) = self._run_iterator(fn, x, obj, mapping, reason=reason)
+            self.assertEqual(
+                list(keys), list(namespace if mapping is None else mapping)
+            )
+            self.assertEqual(obj.second, 2)
+            del obj.second
 
-    @parametrize("factory", [dict, OrderedDict, set])
-    def test_escape_iterator_after_owner_mutation(self, factory):
+    @parametrize("kind", [dict, OrderedDict, set, "namespace", "conditional_namespace"])
+    def test_escape_iterator_after_owner_mutation(self, kind):
+        namespace = isinstance(kind, str)
+
         def fn(x, owner, target):
-            if factory is set:
-                target.add(3)
-            else:
-                target[3] = 3
+            if namespace:
+                target["second"] = 2
+                if kind == "conditional_namespace":
+                    x = torch.cond(x.sum() > 0, torch.clone, torch.neg, (x,))
+                return x + 1, iter(owner.__dict__)
+            target.update({3: 3})
             return x + 1, iter(owner)
 
+        if namespace:
+            owner = NamespaceOwner()
+            owner.first = 1
+            backing, key, reason = vars(owner), "second", "live container iterator"
+        else:
+            backing = owner = kind({1: 1, 2: 2})
+            key, reason = 3, r"pending mutation of L\['target'\]"
         x = torch.ones(1)
-        compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        owner = factory({1: 1, 2: 2})
-        result, iterator = compiled(x, owner, owner.copy())
-        self.assertEqual((result, list(iterator)), (x + 1, list(owner)))
-        self._assert_iterator_fallback(
-            fn, x, owner, owner, reason=r"pending mutation of L\['target'\]"
-        )
-        result, iterator = torch.compile(fn, backend="eager")(x, owner, owner)
-        self.assertEqual(result, x + 1)
-        self.assertIn(3, owner)
-        self.assertEqual(list(iterator), list(owner))
+        for target in (backing.copy(), backing):
+            alias = target is backing
+            fallback = reason if alias else None
+            (keys,) = self._run_iterator(fn, x, owner, target, reason=fallback)
+            self.assertEqual(list(keys), list(backing))
+            self.assertIn(key, target)
+            self.assertEqual(key in backing, alias)
+
+    def test_escape_iterator_aliasing_optimizer_state(self):
+        @torch.compile(backend="eager")
+        def fn(x, mapping, optimizer):
+            optimizer.state["b"] = 1
+            return x + 1, iter(mapping)
+
+        x = torch.ones(1)
+        optimizer = torch.optim.SGD([x], lr=0.1)
+        for alias in (False, True):
+            optimizer.state = {"a": 1}
+            mapping = optimizer.state if alias else optimizer.state.copy()
+            result, keys = fn(x, mapping, optimizer)
+            self.assertEqual((result, list(keys)), (x + 1, list(mapping)))
 
     @make_dynamo_test
     def test_list_iteration(self):
