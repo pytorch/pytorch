@@ -234,7 +234,7 @@ def reduction_order(
     if order not in ("unordered", "inner_tree"):
         raise ValueError(
             f"unknown reduction order {order!r}: expected None, 'unordered' or "
-            "'inner_tree' (the kernel launchers spell unordered 'linear')"
+            "'inner_tree' (TileReduce and ReduceBlock spell unordered 'linear')"
         )
     return order
 
