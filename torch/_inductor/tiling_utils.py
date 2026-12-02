@@ -29,7 +29,7 @@ loop_tiling_log = torch._logging.getArtifactLogger(__name__, "loop_tiling")
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 
 
-# Smallest tile worth splitting a var into.
+# A tile must be wider than this to be worth splitting a var into.
 MIN_TILING_BLOCK = 8
 
 
@@ -711,8 +711,10 @@ class VarTiling:
     Tiling of a var by `tiling_factor`, which may be symbolic.
 
     `score` is the memory score of the accesses the split improves. With `coalescing`
-    they become coalesced; without it they were already coalesced and the split only
-    removes runtime division/modulo by a symbolic `tiling_factor` from their indexing.
+    they become coalesced. Without it the split only removes runtime division/modulo
+    by a symbolic `tiling_factor` from the indexing of the accesses whose index
+    divides `var` by it; it does not change whether they are coalesced, so candidate
+    ranking does not count `score`.
     """
 
     var: sympy.Symbol
@@ -745,8 +747,9 @@ def _symbolic_divisor_split(
     With dynamic shapes a flattened var such as n1 in [0, H*D) is indexed as n1 // D and
     ModularIndexing(n1, 1, D) when D is a symbol. Those are runtime integer divisions per
     element, and they also hide that each run of D elements is contiguous. Tiling n1 by D
-    makes both plain tile indices. D must provably divide the var's range, so the split is
-    exact for every shape; the size hint only decides whether the x tile is wide enough.
+    gives the x tile a plain index; the quotient joins the outer vars on y. D must
+    provably divide the var's range, so the split is exact for every shape; the size
+    hint only decides whether the x tile is wide enough.
     """
     index_vars = norm_read_writes.index_vars
     if norm_read_writes.reduce_vars or not index_vars:
@@ -782,7 +785,7 @@ def _symbolic_divisor_split(
             continue
         # The quotient joins the outer vars on y, so only the new x tile has to be
         # wide enough. Like the other tiling heuristics this uses the size hint.
-        if sizevars.optimization_hint(div, fallback=0) < MIN_TILING_BLOCK:
+        if sizevars.optimization_hint(div, fallback=0) <= MIN_TILING_BLOCK:
             continue
         return VarTiling(var, div, score, coalescing=False)
     return None

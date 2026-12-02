@@ -2268,8 +2268,11 @@ class TestTiling(TestCase):
         x = torch.randn(1, t, h * d, device=GPU_TYPE, dtype=torch.bfloat16)
         theta = torch.rand(1, t, h, d // 2, device=GPU_TYPE)
         cos, sin = theta.cos().swapaxes(1, 2), theta.sin().swapaxes(1, 2)
+        torch._dynamo.mark_dynamic(x, 1)
         torch._dynamo.mark_dynamic(x, 2)
+        torch._dynamo.mark_dynamic(cos, 2)
         torch._dynamo.mark_dynamic(cos, 3)
+        torch._dynamo.mark_dynamic(sin, 2)
         torch._dynamo.mark_dynamic(sin, 3)
 
         f_c = torch.compile(f, fullgraph=True)
