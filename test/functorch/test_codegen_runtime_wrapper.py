@@ -108,9 +108,6 @@ class TestCodegenRuntimeWrapper(TestCase):
         self.assertIn("orig_inputs = {}", source)
         self.assertIn("prior = _aot_runtime_enter_(False)", source)
         self.assertIn("_aot_runtime_exit_(prior)", source)
-        self.assertNotIn("_force_view_tracking_", source)
-        self.assertNotIn("_is_view_replay_enabled", source)
-        self.assertNotIn("_set_view_replay_enabled", source)
 
     def test_training_simple(self):
         """

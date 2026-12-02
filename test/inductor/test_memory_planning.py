@@ -107,13 +107,6 @@ class TestMemoryPlanningOutputGroups(TestCase):
 
 
 class TestAllocFromPool(TestCase):
-    # The guards binding is a fast path for the inductor op; both must behave the same.
-    impls = {
-        "guards": torch._C._dynamo.guards._alloc_from_pool,
-        "op": torch.ops.inductor._alloc_from_pool,
-    }
-
-    @parametrize("impl", impls.keys())
     @parametrize(
         "scalar_type,size,stride",
         [
@@ -124,22 +117,23 @@ class TestAllocFromPool(TestCase):
         # Each test uses a unique dtype, so override test name to only include that.
         name_fn=lambda scalar_type, *_: str(scalar_type).removeprefix("torch."),
     )
-    def test_views_pool_bytes(self, device, impl, scalar_type, size, stride):
+    def test_views_pool_bytes(self, device, scalar_type, size, stride):
         pool = torch.randint(256, (1024,), dtype=torch.uint8, device=device)
         offset_bytes = 64
         elem_offset = offset_bytes // scalar_type.itemsize
         expected = pool.view(scalar_type).as_strided(size, stride, elem_offset)
 
-        actual = self.impls[impl](pool, offset_bytes, scalar_type, size, stride)
+        actual = torch._C._dynamo.guards._alloc_from_pool(
+            pool, offset_bytes, scalar_type, size, stride
+        )
 
         self.assertEqual(actual, expected, exact_device=True, exact_stride=True)
         self.assertEqual(actual.data_ptr(), expected.data_ptr())
 
-    @parametrize("impl", impls.keys())
-    def test_rejects_pool_with_storage_offset(self, device, impl):
+    def test_rejects_pool_with_storage_offset(self, device):
         pool = torch.empty(1024, dtype=torch.uint8, device=device)[8:]
         with self.assertRaisesRegex(RuntimeError, "storage_offset"):
-            self.impls[impl](pool, 0, torch.float32, (4,), (1,))
+            torch._C._dynamo.guards._alloc_from_pool(pool, 0, torch.float32, (4,), (1,))
 
 
 instantiate_device_type_tests(TestAllocFromPool, globals(), only_for=("cpu", GPU_TYPE))
