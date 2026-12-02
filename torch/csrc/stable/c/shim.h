@@ -122,6 +122,8 @@ torch_string_c_str(StringHandle handle, const char** data);
 // The returned handle uses cuBLAS's default workspace unless ATen workspace
 // caching is explicitly enabled. Internal ATen operations restore the default
 // workspace before releasing their eager workspace allocations.
+// The handle is borrowed from PyTorch and must not be destroyed by the caller.
+// Use torch_get_current_cuda_blas_handle_v2 to control setup explicitly.
 AOTI_TORCH_EXPORT AOTITorchError
 torch_get_current_cuda_blas_handle(void** ret_handle);
 
@@ -384,6 +386,122 @@ AOTI_TORCH_EXPORT AOTITorchError torch_device_to_pyobject(
  */
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 
+// Python interop below follows the libtorch_python / GIL contract above.
+
+// Read the layout out of a Python torch.layout object. The returned code uses
+// the same encoding as aoti_torch_layout_*().
+AOTI_TORCH_EXPORT AOTITorchError
+torch_layout_from_pyobject(void* py_obj, int32_t* ret_layout);
+
+// Wrap a layout code (aoti_torch_layout_*() encoding) as a Python torch.layout.
+AOTI_TORCH_EXPORT AOTITorchError torch_layout_to_pyobject(
+    int32_t layout,
+    void** ret); // returns new reference
+
+// Read the memory format out of a Python torch.memory_format object. The
+// returned code uses the same encoding as aoti_torch_memory_format_*().
+AOTI_TORCH_EXPORT AOTITorchError
+torch_memory_format_from_pyobject(void* py_obj, int32_t* ret_memory_format);
+
+// Wrap a memory format code (aoti_torch_memory_format_*() encoding) as a Python
+// torch.memory_format.
+AOTI_TORCH_EXPORT AOTITorchError torch_memory_format_to_pyobject(
+    int32_t memory_format,
+    void** ret); // returns new reference
+
+// Read a Python bool. Only True and False are accepted.
+AOTI_TORCH_EXPORT AOTITorchError
+torch_bool_from_pyobject(void* py_obj, bool* ret);
+
+// Wrap a bool as a Python bool.
+AOTI_TORCH_EXPORT AOTITorchError torch_bool_to_pyobject(
+    bool value,
+    void** ret); // returns new reference
+
+// Read a Python int (not bool) as an int64_t; errors if it is out of range.
+AOTI_TORCH_EXPORT AOTITorchError
+torch_int64_from_pyobject(void* py_obj, int64_t* ret);
+
+// Wrap an int64_t as a Python int.
+AOTI_TORCH_EXPORT AOTITorchError torch_int64_to_pyobject(
+    int64_t value,
+    void** ret); // returns new reference
+
+// Read a Python float or int as a double.
+AOTI_TORCH_EXPORT AOTITorchError
+torch_double_from_pyobject(void* py_obj, double* ret);
+
+// Wrap a double as a Python float.
+AOTI_TORCH_EXPORT AOTITorchError torch_double_to_pyobject(
+    double value,
+    void** ret); // returns new reference
+
+// Copy a Python str (encoded as UTF-8) or bytes (as is) into a new
+// StringHandle, which the caller frees with torch_delete_string. Embedded NUL
+// bytes are preserved.
+AOTI_TORCH_EXPORT AOTITorchError torch_string_from_pyobject(
+    void* py_obj,
+    StringHandle* ret); // returns new reference
+
+// Decode data[0, length) as strict UTF-8 into an owned Python str, preserving
+// embedded NUL bytes. data is borrowed only for the call; it may be nullptr
+// when length is 0, but must be non-null otherwise. The output is a new Python
+// reference which the caller releases or transfers; invalid UTF-8 errors.
+AOTI_TORCH_EXPORT AOTITorchError torch_string_to_pyobject(
+    const char* data,
+    size_t length,
+    void** ret); // returns new reference
+
+// Whether borrowed py_obj is Python None. The caller keeps it alive for the
+// call. A null py_obj is an error, not None.
+AOTI_TORCH_EXPORT AOTITorchError
+torch_is_none_pyobject(void* py_obj, bool* ret);
+
+// Return a new owning reference to Python None. The caller releases or
+// transfers the reference.
+AOTI_TORCH_EXPORT AOTITorchError
+torch_new_none_pyobject(void** ret); // returns new reference
+
+// Release one reference to non-null py_obj, such as a new reference returned
+// by another *_pyobject shim.
+AOTI_TORCH_EXPORT AOTITorchError torch_decref_pyobject(void* py_obj);
+
+// Read the length of a borrowed Python list or tuple (py_obj; subclasses
+// included). Other objects error.
+AOTI_TORCH_EXPORT AOTITorchError
+torch_sequence_size_pyobject(void* py_obj, size_t* ret_size);
+
+// Return the item at index of a borrowed Python list or tuple (py_obj). Errors
+// if index is out of range, which can happen if a list shrank after its length
+// was read.
+AOTI_TORCH_EXPORT AOTITorchError torch_sequence_get_item_pyobject(
+    void* py_obj,
+    size_t index,
+    void** ret); // returns new reference
+
+// Build a Python list of items[0, length). The items are borrowed: the list
+// takes its own references, so the caller still owns and releases them.
+// items may be null only when length is 0; every element must be non-null.
+AOTI_TORCH_EXPORT AOTITorchError torch_new_list_pyobject(
+    void* const* items,
+    size_t length,
+    void** ret); // returns new reference
+
+// Wrap a Python torch.Generator (or a subclass) as a new AtenGeneratorHandle
+// that shares its RNG state, which the caller frees with
+// torch_delete_generator.
+AOTI_TORCH_EXPORT AOTITorchError torch_generator_from_pyobject(
+    void* py_obj,
+    AtenGeneratorHandle* ret); // returns new reference
+
+// Wrap an AtenGeneratorHandle as a Python torch.Generator that shares its RNG
+// state. If the generator already has an associated Python object, that object
+// is returned. generator is borrowed and must be a non-null handle to a defined
+// generator.
+AOTI_TORCH_EXPORT AOTITorchError torch_generator_to_pyobject(
+    AtenGeneratorHandle generator,
+    void** ret); // returns new reference
+
 // Reads an integer from at::cpu::get_cpu_capabilities().
 // Key is borrowed and NUL-terminated. Outputs are caller-owned.
 // A miss sets *ret_key_exists to false and leaves *ret_value unchanged.
@@ -408,6 +526,16 @@ AOTI_TORCH_EXPORT AOTITorchError torch_get_cpu_capability_bool(
     const char* key,
     bool* ret_value,
     bool* ret_key_exists);
+
+#ifdef USE_CUDA
+// Returns a borrowed, PyTorch-owned BLAS handle in caller-owned output storage.
+// The caller must not destroy the handle. setup=true is equivalent to
+// torch_get_current_cuda_blas_handle.
+// setup is forwarded to at::cuda::getCurrentCUDABlasHandle. See its
+// implementation in ATen/cuda/CublasHandlePool.cpp for setup behavior.
+AOTI_TORCH_EXPORT AOTITorchError
+torch_get_current_cuda_blas_handle_v2(bool setup, void** ret_handle);
+#endif // USE_CUDA
 
 // Returns whether torch.set_warn_always(True) is in effect.
 AOTI_TORCH_EXPORT bool torch_is_warn_always_enabled();
