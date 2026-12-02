@@ -617,6 +617,8 @@ class TestMaxAutotune(TestCase):
                         "max_autotune": True,
                         "triton.native_matmul": False,
                         "test_configs.autotune_choice_name_regex": template,
+                        # Split-K configs store through pointers; see the split-K test.
+                        "test_configs.autotune_choice_desc_regex": r"SPLIT_K=1\b",
                     }
                 ),
             ):
@@ -629,7 +631,7 @@ class TestMaxAutotune(TestCase):
         self.assertTrue(any(f"triton_{template}_" in name for name in names), names)
         FileCheck().check("triton_tem_fused_addmm").check(
             "triton.language.make_tensor_descriptor"
-        ).check("tl.load_tensor_descriptor").run(code[0])
+        ).check("tl.load_tensor_descriptor").check("tma_descriptor0.store").run(code[0])
         torch.testing.assert_close(
             c_actual, torch.addmm(bias, a, b), atol=1e-2, rtol=1e-2
         )
@@ -678,14 +680,64 @@ class TestMaxAutotune(TestCase):
         ):
             c_actual, code = run_and_get_code(torch.compile(addmm), a, b, bias)
 
-        # `K_MAIN = K` would mean the template gave up on the odd K, and `a_tail`
-        # is the masked load that folds the last column back in.
-        FileCheck().check("triton_tem_fused_addmm").check("K_MAIN = K // 2 * 2").check(
-            "a_tail"
+        # The template, not a fallback, took the odd K over the wider row pitch.
+        FileCheck().check("triton_tem_fused_addmm").check(f"K = {K}").check(
+            f"stride_am = {K_STRIDE}"
         ).run(code[0])
         torch.testing.assert_close(
             c_actual, torch.addmm(bias, a, b), atol=1e-2, rtol=1e-2
         )
+
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    def test_max_autotune_xpu_addmm_split_k_shared_workspace(self):
+        from torch.xpu._utils import XPUArch
+
+        # Two split-K kernels share one workspace. The second has more tiles than
+        # the first, so if the counter region grew with the tile count its
+        # counters would land on partials the first kernel left behind.
+        K = 512
+        a1 = torch.randn((256, K), dtype=torch.bfloat16, device=GPU_TYPE)
+        b1 = torch.randn((K, 256), dtype=torch.bfloat16, device=GPU_TYPE)
+        bias1 = torch.randn((256, 256), dtype=torch.bfloat16, device=GPU_TYPE)
+        a2 = torch.randn((768, K), dtype=torch.bfloat16, device=GPU_TYPE)
+        b2 = torch.randn((K, 768), dtype=torch.bfloat16, device=GPU_TYPE)
+
+        def fn(a1, b1, bias1, a2, b2):
+            c1 = torch.addmm(bias1, a1, b1)
+            # Depending on c1 orders the second kernel after the first.
+            return torch.addmm(c1.repeat(3, 3), a2, b2)
+
+        args = (a1, b1, bias1, a2, b2)
+        with (
+            fresh_cache(),
+            mock.patch(
+                "torch.xpu._utils.get_xpu_arch",
+                return_value=XPUArch.Xe2,
+            ),
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "triton.native_matmul": False,
+                    "test_configs.autotune_choice_name_regex": "mm_xpu_non_persistent",
+                    "test_configs.autotune_choice_desc_regex": r"SPLIT_K=4\b",
+                }
+            ),
+        ):
+            actual, code = run_and_get_code(torch.compile(fn), *args)
+
+        ws = f"workspace_splitk_xpu_{a1.device.index}"
+        # One allocation and one zero-fill serve both kernels.
+        FileCheck().check_count(f"{ws} = ", 1, exactly=True).check_count(
+            f"{ws}.zero_()", 1, exactly=True
+        ).run(code[0])
+        FileCheck().check_count("SPLIT_K : tl.constexpr = 4", 2, exactly=True).run(
+            code[0]
+        )
+        # The reduced tile is stored through pointers, not a descriptor.
+        FileCheck().check_not("tma_descriptor0.store").run(code[0])
+        expected = fn(*(t.float() for t in args))
+        torch.testing.assert_close(actual.float(), expected, atol=0.5, rtol=2e-2)
 
     def test_use_triton_tma_template_rejects_descriptor_shapes_exceeding_int32(self):
         from torch._inductor.utils import use_triton_tma_template

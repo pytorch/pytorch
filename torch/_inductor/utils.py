@@ -3167,7 +3167,7 @@ def _xpu_descriptor_template_device_ok(layout: Layout) -> bool:
     from torch.xpu._utils import get_xpu_arch, XPUArch
 
     arch = get_xpu_arch(layout.device)
-    return has_triton_stable_tma_api() and arch is not None and arch >= XPUArch.Xe2
+    return has_triton_stable_tma_api() and arch >= XPUArch.Xe2
 
 
 def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
@@ -3189,6 +3189,7 @@ def xpu_descriptor_store_compatible(layout: Layout) -> bool:
     from .virtualized import V
 
     sizevars = V.graph.sizevars
+    aot_mode = V.graph.aot_mode
     strides = layout.stride
     if len(strides) != 2 or sizevars.replace_backed_symbols_with_hints(strides[1]) != 1:
         return False
@@ -3198,12 +3199,13 @@ def xpu_descriptor_store_compatible(layout: Layout) -> bool:
         if not _bytes_aligned(sizevars.replace_backed_symbols_with_hints(nbytes)):
             return False
         conditions.append(sympy.Eq(Mod(nbytes, TMA_ALIGNMENT), 0))
-    if not _descriptor_shapes_fit_in_int32([layout.size], add_guards=True):
+    if not _descriptor_shapes_fit_in_int32([layout.size], add_guards=not aot_mode):
         return False
     condition = sympy.And(*conditions)
-    return sizevars.statically_known_true(condition) or sizevars.guard_or_false(
-        condition
-    )
+    if sizevars.statically_known_true(condition):
+        return True
+    # AOTI does not check Inductor's guards at runtime.
+    return not aot_mode and sizevars.guard_or_false(condition)
 
 
 def use_triton_tma_template(

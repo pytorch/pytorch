@@ -19,7 +19,7 @@ from torch._dynamo.utils import counters
 from torch._inductor.heuristics.registry import register_template_heuristic
 from torch._vendor.packaging.version import InvalidVersion, Version
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._sympy.functions import Min, Mod
+from torch.utils._sympy.functions import CeilDiv, Min, Mod
 from torch.utils._triton import has_triton_stable_tma_api
 
 from ... import config
@@ -189,25 +189,14 @@ def _tdm_descriptor_blocks_aligned(
 
 
 def _tdm_descriptor_block_fits_k(k: Any, block_k: int) -> bool:
-    """Whether a ``BLOCK_K``-wide descriptor box fits inside the K extent.
+    """Whether a ``BLOCK_K``-wide descriptor block fits inside the K extent.
 
-    ``make_tensor_descriptor`` takes ``block_shape`` alongside ``shape``, and the
-    boxes the hardware walks are ``BLOCK_K`` long. When ``BLOCK_K > K`` a K-dim
-    block load reads ``(BLOCK_K - K) * dtype_size`` bytes past the end of every
-    row of A/B. For fp16 with K=80 and BLOCK_K=128 that is a 96-byte overrun per
-    row, and it is enough to reset the GPU.
+    A descriptor load bound-checks against ``shape`` and zero-fills, so a block
+    wider than K is correct but mostly padding, and cannot win autotuning; this
+    only trims such blocks from the pool. A last block overhanging K
+    (``K % BLOCK_K != 0``) is the same bound-checked load and is kept.
 
-    Whether the overrun faults depends on the allocator's segment layout, so it
-    is not reliably reproducible on a single shape -- but it is never correct.
-
-    The templates mask the odd-column case with a pointer-load tail
-    (``K_MAIN = K // 2 * 2`` then ``if K_MAIN < K``), but that tail only covers
-    an odd K and does not make the descriptor box fit when ``K < BLOCK_K``.
-    Filter the block here rather than relying on the kernel source to clamp a box
-    that is out of range.
-
-    Only blocks that are *provably* wider than K are rejected, so a symbolic K
-    keeps the full pool instead of silently collapsing it.
+    Only blocks provably wider than K are dropped, so a symbolic K keeps the full pool.
     """
     return not V.graph.sizevars.statically_known_lt(k, block_k)
 
@@ -4777,10 +4766,14 @@ class XPUInt8MMTemplateConfigHeuristic(INT8MMTemplateConfigMixin, XPUConfigHeuri
 
 class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
     """Shared logic for the XPU mm templates, which drive the persistent descriptor
-    template (stable descriptor API, no workspace) with their own Xe2-tuned pools."""
+    template (stable descriptor API) with their own Xe2-tuned pools."""
 
     # Store the output tile through a tensor descriptor when its layout allows it.
-    descriptor_store = False
+    descriptor_store = True
+
+    # Size of the fixed split-K counter region, and so the largest tile count that
+    # may split K. Past ~8 work-groups per Xe core the tiles already fill the GPU.
+    SPLIT_K_MAX_TILES = 256
 
     def __init__(self) -> None:
         super().__init__()
@@ -4797,11 +4790,25 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
         split_k = getattr(conf, "split_k", 1)
         return (split_k,), {"SPLIT_K": split_k}
 
+    def _split_k_applies(
+        self, kernel_inputs: KernelInputs, template_kwargs: dict[str, Any]
+    ) -> bool:
+        """Whether a split-K config fits the counter region and gives every slice K work."""
+        split_k = template_kwargs["SPLIT_K"]
+        if split_k <= 1:
+            return True
+        m, n, k = kernel_inputs.mnk_symbolic()
+        bm, bn, bk = (template_kwargs[key] for key in ("BLOCK_M", "BLOCK_N", "BLOCK_K"))
+        num_tiles = CeilDiv(m, bm) * CeilDiv(n, bn)
+        # Correctness: a tile id past the counter region would land in the partials.
+        if not V.graph.sizevars.statically_known_leq(num_tiles, self.SPLIT_K_MAX_TILES):
+            return False
+        k_hint = V.graph.sizevars.optimization_hint(k, fallback=0)
+        return (k_hint + bk - 1) // bk >= split_k
+
     def _split_k_kwargs(
         self, kernel_inputs: KernelInputs, template_kwargs: dict[str, Any]
     ) -> dict[str, Any]:
-        from torch.utils._sympy.functions import CeilDiv
-
         from ...codegen.common import WorkspaceArg, WorkspaceZeroMode
 
         split_k = template_kwargs["SPLIT_K"]
@@ -4810,16 +4817,18 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
         m, n, _ = kernel_inputs.mnk_symbolic()
         bm, bn = template_kwargs["BLOCK_M"], template_kwargs["BLOCK_N"]
         num_tiles = CeilDiv(m, bm) * CeilDiv(n, bn)
-        # int32 counters padded to 64 entries, then split_k fp32 tiles per output tile.
-        count = CeilDiv(num_tiles, 64) * 64 + num_tiles * split_k * bm * bn
-        # The counters must start at zero and the kernel re-zeroes them on exit,
-        # so a single buffer can be shared by every split-K kernel in the graph:
-        # ZERO_PER_GRAPH makes the wrapper allocate it once and zero it once per
-        # graph call, and `WorkspaceArg.maximum` grows it to the largest request.
-        # A unique name per call site would instead emit one allocation and one
-        # zero-fill for each of them - see `WorkspaceArg.shared_name`.
+        # SPLIT_K_MAX_TILES int32 counters, then split_k fp32 tiles per output tile.
+        count = self.SPLIT_K_MAX_TILES + num_tiles * split_k * bm * bn
+        # Every split-K kernel puts its counters in the same leading region and
+        # re-zeroes them on exit, while the partials behind it are written before
+        # they are read. So a single buffer can be shared by every split-K kernel in
+        # the graph: ZERO_PER_GRAPH makes the wrapper allocate it once and zero it
+        # once per graph call, and `WorkspaceArg.maximum` grows it to the largest
+        # request. A unique name per call site would instead emit one allocation and
+        # one zero-fill for each of them - see `WorkspaceArg.shared_name`.
         device = kernel_inputs.device()
         return {
+            "SPLIT_K_MAX_TILES": self.SPLIT_K_MAX_TILES,
             "workspace_arg": WorkspaceArg(
                 count=count,
                 zero_mode=WorkspaceZeroMode.ZERO_PER_GRAPH,
@@ -4859,13 +4868,17 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
                 continue
             if not _tdm_descriptor_block_fits_k(k, template_kwargs["BLOCK_K"]):
                 continue
+            if not self._split_k_applies(kernel_inputs, template_kwargs):
+                continue
             yield {
                 **template_kwargs,
                 **flags,
                 "NUM_SMS": self._num_sms(),
                 "TMA_EXPERIMENTAL_API": False,
                 # A pointer store of an addmm epilogue goes through an SLM layout conversion.
-                "tma_store": store_through_descriptor,
+                # A split-K reduction is the opposite: its descriptor store needs one.
+                "tma_store": store_through_descriptor
+                and template_kwargs["SPLIT_K"] == 1,
                 **self._split_k_kwargs(kernel_inputs, template_kwargs),
             }
 
@@ -4875,8 +4888,6 @@ class XPUPersistentMMTemplateConfigHeuristic(
     XPUDescriptorMMTemplateConfigMixin, XPUConfigHeuristic
 ):
     """Persistent MM template heuristic for XPU; configs are tuned on Xe2 (BMG)."""
-
-    descriptor_store = True
 
     def __init__(self) -> None:
         super().__init__()
@@ -4906,14 +4917,6 @@ class XPUNonPersistentMMTemplateConfigHeuristic(
     XPUDescriptorMMTemplateConfigMixin, XPUConfigHeuristic
 ):
     """Non-persistent MM template heuristic for XPU (small M); configs are tuned on Xe2 (BMG)."""
-
-    # TODO: enable descriptor_store once Triton loads the [1, N] addmm bias that it
-    # implies as one row instead of one 2D block load per row; until then it slows
-    # small addmm down: https://github.com/intel/intel-xpu-backend-for-triton/issues/8829
-    # That issue is still open: the layout fix in #8681 does not cover every tile
-    # shape, and the general fix is still in review at
-    # https://github.com/intel/intel-xpu-backend-for-triton/pull/9015. Revisit this
-    # once that lands.
 
     def __init__(self) -> None:
         super().__init__()
