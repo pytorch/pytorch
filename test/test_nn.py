@@ -8877,6 +8877,37 @@ class TestNNDeviceType(NNTestCase):
         inp = torch.ones(0, 5, 24, 24, device=device)
         _test_module_empty_input(self, mod, inp, check_size=False)
 
+    def test_CrossMapLRN2d(self, device):
+        for size in (3, 4, 5, 6):
+            channels = size + 4
+            x = torch.randn(2, channels, 3, 4, dtype=torch.double, device=device)
+
+            def ref(t, size=size, channels=channels):
+                # the documented window: [c - size // 2, c + (size - 1) // 2]
+                sq = t * t
+                sums = torch.zeros_like(t)
+                for c in range(channels):
+                    lo = max(0, c - size // 2)
+                    hi = min(channels - 1, c + (size - 1) // 2)
+                    sums[..., c, :, :] = sq[..., lo : hi + 1, :, :].sum(1)
+                return t / (1.0 + 1e-4 / size * sums) ** 0.75
+
+            self.assertEqual(torch.nn.CrossMapLRN2d(size=size)(x), ref(x))
+            self.assertTrue(
+                torch.autograd.gradcheck(
+                    lambda t, s=size: torch.nn.CrossMapLRN2d(size=s)(t),
+                    (x.clone().requires_grad_(),),
+                )
+            )
+
+        # for odd sizes the window is symmetric and matches LocalResponseNorm
+        for size in (3, 5, 7):
+            x = torch.randn(2, size * 2, 3, 4, dtype=torch.double, device=device)
+            self.assertEqual(
+                torch.nn.CrossMapLRN2d(size=size)(x),
+                torch.nn.LocalResponseNorm(size=size)(x),
+            )
+
     @onlyAccelerator
     def test_ReflectionPad3d_large(self, device):
         shapes = ([2, 1000, 7, 7, 7], [1000, 2, 7, 7, 7])
