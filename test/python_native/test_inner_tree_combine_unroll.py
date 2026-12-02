@@ -219,6 +219,8 @@ class TestInnerTreeCombineUnroll(TestCase):
             ({"split": (1024, 6144, 6144, 512, 512)}, "two count up to .*, got 6144"),
             ({"split": (1024, 8192, 8191, 512, 512)}, "one count, got 8192 and 8191"),
             ({"rows_per_block": 64}, "at most 32 threads per block, got 64"),
+            ({"combine_tile": 64}, "whole warp groups dividing the partials"),
+            ({"combine_tile": 384}, "whole warp groups dividing the partials"),
             (
                 {"wpr": 2, "uniform_combine": "off"},
                 "at most 32 threads per block, got 64",
@@ -235,7 +237,8 @@ class TestInnerTreeCombineUnroll(TestCase):
     )
     def test_uniform_count_tile_rejects(self, updates, msg):
         """Reject plans that stage no complete combine tile, counts outside complete
-        FP32 Welford partials, and staged blocks of more threads than a warp has lanes."""
+        FP32 Welford partials, staged blocks of more threads than a warp has lanes, and
+        tiles that are not whole copy groups dividing the partials."""
         import cutlass
 
         from torch._native.ops.reductions import kernel_rowtile as rt, tile, traits as T
@@ -465,17 +468,20 @@ class TestInnerTreeCombineUnrollDevice(TestCase):
                 trait, key + "_pitched", pitched, [torch.float32], order="inner_tree"
             )
         self.assertEqual(got_p.view(torch.int32), got.view(torch.int32))
-        # Split stages carry their combine's mode, so Welford's write no count partial.
+        # Split stages carry their combine's mode, so Welford stages write no count partial.
         mode = c.uniform_combine
+        stage_one, _, parts = rt.split_partials(trait, split, 1, x.device, arch=profile)
+        self.assertEqual(len(parts), 2 if welford else 1)
         unstaged = rt.trait_itree_plan(trait, n, 1, 4, stage=False, arch=profile)
         sigs = {e[-1] for e in rt._CACHE if e[:2] == ("rowitree1", key + "_pitched")}
         self.assertEqual(sigs, {unstaged._replace(uniform_combine=mode).sig})
-        # Each stage's cache key ends with its plan's sig.
-        stage_one = split._replace(uniform_combine=mode)
+        # Each stage's cache key ends with its plan's sig; stage one's lists its partials.
         for k in (key, key + "_ordered"):
             for tag, plan in (("rowitree1", stage_one), ("rowitree2", c)):
                 sigs = {e[-1] for e in rt._CACHE if e[:2] == (tag, k)}
                 self.assertEqual(sigs, {plan.sig})
+            nparts = {len(e[3]) for e in rt._CACHE if e[:2] == ("rowitree1", k)}
+            self.assertEqual(nparts, {len(parts)})
         # Every _ItreeArch knob is bit-neutral, so the default profile gives the same bits.
         default = rt._ITREE_ARCH["default"]
         ref_plan = rt.trait_itree_plan(trait, x.shape[1], 1, 4, arch=default)
