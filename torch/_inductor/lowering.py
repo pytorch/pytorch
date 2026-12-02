@@ -8585,7 +8585,7 @@ def div_mode(a, b, rounding_mode=None):
         if dtype is not None and _strict_scalar_divisor(b):
             if not isinstance(b, (int, float)):
                 return _strict_dynamic_scalar_div(a, b, dtype, truncate=True)
-            opmath = torch.float64 if dtype == torch.float64 else torch.float32
+            opmath = get_computation_dtype(dtype)
             divisor = torch.tensor(b, dtype=opmath).item()
             inv = (
                 math.copysign(float("inf"), divisor) if divisor == 0 else 1.0 / divisor
