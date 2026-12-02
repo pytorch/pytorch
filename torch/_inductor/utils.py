@@ -4157,12 +4157,9 @@ def get_backend_num_stages() -> int:
 
 
 @functools.cache
-def _get_device_tflops(dtype: torch.dtype, device: torch.device) -> float:
-    is_tf32 = False
-    if device.type == "cuda":
-        is_tf32 = torch.backends.cuda.matmul.fp32_precision == "tf32"
-    elif device.type == "xpu":
-        is_tf32 = bool(torch.backends.mkldnn.allow_tf32)
+def _get_device_tflops(
+    dtype: torch.dtype, device: torch.device, is_tf32: bool
+) -> float:
     device_info_key = _get_device_info_key(device)
     ds_tops = (
         datasheet_tops(dtype, is_tf32=is_tf32, device_name=device_info_key)
@@ -4210,7 +4207,7 @@ def _get_device_tflops(dtype: torch.dtype, device: torch.device) -> float:
         if dtype in (torch.float16, torch.bfloat16) and SM80OrLater:
             return get_max_tensorcore_tflops(dtype, sm_clock, device_idx)
 
-        if torch.backends.cuda.matmul.fp32_precision == "tf32":
+        if is_tf32:
             return get_max_tensorcore_tflops(torch.float32, sm_clock, device_idx)
         else:
             return get_max_simd_tflops(torch.float32, sm_clock, device_idx)
@@ -4218,7 +4215,7 @@ def _get_device_tflops(dtype: torch.dtype, device: torch.device) -> float:
         if dtype in (torch.float16, torch.bfloat16) and SM80OrLater:
             return get_max_tensorcore_tflops(dtype)
 
-        if torch.backends.cuda.matmul.fp32_precision == "tf32":
+        if is_tf32:
             return get_max_tensorcore_tflops(torch.float32)
         else:
             return get_max_simd_tflops(torch.float32)
@@ -4249,7 +4246,13 @@ def get_device_tflops(
             exc_info=True,
         )
         return 0.0
-    return _get_device_tflops(dtype, resolved_device)
+    # TF32 can be toggled at runtime, so it must be part of the cache key.
+    is_tf32 = False
+    if resolved_device.type == "cuda":
+        is_tf32 = torch.backends.cuda.matmul.fp32_precision == "tf32"
+    elif resolved_device.type == "xpu":
+        is_tf32 = bool(torch.backends.mkldnn.allow_tf32)
+    return _get_device_tflops(dtype, resolved_device, is_tf32)
 
 
 def _current_accelerator_device() -> torch.device | None:
