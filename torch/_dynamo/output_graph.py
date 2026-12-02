@@ -68,6 +68,7 @@ from torch._guards import (
     CompileContext,
     CompileId,
     GlobalContextCheckpointState,
+    Guard,
     Source,
     tracing,
     TracingContext,
@@ -912,6 +913,7 @@ class OutputGraph(OutputGraphCommon):
         # not its MRO, so a base shared by two classes needs a guard through
         # each, since either can reassign __bases__.
         self.guarded_mro_absent_keys: set[tuple[int, int, str]] = set()
+        self.shared_mro_absent_guards: list[tuple[Guard, Source, int, str, int]] = []
         # Cache for inspect.signature results: function -> VariableTracker
         self.signature_cache: dict[Any, VariableTracker] = {}
         self.unique_var_id = itertools.count()
