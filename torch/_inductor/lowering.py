@@ -794,11 +794,10 @@ def _has_saved_lowp_output_use(node: torch.fx.Node | None) -> bool:
 
 
 def _has_lowp_pointwise_barrier(node: torch.fx.Node | None) -> bool:
-    return (
-        node is not None
-        and node.meta is not None
-        and node.meta.get("low_precision_pointwise_barrier", False)
-    )
+    if node is None or node.meta is None:
+        return False
+    key = "low_precision_pointwise_barrier"
+    return node.meta.get(key, False) or node.meta.get("custom", {}).get(key, False)
 
 
 def emulate_lowp_output_cast(x: TensorBox) -> TensorBox:
@@ -828,6 +827,14 @@ def emulate_lowp_output_cast(x: TensorBox) -> TensorBox:
         return x
 
     return make_pointwise(lambda out: out, force_output_cast=True)(x)
+
+
+def round_to_lowp(value, dtype: torch.dtype, compute_dtype: torch.dtype | None = None):
+    """Round a bf16/fp16 value like an eager scalar_t intermediate, then widen it."""
+    if dtype not in (torch.bfloat16, torch.float16):
+        return value
+    value = ops.to_dtype(value, dtype, use_compute_types=False)
+    return ops.to_dtype(value, compute_dtype or dtype)
 
 
 def make_pointwise(
@@ -969,20 +976,13 @@ def make_pointwise(
                             out = ops.constant(scalar, torch.float32)
                     else:
                         out = load(index)
-                        if emulate_precision_casts and inp_dtype in low_pr_fp:
-                            downcast = ops.to_dtype(
-                                out, inp_dtype, use_compute_types=False
-                            )
-                            out = ops.to_dtype(downcast, inp_dtype)
+                        if emulate_precision_casts:
+                            out = round_to_lowp(out, inp_dtype)
                     inputs_loaded.append(out)
 
                 out = fn(*inputs_loaded)
-                if emulate_output_cast:
-                    # fp16/bf16 kernels are computed in fp32. Casting down to fp16/bf16 here,
-                    # then upcasting again, to emulate casts that eager would do.
-                    downcast = ops.to_dtype(out, dtype, use_compute_types=False)
-                    return ops.to_dtype(downcast, dtype)
-                return out
+                # fp16/bf16 kernels are computed in fp32; emulate the casts eager would do.
+                return round_to_lowp(out, dtype) if emulate_output_cast else out
 
         device = _get_pointwise_device(inputs, override_device)
 
@@ -1590,15 +1590,12 @@ def round_decimals(x, decimals=0):
     except OverflowError:
         scale = float("inf")
     scale = torch.tensor(scale, dtype=dtype).item()
-    narrow = dtype in (torch.float16, torch.bfloat16)
 
     def fn(value):
         factor = ops.constant(scale, get_computation_dtype(dtype))
         scaled = ops.div_rn(value, factor) if decimals < 0 else ops.mul(value, factor)
-        if narrow:
-            # CUDA rounds the scalar_t product/quotient before nearbyint promotes it.
-            scaled = ops.to_dtype(scaled, dtype, use_compute_types=False)
-            scaled = ops.to_dtype(scaled, torch.float32)
+        # CUDA rounds the scalar_t product/quotient before nearbyint promotes it.
+        scaled = round_to_lowp(scaled, dtype, torch.float32)
         rounded = ops.round(scaled)
         return ops.mul(rounded, factor) if decimals < 0 else ops.div_rn(rounded, factor)
 
@@ -3949,11 +3946,6 @@ _maybe_layout_constraints[aten.mv.default] = constrain_to_fx_exact_strides
 @register_lowering(aten.mv.default, type_promotion_kind=None)
 def mv(input, vector):
     return fallback_mv(input, vector)
-
-
-fallback_batch_norm_update_stats = fallback_handler(
-    aten.batch_norm_update_stats.default
-)
 
 
 for _batch_norm_op in NATIVE_BATCH_NORM_OPS:
@@ -8260,8 +8252,7 @@ def pow_recursive(x, y, dtype):
 
 def _cuda_pow_from_square(value, dtype, exponent):
     # PowKernel rounds the square in scalar_t before cubing or inverting it in double.
-    square = ops.to_dtype(ops.mul(value, value), dtype, use_compute_types=False)
-    square = ops.to_dtype(square, get_computation_dtype(dtype))
+    square = round_to_lowp(ops.mul(value, value), dtype, get_computation_dtype(dtype))
     if exponent == 2:
         return square
     if exponent == 3:
@@ -8354,8 +8345,7 @@ def pow(a, b):
         def fn(idx):
             if from_square:
                 result = _cuda_pow_from_square(loader(idx), dtype, b)
-                rounded = ops.to_dtype(result, dtype, use_compute_types=False)
-                return ops.to_dtype(rounded, dtype)
+                return round_to_lowp(result, dtype)
             return pow_recursive(loader(idx), b, dtype)
 
         return Pointwise.create(
@@ -8531,7 +8521,6 @@ def _strict_floor_div_floating(a, b, dtype):
     # Match c10::div_floor_floating and CUDA's separate CPU-scalar divisor path.
     scalar_divisor = _strict_scalar_divisor(b)
     constant_divisor = isinstance(b, (int, float))
-    narrow = dtype in (torch.float16, torch.bfloat16)
 
     scalar_value = b
     opmath = get_computation_dtype(dtype)
@@ -8556,10 +8545,7 @@ def _strict_floor_div_floating(a, b, dtype):
             ops.ne(mod, zero), ops.ne(ops.lt(b, zero), ops.lt(mod, zero))
         )
         quotient = ops.where(correction, ops.sub(quotient, one), quotient)
-        floored = ops.floor(quotient)
-        if narrow:
-            floored = ops.to_dtype(floored, dtype, use_compute_types=False)
-            floored = ops.to_dtype(floored, torch.float32)
+        floored = round_to_lowp(ops.floor(quotient), dtype, torch.float32)
         rounded = ops.where(
             ops.gt(ops.sub(quotient, floored), half), ops.add(floored, one), floored
         )
@@ -8667,477 +8653,16 @@ def _original_aten_reference_value(node):
     return mutation[1] if isinstance(mutation, tuple) else node.meta.get("val")
 
 
-def _cuda_native_typed_destinations(native, source_value, view_path=()):
-    from torch.fx.experimental.proxy_tensor import (
-        _replay_original_aten_view,
-        disable_proxy_modes_tracing,
-    )
-    from torch.fx.experimental.symbolic_shapes import (
-        _ignore_fresh_unbacked_symbols_tls_context,
-        statically_known_true,
-        sym_eq,
-    )
-    from torch.utils._python_dispatch import _disable_current_modes
-
-    from .fx_utils import get_storage
-
-    # A native dtype view can outlive its FX value in the interpreter env.
-    typed_sources = (
-        (buffer.fx_node, TensorBox.create(buffer))
-        for buffer in V.graph.buffers
-        if isinstance(buffer, ir.ExternKernel)
-        and buffer.fx_node is not None
-        and isinstance(buffer.layout, ir.Layout)
-    )
-    exact = []
-    for source, destination in itertools.chain(V.graph.env.items(), typed_sources):
-        value = _original_aten_reference_value(source)
-        if not (
-            isinstance(value, torch.Tensor)
-            and isinstance(destination, TensorBox)
-            and value.dtype == native.dtype == destination.get_dtype()
-            and value.device == native.device
-            and get_storage(value) == get_storage(native)
-            and statically_known_true(sym_eq(value.size(), source_value.size()))
-        ):
-            continue
-        with (
-            disable_proxy_modes_tracing(),
-            _disable_current_modes(),
-            _ignore_fresh_unbacked_symbols_tls_context(),
-        ):
-            for view_op, args, kwargs in view_path:
-                value = _replay_original_aten_view(value, view_op, args, kwargs, None)
-        if (
-            value.dtype == native.dtype
-            and value.device == native.device
-            and value.is_neg() == native.is_neg()
-            and value.is_conj() == native.is_conj()
-            and get_storage(value) == get_storage(native)
-            and statically_known_true(sym_eq(value.size(), native.size()))
-            and statically_known_true(sym_eq(value.stride(), native.stride()))
-            and statically_known_true(value.storage_offset() == native.storage_offset())
-        ):
-            destination.realize()
-            exact.append(destination)
-    return exact
-
-
-def _cuda_consistent_alias_destination(destinations):
-    def alias_root(destination):
-        name = destination.get_name()
-        seen = OrderedSet()
-        while name not in seen:
-            seen.add(name)
-            buffer = V.graph.try_get_buffer(name)
-            if buffer is None:
-                return None
-            if not isinstance(buffer, ir.Buffer):
-                return name
-            aliases = buffer.get_inputs_that_alias_output()
-            if not aliases:
-                return name
-            if len(aliases) != 1:
-                return None
-            name = aliases[0]
-        return None
-
-    if not destinations:
-        return None
-    first = destinations[0]
-    root = alias_root(first)
-    if root is None or any(
-        alias_root(destination) != root
-        or destination.get_layout() != first.get_layout()
-        for destination in destinations[1:]
-    ):
-        return None
-    return first
-
-
-def _cuda_native_mutation_destination(node, native_destination):
-    from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
-
-    from .fx_utils import get_storage
-
-    if not statically_known_true(
-        sym_eq(native_destination.size(), node.meta["val"].size())
-    ):
-        # Resizing an out= tensor is not a write into its existing layout.
-        return None
-    if V.graph.sizevars.statically_known_equals(
-        sympy.prod(convert_symint_to_expr(s) for s in native_destination.size()), 0
-    ):
-        return None
-    destinations = []
-    for source, destination in V.graph.env.items():
-        value = _original_aten_reference_value(source)
-        if isinstance(value, torch.Tensor) and get_storage(value) == get_storage(
-            native_destination
-        ):
-            destination.realize()
-            storage, layout = ir.as_storage_and_layout(destination, freeze=False)
-            offset_bytes = (
-                layout.offset * value.element_size()
-                + convert_symint_to_expr(native_destination.storage_offset())
-                * native_destination.element_size()
-                - convert_symint_to_expr(value.storage_offset()) * value.element_size()
-            )
-            native_layout = ir.FixedLayout(
-                native_destination.device,
-                native_destination.dtype,
-                [convert_symint_to_expr(s) for s in native_destination.size()],
-                [convert_symint_to_expr(s) for s in native_destination.stride()],
-                sympy.expand(offset_bytes / native_destination.element_size()),
-            )
-            destinations.append(
-                TensorBox(ir.ReinterpretView(data=storage, layout=native_layout))
-            )
-    if not destinations or any(
-        destination.get_name() != destinations[0].get_name()
-        or destination.get_layout() != destinations[0].get_layout()
-        for destination in destinations[1:]
-    ):
-        return None
-    destination = destinations[0]
-    storage, layout = ir.as_storage_and_layout(destination, freeze=False)
-    if storage.dtype != native_destination.dtype:
-        # A write needs a tensor pointer with the native dtype. A bitcast view
-        # only changes loaded values and cannot change the destination pointer.
-        offset_bytes = layout.offset * native_destination.element_size()
-        base_offset = sympy.floor(offset_bytes / storage.dtype.itemsize)
-        base = as_strided(
-            TensorBox(storage),
-            [math.ceil(native_destination.element_size() / storage.dtype.itemsize)],
-            [1],
-            base_offset,
-            storage_offset_relative_to_input_storage=False,
-        )
-        typed = TensorBox.create(
-            ir.ComplexView.create(aten.view.dtype, base, native_destination.dtype)
-        )
-        typed.realize()
-        typed_storage, typed_layout = ir.as_storage_and_layout(typed, freeze=False)
-        destination = TensorBox(
-            ir.ReinterpretView(
-                data=typed_storage,
-                layout=ir.FixedLayout(
-                    layout.device,
-                    layout.dtype,
-                    layout.size,
-                    layout.stride,
-                    typed_layout.offset
-                    + (offset_bytes - base_offset * storage.dtype.itemsize)
-                    / native_destination.element_size(),
-                ),
-            )
-        )
-    return destination
-
-
-def _cuda_pointwise_execution(inputs, values, *, native_output, with_chunks=False):
-    from torch._tensor_iterator import TensorIterator
-    from torch.utils._python_dispatch import _disable_current_modes
-
-    chunks = None
-    geometry = []
-    for inp, value in zip(inputs, values):
-        data = inp
-        while isinstance(data, (MutableBox, BaseView)):
-            data = data.data
-        if isinstance(data, ir.Buffer) and not isinstance(data, ir.ComputedBuffer):
-            _, layout = ir.as_storage_and_layout(inp, freeze=False)
-            geometry.append((inp.get_size(), layout.stride))
-        else:
-            geometry.append((value.shape, value.stride()))
-    if with_chunks:
-        # Native's recursive split decisions require concrete byte extents.
-        # Guard backed symbolic geometry so a different shape recompiles.
-        geometry = [
-            (
-                V.graph.sizevars.guard_int_seq(
-                    [convert_symint_to_expr(s) for s in size]
-                ),
-                V.graph.sizevars.guard_int_seq(
-                    [convert_symint_to_expr(s) for s in stride]
-                ),
-            )
-            for size, stride in geometry
-        ]
-    if any(
-        isinstance(s, torch.SymInt)
-        or (isinstance(s, sympy.Expr) and bool(s.free_symbols))
-        for size, stride in geometry
-        for s in (*size, *stride)
-    ):
-        # For symbolic geometry, match TensorIterator's byte strides to the fresh
-        # dense output. Singleton dimensions do not constrain coalescing.
-        strides = tuple(convert_symint_to_expr(s) for s in native_output.stride())
-        shape = tuple(convert_symint_to_expr(s) for s in native_output.shape)
-        conditions = []
-        for size, stride in geometry:
-            pad = len(shape) - len(size)
-            in_shape = (sympy.Integer(1),) * pad + tuple(
-                convert_symint_to_expr(s) for s in size
-            )
-            in_stride = (sympy.Integer(0),) * pad + tuple(
-                convert_symint_to_expr(s) for s in stride
-            )
-            conditions.extend(
-                sympy.Or(
-                    sympy.Eq(size, 1),
-                    sympy.And(sympy.Eq(size, inp_size), sympy.Eq(stride, inp_stride)),
-                )
-                for size, inp_size, stride, inp_stride in zip(
-                    shape, in_shape, strides, in_stride
-                )
-            )
-        contiguous = sympy.And(*conditions)
-    else:
-        with _disable_current_modes():
-            meta_inputs = [
-                torch.empty_strided(
-                    tuple(int(s) for s in size),
-                    tuple(int(s) for s in stride),
-                    dtype=value.dtype,
-                    device="meta",
-                )
-                for value, (size, stride) in zip(values, geometry)
-            ]
-            output = torch.empty_strided(
-                V.graph.sizevars.guard_int_seq(
-                    [convert_symint_to_expr(s) for s in native_output.shape]
-                )
-                if with_chunks
-                else native_output.shape,
-                V.graph.sizevars.guard_int_seq(
-                    [convert_symint_to_expr(s) for s in native_output.stride()]
-                )
-                if with_chunks
-                else native_output.stride(),
-                dtype=values[0].dtype,
-                device="meta",
-            )
-            iterator = TensorIterator(
-                outputs=[output],
-                const_inputs=meta_inputs,
-                promote_inputs_to_common_dtype=True,
-                cast_common_dtype_to_outputs=True,
-                enforce_safe_casting_to_output=True,
-            )
-        if not iterator.is_contiguous and not with_chunks:
-            return None
-        strides = tuple(iterator.output().stride())
-        contiguous = sympy.true if iterator.is_contiguous else sympy.false
-        if with_chunks:
-            chunks = inductor_prims._cuda_pointwise_chunks(
-                tuple(iterator.shape),
-                [tuple(iterator.strides(i)) for i in range(iterator.ntensors)],
-            )
-    alignments: list[tuple[str | None, sympy.Expr]] = []
-    for inp, value in zip(inputs, values):
-        data = inp
-        while isinstance(data, (MutableBox, BaseView)):
-            data = data.data
-        if isinstance(data, (ir.Loops, ir.ComputedBuffer)):
-            # A fused native pointwise result has a fresh allocator-aligned base.
-            alignments.append((None, convert_symint_to_expr(value.storage_offset())))
-        elif isinstance(data, ir.Buffer):
-            # IR input pointers already include their own runtime storage offset.
-            storage, layout = ir.as_storage_and_layout(inp, freeze=False)
-            alignments.append((storage.get_name(), layout.offset))
-        else:
-            raise NotImplementedError(
-                "strict CUDA pointwise execution requires original operand pointer provenance"
-            )
-    V.graph.preserve_input_alignment(name for name, _ in alignments if name is not None)
-    if with_chunks:
-        if chunks is None:
-            raise AssertionError("native pointwise chunks require concrete geometry")
-        return strides, alignments, contiguous, chunks
-    return strides, alignments, contiguous
-
-
-def _cuda_pointwise_iteration(index, ranges, execution):
-    strides, alignments, contiguous = execution
-
-    def native_contiguous(expr):
-        if expr in (sympy.true, sympy.false):
-            return ops.constant(bool(expr), torch.bool)
-        if isinstance(expr, sympy.Equality):
-            return ops.eq(*(ops.index_expr(arg, torch.int64) for arg in expr.args))
-        operation = ops.logical_and if isinstance(expr, sympy.And) else ops.logical_or
-        result = native_contiguous(expr.args[0])
-        for arg in expr.args[1:]:
-            result = operation(result, native_contiguous(arg))
-        return result
-
-    for name, _ in alignments:
-        if name is not None:
-            # Alignment observes the backing pointer even when values come from
-            # a clone. Retain its lifetime before scheduling.
-            ops.load(name, sympy.Integer(0))
-    return (
-        ops.index_expr(sum(i * s for i, s in zip(index, strides)), torch.int64),
-        ops.index_expr(sympy_product(ranges), torch.int64),
-        tuple(
-            (name, ops.index_expr(offset, torch.int64)) for name, offset in alignments
-        ),
-        native_contiguous(contiguous),
-    )
-
-
-@register_lowering(inductor_prims.cuda_pointwise_iteration, type_promotion_kind=None)
-def cuda_pointwise_iteration(inputs, *, vectorized_tail=False, unroll_prefix=0):
-    if not all(
-        inp.get_dtype() == inputs[0].get_dtype()
-        and inp.get_dtype()
-        in (torch.float64, torch.complex32, torch.complex64, torch.complex128)
-        and is_strict_cuda_triton(inp.get_device())
-        for inp in inputs
-    ):
-        raise NotImplementedError(
-            "native CUDA pointwise geometry requires matching strict float64 or complex inputs"
-        )
-    node = V.graph.current_node
-    values = [arg.meta["val"] for arg in cast(list[torch.fx.Node], node.args[0])]
-    output = node.meta["val"][0]
-    if vectorized_tail or unroll_prefix or inputs[0].get_dtype().is_complex:
-        return _cuda_pointwise_prefix_masks(
-            inputs, values, output, vectorized_tail, unroll_prefix
-        )
-    execution = _cuda_pointwise_execution(inputs, values, native_output=output)
-    ranges = [convert_symint_to_expr(size) for size in output.shape]
-
-    def mask(vectorized):
-        def inner_fn(index):
-            if execution is None:
-                return ops.constant(False, torch.bool)
-            native_index, numel, alignments, contiguous = _cuda_pointwise_iteration(
-                index, ranges, execution
-            )
-            return ops.cuda_pointwise(
-                native_index,
-                numel,
-                contiguous,
-                vectorized=vectorized,
-                alignments=alignments,
-            )
-
-        return Pointwise.create(
-            device=inputs[0].get_device(),
-            dtype=torch.bool,
-            ranges=ranges,
-            inner_fn=inner_fn,
-        )
-
-    return mask(False), mask(True)
-
-
-def _cuda_pointwise_prefix_masks(
-    inputs, values, output, vectorized_tail, unroll_prefix
-):
-    strides, alignments, contiguous, chunks = _cuda_pointwise_execution(
-        inputs, values, native_output=output, with_chunks=True
-    )
-    itemsize = inputs[0].get_dtype().itemsize
-    # A complex pointer cannot be loaded by Triton. Bind the same storage through
-    # a supported real view while keeping geometry in original complex bytes.
-    if inputs[0].get_dtype().is_complex:
-        for i, (name, offset) in enumerate(alignments):
-            if name is not None:
-                components = TensorBox.create(
-                    ir.ComplexView.create(aten.view_as_real.default, inputs[i])
-                )
-                storage, _ = ir.as_storage_and_layout(components, freeze=False)
-                alignments[i] = (storage.get_name(), sympy.Integer(0))
-    ranges = [convert_symint_to_expr(size) for size in output.shape]
-
-    def mask(vectorized):
-        def inner_fn(index):
-            result = ops.constant(False, torch.bool)
-            physical = sum(i * s for i, s in zip(index, strides)) * itemsize
-            for chunk in chunks:
-                coordinates, remainder, local, count = (
-                    inductor_prims._cuda_pointwise_chunk_index(
-                        physical, chunk, floor_div=FloorDiv, mod=sympy.Mod
-                    )
-                )
-                active = ops.ge(
-                    ops.index_expr(physical, torch.int64),
-                    ops.constant(chunk.offsets[0], torch.int64),
-                )
-                active = ops.logical_and(
-                    active,
-                    ops.eq(
-                        ops.index_expr(remainder, torch.int64),
-                        ops.constant(0, torch.int64),
-                    ),
-                )
-                for coord, size in zip(coordinates, chunk.shape):
-                    active = ops.logical_and(
-                        active,
-                        ops.lt(
-                            ops.index_expr(coord, torch.int64),
-                            ops.constant(size, torch.int64),
-                        ),
-                    )
-                dense = (
-                    count == 1
-                    or len(chunk.shape) == 1
-                    and all(s[0] == itemsize for s in chunk.strides)
-                )
-                chunk_alignments = [
-                    (name, ops.index_expr(offset + advance // itemsize, torch.int64))
-                    for (name, offset), advance in zip(alignments, chunk.offsets[1:])
-                ]
-                chunk_alignments.append(
-                    (None, ops.constant(chunk.offsets[0] // itemsize, torch.int64))
-                )
-                for name, _ in alignments:
-                    if name is not None:
-                        ops.load(name, sympy.Integer(0))
-                selected = ops.cuda_pointwise(
-                    ops.index_expr(local, torch.int64),
-                    ops.constant(count, torch.int64),
-                    ops.constant(dense, torch.bool),
-                    vectorized=vectorized,
-                    alignments=tuple(chunk_alignments),
-                    itemsize=itemsize,
-                    vectorized_tail=vectorized_tail,
-                    unroll_prefix=unroll_prefix,
-                )
-                result = ops.logical_or(result, ops.logical_and(active, selected))
-            return result
-
-        return Pointwise.create(
-            device=inputs[0].get_device(),
-            dtype=torch.bool,
-            ranges=ranges,
-            inner_fn=inner_fn,
-        )
-
-    return mask(False), mask(True)
-
-
 @register_lowering([aten.mul], broadcast=True)
 def mul(a, b):
+    tensors = [x for x in (a, b) if isinstance(x, TensorBox)]
+    strict = any(is_strict_cuda_triton(x.get_device()) for x in tensors)
     for tensor, scalar in ((a, b), (b, a)):
         if (
-            isinstance(tensor, TensorBox)
-            and isinstance(scalar, (int, float, sympy.Basic))
-            and is_strict_cuda_triton(tensor.get_device())
-            and tensor.get_dtype() in (torch.float16, torch.bfloat16)
-        ):
-            return make_pointwise(ops.mul, preserve_scalar_precision=True)(
-                tensor, scalar
-            )
-    for tensor, scalar in ((a, b), (b, a)):
-        if (
-            isinstance(tensor, TensorBox)
+            strict
+            and isinstance(tensor, TensorBox)
             and isinstance(scalar, (int, float, complex))
             and tensor.get_dtype() in (torch.complex64, torch.complex128)
-            and is_strict_cuda_triton(tensor.get_device())
         ):
             real, imag = complex_components(tensor)
             dtype = real.get_dtype()
@@ -9164,7 +8689,9 @@ def mul(a, b):
             return _complex_from_parts(parts[0], parts[1], require)
     if is_boolean_type(a) and is_boolean_type(b):
         return logical_and(a, b)
-    return make_pointwise(ops_wrapper(aten.mul.__name__))(a, b)
+    # Like add/sub, eager CUDA mul reads Python scalars in opmath.
+    fn = ops_wrapper(aten.mul.__name__)
+    return make_pointwise(fn, preserve_scalar_precision=strict)(a, b)
 
 
 register_pointwise_op("mul")
@@ -9626,12 +9153,9 @@ add = register_pointwise(
 
 def complex_components(x):
     x.realize()
-    conjugate = V.graph.is_conjugate_buffer(x.get_name())
-    if conjugate:
-        x = TensorBox.create(ir.ComplexView.create(aten._conj.default, x))
     components = TensorBox.create(ir.ComplexView.create(aten.view_as_real.default, x))
     real, imag = select(components, -1, 0), select(components, -1, 1)
-    return real, neg(imag) if conjugate else imag
+    return real, imag
 
 
 def _complex_from_parts(

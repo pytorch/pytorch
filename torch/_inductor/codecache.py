@@ -1802,16 +1802,10 @@ class FxGraphHashDetails:
                             extract_tensor_metadata_for_cache_key(destination),
                             aliases,
                         )
-                    caller_alias = (
-                        mutation[2]
-                        if isinstance(mutation, tuple) and len(mutation) == 3
-                        else None
-                    )
                     result.append(
                         (
                             str(node.meta.get("original_aten")),
                             alias_metadata,
-                            caller_alias,
                         )
                     )
                 return tuple(result)
