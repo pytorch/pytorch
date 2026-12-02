@@ -544,6 +544,30 @@ class BackendFeature(Enum):
     # The backend wants load/store indices affine in the loop variables, so
     # Inductor avoids ModularIndexing/FloorDiv (InductorChoices.use_modular_indexing).
     PREFER_AFFINE_INDEXING = auto()
+    # The backend's scheduling implements codegen_mix_order_reduction and may
+    # decline a pair in can_fuse_mix_order. Read on CUDA and XPU only.
+    MIX_ORDER_REDUCTION = auto()
+    # The backend emits online_softmax_reduce, which prepare_softmax_online
+    # lowers to, scalar and split into (max, sum) partials. Read on CUDA and XPU.
+    ONLINE_SOFTMAX = auto()
+    # Opt-in for a backend that get_current_backend() does not call "triton",
+    # "cpp" or "mps": CSEProxy._default records op result dtypes and shapes from
+    # the operands' and fills in a missing dtype on a returned CSE variable. The
+    # backend must give masked and dot results, which are left out, a dtype and
+    # shape, as it does for its loads and reductions: an untyped operand would
+    # promote as the default dtype.
+    DTYPE_SHAPE_PROPAGATION = auto()
+    # Opt-in for a backend not called "triton": upcast_compute_type computes
+    # fp16/bf16 in fp32 under config.triton.codegen_upcast_to_fp32.
+    UPCAST_TO_FP32 = auto()
+    # Opt-in for a backend that is_triton(), "mps" and cpu's "cpp" do not cover:
+    # argmax and argmin over several dims and max_pool/fractional_max_pool offsets
+    # over 2-D/3-D windows give reduction() (value, int64 row-major index) pairs,
+    # and it must return that index (ties to the smaller one, NaN wins), not its
+    # loop's index. Where the index is the row-major index over the body's
+    # reduction ranges, Scheduler.codegen (remove_redundant_argreduce_indices)
+    # passes the bare value, and reduction() must return that row-major index.
+    LOGICAL_INDEX_ARGREDUCE = auto()
 
 
 def get_backend_features(
@@ -2983,6 +3007,10 @@ class CSEProxy(DefaultHandler):
         shape_handler = ShapePropagationOpsHandler()
 
         backend = get_current_backend()
+        named = backend in ("triton", "cpp", "mps")
+        device = V.graph.get_current_device_or_throw()
+        feature = BackendFeature.DTYPE_SHAPE_PROPAGATION
+        opted_in = not named and V.graph.has_feature(device, feature)
 
         shape_op = getattr(shape_handler, name)
         output_dtype = None
@@ -2997,7 +3025,7 @@ class CSEProxy(DefaultHandler):
             ).dtype
             # TODO: fix me
             output_shape = None
-        elif backend in ("triton", "cpp", "mps"):
+        elif named or (opted_in and name not in ("masked", "dot")):
             dtype_op = getattr(dtype_handler, name)
             output_dtype = dtype_op(*args, **kwargs)
             output_shape = shape_op(*args, **kwargs)
@@ -3026,9 +3054,9 @@ class CSEProxy(DefaultHandler):
             )
             output_idx += 1
 
-            # some cpp op implementations don't set the dtype
+            # some cpp and opted-in op implementations don't set the dtype
             if isinstance(v, CSEVariable):
-                if backend == "cpp" and v.dtype is None:
+                if (backend == "cpp" or opted_in) and v.dtype is None:
                     v.dtype = var_dtype
                 if v.shape is None:
                     v.shape = var_shape
@@ -3037,9 +3065,8 @@ class CSEProxy(DefaultHandler):
                 V.kernel.compute,
                 v,
                 bounds=bounds,
-                # pyrefly: ignore[bad-argument-type]
-                dtype=output_dtype,
-                shape=output_shape,
+                dtype=var_dtype,
+                shape=var_shape,
             )
 
             csevar.update_on_args(name, args, kwargs)
