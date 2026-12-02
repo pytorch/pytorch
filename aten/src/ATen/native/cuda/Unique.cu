@@ -1,6 +1,7 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/core/Tensor.h>
 #include <ATen/Dispatch_v2.h>
+#include <ATen/NumericUtils.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/ThrustAllocator.h>
 
@@ -148,6 +149,15 @@ std::tuple<Tensor, Tensor, Tensor> unique_dim_cuda_template(
             return true;
           } else if (lhs > rhs) {
             return false;
+          }
+          // lhs == rhs, or at least one is NaN. Sort NaN after every
+          // other value (as torch.unique does) so this stays a strict
+          // weak ordering; NaN rows are then kept apart by the equality
+          // check below, since NaN != NaN.
+          const bool lhs_nan = at::_isnan(lhs);
+          const bool rhs_nan = at::_isnan(rhs);
+          if (lhs_nan != rhs_nan) {
+            return rhs_nan;
           }
         }
         return false;
