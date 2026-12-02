@@ -6520,8 +6520,11 @@ def adaptive_max_pool2d(x, output_size):
         )
 
     if h_in % h_out == 0 and w_in % w_out == 0:
-        # This is handled by a decomposition
-        raise ValueError
+        # This is normally handled by a decomposition (adaptive_max_pool2d ->
+        # max_pool2d). Backends whose decomposition pass does not fire (e.g.
+        # triton_experimental on Ascend NPU) must not crash here; the eager
+        # fallback produces the correct result.
+        return fallback_adaptive_max_pool2d(x, output_size)
 
     h_kernel_max = ceildiv((h_in + h_out - 1), h_out)
     w_kernel_max = ceildiv((w_in + w_out - 1), w_out)
