@@ -23,11 +23,17 @@ float32) the first form keeps its one bucket and the library's kernels.
 What ``generator(model)`` builds where nothing else is named is what the
 recipe's last tuning ended on: the driver does not wait for the device
 between two runs of the step function (``ahead=True``; it applies where
-no rows move, so with the mask), a layer's keys and values are one tensor
-(``decoder=plain.Gpt2(joint_cache=True)``), and a product that only the
-tanh GELU reads takes it into its kernel (``rows.Kernels``' own default).
-The recipe as it was before: ``ahead=False, decoder=plain.Gpt2(),
-kernels={"gelu": False}``.
+no rows move, so with the mask), the first token is chosen from the
+prompt's last chunk instead of by a step with every row running
+(``first_from_prompt=True``, for a decoder that has ``chunk_logits``), a
+layer's keys and values are one tensor
+(``decoder=plain.Gpt2(joint_cache=True)``), a product that only the tanh
+GELU reads takes it into its kernel, the products' kernel has four
+columns of the result a thread, and the attention's kernel asks for its
+first reads early (the three are ``rows.Kernels``' own defaults). The
+recipe as it was before those: ``ahead=False, first_from_prompt=False,
+decoder=plain.Gpt2(), kernels={"gelu": False, "fours": False, "early":
+False}``.
 """
 
 from typing import Any
@@ -65,8 +71,9 @@ CATALOG = [
             "stop_bucket": "of greedy.Greedy (16)",
             "ahead": "of greedy.Greedy: the next run is queued before the exit of the run before is read (True here; False: the driver waits, as before)",
             "moves": "of greedy.Greedy (True)",
+            "first_from_prompt": "of greedy.Greedy: the first token is chosen from the prompt's last chunk (True here where the decoder has chunk_logits; False: by a step, as before)",
         },
-        "regime": "DistilGPT2 on one H100, 16 prompts of 32 tokens, up to 48 new tokens, early exit; as it is built now (the mask, 8 steps a run, ahead, a joint cache, the GELU in the product's kernel) 12,889 new tokens/s against 11,872 as it was before (ahead=False, decoder=plain.Gpt2(), kernels={'gelu': False}), measured in a tuning run: ahead and the GELU 12,530, the joint cache 12,906 at its best; as it was before, 11,788 with the mask against 8,249 with running_rows=None (two processes of one job, rounds in turn); built in 54 to 66 s against 110 to 140 s",
+        "regime": "DistilGPT2 on one H100, 16 prompts of 32 tokens, up to 48 new tokens, early exit; as it is built now (the mask, 8 steps a run, ahead, a joint cache, the GELU in the product's kernel) 12,889 new tokens/s against 11,872 as it was before (ahead=False, decoder=plain.Gpt2(), kernels={'gelu': False}), measured in a tuning run: ahead and the GELU 12,530, the joint cache 12,906 at its best; as it was before, 11,788 with the mask against 8,249 with running_rows=None (two processes of one job, rounds in turn); built in 54 to 66 s against 110 to 140 s; the same workload in another timing loop, forms in one process, rounds in turn: 12,977 with the products' four-column kernel (rows.Kernels' fours, the default) against 12,568 with kernels={'fours': False}; with the attention's early reads too (early, the default) 13,112 against 13,005 without them; with the first token from the prompt's last chunk too (first_from_prompt, the default) 14,003 against 13,638 with first_from_prompt=False, each waited for, and 14,161 against 14,056 back to back (medians of five rounds in turn, a later hour of the same machine, other work on the device; one round alone on it: 13,957 against 13,809 and 14,175 against 14,036)",
         "guard": "what greedy.Greedy and rows.Kernels guard; a knob out of its range raises ValueError with the range",
         "example": "library_greedy mask",
     },
@@ -196,6 +203,7 @@ def generator(
 
         decoder = plain.Gpt2(joint_cache=True)
     knobs.setdefault("ahead", True)
+    knobs.setdefault("first_from_prompt", hasattr(decoder, "chunk_logits"))
     driver = greedy.Greedy(
         model,
         stop_ids,

@@ -329,5 +329,19 @@ class Gpt2:
             ).logits
         return logits[:, -1]
 
+    def chunk_logits(self, model, tokens, cache, allowed, positions, at):
+        mask = self._mask(model, allowed)
+        states = gpt2_hidden(model, tokens, cache, mask, positions)
+        if states is None:
+            logits = model(
+                input_ids=tokens,
+                past_key_values=cache,
+                attention_mask=mask,
+                position_ids=positions,
+                use_cache=True,
+            ).logits
+            return logits.index_select(1, at.reshape(1))[:, 0]
+        return gpt2_head(model, states.index_select(1, at.reshape(1)))[:, 0]
+
     def stock(self, model, prompts, stop_ids, max_new_tokens, pad_id):
         return _stock(model, prompts, stop_ids, max_new_tokens, pad_id)

@@ -305,7 +305,7 @@ CLAIMS = [
     ),
     (
         "library_greedy mask",
-        "0 of 40 decodes differ from the stock loop; region runs per call 2.55",
+        "0 of 40 decodes differ from the stock loop; region runs per call 3.25",
         "library (greedy_decode): the recipe gives the stock loop's sequences",
     ),
     (
@@ -325,7 +325,7 @@ CLAIMS = [
     ),
     (
         "library_greedy gpt2",
-        "region runs per call 3.0",
+        "region runs per call 3.7",
         "library (plain): GPT-2's forward as one region of the step",
     ),
     (
@@ -340,7 +340,7 @@ CLAIMS = [
     ),
     (
         "library_greedy buckets",
-        "moves 28",
+        "moves 37",
         "library (greedy): the rows that still run move into a smaller bucket",
     ),
     (

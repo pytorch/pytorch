@@ -220,5 +220,9 @@ class TinyDecoder:
     def logits(self, model, tokens, cache, allowed, positions) -> torch.Tensor:
         return model(tokens, cache, allowed, positions)[:, -1]
 
+    def chunk_logits(self, model, tokens, cache, allowed, positions, at):
+        states = model.hidden(tokens, cache, allowed, positions)
+        return model.head(model.norm(states.index_select(1, at.reshape(1))))[:, 0]
+
     def stock(self, model, prompts, stop_ids, max_new_tokens, pad_id):
         return stock_greedy(model, prompts, stop_ids, max_new_tokens, pad_id)

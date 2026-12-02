@@ -17,10 +17,16 @@ D], ``allowed`` bool [rows or 1, heads or 1, 1, slots] (True: the query
 reads the slot), ``scale`` the factor of the scores (``1 / sqrt(D)``),
 ``running`` [rows] bool or None (every row). The result is ``softmax(scale
 * query @ keys^T + (0 where allowed else -inf)) @ values``, [rows, heads,
-1, D]; a row that does not run gets zero. A slot that is not allowed is
-not read, so what it holds does not matter (the operators add ``-inf`` to
-its score, which keeps a NaN a NaN). ``safe`` says what a (row, head) with
-no allowed slot gets: zeros (``_safe_softmax``) or NaN (a plain softmax).
+1, D]; a row that does not run gets zero. What a slot that is not allowed
+holds does not matter (the operators add ``-inf`` to its score, which keeps
+a NaN a NaN). ``safe`` says what a (row, head) with no allowed slot gets:
+zeros (``_safe_softmax``) or NaN (a plain softmax). ``early`` (False): a
+thread requests its first slot's key row and the values of its first 16
+or 32 slots in front of its first barrier (the values are otherwise asked
+for behind the softmax), where the mask allows the last of them, the
+keys' rows are 16-byte aligned and a block has several threads an
+element; a slot in front of an allowed one is then read whether or not it
+is allowed (what it holds is not used); the same results bit for bit.
 
 The kernel is float32, CUDA, for at most 16 rows, up to 8192 slots and D
 up to 1024; for other inputs PyTorch's own operators compute the result.
@@ -38,9 +44,9 @@ __all__ = ["attention", "covers"]
 CATALOG = [
     {
         "name": "torch.vm.library.rows_attention.attention",
-        "needs": "a decode step's attention (one query position over a cache of fixed size) for the rows that still run, in one launch: attention(query, keys, values, allowed, scale, safe, running), where scale is the factor of the scores, safe says that no allowed slot gives zeros instead of NaN, and running is a bool [rows] of the rows to compute (None: every row)",
+        "needs": "a decode step's attention (one query position over a cache of fixed size) for the rows that still run, in one launch: attention(query, keys, values, allowed, scale, safe, running, early=False), where scale is the factor of the scores, safe says that no allowed slot gives zeros instead of NaN, running is a bool [rows] of the rows to compute (None: every row), and early has a thread ask for its first key row and values in front of its first barrier (no result changes)",
         "knobs": {},
-        "regime": "12 heads of 64 elements over 132 slots, 33 to 80 of them allowed, on an H100: 5.0 to 5.9 us at 1 to 8 running rows of 16 and 6.2 to 9.2 us at 16, where the compiler's two fused kernels for the same attention take 9.1 us in a step; in the decoding loop of DistilGPT2 10,116 new tokens/s with it against 9,675 without (one process, in turn)",
+        "regime": "12 heads of 64 elements over 132 slots, 33 to 80 of them allowed, on an H100: 5.0 to 5.9 us at 1 to 8 running rows of 16 and 6.2 to 9.2 us at 16, where the compiler's two fused kernels for the same attention take 9.1 us in a step; in the decoding loop of DistilGPT2 10,116 new tokens/s with it against 9,675 without (one process, in turn); with early, six attentions between a step's products over a cache of 136 slots, a slot's key and value next to each other, us each at 1 / 4 / 8 / 16 running rows: 5.5 / 5.9 / 6.1 / 10.8 against 6.1 / 6.4 / 7.1 / 7.8 with 33 slots allowed and 6.1 / 6.5 / 7.0 / 13.1 against 7.3 / 7.6 / 8.7 / 10.5 with 80 (it costs where more than 11 rows run); in the greedy recipe 13,112 new tokens/s with early against 13,005 without",
         "guard": "PyTorch's own operators compute the result (zero in rows that do not run) for another device or dtype than float32 on CUDA, more than 16 rows, more than one query position, a mask that is no bool [rows or 1, heads or 1, 1, slots]",
         "example": "library_greedy mask",
     },
@@ -72,12 +78,39 @@ extern "C" __global__ void vm_rows_attention(const float* __restrict__ q, const 
     const float* kp = k + (long long)bh * S * SK;
     const float* vp = v + (long long)bh * S * SK;
     const unsigned char* mp = mask + (long long)b * mask_stride_b + (long long)h * mask_stride_h;
+#if defined(EARLY) && defined(DIM) && defined(VP)
+#define EARLY_READS
+    // What this thread reads of the cache first is requested here, in front of the first barrier (a request is a
+    // wait, and the output waits for the values, which are otherwise asked for behind the softmax): its first
+    // slot's key row where the mask allows that slot, and the values of its first 16 or 32 slots where the mask
+    // allows the last of them (a cache that is filled in order allows the slots in front of an allowed one; a
+    // slot among them that is not allowed is read, and what it holds is not used).
+    float4 er[DIM / 4];
+    unsigned char em = 0;
+    if (tid < S) em = mp[tid];
+    int early = 0;
+    {
+        const int at16 = tid / DIM + 15 * VP, at32 = tid / DIM + 31 * VP;
+        if (at16 < S && mp[at16]) early = 16;
+        if (at32 < S && mp[at32]) early = 32;
+    }
+    if (em) {
+        const float4* first4 = (const float4*)(kp + (long long)tid * SK);
+        for (int j = 0; j < DIM / 4; j++) er[j] = first4[j];
+    }
+    float ev[32];
+    for (int j = 0; j < 32; j++) ev[j] = j < early ? vp[(long long)(tid / DIM + j * VP) * SK + tid % DIM] : 0.f;
+#endif
     for (int d = tid; d < D; d += T) qs[d] = qp[d];
     __syncthreads();
     float mx = NEG_INF;
     for (int s = tid; s < S; s += T) {
         float score = NEG_INF;
+#ifdef EARLY_READS
+        if (s == tid ? em : mp[s]) {
+#else
         if (mp[s]) {
+#endif
             const float* row = kp + (long long)s * SK;
             float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
 #ifdef DIM
@@ -86,7 +119,15 @@ extern "C" __global__ void vm_rows_attention(const float* __restrict__ q, const 
             const float4* row4 = (const float4*)row;
             const float4* q4 = (const float4*)qs;
             float4 r[DIM / 4];
+#ifdef EARLY_READS
+            if (s == tid) {
+                for (int j = 0; j < DIM / 4; j++) r[j] = er[j];
+            } else {
+                for (int j = 0; j < DIM / 4; j++) r[j] = row4[j];
+            }
+#else
             for (int j = 0; j < DIM / 4; j++) r[j] = row4[j];
+#endif
             for (int j = 0; j < DIM / 4; j++) {
                 const float4 qv = q4[j];
                 a0 = fmaf(qv.x, r[j].x, a0);
@@ -162,7 +203,11 @@ extern "C" __global__ void vm_rows_attention(const float* __restrict__ q, const 
             const float* pw = w + s0;
             float val[32], wt[32];
             for (int j = 0; j < 32; j++) {
+#ifdef EARLY_READS
+                val[j] = j < have ? (s0 == part && j < early ? ev[j] : pv[(long long)j * VP * SK]) : 0.f;
+#else
                 val[j] = j < have ? pv[(long long)j * VP * SK] : 0.f;
+#endif
                 wt[j] = j < have ? pw[j * VP] : 0.f;
             }
             for (int j = 0; j < 32; j++) acc = wt[j] != 0.f ? fmaf(wt[j], val[j], acc) : acc;
@@ -270,7 +315,7 @@ def _reference(query, keys, values, allowed, scale, safe):
     return weights @ values
 
 
-def _launch(query, keys, values, allowed, scale, safe, running):
+def _launch(query, keys, values, allowed, scale, safe, running, early=False):
     rows, heads, _, d = query.shape
     slots = keys.shape[2]
     out = torch.empty((rows, heads, 1, d), dtype=query.dtype, device=query.device)
@@ -289,6 +334,8 @@ def _launch(query, keys, values, allowed, scale, safe, running):
         defines.append(f"VP {256 // d}")
     elif threads % d == 0 and threads // d >= 2:
         defines.append(f"VP {threads // d}")
+    if early and len(defines) == 2:
+        defines.append("EARLY")
     made = _rows.kernel(query.device, _SOURCE, "vm_rows_attention", ";".join(defines))
     made(
         grid=(rows * heads, 1, 1),
@@ -325,18 +372,21 @@ def attention(
     scale: float,
     safe: bool,
     running: torch.Tensor | None,
+    early: bool = False,
 ) -> torch.Tensor:
     """``softmax(scale * query @ keys^T + (0 where allowed else -inf)) @
     values`` for one query position per row and head, for the rows that
     ``running`` names (None: every row); the other rows of the result are
     zero. ``safe``: a (row, head) with no allowed slot gives zeros (else
-    NaN, as a plain softmax does)."""
+    NaN, as a plain softmax does). ``early``: a thread requests what it
+    reads of the cache first in front of its first barrier (no result
+    changes)."""
     if not _launches(query, keys, values, allowed):
         made = _reference(query, keys, values, allowed, scale, safe)
         return _rows.left_out(made, running)
-    return _launch(query, keys, values, allowed, scale, safe, running)
+    return _launch(query, keys, values, allowed, scale, safe, running, early)
 
 
 @attention.register_fake
-def _(query, keys, values, allowed, scale, safe, running):
+def _(query, keys, values, allowed, scale, safe, running, early=False):
     return query.new_empty(query.shape)

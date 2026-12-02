@@ -20,14 +20,16 @@ inputs it puts
   weight that is an input of the graph; where nothing but the tanh form
   of GELU reads the product (through views that keep its elements, back
   to the product's own shape), the kernel applies it too (``gelu``): one
-  launch less per such product;
+  launch less per such product; ``fours``, ``crowded`` and ``loads_first``
+  are handed on to it (how its kernel reads; no result changes);
 - ``rows_vocab.linear_argmax`` in the place of ``argmax(mm(x, t(w)), -1)``
   (through views that keep the scores): the next token without the scores
   being stored;
 - ``rows_attention.attention`` in the place of an attention with one query
   position per row and head, in the form ``scaled_dot_product_attention``
   has as its own operators (both operands scaled, the mask added to the
-  scores, a softmax, the product with the values);
+  scores, a softmax, the product with the values); ``early`` is handed on
+  to it (when its kernel asks for what it reads; no result changes);
 
 each handed the mask, so one region serves every count of running rows.
 What the pass checks before it puts anything in:
@@ -73,8 +75,12 @@ CATALOG = [
             "attention": "put rows_attention.attention in the place of the attentions of one query position (True)",
             "max_rows": "a mask of more rows leaves the graph as it is, 1 to 16 (16)",
             "min_columns": "a product of fewer columns stays, 1 to 65536 (256)",
+            "fours": "the product's kernel has four columns a thread where the weight's rows are 16-byte aligned (True; False: the kernel as it was before)",
+            "crowded": "from how many running rows on the four-column kernel requests a group's rows of x before the first product, 1 to 16; 0: never (0)",
+            "loads_first": "the four-column kernel requests its weights before it reads which rows run (False)",
+            "early": "the attention's kernel requests a thread's first key row and first values in front of its first barrier (True)",
         },
-        "regime": "DistilGPT2 on one H100, 16 prompts, early exit, 4 steps a run: 10,230 new tokens/s with one bucket of 16 rows and the kernels for the products and the vocabulary against 8,789 with row buckets (16, 8, 1) and the library's kernels; with the attention's kernel too 10,116 against 9,675 without it; ONE variant of the step region, built in 60 to 67 s against 117 s; a step's kernels 368 us against 535 us",
+        "regime": "DistilGPT2 on one H100, 16 prompts, early exit, 4 steps a run: 10,230 new tokens/s with one bucket of 16 rows and the kernels for the products and the vocabulary against 8,789 with row buckets (16, 8, 1) and the library's kernels; with the attention's kernel too 10,116 against 9,675 without it; ONE variant of the step region, built in 60 to 67 s against 117 s; a step's kernels 368 us against 535 us; in the greedy recipe (8 steps a run, three forms in one process, rounds in turn) 12,977 new tokens/s with fours against 12,568 without, and 12,808 with fours and loads_first; with early too 13,112 against 13,005 without it (two forms in one process, rounds in turn)",
         "guard": "leaves the graph as it is, with a row in vm.explain, where no declared mask is a constant input, the mask has more than max_rows rows, gradients are enabled, a row that does not run may be read (rows_unread), or a kernel differs from its operators on a run on copies",
         "example": "library_greedy kernels masked",
     },
@@ -289,7 +295,7 @@ def _gelu_behind(product: Any) -> list[Any] | None:
     return nodes
 
 
-def _products(gm, rows_count, placeholders, mask, min_columns, gelu=False):
+def _products(gm, rows_count, placeholders, mask, min_columns, gelu=False, how=()):
     """The kernels for the products of ``gm`` (see the module), and why
     each of the others stays."""
     aten = torch.ops.aten
@@ -317,10 +323,10 @@ def _products(gm, rows_count, placeholders, mask, min_columns, gelu=False):
             behind = _gelu_behind(n) if gelu else None
             order = {m: i for i, m in enumerate(gm.graph.nodes)}
             if behind is None:
-                nodes, args = [n], (x, w, bias, False, mask)
+                nodes, args = [n], (x, w, bias, False, mask, *how)
             else:
                 nodes = [n, *sorted(behind, key=order.__getitem__)]
-                args = (x, w, bias, True, mask)
+                args = (x, w, bias, True, mask, *how)
             found.append(Kernel(nodes, rows_linear.linear._opoverload, args))
         else:
             left.setdefault(why, []).append(n.name)
@@ -405,7 +411,7 @@ def _batched(node: Any, shape: tuple[int, ...]) -> Any:
     return source
 
 
-def _attentions(gm, rows_count, mask):
+def _attentions(gm, rows_count, mask, early=False):
     """The kernels for the attentions of ``gm`` with one query position per
     row and head, in the form ``scaled_dot_product_attention`` has as its
     own operators: ``softmax(bmm(q * f, k^T * f) + where(allowed, 0, -inf))``
@@ -513,7 +519,7 @@ def _attentions(gm, rows_count, mask):
         order = {n: i for i, n in enumerate(gm.graph.nodes)}
         nodes.sort(key=order.__getitem__)
         safe = weights.target is aten._safe_softmax.default
-        args = (query, keys, values, allowed, factor * factor, safe, mask)
+        args = (query, keys, values, allowed, factor * factor, safe, mask, early)
         found.append(Kernel(nodes, rows_attention.attention._opoverload, args))
     return found, left
 
@@ -548,6 +554,10 @@ class Kernels:
         max_rows: int = _rows.MAX_ROWS,
         min_columns: int = 256,
         gelu: bool = True,
+        fours: bool = True,
+        crowded: int = 0,
+        loads_first: bool = False,
+        early: bool = True,
     ) -> None:
         if type(max_rows) is not int or not 1 <= max_rows <= _rows.MAX_ROWS:
             raise ValueError(
@@ -557,6 +567,12 @@ class Kernels:
             raise ValueError(
                 f"min_columns is a whole number from 1 to 65536; got {min_columns!r}"
             )
+        if type(crowded) is not int or not 0 <= crowded <= _rows.MAX_ROWS:
+            raise ValueError(
+                f"crowded is a whole number from 0 to {_rows.MAX_ROWS}; got {crowded!r}"
+            )
+        self.fours, self.crowded = bool(fours), crowded
+        self.loads_first, self.early = bool(loads_first), bool(early)
         self.linear, self.vocab = bool(linear), bool(vocab)
         self.attention = bool(attention)
         self.gelu = bool(gelu)
@@ -574,6 +590,12 @@ class Kernels:
             (p, t) for p, t in zip(placeholders, inputs) if declared(t) is not None
         ]
         if not masks:
+            return gm
+        aten = torch.ops.aten
+        takes = (aten.addmm.default, aten.mm.default, aten.argmax.default)
+        if not any(_calls(n, *takes, aten.bmm.default) for n in gm.graph.nodes):
+            # No product, choice or attention: nothing here to speak of (a
+            # loop's bookkeeping reads and writes the mask too).
             return gm
         examples = gm.meta.get("vm_example_inputs")
         if isinstance(examples, Examples):
@@ -601,13 +623,19 @@ class Kernels:
             kernels += found
             left.update(more)
         if self.attention:
-            found, more = _attentions(gm, tensor.shape[0], mask)
+            found, more = _attentions(gm, tensor.shape[0], mask, self.early)
             kernels += found
             left.update(more)
         if self.linear:
             taken = {n for k in kernels for n in k.nodes}
             found, more = _products(
-                gm, tensor.shape[0], held, mask, self.min_columns, self.gelu
+                gm,
+                tensor.shape[0],
+                held,
+                mask,
+                self.min_columns,
+                self.gelu,
+                (self.fours, self.crowded, self.loads_first),
             )
             kernels += [k for k in found if k.nodes[0] not in taken]
             for reason, names in more.items():

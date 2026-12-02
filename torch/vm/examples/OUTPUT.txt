@@ -208,19 +208,24 @@ region      count:bb1 lines 35-38: 8 ops, 2 inputs, 1 constants, 1 variant(s), 3
 sliced: 0 of 30 decodes differ from eager; region runs per step 1.0
 region      sliced:bb1 lines 40-42: 7 ops, 1 inputs, 1 constants, 6 variant(s), 351 runs
 === library_greedy mask
-mask: 0 of 40 decodes differ from the stock loop; region runs per call 2.55
+mask: 0 of 40 decodes differ from the stock loop; region runs per call 3.25
 driver      calls 40, as written 0, steps 504 in 63 runs of the step function, moves 0, states [(16, 64, 64, 16, 32)]
 note        88 of 88 kernel(s) put in, each handed the mask const_38 of 16 rows
-region      Greedy._chunk: 95 ops, 1 variant(s)
 region      Greedy._more: 849 ops, 1 variant(s)
+region      TinyDecoder.blocks: 78 ops, 1 variant(s)
+region      _first_choice: 15 ops, 1 variant(s)
+region      _prompt_chunk: 95 ops, 1 variant(s)
+region      _prompt_chunk_first: 99 ops, 1 variant(s)
+region      _seat: 6 ops, 1 variant(s)
 === library_greedy buckets
-buckets: 0 of 40 decodes differ from the stock loop; region runs per call 4.85
-driver      calls 40, as written 0, steps 400 in 100 runs of the step function, moves 28, states [(1, 64, 64, 16, 64), (8, 64, 64, 16, 64), (16, 64, 64, 16, 32)]
+buckets: 0 of 40 decodes differ from the stock loop; region runs per call 6.25
+driver      calls 40, as written 0, steps 400 in 100 runs of the step function, moves 37, states [(1, 64, 64, 16, 64), (8, 64, 64, 16, 64), (16, 64, 64, 16, 32)]
 note        16 one-row bmm written as sums
-region      Greedy._chunk: 95 ops, 2 variant(s)
 region      Greedy._more: 425 ops, 3 variant(s)
 region      Greedy._moved: 29 ops, 2 variant(s)
 region      _back: 4 ops, 2 variant(s)
+region      _first_choice: 15 ops, 2 variant(s)
+region      _prompt_chunk_first: 99 ops, 2 variant(s)
 === library_greedy stock
 stock: 0 of 40 decodes differ from the stock loop; region runs per call 10.6
 region      Module._call_impl: 63 ops, 16 variant(s)
@@ -237,10 +242,12 @@ kernels read: 0 of 12 decodes differ from eager
 note        the graph is left as it is: a row that does not run may be read: sum_1 (aten::sum): an operator takes the rows of a value together
 region      read: 16 ops, 1 variant(s)
 === library_greedy gpt2
-gpt2: 0 of 70 decodes differ from the stock loop; region runs per call 3.0
+gpt2: 0 of 70 decodes differ from the stock loop; region runs per call 3.7
 driver      calls 70, as written 0, states [(16, 64, 64, 16, 32)]
 note        72 of 72 kernel(s) put in, each handed the mask const_36 of 16 rows
+region      _first_choice: 15 ops, 1 variant(s)
 region      _prompt_chunk: 113 ops, 1 variant(s)
+region      _prompt_chunk_first: 117 ops, 1 variant(s)
 region      _steps_unread: 978 ops, 1 variant(s)
 === entry_cost 4
 N = 4: one region of 8 operators, 8 weights, 433 reads, 1 variant(s)
@@ -1162,7 +1169,7 @@ the catalogue: 46 entries under 8 needs
 the page: 62 lines, the longest 150 wide (one screen: at most 70 by 150)
 python -m torch.vm library prints the page of this build's entries: True
 the table that ships is what the library's modules list: True
-every name is a callable; knobs that are parameters of it, keywords it hands on or settings of its module: 151 of 151
+every name is a callable; knobs that are parameters of it, keywords it hands on or settings of its module: 157 of 157
 entries whose example is a run of python -m torch.vm.examples: 46 of 46
 === library_catalog as_written
 as_written() = ['split', 'pin_calls', 'use_aten', 'lift_guard', 'pure_calls', 'spans', 'regions', 'bypass_cold', 'static_parameters', "Inductor({'triton.cudagraphs': True})"]

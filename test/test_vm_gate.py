@@ -67451,7 +67451,10 @@ def facts(fast):
     made = fast.report()
     made["states"] = [list(s) for s in made["states"]]
     made["row_buckets"] = list(made["row_buckets"])
-    return {"regions": found, "notes": sorted(set(notes)), "report": made}
+    # When each attention's kernel was told to ask for what it reads (its last argument, in the graphs the versions run).
+    graphs = str(vm.explain(fast.compiled, view="fx"))
+    early = sorted({line.split("vmrows.attention.default(", 1)[1].split(")")[0].split(", ")[-1] for line in graphs.splitlines() if "vmrows.attention.default(" in line})
+    return {"regions": found, "notes": sorted(set(notes)), "report": made, "attention_early": early}
 def generator(**knobs):
     for name, value in list(knobs.items()):
         if isinstance(value, list):
@@ -67464,6 +67467,7 @@ def generator(**knobs):
         knobs.setdefault("running_rows", None)
         knobs.setdefault("steps_per_run", 4)
         knobs.setdefault("ahead", False)
+        knobs.setdefault("first_from_prompt", False)
     return greedy_decode.generator(model, stop_ids=STOPS, max_new_tokens=12, pad_id=0, decoder=tiny.TinyDecoder(),
                                    lower=lower, configure=DEEP, **knobs)
 if MEMBER == "knob":
@@ -67478,6 +67482,24 @@ if MEMBER == "knob":
     fast.stop_ids = STOPS
     fast.pad_id = 9
     said["wrong_pad"] = wrong(fast, 6, pad=9)
+    said.update(facts(fast))
+elif MEMBER == "first":
+    # The first token from the prompt's last chunk: prompts of every kind of
+    # length (one token: no chunk; 31, 32, 33: around the end of a chunk of
+    # 32; two chunks; a batch in pieces), then at most one new token: how
+    # many steps the calls make (none, where the chunk chose the token).
+    fast = generator(**ARGUMENT)
+    kinds = [(16, 1), (16, 2), (16, 31), (16, 32), (16, 33), (16, 40), (5, 9), (20, 6), (1, 4)]
+    said = {"wrong": wrong(fast, 45, shapes=kinds)}
+    fast.max_new_tokens = 1
+    before = fast.report()["steps"]
+    said["wrong_1"] = wrong(fast, 9, new=1, shapes=[(16, 5), (5, 9), (11, 3)])
+    said["steps_at_1"] = fast.report()["steps"] - before
+    before = fast.report()["steps"]
+    said["wrong_1_one_token"] = wrong(fast, 3, new=1, shapes=[(16, 1)])
+    said["steps_at_1_one_token"] = fast.report()["steps"] - before
+    fast.max_new_tokens = 12
+    said["wrong_again"] = wrong(fast, 9, shapes=kinds)
     said.update(facts(fast))
 elif MEMBER == "holes":
     # What a row that does not run holds in a kernel's result, where
@@ -67634,7 +67656,7 @@ elif MEMBER == "step":
     step = {"masked": masked, "undeclared": masked, "wide": masked, "few_columns": masked, "read": read,
             "handed": handed, "stored": stored, "revived": revived, "gelu": gelued, "gelu_off": gelued,
             "gelu_read_twice": gelu_read_twice}[how]
-    knobs = {"min_columns": 8}
+    knobs = {"min_columns": 8, **ARGUMENT.get("kernels", {})}
     if how == "gelu_off":
         knobs["gelu"] = False
     if how == "wide":
@@ -67664,7 +67686,9 @@ elif MEMBER == "step":
         "notes": sorted({line.split("rows.Kernels: ", 1)[1] for line in text.splitlines() if "rows.Kernels: " in line}),
         "regions": sum(1 for r in vm.regions(fast) if r["state"] == "region"),
         # Products whose kernel was asked for the GELU too (in the graphs the versions run).
-        "with_gelu": sum(1 for line in graphs.splitlines() if "vmrows.linear.default(" in line and ", True, " in line),
+        "with_gelu": sum(1 for line in graphs.splitlines() if "vmrows.linear.default(" in line and line.split("vmrows.linear.default(", 1)[1].split(", ")[3] == "True"),
+        # How each product's kernel was told to read (its arguments behind the mask).
+        "linear_reads": sorted({line.split("vmrows.linear.default(", 1)[1].split(")")[0].split(", ", 5)[5] for line in graphs.splitlines() if "vmrows.linear.default(" in line}),
     }
 print(json.dumps(said))
 """
@@ -75420,6 +75444,450 @@ class TestVmLibraryHost(TestCase):
         # (The search finds what it is for.)
         with open(os.path.join(root, "examples", "library_catalog.py")) as f:
             self.assertEqual(len(re.findall(words, f.read())), 5)
+
+
+# The product of the rows that run with four columns a thread
+# (torch.vm.library.rows_linear, ``fours``), and the two ways it can read
+# (``crowded``, ``loads_first``): no result changes with any of them.
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmLibraryRowsLinearFours(TestCase):
+    """What the four-column product is told is said, checked and handed on
+    by the pass; on the CPU PyTorch's own operators compute the result."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_how_the_kernel_reads_changes_no_result(self):
+        from torch.vm.library import rows_linear
+
+        torch.manual_seed(0)
+        x, w, b = torch.randn(5, 8), torch.randn(8, 12), torch.randn(12)
+        running = torch.tensor([True, False, True, True, False])
+        want = rows_linear.linear(x, w, b, True, running, False, 0, False)
+        self.assertEqual(want[~running], torch.zeros(2, 12))
+        self.assertEqual(
+            want[running],
+            F.gelu(x @ w + b, approximate="tanh")[running],
+            rtol=1e-5,
+            atol=1e-6,
+        )
+        for fours, crowded, first in itertools.product(
+            (True, False), (0, 1, 5, 16), (False, True)
+        ):
+            have = rows_linear.linear(x, w, b, True, running, fours, crowded, first)
+            self.assertEqual(have, want, rtol=0, atol=0)
+        self.assertEqual(rows_linear.linear(x, w, b, True, running), want)
+
+    def test_the_launch_covers_every_inner_position(self):
+        from torch.vm.library import rows_linear
+
+        # GPT-2's products: 72 blocks of 384 threads, 96 of 96, 96 of 384.
+        self.assertEqual(rows_linear._fours(768, 2304), (3, 12, 16))
+        self.assertEqual(rows_linear._fours(768, 768), (1, 3, 16))
+        self.assertEqual(rows_linear._fours(768, 3072), (3, 12, 16))
+        self.assertEqual(rows_linear._fours(3072, 768), (1, 12, 16))
+        # More inner positions than 16 warps of 32 threads take 16 at a time.
+        self.assertIsNone(rows_linear._fours(65536, 4))
+        for k, n in itertools.product(
+            (4, 8, 12, 64, 100, 768, 1024, 3072, 8192), (4, 8, 64, 768, 3072, 50256)
+        ):
+            found = rows_linear._fours(k, n)
+            if found is None:
+                self.assertGreater(k, 32 * 16 * 16)
+                continue
+            lq, warps, positions = found
+            self.assertIn(lq, (0, 1, 2, 3))
+            self.assertTrue(1 <= warps <= 16 and 4 <= positions <= 16)
+            self.assertEqual(positions % 4, 0)
+            self.assertGreaterEqual(warps * (32 >> lq) * positions, k)
+
+    def test_the_pass_hands_on_how_the_kernel_reads(self):
+        said = library_child(self, "step", {"how": "masked"})
+        self.assertEqual(said["wrong"], 0, msg=str(said))
+        self.assertEqual(said["linear_reads"], ["True, 0, False"], msg=str(said))
+        kernels = {"fours": False, "crowded": 5, "loads_first": True}
+        said = library_child(self, "step", {"how": "masked", "kernels": kernels})
+        self.assertEqual(said["wrong"], 0, msg=str(said))
+        self.assertEqual(said["regions"], 1, msg=str(said))
+        self.assertEqual(said["linear_reads"], ["False, 5, True"], msg=str(said))
+
+    def test_a_knob_out_of_its_range_raises_with_the_range(self):
+        from torch.vm.library import rows
+
+        for value in (-1, 17, 2.0, True, None):
+            with self.assertRaisesRegex(
+                ValueError, "crowded is a whole number from 0 to 16; got"
+            ):
+                rows.Kernels(crowded=value)
+        made = rows.Kernels(crowded=16, fours=0, loads_first=1)
+        self.assertEqual(
+            (made.fours, made.crowded, made.loads_first), (False, 16, True)
+        )
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmLibraryRowsLinearFoursOnAnAccelerator(TestCase):
+    """The four-column product on a GPU: against PyTorch's own operators
+    for every count of running rows, the same bits however it reads, and
+    in the recipe under Inductor with CUDA graphs."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_the_product_against_the_operators(self, device):
+        if torch.device(device).type != "cuda":
+            self.skipTest("the kernels are CUDA kernels")
+        from torch.vm.library import rows_linear
+
+        torch.manual_seed(0)
+        tolerance = torch.vm.tolerance(torch.float32)
+        shapes = ((768, 2304), (768, 768), (3072, 768), (12, 20), (64, 4), (256, 1028))
+        for rows_count, (k, n) in itertools.product((1, 2, 5, 8, 13, 16), shapes):
+            x = torch.randn(rows_count, k, device=device)
+            w = torch.randn(k, n, device=device) / k**0.5
+            b = torch.randn(n, device=device)
+            self.assertTrue(rows_linear._launches(x, w, b))
+            self.assertIsNotNone(rows_linear._fours(k, n))
+            for share, (bias, gelu) in itertools.product(
+                (0.0, 0.3, 0.7, 1.1), ((b, False), (None, True))
+            ):
+                running = torch.rand(rows_count, device=device) < share
+                want = rows_linear._reference(x, w, bias, gelu)
+                top = float(want.abs().max())
+                have = rows_linear.linear(x, w, bias, gelu, running)
+                self.assertEqual(
+                    have[running], want[running], rtol=0, atol=tolerance * top
+                )
+                # A row that does not run holds zero, whatever was there.
+                self.assertEqual(float(have[~running].abs().sum()), 0.0)
+                # The most likely column of a running row is the operators'
+                # where theirs is clear.
+                best = want.topk(2, -1).values
+                clear = running & (best[:, 0] - best[:, 1] > 2 * tolerance * top)
+                self.assertEqual(have.argmax(-1)[clear], want.argmax(-1)[clear])
+                for crowded, first in ((5, False), (1, False), (0, True), (16, True)):
+                    other = rows_linear.linear(
+                        x, w, bias, gelu, running, True, crowded, first
+                    )
+                    self.assertEqual(other, have, rtol=0, atol=0)
+                before = rows_linear.linear(x, w, bias, gelu, running, False)
+                self.assertEqual(before, have, rtol=0, atol=2 * tolerance * top)
+            every = rows_linear.linear(x, w, b, False, None)
+            self.assertEqual(every, torch.addmm(b, x, w), rtol=1e-4, atol=1e-4)
+        self.assertEqual(rows_linear._refused4, set())
+
+    def test_a_weight_it_does_not_take_goes_to_the_other_kernel(self, device):
+        if torch.device(device).type != "cuda":
+            self.skipTest("the kernels are CUDA kernels")
+        from torch.vm.library import rows_linear
+
+        torch.manual_seed(0)
+        x = torch.randn(7, 64, device=device)
+        running = torch.rand(7, device=device) < 0.6
+        # Columns that are no multiple of four; a weight that starts 4 bytes
+        # behind a 16-byte boundary.
+        odd = torch.randn(64, 50, device=device)
+        shifted = torch.randn(64 * 40 + 1, device=device)[1:].view(64, 40)
+        self.assertNotEqual(shifted.data_ptr() % 16, 0)
+        for w in (odd, shifted):
+            self.assertTrue(rows_linear._launches(x, w, None))
+            want = rows_linear._reference(x, w, None, False)
+            have = rows_linear.linear(x, w, None, False, running, True, 5, True)
+            self.assertEqual(have[running], want[running], rtol=1e-4, atol=1e-4)
+            self.assertEqual(float(have[~running].abs().sum()), 0.0)
+            before = rows_linear.linear(x, w, None, False, running, False)
+            self.assertEqual(before, have, rtol=0, atol=0)
+
+    @parametrize("reads", ("fours", "before", "crowded_first"))
+    def test_the_recipe_under_inductor_however_the_product_reads(self, device, reads):
+        if torch.device(device).type != "cuda":
+            self.skipTest("the kernels are CUDA kernels")
+        kernels = {
+            "fours": {"min_columns": 8},
+            "before": {"min_columns": 8, "fours": False},
+            "crowded_first": {"min_columns": 8, "crowded": 3, "loads_first": True},
+        }[reads]
+        knobs = {
+            "running_rows": "mask",
+            "row_buckets": [16],
+            "kernels": kernels,
+            "lower": "inductor",
+        }
+        said = library_child(self, "knob", knobs, device=device)
+        wrong = [said[k] for k in ("wrong", "wrong_5", "wrong_stop", "wrong_pad")]
+        self.assertEqual(wrong, [0, 0, 0, 0], msg=str(said))
+        self.assertIn(
+            "44 of 44 kernel(s) put in, each handed the mask const_38 of 16 rows",
+            said["notes"],
+        )
+        self.assertEqual(said["report"]["stock_calls"], 0, msg=str(said))
+
+
+instantiate_parametrized_tests(TestVmLibraryRowsLinearFours)
+instantiate_device_type_tests(TestVmLibraryRowsLinearFoursOnAnAccelerator, globals())
+
+
+# The attention of the rows that run with its first reads asked for in front
+# of its first barrier (torch.vm.library.rows_attention, ``early``).
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmLibraryRowsAttentionEarly(TestCase):
+    """``early`` is a parameter of the operator and a knob of the pass; on
+    the CPU PyTorch's own operators compute the result either way."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_when_the_kernel_asks_changes_no_result(self):
+        from torch.vm.library import rows_attention
+
+        torch.manual_seed(0)
+        q = torch.randn(5, 2, 1, 8)
+        both = torch.randn(5, 2, 9, 2, 8)
+        k, v = both.select(3, 0), both.select(3, 1)
+        allowed = torch.rand(5, 1, 1, 9) < 0.6
+        allowed[..., 0] = True
+        running = torch.tensor([True, False, True, True, False])
+        want = F.scaled_dot_product_attention(q, k, v, attn_mask=allowed)
+        late = rows_attention.attention(q, k, v, allowed, 8**-0.5, True, running)
+        early = rows_attention.attention(q, k, v, allowed, 8**-0.5, True, running, True)
+        self.assertEqual(early, late, rtol=0, atol=0)
+        self.assertEqual(early[running], want[running], rtol=1e-5, atol=1e-6)
+        self.assertEqual(early[~running], torch.zeros(2, 2, 1, 8))
+
+    def test_the_pass_has_the_knob_and_the_operator_the_parameter(self):
+        from torch.vm.library import rows, rows_attention
+
+        self.assertTrue(rows.Kernels().early)
+        self.assertFalse(rows.Kernels(early=False).early)
+        schema = str(rows_attention.attention._opoverload._schema)
+        self.assertTrue(schema.endswith("Tensor? running, bool early=False) -> Tensor"))
+
+    @parametrize("early", (True, False))
+    def test_the_pass_hands_on_when_the_kernel_asks(self, early):
+        # The attention written out as its operators: the pass puts the
+        # kernel in on this device too (the operators compute for it).
+        knobs = {
+            "additive": True,
+            "running_rows": "mask",
+            "row_buckets": [16],
+            "kernels": {"min_columns": 8, "early": early},
+        }
+        said = library_child(self, "knob", knobs)
+        wrong = [said[k] for k in ("wrong", "wrong_5", "wrong_stop", "wrong_pad")]
+        self.assertEqual(wrong, [0, 0, 0, 0], msg=str(said))
+        self.assertIn(
+            "44 of 44 kernel(s) put in, each handed the mask const_38 of 16 rows",
+            said["notes"],
+        )
+        self.assertEqual(said["attention_early"], [str(early)], msg=str(said))
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmLibraryRowsAttentionEarlyOnAnAccelerator(TestCase):
+    """The attention's early reads on a GPU: the same bits as without them
+    and the operators' values, for masks of every form and whatever a slot
+    that is not allowed holds; and in the recipe under Inductor."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_early_reads_against_late_reads_and_the_operators(self, device):
+        if torch.device(device).type != "cuda":
+            self.skipTest("the kernels are CUDA kernels")
+        from torch.vm.library import rows_attention
+
+        torch.manual_seed(0)
+        tolerance = torch.vm.tolerance(torch.float32)
+        cases = itertools.product(
+            (1, 3, 8, 16), (12, 2), (136, 36, 5), (64, 16, 20), (False, True)
+        )
+        for rows_count, heads, slots, d, joint in cases:
+            q = torch.randn(rows_count, heads, 1, d, device=device)
+            both = torch.randn(rows_count, heads, slots, 2, d, device=device)
+            masks = [
+                torch.arange(slots, device=device) < n for n in (1, slots // 2, slots)
+            ]
+            # Holes; only the last slot; nothing.
+            masks.append(torch.rand(slots, device=device) < 0.5)
+            masks.append(torch.arange(slots, device=device) == slots - 1)
+            masks.append(torch.zeros(slots, dtype=torch.bool, device=device))
+            for mask in masks:
+                allowed = mask[None, None, None].expand(rows_count, 1, 1, slots)
+                # What a slot that is not allowed holds is not used.
+                spoiled = both.clone()
+                spoiled[:, :, ~mask, 0] = float("nan")
+                spoiled[:, :, ~mask, 1] = float("inf")
+                if joint:
+                    k, v = spoiled.select(3, 0), spoiled.select(3, 1)
+                else:
+                    k = spoiled.select(3, 0).contiguous()
+                    v = spoiled.select(3, 1).contiguous()
+                self.assertTrue(rows_attention._launches(q, k, v, allowed))
+                want = rows_attention._reference(
+                    q, both.select(3, 0), both.select(3, 1), allowed, d**-0.5, True
+                )
+                top = float(want.abs().max())
+                for running in (None, torch.rand(rows_count, device=device) < 0.6):
+                    late = rows_attention.attention(
+                        q, k, v, allowed, d**-0.5, True, running, False
+                    )
+                    early = rows_attention.attention(
+                        q, k, v, allowed, d**-0.5, True, running, True
+                    )
+                    self.assertEqual(early, late, rtol=0, atol=0)
+                    runs = slice(None) if running is None else running
+                    self.assertEqual(
+                        early[runs], want[runs], rtol=0, atol=tolerance * max(top, 1.0)
+                    )
+                    if running is not None:
+                        self.assertEqual(float(early[~running].abs().sum()), 0.0)
+
+    @parametrize("early", (True, False))
+    def test_the_recipe_under_inductor_with_and_without_early_reads(
+        self, device, early
+    ):
+        if torch.device(device).type != "cuda":
+            self.skipTest("the kernels are CUDA kernels")
+        knobs = {
+            "running_rows": "mask",
+            "row_buckets": [16],
+            "kernels": {"min_columns": 8, "early": early},
+            "lower": "inductor",
+        }
+        said = library_child(self, "knob", knobs, device=device)
+        wrong = [said[k] for k in ("wrong", "wrong_5", "wrong_stop", "wrong_pad")]
+        self.assertEqual(wrong, [0, 0, 0, 0], msg=str(said))
+        self.assertIn(
+            "44 of 44 kernel(s) put in, each handed the mask const_38 of 16 rows",
+            said["notes"],
+        )
+        self.assertEqual(said["report"]["stock_calls"], 0, msg=str(said))
+
+
+instantiate_parametrized_tests(TestVmLibraryRowsAttentionEarly)
+instantiate_device_type_tests(TestVmLibraryRowsAttentionEarlyOnAnAccelerator, globals())
+
+
+# The first token chosen from the prompt's last chunk
+# (torch.vm.library.greedy, ``first_from_prompt``): the last prompt position
+# is computed once, and the loop goes on behind the prompt.
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmLibraryGreedyFirst(TestCase):
+    """The sequences are the stock loop's for prompts of every kind of
+    length, under both drivers and both forms; the knob is checked; the
+    recipe takes it where the decoder can."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    FORMS = {
+        "mask_ahead": {"running_rows": "mask", "row_buckets": [16], "ahead": True},
+        "mask_waits": {"running_rows": "mask", "row_buckets": [16], "ahead": False},
+        "buckets": {},
+    }
+
+    @parametrize("form", sorted(FORMS))
+    def test_the_sequences_are_the_stock_loops(self, form):
+        knobs = {"first_from_prompt": True, **self.FORMS[form]}
+        if "running_rows" in knobs:
+            knobs["kernels"] = {"min_columns": 8}
+        said = library_child(self, "first", knobs)
+        wrong = [
+            said[k] for k in ("wrong", "wrong_1", "wrong_1_one_token", "wrong_again")
+        ]
+        self.assertEqual(wrong, [0, 0, 0, 0], msg=str(said))
+        self.assertEqual(said["report"]["stock_calls"], 0, msg=str(said))
+        # At most one new token: the chunk chooses it. The driver that does
+        # not wait queues no step then; the one that waits makes its one
+        # run of 4. Five prompts in a state of 16 rows (3 of the 9 calls
+        # with the mask) are under half of its rows: a step chooses. A
+        # prompt of one token has no chunk: its first token is a step's.
+        steps = 3 * 4 if form == "mask_ahead" else 9 * 4
+        self.assertEqual(said["steps_at_1"], steps, msg=str(said))
+        self.assertEqual(said["steps_at_1_one_token"], 3 * 4, msg=str(said))
+
+    def test_without_the_knob_the_first_token_is_a_steps(self):
+        knobs = {"first_from_prompt": False, **self.FORMS["mask_ahead"]}
+        knobs["kernels"] = {"min_columns": 8}
+        said = library_child(self, "first", knobs)
+        wrong = [
+            said[k] for k in ("wrong", "wrong_1", "wrong_1_one_token", "wrong_again")
+        ]
+        self.assertEqual(wrong, [0, 0, 0, 0], msg=str(said))
+        self.assertEqual(said["steps_at_1"], 9 * 4, msg=str(said))
+
+    def test_the_knob_is_checked_and_the_recipe_takes_it_where_it_can(self):
+        from torch.vm.library import greedy, greedy_decode, tiny
+
+        model = tiny.TinyLM().eval()
+        stops = torch.tensor([3, 7])
+        decoder = tiny.TinyDecoder()
+        for value in (1, None, "yes"):
+            with self.assertRaisesRegex(
+                ValueError, "first_from_prompt is True or False; got"
+            ):
+                greedy.Greedy(model, stops, 4, decoder=decoder, first_from_prompt=value)
+        # A decoder of the nine methods the driver asked for before.
+        nine = [
+            "refuses",
+            "limit",
+            "dtype",
+            "cache",
+            "tensors",
+            "seek",
+            "blocks",
+            "logits",
+            "stock",
+        ]
+        plain = types.SimpleNamespace(**{name: getattr(decoder, name) for name in nine})
+        with self.assertRaisesRegex(
+            ValueError, "first_from_prompt needs a decoder with chunk_logits"
+        ):
+            greedy.Greedy(model, stops, 4, decoder=plain, first_from_prompt=True)
+        self.assertFalse(
+            greedy.Greedy(model, stops, 4, decoder=plain).first_from_prompt
+        )
+        made = greedy_decode.generator(
+            model, stop_ids=stops, max_new_tokens=4, decoder=plain
+        )
+        self.assertFalse(made.driver.first_from_prompt)
+        made = greedy_decode.generator(
+            model, stop_ids=stops, max_new_tokens=4, decoder=decoder
+        )
+        self.assertTrue(made.driver.first_from_prompt)
+        with torch.no_grad():
+            prompts = torch.randint(0, 64, (3, 7))
+            want = tiny.stock_greedy(model, prompts, stops, 4, 0)
+            have = made.driver(prompts)
+        self.assertEqual(have[0], want[0])
+        self.assertEqual(have[1], want[1])
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmLibraryGreedyFirstOnAnAccelerator(TestCase):
+    """The first token from the prompt's chunk on a GPU, in the form with
+    the mask under Inductor with CUDA graphs."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_the_sequences_are_the_stock_loops_under_inductor(self, device):
+        if torch.device(device).type != "cuda":
+            self.skipTest("the kernels are CUDA kernels")
+        knobs = {
+            "first_from_prompt": True,
+            "running_rows": "mask",
+            "row_buckets": [16],
+            "ahead": True,
+            "kernels": {"min_columns": 8},
+            "lower": "inductor",
+        }
+        said = library_child(self, "first", knobs, device=device)
+        wrong = [
+            said[k] for k in ("wrong", "wrong_1", "wrong_1_one_token", "wrong_again")
+        ]
+        self.assertEqual(wrong, [0, 0, 0, 0], msg=str(said))
+        self.assertEqual(said["report"]["stock_calls"], 0, msg=str(said))
+        self.assertEqual(said["steps_at_1"], 3 * 4, msg=str(said))
+        self.assertEqual(said["steps_at_1_one_token"], 3 * 4, msg=str(said))
+
+
+instantiate_parametrized_tests(TestVmLibraryGreedyFirst)
+instantiate_device_type_tests(TestVmLibraryGreedyFirstOnAnAccelerator, globals())
 
 
 if __name__ == "__main__":

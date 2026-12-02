@@ -266,12 +266,19 @@
             'stop_bucket': 'of greedy.Greedy (16)',
             'ahead': 'of greedy.Greedy: the next run is queued before the exit of the run before is read (True here; False: the driver waits, as '
                      'before)',
-            'moves': 'of greedy.Greedy (True)'},
+            'moves': 'of greedy.Greedy (True)',
+            'first_from_prompt': "of greedy.Greedy: the first token is chosen from the prompt's last chunk (True here where the decoder has "
+                                 'chunk_logits; False: by a step, as before)'},
   'regime': 'DistilGPT2 on one H100, 16 prompts of 32 tokens, up to 48 new tokens, early exit; as it is built now (the mask, 8 steps a run, ahead, a '
             "joint cache, the GELU in the product's kernel) 12,889 new tokens/s against 11,872 as it was before (ahead=False, decoder=plain.Gpt2(), "
             "kernels={'gelu': False}), measured in a tuning run: ahead and the GELU 12,530, the joint cache 12,906 at its best; as it was before, "
             '11,788 with the mask against 8,249 with running_rows=None (two processes of one job, rounds in turn); built in 54 to 66 s against 110 '
-            'to 140 s',
+            "to 140 s; the same workload in another timing loop, forms in one process, rounds in turn: 12,977 with the products' four-column kernel "
+            "(rows.Kernels' fours, the default) against 12,568 with kernels={'fours': False}; with the attention's early reads too (early, the "
+            "default) 13,112 against 13,005 without them; with the first token from the prompt's last chunk too (first_from_prompt, the default) "
+            '14,003 against 13,638 with first_from_prompt=False, each waited for, and 14,161 against 14,056 back to back (medians of five rounds in '
+            'turn, a later hour of the same machine, other work on the device; one round alone on it: 13,957 against 13,809 and 14,175 against '
+            '14,036)',
   'guard': 'what greedy.Greedy and rows.Kernels guard; a knob out of its range raises ValueError with the range',
   'example': 'library_greedy mask'},
  {'name': 'torch.vm.library.greedy_decode.passes',
@@ -336,6 +343,9 @@
             'start_rows': 'no batch starts in a bucket of fewer rows, 1 to 1024 (8)',
             'running_rows': "None, or 'mask': the state's alive tensor is declared to torch.vm.library.rows (None)",
             'moves': 'running rows move into the next smaller bucket once they fit (True); False: a batch stays where it starts',
+            'first_from_prompt': "the first token is chosen from the prompt's last chunk where that chunk holds the last prompt position and the "
+                                 "prompts fill at least half of the state's rows; no step computes that position a second time (False; DistilGPT2, "
+                                 '16 prompts of 32 tokens: that step runs every row, and the recipe is 1 to 2.7% faster without it)',
             'ahead': 'the next call of the step function is queued before the exit of the one before is read (one row bucket or moves=False; False)',
             'prompt_chunk': 'prompt positions per pass through the blocks; divides length_bucket; 0: one piece (32)',
             'chunk_rows': 'a state of fewer rows takes its prompts in one piece, 1 to 1024 (16)',
@@ -429,10 +439,18 @@
             'vocab': "put rows_vocab.linear_argmax in the place of the vocabulary's product and its argmax (True)",
             'attention': 'put rows_attention.attention in the place of the attentions of one query position (True)',
             'max_rows': 'a mask of more rows leaves the graph as it is, 1 to 16 (16)',
-            'min_columns': 'a product of fewer columns stays, 1 to 65536 (256)'},
+            'min_columns': 'a product of fewer columns stays, 1 to 65536 (256)',
+            'fours': "the product's kernel has four columns a thread where the weight's rows are 16-byte aligned (True; False: the kernel as it was "
+                     'before)',
+            'crowded': "from how many running rows on the four-column kernel requests a group's rows of x before the first product, 1 to 16; 0: "
+                       'never (0)',
+            'loads_first': 'the four-column kernel requests its weights before it reads which rows run (False)',
+            'early': "the attention's kernel requests a thread's first key row and first values in front of its first barrier (True)"},
   'regime': 'DistilGPT2 on one H100, 16 prompts, early exit, 4 steps a run: 10,230 new tokens/s with one bucket of 16 rows and the kernels for the '
             "products and the vocabulary against 8,789 with row buckets (16, 8, 1) and the library's kernels; with the attention's kernel too 10,116 "
-            "against 9,675 without it; ONE variant of the step region, built in 60 to 67 s against 117 s; a step's kernels 368 us against 535 us",
+            "against 9,675 without it; ONE variant of the step region, built in 60 to 67 s against 117 s; a step's kernels 368 us against 535 us; in "
+            'the greedy recipe (8 steps a run, three forms in one process, rounds in turn) 12,977 new tokens/s with fours against 12,568 without, '
+            'and 12,808 with fours and loads_first; with early too 13,112 against 13,005 without it (two forms in one process, rounds in turn)',
   'guard': 'leaves the graph as it is, with a row in vm.explain, where no declared mask is a constant input, the mask has more than max_rows rows, '
            'gradients are enabled, a row that does not run may be read (rows_unread), or a kernel differs from its operators on a run on copies',
   'example': 'library_greedy kernels masked'},
@@ -447,23 +465,28 @@
   'example': 'library_greedy buckets'},
  {'name': 'torch.vm.library.rows_attention.attention',
   'needs': "a decode step's attention (one query position over a cache of fixed size) for the rows that still run, in one launch: attention(query, "
-           'keys, values, allowed, scale, safe, running), where scale is the factor of the scores, safe says that no allowed slot gives zeros '
-           'instead of NaN, and running is a bool [rows] of the rows to compute (None: every row)',
+           'keys, values, allowed, scale, safe, running, early=False), where scale is the factor of the scores, safe says that no allowed slot gives '
+           'zeros instead of NaN, running is a bool [rows] of the rows to compute (None: every row), and early has a thread ask for its first key '
+           'row and values in front of its first barrier (no result changes)',
   'knobs': {},
   'regime': '12 heads of 64 elements over 132 slots, 33 to 80 of them allowed, on an H100: 5.0 to 5.9 us at 1 to 8 running rows of 16 and 6.2 to 9.2 '
             "us at 16, where the compiler's two fused kernels for the same attention take 9.1 us in a step; in the decoding loop of DistilGPT2 "
-            '10,116 new tokens/s with it against 9,675 without (one process, in turn)',
+            "10,116 new tokens/s with it against 9,675 without (one process, in turn); with early, six attentions between a step's products over a "
+            "cache of 136 slots, a slot's key and value next to each other, us each at 1 / 4 / 8 / 16 running rows: 5.5 / 5.9 / 6.1 / 10.8 against "
+            '6.1 / 6.4 / 7.1 / 7.8 with 33 slots allowed and 6.1 / 6.5 / 7.0 / 13.1 against 7.3 / 7.6 / 8.7 / 10.5 with 80 (it costs where more than '
+            '11 rows run); in the greedy recipe 13,112 new tokens/s with early against 13,005 without',
   'guard': "PyTorch's own operators compute the result (zero in rows that do not run) for another device or dtype than float32 on CUDA, more than 16 "
            'rows, more than one query position, a mask that is no bool [rows or 1, heads or 1, 1, slots]',
   'example': 'library_greedy mask'},
  {'name': 'torch.vm.library.rows_linear.linear',
   'needs': "a layer's products when few rows of the batch still run (the library's product costs the same for 16 rows as for one): linear(x, weight, "
-           'bias, gelu, running), where running is a bool [rows] of the rows to compute (None: every row) and gelu asks for the tanh form of GELU on '
-           'the result',
+           'bias, gelu, running, fours=True, crowded=0, loads_first=False), where running is a bool [rows] of the rows to compute (None: every row), '
+           'gelu asks for the tanh form of GELU on the result, and the last three choose how the kernel reads (no result changes)',
   'knobs': {},
-  'regime': 'the four products of a GPT-2 layer (768 to 2304, 768, 3072; 3072 to 768), each weight read from memory, at 1 / 2 / 4 / 8 / 12 / 16 '
-            "running rows of 16: 26.4 / 25.2 / 28.5 / 36.0 / 48.5 / 55.9 us on an H100, where the library's four products take 49 us in a step "
-            'whatever runs: pays up to 12 running rows',
+  'regime': "a decode step's 24 products of DistilGPT2 (768 to 2304, 768, 3072; 3072 to 768; six layers, each weight read from memory, one CUDA "
+            'graph) at 1 / 2 / 4 / 8 / 12 / 16 running rows of 16 on an H100: 126 / 136 / 161 / 212 / 263 / 320 us with four columns a thread '
+            '(fours) against 138 / 148 / 168 / 215 / 274 / 321 us without; with crowded=5 134 / 145 / 168 / 201 / 242 / 289 us (the same with 8); '
+            "with loads_first 128 / 138 / 163 / 215 / 266 / 321 us; the library's four products of a layer take 49 us in a step whatever runs",
   'guard': "PyTorch's own operators compute the result (zero in rows that do not run) for another device or dtype than float32 on CUDA, more than 16 "
            'rows, K no multiple of 4, a layout that is not row after row',
   'example': 'library_greedy kernels masked'},

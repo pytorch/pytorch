@@ -63,6 +63,15 @@ shapes at every step, for every batch size and prompt length of a bucket:
   always has the next steps to go on with. The steps queued behind the
   last row's end write nothing for any sequence; no call is queued beyond
   the ``max_new_tokens``.
+- ``first_from_prompt=True`` (a decoder with ``chunk_logits``): where the
+  prompt's last chunk holds the last prompt position and the prompts fill
+  at least half of the state's rows, the first token is chosen from that
+  chunk's own pass and the loop goes on behind the prompt; else (and
+  without the knob) the last prompt token is the first step's input and
+  that position is computed by a step, with every row of the batch
+  running: the dearest step of a call. (The chunk chooses for every row of
+  the state, a step costs by the rows that run: for a few prompts in a
+  large state the step is the cheaper of the two.)
 
 Where the layout does not apply (the decoder refuses the model, gradients
 are enabled, the positions would pass the model's limit, the stop tokens are
@@ -78,7 +87,9 @@ position)`` (the next input goes to this slot), ``blocks(model, tokens,
 cache, allowed, positions)`` (a chunk of the prompts into the cache),
 ``logits(model, tokens, cache, allowed, positions)`` (a step: the logits of
 the last position) and ``stock(model, prompts, stop_ids, max_new_tokens,
-pad_id)``.
+pad_id)``; for ``first_from_prompt`` also ``chunk_logits(model, tokens,
+cache, allowed, positions, at)`` (``blocks``, and the logits of the chunk's
+position ``at``, a 0-d index tensor).
 """
 
 import types
@@ -100,6 +111,7 @@ CATALOG = [
             "start_rows": "no batch starts in a bucket of fewer rows, 1 to 1024 (8)",
             "running_rows": "None, or 'mask': the state's alive tensor is declared to torch.vm.library.rows (None)",
             "moves": "running rows move into the next smaller bucket once they fit (True); False: a batch stays where it starts",
+            "first_from_prompt": "the first token is chosen from the prompt's last chunk where that chunk holds the last prompt position and the prompts fill at least half of the state's rows; no step computes that position a second time (False; DistilGPT2, 16 prompts of 32 tokens: that step runs every row, and the recipe is 1 to 2.7% faster without it)",
             "ahead": "the next call of the step function is queued before the exit of the one before is read (one row bucket or moves=False; False)",
             "prompt_chunk": "prompt positions per pass through the blocks; divides length_bucket; 0: one piece (32)",
             "chunk_rows": "a state of fewer rows takes its prompts in one piece, 1 to 1024 (16)",
@@ -143,6 +155,8 @@ class _State:
         self.alive = torch.zeros(rows, dtype=torch.bool, device=device)
         # The token each row chose last: the next step's input.
         self.token = torch.zeros(rows, **long)
+        # The token the prompt's last chunk chose (``first_from_prompt``).
+        self.first = torch.zeros(rows, **long)
         self.step = torch.zeros((), **long)  # how many tokens have been chosen
         self.limit = torch.zeros((), **long)  # how many may be
         self.prompt_length = torch.zeros((), **long)
@@ -206,6 +220,38 @@ def _prompt_chunk(decoder: Any, model: Any, st: _State) -> torch.Tensor:
     decoder.blocks(model, st.chunk_tokens, st.cache, allowed, positions)
     _seat(decoder, st)
     return st.chunk_offset >= 0
+
+
+def _prompt_chunk_first(decoder: Any, model: Any, st: _State) -> torch.Tensor:
+    """``_prompt_chunk`` for the chunk that holds the last prompt position:
+    the first token is chosen from the logits of that position (into
+    ``st.first``; the loop's state is written elsewhere), and the cache goes
+    on behind the prompt: no step computes that position a second time."""
+    decoder.seek(st.cache, st.chunk_offset)
+    position = st.chunk_offset + st.chunk_index
+    sees = (st.slot_index[None, :] <= position[:, None])[None, None]
+    allowed = sees.expand(st.rows, 1, st.chunk, st.slots)
+    positions = position[None, :].expand(st.rows, st.chunk)
+    at = st.prompt_length - 1 - st.chunk_offset
+    logits = decoder.chunk_logits(
+        model, st.chunk_tokens, st.cache, allowed, positions, at
+    )
+    st.first.copy_(logits.argmax(-1))
+    decoder.seek(st.cache, st.prompt_length)
+    return st.chunk_offset >= 0
+
+
+def _first_choice(st: _State) -> None:
+    """The loop's bookkeeping for the token the prompt's last chunk chose:
+    what ``_choose`` does behind a step."""
+    token, alive = st.first, st.alive
+    chosen = torch.where(alive, token, st.pad)[:, None]
+    st.tokens.index_copy_(1, st.step.reshape(1), chosen)
+    st.lengths.add_(alive)
+    st.step.add_(1)
+    stopped = (token[:, None] == st.stop_ids[None, :]).any(1)
+    st.alive.logical_and_(stopped.logical_not_()).logical_and_(st.step < st.limit)
+    st.token.copy_(token)
 
 
 def _step(decoder: Any, model: Any, st: _State) -> None:
@@ -323,6 +369,7 @@ class Greedy:
         stop_bucket: int = 16,
         ahead: bool = False,
         moves: bool = True,
+        first_from_prompt: bool = False,
     ) -> None:
         if decoder is None:
             raise TypeError(
@@ -360,6 +407,15 @@ class Greedy:
             raise ValueError(f"ahead is True or False; got {ahead!r}")
         if type(moves) is not bool:
             raise ValueError(f"moves is True or False; got {moves!r}")
+        if type(first_from_prompt) is not bool:
+            raise ValueError(
+                f"first_from_prompt is True or False; got {first_from_prompt!r}"
+            )
+        if first_from_prompt and not hasattr(decoder, "chunk_logits"):
+            raise ValueError(
+                "first_from_prompt needs a decoder with chunk_logits (the logits of one position of a prompt chunk)"
+            )
+        self.first_from_prompt = first_from_prompt
         self.moves = moves and len(row_buckets) > 1
         # Without moves nothing has to be read between two calls of the
         # step function but the exit.
@@ -548,9 +604,14 @@ class Greedy:
         # What follows has the same shapes for every call of the bucket;
         # what is above has the caller's.
         tokens, lengths = st.tokens[:rows, :new], st.lengths[:rows]
-        self._chunks(model, st, length)
+        first = self._chunks(model, st, length, rows)
+        if first:
+            self._first(st)
         self._loop(model, st)
         st.made.add_(st.step)
+        if first:
+            # The steps made: the chunk's token is none of them.
+            st.made.sub_(1)
         # The caller's own tensors: the rows and steps of this call out of
         # the bucket's, read once.
         return tokens.clone(), lengths.clone()
@@ -564,7 +625,7 @@ class Greedy:
         stops = stop_ids.shape[0]
         st.prompts[:rows, :length] = prompts
         st.prompt_length.fill_(length)
-        self._chunks(model, st, length)
+        first = self._chunks(model, st, length, rows)
         st.stop_ids.fill_(-1)
         st.stop_ids[:stops] = stop_ids
         st.tokens.fill_(settings.pad_id)
@@ -574,18 +635,30 @@ class Greedy:
         st.limit.fill_(new)
         torch.lt(st.row_index, rows, out=st.alive)
         tokens, lengths = st.tokens[:rows, :new], st.lengths[:rows]
-        self._loop_ahead(model, st, new)
+        if first:
+            # The first token is chosen: one step less to queue.
+            self._first(st)
+        self._loop_ahead(model, st, new - first)
         st.made.add_(st.step)
+        if first:
+            st.made.sub_(1)
         return tokens.clone(), lengths.clone()
 
-    def _chunks(self, model, st, length):
+    def _chunks(self, model, st, length, batch):
         """The prompts but for their last token through the blocks, as many
-        chunks as LENGTH needs, each from a frame of its own."""
-        offset = 0
+        chunks as LENGTH needs, each from a frame of its own. Returns
+        whether the last chunk chose the first token (``first_from_prompt``,
+        where the last prompt position is in that chunk and the BATCH
+        prompts fill at least half of the state's rows)."""
+        offset, first = 0, False
+        chooses = self.first_from_prompt and 2 * batch >= st.rows
         while offset < length - 1:
             st.chunk_offset.fill_(offset)
             st.chunk_tokens.copy_(st.prompts[:, offset : offset + st.chunk])
-            if st.notes is None:
+            first = chooses and offset + st.chunk >= length
+            if first:
+                self._chunk_first(model, st)
+            elif st.notes is None:
                 self._chunk(model, st)
             else:
                 self._chunk_unread(model, st)
@@ -594,6 +667,18 @@ class Greedy:
         if offset == 0:
             # A prompt of one token: nothing goes in front of the first step.
             _seat(self.decoder, st)
+        return first
+
+    def _chunk_first(self, model, st):
+        """The chunk that chooses the first token, not waited for (see
+        ``_chunk_unread``)."""
+        _prompt_chunk_first(self.decoder, model, st)
+        return bool(st.ready)
+
+    def _first(self, st):
+        """The first token's bookkeeping, from a frame of its own."""
+        _first_choice(st)
+        return bool(st.ready)
 
     def _chunk(self, model, st):
         """One chunk. The read at its end keeps this call out of what a
