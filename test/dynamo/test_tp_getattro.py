@@ -2403,10 +2403,7 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(), fn())
 
-    @unittest.expectedFailure
     def test_member_descriptor_get_explicit(self):
-        # The slot write performed by __init__ is not visible to
-        # MemberDescriptorVariable.tp_descr_get_impl, so the read raises.
         class MyClass:
             __slots__ = ("x",)
 
@@ -2417,6 +2414,21 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
             return MyClass.__dict__["x"].__get__(MyClass(), MyClass)
 
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(), fn())
+
+    def test_export_member_descriptor_after_write(self):
+        class Holder:
+            __slots__ = ("field",)
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                obj = Holder()
+                slot = Holder.field
+                slot.__set__(obj, x + 1)
+                return slot.__get__(obj), obj.field
+
+        model, x = Model(), torch.ones(1)
+        exported = torch.export.export(model, (x,), strict=True).module()
+        self.assertEqual(exported(x), model(x))
 
     def test_getset_descriptor_set_explicit(self):
         # __cause__ is a getset modeled in tp_getset (ExceptionVariable), so
