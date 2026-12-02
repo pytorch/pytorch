@@ -698,6 +698,9 @@ if TEST_WITH_ROCM and getRocmVersion() >= (7, 14):
 # https://github.com/intel/torch-xpu-ops/issues/5168. Like ROCm, XPU does not
 # apply the CUDA-only split-k / cuBLASLt knobs that test_batch_invariance relies
 # on, so nn.functional.linear is not batch invariant on XPU and is xfailed below.
+# The nn.functional.linear entries here are not tracked in that issue: the 1-D
+# weight sample is a dot product with cancellation, and oneDNN's FMA order
+# differs from the compiled summation order, so the failure is expected.
 XPU_EAGER_EQUIV_XFAILS = {
     "aot_eager_decomp_partition": {
         "nn.functional.gelu": {fp32},
@@ -766,8 +769,7 @@ XPU_BINARY_NUMERICAL_XFAILS = {}
 
 # XPU, like ROCm, does not apply the CUDA-only split-k / cuBLASLt knobs that
 # test_batch_invariance relies on, so nn.functional.linear is not batch
-# invariant across batch sizes on XPU. Tracked in
-# https://github.com/intel/torch-xpu-ops/issues/5168.
+# invariant across batch sizes on XPU.
 XPU_BATCH_INVARIANCE_XFAILS = {
     "aot_eager_decomp_partition": {
         "nn.functional.linear": {ALL},
