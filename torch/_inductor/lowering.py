@@ -1487,56 +1487,6 @@ def where(cond, a, b):
     dtype = get_promoted_dtype(
         args[1], args[2], type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
     )
-    device = next(
-        (
-            x.get_device_or_error()
-            for x in args
-            if isinstance(x, TensorBox) and is_gpu(x.get_device_or_error().type)
-        ),
-        cond.get_device_or_error(),
-    )
-    if dtype in (
-        torch.complex32,
-        torch.complex64,
-        torch.complex128,
-    ) and is_strict_cuda_triton(device):
-        cond = to_device(cond, device)
-        real_dtype = corresponding_real_dtype(dtype)
-
-        def components_of(x):
-            # Eager promotes on the original device before copying CPU scalars.
-            if (
-                x.get_device().type == "cpu"
-                and not x.get_size()
-                and x.get_dtype() != dtype
-            ):
-                if x.get_dtype().is_complex:
-                    real, imag = complex_components(x)
-                else:
-                    real, imag = (
-                        x,
-                        full([], 0, dtype=x.get_dtype(), device=x.get_device()),
-                    )
-                real, imag = to_dtype(real, real_dtype), to_dtype(imag, real_dtype)
-                return cat(
-                    (
-                        unsqueeze(to_device(real, device), -1),
-                        unsqueeze(to_device(imag, device), -1),
-                    ),
-                    -1,
-                )
-            if x.get_dtype() != dtype:
-                x = _convert_element_type(x, dtype)
-            x = to_device(x, device)
-            return TensorBox.create(ir.ComplexView.create(aten.view_as_real.default, x))
-
-        components = where(unsqueeze(cond, -1), components_of(a), components_of(b))
-        return TensorBox.create(
-            ir.ComplexView.create(
-                aten.view_as_complex.default,
-                ir.ExternKernel.require_contiguous_strides(components),
-            )
-        )
     indices = [i for i, x in enumerate(args) if isinstance(x, TensorBox)]
     for i, x in zip(indices, broadcast_tensors(*[args[i] for i in indices])):
         args[i] = x
@@ -3266,8 +3216,6 @@ _strict_complex_lowerings = {
     **dict.fromkeys(
         [
             aten.full.default,
-            aten.where.self,
-            prims.where.default,
             inductor_prims.masked_sum,
             inductor_prims.force_stride_order,
         ],
@@ -9685,36 +9633,6 @@ def _cuda_pointwise_prefix_masks(
 def mul(a, b):
     tensors = [x for x in (a, b) if isinstance(x, TensorBox)]
     strict = any(is_strict_cuda_triton(x.get_device()) for x in tensors)
-    for tensor, scalar in ((a, b), (b, a)):
-        if (
-            strict
-            and isinstance(tensor, TensorBox)
-            and isinstance(scalar, (int, float, complex))
-            and tensor.get_dtype() in (torch.complex64, torch.complex128)
-        ):
-            real, imag = complex_components(tensor)
-            dtype = real.get_dtype()
-            scale = complex(scalar)
-
-            def component(imaginary, x, y):
-                sr, si = (ops.constant(v, dtype) for v in (scale.real, scale.imag))
-                return _complex_scale(sr, si, x, y)[imaginary]
-
-            node = V.graph.current_node
-            fake = node.meta.get("val") if node is not None else None
-            strides = (
-                [s * 2 for s in fake.stride()] + [1]
-                if fake is not None
-                else ir.FlexibleLayout.contiguous_strides([*real.get_size(), 2])
-            )
-            require = functools.partial(
-                ir.ExternKernel.require_exact_strides, exact_strides=strides
-            )
-            parts = [
-                make_pointwise(functools.partial(component, i))(real, imag)
-                for i in (False, True)
-            ]
-            return _complex_from_parts(parts[0], parts[1], require)
     if is_boolean_type(a) and is_boolean_type(b):
         return logical_and(a, b)
     # Like add/sub, eager CUDA mul reads Python scalars in opmath.
@@ -10940,6 +10858,8 @@ for name in pointwise_overrides_data:
             type_promotion_kind=type_promotion_kind,
             triton_fallback=triton_fallback,
         )
+
+
 _log_ndtr_default = lowerings[aten.special_log_ndtr.default]
 
 
