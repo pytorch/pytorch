@@ -46,20 +46,11 @@ def _constexpr(step: Step) -> tuple:
 def _constexprs(src: torch.dtype, dst: torch.dtype, mode: str, ccs: tuple):
     """The kernel's WIDEN, STEPS and OVERFLOW."""
     steps = plan(src, dst, mode, ccs)
+    if steps is None:
+        raise AssertionError(f"no plan for {src} -> {dst} {mode} on {ccs}")
     # From float16 or bfloat16, the steps can start from float32 values.
     widen = steps[0].src != src
     return widen, tuple(map(_constexpr, steps)), overflow(steps[-1]) or ()
-
-
-@triton.jit
-def _apply(x, STEP: tl.constexpr):
-    if STEP[0] == "cvt":
-        # inline_asm_elementwise doesn't unwrap a constexpr dtype.
-        return tl.inline_asm_elementwise(
-            STEP[3], STEP[4], [x], dtype=STEP[1].value, is_pure=True, pack=STEP[5]
-        )
-    else:
-        return rounding.round_toward(x, STEP[1], STEP[2], STEP[3])
 
 
 def _log_key(x, out, n, **kwargs) -> str:
@@ -88,7 +79,18 @@ def _to_dtype_rounded_kernel(
         x = tl.abs(x)
     y = x
     for i in tl.static_range(len(STEPS)):
-        y = _apply(y, STEPS[i])
+        if STEPS[i][0] == "cvt":
+            # inline_asm_elementwise doesn't unwrap a constexpr dtype.
+            y = tl.inline_asm_elementwise(
+                STEPS[i][3],
+                STEPS[i][4],
+                [y],
+                dtype=STEPS[i][1].value,
+                is_pure=True,
+                pack=STEPS[i][5],
+            )
+        else:
+            y = rounding.round_toward(y, STEPS[i][1], STEPS[i][2], STEPS[i][3])
     if len(OVERFLOW) > 0:
         y = rounding.round_overflow(x, y, MODE, OVERFLOW[0], OVERFLOW[1], OVERFLOW[2])
     tl.store(out_ptr + offsets, y, mask=mask)
@@ -96,8 +98,8 @@ def _to_dtype_rounded_kernel(
 
 def to_dtype_rounded(x: torch.Tensor, out: torch.Tensor, mode: str, ccs: tuple):
     """Converts x into out of the same shape, for which plan(x.dtype, out.dtype,
-    mode, ccs) has steps, in memory order: both contiguous, or dense with the
-    same strides."""
+    mode, ccs) has steps, in memory order: both dense, with the same strides
+    where they matter (sizes above 1)."""
     widen, steps, overflow_constants = _constexprs(x.dtype, out.dtype, mode, ccs)
     n = x.numel()
     _to_dtype_rounded_kernel[(triton.cdiv(n, _BLOCK),)](

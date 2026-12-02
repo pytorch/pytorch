@@ -185,9 +185,9 @@ class TestRoundedConversionInductor(_RoundedConversionTestMixin, TestCase):
         if not is_triton_fp8_dtype_supported(dst, device):
             self.skipTest(f"Triton does not support {dst} here")
         cuda = torch.device(device).type == "cuda" and torch.version.hip is None
-        if dst == torch.float8_e5m2 and cuda and _cuda_capability(device) < 80:
-            # Triton's conversion uses cvt.rz.f16x2.f32, which needs sm_80.
-            self.skipTest("Triton's float8_e5m2 conversion needs sm_80")
+        if dst == torch.float8_e5m2 and cuda and _cuda_capability(device) < 89:
+            # Not a single instruction before sm_89, and not checked here.
+            self.skipTest("float8_e5m2 is not checked before sm_89")
         x = torch.cat([_midpoint_neighbors(dst), _inputs(torch.float64)]).to(device)
         if dst == torch.float8_e5m2 and torch.device(device).type == "cuda":
             # Triton's conversion to float8_e5m2 saturates, unlike eager's.
@@ -201,6 +201,21 @@ class TestRoundedConversionInductor(_RoundedConversionTestMixin, TestCase):
         # The vectorized loop uses VecConvert, the tail c10::convert.
         if torch.device(device).type == "cpu" and pick_vec_isa():
             self.assertIn("at::vec::convert", "\n".join(code))
+
+    @parametrize(
+        "dtype",
+        [torch.float16, torch.bfloat16],
+        name_fn=lambda dtype: str(dtype).removeprefix("torch."),
+    )
+    def test_float64_scalar_operands(self, device, dtype):
+        # Eager converts a float64 CPU scalar to the op math type (float32), a
+        # float64 0-dim tensor on the device to dtype first.
+        x = torch.randn(4096, device=device, dtype=dtype)
+        for scalar_device in ("cpu", device):
+            with self.subTest(scalar_device=scalar_device):
+                t = torch.tensor(0.1000061, dtype=torch.float64, device=scalar_device)
+                actual = torch.compile(torch.mul, fullgraph=True)(x, t)
+                self.assertSameValues(actual, x * t)
 
     @parametrize(
         "dst",

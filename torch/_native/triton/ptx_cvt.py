@@ -168,8 +168,8 @@ def find_cvt(
 class Step:
     """
     A conversion of a plan, from src to dtype in rounding: with cvt or, where
-    adjusted, with Triton's conversion to nearest (which is cvt) stepped in the
-    rounding direction by torch._native.triton.rounding.round_toward.
+    adjusted, with Triton's conversion to nearest stepped in the rounding
+    direction by torch._native.triton.rounding.round_toward.
     """
 
     src: torch.dtype

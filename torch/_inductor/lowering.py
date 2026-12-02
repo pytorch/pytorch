@@ -465,6 +465,19 @@ def transform_args(
         # sometimes args are an immutable list so we can't mutate them
         def promote(arg: Any) -> Any:
             if isinstance(arg, TensorBox):
+                arg_device = arg.get_device()
+                if (
+                    dtype in (torch.float16, torch.bfloat16)
+                    and arg.get_dtype() == torch.float64
+                    and device.type != "cpu"
+                    and arg_device is not None
+                    and arg_device.type == "cpu"
+                    and len(arg.get_size()) == 0
+                ):
+                    # Like eager, which converts CPU scalars to the op math type
+                    # (float32) rather than to dtype, which Triton's to_dtype
+                    # rounds float64 to.
+                    arg = to_dtype(arg, torch.float32)
                 return to_dtype(arg, dtype)
             elif isinstance(arg, ir.Constant):
                 return ir.Constant(value=arg.value, dtype=dtype, device=device)
