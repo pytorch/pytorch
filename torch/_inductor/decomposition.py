@@ -130,7 +130,6 @@ decompositions = {**core_aten_decompositions(), **inductor_decompositions}
 # Remove unwanted decompositions included via the core ATen decompositions from
 # the Inductor decomp table.
 decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = [
-    aten.sinc,
     aten._unsafe_index,
     aten._unsafe_masked_index,
     aten._unsafe_masked_index_put_accumulate,
@@ -138,40 +137,10 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten._softmax_backward_data,
     aten.clamp_max,
     aten.clamp_min,
-    aten.gelu.default,
-    aten.gelu_backward.default,
-    aten.glu_backward.default,
     aten.threshold.default,
     aten.hardtanh.default,
-    aten.hardswish_backward.default,
-    aten.hardswish.default,
-    aten.hardsigmoid.default,
-    aten.hardsigmoid_backward.default,
-    aten.mish_backward.default,
-    aten.huber_loss.default,
-    aten.huber_loss_backward.default,
-    aten.smooth_l1_loss.default,
-    aten.smooth_l1_loss_backward.default,
-    aten.soft_margin_loss.default,
-    aten.soft_margin_loss_backward.default,
-    aten.binary_cross_entropy.default,
-    aten.binary_cross_entropy_backward.default,
-    aten.binary_cross_entropy_with_logits.default,
-    aten.mse_loss.default,
-    aten.mse_loss_backward.default,
-    aten.logaddexp.default,
-    aten.logaddexp2.default,
-    aten.logit.default,
-    aten.sigmoid_backward.default,
-    aten.sgn,
-    aten.silu_backward.default,
-    aten.softplus.default,
-    aten.tanh_backward.default,
     aten.embedding_dense_backward,  # we fall back on xpu
     aten.native_layer_norm,  # we fall back on mtia
-    aten.mvlgamma,  # preserve eager rounding and reduction order
-    aten.mv.default,
-    aten.addr.default,
     aten.index_add,  # we conditionally call this decomp
     aten.glu,  # inductor lowers this directly
     aten.select_scatter,  # need to be in the ATen graph in order for it to work with the re-inplacing pass
@@ -529,6 +498,52 @@ def hardtanh(
     return cast(torch.Tensor, decomp_hardtanh(a, min_val=min_val, max_val=max_val))
 
 
+def _strict_pw_cast(
+    fallback: Callable[..., Any],
+    *,
+    result_dtype: Callable[..., torch.dtype] | None = None,
+    opmath: bool = True,
+) -> Callable[[Callable[..., torch.Tensor]], Callable[..., Any]]:
+    """Under strict numerics, round every tensor operand to the result dtype, as
+    TensorIterator does, then convert it to opmath (or keep scalar_t)."""
+
+    def decorator(fn: Callable[..., torch.Tensor]) -> Callable[..., Any]:
+        @functools.wraps(fn)
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            operands = [*args, *kwargs.values()]
+            tensors = [v for v in operands if isinstance(v, torch.Tensor)]
+            if result_dtype is None:
+                numbers = [v for v in operands if isinstance(v, (int, float))]
+                _, dtype = elementwise_dtypes(
+                    *tensors,
+                    *numbers,
+                    type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.NO_OPMATH,
+                )
+            else:
+                dtype = result_dtype(*args, **kwargs)
+            if dtype not in (
+                torch.float16,
+                torch.bfloat16,
+                torch.float32,
+                torch.float64,
+            ) or not any(is_strict_cuda_triton(t.device) for t in tensors):
+                return fallback(*args, **kwargs)
+            compute_dtype = utils.get_computation_dtype(dtype) if opmath else dtype
+
+            def cast(v: Any) -> Any:
+                if isinstance(v, torch.Tensor):
+                    return v.to(dtype).to(compute_dtype)
+                return v
+
+            args = tuple(cast(v) for v in args)
+            kwargs = {k: cast(v) for k, v in kwargs.items()}
+            return fn(*args, **kwargs).to(dtype)
+
+        return wrapped
+
+    return decorator
+
+
 @pw_cast_for_opmath_non_tensor_args
 def _clamp_opmath(
     x: torch.Tensor,
@@ -543,23 +558,12 @@ def _clamp_opmath(
 
 
 @register_decomposition([aten.clamp])
+@_strict_pw_cast(_clamp_opmath)
 def clamp(
     x: torch.Tensor,
     min: torch.types.Number | torch.Tensor | None = None,
     max: torch.types.Number | torch.Tensor | None = None,
 ) -> torch.Tensor:
-    if is_strict_cuda_triton(x.device) and (
-        isinstance(min, torch.Tensor) or isinstance(max, torch.Tensor)
-    ):
-        # Eager rounds tensor bounds to the result dtype once; going through
-        # opmath first would round a wider bound twice.
-        operands = [v for v in (x, min, max) if v is not None]
-        _, dtype = elementwise_dtypes(
-            *operands, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.NO_OPMATH
-        )
-        min, max = (
-            v.to(dtype) if isinstance(v, torch.Tensor) else v for v in (min, max)
-        )
     return _clamp_opmath(x, min, max)
 
 
