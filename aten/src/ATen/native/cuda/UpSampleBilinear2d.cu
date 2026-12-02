@@ -991,7 +991,13 @@ NhwcGatherBounds nhwc_gather_bounds(at::ScalarType dtype) {
   return {0, 0};
 }
 
+// Same channels_last condition as the scatter's use_nhwc, then the window.
 bool use_nhwc_gather(const Tensor& grad_output, const Tensor& grad_input) {
+  if (grad_output.suggest_memory_format() != at::MemoryFormat::ChannelsLast ||
+      grad_input.size(1) < 4 ||
+      !grad_input.is_contiguous(at::MemoryFormat::ChannelsLast)) {
+    return false;
+  }
   const NhwcGatherBounds bounds = nhwc_gather_bounds(grad_output.scalar_type());
   const int64_t contributions_x_input = 4 * grad_output.numel();
   return bounds.min_contributions > 0 &&
@@ -1000,6 +1006,22 @@ bool use_nhwc_gather(const Tensor& grad_output, const Tensor& grad_input) {
        contributions_x_input < bounds.max_contributions * grad_input.numel());
 }
 #endif
+
+// Grid for the grid-stride gather kernels, which write every grad_input
+// element and have no zero-fill to fall back on.
+size_t gather_num_blocks(size_t work_items, int num_threads) {
+  size_t max_blocks = static_cast<size_t>(
+      at::cuda::getCurrentDeviceProperties()->maxGridSize[0]);
+#ifdef USE_ROCM
+  // HIP rejects or silently drops a launch of 2^32 or more work-items, which
+  // would leave grad_input unset.
+  constexpr size_t kHipMaxGlobalWorkSize = 4294967295ULL;  // UINT32_MAX
+  max_blocks = std::min(
+      max_blocks, kHipMaxGlobalWorkSize / static_cast<size_t>(num_threads));
+#endif
+  return std::min(
+      ceil_div(work_items, static_cast<size_t>(num_threads)), max_blocks);
+}
 
 // Writes every grad_input element, so the caller skips zero-fill.
 template <typename scalar_t>
@@ -1038,17 +1060,7 @@ void upsample_bilinear2d_backward_gather_nhwc_launch(
   const size_t work_items = vectorized
       ? num_input_elements / vector_size
       : num_input_elements;
-  const auto* properties = at::cuda::getCurrentDeviceProperties();
-  size_t max_blocks = static_cast<size_t>(properties->maxGridSize[0]);
-#ifdef USE_ROCM
-  // HIP rejects or silently drops a launch of 2^32 or more work-items. The
-  // kernel is grid-stride, and a dropped launch would leave grad_input unset.
-  constexpr size_t kHipMaxGlobalWorkSize = 4294967295ULL;  // UINT32_MAX
-  max_blocks = std::min(
-      max_blocks, kHipMaxGlobalWorkSize / static_cast<size_t>(num_threads));
-#endif
-  const size_t num_blocks = std::min(
-      ceil_div(work_items, static_cast<size_t>(num_threads)), max_blocks);
+  const size_t num_blocks = gather_num_blocks(work_items, num_threads);
   if (vectorized) {
     upsample_bilinear2d_backward_gather_nhwc_out_frame<
         scalar_t, accscalar_t, vector_size><<<num_blocks, num_threads, 0, stream>>>(
@@ -1106,33 +1118,10 @@ static void upsample_bilinear2d_backward_out_cuda_template(
   }
 
   const auto memory_format = grad_output_.suggest_memory_format();
-  // Selects the channels_last kernels, the ROCm gather and the scatter below.
+  // Selects the channels_last scatter below. On ROCm, use_nhwc_gather() checks
+  // the same condition.
   const bool use_nhwc = memory_format == at::MemoryFormat::ChannelsLast &&
       channels >= 4 && grad_input.is_contiguous(memory_format);
-
-#ifdef USE_ROCM
-  if (use_nhwc && grad_output_.sizes() != grad_input.sizes() &&
-      use_nhwc_gather(grad_output_, grad_input)) {
-    AT_DISPATCH_FLOATING_TYPES_AND2(
-        at::ScalarType::Half, at::ScalarType::BFloat16,
-        grad_output_.scalar_type(), "upsample_bilinear2d_backward_gather_nhwc",
-        [&] {
-          upsample_bilinear2d_backward_gather_nhwc_launch<scalar_t>(
-              grad_input,
-              grad_output_,
-              nbatch,
-              channels,
-              input_height,
-              input_width,
-              output_height,
-              output_width,
-              align_corners,
-              scales_h,
-              scales_w);
-        });
-    return;
-  }
-#endif
 
   // initialization to zero is required here. As we launch one thread per output
   // element, and atomicAdd to input gradient. Given a sparse sampling case, our
@@ -1238,7 +1227,6 @@ static void upsample_bilinear2d_backward_out_cuda_template(
   });
 }
 
-#ifndef USE_ROCM
 static void upsample_bilinear2d_backward_out_cuda_template_deterministic(
     const Tensor& grad_input,
     const Tensor& grad_output_,
@@ -1303,9 +1291,8 @@ static void upsample_bilinear2d_backward_out_cuda_template_deterministic(
 
     const size_t num_input_elements =
         static_cast<size_t>(nbatch) * channels * input_height * input_width;
-    const size_t num_blocks = std::min(
-        ceil_div(num_input_elements, static_cast<size_t>(num_threads)),
-        static_cast<size_t>(at::cuda::getCurrentDeviceProperties()->maxGridSize[0]));
+    const size_t num_blocks =
+        gather_num_blocks(num_input_elements, num_threads);
 
     upsample_bilinear2d_backward_gather_out_frame<scalar_t, accscalar_t>
         <<<num_blocks, num_threads, 0, stream>>>(
@@ -1326,7 +1313,6 @@ static void upsample_bilinear2d_backward_out_cuda_template_deterministic(
     }
   });
 }
-#endif
 
 // Code for upsampling with antialias
 template <typename scalar_t, typename accscalar_t, typename InterpFilter>
@@ -1722,23 +1708,19 @@ TORCH_IMPL_FUNC(upsample_bilinear2d_backward_out_cuda) (
     std::optional<double> scales_h,
     std::optional<double> scales_w,
     const Tensor& grad_input) {
-#ifdef USE_ROCM
-  // See Note [Writing Nondeterministic Operations]
-  // Nondeterministic because of atomicAdd usage
-  globalContext().alertNotDeterministic("upsample_bilinear2d_backward_out_cuda");
-  upsample_bilinear2d_backward_out_cuda_template(
-      grad_input, grad_output, output_size, input_size, align_corners, scales_h, scales_w);
-#else
   // See Note [Enabling Deterministic Operations]
   // Use alternate implementation which avoids atomicAdd
-  if (globalContext().deterministicAlgorithms()) {
+  if (globalContext().deterministicAlgorithms()
+#ifdef USE_ROCM
+      || use_nhwc_gather(grad_output, grad_input)
+#endif
+  ) {
     upsample_bilinear2d_backward_out_cuda_template_deterministic(
         grad_input, grad_output, output_size, input_size, align_corners, scales_h, scales_w);
   } else {
     upsample_bilinear2d_backward_out_cuda_template(
         grad_input, grad_output, output_size, input_size, align_corners, scales_h, scales_w);
   }
-#endif
 }
 
 TORCH_IMPL_FUNC(_upsample_bilinear2d_aa_out_cuda) (
