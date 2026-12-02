@@ -2681,6 +2681,22 @@ class triton:
     # can be satisfied, along with any existing requirements for index expressions
     use_tensor_descriptor = False
 
+    # Benchmarks TMA against pointer loads for pointwise and reduction kernels above 2**23
+    # elements on NVIDIA sm90+ CUDA (with use_tensor_descriptor, assume_aligned_inputs, and
+    # max_autotune(_pointwise)). "auto" races host-preferred TMA against pointer loads; "all"
+    # adds device-side TMA. MultiKernel caches the fastest choice (keeping pointer loads under
+    # 20 us), only the baseline is autotuned, and failing or duplicate TMA variants are dropped.
+    # Default "off" keeps existing behavior.
+    # pyrefly: ignore [bad-assignment]
+    autotune_tensor_descriptor: Literal["off", "auto", "all"] = os.environ.get(
+        "TORCHINDUCTOR_AUTOTUNE_TENSOR_DESCRIPTOR", "off"
+    )  # type: ignore[assignment]
+    if autotune_tensor_descriptor not in ("off", "auto", "all"):
+        raise ValueError(
+            f"TORCHINDUCTOR_AUTOTUNE_TENSOR_DESCRIPTOR={autotune_tensor_descriptor!r} "
+            "must be one of ('off', 'auto', 'all')"
+        )
+
     # Whether FlexAttention forward/decode may select AMD TDM descriptors on
     # gfx1250/gfx1250-strict. Defaults on: selection is capability-driven, so
     # this is a kill switch for callers that do not own the flex_attention()
@@ -2709,6 +2725,13 @@ class triton:
     )
     # Intel XPU mm templates (mm_xpu_persistent, mm_xpu_non_persistent) for BF16/FP16.
     enable_xpu_mm_templates = os.environ.get("ENABLE_XPU_MM_TEMPLATES", "1") == "1"
+    # Try fusing row reductions of a Triton template's output into its epilogue,
+    # for template configs whose output tile spans full rows. A fusion is kept
+    # only when epilogue benchmarking shows it is faster, so this needs
+    # benchmark_template_fusion.
+    template_reduction_epilogue = (
+        os.environ.get("TORCHINDUCTOR_TEMPLATE_REDUCTION_EPILOGUE", "1") == "1"
+    )
     # Should TMA store be enable from templates. TODO: Remove once we
     # can autotune over the result.
     enable_template_tma_store = os.environ.get("ENABLE_TEMPLATE_TMA_STORE", "0") == "1"
