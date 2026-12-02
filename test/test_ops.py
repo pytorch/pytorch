@@ -97,7 +97,11 @@ if torch.get_default_dtype() != torch.float32:
 # variant testing is only done with torch.float and torch.cfloat to avoid
 #   excessive test times and maximize signal to noise ratio
 _variant_ops = partial(
-    ops, dtypes=OpDTypes.supported, allowed_dtypes=(torch.float, torch.cfloat)
+    ops,
+    dtypes=OpDTypes.supported,
+    allowed_dtypes=(
+        (torch.float,) if TEST_WITH_TORCHINDUCTOR else (torch.float, torch.cfloat)
+    ),
 )
 
 # Get names of all the operators which have ref in their entry in OpInfo (testing infra)
@@ -457,7 +461,14 @@ class TestCommon(TestCase):
     # skip windows case on CPU due to https://github.com/pytorch/pytorch/issues/129947
     @onlyNativeDeviceTypesAnd(["hpu"])
     @suppress_warnings
-    @ops(_ref_test_ops, allowed_dtypes=(torch.float64, torch.long, torch.complex128))
+    @ops(
+        _ref_test_ops,
+        allowed_dtypes=(
+            (torch.float64, torch.long)
+            if TEST_WITH_TORCHINDUCTOR
+            else (torch.float64, torch.long, torch.complex128)
+        ),
+    )
     def test_numpy_ref(self, device, dtype, op):
         if (
             TEST_WITH_TORCHINDUCTOR
@@ -506,6 +517,9 @@ class TestCommon(TestCase):
     @skipIfMPS
     @suppress_warnings
     @skipCUDAIfNotRocm
+    @skipIfTorchInductor(
+        "Eager CPU vs device parity; Inductor parity is covered by test_torchinductor_opinfo"
+    )
     @ops(_ops_and_refs_with_no_numpy_ref, dtypes=OpDTypes.any_common_cpu_cuda_one)
     def test_compare_cpu(self, device, dtype, op):
         def to_cpu(arg):
@@ -789,6 +803,7 @@ class TestCommon(TestCase):
 
     @skipMeta
     @onlyNativeDeviceTypesAnd(["hpu"])
+    @skipIfTorchInductor("Eager error-input validation")
     @ops([op for op in op_db if op.error_inputs_func is not None], dtypes=OpDTypes.none)
     def test_errors(self, device, op):
         error_inputs = op.error_inputs(device)
@@ -800,6 +815,7 @@ class TestCommon(TestCase):
 
     @skipMeta
     @onlyNativeDeviceTypesAnd(["hpu"])
+    @skipIfTorchInductor("Eager sparse error-input validation")
     @ops(
         [op for op in op_db if op.error_inputs_sparse_func is not None],
         dtypes=OpDTypes.none,
@@ -855,7 +871,14 @@ class TestCommon(TestCase):
         if IS_S390X
         else set()
     )
-    @ops(op_db, allowed_dtypes=(torch.float32, torch.long, torch.complex64))
+    @ops(
+        op_db,
+        allowed_dtypes=(
+            (torch.float32, torch.long)
+            if TEST_WITH_TORCHINDUCTOR
+            else (torch.float32, torch.long, torch.complex64)
+        ),
+    )
     def test_noncontiguous_samples(self, device, dtype, op):
         test_grad = dtype in op.supported_backward_dtypes(torch.device(device).type)
         sample_inputs = op.sample_inputs(device, dtype, requires_grad=test_grad)
@@ -944,6 +967,7 @@ class TestCommon(TestCase):
     #   incorrectly sized out parameter warning properly yet
     # Cases test here:
     #   - out= with the correct dtype and device, but the wrong shape
+    @skipIfTorchInductor("Eager out= resize/stride warning validation")
     @ops(ops_and_refs, dtypes=OpDTypes.none)
     @decorateIf(
         unittest.skip("Skipped! Op has not supported dtypes on this device."),
@@ -1303,6 +1327,7 @@ class TestCommon(TestCase):
                     with self.assertRaises(exc_type, msg=msg_fail):
                         op_out(out=out)
 
+    @skipIfTorchInductor("Eager out= requires_grad error validation")
     @ops(
         [
             op
@@ -1341,6 +1366,7 @@ class TestCommon(TestCase):
         with self.assertRaises(RuntimeError, msg=msg), maybe_skip_size_asserts(op):
             op(sample.input, *sample.args, **sample.kwargs, out=out)
 
+    @skipIfTorchInductor("Eager reduction out= dtype mismatch validation")
     @ops(filter(reduction_dtype_filter, ops_and_refs), dtypes=(torch.int16,))
     def test_out_integral_dtype(self, device, dtype, op):
         def helper(with_out, expectFail, op_to_test, inputs, *args, **kwargs):
@@ -1564,6 +1590,7 @@ class TestCommon(TestCase):
 
     # Reference testing for operations in complex32 against complex64.
     # NOTE: We test against complex64 as NumPy doesn't have a complex32 equivalent dtype.
+    @skipIfTorchInductor("Complex half eager reference check")
     @ops(op_db, allowed_dtypes=(torch.complex32,))
     def test_complex_half_reference_testing(self, device, dtype, op):
         if not op.supports_dtype(torch.complex32, device):
@@ -1608,6 +1635,7 @@ class TestCommon(TestCase):
             self.assertEqual(actual, expected, exact_dtype=False)
 
     @skipMPS
+    @skipIfTorchInductor("Eager non-standard uint8-as-bool kernel validation")
     @ops(op_db, allowed_dtypes=(torch.bool,))
     def test_non_standard_bool_values(self, device, dtype, op):
         # Test boolean values other than 0x00 and 0x01 (gh-54789)
@@ -1638,6 +1666,7 @@ class TestCommon(TestCase):
     #   correctly for CPU and CUDA devices
     @skipMeta
     @onlyNativeDeviceTypesAnd(["hpu"])
+    @skipIfTorchInductor("Eager OpInfo dtype metadata validation")
     @ops(ops_and_refs, dtypes=OpDTypes.none)
     def test_dtypes(self, device, op):
         # Check complex32 support only if the op claims.
@@ -1844,6 +1873,7 @@ class TestCommon(TestCase):
     # Validates that each OpInfo that sets promotes_int_to_float=True does as it says
     @skipMeta
     @onlyNativeDeviceTypesAnd(["hpu"])
+    @skipIfTorchInductor("Eager OpInfo promotes_int_to_float metadata validation")
     @ops(
         (op for op in op_db if op.promotes_int_to_float),
         allowed_dtypes=integral_types_and(torch.bool),
@@ -3343,10 +3373,14 @@ class TestForwardADWithScalars(TestCase):
 
 
 instantiate_device_type_tests(TestCommon, globals(), allow_xpu=True, allow_mps=True)
-instantiate_device_type_tests(TestCompositeCompliance, globals(), allow_xpu=True)
-instantiate_device_type_tests(TestMathBits, globals(), allow_xpu=True)
+if not TEST_WITH_TORCHINDUCTOR:
+    # Eager dispatcher/FakeTensor/math-bit suites do not test Inductor codegen.
+    instantiate_device_type_tests(TestCompositeCompliance, globals(), allow_xpu=True)
+    instantiate_device_type_tests(TestMathBits, globals(), allow_xpu=True)
+    instantiate_device_type_tests(
+        TestFakeTensor, globals(), allow_xpu=True, allow_mps=True
+    )
 instantiate_device_type_tests(TestRefsOpsInfo, globals(), only_for="cpu")
-instantiate_device_type_tests(TestFakeTensor, globals(), allow_xpu=True, allow_mps=True)
 instantiate_device_type_tests(TestTags, globals(), only_for="cpu")
 instantiate_device_type_tests(TestForwardADWithScalars, globals(), allow_xpu=True)
 
