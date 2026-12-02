@@ -9,6 +9,9 @@
 
 using namespace metal;
 #include <ATen/native/mps/kernels/Gemv.h>
+#if C10_METAL_HAS_MPP
+#include <ATen/native/mps/kernels/MppGemm.h>
+#endif
 
 constant uint TILE_DIM = 16;
 
@@ -73,49 +76,6 @@ kernel void matmul_simd(
 INSTANTIATE_MATMUL_SIMD_DTYPE(float);
 INSTANTIATE_MATMUL_SIMD_DTYPE(half);
 INSTANTIATE_MATMUL_SIMD_DTYPE(bfloat);
-
-#if C10_METAL_HAS_MPP
-template <typename T, int BM, bool TA, bool TB>
-[[max_total_threads_per_threadgroup(kMatmulBlockSimdgroups * simdgroup_size)]]
-kernel void matmul_mpp(
-    device const T* a [[buffer(0)]],
-    device const T* b [[buffer(1)]],
-    device T* out [[buffer(2)]],
-    device const T* bias [[buffer(3)]],
-    constant MatmulParams<uint64_t>& params [[buffer(4)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  constexpr int BN = kMatmulBlock * kMatmulBlockSimdgroups;
-  auto tile = matmul_tile<T, BM, BN>(a, b, out, bias, params, tgid);
-  matmul_mpp_block_gemm<T, BM, TA, TB>(tile, params, simd_group);
-}
-
-#define INSTANTIATE_MATMUL_MPP(T, BM, TA, TB, LAYOUT)                        \
-  template [[host_name("matmul_mpp_" #LAYOUT "_" #T "_bm" #BM)]] kernel void \
-  matmul_mpp<T, BM, TA, TB>(                                                 \
-      device const T*,                                                       \
-      device const T*,                                                       \
-      device T*,                                                             \
-      device const T*,                                                       \
-      constant MatmulParams<uint64_t>&,                                      \
-      uint3,                                                                 \
-      uint)
-
-#define INSTANTIATE_MATMUL_MPP_BM(T, BM)           \
-  INSTANTIATE_MATMUL_MPP(T, BM, false, false, nn); \
-  INSTANTIATE_MATMUL_MPP(T, BM, false, true, nt);  \
-  INSTANTIATE_MATMUL_MPP(T, BM, true, false, tn);  \
-  INSTANTIATE_MATMUL_MPP(T, BM, true, true, tt)
-
-// The tile rows metal_gemm picks (Matmul.mm): kMatmulBlock and half of it.
-#define INSTANTIATE_MATMUL_MPP_DTYPE(T) \
-  INSTANTIATE_MATMUL_MPP_BM(T, 16);     \
-  INSTANTIATE_MATMUL_MPP_BM(T, 32)
-
-INSTANTIATE_MATMUL_MPP_DTYPE(float);
-INSTANTIATE_MATMUL_MPP_DTYPE(half);
-INSTANTIATE_MATMUL_MPP_DTYPE(bfloat);
-#endif
 
 template <typename T1, typename T2, typename TA>
 inline TA matmul_inner(
