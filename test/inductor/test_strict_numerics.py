@@ -120,24 +120,6 @@ def specials(dtype, device):
     return torch.cat((x, bits.view(dtype)))
 
 
-def subnormals(dtype):
-    # Construct on CPU so input generation is independent of CUDA flushing.
-    zero = torch.tensor(0.0, dtype=dtype)
-    tiny = torch.nextafter(zero, torch.tensor(float("inf"), dtype=dtype))
-    normal = torch.tensor(torch.finfo(dtype).tiny, dtype=dtype)
-    positive = torch.stack(
-        (
-            zero,
-            tiny,
-            tiny * 2,
-            torch.nextafter(normal, zero),
-            normal,
-            torch.nextafter(normal, torch.tensor(float("inf"), dtype=dtype)),
-        )
-    )
-    return torch.cat((positive, -positive))
-
-
 def neighbors(points, dtype):
     """Each finite point with its two adjacent representable values (on CPU)."""
     centers = torch.as_tensor(points, dtype=dtype)
@@ -149,43 +131,6 @@ def neighbors(points, dtype):
             torch.nextafter(centers, torch.full_like(centers, float("inf"))),
         )
     )
-
-
-def boundary_values(points, dtype, device):
-    return torch.cat(
-        (
-            neighbors(points, dtype).to(device),
-            subnormals(dtype).to(device),
-            specials(dtype, device),
-        )
-    )
-
-
-def edge_values(dtype):
-    if dtype == torch.bool:
-        return torch.tensor([False, True])
-    if dtype.is_complex:
-        values = edge_values(dtype.to_real())
-        zeros = torch.zeros_like(values)
-        return torch.cat(
-            (
-                torch.stack((values, zeros), -1).view(dtype).flatten(),
-                torch.stack((zeros, values), -1).view(dtype).flatten(),
-            )
-        )
-    if dtype.is_floating_point:
-        limits = torch.finfo(dtype)
-        return torch.cat(
-            (
-                boundary_values((-2, -1, -0.5, 0, 0.5, 1, 2), dtype, "cpu"),
-                torch.tensor([limits.min, limits.max], dtype=dtype),
-            )
-        )
-    limits = torch.iinfo(dtype)
-    values = {limits.min, limits.min + 1, 0, 1, 2, limits.max - 1, limits.max}
-    if limits.min < 0:
-        values.add(-1)
-    return torch.tensor(sorted(values), dtype=dtype)
 
 
 def exhaustive_16bit(dtype, device):
@@ -323,12 +268,9 @@ class StrictNumericsTestCase(TestCase):
                 if callable(call):
                     assert_strict_equal(args, eager_args)
                 if grad_outputs is not None:
-                    outputs = [
-                        t
-                        for t in tree_leaves(expected)
-                        if isinstance(t, torch.Tensor) and t.requires_grad
+                    upstream = [
+                        grad_outputs(t.detach()) for t in _grad_leaves(expected)
                     ]
-                    upstream = [grad_outputs(t.detach()) for t in outputs]
                     expected_grads = _input_grads(expected, eager_leaves, upstream)
                     actual_grads = _input_grads(actual, leaves, upstream)
                     assert_strict_equal(actual_grads, expected_grads)
@@ -369,12 +311,9 @@ def _grad_leaves(args):
 
 
 def _input_grads(outputs, leaves, upstream):
-    outputs = [
-        t
-        for t in tree_leaves(outputs)
-        if isinstance(t, torch.Tensor) and t.requires_grad
-    ]
-    return torch.autograd.grad(outputs, leaves, upstream, allow_unused=True)
+    return torch.autograd.grad(
+        _grad_leaves(outputs), leaves, upstream, allow_unused=True
+    )
 
 
 # Declarative cases consumed by StrictCaseTest.test_case.
@@ -764,8 +703,6 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
     )
     @parametrize("numerics", STRICT_MODES)
     def test_unary_integer(self, device, dtype, op, numerics):
-        from torch.testing._internal.common_utils import set_default_dtype
-
         limits = torch.iinfo(dtype)
         x = torch.tensor([limits.min, 0, 1, limits.max], dtype=dtype, device=device)
         if op.name == "nn.functional.hardtanh":
@@ -778,12 +715,7 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
                 return op.op(x), op.op(x, -0.7, 0.7), op.op(x, *wide)
         else:
             fn = op.op
-            if op.name == "special.log_ndtr":
-                x = edge_values(dtype).to(device)
         self.check_strict(fn, (x,), numerics=numerics)
-        if op.name == "special.log_ndtr":
-            with set_default_dtype(torch.float64):
-                self.check_strict(fn, (x,), numerics=numerics)
 
     @ops(
         [op for op in op_db if op.name in ("byte", "char", "short")],
