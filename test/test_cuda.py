@@ -17509,12 +17509,42 @@ class TestMemoryPlannedGraph(TestCase):
             step.replay()
             self.assertEqual(out, x * 4, atol=0, rtol=0)
 
+    def test_programmatic_dependency_does_not_order(self):
+        # A kernel that depends on another programmatically (PDL) may finish
+        # before it: memory the first one uses is not reused after the second.
+        x = torch.ones(1 << 20, device="cuda")
+
+        def step(pdl):
+            a = x * 2
+            if pdl:
+                TestMemoryPlanningUtils._set_programmatic(
+                    torch.cuda.current_stream().cuda_stream
+                )
+            x.mul_(1)  # depends on `a`'s kernel programmatically if pdl
+            ptr = a.data_ptr()
+            del a
+            b = x + 1
+            return ptr, b
+
+        for pdl in (False, True):
+            g = torch.cuda.MemoryPlannedGraph()
+            with g.plan_memory():
+                step(pdl)
+            with g.capture():
+                ptr, b = step(pdl)
+            if pdl:
+                self.assertGreaterEqual(abs(b.data_ptr() - ptr), b.nbytes)
+            else:
+                self.assertEqual(b.data_ptr(), ptr)  # shared
+            del b
+            g.release()
+
 
 @unittest.skipIf(not TEST_CUDA, "CUDA not available, skipping tests")
 @unittest.skipIf(not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs")
 @unittest.skipIf(TEST_WITH_ROCM, "not supported on ROCm")
 class TestMemoryPlanningUtils(TestCase):
-    # the CUDA driver and graph helpers of MemoryPlannedGraph
+    # the CUDA driver and graph helpers of torch.cuda._memory_planning
 
     @staticmethod
     def _tensor(ptr, nbytes):
@@ -17528,45 +17558,98 @@ class TestMemoryPlanningUtils(TestCase):
 
         return torch.as_tensor(Memory(), device="cuda")
 
+    @staticmethod
+    def _set_programmatic(stream):
+        # the next work captured on `stream` depends programmatically (PDL) on
+        # the stream's current frontier
+        from torch.cuda import _memory_planning as M
+
+        drv = torch.cuda._utils._cuda_bindings_driver
+        frontier = [drv.CUgraphNode(h) for h in M._stream_capture_info(stream)]
+        edge = drv.CUgraphEdgeData()
+        edge.type = drv.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC
+        edge.from_port = 1  # CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC
+        update = getattr(
+            drv,
+            "cuStreamUpdateCaptureDependencies_v2",
+            drv.cuStreamUpdateCaptureDependencies,
+        )
+        flag = drv.CUstreamUpdateCaptureDependencies_flags
+        torch.cuda._utils._check_cuda_bindings_driver(
+            update(
+                stream,
+                frontier,
+                [edge] * len(frontier),
+                len(frontier),
+                flag.CU_STREAM_SET_CAPTURE_DEPENDENCIES,
+            )
+        )
+
     def test_virtual_memory(self):
         # one chunk of memory mapped at two addresses: what is written through
         # one is read through the other
-        C = torch._C
+        from torch.cuda import _memory_planning as M
+
         device = torch.cuda.current_device()
-        n = C._cuda_vmmGranularity(device)
+        n = M._vmm_granularity(device)
         self.assertGreater(n, 0)
-        handle = C._cuda_vmmCreate(n, device)
-        base = C._cuda_vmmAddressReserve(2 * n)
+        handle = M._vmm_create(n, device)
+        base = M._vmm_address_reserve(2 * n)
         for ptr in (base, base + n):
-            C._cuda_vmmMap(ptr, n, handle)
-        C._cuda_vmmSetAccess(base, 2 * n, device)
+            M._vmm_map(ptr, n, handle)
+        M._vmm_set_access(base, 2 * n, device)
         a, b = self._tensor(base, n), self._tensor(base + n, n)
         a.fill_(7)
         self.assertTrue(b.eq(7).all().item())
         del a, b
         torch.cuda.synchronize()
         for ptr in (base, base + n):
-            C._cuda_vmmUnmap(ptr, n)
-        C._cuda_vmmAddressFree(base, 2 * n)
-        C._cuda_vmmRelease(handle)
+            M._vmm_unmap(ptr, n)
+        M._vmm_address_free(base, 2 * n)
+        M._vmm_release(handle)
 
     def test_capture_info_and_topology(self):
         # the frontier read during a capture names nodes of the captured graph
-        C = torch._C
+        from torch.cuda import _memory_planning as M
+
         x = torch.ones(16, device="cuda")
         s = torch.cuda.Stream()
         g = torch.cuda.CUDAGraph(keep_graph=True)
         with torch.cuda.graph(g, stream=s):
             y = x + 1
-            frontier = C._cuda_streamCaptureInfo(s.cuda_stream)
+            frontier = M._stream_capture_info(s.cuda_stream)
             y.mul_(2)
-        self.assertEqual(C._cuda_streamCaptureInfo(s.cuda_stream), [])
+        self.assertEqual(M._stream_capture_info(s.cuda_stream), [])
         graph = g.raw_cuda_graph()
-        nodes, edges = C._cuda_graphTopology(graph)
-        self.assertEqual(C._cuda_graphSize(graph), (2, 1))
+        nodes, edges, weak_edges = M._graph_topology(graph)
+        self.assertEqual(M._graph_size(graph), (2, 1))
         self.assertEqual(len(frontier), 1)
         (mul,) = set(nodes) - set(frontier)
         self.assertEqual(edges, [(frontier[0], mul)])
+        self.assertEqual(weak_edges, [])
+
+    def test_programmatic_edges(self):
+        # programmatic (PDL) dependencies are not ordering edges
+        from torch.cuda import _memory_planning as M
+
+        x = torch.ones(16, device="cuda")
+        s = torch.cuda.Stream()
+        g = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(g, stream=s):
+            y = x + 1
+            (first,) = M._stream_capture_info(s.cuda_stream)
+            self._set_programmatic(s.cuda_stream)
+            self.assertEqual(M._stream_capture_info(s.cuda_stream), [first])
+            self.assertEqual(
+                M._stream_capture_info(s.cuda_stream, ordering_only=True), []
+            )
+            y.mul_(2)
+        graph = g.raw_cuda_graph()
+        nodes, edges, weak_edges = M._graph_topology(graph)
+        self.assertEqual(M._graph_size(graph), (2, 1))
+        (mul,) = set(nodes) - {first}
+        self.assertEqual(edges, [])
+        self.assertEqual(weak_edges, [(first, mul)])
 
 
 @unittest.skipIf(not TEST_CUDA, "CUDA not available, skipping tests")
