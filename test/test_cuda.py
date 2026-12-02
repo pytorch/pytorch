@@ -16631,6 +16631,274 @@ class TestCudaArchList(TestCase):
             self.assertEqual(torch.cuda.get_arch_list(), expected)
 
 
+_route_capture_allocations = torch.cuda.memory._route_capture_allocations
+
+
+@contextlib.contextmanager
+def _routed_capture(graph, allocator, pool=None, **kwargs):
+    # routing opens before the capture into `pool` begins and ends after it
+    pool = torch.cuda.graph_pool_handle() if pool is None else pool
+    with (
+        _route_capture_allocations(allocator, pool),
+        torch.cuda.graph(graph, pool=pool, **kwargs),
+    ):
+        yield
+
+
+@unittest.skipIf(not TEST_CUDA, "CUDA not available, skipping tests")
+@unittest.skipIf(not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs")
+@unittest.skipIf(TEST_WITH_ROCM, "graph allocators are not tested on ROCm")
+class TestGraphAllocators(TestCase):
+    class Bump:
+        # A bump allocator over a caching-allocator tensor. Its first
+        # allocation is the tensor's own address (the start of a live caching
+        # allocator block); it never reuses memory and logs every call.
+        def __init__(self, nbytes=64 << 20):
+            self.buffer = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
+            self.base = self.buffer.data_ptr()
+            self.top = self.base
+            self.end = self.base + nbytes
+            self.live = {}
+            self.events = []
+            # through a weak reference: the allocator, which C++ owns, must not
+            # keep the buffer alive in a cycle the garbage collector can't see
+            # (a tensor that outlives the Bump frees nothing)
+            ref = weakref.ref(self)
+            self.allocator = torch.cuda.memory._CUDAAllocator(
+                torch._C._cuda_createPythonAllocator(
+                    lambda *args: ref()._alloc(*args),
+                    lambda *args: (bump := ref()) is not None and bump._free(*args),
+                )
+            )
+
+        def _alloc(self, size, device, stream):
+            ptr = self.top
+            self.top = (ptr + size + 255) // 256 * 256
+            if self.top > self.end:
+                return None
+            self.live[ptr] = size
+            self.events.append(("alloc", ptr, size))
+            return ptr
+
+        def _free(self, ptr, size, device, stream):
+            self.events.append(("free", ptr, size, self.live.pop(ptr, None) == size))
+
+        def owns(self, ptr):
+            if isinstance(ptr, torch.Tensor):
+                ptr = ptr.data_ptr()
+            return self.base <= ptr < self.end
+
+        def frees(self):
+            return [(p, s) for e, p, s, *_ in self.events if e == "free"]
+
+    @staticmethod
+    def _python_allocator(alloc_fn, free_fn=lambda *args: None):
+        return torch.cuda.memory._CUDAAllocator(
+            torch._C._cuda_createPythonAllocator(alloc_fn, free_fn)
+        )
+
+    def test_capture_routes_tensors_exact_sizes_frees_in_order(self):
+        bump = self.Bump()
+        x = torch.randn(64, 64, device="cuda")
+        w = torch.randn(64, 64, device="cuda")
+        step = lambda: torch.relu(x + w).sum(0)  # noqa: E731
+        eager = step()
+        g = torch.cuda.CUDAGraph()
+        with _routed_capture(g, bump.allocator):
+            out = step()
+        self.assertTrue(bump.owns(out))
+        after = torch.empty(1024, device="cuda")
+        self.assertFalse(bump.owns(after))
+
+        # two temporaries (add, relu) and the output, each at its exact size,
+        # the temporaries freed in order as soon as they died in the capture
+        allocs = [(e[1], e[2]) for e in bump.events if e[0] == "alloc"]
+        self.assertEqual([s for _, s in allocs], [64 * 64 * 4, 64 * 64 * 4, 64 * 4])
+        self.assertEqual(allocs[0][0], bump.base)
+        self.assertEqual(bump.frees(), allocs[:2])
+        self.assertEqual(bump.live, {out.data_ptr(): out.untyped_storage().nbytes()})
+
+        for _ in range(3):
+            g.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(out, eager)
+        # the output is freed to the allocator when it dies, after the capture
+        ptr = out.data_ptr()
+        del out
+        self.assertEqual(bump.events[-1], ("free", ptr, 64 * 4, True))
+        self.assertEqual(bump.live, {})
+        self.assertEqual(torch.cuda.memory.get_allocator_backend(), "native")
+
+    def test_pools_other_threads_and_devices_stay_native(self):
+        bump = self.Bump()
+        x = torch.ones(1024, device="cuda")
+        pool_before = torch.cuda.MemPool()
+        if TEST_MULTIGPU:
+            # a cached block for the in-capture allocation on device 1: a
+            # cudaMalloc on another device from the capturing thread is not
+            # allowed during the capture
+            with torch.cuda.device(1):
+                warm = torch.empty(1024, device="cuda")
+        allocated_before = torch.cuda.memory_allocated()
+        other = {}
+
+        def worker():
+            stream = torch.cuda.Stream()
+            with torch.cuda.stream(stream):
+                other["thread"] = x + 4
+            stream.synchronize()
+
+        g = torch.cuda.CUDAGraph()
+        with _routed_capture(g, bump.allocator, capture_error_mode="thread_local"):
+            with torch.cuda.use_mem_pool(pool_before):
+                a = x + 1
+            pool_inside = torch.cuda.MemPool()
+            with torch.cuda.use_mem_pool(pool_inside):
+                b = x + 2
+            c = torch.empty(16 << 20, dtype=torch.uint8, device="cuda")
+            c.fill_(3)
+            t = threading.Thread(target=worker)
+            t.start()
+            t.join()
+            if TEST_MULTIGPU:
+                del warm
+                with torch.cuda.device(1):
+                    other["device"] = torch.empty(1024, device="cuda")
+
+        def in_pool(tensor, pool):
+            return any(
+                s["address"] <= tensor.data_ptr() < s["address"] + s["total_size"]
+                for s in torch.cuda.memory.memory_snapshot(pool.id)
+            )
+
+        self.assertTrue(in_pool(a, pool_before))
+        self.assertTrue(in_pool(b, pool_inside))
+        self.assertTrue(bump.owns(c))
+        for tensor in other.values():
+            self.assertFalse(bump.owns(tensor))
+        # the allocator's memory is not in the statistics
+        self.assertLess(torch.cuda.memory_allocated() - allocated_before, 16 << 20)
+        g.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(a, x + 1)
+        self.assertEqual(b, x + 2)
+        self.assertEqual(c, torch.full_like(c, 3))
+
+    def test_resize_storage(self):
+        # FSDP2-style: a storage created eagerly and resized inside the capture
+        bump = self.Bump()
+        param = torch.empty(0, device="cuda").untyped_storage()
+        g = torch.cuda.CUDAGraph()
+        with _routed_capture(g, bump.allocator):
+            param.resize_(4096)
+            self.assertTrue(bump.owns(param.data_ptr()))
+            self.assertEqual(bump.events[-1], ("alloc", param.data_ptr(), 4096))
+            param.resize_(0)
+            self.assertEqual(bump.events[-1][:2], ("free", bump.base))
+            param.resize_(2048)
+            self.assertTrue(bump.owns(param.data_ptr()))
+        # after the capture, the storage re-allocates from the caching
+        # allocator and its old memory goes back to the allocator
+        ptr = param.data_ptr()
+        param.resize_(8192)
+        self.assertFalse(bump.owns(param.data_ptr()))
+        self.assertEqual(bump.events[-1], ("free", ptr, 2048, True))
+        self.assertEqual(bump.live, {})
+
+    def test_errors(self):
+        bump = self.Bump()
+        with self.assertRaises(torch.OutOfMemoryError):
+            with _routed_capture(
+                torch.cuda.CUDAGraph(), self._python_allocator(lambda *a: None)
+            ):
+                torch.empty(1024, device="cuda")
+        pool = torch.cuda.graph_pool_handle()
+        previous = torch.cuda.memory._get_current_allocator()
+        torch.cuda.memory.change_current_allocator(bump.allocator)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "requires the native"):
+                with _route_capture_allocations(bump.allocator, pool):
+                    pass
+        finally:
+            torch.cuda.memory.change_current_allocator(previous)
+        g = torch.cuda.CUDAGraph()
+        with _routed_capture(g, bump.allocator, pool):
+            t = torch.empty(1024, device="cuda")
+        self.assertTrue(bump.owns(t))
+        # after routing ends: ignored by the caching allocator
+        t.record_stream(torch.cuda.Stream())
+        del t
+        self.assertEqual(bump.live, {})
+        self.assertEqual(torch.cuda.memory.get_allocator_backend(), "native")
+
+    def _check_routing_works(self):
+        bump = self.Bump()
+        x = torch.ones(1024, device="cuda")
+        g = torch.cuda.CUDAGraph()
+        with _routed_capture(g, bump.allocator):
+            y = x + 1
+        self.assertTrue(bump.owns(y))
+        g.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(y, x + 1)
+
+    @unittest.skipIf(
+        not torch.version.cuda
+        or tuple(int(x) for x in torch.version.cuda.split(".")) < (12, 4),
+        "CUDA >= 12.4 required for conditional graph nodes",
+    )
+    def test_conditional_node_raises(self):
+        # not supported yet: routing raises when it ends, after the capture
+        # ended normally
+        bump = self.Bump()
+        pred = torch.ones((), device="cuda", dtype=torch.bool)
+        x = torch.zeros(1024, device="cuda")
+        g = torch.cuda.CUDAGraph()
+        pool = torch.cuda.graph_pool_handle()
+        with self.assertRaisesRegex(RuntimeError, "conditional node.*not supported"):
+            with _routed_capture(g, bump.allocator, pool):
+                y = x + 1
+                g.begin_capture_to_if_node(pred)
+                y.add_(x + 2)  # a temporary inside the body
+                g.end_capture_to_conditional_node()
+        self.assertFalse(torch.cuda.is_current_stream_capturing())
+        self.assertEqual(torch.cuda.memory.get_allocator_backend(), "native")
+        # the pool is not left recording
+        with torch.cuda.graph(torch.cuda.CUDAGraph(), pool=pool):
+            x + 3
+        del g, y
+        self.assertEqual(bump.live, {})
+        self._check_routing_works()
+
+    def test_pass_through(self):
+        # while routing, everything but the capture's tensor allocations is
+        # forwarded to the caching allocator
+        bump = self.Bump()
+        x = torch.ones(1024, device="cuda")
+        side = torch.cuda.Stream()
+        g = torch.cuda.CUDAGraph()
+        with _routed_capture(g, bump.allocator):
+            self.assertEqual(torch.cuda.memory.get_allocator_backend(), "native")
+            base = torch.cuda.memory_allocated()
+            p = torch.cuda.caching_allocator_alloc(1024)
+            self.assertEqual(torch.cuda.memory_allocated() - base, 1024)
+            torch.cuda.caching_allocator_delete(p)
+            made = torch.empty(0, device="cuda").untyped_storage()
+            y = x + 1
+        self.assertTrue(bump.owns(y))
+        base = torch.cuda.memory_allocated()
+        made.resize_(4096)  # after routing ends: the caching allocator
+        self.assertFalse(bump.owns(made.data_ptr()))
+        self.assertEqual(torch.cuda.memory_allocated() - base, 4096)
+        made.resize_(0)
+        with torch.cuda.stream(side):
+            z = torch.empty(16, device="cuda")
+        self.assertFalse(bump.owns(z))
+        g.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(y, x + 1)
+
+
 instantiate_parametrized_tests(TestCuda)
 instantiate_parametrized_tests(TestCudaAllocator)
 instantiate_parametrized_tests(TestMemPool)
