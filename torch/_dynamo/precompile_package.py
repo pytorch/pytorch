@@ -2333,8 +2333,9 @@ class PrecompileSession(Generic[_P, _R]):
         for n, t in package.graph_break_op_devices:
             op_devices.setdefault(n, set()).add(t)
         # Per Inductor backend, the config load post-compiles it under: CUDA
-        # graphs on if one of its graphs compiled for them, so that a graph runs
-        # as one only if it did, and one that did not is not counted as skipped.
+        # graphs on if one of its graphs compiled with them asked for. Such a
+        # graph then runs as one, or is reported as skipped again if it cannot,
+        # and a graph that did not ask is not counted as skipped.
         cudagraph_config: dict[str, dict[str, bool]] = {}
         for backend_id, artifact in backends.items():
             # Unlike a make_fx capture, the graph's ops stay even if Inductor
@@ -2348,7 +2349,7 @@ class PrecompileSession(Generic[_P, _R]):
                 for result in (c.result for c in compiled if c is not None):
                     if isinstance(result, CompiledFxGraph):
                         names |= _called_op_names(result.source_code)
-                        flags.append(result.cudagraph_info is not None)
+                        flags.append(result.cudagraphs_requested)
                 if flags:
                     cudagraph_config[backend_id] = {"triton.cudagraphs": any(flags)}
             for n in names:
