@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 #ifdef USE_FBGEMM
 template <bool ReluFused>
@@ -259,9 +260,6 @@ at::Tensor PackedLinearWeightsQnnp::apply_dynamic_impl(
   // C(output) = A(input) x B(weight), where C, A, B are M x N, M x K, K x N
   // matrices, respectively.
 
-  // Weight packing is not thread safe
-  std::lock_guard<std::mutex> lock(qnnp_mutex_);
-  auto packB = w.get();
   size_t rows_w = bias_.size(0);
   size_t cols_w = input_contig.size(input_contig.dim() - 1);
 
@@ -291,16 +289,17 @@ at::Tensor PackedLinearWeightsQnnp::apply_dynamic_impl(
       /*qmax=*/255);
   const float* weight_scales_data = w_scales.const_data_ptr<float>();
 
-  if (!input_scale.has_value() || input_scale.value() != q_params.scale) {
+  // Weight packing is not thread safe
+  std::unique_lock<std::mutex> lock(qnnp_mutex_);
+  auto packB = w;
+  if (!input_scale.has_value() || !packB) {
     generate_requantization_scales(
         // NOLINTNEXTLINE(bugprone-narrowing-conversions,cppcoreguidelines-narrowing-conversions)
         w_scales,
         q_params.scale,
         1.f,
         requantization_scales);
-  }
 
-  if (!input_scale.has_value()) {
     // Get the original weight and adjust it to uint8 from int8
     auto weight_contig = orig_weight;
 
@@ -322,24 +321,37 @@ at::Tensor PackedLinearWeightsQnnp::apply_dynamic_impl(
 
     // Pass in nullptr for bias, as we pass FP32 bias to run function.
     w.reset();
-    w = std::make_unique<qnnpack::PackBMatrix>(
+    w = std::make_shared<qnnpack::PackBMatrix>(
         cols_w /* input_channels */,
         rows_w /* output_channels */,
         w_zero_points.data(),
         requantization_scales.data(),
         (uint8_t*)qnnp_w_data,
         nullptr);
-    packB = w.get();
+    packB = w;
     if (at::globalContext().releaseWeightsWhenPrepacking()) {
       // On mobile, we release the original weight by resetting the
       // intrusive_ptr. Calling unpack after this will throw an assertion.
       orig_weight.reset();
     }
+    // Update the input scale to not pack weights again.
+    // as well as to avoid repopulating requant scale if scale has not changed.
+    input_scale = q_params.scale;
   }
+  // Borrow the scales buffer and its input scale, so that the matrix product can run without the lock.
+  auto requant_scales = std::exchange(requantization_scales, {});
+  auto last_input_scale = std::exchange(*input_scale, -1.0); // no input scale while borrowed
+  lock.unlock(); // unlock as soon as possible
 
-  // Update the input scale to not pack weights again.
-  // as well as to avoid repopulating requant scale if scale has not changed.
-  input_scale = q_params.scale;
+  if (requant_scales.empty() || last_input_scale != q_params.scale) {
+    generate_requantization_scales(
+        w_scales,
+        // NOLINTNEXTLINE(bugprone-narrowing-conversions,cppcoreguidelines-narrowing-conversions)
+        q_params.scale,
+        /*output_scale=*/1.f,
+        requant_scales);
+    last_input_scale = q_params.scale;
+  }
 
   // Quantize input
   Tensor q_input = at::quantize_per_tensor(
@@ -366,7 +378,7 @@ at::Tensor PackedLinearWeightsQnnp::apply_dynamic_impl(
       q_input.q_zero_point(),
       w_zero_points.data(),
       /* for dynamic should really be called dequant scale */
-      requantization_scales.data(),
+      requant_scales.data(),
       reinterpret_cast<const uint8_t*>(q_input.const_data_ptr<c10::quint8>()),
       cols_input /* input_stride */,
       packB->getPackedWeights(),
@@ -378,6 +390,14 @@ at::Tensor PackedLinearWeightsQnnp::apply_dynamic_impl(
   TORCH_INTERNAL_ASSERT(
       runStatus == pytorch_qnnp_status_success,
       "failed to run QNNPACK Linear operator");
+
+  // Return the scales and their input scale unless another call already did.
+  lock.lock();
+  if (requantization_scales.empty()) {
+    requantization_scales = std::move(requant_scales);
+    input_scale = last_input_scale;
+  }
+  lock.unlock();
 
   // Call the relu operator here until qlinear dynamic in QNNPACK
   // supports it natively.
