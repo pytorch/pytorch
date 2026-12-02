@@ -47,6 +47,7 @@ import torch._inductor.test_operators
 import torch.distributed
 import torch.utils._content_store
 from torch._environment import is_fbcode
+from torch._utils import normalize_path_separator
 from torch.utils import _config_module
 
 from . import config
@@ -4158,6 +4159,7 @@ def get_ngb_suppress_module_paths() -> set[str]:
 
 @functools.cache
 def is_ngb_suppressed_module(filename: str) -> bool:
+    filename = normalize_path_separator(filename)
     return filename.startswith(tuple(get_ngb_suppress_module_paths()))
 
 
@@ -4297,6 +4299,7 @@ def _lookup_inner(
                 reasons.add("get_torch_obj_rule_map")
             return rule
     elif name is not None and filename is not None and not is_direct_call:
+        filename = normalize_path_separator(filename)
         if name.startswith(TORCH_DYNAMO_RESUME_IN_PREFIX):
             rule = get_torch_obj_rule_map().get(
                 filename + "#" + TORCH_DYNAMO_RESUME_IN_PREFIX, None
