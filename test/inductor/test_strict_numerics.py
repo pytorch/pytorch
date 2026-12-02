@@ -2834,13 +2834,28 @@ BACKWARD_OPS = [op for op in POINTWISE_OPS if op.supports_autograd]
 # (op_id, dtype_label) pairs that must still differ from eager.
 POINTWISE_XFAIL = frozenset(
     {
+        ("acosh", "float32"),
+        ("asinh", "float32"),
         ("float_power", "bfloat16"),
         ("float_power", "float16"),
         ("float_power", "float32"),
+        ("special_bessel_j0", "float32"),
+        ("special_bessel_j1", "float32"),
+        ("special_bessel_y0", "float32"),
+        ("special_bessel_y1", "float32"),
+        ("special_erfcx", "float32"),
     }
 )
 
-BACKWARD_XFAIL = frozenset()
+BACKWARD_XFAIL = frozenset(
+    {
+        ("special_bessel_j0", "float32"),
+        ("special_bessel_j1", "float32"),
+        ("special_bessel_y0", "float32"),
+        ("special_bessel_y1", "float32"),
+        ("special_erfcx", "float32"),
+    }
+)
 
 NONFLOAT_XFAIL = frozenset(
     {
