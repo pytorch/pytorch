@@ -1,7 +1,6 @@
 //  Copyright © 2022 Apple Inc.
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/ExpandUtils.h>
-#include <ATen/TensorUtils.h>
 #include <ATen/native/mps/MPSGraphSequoiaOps.h>
 #include <ATen/native/mps/OperationUtils.h>
 #include <ATen/ops/addmm.h>
@@ -14,28 +13,6 @@ namespace at::native {
 
 using namespace mps;
 
-static void complex_linear_out(const Tensor& input, const Tensor& weight, const Tensor& bias, Tensor output) {
-  const int64_t rows = input.numel() / input.size(-1);
-  const std::vector<int64_t> input_shape{rows, input.size(-1)}, output_shape{rows, output.size(-1)};
-  const auto input_stride = at::detail::computeStride(input.sizes(), input.strides(), input_shape);
-  const auto output_stride = at::detail::computeStride(output.sizes(), output.strides(), output_shape);
-  const auto bias_stride =
-      bias.defined() ? at::detail::computeStride(bias.sizes(), bias.strides(), output_shape) : output_stride;
-  if (input_stride && output_stride && bias_stride) {
-    auto input_2d = input.as_strided(input_shape, *input_stride);
-    auto output_2d = output.as_strided(output_shape, *output_stride);
-    if (bias.defined()) {
-      at::addmm_out(output_2d, bias.as_strided(output_shape, *bias_stride), input_2d, weight);
-    } else {
-      at::mm_out(output_2d, input_2d, weight);
-    }
-    return;
-  }
-  for (const auto i : c10::irange(input.size(0))) {
-    complex_linear_out(input.select(0, i), weight, bias.defined() ? bias.select(0, i) : bias, output.select(0, i));
-  }
-}
-
 Tensor _mps_linear(const Tensor& input, const Tensor& weight_arg, const std::optional<Tensor>& bias_opt) {
   // wT = transpose(weight);
   // y=x*wT+b
@@ -44,12 +21,22 @@ Tensor _mps_linear(const Tensor& input, const Tensor& weight_arg, const std::opt
   TORCH_CHECK(input.is_mps(), "Tensor for argument input is on ", input.device(), " but expected on mps");
   TORCH_CHECK(supportedFloatingOrComplexType(weight_arg), "MPS device does not support linear for non-float weights");
   TORCH_CHECK(weight_arg.is_mps(), "Tensor for argument weight is on ", weight_arg.device(), " but expected on mps");
+  TORCH_CHECK(input.scalar_type() == weight_arg.scalar_type(),
+              "input and weight must have the same dtype, but got ",
+              input.scalar_type(),
+              " and ",
+              weight_arg.scalar_type());
 
   const Tensor& bias = *(at::borrow_from_optional_tensor(bias_opt));
   const bool is_bias_defined = bias.defined();
   if (is_bias_defined) {
     TORCH_CHECK(bias.is_mps(), "Tensor for argument bias is on ", bias.device(), " but expected on mps");
     TORCH_CHECK(supportedFloatingOrComplexType(bias), "MPS device does not support linear for non-float bias");
+    TORCH_CHECK(input.scalar_type() == bias.scalar_type(),
+                "input and bias must have the same dtype, but got ",
+                input.scalar_type(),
+                " and ",
+                bias.scalar_type());
   }
 
   auto weight = (weight_arg.dim() == 1) ? weight_arg.unsqueeze(0) : weight_arg;
@@ -74,30 +61,24 @@ Tensor _mps_linear(const Tensor& input, const Tensor& weight_arg, const std::opt
     inferExpandGeometry_dimvector(bias.sizes(), bias.strides(), output_size);
   }
 
-  Tensor output =
-      at::empty(output_size, input.scalar_type(), std::nullopt, kMPS, std::nullopt, input.suggest_memory_format());
-
-  if (output.numel() == 0) {
+  if (c10::multiply_integers(output_size) == 0) {
+    Tensor output =
+        at::empty(output_size, input.scalar_type(), std::nullopt, kMPS, std::nullopt, input.suggest_memory_format());
     // Squeeze last dim of 1D linear
     return weight_arg.dim() != 1 ? output : output.squeeze(-1);
   }
 
   // An empty reduction dimension (in_features == 0) makes the matmul term
-  // zero, so the result is just the broadcast bias. Neither the NDArray fast
-  // path nor MPSGraph can take a zero-length dimension (MPSNDArray asserts
-  // and aborts the process).
+  // zero, so the result is just the broadcast bias.
   if (input.size(-1) == 0) {
+    Tensor output =
+        at::empty(output_size, input.scalar_type(), std::nullopt, kMPS, std::nullopt, input.suggest_memory_format());
     if (is_bias_defined) {
       output.copy_(bias.expand(output.sizes()));
     } else {
       output.zero_();
     }
     // Squeeze last dim of 1D linear
-    return weight_arg.dim() != 1 ? output : output.squeeze(-1);
-  }
-
-  if (input.is_complex()) {
-    complex_linear_out(input, weight.t(), is_bias_defined ? bias.expand(output_size) : bias, output);
     return weight_arg.dim() != 1 ? output : output.squeeze(-1);
   }
 

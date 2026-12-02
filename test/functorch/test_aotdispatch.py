@@ -12,6 +12,7 @@ import io
 import itertools
 import math
 import operator
+import pickle
 import unittest
 import warnings
 import weakref
@@ -20,7 +21,7 @@ from contextlib import ContextDecorator, ExitStack, nullcontext
 from functools import partial, wraps
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from common_utils import (
     capture_codegen_source,
@@ -57,6 +58,11 @@ from functorch.experimental import control_flow
 from torch._decomp import decomposition_table
 from torch._dynamo.testing import normalize_gm
 from torch._dynamo.utils import counters
+from torch._functorch import config as functorch_config
+from torch._functorch._aot_autograd.utils import (
+    disable_compiled_graph_wrapper,
+    maybe_wrap_compiled_graph,
+)
 from torch._functorch.aot_autograd import (
     _aot_export_function,
     aot_export_joint_simple,
@@ -71,7 +77,7 @@ from torch._functorch.partitioners import (
 from torch._higher_order_ops.out_dtype import out_dtype
 from torch._inductor.codecache import compiled_fx_graph_hash
 from torch._inductor.custom_graph_pass import CustomPartitionerFn
-from torch._inductor.output_code import MockFXGraphCacheOutput
+from torch._inductor.output_code import CompiledFxGraph, MockFXGraphCacheOutput
 from torch._inductor.utils import fresh_cache
 from torch._subclasses.fake_tensor import DynamicOutputShapeException, FakeTensorMode
 from torch.fx.experimental.proxy_tensor import (
@@ -83,19 +89,21 @@ from torch.fx.experimental.symbolic_shapes import GuardOnDataDependentSymNode, S
 from torch.nn.attention.flex_attention import flex_attention
 from torch.nn.utils.rnn import PackedSequence
 from torch.testing import FileCheck
-from torch.testing._internal.common_cuda import SM80OrLater
+from torch.testing._internal.common_cuda import SM80OrLater, tf32_off
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
     ops,
     skipCUDAIf,
     skipOps,
+    skipXPUIf,
     tol,
     toleranceOverride,
 )
 from torch.testing._internal.common_methods_invocations import op_db
 from torch.testing._internal.common_modules import module_db, modules
 from torch.testing._internal.common_utils import (
+    add_skip_condition,
     compare_equal_outs_and_grads,
     expectedIfCppFakeTensor,
     HardwareClassification,
@@ -257,6 +265,616 @@ class AOTTestCase(TestCase):
                     self.assertTensorMetadataEqual(actual_inner, expected_inner)
 
 
+class TestCompiledGraphWrapper(AOTTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("internal_hook", [False, True])
+    def test_disabled_hook_restores_after_an_exception(self, internal_hook) -> None:
+        def compiled(x):
+            return x
+
+        hook = Mock(return_value=compiled)
+        with (
+            functorch_config.patch(
+                compiled_graph_wrapper=None if internal_hook else hook
+            ),
+            patch(
+                "torch._utils_internal.get_compiled_graph_wrapper", return_value=hook
+            ) as getter,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "scope failed"):
+                with disable_compiled_graph_wrapper():
+                    self.assertIs(
+                        maybe_wrap_compiled_graph(compiled, "forward", graph_name="fw"),
+                        compiled,
+                    )
+                    raise RuntimeError("scope failed")
+            hook.assert_not_called()
+            getter.assert_not_called()
+            self.assertIs(
+                maybe_wrap_compiled_graph(compiled, "forward", graph_name="fw"),
+                compiled,
+            )
+            hook.assert_called_once()
+            self.assertEqual(getter.call_count, int(internal_hook))
+
+    def test_inductor_pattern_tracing_does_not_invoke_hook(self) -> None:
+        roles = []
+
+        def hook(compiled, graph_name, *, graph_role):
+            @wraps(compiled)
+            def replacement(*args):
+                roles.append(graph_role)
+                tensors = pytree.tree_leaves(args)
+                self.assertFalse(
+                    any(isinstance(x, torch._subclasses.FakeTensor) for x in tensors)
+                )
+                return compiled(*args)
+
+            replacement._boxed_call = getattr(compiled, "_boxed_call", False)
+            return replacement
+
+        def attention(q, k, v):
+            return (q @ k.transpose(-2, -1) / math.sqrt(8)).softmax(-1) @ v
+
+        inputs = [torch.randn(2, 2, 4, 8, requires_grad=True) for _ in range(3)]
+        expected = attention(*inputs)
+        expected_grads = torch.autograd.grad(expected.sum(), inputs)
+        self.addCleanup(torch._dynamo.reset)
+        counters.clear()
+        with fresh_cache(), functorch_config.patch(compiled_graph_wrapper=hook):
+            for _ in range(2):
+                torch._dynamo.reset()
+                for inp in inputs:
+                    inp.grad = None
+                actual = torch.compile(attention, fullgraph=True)(*inputs)
+                actual.sum().backward()
+                self.assertEqual(actual, expected)
+                self.assertEqual([inp.grad for inp in inputs], list(expected_grads))
+        self.assertEqual(roles, ["forward", "backward"] * 2)
+        self.assertGreater(counters["inductor"]["fuse_attention"], 0)
+
+    def test_unset_hook_returns_the_original_callable(self) -> None:
+        compiled = Mock()
+        with functorch_config.patch(compiled_graph_wrapper=None):
+            self.assertIs(
+                maybe_wrap_compiled_graph(
+                    compiled, "forward", graph_name="model__0_forward_0"
+                ),
+                compiled,
+            )
+
+    def test_hook_receives_graph_metadata_and_replaces_the_callable(self) -> None:
+        def compiled(x):
+            return x
+
+        compiled._fx_graph_cache_key = "cache-key"
+        compiled._fx_graph_cache_debug_lines = ["debug-line"]
+        compiled.guards_expr = "x.size(0) == 3"
+
+        @wraps(compiled)
+        def replacement(x):
+            return compiled(x)
+
+        wrapper = Mock(return_value=replacement)
+
+        with functorch_config.patch(compiled_graph_wrapper=wrapper):
+            actual = maybe_wrap_compiled_graph(
+                compiled, "backward", graph_name="model__0_backward_0"
+            )
+
+        self.assertIs(actual, replacement)
+        wrapper.assert_called_once_with(
+            compiled, "model__0_backward_0", graph_role="backward"
+        )
+
+    @parametrize(
+        "case,expected_reason",
+        [
+            ("not_callable", "replacement is not callable"),
+            ("missing_chain", "does not reach the original"),
+            ("cyclic_chain", "cyclic __wrapped__ chain"),
+        ],
+    )
+    def test_invalid_replacement_returns_original(
+        self, case: str, expected_reason: str
+    ) -> None:
+        def compiled(x):
+            return x
+
+        if case == "not_callable":
+            replacement = None
+        elif case == "missing_chain":
+
+            def replacement(x):
+                return x
+
+        else:
+
+            def replacement(x):
+                return x
+
+            replacement.__wrapped__ = replacement
+
+        wrapper = Mock(return_value=replacement)
+        with (
+            functorch_config.patch(compiled_graph_wrapper=wrapper),
+            self.assertLogs(
+                "torch._functorch._aot_autograd.utils", level="WARNING"
+            ) as logs,
+        ):
+            actual = maybe_wrap_compiled_graph(
+                compiled, "backward", graph_name="model__0_backward_0"
+            )
+
+        self.assertIs(actual, compiled)
+        self.assertIn("model__0_backward_0", logs.output[0])
+        self.assertIn("backward", logs.output[0])
+        self.assertIn(expected_reason, logs.output[0])
+
+    def test_unreadable_replacement_metadata_propagates(self) -> None:
+        def compiled(x):
+            return x
+
+        class BrokenWrapper:
+            def __call__(self, x):
+                return x
+
+            @property
+            def __wrapped__(self):
+                raise RuntimeError("broken metadata")
+
+        with (
+            functorch_config.patch(
+                compiled_graph_wrapper=Mock(return_value=BrokenWrapper())
+            ),
+            self.assertRaisesRegex(RuntimeError, "broken metadata"),
+        ):
+            maybe_wrap_compiled_graph(
+                compiled, "forward", graph_name="model__0_forward_0"
+            )
+
+    @parametrize("compiled_boxed,replacement_boxed", [(True, False), (False, True)])
+    def test_changed_boxed_call_returns_original(
+        self, compiled_boxed: bool, replacement_boxed: bool
+    ) -> None:
+        def compiled(args):
+            return args
+
+        def replacement(args):
+            return args
+
+        compiled._boxed_call = compiled_boxed
+        replacement._boxed_call = replacement_boxed
+        replacement.__wrapped__ = compiled
+
+        with (
+            functorch_config.patch(
+                compiled_graph_wrapper=Mock(return_value=replacement)
+            ),
+            self.assertLogs(
+                "torch._functorch._aot_autograd.utils", level="WARNING"
+            ) as logs,
+        ):
+            actual = maybe_wrap_compiled_graph(
+                compiled, "forward", graph_name="model__0_forward_0"
+            )
+
+        self.assertIs(actual, compiled)
+        self.assertIn("replacement changed _boxed_call", logs.output[0])
+
+    def test_missing_cache_metadata_returns_original(self) -> None:
+        metadata_name = "_fx_graph_cache_key"
+
+        def compiled(x):
+            return x
+
+        def replacement(x):
+            return x
+
+        setattr(compiled, metadata_name, "original")
+        replacement.__wrapped__ = compiled
+
+        with (
+            functorch_config.patch(
+                compiled_graph_wrapper=Mock(return_value=replacement)
+            ),
+            self.assertLogs(
+                "torch._functorch._aot_autograd.utils", level="WARNING"
+            ) as logs,
+        ):
+            actual = maybe_wrap_compiled_graph(
+                compiled, "inference", graph_name="model__0_inference_0"
+            )
+
+        self.assertIs(actual, compiled)
+        self.assertIn(
+            f"did not preserve instance attribute {metadata_name}", logs.output[0]
+        )
+
+    def test_arbitrary_instance_attributes_are_shallowly_preserved(self) -> None:
+        def compiled(x):
+            return x
+
+        tensor_metadata = torch.randn(2)
+        mutable_metadata = {"tensor": tensor_metadata}
+        compiled.tensor_metadata = tensor_metadata
+        compiled.mutable_metadata = mutable_metadata
+
+        @wraps(compiled)
+        def replacement(x):
+            return compiled(x)
+
+        replacement.instrumentation = object()
+        with functorch_config.patch(
+            compiled_graph_wrapper=Mock(return_value=replacement)
+        ):
+            actual = maybe_wrap_compiled_graph(
+                compiled, "forward", graph_name="model__0_forward_0"
+            )
+
+        self.assertIs(actual, replacement)
+        self.assertIs(actual.tensor_metadata, tensor_metadata)
+        self.assertIs(actual.mutable_metadata, mutable_metadata)
+        self.assertIs(actual.instrumentation, replacement.instrumentation)
+
+    def test_callback_exception_propagates(self) -> None:
+        def compiled(x):
+            return x
+
+        def wrapper(compiled, graph_name, *, graph_role):
+            raise RuntimeError("consumer failed")
+
+        with (
+            functorch_config.patch(compiled_graph_wrapper=wrapper),
+            self.assertRaisesRegex(RuntimeError, "consumer failed"),
+        ):
+            maybe_wrap_compiled_graph(
+                compiled, "forward", graph_name="model__0_forward_0"
+            )
+
+    @parametrize("eager_backward", [False, True])
+    def test_replacement_executes_without_repeated_wrapping(
+        self, eager_backward: bool
+    ) -> None:
+        wrap_counts: dict[str, int] = {}
+        invocation_counts: dict[str, int] = {}
+
+        def wrapper(compiled, graph_name, *, graph_role):
+            wrap_counts[graph_role] = wrap_counts.get(graph_role, 0) + 1
+
+            @wraps(compiled)
+            def replacement(*args):
+                invocation_counts[graph_role] = invocation_counts.get(graph_role, 0) + 1
+                return compiled(*args)
+
+            return replacement
+
+        def fn(x):
+            return ((x.sin() * x).sum(),)
+
+        x = torch.randn(4, requires_grad=True)
+        expected_out = fn(x.detach())[0]
+        expected_grad = x.detach().sin() + x.detach() * x.detach().cos()
+        with functorch_config.patch(
+            compiled_graph_wrapper=wrapper,
+            force_non_lazy_backward_lowering=eager_backward,
+        ):
+            graph = make_fx(fn)(x)
+            compiled = aot_module_simplified(
+                graph, (x,), fw_compiler=nop, bw_compiler=nop
+            )
+            out = compiled(x)[0]
+            self.assertEqual(wrap_counts.get("backward", 0), int(eager_backward))
+            out.backward()
+            self.assertEqual(out, expected_out)
+            self.assertEqual(x.grad, expected_grad)
+
+            x.grad = None
+            out = compiled(x)[0]
+            out.backward()
+            self.assertEqual(out, expected_out)
+            self.assertEqual(x.grad, expected_grad)
+
+        self.assertEqual(wrap_counts, {"forward": 1, "backward": 1})
+        self.assertEqual(invocation_counts, {"forward": 2, "backward": 2})
+
+    def test_inductor_artifact_metadata_and_execution(self) -> None:
+        wrapped: dict[str, Callable[..., Any]] = {}
+        cache_keys: dict[str, Any] = {}
+        invocation_counts: dict[str, int] = {}
+
+        def wrapper(compiled, graph_name, *, graph_role):
+            artifact = compiled
+            visited: set[int] = set()
+            while not isinstance(artifact, CompiledFxGraph):
+                self.assertNotIn(id(artifact), visited)
+                visited.add(id(artifact))
+                self.assertTrue(hasattr(artifact, "__wrapped__"))
+                artifact = artifact.__wrapped__
+            if graph_role == "forward":
+                self.assertIs(compiled, artifact)
+
+            cache_key = compiled._fx_graph_cache_key
+            self.assertIsNotNone(cache_key)
+
+            @wraps(compiled)
+            def replacement(*args, **kwargs):
+                invocation_counts[graph_role] = invocation_counts.get(graph_role, 0) + 1
+                return compiled(*args, **kwargs)
+
+            wrapped[graph_role] = replacement
+            cache_keys[graph_role] = cache_key
+            return replacement
+
+        def fn(x):
+            return (x * x).sum()
+
+        torch._dynamo.reset()
+        self.addCleanup(torch._dynamo.reset)
+        x = torch.randn(4, requires_grad=True)
+        expected_out = fn(x.detach())
+        expected_grad = 2 * x.detach()
+        with (
+            fresh_cache(),
+            functorch_config.patch(compiled_graph_wrapper=wrapper),
+            self.assertNoLogs("torch._functorch._aot_autograd.utils", level="WARNING"),
+        ):
+            out = torch.compile(fn, backend="inductor", fullgraph=True)(x)
+            out.backward()
+
+        self.assertEqual(out, expected_out)
+        self.assertEqual(x.grad, expected_grad)
+        self.assertEqual(invocation_counts, {"forward": 1, "backward": 1})
+        self.assertEqual(set(wrapped), {"forward", "backward"})
+        for graph_role, replacement in wrapped.items():
+            self.assertIs(replacement._fx_graph_cache_key, cache_keys[graph_role])
+
+    def test_dynamic_eager_backward_hook_exception_propagates_from_forward(
+        self,
+    ) -> None:
+        saw_saved_symint = False
+
+        def backward_compiler(graph, example_inputs):
+            nonlocal saw_saved_symint
+            saw_saved_symint = any(
+                isinstance(value, torch.SymInt) for value in example_inputs
+            )
+            return graph.forward
+
+        def wrapper(compiled, graph_name, *, graph_role):
+            if graph_role == "backward":
+                raise RuntimeError("backward wrapper failed")
+            return compiled
+
+        compiled = aot_function(
+            lambda x: x.sum(dim=1),
+            fw_compiler=nop,
+            bw_compiler=make_boxed_compiler(backward_compiler),
+            dynamic=True,
+        )
+        x = torch.randn(3, 4, requires_grad=True)
+        with (
+            functorch_config.patch(
+                compiled_graph_wrapper=wrapper,
+                force_non_lazy_backward_lowering=False,
+            ),
+            self.assertRaisesRegex(RuntimeError, "backward wrapper failed"),
+        ):
+            compiled(x)
+
+        self.assertTrue(saw_saved_symint)
+        self.assertIsNone(x.grad)
+
+    def test_dynamic_eager_backward_failure_falls_back_to_lazy_once(self) -> None:
+        lowering_attempts = 0
+        backward_wraps = 0
+
+        def backward_compiler(graph, example_inputs):
+            nonlocal lowering_attempts
+            lowering_attempts += 1
+            if lowering_attempts == 1:
+                raise RuntimeError("eager lowering failed")
+            return graph.forward
+
+        def wrapper(compiled, graph_name, *, graph_role):
+            nonlocal backward_wraps
+            if graph_role == "backward":
+                backward_wraps += 1
+            return compiled
+
+        compiled = aot_function(
+            lambda x: x.sum(dim=1),
+            fw_compiler=nop,
+            bw_compiler=make_boxed_compiler(backward_compiler),
+            dynamic=True,
+        )
+        with functorch_config.patch(
+            compiled_graph_wrapper=wrapper,
+            force_non_lazy_backward_lowering=False,
+        ):
+            first = torch.randn(3, 4, requires_grad=True)
+            with self.assertLogs(
+                "torch._functorch._aot_autograd.graph_compile", level="WARNING"
+            ):
+                first_out = compiled(first)
+            self.assertEqual(lowering_attempts, 1)
+            self.assertEqual(backward_wraps, 0)
+
+            first_out.sum().backward()
+            self.assertEqual(first_out, first.sum(dim=1))
+            self.assertEqual(first.grad, torch.ones_like(first))
+            self.assertEqual(lowering_attempts, 2)
+            self.assertEqual(backward_wraps, 1)
+
+            second = torch.randn(3, 4, requires_grad=True)
+            second_out = compiled(second)
+            second_out.sum().backward()
+            self.assertEqual(second_out, second.sum(dim=1))
+            self.assertEqual(second.grad, torch.ones_like(second))
+
+        self.assertEqual(lowering_attempts, 2)
+        self.assertEqual(backward_wraps, 1)
+
+    @parametrize("mode", ["inference", "eager_backward", "lazy_backward"])
+    def test_nested_compilation_preserves_graph_names(self, mode) -> None:
+        from torch._functorch._aot_autograd.logging_utils import get_aot_graph_name
+
+        expected_names = []
+        observed_names = []
+
+        def compiler(graph, args):
+            expected_names.append(get_aot_graph_name())
+            inner = aot_function(lambda x: x.cos(), fw_compiler=nop)
+            inner(torch.ones(2))
+            return graph.forward
+
+        def wrapper(compiled, graph_name, *, graph_role):
+            observed_names.append(graph_name)
+            return compiled
+
+        x = torch.randn(4, requires_grad=mode != "inference")
+        with functorch_config.patch(
+            compiled_graph_wrapper=wrapper,
+            force_non_lazy_backward_lowering=mode == "eager_backward",
+        ):
+            graph = make_fx(lambda x: (x.sin().sum(),))(x)
+            compiled = aot_module_simplified(
+                graph,
+                (x,),
+                fw_compiler=make_boxed_compiler(compiler),
+                bw_compiler=make_boxed_compiler(compiler),
+            )
+            out = compiled(x)[0]
+            self.assertEqual(len(expected_names), 2 if mode == "eager_backward" else 1)
+            self.assertEqual(out, x.sin().sum())
+            if mode != "inference":
+                out.backward()
+                self.assertEqual(x.grad, x.detach().cos())
+
+        self.assertEqual(len(expected_names), 1 if mode == "inference" else 2)
+        for name in expected_names:
+            self.assertIn(name, observed_names)
+
+    def test_hook_is_excluded_from_aot_config_serialization(self) -> None:
+        def wrapper(compiled, graph_name, *, graph_role):
+            return compiled
+
+        with functorch_config.patch(compiled_graph_wrapper=wrapper):
+            serialized = pickle.loads(functorch_config.save_config())
+
+        self.assertNotIn("compiled_graph_wrapper", serialized)
+
+
+class TestCompiledGraphWrapperDeviceType(AOTTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @parametrize(
+        "forward_hook_enabled,backward_hook_enabled",
+        [(True, True), (True, False), (False, True)],
+    )
+    def test_lazy_backward_uses_current_hook(
+        self, device, forward_hook_enabled, backward_hook_enabled
+    ):
+        wraps_seen = []
+        calls_seen = []
+
+        def hook(label, compiled, graph_name, *, graph_role):
+            wraps_seen.append((label, graph_role))
+
+            @wraps(compiled)
+            def replacement(*args):
+                calls_seen.append((label, graph_role))
+                return compiled(*args)
+
+            replacement._boxed_call = getattr(compiled, "_boxed_call", False)
+            return replacement
+
+        forward_hook = partial(hook, "forward") if forward_hook_enabled else None
+        backward_hook = partial(hook, "backward") if backward_hook_enabled else None
+        x = torch.randn(4, device=device, requires_grad=True)
+        expected_out = (x.detach().sin() * x.detach()).sum()
+        expected_grad = x.detach().sin() + x.detach() * x.detach().cos()
+        with functorch_config.patch(
+            compiled_graph_wrapper=forward_hook,
+            force_non_lazy_backward_lowering=False,
+        ):
+            graph = make_fx(lambda x: ((x.sin() * x).sum(),))(x)
+            compiled = aot_module_simplified(
+                graph, (x,), fw_compiler=nop, bw_compiler=nop
+            )
+            out = compiled(x)[0]
+
+        expected_wraps = [("forward", "forward")] if forward_hook_enabled else []
+        self.assertEqual(wraps_seen, expected_wraps)
+        self.assertEqual(calls_seen, expected_wraps)
+        with functorch_config.patch(compiled_graph_wrapper=backward_hook):
+            out.backward()
+            self.assertEqual(out, expected_out)
+            self.assertEqual(x.grad, expected_grad)
+            if backward_hook_enabled:
+                expected_wraps.append(("backward", "backward"))
+            self.assertEqual(wraps_seen, expected_wraps)
+            self.assertEqual(calls_seen, expected_wraps)
+
+            x.grad = None
+            second_out = compiled(x)[0]
+            second_out.backward()
+            self.assertEqual(second_out, expected_out)
+            self.assertEqual(x.grad, expected_grad)
+
+        self.assertEqual(wraps_seen, expected_wraps)
+        self.assertEqual(calls_seen, expected_wraps * 2)
+
+    def test_class_level_boxed_wrapper_executes(self, device):
+        calls_seen = []
+        originals = []
+
+        class BoxedCallable:
+            _boxed_call = True
+
+            def __init__(self, graph, example_inputs):
+                self.graph = graph
+
+            def __call__(self, args):
+                return self.graph(*args)
+
+        def hook(compiled, graph_name, *, graph_role):
+            self.assertIsInstance(compiled, BoxedCallable)
+            self.assertNotIn("_boxed_call", compiled.__dict__)
+            originals.append(compiled)
+
+            @wraps(compiled)
+            def replacement(args):
+                self.assertIsInstance(args, list)
+                calls_seen.append(graph_role)
+                return compiled(args)
+
+            replacement._boxed_call = compiled._boxed_call
+            self.assertIs(replacement.graph, compiled.graph)
+            return replacement
+
+        x = torch.randn(4, device=device, requires_grad=True)
+        with (
+            functorch_config.patch(
+                compiled_graph_wrapper=hook,
+                force_non_lazy_backward_lowering=False,
+            ),
+            self.assertNoLogs("torch._functorch._aot_autograd.utils", level="WARNING"),
+        ):
+            graph = make_fx(lambda x: ((x * x).sum(),))(x)
+            compiled = aot_module_simplified(
+                graph, (x,), fw_compiler=BoxedCallable, bw_compiler=BoxedCallable
+            )
+            out = compiled(x)[0]
+            out.backward()
+
+        self.assertEqual(out, (x.detach() * x.detach()).sum())
+        self.assertEqual(x.grad, 2 * x.detach())
+        self.assertEqual(calls_seen, ["forward", "backward"])
+        self.assertEqual(len(originals), 2)
+
+
 _pack_body_calls: list[int] = []
 
 
@@ -376,6 +994,7 @@ class TestPythonKey(AOTTestCase):
         )
         self.assertTrue(includes_aten_relu)
 
+    @unittest.skip("error: maximum recursion reached")
     def test_make_fx_no_decompose(self):
         # FIXME
         return self.skipTest("error: maximum recursion reached")
@@ -489,6 +1108,11 @@ def skipIfDynamoInput(reason):
             else:
                 func(self, *args, **kwargs)
 
+        add_skip_condition(
+            wrapper,
+            lambda cls: issubclass(cls, TestAOTAutogradWithDynamo),
+            f"Skipping in TestAOTAutogradWithDynamo because {reason}",
+        )
         return wrapper
 
     return decorator
@@ -5024,6 +5648,72 @@ def forward(self, tangents_1):
 class TestAOTAutogradDevice(_TestAOTAutogradBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    @parametrize("case", ["hidden_base", "returned_base", "symbolic_view_replay"])
+    @parametrize("dense", [False, True])
+    @torch._dynamo.config.patch(suppress_errors=False)
+    def test_output_aliases_intermediate_layout_optimization(self, device, case, dense):
+        def f(conv, a, b, n):
+            params = torch.cat((a, b), 1)
+            if dense:
+                y, r = params[:n], params[n:]
+                s = conv(y)
+            else:
+                s = conv(params)
+                y, r = params[:, :n], params[:, n:]
+            outputs = (y, s, r, params) if case == "returned_base" else (y, s, r)
+            torch._dynamo.graph_break()
+            return outputs
+
+        dtype = torch.float32
+        n = 2 if dense else 8
+        conv = nn.Conv2d(16, 16, 3, padding=1, device=device, dtype=dtype)
+        a = torch.randn(
+            4 if dense else 2, 8, 16, 16, device=device, dtype=dtype, requires_grad=True
+        )
+        b = torch.randn_like(a, requires_grad=False)
+        conv_ref = copy.deepcopy(conv).cpu().double()
+        ref_a = a.detach().cpu().double().requires_grad_()
+        ref = f(conv_ref, ref_a, b.cpu().double(), n)
+        ref_grads = torch.autograd.grad(
+            sum(c * x.square().mean() for c, x in zip((1.0, 0.37, 0.13), ref[:3])),
+            (ref_a, *conv_ref.parameters()),
+        )
+        dynamic = case == "symbolic_view_replay"
+        with (
+            torch._functorch.config.patch(view_replay_for_aliased_outputs=dynamic),
+            torch._inductor.config.patch(
+                layout_optimization=True,
+                force_layout_optimization=True,
+                keep_output_stride=not dense and case != "returned_base",
+            ),
+            tf32_off(),
+        ):
+            for fn in (f, torch.compile(f, backend="inductor", dynamic=dynamic)):
+                outputs = fn(conv, a, b, n)
+                grads = torch.autograd.grad(
+                    sum(
+                        c * x.cpu().double().square().mean()
+                        for c, x in zip((1.0, 0.37, 0.13), outputs[:3])
+                    ),
+                    (a, *conv.parameters()),
+                )
+                for idx in (0, 2):
+                    actual, expected = outputs[idx], ref[idx]
+                    self.assertEqual(actual.cpu().double(), expected, atol=0, rtol=0)
+                    self.assertEqual(actual.stride(), expected.stride())
+                    self.assertEqual(actual.storage_offset(), expected.storage_offset())
+                    self.assertEqual(actual.requires_grad, expected.requires_grad)
+                self.assertEqual(
+                    outputs[1].cpu().double(), ref[1], atol=2e-6, rtol=1e-5
+                )
+                for actual, expected in zip(grads, ref_grads):
+                    actual = actual.cpu().double()
+                    self.assertEqual(actual, expected, atol=2e-6, rtol=1e-4)
+                self.assertIsNotNone(outputs[0]._base)
+                self.assertIs(outputs[0]._base, outputs[2]._base)
+                if case == "returned_base":
+                    self.assertIs(outputs[0]._base, outputs[3])
+
     def _compile_autocast(self, device, *, forward_autocast):
         with torch.library._scoped_library("mylib", "FRAGMENT") as m:
             m.define("foo(Tensor x) -> Tensor")
@@ -5977,6 +6667,41 @@ def forward(self, arg0_1):
     sin_1 = torch.ops.aten.sin.default(add);  add = None
     return (sin_1,)""",
         )
+
+    @unittest.skipIf(IS_WINDOWS, "Windows isn't supported for this case")
+    @unittest.skipIf(
+        not torchdynamo.is_dynamo_supported(), "TorchDynamo is not supported"
+    )
+    def test_aot_export_predispatch_autocast_in_cond_torch_fn(self):
+        class M(torch.nn.Module):
+            def forward(self, x):
+                def true_fn(x):
+                    y = x.sin()
+                    with torch.autocast("cpu", dtype=torch.bfloat16):
+                        z = x.mm(y)
+                    return z.float()
+
+                return (torch.cond(x.sum() > 0, true_fn, torch.cos, (x,)),)
+
+        gm, _ = aot_export_module(
+            M(), [torch.randn(2, 2)], trace_joint=False, pre_dispatch=True
+        )
+        autocast_fns = (torch.amp._enter_autocast, torch.amp._exit_autocast)
+        self.assertEqual(
+            [
+                node.meta["torch_fn"]
+                for node in gm.true_graph_0.graph.nodes
+                if node.target in autocast_fns
+            ],
+            [
+                ("_enter_autocast_1", "function._enter_autocast"),
+                ("_exit_autocast_1", "function._exit_autocast"),
+            ],
+        )
+        (mm,) = gm.true_graph_0.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.mm.default
+        )
+        self.assertEqual(mm.meta["val"].dtype, torch.bfloat16)
 
     @unittest.skipIf(IS_WINDOWS, "Windows isn't supported for this case")
     @unittest.skipIf(
@@ -10637,46 +11362,48 @@ def forward(self, primals_1, tangents_1):
         self.assertEqual(len(sg_ops), 1)
 
 
-class TestPartitioningCudaOnly(AOTTestCase):
-    hw_classification = HardwareClassification.CUDA
+class TestPartitioningDevice(AOTTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
+    @onlyAccelerator
     @unittest.skipIf(not USE_TORCHVISION, "test requires torchvision")
-    def test_autocast(self):
-        mod = torchvision.models.resnet18().cuda()
+    def test_autocast(self, device):
+        mod = torchvision.models.resnet18().to(device)
         mod.train()
 
-        x = torch.randn(16, 3, 32, 32, device="cuda")
+        x = torch.randn(16, 3, 32, 32, device=device)
         aot_mod = memory_efficient_fusion(mod)
 
         # Ensure that AOT Autograd works with AMP
-        with torch.cuda.amp.autocast(True):
+        device_type = torch.device(device).type
+        with torch.amp.autocast(device_type, enabled=True):
             res = aot_mod(x)
         res.sum().backward()
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    def test_control_deps_mixed_fwd_bw_deps_e2e(self):
+    @onlyAccelerator
+    def test_control_deps_mixed_fwd_bw_deps_e2e(self, device):
         """Forward compilation and backward must not crash when
         wait_stream's control_deps collects forward deps."""
+        device_type = torch.device(device).type
 
         def fn(x, w):
-            s1 = torch.cuda.Stream()
-            s1.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(s1):
+            s1 = torch.get_device_module(device_type).Stream()
+            s1.wait_stream(torch.get_device_module(device_type).current_stream())
+            with torch.get_device_module(device_type).stream(s1):
                 h = x @ w
-            ev = torch.cuda.Event()
+            ev = torch.get_device_module(device_type).Event()
             ev.record(s1)
             ev.wait()
             return h
 
-        w = torch.randn(64, 64, device="cuda", requires_grad=True)
-        x = torch.randn(4, 64, device="cuda", requires_grad=True)
+        w = torch.randn(64, 64, device=device, requires_grad=True)
+        x = torch.randn(4, 64, device=device, requires_grad=True)
         compiled = torch.compile(fn, backend="aot_eager")
         out = compiled(x, w)
         out.sum().backward()
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    def test_min_cut_partitions_device_valued_node(self):
+    @onlyAccelerator
+    def test_min_cut_partitions_device_valued_node(self, device):
         """A device-valued node must be placeable, not just sizeable.
 
         Sizing it as zero (test_size_of_device_valued_node) only gets past the first
@@ -10703,10 +11430,10 @@ class TestPartitioningCudaOnly(AOTTestCase):
         class M(torch.nn.Module):
             def __init__(self):
                 super().__init__()
-                self.w = torch.nn.Parameter(torch.randn(64, 64, device="cuda"))
+                self.w = torch.nn.Parameter(torch.randn(64, 64, device=device))
 
             def forward(self, x):
-                w = self.w.to(device="cuda", dtype=torch.bfloat16)
+                w = self.w.to(device=device, dtype=torch.bfloat16)
                 return (x @ w).relu().sum()
 
         backend = aot_autograd(
@@ -10715,14 +11442,14 @@ class TestPartitioningCudaOnly(AOTTestCase):
             partition_fn=min_cut_rematerialization_partition,
         )
         torch._dynamo.reset()
-        model = M().cuda()
-        x = torch.randn(64, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        model = M().to(device)
+        x = torch.randn(64, 64, device=device, dtype=torch.bfloat16, requires_grad=True)
         with torch.compiler.config.patch(compile_on_one_rank=True):
             torch.compile(model, backend=backend, fullgraph=True)(x).backward()
         self.assertIsNotNone(x.grad)
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    def test_min_cut_partitions_must_save_device_valued_node(self):
+    @onlyAccelerator
+    def test_min_cut_partitions_must_save_device_valued_node(self, device):
         """A device-valued node tagged MUST_SAVE by selective AC must still be placeable.
 
         compile_on_one_rank emits one current_device() node per graph, at the first
@@ -10744,14 +11471,14 @@ class TestPartitioningCudaOnly(AOTTestCase):
             return CheckpointPolicy.MUST_SAVE
 
         context_fn = partial(create_selective_checkpoint_contexts, must_save)
-        w = torch.randn(64, 64, device="cuda", requires_grad=True)
+        w = torch.randn(64, 64, device=device, requires_grad=True)
 
         def inner(x):
-            return x.sin() + torch.zeros(x.shape, device="cuda", dtype=x.dtype)
+            return x.sin() + torch.zeros(x.shape, device=device, dtype=x.dtype)
 
         def f(x):
             y = checkpoint(inner, x, use_reentrant=False, context_fn=context_fn)
-            return (y @ w.to(device="cuda", dtype=torch.bfloat16)).relu().sum()
+            return (y @ w.to(device=device, dtype=torch.bfloat16)).relu().sum()
 
         backend = aot_autograd(
             fw_compiler=lambda gm, _: gm.forward,
@@ -10759,7 +11486,7 @@ class TestPartitioningCudaOnly(AOTTestCase):
             partition_fn=min_cut_rematerialization_partition,
         )
         torch._dynamo.reset()
-        x = torch.randn(64, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        x = torch.randn(64, 64, device=device, dtype=torch.bfloat16, requires_grad=True)
         with torch.compiler.config.patch(compile_on_one_rank=True):
             torch.compile(f, backend=backend, fullgraph=True)(x).backward()
         self.assertIsNotNone(x.grad)
@@ -10767,8 +11494,9 @@ class TestPartitioningCudaOnly(AOTTestCase):
 
     # --- FunctionalizedRngRuntimeWrapper codegen tests ---
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    def test_functionalized_rng_codegen_emitted(self):
+    @onlyAccelerator
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/1970")
+    def test_functionalized_rng_codegen_emitted(self, device):
         with torch._functorch.config.patch(functionalize_rng_ops=True):
             with capture_codegen_source("functionalized_rng_wrapper") as captured:
 
@@ -10776,7 +11504,7 @@ class TestPartitioningCudaOnly(AOTTestCase):
                 def f(x):
                     return torch.rand_like(x) + x
 
-                x = torch.randn(4, device="cuda")
+                x = torch.randn(4, device=device)
                 f(x)
 
         self.assertEqual(
@@ -10788,23 +11516,25 @@ class TestPartitioningCudaOnly(AOTTestCase):
         self.assertIn("_get_rng_state_", source)
         self.assertIn("_set_offset_", source)
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    def test_functionalized_rng_codegen_correctness(self):
+    @onlyAccelerator
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/1970")
+    def test_functionalized_rng_codegen_correctness(self, device):
         with torch._functorch.config.patch(functionalize_rng_ops=True):
 
             @torch.compile(backend="aot_eager")
             def f(x):
                 return torch.rand_like(x)
 
-            x = torch.randn(8, device="cuda")
+            x = torch.randn(8, device=device)
             out = f(x)
 
         self.assertEqual(out.shape, x.shape)
         self.assertEqual(out.device, x.device)
         self.assertTrue((out >= 0).all() and (out <= 1).all())
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    def test_functionalized_rng_codegen_multi_output(self):
+    @onlyAccelerator
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/1970")
+    def test_functionalized_rng_codegen_multi_output(self, device):
         with torch._functorch.config.patch(functionalize_rng_ops=True):
 
             @torch.compile(backend="aot_eager")
@@ -10812,21 +11542,22 @@ class TestPartitioningCudaOnly(AOTTestCase):
                 noise = torch.rand_like(x)
                 return x + noise, x * 2
 
-            x = torch.randn(4, device="cuda")
+            x = torch.randn(4, device=device)
             out1, out2 = f(x)
 
         self.assertEqual(out2, x * 2)
         self.assertEqual(out1.shape, x.shape)
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    def test_functionalized_rng_codegen_advances_state(self):
+    @onlyAccelerator
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/1970")
+    def test_functionalized_rng_codegen_advances_state(self, device):
         with torch._functorch.config.patch(functionalize_rng_ops=True):
 
             @torch.compile(backend="aot_eager")
             def f(x):
                 return torch.rand_like(x)
 
-            x = torch.randn(100, device="cuda")
+            x = torch.randn(100, device=device)
             out1 = f(x)
             out2 = f(x)
 
@@ -10835,8 +11566,9 @@ class TestPartitioningCudaOnly(AOTTestCase):
             "Successive calls should produce different random outputs",
         )
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    def test_functionalized_rng_codegen_source_structure(self):
+    @onlyAccelerator
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/1970")
+    def test_functionalized_rng_codegen_source_structure(self, device):
         with torch._functorch.config.patch(functionalize_rng_ops=True):
             with capture_codegen_source("functionalized_rng_wrapper") as captured:
 
@@ -10844,7 +11576,7 @@ class TestPartitioningCudaOnly(AOTTestCase):
                 def f(x):
                     return torch.rand_like(x)
 
-                f(torch.randn(4, device="cuda"))
+                f(torch.randn(4, device=device))
 
         self.assertEqual(len(captured), 1)
         source = captured[0]
@@ -10852,15 +11584,16 @@ class TestPartitioningCudaOnly(AOTTestCase):
         self.assertIn("extend", source)
         self.assertIn("outs[", source)
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    def test_functionalized_rng_codegen_training(self):
+    @onlyAccelerator
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/1970")
+    def test_functionalized_rng_codegen_training(self, device):
         with torch._functorch.config.patch(functionalize_rng_ops=True):
 
             @torch.compile(backend="aot_eager")
             def f(x):
                 return torch.rand_like(x) * x
 
-            x = torch.randn(4, device="cuda", requires_grad=True)
+            x = torch.randn(4, device=device, requires_grad=True)
             out = f(x)
             out.sum().backward()
 
@@ -10870,8 +11603,9 @@ class TestPartitioningCudaOnly(AOTTestCase):
 
     # --- Backward prologue codegen tests ---
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    def test_backward_prologue_rng_codegen(self):
+    @onlyAccelerator
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/1970")
+    def test_backward_prologue_rng_codegen(self, device):
         with torch._functorch.config.patch(functionalize_rng_ops=True):
             with capture_codegen_source("backward_prologue") as captured:
 
@@ -10879,7 +11613,7 @@ class TestPartitioningCudaOnly(AOTTestCase):
                 def f(x):
                     return torch.rand_like(x) + x
 
-                x = torch.randn(4, device="cuda", requires_grad=True)
+                x = torch.randn(4, device=device, requires_grad=True)
                 out = f(x)
                 out.sum().backward()
 
@@ -10889,8 +11623,9 @@ class TestPartitioningCudaOnly(AOTTestCase):
 
     # --- CompiledFunction.forward codegen tests ---
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    def test_compiled_forward_rng_codegen(self):
+    @onlyAccelerator
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5255")
+    def test_compiled_forward_rng_codegen(self, device):
         # _rng_add_ is emitted when num_graphsafe_rng_states > 0, which
         # requires recomputable RNG ops (e.g. from activation checkpointing).
         from torch.utils.checkpoint import checkpoint
@@ -10904,7 +11639,7 @@ class TestPartitioningCudaOnly(AOTTestCase):
             def f(x):
                 return checkpoint(gn, x, use_reentrant=False)
 
-            x = torch.randn(4, device="cuda", requires_grad=True)
+            x = torch.randn(4, device=device, requires_grad=True)
             out = f(x)
             out.sum().backward()
 
@@ -10914,8 +11649,9 @@ class TestPartitioningCudaOnly(AOTTestCase):
 
     # --- CompiledFunction.backward codegen tests ---
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    def test_compiled_backward_rng_codegen(self):
+    @onlyAccelerator
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5255")
+    def test_compiled_backward_rng_codegen(self, device):
         # _rng_add_ is emitted when num_graphsafe_rng_states > 0, which
         # requires recomputable RNG ops (e.g. from activation checkpointing),
         # not functionalize_rng_ops (a separate mechanism using seed/offset).
@@ -10930,7 +11666,7 @@ class TestPartitioningCudaOnly(AOTTestCase):
             def f(x):
                 return checkpoint(gn, x, use_reentrant=False)
 
-            x = torch.randn(4, device="cuda", requires_grad=True)
+            x = torch.randn(4, device=device, requires_grad=True)
             out = f(x)
             out.sum().backward()
 
@@ -10938,23 +11674,25 @@ class TestPartitioningCudaOnly(AOTTestCase):
         source = captured[0]
         self.assertIn("_rng_add_(_ctx_", source)
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    def test_compiled_backward_rng_correctness(self):
+    @onlyAccelerator
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/1970")
+    def test_compiled_backward_rng_correctness(self, device):
         with torch._functorch.config.patch(functionalize_rng_ops=True):
 
             @torch.compile(backend="aot_eager")
             def f(x):
                 return torch.rand_like(x) + x
 
-            x = torch.randn(4, device="cuda", requires_grad=True)
+            x = torch.randn(4, device=device, requires_grad=True)
             out = f(x)
             out.sum().backward()
             self.assertEqual(x.grad, torch.ones_like(x))
 
     # --- Backward epilogue codegen tests ---
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    def test_backward_epilogue_rng_codegen(self):
+    @onlyAccelerator
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/1970")
+    def test_backward_epilogue_rng_codegen(self, device):
         with torch._functorch.config.patch(functionalize_rng_ops=True):
             with capture_codegen_source("backward_epilogue") as captured:
 
@@ -10962,7 +11700,7 @@ class TestPartitioningCudaOnly(AOTTestCase):
                 def f(x):
                     return torch.rand_like(x) + x
 
-                x = torch.randn(4, device="cuda", requires_grad=True)
+                x = torch.randn(4, device=device, requires_grad=True)
                 out = f(x)
                 out.sum().backward()
 
@@ -10970,12 +11708,13 @@ class TestPartitioningCudaOnly(AOTTestCase):
         source = captured[0]
         self.assertIn("_set_offset_", source)
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    def test_backward_epilogue_rng_correctness(self):
+    @onlyAccelerator
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/1970")
+    def test_backward_epilogue_rng_correctness(self, device):
         def f(x):
             return torch.rand_like(x) + x * 2
 
-        x_ref = torch.randn(4, device="cuda", requires_grad=True)
+        x_ref = torch.randn(4, device=device, requires_grad=True)
         torch.manual_seed(42)
         out_ref = f(x_ref)
         out_ref.sum().backward()
@@ -10993,8 +11732,9 @@ class TestPartitioningCudaOnly(AOTTestCase):
 
         self.assertEqual(x.grad, x_ref.grad)
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    def test_backward_epilogue_tokens_and_rng_codegen(self):
+    @onlyAccelerator
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/1970")
+    def test_backward_epilogue_tokens_and_rng_codegen(self, device):
         from torch._higher_order_ops.effects import _register_effectful_op
         from torch._library.effects import EffectType
 
@@ -11020,7 +11760,7 @@ class TestPartitioningCudaOnly(AOTTestCase):
                             x
                         ) * 2 + torch.rand_like(x)
 
-                    x = torch.randn(4, device="cuda", requires_grad=True)
+                    x = torch.randn(4, device=device, requires_grad=True)
                     f(x).sum().backward()
 
             self.assertEqual(len(captured), 1)
@@ -11034,8 +11774,9 @@ class TestPartitioningCudaOnly(AOTTestCase):
             h1.destroy()
             h2.destroy()
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    def test_backward_epilogue_tokens_and_rng_correctness(self):
+    @onlyAccelerator
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/1970")
+    def test_backward_epilogue_tokens_and_rng_correctness(self, device):
         from torch._higher_order_ops.effects import _register_effectful_op
         from torch._library.effects import EffectType
 
@@ -11060,10 +11801,10 @@ class TestPartitioningCudaOnly(AOTTestCase):
                         x
                     )
 
-                x = torch.randn(4, device="cuda", requires_grad=True)
+                x = torch.randn(4, device=device, requires_grad=True)
                 f(x).sum().backward()
 
-            self.assertEqual(x.grad, torch.full((4,), 2.0, device="cuda"))
+            self.assertEqual(x.grad, torch.full((4,), 2.0, device=device))
         finally:
             h1.destroy()
             h2.destroy()
@@ -11584,7 +12325,7 @@ class GradsNoForceContiguousContextManager(ContextDecorator):
         def log_tangents_memory_format_log_meta(a):
             return a.clone()
 
-        for backend in ["CPU", "CUDA"]:
+        for backend in ["CPU", "CUDA", "XPU"]:
             self.lib.impl(
                 "log_tangents_memory_format", log_tangents_memory_format_impl, backend
             )
@@ -11638,6 +12379,8 @@ class GradsNoForceContiguousContextManager(ContextDecorator):
 
 
 class TestAOTModuleSimplified(AOTTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_aot_module_simplified(self):
         class MockModule(torch.nn.Module):
             def __init__(self) -> None:
@@ -12200,17 +12943,6 @@ Expected a .* tangent but got a plain Tensor.""",
         aot_eager = torch.compile(backend="aot_eager")(fn)(x)
         self.assertEqual(eager, aot_eager, atol=0, rtol=0)
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    def test_rms_norm(self):
-        # Only CUDA rms norm fails to be decomposed
-        def fn(x):
-            return F.rms_norm(x, normalized_shape=(8,))
-
-        x = torch.randn(2, 4, 8, device="cuda")
-        eager = fn(x)
-        aot_eager = torch.compile(backend="aot_eager")(fn)(x)
-        self.assertEqual(eager, aot_eager, atol=0, rtol=0)
-
     def test_subclass_parameters(self):
         class _M(torch.nn.Module):
             def __init__(self):
@@ -12375,13 +13107,126 @@ Expected a .* tangent but got a plain Tensor.""",
         y.backward(grad)
         self.assertEqual(ref_x.grad, x.grad)
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
+    @parametrize("freed_hook", ["pack", "unpack"])
+    def test_saved_tensors_hooks_freed_invalidates_cache_entry(self, freed_hook):
+        from torch._dynamo.eval_frame import _debug_get_cache_entry_list
+        from torch._dynamo.testing import CompileCounter
+
+        def pack(x):
+            return x * 2
+
+        def unpack(x):
+            return x / 2
+
+        def make_hooks():
+            return list(
+                saved_tensors_hooks_to_gm(pack, unpack, "pack_hash", "unpack_hash")
+            )
+
+        def fn(x):
+            return x.sin()
+
+        torch._dynamo.reset()
+        cnt = CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        x = torch.randn(3, requires_grad=True)
+        hooks = make_hooks()
+        for _ in range(2):
+            with torch.autograd.graph.saved_tensors_hooks(*hooks):
+                opt_fn(x)
+        self.assertEqual(cnt.frame_count, 1)
+        annotations = [e.trace_annotation for e in _debug_get_cache_entry_list(fn)]
+        self.assertEqual(len(annotations), 1)
+        self.assertNotEqual(annotations[0], "Invalidated")
+
+        # New hooks can be allocated at a freed hook's address, so freeing
+        # either hook must invalidate the entry instead of leaving it reachable.
+        i = ("pack", "unpack").index(freed_hook)
+        hooks[i] = None
+        gc.collect()
+        self.assertEqual(
+            [e.trace_annotation for e in _debug_get_cache_entry_list(fn)],
+            ["Invalidated"],
+        )
+
+        # Replace only the freed hook: if the new one reused the freed address,
+        # the stale entry's guard would still pass.
+        hooks[i] = make_hooks()[i]
+        with torch.autograd.graph.saved_tensors_hooks(*hooks):
+            opt_fn(x)
+        self.assertEqual(cnt.frame_count, 2)
+
+    @torch._functorch.config.patch(donated_buffer=True)
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="no_static")
+    def test_saved_tensors_hooks_donated_buffers(self):
+        pack_gm, unpack_gm = saved_tensors_hooks_to_gm(
+            pack_fp8,
+            unpack_fp8,
+            "pack_hash",
+            "unpack_hash",
+        )
+        logger_name = "torch._functorch._aot_autograd.graph_compile"
+
+        class SAF(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx.save_for_backward(x)
+                return x
+
+            @staticmethod
+            def backward(ctx, gx):
+                (saved_x,) = ctx.saved_tensors
+                return gx + saved_x
+
+        def fn(x):
+            x0 = x
+            x = SAF.apply(x)
+            return x0, torch.nn.functional.relu(x)
+
+        inp = torch.rand([3, 3], requires_grad=True)
+        # 1. No donated buffers without hooks, as relu saves input which is also user output.
+        with self.assertLogs(logger_name, level="INFO") as captured:
+            out = torch.compile(fn, backend="aot_eager", fullgraph=True, dynamic=False)(
+                inp
+            )
+            out[1].sum().backward()
+            expected_msg = "bw_donated_idxs=[]"
+
+        FileCheck().check(expected_msg).run("\n".join(captured.output))
+
+        # 2. Hooks applied for all saved, as we set saved_tensors_hooks_no_filtering=True
+        # Results of the hooks become donated buffers.
+        inp = torch.rand([3, 3], requires_grad=True)
+        with torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm):
+            with self.assertLogs(logger_name, level="INFO") as captured:
+                out = torch.compile(
+                    fn, backend="aot_eager", fullgraph=True, dynamic=False
+                )(inp)
+                out[1].sum().backward()
+                expected_msg = "bw_donated_idxs=[0, 1]"
+
+        FileCheck().check(expected_msg).run("\n".join(captured.output))
+
+
+class TestAOTModuleSimplifiedDevice(AOTTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @onlyAccelerator
+    def test_rms_norm(self, device):
+        # Only CUDA rms norm fails to be decomposed
+        def fn(x):
+            return F.rms_norm(x, normalized_shape=(8,))
+
+        x = torch.randn(2, 4, 8, device=device)
+        eager = fn(x)
+        aot_eager = torch.compile(backend="aot_eager")(fn)(x)
+        self.assertEqual(eager, aot_eager, atol=0, rtol=0)
+
     @parametrize("dynamic_shapes", [True, False])
     @parametrize("test_subclasses", [True, False])
-    @parametrize("device", ["cuda", "cpu"])
     @patch("torch._functorch.config.guess_tangent_strides_as_outputs", True)
     def test_noncontig_nonmemformat_tangents(
-        self, dynamic_shapes, test_subclasses, device
+        self, device, dynamic_shapes, test_subclasses
     ):
         B = 2
         T = 4
@@ -12445,9 +13290,9 @@ Expected a .* tangent but got a plain Tensor.""",
 
             self.assertEqual(ref_x.grad, x.grad)
 
+    @onlyAccelerator
     @patch("torch._functorch.config.guess_tangent_strides_as_outputs", True)
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    def test_flex_attn_noncontiguous_tangents(self):
+    def test_flex_attn_noncontiguous_tangents(self, device):
         with GradsNoForceContiguousContextManager() as ctx:
             E = 16  # embedding dim
             H = 4  # number of heads
@@ -12474,12 +13319,12 @@ Expected a .* tangent but got a plain Tensor.""",
 
                     return y.transpose(1, 2).contiguous().view(B, T, E)
 
-            m = M().cuda()
+            m = M().to(device)
             B = 1
             T = 8
 
             def _inp():
-                return torch.randn(B, T, E, requires_grad=True, device="cuda")
+                return torch.randn(B, T, E, requires_grad=True, device=device)
 
             x = _inp()
             y = m(x)
@@ -12551,10 +13396,10 @@ Expected a .* tangent but got a plain Tensor.""",
             x_grad = pytree.tree_map_only(torch.Tensor, lambda t: t.grad, x)
             self.assertEqual(ref_x_grad, x_grad, atol=1e-2, rtol=1e-2)
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    @unittest.skipIf(not SM80OrLater, "bfloat16, float8")
+    @onlyAccelerator
+    @skipCUDAIf(not SM80OrLater, "bfloat16, float8")
     @parametrize("saved_tensors_hooks_filtering_mode", ["donated", "no_static", "all"])
-    def test_saved_tensors_hooks_base(self, saved_tensors_hooks_filtering_mode):
+    def test_saved_tensors_hooks_base(self, device, saved_tensors_hooks_filtering_mode):
         with patch(
             "torch._functorch.config.saved_tensors_hooks_filtering_mode",
             saved_tensors_hooks_filtering_mode,
@@ -12600,8 +13445,6 @@ Expected a .* tangent but got a plain Tensor.""",
                 x = x.t()
                 x = SAF.apply(x, y)
                 return x
-
-            device = torch.device("cuda:0")
 
             def inp_fn():
                 x = torch.ones(2, 2, device=device, requires_grad=True)
@@ -12702,9 +13545,9 @@ Expected a .* tangent but got a plain Tensor.""",
                 #     test_fn, inp_fn, [(pack_wrapper_two_tensor, unpack_wrapper_two_tensor)]
                 # )
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    @unittest.skipIf(not SM80OrLater, "bfloat16, float8")
-    def test_saved_tensors_hooks_params(self):
+    @onlyAccelerator
+    @skipCUDAIf(not SM80OrLater, "bfloat16, float8")
+    def test_saved_tensors_hooks_params(self, device):
         with torch.library._scoped_library("_test_aotdispatch_lib", "FRAGMENT") as lib:
             logged_shapes = []
             logged_dtypes = []
@@ -12718,7 +13561,7 @@ Expected a .* tangent but got a plain Tensor.""",
             def log_meta(x):
                 return x.clone()
 
-            for backend in ["CPU", "CUDA"]:
+            for backend in ["CPU", "CUDA", "XPU"]:
                 lib.impl(
                     "log",
                     log_impl,
@@ -12771,7 +13614,6 @@ Expected a .* tangent but got a plain Tensor.""",
                 logged_shapes.clear()
                 logged_dtypes.clear()
 
-            device = torch.device("cuda:0")
             m = M().to(device=device)
 
             def _test_m():
@@ -12825,10 +13667,10 @@ Expected a .* tangent but got a plain Tensor.""",
                 self.assertTrue([2, 2, 2] in logged_shapes)
                 self.assertTrue(torch.float64 in logged_dtypes)
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is unavailable")
-    @unittest.skipIf(not SM80OrLater, "bfloat16, float8")
+    @onlyAccelerator
+    @skipCUDAIf(not SM80OrLater, "bfloat16, float8")
     @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="all")
-    def test_saved_tensors_hooks_recompile(self):
+    def test_saved_tensors_hooks_recompile(self, device):
         ctx = torch.autograd.graph.saved_tensors_hooks
 
         def pack_bf16(x):
@@ -12875,8 +13717,6 @@ Expected a .* tangent but got a plain Tensor.""",
                 x = AF.apply(x)
                 return x
 
-            device = torch.device("cuda:0")
-
             def inp_fn():
                 x = torch.ones(2, 3, device=device, requires_grad=True)
                 torch._dynamo.mark_dynamic(x, 0)
@@ -12922,106 +13762,6 @@ Expected a .* tangent but got a plain Tensor.""",
             inline=True,
             expected_compile_count=3,
         )
-
-    @parametrize("freed_hook", ["pack", "unpack"])
-    def test_saved_tensors_hooks_freed_invalidates_cache_entry(self, freed_hook):
-        from torch._dynamo.eval_frame import _debug_get_cache_entry_list
-        from torch._dynamo.testing import CompileCounter
-
-        def pack(x):
-            return x * 2
-
-        def unpack(x):
-            return x / 2
-
-        def make_hooks():
-            return list(
-                saved_tensors_hooks_to_gm(pack, unpack, "pack_hash", "unpack_hash")
-            )
-
-        def fn(x):
-            return x.sin()
-
-        torch._dynamo.reset()
-        cnt = CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
-        x = torch.randn(3, requires_grad=True)
-        hooks = make_hooks()
-        for _ in range(2):
-            with torch.autograd.graph.saved_tensors_hooks(*hooks):
-                opt_fn(x)
-        self.assertEqual(cnt.frame_count, 1)
-        annotations = [e.trace_annotation for e in _debug_get_cache_entry_list(fn)]
-        self.assertEqual(len(annotations), 1)
-        self.assertNotEqual(annotations[0], "Invalidated")
-
-        # New hooks can be allocated at a freed hook's address, so freeing
-        # either hook must invalidate the entry instead of leaving it reachable.
-        i = ("pack", "unpack").index(freed_hook)
-        hooks[i] = None
-        gc.collect()
-        self.assertEqual(
-            [e.trace_annotation for e in _debug_get_cache_entry_list(fn)],
-            ["Invalidated"],
-        )
-
-        # Replace only the freed hook: if the new one reused the freed address,
-        # the stale entry's guard would still pass.
-        hooks[i] = make_hooks()[i]
-        with torch.autograd.graph.saved_tensors_hooks(*hooks):
-            opt_fn(x)
-        self.assertEqual(cnt.frame_count, 2)
-
-    @torch._functorch.config.patch(donated_buffer=True)
-    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="no_static")
-    def test_saved_tensors_hooks_donated_buffers(self):
-        pack_gm, unpack_gm = saved_tensors_hooks_to_gm(
-            pack_fp8,
-            unpack_fp8,
-            "pack_hash",
-            "unpack_hash",
-        )
-        logger_name = "torch._functorch._aot_autograd.graph_compile"
-
-        class SAF(torch.autograd.Function):
-            @staticmethod
-            def forward(ctx, x):
-                ctx.save_for_backward(x)
-                return x
-
-            @staticmethod
-            def backward(ctx, gx):
-                (saved_x,) = ctx.saved_tensors
-                return gx + saved_x
-
-        def fn(x):
-            x0 = x
-            x = SAF.apply(x)
-            return x0, torch.nn.functional.relu(x)
-
-        inp = torch.rand([3, 3], requires_grad=True)
-        # 1. No donated buffers without hooks, as relu saves input which is also user output.
-        with self.assertLogs(logger_name, level="INFO") as captured:
-            out = torch.compile(fn, backend="aot_eager", fullgraph=True, dynamic=False)(
-                inp
-            )
-            out[1].sum().backward()
-            expected_msg = "bw_donated_idxs=[]"
-
-        FileCheck().check(expected_msg).run("\n".join(captured.output))
-
-        # 2. Hooks applied for all saved, as we set saved_tensors_hooks_no_filtering=True
-        # Results of the hooks become donated buffers.
-        inp = torch.rand([3, 3], requires_grad=True)
-        with torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm):
-            with self.assertLogs(logger_name, level="INFO") as captured:
-                out = torch.compile(
-                    fn, backend="aot_eager", fullgraph=True, dynamic=False
-                )(inp)
-                out[1].sum().backward()
-                expected_msg = "bw_donated_idxs=[0, 1]"
-
-        FileCheck().check(expected_msg).run("\n".join(captured.output))
 
 
 # entries in here don't work and need to be fixed.
@@ -13169,6 +13909,9 @@ symbolic_aot_autograd_failures = {
 }
 
 
+_aot_autograd_ops = [op for op in op_db + hop_db if op.supports_autograd]
+
+
 def _test_aot_autograd_helper(
     self,
     device,
@@ -13177,9 +13920,6 @@ def _test_aot_autograd_helper(
     dynamic=False,
     disable_functionalization=False,
 ):
-    if not op.supports_autograd:
-        self.skipTest("Op does not support autograd")
-
     # aot_autograd_check is able to check data specialization by
     # randomizing the inputs. Here's a list of ops that really do not
     # like random inputs for which we want to disable that.
@@ -13293,12 +14033,12 @@ def _test_aot_autograd_module_helper(
 class TestEagerFusionOpInfo(AOTTestCase):
     hw_classification = HardwareClassification.GENERIC
 
-    @ops(op_db + hop_db, allowed_dtypes=(torch.float,))
+    @ops(_aot_autograd_ops, allowed_dtypes=(torch.float,))
     @skipOps(aot_autograd_failures)
     def test_aot_autograd_exhaustive(self, device, dtype, op):
         _test_aot_autograd_helper(self, device, dtype, op)
 
-    @ops(op_db + hop_db, allowed_dtypes=(torch.float,))
+    @ops(_aot_autograd_ops, allowed_dtypes=(torch.float,))
     @patch("functorch.compile.config.debug_assert", True)
     @skipOps(
         aot_autograd_failures | symbolic_aot_autograd_failures,
@@ -13306,7 +14046,7 @@ class TestEagerFusionOpInfo(AOTTestCase):
     def test_aot_autograd_symbolic_exhaustive(self, device, dtype, op):
         _test_aot_autograd_helper(self, device, dtype, op, dynamic=True)
 
-    @ops(op_db + hop_db, allowed_dtypes=(torch.float,))
+    @ops(_aot_autograd_ops, allowed_dtypes=(torch.float,))
     @skipOps(
         aot_autograd_failures,
     )
@@ -13315,7 +14055,7 @@ class TestEagerFusionOpInfo(AOTTestCase):
             self, device, dtype, op, disable_functionalization=True
         )
 
-    @ops(op_db + hop_db, allowed_dtypes=(torch.float,))
+    @ops(_aot_autograd_ops, allowed_dtypes=(torch.float,))
     @patch("functorch.compile.config.debug_assert", True)
     @skipOps(
         aot_autograd_failures | symbolic_aot_autograd_failures,
@@ -13670,6 +14410,7 @@ class MockFXGraphCache:
         is_backward,
         constants,
         evaluate_guards,
+        fx_kwargs=None,
     ):
         gm = self.cache.get(key)
         if gm is not None:
@@ -13772,6 +14513,8 @@ class TestAOTAutogradWithCache(_AOTAutogradCacheMixin, TestAOTAutogradWithDynamo
 
     hw_classification = HardwareClassification.GENERIC
 
+    # Cannot be xfailed because it causes undefined behavior under ASAN.
+    @unittest.skip("Skipping because it fails in strict cache mode")
     def test_input_mutation_false_aliasing(self):
         # This test is disabled because it fails in strict cache mode
         # But also can't be xfailed because it causes undefined behavior for
@@ -13808,9 +14551,20 @@ instantiate_device_type_tests(
 )
 
 instantiate_parametrized_tests(TestPartitioning)
-instantiate_device_type_tests(TestPartitioningCudaOnly, globals(), only_for=("cuda",))
+instantiate_device_type_tests(TestPartitioningDevice, globals(), allow_xpu=True)
 
 instantiate_parametrized_tests(TestAOTModuleSimplified)
+instantiate_device_type_tests(
+    TestAOTModuleSimplifiedDevice,
+    globals(),
+    only_for=("cpu", "cuda", "xpu"),
+    allow_xpu=True,
+)
+
+instantiate_parametrized_tests(TestCompiledGraphWrapper)
+instantiate_device_type_tests(
+    TestCompiledGraphWrapperDeviceType, globals(), only_for=("cpu", "cuda")
+)
 instantiate_device_type_tests(TestEagerFusionOpInfo, globals(), only_for="cpu")
 instantiate_device_type_tests(TestEagerFusionModuleInfo, globals(), only_for="cpu")
 

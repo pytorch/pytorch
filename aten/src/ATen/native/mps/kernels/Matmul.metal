@@ -9,6 +9,9 @@
 
 using namespace metal;
 #include <ATen/native/mps/kernels/Gemv.h>
+#if C10_METAL_HAS_MPP
+#include <ATen/native/mps/kernels/MppGemm.h>
+#endif
 
 constant uint TILE_DIM = 16;
 
@@ -74,265 +77,81 @@ INSTANTIATE_MATMUL_SIMD_DTYPE(float);
 INSTANTIATE_MATMUL_SIMD_DTYPE(half);
 INSTANTIATE_MATMUL_SIMD_DTYPE(bfloat);
 
-#if C10_METAL_HAS_MPP
-template <typename T, int BM, bool TA, bool TB>
-[[max_total_threads_per_threadgroup(kMatmulBlockSimdgroups * simdgroup_size)]]
-kernel void matmul_mpp(
-    device const T* a [[buffer(0)]],
-    device const T* b [[buffer(1)]],
-    device T* out [[buffer(2)]],
-    device const T* bias [[buffer(3)]],
-    constant MatmulParams<uint64_t>& params [[buffer(4)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  constexpr int BN = kMatmulBlock * kMatmulBlockSimdgroups;
-  auto tile = matmul_tile<T, BM, BN>(a, b, out, bias, params, tgid);
-  matmul_mpp_block_gemm<T, BM, TA, TB>(tile, params, simd_group);
-}
-
-#define INSTANTIATE_MATMUL_MPP(T, BM, TA, TB, LAYOUT)                        \
-  template [[host_name("matmul_mpp_" #LAYOUT "_" #T "_bm" #BM)]] kernel void \
-  matmul_mpp<T, BM, TA, TB>(                                                 \
-      device const T*,                                                       \
-      device const T*,                                                       \
-      device T*,                                                             \
-      device const T*,                                                       \
-      constant MatmulParams<uint64_t>&,                                      \
-      uint3,                                                                 \
-      uint)
-
-#define INSTANTIATE_MATMUL_MPP_BM(T, BM)           \
-  INSTANTIATE_MATMUL_MPP(T, BM, false, false, nn); \
-  INSTANTIATE_MATMUL_MPP(T, BM, false, true, nt);  \
-  INSTANTIATE_MATMUL_MPP(T, BM, true, false, tn);  \
-  INSTANTIATE_MATMUL_MPP(T, BM, true, true, tt)
-
-// The tile rows metal_gemm picks (Matmul.mm): kMatmulBlock and half of it.
-#define INSTANTIATE_MATMUL_MPP_DTYPE(T) \
-  INSTANTIATE_MATMUL_MPP_BM(T, 16);     \
-  INSTANTIATE_MATMUL_MPP_BM(T, 32)
-
-INSTANTIATE_MATMUL_MPP_DTYPE(float);
-INSTANTIATE_MATMUL_MPP_DTYPE(half);
-INSTANTIATE_MATMUL_MPP_DTYPE(bfloat);
-
-template <typename T, int RN, bool Tail = false>
-[[max_total_threads_per_threadgroup(kMatmulBlockSimdgroups * simdgroup_size)]]
-kernel void matmul_mpp_complex(
-    device const vec<T, 2>* a [[buffer(0)]],
-    device const vec<T, 2>* b [[buffer(1)]],
-    device vec<T, 2>* out [[buffer(2)]],
-    device const vec<T, 2>* bias [[buffer(3)]],
-    constant MatmulComplexParams& params [[buffer(4)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  using namespace mpp::tensor_ops;
+// Grid (cols, rows, planes).
+template <typename T>
+kernel void matmul_complex_embed(
+    device const vec<T, 2>* X [[buffer(0)]],
+    device T* out [[buffer(1)]],
+    constant MatmulComplexEmbedParams& p [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]]) {
   using T2 = vec<T, 2>;
-  using S = float;
-  constexpr int BM = kMatmulComplexRows, BN = RN * kMatmulBlockSimdgroups;
-  constexpr int KC = kMatmulComplexStep * kMatmulBlock / RN;
-  constexpr int NA = BM * KC / simdgroup_size, NB = KC * RN / simdgroup_size;
-  constexpr int NC = BM * RN / simdgroup_size;
-  constexpr bool k_pass = RN == kMatmulBlock && is_same_v<T, float>;
-  constant MatmulParams<uint64_t>& p = params.gemm;
-  auto tile = matmul_tile<T2, BM, BN>(a, b, out, bias, p, tgid);
-  const int col = simd_group * RN;
-  const uint32_t k_start = k_pass ? params.k_start : 0;
-  const uint32_t k = (k_pass ? params.k_end : p.k) - Tail;
-  if (col >= int(tile.cols)) {
+  const long c = gid.x, r = gid.y;
+  if (c >= p.cols || r >= p.rows) {
     return;
   }
-  const int rows = tile.rows, cols = min(RN, int(tile.cols) - col);
-  constexpr auto desc = matmul2d_descriptor(
-      BM,
-      RN,
-      KC,
-      false,
-      false,
-      !is_same_v<T, float>,
-      matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<desc, execution_simdgroup> op;
-  auto a_re = op.template get_left_input_cooperative_tensor<S, S, float>();
-  auto a_im = op.template get_left_input_cooperative_tensor<S, S, float>();
-  auto b_re = op.template get_right_input_cooperative_tensor<S, S, float>();
-  auto b_im = op.template get_right_input_cooperative_tensor<S, S, float>();
-  using A = decltype(a_re);
-  using B = decltype(b_re);
-  auto acc_re = op.template get_destination_cooperative_tensor<A, B, float>();
-  auto acc_im = op.template get_destination_cooperative_tensor<A, B, float>();
-  // Where each element of this thread sits in a K step. Rows and columns past
-  // the tile read its last ones: their products are not stored.
-  uint32_t a_at[NA], b_at[NB];
-  uint16_t a_k[NA], b_k[NB];
-  for (ushort i = 0; i < NA; ++i) {
-    const auto at = a_re.get_multidimensional_index(i);
-    a_k[i] = at[0];
-    a_at[i] = min(int(at[1]), rows - 1) * uint32_t(p.a_stride_m) +
-        at[0] * uint32_t(p.a_stride_k);
-  }
-  for (ushort i = 0; i < NB; ++i) {
-    const auto at = b_re.get_multidimensional_index(i);
-    b_k[i] = at[1];
-    b_at[i] = at[1] * uint32_t(p.b_stride_k) +
-        min(int(at[0]), cols - 1) * uint32_t(p.b_stride_n);
-  }
-  for (ushort i = 0; i < NC; ++i) {
-    const auto at = acc_re.get_multidimensional_index(i);
-    const float2 acc = k_start && at[1] < rows && at[0] < cols
-        ? float2(
-              tile.out[at[1] * p.out_stride_m + (col + at[0]) * p.out_stride_n])
-        : float2(0);
-    acc_re[i] = acc.x;
-    acc_im[i] = acc.y;
-  }
-  device const T2* b_tile = tile.b + col * p.b_stride_n;
-  const T a_sign = T(params.a_sign), b_sign = T(params.b_sign);
-  for (uint32_t kk = k_start; kk < k; kk += KC) {
-    device const T2* a_step = tile.a + kk * p.a_stride_k;
-    device const T2* b_step = b_tile + kk * p.b_stride_k;
-    if (kk + KC <= k) {
-      for (ushort i = 0; i < NA; ++i) {
-        const T2 v = a_step[a_at[i]];
-        a_re[i] = v.x;
-        a_im[i] =
-            is_same_v<T, S> ? a_sign * v.y : (params.a_sign < 0 ? -v.y : v.y);
-      }
-      for (ushort i = 0; i < NB; ++i) {
-        const T2 v = b_step[b_at[i]];
-        b_re[i] = v.x;
-        b_im[i] =
-            is_same_v<T, S> ? b_sign * v.y : (params.b_sign < 0 ? -v.y : v.y);
-      }
-    } else {
-      for (ushort i = 0; i < NA; ++i) {
-        const T2 v = kk + a_k[i] < k ? a_step[a_at[i]] : T2(0);
-        a_re[i] = v.x;
-        a_im[i] =
-            is_same_v<T, S> ? a_sign * v.y : (params.a_sign < 0 ? -v.y : v.y);
-      }
-      for (ushort i = 0; i < NB; ++i) {
-        const T2 v = kk + b_k[i] < k ? b_step[b_at[i]] : T2(0);
-        b_re[i] = v.x;
-        b_im[i] =
-            is_same_v<T, S> ? b_sign * v.y : (params.b_sign < 0 ? -v.y : v.y);
-      }
-    }
-    op.run(a_re, b_re, acc_re);
-    op.run(a_re, b_im, acc_im);
-    op.run(a_im, b_re, acc_im);
-    for (ushort i = 0; i < NA; ++i) {
-      a_im[i] = -a_im[i];
-    }
-    op.run(a_im, b_im, acc_re);
-  }
-  const float2 alpha = float2(p.alpha, params.alpha_im);
-  const float2 beta = float2(p.beta, params.beta_im);
-  const bool add = beta.x != 0 || beta.y != 0;
-  for (ushort i = 0; i < NC; ++i) {
-    const auto at = acc_re.get_multidimensional_index(i);
-    if (at[1] >= rows || at[0] >= cols) {
-      continue;
-    }
-    if (Tail) {
-      const float2 x = float2(tile.a[at[1] * p.a_stride_m + k * p.a_stride_k]);
-      const float2 y = float2(b_tile[k * p.b_stride_k + at[0] * p.b_stride_n]);
-      const float xi = params.a_sign * x.y, yi = params.b_sign * y.y;
-      acc_re[i] = fma(x.x, y.x, acc_re[i]);
-      acc_im[i] = fma(x.x, yi, acc_im[i]);
-      acc_im[i] = fma(xi, y.x, acc_im[i]);
-      acc_re[i] = fma(-xi, yi, acc_re[i]);
-    }
-    const float2 acc = float2(acc_re[i], acc_im[i]);
-    float2 v = acc;
-    if (!k_pass || params.k_end == p.k) {
-      v = alpha.x * acc + alpha.y * float2(-acc.y, acc.x);
-      if (add) {
-        float2 s = float2(
-            tile.bias
-                [at[1] * p.bias_stride_m + (col + at[0]) * p.bias_stride_n]);
-        s.y *= params.bias_sign;
-        v += beta.x * s + beta.y * float2(-s.y, s.x);
-      }
-    }
-    tile.out[at[1] * p.out_stride_m + (col + at[0]) * p.out_stride_n] = T2(v);
+  const float2 x = float2(X[gid.z * p.plane + r * p.rs + c * p.cs]);
+  const float xi = p.sign_in * x.y;
+  const float re = p.alpha_re * x.x - p.alpha_im * xi;
+  const float im = p.alpha_re * xi + p.alpha_im * x.x;
+  device T* o = out + gid.z * p.out_plane + 2 * r * p.ld;
+  if (p.blocks) {
+    *reinterpret_cast<device T2*>(o + 2 * c) = T2(re, im);
+    *reinterpret_cast<device T2*>(o + p.ld + 2 * c) =
+        T2(-p.sign_out * im, p.sign_out * re);
+  } else {
+    o[c] = T(re);
+    o[p.ld + c] = T(im);
   }
 }
 
-#define INSTANTIATE_MATMUL_MPP_COMPLEX(T, RN, TAIL, SUFFIX)                  \
-  template[[host_name("matmul_mpp_complex_" #T "_" #RN SUFFIX)]] kernel void \
-  matmul_mpp_complex<T, RN, TAIL>(                                           \
-      device const vec<T, 2>*,                                               \
-      device const vec<T, 2>*,                                               \
-      device vec<T, 2>*,                                                     \
-      device const vec<T, 2>*,                                               \
-      constant MatmulComplexParams&,                                         \
-      uint3,                                                                 \
-      uint)
-
-INSTANTIATE_MATMUL_MPP_COMPLEX(float, 16, false, "");
-INSTANTIATE_MATMUL_MPP_COMPLEX(float, 32, false, "");
-INSTANTIATE_MATMUL_MPP_COMPLEX(half, 16, false, "");
-INSTANTIATE_MATMUL_MPP_COMPLEX(half, 32, false, "");
-INSTANTIATE_MATMUL_MPP_COMPLEX(float, 16, true, "_tail");
-
+// Grid (N, M, planes).
 template <typename T>
-kernel void matmul_complex_reduce(
-    device const vec<T, 2>* a [[buffer(0)]],
-    device const vec<T, 2>* b [[buffer(1)]],
-    device vec<T, 2>* out [[buffer(2)]],
-    device const vec<T, 2>* bias [[buffer(3)]],
-    constant MatmulComplexParams& params [[buffer(4)]],
-    uint3 tid [[thread_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]) {
+kernel void matmul_complex_interleave(
+    device const T* F [[buffer(0)]],
+    device vec<T, 2>* C [[buffer(1)]],
+    device const vec<T, 2>* bias [[buffer(2)]],
+    constant MatmulComplexInterleaveParams& p [[buffer(3)]],
+    uint3 gid [[thread_position_in_grid]]) {
   using T2 = vec<T, 2>;
-  constant MatmulParams<uint64_t>& p = params.gemm;
-  const uint row = tid.y, col = tid.x / simdgroup_size;
-  if (col >= p.n) {
+  const long n = gid.x, m = gid.y;
+  if (n >= p.N || m >= p.M) {
     return;
   }
-  device const T2* a_row = a + tid.z * p.a_batch + row * p.a_stride_m;
-  device const T2* b_col = b + tid.z * p.b_batch + col * p.b_stride_n;
-  float2 acc = 0;
-  for (uint k = lane; k < p.k; k += simdgroup_size) {
-    const float2 x = float2(a_row[k * p.a_stride_k]);
-    const float2 y = float2(b_col[k * p.b_stride_k]);
-    const float xi = params.a_sign * x.y, yi = params.b_sign * y.y;
-    acc += float2(x.x * y.x - xi * yi, x.x * yi + xi * y.x);
+  device const T* f = F + gid.z * p.f_plane + 2 * m * p.ldf;
+  float re = float(f[n]), im = float(f[p.ldf + n]);
+  if (p.column_pairs) {
+    const float2 top = float2(*reinterpret_cast<device const T2*>(f + 2 * n));
+    const float2 bottom =
+        float2(*reinterpret_cast<device const T2*>(f + p.ldf + 2 * n));
+    re = top.x - p.sign * bottom.y;
+    im = p.sign * top.y + bottom.x;
   }
-  acc = float2(simd_sum(acc.x), simd_sum(acc.y));
-  if (lane == 0) {
-    float2 v = p.alpha * acc + params.alpha_im * float2(-acc.y, acc.x);
-    if (p.beta != 0 || params.beta_im != 0) {
-      float2 s = float2(bias
-                            [tid.z * p.bias_batch + row * p.bias_stride_m +
-                             col * p.bias_stride_n]);
-      s.y *= params.bias_sign;
-      v += p.beta * s + params.beta_im * float2(-s.y, s.x);
-    }
-    out[tid.z * p.out_batch + row * p.out_stride_m + col * p.out_stride_n] =
-        T2(v);
+  if (p.beta_re != 0.0f || p.beta_im != 0.0f) {
+    const float2 b =
+        float2(bias[gid.z * p.bias_plane + m * p.bias_rs + n * p.bias_cs]);
+    re += p.beta_re * b.x - p.beta_im * b.y;
+    im += p.beta_re * b.y + p.beta_im * b.x;
   }
+  C[gid.z * p.c_plane + m * p.ldc + n] = T2(re, im);
 }
 
-#define INSTANTIATE_MATMUL_COMPLEX_REDUCE(T)                      \
-  template [[host_name("matmul_complex_reduce_" #T)]] kernel void \
-  matmul_complex_reduce<T>(                                       \
-      device const vec<T, 2>*,                                    \
-      device const vec<T, 2>*,                                    \
-      device vec<T, 2>*,                                          \
-      device const vec<T, 2>*,                                    \
-      constant MatmulComplexParams&,                              \
-      uint3,                                                      \
-      uint)
+#define INSTANTIATE_MATMUL_COMPLEX(T)                                 \
+  template [[host_name("matmul_complex_embed_" #T)]] kernel void      \
+  matmul_complex_embed<T>(                                            \
+      device const vec<T, 2>*,                                        \
+      device T*,                                                      \
+      constant MatmulComplexEmbedParams&,                             \
+      uint3);                                                         \
+  template [[host_name("matmul_complex_interleave_" #T)]] kernel void \
+  matmul_complex_interleave<T>(                                       \
+      device const T*,                                                \
+      device vec<T, 2>*,                                              \
+      device const vec<T, 2>*,                                        \
+      constant MatmulComplexInterleaveParams&,                        \
+      uint3)
 
-INSTANTIATE_MATMUL_COMPLEX_REDUCE(float);
-INSTANTIATE_MATMUL_COMPLEX_REDUCE(half);
-#endif
-
-template <typename T>
-inline T matmul_conj(T value, bool conjugate) {
-  return conjugate ? c10::metal::conj(value) : value;
-}
+INSTANTIATE_MATMUL_COMPLEX(float);
+INSTANTIATE_MATMUL_COMPLEX(half);
 
 template <typename T1, typename T2, typename TA>
 inline TA matmul_inner(
@@ -343,28 +162,23 @@ inline TA matmul_inner(
     threadgroup TA A_tile[TILE_DIM][TILE_DIM],
     threadgroup TA B_tile[TILE_DIM][TILE_DIM],
     uint2 tid,
-    uint2 thread_id,
-    bool2 conjugate = bool2(false)) {
+    uint2 thread_id) {
   TA sum = 0;
 
-  const uint numTiles = c10::metal::ceil_div<ulong>(sizes.y, TILE_DIM);
+  uint numTiles = (sizes.y + TILE_DIM - 1) / TILE_DIM;
   for (uint t = 0; t < numTiles; t++) {
     uint tiledCol = t * TILE_DIM + tid.x;
     if (thread_id.y < sizes.x && tiledCol < sizes.y) {
-      A_tile[tid.y][tid.x] = matmul_conj(
-          static_cast<TA>(
-              mat1Data[thread_id.y * strides[0].x + tiledCol * strides[0].y]),
-          conjugate.x);
+      A_tile[tid.y][tid.x] = static_cast<TA>(
+          mat1Data[thread_id.y * strides[0].x + tiledCol * strides[0].y]);
     } else {
       A_tile[tid.y][tid.x] = 0;
     }
 
     uint tiledRow = t * TILE_DIM + tid.y;
     if (tiledRow < sizes.y && thread_id.x < sizes.z) {
-      B_tile[tid.y][tid.x] = matmul_conj(
-          static_cast<TA>(
-              mat2Data[tiledRow * strides[1].x + thread_id.x * strides[1].y]),
-          conjugate.y);
+      B_tile[tid.y][tid.x] = static_cast<TA>(
+          mat2Data[tiledRow * strides[1].x + thread_id.x * strides[1].y]);
     } else {
       B_tile[tid.y][tid.x] = 0;
     }
@@ -392,35 +206,28 @@ inline c10::metal::opmath_t<T> batched_matmul_inner(
     threadgroup c10::metal::opmath_t<T> B_tile[TILE_DIM][TILE_DIM],
     uint3 tid,
     uint row,
-    uint col,
-    bool2 conjugate = bool2(false)) {
+    uint col) {
   using TA = c10::metal::opmath_t<T>;
   TA sum = 0;
 
   // Compute batch offsets
-  ulong batch1Offset = batch * strides[2];
-  ulong batch2Offset = batch * strides[5];
+  uint batch1Offset = batch * strides[2];
+  uint batch2Offset = batch * strides[5];
 
-  const uint numTiles = c10::metal::ceil_div<ulong>(sizes.y, TILE_DIM);
+  uint numTiles = (sizes.y + TILE_DIM - 1) / TILE_DIM;
   for (uint t = 0; t < numTiles; t++) {
     uint tiledCol = t * TILE_DIM + tid.x;
     if (row < sizes.x && tiledCol < sizes.y) {
-      A_tile[tid.y][tid.x] = matmul_conj(
-          static_cast<TA>(
-              mat1Data
-                  [batch1Offset + row * strides[1] + tiledCol * strides[0]]),
-          conjugate.x);
+      A_tile[tid.y][tid.x] = static_cast<TA>(
+          mat1Data[batch1Offset + row * strides[1] + tiledCol * strides[0]]);
     } else {
       A_tile[tid.y][tid.x] = 0;
     }
 
     uint tiledRow = t * TILE_DIM + tid.y;
     if (tiledRow < sizes.y && col < sizes.z) {
-      B_tile[tid.y][tid.x] = matmul_conj(
-          static_cast<TA>(
-              mat2Data
-                  [batch2Offset + tiledRow * strides[4] + col * strides[3]]),
-          conjugate.y);
+      B_tile[tid.y][tid.x] = static_cast<TA>(
+          mat2Data[batch2Offset + tiledRow * strides[4] + col * strides[3]]);
     } else {
       B_tile[tid.y][tid.x] = 0;
     }
@@ -444,22 +251,13 @@ kernel void matmul(
     device T* outputData [[buffer(2)]],
     constant array<ulong2, 3>& strides [[buffer(3)]],
     constant uint3& sizes [[buffer(4)]],
-    constant bool4& conjugate [[buffer(5)]],
     uint2 tid [[thread_position_in_threadgroup]],
     uint2 thread_id [[thread_position_in_grid]]) {
   threadgroup c10::metal::opmath_t<T> A_tile[TILE_DIM][TILE_DIM];
   threadgroup c10::metal::opmath_t<T> B_tile[TILE_DIM][TILE_DIM];
 
   auto sum = matmul_inner(
-      mat1Data,
-      mat2Data,
-      strides,
-      sizes,
-      A_tile,
-      B_tile,
-      tid,
-      thread_id,
-      conjugate.xy);
+      mat1Data, mat2Data, strides, sizes, A_tile, B_tile, tid, thread_id);
   if (thread_id.y < sizes.x && thread_id.x < sizes.z) {
     outputData[thread_id.y * strides[2].x + thread_id.x * strides[2].y] =
         static_cast<T>(sum);
@@ -494,7 +292,6 @@ kernel void addmm(
     constant array<c10::metal::opmath_t<T>, 2>& alpha_beta [[buffer(4)]],
     constant array<ulong2, 4>& strides [[buffer(5)]],
     constant uint3& sizes [[buffer(6)]],
-    constant bool4& conjugate [[buffer(7)]],
     uint2 tid [[thread_position_in_threadgroup]],
     uint2 thread_id [[thread_position_in_grid]]) {
   threadgroup c10::metal::opmath_t<T> A_tile[TILE_DIM][TILE_DIM];
@@ -508,14 +305,11 @@ kernel void addmm(
       A_tile,
       B_tile,
       tid,
-      thread_id,
-      conjugate.xy);
+      thread_id);
   if (thread_id.y < sizes.x && thread_id.x < sizes.z) {
     using TA = c10::metal::opmath_t<T>;
-    auto bias = matmul_conj(
-        static_cast<TA>(
-            biasData[thread_id.y * strides[3].x + thread_id.x * strides[3].y]),
-        conjugate.z);
+    auto bias = static_cast<TA>(
+        biasData[thread_id.y * strides[3].x + thread_id.x * strides[3].y]);
     outputData[thread_id.y * strides[2].x + thread_id.x * strides[2].y] =
         static_cast<T>(
             c10::metal::mul(alpha_beta[0], sum) +
@@ -530,7 +324,6 @@ kernel void naive_bmm(
     device T* outputData [[buffer(2)]],
     constant array<ulong, 9>& strides [[buffer(3)]],
     constant uint4& sizes [[buffer(4)]],
-    constant bool4& conjugate [[buffer(5)]],
     uint3 tid [[thread_position_in_threadgroup]],
     uint3 group_id [[threadgroup_position_in_grid]]) {
   uint batch = group_id.z;
@@ -541,17 +334,7 @@ kernel void naive_bmm(
   threadgroup c10::metal::opmath_t<T> B_tile[TILE_DIM][TILE_DIM];
 
   auto sum = batched_matmul_inner<T, 9>(
-      mat1Data,
-      mat2Data,
-      batch,
-      strides,
-      sizes,
-      A_tile,
-      B_tile,
-      tid,
-      row,
-      col,
-      conjugate.xy);
+      mat1Data, mat2Data, batch, strides, sizes, A_tile, B_tile, tid, row, col);
 
   if (row < sizes.x && col < sizes.z) {
     outputData[batch * strides[8] + col * strides[6] + row * strides[7]] =
@@ -568,7 +351,6 @@ kernel void naive_baddbmm(
     constant array<c10::metal::opmath_t<T>, 2>& alpha_beta [[buffer(4)]],
     constant array<ulong, 12>& strides [[buffer(5)]],
     constant uint4& sizes [[buffer(6)]],
-    constant bool4& conjugate [[buffer(7)]],
     uint3 tid [[thread_position_in_threadgroup]],
     uint3 group_id [[threadgroup_position_in_grid]]) {
   uint batch = group_id.z;
@@ -579,25 +361,13 @@ kernel void naive_baddbmm(
   threadgroup c10::metal::opmath_t<T> B_tile[TILE_DIM][TILE_DIM];
 
   auto sum = batched_matmul_inner<T, 12>(
-      mat1Data,
-      mat2Data,
-      batch,
-      strides,
-      sizes,
-      A_tile,
-      B_tile,
-      tid,
-      row,
-      col,
-      conjugate.xy);
+      mat1Data, mat2Data, batch, strides, sizes, A_tile, B_tile, tid, row, col);
 
   if (row < sizes.x && col < sizes.z) {
     using TA = c10::metal::opmath_t<T>;
-    ulong biasOffset = batch * strides[11];
-    auto bias = matmul_conj(
-        static_cast<TA>(
-            biasData[biasOffset + row * strides[10] + col * strides[9]]),
-        conjugate.z);
+    uint biasOffset = batch * strides[11];
+    auto bias = static_cast<TA>(
+        biasData[biasOffset + row * strides[10] + col * strides[9]]);
     outputData[batch * strides[8] + col * strides[6] + row * strides[7]] =
         static_cast<T>(
             c10::metal::mul(alpha_beta[0], sum) +
@@ -614,7 +384,6 @@ kernel void naive_addbmm(
     constant array<c10::metal::opmath_t<T>, 2>& alpha_beta [[buffer(4)]],
     constant array<ulong, 12>& strides [[buffer(5)]],
     constant uint4& sizes [[buffer(6)]],
-    constant bool4& conjugate [[buffer(7)]],
     uint3 tid [[thread_position_in_threadgroup]],
     uint3 group_id [[threadgroup_position_in_grid]]) {
   uint col = group_id.x * TILE_DIM + tid.x;
@@ -637,15 +406,12 @@ kernel void naive_addbmm(
         B_tile,
         tid,
         row,
-        col,
-        conjugate.xy);
+        col);
   }
 
   if (row < sizes.x && col < sizes.z) {
     using TA = c10::metal::opmath_t<T>;
-    auto bias = matmul_conj(
-        static_cast<TA>(biasData[row * strides[10] + col * strides[9]]),
-        conjugate.z);
+    auto bias = static_cast<TA>(biasData[row * strides[10] + col * strides[9]]);
     outputData[row * strides[7] + col * strides[6]] = static_cast<T>(
         c10::metal::mul(alpha_beta[0], sum) +
         c10::metal::mul(alpha_beta[1], bias));
@@ -659,7 +425,6 @@ kernel void naive_addbmm(
       device DTYPE* outputData [[buffer(2)]],                               \
       constant array<ulong2, 3>& strides [[buffer(3)]],                     \
       constant uint3& sizes [[buffer(4)]],                                  \
-      constant bool4& conjugate [[buffer(5)]],                              \
       uint2 tid [[thread_position_in_threadgroup]],                         \
       uint2 group_id [[threadgroup_position_in_grid]]);                     \
   template [[host_name("naive_bmm_" #DTYPE)]] kernel void naive_bmm<DTYPE>( \
@@ -668,7 +433,6 @@ kernel void naive_addbmm(
       device DTYPE* outputData [[buffer(2)]],                               \
       constant array<ulong, 9>& strides [[buffer(3)]],                      \
       constant uint4& sizes [[buffer(4)]],                                  \
-      constant bool4& conjugate [[buffer(5)]],                              \
       uint3 tid [[thread_position_in_threadgroup]],                         \
       uint3 group_id [[threadgroup_position_in_grid]]);                     \
   template [[host_name("addmm_" #DTYPE)]] kernel void addmm<DTYPE>(         \
@@ -680,7 +444,6 @@ kernel void naive_addbmm(
       [[buffer(4)]],                                                        \
       constant array<ulong2, 4>& strides [[buffer(5)]],                     \
       constant uint3& sizes [[buffer(6)]],                                  \
-      constant bool4& conjugate [[buffer(7)]],                              \
       uint2 tid [[thread_position_in_threadgroup]],                         \
       uint2 group_id [[threadgroup_position_in_grid]]);                     \
   template [[host_name("naive_baddbmm_" #DTYPE)]]                           \
@@ -693,7 +456,6 @@ kernel void naive_addbmm(
       [[buffer(4)]],                                                        \
       constant array<ulong, 12>& strides [[buffer(5)]],                     \
       constant uint4& sizes [[buffer(6)]],                                  \
-      constant bool4& conjugate [[buffer(7)]],                              \
       uint3 tid [[thread_position_in_threadgroup]],                         \
       uint3 group_id [[threadgroup_position_in_grid]]);                     \
   template [[host_name("naive_addbmm_" #DTYPE)]]                            \
@@ -706,7 +468,6 @@ kernel void naive_addbmm(
       [[buffer(4)]],                                                        \
       constant array<ulong, 12>& strides [[buffer(5)]],                     \
       constant uint4& sizes [[buffer(6)]],                                  \
-      constant bool4& conjugate [[buffer(7)]],                              \
       uint3 tid [[thread_position_in_threadgroup]],                         \
       uint3 group_id [[threadgroup_position_in_grid]])
 
