@@ -88,7 +88,7 @@ _FIXED = ct.OrderedColConfig(0)
 
 def _ordered_fields(key):
     # Mirrors _OrderedColReduce.cache_sig, which follows five fields in ordered keys.
-    names = "R wide nfields nouts workers tile_columns full_tiles plan"
+    names = "R wide fdtypes nouts workers tile_columns full_tiles plan"
     return dict(zip(names.split(), key[5:], strict=True))
 
 

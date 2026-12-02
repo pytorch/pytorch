@@ -346,7 +346,7 @@ class _OrderedColReduce:
         if len(plan.batches) != 1:
             raise ValueError("ordered columns fold a single planner batch")
         if plan.shape == "split" and plan.wpr == 1:
-            raise ValueError("a one-warp split plan would seed an extra identity")
+            raise ValueError("ordered columns do not support one-warp split plans")
         _check_ordered_mapping(worker_warps, tile_columns)
         self.trait = trait
         self.plan = plan
@@ -455,10 +455,10 @@ class _OrderedColReduce:
             remaining = Int32(tail) if final_batch else Int32(bte)
             chunk = Int32(last_chunk) if final_batch else Int32(full_chunk)
             offset = warp * chunk
-            offset = remaining if offset > remaining else offset  # noqa: FURB136
+            offset = remaining if offset > remaining else offset  # noqa: FURB136 -- no min
             warp_base = split_base + offset
             end = offset + chunk
-            end = remaining if end > remaining else end  # noqa: FURB136
+            end = remaining if end > remaining else end  # noqa: FURB136 -- no min
             bound = split_base + end
         # A padded or ragged warp can start at its bound; its leaves all mask, so its
         # view starts at most at R - 1.
