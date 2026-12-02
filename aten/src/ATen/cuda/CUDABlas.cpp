@@ -1758,23 +1758,22 @@ bool gemm_and_bias(
   // For such algorithms we add the bias as a C operand (beta == 1, ld == 0)
   // instead, which computes
   //   f16(f32(A @ B) + f32(bias)),
-  // with a single rounding at the end.
+  // so A @ B is not rounded to the output dtype before the bias is added. Its
+  // Split-K partial sums may still be reduced in reduced precision.
   // cuBLAS fixed this in 13.6.0.2 (CTK 13.3.1), see cublasLtNeedsSplitKBiasWorkaround.
-  // Explicit FP16 accumulation keeps its requested semantics and is excluded.
+  // Explicit FP16 accumulation (CUBLAS_COMPUTE_16F) is excluded: it keeps its
+  // requested semantics, and its beta is passed as hbeta_val, which this path
+  // does not update.
   // TODO: the TunableOp cuBLASLt path (tunable/GemmCublaslt.h) can still select
-  // SplitK algorithms with the bias epilogue and is not covered by this workaround.
+  // SplitK algorithms with the bias epilogue and is not covered by this workaround,
+  // see https://github.com/pytorch/pytorch/pull/207322.
   if constexpr (
       std::is_same_v<Dtype, C_Dtype> &&
       (std::is_same_v<Dtype, at::Half> || std::is_same_v<Dtype, at::BFloat16>)) {
     // A failed query skips the workaround rather than fail the call.
     const auto is_splitk_algo = [&]() -> bool {
-      int splitk_num = 0;
-      return cublasLtMatmulAlgoConfigGetAttribute(
-                 &heuristicResult.algo,
-                 CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
-                 &splitk_num,
-                 sizeof(splitk_num),
-                 nullptr) == CUBLAS_STATUS_SUCCESS &&
+      int32_t splitk_num = 0;
+      return tunable::detail::CublasltGetAlgoConfigAttribute(&heuristicResult.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk_num) &&
           splitk_num > 1;
     };
     // The bias is added unscaled by the epilogue and as beta * C otherwise, so
@@ -1782,9 +1781,9 @@ bool gemm_and_bias(
     // is no A @ B to round, and with alpha == 0, beta == 1 and distinct C and D
     // cuBLASLt may skip writing D (see the distinct-C/D path in addmm).
     // The algo is queried last.
-    if (cublasLtNeedsSplitKBiasWorkaround() && bias != nullptr && alpha_val != static_cast<opmath_t>(0) &&
-        beta == static_cast<opmath_t>(1) && computeType != CUBLAS_COMPUTE_16F &&
-        found_algo && is_splitk_algo()) {
+    if (detail::cublasLtNeedsSplitKBiasWorkaround() && bias != nullptr &&
+        alpha_val != static_cast<opmath_t>(0) && beta == static_cast<opmath_t>(1) &&
+        computeType != CUBLAS_COMPUTE_16F && found_algo && is_splitk_algo()) {
       const auto epilogue_result = heuristicResult;
       computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_EPILOGUE, detail::cublasLtEpilogue(activation, nullptr));
       computeDesc.setAttribute<const Dtype*>(CUBLASLT_MATMUL_DESC_BIAS_POINTER, nullptr);
