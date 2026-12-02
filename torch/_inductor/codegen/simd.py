@@ -6278,6 +6278,8 @@ class SIMDScheduling(BaseScheduling):
 
             splits = []
             split_scores = []
+            # score of a split that removes runtime div/mod rather than coalescing
+            non_coalescing_score = 0
             prod = 1
             prev_var_coalesced_score = 0
 
@@ -6300,6 +6302,8 @@ class SIMDScheduling(BaseScheduling):
 
                     splits.append(prod * remainder)
                     split_scores.append(var_tiling.score)
+                    if not var_tiling.coalescing:
+                        non_coalescing_score = var_tiling.score
 
                     splits.append(tile)
                     split_scores.append(coalesce_analysis.coalesced_by_var.get(v, 0))
@@ -6318,7 +6322,7 @@ class SIMDScheduling(BaseScheduling):
                 splits.append(prod)
                 split_scores.append(prev_var_coalesced_score)
 
-            coalesced_memory = sum(split_scores)
+            coalesced_memory = sum(split_scores) - non_coalescing_score
 
             # penalize splits that leave small blocks
             # where we can't fully utilize full memory transaction

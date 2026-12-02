@@ -29,6 +29,10 @@ loop_tiling_log = torch._logging.getArtifactLogger(__name__, "loop_tiling")
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 
 
+# Smallest tile worth splitting a var into.
+MIN_TILING_BLOCK = 8
+
+
 if TYPE_CHECKING:
     from torch._inductor.scheduler import (
         BaseSchedulerNode,
@@ -704,12 +708,17 @@ def get_hint(v: sympy.Expr | int) -> int:
 @dataclasses.dataclass(frozen=True)
 class VarTiling:
     """
-    Tiling of a var by `tiling_factor` that yields additional coalesced mem accesses by `benefit_score`
+    Tiling of a var by `tiling_factor`, which may be symbolic.
+
+    `score` is the memory score of the accesses the split improves. With `coalescing`
+    they become coalesced; without it they were already coalesced and the split only
+    removes runtime division/modulo by a symbolic `tiling_factor` from their indexing.
     """
 
     var: sympy.Symbol
     tiling_factor: int | sympy.Expr
     score: int
+    coalescing: bool = True
 
 
 @dataclasses.dataclass(frozen=True)
@@ -728,7 +737,7 @@ class CoalesceVarAnalysis:
 
 def _symbolic_divisor_split(
     norm_read_writes: "FusedNormalizedReadsWrites",
-    coalesced_by_var: dict[sympy.Symbol, int],
+    addr_scores: dict[sympy.Expr, int],
 ) -> VarTiling | None:
     """
     Split the innermost iteration var of a pointwise kernel by a symbolic size it is divided by.
@@ -744,9 +753,13 @@ def _symbolic_divisor_split(
         return None
     var = next(reversed(index_vars))
     var_range = norm_read_writes.var_ranges[var]
+    # A constant range cannot be proven a multiple of a symbolic divisor.
+    if not var_range.free_symbols:
+        return None
 
-    divisors: Counter[sympy.Expr] = Counter()
-    for memory_expr in itertools.chain(norm_read_writes.reads, norm_read_writes.writes):
+    divisor_scores: Counter[sympy.Expr] = Counter()
+    for memory_expr, score in addr_scores.items():
+        divisors = OrderedSet[sympy.Expr]()
         for node in sympy.preorder_traversal(memory_expr):
             if isinstance(node, FloorDiv):
                 base, div = node.args
@@ -757,19 +770,21 @@ def _symbolic_divisor_split(
             else:
                 continue
             if base == var and div.free_symbols:
-                divisors[div] += 1
+                divisors.add(div)
+        for div in divisors:
+            divisor_scores[div] += score
 
     sizevars = V.graph.sizevars
-    MIN_TILING_BLOCK = 8
-    for div, _ in divisors.most_common():
-        if sizevars.statically_known_equals(var_range, div):
+    for div, score in divisor_scores.most_common():
+        if div == var_range or not sizevars.statically_known_multiple_of(
+            var_range, div
+        ):
             continue
-        if not sizevars.statically_known_multiple_of(var_range, div):
-            continue
-        # The quotient joins the outer vars on y, so only the new x tile has to be wide enough.
+        # The quotient joins the outer vars on y, so only the new x tile has to be
+        # wide enough. Like the other tiling heuristics this uses the size hint.
         if sizevars.optimization_hint(div, fallback=0) < MIN_TILING_BLOCK:
             continue
-        return VarTiling(var, div, coalesced_by_var.get(var, 0))
+        return VarTiling(var, div, score, coalescing=False)
     return None
 
 
@@ -803,6 +818,7 @@ def _analyze_memory_coalescing(
 
     coalesced_by_var: dict[sympy.Symbol, int] = Counter()
     uncoalesced_addrs: dict[sympy.Expr, int] = Counter()
+    addr_scores: dict[sympy.Expr, int] = Counter()
 
     # Only check pointwise-only kernels
     index_vars = norm_read_writes.index_vars
@@ -844,6 +860,7 @@ def _analyze_memory_coalescing(
 
         # coalesced writes more important
         total_score *= 1 if is_read else 2
+        addr_scores[memory_expr] += total_score
 
         if maybe_coalesced_var:
             # Check if the coalescing is already achieved in 1D iteration.
@@ -875,12 +892,14 @@ def _analyze_memory_coalescing(
         else:
             uncoalesced_addrs[memory_expr] += total_score
 
+    symbolic_split = _symbolic_divisor_split(norm_read_writes, addr_scores)
+
     if not uncoalesced_addrs:
         return CoalesceVarAnalysis(
             coalesced_by_var=coalesced_by_var,
             uncoalesced_addrs=uncoalesced_addrs,
             norm_read_writes=norm_read_writes,
-            suggested_split=_symbolic_divisor_split(norm_read_writes, coalesced_by_var),
+            suggested_split=symbolic_split,
         )
 
     # map from var -> tiling -> total_score
@@ -922,7 +941,6 @@ def _analyze_memory_coalescing(
             # TODO - if a var is in the middle, such as [n0, n1, n2]
             # n1 can be split beyond range
 
-            MIN_TILING_BLOCK = 8
             if not all(
                 V.graph.sizevars.statically_known_lt(MIN_TILING_BLOCK, block)
                 for block in (tiling_factor, var_ranges[v] // tiling_factor)
@@ -936,7 +954,7 @@ def _analyze_memory_coalescing(
             coalesced_by_var=coalesced_by_var,
             uncoalesced_addrs=uncoalesced_addrs,
             norm_read_writes=norm_read_writes,
-            suggested_split=_symbolic_divisor_split(norm_read_writes, coalesced_by_var),
+            suggested_split=symbolic_split,
         )
 
     best_tiling: tuple[sympy.Expr, int] | None = None
@@ -953,7 +971,7 @@ def _analyze_memory_coalescing(
             coalesced_by_var=coalesced_by_var,
             uncoalesced_addrs=uncoalesced_addrs,
             norm_read_writes=norm_read_writes,
-            suggested_split=_symbolic_divisor_split(norm_read_writes, coalesced_by_var),
+            suggested_split=symbolic_split,
         )
 
     # TODO - for strictly pointwise fusions,
