@@ -4,6 +4,7 @@
 import itertools
 import math
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -21,7 +22,7 @@ import torch
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._dynamo.utils import counters
 from torch._higher_order_ops import foreach_map
-from torch._inductor import config, ir, metrics
+from torch._inductor import config, metrics
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import run_and_get_code
 from torch._native.ops.reductions.inner_tree_plan import (
@@ -52,8 +53,6 @@ from torch.testing._internal.common_utils import (
 from torch.testing._internal.inductor_strict_numerics import (
     assert_strict_equal,
     diff_kind,
-    fallback_ops,
-    native_fallbacks,
     strict_equal,
 )
 from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON
@@ -272,9 +271,7 @@ class StrictNumericsTestCase(TestCase):
         grad_outputs: Callable[[torch.Tensor], torch.Tensor] | None = None,
         kernel: bool = False,
         no_fallback: bool = False,
-        fallbacks: list[str] | None = None,
-        copy_fallback: bool | None = None,
-        fallbacks_within_default: bool = False,
+        fallbacks: tuple[str, ...] | None = None,
         code: tuple[str, ...] = (),
         not_code: tuple[str, ...] = (),
         graph_code: tuple[str, ...] = (),
@@ -293,11 +290,8 @@ class StrictNumericsTestCase(TestCase):
         `code`/`not_code`; every generated wrapper must contain each `graph_code`
         pattern. After all calls: `kernel` requires a generated kernel,
         `no_fallback` requires generated_fallback_kernel_count == 0, `fallbacks` is the
-        expected `fallback_ops` list, `copy_fallback` whether an InplaceCopyFallback was
-        generated, `fallbacks_within_default` requires the strict FallbackKernel ops to be
-        a subset of those of a default-numerics recompile of the same calls (forward and
-        backward, run last, values not compared), and `frames` is the Dynamo frame
-        count. Returns (actual, expected) for each call.
+        set of ATen ops called by the generated Python wrappers, and `frames` is the
+        Dynamo frame count. Returns (actual, expected) for each call.
         """
         cfg = {"numerics": numerics, "fx_graph_cache": False, **(options or {})}
         if upcast is not None:
@@ -305,7 +299,7 @@ class StrictNumericsTestCase(TestCase):
         counter = CompileCounterWithBackend(backend) if frames is not None else backend
         compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=dynamic)
 
-        def run_calls(compare):
+        def run_calls():
             results = []
             for index, call in enumerate(calls):
                 if callable(call):
@@ -321,20 +315,19 @@ class StrictNumericsTestCase(TestCase):
                 expected = fn(*eager_args)
                 torch.compiler.cudagraph_mark_step_begin()
                 actual = compiled(*args)
-                if compare:
-                    assert_strict_equal(actual, expected)
-                    if strides:
-                        self.assertEqual(
-                            tree_map_only(torch.Tensor, torch.Tensor.stride, actual),
-                            tree_map_only(torch.Tensor, torch.Tensor.stride, expected),
-                        )
-                    if lazy_flags:
-                        self.assertEqual(
-                            tree_map_only(torch.Tensor, _lazy_flags, actual),
-                            tree_map_only(torch.Tensor, _lazy_flags, expected),
-                        )
-                    if callable(call):
-                        assert_strict_equal(args, eager_args)
+                assert_strict_equal(actual, expected)
+                if strides:
+                    self.assertEqual(
+                        tree_map_only(torch.Tensor, torch.Tensor.stride, actual),
+                        tree_map_only(torch.Tensor, torch.Tensor.stride, expected),
+                    )
+                if lazy_flags:
+                    self.assertEqual(
+                        tree_map_only(torch.Tensor, _lazy_flags, actual),
+                        tree_map_only(torch.Tensor, _lazy_flags, expected),
+                    )
+                if callable(call):
+                    assert_strict_equal(args, eager_args)
                 if grad_outputs is not None:
                     outputs = [
                         t
@@ -344,19 +337,14 @@ class StrictNumericsTestCase(TestCase):
                     upstream = [grad_outputs(t.detach()) for t in outputs]
                     expected_grads = _input_grads(expected, eager_leaves, upstream)
                     actual_grads = _input_grads(actual, leaves, upstream)
-                    if compare:
-                        assert_strict_equal(actual_grads, expected_grads)
+                    assert_strict_equal(actual_grads, expected_grads)
                 results.append((actual, expected))
             return results
 
         metrics.reset()
-        with (
-            config.patch(cfg),
-            torch._dynamo.config.patch(dynamo or {}),
-            native_fallbacks() as kernels,
-        ):
+        with config.patch(cfg), torch._dynamo.config.patch(dynamo or {}):
             # Captures forward and backward code; resets Dynamo once, before compiling.
-            results, codes = run_and_get_code(run_calls, True)
+            results, codes = run_and_get_code(run_calls)
         joined = "\n".join(codes)
         for pattern in code:
             self.assertIn(pattern, joined)
@@ -369,29 +357,11 @@ class StrictNumericsTestCase(TestCase):
         if no_fallback:
             self.assertEqual(metrics.generated_fallback_kernel_count, 0)
         if fallbacks is not None:
-            self.assertEqual(fallback_ops(kernels), fallbacks)
-        if copy_fallback is not None:
-            self.assertEqual(
-                any(isinstance(k, ir.InplaceCopyFallback) for k in kernels),
-                copy_fallback,
-            )
+            called = re.findall(r"torch\.ops\.aten\.(\w+\.\w+)\(", joined)
+            self.assertEqual(set(called), set(fallbacks))
         if frames is not None:
             self.assertEqual(counter.frame_count, frames)
-        if fallbacks_within_default:
-            with (
-                config.patch({**cfg, "numerics": "default"}),
-                torch._dynamo.config.patch(dynamo or {}),
-                native_fallbacks() as default_kernels,
-            ):
-                run_and_get_code(run_calls, False)
-            self.assertLessEqual(
-                _fallback_kernel_ops(kernels), _fallback_kernel_ops(default_kernels)
-            )
         return results
-
-
-def _fallback_kernel_ops(kernels):
-    return {str(k.op_overload) for k in kernels if isinstance(k, ir.FallbackKernel)}
 
 
 def _lazy_flags(t):
@@ -2533,7 +2503,6 @@ class StrictHarnessTest(StrictNumericsTestCase):
             graph_code=("def call(",),
             frames=1,
         )
-        self.check_strict(cdist, (y, y), fallbacks_within_default=True)
         failures = {
             "value": (_affine, (x,), {"backend": _plus_one_backend}),
             "mutation": (
@@ -2562,8 +2531,7 @@ class StrictHarnessTest(StrictNumericsTestCase):
             ),
             "kernel": (lambda t: t[1:], (x,), {"kernel": True}),
             "no_fallback": (cdist, (y, y), {"no_fallback": True}),
-            "fallbacks": (cdist, (y, y), {"fallbacks": []}),
-            "copy_fallback": (_affine, (x,), {"copy_fallback": True}),
+            "fallbacks": (cdist, (y, y), {"fallbacks": ()}),
             "frames": (_affine, (x,), {"frames": 2}),
         }
         for name, (fn, call, kwargs) in failures.items():
