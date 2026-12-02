@@ -134,14 +134,10 @@ def fold_in(key: torch.Tensor, data: int | torch.Tensor) -> torch.Tensor:
     Args:
         key (Tensor): A PRNG key returned by :func:`key`, :func:`split`, or
             :func:`fold_in`.
-        data (int or Tensor): The value to fold into the key, interpreted as
-            uint64. An ``int`` must be within the inclusive range
-            ``[-0x8000_0000_0000_0000, 0xffff_ffff_ffff_ffff]``. Negative inputs
-            are remapped to positive values with the formula
-            ``0x1_0000_0000_0000_0000 + data``. A tensor must have dtype
-            ``uint64`` or ``int64`` (whose negative values are remapped the same
-            way), contain a single value, and reside on the same device as
-            ``key``.
+        data (int or Tensor): The value to fold in, within
+            ``[-2**63, 2**64 - 1]``. A value gives the same key whether passed
+            as an ``int``, ``uint64``, or ``int64``; negative values are
+            treated as ``2**64 + data``.
 
     Returns:
         A new key tensor with the same shape as ``key``.
