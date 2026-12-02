@@ -563,6 +563,14 @@ class BackendFeature(Enum):
     # Opt-in for a backend not called "triton": upcast_compute_type computes
     # fp16/bf16 in fp32 under config.triton.codegen_upcast_to_fp32.
     UPCAST_TO_FP32 = auto()
+    # Opt-in for a backend that is_triton(), "mps" and cpu's "cpp" do not cover:
+    # argmax and argmin over several dims and max_pool/fractional_max_pool offsets
+    # over 2-D/3-D windows give reduction() (value, int64 row-major index) pairs,
+    # and it must return that index (ties to the smaller one, NaN wins), not its
+    # loop's index. Where the index is the row-major index over the body's
+    # reduction ranges, Scheduler.codegen (remove_redundant_argreduce_indices)
+    # passes the bare value, and reduction() must return that row-major index.
+    LOGICAL_INDEX_ARGREDUCE = auto()
 
 
 def get_backend_features(

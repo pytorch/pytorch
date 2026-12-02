@@ -3,6 +3,8 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
+import sympy
+
 import torch
 from torch._dynamo.device_interface import (
     CpuInterface,
@@ -105,6 +107,33 @@ class TestScalarPrecisionBackendPolicy(TestCase):
         self.assertEqual(exponent.dtype, torch.int32 if propagates else None)
         self.assertEqual([v.dtype for v in untyped], [None, None])
         self.assertEqual(upcast, torch.float32 if upcasts else torch.bfloat16)
+
+    @parametrize("declared", [False, True])
+    def test_cpu_alternative_scheduling_logical_index_argreduce(self, declared):
+        class Scheduling(BaseScheduling):
+            def get_backend_features(self, device):
+                feature = BackendFeature.LOGICAL_INDEX_ARGREDUCE
+                return OrderedSet([feature] if declared else [])
+
+        common.init_backend_registration()
+        cpu = replace(common.device_codegens["cpu"], scheduling=Scheduling)
+        gm = torch.fx.symbolic_trace(lambda x: x)
+        graph = GraphLowering(gm)
+        with (
+            config.patch(cpu_backend="out_of_tree"),
+            mock.patch.dict(common.device_codegens, {"cpu": cpu}),
+            V.set_graph_handler(graph),
+            graph.set_current_node(next(iter(gm.graph.nodes))),
+            V.set_ops_handler(MockHandler()),
+        ):
+            layout = ir.FixedLayout(torch.device("cpu"), torch.float32, [4, 6], [6, 1])
+            x = ir.TensorBox.create(ir.InputBuffer(name="x", layout=layout))
+            argmax = lowering.lowerings[torch.ops.aten.argmax.default](x)
+            value = str(argmax.data.data.data.inner_fn([], sympy.symbols("r0 r1")))
+            inner_fn = mock.Mock()
+            pool_fn = lowering._pool_argmax_inner_fn(x, [2, 3], inner_fn)
+        self.assertEqual("ops.index_expr(r1 + 6 * r0, torch.int64)" in value, declared)
+        self.assertEqual(pool_fn is not inner_fn, declared)
 
     def _expression(self, device_type, dtype, operation, other, barrier):
         gm = torch.fx.symbolic_trace(lambda x: x + 0.01)
