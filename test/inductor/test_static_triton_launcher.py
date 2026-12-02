@@ -684,11 +684,11 @@ class StaticLauncherTestMixin:
 
 @instantiate_parametrized_tests
 class TestStaticTritonLauncherUnitCuda(TestCase):
-    """Unit tests of the CUDA-family (CUDA and ROCm) launcher runtime
-    (CachingAutotuner / StaticallyLaunchedCudaKernel), split out of
-    TestStaticTritonLauncherUnit and classified CUDA. Shared helpers stay on
-    the unit class and are delegated here by reference, so nothing is copied
-    that could drift.
+    """Unit tests of the CUDA/ROCm paths of CachingAutotuner and
+    StaticallyLaunchedCudaKernel, split out of TestStaticTritonLauncherUnit
+    and classified CUDA (CachingAutotuner itself is device-generic). Shared
+    helpers stay on the unit class and are delegated by reference, so nothing
+    is copied that could drift.
     """
 
     hw_classification = HardwareClassification.CUDA
