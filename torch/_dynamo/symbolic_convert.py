@@ -163,6 +163,7 @@ from .utils import (
 )
 from .variables.base import (
     AttributeMutationNew,
+    maybe_get_python_type,
     SourceLocation,
     typestr,
     ValueMutationNew,
@@ -4748,11 +4749,11 @@ class InstructionTranslatorBase(
     # CPython tests these tp_flags bits, not isinstance. A type inherits only
     # one of them, from the first base in its MRO that has one.
     def MATCH_MAPPING(self, inst: Instruction) -> None:
-        flags = self.stack[-1].python_type().__flags__
+        flags = maybe_get_python_type(self.stack[-1]).__flags__
         self.push(VariableTracker.build(self, bool(flags & Py_TPFLAGS_MAPPING)))
 
     def MATCH_SEQUENCE(self, inst: Instruction) -> None:
-        flags = self.stack[-1].python_type().__flags__
+        flags = maybe_get_python_type(self.stack[-1]).__flags__
         self.push(VariableTracker.build(self, bool(flags & Py_TPFLAGS_SEQUENCE)))
 
     def MATCH_CLASS(self, inst: Instruction) -> None:
