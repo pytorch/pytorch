@@ -7,6 +7,7 @@ from torch._inductor.codegen.block_analysis import BlockPatternMatcher
 from torch._inductor.utils import sympy_dot
 from torch._inductor.virtualized import V
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
@@ -22,6 +23,8 @@ x, y = sympy.symbols("x y")
 
 @instantiate_parametrized_tests
 class BlockAnalysisTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -34,7 +37,7 @@ class BlockAnalysisTest(TestCase):
         [
             (5, x, Identity(5 * x)),
             (4, y, 4 * Identity(y)),
-            (3, x, Identity(3) * x),
+            (3, x, Identity(3, evaluate=False) * x),
         ],
     )
     def test_affine_identity(self, stride: int, symbol: sympy.Symbol, expr: sympy.Expr):

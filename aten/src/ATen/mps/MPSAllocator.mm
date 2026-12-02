@@ -4,6 +4,7 @@
 #include <ATen/EmptyTensor.h>
 #include <ATen/mps/MPSAllocator.h>
 #include <c10/core/Allocator.h>
+#include <c10/core/AllocatorConfig.h>
 #include <c10/core/Storage.h>
 #include <c10/util/Logging.h>
 #include <c10/util/env.h>
@@ -25,6 +26,70 @@ uint64_t HeapBlock::heap_counter = 0;
 // actually in use). Lets the registered c10 allocator report readiness via
 // DeviceAllocator::initialized() without forcing Metal initialization.
 static std::atomic<bool> s_mps_allocator_initialized{false};
+
+// MPS keys of PYTORCH_ALLOC_CONF / torch._C._accelerator_setAllocatorSettings.
+// mps_large_alloc_threshold_mb: allocations at or above it get their own
+// OVERSIZE heap (see getHeapTier); 0, the default, keeps the built-in cutoff.
+class MPSAllocatorConfig {
+ public:
+  static MPSAllocatorConfig& instance() {
+    static MPSAllocatorConfig* s_instance = ([]() {
+      auto* inst = new MPSAllocatorConfig();
+      auto env = c10::utils::get_env("PYTORCH_ALLOC_CONF");
+      if (env.has_value()) {
+        inst->parseArgs(env.value());
+      }
+      return inst;
+    })();
+    return *s_instance;
+  }
+
+  static const std::unordered_set<std::string>& getKeys() {
+    static std::unordered_set<std::string> keys{"mps_large_alloc_threshold_mb"};
+    return keys;
+  }
+
+  size_t large_alloc_threshold_bytes() const {
+    return m_large_alloc_threshold_bytes.load();
+  }
+
+  void parseArgs(const std::string& env) {
+    // Each settings string is a full spec, as in AcceleratorAllocatorConfig.
+    m_large_alloc_threshold_bytes.store(0);
+    c10::CachingAllocator::ConfigTokenizer tokenizer(env);
+    for (size_t i = 0; i < tokenizer.size(); i++) {
+      const auto& key = tokenizer[i];
+      if (key == "mps_large_alloc_threshold_mb") {
+        tokenizer.checkToken(++i, ":");
+        const size_t threshold_mb = tokenizer.toSizeT(++i);
+        // Allocations of kXLargeHeap / 2 or more already get their own OVERSIZE heap.
+        TORCH_CHECK_VALUE(MB(threshold_mb) <= kXLargeHeap / 2,
+                          "mps_large_alloc_threshold_mb must be at most ",
+                          kXLargeHeap / 2 / MB(1),
+                          ", got ",
+                          threshold_mb);
+        m_large_alloc_threshold_bytes.store(MB(threshold_mb));
+      } else {
+        // PYTORCH_ALLOC_CONF is shared by every backend, so only reject unknown
+        // keys in our own namespace; e.g. CUDA's `backend` must not throw here.
+        TORCH_CHECK(key.compare(0, 4, "mps_") != 0,
+                    "Unrecognized key '",
+                    key,
+                    "' in MPS allocator config. Known MPS keys: mps_large_alloc_threshold_mb.");
+        i = tokenizer.skipKey(i);
+      }
+      if (i + 1 < tokenizer.size()) {
+        tokenizer.checkToken(++i, ",");
+      }
+    }
+  }
+
+ private:
+  MPSAllocatorConfig() = default;
+  std::atomic<size_t> m_large_alloc_threshold_bytes{0};
+};
+
+REGISTER_ALLOCATOR_CONFIG_PARSE_HOOK(MPSAllocatorConfig)
 
 void MPSHeapAllocatorImpl::init_allocator() {
   TORCH_CHECK(m_device.hasUnifiedMemory, "MPS backend is only supported on devices with unified memory");
@@ -100,8 +165,10 @@ size_t MPSHeapAllocatorImpl::get_allocation_size(size_t size, uint32_t usage) co
   // Keep the request in its original heap-size class (see getHeapTier): never let
   // rounding cross into a larger class, which would reserve a much larger backing
   // heap, nor push it past Metal's per-buffer limit.
+  const size_t oversize_threshold_bytes = MPSAllocatorConfig::instance().large_alloc_threshold_bytes();
   if (bucketed >= m_max_buffer_size ||
-      getHeapTier(bucketed, /*has_memory_pressure=*/false) != getHeapTier(aligned, /*has_memory_pressure=*/false)) {
+      getHeapTier(bucketed, /*has_memory_pressure=*/false, oversize_threshold_bytes) !=
+          getHeapTier(aligned, /*has_memory_pressure=*/false, oversize_threshold_bytes)) {
     return aligned;
   }
   return bucketed;
@@ -143,10 +210,16 @@ bool MPSHeapAllocatorImpl::get_free_buffer(AllocParams& params) {
 
   // A cached buffer is handed back as it is only to the stream that allocated
   // it, and only when cutting it down would not leave a reusable remainder.
+  // In-flight reuse is safe for stream-ordered GPU work, but not for a pinned
+  // allocation that the CPU can access immediately.
   auto stream_it = pool.available_buffers_by_stream.find(getCurrentMPSStream());
   if (stream_it != pool.available_buffers_by_stream.end()) {
     auto it = stream_it->second.lower_bound(&params.search_key);
-    if (it != stream_it->second.end() && (*it)->buffer && (*it)->size - alloc_size < pool.min_split) {
+    while (it != stream_it->second.end() && (*it)->heap->dedicated != params.dedicated) {
+      ++it;
+    }
+    if (it != stream_it->second.end() && (*it)->buffer && (*it)->size - alloc_size < pool.min_split &&
+        (params.allow_in_flight_reuse || (*it)->retainCount() == 1)) {
       params.buffer_block = split_free_block(params, *it);
     }
   }
@@ -155,6 +228,9 @@ bool MPSHeapAllocatorImpl::get_free_buffer(AllocParams& params) {
   // which is also what makes it safe to hand over to a different stream.
   if (!params.buffer_block) {
     auto it = pool.available_buffers.lower_bound(&params.search_key);
+    while (it != pool.available_buffers.end() && (*it)->heap->dedicated != params.dedicated) {
+      ++it;
+    }
     if (it != pool.available_buffers.end() && (!(*it)->buffer || (*it)->retainCount() <= 1)) {
       params.buffer_block = split_free_block(params, *it);
     }
@@ -288,7 +364,7 @@ bool MPSHeapAllocatorImpl::coalesce_free_blocks(AllocParams& params) {
   const size_t alloc_size = params.size();
 
   for (HeapBlock* heap : pool.heaps) {
-    if (heap->max_free_run < alloc_size) {
+    if (heap->max_free_run < alloc_size || heap->dedicated != params.dedicated) {
       continue;
     }
     // walk the heap in offset order, tracking the run of free blocks and the
@@ -409,15 +485,18 @@ size_t MPSHeapAllocatorImpl::release_free_heaps(BufferPool& pool, size_t target_
   return released_size;
 }
 
-BufferBlock* MPSHeapAllocatorImpl::alloc_buffer_block(size_t size, uint32_t usage) {
+BufferBlock* MPSHeapAllocatorImpl::alloc_buffer_block(size_t size, uint32_t usage, bool allow_in_flight_reuse) {
   TORCH_CHECK(size < m_max_buffer_size, "Invalid buffer size: ", format_size(size));
 
   size_t alloc_size = get_allocation_size(size, usage);
   auto& pool = get_pool(size, alloc_size, usage);
-  AllocParams params(alloc_size, size, &pool);
+  AllocParams params(alloc_size, size, &pool, allow_in_flight_reuse);
   // we care about memory pressure if only we're allocating large buffers when the
   // low watermark limit has been reached
   params.has_memory_pressure = !(pool.usage & UsageFlags::SMALL) && getLowWatermarkValue() <= 0;
+  params.oversize_threshold_bytes = MPSAllocatorConfig::instance().large_alloc_threshold_bytes();
+  params.dedicated = params.oversize_threshold_bytes > 0 && alloc_size > kMaxSmallAlloc &&
+      alloc_size >= params.oversize_threshold_bytes;
 
   // first, try to get a block from the existing pool.
   bool block_found = get_free_buffer(params);
@@ -482,7 +561,7 @@ BufferBlock* MPSHeapAllocatorImpl::alloc_buffer_block(size_t size, uint32_t usag
   buffer_block->in_use = true;
   buffer_block->use_count++;
   m_current_allocated_memory.increase(buffer_block->size);
-
+  m_active_bytes.increase(buffer_block->size);
   return buffer_block;
 }
 
@@ -490,8 +569,7 @@ bool MPSHeapAllocatorImpl::insert_available_buffer(BufferPool& pool, BufferBlock
   bool inserted = pool.available_buffers.insert(buffer_block).second;
   auto it = pool.available_buffers_by_stream.find(buffer_block->stream);
   if (it == pool.available_buffers_by_stream.end()) {
-    it = pool.available_buffers_by_stream
-             .emplace(buffer_block->stream, std::set<BufferBlock*, BufferComparison>(BufferBlock::Comparator))
+    it = pool.available_buffers_by_stream.emplace(buffer_block->stream, std::set<BufferBlock*, BufferComparison>())
              .first;
   }
   it->second.insert(buffer_block);
@@ -516,10 +594,13 @@ void MPSHeapAllocatorImpl::free_buffer(BufferBlock* buffer_block) {
   buffer_block->shape.clear(); // reset shape
   TORCH_INTERNAL_ASSERT_DEBUG_ONLY(m_current_allocated_memory.current >= static_cast<int64_t>(buffer_block->size));
   m_current_allocated_memory.decrease(buffer_block->size);
+  m_active_bytes.decrease(buffer_block->size);
   if (buffer_block->event) {
     // returns the MPSEvent back to MPSEventPool
-    buffer_block->event.reset(nullptr);
+    buffer_block->event.reset();
   }
+  // Releases every consumer stream's MPSEvent back to MPSEventPool
+  buffer_block->stream_uses.clear();
   buffer_block->in_use = false;
   HeapBlock* heap = buffer_block->heap;
   heap->free_bytes += buffer_block->size;
@@ -547,10 +628,7 @@ bool MPSHeapAllocatorImpl::release_cached_buffers() {
   // before releasing the buffers make sure the command buffer has finished.
   // we need to release the lock temporarily as synchronizing may cause deadlock with completion handlers.
   m_mutex.unlock();
-  auto stream = getDefaultMPSStream();
-  dispatch_sync_with_rethrow(stream->queue(), ^() {
-    stream->synchronize(SyncType::COMMIT_AND_WAIT);
-  });
+  synchronizeAllMPSStreams(SyncType::COMMIT_AND_WAIT);
   m_mutex.lock();
   // Give back every heap no allocation is left in
   for (const auto& poolIt : m_pools) {
@@ -583,7 +661,15 @@ id<MTLBuffer> MPSHeapAllocatorImpl::malloc(size_t size, uint32_t usage) {
   // Return any buffers parked in-flight by free() whose GPU work has since
   // completed back to their pools before serving this allocation.
   freeInactiveBuffers();
-  BufferBlock* buffer_block = alloc_buffer_block(size, usage);
+  BufferBlock* buffer_block = alloc_buffer_block(size, usage, /*allow_in_flight_reuse=*/true);
+  return buffer_block ? buffer_block->buffer : nullptr;
+}
+
+id<MTLBuffer> MPSHeapAllocatorImpl::malloc_host(size_t size, uint32_t usage) {
+  std::lock_guard<std::recursive_mutex> lock(m_mutex);
+
+  freeInactiveBuffers();
+  BufferBlock* buffer_block = alloc_buffer_block(size, usage, /*allow_in_flight_reuse=*/false);
   return buffer_block ? buffer_block->buffer : nullptr;
 }
 
@@ -600,7 +686,7 @@ id<MTLBuffer> MPSHeapAllocatorImpl::allocScalarBufferWithValue(void* value, size
   {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
 
-    buffer_block = alloc_buffer_block(size, UsageFlags::SCALAR);
+    buffer_block = alloc_buffer_block(size, UsageFlags::SCALAR, /*allow_in_flight_reuse=*/true);
     if (!buffer_block) {
       return nullptr;
     }
@@ -673,7 +759,7 @@ bool MPSHeapAllocatorImpl::recordEvents(c10::ArrayRef<const void*> buffers) {
     // return if buffer was not allocated on MPSAllocator or isn't a Shared buffer
     if (buffer_block && (buffer_block->heap->pool->usage & UsageFlags::SHARED)) {
       if (!buffer_block->event) {
-        buffer_block->event = m_event_pool->acquireEvent(false, nullptr);
+        buffer_block->event = m_event_pool->acquireEvent(false, buffer_block->stream);
         TORCH_INTERNAL_ASSERT_DEBUG_ONLY(buffer_block->event);
       }
       buffer_block->event->record(/*needsLock*/ false);
@@ -683,36 +769,64 @@ bool MPSHeapAllocatorImpl::recordEvents(c10::ArrayRef<const void*> buffers) {
   return recordedEvent;
 }
 
-bool MPSHeapAllocatorImpl::waitForEvents(c10::ArrayRef<const void*> buffers) {
-  std::vector<BufferBlock*> buffer_blocks;
+bool MPSHeapAllocatorImpl::recordStream(const void* ptr, MPSStream* stream) {
+  MPSEventPtr event;
   {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
-    for (const auto& buffer : buffers) {
-      BufferBlock* buffer_block = get_allocated_buffer_block(buffer);
-      // wait on event if "shared" buffer was allocated on MPSAllocator and
-      // or actually needs waiting (based on retainCount)
-      if (buffer_block && (buffer_block->heap->pool->usage & UsageFlags::SHARED) && buffer_block->retainCount() > 1 &&
-          buffer_block->event) {
-        buffer_blocks.push_back(buffer_block);
-      }
+    BufferBlock* buffer_block = get_allocated_buffer_block(ptr);
+    if (!buffer_block || !(buffer_block->heap->pool->usage & UsageFlags::SHARED) || stream == buffer_block->stream) {
+      // Usage by the allocation stream is sequential, so it can be skipped.
+      return false;
     }
+    // Each consumer stream gets its own event so that recording a new stream
+    // never discards tracking for an earlier stream that is not complete yet,
+    // since we don't know what order the streams will complete in.
+    auto it = buffer_block->stream_uses.find(stream);
+    if (it == buffer_block->stream_uses.end()) {
+      it = buffer_block->stream_uses.emplace(stream, m_event_pool->acquireEvent(false, stream)).first;
+      TORCH_INTERNAL_ASSERT_DEBUG_ONLY(it->second);
+    }
+    event = it->second;
   }
+  // Record on the event only after releasing the mutex, to avoid any deadlock
+  event->record(/*needsLock*/ true);
+  return true;
+}
+
+bool MPSHeapAllocatorImpl::waitForEvents(c10::ArrayRef<const void*> buffers) {
   bool waitedForEvent = false;
 
-  for (const auto& buffer_block : buffer_blocks) {
-    // check for retain count again as the previous wait might have released the buffer
-    if (buffer_block->retainCount() > 1) {
-      bool waitedOnCPU = buffer_block->event->synchronize();
+  for (const auto& buffer : buffers) {
+    std::vector<MPSEventPtr> events;
+    {
+      std::lock_guard<std::recursive_mutex> lock(m_mutex);
+      BufferBlock* buffer_block = get_allocated_buffer_block(buffer);
+      // wait on events if "shared" buffer was allocated on MPSAllocator and
+      // or actually needs waiting (based on retainCount)
+      if (buffer_block && (buffer_block->heap->pool->usage & UsageFlags::SHARED) && buffer_block->retainCount() > 1) {
+        auto& event = buffer_block->event;
+        auto& stream_uses = buffer_block->stream_uses;
+        size_t num_events = stream_uses.size() + (event ? 1 : 0);
+        events.reserve(num_events);
+        if (event) {
+          events.push_back(event);
+        }
+        for (auto& stream_use : stream_uses) {
+          events.push_back(stream_use.second);
+        }
+      }
+    }
+    if (!events.empty()) {
+      bool waitedOnCPU = false;
+      // Every consumer stream that was recorded on this buffer must finish.
+      for (MPSEventPtr event : events) {
+        waitedOnCPU |= event->synchronize();
+      }
       if (waitedOnCPU) {
         // after waiting, it's a good time to free some pending inactive buffers
         freeInactiveBuffers();
-        waitedForEvent |= buffer_block->retainCount() <= 1;
-      } else {
-        // even if one of the buffers weren't recorded beforehand, we return
-        // without continuing with other buffers since retainCount > 1
-        waitedForEvent = false;
-        break;
       }
+      waitedForEvent |= waitedOnCPU;
     }
   }
   return waitedForEvent;
@@ -781,13 +895,14 @@ void MPSHeapAllocatorImpl::free(void* ptr) {
     BufferPool& pool = *buffer_block->heap->pool;
     if (!(pool.usage & UsageFlags::SCALAR)) {
       // A buffer marked by recordEvents (used by the GPU in a context where a
-      // subsequent CPU reuse could race it, e.g. a pinned-memory copy) and still
+      // subsequent CPU reuse could race it, e.g. a pinned-memory copy) or by
+      // recordStream (used by one or more separate consumer streams) and still
       // referenced by an in-flight command buffer must not be recycled yet:
       // handing it to a new allocation could let the CPU overwrite it before the
       // GPU is done. Park it in limbo; freeInactiveBuffers() reclaims it once its
       // command buffer completes. Unmarked buffers are only GPU-accessed, so
       // serial-stream ordering already makes immediate reuse safe.
-      if (buffer_block->event && buffer_block->retainCount() > 1) {
+      if ((buffer_block->event || !buffer_block->stream_uses.empty()) && buffer_block->retainCount() > 1) {
         pool.buffers_pending_free.insert(buffer_block);
       } else {
         free_buffer(buffer_block);
@@ -797,7 +912,7 @@ void MPSHeapAllocatorImpl::free(void* ptr) {
   }
   // we sync the scalar pool manually with completion handler at the time buffer is
   // freed when the MPSScalar instance goes our of scope
-  m_stream->addCompletedHandler(^(id<MTLCommandBuffer>) {
+  buffer_block->stream->addCompletedHandler(^(id<MTLCommandBuffer>) {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     free_buffer(buffer_block);
   });
@@ -844,6 +959,7 @@ c10::CachingDeviceAllocator::DeviceStats MPSHeapAllocatorImpl::getDeviceStats() 
   constexpr auto kAggregate = static_cast<size_t>(c10::CachingAllocator::StatType::AGGREGATE);
   stats.allocated_bytes[kAggregate] = m_current_allocated_memory;
   stats.reserved_bytes[kAggregate] = m_total_allocated_memory;
+  stats.active_bytes[kAggregate] = m_active_bytes;
   return stats;
 }
 
@@ -851,12 +967,14 @@ void MPSHeapAllocatorImpl::resetAccumulatedStats() {
   std::lock_guard<std::recursive_mutex> lock(m_mutex);
   m_current_allocated_memory.reset_accumulated();
   m_total_allocated_memory.reset_accumulated();
+  m_active_bytes.reset_accumulated();
 }
 
 void MPSHeapAllocatorImpl::resetPeakStats() {
   std::lock_guard<std::recursive_mutex> lock(m_mutex);
   m_current_allocated_memory.reset_peak();
   m_total_allocated_memory.reset_peak();
+  m_active_bytes.reset_peak();
 }
 
 inline std::string MPSHeapAllocatorImpl::format_size(uint64_t size) const {
@@ -892,6 +1010,10 @@ struct TORCH_API MPSAllocator final : public IMPSAllocator {
     __block id<MTLBuffer> buf = nbytes > 0 ? _getAllocImpl().malloc(nbytes, m_usage) : nullptr;
     return {buf, buf, &Delete, at::Device(at::DeviceType::MPS, 0)};
   }
+  DataPtr allocateForHost(const size_t nbytes) {
+    __block id<MTLBuffer> buf = nbytes > 0 ? _getAllocImpl().malloc_host(nbytes, m_usage) : nullptr;
+    return {buf, buf, &Delete, at::Device(at::DeviceType::MPS, 0)};
+  }
 
   // implementation of IMPSAllocator interface
   DataPtr allocScalarBufferWithValue(void* value, size_t size) const override {
@@ -914,9 +1036,9 @@ struct TORCH_API MPSAllocator final : public IMPSAllocator {
   void emptyCache(c10::MempoolId_t mempool_id [[maybe_unused]] = {0, 0}) override {
     _getAllocImpl().emptyCache();
   }
-  void recordStream(const DataPtr& ptr [[maybe_unused]], c10::Stream stream [[maybe_unused]]) override {
-    // MPS executes on a single serial stream, so there is no cross-stream
-    // dependency to track for buffer reuse.
+  void recordStream(const DataPtr& ptr, c10::Stream stream) override {
+    MPSStream* mps_stream = getStreamByID(stream.id());
+    _getAllocImpl().recordStream(ptr.get(), mps_stream);
   }
   c10::CachingDeviceAllocator::DeviceStats getDeviceStats(c10::DeviceIndex device [[maybe_unused]]) override {
     return _getAllocImpl().getDeviceStats();
@@ -1028,9 +1150,10 @@ class MPSPinnedAllocator final : public c10::Allocator {
       return {nullptr, nullptr, &deleter, c10::Device(c10::DeviceType::CPU)};
     }
     auto& shared = _getSharedAllocator();
-    c10::DataPtr mps_dp = shared.allocate(nbytes);
-    // shared.allocate() returns a DataPtr whose data pointer is the id<MTLBuffer>
-    // itself; capture it before mps_dp is moved into the backing storage.
+    c10::DataPtr mps_dp = shared.allocateForHost(nbytes);
+    // allocateForHost() returns a DataPtr whose data pointer is the
+    // id<MTLBuffer> itself; capture it before mps_dp is moved into the backing
+    // storage.
     void* mtl_buffer = mps_dp.get();
     auto host_ptr_pair = shared.getSharedBufferPtr(mtl_buffer);
     TORCH_INTERNAL_ASSERT(host_ptr_pair.first, "MPS pinned allocator: failed to map shared buffer");
