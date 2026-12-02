@@ -17,7 +17,7 @@ from transport_test_utils import TransportTestMixin
 
 import torch
 import torch.distributed as dist
-from torch.distributed._transport import new_transport, wait_all
+from torch.distributed._transport import new_transport, Storage, wait_all
 from torch.distributed._transport.nixl import _transport as _nixl
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -322,6 +322,16 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
             first.write_stream(memory.to_view(), remote, stream=MagicMock())
             first.read_stream(memory.to_mutable_view(), remote, stream=MagicMock())
         self.assertEqual(cuda_stream.return_value.enqueue.call_count, 2)
+        with (
+            patch.object(
+                first, "_cuda_stream_remote_buffers", return_value=[remote.slice(32)]
+            ),
+            self.assertRaisesRegex(RuntimeError, "CUDA stream"),
+        ):
+            first.unregister_storage(storage)
+        self.assertIsInstance(storage, Storage)
+        self.assertNotIsInstance(memory, Storage)
+        self.assertEqual(storage.memory_type, "FILE")
 
         transfer = _Transfer("WRITE", None, None, "first")
         with (
