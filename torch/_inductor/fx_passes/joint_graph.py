@@ -904,7 +904,6 @@ def joint_graph_passes(
         stable_topological_sort(graph.graph)
         graph.graph.lint()
         graph.recompile()
-
     return graph
 
 
