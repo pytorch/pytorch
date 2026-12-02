@@ -290,20 +290,3 @@ def cuda_bn_backward_fused(
         else:
             grad_input = L.mul(L.to_dtype(grad, dtype), grad_scale)
     return L.to_dtype(grad_input, x.get_dtype()), grad_weight, grad_bias
-
-
-def cuda_bn_backward_eval_input(grad, x, weight, running_var, save_invstd, eps):
-    size = x.get_size()
-    dtype = torch.float64 if x.get_dtype() == torch.float64 else torch.float32
-    shape = [1, size[1], *([1] * (len(size) - 2))]
-    if save_invstd is not None and math.prod(save_invstd.get_size()) != 0:
-        invstd = L.to_dtype(save_invstd, dtype)
-    else:
-        variance = L.to_dtype(running_var, dtype)
-        epsilon = L.full([], eps, dtype=dtype, device=x.get_device())
-        invstd = L.rsqrt(L.add(variance, epsilon))
-    result = L.to_dtype(grad, dtype)
-    if weight is not None:
-        result = L.mul(result, L.view(L.to_dtype(weight, dtype), shape))
-    result = L.mul(result, L.view(invstd, shape))
-    return L.to_dtype(result, x.get_dtype()), None, None
