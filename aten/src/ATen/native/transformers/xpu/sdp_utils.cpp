@@ -206,16 +206,6 @@ bool can_use_flash_attention(sdp_params const& params, bool debug) {
     // dense kernel per constituent, forward-only: it supports neither
     // dropout, grad-requiring nested inputs, nor causal masking over ragged
     // sequence lengths.
-    constexpr auto nested_constraints =
-        std::array<bool (*)(sdp_params const&, bool), 3>{
-            check_requires_grad_and_nested,
-            check_batch_size_nested,
-            check_for_seq_len_0_nested_tensor};
-    for (auto& constraint : nested_constraints) {
-      if (!constraint(params, debug)) {
-        return false;
-      }
-    }
     if (params.is_causal) {
       if (debug) {
         TORCH_WARN(
@@ -229,6 +219,16 @@ bool can_use_flash_attention(sdp_params const& params, bool debug) {
             "Flash attention XPU nested fallback does not support dropout.");
       }
       return false;
+    }
+    constexpr auto nested_constraints =
+        std::to_array<bool (*)(sdp_params const&, bool)>({
+            check_requires_grad_and_nested,
+            check_batch_size_nested,
+            check_for_seq_len_0_nested_tensor});
+    for (auto& constraint : nested_constraints) {
+      if (!constraint(params, debug)) {
+        return false;
+      }
     }
     return true;
   }
