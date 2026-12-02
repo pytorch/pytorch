@@ -818,6 +818,38 @@ void set_operands(MppGemmParams& p,
   p.c_aligned = (((p.M > 1 ? p.ldc : 0) | p.c_plane | out.storage_offset()) % (16 / out.element_size())) == 0;
 }
 
+void encode_mpp_gemm_small_k(const Tensor& A,
+                             const Tensor& B,
+                             const Tensor& out,
+                             const Tensor& bias,
+                             float alpha,
+                             float beta,
+                             const GemmOperand& a,
+                             const GemmOperand& b,
+                             bool sum) {
+  const int64_t batch = A.dim() == 3 ? A.size(0) : 1;
+  MppGemmParams p{};
+  set_operands(p, A, B, out, bias, alpha, beta, a, b, sum);
+  p.splits = sum ? batch : 1;
+  const auto name = fmt::format("mpp_gemm_small_k_{}_{}{}", scalarToMetalTypeString(out), int(a.trans), int(b.trans));
+  const auto pso = lib.getPipelineStateForFunc(name);
+  const int64_t strip = kMppGemmRowStoreBytes / out.element_size();
+  auto stream = getCurrentMPSStream();
+  dispatch_sync_with_rethrow(stream->queue(), ^() {
+    @autoreleasepool {
+      getMPSProfiler().beginProfileKernel(pso, name, {A, B}, stream);
+      auto enc = stream->commandEncoder();
+      [enc setComputePipelineState:pso];
+      mtl_setArgs(enc, A, B, out, p, bias);
+      [enc dispatchThreadgroups:element_threadgroups(at::ceil_div(int64_t{p.N}, strip),
+                                                     at::ceil_div(int64_t{p.M}, int64_t{kMppGemmSmallKRows}),
+                                                     sum ? 1 : batch)
+          threadsPerThreadgroup:element_threadgroup()];
+      getMPSProfiler().endProfileKernel(pso, stream);
+    }
+  });
+}
+
 void encode_mpp_gemm(const Tensor& A,
                      const Tensor& B,
                      const Tensor& out,
@@ -939,7 +971,12 @@ bool try_mpp_gemm(const Tensor& A,
   const bool batched = A.dim() == 3, sum = batched && out.dim() == 2;
   const bool add = bias.defined() && beta.toDouble() != 0;
   const int64_t M = out.size(-2), N = out.size(-1), K = A.size(-1), batch = batched ? A.size(0) : 1;
-  if (sum && batch > 1 && K < 2 * N) {
+  static const bool tensor_units = at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_10_PLUS);
+  const int64_t tile_store_bytes =
+      tensor_units && M > kMppGemmSmallKRows ? kMppGemmRunStoreBytes : kMppGemmRowStoreBytes;
+  const int64_t strip = kMppGemmRowStoreBytes / out.element_size();
+  const bool small_k = (sum ? batch : 1) * K * strip <= tile_store_bytes;
+  if (sum && batch > 1 && !small_k && K < 2 * N) {
     return try_mpp_gemm(A.transpose(0, 1).reshape({M, -1}), B.reshape({-1, N}), out, bias, alpha, beta);
   }
   const auto bias_ = add ? bias.expand_as(out) : out; // out stands in for a bias that is not read
@@ -960,7 +997,7 @@ bool try_mpp_gemm(const Tensor& A,
         copy_a ? A.clone(MemoryFormat::Contiguous) : A, b ? B : B.contiguous(), out, with_bias(bias_), alpha, beta);
   }
   static const bool repacks = !at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_9_PLUS);
-  if (repacks && M >= kRepackMinSide && N >= kRepackMinSide) {
+  if (repacks && !small_k && M >= kRepackMinSide && N >= kRepackMinSide) {
     const bool repack_a = a->trans && !rows_aligned(A, *a), repack_b = !b->trans && !rows_aligned(B, *b);
     if (repack_a || repack_b) {
       return try_mpp_gemm(
@@ -986,6 +1023,10 @@ bool try_mpp_gemm(const Tensor& A,
                    alpha,
                    beta);
     }
+    return true;
+  }
+  if (small_k) {
+    encode_mpp_gemm_small_k(A, B, out, bias_, alpha.toFloat(), add ? beta.toFloat() : 0.0f, *a, *b, sum);
     return true;
   }
   encode_mpp_gemm(A, B, out, bias_, alpha.toFloat(), add ? beta.toFloat() : 0.0f, *a, *b, sum);
