@@ -12,12 +12,13 @@ import traceback
 import types
 import unittest
 import warnings
-from concurrent.futures import Future
+from concurrent.futures import Future, TimeoutError as FuturesTimeoutError
 from unittest.mock import Mock, patch
 
 import torch
 from torch._inductor import config
 from torch._inductor.async_compile import AsyncCompile, shutdown_compile_workers
+from torch._inductor.codecache import LambdaFuture
 from torch._inductor.compile_worker.subproc_pool import SubprocException
 from torch._inductor.runtime.hints import HeuristicType
 from torch._inductor.runtime.triton_compat import Config
@@ -375,6 +376,33 @@ def test_flydsl_loader_main(value, stream):
 
     @requires_gpu()
     @requires_triton()
+    @parametrize("method", ("subprocess", "fork"))
+    def test_pool_compile_on_one_rank_without_triton_cache_dir(self, method):
+        # compile_on_one_rank kernels carry no device index, and a worker forked after
+        # CUDA initialization cannot look up the current device to pick a cache dir.
+        def fn(x, y):
+            return x + y
+
+        x = torch.rand(10, device=GPU_TYPE)
+        y = torch.rand(10, device=GPU_TYPE)
+
+        with (
+            config.patch(worker_start_method=method, compile_threads=2),
+            torch.compiler.config.patch(compile_on_one_rank=True),
+            patch.dict(os.environ),
+        ):
+            os.environ.pop("TRITON_CACHE_DIR", None)
+            shutdown_compile_workers()
+            try:
+                AsyncCompile.wait_pool_ready()
+                self.assertTrue(AsyncCompile.use_process_pool())
+                self.assertFalse(AsyncCompile.should_use_thread_workers())
+                self.assertEqual(torch.compile(fn)(x, y), fn(x, y))
+            finally:
+                shutdown_compile_workers()
+
+    @requires_gpu()
+    @requires_triton()
     def test_bad_kernel(self):
         shutdown_compile_workers()
 
@@ -423,6 +451,47 @@ def test_flydsl_loader_main(value, stream):
                 self.assertEqual(kwargs, {"exitpriority": sys.maxsize})
         finally:
             shutdown_compile_workers()
+
+    def test_autotune_lookup_table_with_triton_jit_options(self):
+        triton_src = """\
+def triton_user_kernel(in_ptr0, XBLOCK: tl.constexpr):
+    offset = tl.program_id(0) * XBLOCK
+    tl.store(in_ptr0 + offset, 1.0)
+"""
+        source_code = f"""\
+size_hints={{'x': 32}}
+@triton.jit(noinline=True)
+def triton_user_kernel_helper(value):
+    return value + 1
+
+@triton.jit(noinline=True, do_not_specialize=('in_ptr0',))
+{triton_src}
+@triton.jit(debug=True)
+def triton_user_kernel_post_helper(value):
+    return value + 2
+"""
+        fn_hash = generate_lookup_hash_from_source_code(str({"x": 32}), triton_src)
+        lookup_config = {"XBLOCK": 32, "num_warps": 4, "num_stages": 1}
+        process_pool = Mock()
+
+        with (
+            config.patch(autotune_lookup_table={fn_hash: lookup_config}),
+            patch.object(AsyncCompile, "use_process_pool", return_value=True),
+            patch.object(AsyncCompile, "get_worker_pool", return_value=process_pool),
+            patch(
+                "torch._inductor.async_compile.CompiledTritonKernels.get",
+                return_value=None,
+            ),
+            patch("torch._inductor.async_compile.CompiledTritonKernels.save"),
+            patch("torch._inductor.async_compile._compile_start"),
+            patch("torch._inductor.async_compile._set_triton_libdevice_path"),
+        ):
+            AsyncCompile().triton("triton_user_kernel", source_code)
+
+        extra_config = process_pool.submit.call_args.args[3]
+        self.assertEqual(
+            extra_config["autotune_lookup_table"], {fn_hash: lookup_config}
+        )
 
     @requires_gpu()
     @requires_triton()
@@ -613,6 +682,34 @@ def triton_fused_fake_name(in_ptr0, out_ptr0, xnumel, r0_numel, XBLOCK : tl.cons
         finally:
             release.set()
             pool.shutdown(wait=True)
+
+    def test_lambda_future_timeout_defers_completed_failure_to_result_fn(self):
+        future: Future[None] = Future()
+        future.set_exception(FuturesTimeoutError("worker timed out"))
+        expected = object()
+
+        result = LambdaFuture(lambda: expected, future).result(timeout=1)
+
+        self.assertIs(result, expected)
+
+    def test_triton_worker_receives_static_launch_config(self):
+        from torch._inductor.async_compile import CompiledTritonKernels
+
+        pool = Mock()
+        source = "# test_triton_worker_receives_static_launch_config\n"
+        with (
+            config.patch(static_launch_user_defined_triton_kernels=True),
+            patch.object(AsyncCompile, "use_process_pool", return_value=True),
+            patch.object(AsyncCompile, "get_worker_pool", return_value=pool),
+            patch.object(AsyncCompile, "should_use_thread_workers", return_value=False),
+            patch("torch._inductor.async_compile._set_triton_libdevice_path"),
+        ):
+            try:
+                AsyncCompile().triton("kernel", source)
+            finally:
+                CompiledTritonKernels.remove_future(source)
+        extra_config = pool.submit.call_args.args[3]
+        self.assertIs(extra_config["static_launch_user_defined_triton_kernels"], True)
 
 
 @skipIfNoCuteDSL

@@ -23,12 +23,12 @@ from torch.testing._internal.common_utils import (
     parametrize, serialTest, subtest,
     gradcheck, gradgradcheck,
     skipIfMPS,
-    skipIfTorchDynamo,
+    skipIfTorchDynamo, HardwareClassification,
     IS_WINDOWS)
 from torch.testing._internal.common_device_type import (
-    OpDTypes, onlyCPU, onlyCUDA, onlyNativeDeviceTypes, expectedFailureMeta, expectedFailureXPU, instantiate_device_type_tests, dtypes, dtypesIfCUDA,
+    OpDTypes, expectedFailureMeta, instantiate_device_type_tests, dtypes, dtypesIfCUDA,
     dtypesIfCPU, dtypesIfXPU, onlyAccelerator, largeMPSBufferTest, largeTensorTest, ops,
-    precisionOverride)
+    precisionOverride, skipXPUIf)
 from torch.testing._internal.common_methods_invocations import (
     ReductionOpInfo, ReductionPythonRefInfo, reduction_ops, reference_masked_ops)
 
@@ -100,7 +100,8 @@ def _reduced_shape(shape, empty_dim_as_none=False, dim=None, keepdim=False):
 
     return result
 
-class TestReductions(TestCase):
+class TestReductionsDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
     ###########################################################################
     # ReductionOpInfo unit tests
     ###########################################################################
@@ -428,6 +429,8 @@ class TestReductions(TestCase):
         t = make_tensor((32, 2 ** 16), dtype=dtype, device=device, low=-1, high=1, exclude_zero=True)
         self._test_ref(op, t, dim=1)
 
+    # Serial: the host-memory guard doesn't account for concurrent xdist workers.
+    @serialTest()
     @largeTensorTest("8gb")
     @ops(filter(lambda op: op.ref is not None, reduction_ops),
          allowed_dtypes=[torch.float64])
@@ -484,6 +487,10 @@ class TestReductions(TestCase):
         tensor = torch.tensor([2281.5, 2281.25], device=device)
         self.assertEqual(tensor.var(dim=0), 0.03125)
         self.assertEqual(tensor.var(), 0.03125)
+
+    def test_var_single_sample_nonfinite(self, device):
+        x = torch.tensor([[1.0], [nan], [inf], [-inf]], device=device)
+        self.assertEqual(x.var(1, correction=0), torch.tensor([0.0, nan, nan, nan], device=device))
 
     def test_sum_dim_reduction_uint8_overflow(self, device):
         example = [[-1, 2, 1], [5, 3, 6]]
@@ -550,6 +557,15 @@ class TestReductions(TestCase):
         expected = logsumexp(e.cpu().numpy(), 1)
         self.assertEqual(expected.shape, actual.shape)
         self.assertEqual(expected, actual)
+
+    @parametrize("op", ["cumsum", "cumprod", "logcumsumexp", "cummax", "cummin"])
+    def test_cumulative_ops_size_one_dim_stride(self, device, op):
+        # Regression test for https://github.com/pytorch/pytorch/issues/202600
+        # mT leaves the size-1 dim with stride 1 instead of 5, yet the tensor is still contiguous
+        x = torch.randn(2, 3, 5, 1, device=device).mT
+        out = torch.zeros_like(x), torch.ones_like(x, dtype=torch.long)
+        res = getattr(torch, op)(x, 2, out=out if op.startswith("cumm") else out[0])
+        self.assertEqual(res, getattr(torch, op)(x.cpu(), 2))
 
     @skipIfNoSciPy
     @dtypes(torch.complex64, torch.complex128)
@@ -1011,7 +1027,6 @@ class TestReductions(TestCase):
 
 
     @expectedFailureMeta  # mode only supports CPU and CUDA device type
-    @onlyNativeDeviceTypes
     @skipIfMPS
     def test_mode_wrong_dtype(self, device):
         def test_for_dtypes(x_ty, v_ty, i_ty, message):
@@ -1077,13 +1092,6 @@ class TestReductions(TestCase):
         x = torch.BoolTensor().to(device)
         self.assertTrue(x.all())
         self.assertFalse(x.any())
-
-    def test_all_issue117215(self, device):
-        info = torch.iinfo(torch.uint8)
-        a = torch.randint(info.min, info.max, (73, 11, 3, 17), dtype=torch.uint8)
-        b = torch.all(a, dim=0)
-        c = a.to(torch.bool).all(dim=0)
-        self.assertEqual(torch.ne(b, c).sum(), 0)
 
     @dtypesIfCUDA(torch.half, torch.bfloat16, torch.float, torch.double)
     @dtypesIfXPU(torch.half, torch.bfloat16, torch.float, torch.double)
@@ -1188,7 +1196,6 @@ class TestReductions(TestCase):
     def test_amax(self, device, dtype):
         self._test_minmax_helper(torch.amax, np.amax, device, dtype)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float, torch.double, torch.bfloat16, torch.half)
     @dtypesIfCUDA(torch.half, torch.float, torch.bfloat16)
     @dtypesIfXPU(torch.half, torch.float, torch.bfloat16)
@@ -1203,13 +1210,11 @@ class TestReductions(TestCase):
         self._test_minmax_helper(_amin_wrapper, np.amin, device, dtype)
         self._test_minmax_helper(_amax_wrapper, np.amax, device, dtype)
 
-    @onlyNativeDeviceTypes
     @dtypes(*complex_types())
     def test_invalid_0dim_aminmax(self, device, dtype):
         with self.assertRaisesRegex(TypeError, 'not implemented'):
             torch.aminmax(torch.tensor(1., dtype=dtype, device=device), dim=0)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float32)
     def test_aminmax_out_overlap(self, device, dtype):
         x = torch.randn(3, 4, device=device, dtype=dtype)
@@ -1246,7 +1251,6 @@ class TestReductions(TestCase):
 
     # TODO: bincount isn't a classic reduction -- maybe this test suite is
     #   reductions and summary ops?
-    @skipIfMPS
     def test_bincount(self, device):
         # negative input throws
         with self.assertRaisesRegex(RuntimeError, '1-d non-negative integral'):
@@ -1303,7 +1307,7 @@ class TestReductions(TestCase):
             torch.tensor([0, 1, 1, 1, 4], device=device),
             torch.tensor([1, 2, 3, 4, 5], dtype=torch.int8, device=device))
         self.assertEqual(
-            torch.tensor([1, 9, 0, 0, 5], device=device, dtype=torch.float64), byte_counts)
+            torch.tensor([1, 9, 0, 0, 5], device=device, dtype=highest_precision_float(device)), byte_counts)
         # test non-contiguous inputs and weights
         inputs = torch.tensor([[0, 0], [3, 1], [2, 1], [1, 1], [3, 4]], device=device)
         weights = torch.tensor([[.1, 1], [.2, 2], [.3, 3], [.4, 4], [.5, 5]], device=device)
@@ -1404,7 +1408,9 @@ class TestReductions(TestCase):
     def test_sum_all(self, device, dtype) -> None:
         def check_sum_all(tensor: torch.Tensor) -> None:
             pylist = tensor.reshape(-1).tolist()
-            self.assertEqual(tensor.sum(), sum(pylist))
+            # Dynamo would trace the reference sum over each of up to 200000
+            # Python floats, which takes ~17 min under dynamo_wrapped.
+            self.assertEqual(tensor.sum(), torch._dynamo.disable(sum)(pylist))
 
         if dtype != torch.bool:
             check_sum_all(torch.tensor([1, 2, 3, 4, 5], dtype=dtype, device=device))
@@ -1686,8 +1692,8 @@ class TestReductions(TestCase):
             test_dtype_bfloat16(False, True)
             test_dtype_bfloat16(True, True)
 
-    @onlyCUDA
-    @largeTensorTest("10GB", "cuda")
+    @onlyAccelerator
+    @largeTensorTest("10GB")
     @serialTest()
     def test_bucketization_int32_overflow(self, device):
         # More than INT_MAX elements; the launch configuration must not
@@ -1795,7 +1801,6 @@ class TestReductions(TestCase):
                                                  atol=atol, rtol=rtol, exact_dtype=exact_dtype,
                                                  with_keepdim=with_keepdim, with_extremal=with_extremal)
 
-    @onlyNativeDeviceTypes
     @dtypes(*set(all_types_and(torch.half)) - {torch.uint8})
     @skipIfMPS
     def test_sum_vs_numpy(self, device, dtype):
@@ -1803,7 +1808,6 @@ class TestReductions(TestCase):
         self._test_sum_reduction_vs_numpy(torch.sum, np.sum, device, dtype, with_extremal=True)
         self._test_sum_reduction_vs_numpy(torch.sum, np.sum, device, dtype, with_keepdim=True)
 
-    @onlyNativeDeviceTypes
     @dtypes(*set(all_types_and(torch.half)) - {torch.uint8})
     @skipIfMPS
     def test_nansum_vs_numpy(self, device, dtype):
@@ -1853,6 +1857,7 @@ class TestReductions(TestCase):
 
     @dtypes(torch.int32, torch.int64)
     @skipIfMPS
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5092")
     def test_nansum_int_out_dtype_matches_inductor(self, device, dtype):
         # Eager/inductor parity for #183318.
         out_dtype = dtype
@@ -1870,8 +1875,6 @@ class TestReductions(TestCase):
         self.assertEqual(eager, compiled)
 
     @dtypes(*all_types_and(torch.half))
-    @dtypesIfXPU(torch.half, torch.int8, torch.uint8, torch.float32)
-    # Acc issue for other types on xpu, see https://github.com/intel/torch-xpu-ops/issues/2295
     @skipIfMPS
     def test_argminmax_multiple(self, device, dtype):
         # Case: All Ones
@@ -2070,7 +2073,6 @@ class TestReductions(TestCase):
                 _test_all_any_with_dim_keepdim(x, dim, keepdim=False)
 
     # TODO: part of this test covers torch.norm, with should be covered by test_linalg
-    @onlyNativeDeviceTypes
     @skipIfMPS
     def test_repeated_dim(self, device):
         ops = [torch.mean, torch.sum, torch.nansum, torch.std, torch.logsumexp, torch.std, torch.var,
@@ -2161,7 +2163,6 @@ class TestReductions(TestCase):
                 torch.sum(x, dim=[0], dtype=torch.float32, out=y)
 
     # Assert for illegal dtype would not be raised on XLA
-    @onlyNativeDeviceTypes
     @skipIfMPS
     def test_minmax_illegal_dtype(self, device):
         x = torch.randn(5, 5, dtype=torch.float32, device=device)
@@ -2522,7 +2523,6 @@ class TestReductions(TestCase):
 
     @onlyAccelerator
     @skipIfMPS
-    # Driver issue of XPU, see https://github.com/intel/torch-xpu-ops/issues/2295
     @dtypes(torch.half, torch.float, torch.double, torch.bfloat16)
     def test_reduction_vectorize_along_output(self, device, dtype):
         def run_test(input_):
@@ -2561,41 +2561,69 @@ class TestReductions(TestCase):
     @serialTest()
     @largeMPSBufferTest("5GB")
     @largeTensorTest("5GB")
+    @parametrize("n", [subtest((1 << 32) + 4096, name="above_uint32"), subtest((1 << 32) - 4096, name="above_int32")])
     @parametrize("fn,expected", [
-        subtest((lambda x: x.max(), 1), name="max"),
-        subtest((lambda x: x.argmax(), (1 << 32) + 4095), name="argmax"),
-        subtest((lambda x: x.min(), 0), name="min"),
-        subtest((lambda x: x.argmin(), 0), name="argmin"),
-        # sum promotes int8 to int64, materializing a 32GB cast of the input on CUDA
-        subtest((lambda x: x.sum(), 1), name="sum", decorators=[largeTensorTest("36GB", device="cuda")]),
-        subtest((lambda x: x.any(), True), name="any"),
-        subtest((lambda x: x.all(), False), name="all"),
-        subtest((lambda x: x.view(-1, 4096).max(0).indices[4095], 1 << 20), name="max_dim"),
+        subtest((lambda x: x.max(), lambda n: 1), name="max"),
+        subtest((lambda x: x.argmax(), lambda n: n - 1), name="argmax"),
+        subtest((lambda x: x.min(), lambda n: 0), name="min"),
+        subtest((lambda x: x.argmin(), lambda n: 0), name="argmin"),
+        # sum promotes int8 to int64, materializing a 32GB cast of the input on CUDA and XPU.
+        subtest((lambda x: x.sum(), lambda n: 1), name="sum", decorators=[largeTensorTest("36GB", device="cuda"), largeTensorTest("36GB", device="xpu")]),
+        subtest((lambda x: x.any(), lambda n: True), name="any"),
+        subtest((lambda x: x.all(), lambda n: False), name="all"),
+        subtest((lambda x: x.view(-1, 4096).max(0).indices[4095], lambda n: n // 4096 - 1), name="max_dim"),
     ])
-    def test_reductions_above_uint32(self, device, fn, expected):
-        x = torch.zeros((1 << 32) + 4096, device=device, dtype=torch.int8)
+    def test_large_reductions(self, device, n, fn, expected):
+        x = torch.zeros(n, device=device, dtype=torch.int8)
         x[-1] = 1
-        # MPS reduction kernels index in 32 bits and should raise
-        if self.device_type == "mps":
-            self.assertRaisesRegex(NotImplementedError, "64-bit indexing", fn, x)
-        else:
-            self.assertEqual(fn(x), expected)
+        self.assertEqual(fn(x), expected(n))
 
-    def test_argminmax_axis_with_dim_one(self, device):
-        # See: https://github.com/pytorch/pytorch/issues/38922
-        n = 32768
-        x = torch.zeros(1, n)
-        self.assertEqual(x.argmax(dim=0), torch.zeros(n, dtype=torch.int64))
-        self.assertEqual(x.argmin(dim=0), torch.zeros(n, dtype=torch.int64))
+    @onlyAccelerator
+    @serialTest()
+    @largeMPSBufferTest("7GB")
+    @largeTensorTest("7GB")
+    def test_large_reductions_of_views(self, device):
+        # Expanded and strided views whose sizes or strides need 64-bit indexing over small storages
+        base = torch.arange(1 << 17, device=device).view(2, 1 << 16, 1)
+        self.assertEqual(base.expand(-1, -1, 1 << 16).sum((0, 2)), (base[0, :, 0] + base[1, :, 0]) * (1 << 16))
+        r = torch.tensor([[7], [3]], dtype=torch.int8, device=device).expand(2, 1 << 31).amax(0)
+        self.assertEqual((r.amin().item(), r.amax().item()), (7, 7))
+        del r
+        self.assertEqual(tuple(torch.zeros(1, dtype=torch.bool, device=device).expand((1 << 32) + 4096).max(0)), (False, 0))
+        out = torch.zeros((1 << 32) + 4096, dtype=torch.int8, device=device)[:: 1 << 20]
+        torch.amax(torch.full((2, out.numel()), 9, dtype=torch.int8, device=device), 0, out=out)
+        self.assertEqual(out, torch.full_like(out, 9))
 
-        self.assertEqual(x.argmax(dim=-2), torch.zeros(n, dtype=torch.int64))
-        self.assertEqual(x.argmin(dim=-2), torch.zeros(n, dtype=torch.int64))
+    @onlyAccelerator
+    @serialTest()
+    @largeTensorTest("4GB")
+    def test_reductions_many_short_rows(self, device):
+        # A simdgroup or threadgroup per row puts over 2**32 threads in the grid
+        rows = (1 << 27) + 8
+        x = torch.zeros(rows, 2, dtype=torch.int8, device=device)
+        x[:, 1] = 1
+        r = x.argmax(1)
+        self.assertEqual((r.amin().item(), r.amax().item()), (1, 1))
+        del x, r
+        y = torch.zeros(rows, 4, dtype=torch.int8, device=device)
+        y[:, 2] = 7
+        v = y[:, ::2]  # strided, so it is reduced by the generic kernels
+        for r, want in ((v.amax(1), 7), (v.sum(1), 7), (v.argmax(1), 1)):
+            self.assertEqual((r.amin().item(), r.amax().item()), (want, want))
 
-        self.assertEqual(x.argmax(dim=0, keepdim=True), torch.zeros(1, n, dtype=torch.int64))
-        self.assertEqual(x.argmin(dim=0, keepdim=True), torch.zeros(1, n, dtype=torch.int64))
-
-        self.assertEqual(x.argmax(dim=-2, keepdim=True), torch.zeros(1, n, dtype=torch.int64))
-        self.assertEqual(x.argmin(dim=-2, keepdim=True), torch.zeros(1, n, dtype=torch.int64))
+    @onlyAccelerator
+    @serialTest()
+    @largeMPSBufferTest("9GB")
+    @largeTensorTest("9GB")
+    def test_var_mean_above_uint32(self, device):
+        rows = (1 << 20) + 1
+        x = torch.zeros(rows, 4096, device=device, dtype=torch.half)
+        x[::2] = 1
+        p = (rows // 2 + 1) / rows
+        for dim, n in ((0, rows), (None, x.numel())):
+            var, mean = torch.var_mean(x, dim)
+            self.assertEqual(mean, torch.full_like(mean, p))
+            self.assertEqual(var, torch.full_like(var, p * (1 - p) * n / (n - 1)))
 
     @dtypes(torch.int, torch.long, torch.float, torch.double)
     @dtypesIfCUDA(torch.int, torch.long, torch.half, torch.float, torch.double)
@@ -2719,23 +2747,7 @@ class TestReductions(TestCase):
         self.assertEqual(a[:, ::2, :].median(-1)[0], torch.tensor([[0, 4], [6, 10]], device=device))
         self.assertEqual(a[:, ::2, :].nanmedian(-1)[0], torch.tensor([[0, 4], [6, 10]], device=device))
 
-    # CUDA median with dim returns the first occurrence of the median value
-    @onlyCUDA
-    @dtypes(torch.int8, torch.int32, torch.half, torch.float)
-    def test_median_dim_index_is_first_occurrence(self, device, dtype):
-        for size in [(7, 1100), (5, 19999)]:
-            t = torch.randint(0, 4, size, device=device).to(dtype)
-            if dtype.is_floating_point:
-                t[0, 5::3] = float('nan')
-                t[1] = float('nan')
-            # dim=0 reduces strided slices
-            for op, dim in product([torch.median, torch.nanmedian], [0, 1]):
-                values, indices = op(t, dim)
-                is_median = (t == values.unsqueeze(dim)) | (t.isnan() & values.isnan().unsqueeze(dim))
-                self.assertEqual(indices, is_median.int().argmax(dim))
-
     @skipIfTorchDynamo("https://github.com/pytorch/pytorch/pull/138657 discovers a latent bug")
-    @onlyNativeDeviceTypes
     @dtypes(torch.float, torch.double)
     @skipIfMPS
     def test_quantile(self, device, dtype):
@@ -2825,7 +2837,6 @@ class TestReductions(TestCase):
                 torch.quantile(torch.randn(1, device=device), 0.5, out=torch.scalar_tensor(1))
 
     @skipIfMPS  # MPS caps float32 at 2^24 and has no float64, so >2^24 can't run there
-    @onlyNativeDeviceTypes
     @dtypes(torch.float32, torch.float64)
     def test_quantile_large_input(self, device, dtype):
         # gh-64947: quantile must stay correct past the old 2^24 cap. float32
@@ -2849,7 +2860,6 @@ class TestReductions(TestCase):
             expected_nan = np.nanquantile(a_nan_np, q_np, method=interpolation)
             self.assertEqual(res_nan.cpu(), torch.from_numpy(np.asarray(expected_nan)).to(res_nan))
 
-    @onlyNativeDeviceTypes
     def test_quantile_size_limit(self, device):
         # float32 ranks are exact only to 2^24; computing them in float64 lifts
         # the limit to 2^53. MPS has no float64, so it keeps the 2^24 cap and
@@ -3082,8 +3092,6 @@ class TestReductions(TestCase):
         self.assertEqual(torch_result, numpy_result, exact_dtype=exact_dtype)
 
     @dtypes(torch.float, torch.double, torch.cfloat, torch.cdouble)
-    # Driver issue for float64 on XPU, see https://github.com/intel/torch-xpu-ops/issues/2295
-    @dtypesIfXPU(torch.float, torch.cfloat, torch.cdouble)
     @skipIfMPS
     def test_var_vs_numpy(self, device, dtype):
         _size = (20, 20)
@@ -3096,8 +3104,6 @@ class TestReductions(TestCase):
             self._compare_std_var_with_numpy('var', device, dtype, *test_case)
 
     @dtypes(torch.float, torch.double, torch.cfloat, torch.cdouble)
-    # Driver issue for float64 on XPU, see https://github.com/intel/torch-xpu-ops/issues/2295
-    @dtypesIfXPU(torch.float, torch.cfloat, torch.cdouble)
     @skipIfMPS
     def test_std_vs_numpy(self, device, dtype):
         _size = (20, 20)
@@ -3110,8 +3116,6 @@ class TestReductions(TestCase):
             self._compare_std_var_with_numpy('std', device, dtype, *test_case)
 
     @dtypes(torch.float, torch.double, torch.cfloat, torch.cdouble)
-    # Driver issue for float64 on XPU, see https://github.com/intel/torch-xpu-ops/issues/2295
-    @dtypesIfXPU(torch.float, torch.cfloat, torch.cdouble)
     @skipIfMPS
     def test_var_correction_vs_numpy(self, device, dtype):
         _size = (20, 20)
@@ -3147,8 +3151,6 @@ class TestReductions(TestCase):
             self.assertEqual(torch_res, numpy_res)
 
     @dtypes(torch.float, torch.double, torch.cfloat, torch.cdouble)
-    # Driver issue for float64 on XPU, see https://github.com/intel/torch-xpu-ops/issues/2295
-    @dtypesIfXPU(torch.float, torch.cfloat, torch.cdouble)
     @skipIfMPS
     def test_std_correction_vs_numpy(self, device, dtype):
         _size = (20, 20)
@@ -3184,9 +3186,6 @@ class TestReductions(TestCase):
             self.assertEqual(torch_res, numpy_res)
 
     @dtypes(torch.float, torch.double, torch.cfloat, torch.cdouble)
-    # Driver issue on XPU, see https://github.com/intel/torch-xpu-ops/issues/2295
-    @dtypesIfXPU(torch.float, torch.cfloat)
-    @skipIfMPS
     def test_std_mean_correction(self, device, dtype):
         _size = (20, 20)
         test_args = [
@@ -3218,9 +3217,6 @@ class TestReductions(TestCase):
             self.assertEqual(mean1, mean2)
 
     @dtypes(torch.float, torch.double, torch.cfloat, torch.cdouble)
-    # Driver issue on XPU, see https://github.com/intel/torch-xpu-ops/issues/2295
-    @dtypesIfXPU(torch.float, torch.cfloat)
-    @skipIfMPS
     def test_var_mean_correction(self, device, dtype):
         _size = (20, 20)
         test_args = [
@@ -3414,7 +3410,6 @@ class TestReductions(TestCase):
         test_against_np(linear, bins=20, min=0, max=0.99)
 
     @dtypes(torch.float32, torch.float64)
-    @expectedFailureXPU  # XPU _histc_out_xpu (out-of-tree) does not enforce dtype check yet
     def test_histc_out_dtype(self, device, dtype):
         x = torch.randn(8, dtype=dtype, device=device)
         # Mismatched out dtype should raise
@@ -3451,20 +3446,6 @@ class TestReductions(TestCase):
         self.assertEqual(
             torch.tensor([2, 0, 0, 1], dtype=dtype, device=device),
             actual)
-
-    @onlyCPU
-    @dtypes(torch.float, torch.double)
-    def test_histc_value_corner_cases(self, device, dtype):
-        min_val = torch.finfo(dtype).min
-        actual = torch.histc(
-            torch.tensor([min_val, min_val, min_val], dtype=dtype, device=device),
-            bins=4)
-        self.assertEqual(3.0, actual.sum())
-        max_val = torch.finfo(dtype).max
-        actual = torch.histc(
-            torch.tensor([max_val, max_val, max_val], dtype=dtype, device=device),
-            bins=4)
-        self.assertEqual(3.0, actual.sum())
 
     @onlyAccelerator
     @skipIfMPS
@@ -3724,8 +3705,6 @@ class TestReductions(TestCase):
     @largeMPSBufferTest(lambda self, device, dtype: 2**31 * dtype.itemsize)
     @largeTensorTest(lambda self, device, dtype: 2**31 * dtype.itemsize)
     @dtypes(torch.half, torch.chalf, torch.bfloat16)
-    # skip chalf and half when XPU, see issues https://github.com/intel/torch-xpu-ops/issues/1973
-    @dtypesIfXPU(torch.bfloat16)
     def test_reductions_large_half_tensors(self, device, dtype):
         t = torch.ones(2**31, device=device, dtype=dtype)
         t[2**30:] = -1
@@ -3738,6 +3717,33 @@ class TestReductions(TestCase):
             RuntimeError, err_msg) if dtype is torch.chalf else contextlib.nullcontext()
         with ctx:
             self.assertEqual(torch.mean(t), expected)
+
+
+class TestReductionsGeneric(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_all_issue117215(self):
+        info = torch.iinfo(torch.uint8)
+        a = torch.randint(info.min, info.max, (73, 11, 3, 17), dtype=torch.uint8)
+        b = torch.all(a, dim=0)
+        c = a.to(torch.bool).all(dim=0)
+        self.assertEqual(torch.ne(b, c).sum(), 0)
+
+    def test_argminmax_axis_with_dim_one(self):
+        # See: https://github.com/pytorch/pytorch/issues/38922
+        n = 32768
+        x = torch.zeros(1, n)
+        self.assertEqual(x.argmax(dim=0), torch.zeros(n, dtype=torch.int64))
+        self.assertEqual(x.argmin(dim=0), torch.zeros(n, dtype=torch.int64))
+
+        self.assertEqual(x.argmax(dim=-2), torch.zeros(n, dtype=torch.int64))
+        self.assertEqual(x.argmin(dim=-2), torch.zeros(n, dtype=torch.int64))
+
+        self.assertEqual(x.argmax(dim=0, keepdim=True), torch.zeros(1, n, dtype=torch.int64))
+        self.assertEqual(x.argmin(dim=0, keepdim=True), torch.zeros(1, n, dtype=torch.int64))
+
+        self.assertEqual(x.argmax(dim=-2, keepdim=True), torch.zeros(1, n, dtype=torch.int64))
+        self.assertEqual(x.argmin(dim=-2, keepdim=True), torch.zeros(1, n, dtype=torch.int64))
 
     def test_scalar_tensor_as_dim_argument(self):
         """Tests that scalar tensors work correctly as dimension arguments.
@@ -3777,7 +3783,73 @@ class TestReductions(TestCase):
         self.assertEqual(result_eager.shape, result_compiled.shape)
         self.assertEqual(result_eager.shape, torch.Size([2, 2]))
 
+
+class TestReductionsCudaOnly(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    # CUDA median with dim returns the first occurrence of the median value
+    @dtypes(torch.int8, torch.int32, torch.half, torch.float)
+    def test_median_dim_index_is_first_occurrence(self, device, dtype):
+        for size in [(7, 1100), (5, 19999)]:
+            t = torch.randint(0, 4, size, device=device).to(dtype)
+            if dtype.is_floating_point:
+                t[0, 5::3] = float('nan')
+                t[1] = float('nan')
+            # dim=0 reduces strided slices
+            for op, dim in product([torch.median, torch.nanmedian], [0, 1]):
+                values, indices = op(t, dim)
+                is_median = (t == values.unsqueeze(dim)) | (t.isnan() & values.isnan().unsqueeze(dim))
+                self.assertEqual(indices, is_median.int().argmax(dim))
+
+
+class TestReductionsCpuOnly(TestCase):
+    hw_classification = HardwareClassification.CPU
+
+    # inf + -inf is NaN, and nansum keeps it at any thread count, as np.nansum
+    # does. At 4 threads, inf and -inf land in the same thread's chunk.
+    @dtypes(torch.float, torch.double)
+    def test_nansum_keeps_inf_minus_inf(self, device, dtype):
+        x = torch.ones(2**16, dtype=dtype, device=device)
+        x[:2] = torch.tensor([math.inf, -math.inf])
+        num_threads = torch.get_num_threads()
+        try:
+            for threads in (1, 4):
+                torch.set_num_threads(threads)
+                self.assertEqual(torch.nansum(x), np.nansum(x.numpy()), msg=f"threads={threads}")
+        finally:
+            torch.set_num_threads(num_threads)
+
+    # Above GRAIN_SIZE, so at 4 threads a full nansum is split across threads. The
+    # elements are small integers and every partial sum is exact in each dtype.
+    @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
+    def test_nansum_nan_multithreaded(self, device, dtype):
+        x = torch.arange(2**16, dtype=torch.double).remainder(9).sub(4)
+        x[::7] = math.nan
+        expected = torch.tensor(np.nansum(x.numpy()), dtype=dtype)
+        num_threads = torch.get_num_threads()
+        try:
+            for threads in (1, 4):
+                torch.set_num_threads(threads)
+                self.assertEqual(torch.nansum(x.to(dtype)), expected, atol=0, rtol=0, msg=f"threads={threads}")
+        finally:
+            torch.set_num_threads(num_threads)
+
+    @dtypes(torch.float, torch.double)
+    def test_histc_value_corner_cases(self, device, dtype):
+        min_val = torch.finfo(dtype).min
+        actual = torch.histc(
+            torch.tensor([min_val, min_val, min_val], dtype=dtype, device=device),
+            bins=4)
+        self.assertEqual(3.0, actual.sum())
+        max_val = torch.finfo(dtype).max
+        actual = torch.histc(
+            torch.tensor([max_val, max_val, max_val], dtype=dtype, device=device),
+            bins=4)
+        self.assertEqual(3.0, actual.sum())
+
 class TestReductionsOnCPU(TestCase):
+    hw_classification = HardwareClassification.CPU
+
     # TODO: kill map2_ (and similar) uses and update to compare with NumPy
     # only works on CPU since this uses map2_, which is only supported on CPU
     def _testCSelection(self, torchfn, mathfn):
@@ -4202,6 +4274,10 @@ class TestReductionsOnCPU(TestCase):
             values = make_tensor((), dtype=torch.float32, device="cpu")
             torch.histogram(values, -1)
 
+        with self.assertRaisesRegex(RuntimeError, 'bins must be > 0'):
+            values = make_tensor((), dtype=torch.float32, device="cpu")
+            torch.histogram(values, torch.tensor([0.], dtype=torch.float32))
+
         with self.assertRaisesRegex(RuntimeError, 'if weight tensor is provided it should have the same shape \
 as the input tensor excluding its innermost dimension'):
             values = make_tensor((2, 2), dtype=torch.float32, device="cpu")
@@ -4221,7 +4297,62 @@ as the input tensor excluding its innermost dimension'):
             values = torch.tensor([float("nan")], device="cpu", dtype=torch.float32)
             torch.histogram(values, 2)
 
-instantiate_device_type_tests(TestReductions, globals(), allow_xpu=True, allow_mps=True)
+    def test_histogram_meta_validation(self):
+        for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            values = torch.empty((2,), dtype=dtype, device="meta")
+            bins = torch.empty((2,), dtype=dtype, device="meta")
+            hist, edges = torch.histogram(values, bins)
+            self.assertEqual(hist.dtype, dtype)
+            self.assertEqual(edges.dtype, dtype)
+
+        integer_values = torch.empty((2,), dtype=torch.int64, device="meta")
+        integer_bins = torch.empty((2,), dtype=torch.int64, device="meta")
+        one_edge_integer_bins = torch.empty((1,), dtype=torch.int64, device="meta")
+        integer_output = torch.empty(0, dtype=torch.int64, device="meta")
+        integer_edges = torch.empty(0, dtype=torch.int64, device="meta")
+        with self.assertRaisesRegex(RuntimeError, 'bins must be > 0'):
+            torch.histogram(integer_values, one_edge_integer_bins)
+
+        for input_bins in (4, integer_bins):
+            for use_out in (False, True):
+                with self.assertRaisesRegex(
+                    NotImplementedError, "not implemented for 'Long'"
+                ):
+                    if use_out:
+                        torch.histogram(
+                            integer_values, input_bins, out=(integer_output, integer_edges)
+                        )
+                    else:
+                        torch.histogram(integer_values, input_bins)
+
+        values = torch.empty((2,), dtype=torch.float32, device="meta")
+        invalid_bins = (
+            (torch.empty((), dtype=torch.float32, device="meta"), 'bins tensor should have one dimension'),
+            (torch.empty((0,), dtype=torch.float32, device="meta"), 'bins tensor should have at least 1 element'),
+            (torch.empty((1,), dtype=torch.float32, device="meta"), 'bins must be > 0'),
+        )
+        weight = torch.empty((1,), dtype=torch.float32, device="meta")
+        with self.assertRaisesRegex(RuntimeError, 'same shape as the input tensor'):
+            torch.histogram(values, 4, weight=weight)
+
+        for bins, message in invalid_bins:
+            with self.assertRaisesRegex(RuntimeError, message):
+                torch.histogram(values, bins)
+            output = torch.empty(0, dtype=torch.float32, device="meta")
+            edges = torch.empty(0, dtype=torch.float32, device="meta")
+            with self.assertRaisesRegex(RuntimeError, message):
+                torch.histogram(values, bins, out=(output, edges))
+
+        for bin_count in (-1, 0):
+            with self.assertRaisesRegex(RuntimeError, 'bins must be > 0'):
+                torch.histogram(values, bin_count)
+
+        with self.assertRaisesRegex(RuntimeError, 'min should not exceed max'):
+            torch.histogram(values, 2, range=(1., 0.))
+
+instantiate_device_type_tests(TestReductionsDevice, globals(), allow_xpu=True, allow_mps=True)
+instantiate_device_type_tests(TestReductionsCudaOnly, globals(), only_for="cuda")
+instantiate_device_type_tests(TestReductionsCpuOnly, globals(), only_for="cpu")
 
 if __name__ == '__main__':
     run_tests()
