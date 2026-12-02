@@ -142,12 +142,11 @@ class SuperVariable(VariableTracker):
 
     @staticmethod
     def create(
-        typevar: VariableTracker,
-        objvar: VariableTracker,
-        *,
-        direct_method: bool = False,
+        tx: "InstructionTranslatorBase", typ: VariableTracker, obj: VariableTracker
     ) -> "SuperVariable":
-        return SuperVariable(typevar, objvar, direct_method=direct_method)
+        inst = tx.current_instruction
+        direct = inst.opname == "LOAD_SUPER_ATTR" and bool((inst.arg or 0) & 1)
+        return SuperVariable(typ, obj, direct_method=direct)
 
     def python_type(self) -> type:
         return builtins.super

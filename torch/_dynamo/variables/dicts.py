@@ -46,6 +46,7 @@ from ..exc import (
     raise_type_error,
     TorchDynamoException,
     unimplemented,
+    UnspecializeRestartAnalysis,
     Unsupported,
 )
 from ..guards import GuardBuilder, install_guard
@@ -136,18 +137,6 @@ _ATOMIC_DICT_TYPES = (str, int, bool, bytes, type(None))
 # - Implement tp_richcompare_impl() for key equality
 
 
-def _is_atomic_dict_value(value: VariableTracker) -> bool:
-    # Type identity avoids user metaclass hash and equality callbacks.
-    value = value.unwrap()
-    if isinstance(value, variables.LazyVariableTracker):
-        value_type = value.peek_type()
-    elif ConstantVariable.is_constant_vt(value):
-        value_type = type(value.value)
-    else:
-        return False
-    return any(value_type is kind for kind in _ATOMIC_DICT_TYPES)
-
-
 def _get_literal_key(key: VariableTracker) -> Any:
     # Inspect lazy keys without realizing classes or other nonliteral objects.
     if isinstance(key, variables.LazyVariableTracker) and not key.is_realized():
@@ -212,6 +201,41 @@ def pydict_checkexact(obj: VariableTracker) -> TypeIs["ConstDictVariable"]:
 # Mirror PyODict_CheckExact in Include/cpython/odictobject.h.
 def pyodict_checkexact(obj: VariableTracker) -> TypeIs["OrderedDictVariable"]:
     return obj.python_type() is collections.OrderedDict
+
+
+def _is_atomic_dict_value(value: VariableTracker) -> bool:
+    # Type identity avoids user metaclass hash and equality callbacks.
+    value = value.unwrap()
+    if isinstance(value, variables.LazyVariableTracker):
+        value_type = value.peek_type()
+    elif ConstantVariable.is_constant_vt(value):
+        value_type = type(value.value)
+    else:
+        return False
+    return any(value_type is kind for kind in _ATOMIC_DICT_TYPES)
+
+
+def _new_tree_map_defaultdict(
+    tx: "InstructionTranslatorBase", tree: "ConstDictVariable"
+) -> "variables.DefaultDictVariable | None":
+    if type(tree) is not variables.DefaultDictVariable:
+        return None
+    factory = tx.output.tree_map_factories[-1].get(tree, tree.default_factory)
+    functions = (variables.TypeVariable, variables.functions.BaseUserFunctionVariable)
+    valid = factory.is_constant_none() or isinstance(factory, functions)
+    if not valid or any(not _is_atomic_dict_value(k.vt) for k in tree.items):
+        # Run all leaf callbacks before unflattening can raise or call a key's hash.
+        tx.speculation_log.use_generic_tree_map = True
+        raise UnspecializeRestartAnalysis(restart_reason="defaultdict pytree unflatten")
+    source = AttrSource(tx.import_source("collections"), "defaultdict")
+    cls = VariableTracker.build(tx, collections.defaultdict, source)
+    mapped = tx.output.side_effects.track_new_user_defined_object(
+        VariableTracker.build(tx, dict), cls, [], tx=tx
+    )
+    if not isinstance(mapped, variables.DefaultDictVariable):
+        raise AssertionError(type(mapped))
+    mapped._set_default_factory(tx, factory)
+    return mapped
 
 
 def _unpack_dict_update_pair(
@@ -514,7 +538,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             guard_key_collisions(self.items, candidate.items)
             other_dicts.append(candidate)
 
-        new_items_hashed = type(self.items)()
+        mapped = _new_tree_map_defaultdict(tx, self)
+        new_items_hashed = mapped.items if mapped is not None else type(self.items)()
         for key_tracker, value in self.items.items():
             sibling_leaves: list[VariableTracker] = []
             for candidate in other_dicts:
@@ -532,6 +557,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 tree_map_kwargs,
             )
 
+        if mapped is not None:
+            return mapped
         updated_original_items = {
             key_tracker.vt: new_items_hashed[key_tracker]
             for key_tracker in new_items_hashed
@@ -567,7 +594,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             guard_key_collisions(self.items, candidate.items)
             other_dicts.append(candidate)
 
-        new_items_hashed = type(self.items)()
+        mapped = _new_tree_map_defaultdict(tx, self)
+        new_items_hashed = mapped.items if mapped is not None else type(self.items)()
         for key_tracker, value in self.items.items():
             sibling_leaves: list[VariableTracker] = []
             for candidate in other_dicts:
@@ -588,6 +616,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 child_keypath,
             )
 
+        if mapped is not None:
+            return mapped
         updated_original_items = {
             key_tracker.vt: new_items_hashed[key_tracker]
             for key_tracker in new_items_hashed
@@ -771,6 +801,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 if value.source and not is_constant_source(value.source):
                     install_guard(value.source.make_guard(GuardBuilder.TYPE_MATCH))
             self.install_dict_order_guard(tx)
+            if self.source and config.replay_side_effects:
+                tx.output.side_effects.track_raw_ordered_write(tx, self)
             return
         if issubclass(self.python_type(), collections.OrderedDict):
             if name in ("clear", "pop", "popitem", "setdefault", "update"):
@@ -823,7 +855,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         if not self.source or is_constant_source(self.source):
             return
 
-        if tx.output.side_effects.is_modified(self):
+        if self.source in tx.output.side_effects.mutated_dict_sources:
             return
 
         # Reuse a previous lookup result to avoid repeating key comparisons.
@@ -1218,19 +1250,18 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                                 f"#{idx} has length {len(pair)}; 2 is required"
                             ],
                         )
-                    key = self._lookup_key(tx, pair[0])
-                    self._store_item(key, pair[1])
+                    self._store_item(self._lookup_key(tx, pair[0]), pair[1])
         if kwargs:
             items = {VariableTracker.build(tx, k): v for k, v in kwargs.items()}
             self.dict_merge(tx, ConstDictVariable(items))
         return ConstantVariable.create(None)
 
     def _can_fast_update(
-        self, tx: "InstructionTranslatorBase", other: VariableTracker
+        self, tx: "InstructionTranslatorBase", src: VariableTracker
     ) -> bool:
         # A storage copy bypasses an OrderedDict source's instance keys() override.
-        safe = self._can_fast_merge(other)
-        return safe and other.lookup_instance_dict(tx, "keys") is None
+        storage = self._can_fast_merge(src)
+        return storage and src.lookup_instance_dict(tx, "keys") is None
 
     def _can_fast_merge(self, other: VariableTracker) -> bool:
         other = other.realize()
@@ -1261,8 +1292,6 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
     def dict_merge(
         self, tx: "InstructionTranslatorBase", other: VariableTracker
     ) -> None:
-        # A direct method call can fall back here. DICT_MERGE instead skips the
-        # frame because it is partway through expanding call keyword arguments.
         if isinstance(other, ConstDictVariable):
             obj_type = other.python_type()
             cls_source = getattr(other, "cls_source", None)
@@ -1302,8 +1331,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         keys = generic_getattr(tx, other, "keys").call_function(tx, [], {})
         for key in unpack_iterable(tx, keys):
             value = generic_getitem(tx, other, key)
-            hashed = self._lookup_key(tx, key)
-            self._store_item(hashed, value)
+            self._store_item(self._lookup_key(tx, key), value)
 
     def dict_setdefault(
         self,
@@ -2380,7 +2408,7 @@ class DictViewVariable(VariableTracker):
         if self.is_ordered:
             from .iter import OrderedDictIterator
 
-            return OrderedDictIterator.create_reversed(self)
+            return OrderedDictIterator.create(self, reverse=True)
         return variables.ListIteratorVariable(
             list(reversed(self.view_items_vt)),
             mutation_type=ValueMutationNew(),
@@ -2476,9 +2504,7 @@ class DictKeysVariable(DictViewVariable):
         from .iter import DictKeysIterator
 
         self.install_order_guard(tx)
-        return DictKeysIterator.create(
-            self.dv_dict.items, ordered=self.is_ordered, owner=self
-        )
+        return DictKeysIterator.create(self)
 
     def debug_repr(self) -> str:
         if not self.view_items:
@@ -2575,9 +2601,7 @@ class DictValuesVariable(DictViewVariable):
         from .iter import DictValuesIterator
 
         self.install_order_guard(tx)
-        return DictValuesIterator.create(
-            self.dv_dict.items, ordered=self.is_ordered, owner=self
-        )
+        return DictValuesIterator.create(self)
 
     def debug_repr(self) -> str:
         if not self.view_items:
@@ -2665,9 +2689,7 @@ class DictItemsVariable(DictViewVariable):
         from .iter import DictItemsIterator
 
         self.install_order_guard(tx)
-        return DictItemsIterator.create(
-            self.dv_dict.items, ordered=self.is_ordered, owner=self
-        )
+        return DictItemsIterator.create(self)
 
     tp_methods = {
         "isdisjoint": Method(DictViewVariable.isdisjoint),
