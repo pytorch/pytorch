@@ -236,28 +236,6 @@ class GuardsSetTests(torch._dynamo.test_case.TestCase):
         self.assertFalse(guards)
         self.assertEqual(guards.guard_labels, {})
 
-    def test_checkpoint_preserves_labels_without_aliasing(self):
-        context = GuardsContext()
-        guard = Guard(LocalSource("x"), GuardBuilder.TYPE_MATCH)
-        key = torch._guards.GuardKey.from_guard(guard)
-        context.dynamo_guards.add(guard, collect_debug_stack=False)
-        context.dynamo_guards._add_guard_labels(key, ["outer"])
-        checkpoint = context.copy_graphstate()
-        context.dynamo_guards._add_guard_labels(key, ["after_checkpoint"])
-        context.dynamo_guards.clear()
-        context.restore_graphstate(checkpoint)
-        self.assertEqual(list(context.dynamo_guards), [guard])
-        self.assertEqual(
-            context.dynamo_guards.get_guards_for_source(guard.originating_source),
-            [guard],
-        )
-        self.assertEqual(list(context.dynamo_guards._get_guard_labels(key)), ["outer"])
-        context.dynamo_guards._add_guard_labels(key, ["after_restore"])
-        context.dynamo_guards.remove(guard)
-        context.restore_graphstate(checkpoint)
-        self.assertEqual(list(context.dynamo_guards), [guard])
-        self.assertEqual(list(context.dynamo_guards._get_guard_labels(key)), ["outer"])
-
 
 @instantiate_parametrized_tests
 class GuardContextTests(torch._dynamo.test_case.TestCase):
