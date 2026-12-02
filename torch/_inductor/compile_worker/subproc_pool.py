@@ -930,17 +930,18 @@ class SubprocMain:
             try:
                 result = job()
             except Exception as e:
-                result = _SubprocExceptionInfo(traceback.format_exc(), e)
-            try:
-                return pickler.dumps(result)
-            except Exception:
-                if not isinstance(result, _SubprocExceptionInfo):
-                    raise
-                # The exception doesn't pickle: send its closest builtin type.
-                exc = result.exc
-                base = next(c for c in type(exc).__mro__ if c.__module__ == "builtins")
-                result.exc = base(f"{type(exc).__qualname__}: {exc}")
-                return pickler.dumps(result)
+                details = traceback.format_exc()
+                exc = e
+                try:
+                    pickler.loads(pickler.dumps(e))
+                except Exception:
+                    # It doesn't round-trip: send its closest builtin type instead.
+                    base = next(
+                        c for c in type(e).__mro__ if c.__module__ == "builtins"
+                    )
+                    exc = base(f"{type(e).__qualname__}: {e}")
+                result = _SubprocExceptionInfo(details, exc)
+            return pickler.dumps(result)
         finally:
             watchdog.clear_current_job()
 

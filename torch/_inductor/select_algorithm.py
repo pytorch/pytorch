@@ -5925,6 +5925,7 @@ class AlgorithmSelectorCache(PersistentCache):
         timings = {}
         for choice in choices:
             pool_exc = None
+            timing = float("inf")
             try:
                 try:
                     if is_collective:
