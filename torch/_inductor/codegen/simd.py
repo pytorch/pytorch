@@ -79,7 +79,13 @@ from ..utils import (
 )
 from ..virtualized import ops, OpsWrapper, V
 from .block_analysis import BlockPatternMatcher
-from .common import CSEVariable, index_prevent_reordering, Kernel, PythonPrinter
+from .common import (
+    CSEVariable,
+    index_prevent_reordering,
+    InplacedBuffer,
+    Kernel,
+    PythonPrinter,
+)
 from .multi_kernel import MultiKernel, SizeHintMultiKernel
 from .simd_kernel_features import (
     DisableReduction,
@@ -533,6 +539,8 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
     sexpr: Callable[[sympy.Expr], str] = pexpr
     kexpr: Callable[[sympy.Expr], str]
     allow_block_ptr: bool = False
+    # Dropped from its MultiKernel instead of failing the compile if it repeats a choice or its Triton compile fails.
+    optional: bool = False
     # pyrefly: ignore [bad-override]
     kernel_name: str
 
@@ -793,6 +801,22 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
             return self.store(name, index, value)
         finally:
             self.inside_reduction = prior
+
+    def remove_kernel_local_buffers(self) -> None:
+        super().remove_kernel_local_buffers()
+        # decide_inplace_update() records both names of an in-place pair as
+        # mutations. When none of the arg's names keeps a store here (the
+        # reused input is not stored by this kernel, the stores of the
+        # kernel-local outputs were just removed), the kernel only reads the
+        # arg. Drop its names so it is not reported in mutated_arg_names,
+        # which makes autotuning clone it or back it up to pinned host memory.
+        for name in self.inplaced_to_remove:
+            buf = self.args.inplace_buffers[name]
+            if isinstance(buf, InplacedBuffer) and not any(
+                n in self.store_buffer_names and n not in self.inplaced_to_remove
+                for n in buf.other_names
+            ):
+                self.mutations.difference_update(buf.other_names)
 
     def should_use_cooperative_reduction(self) -> bool:
         return False  # defined in subclass
@@ -4694,39 +4718,39 @@ class SIMDScheduling(BaseScheduling):
                 kernel.codegen_body()
 
     @staticmethod
+    def indexing_sizes(
+        numel: sympy.Expr,
+        buffers: Iterable[ir.Buffer | ir.TensorBox | ir.TorchBindObject | ir.IRNode],
+    ) -> list[sympy.Expr]:
+        """numel and the storage size of every buffer: 32-bit indexing is valid
+        when all of them fit in int32."""
+        # Any use of a MultiOutputLayout will create a buffer with a
+        # Layout whose sizes are accounted for
+        sizes = [numel]
+        for buf in buffers:
+            if buf.has_tensor_output():
+                sizes.append(buf.get_layout().storage_size())
+            elif isinstance(buf, ir.MutationOutput):
+                sizes += [
+                    mutated.get_layout().storage_size()
+                    for mutated in buf.get_mutation_buffers()
+                    if mutated.has_tensor_output()
+                ]
+        return sizes
+
+    @staticmethod
     def can_use_32bit_indexing(
         numel: sympy.Expr,
         buffers: Iterable[ir.Buffer | ir.TensorBox | ir.TorchBindObject | ir.IRNode],
     ) -> bool:
         int_max = torch.iinfo(torch.int32).max
-
-        if not expr_fits_within_32bit(numel):
-            return False
-
-        # Any use of a MultiOutputLayout will create a buffer with a
-        # Layout whose sizes are accounted for
-        buf_sizes = [
-            buf.get_layout().storage_size()
-            for buf in buffers
-            if buf.has_tensor_output()
-        ]
-
-        for buf in buffers:
-            if not buf.has_tensor_output() and isinstance(buf, ir.MutationOutput):
-                mutated_bufs = buf.get_mutation_buffers()
-                buf_sizes += [
-                    buf.get_layout().storage_size()
-                    for buf in mutated_bufs
-                    if buf.has_tensor_output()
-                ]
-
-        if not all(expr_fits_within_32bit(size) for size in buf_sizes):
+        sizes = SIMDScheduling.indexing_sizes(numel, buffers)
+        if not all(expr_fits_within_32bit(size) for size in sizes):
             return False
 
         # Only install guards for 32-bit indexing as there is no correctness
         # issue with using 64-bit for everything
-        V.graph.sizevars.check_leq(numel, int_max)  # type: ignore[arg-type]
-        for size in buf_sizes:
+        for size in sizes:
             V.graph.sizevars.check_leq(size, int_max)  # type: ignore[arg-type]
         return True
 
@@ -4763,37 +4787,27 @@ class SIMDScheduling(BaseScheduling):
 
     def codegen_node_schedule(self, kernel_features: SIMDKernelFeatures):
         """
-        Generate code for nodes in kernel_features
+        Generate code for one fused scheduler node. kernel_features holds its
+        SchedulerNodes in codegen order (node_schedule) and its sizes; every kernel
+        built below computes all of them, and one is launched. In three steps:
+
+        1. Build (_create_node_schedule_kernel): pick the tiling, create the kernels
+           (one, or several variants with triton.multi_kernel) and generate each
+           one's body: the Triton lines for the nodes' loads, compute and stores. A
+           kernel has no signature, decorator or name yet, and nothing is written to
+           the wrapper, so this can run more than once.
+        2. Define (_define_node_schedule_kernels), on the kernels from step 1:
+           merge their workspaces, then turn each one into its complete Triton source
+           (decorator with size_hints, signature, setup lines, body) and write its
+           definition (`name = async_compile.triton(...)`) into the output module,
+           which sets its kernel_name. This runs once, after every kernel exists,
+           because the merged workspace size is part of each source.
+        3. Emit: wrap several variants in a MultiKernel, allocate the nodes' output
+           buffers in the wrapper (mark_run) and write the launch.
         """
         node_schedule = kernel_features.node_schedule
-
-        tiling, tiling_score = self.get_tiling_and_scores(
-            node_schedule,
-            kernel_features.numel,
-            kernel_features.reduction_numel,
-            kernel_features.coalesce_analysis,
-        )
-        kernels = self.create_kernel_choices(
-            kernel_features,
-            [tiling],
-            {"features": kernel_features, "tiling_scores": tiling_score},
-        )
-        for kernel in kernels:
-            self.codegen_node_schedule_with_kernel(node_schedule, kernel)
-        MultiKernel.merge_workspaces_inplace(kernels)
-
-        # Collect config_patches from operations (e.g., decomposition ops with
-        # coordinate_descent_tuning) and apply during kernel codegen
-        config_patches = self._collect_config_patches(node_schedule)
-
-        for kernel in kernels:
-            with V.set_kernel_handler(kernel), config.patch(**config_patches):
-                src_code = kernel.codegen_kernel()
-            kernel_name = self.define_kernel(src_code, node_schedule, kernel)
-            log.debug("Generating kernel code with kernel_name: %s", kernel_name)
-            kernel.kernel_name = kernel_name
-            kernel.code_hash = code_hash(src_code)
-        del kernel
+        kernels = self._create_node_schedule_kernel(kernel_features)
+        self._define_node_schedule_kernels(kernels, node_schedule)
 
         final_kernel: SIMDKernel | MultiKernel
         if len(kernels) > 1:
@@ -4838,6 +4852,94 @@ class SIMDScheduling(BaseScheduling):
         self.free_buffers_in_scheduler()
         return final_kernel
 
+    def _create_node_schedule_kernel(
+        self, kernel_features: SIMDKernelFeatures
+    ) -> list[SIMDKernel]:
+        """Build step of codegen_node_schedule: pick the tiling, create the kernels
+        (one, or several variants with triton.multi_kernel) and generate each one's
+        body: the Triton source lines for the nodes' loads, compute and stores, kept
+        in buffers on the kernel.
+
+        Returns those kernels. Nothing is written to the wrapper and no graph state
+        changes, so this can run more than once for one schedule.
+        """
+        node_schedule = kernel_features.node_schedule
+        tiling, tiling_score = self.get_tiling_and_scores(
+            node_schedule,
+            kernel_features.numel,
+            kernel_features.reduction_numel,
+            kernel_features.coalesce_analysis,
+        )
+        kernel_kwargs = {"features": kernel_features, "tiling_scores": tiling_score}
+        # Preserve the 3-arg call when off for out-of-tree SIMDScheduling subclasses.
+        if config.triton.autotune_tensor_descriptor != "off":
+            kernels = self.create_kernel_choices(
+                kernel_features, [tiling], kernel_kwargs, allow_tma_variants=True
+            )
+        else:
+            kernels = self.create_kernel_choices(
+                kernel_features, [tiling], kernel_kwargs
+            )
+        for kernel in kernels:
+            self.codegen_node_schedule_with_kernel(node_schedule, kernel)
+        return kernels
+
+    def _define_node_schedule_kernels(
+        self, kernels: list[SIMDKernel], node_schedule: list[NodeScheduleEntry]
+    ) -> None:
+        """Define step of codegen_node_schedule, on every kernel built by
+        _create_node_schedule_kernel for one launch: merge their workspaces, then
+        turn each one into its complete Triton source (codegen_kernel adds the
+        decorator with size_hints, the signature and the setup lines around the
+        body) and write its definition (`name = async_compile.triton(...)`) into the
+        output module, setting its kernel_name and code_hash.
+
+        Runs once, after all the leaves exist: the merged workspace size is part of
+        each source.
+        """
+        num_choices = len(kernels)
+        MultiKernel.merge_workspaces_inplace(kernels)
+
+        # Collect config_patches from operations (e.g., decomposition ops with
+        # coordinate_descent_tuning) and apply during kernel codegen
+        config_patches = self._collect_config_patches(node_schedule)
+
+        baseline_sig = None
+        has_optional = (
+            config.triton.autotune_tensor_descriptor != "off"
+            and len(kernels) > 1
+            and any(k.optional for k in kernels)
+        )
+        if has_optional:
+            _, baseline_args, _, baseline_types = kernels[0].args.python_argdefs()
+            baseline_sig = (baseline_args, baseline_types)
+        for kernel in list(kernels):
+            if has_optional and kernel.optional:
+                _, call_args, _, arg_types = kernel.args.python_argdefs()
+                # MultiKernel.call_kernel passes one set of call args to every choice.
+                if baseline_sig is None or (call_args, arg_types) != baseline_sig:
+                    raise AssertionError(
+                        f"optional kernel takes {call_args}, baseline takes {baseline_sig}"
+                    )
+            with V.set_kernel_handler(kernel), config.patch(**config_patches):
+                src_code = kernel.codegen_kernel()
+            src_hash = code_hash(src_code)
+            # A TMA choice whose accesses all fell back to tl.load repeats an earlier one.
+            if (
+                has_optional
+                and kernel.optional
+                and any(k.code_hash == src_hash for k in kernels)
+            ):
+                kernels.remove(kernel)
+                continue
+            kernel_name = self.define_kernel(src_code, node_schedule, kernel)
+            log.debug("Generating kernel code with kernel_name: %s", kernel_name)
+            kernel.kernel_name = kernel_name
+            kernel.code_hash = src_hash
+        if len(kernels) != num_choices:
+            # Kernel.__init__ also counted the choices dropped above.
+            metrics.generated_kernel_count -= num_choices - len(kernels)
+
     def _launch_kernel_and_cleanup(
         self,
         kernel,
@@ -4863,7 +4965,12 @@ class SIMDScheduling(BaseScheduling):
             self.free_buffers_in_scheduler()
 
     def create_kernel_choices(
-        self, kernel_features: SIMDKernelFeatures, kernel_args, kernel_kwargs
+        self,
+        kernel_features: SIMDKernelFeatures,
+        kernel_args,
+        kernel_kwargs,
+        *,
+        allow_tma_variants: bool = False,
     ) -> list[SIMDKernel]:
         return [
             self.kernel_type(
