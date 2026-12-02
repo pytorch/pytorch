@@ -91,6 +91,10 @@ class NIXLStorage:
         self._transport = transport
         self._registration = registration
 
+    @property
+    def memory_type(self) -> str:
+        return self._registration.memory_type
+
     def to_remote_buffer(self, *, timeout: float | None = None) -> NIXLRemoteBuffer:
         """Return a descriptor for transfers by the registering transport only."""
         return self._transport._call(self._remote_buffer, timeout)

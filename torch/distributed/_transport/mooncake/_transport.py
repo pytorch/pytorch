@@ -531,6 +531,13 @@ class MooncakeTransport(Transport):
             if not registration.active:
                 return
             if any(
+                self._storage_of(remote) is registration
+                for remote in self._cuda_stream_remote_buffers()
+            ):
+                raise RuntimeError(
+                    "storage is retained by CUDA stream transfers or graphs"
+                )
+            if any(
                 self._storage_of(work._buffers[1]) is registration
                 for work in self._pending.values()
                 if not work.is_completed()

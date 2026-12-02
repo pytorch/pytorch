@@ -88,6 +88,10 @@ class MooncakeStorage:
         self._transport = transport
         self._registration = registration
 
+    @property
+    def memory_type(self) -> str:
+        return "FILE"
+
     def to_remote_buffer(self, *, timeout: float | None = None) -> MooncakeRemoteBuffer:
         """Return a descriptor for transfers by the registering transport only."""
         return self._transport._call(self._remote_buffer, timeout)

@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 from transport_test_utils import TransportTestMixin
 
 import torch
-from torch.distributed._transport import new_transport, register_transport
+from torch.distributed._transport import new_transport, register_transport, Storage
 from torch.distributed._transport.mooncake import (
     _transport as _mooncake,
     MooncakeMemory,
@@ -662,6 +662,16 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
             transport.write_stream(source_view, remote, stream=MagicMock())
             transport.read_stream(destination_view, remote, stream=MagicMock())
         self.assertEqual(cuda_stream.return_value.enqueue.call_count, 2)
+        with (
+            patch.object(
+                transport, "_cuda_stream_remote_buffers", return_value=[remote[8:]]
+            ),
+            self.assertRaisesRegex(RuntimeError, "CUDA stream"),
+        ):
+            transport.unregister_storage(storage)
+        self.assertIsInstance(storage, Storage)
+        self.assertEqual(storage.memory_type, "FILE")
+        self.assertNotIsInstance(source_memory, Storage)
         with self.assertRaisesRegex(TypeError, "not registered by this transport"):
             transport.unregister_memory(storage)
         with self.assertRaisesRegex(TypeError, "not registered by this transport"):
