@@ -14,7 +14,6 @@ from torch.distributed.checkpoint.format_utils import (
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
@@ -77,9 +76,24 @@ class TestFormatUtilsNoDist(TestCase):
 class TestFormatUtils(DTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    def setUp(self):
+        if torch.get_device_module(self.device_type).device_count() < self.world_size:
+            self.skipTest(f"requires {self.world_size} {self.device_type} devices")
+        super().setUp()
+
+    def init_pg(self, eager_init, backend=None):
+        device = torch.device(self.device_type, self.rank)
+        torch.get_device_module(device).set_device(device)
+        dist.init_process_group(
+            backend=backend or dist.get_default_backend_for_device(device),
+            world_size=self.world_size,
+            rank=self.rank,
+            init_method=f"file://{self.file_name}",
+            device_id=device if eager_init else None,
+        )
+
     @with_comms
     @with_temp_dir
-    @skip_if_lt_x_gpu(2)
     def test_online_torch_save_to_dcp(self, device) -> None:
         """Tests loading a model saved by torch.save directly into a sharded model
         using dcp.load
@@ -94,8 +108,9 @@ class TestFormatUtils(DTensorTestBase):
         dist.barrier()
 
         # Load into a sharded model
-        device_mesh = init_device_mesh(self.device_type, (self.world_size,))
-        model = SimpleModelUneven().to(self.device_type)
+        device_type = torch.device(device).type
+        device_mesh = init_device_mesh(device_type, (self.world_size,))
+        model = SimpleModelUneven().to(device_type)
         model = FSDP(
             model,
             device_mesh=device_mesh,
