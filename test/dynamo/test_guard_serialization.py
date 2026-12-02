@@ -2108,7 +2108,8 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
     @mock.patch.object(GuardsStatePickler, "_retain_dict_aliases")
     def test_custom_reducer_skips_unused_alias_scan(self, scan):
         value = ReduceDictionary(DictionaryToken())
-        self._roundtrip_pruned({"data": value}, [value])
+        saved = self._roundtrip_pruned({"data": value}, [value])
+        self.assertIsInstance(saved["data"]["token"], DictionaryToken)
         scan.assert_not_called()
 
     @parametrize("kind", [dict, OrderedDict])
