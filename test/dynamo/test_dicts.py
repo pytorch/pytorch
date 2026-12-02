@@ -167,6 +167,21 @@ class DictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(tuple(actual), tuple(expected))
         self.assertEqual(tuple(dict.items(actual)), tuple(dict.items(expected)))
 
+    def test_move_to_end_last_flag_with_non_constant_key(self):
+        # move_to_end(key, last) must honor the flag even when the key is not
+        # a python constant; the guard used to check args[0] (the key) while
+        # reading args[1] (the flag)
+        def fn(key):
+            od = OrderedDict([("a", 1), (key, 2), ("z", 3)])
+            od.move_to_end(key, False)
+            return list(od.keys())
+
+        key = torch.tensor(1.0)
+        expected = fn(key)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(key), expected
+        )
+
     def test_dict_repr_custom_new_input(self):
         class Mapping(dict):
             def __new__(cls, *args, **kwargs):
