@@ -156,11 +156,11 @@ work for peers and storage. `location` is a path or open file descriptor for
 `"FILE"`, an object key for `"OBJ"`, and a device id for `"BLOCK"`. Keep a
 file descriptor open until the storage is unregistered.
 
-Storage descriptors are accepted only by the registering transport and become
-invalid after unregistering. They are bearer tokens granting access to the
-storage: never send them to peers, and only use storage descriptors you
-registered locally. Storage transfers cannot carry notifications. Release
-storage with `unregister_storage` after its transfers complete; it does not
-track `read_stream`/`write_stream` transfers, so synchronize their streams
-first. CUDA graphs that captured storage transfers must not be replayed after
-unregistering.
+Backends reject storage descriptors that were not registered on the same
+transport or whose storage was unregistered. Storage descriptors are bearer
+tokens granting access to the storage: never send them to peers. Storage
+transfers cannot carry notifications. Release storage with `unregister_storage`
+after its transfers complete; it does not track `read_stream`/`write_stream`
+transfers, so synchronize their streams first. CUDA graphs that captured
+storage transfers must not be replayed after unregistering. A stream or graph
+transfer that runs after unregistering fails and terminates the process.
