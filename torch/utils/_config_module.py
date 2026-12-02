@@ -257,8 +257,6 @@ def install_config_module(module: ModuleType) -> None:
     class ConfigModuleInstance(ConfigModule):
         # __annotations__ is written to by Sphinx autodoc
         _bypass_keys = {
-            "_hash_dirty_var",
-            "_hash_cache_var",
             "_get_dict_dirty_keys_var",
             "_get_dict_cache_var",
             "__annotations__",
@@ -342,6 +340,8 @@ def install_config_module(module: ModuleType) -> None:
             _bypass_keys = ConfigModuleInstance._bypass_keys
 
         implications, sources = _install_implications(config, namespaces)
+        if sources & compile_ignored_keys:
+            raise ValueError("implication sources must participate in config hashing")
         module._implications = implications  # type: ignore[attr-defined]
         module._implication_sources = sources  # type: ignore[attr-defined]
         module._implication_dynamic_sources = {  # type: ignore[attr-defined]
@@ -374,10 +374,6 @@ def install_config_module(module: ModuleType) -> None:
         if entry.alias is None and name not in implications and name not in sources
     )
     module.__class__ = cls
-    module._hash_dirty_var = ContextVar(f"{module.__name__}._hash_dirty", default=True)  # type: ignore[attr-defined]  # pyrefly: ignore[missing-attribute]
-    module._hash_cache_var = ContextVar(  # pyrefly: ignore[missing-attribute]
-        f"{module.__name__}._hash_cache", default=None
-    )  # type: ignore[attr-defined]
     module._get_dict_dirty_keys_var = ContextVar(  # pyrefly: ignore[missing-attribute]
         f"{module.__name__}._get_dict_dirty_keys", default=None
     )  # type: ignore[attr-defined]
@@ -526,8 +522,9 @@ class _ConfigEntry:
                 )
 
 
-# Names, entries, and prior user overrides and hide flags, from _set_plain_overrides
-_PlainPrior = list[tuple[str, _ConfigEntry, object, bool]]
+# Names, entries, and prior user overrides, from _set_plain_overrides. Their hide
+# flags were all False.
+_PlainPrior = list[tuple[str, _ConfigEntry, object]]
 
 
 def _matches_implication_type(value: object, value_type: Any) -> bool:
@@ -619,8 +616,6 @@ class ConfigModule(ModuleType):
     _bypass_keys: set[str]
     _compile_ignored_keys: set[str]
     _plain_patch_keys: frozenset[str]
-    _hash_dirty_var: ContextVar[bool]
-    _hash_cache_var: ContextVar[bytes | None]
     # Per-thread cache state, backed by ContextVar so each thread/context gets
     # its own dirty set and cache (config values are per-thread via ContextVar).
     # None means fully dirty (initial state or >_GET_DICT_DIRTY_KEYS_CAP keys
@@ -651,6 +646,9 @@ class ConfigModule(ModuleType):
             if name not in self._bypass_keys:
                 raise AttributeError(f"{self.__name__}.{name} does not exist")
             super().__setattr__(name, value)
+        elif config.implies:
+            # An implication source; only _ImplicationConfigModule has these
+            self._set_raw_values({name: value})
         else:
             # Issue deprecation warning on write (once per config)
             if config.deprecated:
@@ -659,9 +657,16 @@ class ConfigModule(ModuleType):
             if config.alias is not None:
                 self._set_alias_val(config, value)
             else:
+                if name == "_custom_ops_profile":
+                    self._enable_cpp_fake_custom_op_profiles(value)
                 config.user_override.set(value)
-                config.hide = False
-                self._mark_dirty((name,))
+                # _mark_dirty, inlined since every write needs it
+                dirty = self._get_dict_dirty_keys_var.get()
+                if dirty is not None:
+                    dirty.add(name)
+                    if len(dirty) > self._GET_DICT_DIRTY_KEYS_CAP:
+                        self._get_dict_dirty_keys_var.set(None)
+            config.hide = False
 
     def __getattr__(self, name: str) -> Any:
         try:
@@ -717,6 +722,9 @@ class ConfigModule(ModuleType):
         if alias is None:
             return None
         module_name, constant_name = alias.rsplit(".", 1)
+        # Nested configs of this module, e.g. "<module>.cutlass.foo", are flat keys.
+        if module_name.startswith(f"{self.__name__}."):
+            return self, alias.removeprefix(f"{self.__name__}.")
         try:
             module = importlib.import_module(module_name)
         except ImportError as e:
@@ -763,10 +771,7 @@ class ConfigModule(ModuleType):
         return targets, modules
 
     def _set_raw_values(
-        self,
-        changes: dict[str, Any],
-        *,
-        prior: dict[tuple[ModuleType, str], tuple[Any, bool]] | None = None,
+        self, changes: dict[str, Any], *, reject_hidden: bool = False
     ) -> Callable[[], None]:
         targets: list[tuple[ModuleType, str, Any]] = []
         modules = {self}
@@ -774,22 +779,13 @@ class ConfigModule(ModuleType):
         external_undo: list[tuple[ModuleType, str, Any]] = []
 
         def invalidate() -> None:
-            for module in modules:
-                module._hash_dirty_var.set(True)
             for module, key, _ in targets:
                 if isinstance(module, ConfigModule):
-                    module._mark_get_dict_dirty(key)
-            for module, key in prior or ():
-                if isinstance(module, ConfigModule):
-                    module._mark_get_dict_dirty(key)
+                    module._mark_dirty((key,))
 
         def validate() -> None:
             for module, keys in changed.items():
                 module._validate_active_implications(keys)
-
-        def restore_hide(entry: _ConfigEntry, hide: bool) -> None:
-            if entry.hide != hide:
-                entry.hide = hide
 
         def restore_external() -> None:
             with contextlib.ExitStack() as stack:
@@ -803,18 +799,11 @@ class ConfigModule(ModuleType):
                 rollback.callback(raw_rollback.close)
                 rollback.callback(restore_external)
                 rollback.callback(invalidate)
-                for (module, key), (value, hide) in (prior or {}).items():
-                    if isinstance(module, ConfigModule):
-                        modules.add(module)
-                        entry = module._config[key]
-                        rollback.callback(entry.user_override.set, value)
-                        rollback.callback(restore_hide, entry, hide)
-                        raw_rollback.callback(entry.user_override.set, value)
-                        raw_rollback.callback(restore_hide, entry, hide)
-                    else:
-                        external_undo.append((module, key, value))
                 external_prior = {}
                 for name, value in changes.items():
+                    own = self._config.get(name)
+                    if reject_hidden and own is not None and own.hide:
+                        raise AttributeError(f"{self.__name__}.{name} does not exist")
                     resolved, touched = self._resolve_patch_changes({name: value})
                     targets.extend(resolved)
                     modules.update(touched)
@@ -825,24 +814,27 @@ class ConfigModule(ModuleType):
                             _validate_implication_source(key, value)
                     if isinstance(module, ConfigModule):
                         entry = module._config[key]
+                        if reject_hidden and entry.hide:
+                            raise AttributeError(
+                                f"{module.__name__}.{key} does not exist"
+                            )
                         # Snapshot before later alias imports can change this value.
                         prior_value = entry.user_override.get()
                         token = entry.user_override.set(prior_value)
                         rollback.callback(entry.user_override.set, prior_value)
-                        rollback.callback(restore_hide, entry, entry.hide)
+                        rollback.callback(setattr, entry, "hide", entry.hide)
                         raw_rollback.callback(entry.user_override.reset, token)
-                        raw_rollback.callback(restore_hide, entry, entry.hide)
-                    elif (module, key) not in external_prior and (
-                        prior is None or (module, key) not in prior
-                    ):
+                        raw_rollback.callback(setattr, entry, "hide", entry.hide)
+                    elif (module, key) not in external_prior:
                         # Likewise for external targets
                         external_prior[module, key] = getattr(module, key)
                 for module, key, value in targets:
                     if isinstance(module, ConfigModule):
                         entry = module._config[key]
+                        if key == "_custom_ops_profile":
+                            module._enable_cpp_fake_custom_op_profiles(value)
                         entry.user_override.set(value)
-                        if entry.hide:
-                            entry.hide = False
+                        entry.hide = False
                 invalidate()
                 validate()
                 for module, key, value in targets:
@@ -871,20 +863,19 @@ class ConfigModule(ModuleType):
 
     _GET_DICT_DIRTY_KEYS_CAP = 16
 
-    def _mark_get_dict_dirty(self, name: str) -> None:
-        dirty = self._get_dict_dirty_keys_var.get()
-        if dirty is None:
-            return
-        dirty.add(name)
-        if len(dirty) > self._GET_DICT_DIRTY_KEYS_CAP:
-            self._get_dict_dirty_keys_var.set(None)
+    def _enable_cpp_fake_custom_op_profiles(self, value: Any) -> None:
+        if (
+            value is not None
+            and value is not _UNSET_SENTINEL
+            and self.__name__ == "torch._dynamo.config"
+        ):
+            import torch
+
+            # Notify before publishing. Never reset: another context may use it.
+            torch._C._enable_fake_tensor_custom_op_profiles()
 
     def _mark_dirty(self, names: Iterable[str]) -> None:
-        """Marks the config hash, and cached _get_dict results for names, as stale."""
-        # Setting a ContextVar costs more than reading it, and the flag is usually
-        # already set
-        if not self._hash_dirty_var.get():
-            self._hash_dirty_var.set(True)
+        """Marks cached _get_dict results for names as stale."""
         dirty = self._get_dict_dirty_keys_var.get()
         if dirty is not None:
             dirty.update(names)
@@ -897,22 +888,25 @@ class ConfigModule(ModuleType):
         prior: _PlainPrior = []
         for name in changes:
             entry = self._config[name]
+            if entry.hide:
+                raise AttributeError(f"{self.__name__}.{name} does not exist")
             # Warn before changing anything, in case warnings are errors
             if entry.deprecated:
                 self._warn_if_deprecated(name, entry)
-            prior.append((name, entry, entry.user_override.get(), entry.hide))
-        for name, value in changes.items():
-            entry = self._config[name]
+            prior.append((name, entry, entry.user_override.get()))
+        if "_custom_ops_profile" in changes:
+            self._enable_cpp_fake_custom_op_profiles(changes["_custom_ops_profile"])
+        for (_, entry, _), value in zip(prior, changes.values()):
             entry.user_override.set(value)
-            entry.hide = False
         self._mark_dirty(changes)
         return prior
 
     def _restore_overrides(self, prior: _PlainPrior) -> None:
         names = []
-        for name, entry, value, hide in prior:
+        for name, entry, value in prior:
             entry.user_override.set(value)
-            entry.hide = hide
+            # Undoes a __delattr__ during the patch
+            entry.hide = False
             names.append(name)
         self._mark_dirty(names)
 
@@ -1091,22 +1085,6 @@ class ConfigModule(ModuleType):
         # additional imports required
         imports = set()
 
-        def get_module_name(func: Callable, add_dot: bool) -> str:
-            module_name = func.__module__
-            if module_name == "builtins":
-                module_name = ""
-            if add_dot and module_name != "":
-                module_name += "."
-            return module_name
-
-        def add_import(func: Callable) -> None:
-            module_name = get_module_name(func, False)
-            if module_name:
-                imports.add(module_name)
-
-        def list_of_callables_to_string(v: list | set) -> list[str]:
-            return [f"{get_module_name(item, True)}{item.__name__}" for item in v]
-
         def importable_callable(v: Any) -> bool:
             # functools.partial has no attributes below but is a callable
             return callable(v) and hasattr(v, "__module__") and hasattr(v, "__name__")
@@ -1195,14 +1173,24 @@ class ConfigModule(ModuleType):
             if isinstance(v, functools.partial):
                 return get_partial_line(mod, k, v)
             elif importable_callable(v):
-                add_import(v)
-                return f"{mod}.{k} = {get_module_name(v, True)}{v.__name__}"
+                ref = importable_ref(v)
+                if ref is None:
+                    return f"# WARNING: {mod}.{k} omitted (callable cannot be re-imported), repro may not reproduce"
+                func_ref, import_name = ref
+                if import_name:
+                    imports.add(import_name)
+                return f"{mod}.{k} = {func_ref}"
             elif isinstance(v, (list, set)) and all(
                 importable_callable(item) for item in v
             ):
-                for item in v:
-                    add_import(item)
-                v_list = list_of_callables_to_string(v)
+                refs = [importable_ref(item) for item in v]
+                if any(ref is None for ref in refs):
+                    return f"# WARNING: {mod}.{k} entirely omitted (an element cannot be re-imported), repro may not reproduce"
+                v_list = []
+                for func_ref, import_name in refs:  # type: ignore[misc]
+                    if import_name:
+                        imports.add(import_name)
+                    v_list.append(func_ref)
                 if isinstance(v, list):
                     return f"{mod}.{k} = {v_list}"
                 else:
@@ -1234,23 +1222,15 @@ class ConfigModule(ModuleType):
 
     def get_hash(self) -> bytes:
         """Hashes the configs that are not compile_ignored"""
-        if self._hash_dirty_var.get() or self._hash_cache_var.get() is None:
-            dict_to_hash = self._get_dict(
-                ignored_keys=list(self._compile_ignored_keys), readonly_values=True
-            )
-            string_to_hash = repr(sorted(dict_to_hash.items()))
-            self._hash_cache_var.set(
-                hashlib.md5(
-                    string_to_hash.encode("utf-8"), usedforsecurity=False
-                ).digest()
-            )
-            self._hash_dirty_var.set(False)
-        result = self._hash_cache_var.get()
-        if result is None:
-            raise AssertionError(
-                "_hash_cache_var should not be None after recomputation"
-            )
-        return result
+        # Not cached: nothing calls this on a hot path, and keeping a cache current
+        # would cost every write
+        dict_to_hash = self._get_dict(
+            ignored_keys=list(self._compile_ignored_keys), readonly_values=True
+        )
+        string_to_hash = repr(sorted(dict_to_hash.items()))
+        return hashlib.md5(
+            string_to_hash.encode("utf-8"), usedforsecurity=False
+        ).digest()
 
     @deprecated(
         "`config.to_dict()` has been deprecated. It no longer changes the underlying config."
@@ -1302,6 +1282,20 @@ class ConfigModule(ModuleType):
     def get_config_copy(self) -> dict[str, Any]:
         return self._get_dict()
 
+    def _save_user_overrides(self) -> dict[str, Any]:
+        saved = {}
+        for k, e in self._config.items():
+            v = e.user_override.get()
+            if not isinstance(v, _IMMUTABLE_CONFIG_TYPES) and v is not _UNSET_SENTINEL:
+                v = copy.deepcopy(v)
+            saved[k] = v
+        return saved
+
+    def _restore_user_overrides(self, saved: dict[str, Any]) -> None:
+        self._get_dict_dirty_keys_var.set(None)
+        for k, v in saved.items():
+            self._config[k].user_override.set(v)
+
     def get_serializable_config_copy(self) -> dict[str, Any]:
         return self._get_dict(ignored_keys=getattr(self, "_save_config_ignore", []))
 
@@ -1326,6 +1320,10 @@ class ConfigModule(ModuleType):
 
             with config.patch("name", val):
                 ...
+
+        On exit, each key's previous override is restored, so a key that had no
+        override becomes unset again and keeps following its env, JustKnob, or
+        default value.
 
         For implication targets, this changes stored values; active implications
         still take precedence. On exit, stored values are restored before checking
@@ -1385,6 +1383,8 @@ class ConfigModule(ModuleType):
 
         def change() -> Callable[[], None]:
             prior = [entry.user_override.get() for entry in entries]
+            if "_custom_ops_profile" in changes:
+                self._enable_cpp_fake_custom_op_profiles(changes["_custom_ops_profile"])
             for entry, value in zip(entries, changes.values()):
                 entry.user_override.set(value)
             self._mark_dirty(changes)
@@ -1455,12 +1455,6 @@ class _ImplicationConfigModule(ConfigModule):
     def __getattr__(self, name: str) -> Any:
         return self._get_resolved_value(name, {})
 
-    def __setattr__(self, name: str, value: object) -> None:
-        if name in self._implication_sources:
-            self._set_raw_values({name: value})
-        else:
-            super().__setattr__(name, value)
-
     def _is_default(self, name: str) -> bool:
         return name not in self._implication_dynamic_sources and super()._is_default(
             name
@@ -1474,8 +1468,7 @@ class _ImplicationConfigModule(ConfigModule):
         readonly_values: bool = False,
     ) -> dict[str, Any]:
         # JustKnobs can change without a config write to invalidate cached snapshots.
-        for source in self._implication_dynamic_sources:
-            self._mark_get_dict_dirty(source)
+        self._mark_dirty(self._implication_dynamic_sources)
         return super()._get_dict(
             ignored_keys, ignored_prefixes, skip_default, readonly_values
         )
@@ -1513,10 +1506,6 @@ class _ImplicationConfigModule(ConfigModule):
         return pickle.dumps(values, protocol=2)
 
     def get_hash(self) -> bytes:
-        if self._implication_sources & self._compile_ignored_keys:
-            raise ValueError("implication sources must participate in config hashing")
-        if self._implication_dynamic_sources:
-            self._hash_dirty_var.set(True)
         return hashlib.md5(
             super().get_hash() + self._implication_hash, usedforsecurity=False
         ).digest()
@@ -1567,6 +1556,14 @@ class ContextDecorator(contextlib.ContextDecorator):
         return super().__call__(func)
 
 
+# Each frame undoes one _ConfigPatch.__enter__: a prior from _set_plain_overrides,
+# or a revert function from _set_raw_values. One variable serves every patch, since
+# a context never drops a variable once set: one per patch would grow it each time.
+_patch_undo_stack: ContextVar[
+    tuple[tuple["_ConfigPatch", _PlainPrior | Callable[[], None]], ...]
+] = ContextVar("_patch_undo_stack", default=())
+
+
 class _ConfigPatch(ContextDecorator):
     """Context manager and decorator for ConfigModule.patch. Restores the prior
     raw state exactly on exit."""
@@ -1574,11 +1571,6 @@ class _ConfigPatch(ContextDecorator):
     def __init__(self, config: ConfigModule, changes: dict[str, Any]) -> None:
         self.config = config
         self.changes = changes
-        # Each entry undoes one __enter__: a prior from _set_plain_overrides, or a
-        # revert function from _set_raw_values
-        self._undo: ContextVar[tuple[_PlainPrior | Callable[[], None], ...]] = (
-            ContextVar(f"{config.__name__}.ConfigPatch", default=())
-        )
 
     def __enter__(self) -> None:
         config = self.config
@@ -1586,16 +1578,22 @@ class _ConfigPatch(ContextDecorator):
         if self.changes.keys() <= config._plain_patch_keys:
             undo = config._set_plain_overrides(self.changes)
         else:
-            # Aliases and implications need _set_raw_values
-            undo = config._set_raw_values(self.changes)
-        self._undo.set((*self._undo.get(), undo))
+            # Aliases and implications need _set_raw_values. Like __getattr__,
+            # ordinary modules reject keys and alias targets hidden by __delattr__.
+            reject_hidden = not isinstance(config, _ImplicationConfigModule)
+            undo = config._set_raw_values(self.changes, reject_hidden=reject_hidden)
+        _patch_undo_stack.set((*_patch_undo_stack.get(), (self, undo)))
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        undo_stack = self._undo.get()
-        if not undo_stack:
+        stack = _patch_undo_stack.get()
+        # Usually the innermost frame, but patches need not exit in order
+        for i in range(len(stack) - 1, -1, -1):
+            if stack[i][0] is self:
+                break
+        else:
             raise AssertionError("exited config patch without entering it")
-        self._undo.set(undo_stack[:-1])
-        undo = undo_stack[-1]
+        _patch_undo_stack.set(stack[:i] + stack[i + 1 :])
+        undo = stack[i][1]
         if callable(undo):
             undo()
         else:
@@ -1632,12 +1630,21 @@ def get_tristate_env(name: str, default: Any = None) -> bool | None:
     return default
 
 
-def inherit_fields_from(parent_cls):
-    def wrapper(child_cls):
+def deprecated_alias_fields_from(parent_cls: type) -> Callable[[type], type]:
+    """Adds the public fields of a nested config class that the decorated class
+    does not define as deprecated aliases, so reads and writes go to the parent."""
+
+    def wrapper(child_cls: type) -> type:
+        type_hints = inspect.get_annotations(parent_cls)
         for k, v in parent_cls.__dict__.items():
-            # copy fields that are not private and not overridden
             if not k.startswith("_") and k not in child_cls.__dict__:
-                setattr(child_cls, k, v)
+                alias = Config(
+                    alias=f"{parent_cls.__module__}.{parent_cls.__qualname__}.{k}",
+                    value_type=type_hints.get(k, type(v)),
+                    deprecated=True,
+                    deprecation_message=f"use {parent_cls.__qualname__}.{k} instead",
+                )
+                setattr(child_cls, k, alias)
         return child_cls
 
     return wrapper
