@@ -5336,9 +5336,15 @@ def upcast_compute_type(dtype: torch.dtype) -> torch.dtype:
     if (
         dtype in (torch.float16, torch.bfloat16)
         and config.triton.codegen_upcast_to_fp32
-        and get_current_backend() == "triton"
     ):
-        return torch.float32
+        if get_current_backend() == "triton":
+            return torch.float32
+        from .codegen.common import BackendFeature
+        from .virtualized import V
+
+        device = V.graph.get_current_device_or_throw()
+        if V.graph.has_feature(device, BackendFeature.UPCAST_TO_FP32):
+            return torch.float32
     return dtype
 
 
