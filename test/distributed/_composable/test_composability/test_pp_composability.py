@@ -78,7 +78,7 @@ class MLPModuleEven(torch.nn.Module):
 
 class ComposabilityTestBase(MultiProcContinuousTest):
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         return torch.distributed.get_default_backend_for_device(cls.device_type)
 
     def _rank_device(self, device: str) -> torch.device:
@@ -100,12 +100,13 @@ class ComposabilityTest(ComposabilityTestBase):
 
     @classmethod
     def _get_mesh(cls, mesh_shape, mesh_dim_names) -> DeviceMesh:
-        key = (mesh_shape, mesh_dim_names)
+        key = (cls.device_type, mesh_shape, mesh_dim_names)
         if key not in cls._meshes:
             cls._meshes[key] = init_device_mesh(
                 cls.device_type, mesh_shape=mesh_shape, mesh_dim_names=mesh_dim_names
             )
         return cls._meshes[key]
+
     @skip_but_pass_in_sandcastle_if(not at_least_x_gpu(8), "Test requires 8+ GPUs")
     @skip_if_lt_x_gpu(8)
     def test_pp_and_dcp(self, device):
