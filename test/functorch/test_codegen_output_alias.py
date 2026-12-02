@@ -224,16 +224,18 @@ class TestCodegenOutputAlias(TestCase):
 
             @torch.compile(backend="aot_eager")
             def f(x, y):
-                return x * 2, y.view(-1)
+                return x * 2, y.view(-1), y * 2
 
             x = torch.randn(2, 3, requires_grad=True)
             y = torch.randn(4)
-            out1, out2 = f(x, y)
+            out1, out2, out3 = f(x, y)
 
         self.assertEqual(out1, x * 2)
         self.assertEqual(out2, y.view(-1))
+        self.assertEqual(out3, y * 2)
         self.assertTrue(out1.requires_grad)
         self.assertFalse(out2.requires_grad)
+        self.assertFalse(out3.requires_grad)
 
         out1.sum().backward()
         self.assertEqual(x.grad, torch.full((2, 3), 2.0))
@@ -242,6 +244,11 @@ class TestCodegenOutputAlias(TestCase):
             len(xform_captured),
             1,
             "Expected compiled_function_forward codegen artifact to be emitted",
+        )
+        # The aliased output (index 1) is a TensorAlias, so only out3 is collected
+        self.assertIn(
+            "non_diff = ([raw_returns[2]] if isinstance(raw_returns[2], Tensor) else [])",
+            xform_captured[0],
         )
 
     def test_training_path_mutation_and_alias(self):

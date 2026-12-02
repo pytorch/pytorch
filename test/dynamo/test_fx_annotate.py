@@ -7,11 +7,7 @@ import torch._dynamo.test_case
 import torch.fx.traceback as fx_traceback
 import torch.utils.checkpoint
 from torch._dynamo.test_case import run_tests
-from torch._dynamo.testing import (
-    AotEagerAndRecordGraphs,
-    CompileCounter,
-    EagerAndRecordGraphs,
-)
+from torch._dynamo.testing import AotEagerAndRecordGraphs, EagerAndRecordGraphs
 from torch.nn.attention.flex_attention import (
     _dense_to_ordered,
     create_block_mask,
@@ -389,7 +385,7 @@ class AnnotateTests(torch._dynamo.test_case.TestCase):
         def fn(x):
             return torch.sin(x)
 
-        cnt = CompileCounter()
+        cnt = torch._dynamo.testing.CompileCounter()
         opt_fn = torch.compile(fn, backend=cnt)
         x = torch.randn(10)
         opt_fn(x)
@@ -401,7 +397,7 @@ class AnnotateTests(torch._dynamo.test_case.TestCase):
         def fn(x):
             return torch.sin(x)
 
-        cnt = CompileCounter()
+        cnt = torch._dynamo.testing.CompileCounter()
         opt_fn = torch.compile(fn, backend=cnt)
         x = torch.randn(10)
         with fx_traceback.annotate({"tag": "a"}):
