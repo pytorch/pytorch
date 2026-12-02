@@ -102,13 +102,33 @@ std::optional<GemvConfig> normalize_gemv_config(GemvConfig config,
                                                 c10::ScalarType dt,
                                                 bool use_t,
                                                 bool matrix_contiguous,
-                                                int64_t align) {
+                                                bool idx64,
+                                                int64_t align,
+                                                int64_t vec_xs,
+                                                int64_t vec_offset) {
+  const int vec16 = static_cast<int>(16 / c10::elementSize(dt));
   if (config.kernel == GemvKernel::T2D) {
-    const int t2d_vec = static_cast<int>(16 / c10::elementSize(dt));
-    if (!use_t || !matrix_contiguous || (align & (t2d_vec - 1))) {
+    if (!use_t || !matrix_contiguous || idx64 || (align & (vec16 - 1))) {
       return std::nullopt;
     }
     return config;
+  }
+  if (config.kernel == GemvKernel::NtSk) {
+    if (use_t || !matrix_contiguous || idx64 || (align & (vec16 - 1)) || vec_xs != 1 || (vec_offset & (vec16 - 1))) {
+      return std::nullopt;
+    }
+    return config;
+  }
+  if (!use_t && config.kernel == GemvKernel::Standard && (config.nsimd == 1 || config.nsimd == 2)) {
+    if (!matrix_contiguous || idx64 || (align & (vec16 - 1)) || vec_xs != 1 || (vec_offset & (vec16 - 1))) {
+      config.nsimd = 4;
+    } else {
+      return config;
+    }
+  }
+  if (use_t && config.kernel == GemvKernel::Standard && config.vec > 2 &&
+      (!matrix_contiguous || idx64 || (align & (config.vec - 1)))) {
+    config.vec = 2;
   }
   return GemvPolicy::clamp_vec(config, align);
 }
@@ -134,6 +154,9 @@ std::string gemv_kernel_name(c10::ScalarType dt,
   if (use_t2d) {
     return fmt::format("gemv_t2d_{}_{}_{}_{}", dt_str, config.nsimd, config.kq, epi_str);
   }
+  if (!use_t && config.kernel == GemvKernel::NtSk) {
+    return fmt::format("gemv_nt_sk_{}_{}_{}", dt_str, config.nsimd, epi_str);
+  }
   if (use_t) {
     return fmt::format("gemv_t_{}_{}_{}_{}{}{}", dt_str, config.nsimd, config.vec, epi_str, matrix_str, idx_str);
   }
@@ -153,9 +176,10 @@ GemvLaunch prepare_gemv_launch(c10::ScalarType dt,
   const bool use_t2d = use_t && config.kernel == GemvKernel::T2D;
   auto kernel = gemv_kernel_name(dt, config, epi, use_t, matrix_contiguous, idx64, vec_xs, vec_offset);
   const int t2d_vec = static_cast<int>(16 / c10::elementSize(dt));
-  const int64_t rows_per_tg = use_t2d ? (c10::metal::simdgroup_size / config.kq) * t2d_vec
-      : use_t                         ? c10::metal::simdgroup_size * config.vec
-                                      : config.nsimd;
+  const int64_t rows_per_tg = use_t2d               ? (c10::metal::simdgroup_size / config.kq) * t2d_vec
+      : !use_t && config.kernel == GemvKernel::NtSk ? 1
+      : use_t                                       ? c10::metal::simdgroup_size * config.vec
+                                                    : config.nsimd;
   auto pso = lib.getPipelineStateForFunc(kernel);
   return {std::move(kernel),
           pso,
@@ -235,14 +259,15 @@ void dispatch_gemv(const Tensor& A,
   } else {
     config = gemv_use_t ? policy.pick_t(dt, outlen, K, align) : policy.pick_nt(dt, outlen, K, align);
   }
-  // T2D loads a full 16 bytes per lane; misaligned matrices fall back to the
-  // scalar-column standard kernel.
-  auto normalized = normalize_gemv_config(config, dt, gemv_use_t, matrix_contiguous, align);
+  auto normalized = normalize_gemv_config(config, dt, gemv_use_t, matrix_contiguous, idx64, align, vec_xs, vec_offset);
   if (normalized.has_value()) {
     config = *normalized;
-  } else {
+  } else if (gemv_use_t) {
     config.kernel = GemvKernel::Standard;
     config.vec = matrix_contiguous ? 1 : 2;
+  } else {
+    const GemvTuning t = gemv_tuning(dt);
+    config = GemvPolicy::clamp_vec({t.nt_nsimd_lo, t.nt_vec}, align);
   }
 
   auto stream = getCurrentMPSStream();
@@ -844,6 +869,14 @@ static Tensor& addbmm_or_baddbmm_out_mps_impl(const Tensor& input,
   }
   check_matmul_dtype(batch1.scalar_type(), opType == ADDBMM_OP_TYPE ? "addbmm" : "baddbmm");
 
+  if (batch1.size(0) == 1) {
+    const auto out_2d = opType == BADDBMM_OP_TYPE ? result[0] : result;
+    const auto bias_2d = opType == BADDBMM_OP_TYPE ? input.expand_as(result)[0] : input;
+    if (try_mps_gemv(batch1[0], batch2[0], out_2d, bias_2d, alpha, beta, GemmEpilogue::Bias)) {
+      return result;
+    }
+  }
+
   // Use Metal kernels for integer and complex types
   if (c10::isIntegralType(batch1.scalar_type(), true) || c10::isComplexType(batch1.scalar_type())) {
     return do_metal_addbmm_or_baddbmm(input, batch1, batch2, alpha, beta, result, opType == BADDBMM_OP_TYPE);
@@ -1188,6 +1221,10 @@ static Tensor& bmm_out_mps_impl(const Tensor& batch1, const Tensor& batch2, Tens
     return result;
   }
   check_matmul_dtype(batch1.scalar_type(), "bmm");
+
+  if (batch1.size(0) == 1 && try_mps_gemv(batch1[0], batch2[0], result[0], std::nullopt, 1, 0, GemmEpilogue::None)) {
+    return result;
+  }
 
   if (c10::isIntegralType(batch1.scalar_type(), true)) {
     return do_metal_bmm(batch1, batch2, result);
