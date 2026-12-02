@@ -6964,21 +6964,23 @@ class ShapeEnv:
                                 self._debug_name(source),
                                 msg,
                             )
-            # We NaN specialize, which means similar to 0/1 specialization we
-            # should assume that the float is NOT nan.  This is load bearing
+            # We NaN/inf specialize, which means similar to 0/1 specialization we
+            # should assume that the float is finite.  This is load bearing
             # if you have something like an equality guard, nan will play
-            # merry hell with the reasoning.
+            # merry hell with the reasoning, and sympy assumes real symbols are
+            # finite, so e.g. Eq(s, oo) folds to False without a guard.
             if symbol_is_type(symbol, SymT.FLOAT):
-                res = f"not math.isnan({py_printer.print_source(sources[0])})"
+                res = f"math.isfinite({py_printer.print_source(sources[0])})"
                 for exprs, printer, lang in zip(all_exprs, printers, langs):
                     if lang == "verbose_python":
                         exprs.append(
-                            f"{res}  # implicit guard for float input due to NaN specialization in the framework"
+                            f"{res}  # implicit guard for float input due to NaN/inf specialization in the framework"
                         )
                     elif lang == "python":
                         exprs.append(res)
                     elif lang == "cpp":
-                        exprs.append(f"~std::isnan({printer.print_source(sources[0])})")
+                        src = printer.print_source(sources[0])
+                        exprs.append(f"std::isfinite({src})")
                     else:
                         raise NotImplementedError(f"Unimplemented for lang: {lang}")
 

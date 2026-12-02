@@ -1296,6 +1296,27 @@ else:
         self.assertEqual(f(x, math.nan), cf(x, math.nan))
         self.assertExpectedInline(cnts.frame_count, """4""")  # nan always recompiles
 
+    @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=True)
+    def test_unspec_float_input_inf(self):
+        cnts = torch._dynamo.testing.CompileCounter()
+
+        def f(x, y):
+            if y == math.inf or y == -math.inf:
+                return x + 2
+            return x + y
+
+        cf = torch.compile(backend=cnts, fullgraph=True)(f)
+
+        x = torch.randn(3)
+        self.assertEqual(f(x, 2.0), cf(x, 2.0))
+        self.assertEqual(f(x, 3.0), cf(x, 3.0))  # automatic dynamic kicks in here
+        self.assertExpectedInline(cnts.frame_count, """2""")
+        # sympy folds Eq(s, oo) to False without a guard, so the dynamic graph
+        # must not accept inf
+        self.assertEqual(f(x, math.inf), cf(x, math.inf))
+        self.assertEqual(f(x, -math.inf), cf(x, -math.inf))
+        self.assertExpectedInline(cnts.frame_count, """4""")  # inf always recompiles
+
     @torch._dynamo.config.patch(specialize_float=False, capture_scalar_outputs=True)
     def test_unspecialized_float_multiply_precision(self):
         dtypes = [torch.bfloat16, torch.float16, torch.float32, torch.float64]
