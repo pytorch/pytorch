@@ -42,6 +42,7 @@ from ..exc import (
     raise_observed_exception,
     raise_type_error,
     unimplemented,
+    UnspecializeRestartAnalysis,
     Unsupported,
 )
 from ..guards import GuardBuilder, install_guard
@@ -98,6 +99,8 @@ if TYPE_CHECKING:
     from .functions import UserFunctionVariable
 
 
+_ATOMIC_DICT_TYPES = (str, int, bool, bytes, type(None))
+
 # [Adding a new supported class within the keys of ConstDictVariable]
 # - Implement tp_hash_impl(self, tx) on the VariableTracker subclass (or rely on the
 #   base class default which uses get_real_python_backed_value())
@@ -135,6 +138,41 @@ def pydict_check(obj: VariableTracker) -> TypeIs["ConstDictVariable"]:
 
 def pydict_checkexact(obj: VariableTracker) -> TypeIs["ConstDictVariable"]:
     return obj.python_type() is dict
+
+
+def _is_atomic_dict_value(value: VariableTracker) -> bool:
+    # Type identity avoids user metaclass hash and equality callbacks.
+    value = value.unwrap()
+    if isinstance(value, variables.LazyVariableTracker):
+        value_type = value.peek_type()
+    elif ConstantVariable.is_constant_vt(value):
+        value_type = type(value.value)
+    else:
+        return False
+    return any(value_type is kind for kind in _ATOMIC_DICT_TYPES)
+
+
+def _new_tree_map_defaultdict(
+    tx: "InstructionTranslatorBase", tree: "ConstDictVariable"
+) -> "variables.DefaultDictVariable | None":
+    if type(tree) is not variables.DefaultDictVariable:
+        return None
+    factory = tx.output.tree_map_factories[-1].get(tree, tree.default_factory)
+    functions = (variables.TypeVariable, variables.functions.BaseUserFunctionVariable)
+    valid = factory.is_constant_none() or isinstance(factory, functions)
+    if not valid or any(not _is_atomic_dict_value(k.vt) for k in tree.items):
+        # Run all leaf callbacks before unflattening can raise or call a key's hash.
+        tx.speculation_log.use_generic_tree_map = True
+        raise UnspecializeRestartAnalysis(restart_reason="defaultdict pytree unflatten")
+    source = AttrSource(tx.import_source("collections"), "defaultdict")
+    cls = VariableTracker.build(tx, collections.defaultdict, source)
+    mapped = tx.output.side_effects.track_new_user_defined_object(
+        VariableTracker.build(tx, dict), cls, [], tx=tx
+    )
+    if not isinstance(mapped, variables.DefaultDictVariable):
+        raise AssertionError(type(mapped))
+    mapped._set_default_factory(tx, factory)
+    return mapped
 
 
 def _is_set_or_dictview(obj: VariableTracker) -> bool:
@@ -323,7 +361,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 )
             other_dicts.append(candidate)
 
-        new_items_hashed = type(self.items)()
+        mapped = _new_tree_map_defaultdict(tx, self)
+        new_items_hashed = mapped.items if mapped is not None else type(self.items)()
         for key_tracker, value in self.items.items():
             sibling_leaves: list[VariableTracker] = []
             for candidate in other_dicts:
@@ -341,6 +380,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 tree_map_kwargs,
             )
 
+        if mapped is not None:
+            return mapped
         updated_original_items = {
             key_tracker.vt: new_items_hashed[key_tracker]
             for key_tracker in new_items_hashed
@@ -375,7 +416,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 )
             other_dicts.append(candidate)
 
-        new_items_hashed = type(self.items)()
+        mapped = _new_tree_map_defaultdict(tx, self)
+        new_items_hashed = mapped.items if mapped is not None else type(self.items)()
         for key_tracker, value in self.items.items():
             sibling_leaves: list[VariableTracker] = []
             for candidate in other_dicts:
@@ -396,6 +438,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 child_keypath,
             )
 
+        if mapped is not None:
+            return mapped
         updated_original_items = {
             key_tracker.vt: new_items_hashed[key_tracker]
             for key_tracker in new_items_hashed
