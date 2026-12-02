@@ -287,7 +287,7 @@ class _OrderedColReduce:
 
     @property
     def cache_sig(self) -> tuple[Any, ...]:
-        return (self.R, self.wide, self.trait.nfields, self.nouts, self.plan.sig)
+        return (self.R, self.wide, self.trait.fdtypes, self.nouts, self.plan.sig)
 
     @cute.jit
     def __call__(
