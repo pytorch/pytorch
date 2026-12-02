@@ -353,8 +353,10 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
                 return rest[-1] * 2 + len(rest)
 
         if global_hook:
-            handle = hook_api.register_module_forward_hook(hook, with_kwargs=True)
-            self.addCleanup(handle.remove)
+            self.enterContext(patch.dict(hook_api._global_forward_hooks_with_kwargs))
+            handle = self.enterContext(
+                hook_api.register_module_forward_hook(hook, with_kwargs=True)
+            )
         modules = [torch.nn.Identity() for _ in range(5)]
         for module in modules:
             module.register_forward_hook(hook, with_kwargs=local_kwargs)
@@ -394,11 +396,9 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(compiled(x, registry), fn(x, registry))
         self.assertEqual(counter.frame_count, 2)
 
-    @parametrize("source", ["argument", "alias", "vars", "removed"])
+    @parametrize("source", ["argument", "alias", "vars"])
     def test_global_hook_registry_reuse(self, source):
         def fn(module, x, registry):
-            if source == "removed":
-                return module(x)
             if source == "alias":
                 registry = global_post_hooks
             elif source == "vars":
@@ -407,20 +407,12 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
 
         registry = hook_api._global_forward_hooks
         self.enterContext(patch(f"{__name__}.global_post_hooks", registry))
-        register = hook_api.register_module_forward_hook
-        flags = hook_api._global_forward_hooks_with_kwargs
-        with register(add_one) as handle:
+        with hook_api.register_module_forward_hook(add_one) as handle:
             compiled, counter = self.compile_counted(fn)
             x = torch.ones(1)
-            module = torch.nn.Identity()
             for _ in range(4):
-                if source == "removed":
-                    removed = register(hook_arity, with_kwargs=True)
-                    removed.remove()
-                    self.assertNotIn(removed.id, flags)
-                else:
-                    module = torch.nn.Identity()
-                    module.register_forward_hook(hook_arity, with_kwargs=True)
+                module = torch.nn.Identity()
+                module.register_forward_hook(hook_arity, with_kwargs=True)
                 args = (module, x, registry)
                 self.assertEqual(compiled(*args), fn(*args))
             self.assertEqual(counter.frame_count, 1)
@@ -429,6 +421,20 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
                 registry[handle.id] = add_two
                 self.assertEqual(compiled(module, x, separate), fn(module, x, separate))
                 self.assertEqual(counter.frame_count, 2)
+
+    def test_global_hook_ignores_unrelated_kwargs_flags(self):
+        flags = hook_api._global_forward_hooks_with_kwargs
+        self.enterContext(patch.dict(flags, clear=True))
+        handle = self.enterContext(hook_api.register_module_forward_hook(hook_arity))
+        module = torch.nn.Identity()
+        compiled, counter = self.compile_counted(lambda module, x: module(x))
+        x = torch.ones(1)
+        for key in (-1, -2, handle.id):
+            flags.clear()
+            flags[key] = True
+            active = key == handle.id
+            self.assertEqual(compiled(module, x), x * 10 + (2 if active else 1))
+            self.assertEqual(counter.frame_count, 2 if active else 1)
 
     @parametrize(
         "operation,container,frames",

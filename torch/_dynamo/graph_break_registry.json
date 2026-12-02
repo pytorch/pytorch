@@ -5930,6 +5930,16 @@
       ]
     }
   ],
+  "GB7615": [
+    {
+      "Gb_type": "Interleaved dict storage mutation on OrderedDict",
+      "Context": "reason",
+      "Explanation": "Dynamo cannot replay this dictionary write in Python execution order.",
+      "Hints": [
+        "Keep the raw write outside the compiled region."
+      ]
+    }
+  ],
   "GB9300": [
     {
       "Gb_type": "P2P compilation disabled for batch_isend_irecv",
@@ -7640,6 +7650,16 @@
       "Gb_type": "Unsupported dictionary view owner",
       "Context": "dict_vt.python_type_name()",
       "Explanation": "Dynamo cannot access this dictionary view's owner storage.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB2104": [
+    {
+      "Gb_type": "Default factory with unguardable call slot",
+      "Context": "factory type: {cls}",
+      "Explanation": "Dynamo cannot guard this factory's mutable call slot.",
       "Hints": [
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]

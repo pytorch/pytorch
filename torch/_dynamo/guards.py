@@ -421,8 +421,7 @@ def install_builtin_method_guard(
         install_guard(source.make_guard(create))
     elif filtered:
         exc.unimplemented_identity(
-            f"binding prebound builtin method {source.name}: "
-            "to call it inside the compiled function, pass the receiver and bind its method there"
+            f"pass the receiver to call {source.name} in graph, or evaluate the call eagerly"
         )
     else:
         install_guard(source.make_guard(GuardBuilder.ID_MATCH))
@@ -5700,7 +5699,7 @@ class GuardsStatePickler(FunctionPicklerBase):
             self._retain_required_state((annotation,))
         self._prune_local_scope(local_scope)
         seen: set[int] = set()
-        pruned = dictionaries or self.missing_values or self.empty_values
+        pruned = by_id or self.missing_values or self.empty_values
         scan = pruned or modes or self._view_owners
         if scan or any(
             issubclass(type(v), torch.nn.Module) or self._can_prune_instance(v)

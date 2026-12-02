@@ -157,6 +157,7 @@ from .object_protocol import (
     type_disallows_instantiation,
     type_implements_nb_slot,
     type_implements_sq_inplace_concat,
+    type_is_immutable,
 )
 from .sets import FrozensetVariable, SetVariable
 
@@ -4042,30 +4043,28 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             ):
                 self.unsupported_instance_state(f"{name} (custom __dict__)")
             if self._object_has_getattribute:
-                if (
-                    self.source is None
-                    or not self.is_view_descriptor(type_attr)
-                    or tx.output.side_effects.has_pending_mutation(self)
-                ):
+                supported = (types.MethodDescriptorType, types.FunctionType)
+                pending = tx.output.side_effects.has_pending_mutation(self)
+                if not self.source or pending or not isinstance(type_attr, supported):
                     self.unsupported_instance_state(f"{name} (custom __getattribute__)")
                 # Re-entering the delegated getter could hide an instance shadow.
-                cls = TypeSource(self.source)
-                selected = mro_attr_source(tx, self.value_type, cls, name)
-                if selected is None:
-                    self.unsupported_instance_state(f"{name} (unresolved owner)")
-                install_guard(selected.make_guard(GuardBuilder.BUILTIN_MATCH))
                 ns = object.__getattribute__(self.value, "__dict__")
-                source = GenericAttrSource(self.source, "__dict__")
+                attrs = GenericAttrSource(self.source, "__dict__")
                 if type(ns) is not dict or any(type(key) is not str for key in ns):
                     self.unsupported_instance_state(f"{name} (opaque instance keys)")
-                install_guard(source.make_guard(GuardBuilder.TYPE_MATCH))
+                install_guard(attrs.make_guard(GuardBuilder.TYPE_MATCH))
                 # Positional checks reject colliding keys without calling user equality.
-                tx.output.guard_on_key_order.add(source)
-                install_guard(source.make_guard(GuardBuilder.DICT_KEYS_MATCH))
+                tx.output.guard_on_key_order.add(attrs)
+                install_guard(attrs.make_guard(GuardBuilder.DICT_KEYS_MATCH))
                 if name in ns:
-                    shadow = DictGetItemSource(source, name)
+                    shadow = DictGetItemSource(attrs, name)
                     return VariableTracker.build(tx, ns[name], shadow)
-                return variables.BoundBuiltinMethodVariable(type_attr, self)
+                cls = TypeSource(self.source)
+                if not (selected := mro_attr_source(tx, self.value_type, cls, name)):
+                    self.unsupported_instance_state(f"{name} (unresolved owner)")
+                descriptor = VariableTracker.build(tx, type_attr, selected)
+                owner = VariableTracker.build(tx, self.value_type, cls)
+                return descriptor.tp_descr_get_impl(tx, self, owner)
         result = self.lookup_instance_dict(tx, name)
         if result is not None:
             return result
@@ -5413,15 +5412,38 @@ class DefaultDictVariable(ConstDictVariable):
         return collections.defaultdict
 
     @staticmethod
-    def is_supported_factory(arg: VariableTracker) -> bool:
-        """Check if arg is a valid default_factory (callable or None).
-
-        CPython's defaultdict.__init__ checks ``callable(factory)`` and
-        raises TypeError if not.  We mirror this by checking the
-        underlying Python value when possible.
-        """
+    def is_supported_factory(
+        tx: "InstructionTranslatorBase", arg: VariableTracker
+    ) -> bool:
         val = arg.get_real_python_backed_value()
         if val is not NO_SUCH_SUBOBJ:
+            cls = type(val)
+            if not type_is_immutable(cls):
+                src = arg.source
+                source = TypeSource(src) if src else getattr(arg, "cls_source", None)
+                effects = tx.output.side_effects
+                if source is None or (
+                    effects.store_attr_mutations
+                    and any(
+                        base in effects
+                        and effects.has_pending_mutation_of_attr(
+                            effects[base], "__call__"
+                        )
+                        for base, _ in iter_mro_static_dicts(cls)
+                    )
+                ):
+                    unimplemented(
+                        gb_type="Default factory with unguardable call slot",
+                        context=f"factory type: {cls}",
+                        explanation="Dynamo cannot guard this factory's mutable call slot.",
+                        hints=[*graph_break_hints.SUPPORTABLE],
+                    )
+                slot = mro_attr_source(tx, cls, source, "__call__")
+                if slot is not None:
+                    contains = functools.partial(
+                        GuardBuilder.DICT_CONTAINS, key="__call__"
+                    )
+                    install_guard(slot.base.make_guard(contains))
             return val is None or callable(val)
         # Callables (functions, builtins, classes) are supported
         return isinstance(
@@ -5447,8 +5469,9 @@ class DefaultDictVariable(ConstDictVariable):
                 "defaultdict default_factory is not a Python constant",
             )
         factory = self.default_factory.as_python_constant()
-        # pyrefly: ignore[no-matching-overload]
-        return collections.defaultdict(factory, super().as_python_constant())
+        result = collections.defaultdict(None, super().as_python_constant())
+        result.default_factory = factory
+        return result
 
     def debug_repr(self) -> str:
         if self.default_factory is None:
@@ -5476,6 +5499,8 @@ class DefaultDictVariable(ConstDictVariable):
         # time, not on assignment, so anything is accepted here.
         if value is None:
             value = variables.ConstantVariable.create(None)
+        for snapshot in tx.output.tree_map_factories:
+            snapshot.setdefault(self, self.default_factory)
         self.default_factory = value
         se = tx.output.side_effects
         if not se.is_attribute_mutation(self):
@@ -5566,13 +5591,8 @@ class DefaultDictVariable(ConstDictVariable):
         # https://github.com/python/cpython/blob/v3.13.3/Modules/_collectionsmodule.c#L2072
         # Extract default_factory, delegate rest to dict.__init__
         if len(args) >= 1:
-            if self.is_supported_factory(args[0]):
-                self.default_factory = args[0]
-                tx.output.side_effects.store_attr(
-                    self,
-                    "default_factory",
-                    self.default_factory,
-                )
+            if self.is_supported_factory(tx, args[0]):
+                self._set_default_factory(tx, args[0])
                 args = list(args[1:])
             else:
                 # CPython raises TypeError for non-callable first arg
