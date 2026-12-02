@@ -137,9 +137,9 @@ class _ItreeArch(NamedTuple):
     # 0 keeps _ITREE_THREAD_ELEMS.
     lowp_thread_elems: int = 0
     # "counts" derives Welford partial counts from the plan where tile.uniform_combine_ok
-    # holds and the combine stages a tile, skipping the count's staging. "weights" also
-    # stages each partial's precomputed Chan weight in one row shared by the block;
-    # weights depend only on the partial index.
+    # holds and the combine stages a tile, so stage 1 writes no count partial and the
+    # combine stages none. "weights" also stages each partial's precomputed Chan weight
+    # in one row shared by the block; weights depend only on the partial index.
     uniform_combine: tile.UniformCombineMode = "off"
 
 
@@ -556,9 +556,10 @@ def itree_combine_plan(
     `itemsize` is the widest partial field's size, so each field's copy group stays within
     `combine_group_bytes` and each staged field's footprint is bounded by it. Uniform
     counts stage one field fewer per row, and their weights add one row shared by the
-    block. `trait` supplies the field count and may enable uniform counts. `arch`
-    replaces the device's policy for this stage-2 plan only; tests pass one, and stage 1
-    still plans with the device's.
+    block. `trait` supplies the field count and makes uniform counts eligible, and
+    `arch.uniform_combine` chooses them. `arch` replaces the device's policy for this
+    stage-2 plan only; tests pass one. split_partials plans stage 1 with the device's
+    policy, so a plan built with another `arch` can expect different partials.
     """
     nfields = trait.nfields
     arch = _itree_arch(device) if arch is None else arch
@@ -924,7 +925,7 @@ def reduce_row_tile(
     final: bool = True,
     unroll: int | None = None,
     use_tma: bool | None = None,
-    order: Literal["linear", "inner_tree"] | None = None,
+    order: Literal["unordered", "inner_tree"] | None = None,
     ragged_vector: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """Reduce 2-D `x` rows, returning outputs or raw field partials when `final=False`.
@@ -949,8 +950,8 @@ def reduce_row_tile(
     check_current(device)
     # Dispatchers resolve PYTORCH_NATIVE_INNER_TREE (reduction_order), so only an explicit
     # order="inner_tree" selects the tree here, and it raises rather than use another DAG.
-    if order not in (None, "linear", "inner_tree"):
-        raise ValueError(f"order must be None, 'linear' or 'inner_tree', got {order!r}")
+    if order not in (None, "unordered", "inner_tree"):
+        raise ValueError(f"order must be None, 'unordered' or 'inner_tree': {order!r}")
     # Rows of whole vectors at a pitch of whole vectors have no edges; normal path
     # selection folds them with one kernel per vector class.
     if ragged_vector:

@@ -735,6 +735,7 @@ class TestOrderedColRoute(TestCase):
             ("wpr", "one-warp split plan"),
             ("worker_warps", "worker_warps must be one of"),
             ("tile_columns", "tile_columns must be one of"),
+            ("nouts", "a split plan writes 1 partials, got nouts=2"),
         ],
     )
     def test_constructor_invariants_raise(self, field, error):
@@ -751,12 +752,14 @@ class TestOrderedColRoute(TestCase):
             "vec_linear": {"vec_linear": True},
             "batches": {"batches": plan.batches * 2},
             "wpr": {"shape": "split", "wpr": 1},
+            "nouts": {"shape": "split", "wpr": 2},
         }
         mapping = {"worker_warps": 3, "tile_columns": 7}
         bad = plan._replace(**invalid.get(field, {}))
         kwargs = {field: mapping[field]} if field in mapping else {}
+        nouts = 2 if field == "nouts" else 1
         with self.assertRaisesRegex(ValueError, error):
-            ct._OrderedColReduce(trait, bad, 1024, 32, 1, **kwargs)
+            ct._OrderedColReduce(trait, bad, 1024, 32, nouts, **kwargs)
 
     def test_explicit_mappings_raise_before_any_gate(self):
         # Otherwise this CPU view would fail the device check, or, being narrower than
