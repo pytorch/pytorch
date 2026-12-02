@@ -98,7 +98,9 @@ if(NOT __NCCL_EP_INCLUDED)
   )
 
   set(NCCL_EP_LIBRARIES "${__NCCL_BUILD_DIR}/lib/${__NCCL_EP_LIB}")
-  set(NCCL_EP_INCLUDE_DIRS "${__NCCL_BUILD_DIR}/include")
+  # nccl_ep.h includes nccl.h. Only the static build puts nccl.h in the build
+  # tree; a system NCCL keeps it in NCCL_INCLUDE_DIRS.
+  set(NCCL_EP_INCLUDE_DIRS "${__NCCL_BUILD_DIR}/include" ${NCCL_INCLUDE_DIRS})
 
   if(NOT USE_SYSTEM_NCCL)
     # Static path only: bake the in-tree JIT header dir so the extension
