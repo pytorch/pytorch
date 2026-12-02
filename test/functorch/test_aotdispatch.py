@@ -4916,51 +4916,39 @@ def forward(self, tangents_1):
 
         # Lengths computed during forward are not available to outer replay.
         # Keep the existing alias epilogue for both scalar and dynamic outputs.
-        import pickle
+        # The second round loads the entry, including the synthetic-base wrapper,
+        # from the AOTAutograd cache.
+        for kind in ("item", "nonzero"):
+            with (
+                self.subTest(kind=kind),
+                fresh_cache(),
+                torch._functorch.config.patch(enable_autograd_cache=True),
+                torch._inductor.config.patch(
+                    fx_graph_cache=True,
+                    fx_graph_remote_cache=False,
+                    strict_pointwise=True,
+                ),
+                torch._dynamo.config.patch(
+                    capture_scalar_outputs=True, capture_dynamic_output_shape_ops=True
+                ),
+            ):
+                counters.clear()
 
-        from torch._dynamo.backends.common import aot_autograd
-        from torch._functorch._aot_autograd.runtime_wrappers import (
-            AOTSyntheticBaseWrapper,
-        )
+                def forward_produced_alias(v, lengths, kind=kind):
+                    with torch.no_grad():
+                        v.add_(1)
+                    length = (
+                        lengths.item() if kind == "item" else lengths.nonzero().shape[0]
+                    )
+                    torch._check(length >= 0)
+                    torch._check(length <= 8)
+                    return v * 2, v.reshape(-1)[:length]
 
-        captured_wrappers = []
-        original_pre_compile = AOTSyntheticBaseWrapper.pre_compile
-
-        def capture_wrapper(wrapper, *args, **kwargs):
-            result = original_pre_compile(wrapper, *args, **kwargs)
-            captured_wrappers.append(wrapper)
-            return result
-
-        with (
-            patch.object(AOTSyntheticBaseWrapper, "pre_compile", capture_wrapper),
-            torch._dynamo.config.patch(
-                capture_scalar_outputs=True, capture_dynamic_output_shape_ops=True
-            ),
-        ):
-            for kind in ("item", "nonzero"):
-                with self.subTest(kind=kind):
-
-                    def forward_produced_alias(v, lengths):
-                        with torch.no_grad():
-                            v.add_(1)
-                        length = (
-                            lengths.item()
-                            if kind == "item"
-                            else lengths.nonzero().shape[0]
-                        )
-                        torch._check(length >= 0)
-                        torch._check(length <= 8)
-                        return v * 2, v.reshape(-1)[:length]
-
+                for _ in range(2):
+                    torch._dynamo.reset()
+                    torch._inductor.codecache.PyCodeCache.cache_clear(purge=True)
                     compiled = torch.compile(
-                        forward_produced_alias,
-                        backend=aot_autograd(
-                            fw_compiler=nop,
-                            bw_compiler=nop,
-                            preserve_tangent_layout=True,
-                        ),
-                        fullgraph=True,
-                        dynamic=True,
+                        forward_produced_alias, fullgraph=True, dynamic=True
                     )
                     for size in (3, 5):
                         leaf = torch.arange(8.0, requires_grad=True)
@@ -4984,10 +4972,9 @@ def forward(self, tangents_1):
                             torch.autograd.grad(actual, leaf, upstream),
                             torch.autograd.grad(expected, ref_leaf, upstream),
                         )
-
-        self.assertTrue(captured_wrappers)
-        for wrapper in captured_wrappers:
-            pickle.loads(pickle.dumps(wrapper))
+                self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 1)
+                self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+                self.assertEqual(counters["aot_autograd"]["autograd_cache_bypass"], 0)
 
     def test_duplicated_arguments_on_tensor_overlap(self):
         # Test whether we correctly handle duplicated arguments when changing the
