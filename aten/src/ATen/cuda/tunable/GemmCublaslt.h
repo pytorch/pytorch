@@ -848,14 +848,13 @@ bool CublasltExcludesSplitK(const ParamsT* /*params*/) {
 
 template <typename T>
 bool CublasltExcludesSplitK(const GemmAndBiasParams<T>* params) {
-#if CUDA_VERSION < 13040
   if constexpr (
       std::is_same_v<T, at::Half> || std::is_same_v<T, at::BFloat16>) {
-    return params->bias != nullptr && params->alpha != 0 &&
+    return at::cuda::blas::cublasLtNeedsSplitKBiasWorkaround() &&
+        params->bias != nullptr && params->alpha != 0 &&
         at::cuda::blas::detail::getCublasLtTypeInfo<T>().compute_type !=
         CUBLAS_COMPUTE_16F;
   }
-#endif
   return false;
 }
 

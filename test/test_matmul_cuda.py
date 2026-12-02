@@ -23,7 +23,6 @@ from torch.quantization._quantized_conversions import (
 
 from torch.testing import make_tensor
 from torch.testing._internal.common_cuda import (
-    _get_torch_cuda_version,
     _get_torch_rocm_version,
     BF16X9_API_SUPPORTED,
     BF16X9_SUPPORTED,
@@ -889,9 +888,10 @@ class TestMatmulCuda(InductorTestCase):
 
     @onlyCUDA
     @skipIfRocm
-    @unittest.skipIf(_get_torch_cuda_version() >= (13, 4), "cuBLASLt adds the bias before rounding A @ B")
     @dtypes(torch.float16, torch.bfloat16)
     def test_cublaslt_bias_splitk_intermediate_rounding_tunableop(self, device, dtype):
+        if int(dict(torch.cuda.tunable.get_validators())["CUBLASLT_VERSION"]) >= 130601:
+            self.skipTest("cuBLASLt adds the bias before rounding A @ B")
         # TunableOp's cuBLASLt candidates always use the bias epilogue, so for the shapes and
         # data of the test above no Split-K candidate may even be tried. The verbose log lists
         # the tried candidates, and its level is read once per process, hence the subprocess.
