@@ -1,9 +1,6 @@
 #pragma once
 
 #include <ATen/cpu/vec/intrinsics.h>
-#if defined(_M_ARM64) && !defined(__clang__)
-#include <ATen/cpu/vec/vec128/vec128_int_aarch64.h>
-#endif
 #include <ATen/cpu/vec/vec_base.h>
 #include <c10/macros/Macros.h>
 #include <c10/util/irange.h>
@@ -379,7 +376,7 @@ Vectorized<uint8_t> inline operator/(
     const Vectorized<uint8_t>& a,
     const Vectorized<uint8_t>& b) {
 #if defined(_M_ARM64) && !defined(__clang__)
-  return int_elementwise_binary_neon(a, b, std::divides<uint8_t>());
+  return map_binary_scalar(a, b, std::divides<uint8_t>());
 #else
   uint8x16_t x = a;
   uint8x16_t y = b;

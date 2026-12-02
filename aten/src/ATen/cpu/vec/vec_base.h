@@ -207,9 +207,15 @@ struct Vectorized {
   }
   template <
       typename... Args,
+#if defined(_M_ARM64) && !defined(__clang__)
+      // Avoid MSVC's one-lane constructor conflict with the scalar broadcast.
       typename =
           std::enable_if_t<(sizeof...(Args) > 1 && sizeof...(Args) == size())>>
-  Vectorized(Args... vals) : values{vals...} {}
+#else
+      typename = std::enable_if_t<(sizeof...(Args) == size())>>
+#endif
+  Vectorized(Args... vals) : values{vals...} {
+  }
   Vectorized(const T (&arr)[kSize]) { // NOLINT(*-avoid-c-arrays)
     std::copy(std::begin(arr), std::end(arr), values.begin());
   }
@@ -781,6 +787,21 @@ struct Vectorized {
     return binary_pred_bool(other, std::less_equal<T>());
   }
 };
+
+template <typename T, typename Op>
+inline Vectorized<T> map_binary_scalar(
+    const Vectorized<T>& a,
+    const Vectorized<T>& b,
+    Op op) {
+  __at_align__ T left[Vectorized<T>::size()];
+  __at_align__ T right[Vectorized<T>::size()];
+  a.store(left);
+  b.store(right);
+  for (const auto i : c10::irange(Vectorized<T>::size())) {
+    left[i] = op(left[i], right[i]);
+  }
+  return Vectorized<T>::loadu(left);
+}
 
 template <typename T>
 struct VecBoolType {

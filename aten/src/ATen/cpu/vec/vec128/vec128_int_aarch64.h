@@ -16,23 +16,6 @@ namespace at::vec {
 // accessed as `at::vec`.
 inline namespace CPU_CAPABILITY {
 
-#if defined(_M_ARM64) && !defined(__clang__)
-template <typename T, typename Op>
-inline Vectorized<T> int_elementwise_binary_neon(
-    const Vectorized<T>& a,
-    const Vectorized<T>& b,
-    Op op) {
-  __at_align__ T left[Vectorized<T>::size()];
-  __at_align__ T right[Vectorized<T>::size()];
-  a.store(left);
-  b.store(right);
-  for (const auto i : c10::irange(Vectorized<T>::size())) {
-    left[i] = op(left[i], right[i]);
-  }
-  return Vectorized<T>::loadu(left);
-}
-#endif
-
 #define VEC_INT_NEON_TEMPLATE(vl, bit)                                        \
   template <>                                                                 \
   struct is_vec_specialized_for<int##bit##_t> : std::bool_constant<true> {};  \
@@ -468,7 +451,7 @@ Vectorized<int64_t> inline operator*(
     const Vectorized<int64_t>& a,
     const Vectorized<int64_t>& b) {
 #if defined(_M_ARM64) && !defined(__clang__)
-  return int_elementwise_binary_neon(a, b, [](int64_t x, int64_t y) {
+  return map_binary_scalar(a, b, [](int64_t x, int64_t y) {
     return static_cast<int64_t>(
         static_cast<uint64_t>(x) * static_cast<uint64_t>(y));
   });
@@ -484,7 +467,7 @@ Vectorized<int64_t> inline operator/(
     const Vectorized<int64_t>& a,
     const Vectorized<int64_t>& b) {
 #if defined(_M_ARM64) && !defined(__clang__)
-  return int_elementwise_binary_neon(a, b, std::divides<int64_t>());
+  return map_binary_scalar(a, b, std::divides<int64_t>());
 #else
   int64x2_t x = a;
   int64x2_t y = b;
@@ -497,7 +480,7 @@ Vectorized<int32_t> inline operator/(
     const Vectorized<int32_t>& a,
     const Vectorized<int32_t>& b) {
 #if defined(_M_ARM64) && !defined(__clang__)
-  return int_elementwise_binary_neon(a, b, std::divides<int32_t>());
+  return map_binary_scalar(a, b, std::divides<int32_t>());
 #else
   int32x4_t x = a;
   int32x4_t y = b;
