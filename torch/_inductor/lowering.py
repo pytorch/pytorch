@@ -1875,6 +1875,10 @@ def slice_(x, dim=0, start=0, end=sys.maxsize, step=1, clamp=True):
     if x.maybe_get_layout() is None:
         # realize tensor before accessing layout
         x.realize()
+    # the strides/offset read below are persisted into DynamicSelectStorageOffset
+    # and the as_strided view, so the layout must be frozen first
+    if x.maybe_get_stride_hint() is not None:
+        ir.freeze_storage_layout(x)
     stride = x.maybe_get_stride()
 
     if start_index is not None:
@@ -2815,8 +2819,9 @@ def select(x, dim, idx):
             # we use as_strided instead.
             # Removing this branch will cause test_unbacked_select_index_with_check to fail.
 
-            # before accessing size, stride, and offset we need to realize.
+            # freeze: strides/offset are persisted into the as_strided view
             x.realize()
+            ir.freeze_storage_layout(x)
             new_size = x.get_size()
             new_stride = x.get_stride()
             new_storage_offset = x.get_layout().offset + new_stride[dim] * actual_index
@@ -2848,8 +2853,10 @@ def select(x, dim, idx):
         raise AssertionError(unbacked_bindings)
     unbacked_offset_sym, _ = next(iter(unbacked_bindings.items()))
 
-    # before accessing size, stride, and offset we need to realize.
+    # freeze: strides/offset are persisted into DynamicSelectStorageOffset
+    # and the as_strided view
     x.realize()
+    ir.freeze_storage_layout(x)
     new_size = x.get_size()
     new_stride = x.get_stride()
     new_storage_offset = unbacked_offset_sym
@@ -3501,9 +3508,12 @@ def inductor_randint(
     )
 
 
+# The bucketize helpers below run inside a consumer's inner_fn, which is
+# re-traced at codegen after all layouts are frozen; pre-freeze evaluations
+# only feed op counting and read-name collection, so stride hints are sound.
 def _boundaries_helper(tb: TensorBox) -> tuple[str, sympy.Expr, sympy.Expr, sympy.Expr]:
     size = tb.get_size()
-    stride = tb.get_stride()
+    stride = tb.get_stride_hint()
     return (
         tb.get_name(),
         size[-1],
@@ -3519,13 +3529,13 @@ def _realize_bucketize_lookup_tensor(tb: TensorBox) -> TensorBox:
 
 
 def _sorter_helper(tb: TensorBox) -> tuple[str, sympy.Expr]:
-    return tb.get_name(), tb.get_stride()[-1]
+    return tb.get_name(), tb.get_stride_hint()[-1]
 
 
 def _bucketize_indices(
     tb: TensorBox, index: Sequence[sympy.Expr], index_dtype: torch.dtype
 ) -> Any:
-    strides = tb.get_stride()
+    strides = tb.get_stride_hint()
     flattened_index = tb.get_layout().offset + sum(
         (s * i for s, i in zip(strides[:-1], index[:-1])), sympy.S.Zero
     )
@@ -3989,22 +3999,13 @@ def sdpa_constraint(fx_node, *args, **kwargs):
                 ir.ExternKernel.realize_input(arg), meta_stride_expr
             )
 
-        if (
-            isinstance(arg, IRNode)
-            and arg.maybe_get_stride() is not None
-            and is_aligned_tensor
-        ):
-            return ir.try_match_insignificant_strides(
-                ir.ExternKernel.realize_input(arg), meta_stride_expr
-            )
-
         if effn_attn_fwd_bias:
             out_size = list(arg.get_size())
 
             expanded_dims = []
             # We require a dense last dimension, but the other strides
             # can be expanded, which results in a smaller tensor
-            maybe_stride = arg.maybe_get_stride()
+            maybe_stride = arg.maybe_get_stride_hint()
             for i in range(len(arg.get_size()) - 1):
                 if V.graph.sizevars.statically_known_equals(meta_stride_expr[i], 0) or (
                     maybe_stride is not None
@@ -4037,20 +4038,6 @@ def sdpa_constraint(fx_node, *args, **kwargs):
                 out_strides[i] = stride
 
             return ir.ExternKernel.require_exact_strides(arg, out_strides)
-
-        if is_aligned_tensor:
-            return ir.try_match_insignificant_strides(
-                ir.ExternKernel.realize_input(arg), meta_stride_expr
-            )
-
-        if (
-            isinstance(arg, IRNode)
-            and arg.maybe_get_stride() is not None
-            and is_aligned_tensor
-        ):
-            return ir.try_match_insignificant_strides(
-                ir.ExternKernel.realize_input(arg), meta_stride_expr
-            )
 
         def is_aligned(x):
             size = x.get_size()
@@ -6456,7 +6443,7 @@ def max_pool2d_with_indices_backward(
 
     # we will read this many times, so make sure it is computed
     grad_output.realize_hint()
-    gO_stride = grad_output.maybe_get_stride()
+    gO_stride = grad_output.maybe_get_stride_hint()
     x_stride: Sequence[Any] | None
     if isinstance(x, TensorBox) and isinstance(x.data.data, Pointwise):  # type: ignore[attr-defined]
         data = x.data.data  # type: ignore[attr-defined]
@@ -6475,7 +6462,7 @@ def max_pool2d_with_indices_backward(
         x_buffer.decide_layout()
         x_stride = x_buffer.get_stride()
     else:
-        x_stride = x.maybe_get_stride()
+        x_stride = x.maybe_get_stride_hint()
 
     is_channels_last = (x_stride is not None and x_stride[1] == 1) or (
         gO_stride is not None and gO_stride[1] == 1
@@ -9719,7 +9706,7 @@ def resize(x, size, *, memory_format=None):
     if V.graph.sizevars.statically_known_equals(old_numel, 0):  # type: ignore[arg-type]
         return full(size, uninitialized_val, dtype=dtype, device=device)
 
-    strides = x.maybe_get_stride()
+    strides = x.maybe_get_stride_hint()
     has_overlapping = strides is not None and any(
         V.graph.sizevars.statically_known_equals(s, 0) for s in strides
     )
