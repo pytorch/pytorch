@@ -516,15 +516,6 @@ bool int_mm_fallback_kernel(const Tensor& a, const Tensor& b, Tensor& out) {
   const int64_t n = b.size(1);
   const int64_t lda = a.stride(0);
   const int64_t ldb = b.stride(1);
-  if (m == 1) {
-    at::parallel_for(0, n, 1, [&](int64_t begin, int64_t end) {
-      for (int64_t col = begin; col < end; ++col) {
-        c_data[col] = int_mm_dot_avx2(a_data, b_data + col * ldb, k);
-      }
-    });
-    return true;
-  }
-
   const int64_t full_groups = m / 4;
   const int64_t groups = full_groups + m % 4;
 
@@ -581,31 +572,34 @@ bool int_mm_fallback_kernel(const Tensor& a, const Tensor& b, Tensor& out) {
     }
   }
 
-  const auto run = [&](auto has_full_groups) {
-    const int64_t blocked = full_groups * n;
-    at::parallel_for(0, groups * n, 1, [&](int64_t begin, int64_t end) {
-      for (int64_t i = begin; i < end; ++i) {
-        if constexpr (decltype(has_full_groups)::value) {
-          if (i < blocked) {
-            const int64_t row = (i / n) * 4;
-            const int64_t col = i % n;
-            int_mm_four_rows_avx2(
-                a_data + row * lda, b_data + col * ldb,
-                c_data + row * n + col, k, lda, n);
-            continue;
-          }
+  at::parallel_for(0, groups * n, 1, [&](int64_t begin, int64_t end) {
+    int64_t group = begin / n;
+    int64_t first_col = begin % n;
+    // A worker may start or end partway through a row group.
+    while (begin < end) {
+      const int64_t span = std::min(n - first_col, end - begin);
+      const int64_t last_col = first_col + span;
+      if (group < full_groups) {
+        const int64_t row = 4 * group;
+        const auto* a_row = a_data + row * lda;
+        auto* c_row = c_data + row * n;
+        for (int64_t col = first_col; col < last_col; ++col) {
+          int_mm_four_rows_avx2(
+              a_row, b_data + col * ldb, c_row + col, k, lda, n);
         }
-        const int64_t index = i + 3 * blocked;
-        c_data[index] = int_mm_dot_avx2(
-            a_data + (index / n) * lda, b_data + (index % n) * ldb, k);
+      } else {
+        const int64_t row = 3 * full_groups + group;
+        const auto* a_row = a_data + row * lda;
+        auto* c_row = c_data + row * n;
+        for (int64_t col = first_col; col < last_col; ++col) {
+          c_row[col] = int_mm_dot_avx2(a_row, b_data + col * ldb, k);
+        }
       }
-    });
-  };
-  if (full_groups == 0) {
-    run(std::false_type{});
-  } else {
-    run(std::true_type{});
-  }
+      begin += span;
+      first_col = 0;
+      ++group;
+    }
+  });
   return true;
 #else
   (void)a;
