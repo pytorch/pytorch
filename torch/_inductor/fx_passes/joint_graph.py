@@ -149,7 +149,7 @@ def remove_no_ops(
             return isinstance(arg, (int, float))
 
         def replace_no_op(node, replace_input_index):
-            value = node.meta["val"]
+            value = node.meta.get("val")
             if (
                 config.strict_pointwise
                 and isinstance(value, torch.Tensor)
