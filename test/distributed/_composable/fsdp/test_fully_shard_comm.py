@@ -191,43 +191,82 @@ class TestFSDPCommContext(TestCase):
             group._training_state = TrainingState.PRE_BACKWARD
             return group
 
+        s0 = make_group((object(),), 0, 1)
+        s1 = make_group((object(),), 0, 1)
         mod_a, mod_b, mod_c = (object(),), (object(),), (object(),)
-        a0, a1 = make_group(mod_a, 0, 2), make_group(mod_a, 1, 2)
+        a0, a1, a2 = (
+            make_group(mod_a, 0, 3),
+            make_group(mod_a, 1, 3),
+            make_group(mod_a, 2, 3),
+        )
         b0, b1 = make_group(mod_b, 0, 2), make_group(mod_b, 1, 2)
         c0 = make_group(mod_c, 0, 1)
 
-        # Forward order: A (2 groups) -> B (2 groups) -> B again -> C (1 group)
-        for group in (a0, a1, b0, b1, b0, b1, c0):
+        # Forward order: S0 -> S1 -> S1 -> A (3 groups) -> B (2 groups) -> B -> C
+        for group in (s0, s1, s1, a0, a1, a2, b0, b1, b0, b1, c0):
             group._record_post_forward()
 
-        prefetched: list[FSDPParamGroup] = []
+        prefetched: list[tuple[FSDPParamGroup, str]] = []
         with patch.object(
             FSDPParamGroup,
             "_prefetch_unshard",
-            staticmethod(lambda target, _: prefetched.append(target)),
+            staticmethod(
+                lambda target, pass_type: prefetched.append((target, pass_type))
+            ),
         ):
-            # Single-group C prefetches all groups of multi-group B in reverse
+            # Non-PRE_BACKWARD state returns without popping or prefetching.
+            c0._training_state = TrainingState.IDLE
             c0._backward_prefetch()
-            self.assertEqual(prefetched, [b1, b0])
+            self.assertEqual(prefetched, [])
+            self.assertEqual(c0._post_forward_indices, [10])
+            c0._training_state = TrainingState.PRE_BACKWARD
+
+            # Single-group C prefetches all groups of multi-group B in reverse.
+            c0._backward_prefetch()
+            self.assertEqual(prefetched, [(b1, "backward"), (b0, "backward")])
+            self.assertEqual(c0._post_forward_indices, [])
             prefetched.clear()
 
-            # Second B sees previous B (same modules) -> skips
-            b1._backward_prefetch()
-            self.assertEqual(prefetched, [])
+            # Groups run in forward order (0..N-1) per FSDPState._pre_backward.
+            # Second B sees previous B (same modules) -> skips.
             b0._backward_prefetch()
+            b1._backward_prefetch()
             self.assertEqual(prefetched, [])
 
-            # First B prefetches all groups of A in reverse; group 0 does not
+            # First B prefetches all 3 groups of A in reverse; group 0 skips.
+            b0._backward_prefetch()
+            self.assertEqual(prefetched, [])
             b1._backward_prefetch()
-            self.assertEqual(prefetched, [a1, a0])
+            self.assertEqual(
+                prefetched, [(a2, "backward"), (a1, "backward"), (a0, "backward")]
+            )
+            self.assertEqual(b0._post_forward_indices, [])
+            self.assertEqual(b1._post_forward_indices, [])
             prefetched.clear()
-            b0._backward_prefetch()
-            self.assertEqual(prefetched, [])
 
-            # First module A has module_start == 0 -> no prefetch
-            a1._backward_prefetch()
+            # 3-group A triggers once at index 1 and prefetches single-group S1.
             a0._backward_prefetch()
             self.assertEqual(prefetched, [])
+            a1._backward_prefetch()
+            self.assertEqual(prefetched, [(s1, "backward")])
+            prefetched.clear()
+            a2._backward_prefetch()
+            self.assertEqual(prefetched, [])
+            for g in (a0, a1, a2):
+                self.assertEqual(g._post_forward_indices, [])
+
+            # Second S1 sees previous S1 (same modules) -> skips; first S1 -> S0.
+            s1._backward_prefetch()
+            self.assertEqual(prefetched, [])
+            s1._backward_prefetch()
+            self.assertEqual(prefetched, [(s0, "backward")])
+            prefetched.clear()
+
+            # First module S0 has module_start == 0; extra call hits empty guard.
+            s0._backward_prefetch()
+            s0._backward_prefetch()
+            self.assertEqual(prefetched, [])
+            self.assertEqual(s0._post_forward_indices, [])
 
 
 class TestFullyShardCustomAllReduceErrors(TestCase):
