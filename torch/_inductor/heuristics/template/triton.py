@@ -5041,6 +5041,7 @@ class XPUDescriptorBMMTemplateConfigMixin(MMTemplateConfigMixin):
                 **template_kwargs,
                 **flags,
                 "NUM_SMS": self._num_sms(),
+                "OUT_DTYPE": self._dtype_to_triton(kernel_inputs.out_dtype()),
                 # `tma_store` is bound by TritonTemplate.generate's signature and
                 # only sets kernel.tma_store; the jinja source sees the kwargs, so
                 # it needs its own copy of the flag under a name it can read.
