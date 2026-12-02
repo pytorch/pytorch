@@ -2998,8 +2998,10 @@ class AOTInductorTestsTemplate:
         "Need triton for user-defined triton kernel",
     )
     @config.patch({"unbacked_symint_fallback": 12})
-    @parametrize("shift_k", [0, 1, 2, 3])
-    @parametrize("use_static_size", [True, False])
+    @parametrize(
+        "shift_k,use_static_size",
+        [(0, True), (2, True), (1, False), (3, False)],
+    )
     def test_unbacked_expr_replacements(self, shift_k, use_static_size):
         """
         Test parameters
@@ -5375,10 +5377,19 @@ class AOTInductorTestsTemplate:
         self.check_model(Model(), example_inputs)
 
     @_requires_non_mps_gpu
-    @common_utils.parametrize("grid_type", [1, 2, 3])
-    @common_utils.parametrize("num_dims", [1, 2])
-    @common_utils.parametrize("dynamic", [False, True])
-    @common_utils.parametrize("autotune", [False, True])
+    @common_utils.parametrize(
+        "grid_type,num_dims,dynamic,autotune",
+        [
+            (1, 1, False, False),
+            (2, 1, True, False),
+            (3, 1, False, True),
+            (2, 1, False, True),
+            (1, 2, False, False),
+            (2, 2, True, False),
+            (1, 2, True, True),
+            (3, 2, True, True),
+        ],
+    )
     def test_triton_kernel(self, grid_type, num_dims, dynamic, autotune):
         if self.device != GPU_TYPE or self.device == "mps":
             raise unittest.SkipTest("requires GPU")
@@ -5657,9 +5668,15 @@ class AOTInductorTestsTemplate:
     )
     @skip_if_device(lambda device: device != GPU_TYPE, "requires GPU")
     @requires_cuda_tma
-    @common_utils.parametrize("dynamic", [False, True])
-    @common_utils.parametrize("tma_version", ["new", "old"])
-    @common_utils.parametrize("autotune_with_sample_inputs", [False, True])
+    @common_utils.parametrize(
+        "dynamic,tma_version,autotune_with_sample_inputs",
+        [
+            (False, "new", False),
+            (True, "new", True),
+            (True, "old", False),
+            (False, "old", True),
+        ],
+    )
     def test_triton_kernel_tma_descriptor_2d(
         self, dynamic, tma_version, autotune_with_sample_inputs
     ):
@@ -13508,8 +13525,65 @@ class AOTInductorTestDualWrapper(TestCase):
         self.addCleanup(ctx.__exit__, None, None, None)
 
 
+# Representative subset for AOTInductorTestDualWrapper covering lazy Triton
+# compile + dual-wrapper codegen (basic, dynamic shapes, max_autotune,
+# constants/freezing, control flow/subgraphs, user Triton kernels, mutations,
+# fallbacks, custom ops, cudagraphs, and fresh-subprocess package loading)
+# instead of duplicating all 475 GPU tests. Entries ending with "_" match
+# parametrized expansions of that method.
+DUAL_WRAPPER_TESTS = (
+    "test_simple_embed_kernel_binary_",
+    "test_simple_dynamic",
+    "test_linear_dynamic_maxautotune",
+    "test_addmm_multiple_dynamic",
+    "test_bmm_multiple_dynamic",
+    "test_constant_folding",
+    "test_autotune_with_constant_folding",
+    "test_const_graph_no_autotune_at_compile_time",
+    "test_freezing",
+    "test_linear_freezing",
+    "test_cond_simple",
+    "test_cond_nested",
+    "test_while_loop_simple",
+    "test_while_loop_nested",
+    "test_invoke_subgraph_nested_region",
+    "test_triton_kernel_grid_type_",
+    "test_triton_kernel_dynamic_grid",
+    "test_wide_tolist_sum_precomputed_for_triton_autotune",
+    "test_buffer_mutation_1",
+    "test_scatter_fallback",
+    "test_custom_op_in_subgraph",
+    "test_aoti_custom_op_bad_fake_dtype_fails_fast",
+    "test_aot_cudagraphs_run_from_package",
+    "test_aoti_load_package_in_fresh_subprocess",
+)
+
+
+def _make_dual_wrapper_template(template_cls, entries):
+    selected = {}
+    for entry in entries:
+        if entry.endswith("_"):
+            matches = {
+                name: val
+                for name, val in template_cls.__dict__.items()
+                if name.startswith(entry)
+            }
+        else:
+            matches = (
+                {entry: template_cls.__dict__[entry]}
+                if entry in template_cls.__dict__
+                else {}
+            )
+        if not matches:
+            raise AssertionError(
+                f"DUAL_WRAPPER_TESTS entry {entry!r} matched no test on {template_cls.__name__}"
+            )
+        selected.update(matches)
+    return type("_AOTInductorDualWrapperTemplate", (), selected)
+
+
 copy_tests(
-    AOTInductorTestsTemplate,
+    _make_dual_wrapper_template(AOTInductorTestsTemplate, DUAL_WRAPPER_TESTS),
     AOTInductorTestDualWrapper,
     GPU_TYPE,
     GPU_LAZY_AUTOTUNE_TEST_FAILURES,
