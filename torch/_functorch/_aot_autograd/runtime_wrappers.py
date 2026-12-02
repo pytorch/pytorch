@@ -87,12 +87,7 @@ from .input_output_analysis import (
     create_synthetic_base_metadata,
     remove_dupe_metadata,
 )
-from .logging_utils import (
-    describe_input,
-    format_guard_bug_msg,
-    NativeGradientInfo,
-    track_graph_compiling,
-)
+from .logging_utils import describe_input, format_guard_bug_msg, track_graph_compiling
 from .schemas import (
     AOTConfig,
     CompilerWrapper,
@@ -3712,45 +3707,11 @@ def _nullable_gradient_replacements(
         ):
             replacements[n] = None
 
-    native_info = gm.meta.get("native_gradient_info")
-    disabled: set[fx.Node] = set()
-    absent: set[int] = set()
-    if isinstance(native_info, NativeGradientInfo):
-        tangents = [
-            (n, value)
-            for n, value in zip(placeholders, inputs)
-            if n.name.startswith("tangents_")
-        ]
-        if len(tangents) != native_info.root_count:
-            raise RuntimeError("native cotangent slot count changed")
-        absent = {index for index, (_, value) in enumerate(tangents) if value is None}
-        for n in gm.graph.nodes:
-            if n.op == "output":
-                continue
-            names = n.meta.get("grad_fn_names", [])
-            entry = native_info.nodes.get(n.meta.get("seq_nr"))
-            if (
-                entry is None
-                or not names
-                or names[-1] != entry.name
-                or not set(entry.roots).issubset(absent)
-            ):
-                continue
-            val = n.meta.get("val")
-            values = tree_flatten(val)[0]
-            if not values or any(
-                not isinstance(value, Tensor) or value.layout != torch.strided
-                for value in values
-            ):
-                raise RuntimeError("opaque inactive native derivative value")
-            disabled.add(n)
-            replacements[n] = None
-
     def resolve(node: fx.Node) -> fx.Node | None:
         return replacements.get(node, node)
 
     for n in gm.graph.nodes:
-        if n.op in ("placeholder", "output") or n in disabled:
+        if n.op in ("placeholder", "output"):
             continue
         leaves = tree_flatten((n.args, n.kwargs))[0]
         resolved = [resolve(a) if isinstance(a, fx.Node) else a for a in leaves]
@@ -3762,19 +3723,6 @@ def _nullable_gradient_replacements(
         if not undefined:
             continue
         if not n.meta.get("is_gradient_acc", False):
-            entry = (
-                native_info.nodes.get(n.meta.get("seq_nr"))
-                if isinstance(native_info, NativeGradientInfo)
-                else None
-            )
-            names = n.meta.get("grad_fn_names", [])
-            if (
-                entry is not None
-                and names
-                and names[-1] == entry.name
-                and not set(entry.roots).issubset(absent)
-            ):
-                continue
             raise RuntimeError(f"undefined cotangent reaches derivative {n.name}")
         val = n.meta.get("val")
         if not isinstance(val, torch.Tensor) or val.layout != torch.strided:
@@ -3819,158 +3767,22 @@ def _nullable_gradient_replacements(
             replacements[n] = live[0]
         else:
             raise RuntimeError("multiple live gradients with missing input")
-    if disabled and isinstance(native_info, NativeGradientInfo):
-        proven = {n.name for n, value in replacements.items() if value is None}
-        graph_names = {n.name for n in gm.graph.nodes}
-        # Native nodes can forward values whose generating derivative was folded.
-        proven.update(
-            name
-            for entry in native_info.nodes.values()
-            if set(entry.roots).issubset(absent)
-            for name, generated in entry.outputs
-            if generated and name not in graph_names
-        )
-        for entry in native_info.nodes.values():
-            if set(entry.roots).issubset(absent) and (
-                not entry.outputs_complete
-                or not all(name in proven for name, _ in entry.outputs)
-            ):
-                raise RuntimeError("native output edge is not proven absent")
-
-        # A generated clone protects a gradient during accumulation. If every
-        # original consumer became the same single live gradient, Native never
-        # executes that accumulation and preserves the incoming tensor itself.
-        for value in list(replacements.values()):
-            if not isinstance(value, fx.Node) or value in replacements:
-                continue
-            if (
-                value.meta.get("is_gradient_acc", False)
-                and not value.meta.get("grad_fn_names")
-                and value.target == torch.ops.aten.clone.default
-                and len(value.args) == 1
-                and value.kwargs.get("memory_format") in (None, torch.preserve_format)
-                and isinstance(value.args[0], fx.Node)
-                and value.users
-                and all(
-                    user in replacements and replacements[user] is value
-                    for user in value.users
-                )
-            ):
-                replacements[value] = value.args[0]
-
-        for n, value in list(replacements.items()):
-            while isinstance(value, fx.Node) and value in replacements:
-                value = replacements[value]
-            replacements[n] = value
     return replacements
 
 
 def _specialize_nullable_gradient_accumulation(
     gm: fx.GraphModule, inputs: Sequence[Any]
 ) -> None:
-    from torch.utils._sympy.interp import sympy_interp
-    from torch.utils._sympy.reference import PythonReferenceAnalysis
-
     replacements = _nullable_gradient_replacements(gm, inputs)
-    placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
-    native_info = gm.meta.get("native_gradient_info")
-    tangents = [
-        value
-        for n, value in zip(placeholders, inputs)
-        if n.name.startswith("tangents_")
-    ]
-    absent = {index for index, value in enumerate(tangents) if value is None}
-    dimensions: dict[Any, tuple[fx.Node, int | None]] = {}
-    for n, arg in zip(placeholders, inputs):
-        if arg is None:
-            continue
-        value = n.meta.get("val")
-        if isinstance(value, torch.SymInt):
-            dimensions.setdefault(value.node.expr, (n, None))
-        elif isinstance(value, Tensor):
-            for axis, dim in enumerate(value.shape):
-                if isinstance(dim, torch.SymInt):
-                    dimensions.setdefault(dim.node.expr, (n, axis))
-    lowered: dict[Any, int | fx.Node] = {}
-    zeros: dict[fx.Node, fx.Node] = {}
 
-    def lower_dimension(dim: int | torch.SymInt) -> int | fx.Node:
-        if isinstance(dim, int):
-            return dim
-        expr = dim.node.expr
-        if expr.is_Integer:
-            return int(expr)
-        if expr in lowered:
-            return lowered[expr]
-        if expr in dimensions:
-            node, axis = dimensions[expr]
-            result = (
-                node
-                if axis is None
-                else gm.graph.call_function(torch.ops.aten.sym_size.int, (node, axis))
-            )
-        else:
-            if not expr.free_symbols.issubset(dimensions):
-                raise RuntimeError("missing gradient shape has no live or saved source")
-            env = {}
-            for symbol in expr.free_symbols:
-                node, axis = dimensions[symbol]
-                env[symbol] = fx.Proxy(
-                    node
-                    if axis is None
-                    else gm.graph.call_function(
-                        torch.ops.aten.sym_size.int, (node, axis)
-                    )
-                )
-            result = sympy_interp(PythonReferenceAnalysis, env, expr)
-            if isinstance(result, fx.Proxy):
-                result = result.node
-        lowered[expr] = result
-        return result
-
-    def zero_for(node: fx.Node) -> fx.Node:
-        if node in zeros:
-            return zeros[node]
-        value = node.meta.get("val")
-        if not isinstance(value, Tensor) or value.layout != torch.strided:
-            raise RuntimeError("local zero needs a captured dense Tensor edge")
-        size = [lower_dimension(dim) for dim in value.shape]
-        zero = gm.graph.call_function(
-            torch.ops.aten.full.default,
-            (size, 0),
-            {"dtype": value.dtype, "device": value.device, "pin_memory": False},
-        )
-        zero.meta["val"] = torch.zeros_like(
-            value, memory_format=torch.contiguous_format
-        )
-        zeros[node] = zero
-        return zero
+    def replacement(arg: fx.Node) -> fx.Node | None:
+        return replacements.get(arg, arg)
 
     for n in list(gm.graph.nodes):
         if n.op == "placeholder" or n in replacements:
             continue
-        entry = (
-            native_info.nodes.get(n.meta.get("seq_nr"))
-            if isinstance(native_info, NativeGradientInfo)
-            else None
-        )
-        names = n.meta.get("grad_fn_names", [])
-        active_native = (
-            entry is not None
-            and bool(names)
-            and names[-1] == entry.name
-            and not set(entry.roots).issubset(absent)
-        )
-
-        def replacement(arg: fx.Node) -> fx.Node | None:
-            value = replacements.get(arg, arg)
-            # A missing root stays absent for inactive branches. Only an active
-            # native derivative receives its own materialized zero contribution.
-            return zero_for(arg) if value is None and active_native else value
-
-        with gm.graph.inserting_before(n):
-            n.args = fx.map_arg(n.args, replacement)
-            n.kwargs = fx.map_arg(n.kwargs, replacement)
+        n.args = fx.map_arg(n.args, replacement)
+        n.kwargs = fx.map_arg(n.kwargs, replacement)
     gm.graph.eliminate_dead_code()
     gm.graph.lint()
     gm.recompile()
@@ -4026,9 +3838,6 @@ def _nullable_output_cotangent_positions(
     if len(tangents) != len(surviving):
         raise AssertionError("cotangent output map mismatch")
     masks: set[tuple[int, ...]] = {(index,) for index in range(len(tangents))}
-    native_info = recipe.bw_module.meta.get("native_gradient_info")
-    if isinstance(native_info, NativeGradientInfo):
-        masks.update(entry.roots for entry in native_info.nodes.values())
     result: dict[tuple[int, ...], tuple[int, ...]] = {}
     for mask in sorted(masks):
         inputs = list(recipe.placeholder_list)

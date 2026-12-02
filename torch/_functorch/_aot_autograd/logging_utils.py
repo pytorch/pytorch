@@ -6,7 +6,6 @@ compilation, capturing user-friendly tracebacks, and debug messages.
 import collections
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -69,20 +68,6 @@ def track_graph_compiling(
         if has_tracing_context:
             if tracing_context := torch._guards.TracingContext.try_get():
                 tracing_context.aot_graph_name = old_name
-
-
-@dataclass
-class NativeGradientNodeInfo:
-    roots: tuple[int, ...]
-    name: str
-    outputs: list[tuple[str, bool]] = field(default_factory=list)
-    outputs_complete: bool = False
-
-
-@dataclass
-class NativeGradientInfo:
-    root_count: int
-    nodes: dict[int, NativeGradientNodeInfo] = field(default_factory=dict)
 
 
 # Set up hooks so that during backward the fx's stack_trace is properly set
