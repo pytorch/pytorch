@@ -421,8 +421,7 @@ def install_builtin_method_guard(
         install_guard(source.make_guard(create))
     elif filtered:
         exc.unimplemented_identity(
-            f"binding prebound builtin method {source.name}: "
-            "to call it inside the compiled function, pass the receiver and bind its method there"
+            f"pass the receiver to call {source.name} in graph, or evaluate the call eagerly"
         )
     else:
         install_guard(source.make_guard(GuardBuilder.ID_MATCH))

@@ -6073,11 +6073,13 @@ class TestGuardSerialization(TestGuardSerializationBase):
             return rest[-1]
 
         hook_api = torch.nn.modules.module
-        handle = hook_api.register_module_forward_hook(hook, **{flag_name: True})
-        self.addCleanup(handle.remove)
         suffix = "with_kwargs" if flag_name == "with_kwargs" else "always_called"
         registry_name = f"_global_forward_hooks_{suffix}"
         flags = getattr(hook_api, registry_name)
+        self.enterContext(mock.patch.dict(flags))
+        handle = self.enterContext(
+            hook_api.register_module_forward_hook(hook, **{flag_name: True})
+        )
 
         def fn(x, module):
             return x + sum(key in flags for key in module._forward_hooks)

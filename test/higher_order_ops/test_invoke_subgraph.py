@@ -6623,10 +6623,10 @@ class TestInvokeSubgraphReuseHashFn(TestCase):
             res = torch.compile(fn, backend="aot_eager", fullgraph=True)(x4, x8a, x8b)
 
         lookup = True
-        with precompile_capture(fn, backend="eager") as call:
-            with self._count_speculate_calls() as captured:
-                self.assertEqual(call(x4, x8a, x8b), ref)
-        self.assertEqual(captured(), 2)
+        session = precompile_capture(fn, backend="eager")
+        with session as call, self._count_speculate_calls() as captured:
+            self.assertEqual(call(x4, x8a, x8b), ref)
+        self.assertEqual((captured(), session.summary().complete), (2, True))
 
         # shape[0]=4 and shape[0]=8 → 2 traces, third call reuses shape=8
         self.assertEqual(count(), 2)
