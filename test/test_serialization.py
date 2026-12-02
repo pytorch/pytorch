@@ -1123,6 +1123,35 @@ class TestSerialization(TestCase, SerializationMixin):
     def test_load_preserves_storage_sharing(self, load_mode):
         self._test_load_preserves_storage_sharing(load_mode)
 
+    def test_register_package_same_priority(self):
+        # two packages registering the same priority must not crash the
+        # registry sort; equal priorities keep registration order
+        saved = torch.serialization._package_registry[:]
+        try:
+
+            def tag_a(obj):
+                return None
+
+            def deser_a(obj, location):
+                return None
+
+            def tag_b(obj):
+                return None
+
+            def deser_b(obj, location):
+                return None
+
+            torch.serialization.register_package(30, tag_a, deser_a)
+            torch.serialization.register_package(30, tag_b, deser_b)
+
+            priorities = [entry[0] for entry in torch.serialization._package_registry]
+            self.assertEqual(priorities, sorted(priorities))
+            tied = [entry for entry in torch.serialization._package_registry if entry[0] == 30]
+            self.assertIs(tied[0][1], tag_a)
+            self.assertIs(tied[1][1], tag_b)
+        finally:
+            torch.serialization._package_registry[:] = saved
+
     # tempfile wrapper __getattr__ mutates state while guards are built.
     # TODO: Re-enable NGB when gh-197322 lands.
     @parametrize('weights_only', (True, False))
