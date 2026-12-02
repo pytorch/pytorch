@@ -3,6 +3,7 @@
 #include <c10/core/AllocatorConfig.h>
 #include <c10/core/CachingDeviceAllocator.h>
 #include <c10/cuda/CUDAAllocatorConfig.h>
+#include <c10/cuda/CUDAGraphMemory.h>
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/cuda/CUDAMacros.h>
 #include <c10/cuda/CUDAStream.h>
@@ -161,6 +162,18 @@ class CUDAAllocator : public DeviceAllocator {
   // registration, or inductor cudagraph_trees warmup).
   virtual void markCaptureBegin(c10::DeviceIndex /*device*/) {}
   virtual void markCaptureEnd(c10::DeviceIndex /*device*/) {}
+  // Registration-aware versions; by default they call the legacy hooks above.
+  virtual void markCaptureBegin(
+      c10::DeviceIndex device,
+      const CUDAGraphMemory::CaptureRegistration& /*registration*/) {
+    markCaptureBegin(device);
+  }
+  virtual size_t markCaptureEnd(
+      c10::DeviceIndex device,
+      CaptureId_t /*capture_id*/) {
+    markCaptureEnd(device);
+    return 0;
+  }
   // Whether the current stream on `device` is inside a CUDA graph capture.
   // The native allocator answers from the capture count kept by
   // markCaptureBegin/markCaptureEnd and only queries the driver while a
@@ -174,6 +187,18 @@ class CUDAAllocator : public DeviceAllocator {
         CaptureStatus::None;
   }
   virtual void releasePool(c10::DeviceIndex device, MempoolId_t mempool_id) = 0;
+  // Whether an allocation on `stream` from the calling thread would go to the
+  // private pool `mempool_id`. For allocators layered over this one.
+  virtual bool wouldAllocateToPool(
+      c10::DeviceIndex /*device*/,
+      cudaStream_t /*stream*/,
+      MempoolId_t /*mempool_id*/) {
+    TORCH_CHECK(
+        false,
+        name(),
+        " does not yet support wouldAllocateToPool. "
+        "If you need it, please file an issue describing your use case.");
+  }
   virtual int getPoolUseCount(
       c10::DeviceIndex /*device*/,
       MempoolId_t /*mempool_id*/) {
