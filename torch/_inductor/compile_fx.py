@@ -1868,6 +1868,9 @@ class _InProcessFxCompile(FxCompile):
                     get_decomp_fn=get_decomp_fn,
                     partition_plan=partition_plan,
                 )
+                graph.cudagraphs_enabled = (
+                    bool(cudagraphs) and not aot_mode and not cpp_wrapper
+                )
                 metrics_helper = metrics.CachedMetricsHelper()
 
                 # We are going to start code generating runtime asserts, so make sure
