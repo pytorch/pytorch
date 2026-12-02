@@ -46,7 +46,6 @@ TEST(DefaultCPUAllocator, check_reporter) {
 }
 
 TEST(DefaultCPUAllocator, reporter_install_and_remove) {
-  // Allocate and free before this test constructs a reporter.
   c10::GetCPUAllocator()->allocate(8).clear();
   EXPECT_FALSE(c10::memoryProfilingEnabled());
 

@@ -2023,7 +2023,7 @@ class TestFullyShardShardPlacementFnMultiThread(FSDPTestMultiThread):
         self.assertEqual(model.weight.full_tensor(), weight)
 
 
-class TestFullyShardSharedParams(FSDPTestContinuous):
+class TestFullyShardGradientAccumulation(FSDPTestContinuous):
     world_size = (
         4
         if device_type.type == "cpu"
@@ -2293,14 +2293,6 @@ class TestFullyShardSharedParams(FSDPTestContinuous):
                 _optim.step()
                 _optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
             check_sharded_parity(self, ref_model, model)
-
-
-class TestFullyShardGradientAccumulation(FSDPTestContinuous):
-    world_size = (
-        4
-        if device_type.type == "cpu"
-        else min(4, torch.get_device_module(device_type).device_count())
-    )
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization(self):
