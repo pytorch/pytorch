@@ -216,8 +216,8 @@ class TestInnerTreeCombineUnroll(TestCase):
             ({"split": (1024, 6144, 6144, 512, 512)}, "two count up to .*, got 6144"),
             ({"split": (1024, 8192, 8191, 512, 512)}, "one count, got 8192 and 8191"),
             ({"rows_per_block": 64}, "at most 32 threads per block, got 64"),
-            ({"combine_tile": 64}, "whole warp groups dividing the partials"),
-            ({"combine_tile": 384}, "whole warp groups dividing the partials"),
+            ({"combine_tile": 64}, "of 128 partials dividing 1024, got tile_n=64"),
+            ({"combine_tile": 384}, "of 128 partials dividing 1024, got tile_n=384"),
             (
                 {"wpr": 2, "uniform_combine": "off"},
                 "at most 32 threads per block, got 64",
