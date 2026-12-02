@@ -273,6 +273,163 @@ class TestUnbackedTiling(TestCase):
             self.assertFalse(CandidateTiling.is_good_size(rows))
         self.assertEqual(env.guards, [])
 
+    @parametrize("output_kind", ("scalar", "unit", "proven", "hinted"))
+    def test_reduction_reuse_requires_unit_output_ranges(self, output_kind):
+        from torch._inductor.runtime.hints import ReductionHint
+
+        env, rows = self._shape_env(True)
+        output_symint = env.create_unbacked_symint()
+        output_rows = output_symint.node.expr
+        if output_kind == "proven":
+            env.constrain_symbol_range(output_rows, 1, 1)
+        else:
+            env.constrain_symbol_range(output_rows, 0, 4)
+        env._set_unbacked_var_to_hint_override(output_symint, 1)
+        output_ranges = {
+            "scalar": [],
+            "unit": [sympy.S.One],
+            "proven": [output_rows],
+            "hinted": [output_rows],
+        }[output_kind]
+        graph = Mock(sizevars=SizeVarAllocator(env))
+        if output_kind in ("proven", "hinted"):
+            self.assertIsInstance(output_rows, sympy.Symbol)
+            self.assertFalse(output_rows == 1)
+            self.assertEqual(
+                graph.sizevars.statically_known_equals(output_rows, 1),
+                output_kind == "proven",
+            )
+        graph.has_feature.return_value = False
+        choices = Mock()
+        choices.reduction_split_factor.return_value = 2
+        device = torch.device("cuda")
+        producer = ir.TensorBox.create(
+            ir.Buffer(
+                name="producer",
+                layout=ir.FixedLayout(device, torch.float32, [rows, 64], [64, 1]),
+            )
+        )
+        with (
+            V.set_graph_handler(graph),
+            V.set_choices_handler(choices),
+            inductor_config.patch(split_reductions=True),
+            patch(
+                "torch._inductor.ir.DeviceProperties.create",
+                return_value=Mock(multi_processor_count=108),
+            ),
+            patch(
+                "torch._inductor.ir.extract_input_node_reduction_ranges",
+                return_value=([rows], [sympy.Integer(64)]),
+            ),
+        ):
+            result = ir.Reduction.num_splits(
+                device,
+                torch.float32,
+                torch.float32,
+                lambda index, rindex: 0,
+                output_ranges,
+                [64 * rows],
+                "sum",
+                64 * rows,
+                producer,
+            )
+        expected_split = 2 if output_kind == "hinted" else -1
+        self.assertEqual(result, (ReductionHint.INNER, expected_split))
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    @parametrize("output_kind", ("unit", "proven", "hinted"))
+    def test_reuse_loader_requires_proven_unit_output_ranges(self, output_kind):
+        env = ShapeEnv()
+        output_symint = env.create_unbacked_symint()
+        output_rows = output_symint.node.expr
+        lower, upper = (1, 1) if output_kind == "proven" else (0, 4)
+        env.constrain_symbol_range(output_rows, lower, upper)
+        env._set_unbacked_var_to_hint_override(output_symint, 1)
+        original_ranges = [sympy.S.One if output_kind == "unit" else output_rows]
+        sizevars = SizeVarAllocator(env)
+        loader = Mock(return_value="loaded")
+        args = (
+            loader,
+            original_ranges,
+            [sympy.Integer(6)],
+            [sympy.Integer(2)],
+            [sympy.Integer(3)],
+        )
+        with V.set_graph_handler(Mock(sizevars=sizevars)):
+            if output_kind == "hinted":
+                with self.assertRaisesRegex(
+                    AssertionError, "statically unit output ranges"
+                ):
+                    ir.Reduction._multilayer_wrap_loader_existing_ranges(*args)
+                loader.assert_not_called()
+            else:
+                if output_kind == "proven":
+                    self.assertFalse(output_rows == 1)
+                    self.assertTrue(sizevars.statically_known_equals(output_rows, 1))
+                wrapped = ir.Reduction._multilayer_wrap_loader_existing_ranges(*args)
+                self.assertEqual(
+                    wrapped([sympy.S.Zero, sympy.S.One], [sympy.Integer(2)]), "loaded"
+                )
+                loader.assert_called_once_with([sympy.S.Zero], (sympy.Integer(5),))
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    def test_reduction_reuses_only_proven_producer_ranges(self):
+        from torch._dynamo.source import LocalSource
+        from torch._inductor.runtime.hints import ReductionHint
+        from torch.fx.experimental.symbolic_shapes import DimDynamic
+
+        for unbacked in (False, True):
+            env, rows = self._shape_env(unbacked)
+            if unbacked:
+                other = env.create_unbacked_symint().node.expr
+                env.var_to_hint_override[other] = 1843
+            else:
+                other = env.create_symbol(
+                    1843, LocalSource("other"), DimDynamic.DYNAMIC
+                )
+            env.var_to_range[other] = ValueRanges(2, 2046)
+            graph = Mock(sizevars=SizeVarAllocator(env))
+            graph.has_feature.return_value = False
+            choices = Mock()
+            choices.reduction_split_factor.return_value = 2
+            device = torch.device("cuda")
+            producer = ir.TensorBox.create(
+                ir.Buffer(
+                    name="producer",
+                    layout=ir.FixedLayout(device, torch.float32, [rows, 64], [64, 1]),
+                )
+            )
+            for extent, expected_split in ((rows, -1), (other, 2)):
+                with (
+                    V.set_graph_handler(graph),
+                    V.set_choices_handler(choices),
+                    inductor_config.patch(split_reductions=True),
+                    patch(
+                        "torch._inductor.ir.DeviceProperties.create",
+                        return_value=Mock(multi_processor_count=108),
+                    ),
+                    patch(
+                        "torch._inductor.ir.extract_input_node_reduction_ranges",
+                        return_value=([extent], [sympy.Integer(64)]),
+                    ),
+                ):
+                    result = ir.Reduction.num_splits(
+                        device,
+                        torch.float32,
+                        torch.float32,
+                        lambda index, rindex: 0,
+                        [],
+                        [64 * rows],
+                        "sum",
+                        64 * rows,
+                        producer,
+                    )
+                self.assertEqual(result, (ReductionHint.INNER, expected_split))
+            self.assertEqual(env.guards, [])
+            self.assertEqual(env.deferred_runtime_asserts, {})
+
     @parametrize("reverse", (False, True))
     @parametrize("minimum", (-1, 0))
     @parametrize("extra_hint", (0, 2))
