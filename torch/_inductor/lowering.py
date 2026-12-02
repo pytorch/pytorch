@@ -795,11 +795,10 @@ def _has_saved_lowp_output_use(node: torch.fx.Node | None) -> bool:
 
 
 def _has_lowp_pointwise_barrier(node: torch.fx.Node | None) -> bool:
-    return (
-        node is not None
-        and node.meta is not None
-        and node.meta.get("low_precision_pointwise_barrier", False)
-    )
+    if node is None or node.meta is None:
+        return False
+    key = "low_precision_pointwise_barrier"
+    return node.meta.get(key, False) or node.meta.get("custom", {}).get(key, False)
 
 
 def emulate_lowp_output_cast(x: TensorBox) -> TensorBox:
@@ -829,6 +828,14 @@ def emulate_lowp_output_cast(x: TensorBox) -> TensorBox:
         return x
 
     return make_pointwise(lambda out: out, force_output_cast=True)(x)
+
+
+def round_to_lowp(value, dtype: torch.dtype, compute_dtype: torch.dtype | None = None):
+    """Round a bf16/fp16 value like an eager scalar_t intermediate, then widen it."""
+    if dtype not in (torch.bfloat16, torch.float16):
+        return value
+    value = ops.to_dtype(value, dtype, use_compute_types=False)
+    return ops.to_dtype(value, compute_dtype or dtype)
 
 
 def make_pointwise(
@@ -970,20 +977,13 @@ def make_pointwise(
                             out = ops.constant(scalar, torch.float32)
                     else:
                         out = load(index)
-                        if emulate_precision_casts and inp_dtype in low_pr_fp:
-                            downcast = ops.to_dtype(
-                                out, inp_dtype, use_compute_types=False
-                            )
-                            out = ops.to_dtype(downcast, inp_dtype)
+                        if emulate_precision_casts:
+                            out = round_to_lowp(out, inp_dtype)
                     inputs_loaded.append(out)
 
                 out = fn(*inputs_loaded)
-                if emulate_output_cast:
-                    # fp16/bf16 kernels are computed in fp32. Casting down to fp16/bf16 here,
-                    # then upcasting again, to emulate casts that eager would do.
-                    downcast = ops.to_dtype(out, dtype, use_compute_types=False)
-                    return ops.to_dtype(downcast, dtype)
-                return out
+                # fp16/bf16 kernels are computed in fp32; emulate the casts eager would do.
+                return round_to_lowp(out, dtype) if emulate_output_cast else out
 
         device = _get_pointwise_device(inputs, override_device)
 
@@ -1674,15 +1674,12 @@ def round_decimals(x, decimals=0):
     except OverflowError:
         scale = float("inf")
     scale = torch.tensor(scale, dtype=dtype).item()
-    narrow = dtype in (torch.float16, torch.bfloat16)
 
     def fn(value):
         factor = ops.constant(scale, get_computation_dtype(dtype))
         scaled = ops.div_rn(value, factor) if decimals < 0 else ops.mul(value, factor)
-        if narrow:
-            # CUDA rounds the scalar_t product/quotient before nearbyint promotes it.
-            scaled = ops.to_dtype(scaled, dtype, use_compute_types=False)
-            scaled = ops.to_dtype(scaled, torch.float32)
+        # CUDA rounds the scalar_t product/quotient before nearbyint promotes it.
+        scaled = round_to_lowp(scaled, dtype, torch.float32)
         rounded = ops.round(scaled)
         return ops.mul(rounded, factor) if decimals < 0 else ops.div_rn(rounded, factor)
 
@@ -3257,6 +3254,31 @@ def unsupported_output_tensor(t: torch.Tensor, node=None):
     return t.is_cpu and config.disable_cpp_codegen
 
 
+_strict_complex_lowerings = {
+    **dict.fromkeys(
+        [
+            aten.mv.default,
+            aten.addcdiv.default,
+            aten.addr.default,
+        ],
+        (torch.complex64, torch.complex128),
+    ),
+    **dict.fromkeys(
+        [
+            aten.clone.default,
+            aten.full.default,
+            aten.complex.default,
+            aten.add.Tensor,
+            aten.where.self,
+            prims.where.default,
+            inductor_prims.masked_sum,
+            inductor_prims.force_stride_order,
+        ],
+        (torch.complex32, torch.complex64, torch.complex128),
+    ),
+}
+
+
 def fallback_node_due_to_unsupported_type(node: torch.fx.Node, allow_cpu_inputs=True):
     # These wrappers must be decomposed regardless of tensor type. The resulting
     # operators are checked independently for unsupported types during lowering.
@@ -3269,6 +3291,44 @@ def fallback_node_due_to_unsupported_type(node: torch.fx.Node, allow_cpu_inputs=
     # Custom fallback lowering
     if node.target is aten.view_as_complex.default:
         return False
+
+    if node.target == prims.convert_element_type.default:
+        value = node.meta.get("val")
+        input = node.args[0]
+        source = input.meta.get("val") if isinstance(input, torch.fx.Node) else None
+        if (
+            isinstance(value, torch.Tensor)
+            and value.dtype != torch.bcomplex32
+            and not (
+                isinstance(source, torch.Tensor) and source.dtype == torch.bcomplex32
+            )
+            and is_strict_cuda_triton(value.device)
+        ):
+            return False
+
+    complex_dtypes = _strict_complex_lowerings.get(node.target, ())
+    if node.target == aten.add.Tensor and not node.meta.get("is_gradient_acc", False):
+        complex_dtypes = ()
+    value = node.meta.get("val")
+    if (
+        isinstance(value, torch.Tensor)
+        and value.dtype in complex_dtypes
+        and is_strict_cuda_triton(value.device)
+    ):
+        return False
+
+    if node.target == inductor_prims.cuda_pointwise_iteration:
+        values = [
+            arg.meta.get("val") for arg in cast(list[torch.fx.Node], node.args[0])
+        ]
+        if values and all(
+            isinstance(value, torch.Tensor)
+            and value.dtype
+            in (torch.float64, torch.complex32, torch.complex64, torch.complex128)
+            and is_strict_cuda_triton(value.device)
+            for value in values
+        ):
+            return False
 
     if node.op == "placeholder":
         return False
@@ -4574,11 +4634,9 @@ def addr(self, vec1, vec2, *, beta=1, alpha=1):
     lowp = dtype in (torch.float16, torch.bfloat16)
     compute_dtype = torch.float32 if lowp else dtype
 
-    def round_lowp(value):
-        if lowp:
-            value = ops.to_dtype(value, dtype, use_compute_types=False)
-            value = ops.to_dtype(value, compute_dtype)
-        return value
+    round_lowp = functools.partial(
+        round_to_lowp, dtype=dtype, compute_dtype=compute_dtype
+    )
 
     def inner(a, b, c):
         scale = round_lowp(
@@ -8671,8 +8729,7 @@ def pow_recursive(x, y, dtype):
 
 def _cuda_pow_from_square(value, dtype, exponent):
     # PowKernel rounds the square in scalar_t before cubing or inverting it in double.
-    square = ops.to_dtype(ops.mul(value, value), dtype, use_compute_types=False)
-    square = ops.to_dtype(square, get_computation_dtype(dtype))
+    square = round_to_lowp(ops.mul(value, value), dtype, get_computation_dtype(dtype))
     if exponent == 2:
         return square
     if exponent == 3:
@@ -8765,8 +8822,7 @@ def pow(a, b):
         def fn(idx):
             if from_square:
                 result = _cuda_pow_from_square(loader(idx), dtype, b)
-                rounded = ops.to_dtype(result, dtype, use_compute_types=False)
-                return ops.to_dtype(rounded, dtype)
+                return round_to_lowp(result, dtype)
             return pow_recursive(loader(idx), b, dtype)
 
         return Pointwise.create(
@@ -8942,7 +8998,6 @@ def _strict_floor_div_floating(a, b, dtype):
     # Match c10::div_floor_floating and CUDA's separate CPU-scalar divisor path.
     scalar_divisor = _strict_scalar_divisor(b)
     constant_divisor = isinstance(b, (int, float))
-    narrow = dtype in (torch.float16, torch.bfloat16)
 
     scalar_value = b
     opmath = get_computation_dtype(dtype)
@@ -8967,10 +9022,7 @@ def _strict_floor_div_floating(a, b, dtype):
             ops.ne(mod, zero), ops.ne(ops.lt(b, zero), ops.lt(mod, zero))
         )
         quotient = ops.where(correction, ops.sub(quotient, one), quotient)
-        floored = ops.floor(quotient)
-        if narrow:
-            floored = ops.to_dtype(floored, dtype, use_compute_types=False)
-            floored = ops.to_dtype(floored, torch.float32)
+        floored = round_to_lowp(ops.floor(quotient), dtype, torch.float32)
         rounded = ops.where(
             ops.gt(ops.sub(quotient, floored), half), ops.add(floored, one), floored
         )
@@ -9660,22 +9712,14 @@ def _cuda_pointwise_prefix_masks(
 
 @register_lowering([aten.mul], broadcast=True)
 def mul(a, b):
+    tensors = [x for x in (a, b) if isinstance(x, TensorBox)]
+    strict = any(is_strict_cuda_triton(x.get_device()) for x in tensors)
     for tensor, scalar in ((a, b), (b, a)):
         if (
-            isinstance(tensor, TensorBox)
-            and isinstance(scalar, (int, float, sympy.Basic))
-            and is_strict_cuda_triton(tensor.get_device())
-            and tensor.get_dtype() in (torch.float16, torch.bfloat16)
-        ):
-            return make_pointwise(ops.mul, preserve_scalar_precision=True)(
-                tensor, scalar
-            )
-    for tensor, scalar in ((a, b), (b, a)):
-        if (
-            isinstance(tensor, TensorBox)
+            strict
+            and isinstance(tensor, TensorBox)
             and isinstance(scalar, (int, float, complex))
             and tensor.get_dtype() in (torch.complex64, torch.complex128)
-            and is_strict_cuda_triton(tensor.get_device())
         ):
             real, imag = complex_components(tensor)
             dtype = real.get_dtype()
@@ -9702,7 +9746,9 @@ def mul(a, b):
             return _complex_from_parts(parts[0], parts[1], require)
     if is_boolean_type(a) and is_boolean_type(b):
         return logical_and(a, b)
-    return make_pointwise(ops_wrapper(aten.mul.__name__))(a, b)
+    # Like add/sub, eager CUDA mul reads Python scalars in opmath.
+    fn = ops_wrapper(aten.mul.__name__)
+    return make_pointwise(fn, preserve_scalar_precision=strict)(a, b)
 
 
 register_pointwise_op("mul")
