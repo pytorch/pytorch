@@ -58,15 +58,17 @@ enum class GemmEpilogue : int { None = 0, Bias = 1 };
 // xs - vector stride
 // bias_r/bias_c - row/col strides of the bias (for addmm)
 // 64-bit so huge operands fit; kernels narrow to their IDX template width.
+// Rows of W (output columns) a gemv_rows threadgroup owns: the x loads of a
+// lane feed this many products. More rows cost registers and parallelism.
+C10_METAL_CONSTEXPR int32_t kGemvRowsCols = 2;
+
 struct GemvDims {
   int64_t n, K, ld, ms, xs;
   int64_t bias_r, bias_c;
-  // gemv_nt over rows of x: the row count and the row strides of x and y.
-  int64_t rows, xr, yr;
+  // Multi-row GEMV kernels (RN > 1): row count, input/output row strides,
+  // and bias stride between rows.
+  int64_t rows, xr, yr, bias_t;
 };
-
-// gemv_nt takes x @ W.t() for up to this many rows of x.
-C10_METAL_CONSTEXPR int32_t kGemvRowsMax = 4;
 
 struct SvdParams {
   uint32_t m; // staged rows = max(orig m,n) >= n
@@ -110,6 +112,12 @@ struct LUSmallInvParams {
   index_t X_rstride;
   index_t X_cstride;
 };
+
+// lu_solve walks the factor in diagonal tiles of this many rows.
+C10_METAL_CONSTEXPR uint32_t kLUSolveTS = 32;
+// Tail tiles up to this many rows use trsmDiagSolveLU's direct instantiation.
+// It skips tile padding but costs rows^2 per column: wins at 16, loses at 31.
+C10_METAL_CONSTEXPR uint32_t kLUSolveDirectMaxRows = kLUSolveTS / 2;
 
 // for LU streaming-panel kernels
 C10_METAL_CONSTEXPR unsigned kLUStreamNT = 256;

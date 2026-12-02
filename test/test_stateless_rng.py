@@ -1,7 +1,13 @@
 # Owner(s): ["module: random"]
 
+import contextlib
+import functools
+
 import torch
+import torch.autograd.forward_ad as fwAD
 import torch.func._random as random
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.autograd import gradcheck, gradgradcheck
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -35,6 +41,39 @@ all_int_dtypes = [
 ]
 int_limits = {dt: (torch.iinfo(dt).min, torch.iinfo(dt).max) for dt in all_int_dtypes}
 int_bits = {dt: torch.iinfo(dt).bits for dt in all_int_dtypes}
+
+# Bound names and per-row test values for each distribution.
+bound_test_values = {
+    "uniform": (("low", "high"), ([-1000.0, -3.0, 2.5], [0.001, 5.5, 2.5000001])),
+    "normal": (("mean", "std"), ([-1000.0, 0.1, 2.5], [0.001, 3.0, 0.0])),
+}
+
+
+def elems_per_call(dtype):
+    # Values derived from each 128-bit Philox call (see the note in random.key()).
+    return 2 if dtype.itemsize == 8 else 4
+
+
+def check_offset_shift(test, gen, device, dtype):
+    # Shifting a key's offset by k skips the first k * E elements, both for an
+    # unbatched key and for each slice of a batched key.
+    seed, n, E = 42, 100, elems_per_call(dtype)
+    offsets = range(4)
+    keys = torch.tensor([[seed, k] for k in offsets], dtype=torch.uint64, device=device)
+    batched = gen(keys.unsqueeze(-2), (len(offsets), n))
+    ref = gen(keys[0], (n,))
+    for k in offsets:
+        shifted = gen(keys[k], (n,))
+        test.assertEqual(ref[k * E :], shifted[: n - k * E])
+        test.assertEqual(batched[k], shifted)
+
+
+def check_offset_overflow(test, gen, device, dtype):
+    # The offset wraps from 2**64 - 1 around to 0 after the first Philox call.
+    seed, n, E = 42, 100, elems_per_call(dtype)
+    key = torch.tensor([seed, (1 << 64) - 1], dtype=torch.uint64, device=device)
+    key0 = random.key(seed, device=device)
+    test.assertEqual(gen(key, (n,))[E:], gen(key0, (n,))[:-E])
 
 
 class TestStatelessRNGKey(TestCase):
@@ -504,36 +543,14 @@ class TestStatelessRNGDistribution(TestCase):
     @parametrize("gen_fn_name", ["normal", "uniform"])
     @dtypes(*all_floating_dtypes)
     def test_offset_shift_consistency(self, device, dtype, gen_fn_name):
-        seed = 42
-        n = 100
-        key0 = random.key(seed, device=device)
-        ref = self._gen(gen_fn_name, key0, (n,), dtype=dtype)
-
-        # as a key's offset shifts, we expect the stream to shift by
-        # the number of elements per philox call (2 for double; 4 otherwise)
-        for offset in range(1, 4):
-            key = torch.tensor([seed, offset], dtype=torch.uint64, device=device)
-            elems_per_call = 2 if dtype == torch.float64 else 4
-            expected_shift = offset * elems_per_call
-            result = self._gen(gen_fn_name, key, (n,), dtype=dtype)
-            self.assertEqual(ref[expected_shift:], result[:-expected_shift])
+        gen = functools.partial(self._gen, gen_fn_name, dtype=dtype)
+        check_offset_shift(self, gen, device, dtype)
 
     @parametrize("gen_fn_name", ["normal", "uniform"])
     @dtypes(*all_floating_dtypes)
     def test_offset_overflow(self, device, dtype, gen_fn_name):
-        seed = 42
-        n = 100
-        last_offset_before_wrap = (1 << 64) - 1
-        key = torch.tensor(
-            [seed, last_offset_before_wrap], dtype=torch.uint64, device=device
-        )
-        result = self._gen(gen_fn_name, key, (n,), dtype=dtype)
-
-        # ensure offset wraps around to 0 by comparing with 0-offset key results
-        key0 = random.key(seed, device=device)
-        result0 = self._gen(gen_fn_name, key0, (n,), dtype=dtype)
-        elems_per_call = 2 if dtype == torch.float64 else 4
-        self.assertEqual(result[elems_per_call:], result0[:-elems_per_call])
+        gen = functools.partial(self._gen, gen_fn_name, dtype=dtype)
+        check_offset_overflow(self, gen, device, dtype)
 
     @parametrize("gen_fn_name", ["normal", "uniform"])
     @dtypes(*all_floating_dtypes)
@@ -610,6 +627,185 @@ class TestStatelessRNGDistribution(TestCase):
         self.assertTrue(abs(result.mean().item() - 3.5) < 0.1)
         self.assertTrue(result.min().item() >= 2.0)
         self.assertTrue(result.max().item() <= 5.0)
+
+    @parametrize("op", ["uniform", "normal"])
+    @dtypes(*all_floating_dtypes)
+    def test_tensor_bounds_match_scalar(self, device, dtype, op):
+        # Tensor bounds must reproduce scalar bounds bit for bit.
+        key = random.key(42, device=device)
+        (name0, name1), (vals0, vals1) = bound_test_values[op]
+        v0, v1 = vals0[1], vals1[1]
+        gen_fn = getattr(random, op)
+
+        def gen(p0, p1):
+            return gen_fn(key, (8, 33), dtype=dtype, **{name0: p0, name1: p1})
+
+        expected = gen(v0, v1)
+        p1 = torch.full((8, 1), v1, device=device)
+        # float64 keeps the scalar overload's value for a bound no dtype represents.
+        for p0 in (torch.full((8, 1), v0, dtype=torch.float64, device=device), v0):
+            self.assertEqual(gen(p0, p1), expected, atol=0, rtol=0)
+
+    @parametrize("op", ["uniform", "normal"])
+    @parametrize("keys", ["single", "batched"])
+    @parametrize("cols", [subtest(36, name="aligned"), subtest(37, name="unaligned")])
+    @dtypes(*all_floating_dtypes)
+    def test_tensor_bounds_rows_vary(self, device, dtype, op, keys, cols):
+        (name0, name1), (vals0, vals1) = bound_test_values[op]
+        shape = (3, cols)
+        key = random.key(42, device=device)
+        if keys == "batched":
+            key = random.split(key, 3).unsqueeze(-2)
+        p0 = torch.tensor(vals0, dtype=torch.float64, device=device).view(3, 1)
+        p1 = torch.tensor(vals1, dtype=torch.float64, device=device).view(3, 1)
+        gen = getattr(random, op)
+        actual = gen(key, shape, dtype=dtype, **{name0: p0, name1: p1})
+        for i, (v0, v1) in enumerate(zip(vals0, vals1)):
+            expected = gen(key, shape, dtype=dtype, **{name0: v0, name1: v1})
+            self.assertEqual(actual[i], expected[i], atol=0, rtol=0)
+
+    @parametrize("op", ["uniform", "normal"])
+    @parametrize("keys", ["single", "batched"])
+    @dtypes(*all_floating_dtypes)
+    def test_tensor_bounds_cols_vary(self, device, dtype, op, keys):
+        (name0, name1), (vals0, vals1) = bound_test_values[op]
+        shape = (37, 3)
+        key = random.key(42, device=device)
+        if keys == "batched":
+            key = random.split(key, 37).unsqueeze(-2)
+        p0 = torch.tensor(vals0, dtype=torch.float64, device=device).view(1, 3)
+        p1 = torch.tensor(vals1, dtype=torch.float64, device=device).view(1, 3)
+        gen = getattr(random, op)
+        actual = gen(key, shape, dtype=dtype, **{name0: p0, name1: p1})
+        for i, (v0, v1) in enumerate(zip(vals0, vals1)):
+            expected = gen(key, shape, dtype=dtype, **{name0: v0, name1: v1})
+            self.assertEqual(actual[:, i], expected[:, i], atol=0, rtol=0)
+
+    @parametrize("op", ["uniform", "normal"])
+    @dtypes(*all_floating_dtypes)
+    def test_tensor_bounds_noncontig(self, device, dtype, op):
+        # Results must not depend on the memory layout of the bounds or output.
+        (name0, name1), (vals0, vals1) = bound_test_values[op]
+        shape = (3, 37)
+        key = random.key(42, device=device)
+        gen, gen_ = getattr(random, op), getattr(random, f"{op}_")
+        p0 = torch.tensor(vals0, device=device).view(3, 1)
+        p1 = torch.tensor(vals1, device=device).view(3, 1)
+        params = {name0: p0, name1: p1}
+        expected = gen(key, shape, dtype=dtype, **params)
+
+        full = {n: p.expand(shape).contiguous() for n, p in params.items()}
+        transposed = {n: p.t().contiguous().t() for n, p in full.items()}
+        for layout in (full, transposed):
+            actual = gen(key, shape, dtype=dtype, **layout)
+            self.assertEqual(actual, expected, atol=0, rtol=0)
+
+        opts = {"dtype": dtype, "device": device}
+        noncontiguous = torch.empty(37, 3, **opts).t()
+        # Misaligned for the CUDA kernel's vector stores.
+        unaligned = torch.empty(3 * 37 + 1, **opts)[1:].view(shape)
+        for out in (noncontiguous, unaligned):
+            actual = gen_(key, out, **params)
+            self.assertEqual(actual, expected, atol=0, rtol=0)
+
+    @parametrize("op", ["uniform", "normal"])
+    def test_tensor_bounds_empty(self, device, op):
+        key = random.key(42, device=device)
+        name0 = bound_test_values[op][0][0]
+        gen = getattr(random, op)
+        for shape in ((0, 3), (3, 0)):
+            p0 = torch.zeros(shape, device=device)
+            self.assertEqual(gen(key, shape, **{name0: p0}).shape, shape)
+
+    @parametrize("op", ["uniform", "normal"])
+    def test_tensor_bounds_grad(self, device, op):
+        key = random.key(42, device=device)
+        name0, name1 = bound_test_values[op][0]
+        gen = getattr(random, op)
+
+        def f(p0, p1):
+            return gen(key, (8, 5), dtype=torch.float64, **{name0: p0, name1: p1})
+
+        f64 = {"dtype": torch.float64, "device": device, "requires_grad": True}
+        params = (torch.zeros(8, 1, **f64), torch.ones(1, 5, **f64))
+        self.assertTrue(gradcheck(f, params, check_forward_ad=True))
+        self.assertTrue(gradgradcheck(f, params))
+
+    @parametrize("op", ["uniform", "normal"])
+    @parametrize("inplace", [False, True])
+    def test_tensor_bounds_forward_ad(self, device, op, inplace):
+        # Covers the functional overload and non-dual bounds, which gradcheck can't reach.
+        key = random.key(42, device=device)
+        p0 = torch.zeros(8, 1, device=device)
+        p1 = torch.full((8, 1), 2.0, device=device)
+        t0 = torch.randn(8, 1, device=device)
+        t1 = torch.randn(8, 1, device=device)
+        # d(result) / d(param): (1 - u, u) for uniform, (1, z) for normal.
+        d1 = getattr(random, op)(key, (8, 33))
+        d0 = 1 - d1 if op == "uniform" else torch.ones_like(d1)
+        suffix = "_" if inplace else ""
+        aten_op = getattr(torch.ops.aten, f"_philox_{op}{suffix}").Tensor
+        for dual0, dual1 in ((True, False), (False, True), (True, True)):
+            with fwAD.dual_level():
+                a0 = fwAD.make_dual(p0, t0) if dual0 else p0
+                a1 = fwAD.make_dual(p1, t1) if dual1 else p1
+                out = aten_op(torch.empty(8, 33, device=device), key, a0, a1)
+                tangent = fwAD.unpack_dual(out).tangent
+            expected = torch.zeros(8, 33, device=device)
+            if dual0:
+                expected = expected + t0 * d0
+            if dual1:
+                expected = expected + t1 * d1
+            self.assertEqual(tangent, expected)
+
+    @parametrize("op", ["uniform", "normal"])
+    @dtypes(*all_floating_dtypes)
+    def test_tensor_bounds_dtype(self, device, dtype, op):
+        # The bound dtype doesn't affect the output dtype.
+        key = random.key(42, device=device)
+        name0, name1 = bound_test_values[op][0]
+        p0 = torch.zeros(4, 1, dtype=dtype, device=device)
+        p1 = torch.ones(4, 1, dtype=dtype, device=device)
+        actual = getattr(random, op)(key, (4, 3), **{name0: p0, name1: p1})
+        self.assertEqual(actual.dtype, torch.float32)
+        self.assertEqual(actual, getattr(random, op)(key, (4, 3)), atol=0, rtol=0)
+
+    @parametrize("op", ["uniform", "normal"])
+    def test_tensor_bounds_errors(self, device, op):
+        name0 = bound_test_values[op][0][0]
+        gen, gen_ = getattr(random, op), getattr(random, f"{op}_")
+        for mode in (contextlib.nullcontext(), FakeTensorMode()):
+            with mode:
+                key = random.key(42, device=device)
+                p0 = torch.zeros(4, 1, device=device)
+                with self.assertRaisesRegex(RuntimeError, "not broadcastable"):
+                    gen(key, (4, 3), **{name0: torch.zeros(5, device=device)})
+                for bad_dtype in (torch.complex64, torch.int64, torch.bool):
+                    with self.assertRaisesRegex(RuntimeError, "must be a floating"):
+                        gen(key, (4, 3), **{name0: p0.to(bad_dtype)})
+                int_out = torch.empty(4, 3, dtype=torch.int64, device=device)
+                with self.assertRaisesRegex(RuntimeError, "self must be a floating"):
+                    gen_(key, int_out, **{name0: p0})
+                if torch.device(device).type == "cuda":
+                    with self.assertRaisesRegex(RuntimeError, "on the same device"):
+                        gen(key, (4, 3), **{name0: torch.zeros(4, 1)})
+        out = torch.zeros(4, 3, device=device)
+        with self.assertRaisesRegex(RuntimeError, "refer to a single memory location"):
+            gen_(random.key(42, device=device), out, **{name0: out})
+
+    @parametrize("arg", ["low", "high", "mean", "std"])
+    @dtypes(*all_floating_dtypes)
+    def test_tensor_bounds_alias_output(self, device, dtype, arg):
+        # A non-dense view of the output escapes the overlap check, so the kernel
+        # must read the bound before sampling overwrites it.
+        op = "uniform" if arg in ("low", "high") else "normal"
+        key = random.key(42, device=device)
+        # 0.5 is valid for every bound, e.g. low=0.5 < default high=1.
+        out = torch.full((4, 3), 0.5, dtype=dtype, device=device)
+        param = torch.full((4, 1), 0.5, dtype=dtype, device=device)
+        expected = getattr(random, op)(key, (4, 3), dtype=dtype, **{arg: param})
+        actual = getattr(random, f"{op}_")(key, out, **{arg: out[:, :1]})
+        self.assertEqual(actual, expected, atol=0, rtol=0)
 
     @dtypes(*all_floating_dtypes)
     @parametrize("batched", [False, True])
@@ -776,22 +972,34 @@ class TestStatelessRNGCompile(TestCase):
         self.assertEqual(f(key), random.bits(key, (100,), dtype=torch.uint64))
 
     @onlyAccelerator
+    @parametrize("tensor_bounds", [False, True])
     @parametrize("op", ["uniform", "normal", "randint"])
-    def test_generation_no_extra_clone(self, device, op):
+    def test_generation_no_extra_clone(self, device, op, tensor_bounds):
         # Out-of-place generation fully overwrites its output; ensure generation
         # in torch.compile doesn't allocate an extra full-size buffer (i.e.
         # ensure peak ~= output size).
         if torch.device(device).type == "cuda" and not HAS_TRITON:
             self.skipTest("CUDA inductor codegen requires triton")
+        if tensor_bounds and op not in ("uniform", "normal"):
+            self.skipTest(f"{op} doesn't support tensor bounds yet")
+        shape = (2048, 2048)  # 16 MiB fp32; an extra clone would ~double peak
         gen_fn = getattr(random, op)
+        bounds = {
+            "uniform": {"low": 0.0, "high": 1.0},
+            "normal": {"mean": 0.0, "std": 1.0},
+            "randint": {"low": 0, "high": 100},
+        }[op]
+        if tensor_bounds:
+            # Broadcast bounds, so only a missed reinplace allocates a full-size buffer.
+            def to_tensor(v):
+                return torch.full((shape[0], 1), v, device=device)
 
-        gen_kwargs = {"high": 100} if op == "randint" else {}
+            bounds = {k: to_tensor(v) for k, v in bounds.items()}
 
         def gen(key, shape):
-            return gen_fn(key, shape, **gen_kwargs)
+            return gen_fn(key, shape, **bounds)
 
         key = random.key(42, device=device)
-        shape = (2048, 2048)  # 16 MiB fp32; an extra clone would ~double peak
         itemsize = (torch.int64 if op == "randint" else torch.float32).itemsize
         out_bytes = shape[0] * shape[1] * itemsize
 
@@ -862,6 +1070,43 @@ class TestStatelessRNGCompile(TestCase):
         for seed in range(3):
             key = random.key(seed, device=device)
             self.assertEqual(compiled(key), f(key))
+
+    @parametrize("op", ["uniform", "normal"])
+    def test_tensor_bounds_backward(self, device, op):
+        if torch.device(device).type == "cuda" and not HAS_TRITON:
+            self.skipTest("CUDA inductor codegen requires triton")
+        name0, name1 = bound_test_values[op][0]
+
+        def f(key, p0, p1):
+            return getattr(random, op)(key, (8, 33), **{name0: p0, name1: p1})
+
+        key = random.key(42, device=device)
+        grad = torch.randn(8, 33, device=device)
+        results = []
+        for fn in (f, torch.compile(f, fullgraph=True)):
+            p0 = torch.zeros(8, 1, device=device, requires_grad=True)
+            p1 = torch.full((8, 1), 2.0, device=device, requires_grad=True)
+            out = fn(key, p0, p1)
+            out.backward(grad)
+            results.append((out, p0.grad, p1.grad))
+        self.assertEqual(results[1], results[0])
+
+    @parametrize("op", ["uniform", "normal"])
+    @dtypes(*all_floating_dtypes)
+    def test_tensor_bounds_match_eager(self, device, dtype, op):
+        if torch.device(device).type == "cuda" and not HAS_TRITON:
+            self.skipTest("CUDA inductor codegen requires triton")
+        name0, name1 = bound_test_values[op][0]
+        gen = getattr(random, op)
+
+        def f(key, p0, p1):
+            return gen(key, (8, 33), dtype=dtype, **{name0: p0, name1: p1})
+
+        key = random.key(42, device=device)
+        p0, p1 = (torch.full((8, 1), v, device=device) for v in (-3.0, 5.5))
+        expected = f(key, p0, p1)
+        actual = torch.compile(f, fullgraph=True)(key, p0, p1)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
 
 
 class TestStatelessRNGInteger(TestCase):
@@ -1129,6 +1374,20 @@ class TestStatelessRNGInteger(TestCase):
             self.assertEqual(
                 result[i], random.randint(keys[i], (7,), high=100, dtype=dtype)
             )
+
+    @parametrize("dtype", all_int_dtypes)
+    @parametrize("full_range", [False, True])
+    def test_offset_shift_consistency(self, device, dtype, full_range):
+        bounds = {"low": None, "high": None} if full_range else {"high": 100}
+        gen = functools.partial(random.randint, dtype=dtype, **bounds)
+        check_offset_shift(self, gen, device, dtype)
+
+    @parametrize("dtype", all_int_dtypes)
+    @parametrize("full_range", [False, True])
+    def test_offset_overflow(self, device, dtype, full_range):
+        bounds = {"low": None, "high": None} if full_range else {"high": 100}
+        gen = functools.partial(random.randint, dtype=dtype, **bounds)
+        check_offset_overflow(self, gen, device, dtype)
 
     @parametrize("dtype", all_int_dtypes)
     def test_different_keys_produce_different_values(self, device, dtype):

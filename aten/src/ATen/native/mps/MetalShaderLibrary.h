@@ -30,6 +30,7 @@ typedef void* MTLBuffer_t;
 
 // Forward declaration of TensorBase and TensorIteratorBase
 namespace at {
+class Tensor;
 class TensorBase;
 struct TensorIteratorBase;
 } // namespace at
@@ -70,6 +71,7 @@ class MetalKernelFunction {
   void startEncoding();
   void setArg(unsigned idx, const at::TensorBase& t);
   void setArg(unsigned idx, const void* ptr, uint64_t size);
+  void setTensorListArg(unsigned idx, c10::ArrayRef<at::Tensor> tensors);
   void setErrorBufferIndex(unsigned idx);
   template <
       typename T,
@@ -128,6 +130,11 @@ class MetalShaderLibrary {
   inline MTLComputePipelineState_t getPipelineStateForFunc(
       const std::string& fname) {
     return getLibraryPipelineState(fname).first;
+  }
+  inline MTLComputePipelineState_t getPipelineStateForFunc(
+      const std::string& fname,
+      const std::vector<int32_t>& constants) {
+    return getLibraryPipelineState(fname, nullptr, constants).first;
   }
   MTLComputePipelineState_t getPipelineStateForFunc(
       const std::string& fname,
@@ -232,7 +239,8 @@ class MetalShaderLibrary {
  private:
   std::pair<MTLComputePipelineState_t, MTLFunction_t> getLibraryPipelineState(
       const std::string& fname,
-      MTLLibrary_t lib = nullptr);
+      MTLLibrary_t lib = nullptr,
+      const std::vector<int32_t>& constants = {});
   MTLLibrary_t compileLibrary(const std::string& src);
   std::string shaderSource;
   unsigned nparams;
