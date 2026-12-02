@@ -9496,12 +9496,23 @@ relu = register_pointwise(aten.relu)
 sigmoid = register_pointwise_numeric_ldf64(aten.sigmoid)
 sqrt = register_pointwise_numeric_ldf64(aten.sqrt)
 square = register_pointwise(aten.square)
-sub = register_pointwise(
+_sub_default = register_pointwise(
     aten.sub,
     allow_alpha=True,
     round_scalars_to_tensor_dtype=True,
     preserve_scalar_precision=True,
 )
+
+
+@register_lowering(aten.sub.Tensor, type_promotion_kind=None)
+def sub(a, b, *, alpha=None):
+    if alpha not in (None, 1) and any(
+        isinstance(x, TensorBox) and is_strict_cuda_triton(x.get_device())
+        for x in (a, b)
+    ):
+        # Eager sub runs the add kernel with a negated alpha.
+        return add(a, b, alpha=-alpha)
+    return _sub_default(a, b, alpha=alpha)
 
 
 def _with_positional_alpha(lowering, self, other, alpha=1):
