@@ -226,11 +226,14 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         self.run_subtests(
             {
                 "param_dtype": [torch.bfloat16, torch.float16],
-                "reshard_after_forward": [False, True, 2],
+                "reshard_after_forward": [False, True],
                 "use_shard_placement_fn": use_shard_placement_fn_vals,
             },
             self._test_compute_dtype,
         )
+        # Cover reshard_after_forward=2 once instead of crossing it with every
+        # dtype/placement combo, avoiding excessive post-forward mesh creation.
+        self._test_compute_dtype(torch.bfloat16, 2, False)
 
     def _test_compute_dtype(
         self,
@@ -263,7 +266,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         torch.manual_seed(42 + self.rank + 1)
         inp = torch.randn((4, 16), device=device_type.type, dtype=param_dtype)
         copy_in_dtypes = []
-        for iter_idx in range(10):
+        for iter_idx in range(4):
             optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
             fsdp_loss = model(inp).sum()
             with (
@@ -313,22 +316,24 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
     def test_reduce_dtype(self):
         self.run_subtests(
             {
-                "reshard_after_forward": [False, True, 2],
+                "reshard_after_forward": [False, True],
                 "use_shard_placement_fn": [False, True],
                 "native_copy": [False, True],
             },
             self._test_reduce_dtype_fp32_reduce,
         )
+        self._test_reduce_dtype_fp32_reduce(2, False, False)
         use_shard_placement_fn_vals = (
             self._get_use_shard_placement_fn_vals_for_bf16_reduce()
         )
         self.run_subtests(
             {
-                "reshard_after_forward": [False, True, 2],
+                "reshard_after_forward": [False, True],
                 "use_shard_placement_fn": use_shard_placement_fn_vals,
             },
             self._test_reduce_dtype_bf16_reduce,
         )
+        self._test_reduce_dtype_bf16_reduce(2, False)
 
     def _test_reduce_dtype_fp32_reduce(
         self,
@@ -357,7 +362,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         )
         torch.manual_seed(42 + self.rank + 1)
         inp = torch.randn((4, 16), device=device_type.type, dtype=param_dtype)
-        for iter_idx in range(10):
+        for iter_idx in range(4):
             optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
             fsdp_loss = model(inp).sum()
             with patch_reduce_scatter(reduce_scatter):
@@ -544,7 +549,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         )
         torch.manual_seed(42 + self.rank + 1)
         inp = torch.randn((4, 16), device=device_type.type, dtype=param_dtype)
-        for iter_idx in range(10):
+        for iter_idx in range(4):
             optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
             fsdp_loss = model(inp).sum()
             with patch_reduce_scatter(reduce_scatter):

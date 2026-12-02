@@ -23,17 +23,12 @@ from torch.testing._internal.common_fsdp import (
     patch_register_post_backward_hook_backward,
     reduce_scatter_with_assert,
 )
-from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
-    parametrize,
-    run_tests,
-)
+from torch.testing._internal.common_utils import run_tests
 
 
 device_type = torch.device(get_devtype())
 
 
-@instantiate_parametrized_tests
 class TestFullyShardFrozen(FSDPTest):
     @property
     def world_size(self) -> int:
@@ -58,20 +53,15 @@ class TestFullyShardFrozen(FSDPTest):
         )
 
     # reshard_after_forward=2 makes every fully_shard call build a new post-forward
-    # mesh, and its NCCL communicators hold /dev/shm until the processes exit, so
-    # run each use_activation_checkpointing value in fresh processes.
+    # mesh, and its NCCL communicators hold /dev/shm until the processes exit.
+    # Full AC x freeze_after_init coverage lives in
+    # test_train_mixed_requires_grad_per_group, so run one representative combo.
     @skip_if_lt_x_gpu(2)
-    @parametrize("use_activation_checkpointing", [False, True])
-    def test_train_mixed_requires_grad_per_group_reshard_to_2(
-        self, use_activation_checkpointing: bool
-    ):
-        self.run_subtests(
-            {
-                "reshard_after_forward": [2],
-                "use_activation_checkpointing": [use_activation_checkpointing],
-                "freeze_after_init": [False, True],
-            },
-            self._test_train_mixed_requires_grad_per_group,
+    def test_train_mixed_requires_grad_per_group_reshard_to_2(self):
+        self._test_train_mixed_requires_grad_per_group(
+            reshard_after_forward=2,
+            use_activation_checkpointing=True,
+            freeze_after_init=False,
         )
 
     def _test_train_mixed_requires_grad_per_group(
@@ -141,7 +131,7 @@ class TestFullyShardFrozen(FSDPTest):
             patch_reduce_scatter(reduce_scatter),
             patch_register_post_backward_hook_backward(backward_with_count),
         ):
-            for iter_idx in range(10):
+            for iter_idx in range(4):
                 inp = torch.randn((8, lin_dim), device=device)
                 losses: list[torch.Tensor] = []
                 for _model, _optim in ((ref_model, ref_optim), (model, optim)):

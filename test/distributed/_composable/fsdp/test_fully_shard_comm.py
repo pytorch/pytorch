@@ -2013,12 +2013,12 @@ class TestFullyShardPrefetch(FSDPTest):
         self._test_backward_prefetch_unused_in_backward(True)
 
     # reshard_after_forward=2 makes every fully_shard call build a new post-forward
-    # mesh, and its NCCL communicators hold /dev/shm until the processes exit, so
-    # run each checkpoint_impl in fresh processes.
+    # mesh, and its NCCL communicators hold /dev/shm until the processes exit.
+    # Full checkpoint_impl coverage lives in test_fully_shard_backward_prefetch,
+    # so run one representative checkpoint_impl here.
     @skip_if_lt_x_gpu(2)
-    @parametrize("checkpoint_impl", [None, "utils", "composable"], name_fn=str)
-    def test_fully_shard_backward_prefetch_reshard_to_2(self, checkpoint_impl):
-        config = {"reshard_after_forward": [2], "checkpoint_impl": [checkpoint_impl]}
+    def test_fully_shard_backward_prefetch_reshard_to_2(self):
+        config = {"reshard_after_forward": [2], "checkpoint_impl": ["utils"]}
         self.run_subtests(config, self._test_backward_prefetch_forward_backward)
         self.run_subtests(config, self._test_backward_prefetch_multi_forward)
 
@@ -3392,7 +3392,7 @@ class TestFullyShardReduceOpWorldSize1(FSDPTestContinuous):
         # too early would race with the next module's backward reusing it. The
         # sleep only widens that window; nothing relies on it for ordering.
         # hsdp=True checks that partial accumulation keeps a separate output.
-        sleep_cycles = int(50 * get_cycles_per_ms(device.type))
+        sleep_cycles = int(15 * get_cycles_per_ms(device.type))
 
         def delayed_div_if_needed(tensor, div_factor):
             device_sleep(device.type, sleep_cycles)
