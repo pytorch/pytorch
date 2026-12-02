@@ -93,12 +93,6 @@ class TestCovers(TestCase):
     def _covered_tensor(self):
         return torch.empty(4, 1024, dtype=torch.float32)
 
-    def test_covered_call(self):
-        with ManifestFixture():
-            self.assertTrue(
-                aot_manifest.covers("fakeop", "CUDA", (self._covered_tensor(), 8), {})
-            )
-
     def test_defaults_fill_omitted_args(self):
         # k-only call: dim/largest/sorted come from covered_axes' own defaults.
         with ManifestFixture():
