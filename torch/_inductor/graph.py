@@ -2105,10 +2105,9 @@ class GraphLowering(torch.fx.Interpreter):
                 )
             ):
                 debug("fallback_handler")
-                target = n.target
-                fallback_args, fallback_kwargs = self.fetch_args_kwargs_from_env(n)
-                result = fallback_handler(target, add_to_fallback_set=False)(
-                    *fallback_args, **fallback_kwargs
+                result = fallback_handler(n.target, add_to_fallback_set=False)(
+                    *args,  # type: ignore[possibly-undefined]
+                    **kwargs,  # type: ignore[possibly-undefined]
                 )
             elif (
                 n.op == "call_function"

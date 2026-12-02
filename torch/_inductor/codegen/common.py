@@ -1134,7 +1134,9 @@ class PythonPrinter(_PythonPrinter):
 
 
 class OpDecompositions:
-    """Decompose Inductor scalar operations using shared primitive operations."""
+    """
+    Decomposes inductor ops
+    """
 
     @staticmethod
     def identity(value: OpVarT) -> OpVarT:
@@ -1353,9 +1355,6 @@ class OpDecompositions:
             ops.neg(magnitude),
             magnitude,
         )
-        if dtype == torch.float64:
-            # ATen's double Cephes expression also supplies its infinity NaNs.
-            return result
         return ops.where(ops.isinf(abs_x), ops.sub(x, x), result)
 
     @staticmethod
