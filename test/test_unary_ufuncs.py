@@ -1924,6 +1924,8 @@ class TestUnaryUfuncs(TestCase):
 
 def _polygamma_inf_parity(x, order):
     return [math.inf, math.inf] if order % 2 else [-math.inf, math.inf]
+
+
 def _polygamma_half_integer_neighbors(points):
     def inputs(dtype, device):
         x = torch.tensor(points, device=device, dtype=dtype)
@@ -1932,10 +1934,16 @@ def _polygamma_half_integer_neighbors(points):
         return torch.cat((below, above))
 
     return inputs
+
+
 def _polygamma_rtol(float32, float64):
     return lambda dtype: float32 if dtype == torch.float32 else float64
+
+
 def _polygamma_two_eps(dtype):
     return 2 * torch.finfo(dtype).eps
+
+
 _POLYGAMMA_GAMMA_OVERFLOW = {
     40: [-8327848.721661187, -1.0456275197134683e-38, -6.534094169482355e-99],
     60: [-8.345955089401754e20, -5.074489050284016e-47, -2.5143328721589466e-137],
@@ -1948,6 +1956,10 @@ _POLYGAMMA_NEAR_HALF_INTEGER = {
     (torch.float64, 2): [-0.8287966442343415, -6.103422772911467e-05, -2.268073085788694e-08, -0.8287966442343092, -6.103422219204894e-05, 2.2678911868483397e-08],
     (torch.float64, 4): [-3.474249826668932, -2.2569199601860484e-08, -1.7907269179361025e-06, -3.4742498266663717, -2.2132010412911263e-08, 1.7907269179361025e-06],
 }
+
+# (name, dtypes, order, x, expected, rtol, check_signbit). x is a value list/scalar or
+# x(dtype, device); expected is a value list/scalar or expected(x, order) (values or tensor);
+# rtol is a float or rtol(dtype). Comparisons use atol=0.
 _POLYGAMMA_CASES = [
     ("reflected_coordinate_precision", (torch.float32,), 22802602, -8388607.5, -0.0014508652966469526, 1e-5, False),
     ("reflected_coordinate_double_precision", (torch.float64,), 12242053029736148, -4503599627370495.5, -6.526404762613034e-8, 1e-12, False),
@@ -2009,6 +2021,8 @@ _POLYGAMMA_CASES = [
         for negative in (False, True)
     ),
 ]
+
+
 class TestNativePolygammaNumerics(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
