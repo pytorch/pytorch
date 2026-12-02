@@ -13562,10 +13562,8 @@ class Scheduler:
                 previous_nodes_by_stream.pop(stream_key, None)
 
         if self.current_stream_idx is not None:
-            # Close the last stream context while still inside its device guard,
-            # as the device-switch path above does. Otherwise the guard's exit
-            # would close the stream block instead, misplacing the guard's
-            # finally: clause.
+            # Close the stream context inside the device guard, so the guard's
+            # finally: stays outermost.
             self.generate_stream_ctx_exit()
 
         if self.current_device != self.default_device_context:
