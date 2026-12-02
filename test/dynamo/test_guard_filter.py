@@ -11,16 +11,25 @@ from unittest.mock import Mock, patch
 import torch
 import torch._dynamo.test_case
 from torch._dynamo.aot_compile import AOTCompiledFunction
+from torch._dynamo.comptime import comptime
 from torch._dynamo.guards import (
     _filter_labeled_guards,
     CheckFunctionManager,
     GuardBuilder,
+    install_guard,
     make_guard_filter_entry,
 )
 from torch._dynamo.output_graph import OutputGraphGuardsState
 from torch._dynamo.source import DictGetItemSource, GlobalSource, LocalSource
 from torch._dynamo.testing import CompileCounter
-from torch._guards import DuplicateInputs, Guard, GuardsSet, StorageOverlap
+from torch._dynamo.variables.lazy import LazyConstantVariable
+from torch._guards import (
+    DuplicateInputs,
+    Guard,
+    GuardsSet,
+    StorageOverlap,
+    TracingContext,
+)
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
@@ -37,6 +46,23 @@ class GuardFilterTests(torch._dynamo.test_case.TestCase):
         registry = patch.dict(torch.compiler._guard_filter_registry, clear=True)
         registry.start()
         self.addCleanup(registry.stop)
+
+    @staticmethod
+    def filter_guards(ordered, guards):
+        entries = [
+            make_guard_filter_entry(
+                guard,
+                labels=frozenset(
+                    guards.guard_labels.get(
+                        torch._guards.GuardKey.from_guard(guard), ()
+                    )
+                ),
+            )
+            for guard in ordered
+        ]
+        with torch.compiler._guard_filter_registry_lock:
+            registry = torch.compiler._guard_filter_registry.copy()
+        return [entry.orig_guard for entry in _filter_labeled_guards(entries, registry)]
 
     def test_registration(self):
         def callback(entries):
@@ -153,7 +179,7 @@ class GuardFilterTests(torch._dynamo.test_case.TestCase):
             return [second_keep]
 
         self.assertEqual(
-            _filter_labeled_guards([guard], guards),
+            self.filter_guards([guard], guards),
             [guard] if first_keep or second_keep else [],
         )
         self.assertEqual(callbacks, ["first", "second"])
@@ -191,10 +217,20 @@ class GuardFilterTests(torch._dynamo.test_case.TestCase):
                 )
             return [True] * len(entries)
 
+        output = self.make_output(guards, {"x": object(), "y": object()})
+        seen = []
+
+        def global_filter(entries):
+            seen.append([entry.name for entry in entries])
+            return [True] * len(entries)
+
         # New registrations affect the next finalization, not this snapshot.
-        self.assertEqual(_filter_labeled_guards(list(guards), guards), list(guards))
+        for _ in range(2):
+            CheckFunctionManager(
+                self.frame.__code__, output, guard_filter_fn=global_filter
+            )
         self.assertEqual(errors, [])
-        self.assertEqual(_filter_labeled_guards(list(guards), guards), [guard])
+        self.assertEqual(seen, [["x", "y"], ["x"]])
 
     def test_builder_free_entry(self):
         guard = Guard(GlobalSource("value"), GuardBuilder.TYPE_MATCH)
@@ -246,7 +282,7 @@ class GuardFilterTests(torch._dynamo.test_case.TestCase):
         torch.compiler.register_guard_filter("unused")(
             Mock(side_effect=AssertionError("unused"))
         )
-        kept = _filter_labeled_guards(list(guards), guards)
+        kept = self.filter_guards(list(guards), guards)
         self.assertEqual(
             [guard.name for guard in kept],
             [
@@ -260,22 +296,32 @@ class GuardFilterTests(torch._dynamo.test_case.TestCase):
         guards.clear()
         self.assertEqual(seen["no"][1].labels, frozenset({"no", "yes"}))
 
-    def test_no_matching_filter_is_cheap(self):
+    @parametrize("label", [None, "unknown"])
+    @parametrize("registered", [False, True])
+    def test_no_matching_filter_is_cheap(self, label, registered):
         guard = Guard(LocalSource("x"), GuardBuilder.TYPE_MATCH)
         guards = GuardsSet()
-        guards.add(guard, label="unknown", collect_debug_stack=False)
-        ordered = [guard]
-        with patch(
-            "torch._dynamo.guards.make_guard_filter_entry",
-            side_effect=AssertionError("entry"),
-        ):
-            self.assertIs(_filter_labeled_guards(ordered, guards), ordered)
+        guards.add(guard, label=label, collect_debug_stack=False)
+        if registered:
             torch.compiler.register_guard_filter("unused")(
                 Mock(side_effect=AssertionError("callback"))
             )
-            self.assertEqual(_filter_labeled_guards(ordered, guards), ordered)
-            guards._clear_guard_labels()
-            self.assertIs(_filter_labeled_guards(ordered, guards), ordered)
+        output = self.make_output(guards, {"x": object()})
+        original_build = CheckFunctionManager.build_guards
+        with (
+            patch(
+                "torch._dynamo.guards.make_guard_filter_entry",
+                side_effect=AssertionError("entry"),
+            ),
+            patch.object(
+                CheckFunctionManager,
+                "build_guards",
+                autospec=True,
+                side_effect=original_build,
+            ) as build,
+        ):
+            CheckFunctionManager(self.frame.__code__, output)
+        build.assert_called_once()
 
     @parametrize("result", ["short", "long", "integer", "none", "tensor"])
     def test_result_validation(self, result):
@@ -293,7 +339,7 @@ class GuardFilterTests(torch._dynamo.test_case.TestCase):
         with self.assertRaisesRegex(
             AssertionError, "Guard filter 'bad'.*(results|bool)"
         ):
-            _filter_labeled_guards([guard], guards)
+            self.filter_guards([guard], guards)
 
     def test_registry_lookup_at_finalization(self):
         seen = []
@@ -341,7 +387,7 @@ class GuardFilterTests(torch._dynamo.test_case.TestCase):
 
     @parametrize("global_filter", [False, True])
     @torch._dynamo.config.patch(use_lamba_guard_for_object_aliasing=True)
-    def test_no_cpp_construction_for_dropped_guards(self, global_filter):
+    def test_dropped_guards_only_constructed_for_inspection(self, global_filter):
         # These real guards would create a leaf, an accessor, and an epilogue.
         x, y = LocalSource("x"), LocalSource("y")
         guards = GuardsSet()
@@ -381,8 +427,8 @@ class GuardFilterTests(torch._dynamo.test_case.TestCase):
                 output,
                 guard_filter_fn=global_callback if global_filter else None,
             ).guard_manager
-        self.assertEqual(created, [])
-        self.assertEqual(build_inputs, [[], []] if global_filter else [[]])
+        self.assertEqual(created, sorted(guards, key=Guard.sort_key))
+        self.assertEqual(build_inputs, [sorted(guards, key=Guard.sort_key), []])
         if global_filter:
             global_callback.assert_called_once_with([])
         self.assertEqual(manager.root.get_leaf_guards(), [])
@@ -430,6 +476,9 @@ class GuardFilterTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(kept_entry.labels, frozenset({"region"}))
         self.assertTrue(kept_entry.derived_guard_types)
         self.assertTrue(kept_entry.code_parts)
+        self.assertIs(
+            kept_entry, next(entry for entry in regional if entry.name == "keep")
+        )
         # Global filtering can still drop a regional survivor.
         with (
             torch.compiler.guard_ctx("region"),
@@ -516,7 +565,7 @@ class GuardFilterTests(torch._dynamo.test_case.TestCase):
         self.assertTrue(manager.check(valid))
         self.assertFalse(manager.check(invalid))
 
-    def test_precompile_drop_capability_rejects_before_build(self):
+    def test_precompile_drop_capability_rejects_before_final_build(self):
         guard = Guard(LocalSource("x"), GuardBuilder.TYPE_MATCH)
         guards = GuardsSet()
         guards.add(guard, label="drop", collect_debug_stack=False)
@@ -525,12 +574,18 @@ class GuardFilterTests(torch._dynamo.test_case.TestCase):
         torch.compiler.register_guard_filter("drop")(
             lambda entries: [False] * len(entries)
         )
-        with patch.object(CheckFunctionManager, "build_guards") as build:
+        with patch.object(
+            CheckFunctionManager,
+            "build_guards",
+            autospec=True,
+            side_effect=CheckFunctionManager.build_guards,
+        ) as build:
             with self.assertRaisesRegex(
                 RuntimeError, "Regional guard filter drops.*precompile.capture"
             ):
                 CheckFunctionManager(self.frame.__code__, output)
-        build.assert_not_called()
+        build.assert_called_once()
+        self.assertEqual(build.call_args.args[1], [guard])
 
     @parametrize("nested_graph_breaks", [False, True])
     @parametrize("graph_break", [False, True])
@@ -565,6 +620,190 @@ class GuardFilterTests(torch._dynamo.test_case.TestCase):
         for label, entries in seen.items():
             self.assertTrue(entries, label)
             self.assertTrue(all(label in entry.labels for entry in entries))
+
+    @parametrize("nested_graph_breaks", [False, True])
+    @parametrize("graph_break", [False, True])
+    def test_decorator_region_sources_and_policy(
+        self, nested_graph_breaks, graph_break
+    ):
+        seen = {"outer": [], "inner": []}
+        sources = {"outer": set(), "inner": set()}
+
+        def record_outer(ctx):
+            sources["outer"].add(
+                ctx.get_local("value")
+                ._i_will_not_complain_if_bc_breaks_VariableTracker()
+                .source.name
+            )
+
+        def record_inner(ctx):
+            sources["inner"].add(
+                ctx.get_local("value")
+                ._i_will_not_complain_if_bc_breaks_VariableTracker()
+                .source.name
+            )
+
+        @torch.compiler.register_guard_filter("outer")
+        def outer(entries):
+            seen["outer"].extend(entries)
+            return [True] * len(entries)
+
+        @torch.compiler.register_guard_filter("inner")
+        def inner(entries):
+            seen["inner"].extend(entries)
+            return [entry.guard_type != "CONSTANT_MATCH" for entry in entries]
+
+        def fn2(args):
+            value = args[1]
+            x = args[0] + len(value)
+            comptime(record_outer)
+            return x
+
+        def fn3(x, args):
+            value = args[2]
+            x = x + len(value)
+            comptime(record_inner)
+            if graph_break:
+                torch._dynamo.graph_break()
+            return x.sin()
+
+        @torch.compiler.guard_ctx("outer")
+        def fn(args):
+            x = fn2(args)
+            with torch.compiler.guard_ctx("inner"):
+                return fn3(x, args)
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=not graph_break)
+        x = torch.ones(2)
+        with torch._dynamo.config.patch(nested_graph_breaks=nested_graph_breaks):
+            self.assertEqual(compiled((x, "aa", "bbb")), (x + 5).sin())
+            frames = counter.frame_count
+            callbacks = sum(map(len, seen.values()))
+            with torch.compiler.set_stance("fail_on_recompile"):
+                # Dropping the inner constant guard deliberately permits stale output.
+                self.assertEqual(compiled((x, "aa", "changed")), (x + 5).sin())
+            self.assertEqual(counter.frame_count, frames)
+            self.assertEqual(sum(map(len, seen.values())), callbacks)
+            # The outer specialization remains guarded and must recompile.
+            self.assertEqual(compiled((x, "longer", "bbb")), (x + 9).sin())
+            self.assertGreater(counter.frame_count, frames)
+
+        for label in seen:
+            self.assertTrue(sources[label])
+            # Graph breaks can abandon an inline attempt observed by comptime.
+            matching = [
+                entry
+                for entry in seen[label]
+                if entry.guard_type == "CONSTANT_MATCH"
+                and entry.orig_guard.name in sources[label]
+            ]
+            self.assertTrue(matching, (label, sources[label]))
+            self.assertTrue(
+                all(entry.labels == frozenset({label}) for entry in matching)
+            )
+            self.assertFalse(
+                any(
+                    entry.orig_guard.name in sources[label]
+                    for entry in seen["inner" if label == "outer" else "outer"]
+                )
+            )
+        self.assertIsNone(TracingContext(None).guards_context.current_guard_label)
+
+    @parametrize("nested_graph_breaks", [False, True])
+    @parametrize("graph_break", [False, True])
+    @parametrize("duplicate", [False, True])
+    def test_delayed_guard_filter_and_duplicate_union(
+        self, nested_graph_breaks, graph_break, duplicate
+    ):
+        held, seen = [], {"creation": [], "installation": []}
+
+        def create_guard(ctx):
+            tx = ctx._i_will_not_complain_if_bc_breaks_InstructionTranslator()
+            value = tx.symbolic_locals["_value"]
+            self.assertIs(type(value), LazyConstantVariable)
+            self.assertFalse(value.is_realized())
+            guard = value.source.make_guard(GuardBuilder.CONSTANT_MATCH)
+            self.assertEqual(guard.creation_label, "creation")
+            self.assertFalse(value.is_realized())
+            held.append(guard)
+            if duplicate:
+                install_guard(guard)
+
+        def install_delayed(ctx):
+            self.assertEqual(
+                TracingContext.get().guards_context.current_guard_label, "installation"
+            )
+            install_guard(held[-1])
+            if duplicate:
+                guard = held[-1].originating_source.make_guard(
+                    GuardBuilder.CONSTANT_MATCH
+                )
+                self.assertEqual(guard.creation_label, "installation")
+                install_guard(guard)
+
+        @torch.compiler.register_guard_filter("creation")
+        def creation(entries):
+            seen["creation"].extend(entries)
+            return [entry.orig_guard.name != held[-1].name for entry in entries]
+
+        @torch.compiler.register_guard_filter("installation")
+        def installation(entries):
+            seen["installation"].extend(entries)
+            return [True] * len(entries)
+
+        def fn(x, values):
+            with torch.compiler.guard_ctx("creation"):
+                _value = values[0]
+                comptime(create_guard)
+                x = x.sin()
+                if graph_break:
+                    torch._dynamo.graph_break()
+            with torch.compiler.guard_ctx("installation"):
+                comptime(install_delayed)
+                return x + len(values)
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=not graph_break)
+        x = torch.ones(2)
+        with torch._dynamo.config.patch(nested_graph_breaks=nested_graph_breaks):
+            self.assertEqual(compiled(x, ["first"]), x.sin() + 1)
+            frames = counter.frame_count
+            self.assertEqual(compiled(x, ["changed"]), x.sin() + 1)
+            if duplicate:
+                self.assertGreater(counter.frame_count, frames)
+            else:
+                self.assertEqual(counter.frame_count, frames)
+            frames = counter.frame_count
+            callbacks = sum(map(len, seen.values()))
+            self.assertEqual(compiled(x, ["changed"]), x.sin() + 1)
+            self.assertEqual(counter.frame_count, frames)
+            self.assertEqual(sum(map(len, seen.values())), callbacks)
+
+        expected = frozenset(
+            {"creation", "installation"} if duplicate else {"creation"}
+        )
+        for label in seen:
+            matching = [
+                entry
+                for entry in seen[label]
+                if entry.orig_guard.name == held[0].name
+                and entry.guard_type == "CONSTANT_MATCH"
+            ]
+            if label == "creation" or duplicate:
+                self.assertTrue(matching)
+                self.assertIn(expected, [entry.labels for entry in matching])
+                allowed = {expected}
+                if duplicate and graph_break and label == "creation":
+                    allowed.add(frozenset({"creation"}))
+                    self.assertIn(
+                        frozenset({"creation"}), [entry.labels for entry in matching]
+                    )
+                self.assertTrue(all(entry.labels in allowed for entry in matching))
+            else:
+                self.assertEqual(matching, [])
+        self.assertTrue(all(guard.creation_label == "creation" for guard in held))
+        self.assertIsNone(TracingContext(None).guards_context.current_guard_label)
 
     @parametrize("caching_precompile", [False, True])
     def test_aot_save_load_keeps_filtered_survivors(self, caching_precompile):
@@ -653,20 +892,31 @@ class GuardFilterTests(torch._dynamo.test_case.TestCase):
                 self.assertFalse(os.path.exists(cache))
         self.assertTrue(calls)
 
-    def test_registered_filter_runs_before_construction(self):
+    @parametrize("global_filter", [False, True])
+    def test_registered_filter_receives_built_metadata(self, global_filter):
         entries_seen = []
 
         @torch.compiler.register_guard_filter("drop")
         def drop(entries):
             entries_seen.extend(entries)
-            return [False] * len(entries)
+            return [
+                not (entry.name == "value" and entry.has_value and entry.value == 3)
+                for entry in entries
+            ]
 
         self.addCleanup(torch.compiler._guard_filter_registry.pop, "drop")
         counter = CompileCounter()
 
-        @torch.compile(backend=counter, fullgraph=True)
+        @torch.compile(
+            backend=counter,
+            fullgraph=True,
+            options={"guard_filter_fn": lambda entries: [True] * len(entries)}
+            if global_filter
+            else {},
+        )
         def fn(x, value):
-            return x + value
+            with torch.compiler.guard_ctx("drop"):
+                return x + value
 
         with torch.compiler.guard_ctx("drop"):
             self.assertEqual(fn(torch.ones(2), 3), torch.full((2,), 4.0))
@@ -674,8 +924,16 @@ class GuardFilterTests(torch._dynamo.test_case.TestCase):
         self.assertTrue(
             all(entry.labels == frozenset({"drop"}) for entry in entries_seen)
         )
-        self.assertTrue(all(entry.derived_guard_types == () for entry in entries_seen))
-        self.assertTrue(all(entry.code_parts == () for entry in entries_seen))
+        value_entry = next(entry for entry in entries_seen if entry.name == "value")
+        self.assertTrue(value_entry.has_value)
+        self.assertEqual(value_entry.value, 3)
+        self.assertEqual(
+            value_entry.orig_guard.originating_source,
+            LocalSource("value", is_input=True),
+        )
+        self.assertTrue(value_entry.orig_guard.source.is_local())
+        self.assertTrue(value_entry.derived_guard_types)
+        self.assertTrue(value_entry.code_parts)
         with (
             torch.compiler.guard_ctx("drop"),
             torch.compiler.set_stance("fail_on_recompile"),
