@@ -315,8 +315,9 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
             first.write(memory.to_view(), forged)
         with self.assertRaisesRegex(ValueError, "registered storage"):
             first.write(memory.to_view(), replace(remote, address=40))
-        with self.assertRaisesRegex(ValueError, "notifications"):
-            first.write(memory.to_view(), remote, notification=b"done")
+        for notification in (b"done", "malformed"):
+            with self.assertRaisesRegex(ValueError, "storage transfers cannot carry"):
+                first.write(memory.to_view(), remote, notification=notification)
         with patch.object(first, "_cuda_stream") as cuda_stream:
             first.write_stream(memory.to_view(), remote, stream=MagicMock())
             first.read_stream(memory.to_mutable_view(), remote, stream=MagicMock())
