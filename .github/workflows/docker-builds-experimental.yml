@@ -33,8 +33,10 @@ permissions:
   contents: read
 
 jobs:
+  # As in docker-builds: ciflow/docker runs come from the PR's workflow file, so
+  # they don't push; docker-publish builds and pushes their images from main
   docker-build:
-    if: github.repository_owner == 'pytorch'
+    if: github.repository_owner == 'pytorch' && !startsWith(github.ref, 'refs/tags/ciflow/')
     environment: ${{ (github.ref == 'refs/heads/main' || startsWith(github.event.ref, 'refs/tags/v')) && 'docker-build' || '' }}
     timeout-minutes: 240
     strategy:
@@ -61,7 +63,8 @@ jobs:
       - name: Login to ECR
         uses: pytorch/pytorch/.github/actions/ecr-login@main
         with:
-          aws-role-to-assume: arn:aws:iam::308535385114:role/arc
+          # Only the docker-build environment can push to pytorch/ci-image
+          aws-role-to-assume: arn:aws:iam::308535385114:role/ci-image-push
 
       - name: Login to GHCR
         if: github.event_name == 'push' && github.ref_type == 'branch'
