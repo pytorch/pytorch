@@ -267,20 +267,13 @@ class TestUtils(TestCase):
         )
 
     def test_check_full_state_rng_sync_rejects_unsupported_state(self):
-        # Generators whose get_state() does not return a CPU/CUDA tensor must
-        # fail with a clear error instead of an obscure collective failure.
+        # Generators whose get_state() does not return a tensor must fail with
+        # a clear error instead of an obscure collective failure.
         import torch.distributed.collective_utils as collective_utils
 
         group = mock.sentinel.group
         generator = mock.MagicMock()
-        generator.device.type = "privateuse1"
-        generator.get_state.return_value = mock.MagicMock(spec=torch.Tensor)
-        with mock.patch.object(
-            torch.Tensor, "device", new_callable=mock.PropertyMock
-        ) as device_prop:
-            device_prop.return_value = torch.device("privateuse1")
-            with self.assertRaisesRegex(NotImplementedError, "privateuse1"):
-                collective_utils._check_full_state_rng_sync(generator, group)
+        generator.device.type = "privateuseone"
         generator.get_state.return_value = "not-a-tensor"
         with self.assertRaisesRegex(NotImplementedError, "does not return a tensor"):
             collective_utils._check_full_state_rng_sync(generator, group)

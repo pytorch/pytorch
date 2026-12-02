@@ -304,7 +304,10 @@ def _state_digest(state: torch.Tensor) -> str:
     # torch.hash_tensor (an XOR of the state bytes), the digest is different
     # whenever the states differ, so it reliably detects RNG desync. Not viable
     # to print the whole state vector (size 5k for the CPU MT19937 generator).
-    return hashlib.sha256(state.detach().cpu().numpy().tobytes()).hexdigest()[:16]
+    # Only the digest is exchanged between ranks (see _check_full_state_rng_sync),
+    # so this path must not require numpy or any other optional dependency.
+    state = state.detach().cpu().contiguous().view(torch.uint8).flatten()
+    return hashlib.sha256(bytes(state.tolist())).hexdigest()[:16]
 
 
 def _check_full_state_rng_sync(
@@ -317,21 +320,17 @@ def _check_full_state_rng_sync(
             f"supported: got {type(state_tensor)} on device "
             f"{generator.device.type!r}"
         )
-    if state_tensor.device.type not in {"cpu", "cuda"}:
-        # The digest and the all-gather below only support CPU and CUDA state
-        # tensors; the gathered receive buffers are created via empty_like on
-        # the local state, so every rank must agree on device and dtype.
-        raise NotImplementedError(
-            f"Generator state on device {state_tensor.device.type!r} is not "
-            f"supported; expected a CPU or CUDA state tensor. Note that the "
-            f"default process group must be able to all-gather the state "
-            f"tensors (a CPU-capable backend such as gloo is required)."
-        )
-    all_state_tensors = [torch.empty_like(state_tensor) for _ in range(group.size())]
-    torch.distributed.all_gather(all_state_tensors, state_tensor, group=group)
+    # Each rank summarizes its state locally into a digest and only the
+    # 16-byte digests are all-gathered, so the state tensor's device does not
+    # constrain the check; whether the gather works is a property of the
+    # process group's backend, not of the state's device.
+    local_digest = _state_digest(state_tensor)
+    digest_tensor = torch.tensor(list(local_digest.encode("ascii")), dtype=torch.uint8)
+    all_digests = [torch.empty_like(digest_tensor) for _ in range(group.size())]
+    torch.distributed.all_gather(all_digests, digest_tensor, group=group)
     state_ranks = defaultdict(set)
-    for rank, gathered_state in enumerate(all_state_tensors):
-        state_ranks[_state_digest(gathered_state)].add(rank)
+    for rank, gathered_digest in enumerate(all_digests):
+        state_ranks[bytes(gathered_digest.tolist()).decode("ascii")].add(rank)
     return state_ranks, "Generator state digest"
 
 
@@ -345,10 +344,11 @@ def _check_rng_sync_internal(
     else:
         # Every other device (cpu and in-tree mps/mtia as well as
         # out-of-tree accelerators) falls back to comparing the full generator
-        # state tensors. This requires a generator whose get_state() returns a
-        # CPU or CUDA tensor (the documented contract of get_state()) and a
-        # process group that can all-gather those tensors; see the error paths
-        # in _check_full_state_rng_sync for backends that cannot meet them.
+        # state tensors. This requires a generator whose get_state() returns
+        # a CPU uint8 tensor, which is the documented contract and what every
+        # in-tree generator returns, and a process group whose backend can
+        # all-gather CPU tensors; see the error path in
+        # _check_full_state_rng_sync for backends that cannot meet them.
         return _check_full_state_rng_sync(generator, group)
 
 
