@@ -39,7 +39,6 @@ from torch._utils_internal import (
     TEST_MASTER_PORT as MASTER_PORT,
 )
 from torch.autograd import DeviceType
-from torch.cuda.amp import autocast, GradScaler
 from torch.distributed.algorithms.ddp_comm_hooks import (
     default_hooks as default,
     post_localSGD_hook as post_localSGD,
@@ -245,6 +244,12 @@ def _default_pg_is_nccl_legacy():
         pg._get_backend(torch.device("cuda")),
         dist.distributed_c10d.ProcessGroupNCCL,
     )
+
+
+def _profiler_uses_legacy_comm_meta():
+    # Legacy ProcessGroupNCCL and ProcessGroupXCCL record "allreduce", always record
+    # the wait and report PG description/global ranks; nccl2 does none of these.
+    return _default_pg_is_nccl_legacy() or dist.get_backend() == "xccl"
 
 
 def get_profiler_nccl_meta(prof):
@@ -721,7 +726,7 @@ class DistributedTest:
             """Torch profiler includes nccl metadata in an inserted operator called "record_param_comms"
             We test for basic fields in this profiler event that correspond to the nccl communication
             collectives"""
-            is_legacy = _default_pg_is_nccl_legacy()
+            is_legacy = _profiler_uses_legacy_comm_meta()
             per_coll_meta = defaultdict(list)
             for e in nccl_meta_events:
                 args = e.get("args", {})
@@ -1667,7 +1672,7 @@ class DistributedTest:
         @skip_if_no_gpu
         @skip_but_pass_in_sandcastle_if(
             not IS_ACCEL_BACKEND,
-            "NCCL or XCCL Batch Send Recv Only",
+            "NCCL or XCCL Send Recv Only",
         )
         @requires_nccl_version((2, 7, 0), "Need NCCL 2.7+ for send/recv")
         def _test_send_recv_nccl(self, profiler_ctx=None):
@@ -2176,7 +2181,7 @@ class DistributedTest:
 
         @skip_but_pass_in_sandcastle_if(
             BACKEND != "gloo" and not IS_ACCEL_BACKEND,
-            "Only Gloo, Nccl and XCCL backend supports allReduce",
+            "Only Gloo, NCCL and XCCL backends support allReduce",
         )
         @skip_if_no_gpu
         def test_broadcast_cuda(self):
@@ -2285,7 +2290,7 @@ class DistributedTest:
 
         @skip_but_pass_in_sandcastle_if(
             not IS_ACCEL_BACKEND,
-            "Only Nccl or XCCL supports reduce",
+            "Only NCCL and XCCL support accelerator reduce",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND in DistTestCases.skip_collective["reduce"],
@@ -2562,7 +2567,7 @@ class DistributedTest:
 
         @skip_but_pass_in_sandcastle_if(
             not IS_ACCEL_BACKEND,
-            "Only Nccl or XCCL supports reduce",
+            "Only NCCL and XCCL support accelerator reduce",
         )
         @skip_but_pass_in_sandcastle_if(
             BACKEND in DistTestCases.skip_collective["reduce"],
@@ -3411,7 +3416,7 @@ class DistributedTest:
             self._test_scatter_helper(group, group_id, rank)
 
         @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND, "Only Nccl and XCCL support gather"
+            not IS_ACCEL_BACKEND, "Only NCCL and XCCL support accelerator scatter"
         )
         @skip_if_no_gpu
         def test_scatter_cuda(self):
@@ -3431,7 +3436,7 @@ class DistributedTest:
             self._test_scatter_helper(group, group_id, rank, dtype=torch.cfloat)
 
         @skip_but_pass_in_sandcastle_if(
-            not IS_ACCEL_BACKEND, "Only Nccl and XCCL support gather"
+            not IS_ACCEL_BACKEND, "Only NCCL and XCCL support accelerator scatter"
         )
         @skip_if_no_gpu
         def test_scatter_cuda_complex(self):
@@ -4984,7 +4989,6 @@ class DistributedTest:
             torch.manual_seed(self.rank)
             torch.get_device_module().manual_seed(self.rank)
             torch.accelerator.set_device_index(self.rank)
-            device_type = torch.accelerator.current_accelerator()
 
             # Test a simple linear as well as a ResNet model.
             models_to_test = [
@@ -5669,9 +5673,6 @@ class DistributedTest:
 
             self.assertEqual(res[0], expected)
 
-        @skipIfXpu(
-            msg="test_DistributedDataParallel fails with static_graph=True: https://github.com/pytorch/pytorch/issues/112277"
-        )
         @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/77317")
         @skip_but_pass_in_sandcastle_if(
             BACKEND not in DistTestCases.backend_feature["ddp"],
@@ -5728,7 +5729,7 @@ class DistributedTest:
             optimizer = torch.optim.SGD(model.parameters(), lr=0.03)
 
             # Creates a GradScaler once at the beginning of training.
-            scaler = GradScaler()
+            scaler = torch.amp.GradScaler(device_type)
 
             ddp_model = nn.parallel.DistributedDataParallel(
                 model, device_ids=[self.rank], gradient_as_bucket_view=grad_is_view
@@ -5746,7 +5747,7 @@ class DistributedTest:
             for idx in range(20):
                 optimizer.zero_grad()
                 # Runs the forward pass with autocasting.
-                with autocast():
+                with torch.autocast(device_type):
                     output = ddp_model(input)
                     loss = loss_fn(output, target)
 
@@ -7300,7 +7301,7 @@ class DistributedTest:
             self.assertGreater(len(nccl_meta_events), 0)
 
             nccl_meta = self._sanity_check_profiler_nccl_meta(nccl_meta_events)
-            is_legacy = _default_pg_is_nccl_legacy()
+            is_legacy = _profiler_uses_legacy_comm_meta()
 
             # additionally check the specific collectives in this test case
             allreduce = nccl_meta["allreduce" if is_legacy else "all_reduce"]
@@ -9107,6 +9108,7 @@ class DistributedTest:
             # tests expected behavior when nonzero rank hangs.
             # This test requires DETAIL debug flag to match error regex on xccl
             if TEST_XPU:
+                self.addCleanup(dist.set_debug_level, dist.get_debug_level())
                 dist.set_debug_level(dist.DebugLevel.DETAIL)
             # Each nonzero rank r hangs on its own group [0, r]. In a group
             # shared by all hanging ranks, a rank whose wait timed out aborts its
