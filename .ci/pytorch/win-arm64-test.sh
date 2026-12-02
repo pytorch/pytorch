@@ -6,6 +6,11 @@ SCRIPT_PARENT_DIR=$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )
 source "$SCRIPT_PARENT_DIR/common.sh"
 
 run_tests() {
+    if [[ "$TEST_CONFIG" == "openreg" ]]; then
+        "$SCRIPT_PARENT_DIR"/win-arm64-test-helpers/test_openreg.bat
+        return
+    fi
+
     echo Running smoke_test.py...
     python ./.ci/pytorch/smoke_test/smoke_test.py --package torchonly
 
