@@ -8306,11 +8306,12 @@ def pow(a, b):
         return make_pointwise(scalar_power, force_output_cast=True)(a, b)
     if (
         isinstance(b, float)
-        and b not in (0.5, -0.5, -1.0)
+        and b not in (0.0, 1.0, 0.5, -0.5, -1.0)
         and is_float_dtype(a.get_dtype())
         and is_strict_cuda_triton(a.get_device())
     ):
-        # Eager rounds other exponents to scalar_t, then specializes 2, 3 and -2.
+        # Eager fills for 0 and copies for 1; it rounds other exponents to scalar_t,
+        # then specializes 2, 3 and -2.
         b = torch.tensor(b, dtype=a.get_dtype()).item()
         return pow(a, int(b)) if b in (2.0, 3.0, -2.0) else pow_native(a, b)
     if isinstance(b, float) and b.is_integer():
