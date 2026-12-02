@@ -1,5 +1,7 @@
 import itertools
 import logging
+import threading
+import weakref
 from typing import TYPE_CHECKING
 
 import torch
@@ -7,6 +9,7 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch._logging import warning_once
 from torch.distributed.device_mesh import _get_device_handle
+from torch.distributed.distributed_c10d import _resolve_process_group, GroupName
 from torch.distributed.tensor import DeviceMesh, DTensor, init_device_mesh
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
@@ -30,6 +33,50 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger("torch.distributed.fsdp.fully_shard")
+
+# Reuse post-forward DeviceMeshes per default PG and (device_type, shape, ranks)
+# so repeated fully_shard(..., reshard_after_forward=<int>) calls across layers
+# share one set of subgroup communicators instead of leaking new ones per call.
+_post_forward_mesh_cache: weakref.WeakKeyDictionary[
+    dist.ProcessGroup,
+    dict[tuple[str, tuple[int, ...], tuple[int, ...]], DeviceMesh],
+] = weakref.WeakKeyDictionary()
+_post_forward_mesh_cache_lock = threading.Lock()
+
+
+def _is_mesh_live(mesh: DeviceMesh) -> bool:
+    for group_name in mesh._dim_group_names:
+        if group_name is None:
+            continue
+        try:
+            _resolve_process_group(GroupName(group_name))
+        except RuntimeError:
+            return False
+    return True
+
+
+def _get_or_create_post_forward_mesh(
+    device_type: str, post_forward_mesh_tensor: torch.Tensor
+) -> DeviceMesh:
+    if not dist.distributed_c10d.is_initialized():
+        return DeviceMesh(device_type, post_forward_mesh_tensor)
+    default_pg = dist.distributed_c10d._get_default_group()
+    key = (
+        device_type,
+        tuple(post_forward_mesh_tensor.shape),
+        tuple(post_forward_mesh_tensor.reshape(-1).tolist()),
+    )
+    with _post_forward_mesh_cache_lock:
+        pg_cache = _post_forward_mesh_cache.get(default_pg)
+        cached_mesh = pg_cache.get(key) if pg_cache is not None else None
+    if cached_mesh is not None and _is_mesh_live(cached_mesh):
+        return cached_mesh
+    # Create outside the lock so multi-threaded tests do not deadlock on collectives.
+    post_forward_mesh = DeviceMesh(device_type, post_forward_mesh_tensor)
+    with _post_forward_mesh_cache_lock:
+        pg_cache = _post_forward_mesh_cache.setdefault(default_pg, {})
+        pg_cache[key] = post_forward_mesh
+    return post_forward_mesh
 
 
 def _validate_module(module: nn.Module, func_name: str) -> None:
@@ -186,7 +233,7 @@ def _get_post_forward_mesh_info(
     elif reshard_after_forward is not False:  # int case
         # For HSDP, we can flatten the two replicate dims into the 0th dim
         post_forward_mesh_tensor = mesh_info.mesh.mesh.view(-1, reshard_after_forward)
-        post_forward_mesh = DeviceMesh(
+        post_forward_mesh = _get_or_create_post_forward_mesh(
             mesh_info.mesh.device_type, post_forward_mesh_tensor
         )
         post_forward_mesh_info = HSDPMeshInfo(
