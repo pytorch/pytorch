@@ -520,182 +520,13 @@ class TestFullyShardCastAfterInit(FSDPTestMultiThread):
         self.assertEqual(model.weight.grad.dtype, torch.float32)
 
 
-class TestFullyShard1DTrainingCore(FSDPTest):
+class _FullyShard1DTrainingCoreBase:
     @property
     def world_size(self) -> int:
         min_world_size = 8
         if device_type.type == "cpu":
             return min_world_size
         return min(min_world_size, torch.get_device_module(device_type).device_count())
-
-    @skip_if_lt_x_gpu(2, allow_cpu=True)
-    def test_train_parity_single_group_shard_dim0(self):
-        """
-        Tests train parity with DDP for a single FSDP group when sharding
-        parameters on dim-0.
-        """
-        self.run_subtests(
-            {
-                "lin_shapes": [
-                    [(16, 15), (15, 8)],
-                    [(7, 15), (15, 3)],
-                    [(16, 17), (17, 8)],
-                ],
-                "use_shard_placement_fn": [False],
-                "reduce_scatter_input_fn": [
-                    None,
-                    reduce_scatter_input_fn_with_native_copy,
-                ],
-            },
-            self._test_train_parity_single_group,
-        )
-
-    @skip_if_lt_x_gpu(2, allow_cpu=True)
-    def test_train_parity_single_group_shard_largest_dim(self):
-        """
-        Tests train parity with DDP for a single FSDP group when sharding
-        parameters on their largest dim.
-        """
-        self.run_subtests(
-            {
-                # The (8, 17) and (1, 17) weights shard dim 1 unevenly, leaving
-                # empty ranks at 8 ranks; the latter has outer size 1
-                "lin_shapes": [
-                    [(32, 16), (16, 8)],
-                    [(16, 17), (17, 8)],
-                    [(16, 17), (17, 1)],
-                ],
-                "use_shard_placement_fn": [True],
-                # False tests Shard(1)-only weights; True adds Shard(0) biases.
-                "bias": [False, True],
-            },
-            self._test_train_parity_single_group,
-        )
-        # The native reduce-scatter copy-in needs even nonzero-dim sharding
-        self.run_subtests(
-            {
-                "lin_shapes": [[(32, 16), (16, 8)]],
-                "use_shard_placement_fn": [True],
-                "bias": [False, True],
-                "reduce_scatter_input_fn": [reduce_scatter_input_fn_with_native_copy],
-            },
-            self._test_train_parity_single_group,
-        )
-
-    def _test_train_parity_single_group(
-        self,
-        lin_shapes: list[tuple[int, int]],
-        use_shard_placement_fn: bool,
-        bias: bool = True,
-        reduce_scatter_input_fn: Callable | None = None,
-    ):
-        torch.manual_seed(42)
-        model = nn.Sequential(
-            nn.Linear(*lin_shapes[0], bias=bias),
-            nn.ReLU(),
-            nn.Linear(*lin_shapes[1], bias=bias),
-        )
-        ref_model = copy.deepcopy(model).to(device_type)
-        replicate(ref_model, device_ids=_get_device_ids(self.rank))
-        ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
-
-        def _shard_placement_fn(param: nn.Parameter) -> Shard | None:
-            return Shard(param.shape.index(max(param.shape)))
-
-        shard_placement_fn = _shard_placement_fn if use_shard_placement_fn else None
-        fully_shard(model, shard_placement_fn=shard_placement_fn)
-        model.set_reduce_scatter_input_fn(reduce_scatter_input_fn)
-        optim = torch.optim.Adam(model.parameters(), lr=1e-2)
-        torch.manual_seed(42 + self.rank + 1)
-        inp = (torch.randn((4, lin_shapes[0][0]), device=device_type.type),)
-        for iter_idx in range(10):
-            outputs: list[torch.Tensor] = []
-            for _model, _optim in ((ref_model, ref_optim), (model, optim)):
-                _optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
-                outputs.append(_model(*inp))
-                outputs[-1].sum().backward()
-                _optim.step()
-            self.assertEqual(outputs[0], outputs[1])
-            check_sharded_parity(self, ref_model, model)
-
-    @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(
-        not hasattr(torch.get_device_module(device_type), "_sleep"),
-        "Sleep is not supported on this device",
-    )
-    @compiled_fsdp_test(compile_compute_on_module=Transformer)
-    def test_train_parity_multi_group(self):
-        """
-        Tests train parity against DDP when using multiple parameter groups for
-        communication (for communication and computation overlap plus memory
-        reduction).
-        """
-        self.run_subtests(
-            {
-                "reshard_after_forward": [True, False, 2],
-                "test_device_type": [device_type.type],
-                "offload_policy": [OffloadPolicy()],
-                "delay_after_forward": [False, True],
-                "delay_before_all_gather": [False, True],
-                "delay_before_reduce_scatter": [False, True],
-                "delay_before_optim": [False, True],
-                "unshard_async_op": [False],
-            },
-            self._test_train_parity_multi_group,
-        )
-
-    @skipIfTorchInductor(msg="https://github.com/pytorch/pytorch/issues/148901")
-    @skip_if_lt_x_gpu(2, allow_cpu=True)
-    @unittest.skipIf(
-        not hasattr(torch.get_device_module(device_type), "_sleep"),
-        "Sleep is not supported on this device",
-    )
-    def test_train_parity_multi_group_cpu_offload_eager(self):
-        """
-        Tests train parity against DDP when using multiple parameter groups for
-        communication and CPU offloading.
-        """
-        self.run_subtests(
-            {
-                "reshard_after_forward": [True],  # save CI time
-                "offload_policy": [
-                    CPUOffloadPolicy(pin_memory=True),
-                    CPUOffloadPolicy(pin_memory=False),
-                ],
-                "test_device_type": [device_type.type],
-                "delay_after_forward": [False, True],
-                "delay_before_all_gather": [False, True],
-                "delay_before_reduce_scatter": [False, True],
-                "delay_before_optim": [False, True],
-                "unshard_async_op": [False],
-            },
-            self._test_train_parity_multi_group,
-        )
-
-    @skip_if_lt_x_gpu(2, allow_cpu=True)
-    @unittest.skipIf(
-        not hasattr(torch.get_device_module(device_type), "_sleep"),
-        "Sleep is not supported on this device",
-    )
-    @compiled_fsdp_test(compile_compute_on_module=Transformer)
-    def test_train_parity_multi_group_unshard_async_op(self):
-        """
-        Tests train parity against DDP when using multiple parameter groups for
-        communication and setting ``unshard_async_op=True``.
-        """
-        self.run_subtests(
-            {
-                "reshard_after_forward": [True],
-                "test_device_type": [device_type.type],
-                "offload_policy": [OffloadPolicy()],
-                "delay_after_forward": [False, True],
-                "delay_before_all_gather": [False, True],
-                "delay_before_reduce_scatter": [False, True],
-                "delay_before_optim": [False, True],
-                "unshard_async_op": [True],
-            },
-            self._test_train_parity_multi_group,
-        )
 
     @with_tf32_off
     def _test_train_parity_multi_group(
@@ -809,6 +640,181 @@ class TestFullyShard1DTrainingCore(FSDPTest):
                         )
                     _optim.step()
                 self.assertEqual(losses[0], losses[1])
+
+
+class TestFullyShard1DTrainingCoreReshardToInt(_FullyShard1DTrainingCoreBase, FSDPTest):
+    # reshard_after_forward=2 builds new post-forward meshes per fully_shard call
+    # across all subtests and compile modes, so keep this test in fresh processes.
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(
+        not hasattr(torch.get_device_module(device_type), "_sleep"),
+        "Sleep is not supported on this device",
+    )
+    @compiled_fsdp_test(compile_compute_on_module=Transformer)
+    def test_train_parity_multi_group(self):
+        """
+        Tests train parity against DDP when using multiple parameter groups for
+        communication (for communication and computation overlap plus memory
+        reduction).
+        """
+        self.run_subtests(
+            {
+                "reshard_after_forward": [True, False, 2],
+                "test_device_type": [device_type.type],
+                "offload_policy": [OffloadPolicy()],
+                "delay_after_forward": [False, True],
+                "delay_before_all_gather": [False, True],
+                "delay_before_reduce_scatter": [False, True],
+                "delay_before_optim": [False, True],
+                "unshard_async_op": [False],
+            },
+            self._test_train_parity_multi_group,
+        )
+
+
+class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContinuous):
+    @skip_if_lt_x_gpu(2, allow_cpu=True)
+    def test_train_parity_single_group_shard_dim0(self):
+        """
+        Tests train parity with DDP for a single FSDP group when sharding
+        parameters on dim-0.
+        """
+        self.run_subtests(
+            {
+                "lin_shapes": [
+                    [(16, 15), (15, 8)],
+                    [(7, 15), (15, 3)],
+                    [(16, 17), (17, 8)],
+                ],
+                "use_shard_placement_fn": [False],
+                "reduce_scatter_input_fn": [
+                    None,
+                    reduce_scatter_input_fn_with_native_copy,
+                ],
+            },
+            self._test_train_parity_single_group,
+        )
+
+    @skip_if_lt_x_gpu(2, allow_cpu=True)
+    def test_train_parity_single_group_shard_largest_dim(self):
+        """
+        Tests train parity with DDP for a single FSDP group when sharding
+        parameters on their largest dim.
+        """
+        self.run_subtests(
+            {
+                # The (8, 17) and (1, 17) weights shard dim 1 unevenly, leaving
+                # empty ranks at 8 ranks; the latter has outer size 1
+                "lin_shapes": [
+                    [(32, 16), (16, 8)],
+                    [(16, 17), (17, 8)],
+                    [(16, 17), (17, 1)],
+                ],
+                "use_shard_placement_fn": [True],
+                # False tests Shard(1)-only weights; True adds Shard(0) biases.
+                "bias": [False, True],
+            },
+            self._test_train_parity_single_group,
+        )
+        # The native reduce-scatter copy-in needs even nonzero-dim sharding
+        self.run_subtests(
+            {
+                "lin_shapes": [[(32, 16), (16, 8)]],
+                "use_shard_placement_fn": [True],
+                "bias": [False, True],
+                "reduce_scatter_input_fn": [reduce_scatter_input_fn_with_native_copy],
+            },
+            self._test_train_parity_single_group,
+        )
+
+    def _test_train_parity_single_group(
+        self,
+        lin_shapes: list[tuple[int, int]],
+        use_shard_placement_fn: bool,
+        bias: bool = True,
+        reduce_scatter_input_fn: Callable | None = None,
+    ):
+        torch.manual_seed(42)
+        model = nn.Sequential(
+            nn.Linear(*lin_shapes[0], bias=bias),
+            nn.ReLU(),
+            nn.Linear(*lin_shapes[1], bias=bias),
+        )
+        ref_model = copy.deepcopy(model).to(device_type)
+        replicate(ref_model, device_ids=_get_device_ids(self.rank))
+        ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
+
+        def _shard_placement_fn(param: nn.Parameter) -> Shard | None:
+            return Shard(param.shape.index(max(param.shape)))
+
+        shard_placement_fn = _shard_placement_fn if use_shard_placement_fn else None
+        fully_shard(model, shard_placement_fn=shard_placement_fn)
+        model.set_reduce_scatter_input_fn(reduce_scatter_input_fn)
+        optim = torch.optim.Adam(model.parameters(), lr=1e-2)
+        torch.manual_seed(42 + self.rank + 1)
+        inp = (torch.randn((4, lin_shapes[0][0]), device=device_type.type),)
+        for iter_idx in range(10):
+            outputs: list[torch.Tensor] = []
+            for _model, _optim in ((ref_model, ref_optim), (model, optim)):
+                _optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
+                outputs.append(_model(*inp))
+                outputs[-1].sum().backward()
+                _optim.step()
+            self.assertEqual(outputs[0], outputs[1])
+            check_sharded_parity(self, ref_model, model)
+
+    @skipIfTorchInductor(msg="https://github.com/pytorch/pytorch/issues/148901")
+    @skip_if_lt_x_gpu(2, allow_cpu=True)
+    @unittest.skipIf(
+        not hasattr(torch.get_device_module(device_type), "_sleep"),
+        "Sleep is not supported on this device",
+    )
+    def test_train_parity_multi_group_cpu_offload_eager(self):
+        """
+        Tests train parity against DDP when using multiple parameter groups for
+        communication and CPU offloading.
+        """
+        self.run_subtests(
+            {
+                "reshard_after_forward": [True],  # save CI time
+                "offload_policy": [
+                    CPUOffloadPolicy(pin_memory=True),
+                    CPUOffloadPolicy(pin_memory=False),
+                ],
+                "test_device_type": [device_type.type],
+                "delay_after_forward": [False, True],
+                "delay_before_all_gather": [False, True],
+                "delay_before_reduce_scatter": [False, True],
+                "delay_before_optim": [False, True],
+                "unshard_async_op": [False],
+            },
+            self._test_train_parity_multi_group,
+        )
+
+    @skip_if_lt_x_gpu(2, allow_cpu=True)
+    @unittest.skipIf(
+        not hasattr(torch.get_device_module(device_type), "_sleep"),
+        "Sleep is not supported on this device",
+    )
+    @compiled_fsdp_test(compile_compute_on_module=Transformer)
+    def test_train_parity_multi_group_unshard_async_op(self):
+        """
+        Tests train parity against DDP when using multiple parameter groups for
+        communication and setting ``unshard_async_op=True``.
+        """
+        self.run_subtests(
+            {
+                "reshard_after_forward": [True],
+                "test_device_type": [device_type.type],
+                "offload_policy": [OffloadPolicy()],
+                "delay_after_forward": [False, True],
+                "delay_before_all_gather": [False, True],
+                "delay_before_reduce_scatter": [False, True],
+                "delay_before_optim": [False, True],
+                "unshard_async_op": [True],
+            },
+            self._test_train_parity_multi_group,
+        )
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     @unittest.skipIf(
@@ -994,7 +1000,7 @@ class TestFullyShard1DTrainingCore(FSDPTest):
             self.assertEqual(ref_loss, loss)
 
 
-class TestFullyShard1DTrainingCompose(FSDPTest):
+class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
     @property
     def world_size(self) -> int:
         # Since these tests run with a larger transformer model, they may see
