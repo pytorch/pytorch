@@ -3153,7 +3153,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         check_sharded_parity(self, ref_model, model)
 
 
-class TestFullyShardNDTraining(FSDPTestContinuous):
+class TestFullyShardNDTraining(FSDPTest):
     @property
     def world_size(self) -> int:
         min_world_size = 8
@@ -3461,13 +3461,25 @@ class TestFullyShardNDTraining(FSDPTestContinuous):
             optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
             self.assertEqual(ref_loss, loss)
 
-    @skip_if_lt_x_gpu(8, allow_cpu=True)
-    def test_3d_mlp_with_nd_mesh(self):
-        global_mesh = init_device_mesh(
+
+class TestFullyShardHSDP3DTraining(FSDPTest):
+    @property
+    def world_size(self) -> int:
+        min_world_size = 8
+        if device_type.type == "cpu":
+            return min_world_size
+        return min(min_world_size, torch.get_device_module(device_type).device_count())
+
+    def init_global_mesh(self) -> DeviceMesh:
+        return init_device_mesh(
             device_type.type,
             (2, 2, 2),
             mesh_dim_names=("dp_replicate", "dp_shard", "tp"),
         )
+
+    @skip_if_lt_x_gpu(8, allow_cpu=True)
+    def test_3d_mlp_with_nd_mesh(self):
+        global_mesh = self.init_global_mesh()
         self.run_subtests(
             {
                 "reshard_after_forward": [False, True],
