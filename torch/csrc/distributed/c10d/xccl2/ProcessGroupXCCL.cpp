@@ -134,9 +134,12 @@ std::optional<std::string_view> avgRoundingMode(const at::Tensor& tensor) {
 
 // Allocate a [tensors.size(), numel] staging buffer, optionally filled with the
 // contents of `tensors`. Only numel has to match: the collective path is chosen
-// on numel so all ranks agree, and shapes are local to each rank. torchcomms
-// drove the copies through XpuApi::memcpyAsync; XpuApi is a driver-mock layer
-// that was not ported, so the stream-ordered ATen copy is used instead.
+// on numel so all ranks agree, and shapes are local to each rank. Copies go
+// through a raw-order 1-D view because the collective moves raw memory; this
+// is valid for any tensor passing ensureTensorContiguous (dense and
+// non-overlapping, e.g. channels_last). torchcomms drove the copies through
+// XpuApi::memcpyAsync; XpuApi is a driver-mock layer that was not ported, so
+// the stream-ordered ATen copy is used instead.
 at::Tensor createFlattenedTensor(
     const std::vector<at::Tensor>& tensors,
     c10::xpu::XPUStream stream,
@@ -156,7 +159,8 @@ at::Tensor createFlattenedTensor(
 
   if (copy_data) {
     for (int64_t i = 0; i < n; ++i) {
-      flattened_tensor[i].copy_(tensors[i].view(-1), /*non_blocking=*/true);
+      flattened_tensor[i].copy_(
+          tensors[i].as_strided({numel}, {1}), /*non_blocking=*/true);
     }
   }
 
@@ -180,9 +184,10 @@ void copyFlattenedTensorToTensors(
 
   c10::StreamGuard guard(stream);
   for (size_t i = 0; i < tensors.size(); ++i) {
-    tensors[i].copy_(
-        flattened_tensor[static_cast<int64_t>(i)].view_as(tensors[i]),
-        /*non_blocking=*/true);
+    tensors[i]
+        .as_strided({numel}, {1})
+        .copy_(
+            flattened_tensor[static_cast<int64_t>(i)], /*non_blocking=*/true);
   }
 }
 
@@ -1191,10 +1196,6 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::reduce_scatter(
             xccl_comm_,
             stream);
         if (result != onecclSuccess) [[unlikely]] {
-          XCCL_CHECK_IGNORE(
-              xccl_api_,
-              xccl_api_->groupEnd(),
-              "XCCL groupEnd failed during error cleanup after reduce failure in reduce_scatter");
           throw XCCLException(
               *xccl_api_, "XCCL reduce failed in reduce_scatter", result);
         }
@@ -1203,7 +1204,7 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::reduce_scatter(
       XCCL_CHECK_IGNORE(
           xccl_api_,
           xccl_api_->groupEnd(),
-          "XCCL groupEnd failed in uneven case of reduce_scatter");
+          "XCCL groupEnd failed during error cleanup after reduce failure in reduce_scatter");
       throw;
     }
 
@@ -1466,10 +1467,6 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_to_all_v_single(
           xccl_comm_,
           stream);
       if (result_snd != onecclSuccess) [[unlikely]] {
-        XCCL_CHECK_IGNORE(
-            xccl_api_,
-            xccl_api_->groupEnd(),
-            "XCCL groupEnd failed during error cleanup after send failure in all_to_all_v_single");
         throw XCCLException(
             *xccl_api_, "XCCL send failed in all_to_all_v_single", result_snd);
       }
@@ -1482,10 +1479,6 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_to_all_v_single(
           xccl_comm_,
           stream);
       if (result_rcv != onecclSuccess) [[unlikely]] {
-        XCCL_CHECK_IGNORE(
-            xccl_api_,
-            xccl_api_->groupEnd(),
-            "XCCL groupEnd failed during error cleanup after recv failure in all_to_all_v_single");
         throw XCCLException(
             *xccl_api_, "XCCL recv failed in all_to_all_v_single", result_rcv);
       }
@@ -1563,10 +1556,6 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_to_all(
           xccl_comm_,
           stream);
       if (result_snd != onecclSuccess) [[unlikely]] {
-        XCCL_CHECK_IGNORE(
-            xccl_api_,
-            xccl_api_->groupEnd(),
-            "XCCL groupEnd failed during error cleanup after send failure in all_to_all");
         throw XCCLException(
             *xccl_api_, "XCCL send failed in all_to_all", result_snd);
       }
@@ -1579,10 +1568,6 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_to_all(
           xccl_comm_,
           stream);
       if (result_rcv != onecclSuccess) [[unlikely]] {
-        XCCL_CHECK_IGNORE(
-            xccl_api_,
-            xccl_api_->groupEnd(),
-            "XCCL groupEnd failed during error cleanup after recv failure in all_to_all");
         throw XCCLException(
             *xccl_api_, "XCCL recv failed in all_to_all", result_rcv);
       }
@@ -1699,10 +1684,6 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::scatterImpl(
               xccl_comm_,
               stream);
           if (result != onecclSuccess) [[unlikely]] {
-            XCCL_CHECK_IGNORE(
-                xccl_api_,
-                xccl_api_->groupEnd(),
-                "XCCL groupEnd failed during error cleanup after send failure in scatter");
             throw XCCLException(
                 *xccl_api_, "XCCL send failed in scatter", result);
           }
@@ -1723,10 +1704,6 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::scatterImpl(
           xccl_comm_,
           stream);
       if (result != onecclSuccess) [[unlikely]] {
-        XCCL_CHECK_IGNORE(
-            xccl_api_,
-            xccl_api_->groupEnd(),
-            "XCCL groupEnd failed during error cleanup after recv failure in scatter");
         throw XCCLException(*xccl_api_, "XCCL recv failed in scatter", result);
       }
     }
@@ -1814,10 +1791,6 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::gatherImpl(
               xccl_comm_,
               stream);
           if (result != onecclSuccess) [[unlikely]] {
-            XCCL_CHECK_IGNORE(
-                xccl_api_,
-                xccl_api_->groupEnd(),
-                "XCCL groupEnd failed during error cleanup after recv failure in gather");
             throw XCCLException(
                 *xccl_api_, "XCCL recv failed in gather", result);
           }
@@ -1838,10 +1811,6 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::gatherImpl(
           xccl_comm_,
           stream);
       if (result != onecclSuccess) [[unlikely]] {
-        XCCL_CHECK_IGNORE(
-            xccl_api_,
-            xccl_api_->groupEnd(),
-            "XCCL groupEnd failed during error cleanup after send failure in gather");
         throw XCCLException(*xccl_api_, "XCCL send failed in gather", result);
       }
     }
