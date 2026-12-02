@@ -484,7 +484,9 @@ def register_package(
     """
     queue_elem = (priority, tagger, deserializer)
     _package_registry.append(queue_elem)
-    _package_registry.sort()
+    # the registry is consumed in list order by priority; the tie-break is
+    # registration order, and the callables themselves are not comparable
+    _package_registry.sort(key=lambda entry: entry[0])
 
 
 def check_module_version_greater_or_equal(
