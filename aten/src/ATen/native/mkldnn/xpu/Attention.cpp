@@ -190,28 +190,14 @@ bool can_use_mem_efficient_attention(
     }
   }
   if (has_for_nested_inputs(params)) {
-    // The XPU nested mem-efficient fallback broadcasts the operands and runs
-    // the math kernel per constituent, forward-only. Reject causal and
-    // dropout inputs like the nested flash branch does; with the default
-    // context they stay on math, and with math disabled they raise instead
-    // of running the fallback.
-    if (params.is_causal) {
-      if (debug) {
-        TORCH_WARN(
-            "Mem efficient attention XPU nested fallback does not support the is_causal flag.");
-      }
-      return false;
-    }
-    if (params.dropout != 0.0) {
-      if (debug) {
-        TORCH_WARN(
-            "Mem efficient attention XPU nested fallback does not support dropout.");
-      }
-      return false;
-    }
+    // The nested mem-efficient fallback broadcasts the operands and runs the
+    // math kernel once per constituent, forward-only. It is not hardware-gated;
+    // the BMG-only fused tests are the only coverage.
     constexpr auto nested_constraints =
         std::to_array<bool (*)(sdp::sdp_params const&, bool)>(
-            {sdp::check_requires_grad_and_nested,
+            {sdp::check_nested_causal,
+             sdp::check_for_dropout,
+             sdp::check_requires_grad_and_nested,
              sdp::check_batch_size_nested,
              sdp::check_for_seq_len_0_nested_tensor});
     for (auto& constraint : nested_constraints) {
@@ -253,9 +239,8 @@ std::array<sdp::SDPBackend, sdp::num_backends> priority_order(
 }
 
 sdp::SDPBackend select_sdp_backend_xpu(sdp::sdp_params const& kernel_params) {
-  // This function defines the priority order of the different sdp backends
-  // 1. Flash Attention
-  // 2. Math fallback
+  // This function defines the priority order of the different sdp backends:
+  // overrideable, flash, math, efficient, cudnn.
   auto& ctx = at::globalContext();
   // use overridable linked to onednn as overridable implementation
   if (!ctx.userEnabledMathSDP() && !ctx.userEnabledOverrideableSDP() &&

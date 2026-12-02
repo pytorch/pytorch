@@ -18,68 +18,74 @@ inline bool is_flash_attention_available(sdp_params const& params, bool debug) {
   return true;
 }
 
-bool check_flash_attention_hardware_support(
-    sdp_params const& params,
+namespace {
+
+template <size_t N>
+bool check_attention_hardware_support(
+    const std::array<sycl::ext::oneapi::experimental::architecture, N>&
+        supported_architectures,
+    const char* warning,
     bool debug) {
   if (!at::xpu::is_available()) {
     if (debug) {
-      TORCH_WARN("FlashAttentionXPU: XPU device is not available.");
+      TORCH_WARN(warning);
     }
     return false;
   }
 
+  auto* device_prop = at::xpu::getCurrentDeviceProperties();
+  auto device_architecture = device_prop->architecture;
+  if (std::find(
+          supported_architectures.begin(),
+          supported_architectures.end(),
+          device_architecture) == supported_architectures.end()) {
+    if (debug) {
+      TORCH_WARN(warning);
+    }
+    return false;
+  }
+  return true;
+}
+
+} // namespace
+
+bool check_flash_attention_hardware_support(
+    sdp_params const& params,
+    bool debug) {
   constexpr auto supported_architectures =
       std::to_array<sycl::ext::oneapi::experimental::architecture>({
           sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc,
           sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc_vg,
           sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g21,
           sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g31});
-  auto* device_prop = at::xpu::getCurrentDeviceProperties();
-  auto device_architecture = device_prop->architecture;
-
-  if (std::find(
-          supported_architectures.begin(),
-          supported_architectures.end(),
-          device_architecture) == supported_architectures.end()) {
-    if (debug) {
-      TORCH_WARN(
-          "XPU device architecture does not support flash attention. Supported architectures are: intel_gpu_pvc, intel_gpu_pvc_vg, intel_gpu_bmg_g21, intel_gpu_bmg_g31.");
-    }
-    return false;
-  }
-
-  return true;
+  return check_attention_hardware_support(
+      supported_architectures,
+      "XPU device architecture does not support flash attention.",
+      debug);
 }
 
-inline bool check_nested_attention_hardware_support(
+bool check_nested_attention_hardware_support(
     sdp_params const& params,
     bool debug) {
-  if (!at::xpu::is_available()) {
-    if (debug) {
-      TORCH_WARN("XPU nested attention fallback: XPU device is not available.");
-    }
-    return false;
-  }
-
   constexpr auto supported_architectures =
       std::to_array<sycl::ext::oneapi::experimental::architecture>({
           sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g21,
           sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g31});
-  auto* device_prop = at::xpu::getCurrentDeviceProperties();
-  auto device_architecture = device_prop->architecture;
+  return check_attention_hardware_support(
+      supported_architectures,
+      "XPU nested attention fallback requires a BMG G21/G31 device.",
+      debug);
+}
 
-  if (std::find(
-          supported_architectures.begin(),
-          supported_architectures.end(),
-          device_architecture) == supported_architectures.end()) {
-    if (debug) {
-      TORCH_WARN(
-          "XPU nested attention fallback requires a BMG (Xe2) device.");
-    }
-    return false;
+bool check_nested_causal(sdp_params const& params, bool debug) {
+  if (!params.is_causal) {
+    return true;
   }
-
-  return true;
+  if (debug) {
+    TORCH_WARN(
+        "XPU nested attention fallback does not support the is_causal flag.");
+  }
+  return false;
 }
 
 inline bool check_flash_attention_datatype(
@@ -229,31 +235,23 @@ bool can_use_flash_attention(sdp_params const& params, bool debug) {
   // nested registrations existed. CUDA routes jagged inputs to its varlen
   // flash kernel; the XPU nested fallback has no varlen support.
   if (!has_only_dense_inputs(params) && !has_for_nested_inputs(params)) {
+    if (debug) {
+      TORCH_WARN("XPU flash attention requires dense or strided nested inputs.");
+    }
     return false;
   }
 
   if (has_for_nested_inputs(params)) {
     // The XPU nested flash fallback materializes the operands and runs the
-    // dense kernel per constituent, forward-only: it supports neither
-    // dropout, grad-requiring nested inputs, nor causal masking over ragged
-    // sequence lengths.
-    if (params.is_causal) {
-      if (debug) {
-        TORCH_WARN(
-            "Flash attention XPU nested fallback does not support the is_causal flag.");
-      }
-      return false;
-    }
-    if (params.dropout != 0.0) {
-      if (debug) {
-        TORCH_WARN(
-            "Flash attention XPU nested fallback does not support dropout.");
-      }
+    // dense kernel once per constituent, forward-only. It is validated on BMG
+    // only, so PVC and other architectures stay on math for now.
+    if (!check_nested_attention_hardware_support(params, debug)) {
       return false;
     }
     constexpr auto nested_constraints =
         std::to_array<bool (*)(sdp_params const&, bool)>({
-            check_nested_attention_hardware_support,
+            check_nested_causal,
+            check_for_dropout,
             check_requires_grad_and_nested,
             check_batch_size_nested,
             check_for_seq_len_0_nested_tensor});
