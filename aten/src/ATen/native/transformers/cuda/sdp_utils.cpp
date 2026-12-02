@@ -701,7 +701,6 @@ bool check_cudnn_dropout(sdp_params const& params, bool debug) {
 
 bool check_flash_attention_grid_size(sdp_params const& params, bool debug) {
   // Flash forward and backward auxiliary kernels put batch/heads in grid.y/z.
-  // CUDA caps these at 65535; HIP reports its own limits.
   const auto* dprops = at::cuda::getCurrentDeviceProperties();
   const int64_t max_grid_size = std::min(dprops->maxGridSize[1], dprops->maxGridSize[2]);
   const auto batch_size = params.query.sym_size(0);

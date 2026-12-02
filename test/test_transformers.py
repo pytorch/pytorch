@@ -2406,12 +2406,11 @@ class TestSDPAFailureModes(NNTestCase):
         torch.backends.cuda.preferred_rocm_fa_library("ck")
         if torch.backends.cuda.preferred_rocm_fa_library() != torch._C._ROCmFABackend.Ck:
             self.skipTest("CK SDPA backend not available")
-        # HIP may report a grid.z limit of 65536 rather than CUDA's 65535.
-        query = torch.rand([2**16 + 1, 2, 2, 8], device=device, dtype=torch.float16)
-        key = torch.rand([2**16 + 1, 2, 2, 8], device=device, dtype=torch.float16)
-        value = torch.rand([2**16 + 1, 2, 2, 8], device=device, dtype=torch.float16)
+        query = torch.rand([2**16, 2, 2, 8], device=device, dtype=torch.float16)
+        key = torch.rand([2**16, 2, 2, 8], device=device, dtype=torch.float16)
+        value = torch.rand([2**16, 2, 2, 8], device=device, dtype=torch.float16)
         error_str = (r"Efficient attention cannot produce valid seed and offset outputs when "
-                     r"the batch size exceeds \(6553[56]\)\.")
+                     r"the batch size exceeds \(65535\)\.")
         with self.assertRaisesRegex(RuntimeError, error_str):
             torch._scaled_dot_product_efficient_attention(query, key, value,
                                                           attn_bias=None, compute_log_sumexp=True,
@@ -2426,9 +2425,6 @@ class TestSDPAFailureModes(NNTestCase):
         (2, 65536, 65536, False, 0.0, None),
         (65536, 1, 1, True, 0.2, SDPBackend.EFFICIENT_ATTENTION),
         (2, 65536, 65536, True, 0.2, SDPBackend.EFFICIENT_ATTENTION),
-        # HIP may report a grid.y/z limit of 65536 rather than CUDA's 65535.
-        (65537, 1, 1, True, 0.2, SDPBackend.EFFICIENT_ATTENTION),
-        (2, 65537, 65537, True, 0.2, SDPBackend.EFFICIENT_ATTENTION),
         (1, 65538, 32769, False, 0.0, SDPBackend.EFFICIENT_ATTENTION),
         (1, 131071, 1, False, 0.0, SDPBackend.EFFICIENT_ATTENTION),
     ])
@@ -2482,7 +2478,7 @@ class TestSDPAFailureModes(NNTestCase):
 
     @onlyCUDA
     @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Does not support Flash Attention")
-    @parametrize("batch,heads", [(2**16 + 1, 1), (1, 2**16 + 1)])
+    @parametrize("batch,heads", [(65536, 1), (1, 65536)])
     def test_flash_attention_rejects_large_grid(self, device, batch, heads):
         query = torch.randn(batch, heads, 4, 8, device=device, dtype=torch.float16)
         with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
@@ -2494,7 +2490,7 @@ class TestSDPAFailureModes(NNTestCase):
     @unittest.skipIf(not TEST_WITH_ROCM or not PLATFORM_SUPPORTS_CK_SDPA, "CK SDPA is ROCm-only")
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
     @setSdpaBackendsToDefaultFinally
-    @parametrize("batch,heads,dropout_p", [(1, 2**16 + 1, 0.0), (2**16 + 1, 1, 0.5)])
+    @parametrize("batch,heads,dropout_p", [(1, 65536, 0.0), (65536, 1, 0.5)])
     def test_mem_eff_attention_ck_rejects_large_grid(self, device, batch, heads, dropout_p):
         torch.backends.cuda.preferred_rocm_fa_library("ck")
         if torch.backends.cuda.preferred_rocm_fa_library() != torch._C._ROCmFABackend.Ck:
@@ -2508,7 +2504,7 @@ class TestSDPAFailureModes(NNTestCase):
     @onlyCUDA
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
     @setSdpaBackendsToDefaultFinally
-    @parametrize("batch,heads", [(2**16 + 1, 1), (1, 2**16 + 1)])
+    @parametrize("batch,heads", [(65536, 1), (1, 65536)])
     @tf32_off()
     def test_mem_eff_attention_large_grid_dropout_cuda_graph(self, device, batch, heads):
         if TEST_WITH_ROCM:
