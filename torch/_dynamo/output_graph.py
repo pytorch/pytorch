@@ -896,6 +896,7 @@ class OutputGraph(OutputGraphCommon):
         )
         # Stores the full fqn of a param or buffer to the relevant source.
         self.param_name_to_source: dict[str, Source] | None = {}
+        self.tree_map_factories: list[dict[VariableTracker, VariableTracker]] = []
         self.side_effects = SideEffects(self)
         self.deferred_format_tensors: dict[int, torch.Tensor] = {}
         self.user_objects = UserObjectRegistry()
@@ -1092,6 +1093,14 @@ class OutputGraph(OutputGraphCommon):
 
         self.attr_source_cache: dict[tuple[Source, str], AttrSource] = {}
         self._cached_replayed_side_effect_source_refs: tuple[str, ...] | None = None
+
+    @contextlib.contextmanager
+    def capture_tree_map_factories(self) -> Generator[None, None, None]:
+        self.tree_map_factories.append({})
+        try:
+            yield
+        finally:
+            self.tree_map_factories.pop()
 
     # TODO(follow-up): replace this break with real support, ordering the
     # module-object access against the replayed global delete.

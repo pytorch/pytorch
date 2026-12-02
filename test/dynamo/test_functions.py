@@ -311,8 +311,8 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
     @parametrize("filtered", [False, True])
     def test_prebound_dict_write_ordered_fallback(self, write, filtered):
         def fn(x, mapping, setter):
-            same = write(mapping, setter) is mapping
-            return x + same, list(dict.items(mapping)), list(mapping) if mapping else []
+            result = x + 1 + (write(mapping, setter) is mapping)
+            return result, list(dict.items(mapping)), list(mapping) if mapping else []
 
         def run(run_fn, cls):
             d = cls(a=1)
@@ -323,10 +323,12 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         if filtered:
             hooks["guard_filter_fn"] = lambda guards: [False] * len(guards)
         fallback = torch._dynamo.optimize(backend, **hooks)(fn)
+        code = fallback._torchdynamo_orig_callable.__code__
         names = set(fn.__globals__)
         manager = "torch._dynamo.convert_frame.CheckFunctionManager"
-        with patch(manager, side_effect=ValueError):
+        with patch(manager, side_effect=ValueError) as build:
             self.assertEqual(run(fallback, OrderedDict), run(fn, OrderedDict))
+            self.assertIn(code, [args[0] for args, _ in build.call_args_list])
         self.assertEqual(set(fn.__globals__), names)  # no leaked trace globals
         for cls in (OrderedDict, dict):
             self.assertEqual(run(fallback, cls), run(fn, cls))
@@ -336,12 +338,15 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
             if cls is OrderedDict:
                 error = "storage mutation on OrderedDict"
                 with torch._dynamo.error_on_graph_break(True):
+                    unsafe = torch.compiler.set_stance(skip_guard_eval_unsafe=True)
+                    with unsafe, self.assertRaisesRegex(RuntimeError, "Recompilation"):
+                        run(fallback, cls)
                     self.assertRaisesRegex(Unsupported, error, run, fallback, cls)
                 strict = torch.compile(fn, backend=backend, fullgraph=True)
                 self.assertRaisesRegex(Unsupported, error, run, strict, cls)
                 failures.clear()
         self.assertEqual(backend.frame_count, 1)
-        self.assertEqual([failure.orig_code for failure in failures], [fn.__code__])
+        self.assertEqual([failure.orig_code for failure in failures], [code])
 
     @parametrize("observe", [lambda a, b: len({a: 1, b: 2}), operator.eq])
     @parametrize("capture", ["ordinary", "aot", "cache"])
@@ -362,9 +367,7 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
             *itertools.product(
                 ("plain", "getattr", "getattribute"), ("instance", "class", "base")
             ),
-            *itertools.product(
-                ("slot", "slot_getattr", "module", "metadata"), ("instance",)
-            ),
+            *((k, "instance") for k in ("slot", "slot_getattr", "module", "metadata")),
             ("module", "registry"),
             ("dict_property", "class"),
             ("property", "class"),
@@ -376,8 +379,7 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
             def __getattribute__(cls, name):
                 return 0 if name == "__dictoffset__" else super().__getattribute__(name)
 
-        class Base:
-            __slots__ = ()
+        Base = type("Base", (), {"__slots__": ()})
 
         class Input(Base, metaclass=Meta if kind == "metadata" else type):
             if kind.startswith("slot"):
@@ -404,9 +406,7 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
                 def __dict__(self):
                     raise AttributeError("__dict__")
 
-        def fn(x, obj):
-            return x + getattr(obj, "scale", 9), obj.reads
-
+        fn = lambda x, obj: (x + getattr(obj, "scale", 9), obj.reads)
         obj = torch.nn.Identity() if kind == "module" else Input()
         reads = int(kind in ("getattr", "slot_getattr", "property"))
         counter = torch._dynamo.testing.CompileCounter()
@@ -429,148 +429,233 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(compiled(x, obj), (x + 3, 0))
         self.assertEqual(counter.frame_count, 2)
 
-    @parametrize("replace_dict", [False, True])
-    def test_defaulted_attribute_deleted_while_tracing(self, replace_dict):
-        class Input:
-            pass
+    @parametrize(
+        "mutation",
+        ["read", "write", "delete", "set_alias", "del_alias", "attribute", "namespace"],
+    )
+    def test_defaulted_attribute_after_mutation(self, mutation):
+        class Holder:
+            __slots__ = ("first", "second", "__dict__")
+
+        slotted = mutation not in ("attribute", "namespace")
+        reverse = mutation in ("set_alias", "del_alias")
+        target = "first" if slotted and not reverse else "alias"
+        observed = "first" if reverse else "alias"
 
         def fn(x, obj):
-            if replace_dict:
+            if mutation in ("write", "set_alias"):
+                setattr(obj, target, 8)
+            elif mutation in ("delete", "del_alias", "attribute"):
+                delattr(obj, target)
+            elif mutation == "namespace":
                 obj.__dict__ = {}
-            else:
-                del obj.scale
-            return x + getattr(obj, "scale", 1)
+            return x + getattr(obj, observed, 1)
 
         counter = torch._dynamo.testing.CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
-        x, obj = torch.ones(1), Input()
-        obj.scale = 3
-        self.assertEqual(compiled(x, obj), x + 1)
-        self.assertFalse(hasattr(obj, "scale"))
-        self.assertEqual(counter.frame_count, 1)
-        obj.scale = Input.scale = 3
-        self.assertEqual(compiled(x, obj), x + 3)
-        self.assertEqual(counter.frame_count, 2)
+        obj, eager, x = Holder(), Holder(), torch.ones(1)
+        bindings = (Holder.first, Holder.second, Holder.first) if slotted else (None, 3)
+        for index, binding in enumerate(bindings):
+            if binding is not None:
+                Holder.alias = binding
+            for holder in (obj, eager):
+                holder.first, holder.second = 2, 3
+                holder.__dict__["alias"] = 3
+            self.assertEqual(compiled(x, obj), fn(x, eager))
+            for name in ("first", "second", "alias"):
+                self.assertEqual(getattr(obj, name, None), getattr(eager, name, None))
+            self.assertEqual(counter.frame_count, min(index + 1, 2))
+        if mutation == "set_alias":
+            for capture in ("aot", "cache"):
+                self._refuses_capture(fn, obj, capture, "member descriptor binding")
 
-    @parametrize("on_class", [False, True])
-    def test_defaulted_getattr_lazy_result(self, on_class):
-        class Input:
-            pass
+    @parametrize("operation", ["read", "write", "delete"])
+    def test_explicit_shadowed_slot(self, operation):
+        class Base:
+            __slots__ = ("field",)
+
+        class Child(Base):
+            __slots__ = ("field",)
+
+        def fn(x, obj, slot):
+            if operation == "delete":
+                try:
+                    slot.__delete__(obj)
+                except AttributeError as exc:
+                    return x + 2, exc.args
+                return x + 1, ()
+            if operation == "write":
+                slot.__set__(obj, x + 7)
+            return x + slot.__get__(obj)
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager")
+        strict = torch.compile(fn, backend="eager", fullgraph=True)
+        for run, slot, other in (
+            (strict, Child.field, Base.field),
+            (compiled, Child.field, Base.field),
+            (compiled, Base.field, Child.field),
+        ):
+            obj, ref = Child(), Child()
+            for instance in (obj, ref):
+                Base.field.__set__(instance, 2 * x)
+                Child.field.__set__(instance, 3 * x)
+            self.assertEqual(run(x, obj, slot), fn(x, ref, slot))
+            self.assertEqual(other.__get__(obj), other.__get__(ref))
+            if operation == "delete":
+                self.assertRaises(AttributeError, slot.__get__, obj)
+                self.assertEqual(run(x, obj, slot), fn(x, ref, slot))
+            else:
+                self.assertEqual(slot.__get__(obj), slot.__get__(ref))
+
+    def test_explicit_slot_bypasses_attribute_hooks(self):
+        class Holder:
+            __slots__ = ("field",)
+
+            def __getattribute__(self, name):
+                if name == "field":
+                    return 99
+                return super().__getattribute__(name)
+
+            def __delattr__(self, name):
+                raise AssertionError("unexpected deletion hook")
 
         def fn(x, obj):
-            return x + 1, getattr(obj, "tag", "fallback")
+            value = Holder.field.__get__(obj)
+            Holder.field.__delete__(obj)
+            return x + value
 
-        counter = torch._dynamo.testing.CompileCounter()
-        compiled = torch.compile(fn, backend=counter, fullgraph=True)
-        x, obj = torch.ones(1), Input()
-        owner = Input if on_class else obj
-        for tag in ("a", "b"):
-            owner.tag = tag
-            self.assertEqual(compiled(x, obj), fn(x, obj))
-        self.assertEqual(counter.frame_count, 1)
-        del owner.tag
-        self.assertEqual(compiled(x, obj), fn(x, obj))
-        self.assertEqual(counter.frame_count, 2)
+        obj, x = Holder(), torch.ones(1)
+        Holder.field.__set__(obj, x + 3)
+        self.assertEqual(torch.compile(fn, backend="eager")(x, obj), 2 * x + 3)
+        self.assertRaises(AttributeError, Holder.field.__get__, obj)
 
-    def test_sourceless_custom_metaclass_attribute_invalidation(self):
+    @parametrize("rebind_first", [False, True])
+    def test_slot_write_and_class_rebind(self, rebind_first):
+        class Holder:
+            __slots__ = ("first", "second")
+
+        first, second = Holder.first, Holder.second
+        Holder.alias = first
+
+        def fn(x, obj):
+            if rebind_first:
+                Holder.alias = second
+            obj.alias = 7
+            if not rebind_first:
+                Holder.first = second
+            return x + 1
+
+        obj, x = Holder(), torch.ones(1)
+        obj.first, obj.second = 2, 3
+        strict = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertRaisesRegex(
+            Unsupported, "Slot lookup after a class mutation", strict, x, obj
+        )
+        self.assertEqual((first.__get__(obj), second.__get__(obj)), (2, 3))
+        self.assertIs(Holder.alias, first)
+        self.assertIs(Holder.first, first)
+        self.assertEqual(torch.compile(fn, backend="eager")(x, obj), x + 1)
+        expected = (2, 7) if rebind_first else (7, 3)
+        self.assertEqual((first.__get__(obj), second.__get__(obj)), expected)
+        self.assertIs(Holder.alias if rebind_first else Holder.first, second)
+
+    @parametrize("kind", ["instance", "class", "metaclass", "ordered"])
+    def test_defaulted_getattr_invalidation(self, kind):
         class Meta(type):
             def __getattribute__(cls, name):
                 return 99 if name == "tag" else super().__getattribute__(name)
 
-        class Input(metaclass=Meta):
-            pass
+        meta = Meta if kind == "metaclass" else type
+        cls = OrderedSet if kind == "ordered" else meta("Input", (), {})
 
-        def fn(x):
-            return x + getattr(Input(), "tag", 1)
+        def fn(x, obj):
+            if kind == "metaclass":
+                return x + getattr(cls(), "tag", 1)
+            if kind != "ordered":
+                return x + 1, getattr(obj, "tag", 1)
+            try:
+                return x + OrderedSet([1]).tag
+            except AttributeError:
+                return x + 1
 
-        x = torch.ones(1)
-        counter = torch._dynamo.testing.CompileCounter()
-        compiled = torch.compile(fn, backend=counter, fullgraph=True)
-        self.assertEqual(compiled(x), x + 1)
-        Input.tag = 7
-        self.assertEqual(compiled(x), x + 7)
-        self.assertEqual(counter.frame_count, 2)
-        Input.tag = 8
-        self.assertEqual(compiled(x), x + 8)
-        frames = counter.frame_count
-        del Input.tag
-        self.assertEqual(compiled(x), x + 1)
+        obj, x = cls(), torch.ones(1)
+        owner = obj if kind == "instance" else cls
+        compiled, counter = self._check_reuse(fn, [obj], frames=1)
+        lazy = kind in ("instance", "class")
+        values = ("a", "b") if lazy else (7, 8)
+        with unittest.mock.patch.object(owner, "tag", create=True):
+            for value in values:
+                owner.tag = value
+                self.assertEqual(compiled(x, obj), fn(x, obj))
+                if value == values[0] or lazy:
+                    self.assertEqual(counter.frame_count, 2)
+            frames = counter.frame_count
+        self.assertEqual(compiled(x, obj), fn(x, obj))
         self.assertEqual(counter.frame_count, frames)
 
     def test_missing_attribute_does_not_repeat_source_getter(self):
         watching = False
-        reads = []
 
         class Holder:
             def __getattribute__(self, name):
                 if name == "value" and watching:
-                    reads.append(name)
+                    raise AssertionError("missing lookup repeated holder.value")
                 return super().__getattribute__(name)
 
         def toggle(_):
             nonlocal watching
             watching = not watching
 
+        @torch.compile(backend="eager", fullgraph=True)
         def fn(x, holder):
             value = holder.value
             result = x + value
             comptime(toggle)
-            try:
+            with contextlib.suppress(AttributeError):
                 value.missing
-            except AttributeError:
-                pass
             comptime(toggle)
             return result
 
-        holder = Holder()
+        holder, x = Holder(), torch.ones(1)
         holder.value = 7
-        x = torch.ones(1)
-        self.assertEqual(
-            torch.compile(fn, backend="eager", fullgraph=True)(x, holder), x + 7
-        )
-        self.assertEqual(reads, [])
+        self.assertEqual(fn(x, holder), x + 7)
 
     def test_called_weakref_attribute(self):
-        def fn(x, ref):
-            return x + ref(), hasattr(ref, "shape")
-
         referent = torch.ones(1)
+        fn = lambda x, ref: (x + ref(), hasattr(ref, "shape"))
         self._check_reuse(fn, [weakref.ref(referent)], frames=1)
 
     @parametrize(
         "kind",
-        ["size", "pointer", "format", "weakref", "frame", "constant", "descriptor"],
+        ["size", "pointer", "string", "weakref", "traceback", "constant", "wrapper"],
     )
     def test_sourceless_missing_attribute(self, kind):
         @torch._dynamo.assume_constant_result
-        def make_input():
+        def constant():
             return MyCls()
 
         def fn(x):
-            if kind == "descriptor":
+            if kind == "wrapper":
                 return x + 1, hasattr([].__len__, "__wrapped__")
-            if kind == "size":
-                obj = x.size(0)
-            elif kind == "pointer":
-                obj = x.data_ptr()
-            elif kind == "format":
-                obj = str.format("{}", x.size(0))
-            elif kind == "weakref":
-                obj = weakref.ref(x)
-            elif kind == "constant":
-                obj = make_input()
-            else:
+            if kind == "traceback":
                 try:
                     raise ValueError
                 except ValueError as exc:
                     obj = traceback.extract_tb(exc.__traceback__)[-1]
-            missing = hasattr(obj, "foo")
-            default = getattr(obj, "foo", 3)
+            elif kind == "constant":
+                obj = constant()
+            elif kind == "weakref":
+                obj = weakref.ref(x)
+            elif kind == "string":
+                obj = str.format("{}", x.size(0))
+            else:
+                obj = x.size(0) if kind == "size" else x.data_ptr()
             try:
                 obj.foo
-            except AttributeError as error:
-                same_obj = kind != "constant" or error.obj is obj
-                return x + default, missing, error.name, same_obj
+            except AttributeError as err:
+                same = kind != "constant" or err.obj is obj
+                return x + getattr(obj, "foo", 3), hasattr(obj, "foo"), err.name, same
 
         x = torch.ones(3)
         compiled = torch.compile(fn, backend="eager", fullgraph=True, dynamic=True)
@@ -615,21 +700,19 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
 
         x = torch.ones(1)
         if slots:
-            with self.assertRaisesRegex(
-                Unsupported, "Slot lookup after a class mutation"
-            ):
-                torch.compile(write_then_read, backend="eager", fullgraph=True)(x, obj)
+            attempt = torch.compile(write_then_read, backend="eager", fullgraph=True)
+            self.assertRaisesRegex(
+                Unsupported, "Slot lookup after a class mutation", attempt, x, obj
+            )
             if method == "__getattr__":
                 obj.value = 5
 
+                @torch.compile(backend="eager", fullgraph=True)
                 def populated(x, obj):
                     owner.__getattr__ = getter
                     return x + obj.value, object.__getattribute__(obj, "value")
 
-                self.assertEqual(
-                    torch.compile(populated, backend="eager", fullgraph=True)(x, obj),
-                    (x + 5, 5),
-                )
+                self.assertEqual(populated(x, obj), (x + 5, 5))
                 del obj.value
         write_then_read(x, obj)
         self.assertEqual(compiled(x, obj), fn(x, obj))
@@ -646,18 +729,16 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
                     return super().__getattribute__(name)
                 return object.__getattribute__(self, name)
 
-        def fn(x, box):
+        @torch.compile(backend="eager", fullgraph=True)
+        def compiled(x, box):
             return x + box.virtual, getattr(box, "missing", -1)
 
         obj, x = Box(), torch.ones(1)
-        obj.calls = []
-        compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(compiled(x, obj), (x + 5, -1))
-        self.assertEqual(obj.calls, ["virtual", "missing"])
-        obj.missing = 7
-        obj.calls.clear()
-        self.assertEqual(compiled(x, obj), (x + 5, 7))
-        self.assertEqual(obj.calls, ["virtual"])
+        for expected, calls in ((-1, ["virtual", "missing"]), (7, ["virtual"])):
+            obj.calls = []
+            self.assertEqual(compiled(x, obj), (x + 5, expected))
+            self.assertEqual(obj.calls, calls)
+            obj.missing = 7
 
     def test_shared_mro_owner_base_replacement(self):
         class Base:
@@ -7916,14 +7997,13 @@ class GraphModule(torch.nn.Module):
 
     @parametrize("capture", ["ordinary", "instance", "aot", "cache", "set", "dict"])
     def test_saved_prebound_method_binding(self, capture):
-        instance = capture == "instance"
-
         def fn(x, method):
             if capture in ("set", "dict"):
                 keys = {method} if capture == "set" else {method: 17}
                 return x + len(keys), hash(method), method == dict.fromkeys, keys
             return x + 1, method.__name__, hash(method) if instance else None, method
 
+        instance = capture == "instance"
         receiver = [] if instance else dict
         names = ("count", "index") if instance else ("fromkeys", "__class_getitem__")
         methods = [getattr(receiver, names[i]) for i in (0, 0, 1, 0)]
@@ -8035,26 +8115,26 @@ class GraphModule(torch.nn.Module):
         reason = _RECEIVER_IDENTITY if text or source == "compare" else _HASH_ESCAPE
         self._refuses_capture(fn, args, capture, reason)
 
-    @parametrize("mode", ["hash", "literal", "alias"])
-    def test_bound_builtin_method_integer_receiver(self, mode):
+    def test_bound_builtin_method_integer_receiver(self):
         def fn(x, n, other=None):
-            descriptor = int.__dict__["conjugate"]
-            method = descriptor.__get__(n, int)
-            if mode == "alias":
-                return x + 1, hash(descriptor.__get__(other, int)) == hash(method)
-            if mode == "hash":
-                return x + method.__self__, x + method(), len({method: 1})
-            bound = descriptor.__get__(10001, int)
-            return x + 1, bound == method, bound
+            bind = int.__dict__["conjugate"].__get__
+            method = bind(n, int)
+            if other is not None:
+                return x + 1, hash(method) == hash(bind(other, int))
+            bound = bind(10001, int)
+            values = x + method.__self__, x + method(), len({method: 1})
+            return values, bound == method, bound
 
         literal, other = 10001, int("10001")
         self.assertIsNot(literal, other)
-        if mode == "alias":
-            self._check_reuse(fn, (other, literal), literal)
-        elif mode == "hash":
-            self._check_reuse(fn, (literal, 10002, literal), frames=1, dynamic=True)
-        else:
-            self._check_reuse(fn, (literal, other, literal), dynamic=True)
+        self._check_reuse(fn, (other, literal), literal)
+        self._check_reuse(fn, (literal, other, 10002, literal), frames=3, dynamic=True)
+
+        def by_value(x, n):
+            method = int.__dict__["conjugate"].__get__(n, int)
+            return x + method.__self__, x + method(), len({method: 1})
+
+        self._check_reuse(by_value, (literal, 10002, literal), frames=1, dynamic=True)
 
     def test_prebound_method_key_ignores_receiver_contents(self):
         fn = lambda x, method: (x + len({method}), method.__name__)
@@ -8567,15 +8647,11 @@ class GraphModule(torch.nn.Module):
         def region(x, mapping, key):
             return x + mapping.get(key, 0)
 
-        def fn(x, receiver):
-            return region(x, {receiver.count: 7}, key)
-
+        fn = lambda x, receiver: region(x, {receiver.count: 7}, key)
         self._check_reuse(fn, (first, second, first))
 
     def test_disjoint_fixed_builtin_method_receivers_reuse(self):
-        def fn(x, receiver):
-            return x + len({"a".upper, receiver.count})
-
+        fn = lambda x, receiver: x + len({"a".upper, receiver.count})
         self._check_reuse(fn, ([], [], [], []), frames=1)
 
     @parametrize(
