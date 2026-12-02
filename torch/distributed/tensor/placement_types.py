@@ -1097,10 +1097,28 @@ class _StridedShard(torch._C._distributed.StridedShard):
             contiguous (bool, optional): when True, the returned shard is made contiguous.
             clone (bool, optional): when True, the returned shard is cloned.
         """
-        shards, _ = self._split_tensor(
-            tensor, num_chunks, with_padding=with_padding, contiguous=False
-        )
-        result = shards[index]
+        if isinstance(index, int) or with_padding:
+            shards, _ = self._split_tensor(
+                tensor, num_chunks, with_padding=with_padding, contiguous=False
+            )
+            result = shards[index]
+        else:
+            # A symbolic index (the mesh coordinate under compile_on_one_rank)
+            # cannot pick from a list of shards, so take its piece of every
+            # split_factor group, which is what _split_tensor concatenates.
+            shard = Shard(self.dim)
+            pieces = [
+                shard._select_split_tensor(
+                    group,
+                    num_chunks,
+                    index,
+                    with_padding=False,
+                    contiguous=False,
+                    clone=False,
+                )
+                for group in Shard._custom_chunk(tensor, self.split_factor, self.dim)
+            ]
+            result = torch.cat(pieces, dim=self.dim)
         if clone:
             result = result.clone()
         elif contiguous:
