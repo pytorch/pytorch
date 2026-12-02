@@ -274,7 +274,9 @@ if(INTERN_BUILD_ATEN_OPS)
   # the loader torchgen consumes is torchgen/native_aot_decl.py, already
   # covered by all_python above).
   file(GLOB native_aot_manifests CONFIGURE_DEPENDS
-       "${CMAKE_CURRENT_LIST_DIR}/../torch/_native/ops/*/aot.py")
+       "${CMAKE_CURRENT_LIST_DIR}/../torch/_native/ops/*/aot.py"
+       "${CMAKE_CURRENT_LIST_DIR}/../torch/_native/ops/*/aot_copy.py"
+       "${CMAKE_CURRENT_LIST_DIR}/../torch/_native/ops/*/export_metadata.py")
   set(declarations_yaml_templates "")
 
   foreach(gen_type "headers" "sources" "declarations_yaml")

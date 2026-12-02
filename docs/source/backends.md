@@ -481,6 +481,22 @@ The `torch.backends.python_native` module provides user control over native oper
 via. DSLs (Domain Specific Languages) that are defined in `torch._native`. This allows users to selectively
 enable or disable high-performance implementations from various DSLs like Triton and CuteDSL.
 
+CuTeDSL pointwise, conversion/factory, transpose and RNG JIT overrides register
+during `import torch` when supported dependencies and versions are installed.
+Eligible SM10.x calls use them by default; floating-point results may differ from
+ATen within operator tolerances. Set `TORCH_DISABLE_NATIVE_JIT=1` before import to
+skip native JIT registration.
+
+When embedded pointwise AOT kernels are present, eligible SM10.x arithmetic,
+transpose and RNG calls also use them by default, without requiring the CuTeDSL
+runtime. They use the same scalar math as the JIT kernels.
+
+DSL, operation and dispatch-key controls affect JIT overrides only. Operation
+symbols match exact entries from `get_dsl_operations`: `add.Tensor`, `add_.Tensor`
+and `add.out` are separate variants. `disabled()` also masks all optional native
+AOT kernels while active. Set `TORCH_DISABLE_NATIVE_AOT=1` before import to disable
+that layer for the process.
+
 ### Module-level Functions
 
 ```{eval-rst}
@@ -539,7 +555,7 @@ Each DSL controller (e.g., `torch.backends.python_native.triton`) provides the f
 |----------|------|-------------|
 | `name` | `str` | The name of the DSL |
 | `available` | `bool` | Whether the DSL's runtime dependencies are available |
-| `enabled` | `bool` | Controls whether all operations from this DSL are enabled. Setting to `False` disables all operations from the DSL, while `True` re-enables them |
+| `enabled` | `bool` | Enables or disables this DSL's JIT overrides; native AOT is unchanged |
 | `version` | `Version` or `None` | The version of the DSL runtime, if available. Returns `None` if the DSL is not available |
 
 #### DSL Methods
@@ -547,14 +563,15 @@ Each DSL controller (e.g., `torch.backends.python_native.triton`) provides the f
 Each DSL controller provides the following methods:
 
 **disable()**
-    Disable all operations from this DSL.
+    Disable this DSL's JIT overrides, except unconditional implementations.
 
 **enable()**
-    Re-enable all operations from this DSL.
+    Re-enable this DSL's JIT overrides.
 
 **disabled()**
-    Context manager that temporarily disables all operations from this DSL.
-    Operations are automatically re-enabled when exiting the context.
+    Temporarily disable this DSL's JIT overrides and all optional native AOT
+    kernels. Restore their prior state on exit; unconditional implementations
+    remain active.
 
     Example::
 
@@ -573,15 +590,15 @@ Each DSL controller provides the following methods:
     # Query available DSLs
     print(pn.available_dsls)  # ['triton', 'cutedsl']
 
-    # Disable all Triton operations
+    # Disable Triton JIT overrides
     pn.triton.enabled = False
 
     # Temporarily disable CuteDSL operations
     with pn.cutedsl.disabled():
         result = model(input)  # CuteDSL ops disabled
 
-    # Disable specific operations across all DSLs
-    pn.disable_operations('scaled_mm', '_flash_attention_forward')
+    # Disable these JIT override variants across all DSLs
+    pn.disable_operations('add.Tensor', 'add_.Tensor', 'add.out')
 
     # Query operations for a specific DSL
     triton_ops = pn.get_dsl_operations('triton')

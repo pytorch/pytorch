@@ -136,6 +136,18 @@ def _probe(case: str, device: str, *, without_dsl: bool = False) -> None:
 def _fallback(case: str, device: str) -> None:
     check = TestCase()
     disabled = torch.backends.python_native.cutedsl.disabled
+    if case in ("copy_uint1", "copy_int1"):
+        dtype = getattr(torch, case.removeprefix("copy_"))
+        source = torch.empty((5, 3), device=device, dtype=dtype).t()
+        target = torch.empty(source.shape, device=device, dtype=dtype)
+        with (
+            disabled(),
+            check.assertRaisesRegex(RuntimeError, "copy_.*not implemented"),
+        ):
+            target.copy_(source)
+        with check.assertRaisesRegex(RuntimeError, "copy_.*not implemented"):
+            target.copy_(source)
+        return
     x = torch.ones((32, 32), device=device)
     generator = torch.Generator(device=device).manual_seed(13)
     state = generator.get_state()
@@ -266,9 +278,21 @@ class TestPointwiseAot(TestCase):
         self._require_coverage(distribution, device)
         self._run_probe("_rng_state", distribution, capture, device)
 
-    @parametrize("case", ("broadcast", "mixed_dtype", "copy_cast", "generator"))
+    @parametrize(
+        "case",
+        (
+            "broadcast",
+            "mixed_dtype",
+            "copy_cast",
+            "generator",
+            "copy_uint1",
+            "copy_int1",
+        ),
+    )
     def test_fallback_preserves_native_behavior(self, device: str, case: str) -> None:
-        op = {"copy_cast": "copy_", "generator": "uniform_"}.get(case, "add.Tensor")
+        op = "uniform_" if case == "generator" else "add.Tensor"
+        if case.startswith("copy"):
+            op = "copy_"
         self._require_coverage(op, device)
         self._run_probe("_fallback", case, device)
 

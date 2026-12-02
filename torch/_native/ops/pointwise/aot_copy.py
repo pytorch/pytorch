@@ -70,6 +70,7 @@ inline TransposeAotMatch transpose_aot_match(const at::Tensor& out, const at::Te
       out.is_alias_of(src) || out.is_neg() || out.is_conj() || src.is_neg() || src.is_conj() ||
       out._is_zerotensor() || src._is_zerotensor() ||
       c10::impl::cow::is_cow_data_ptr(out.storage().data_ptr()) || src.numel() == 0) return p;
+  if (c10::isSubByteIntType(src.scalar_type())) return p;
   const auto item = src.element_size();
   if (item != 1 && item != 2 && item != 4 && item != 8 && item != 16) return p;
   p.word = std::min<int64_t>(item, 8); p.lanes = item / p.word;
