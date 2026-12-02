@@ -74,8 +74,6 @@ struct BlendHalfRegs<index, false> {
 template <>
 struct is_vec_specialized_for<c10::Half> : std::bool_constant<true> {};
 
-// On ARM, Half type supports float16_t->Half constructor and Half->float16_t
-// conversion
 template <>
 class Vectorized<c10::Half> : public Vectorized16<
                                   float16x8_t,
@@ -150,11 +148,12 @@ class Vectorized<c10::Half> : public Vectorized16<
 
   Vectorized() = default;
 
-  // MSVC exposes packed FP16 intrinsics but no scalar float16_t.
 #if defined(_M_ARM64) && !defined(__clang__)
+  // MSVC exposes packed FP16 intrinsics but no scalar float16_t.
   Vectorized(c10::Half val)
       : Vectorized16(vreinterpretq_f16_u16(vdupq_n_u16(val.x))) {}
 #else
+  // Accept c10::Half for the vec_base.h interface and float16_t for native use.
   Vectorized(c10::Half val) : Vectorized((float16_t)val) {}
   Vectorized(float16_t val) : Vectorized16(vdupq_n_f16(val)) {}
 #endif

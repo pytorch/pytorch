@@ -19,10 +19,6 @@ namespace at::vec {
 // accessed as `at::vec`.
 inline namespace CPU_CAPABILITY {
 
-#if defined(_M_ARM64) && !defined(__clang__)
-using uint = unsigned int;
-#endif
-
 #define VEC_UINT_NEON_TEMPLATE(vl, bit)                                       \
   template <>                                                                 \
   struct is_vec_specialized_for<uint##bit##_t> : std::bool_constant<true> {}; \
@@ -77,8 +73,8 @@ using uint = unsigned int;
         const Vectorized<uint##bit##_t>& a,                                   \
         const Vectorized<uint##bit##_t>& b,                                   \
         uint64_t count = size());                                             \
-    const uint##bit##_t& operator[](uint idx) const = delete;                 \
-    uint##bit##_t& operator[](uint idx) = delete;                             \
+    const uint##bit##_t& operator[](unsigned int idx) const = delete;         \
+    uint##bit##_t& operator[](unsigned int idx) = delete;                     \
     Vectorized<uint##bit##_t> abs() const {                                   \
       return values;                                                          \
     }                                                                         \

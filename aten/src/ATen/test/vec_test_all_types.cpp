@@ -4,7 +4,7 @@
 #include <utility>
 namespace {
 #if GTEST_HAS_TYPED_TEST
-#if defined(_MSC_VER) && defined(_M_ARM64)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(CPU_CAPABILITY_SVE256)
     template <typename T>
     class NeonDtypes : public ::testing::Test {};
     using NeonTestedTypes = ::testing::Types<
@@ -151,7 +151,7 @@ namespace {
     class SqrtAndReciprocal : public ::testing::Test {};
     template <typename T>
     class SqrtAndReciprocalReal : public ::testing::Test {};
-#if defined(__aarch64__) && !defined(CPU_CAPABILITY_SVE256)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(CPU_CAPABILITY_SVE256)
     template <typename T>
     class ReciprocalReducedFloat : public ::testing::Test {};
 #endif
@@ -235,7 +235,7 @@ namespace {
     TYPED_TEST_SUITE(Rounding, RealFloatTestedTypes);
     TYPED_TEST_SUITE(SqrtAndReciprocal, FloatTestedTypes);
     TYPED_TEST_SUITE(SqrtAndReciprocalReal, RealFloatTestedTypes);
-#if defined(__aarch64__) && !defined(CPU_CAPABILITY_SVE256)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(CPU_CAPABILITY_SVE256)
     TYPED_TEST_SUITE(ReciprocalReducedFloat, ReducedFloatTestedTypes);
 #endif
     TYPED_TEST_SUITE(FractionAndRemainderReal, RealFloatTestedTypes);
@@ -494,7 +494,7 @@ namespace {
             createDefaultUnaryTestCase<vec>(TestSeed()),
             RESOLVE_OVERLOAD(filter_zero));
     }
-#if defined(__aarch64__) && !defined(CPU_CAPABILITY_SVE256)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(CPU_CAPABILITY_SVE256)
     // Checks every positive and negative normal input against the exact result.
     // Results are computed in fp32 and rounded once, so they can exceed half a
     // ULP only by the small double rounding margin allowed here.
@@ -863,7 +863,7 @@ namespace {
           AssertVectorized<vec>(NAME_INFO(isnan), expected, actual).check();
         }
     }
-#if defined(__aarch64__) || defined(__x86_64__) || defined(_M_X64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
     TYPED_TEST(Nan, OrNanIf) {
         using vec = TypeParam;
         using VT = ValueType<TypeParam>;
