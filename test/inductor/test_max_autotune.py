@@ -1435,6 +1435,32 @@ class TestMaxAutotune(TestCase):
 
         self.assertEqual(compiled_out, eager_out)
 
+    @parametrize("beta", (0, 1))
+    @config.patch(
+        {
+            "max_autotune": True,
+            "test_configs.force_extern_kernel_in_multi_template": True,
+            "triton.native_matmul": False,
+        }
+    )
+    def test_addmm_strided_bias_extern_fallback(self, beta):
+        # A strided bias makes realize_inputs copy it.
+        bias = torch.randn(64, device=GPU_TYPE)[::2]
+        x = torch.randn(16, 8, device=GPU_TYPE)
+        y = torch.randn(8, 32, device=GPU_TYPE)
+
+        compiled_out, code = run_and_get_code(
+            torch.compile(torch.addmm), bias, x, y, beta=beta
+        )
+
+        self.assertEqual(compiled_out, torch.addmm(bias, x, y, beta=beta))
+        addmm_call = (
+            f"aoti_torch_{GPU_TYPE}_addmm_out"
+            if config.cpp_wrapper
+            else "extern_kernels.addmm"
+        )
+        FileCheck().check(addmm_call).run(code[0])
+
     @fresh_cache()
     def test_addmm_1d_bias_no_reinterpret_tensor(self):
         """
@@ -3093,6 +3119,10 @@ class TestMaxAutotune(TestCase):
             "max_autotune": True,
             "test_configs.max_mm_configs": 4,
             "max_autotune_gemm_backends": "TRITON",
+            # Isolate from batch_linear_lhs (on by default on XPU): the two
+            # matmuls share the dynamo tracker for repeated inputs and would
+            # otherwise fuse.
+            "post_grad_fusion_options": {},
         }
     )
     @unittest.skipIf(config.triton.native_matmul, "only test on template-based matmul")
@@ -3120,6 +3150,10 @@ class TestMaxAutotune(TestCase):
             "max_autotune": True,
             "test_configs.max_mm_configs": 4,
             "max_autotune_gemm_backends": "TRITON",
+            # Isolate from batch_linear_lhs (on by default on XPU): the two
+            # matmuls share the dynamo tracker for repeated inputs and would
+            # otherwise fuse.
+            "post_grad_fusion_options": {},
         }
     )
     @unittest.skipIf(config.triton.native_matmul, "only test on template-based matmul")
@@ -3350,6 +3384,9 @@ class TestMaxAutotune(TestCase):
             "max_autotune": True,
             "test_configs.max_mm_configs": 4,
             "max_autotune_gemm_backends": "ATEN, TRITON",
+            # Isolate from batch_linear_lhs (on by default on XPU); every mm
+            # here feeds an add, so this patch is belt-and-suspenders.
+            "post_grad_fusion_options": {},
         }
     )
     @unittest.skipIf(config.triton.native_matmul, "only test on template-based matmul")
