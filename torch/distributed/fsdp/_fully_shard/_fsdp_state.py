@@ -458,6 +458,7 @@ class FSDPState(_State):
                             fsdp_param_group.post_backward()
                     fsdp_param_group._training_state = TrainingState.IDLE
                 state._training_state = TrainingState.IDLE
+            self._comm_ctx.finish_backward()
             if self._state_ctx.is_last_backward and not manual_finalization:
                 self.wait_for_gradient_reduction()
             else:
