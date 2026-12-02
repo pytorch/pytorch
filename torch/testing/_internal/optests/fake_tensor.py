@@ -1,5 +1,7 @@
 # mypy: ignore-errors
 
+import itertools
+
 import torch
 import torch._subclasses
 import torch.utils._pytree as pytree
@@ -25,6 +27,10 @@ def symbolic_fake_check(op, args, kwargs):
         or torch.Tag.data_dependent_output in op.tags
     ):
         return
+    if pytree.tree_any_only(
+        torch.Tensor, is_traceable_wrapper_subclass, (args, kwargs)
+    ):
+        return
 
     from torch._dynamo.source import LocalSource
     from torch._dispatch.python import enable_python_dispatcher
@@ -35,28 +41,29 @@ def symbolic_fake_check(op, args, kwargs):
         StatelessSymbolicContext,
     )
 
-    flat_args, spec = pytree.tree_flatten((args, kwargs))
+    counter = itertools.count()
     with FakeTensorMode(shape_env=ShapeEnv()) as fake_mode:
+        def to_fake(t):
+            ctx = StatelessSymbolicContext(
+                dynamic_sizes=[DimDynamic.UNBACKED] * t.dim()
+            )
+            return fake_mode.from_tensor(
+                t,
+                source=LocalSource(f"arg{next(counter)}"),
+                symbolic_context=ctx,
+            )
+
         try:
-            for i, arg in enumerate(flat_args):
-                if isinstance(arg, torch.Tensor):
-                    if is_traceable_wrapper_subclass(arg):
-                        return
-                    ctx = StatelessSymbolicContext(
-                        dynamic_sizes=[DimDynamic.UNBACKED] * arg.dim()
-                    )
-                    flat_args[i] = fake_mode.from_tensor(
-                        arg,
-                        source=LocalSource(f"arg{i}"),
-                        symbolic_context=ctx,
-                    )
-            fake_args, fake_kwargs = pytree.tree_unflatten(flat_args, spec)
+            fake_args, fake_kwargs = pytree.tree_map_only(
+                torch.Tensor, to_fake, (args, kwargs)
+            )
             with enable_python_dispatcher():
-                op(*fake_args, **fake_kwargs)
-        except GuardOnDataDependentSymNode as e:
-            raise RuntimeError(
-                "the Meta/Fake kernel guarded on a symbolic size; express size "
-                f"constraints with torch._check or TORCH_SYM_CHECK.\n{e}"
-            ) from e
+                try:
+                    op(*fake_args, **fake_kwargs)
+                except GuardOnDataDependentSymNode as e:
+                    raise RuntimeError(
+                        "the Meta/Fake kernel guarded on a symbolic size; express size "
+                        f"constraints with torch._check or TORCH_SYM_CHECK.\n{e}"
+                    ) from e
         except UnsupportedFakeTensorException:
             return

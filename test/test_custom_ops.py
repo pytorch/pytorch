@@ -6614,6 +6614,7 @@ TORCH_LIBRARY_IMPL(opcheck_symbolic_meta_guard, CPU, m) {
 TORCH_LIBRARY_IMPL(opcheck_symbolic_meta_guard, Meta, m) {
   m.impl("foo", bad_meta);
   m.impl("meta_only", [](const torch::Tensor& x) {
+    TORCH_SYM_CHECK(x.sym_size(1).sym_eq(4), "expected size 4");
     return at::empty_symint({x.sym_size(0), x.sym_size(1)}, x.options());
   });
 }
