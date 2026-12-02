@@ -2165,8 +2165,8 @@ void run_cudnn_SDP_bprop_nestedtensor(
     return;
   }
   // Before cuDNN 9.29, the packed dQ accumulator uses Q's ragged offsets, so
-  // Q must have dQ's layout.
-  // TODO: Remove this copy once the minimum supported cuDNN is 9.29.
+  // Q must have dQ's layout. Check the loaded cuDNN rather than the pinned
+  // one: builds other than the pip wheels may load an older cuDNN.
   Tensor q_ = q;
   if (q.strides() != dQ.strides() &&
       at::detail::getCUDAHooks().versionRuntimeCuDNN() < 92900) {
