@@ -167,6 +167,7 @@ constexpr int kFullGridPerCore = 4;
 constexpr int kLatencySimdgroupsPerCore = 8;
 constexpr int kMaxGroupsPerTile = 8;
 constexpr int kPaceEvery = 4;
+constexpr int kSimdMmaStepK = 32;
 
 int64_t ceil_pow2_at_least_8(int64_t x) {
   return std::max<int64_t>(8, std::bit_ceil(static_cast<uint64_t>(x)));
@@ -175,6 +176,10 @@ int64_t ceil_pow2_at_least_8(int64_t x) {
 // MPP's matmul2d takes blocks with sides of 8s, at least one a multiple of 16.
 bool mpp_block(int64_t tm, int64_t tn) {
   return tm >= 8 && tn >= 8 && (tm | tn) % 8 == 0 && (tm % 16 == 0 || tn % 16 == 0);
+}
+
+int64_t padding(int64_t extent, int64_t block) {
+  return ceil_div(extent, block) * block - extent;
 }
 
 struct Tiling {
@@ -346,6 +351,142 @@ Tiling apple10_tiling(
   return p;
 }
 
+// Apple7/8 (M1/M2) and Apple9 (M3/M4): 8x8 simdgroup MMA tiling.
+Tiling simd_mma_tiling(int64_t M,
+                       int64_t N,
+                       int64_t K,
+                       int64_t batch,
+                       bool ta,
+                       bool tb,
+                       int /*aligned*/,
+                       c10::ScalarType dt,
+                       const Gpu& gpu) {
+  const bool apple9 = gpu.tier == MpsGpuTier::Apple9;
+  const bool fp32 = dt == kFloat;
+  const int64_t elem_size = c10::elementSize(dt);
+  const int64_t slc = kCacheBytesPerCore * gpu.cores;
+  Tiling p;
+
+  // Thin / vector-like products (min(M, N) <= 16).
+  if (std::min(M, N) <= kUnit) {
+    const bool thin_m = M <= N, along_k = thin_m ? tb : !ta;
+    const int64_t thin = std::min(M, N), long_side = std::max(M, N);
+    const bool wide = long_side * batch >= int64_t{256} * gpu.cores;
+    (thin_m ? p.tm : p.tn) = thin <= 8 ? 8 : 16, (thin_m ? p.tn : p.tm) = 16;
+    int& simd_long = thin_m ? p.spec.simd_n : p.spec.simd_m;
+    if (!wide) {
+      const int64_t ks64 = std::min<int64_t>(ceil_div(K, int64_t{64}), kMppGemmMaxSimdgroups);
+      p.kc = ceil_div(K, int64_t{256}) <= 4 && ceil_div(long_side, int64_t{16}) * batch * ks64 <= 16 * gpu.cores ? 64
+                                                                                                                  : 256;
+      p.spec.k_groups = static_cast<int>(std::min<int64_t>(ceil_div(K, int64_t{p.kc}), kMppGemmMaxSimdgroups));
+      p.splits = K >= 8192 && long_side * batch < int64_t{64} * gpu.cores ? 4 : 1;
+    } else if (!along_k) {
+      simd_long = 4, p.kc = thin <= 8 ? 64 : 32, p.spec.pace = 2;
+    } else {
+      p.kc = 64, p.spec.k_groups = static_cast<int>(std::min<int64_t>(ceil_div(K, int64_t{64}), kMppGemmMaxSimdgroups));
+      p.spec.pace = 2, p.spec.pace_every = 2;
+    }
+    p.raster_m = thin_m;
+    p.k_chunk = ceil_div(ceil_div(K, int64_t{p.splits}), int64_t{p.kc}) * p.kc;
+    p.splits = static_cast<int>(ceil_div(K, p.k_chunk));
+    return p;
+  }
+
+  // Global split-K for deep reductions or K exceeding the 8192 chunk cap.
+  const float area = static_cast<float>(M * N);
+  const bool deep = static_cast<float>(K) / area > 0.1f && K > 2048;
+  int splits = 1;
+  int64_t k_chunk = K;
+  while ((deep && static_cast<float>(k_chunk) / area > 0.1f) || k_chunk > 8192) {
+    k_chunk = ceil_div(K, int64_t{splits *= 2});
+  }
+  const int bk = apple9 ? 32 : 16;
+  if (splits > 1) {
+    k_chunk = ceil_div(std::max<int64_t>(k_chunk, 1), int64_t{bk}) * bk;
+    splits = static_cast<int>(ceil_div(K, k_chunk));
+  }
+
+  // Pick tile dimensions from occupancy and SLC fit.
+  int bm = 64, bn = 64, sm = 2, sn = 2;
+  if (M <= 32 && N >= 512) {
+    bm = 32, bn = 128, sm = 2, sn = 4;
+  } else if (N <= 32) {
+    bm = M >= 512 ? 128 : M > 32 ? 64 : 32, bn = 32, sm = M >= 512 ? 4 : 2, sn = 2;
+  } else if (M <= 32) {
+    bm = 32;
+  }
+
+  const double target_tiles = static_cast<double>(kFullGridPerCore) * gpu.cores;
+  const double work = static_cast<double>(splits) * splits * M * N * batch;
+  auto halves = [&](bool n_side) {
+    if (work <= target_tiles * bm * bn) {
+      return true;
+    }
+    const int64_t re_read = (n_side ? M : N) * K * elem_size;
+    return fp32 && work <= 2.0 * target_tiles * bm * bn && bm * bn > 16 * 32 && re_read <= slc;
+  };
+  if (halves(false)) {
+    bm /= 2, sm = sn = 2;
+    for (bool along_n = true; bm > 16 || bn > 16; along_n = !along_n) {
+      const bool n_side = bn > 16 && (along_n || bm <= 16);
+      if (!halves(n_side)) {
+        break;
+      }
+      (n_side ? bn : bm) /= 2;
+    }
+  }
+  if (apple9) {
+    sm = sn = 2;
+    // Shrink 64x64 to 32x32 for better occupancy when K is long and operands fit in SLC.
+    if (bm == 64 && bn == 64 && K >= 1024 &&
+        ceil_div(M, int64_t{64}) * ceil_div(N, int64_t{64}) * batch * splits <= 16 * gpu.cores &&
+        (M + N) * K * elem_size <= 2 * slc) {
+      bm = bn = 32;
+    }
+  }
+
+  const int nsg = sm * sn;
+  const int64_t tile = int64_t{bm} * bn;
+  const bool fp32_groups = fp32 && bm == 32 && tile == 2048 && K >= int64_t{nsg} * 2 * kSimdMmaStepK;
+  p.sub_m = p.sub_n = std::max(1, static_cast<int>(std::sqrt(static_cast<double>(kFullGridPerCore * gpu.cores))));
+  p.raster_m = M <= N;
+  p.spec.simd_m = sm, p.spec.simd_n = sn;
+  p.tm = bm / sm, p.tn = bn / sn;
+  p.splits = splits, p.k_chunk = k_chunk;
+  p.kernel = MppGemmKernel::WholeK;
+
+  bool streams = false;
+  if (fp32_groups ||
+      (tile <= 1024 &&
+       (!mpp_block(p.tm, p.tn) ||
+        (p.k_chunk >= int64_t{nsg} * kSimdMmaStepK &&
+         p.k_chunk * (p.tm + p.tn - (bm + bn) / nsg) > 2 * (nsg - 1) * tile)))) {
+    p.spec.simd_m = p.spec.simd_n = 1, p.tm = bm, p.tn = fp32_groups ? bn / 2 : bn, p.spec.k_groups = nsg;
+  } else if (M <= 32 && N >= 512 && mpp_block(std::min<int64_t>(bm, ceil_pow2_at_least_8(M)), bn / nsg)) {
+    p.spec.simd_m = 1, p.spec.simd_n = nsg, p.tm = static_cast<int>(std::min<int64_t>(bm, ceil_pow2_at_least_8(M))),
+    p.tn = bn / nsg;
+    p.raster_m = true, p.spec.pace = 2, p.kc = 64, p.kernel = MppGemmKernel::Stepped, streams = true;
+  } else if (N <= 32 && bm >= 32) {
+    p.spec.simd_m = bm / 32, p.spec.simd_n = 1, p.spec.k_groups = nsg * 32 / bm, p.tm = 32;
+    p.tn = static_cast<int>(std::min<int64_t>(bn, ceil_pow2_at_least_8(N)));
+    p.spec.pace = 2, p.kc = 32, p.kernel = MppGemmKernel::Stepped, streams = true;
+  }
+  if (!streams && p.tm == 32 && (padding(M, 32) - padding(M, 16)) * 8 >= M) {
+    p.tm = 16;
+  }
+
+  if (fp32 && p.kernel == MppGemmKernel::WholeK) {
+    p.kernel = MppGemmKernel::Stepped;
+    p.kc = kSimdMmaStepK;
+    for (; p.tm > 32; p.tm /= 2) {
+      p.spec.simd_m *= 2;
+    }
+    p.spec.pace = 1, p.spec.pace_every = kPaceEvery;
+  }
+  p.halves = p.kernel == MppGemmKernel::WholeK && p.spec.k_groups == 1;
+  return p;
+}
+
 } // namespace
 
 std::vector<int32_t> MppGemmSpecialization::constants() const {
@@ -366,9 +507,12 @@ MppGemmPlan mpp_gemm_plan(const MppGemmShape& s, int aligned) {
   const Gpu gpu = current_gpu();
   const int64_t M = s.M, N = s.N, K = s.K, batch = s.batch;
   const int64_t elem_size = c10::elementSize(s.dtype);
-  Tiling p = apple10_tiling(M, N, K, batch, s.trans_a, s.trans_b, aligned, elem_size, gpu);
+  Tiling p = gpu.tier == MpsGpuTier::Apple10
+      ? apple10_tiling(M, N, K, batch, s.trans_a, s.trans_b, aligned, elem_size, gpu)
+      : simd_mma_tiling(M, N, K, batch, s.trans_a, s.trans_b, aligned, s.dtype, gpu);
 
-  p.k_iters = ceil_div(std::max(p.k_chunk, K - (p.splits - 1) * p.k_chunk), int64_t{p.kc} * p.spec.k_groups);
+  const int kc_or_whole = p.kernel == MppGemmKernel::WholeK ? 64 : p.kc;
+  p.k_iters = ceil_div(std::max(p.k_chunk, K - (p.splits - 1) * p.k_chunk), int64_t{kc_or_whole} * p.spec.k_groups);
   if (p.spec.pace == 1 && p.k_iters <= std::max(2, p.spec.pace_every)) {
     p.spec.pace = 0;
   }
@@ -377,19 +521,31 @@ MppGemmPlan mpp_gemm_plan(const MppGemmShape& s, int aligned) {
   const int64_t tiles_m = ceil_div(M, bm), tiles_n = ceil_div(N, bn);
   p.spec.aligned = M % bm == 0 && N % bn == 0;
   const int64_t k_step = int64_t{p.kc} * p.spec.k_groups;
-  p.spec.k_aligned = p.spec.aligned && k_step > 0 && p.k_chunk % k_step == 0 && K % k_step == 0 &&
-      (p.splits == 1 || K == int64_t{p.splits} * p.k_chunk);
+  p.spec.k_aligned = p.kernel == MppGemmKernel::Stepped && p.spec.aligned && k_step > 0 && p.k_chunk % k_step == 0 &&
+      K % k_step == 0 && (p.splits == 1 || K == int64_t{p.splits} * p.k_chunk);
 
   const bool partials = p.splits > 1 || (s.sum_batches && batch > 1);
-  if (s.dtype != kFloat && !partials && gpu.tier == MpsGpuTier::Apple10) {
-    p.spec.store = s.runs_bias_ok ? MppGemmStore::Runs : MppGemmStore::Tensor;
+  if (s.dtype != kFloat && !partials) {
+    const bool direct = p.kernel == MppGemmKernel::WholeK && p.spec.k_groups == 1 && s.direct_ok;
+    const bool one_step = !s.sum_batches && p.spec.k_groups * p.splits == 1 && p.k_iters == 1 && (aligned & 4) &&
+        std::min(p.tm, p.tn) >= 32;
+    p.spec.store = gpu.tier == MpsGpuTier::Apple10 ? (s.runs_bias_ok ? MppGemmStore::Runs : MppGemmStore::Tensor)
+        : direct                                   ? MppGemmStore::Direct
+        : one_step                                 ? MppGemmStore::Rows
+                                                   : MppGemmStore::Tensor;
   }
+  p.halves = p.halves && !p.spec.aligned && p.spec.store == MppGemmStore::Tensor &&
+      (p.spec.simd_m % 2 == 0 || p.spec.simd_n % 2 == 0);
 
   const int64_t blocks = p.spec.simd_m * p.spec.simd_n * p.tm * p.tn;
-  const int64_t floats = (p.spec.pace == 1 ? kMppGemmMaxSimdgroups : 0) +
-      std::max<int64_t>(
-          {std::min<int64_t>(p.spec.k_groups - 1, std::max<int64_t>(1, kMppGemmReduceSlotFloats / blocks)) * blocks,
-           4});
+  const int64_t tile_floats = ceil_div(blocks * elem_size, int64_t{sizeof(float)});
+  const int64_t floats = p.spec.store == MppGemmStore::Direct ? 0
+      : (p.spec.pace == 1 ? kMppGemmMaxSimdgroups : 0) +
+          std::max<int64_t>(
+              {std::min<int64_t>(p.spec.k_groups - 1, std::max<int64_t>(1, kMppGemmReduceSlotFloats / blocks)) * blocks,
+               p.halves ? blocks / 2 : 0,
+               p.spec.store == MppGemmStore::Rows ? tile_floats : 0,
+               4});
   const int64_t tg_simdgroups = p.spec.simd_m * p.spec.simd_n * p.spec.k_groups;
   MppGemmPlan plan{
       .kernel = p.kernel,
@@ -406,7 +562,7 @@ MppGemmPlan mpp_gemm_plan(const MppGemmShape& s, int aligned) {
   q.sub_m = p.sub_m, q.sub_n = p.sub_n;
   q.k_iters = static_cast<int32_t>(p.k_iters), q.k_chunk = static_cast<int32_t>(p.k_chunk), q.splits = p.splits;
   const bool grid_2d = p.splits * batch == 1 || (tiles_m <= p.sub_m && tiles_n <= p.sub_n && p.splits * batch <= 65535);
-  q.raster_m = p.raster_m, q.halves = false, q.grid_2d = grid_2d;
+  q.raster_m = p.raster_m, q.halves = p.halves, q.grid_2d = grid_2d;
   q.partials = partials;
   plan.grid = grid_2d ? std::array<int64_t, 3>{tiles_n, tiles_m, p.splits * batch}
                       : std::array<int64_t, 3>{tiles_m * tiles_n * p.splits * batch, 1, 1};
