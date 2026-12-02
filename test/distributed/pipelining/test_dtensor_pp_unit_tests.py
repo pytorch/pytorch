@@ -75,22 +75,7 @@ def _requires_multi_gpu(fn):
 # =============================================================================
 
 
-class DTensorPPTestBase(MultiProcContinuousTest):
-    # instantiate_device_type_tests copies non-test members using getattr(). A
-    # classmethod defined on generic_test_class is copied already bound to that
-    # class and cannot see the generated class's device_type. Defining backend_str
-    # on this base leaves it inherited, so cls refers to the generated
-    # device-specific test class when called.
-    @classmethod
-    def backend_str(cls, device) -> str:
-        return dist.get_default_backend_for_device(cls.device_type)
-
-    def _rank_device(self, device: str) -> torch.device:
-        device_type = torch.device(device).type
-        return torch.device(device_type, self.rank)
-
-
-class TestDTensorPPUnitTests(DTensorPPTestBase):
+class TestDTensorPPUnitTests(MultiProcContinuousTest):
     """Unit tests for DTensor PP metadata infrastructure.
 
     All tests live in a single class so the process group is initialized once
@@ -98,6 +83,15 @@ class TestDTensorPPUnitTests(DTensorPPTestBase):
     """
 
     hw_classification = HardwareClassification.ACCELERATOR
+
+    @classmethod
+    def backend_str(cls, device) -> str:
+        device_type = torch.device(device).type
+        return dist.get_default_backend_for_device(device_type)
+
+    def _rank_device(self, device: str) -> torch.device:
+        device_type = torch.device(device).type
+        return torch.device(device_type, self.rank)
 
     def init_pg(self, device: torch.device):
         if torch.accelerator.is_available():
