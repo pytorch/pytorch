@@ -21,12 +21,22 @@ Tensor _mps_linear(const Tensor& input, const Tensor& weight_arg, const std::opt
   TORCH_CHECK(input.is_mps(), "Tensor for argument input is on ", input.device(), " but expected on mps");
   TORCH_CHECK(supportedFloatingOrComplexType(weight_arg), "MPS device does not support linear for non-float weights");
   TORCH_CHECK(weight_arg.is_mps(), "Tensor for argument weight is on ", weight_arg.device(), " but expected on mps");
+  TORCH_CHECK(input.scalar_type() == weight_arg.scalar_type(),
+              "input and weight must have the same dtype, but got ",
+              input.scalar_type(),
+              " and ",
+              weight_arg.scalar_type());
 
   const Tensor& bias = *(at::borrow_from_optional_tensor(bias_opt));
   const bool is_bias_defined = bias.defined();
   if (is_bias_defined) {
     TORCH_CHECK(bias.is_mps(), "Tensor for argument bias is on ", bias.device(), " but expected on mps");
     TORCH_CHECK(supportedFloatingOrComplexType(bias), "MPS device does not support linear for non-float bias");
+    TORCH_CHECK(input.scalar_type() == bias.scalar_type(),
+                "input and bias must have the same dtype, but got ",
+                input.scalar_type(),
+                " and ",
+                bias.scalar_type());
   }
 
   auto weight = (weight_arg.dim() == 1) ? weight_arg.unsqueeze(0) : weight_arg;
@@ -51,19 +61,18 @@ Tensor _mps_linear(const Tensor& input, const Tensor& weight_arg, const std::opt
     inferExpandGeometry_dimvector(bias.sizes(), bias.strides(), output_size);
   }
 
-  Tensor output =
-      at::empty(output_size, input.scalar_type(), std::nullopt, kMPS, std::nullopt, input.suggest_memory_format());
-
-  if (output.numel() == 0) {
+  if (c10::multiply_integers(output_size) == 0) {
+    Tensor output =
+        at::empty(output_size, input.scalar_type(), std::nullopt, kMPS, std::nullopt, input.suggest_memory_format());
     // Squeeze last dim of 1D linear
     return weight_arg.dim() != 1 ? output : output.squeeze(-1);
   }
 
   // An empty reduction dimension (in_features == 0) makes the matmul term
-  // zero, so the result is just the broadcast bias. Neither the NDArray fast
-  // path nor MPSGraph can take a zero-length dimension (MPSNDArray asserts
-  // and aborts the process).
+  // zero, so the result is just the broadcast bias.
   if (input.size(-1) == 0) {
+    Tensor output =
+        at::empty(output_size, input.scalar_type(), std::nullopt, kMPS, std::nullopt, input.suggest_memory_format());
     if (is_bias_defined) {
       output.copy_(bias.expand(output.sizes()));
     } else {
@@ -90,6 +99,9 @@ Tensor _mps_linear(const Tensor& input, const Tensor& weight_arg, const std::opt
     // Squeeze last dim of 1D linear
     return weight_arg.dim() != 1 ? result : result.squeeze(-1);
   }
+
+  Tensor output =
+      at::empty(output_size, input.scalar_type(), std::nullopt, kMPS, std::nullopt, input.suggest_memory_format());
   MPSStream* stream = getCurrentMPSStream();
   struct CachedGraph : public MPSCachedGraph {
     CachedGraph(MPSGraph* graph) : MPSCachedGraph(graph) {}
@@ -104,9 +116,7 @@ Tensor _mps_linear(const Tensor& input, const Tensor& weight_arg, const std::opt
   // miscomputes the output shape, aborting during MLIR compilation for complex inputs on
   // macOS 27 (see agent_space/mm_complex_broadcast_crash.swift). A pre-flattened 2D input
   // keeps the fused pattern from forming; the output reshape stays in-graph (it does not
-  // trigger the bug and lets the Placeholder honor non-contiguous output strides). This
-  // also covers the original reasons for reshaping: the 5D matmul crash (#114942) and the
-  // >2D fp16/bf16 non-determinism on Apple10+.
+  // trigger the bug and lets the Placeholder honor non-contiguous output strides).
   bool needs_flatten = input.dim() > 4;
   if (!needs_flatten && is_bias_defined) {
     // improves performance with 3D+ inputs
