@@ -607,9 +607,10 @@ def itree_combine_plan(
     if not tile_n:
         # Narrow blocks pay off only for the staged combine; the global-memory chain keeps 128.
         rpb = _MULTIROW_ROWS_PER_BLOCK
-    # The fold reads only the partition count (uniform counts were decided above from
-    # the real split and require whole partitions), so ragged and whole splits of one
+    # The fold reads only the partition count, so ragged and whole splits of one
     # partition count share a combine plan and its kernel; slots 2 and 4 repeat 1 and 3.
+    # Uniform counts need whole partitions and were decided above from the real split;
+    # TileReduce's count == last check sees it only on the stage-one split plan.
     bte, chunk = itree.split[1], itree.split[3]
     return _ItreePlan(
         "combine",
@@ -958,7 +959,9 @@ def reduce_row_tile(
     # Dispatchers resolve PYTORCH_NATIVE_INNER_TREE (reduction_order), so only an explicit
     # order="inner_tree" selects the tree here, and it raises rather than use another DAG.
     if order not in (None, "unordered", "inner_tree"):
-        raise ValueError(f"order must be None, 'unordered' or 'inner_tree': {order!r}")
+        hint = " ('linear' is now 'unordered')" if order == "linear" else ""
+        msg = f"order must be None, 'unordered' or 'inner_tree': {order!r}{hint}"
+        raise ValueError(msg)
     # Rows of whole vectors at a pitch of whole vectors have no edges; normal path
     # selection folds them with one kernel per vector class.
     if ragged_vector:
