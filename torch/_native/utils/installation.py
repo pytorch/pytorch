@@ -1,12 +1,6 @@
 """Readiness and device-support policies for deferred native overrides."""
 
-from __future__ import annotations
-
-from typing import TYPE_CHECKING
-
-
-if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator
 
 import torch
 
@@ -29,7 +23,8 @@ def deferred_installation(
     backend: str = "cuda", *, supports_device: Callable[[int], bool] | None = None
 ) -> DeferredInstallation:
     """Wait for a Torch backend; optionally restrict device support after readiness."""
-    runtime = getattr(torch, backend)
+    backend = torch.device(backend).type
+    runtime = torch.get_device_module(backend)
     if supports_device is None:
         return DeferredInstallation(schedule=runtime._lazy_call)
 
