@@ -550,8 +550,10 @@ AOTITorchError aoti_torch_cpu__qconv2d_pointwise_binary_tensor_(
         pointer_to_optional<std::string_view>(unary_attr),
         unary_scalars_list,
         pointer_to_optional<std::string_view>(unary_algorithm));
-    // The op returns (), but Inductor's cpp wrapper always passes an output handle.
-    *ret0 = new_tensor_handle(at::Tensor(*tensor_handle_to_tensor_pointer(accum)));
+    // The op returns (), but Inductor's cpp wrapper always passes an output
+    // handle.
+    *ret0 =
+        new_tensor_handle(at::Tensor(*tensor_handle_to_tensor_pointer(accum)));
   });
 }
 
