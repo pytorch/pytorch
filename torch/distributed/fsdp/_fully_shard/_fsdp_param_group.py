@@ -86,12 +86,14 @@ class FSDPCommContext:
     def __init__(self) -> None:
         # Post-forward order for implicit backward prefetching
         self.post_forward_order: list[FSDPParamGroup] = []  # will cause ref cycles
-        # Start indices in post_forward_order of forwards awaiting backward
-        # (strictly increasing; a trailing entry equal to len(post_forward_order)
-        # marks a started forward that has not recorded any group yet). Tracked
-        # at forward granularity so cross-forward prefetch stays rank-consistent
-        # when ranks differ in which submodules run backward.
-        self._pending_forward_starts: list[int] = []
+        # Start indices in post_forward_order where each root forward began.
+        self._forward_start_indices: set[int] = set()
+        # End indices (len(post_forward_order) at root post-forward) of recorded
+        # grad-enabled forwards whose backward has not yet finished.
+        self._pending_forward_ends: set[int] = set()
+        # Subset of _pending_forward_ends whose output backward hook fired in
+        # the currently executing autograd backward; retired in finish_backward.
+        self._started_forward_ends: set[int] = set()
 
     def lazy_init(self, device: torch.device):
         self.device_handle = _get_device_handle(device.type)
@@ -133,20 +135,37 @@ class FSDPCommContext:
         self.clear_post_forward_order()
 
     def mark_forward_start(self) -> None:
-        idx = len(self.post_forward_order)
-        if not self._pending_forward_starts or self._pending_forward_starts[-1] != idx:
-            self._pending_forward_starts.append(idx)
+        """Record the start index of a root forward in ``post_forward_order``."""
+        self._forward_start_indices.add(len(self.post_forward_order))
+
+    def mark_forward_end(self) -> int | None:
+        """Mark the end of a grad-enabled root forward if it recorded any groups.
+
+        Returns the end index (equal to the next forward's start index) to pass
+        to :meth:`mark_forward_backward_started` when backward begins, or
+        ``None`` if the forward recorded no param groups.
+        """
+        end_index = len(self.post_forward_order)
+        if end_index in self._forward_start_indices:
+            return None
+        self._pending_forward_ends.add(end_index)
+        return end_index
+
+    def mark_forward_backward_started(self, end_index: int) -> None:
+        """Record that the forward ending at ``end_index`` has entered backward."""
+        self._started_forward_ends.add(end_index)
 
     def finish_backward(self) -> None:
-        starts = self._pending_forward_starts
-        if starts and starts[-1] == len(self.post_forward_order):
-            starts.pop()
-        if starts:
-            starts.pop()
+        """Retire all forwards whose backward ran in the just-finished pass."""
+        self._pending_forward_ends.difference_update(self._started_forward_ends)
+        self._started_forward_ends.clear()
 
     def clear_post_forward_order(self) -> None:
+        """Clear ``post_forward_order`` and all forward-boundary tracking."""
         self.post_forward_order.clear()
-        self._pending_forward_starts.clear()
+        self._forward_start_indices.clear()
+        self._pending_forward_ends.clear()
+        self._started_forward_ends.clear()
 
     def get_all_gather_streams(
         self, async_op: bool, training_state: TrainingState
@@ -1110,19 +1129,20 @@ class FSDPParamGroup:
         if self._param_group_index != self._num_param_groups - 1:
             return
         module_start = curr_index - self._param_group_index
-        if module_start <= 0:
+        # Stop at a forward start boundary unless the preceding forward still
+        # awaits backward (e.g. 1F1B cooldown or multi-forward single-backward).
+        # Same-forward entries (not in _forward_start_indices) always prefetch,
+        # preserving retain_graph=True shared-layer overlap.
+        if module_start <= 0 or (
+            module_start in self.comm_ctx._forward_start_indices
+            and module_start not in self.comm_ctx._pending_forward_ends
+        ):
             return
         order = self.comm_ctx.post_forward_order
         prev_last = order[module_start - 1]
         if prev_last.modules is self.modules:
             return
         prev_start = max(0, module_start - (prev_last._param_group_index + 1))
-        # Prefetch if the target belongs to the same forward pass (e.g.
-        # retain_graph=True) or another forward still awaits backward (e.g. 1F1B).
-        starts = self.comm_ctx._pending_forward_starts
-        pending = len(starts) - (bool(starts) and starts[-1] == len(order))
-        if module_start in starts and pending <= 1:
-            return
         for idx in range(module_start - 1, prev_start - 1, -1):
             self._prefetch_unshard(order[idx], "backward")
 
