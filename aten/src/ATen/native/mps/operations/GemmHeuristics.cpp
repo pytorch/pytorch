@@ -1,6 +1,8 @@
 #include <ATen/mps/MPSDevice.h>
 #include <ATen/native/mps/operations/GemmHeuristics.h>
 
+#include <algorithm>
+
 namespace at::native::mps {
 
 GemvConfig GemvPolicy::clamp_vec(GemvConfig cfg, int64_t align) {
@@ -12,6 +14,33 @@ GemvConfig GemvPolicy::clamp_vec(GemvConfig cfg, int64_t align) {
 
 namespace {
 
+constexpr int kT2dSimdgroups = 16;
+constexpr int kUltraCores = 60;
+// System-level cache scales roughly at 1 MB per GPU core.
+constexpr int64_t kCacheBytesPerCore = 1 << 20;
+
+enum class MpsGpuTier {
+  Apple7_8, // M1/M2: 8x8 simdgroup MMA, no native bf16 matrix units
+  Apple9, // M3/M4: 8x8 simdgroup MMA with native bf16 matrix units
+  Apple10, // M5+: 16x16x16 tensor units
+};
+
+struct Gpu {
+  MpsGpuTier tier;
+  int cores;
+};
+
+Gpu current_gpu() {
+  static const Gpu gpu = [] {
+    const auto tier = at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_10_PLUS) ? MpsGpuTier::Apple10
+        : at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_9_PLUS)             ? MpsGpuTier::Apple9
+                                                                                               : MpsGpuTier::Apple7_8;
+    const int cores = static_cast<int>(at::mps::MPSDevice::getInstance()->getCoreCount());
+    return Gpu{.tier = tier, .cores = cores > 0 ? cores : 10};
+  }();
+  return gpu;
+}
+
 GemvConfig t2d(int nsimd, int kq) {
   GemvConfig cfg{nsimd, 1};
   cfg.kq = kq;
@@ -21,9 +50,7 @@ GemvConfig t2d(int nsimd, int kq) {
 
 } // namespace
 
-// One profile for all GPU generations: sweep-fitted on M5 Pro and biased
-// toward oversubscription, since on unmeasured hardware extra simdgroups only
-// add reduction overhead while missing ones leave memory latency exposed.
+// One profile for all GPU generations, scaled by core count.
 // nsimd_min and nsimd_max must match the built MB_GEMV_* kernels, since the
 // snap assumes contiguous powers of two.
 GemvTuning gemv_tuning(c10::ScalarType dt) {
@@ -45,7 +72,7 @@ GemvTuning gemv_tuning(c10::ScalarType dt) {
     t.nsimd_min = 4;
     t.waves = 56;
     t.t2d_kq = 4;
-    t.scalar_cols_k = 16384; // long fp32 reductions prefer scalar columns
+    t.scalar_cols_k = 16384; // long fp32 reductions prefer scalar columns when narrow
     t.nt_nsimd_hi = 16;
     t.nt_vec = 4;
   }
@@ -61,34 +88,33 @@ GemvPolicy GemvPolicy::current() {
 
 GemvConfig GemvPolicy::pick_t(c10::ScalarType dt, int64_t outlen, int64_t K, int64_t align) const {
   const GemvTuning t = gemv_tuning(dt);
+  const int64_t cores = cores_ > 0 ? cores_ : 10;
 
-  // Small matrices sit in cache, so let t2d stream them.
-  if (outlen <= t.small_outlen) {
-    return t2d(16, t.t2d_kq);
+  // Apple10+ and large multi-die GPUs saturate DRAM faster with 8-byte loads
+  // per lane on long reductions when wide enough to fill every core.
+  const int vec8 = static_cast<int>(8 / c10::elementSize(dt));
+  if (K >= 16384 && (current_gpu().tier == MpsGpuTier::Apple10 || cores >= kUltraCores) &&
+      outlen >= int64_t{32} * vec8 * cores && (align & (vec8 - 1)) == 0) {
+    return {16, vec8};
   }
-  // Very long fp32 reductions prefer scalar columns.
-  if (t.scalar_cols_k && K >= t.scalar_cols_k) {
-    return {32, 1};
+  if (t.scalar_cols_k && K >= t.scalar_cols_k && outlen > t.small_outlen) {
+    return cores >= kUltraCores && outlen >= 32 * cores ? clamp_vec({16, 2}, align) : GemvConfig{32, 1};
+  }
+  // Use 16-byte-load t2d when output is small or 64-col blocks under-fill the GPU.
+  if (outlen <= t.small_outlen || (outlen < 64 * cores && K < 16384)) {
+    const int kq = dt == at::kFloat || outlen <= t.small_outlen ? 8 : 4;
+    return t2d(kT2dSimdgroups, kq);
   }
 
-  // Aim for about waves simdgroups per core. The output gives blocks of them,
-  // the rest comes from splitting K.
   const int64_t block_n = int64_t{32} * t.vec;
-  const int64_t target = int64_t(cores_ > 0 ? cores_ : 10) * t.waves;
+  const int64_t target = cores * t.waves;
   const int64_t narrow = target * block_n / t.nsimd_max;
   const int64_t wide = target * block_n / t.nsimd_min;
 
-  // Narrow output splits K the most, wide output the least.
   int nsimd = outlen <= narrow ? t.nsimd_max : outlen <= wide ? t.nsimd_max / 2 : t.nsimd_min;
+  int k_cap = std::clamp(static_cast<int>(K / t.min_k_per_simd), t.nsimd_min, t.nsimd_max);
+  nsimd = std::min(nsimd, k_cap);
 
-  // Keep enough K on each simdgroup to be worth the split.
-  int k_cap = static_cast<int>(K / t.min_k_per_simd);
-  k_cap = k_cap < t.nsimd_min ? t.nsimd_min : (k_cap > t.nsimd_max ? t.nsimd_max : k_cap);
-  if (nsimd > k_cap) {
-    nsimd = k_cap;
-  }
-
-  // Round down to a built nsimd (power of two in range).
   int chosen = t.nsimd_min;
   while (chosen * 2 <= nsimd && chosen < t.nsimd_max) {
     chosen *= 2;
@@ -96,15 +122,32 @@ GemvConfig GemvPolicy::pick_t(c10::ScalarType dt, int64_t outlen, int64_t K, int
   return clamp_vec({chosen, t.vec}, align);
 }
 
-// gemv_nt reduces one whole row per simdgroup, so occupancy is outlen
-// simdgroups no matter what nsimd is; nsimd only sets threadgroup granularity
-// and vec the K-loop load width.
-GemvConfig GemvPolicy::pick_nt(c10::ScalarType dt, int64_t outlen, int64_t /*K*/, int64_t align) const {
+// gemv_nt reduces one whole row per simdgroup; split K across 4 simdgroups
+// (NtSk) when output rows under-fill the GPU or on Apple10+ for large matrices.
+GemvConfig GemvPolicy::pick_nt(c10::ScalarType dt, int64_t outlen, int64_t K, int64_t align) const {
   const GemvTuning t = gemv_tuning(dt);
-  if (dt == at::kFloat) {
-    return clamp_vec({outlen >= 2048 ? t.nt_nsimd_lo : t.nt_nsimd_hi, t.nt_vec}, align);
+  const int64_t cores = cores_ > 0 ? cores_ : 10;
+  const int64_t elem_size = c10::elementSize(dt);
+  const int64_t vec16 = 16 / elem_size;
+  const int64_t slc = kCacheBytesPerCore * cores;
+  if ((align & (vec16 - 1)) == 0 && K >= 128 * vec16) {
+    if (outlen <= 8 * cores) {
+      return GemvConfig{4, static_cast<int>(vec16), 4, GemvKernel::NtSk};
+    }
+    if (outlen * K * elem_size >= slc / 2) {
+      if (current_gpu().tier == MpsGpuTier::Apple10 && K >= 256 * vec16) {
+        return GemvConfig{4, static_cast<int>(vec16), 4, GemvKernel::NtSk};
+      }
+      if (cores >= kUltraCores) {
+        return GemvConfig{1, static_cast<int>(vec16)};
+      }
+    }
+    // On large multi-die GPUs, 2 simdgroups/TG improves load balance and SLC locality.
+    if (cores >= kUltraCores) {
+      return GemvConfig{2, static_cast<int>(vec16)};
+    }
   }
-  return clamp_vec({outlen >= 8192 ? t.nt_nsimd_hi : t.nt_nsimd_lo, t.nt_vec}, align);
+  return clamp_vec({outlen >= 8192 && dt != at::kFloat ? t.nt_nsimd_hi : t.nt_nsimd_lo, t.nt_vec}, align);
 }
 
 } // namespace at::native::mps
