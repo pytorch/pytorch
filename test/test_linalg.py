@@ -5221,6 +5221,7 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
             for A, B, left, upper, uni in gen_inputs((b, n, k), dtype, device, well_conditioned=True):
                 self._test_linalg_solve_triangular(A, B, upper, left, uni)
 
+    @onlyAccelerator
     @dtypes(torch.float32)
     def test_linalg_inv_large_batch(self, device, dtype):
         # The batched hipBLAS and rocSOLVER kernels launch nothing above 65536
