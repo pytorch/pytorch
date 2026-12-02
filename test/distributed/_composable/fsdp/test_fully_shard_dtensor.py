@@ -19,8 +19,13 @@ from torch.distributed.tensor import (
     Shard,
 )
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
-from torch.testing._internal.common_fsdp import FSDPTestContinuous, get_devtype, MLP
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_fsdp import (
+    FSDPTestContinuous,
+    FSDPTestMultiThread,
+    get_devtype,
+    MLP,
+)
+from torch.testing._internal.common_utils import run_tests, TestCase
 
 
 device_type = torch.device(get_devtype())
@@ -382,7 +387,26 @@ class TestFullyShardDTensor(FSDPTestContinuous):
             unused_grad.to_local(), torch.zeros_like(unused_grad.to_local())
         )
 
-    @skip_if_lt_x_gpu(2)
+
+class TestFullyShardDTensorValidationCPU(TestCase):
+    def test_validation_at_least_one_required(self):
+        """Error when neither shard nor replicate is set."""
+        with self.assertRaisesRegex(ValueError, "At least one of shard or replicate"):
+            DataParallelMeshDims()
+
+
+class TestFullyShardDTensorValidation(FSDPTestMultiThread):
+    @property
+    def world_size(self) -> int:
+        return 2
+
+    def perThreadTearDown(self):
+        from torch.distributed.tensor.debug import _clear_sharding_prop_cache
+
+        super().perThreadTearDown()
+        _clear_sharding_prop_cache()
+
+    @skip_if_lt_x_gpu(1)
     def test_validation_non_replicate_dp_placement(self):
         """Error when a param has non-Replicate placement on the DP shard dim."""
         mesh = init_device_mesh(
@@ -405,7 +429,7 @@ class TestFullyShardDTensor(FSDPTestContinuous):
                 dp_mesh_dims=DataParallelMeshDims(shard="fsdp"),
             )
 
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu(1)
     def test_validation_invalid_dim_names(self):
         """Error when dp_mesh_dims references nonexistent mesh dim names."""
         mesh = init_device_mesh(
@@ -420,7 +444,7 @@ class TestFullyShardDTensor(FSDPTestContinuous):
                 dp_mesh_dims=DataParallelMeshDims(shard="nonexistent"),
             )
 
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu(1)
     def test_validation_mesh_mismatch(self):
         """Error when param DTensor mesh differs from the mesh passed to fully_shard."""
         mesh1 = init_device_mesh(
@@ -446,12 +470,7 @@ class TestFullyShardDTensor(FSDPTestContinuous):
                 dp_mesh_dims=DataParallelMeshDims(shard="fsdp"),
             )
 
-    def test_validation_at_least_one_required(self):
-        """Error when neither shard nor replicate is set."""
-        with self.assertRaisesRegex(ValueError, "At least one of shard or replicate"):
-            DataParallelMeshDims()
-
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu(1)
     def test_validation_spmd_mesh_non_dtensor_params(self):
         """Error when dp_mesh_dims is provided but params are not DTensors."""
         mesh = init_device_mesh(
@@ -466,7 +485,7 @@ class TestFullyShardDTensor(FSDPTestContinuous):
                 dp_mesh_dims=DataParallelMeshDims(shard="fsdp"),
             )
 
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu(1)
     def test_validation_reshard_after_forward_int_spmd(self):
         """Error when reshard_after_forward is int with SPMD mesh."""
         mesh = init_device_mesh(
