@@ -107,8 +107,7 @@ def _skip_reason():
         return "native DSL overrides are disabled via TORCH_DISABLE_NATIVE_JIT"
     if not tu.runtime_available() or not tu._version_is_sufficient():
         return "a supported Triton is not installed"
-    version = tu.runtime_version()
-    if (version.major, version.minor) < (3, 8):
+    if not ptx_cvt.triton_version_is_sufficient():
         return "the override needs Triton 3.8"
     return None
 
@@ -176,6 +175,26 @@ class TestToDtypeRoundedTriton(TestCase):
                 self.assertEqual(actual.stride(), y.stride())
                 self.assertSameBits(actual.contiguous().flatten(), expected)
 
+    def test_size_one_strides(self):
+        # The strides of size-1 dims don't change the memory order: an out=
+        # tensor whose size-1 dim has another stride takes the Triton kernel.
+        from torch._native.ops.to_dtype_rounded import triton_kernels
+
+        x = torch.randn(1, 16, 8, device="cuda").transpose(1, 2)
+        storage = torch.empty(128, device="cuda", dtype=torch.float16)
+        out = storage.as_strided(x.shape, (5, 1, 8))
+        self.assertNotEqual(out.stride(), x.stride())
+        values = _strided(x.contiguous().flatten())
+        with mock.patch.object(
+            triton_kernels, "to_dtype_rounded", wraps=triton_kernels.to_dtype_rounded
+        ) as kernel:
+            torch.ops.aten._to_dtype_rounded.out(
+                x, torch.float16, "toward_positive", out=out
+            )
+            self.assertEqual(kernel.call_count, 1)
+            expected = values.to(torch.float16, round="toward_positive")
+        self.assertSameBits(out.contiguous().flatten(), expected)
+
     @parametrize("cc", [80, 89, 90])
     def test_plans_of_older_gpus(self, cc):
         # Their instructions exist here too: none is family-specific before
@@ -184,15 +203,18 @@ class TestToDtypeRoundedTriton(TestCase):
             self.skipTest(f"requires sm_{cc}")
         from torch._native.ops.to_dtype_rounded import triton_kernels
 
+        planned = 0
         for src, dst in PAIRS:
             x = _inputs(src, dst).cuda()
             for mode in MODES:
                 if plan(src, dst, mode, (cc,)) is None:
                     continue
+                planned += 1
                 with self.subTest(pair=_pair_name((src, dst)), mode=mode):
                     actual = torch.empty_like(x, dtype=dst)
                     triton_kernels.to_dtype_rounded(x, actual, mode, (cc,))
                     self.assertSameBits(actual, _strided(x).to(dst, round=mode))
+        self.assertGreater(planned, 0)
 
     def test_float8_e5m3fnu_compiles_for_sm_107(self):
         # Its instructions need sm_107f, which CI lacks: compile the kernel for

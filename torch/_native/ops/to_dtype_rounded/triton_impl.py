@@ -2,6 +2,7 @@ import functools
 import logging
 
 import torch
+from torch._prims_common import check_significant_strides
 
 from ... import triton_utils as tu
 from ...triton.ptx_cvt import plan, PTX_ROUNDINGS, triton_version_is_sufficient
@@ -28,17 +29,11 @@ def _cond(self, dtype, round, *, memory_format=None, out) -> bool:
         and round in PTX_ROUNDINGS
         and out.shape == self.shape
         and self.numel() > 0
-        # The kernel converts the elements in memory order: contiguous (also
-        # with different strides in size-1 dims, and without dispatching the
-        # check below), or dense with the same strides (e.g. transposed or
-        # channels_last).
-        and (
-            (self.is_contiguous() and out.is_contiguous())
-            or (
-                out.stride() == self.stride()
-                and torch.ops.aten.is_non_overlapping_and_dense.default(self)
-            )
-        )
+        # The kernel converts the elements in memory order: both dense, with
+        # the same strides where they matter (sizes above 1), e.g. contiguous,
+        # transposed or channels_last.
+        and check_significant_strides(self, out, only_cuda=False)[0]
+        and torch.ops.aten.is_non_overlapping_and_dense.default(self)
         and not torch._C._overlaps(out, self)
         and plan(self.dtype, dtype, round, _ccs(self.get_device())) is not None
     )

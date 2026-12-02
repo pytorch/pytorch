@@ -24,9 +24,10 @@ def round_toward(x, DTYPE: tl.constexpr, MODE: tl.constexpr, SATURATION: tl.cons
     zero, subnormals and up to infinity, but not past SATURATION, the largest
     finite value of formats that saturate (0 for others). Comparisons with NaN
     are false, so NaN is left alone. The steps need Triton's conversion to give
-    one of the two values around x, and to_nearest_even (which returns it) a
-    correctly rounded one: its callers only use it where that conversion is a
-    single instruction to nearest (see ptx_cvt.plan; for float8, from sm_89).
+    one of the two values around x, which it does where ptx_cvt.plan steps it
+    (even through float16, as Triton 3.8 converts to float8 on sm_89), and
+    to_nearest_even (which returns it) a correctly rounded one, which it is
+    where it is a single instruction to nearest.
     """
     rounded = x.to(DTYPE, fp_downcast_rounding="rtne")
     if MODE == "to_nearest_even":
@@ -51,6 +52,7 @@ def round_toward(x, DTYPE: tl.constexpr, MODE: tl.constexpr, SATURATION: tl.cons
             step = tl.where((bits & 1) == 0, up + down, 0)
         else:
             tl.static_assert(False, "unknown rounding MODE")
+            step = down  # Unreachable: defines step for type checkers.
         return (bits + step.to(bits.dtype)).to(DTYPE, bitcast=True)
 
 
@@ -80,5 +82,6 @@ def round_overflow(
         big = tl.abs(x) == float("inf")
     else:
         tl.static_assert(False, "unknown rounding MODE")
+        big = x != x  # Unreachable: defines big for type checkers.
     overflow = tl.full(y.shape, OVERFLOW, y.dtype)
     return tl.where(big, tl.where(x < 0, -overflow, overflow), y)
