@@ -2304,6 +2304,12 @@ def _is_big_gpu(device: torch.device, min_sms_override: int | None) -> bool:
             return False
         return True
 
+    # 68/16 are CUDA SM / XPU subslice counts. Other accelerators report core
+    # counts with no SM semantics, so the CUDA cutoff must not reject them.
+    # An explicit threshold still applies to every device.
+    if min_sms_override is None and device.type not in ("cuda", "xpu"):
+        return True
+
     min_sms = min_sms_override
     if min_sms is None:
         min_sms = 16 if device.type == "xpu" else 68  # 3080
