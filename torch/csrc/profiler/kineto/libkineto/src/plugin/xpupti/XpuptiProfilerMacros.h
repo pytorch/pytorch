@@ -19,7 +19,7 @@ namespace KINETO_NAMESPACE {
 
 using namespace libkineto;
 
-// Used to enable future features in PTI before release.
+// True when the PTI headers are version MAJOR.MINOR or newer.
 #define PTI_VERSION_AT_LEAST(MAJOR, MINOR) \
   (PTI_VERSION_MAJOR > MAJOR ||            \
    (PTI_VERSION_MAJOR == MAJOR && PTI_VERSION_MINOR >= MINOR))
