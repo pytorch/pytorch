@@ -2105,6 +2105,12 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
         self.assertIs(vars(loaded), attrs)
         self.assertIs(gc.get_referents(loaded.view)[0], loaded)
 
+    @mock.patch.object(GuardsStatePickler, "_retain_dict_aliases")
+    def test_custom_reducer_skips_unused_alias_scan(self, scan):
+        value = ReduceDictionary(DictionaryToken())
+        self._roundtrip_pruned({"data": value}, [value])
+        scan.assert_not_called()
+
     @parametrize("kind", [dict, OrderedDict])
     def test_late_keys_view_owner(self, kind):
         module = torch.nn.Module()
@@ -6140,11 +6146,13 @@ class TestGuardSerialization(TestGuardSerializationBase):
             return rest[-1]
 
         hook_api = torch.nn.modules.module
-        handle = hook_api.register_module_forward_hook(hook, **{flag_name: True})
-        self.addCleanup(handle.remove)
         suffix = "with_kwargs" if flag_name == "with_kwargs" else "always_called"
         registry_name = f"_global_forward_hooks_{suffix}"
         flags = getattr(hook_api, registry_name)
+        self.enterContext(mock.patch.dict(flags))
+        handle = self.enterContext(
+            hook_api.register_module_forward_hook(hook, **{flag_name: True})
+        )
 
         def fn(x, module):
             return x + sum(key in flags for key in module._forward_hooks)
@@ -6910,8 +6918,9 @@ class TestGuardSerialization(TestGuardSerializationBase):
         compiled = fn.aot_compile(((x, mapping), {}))
         data = AOTCompiledFunction.serialize(compiled).serialized_data
         loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+        mapping.hits += 1
         self.assertEqual(loaded(x, mapping), x + 1)
-        with mock.patch.dict(vars(mapping), {"keys": lambda: ("a", "b")}, clear=True):
+        with mock.patch.dict(vars(mapping), {"keys": lambda: ("a", "b")}):
             self.assertFalse(loaded.guard_check(x, mapping))
         with mock.patch.object(kind, "keys", lambda self: ("a", "b")):
             self.assertFalse(loaded.guard_check(x, mapping))
