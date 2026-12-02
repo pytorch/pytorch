@@ -1207,25 +1207,10 @@ class TestOptimRenewed(TestCase):
         lambda p: _get_device_type(p["device"])
         not in p["optim_info"].supports_fused_on,
     )
-    @decorateIf(
-        unittest.skip(
-            "MPS supports only torch.float16, torch.float32 and torch.bfloat16"
-        ),
-        lambda p: _get_device_type(p["device"]) == "mps"
-        and p["dtype"] not in (torch.float16, torch.float32, torch.bfloat16),
-    )
     def test_fused_matches_forloop(self, device, dtype, optim_info):
         if _get_device_type(device) not in optim_info.supports_fused_on:
             self.skipTest(
                 f"{device} is not supported for fused on {optim_info.optim_cls.__name__}"
-            )
-        if _get_device_type(device) == "mps" and dtype not in (
-            torch.float16,
-            torch.float32,
-            torch.bfloat16,
-        ):
-            self.skipTest(
-                "MPS supports only torch.float16, torch.float32 and torch.bfloat16"
             )
         self._test_derived_optimizers(device, dtype, optim_info, "fused")
         self._test_derived_optimizers(
@@ -2656,7 +2641,6 @@ class TestOptimRenewed(TestCase):
             res2 = optim_neg_inf.step(closure)
             self.assertEqual(type(res1), type(res2))
 
-    @skipMPS  # MPS does not support float64
     @onlyAccelerator
     @optims(
         [optim for optim in optim_db if "cpu" in optim.supports_fused_on],
