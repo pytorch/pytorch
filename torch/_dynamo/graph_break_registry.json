@@ -3210,6 +3210,16 @@
       ]
     }
   ],
+  "GB2815": [
+    {
+      "Gb_type": "Call to a wrapped bound method",
+      "Context": "{self.im_func}",
+      "Explanation": "Dynamo does not support calling this wrapped bound method.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB0170": [
     {
       "Gb_type": "Data-dependent branching",
