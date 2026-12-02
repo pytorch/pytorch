@@ -1,22 +1,20 @@
 # Owner(s): ["oncall: distributed"]
 import os
+import unittest
 from unittest.mock import patch
 
 import torch
+import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 import torch.nn as nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import (
+    MultiProcContinuousTest,
     MultiThreadedTestCase,
-    skip_if_lt_x_gpu,
 )
 from torch.testing._internal.common_utils import HardwareClassification, run_tests
-from torch.testing._internal.distributed._tensor.common_dtensor import (
-    DTensorTestBase,
-    with_comms,
-)
 from torch.testing._internal.distributed.checkpoint_utils import with_temp_dir
 
 
@@ -32,15 +30,25 @@ class MyTestModule(nn.Module):
         return self.net4(self.net3(self.net2(self.net1(x))))
 
 
-class TestSaveAndLoadAPIAccelerator(DTensorTestBase):
+class TestSaveAndLoadAPIAccelerator(MultiProcContinuousTest):
     hw_classification = HardwareClassification.ACCELERATOR
+    min_devices = 4
 
-    @property
-    def world_size(self) -> int:
+    @classmethod
+    def _get_world_size(cls, device_type):
+        if torch.get_device_module(device_type).device_count() < cls.min_devices:
+            raise unittest.SkipTest(f"requires {cls.min_devices} {device_type} devices")
         return 2
 
-    @with_comms
-    @skip_if_lt_x_gpu(4)
+    @classmethod
+    def backend_str(cls, device):
+        return dist.get_default_backend_for_device(device)
+
+    @classmethod
+    def _init_pg(cls, rank, world_size, rdvz_file):
+        torch.get_device_module(cls.device_type).set_device(rank)
+        super()._init_pg(rank, world_size, rdvz_file)
+
     @with_temp_dir
     def test_auto_detect(self, device):
         device_type = torch.device(device).type
@@ -69,6 +77,9 @@ class TestSaveAndLoadAPIAccelerator(DTensorTestBase):
             dcp.save(model.state_dict(), checkpoint_id="abc://abc.abc")
         with self.assertRaisesRegex(RuntimeError, "Cannot detect"):
             dcp.load(model.state_dict(), checkpoint_id="abc://abc.abc")
+
+    # Keep the four-device CI shard requirement separate from the two test ranks.
+    test_auto_detect._min_gpus_required = min_devices
 
 
 class TestAssertSameKeys(MultiThreadedTestCase):
