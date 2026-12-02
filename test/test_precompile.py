@@ -6700,6 +6700,11 @@ def turns_one_installed_graph_on(model, x):
     return breaking_helper(y) + 1
 
 
+def branches(model, x):
+    y = model(x)
+    return torch.cond(y.sum() > 0, lambda t: t.sin(), lambda t: t.cos(), (y,))
+
+
 def keeps_one_graph_out(model, x):
     with torch._dynamo.override_cudagraphs(fwd=False):
         y = model(x).sin()
@@ -6806,7 +6811,7 @@ class TestPrecompileCudagraphs(TestCase):
             return y, _parse_artifact_metadata(f.read())
 
     def _records(self, meta):
-        # Per backend, whether its graphs compiled for CUDA graphs.
+        # Per backend, whether its graphs compiled with CUDA graphs asked for.
         records = meta["CUDAGRAPH_CONFIG"].values()
         return sorted(record["triton.cudagraphs"] for record in records)
 
@@ -6938,6 +6943,18 @@ class TestPrecompileCudagraphs(TestCase):
         env = {"TORCHINDUCTOR_CUDAGRAPH_OR_ERROR": "1"}
         served = self._serve_in_fresh_process(y, env)
         self.assertEqual((served["recorded"], served["skips"]), (1, 0))
+
+    def test_a_graph_lowering_kept_out_of_cudagraphs_is_skipped_again_at_load(self):
+        # The graph asked for CUDA graphs and lowering refused (torch.cond), which
+        # the capture reports. Load post-compiles it with them on and so reports
+        # the same skip, which triton.cudagraph_or_error turns into an error.
+        y, meta = self._capture_step(self.mod.branches, mode="reduce-overhead")
+        self.assertEqual(self._records(meta), [True])
+        served = self._serve_in_fresh_process(y)
+        self.assertEqual((served["captured"], served["skips"]), (0, 1))
+        or_error = torch._inductor.config.patch({"triton.cudagraph_or_error": True})
+        with or_error, self.assertRaisesRegex(RuntimeError, "torch.cond"):
+            load(self.artifact, self.cache)
 
     def test_a_graph_options_kept_out_of_cudagraphs_serves_without_one(self):
         # Whether a graph can run as a CUDA graph is decided when it compiles
