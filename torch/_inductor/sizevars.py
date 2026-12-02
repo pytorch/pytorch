@@ -25,6 +25,7 @@ from torch.fx.experimental.symbolic_shapes import (
 )
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import (
+    _is_wide_add,
     FloorDiv,
     Max,
     Min,
@@ -678,7 +679,8 @@ class SizeVarAllocator:
         self, numerator: Expr, denominator: Expr | int
     ) -> bool:
         """
-        Return a bool indicating if it is sound to optimize for the numerator being a multiple of the denominator.
+        Return whether the numerator is provably an integer multiple of the denominator.
+        This does not establish ordering, positivity, or a nonzero denominator.
         """
         # Use cheap structural equality, not statically_known_equals —
         # the latter constructs sympy.Eq(wide, wide) which has measurable
@@ -701,10 +703,32 @@ class SizeVarAllocator:
         ):
             return False
 
-        def gcd_covers_denominator(gcd: sympy.Basic) -> bool:
-            return gcd != 1 and (
-                gcd == denominator or self.simplify(gcd - denominator) == 0
+        def is_integer_quotient(quotient: sympy.Basic) -> bool:
+            return quotient.is_integer is True and all(
+                coefficient.q == 1 for coefficient in quotient.atoms(sympy.Rational)
             )
+
+        quotient = numerator / denominator
+        if is_integer_quotient(quotient):
+            return True
+
+        def gcd_covers_denominator(gcd: sympy.Basic) -> bool:
+            covers = gcd != 1 and (
+                gcd == denominator
+                or gcd == -denominator
+                or self.simplify(gcd - denominator) == 0
+                or self.simplify(gcd + denominator) == 0
+            )
+            if not covers:
+                return False
+            if all(
+                is_integer_quotient(term / denominator)
+                for term in sympy.Add.make_args(numerator)
+            ):
+                return True
+            if _is_wide_add(numerator) or _is_wide_add(denominator):
+                return False
+            return is_integer_quotient(sympy.cancel(quotient))
 
         try:
             if gcd_covers_denominator(simple_floordiv_gcd(numerator, denominator)):
