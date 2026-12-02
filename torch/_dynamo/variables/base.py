@@ -364,12 +364,14 @@ def _check_method_arity(
 
 
 def _method_arity_error(flags: MethodFlags, args: Any, kwargs: Any) -> str | None:
-    if kwargs and not flags & MethodFlags.KEYWORDS:
+    n = len(args)
+    if kwargs and not (flags & MethodFlags.KEYWORDS):
         return "takes no keyword arguments"
-    if flags & MethodFlags.NOARGS and args:
-        return f"takes no arguments ({len(args)} given)"
-    if flags & MethodFlags.O and len(args) != 1:
-        return f"takes exactly one argument ({len(args)} given)"
+    if flags & (MethodFlags.NOARGS | MethodFlags.O):
+        if flags & MethodFlags.NOARGS and args:
+            return f"takes no arguments ({n} given)"
+        if flags & MethodFlags.O and n != 1:
+            return f"takes exactly one argument ({n} given)"
     return None
 
 

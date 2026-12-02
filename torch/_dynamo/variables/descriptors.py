@@ -30,7 +30,13 @@ from ..exc import (
     unimplemented_identity,
 )
 from ..guards import GuardBuilder, install_guard
-from ..source import AttrSource, is_from_skip_guard_source, TypeMROSource, TypeSource
+from ..source import (
+    AttrSource,
+    GenericAttrSource,
+    is_from_skip_guard_source,
+    TypeMROSource,
+    TypeSource,
+)
 from ..utils import is_tensor_base_attr_getter, is_torch_class
 from .base import (
     _compute_slotdefs,
@@ -50,7 +56,12 @@ from .base import (
 )
 from .constant import ConstantVariable
 from .functions import BaseUserFunctionVariable, UserMethodVariable
-from .object_protocol import guardable_mro_source, mro_lookup, python_constant_repr_impl
+from .object_protocol import (
+    guard_slot_bindings,
+    guardable_mro_source,
+    mro_lookup,
+    python_constant_repr_impl,
+)
 from .user_defined import setattr_hackcheck, UserDefinedObjectVariable
 
 
@@ -1329,11 +1340,30 @@ class MemberDescriptorVariable(DescriptorVariable):
     def as_python_constant(self) -> types.MemberDescriptorType:
         return self.descriptor
 
+    def _guard_explicit_slot(
+        self,
+        tx: "InstructionTranslatorBase",
+        obj: UserDefinedObjectVariable,
+        *hooks: str,
+    ) -> None:
+        name = self.descriptor.__name__
+        # A direct descriptor call selects a field by identity. Attribute replay looks it up by name.
+        if mro_lookup(obj.value_type, name) is not self.descriptor:
+            unimplemented_identity("shadowed member descriptor during slot replay")
+        if self.source is None or is_from_skip_guard_source(self.source):
+            unimplemented_identity(f"member descriptor binding for slot {name}")
+        guard_slot_bindings(tx, obj.value_type, obj.cls_source, name, *hooks)
+        if tx.output.side_effects.store_attr_mutations:
+            tx.output.side_effects.check_slot_mutations(obj.value_type, {name, *hooks})
+        install_guard(self.source.make_guard(GuardBuilder.ID_MATCH))
+
     def tp_descr_get_impl(
         self,
         tx: "InstructionTranslatorBase",
         obj: VariableTracker | None,
         owner: VariableTracker,
+        *,
+        from_attribute: bool = False,
     ) -> VariableTracker:
         # Mirrors member_get which calls PyMember_GetOne to read the
         # C struct field.
@@ -1351,6 +1381,19 @@ class MemberDescriptorVariable(DescriptorVariable):
             result = entry.getter(obj, tx)
             if result is not None:
                 return result
+        explicit_slot = not from_attribute and isinstance(
+            obj, UserDefinedObjectVariable
+        )
+        if explicit_slot:
+            self._guard_explicit_slot(tx, obj)
+            present, pending = obj.slot_state(tx, attr_name, attr_name)
+            if present is False:
+                raise_attribute_error(
+                    tx,
+                    f"'{obj.python_type_name()}' object has no attribute '{attr_name}'",
+                )
+            if pending is not None:
+                return pending
         obj_value = obj.get_real_python_backed_value()
         if obj_value is NO_SUCH_SUBOBJ:
             raise _UnhandledDescriptorError(
@@ -1367,9 +1410,12 @@ class MemberDescriptorVariable(DescriptorVariable):
                     f"'{type(obj_value).__name__}' object has no attribute '{attr_name}'"
                 ],
             )
-        result_source = _descriptor_result_source(
-            self.descriptor, obj.source, obj_value
-        )
+        if explicit_slot and obj.source:
+            result_source = GenericAttrSource(obj.source, attr_name)
+        else:
+            result_source = _descriptor_result_source(
+                self.descriptor, obj.source, obj_value
+            )
         return VariableTracker.build(tx, resolved, result_source)
 
     def tp_descr_set_impl(
@@ -1377,6 +1423,8 @@ class MemberDescriptorVariable(DescriptorVariable):
         tx: "InstructionTranslatorBase",
         obj: VariableTracker,
         value: VariableTracker | None,
+        *,
+        from_attribute: bool = False,
     ) -> VariableTracker:
         # Mirrors member_set: descr_setcheck, then PyMember_SetOne writes the
         # C struct field. value is None for __delete__.
@@ -1396,6 +1444,20 @@ class MemberDescriptorVariable(DescriptorVariable):
                 explanation=f"Dynamo does not model deleting the C struct member '{name}'.",
                 hints=[*graph_break_hints.SUPPORTABLE],
             )
+        if not from_attribute and isinstance(obj, UserDefinedObjectVariable):
+            if value is None:
+                self._guard_explicit_slot(tx, obj, "__getattribute__", "__delattr__")
+                if (
+                    mro_lookup(obj.value_type, "__delattr__") is not object.__delattr__
+                    or mro_lookup(obj.value_type, "__getattribute__")
+                    is not object.__getattribute__
+                ):
+                    unmodeled_setter(obj, tx, value)
+                present, _ = obj.slot_state(tx, name, name)
+                if present is False:
+                    raise_attribute_error(tx, name)
+            else:
+                self._guard_explicit_slot(tx, obj, "__setattr__")
         # No model for this member. STORE_ATTR itself applies the descriptor, so
         # replay via store_attr on the target (mirrors the __slots__ path in
         # UserDefinedObjectVariable).
