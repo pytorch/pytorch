@@ -101,10 +101,10 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
     # Shared helpers
     # -----------------------------------------------------------------
 
-    def _make_mesh(self, dim_names=("tp",)):
+    def _make_mesh(self, device, dim_names=("tp",)):
         """Create a 1D device mesh spanning all ranks."""
         return init_device_mesh(
-            self.device_type, (self.world_size,), mesh_dim_names=dim_names
+            torch.device(device).type, (self.world_size,), mesh_dim_names=dim_names
         )
 
     def _make_dtensor(
@@ -149,7 +149,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
         """Test _TensorMeta: extraction, roundtrip, DTensor rejection."""
         rank_device = self._rank_device(device)
         self.init_pg(rank_device)
-        mesh = self._make_mesh()
+        mesh = self._make_mesh(device)
 
         # Extraction and roundtrip for various shapes/dtypes/requires_grad
         for shape in [(4, 8), (2, 3, 4)]:
@@ -183,7 +183,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
         """Test that to_tensor/to_dtensor don't set requires_grad on non-float dtypes."""
         rank_device = self._rank_device(device)
         self.init_pg(rank_device)
-        mesh = self._make_mesh()
+        mesh = self._make_mesh(device)
 
         # _TensorMeta: non-float with requires_grad=True in metadata should not crash
         for dtype in [torch.long, torch.int32, torch.bool]:
@@ -229,7 +229,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
         """Test _DTensorMeta: extraction and roundtrip for Shard/Replicate."""
         rank_device = self._rank_device(device)
         self.init_pg(rank_device)
-        mesh = self._make_mesh()
+        mesh = self._make_mesh(device)
 
         for placements in [[Shard(0)], [Replicate()]]:
             dt = self._make_dtensor(mesh, placements, device=rank_device)
@@ -250,7 +250,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
         """Test get_diff() detects shape/dtype/placement/cross-type differences."""
         rank_device = self._rank_device(device)
         self.init_pg(rank_device)
-        mesh = self._make_mesh()
+        mesh = self._make_mesh(device)
 
         # _TensorMeta: shape
         m1 = self._make_tensor_meta(shape=torch.Size([4, 8]), stride=(8, 1))
@@ -277,7 +277,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
         """Test _MeshCache: __contains__/put/get_mesh/callback/update_from_tensors."""
         rank_device = self._rank_device(device)
         self.init_pg(rank_device)
-        mesh = self._make_mesh()
+        mesh = self._make_mesh(device)
         key = (("tp",), mesh._layout)
 
         # --- __contains__ + put + get_mesh: basic cache hit ---
@@ -389,7 +389,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
     def test_NoneGrad_dtensor_grad_metadata_not_derived(self, device):
         rank_device = self._rank_device(device)
         self.init_pg(rank_device)
-        mesh = self._make_mesh()
+        mesh = self._make_mesh(device)
 
         plain_meta = self._make_tensor_meta()
         dtensor_meta = _DTensorMeta.from_dtensor(
@@ -408,7 +408,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
     def test_NoneGrad_dtensor_runtime_send_contract(self, device):
         rank_device = self._rank_device(device)
         self.init_pg(rank_device)
-        mesh = self._make_mesh()
+        mesh = self._make_mesh(device)
         dtensor_grad = self._make_dtensor(
             mesh,
             [Replicate()],
@@ -451,7 +451,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
         """Test validate_metadata: match, raise, warn, type mismatch."""
         rank_device = self._rank_device(device)
         self.init_pg(rank_device)
-        mesh = self._make_mesh()
+        mesh = self._make_mesh(device)
 
         # Match → no diffs
         dt = self._make_dtensor(mesh, [Shard(0)], device=rank_device)
@@ -480,7 +480,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
         """Test validate_tensors_metadata: batch validation, length mismatch, None handling."""
         rank_device = self._rank_device(device)
         self.init_pg(rank_device)
-        mesh = self._make_mesh()
+        mesh = self._make_mesh(device)
 
         dt = self._make_dtensor(mesh, [Shard(0)], device=rank_device)
         meta = _DTensorMeta.from_dtensor(dt)
@@ -516,7 +516,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
         """Test DTensor↔grad correspondence: all valid/invalid combos."""
         rank_device = self._rank_device(device)
         self.init_pg(rank_device)
-        mesh = self._make_mesh()
+        mesh = self._make_mesh(device)
 
         dt_grad = self._make_dtensor(
             mesh, [Shard(0)], requires_grad=True, device=rank_device
@@ -564,7 +564,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
         """Test extract_tensor_metas: plain, DTensor, None handling."""
         rank_device = self._rank_device(device)
         self.init_pg(rank_device)
-        mesh = self._make_mesh()
+        mesh = self._make_mesh(device)
 
         dt = self._make_dtensor(mesh, [Shard(0)], device=rank_device)
         plain = torch.randn(4, 4, device=rank_device)
@@ -594,7 +594,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
         """Test to_local_if_dtensor: DTensor→local, plain passthrough, detach."""
         rank_device = self._rank_device(device)
         self.init_pg(rank_device)
-        mesh = self._make_mesh()
+        mesh = self._make_mesh(device)
 
         dt = self._make_dtensor(
             mesh, [Shard(0)], requires_grad=True, device=rank_device
@@ -665,7 +665,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
         with the same placements, correct local shapes, and matching data."""
         rank_device = self._rank_device(device)
         self.init_pg(rank_device)
-        mesh = self._make_mesh()
+        mesh = self._make_mesh(device)
         num_chunks = 2
         split_dim = 0
         shape = (8, 16)
@@ -709,7 +709,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
         the original DTensor data and preserves placements."""
         rank_device = self._rank_device(device)
         self.init_pg(rank_device)
-        mesh = self._make_mesh()
+        mesh = self._make_mesh(device)
         num_chunks = 2
         split_dim = 0
         shape = (8, 16)
@@ -747,7 +747,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
         """Test that merge_chunks raises when chunk placements don't match."""
         rank_device = self._rank_device(device)
         self.init_pg(rank_device)
-        mesh = self._make_mesh()
+        mesh = self._make_mesh(device)
         shape = (8, 16)
 
         dt_shard = self._make_dtensor(mesh, [Shard(0)], shape=shape, device=rank_device)
@@ -768,7 +768,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
         """Test that merge_chunks raises when mixing DTensors and plain tensors."""
         rank_device = self._rank_device(device)
         self.init_pg(rank_device)
-        mesh = self._make_mesh()
+        mesh = self._make_mesh(device)
         shape = (4, 8)
 
         dt = self._make_dtensor(mesh, [Shard(0)], shape=shape, device=rank_device)
@@ -794,7 +794,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
 
         rank_device = self._rank_device(device)
         self.init_pg(rank_device)
-        mesh = self._make_mesh()
+        mesh = self._make_mesh(device)
 
         # Even-split and uneven-split cases; Shard(0) and Replicate() placements.
         for n_microbatches, batch in [(2, 8), (3, 7)]:
