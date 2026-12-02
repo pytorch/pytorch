@@ -141,7 +141,7 @@
             acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=ACC_TYPE)
             for s in tl.static_range(SPLIT_K):
                 acc += tl.load(partials + (tile_id * SPLIT_K + s) * (BLOCK_M * BLOCK_N) + part_offs)
-            # The workspace is zeroed once per graph call and shared, so leave it zeroed.
+            # Counters are zeroed once per graph call and shared, so leave them zeroed.
             tl.store(counters + tile_id, 0)
             {{store_output(("rm", "rn"), "acc", indent_width=12, val_shape=("BLOCK_M", "BLOCK_N"), block_indexing=True)}}
         {%- else %}
