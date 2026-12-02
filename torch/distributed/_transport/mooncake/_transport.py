@@ -98,11 +98,12 @@ class MooncakeTransport(Transport):
     There is no per-peer disconnect; ``close`` releases all peers. A failed
     transfer fails only its Work. A timed-out transfer also pins its local
     memory, which is never unregistered and rejects further transfers, because
-    Mooncake may still be accessing it. Its storage also rejects further
-    transfers; unregistering it succeeds, but Mooncake may still write the file
-    afterwards, even if the same path is registered again. Descriptors are not tied to the peer that
-    sent them, so an endpoint serving several peers must authorize each request,
-    for example by checking ``remote_buffer.endpoint``.
+    Mooncake may still be accessing it. The transfer's storage also rejects
+    further transfers; unregistering it succeeds, but Mooncake may still write
+    the file afterwards, even if the same path is registered again. Descriptors
+    are not tied to the peer that sent them, so an endpoint serving several
+    peers must authorize each request, for example by checking
+    ``remote_buffer.endpoint``.
 
     Mooncake has no completion callback or fd yet, so transfers are submitted
     with ``batch_transfer_async`` and a single poller thread per transport checks
@@ -454,7 +455,8 @@ class MooncakeTransport(Transport):
         if type(location) is int:
             if fcntl.fcntl(location, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDWR:
                 raise ValueError("FILE storage requires a read-write file descriptor")
-            fd = fcntl.fcntl(location, fcntl.F_DUPFD_CLOEXEC, 0)
+            # TENT reopens the path, so check that this process can.
+            fd = os.open(f"/proc/self/fd/{location}", os.O_RDWR | os.O_CLOEXEC)
         elif isinstance(location, str) and location:
             fd = os.open(location, os.O_RDWR | os.O_CLOEXEC)
         else:

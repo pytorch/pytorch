@@ -704,6 +704,16 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
         self.addCleanup(os.close, read_only)
         with self.assertRaisesRegex(ValueError, "read-write"):
             transport.register_storage("FILE", read_only, 16)
+        if os.geteuid() != 0:
+            # TENT reopens the fd path, which rechecks file permissions.
+            directory = tempfile.TemporaryDirectory()
+            self.addCleanup(directory.cleanup)
+            path = os.path.join(directory.name, "read-only")
+            unopenable = os.open(path, os.O_RDWR | os.O_CREAT, 0o400)
+            self.addCleanup(os.close, unopenable)
+            os.ftruncate(unopenable, 16)
+            with self.assertRaises(PermissionError):
+                transport.register_storage("FILE", unopenable, 16)
         other = self._tent_transport()
         remote = other.register_storage("FILE", file.name, 16).to_remote_buffer()
         view = transport.register_memory(torch.zeros(16, dtype=torch.uint8)).to_view()
