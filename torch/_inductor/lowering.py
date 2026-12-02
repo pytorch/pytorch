@@ -8648,36 +8648,6 @@ def _original_aten_reference_value(node):
 def mul(a, b):
     tensors = [x for x in (a, b) if isinstance(x, TensorBox)]
     strict = any(is_strict_cuda_triton(x.get_device()) for x in tensors)
-    for tensor, scalar in ((a, b), (b, a)):
-        if (
-            strict
-            and isinstance(tensor, TensorBox)
-            and isinstance(scalar, (int, float, complex))
-            and tensor.get_dtype() in (torch.complex64, torch.complex128)
-        ):
-            real, imag = complex_components(tensor)
-            dtype = real.get_dtype()
-            scale = complex(scalar)
-
-            def component(imaginary, x, y):
-                sr, si = (ops.constant(v, dtype) for v in (scale.real, scale.imag))
-                return _complex_scale(sr, si, x, y)[imaginary]
-
-            node = V.graph.current_node
-            fake = node.meta.get("val") if node is not None else None
-            strides = (
-                [s * 2 for s in fake.stride()] + [1]
-                if fake is not None
-                else ir.FlexibleLayout.contiguous_strides([*real.get_size(), 2])
-            )
-            require = functools.partial(
-                ir.ExternKernel.require_exact_strides, exact_strides=strides
-            )
-            parts = [
-                make_pointwise(functools.partial(component, i))(real, imag)
-                for i in (False, True)
-            ]
-            return _complex_from_parts(parts[0], parts[1], require)
     if is_boolean_type(a) and is_boolean_type(b):
         return logical_and(a, b)
     # Like add/sub, eager CUDA mul reads Python scalars in opmath.
@@ -9140,31 +9110,6 @@ add = register_pointwise(
     round_scalars_to_tensor_dtype=True,
     preserve_scalar_precision=True,
 )
-
-
-def complex_components(x):
-    x.realize()
-    components = TensorBox.create(ir.ComplexView.create(aten.view_as_real.default, x))
-    real, imag = select(components, -1, 0), select(components, -1, 1)
-    return real, imag
-
-
-def _complex_from_parts(
-    real, imag, require=ir.ExternKernel.require_contiguous_strides, constrain=False
-):
-    parts = require(cat((unsqueeze(real, -1), unsqueeze(imag, -1)), -1))
-    result = TensorBox.create(
-        ir.ComplexView.create(aten.view_as_complex.default, parts)
-    )
-    node = V.graph.current_node
-    if constrain and node is not None:
-        return constrain_to_fake_tensor(result, node.meta.get("val"))
-    return result
-
-
-def _complex_scale(sr, si, x, y):
-    return ops.fma(sr, x, ops.neg(ops.mul(si, y))), ops.fma(sr, y, ops.mul(si, x))
-
 
 sort_fallback = fallback_handler(aten.sort.stable, add_to_fallback_set=False)
 
@@ -9837,6 +9782,8 @@ for name in pointwise_overrides_data:
             type_promotion_kind=type_promotion_kind,
             triton_fallback=triton_fallback,
         )
+
+
 _log_ndtr_default = lowerings[aten.special_log_ndtr.default]
 
 
