@@ -18,7 +18,11 @@ from torch.distributed.tensor import (
     Replicate,
     Shard,
 )
-from torch.distributed.tensor._dtensor_spec import DTensorSpec, ShardOrderEntry
+from torch.distributed.tensor._dtensor_spec import (
+    DTensorSpec,
+    ShardOrderEntry,
+    TensorMeta,
+)
 from torch.distributed.tensor._ops._view_ops import (
     _ViewShardingPropagator,
     Broadcast,
@@ -31,7 +35,9 @@ from torch.distributed.tensor._ops._view_ops import (
     Split,
     view_groups,
 )
-from torch.distributed.tensor.debug import CommDebugMode
+from torch.distributed.tensor._redistribute import redistribute_local_tensor
+from torch.distributed.tensor.debug import _clear_sharding_prop_cache, CommDebugMode
+from torch.distributed.tensor.experimental import register_sharding
 from torch.distributed.tensor.placement_types import _StridedShard, Placement
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
@@ -2847,6 +2853,215 @@ class TestViewOps(DTensorContinuousTestBase):
         self.assertEqual(result3.placements, (Shard(0), Shard(1)))
         self.assertEqual(result3.full_tensor(), x3.squeeze(0))
 
+    @contextlib.contextmanager
+    def _restore_sharding_rules(self):
+        # Rules registered by a test stay registered for the whole process, so
+        # snapshot the four strategy registries, restore them afterwards and
+        # clear the sharding cache, which may hold plans made by those rules.
+        propagator = DTensor._op_dispatcher.sharding_propagator
+        registries = (
+            propagator.op_strategy_funcs,
+            propagator.op_to_schema_info,
+            propagator.op_single_dim_strategy_funcs,
+            propagator.op_to_schema_info_for_single_dim_strategy,
+        )
+        snapshot = [dict(registry) for registry in registries]
+        try:
+            yield
+        finally:
+            for registry, entries in zip(registries, snapshot):
+                registry.clear()
+                registry.update(entries)
+            _clear_sharding_prop_cache()
+
+    def test_squeeze_runs_registered_sharding_rule(self):
+        """A sharding rule registered for squeeze runs when no shard needs the rewrite.
+
+        Rewriting the local call to ``squeeze.dims`` changes its argument tree,
+        which a ``register_sharding`` rule (args flattened as a pytree) cannot
+        take, so the call is rewritten only when a candidate dim may have local
+        size 1; here every rank holds 2 rows.
+        """
+        aten = torch.ops.aten
+        n = self.world_size
+        mesh = init_device_mesh(self.device_type, (n,))
+        x = torch.randn(2 * n, 1, 3, device=self.device_type)
+        with self._restore_sharding_rules():
+            register_sharding(aten.squeeze.default)(
+                lambda t: [([Shard(0)], [Shard(0)])]
+            )
+            register_sharding(aten.squeeze.dim)(
+                lambda t, dim: [([Shard(0)], [Shard(0), None])]
+            )
+            _clear_sharding_prop_cache()
+            for op, args in ((aten.squeeze.default, ()), (aten.squeeze.dim, (1,))):
+                with self.subTest(op=str(op)):
+                    result = op(distribute_tensor(x, mesh, [Shard(0)]), *args)
+                    self.assertEqual(result.placements, (Shard(0),))
+                    self.assertEqual(result.full_tensor(), x.squeeze(1))
+
+    def test_compiled_squeeze_of_unbacked_dim(self):
+        """A dim with an unbacked size stays on every rank, also when it is 1.
+
+        The dim map keeps a dim that may not be 1, so the local op must keep it
+        too, including on replicated inputs whose size is 1 at run time.
+        """
+        aten = torch.ops.aten
+        n = self.world_size
+        meshes = (
+            (init_device_mesh(self.device_type, (n,)), [Replicate()]),
+            (init_device_mesh(self.device_type, (2, n // 2)), [Replicate(), Shard(2)]),
+        )
+        fns = (
+            lambda t: aten.squeeze.dim(t, 0) + 1,
+            lambda t: aten.squeeze.default(t) + 1,
+        )
+        for (mesh, placements), (i, fn) in itertools.product(meshes, enumerate(fns)):
+            torch._dynamo.reset()
+            compiled = torch.compile(
+                fn, backend="aot_eager", fullgraph=True, dynamic=True
+            )
+            for size in (8, 1):
+                with self.subTest(placements=placements, fn=i, size=size):
+                    x = torch.randn(size, 1, 4, device=self.device_type)
+                    dt = distribute_tensor(x, mesh, placements)
+                    torch._dynamo.decorators.mark_unbacked(dt, 0)
+                    result = compiled(dt)
+                    self.assertEqual(result.to_local().ndim, result.ndim)
+                    self.assertEqual(result.full_tensor().flatten(), x.flatten() + 1)
+
+    def test_compiled_squeeze_of_sharded_dynamic_dim(self):
+        """A sharded dim whose dynamic size is known not to be 1 stays on every rank."""
+        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        x = torch.arange(2.0 * self.world_size, device=self.device_type)
+        x = x.reshape(2 * self.world_size, 1)
+        fns = (lambda t: t.squeeze(),)
+        for i, fn in enumerate(fns):
+            with self.subTest(fn=i):
+                torch._dynamo.reset()
+                compiled = torch.compile(
+                    fn, backend="eager", fullgraph=True, dynamic=True
+                )
+                result = compiled(distribute_tensor(x, mesh, [Shard(0)]))
+                self.assertEqual(result.placements, (Shard(0),))
+                self.assertEqual(result.full_tensor(), fn(x))
+
+    def test_squeeze_with_non_default_shard_order(self):
+        """Squeezing a dim sharded in a non-default order keeps it on every rank.
+
+        Splitting 8 rows over mesh dim 1, then mesh dim 0, gives some ranks a
+        single row. All ops run before any check, and inputs and expected
+        outputs are sliced locally, so a wrong local shape fails on its rank
+        while no other rank waits in a collective. squeeze labels its output
+        with the default shard order (a separate issue): only shapes are checked.
+        """
+        aten = torch.ops.aten
+        mesh = init_device_mesh(self.device_type, (2, self.world_size // 2))
+        shard_order = (ShardOrderEntry(tensor_dim=0, mesh_dims=(1, 0)),)
+
+        def local_shard(t, spec):
+            meta = TensorMeta(t.shape, t.stride(), t.dtype)
+            replicated = DTensorSpec(mesh, (Replicate(),) * 2, tensor_meta=meta)
+            return redistribute_local_tensor(t, replicated, spec)
+
+        cases = [
+            (lambda t: t.squeeze_(0), True),
+            (lambda t: aten.squeeze.dim(t, 0), False),
+        ]
+        results = []
+        for fn, check_values in cases:
+            x = torch.arange(8.0, device=self.device_type).reshape(8, 1)
+            meta = TensorMeta(x.shape, x.stride(), x.dtype)
+            spec = DTensorSpec(
+                mesh, (Shard(0),) * 2, tensor_meta=meta, shard_order=shard_order
+            )
+            dt = DTensor(local_shard(x, spec), spec, requires_grad=False)
+            results.append((fn(dt), fn(x.clone()), check_values))
+        for i, (result, expected, check_values) in enumerate(results):
+            with self.subTest(case=i):
+                self.assertEqual(result.shape, expected.shape)
+                self.assertEqual(result.to_local().ndim, expected.ndim)
+                if check_values:
+                    expected_local = local_shard(expected, result._spec)
+                    self.assertEqual(result.to_local(), expected_local)
+
+    def test_squeeze_keeps_shards_of_local_size_one(self):
+        """squeeze keeps a sharded dim on the ranks that hold a single row.
+
+        Over n ranks, n rows give every rank one row, and 2n - 1 and 3n - 2 rows
+        leave one row as the remainder of chunks of 2 and 3. Expected outputs
+        are sliced locally, so a wrong local shape fails on its rank while no
+        other rank waits in a collective.
+        """
+        aten = torch.ops.aten
+        n = self.world_size
+        mesh = init_device_mesh(self.device_type, (n,))
+
+        def local_shard(t):
+            meta = TensorMeta(t.shape, t.stride(), t.dtype)
+            replicated = DTensorSpec(mesh, (Replicate(),), tensor_meta=meta)
+            spec = DTensorSpec(mesh, (Shard(0),), tensor_meta=meta)
+            return spec, redistribute_local_tensor(t, replicated, spec)
+
+        all_rows = (n, 2 * n - 1, 3 * n - 2)
+        results = []
+        for rows in all_rows:
+            x = torch.arange(3.0 * rows, device=self.device_type).reshape(rows, 1, 3)
+            spec, local = local_shard(x)
+            dt = DTensor(local, spec, requires_grad=False)
+            results.append((aten.squeeze.default(dt), x.squeeze(1)))
+        for rows, (result, expected) in zip(all_rows, results):
+            with self.subTest(rows=rows):
+                self.assertEqual(result.placements, (Shard(0),))
+                self.assertEqual(result.to_local(), local_shard(expected)[1])
+
+    def test_squeeze_of_strided_shard_with_local_size_one(self):
+        """Dims of local size 1 stay on every rank next to a _StridedShard.
+
+        9 rows split by _StridedShard(0, split_factor=2) over 3 ranks give 4, 4
+        and 1 rows, where a plain Shard would give 3 rows each; the spec lists
+        the _StridedShard in its shard order, as view outputs do. A _StridedShard
+        of another dim leaves the spec without a shard order while a Shard splits
+        2 rows into 1 per rank. Expected outputs are sliced locally, so no rank
+        waits in a collective.
+        """
+        mesh = init_device_mesh(self.device_type, (2, self.world_size // 2))
+
+        def local_shard(t, placements, strided_shard_order):
+            meta = TensorMeta(t.shape, t.stride(), t.dtype)
+            replicated = DTensorSpec(mesh, (Replicate(),) * 2, tensor_meta=meta)
+            spec = DTensorSpec(
+                mesh,
+                tuple(placements),
+                tensor_meta=meta,
+                use_strided_shard_as_shard_order=strided_shard_order,
+            )
+            return spec, redistribute_local_tensor(t, replicated, spec)
+
+        aten = torch.ops.aten
+        strided_0 = (Replicate(), _StridedShard(0, split_factor=2))
+        strided_1 = (Shard(0), _StridedShard(1, split_factor=2))
+        cases = [
+            ((9, 1), strided_0, False, aten.squeeze.default, ()),
+            ((2, 6, 1), strided_1, True, aten.squeeze.dim, (0,)),
+        ]
+        results = []
+        for shape, placements, strided_shard_order, op, args in cases:
+            x = torch.arange(float(math.prod(shape)), device=self.device_type)
+            x = x.reshape(shape)
+            spec, local = local_shard(x, placements, strided_shard_order)
+            result = op(DTensor(local, spec, requires_grad=False), *args)
+            results.append((result, op(x, *args), placements))
+        for i, (result, expected, placements) in enumerate(results):
+            with self.subTest(case=i):
+                self.assertEqual(result.shape, expected.shape)
+                self.assertEqual(result.placements, placements)
+                strided_shard_order = result._spec.use_strided_shard_as_shard_order
+                _, expected_local = local_shard(
+                    expected, result.placements, strided_shard_order
+                )
+                self.assertEqual(result.to_local(), expected_local)
+
     def test_storage_offset_slice(self):
         """
         Test that storage_offset is properly tracked on DTensor when slicing
@@ -3266,6 +3481,11 @@ TestViewOpsWithLocalTensor = create_local_tensor_test_class(
     skipped_tests=[
         # Comparing data pointers is not supported for local tensor
         "test_dtensor_view_op_uneven",
+        # torch.compile cannot trace the per-rank sizes of LocalTensor
+        # (LocalIntNode has no hint), so these compile tests only run in the
+        # multi-process class.
+        "test_compiled_squeeze_of_unbacked_dim",
+        "test_compiled_squeeze_of_sharded_dynamic_dim",
         # These tests use ShapeEnv directly, not local tensor tests
         "test_view_groups_unbacked_symint",
         "test_view_groups_unbacked_sharding_propagation",

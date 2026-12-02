@@ -572,8 +572,9 @@ def dim_transpose(ndim: int, dim1: int, dim2: int) -> DimMap:
 
 
 def dim_squeeze(shape: Shape, dim: DimsType | None = None) -> DimMap:
-    # Operates on local shape; sharding_prop rewrites squeeze ops to squeeze.dims
-    # with only globally-singleton dims before this is called.
+    # Operates on the global shape and, unlike eager squeeze, also drops target
+    # dims of size 0. After strategy selection, sharding propagation rewrites the
+    # local call to squeeze only global singletons, not dims of local size 1.
     from torch.fx.experimental.symbolic_shapes import guard_or_true
 
     ndim = len(shape)

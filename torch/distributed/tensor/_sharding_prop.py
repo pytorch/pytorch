@@ -1083,11 +1083,14 @@ class ShardingPropagator:
 
     def _adjust_squeeze_to_global_singletons(self, schema: OpSchema) -> OpSchema | None:
         """
-        Rewrite squeeze ops to squeeze.dims with only globally-singleton dims.
-        Fixes bug where sharded dims with local size 1 get incorrectly squeezed.
-        Returns None if no rewrite is needed (already squeeze.dims with correct args).
+        Rewrite a squeeze or squeeze_ call that could squeeze a dim of local size 1
+        to the ``.dims`` overload of the same op with only the global singletons.
+        Returns None if the original call already squeezes the right dims locally.
         """
-        from torch.fx.experimental.symbolic_shapes import guard_or_false
+        from torch.fx.experimental.symbolic_shapes import (
+            guard_or_false,
+            statically_known_true,
+        )
 
         input_spec = cast(DTensorSpec, schema.args_schema[0])
         tensor_meta = input_spec.tensor_meta
@@ -1100,27 +1103,72 @@ class ShardingPropagator:
             return d if d >= 0 else d + ndim
 
         def is_singleton(d: int) -> bool:
-            nd = normalize(d)
-            return 0 <= nd < ndim and guard_or_false(global_shape[nd] == 1)
+            return 0 <= d < ndim and guard_or_false(global_shape[d] == 1)
 
         # guard_or_false: conservatively keep dims when size is symbolic/unknown
         if schema.op in (aten.squeeze.default, aten.squeeze_.default):
-            target_dims = tuple(
-                i for i, s in enumerate(global_shape) if guard_or_false(s == 1)
-            )
+            candidates: Sequence[int] = range(ndim)
         elif schema.op in (aten.squeeze.dim, aten.squeeze_.dim):
-            dim = normalize(schema.args_schema[1])  # type: ignore[arg-type]
-            target_dims = (dim,) if is_singleton(dim) else ()
+            candidates = (normalize(cast(int, schema.args_schema[1])),)
         else:
             dims = cast(Sequence[int], schema.args_schema[1])
-            target_dims = tuple(  # type: ignore[union-attr]
-                normalize(d) for d in dims if is_singleton(d)
-            )
+            candidates = tuple(normalize(d) for d in dims)
+        target_dims = tuple(d for d in candidates if is_singleton(d))
 
+        def may_have_local_size_one(d: int) -> bool:
+            # A replicated dim squeezes locally as it does globally, unless its
+            # symbolic size may be 1 (the dim map keeps it). Shards split a dim
+            # like torch.chunk, nested in the spec's shard order; without guards,
+            # a symbolic size or a _StridedShard may give local size 1.
+            size = global_shape[d]
+            if not isinstance(size, int) and not statically_known_true(size != 1):
+                return True
+            shards = [
+                (mesh_dim, p)
+                for mesh_dim, p in enumerate(input_spec.placements)
+                if isinstance(p, Shard | _StridedShard) and p.dim == d
+            ]
+            if not shards:
+                return False
+            if not isinstance(size, int) or any(
+                isinstance(p, _StridedShard) for _, p in shards
+            ):
+                return True
+            order = next(
+                (
+                    e.mesh_dims
+                    for e in input_spec.shard_order or ()
+                    if e.tensor_dim == d
+                ),
+                None,
+            )
+            if order is None:
+                return True
+            # Each level splits every nonempty local size like torch.chunk, into
+            # chunks of ceil(size / n) and at most one smaller remainder; empty
+            # shards stay empty. Only the distinct sizes are kept, so the cost
+            # does not grow with the mesh.
+            sizes = {size}
+            for mesh_dim in order:
+                n = input_spec.mesh.size(mesh_dim)
+                next_sizes = set()
+                for s in sizes:
+                    if s > 0:
+                        chunk = -(-s // n)
+                        next_sizes.add(chunk)
+                        if s % chunk:
+                            next_sizes.add(s % chunk)
+                sizes = next_sizes
+            return 1 in sizes
+
+        # The strategy replicates the global singletons it squeezes, so the
+        # original call squeezes the right dims unless another candidate dim
+        # can have local size 1 on some rank.
+        if not any(
+            may_have_local_size_one(d)
+            for d in candidates
+            if 0 <= d < ndim and d not in target_dims
+        ):
+            return None
         dims_variant = self.squeeze_op_to_dims_variant[schema.op]
-        # Skip rewrite if already targeting the right op with the same dims
-        if schema.op == dims_variant and len(schema.args_schema) > 1:
-            existing_dims = schema.args_schema[1]
-            if existing_dims == target_dims:
-                return None
         return OpSchema(dims_variant, (input_spec, target_dims), {})
