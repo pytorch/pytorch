@@ -157,7 +157,7 @@ class FSDPState(_State):
         logger.debug("FSDP::root_pre_forward")
         self._state_ctx.iter_forward_root = self
         if not is_bw():
-            self._comm_ctx.start_forward()
+            self._comm_ctx.mark_forward_start()
         with torch.profiler.record_function("FSDP::root_pre_forward"):
             # Wait for optimizer before implicitly prefetched all-gathers
             if (event := self._state_ctx.post_optim_event) is not None:
@@ -367,8 +367,6 @@ class FSDPState(_State):
                 return self._cast_output_dtype(output)
             for fsdp_param_group in self._fsdp_param_groups:
                 output = fsdp_param_group.post_forward(module, input, output)
-            if not is_bw():
-                self._comm_ctx.record_post_forward(self._fsdp_param_groups)
             output = self._register_pre_backward_hook(output)
             self._training_state = TrainingState.IDLE
             if self._state_ctx.iter_forward_root is self:
@@ -407,8 +405,6 @@ class FSDPState(_State):
             logger.debug("FSDP::force_complete_post_forward")
             for fsdp_param_group in state._fsdp_param_groups:
                 output = fsdp_param_group.post_forward(None, None, output)
-            if not is_bw():
-                state._comm_ctx.record_post_forward(state._fsdp_param_groups)
             output = state._register_pre_backward_hook(output)
             state._training_state = TrainingState.IDLE
             output = state._cast_output_dtype(output)

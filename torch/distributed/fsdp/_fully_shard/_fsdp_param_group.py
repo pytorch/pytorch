@@ -122,33 +122,17 @@ class FSDPCommContext:
         self.reduce_scatter_max_input_buffers: int = 1
         # Post-forward order for implicit backward prefetching
         self.post_forward_order: list[FSDPParamGroup] = []  # will cause ref cycles
-        # Parallel to post_forward_order: (targets_to_prefetch, same_forward)
-        # precomputed during post-forward in reverse forward order.
-        self._backward_prefetch_targets: list[tuple[list[FSDPParamGroup], bool]] = []
-        self._prev_forward_groups: list[FSDPParamGroup] = []
-        self._in_forward: bool = False
+        # Indices in post_forward_order where each root forward began, used to
+        # distinguish same-forward retain_graph targets from completed
+        # prior-forward targets under gradient accumulation.
+        self._forward_start_indices: set[int] = set()
 
-    def start_forward(self) -> None:
-        self._in_forward = False
-
-    def record_post_forward(self, groups: list[FSDPParamGroup]) -> None:
-        if not groups:
-            return
-        prev = self._prev_forward_groups
-        targets = list(reversed(prev)) if prev != groups else []
-        entry = (targets, self._in_forward)
-        for group in groups:
-            group._post_forward_indices.append(len(self.post_forward_order))
-            self.post_forward_order.append(group)
-            self._backward_prefetch_targets.append(entry)
-        self._prev_forward_groups = groups
-        self._in_forward = True
+    def mark_forward_start(self) -> None:
+        self._forward_start_indices.add(len(self.post_forward_order))
 
     def clear_post_forward_order(self) -> None:
         self.post_forward_order.clear()
-        self._backward_prefetch_targets.clear()
-        self._prev_forward_groups = []
-        self._in_forward = False
+        self._forward_start_indices.clear()
 
     def get_all_gather_streams(
         self, async_op: bool, training_state: TrainingState
@@ -701,13 +685,16 @@ class FSDPParamGroup:
             # it shouldn't change post_forward_order
             if not is_bw():
                 self.reshard()
+                self._record_post_forward()
             self._training_state = TrainingState.IDLE
             return output
 
     def _record_post_forward(self) -> None:
         # Since a group has one pre-backward unshard for each forward call
         # before the backward, we record each usage (with multiplicity)
-        self.comm_ctx.record_post_forward([self])
+        post_forward_index = len(self.comm_ctx.post_forward_order)
+        self.comm_ctx.post_forward_order.append(self)
+        self._post_forward_indices.append(post_forward_index)
 
     @_dynamo_disable
     def pre_backward(self, default_prefetch: bool, *unused: Any):
@@ -1113,8 +1100,16 @@ class FSDPParamGroup:
         # module's AG overlap with group 0's RS without holding params too long.
         if self._num_param_groups > 1 and self._param_group_index != 1:
             return
-        targets, same_forward = self.comm_ctx._backward_prefetch_targets[curr_index]
-        for target in targets:
+        module_start = curr_index - self._param_group_index
+        if module_start <= 0:
+            return
+        order = self.comm_ctx.post_forward_order
+        prev_last = order[module_start - 1]
+        if prev_last.modules is self.modules:
+            return
+        prev_start = max(0, module_start - prev_last._num_param_groups)
+        same_forward = module_start not in self.comm_ctx._forward_start_indices
+        for target in reversed(order[prev_start:module_start]):
             # Prefetch if the target belongs to the same forward pass (e.g.
             # retain_graph=True) or still has a pending backward.
             if same_forward or target._post_forward_indices:

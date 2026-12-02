@@ -180,57 +180,74 @@ class TestFSDPCommContext(TestCase):
         comm_ctx.all_gather_stream.wait_event.assert_not_called()
         self.assertIsNone(comm_ctx.all_gather_state)
 
-    def test_record_post_forward_precomputes_backward_targets(self):
+    def test_backward_prefetch_slices_predecessor_groups(self):
         comm_ctx = FSDPCommContext()
-        with patch(
-            "torch.distributed.fsdp._fully_shard._fsdp_param_group._get_device_handle",
-            return_value=MagicMock(),
+        comm_ctx.post_forward_order = []
+        comm_ctx._forward_start_indices = set()
+
+        def make_group(
+            modules: tuple[object, ...], index: int, num_groups: int
+        ) -> FSDPParamGroup:
+            group = FSDPParamGroup.__new__(FSDPParamGroup)
+            group.comm_ctx = comm_ctx
+            group.modules = modules
+            group._param_group_index = index
+            group._num_param_groups = num_groups
+            group._post_forward_indices = []
+            group._training_state = TrainingState.PRE_BACKWARD
+            return group
+
+        mod_a, mod_b, mod_c = (object(),), (object(),), (object(),)
+        a0, a1 = make_group(mod_a, 0, 2), make_group(mod_a, 1, 2)
+        b0, b1 = make_group(mod_b, 0, 2), make_group(mod_b, 1, 2)
+        c0 = make_group(mod_c, 0, 1)
+
+        # Forward 0: A (2 groups) -> B (2 groups) -> B again -> C (1 group)
+        comm_ctx.mark_forward_start()
+        for group in (a0, a1, b0, b1, b0, b1, c0):
+            group._record_post_forward()
+
+        prefetched: list[FSDPParamGroup] = []
+        with patch.object(
+            FSDPParamGroup,
+            "_prefetch_unshard",
+            staticmethod(lambda target, _: prefetched.append(target)),
         ):
-            comm_ctx.lazy_init(torch.device("cpu"))
+            # Single-group C prefetches all groups of multi-group B in reverse
+            c0._backward_prefetch()
+            self.assertEqual(prefetched, [b1, b0])
+            prefetched.clear()
 
-        a0, a1 = (
-            MagicMock(_post_forward_indices=[]),
-            MagicMock(_post_forward_indices=[]),
-        )
-        b0, b1 = (
-            MagicMock(_post_forward_indices=[]),
-            MagicMock(_post_forward_indices=[]),
-        )
-        comm_ctx.start_forward()
-        comm_ctx.record_post_forward([])
-        comm_ctx.record_post_forward([a0, a1])
-        comm_ctx.record_post_forward([b0, b1])
-        # Second forward starts with the same module ([b0, b1]) -> no target;
-        # then a third forward starts with [a0, a1] -> cross-forward target.
-        comm_ctx.start_forward()
-        comm_ctx.record_post_forward([b0, b1])
-        comm_ctx.start_forward()
-        comm_ctx.record_post_forward([a0, a1])
+            # Second B sees previous B (same modules) -> skips
+            b1._backward_prefetch()
+            self.assertEqual(prefetched, [])
+            b0._backward_prefetch()
+            self.assertEqual(prefetched, [])
 
-        self.assertEqual(comm_ctx.post_forward_order, [a0, a1, b0, b1, b0, b1, a0, a1])
-        self.assertEqual(a0._post_forward_indices, [0, 6])
-        self.assertEqual(a1._post_forward_indices, [1, 7])
-        self.assertEqual(b0._post_forward_indices, [2, 4])
-        self.assertEqual(b1._post_forward_indices, [3, 5])
-        self.assertEqual(
-            comm_ctx._backward_prefetch_targets,
-            [
-                ([], False),
-                ([], False),
-                ([a1, a0], True),
-                ([a1, a0], True),
-                ([], False),
-                ([], False),
-                ([b1, b0], False),
-                ([b1, b0], False),
-            ],
-        )
+            # First B prefetches all groups of A in reverse; group 0 does not
+            b1._backward_prefetch()
+            self.assertEqual(prefetched, [a1, a0])
+            prefetched.clear()
+            b0._backward_prefetch()
+            self.assertEqual(prefetched, [])
+
+            # First module A has module_start == 0 -> no prefetch
+            a1._backward_prefetch()
+            a0._backward_prefetch()
+            self.assertEqual(prefetched, [])
+
+            # Forward 1 starts with A after Forward 0 completed: A sits at a
+            # forward start boundary and C has no pending backward -> skips.
+            comm_ctx.mark_forward_start()
+            for group in (a0, a1):
+                group._record_post_forward()
+            a1._backward_prefetch()
+            a0._backward_prefetch()
+            self.assertEqual(prefetched, [])
 
         comm_ctx.clear_post_forward_order()
         self.assertEqual(comm_ctx.post_forward_order, [])
-        self.assertEqual(comm_ctx._backward_prefetch_targets, [])
-        self.assertEqual(comm_ctx._prev_forward_groups, [])
-        self.assertFalse(comm_ctx._in_forward)
+        self.assertEqual(comm_ctx._forward_start_indices, set())
 
 
 class TestFullyShardCustomAllReduceErrors(TestCase):
