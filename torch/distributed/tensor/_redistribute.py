@@ -30,6 +30,7 @@ from torch.distributed.tensor.placement_types import (
     _is_shard_like,
     _MaskPartial,
     _StridedShard,
+    _StridedShardOffsetMode,
     Partial,
     Placement,
     Replicate,
@@ -415,6 +416,7 @@ def _optimize_transform_infos(
       Partial->Shard(0) with Partial->Shard(1))
     - A flattened mesh covering the relevant dimensions must exist
     - For reduce_scatter, tensor dim must be evenly divisible by flattened mesh size
+    - Operations must not involve _StridedShard, which only runs per mesh dim
 
     For nested sharding, the merged operation uses the logical_shape from the
     outermost mesh dimension (smallest mesh_dim index) which represents the
@@ -433,9 +435,15 @@ def _optimize_transform_infos(
     # Comm types that are safe to merge (all_to_all excluded for now)
     MERGEABLE_COMM_TYPES = frozenset({"all_gather", "all_reduce", "reduce_scatter"})
 
-    def is_mergeable(key: str | None) -> bool:
-        """Check if a comm type key represents a mergeable operation."""
-        return key in MERGEABLE_COMM_TYPES
+    def is_mergeable(info: _TransformInfo) -> bool:
+        """Check if a transform can be merged into a flattened collective."""
+        src, dst = info.src_dst_placements
+        # On the flattened mesh a _StridedShard would need a different split
+        # factor, so _StridedShard transforms run one mesh dim at a time
+        # (redistribute_local_tensor only supports them on the original mesh).
+        if isinstance(src, _StridedShard) or isinstance(dst, _StridedShard):
+            return False
+        return info._comm_type_key() in MERGEABLE_COMM_TYPES
 
     def are_placements_mergeable(
         p1: tuple[Placement, Placement], p2: tuple[Placement, Placement]
@@ -523,16 +531,16 @@ def _optimize_transform_infos(
         # For nested sharding, each transform has a different logical_shape.
         # We need the outermost transform's logical_shape, which represents the
         # tensor shape before any of the transforms in this group are applied.
-        # The outermost transform has the largest logical_shape on the affected
-        # tensor dimension (least divided by prior shards).
+        # all_gather transforms are ordered innermost-to-outermost (descending
+        # mesh dims above), and reduce_scatter outermost-to-innermost (ascending),
+        # so indexing directly avoids comparing symbolic logical_shape entries.
         src, dst = first_placements
         if comm_type == "all_gather":
             # S->R (all_gather): affected dim is the source shard dim
-            affected_dim = cast(Shard, src).dim
-            outermost_info = max(infos, key=lambda x: x.logical_shape[affected_dim])
+            outermost_info = infos[-1]
         elif comm_type == "reduce_scatter":
             affected_dim = cast(Shard, dst).dim
-            outermost_info = max(infos, key=lambda x: x.logical_shape[affected_dim])
+            outermost_info = infos[0]
             tensor_dim_size = outermost_info.logical_shape[affected_dim]
             effective_shard_mesh_size = math.prod(
                 device_mesh.size(info.mesh_dim) for info in infos
@@ -588,7 +596,7 @@ def _optimize_transform_infos(
         current_key = info._comm_type_key()
 
         # Only try to merge if this is a mergeable comm type
-        if not is_mergeable(current_key):
+        if not is_mergeable(info):
             result.append(info)
             i += 1
             continue
@@ -601,7 +609,7 @@ def _optimize_transform_infos(
         j = i + 1
         while (
             j < len(transform_infos)
-            and is_mergeable(transform_infos[j]._comm_type_key())
+            and is_mergeable(transform_infos[j])
             and are_placements_mergeable(
                 transform_infos[j].src_dst_placements, current_placements
             )
@@ -1307,6 +1315,7 @@ class DTensorRedistributePlanner:
                         new_logical_shape[tensor_dim],
                         self.device_mesh.size(mesh_dim=mdim),
                         self.device_mesh._sym_get_coordinate(mdim),
+                        _StridedShardOffsetMode.NONE,
                     )
                 else:
                     raise ValueError(f"Unsupported placement type: {placement}")
@@ -1401,6 +1410,8 @@ class DTensorRedistributePlanner:
         in this case Shard(0) -> Shard(0) for mesh dimension 1 actually needs resharding, because in
         the former is a nested-sharding of a tensor already sharded dimension 0, whereas
         the latter is the first sharding on tensor dimension 0.
+        _StridedShard is handled like Shard: each mesh dim shards the piece left by the mesh
+        dims before it. _StridedShard layouts that are not a shard order are planned here.
         """
         # logical shape records the logic tensor shape on the mesh dimension
         # this is useful to ensure uneven sharding gets correct output shape
@@ -1428,15 +1439,23 @@ class DTensorRedistributePlanner:
         # uneven shards on each mesh dim (with dynamic padding)
         for i, src in enumerate(src_spec.placements):
             current_logical_shape = mesh_dims_to_logical_shape[i]
-            if isinstance(src, Shard):
+            if _is_shard_like(src):
                 if i < self.device_mesh.ndim - 1:
                     # calculate and save the logical shape for this sharding
                     mesh_dim_size = self.device_mesh.size(mesh_dim=i)
-                    local_shard_size, _ = src._local_shard_size_and_offset(
-                        current_logical_shape[src.dim],
-                        mesh_dim_size,
-                        self.device_mesh._sym_get_coordinate(i),
-                    )
+                    dim_size = current_logical_shape[src.dim]
+                    coord = self.device_mesh._sym_get_coordinate(i)
+                    if isinstance(src, _StridedShard):
+                        # Only the size is needed. NONE computes it in closed
+                        # form, while the default offset mode builds every
+                        # rank's piece of the dim to read one length.
+                        local_shard_size, _ = src.local_shard_size_and_offset(
+                            dim_size, mesh_dim_size, coord, _StridedShardOffsetMode.NONE
+                        )
+                    else:
+                        local_shard_size, _ = src.local_shard_size_and_offset(
+                            dim_size, mesh_dim_size, coord
+                        )
                     new_logical_shape = list(current_logical_shape)
                     new_logical_shape[src.dim] = local_shard_size
                     mesh_dims_to_logical_shape.append(new_logical_shape)
@@ -1458,16 +1477,14 @@ class DTensorRedistributePlanner:
             for mesh_dim in reversed(range(len(current_placements))):
                 current = current_placements[mesh_dim]
                 target = target_placements[mesh_dim]
-                # If target is not Shard, we can directly redistribute since we
+                # If target is not shard-like, we can directly redistribute since we
                 # are traversing from inner to outer placements here
-                # TODO: extend nested sharding detection to _StridedShard
-                # (isinstance check and is_shard() below miss it).
-                # Safe today: strategies convert _StridedShard to Replicate
-                # on ALL mesh dims for a given reduction dim, so misaligned
-                # nested _StridedShard targets can't arise.
-                if isinstance(target, Shard):
-                    # If target is Shard, check for nested sharding on the
-                    # tensor dim BEFORE the current mesh_dim
+                if _is_shard_like(target):
+                    # If target is a shard, check for nested sharding on the
+                    # tensor dim BEFORE the current mesh_dim. Compare the
+                    # placements, not just the mesh dims: a Shard and a
+                    # _StridedShard of the same tensor dim, or two _StridedShards
+                    # with different split factors, leave different pieces.
                     shard_dim = target.dim
                     current_mesh_sharding, target_mesh_sharding = [], []
                     for i, (s, p) in enumerate(
@@ -1475,10 +1492,10 @@ class DTensorRedistributePlanner:
                     ):
                         if i >= mesh_dim:
                             break
-                        if s.is_shard(shard_dim):
-                            current_mesh_sharding.append(i)
-                        if p.is_shard(shard_dim):
-                            target_mesh_sharding.append(i)
+                        if _is_shard_like(s) and s.dim == shard_dim:
+                            current_mesh_sharding.append((i, s))
+                        if _is_shard_like(p) and p.dim == shard_dim:
+                            target_mesh_sharding.append((i, p))
 
                     if current_mesh_sharding != target_mesh_sharding:
                         # if current/target_placements have misaligned sharding
@@ -1678,8 +1695,8 @@ def redistribute_local_tensor(
             current, target = transform_info.src_dst_placements
 
             # _StridedShard methods use device_mesh directly, not mesh_to_use.
-            # This is safe because _StridedShard.is_shard() returns False, so
-            # _comm_type_key() returns None and flattening is never attempted.
+            # This is safe because _optimize_transform_infos never merges
+            # _StridedShard transforms into a flattened transform.
             if isinstance(current, _StridedShard) or isinstance(target, _StridedShard):
                 if mesh_to_use is not device_mesh:
                     raise AssertionError(
