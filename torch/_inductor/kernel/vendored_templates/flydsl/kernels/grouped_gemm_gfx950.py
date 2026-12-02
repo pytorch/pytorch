@@ -27,23 +27,23 @@ def _grouped_swizzle_tile(param, num_pid_m, num_pid_n, local_tile, grid, tiles_b
     if const_expr(param.group_m <= 0):
         return bid_m, bid_n
 
-    num_xcds = param.num_xccs
-    # BlockSwizzle maps pid % NUM_XCDS to hardware XCD assignment. In the
+    num_xccs = param.num_xccs
+    # BlockSwizzle maps pid % NUM_XCCS to hardware XCC assignment. In the
     # persistent grouped loop local_tile = blockIdx.x + j * grid - tiles_before,
-    # so local_tile % NUM_XCDS tracks blockIdx.x only when both grid and
-    # tiles_before are NUM_XCDS-aligned. Otherwise fall back to N-major tile
+    # so local_tile % NUM_XCCS tracks blockIdx.x only when both grid and
+    # tiles_before are NUM_XCCS-aligned. Otherwise fall back to N-major tile
     # order so concurrent CTAs share bid_n and reuse the same B tile.
-    xcd_aligned = ((grid % num_xcds) == 0) & ((tiles_before % num_xcds) == 0)
+    xcc_aligned = ((grid % num_xccs) == 0) & ((tiles_before % num_xccs) == 0)
     block_swizzle = BlockSwizzle(
-        NUM_XCDS=num_xcds,
+        NUM_XCCS=num_xccs,
         NUM_PIDS_THRESHOLD=256,
         GROUP_M=param.group_m,
         N_MAJOR_FALLBACK=True,
     )
     swizzled_m, swizzled_n = block_swizzle.swizzle(num_pid_m, num_pid_n, local_tile)
     return (
-        xcd_aligned.select(swizzled_m, bid_m),
-        xcd_aligned.select(swizzled_n, bid_n),
+        xcc_aligned.select(swizzled_m, bid_m),
+        xcc_aligned.select(swizzled_n, bid_n),
     )
 
 

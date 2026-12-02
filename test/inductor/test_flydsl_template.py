@@ -1585,6 +1585,73 @@ class TestFlyDSLTemplate(TestCase):
                 for field, value in zip(config_fields, expected_values):
                     self.assertIn(f"{field}: fx.Constexpr = {value}", code)
 
+    @_flydsl_mxfp8_wgrad_e2e
+    @parametrize("kernel", ("mm", "grouped_mm", "mxfp8_wgrad"))
+    @parametrize("num_xccs", (1, 4, 8))
+    def test_flydsl_forced_xcc_count_e2e(self, kernel, num_xccs):
+        from torch._inductor.heuristics.template import flydsl as flydsl_heuristics
+        from torch._inductor.kernel import mm_grouped
+        from torch._inductor.kernel.vendored_templates.flydsl import (
+            kernels as flydsl_kernels,
+        )
+        from torch._inductor.runtime import flydsl_cache
+
+        self._require_flydsl_gfx950()
+
+        # 128x128 tiles: 2048 x 2048 outputs are 256 workgroups, the fewest that
+        # BlockSwizzle spreads across XCCs, and only when GROUP_M > 0.
+        size, k = 2048, 128
+        mm_config = flydsl_heuristics.FlyDSLGemmConfig(GROUP_M=4)
+        grouped_config = flydsl_heuristics.FlyDSLGemmConfig(128, 128, 64, 2, 1, 4, 4)
+        run_cached_flydsl = flydsl_cache.run_cached_flydsl
+        launch_wgrad = flydsl_kernels.launch_mxfp8_wgrad_gfx950
+        params = []
+
+        def record_gemm(*args, **kwargs):
+            params.append(kwargs["constexpr_param"])
+            return run_cached_flydsl(*args, **kwargs)
+
+        def record_wgrad(*args, **kwargs):
+            params.append(args[6])
+            return launch_wgrad(*args, **kwargs)
+
+        with (
+            mock.patch.object(mm, "flydsl_xcc_count", return_value=num_xccs),
+            mock.patch.object(mm_grouped, "flydsl_xcc_count", return_value=num_xccs),
+            mock.patch.object(
+                flydsl_heuristics, "get_gemm_configs", return_value=[asdict(mm_config)]
+            ),
+            mock.patch.object(
+                flydsl_heuristics,
+                "get_grouped_gemm_configs",
+                return_value=[asdict(grouped_config)],
+            ),
+            mock.patch.object(flydsl_cache, "run_cached_flydsl", record_gemm),
+            mock.patch.object(
+                flydsl_kernels, "launch_mxfp8_wgrad_gfx950", record_wgrad
+            ),
+        ):
+            if kernel == "mm":
+                a = torch.randn(size, k, device="cuda", dtype=torch.bfloat16)
+                b = torch.randn(k, size, device="cuda", dtype=torch.bfloat16)
+                code = self._assert_compiled_mm(a, b, transpose_rhs=False)
+            elif kernel == "grouped_mm":
+                a = torch.randn(2 * size, k, device="cuda", dtype=torch.bfloat16)
+                b = torch.randn(2, k, size, device="cuda", dtype=torch.bfloat16)
+                offs = torch.tensor([size, 2 * size], device="cuda", dtype=torch.int32)
+                code = self._assert_compiled_grouped_mm(a, b, offs)
+            else:
+                inputs = self._make_mxfp8_wgrad_inputs([32, 96, 224, 160], 1408, 2048)
+                *args, reference = inputs
+                torch._dynamo.reset()
+                result, (code,) = run_and_get_code(
+                    torch.compile(self._scaled_grouped_mm_mxfp8), *args
+                )
+                self.assertEqual(result.float(), reference, atol=6e-2, rtol=6e-2)
+
+        self.assertIn(f"NUM_XCCS: fx.Constexpr = {num_xccs}", code)
+        self.assertEqual({param.num_xccs for param in params}, {num_xccs})
+
     @unittest.skipIf(not flydsl_utils.runtime_available(), "FlyDSL runtime unavailable")
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA/ROCm not available")
     @unittest.skipIf(torch.version.hip is None, "requires ROCm")
@@ -2467,14 +2534,14 @@ class TestFlyDSLTemplate(TestCase):
 
         small = make_mxfp8_wgrad_param(1408, 2048, 8, sc_pair=True)
         self.assertEqual(small.order, "lpt")
-        self.assertEqual((small.xcd_count, small.group_r, small.group_c), (8, 2, 2))
+        self.assertEqual((small.num_xccs, small.group_r, small.group_c), (8, 2, 2))
 
         large = make_mxfp8_wgrad_param(4096, 7168, 32, sc_pair=True)
         self.assertEqual(large.order, "idsel")
-        self.assertEqual((large.xcd_count, large.group_r, large.group_c), (8, 2, 2))
+        self.assertEqual((large.num_xccs, large.group_r, large.group_c), (8, 2, 2))
 
-        partitioned = make_mxfp8_wgrad_param(1408, 2048, 8, sc_pair=True, num_xcd=4)
-        self.assertEqual(partitioned.xcd_count, 4)
+        partitioned = make_mxfp8_wgrad_param(1408, 2048, 8, sc_pair=True, num_xccs=4)
+        self.assertEqual(partitioned.num_xccs, 4)
 
     @_flydsl_mxfp8_wgrad_e2e
     @parametrize(

@@ -401,8 +401,8 @@ def make_gemm_gfx950_kernel_name(param: GemmGfx950Param) -> str:
 
 
 class BlockSwizzle:
-    def __init__(self, NUM_XCDS, NUM_PIDS_THRESHOLD, GROUP_M, N_MAJOR_FALLBACK=False):
-        self.NUM_XCDS = NUM_XCDS
+    def __init__(self, NUM_XCCS, NUM_PIDS_THRESHOLD, GROUP_M, N_MAJOR_FALLBACK=False):
+        self.NUM_XCCS = NUM_XCCS
         self.NUM_PIDS_THRESHOLD = NUM_PIDS_THRESHOLD
         self.GROUP_M = GROUP_M
         self.N_MAJOR_FALLBACK = N_MAJOR_FALLBACK
@@ -417,13 +417,13 @@ class BlockSwizzle:
             simple_n = pid % num_pid_n
         if const_expr(self.GROUP_M <= 0):
             return simple_m, simple_n
-        num_xcds = self.NUM_XCDS
+        num_xccs = self.NUM_XCCS
         swizzle_threshold = self.NUM_PIDS_THRESHOLD
         num_wg = num_pid_m * num_pid_n
         linear_id = pid
-        intra_xcd = linear_id // num_xcds
-        xcd = linear_id % num_xcds
-        wgid = xcd * (num_wg // num_xcds) + intra_xcd
+        intra_xcc = linear_id // num_xccs
+        xcc = linear_id % num_xccs
+        wgid = xcc * (num_wg // num_xccs) + intra_xcc
         group_m = self.GROUP_M
         wgid_per_group = group_m * num_pid_n
         group_id = wgid // wgid_per_group
@@ -433,7 +433,7 @@ class BlockSwizzle:
         group_size_m = (remaining_m < group_m).select(remaining_m, group_m)
         swizzled_n = intra_group // group_size_m
         swizzled_m = first_pid_m + (intra_group % group_size_m)
-        use_simple = (num_wg < swizzle_threshold) | ((num_wg % num_xcds) != 0)
+        use_simple = (num_wg < swizzle_threshold) | ((num_wg % num_xccs) != 0)
         if const_expr(isinstance(use_simple, bool)):
             if const_expr(use_simple):
                 return simple_m, simple_n
@@ -871,7 +871,7 @@ def gemm_gfx950_kernel(
     num_pid_m = (m - 1) // block_m + 1
     num_pid_n = (n - 1) // block_n + 1
     block_swizzle = BlockSwizzle(
-        NUM_XCDS=param.num_xccs, NUM_PIDS_THRESHOLD=256, GROUP_M=param.group_m
+        NUM_XCCS=param.num_xccs, NUM_PIDS_THRESHOLD=256, GROUP_M=param.group_m
     )
     bid_m, bid_n = block_swizzle.swizzle(num_pid_m, num_pid_n, fx.block_idx.x)
     k_tiles = (k - 1) // block_k + 1
@@ -1224,7 +1224,7 @@ def gemm_hti_gfx950_kernel(
     num_pid_m = (m - 1) // block_m + 1
     num_pid_n = (n - 1) // block_n + 1
     bid_m, bid_n = BlockSwizzle(
-        NUM_XCDS=param.num_xccs, NUM_PIDS_THRESHOLD=256, GROUP_M=param.group_m
+        NUM_XCCS=param.num_xccs, NUM_PIDS_THRESHOLD=256, GROUP_M=param.group_m
     ).swizzle(num_pid_m, num_pid_n, fx.block_idx.x)
     k_tiles = (k - 1) // block_k + 1
     block_m_offset = bid_m * block_m
