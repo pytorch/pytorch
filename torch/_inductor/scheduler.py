@@ -6930,7 +6930,7 @@ class Scheduler:
             can_inplace: bool = False,
             is_weak: bool = False,
         ) -> None:
-            name_to_users[rename(used_by_name)].append(
+            get_users(rename(used_by_name)).append(
                 NodeUser(user_node, can_inplace, is_weak)
             )
 
@@ -7020,7 +7020,7 @@ class Scheduler:
                     # this node must run after the prior writer
                     add_user(alt_name, node)
                     node.add_fake_dep(StarDep(alt_name, mode=node_mode))
-                    for user in name_to_users[alt_name].items:
+                    for user in get_users(alt_name).items:
                         if user.get_name() == node.get_name():
                             continue
 
@@ -7121,12 +7121,21 @@ class Scheduler:
         ]
 
         # copy users information onto the nodes
+        node_order = {node.get_name(): index for index, node in enumerate(self.nodes)}
         for node in self.nodes:
             for buf in node.get_outputs():
-                buf.set_users(name_to_users[buf.get_name()].items)
+                users = get_users(buf.get_name()).items
+                if buf.get_mutations():
+                    users = [
+                        user
+                        for user in users
+                        if isinstance(user.node, OutputNode)
+                        or node_order[user.get_name()] > node_order[node.get_name()]
+                    ]
+                buf.set_users(users)
 
         for name in self.name_to_donated_buffer:
-            self.name_to_donated_buffer[name].set_users(name_to_users[name].items)
+            self.name_to_donated_buffer[name].set_users(get_users(name).items)
 
         # For debug logging
         logbuf = IndentedBuffer()
