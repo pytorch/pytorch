@@ -769,6 +769,14 @@ def meta_philox_uniform_tensor_(self, key, low, high):
     return self
 
 
+@register_meta(aten._philox_normal_.Tensor)
+def meta_philox_normal_tensor_(self, key, mean, std):
+    _check_philox_distribution_args("_philox_normal_", self, key)
+    _check_philox_bound("_philox_normal_", "mean", mean, self)
+    _check_philox_bound("_philox_normal_", "std", std, self)
+    return self
+
+
 @register_meta([aten._fft_c2r.default, aten._fft_c2r.out])
 @out_wrapper()
 def meta_fft_c2r(self: Tensor, dim: list[int], normalization: int, lastdim: int):
@@ -8681,7 +8689,9 @@ def meta_upsample_inter_area2d(input, output_size, scales_h=None, scales_w=None)
         lambda: f"Non-empty 4D data tensor expected but got a tensor with sizes {input.shape}",
     )
     return input.new_empty(full_output_size).to(
-        memory_format=utils.suggest_memory_format(input)
+        memory_format=utils.upsample_output_memory_format(
+            input, allow_single_channel=False
+        )
     )
 
 
