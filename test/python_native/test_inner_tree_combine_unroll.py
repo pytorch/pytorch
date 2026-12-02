@@ -433,7 +433,8 @@ class TestInnerTreeCombineUnrollDevice(TestCase):
         key = f"sm107_profile_{name}"
         trait = (T.WelfordOps if welford else T.SumOps)(acc=cutlass.Float32)
         x = torch.randn(1, (256 << 20) // 4, device=device)
-        with mock.patch.object(rt._hw, "caps", return_value=mock.Mock(cc=(10, 7))):
+        caps = SimpleNamespace(cc=(10, 7))
+        with mock.patch.object(rt._hw, "caps", return_value=caps):
             profile = rt._full_itree_arch(trait, x, [torch.float32])
         self.assertIsNotNone(profile)
         # B200's row can equal the profile (it does for sum), so vary two bit-neutral
@@ -555,14 +556,14 @@ class TestInnerTreeCombineUnrollDevice(TestCase):
         unstaged = plan._replace(
             rows_per_block=128, combine_grp=1, combine_tile=0, combine_unroll=0
         )
-        # NaN count fields show that the candidate's arithmetic never reads counts. The
-        # smem budget test checks only the planner's footprint, not kernel staging.
-        poisoned = parts[:2] + [torch.full_like(parts[2], float("nan"))]
+        # The candidate gets no count partials, as split_partials writes none, so a fold
+        # that still read counts would fail. The smem budget test checks only the
+        # planner's footprint, not kernel staging.
         # Distinct kernels, so the bits below compare three compiled folds.
         sigs = (
             launch(unstaged, parts, reference),
             launch(plan, parts, baseline),
-            launch(candidate, poisoned, actual),
+            launch(candidate, parts[:2], actual),
         )
         self.assertEqual(len(set(sigs)), 3)
         for outs in (baseline, actual):

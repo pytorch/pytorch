@@ -874,19 +874,23 @@ class TestKernelRowTile(TestCase):
         rows, columns = 33, 203
         kw = {"threads_per_row": 1, "ragged_vector": True}
         rt._CACHE.clear()
+        # fp64 inputs accumulate in Float64, as the dispatcher's traits do.
+        wide = dtype == torch.float64
+        acc = cutlass.Float64 if wide else cutlass.Float32
+        out = torch.float64 if wide else torch.float32
         x = torch.randint(1, 9, (rows, columns), device="cuda").to(dtype)
-        sum_trait, f32 = T.SumOps(acc=cutlass.Float32), [torch.float32]
-        (got,) = rt.reduce_row_tile(sum_trait, "tpr1_ragged_sum", x, f32, **kw)
-        self.assertEqual(got, x.double().sum(dim=1).float(), atol=0, rtol=0)
+        sum_trait = T.SumOps(acc=acc)
+        (got,) = rt.reduce_row_tile(sum_trait, "tpr1_ragged_sum", x, [out], **kw)
+        self.assertEqual(got, x.double().sum(dim=1).to(out), atol=0, rtol=0)
         y = torch.randn(rows, columns, device="cuda", dtype=dtype)
-        trait = T.WelfordOps(acc=cutlass.Float32)
+        trait = T.WelfordOps(acc=acc)
         _, m2, count = rt.reduce_row_tile(
-            trait, "tpr1_ragged_welford", y, f32 * trait.nfields, final=False, **kw
+            trait, "tpr1_ragged_welford", y, [out] * trait.nfields, final=False, **kw
         )
-        want = torch.full((rows,), float(columns), device="cuda")
+        want = torch.full((rows,), float(columns), device="cuda", dtype=out)
         self.assertEqual(count, want, atol=0, rtol=0)
         var = m2 / (columns - 1)
-        self.assertEqual(var, y.double().var(dim=1).float(), atol=1e-4, rtol=1e-4)
+        self.assertEqual(var, y.double().var(dim=1).to(out), atol=1e-4, rtol=1e-4)
         for key in ("tpr1_ragged_sum", "tpr1_ragged_welford"):
             self._assert_ragged_plan(key, True)
 
