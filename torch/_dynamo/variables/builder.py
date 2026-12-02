@@ -2391,7 +2391,7 @@ class VariableBuilder:
             return MemberDescriptorVariable(value)
         elif type(value) is property:
             self.install_guards(GuardBuilder.TYPE_MATCH)
-            result = PropertyVariable(value, source=self.source)
+            result = PropertyVariable.create(self.tx, value, source=self.source)
             return self.tx.output.side_effects.track_object_existing(value, result)
         elif isinstance(value, types.MethodWrapperType):
             # Attribute lookup can create a fresh method-wrapper. For descriptor
@@ -6169,7 +6169,7 @@ class SourcelessBuilder:
         handlers[types.MemberDescriptorType] = (
             lambda tx, value: MemberDescriptorVariable(value)
         )
-        handlers[property] = lambda tx, value: PropertyVariable(value)
+        handlers[property] = lambda tx, value: PropertyVariable.create(tx, value)
         handlers[inspect.Parameter] = lambda tx, value: UserDefinedObjectVariable(
             value, mutation_type=ValueMutationNew()
         )

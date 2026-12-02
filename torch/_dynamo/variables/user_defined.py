@@ -1030,7 +1030,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 if self.source is not None
                 else None
             )
-            return variables.PropertyVariable.create(cls_attr, descriptor_source)
+            return variables.PropertyVariable.create(tx, cls_attr, descriptor_source)
 
         # member_get with obj=NULL returns self.
         # https://github.com/python/cpython/blob/3.13/Objects/descrobject.c#L162-L164
@@ -4186,7 +4186,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             # descriptor protocol and skip past the property wrapper.
             if self.cls_source is not None:
                 source = self.get_source_by_walking_mro(tx, name)
-            prop_vt = variables.PropertyVariable.create(type_attr, source)
+            prop_vt = variables.PropertyVariable.create(tx, type_attr, source)
             return prop_vt.tp_descr_get_impl(
                 tx, self, self.tp_getattro_impl(tx, "__class__")
             )

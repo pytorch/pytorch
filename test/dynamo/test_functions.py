@@ -10487,6 +10487,479 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(ctx.exception.gb_type, "Call to a wrapped bound method")
 
 
+@instantiate_parametrized_tests
+class PropertyConstructorTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize(
+        "constructor,has_getter,expected_doc",
+        (
+            subtest(
+                (
+                    lambda getter: property(getter, None, None, "explicit"),
+                    True,
+                    "explicit",
+                ),
+                name="positional",
+            ),
+            subtest(
+                (
+                    lambda getter: property(
+                        fget=getter, fset=None, fdel=None, doc="explicit"
+                    ),
+                    True,
+                    "explicit",
+                ),
+                name="keywords",
+            ),
+            subtest(
+                (lambda getter: property(123), False, int.__doc__), name="non_callable"
+            ),
+            subtest(
+                (lambda getter: property(getter), True, "getter doc"), name="getter"
+            ),
+            subtest((lambda getter: property(), False, None), name="empty"),
+            subtest(
+                (lambda getter: property(getter, doc="explicit"), True, "explicit"),
+                name="mixed",
+            ),
+            subtest(
+                (lambda getter: property(getter, doc=None), True, "getter doc"),
+                name="none_doc",
+            ),
+        ),
+    )
+    def test_constructor(self, constructor, has_getter, expected_doc):
+        def fn(x):
+            def getter(obj):
+                """getter doc"""
+                return obj.value
+
+            p = constructor(getter)
+            return x + 1, p.fget is getter, p.fset, p.fdel, p.__doc__
+
+        x = torch.ones(1)
+        expected = (x + 1, has_getter, None, None, expected_doc)
+        self.assertEqual(fn(x), expected)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+
+    @parametrize(
+        "constructor",
+        (
+            subtest(lambda: property(None, fget=None), name="duplicate"),
+            subtest(lambda: property(unknown=None), name="unknown_keyword"),
+            subtest(lambda: property(None, None, None, None, None), name="too_many"),
+            subtest(lambda: property(tx=None), name="tx_keyword"),
+        ),
+    )
+    def test_invalid_arguments(self, constructor):
+        def fn(x):
+            try:
+                constructor()
+            except TypeError as exc:
+                return x + 1, str(exc)
+            return x + 1, None
+
+        x = torch.ones(1)
+        expected = fn(x)
+        self.assertIsInstance(expected[1], str)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+
+    def test_getter_without_doc(self):
+        class Getter:
+            @property
+            def __doc__(self):
+                raise AttributeError("no doc")
+
+        def fn(x):
+            getter = Getter()
+            p = property(getter)
+            return x + 1, p.fget is getter, p.__doc__
+
+        x = torch.ones(1)
+        expected = (x + 1, True, None)
+        self.assertEqual(fn(x), expected)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+
+    def test_callable_getter_metadata(self):
+        class Getter:
+            __isabstractmethod__ = True
+
+            def __init__(self):
+                self.__name__ = "value"
+
+            def __call__(self, obj):
+                return obj.value
+
+        def fn(x):
+            p = property(Getter())
+            return x + 1, p.__isabstractmethod__, getattr(p, "__name__", None)
+
+        x = torch.ones(1)
+        name = "value" if sys.version_info >= (3, 13) else None
+        expected = (x + 1, True, name)
+        self.assertEqual(fn(x), expected)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+
+    def test_descriptor_methods(self):
+        class Box:
+            pass
+
+        def fn(x):
+            def getter(obj):
+                return obj.value
+
+            def setter(obj, value):
+                obj.value = value + 1
+
+            def deleter(obj):
+                obj.deleted = True
+                del obj.value
+
+            obj = Box()
+            p = property(getter, setter, deleter)
+            set_result = p.__set__(obj, x)
+            value = p.__get__(obj, Box)
+            class_access = p.__get__(None, Box) is p
+            delete_result = p.__delete__(obj)
+            return (
+                value,
+                set_result,
+                delete_result,
+                class_access,
+                obj.deleted,
+                hasattr(obj, "value"),
+            )
+
+        x = torch.ones(1)
+        expected = (x + 1, None, None, True, True, False)
+        self.assertEqual(fn(x), expected)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_descriptor_on_class(self):
+        def fn(x):
+            def getter(obj):
+                return obj._value
+
+            def setter(obj, value):
+                obj._value = value + 1
+
+            def deleter(obj):
+                del obj._value
+
+            class Box:
+                value = property(getter, setter, deleter)
+
+            obj = Box()
+            obj.value = x
+            value = obj.value
+            del obj.value
+            return value, hasattr(obj, "_value")
+
+        x = torch.ones(1)
+        expected = (x + 1, False)
+        self.assertEqual(fn(x), expected)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+
+    @parametrize("operation", ("set", "delete"))
+    def test_missing_accessor_message(self, operation):
+        class Box:
+            pass
+
+        class Getter:
+            def __init__(self):
+                self.__name__ = "value"
+
+            def __call__(self, obj):
+                return obj.value
+
+        def fn(x):
+            p = property(Getter())
+            try:
+                if operation == "set":
+                    p.__set__(Box(), x)
+                else:
+                    p.__delete__(Box())
+            except AttributeError as exc:
+                return x + 1, str(exc)
+            return x + 1, None
+
+        x = torch.ones(1)
+        expected = fn(x)
+        self.assertIn("property 'value'", expected[1])
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), expected
+        )
+
+    def test_escaping_property(self):
+        def fn(x):
+            value = x + 1
+
+            def getter(obj):
+                return value
+
+            return property(getter), getter
+
+        x = torch.ones(1)
+        p, getter = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertIsInstance(p, property)
+        self.assertIs(p.fget, getter)
+        self.assertEqual(p.__get__(object()), x + 1)
+
+    def test_escaping_property_preserves_doc_snapshot(self):
+        def fn(x):
+            def getter(obj):
+                return x + 1
+
+            p = property(getter)
+            getter.__doc__ = "changed after construction"
+            return p, getter
+
+        x = torch.ones(1)
+        p, getter = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertIsNone(p.__doc__)
+        self.assertEqual(getter.__doc__, "changed after construction")
+        self.assertIs(p.fget, getter)
+        self.assertEqual(p.__get__(object()), x + 1)
+
+    def test_escaping_property_reads_getter_doc_once(self):
+        class Getter:
+            def __init__(self, value):
+                self.value = value
+                self.doc_reads = 0
+
+            @property
+            def __doc__(self):
+                self.doc_reads += 1
+                return None
+
+            def __call__(self, obj):
+                return self.value
+
+        def fn(x):
+            getter = Getter(x + 1)
+            return property(getter), getter
+
+        x = torch.ones(1)
+        p, getter = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertIsNone(p.__doc__)
+        self.assertEqual(getter.doc_reads, 1)
+        self.assertIs(p.fget, getter)
+        self.assertEqual(p.__get__(object()), x + 1)
+
+    def test_escaping_property_preserves_aliases(self):
+        def fn(x):
+            p = property(lambda obj: x + 1)
+            return p, p
+
+        x = torch.ones(1)
+        first, second = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertIs(first, second)
+        self.assertEqual(first.__get__(object()), x + 1)
+
+    @parametrize("escaping", (False, True))
+    def test_doc_mutation(self, escaping):
+        def fn(x):
+            def getter(obj):
+                """original doc"""
+                return x + 1
+
+            p = property(getter)
+            p.__doc__ = "changed doc"
+            return p if escaping else (x + 1, p.__doc__)
+
+        x = torch.ones(1)
+        actual = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        if escaping:
+            self.assertEqual(actual.__doc__, "changed doc")
+            self.assertEqual(actual.__get__(object()), x + 1)
+        else:
+            self.assertEqual(actual, (x + 1, "changed doc"))
+
+    @unittest.skipIf(
+        sys.version_info < (3, 13), "property.__name__ requires Python 3.13"
+    )
+    def test_getter_name_mutation(self):
+        def fn(x):
+            value = 3
+
+            def getter(obj):
+                return value
+
+            getter.__name__ = "renamed"
+            return x + 1, property(getter).__name__
+
+        x = torch.ones(1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x),
+            (x + 1, "renamed"),
+        )
+
+    @unittest.skipIf(
+        sys.version_info < (3, 13), "property.__name__ requires Python 3.13"
+    )
+    @parametrize("escaping", (False, True))
+    def test_name_mutation(self, escaping):
+        def fn(x):
+            def getter(obj):
+                return x + 1
+
+            p = property(getter)
+            p.__name__ = "changed"
+            return p if escaping else (x + 1, p.__name__)
+
+        x = torch.ones(1)
+        actual = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        if escaping:
+            self.assertEqual(actual.__name__, "changed")
+            self.assertEqual(actual.__get__(object()), x + 1)
+        else:
+            self.assertEqual(actual, (x + 1, "changed"))
+
+    @unittest.skipIf(
+        sys.version_info < (3, 13), "property.__name__ requires Python 3.13"
+    )
+    def test_name_mutation_none(self):
+        def fn(x):
+            p = property(lambda obj: x + 1)
+            p.__name__ = None
+            return p, p.__name__
+
+        x = torch.ones(1)
+        p, name = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertIsNone(name)
+        self.assertIsNone(p.__name__)
+        self.assertEqual(p.__get__(object()), x + 1)
+
+    @unittest.skipIf(
+        sys.version_info < (3, 13), "property.__name__ requires Python 3.13"
+    )
+    @parametrize("name", ("renamed", None))
+    def test_sourced_property_name(self, name):
+        def getter(obj):
+            return obj.value
+
+        p = property(getter, doc="sourced doc")
+        p.__name__ = name
+
+        def fn(x):
+            return x + 1, p, p.__name__, p.__doc__
+
+        x = torch.ones(1)
+        value, actual, actual_name, doc = torch.compile(
+            fn, backend="eager", fullgraph=True
+        )(x)
+        self.assertEqual(value, x + 1)
+        self.assertIs(actual, p)
+        self.assertEqual(actual_name, name)
+        self.assertEqual(doc, "sourced doc")
+
+    @parametrize("getter", (None, 123))
+    def test_non_function_getter(self, getter):
+        def fn(x):
+            return x + 1, property(getter).fget
+
+        x = torch.ones(1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), (x + 1, getter)
+        )
+
+    def test_sourced_property_unused_name(self):
+        class Getter:
+            def __getattr__(self, name):
+                if name == "__name__":
+                    raise RuntimeError("unused name lookup")
+                raise AttributeError(name)
+
+            def __call__(self, obj):
+                return obj.value
+
+        class Box:
+            value = 1
+
+        def fn(x, p, obj):
+            return p.__get__(obj) + x
+
+        x = torch.ones(1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(
+                x, property(Getter()), Box()
+            ),
+            x + 1,
+        )
+
+    def test_sourced_property_identity(self):
+        class Box:
+            @property
+            def value(self):
+                return 1
+
+        def fn(x):
+            return x + 1, Box.value is Box.value, Box.value == Box.value
+
+        x = torch.ones(1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), (x + 1, True, True)
+        )
+
+    def test_distinct_property_identity(self):
+        def fn(x):
+            def getter(obj):
+                return x + 1
+
+            p = property(getter)
+            q = property(getter)
+            return x + 1, p is q, p == q, p is p
+
+        x = torch.ones(1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x),
+            (x + 1, False, False, True),
+        )
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_sourced_property_in_class_closure(self):
+        def fn(x, p):
+            class Box:
+                value = p
+
+            return x + 1, Box.value is p
+
+        x = torch.ones(1)
+        p = property(lambda obj: 1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, p), (x + 1, True)
+        )
+
+    def test_disabled_getter_abstractness(self):
+        class Box:
+            @property
+            @torch.compiler.disable
+            def value(self):
+                return 1
+
+        def fn(x):
+            return x + 1, Box.value.__isabstractmethod__
+
+        x = torch.ones(1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x), (x + 1, False)
+        )
+
+
 _FUNCTION_DEVICE_TEST_BASES = (FunctionTestsCudaOnly, FunctionTestsDevice)
 
 instantiate_device_type_tests(FunctionTestsCudaOnly, globals(), only_for="cuda")

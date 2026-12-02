@@ -22,22 +22,26 @@ from torch._guards import Source
 from .. import graph_break_hints, variables
 from ..bytecode_transformation import create_call_function
 from ..exc import (
+    handle_observed_exception,
+    ObservedAttributeError,
     raise_attribute_error,
     raise_observed_exception,
     raise_type_error,
     unimplemented,
 )
 from ..guards import GuardBuilder, install_guard
-from ..source import AttrSource, TypeMROSource, TypeSource
+from ..source import AttrSource, GlobalSource, TypeMROSource, TypeSource
 from ..utils import is_tensor_base_attr_getter, is_torch_class
 from .base import (
     _compute_slotdefs,
     AsPythonConstantNotImplementedError,
+    AttributeMutationNew,
     GetSet,
     getset_build,
     getset_load_or_build,
     getset_read,
     getset_set,
+    load_pending_mutation,
     Member,
     NO_SUCH_SUBOBJ,
     readonly_setter,
@@ -1391,53 +1395,42 @@ class PropertyVariable(VariableTracker):
     https://github.com/python/cpython/blob/3.13/Objects/descrobject.c#L1660-L1693
     """
 
-    _nonvar_fields = {
-        "descriptor",
-        *VariableTracker._nonvar_fields,
-    }
-
     tp_members = {
-        "fget": Member(
-            getset_load_or_build(
-                lambda s: s.descriptor.fget,
-                "fget",
-                lambda s: s.source and AttrSource(s.source, "fget"),
-            ),
-            readonly_setter,
-        ),
-        "fset": Member(
-            getset_load_or_build(
-                lambda s: s.descriptor.fset,
-                "fset",
-                lambda s: s.source and AttrSource(s.source, "fset"),
-            ),
-            readonly_setter,
-        ),
-        "fdel": Member(
-            getset_load_or_build(
-                lambda s: s.descriptor.fdel,
-                "fdel",
-                lambda s: s.source and AttrSource(s.source, "fdel"),
-            ),
-            readonly_setter,
-        ),
+        "fget": Member(getset_read(lambda s: s.fget), readonly_setter),
+        "fset": Member(getset_read(lambda s: s.fset), readonly_setter),
+        "fdel": Member(getset_read(lambda s: s.fdel), readonly_setter),
         "__doc__": Member(
-            getset_load_or_build(
-                lambda s: s.descriptor.__doc__,
-                "__doc__",
-                lambda s: s.source and AttrSource(s.source, "__doc__"),
-            ),
+            lambda s, tx: load_pending_mutation(tx, s, "__doc__") or s.doc,
             getset_set("__doc__"),
         ),
     }
 
     def _name_getter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        # property.__name__ only exists from 3.13
+        from .object_protocol import generic_getattr
+
         if sys.version_info >= (3, 13):
-            name = getattr(self.descriptor, "__name__", None)
-            if name is not None:
-                source = self.source and AttrSource(self.source, "__name__")
-                return VariableTracker.build(tx, name, source)
+            pending = load_pending_mutation(tx, self, "__name__")
+            if pending is not None:
+                return pending
+            if self.source is not None and not isinstance(
+                self.mutation_type, AttributeMutationNew
+            ):
+                descriptor = tx.output.resolve_source_value(self.source)
+                try:
+                    name = descriptor.__name__
+                except AttributeError:
+                    raise_attribute_error(
+                        tx,
+                        f"'{self.python_type_name()}' object has no attribute '__name__'",
+                    )
+                return VariableTracker.build(
+                    tx, name, AttrSource(self.source, "__name__")
+                )
+            if not self.fget.is_constant_none():
+                try:
+                    return generic_getattr(tx, self.fget, "__name__")
+                except ObservedAttributeError:
+                    handle_observed_exception(tx)
         raise_attribute_error(
             tx, f"'{self.python_type_name()}' object has no attribute '__name__'"
         )
@@ -1463,27 +1456,135 @@ class PropertyVariable(VariableTracker):
 
     def __init__(
         self,
-        descriptor: property,
+        fget: VariableTracker | None = None,
+        fset: VariableTracker | None = None,
+        fdel: VariableTracker | None = None,
+        doc: VariableTracker | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
-        self.descriptor = descriptor
+        self.fget = fget if fget is not None else ConstantVariable.create(None)
+        self.fset = fset if fset is not None else ConstantVariable.create(None)
+        self.fdel = fdel if fdel is not None else ConstantVariable.create(None)
+        self.doc = doc if doc is not None else ConstantVariable.create(None)
 
-    @staticmethod
+    @classmethod
     def create(
-        descriptor: property, source: Source | None = None
+        cls,
+        tx: "InstructionTranslatorBase",
+        descriptor: property,
+        source: Source | None = None,
     ) -> "PropertyVariable":
-        return PropertyVariable(descriptor, source=source)
+        if source is None:
+            # Existing descriptors retain their identity even without an input source.
+            name = tx.output.install_global_by_id("_property", descriptor)
+            source = GlobalSource(name)
+            if type(descriptor) is property:
+                return cast(
+                    PropertyVariable,
+                    VariableTracker.build(tx, descriptor, source, realize=True),
+                )
+
+        def build(value: Any, attr: str) -> VariableTracker:
+            return VariableTracker.build(
+                tx, value, AttrSource(source, attr), realize=attr == "fget"
+            )
+
+        return cls(
+            build(descriptor.fget, "fget"),
+            build(descriptor.fset, "fset"),
+            build(descriptor.fdel, "fdel"),
+            build(descriptor.__doc__, "__doc__"),
+            source=source,
+        )
+
+    @classmethod
+    def from_constructor(
+        cls,
+        tx: "InstructionTranslatorBase",
+        fget: VariableTracker,
+        fset: VariableTracker,
+        fdel: VariableTracker,
+        doc: VariableTracker,
+    ) -> "PropertyVariable":
+        from .object_protocol import generic_getattr
+
+        if doc.is_constant_none() and not fget.is_constant_none():
+            try:
+                doc = generic_getattr(tx, fget, "__doc__")
+            except ObservedAttributeError:
+                handle_observed_exception(tx)
+                doc = ConstantVariable.create(None)
+        result = cls(fget, fset, fdel, doc)
+        tx.output.side_effects.track_attribute_mutation_new(result)
+        return result
 
     def __repr__(self) -> str:
-        fget_name = getattr(self.descriptor.fget, "__name__", "?")
-        return f"PropertyVariable({fget_name})"
+        return f"PropertyVariable({self.fget})"
 
     def python_type(self) -> type:
         return property
 
+    def get_real_python_backed_value(self) -> object:
+        if self.source is not None and not isinstance(
+            self.mutation_type, AttributeMutationNew
+        ):
+            from ..symbolic_convert import InstructionTranslator
+
+            return InstructionTranslator.current_tx().output.resolve_source_value(
+                self.source
+            )
+        return NO_SUCH_SUBOBJ
+
     def as_python_constant(self) -> property:
-        return self.descriptor
+        backing = self.get_real_python_backed_value()
+        if backing is not NO_SUCH_SUBOBJ:
+            return cast(property, backing)
+        result = property(
+            self.fget.as_python_constant(),
+            self.fset.as_python_constant(),
+            self.fdel.as_python_constant(),
+            "",
+        )
+        result.__doc__ = self.doc.as_python_constant()
+        return result
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.add_push_null(lambda: codegen.load_import_from("builtins", "property"))
+        codegen.foreach((self.fget, self.fset, self.fdel))
+        # Avoid reading the getter's __doc__ again when the captured doc is None.
+        codegen.append_output(codegen.create_load_const(""))
+        codegen.extend_output(create_call_function(4, False))
+        codegen.dup_top()
+        codegen(self.doc)
+        codegen.extend_output(codegen.rot_n(2))
+        codegen.append_output(codegen.create_store_attr("__doc__"))
+        codegen.clear_tos()
+
+    def _raise_missing_accessor(
+        self, tx: "InstructionTranslatorBase", obj: VariableTracker, kind: str
+    ) -> None:
+        from .object_protocol import generic_getattr
+
+        display_name = None
+        try:
+            name = (
+                self._name_getter(tx)
+                if sys.version_info >= (3, 13)
+                else generic_getattr(tx, self.fget, "__name__")
+            )
+            display_name = name.as_python_constant()
+        except ObservedAttributeError:
+            handle_observed_exception(tx)
+        try:
+            cls_name = obj.python_type().__qualname__
+        except NotImplementedError:
+            cls_name = obj.python_type_name()
+        if display_name is not None:
+            msg = f"property '{display_name}' of '{cls_name}' object has no {kind}"
+        else:
+            msg = f"property of '{cls_name}' object has no {kind}"
+        raise_attribute_error(tx, msg)
 
     def tp_descr_set_impl(
         self,
@@ -1491,33 +1592,13 @@ class PropertyVariable(VariableTracker):
         obj: VariableTracker,
         value: VariableTracker | None,
     ) -> VariableTracker:
-        attr = "fset" if value is not None else "fdel"
-        fn = getattr(self.descriptor, attr)
-
-        if fn is None:
-            if sys.version_info >= (3, 13):
-                display_name = getattr(self.descriptor, "__name__", None)
-            else:
-                display_name = getattr(self.descriptor.fget, "__name__", None)
-            kind = "setter" if value is not None else "deleter"
-            # property_descr_set formats %R of the owner's *type*, whose
-            # repr is its bare __qualname__ (no module prefix) -- unlike
-            # python_qualified_name(), which mirrors the module-qualified
-            # _PyType_GetFullyQualifiedName used elsewhere (e.g. __repr__).
-            try:
-                cls_name = obj.python_type().__qualname__
-            except NotImplementedError:
-                cls_name = obj.python_type_name()
-            if display_name is not None:
-                msg = f"property '{display_name}' of '{cls_name}' object has no {kind}"
-            else:
-                msg = f"property of '{cls_name}' object has no {kind}"
-            raise_attribute_error(tx, msg)
-
+        fn = self.fset if value is not None else self.fdel
+        if fn.is_constant_none():
+            self._raise_missing_accessor(
+                tx, obj, "setter" if value is not None else "deleter"
+            )
         args = [obj] if value is None else [obj, value]
-        VariableTracker.build(
-            tx, fn, source=self.source and AttrSource(self.source, attr)
-        ).call_function(tx, args, {})
+        fn.call_function(tx, args, {})
         return ConstantVariable.create(None)
 
     def tp_descr_get_impl(
@@ -1526,15 +1607,11 @@ class PropertyVariable(VariableTracker):
         obj: VariableTracker | None,
         owner: VariableTracker,
     ) -> VariableTracker:
-        # Mirrors property_descr_get: if obj is NULL or None, return self.
-        # https://github.com/python/cpython/blob/3.13/Objects/descrobject.c#L1660-L1693
         if obj is None:
             return self
-        fget_source = AttrSource(self.source, "fget") if self.source else None
-        fget_vt = VariableTracker.build(
-            tx, self.descriptor.fget, source=fget_source, realize=True
-        )
-        return fget_vt.call_function(tx, [obj], {})
+        if self.fget.is_constant_none():
+            self._raise_missing_accessor(tx, obj, "getter")
+        return self.fget.call_function(tx, [obj], {})
 
 
 class TupleGetterVariable(VariableTracker):
