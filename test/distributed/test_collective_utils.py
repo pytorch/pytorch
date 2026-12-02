@@ -218,8 +218,8 @@ class TestUtils(TestCase):
 
     def test_check_rng_sync_internal_dispatch(self):
         # cuda/xpu generators use the Philox (seed, offset) check; every other
-        # device (cpu and out-of-tree accelerators) must fall back to comparing
-        # full generator state tensors instead of raising NotImplementedError.
+        # device (cpu, in-tree mps/mtia, and out-of-tree accelerators) falls
+        # back to comparing full generator state tensors.
         import torch.distributed.collective_utils as collective_utils
 
         group = mock.sentinel.group
@@ -248,6 +248,42 @@ class TestUtils(TestCase):
                 else:
                     full_state_check.assert_called_once_with(generator, group)
                     philox_check.assert_not_called()
+
+    def test_state_digest(self):
+        # The digest must differ whenever the state bytes differ, including
+        # byte permutations that an XOR-based hash would collapse.
+        import torch.distributed.collective_utils as collective_utils
+
+        state_a = torch.tensor([1, 2, 3, 4], dtype=torch.uint8)
+        state_b = torch.tensor([2, 1, 3, 4], dtype=torch.uint8)
+        state_c = torch.tensor([1, 2, 3, 5], dtype=torch.uint8)
+        digest_a = collective_utils._state_digest(state_a)
+        self.assertEqual(digest_a, collective_utils._state_digest(state_a.clone()))
+        self.assertNotEqual(digest_a, collective_utils._state_digest(state_b))
+        self.assertNotEqual(digest_a, collective_utils._state_digest(state_c))
+        self.assertNotEqual(
+            collective_utils._state_digest(state_b),
+            collective_utils._state_digest(state_c),
+        )
+
+    def test_check_full_state_rng_sync_rejects_unsupported_state(self):
+        # Generators whose get_state() does not return a CPU/CUDA tensor must
+        # fail with a clear error instead of an obscure collective failure.
+        import torch.distributed.collective_utils as collective_utils
+
+        group = mock.sentinel.group
+        generator = mock.MagicMock()
+        generator.device.type = "privateuse1"
+        generator.get_state.return_value = mock.MagicMock(spec=torch.Tensor)
+        with mock.patch.object(
+            torch.Tensor, "device", new_callable=mock.PropertyMock
+        ) as device_prop:
+            device_prop.return_value = torch.device("privateuse1")
+            with self.assertRaisesRegex(NotImplementedError, "privateuse1"):
+                collective_utils._check_full_state_rng_sync(generator, group)
+        generator.get_state.return_value = "not-a-tensor"
+        with self.assertRaisesRegex(NotImplementedError, "does not return a tensor"):
+            collective_utils._check_full_state_rng_sync(generator, group)
 
 
 instantiate_parametrized_tests(TestCollectiveUtils)
