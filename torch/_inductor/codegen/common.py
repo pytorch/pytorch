@@ -1135,7 +1135,9 @@ class PythonPrinter(_PythonPrinter):
 
 
 class OpDecompositions:
-    """Decompose Inductor scalar operations using shared primitive operations."""
+    """
+    Decomposes inductor ops
+    """
 
     @staticmethod
     def identity(value: OpVarT) -> OpVarT:
