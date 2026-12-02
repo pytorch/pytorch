@@ -11309,6 +11309,111 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
         g.replay()
         self.assertEqual(x.item(), 1)
 
+    def _host_alloc_pool(self, alloc_calls, free_calls, free_errors):
+        from cuda.bindings import runtime
+
+        def alloc(size):
+            err, ptr = runtime.cudaHostAlloc(size, runtime.cudaHostAllocDefault)
+            if err != runtime.cudaError_t.cudaSuccess:
+                return None
+            alloc_calls.append((int(ptr), size))
+            return int(ptr)
+
+        # An exception in the free callback is only a warning.
+        def free(ptr, size):
+            free_calls.append((ptr, size))
+            (err,) = runtime.cudaFreeHost(ptr)
+            if err != runtime.cudaError_t.cudaSuccess:
+                free_errors.append(err)
+
+        return torch.cuda.HostMemPool.from_py_allocator(alloc, free)
+
+    @unittest.skipIf(TEST_WITH_ROCM, "requires CUDA runtime bindings")
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "memory snapshot not supported")
+    @requires_cuda_python_bindings
+    def test_allocator(self):
+        alloc_calls, free_calls, free_errors = [], [], []
+        hp = self._host_alloc_pool(alloc_calls, free_calls, free_errors)
+        self.assertEqual(alloc_calls, [])
+        with self._record_host_segments():
+            with torch.cuda.use_mem_pool(hp):
+                t = torch.empty(1000, pin_memory=True)
+                # Reuses the cached block.
+                del t
+                t = torch.empty(1000, pin_memory=True)
+            self.assertEqual(self._pool_of(t), hp.id)
+        outside = torch.empty(1000, pin_memory=True)
+        self.assertTrue(t.is_pinned())
+        self.assertEqual(len(alloc_calls), 1)
+        ptr, size = alloc_calls[0]
+        self.assertEqual(t.data_ptr(), ptr)
+        self.assertGreaterEqual(size, t.nbytes)
+        self.assertNotEqual(outside.data_ptr(), ptr)
+
+        gpu = torch.arange(1000, dtype=torch.float, device="cuda")
+        t.copy_(gpu, non_blocking=True)
+        torch.cuda.synchronize()
+        self.assertEqual(t, gpu.cpu())
+
+        del t
+        torch.cuda.synchronize()
+        self.assertEqual(free_calls, [])
+        del hp
+        self.assertEqual(free_calls, [(ptr, size)])
+        self.assertEqual(free_errors, [])
+
+    @unittest.skipIf(TEST_WITH_ROCM, "requires CUDA runtime bindings")
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @requires_cuda_python_bindings
+    def test_allocator_during_capture(self):
+        # The callbacks run in relaxed mode, so they do not break the
+        # global-mode capture of this same thread.
+        alloc_calls, free_calls, free_errors = [], [], []
+        hp = self._host_alloc_pool(alloc_calls, free_calls, free_errors)
+        x = torch.zeros(1, device="cuda")
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            x.add_(1)
+            with torch.cuda.use_mem_pool(hp):
+                t = torch.empty(1000, pin_memory=True)
+        self.assertEqual([p for p, _ in alloc_calls], [t.data_ptr()])
+        del t, hp
+        self.assertEqual(free_calls, [])  # g keeps the pool
+        g.replay()
+        self.assertEqual(x.item(), 1)
+        g.reset()
+        self.assertEqual(free_calls, alloc_calls)
+        self.assertEqual(free_errors, [])
+
+    @parametrize("device", ["cpu", "cuda"])
+    def test_allocator_must_return_pinned_memory(self, device):
+        # Pageable host memory and device memory are given back and rejected.
+        live = {}
+
+        def alloc(size):
+            buf = torch.empty(size, dtype=torch.uint8, device=device)
+            live[buf.data_ptr()] = buf
+            return buf.data_ptr()
+
+        def free(ptr, size):
+            del live[ptr]
+
+        hp = torch.cuda.HostMemPool.from_py_allocator(alloc, free)
+        with torch.cuda.use_mem_pool(hp):
+            with self.assertRaisesRegex(RuntimeError, "not pinned host memory"):
+                torch.empty(1000, pin_memory=True)
+        self.assertEqual(live, {})
+
+    def test_allocator_failure(self):
+        hp = torch.cuda.HostMemPool.from_py_allocator(
+            lambda size: None, lambda ptr, size: None
+        )
+        with torch.cuda.use_mem_pool(hp):
+            with self.assertRaisesRegex(RuntimeError, "failed to allocate"):
+                torch.empty(1000, pin_memory=True)
+
 
 @unittest.skipIf(not TEST_CUDA, "CUDA not available, skipping tests")
 class TestMemPool(TestCase):
@@ -16153,33 +16258,50 @@ class TestFXMemoryProfiler(TestCase):
                 self.assertIn("e = self.relu(d)", frame["fx_original_trace"])
 
 
+@instantiate_parametrized_tests
 class TestCudaGreenContextsPlatformCheck(TestCase):
+    @parametrize(
+        "driver_version,bindings_version", [(13040, "13.5.0"), (13050, "13.4.2")]
+    )
+    def test_supplemental_sms_version(self, driver_version, bindings_version):
+        from torch.cuda import _utils, green_contexts
+
+        source = green_contexts.SMPartition(None, 0)
+        with (
+            patch.object(_utils, "_get_driver_version", return_value=driver_version),
+            patch.object(_utils, "_cuda_bindings_version", bindings_version),
+            self.assertRaisesRegex(
+                RuntimeError, "Supplemental.*driver and cuda.bindings 13.5"
+            ),
+        ):
+            source.split(locality_domain_ids=0, include_supplemental_sms=True)
+
     # Not gated on PLATFORM_SUPPORTS_GREEN_CONTEXT: this checks that evaluating it on
     # a machine without libcuda (the nogpu CI configs) does not raise.
     def test_missing_driver_library(self):
-        from torch.cuda import green_contexts
+        from torch.cuda import _utils
         from torch.testing._internal.common_cuda import (
             evaluate_platform_supports_green_context,
         )
 
-        green_contexts._get_driver_version.cache_clear()
+        _utils._get_driver_version.cache_clear()
         try:
             with (
-                patch.object(green_contexts, "_HAS_CUDA_BINDINGS", True),
+                patch.object(_utils, "_HAS_CUDA_BINDINGS", True),
                 patch.object(
-                    green_contexts, "_get_cuda_library", side_effect=OSError("missing")
+                    _utils, "_get_cuda_library", side_effect=OSError("missing")
                 ),
             ):
                 self.assertFalse(evaluate_platform_supports_green_context())
         finally:
-            green_contexts._get_driver_version.cache_clear()
+            _utils._get_driver_version.cache_clear()
 
 
 _skip_sm_splitting_unsupported = decorateIf(
     unittest.skip("SM splitting requires CUDA driver 13.1+ and at least 32 SMs"),
     lambda p: PLATFORM_SUPPORTS_GREEN_CONTEXT
     and (
-        torch.cuda.green_contexts._get_driver_version() < 13010
+        torch.cuda._utils._get_driver_version() < 13010
         or torch.cuda.get_device_properties(p["device"]).multi_processor_count < 32
     ),
 )
@@ -16196,12 +16318,10 @@ class TestCudaGreenContexts(TestCase):
         super().tearDown()
 
     def _require_sm_splitting(self, device):
-        from torch.cuda import green_contexts
+        from torch.cuda import _utils
 
-        if green_contexts._get_driver_version() < 13010:
-            self.skipTest("SM splitting requires CUDA driver 13.1+")
         try:
-            green_contexts._ensure_cuda_bindings_version(13010, "bindings 13.1+")
+            _utils._ensure_resource_partitioning_supported()
         except RuntimeError as error:
             self.skipTest(str(error))
         if torch.cuda.get_device_properties(device).multi_processor_count < 32:
@@ -16264,23 +16384,25 @@ class TestCudaGreenContexts(TestCase):
         self.assertEqual(context.sm_count, context.sm_partition.sm_count)
 
     def test_greencontext_driver_version_error(self):
-        from torch.cuda import green_contexts
+        from torch.cuda import _utils, green_contexts
         from torch.cuda._utils import _cuda_bindings_driver as drv
 
-        green_contexts._get_driver_version.cache_clear()
+        get_error_string = _utils._get_cuda_library().cuGetErrorString
+        _utils._get_driver_version.cache_clear()
         try:
-            with patch.object(green_contexts, "_get_cuda_library") as library:
+            with patch.object(_utils, "_get_cuda_library") as library:
+                library.return_value.cuGetErrorString = get_error_string
                 library.return_value.cuDriverGetVersion.return_value = (
                     drv.CUresult.CUDA_ERROR_UNKNOWN.value
                 )
                 with self.assertRaisesRegex(RuntimeError, "unknown error"):
-                    green_contexts._get_driver_version()
+                    _utils._get_driver_version()
                 with self.assertRaisesRegex(RuntimeError, "unknown error"):
                     green_contexts.is_localization_supported()
                 with self.assertRaisesRegex(RuntimeError, "unknown error"):
                     green_contexts.get_num_locality_domains()
         finally:
-            green_contexts._get_driver_version.cache_clear()
+            _utils._get_driver_version.cache_clear()
 
     def test_greencontext_resource_without_context(self, device):
         code = """
@@ -16407,6 +16529,7 @@ print(resource.sm_count, torch.cuda.is_initialized(), int(_check_cuda_bindings(d
             {"coscheduled_sm_count": (2, 2)},
             {"coscheduled_sm_count": 2, "preferred_coscheduled_sm_count": (2, 2)},
             {"coscheduled_sm_count": 2, "backfill": (False, True)},
+            {"coscheduled_sm_count": 2, "include_supplemental_sms": (False, False)},
         ],
     )
     @_skip_sm_splitting_unsupported
@@ -16450,6 +16573,15 @@ print(resource.sm_count, torch.cuda.is_initialized(), int(_check_cuda_bindings(d
             ({"num_sms": True}, "nonnegative integers"),
             ({"num_sms": "4"}, "nonnegative integers"),
             ({"backfill": 1}, "bool"),
+            ({"include_supplemental_sms": 1}, "bool"),
+            ({"include_supplemental_sms": True}, "requires locality_domain_ids"),
+            (
+                {
+                    "include_supplemental_sms": (False, True),
+                    "locality_domain_ids": (0, None),
+                },
+                "requires locality_domain_ids",
+            ),
             (
                 {"num_sms": 0, "coscheduled_sm_count": (2, 2), "backfill": True},
                 "Split group 0.*Only the last group",
@@ -16492,6 +16624,8 @@ print(resource.sm_count, torch.cuda.is_initialized(), int(_check_cuda_bindings(d
         except RuntimeError:
             self.assertFalse(green_contexts.is_localization_supported(device_id))
             self.assertEqual(green_contexts.get_num_locality_domains(device_id), 1)
+            with self.assertRaisesRegex(RuntimeError, "Locality domains require.*13.4"):
+                green_contexts.get_num_sms_per_locality_domain(device_id)
             return
         drv_device = _check_cuda_bindings(drv.cuDeviceGet(device_id))
         count = _check_cuda_bindings(
@@ -16502,21 +16636,35 @@ print(resource.sm_count, torch.cuda.is_initialized(), int(_check_cuda_bindings(d
         )
         self.assertEqual(green_contexts.get_num_locality_domains(device_id), count)
         self.assertEqual(green_contexts.is_localization_supported(device_id), count > 1)
+        sms_per_domain = None
+        if count > 1:
+            sms_per_domain = _check_cuda_bindings(
+                drv.cuDeviceGetAttribute(
+                    drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_MULTIPROCESSOR_COUNT,
+                    drv_device,
+                )
+            )
+            self.assertEqual(
+                green_contexts.get_num_sms_per_locality_domain(device_id),
+                sms_per_domain,
+            )
         code = """
 import sys
 import torch
-from torch.cuda.green_contexts import get_num_locality_domains, is_localization_supported
+from torch.cuda.green_contexts import get_num_locality_domains, get_num_sms_per_locality_domain, is_localization_supported
 from torch.cuda._utils import _check_cuda_bindings, _cuda_bindings_driver as drv
+sms = get_num_sms_per_locality_domain(int(sys.argv[1])) if int(sys.argv[2]) else None
 count = get_num_locality_domains(int(sys.argv[1]))
 is_localization_supported()
-print(count, torch.cuda.is_initialized(), int(_check_cuda_bindings(drv.cuCtxGetCurrent())))
+print(count, sms, torch.cuda.is_initialized(), int(_check_cuda_bindings(drv.cuCtxGetCurrent())))
 """
         output = subprocess.check_output(
-            [sys.executable, "-c", code, str(device_id)], text=True
+            [sys.executable, "-c", code, str(device_id), str(int(count > 1))], text=True
         )
-        self.assertEqual(output.strip(), f"{count} False 0")
+        self.assertEqual(output.strip(), f"{count} {sms_per_domain} False 0")
         for query in (
             green_contexts.get_num_locality_domains,
+            green_contexts.get_num_sms_per_locality_domain,
             green_contexts.is_localization_supported,
         ):
             with self.assertRaises(RuntimeError):
@@ -16635,6 +16783,7 @@ finally:
         self.assertRegex(result.stderr, "Cannot determine locality-domain support")
         self.assertEqual(result.stdout.strip(), "3")
 
+    @parametrize("include_supplemental_sms", [False, True, "mixed"])
     @serialTest()
     @_skip_sm_splitting_unsupported
     @decorateIf(
@@ -16642,11 +16791,24 @@ finally:
         lambda p: PLATFORM_SUPPORTS_GREEN_CONTEXT
         and not torch.cuda.green_contexts._is_locality_software_supported(),
     )
-    def test_greencontext_locality_split(self, device):
-        from torch.cuda._utils import _check_cuda_bindings, _cuda_bindings_driver as drv
+    def test_greencontext_locality_split(self, device, include_supplemental_sms):
+        from torch.cuda import green_contexts
+        from torch.cuda._utils import _cuda_bindings_driver as drv
         from torch.cuda.green_contexts import GreenContext
 
         count = self._require_locality_domains(device)
+        if include_supplemental_sms == "mixed":
+            include_supplemental_sms = [domain % 2 == 0 for domain in range(count)]
+        supplemental = (
+            [include_supplemental_sms] * count
+            if isinstance(include_supplemental_sms, bool)
+            else include_supplemental_sms
+        )
+        if any(supplemental):
+            try:
+                green_contexts._ensure_supplemental_sms_supported()
+            except RuntimeError as error:
+                self.skipTest(str(error))
         device_id = torch.device(device).index
         with self.assertRaisesRegex(
             ValueError, f"contains {count}.*0 through {count - 1}"
@@ -16657,24 +16819,42 @@ finally:
                 locality_domain_ids=count,
                 device_id=device_id,
             )
-        sms_per_domain = _check_cuda_bindings(
-            drv.cuDeviceGetAttribute(
-                drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_MULTIPROCESSOR_COUNT,
-                device_id,
+        sms_per_domain = green_contexts.get_num_sms_per_locality_domain(device_id)
+        options = (
+            {"include_supplemental_sms": include_supplemental_sms}
+            if any(supplemental)
+            else {}
+        )
+        with patch.object(
+            drv, "cuDevSmResourceSplit", wraps=drv.cuDevSmResourceSplit
+        ) as split:
+            contexts = GreenContext.split(
+                coscheduled_sm_count=2,
+                locality_domain_ids=tuple(range(count)),
+                device_id=device_id,
+                **options,
             )
-        )
-        contexts = GreenContext.split(
-            coscheduled_sm_count=2,
-            locality_domain_ids=tuple(range(count)),
-            device_id=device_id,
-        )
         self.assertEqual(
             [context.locality_domain_id for context in contexts], list(range(count))
         )
-        self.assertEqual(
-            [context.sm_count for context in contexts], [sms_per_domain] * count
+        params = split.call_args.args[3]
+        self.assertLessEqual(
+            sum(context.sm_count for context in contexts),
+            split.call_args.args[1].sm.smCount,
         )
-        self._check_disjoint_sm_ids(contexts, device)
+        locality_flag = (
+            drv.CUdevSmResourceGroup_flags.CU_DEV_SM_RESOURCE_GROUP_LOCALITY_DOMAIN_ID
+        )
+        for param, include in zip(params, supplemental):
+            flags = locality_flag
+            if include:
+                flags |= drv.CUdevSmResourceGroup_flags.CU_DEV_SM_RESOURCE_GROUP_LOCALITY_DOMAIN_SUPPLEMENTAL_SMS
+            self.assertEqual(param.flags, flags)
+        if not any(supplemental):
+            self.assertEqual(
+                [context.sm_count for context in contexts], [sms_per_domain] * count
+            )
+            self._check_disjoint_sm_ids(contexts, device)
 
     @serialTest()
     @_skip_sm_splitting_unsupported
