@@ -1094,9 +1094,8 @@ class FSDPParamGroup:
             # Can be cleared if running multiple `backward`s
             return
         curr_index = self._post_forward_indices.pop()
-        # Multi-group modules fire backward in reverse forward order (N-1..0).
-        # Index 1 is the penultimate group regardless of N, letting the next
-        # module's AG overlap with group 0's RS without holding params too long.
+        # FSDPState._pre_backward invokes pre_backward() for groups 0..N-1 in
+        # forward order; trigger prefetch once at index 1 for multi-group modules.
         if self._num_param_groups > 1 and self._param_group_index != 1:
             return
         module_start = curr_index - self._param_group_index
@@ -1106,7 +1105,7 @@ class FSDPParamGroup:
         prev_last = order[module_start - 1]
         if prev_last.modules is self.modules:
             return
-        prev_start = max(0, module_start - prev_last._num_param_groups)
+        prev_start = max(0, module_start - (prev_last._param_group_index + 1))
         same_forward = module_start not in self.comm_ctx._forward_start_indices
         for target in reversed(order[prev_start:module_start]):
             # Prefetch if the target belongs to the same forward pass (e.g.
