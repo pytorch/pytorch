@@ -375,6 +375,7 @@ class SpeculationLog:
     # instead of tracing it. Set when we detect that such an intermediate
     # leaks as a graph output with requires_grad=True.
     graph_break_on_requires_grad_: bool = False
+    use_generic_tree_map: bool = False
 
     def restart(self) -> None:
         self.index = 0
