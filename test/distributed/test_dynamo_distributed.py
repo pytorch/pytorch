@@ -101,6 +101,14 @@ def enable_guard_collectives():
         set_enable_guard_collectives(old)
 
 
+def compile_count():
+    # get_compilation_metrics() also returns is_runtime rows, appended when a
+    # compiled graph's first call spends time in Triton autotuning.  Whether a
+    # rank autotunes at all depends on its own graph and on cache state, so
+    # those rows must not be counted where ranks compare compilation counts.
+    return sum(not m.is_runtime for m in torch._dynamo.utils.get_compilation_metrics())
+
+
 class ToyModel(nn.Module):
     def __init__(self, in_feat=10, hidden_feat=5000, out_feat=5, ctx_manager=None):
         super().__init__()
@@ -465,6 +473,156 @@ class TestFakeDistributedSingleProc(torch._dynamo.test_case.TestCase):
             self.assertEqual(compile_count_before, compile_count_after)
         finally:
             DDP._active_ddp_module = None
+
+    @patch.object(config, "optimize_ddp", True)
+    def test_ddp_optimizer_fakify_first_call_scoping(self):
+        import gc
+        import inspect
+
+        from torch._dynamo.backends.distributed import SubmodCompiler
+
+        class Model(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.fc0 = nn.Linear(512, 512, bias=False)
+                self.fc1 = nn.Linear(512, 512, bias=False)
+                self.fc2 = nn.Linear(512, 512, bias=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.fc2(self.fc1(self.fc0(x)))
+
+        ddp_model = FakeDDP(Model(), bucket_cap_mb=1)
+        inp = torch.randn(2, 512)
+        expected = ddp_model(inp)
+
+        compile_entry_flags: list[bool] = []
+        replay_flags: list[bool] = []
+        after_run_node_flags: list[bool] = []
+        orig_compile_submod = SubmodCompiler.compile_submod
+        orig_run_node = SubmodCompiler.run_node
+
+        def patched_compile_submod(self_sc, real_mod, new_args, kwargs):
+            if len(compile_entry_flags) == 2:
+                # Simulate cyclic GC finalizing earlier leaked run_node frames
+                # right as a later bucket enters compile_submod.
+                gc.collect()
+            compile_entry_flags.append(
+                torch._guards.TracingContext.get().fakify_first_call
+            )
+            # Keep caller (run_node) frame in a reference cycle so a __del__
+            # guard would not be reset on return when cyclic GC is disabled.
+            frame = inspect.currentframe()
+            self.assertIsNotNone(frame)
+            cycle: list[object] = [frame.f_back]
+            cycle.append(cycle)
+            del frame, cycle
+
+            compiled = orig_compile_submod(self_sc, real_mod, new_args, kwargs)
+            orig_forward = compiled.forward
+
+            def wrapped_forward(*f_args, **f_kwargs):
+                tc = torch._guards.TracingContext.try_get()
+                if tc is not None:
+                    replay_flags.append(tc.fakify_first_call)
+                return orig_forward(*f_args, **f_kwargs)
+
+            compiled.forward = wrapped_forward
+            return compiled
+
+        def patched_run_node(self_sc, n):
+            is_submod = n.op == "call_module"
+            out = orig_run_node(self_sc, n)
+            if is_submod:
+                after_run_node_flags.append(
+                    torch._guards.TracingContext.get().fakify_first_call
+                )
+            return out
+
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            with (
+                patch.object(SubmodCompiler, "compile_submod", patched_compile_submod),
+                patch.object(SubmodCompiler, "run_node", patched_run_node),
+            ):
+                opt_model = torch.compile(ddp_model, backend="aot_eager")
+                actual = opt_model(inp)
+        finally:
+            if gc_was_enabled:
+                gc.enable()
+            gc.collect()
+
+        self.assertEqual(compile_entry_flags, [True, True, True])
+        self.assertEqual(replay_flags, [False, False, False])
+        self.assertEqual(after_run_node_flags, [False, False, False])
+        self.assertEqual(actual, expected)
+
+    @patch.object(config, "optimize_ddp", True)
+    def test_ddp_optimizer_fakify_first_call_reset_on_compile_error(self):
+        import gc
+
+        from torch._dynamo.backends.distributed import SubmodCompiler
+
+        class Model(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.fc0 = nn.Linear(512, 512, bias=False)
+                self.fc1 = nn.Linear(512, 512, bias=False)
+                self.fc2 = nn.Linear(512, 512, bias=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.fc2(self.fc1(self.fc0(x)))
+
+        ddp_model = FakeDDP(Model(), bucket_cap_mb=1)
+        inp = torch.randn(2, 512)
+
+        compile_entry_flags: list[bool] = []
+        after_run_node_flags: list[bool] = []
+        seen_tcs: list[torch._guards.TracingContext] = []
+        orig_compile_submod = SubmodCompiler.compile_submod
+        orig_run_node = SubmodCompiler.run_node
+
+        def patched_compile_submod(self_sc, real_mod, new_args, kwargs):
+            tc = torch._guards.TracingContext.get()
+            seen_tcs.append(tc)
+            compile_entry_flags.append(tc.fakify_first_call)
+            if len(compile_entry_flags) == 2:
+                raise RuntimeError("compile_submod boom")
+            return orig_compile_submod(self_sc, real_mod, new_args, kwargs)
+
+        def patched_run_node(self_sc, n):
+            is_submod = n.op == "call_module"
+            try:
+                return orig_run_node(self_sc, n)
+            finally:
+                if is_submod:
+                    after_run_node_flags.append(
+                        torch._guards.TracingContext.get().fakify_first_call
+                    )
+
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            with (
+                patch.object(SubmodCompiler, "compile_submod", patched_compile_submod),
+                patch.object(SubmodCompiler, "run_node", patched_run_node),
+                self.assertRaisesRegex(
+                    torch._dynamo.exc.BackendCompilerFailed, "compile_submod boom"
+                ),
+            ):
+                opt_model = torch.compile(ddp_model, backend="aot_eager")
+                opt_model(inp)
+            last_tc_flag = seen_tcs[-1].fakify_first_call
+            seen_tcs.clear()
+        finally:
+            seen_tcs.clear()
+            if gc_was_enabled:
+                gc.enable()
+            gc.collect()
+
+        self.assertEqual(compile_entry_flags, [True, True])
+        self.assertEqual(after_run_node_flags, [False, False])
+        self.assertFalse(last_tc_flag)
 
     @config.patch(optimize_ddp=True, capture_scalar_outputs=True)
     def test_unbacked_symbol_splitting_direct(self):
@@ -1289,10 +1447,9 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                 loss.backward()
                 optimizer.step()
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             # Number of compiles same on all nodes
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
@@ -1319,10 +1476,9 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
             for data in dataloader:
                 f(torch.randn(5, device=self.rank), data)
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             # Number of compiles same on all nodes
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
@@ -1351,10 +1507,9 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                     torch.randn(data, device=self.rank),
                 )
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             # Number of compiles same on all nodes
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
@@ -1385,10 +1540,9 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                     torch.randn(data, device=self.rank),
                 )
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             # Number of compiles same on all nodes
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
@@ -1417,9 +1571,8 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                     torch.randn(data, device=self.rank),
                 )
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
@@ -1441,9 +1594,8 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
 
             f(self.rank, xs)
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
@@ -1465,9 +1617,8 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
 
             f(self.rank, xs)
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
@@ -1503,9 +1654,8 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
 
             # Ranks take different code paths (tensor vs int), so compilation counts
             # can differ. Check that every rank triggered compilation at least once.
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res:
                 self.assertGreaterEqual(r, 1, "each rank should compile at least once")
 
@@ -1530,9 +1680,8 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                 x = torch.randn(12, device=self.rank)  # recompile on one rank
             f(x)
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
@@ -1566,9 +1715,8 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                 log.exception("Caught exception running f")
                 raise
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
@@ -1612,16 +1760,15 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                 log.exception("Caught exception running f")
                 raise
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
             print(f"Result from {self.rank} is {f(a, b, c)}")
 
             # Store the initial compilation count
-            initial_compile_count = len(metrics)
+            initial_compile_count = compile_count()
 
             # # Test with different sizes to ensure dynamic shapes work without recompilation
             a2 = torch.randn(512, 512, device=self.rank, dtype=torch.bfloat16)
@@ -1636,8 +1783,7 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                 raise
 
             # Verify no recompilation occurred
-            metrics_after = torch._dynamo.utils.get_compilation_metrics()
-            final_compile_count = len(metrics_after)
+            final_compile_count = compile_count()
             self.assertEqual(
                 initial_compile_count,
                 final_compile_count,
@@ -1699,29 +1845,30 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                 y = 2 * x
                 return y.sum()
 
-            dist.set_timeout(timedelta(seconds=sleep_time - 2), pg)
-
             x = torch.ones(4, device=device)
 
-            # NCCL startup is lazy
+            # NCCL startup is lazy; keep it out of the short timeout below
             w = pg.allreduce(x)
             w.wait()
+            torch.accelerator.synchronize(device)
+
+            dist.set_timeout(timedelta(seconds=sleep_time - 2), pg)
 
             f(x)
             if self.rank != 0:
                 # test fails with NCCL timeout without this line
                 dist.distributed_c10d._add_ephemeral_timeout_for_all_pgs(
-                    timedelta(seconds=sleep_time)
+                    timedelta(seconds=30)
                 )
 
             w = pg.allreduce(x)
             w.wait()
             torch.accelerator.synchronize(device)
+            dist.set_timeout(dist.constants.default_pg_nccl_timeout, pg)
 
-            metrics = torch._dynamo.utils.get_compilation_metrics()
             # Number of compiles same on all nodes
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, len(metrics))
+            torch.distributed.all_gather_object(res, compile_count())
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
