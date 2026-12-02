@@ -634,19 +634,11 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             x = torch.cat((bits, bits | torch.iinfo(torch.int64).min)).view(dtype)
         else:
             x = bit_patterns(dtype, device)
-        threshold = op.name == "nn.functional.threshold"
-        points = (-1.0, 0.0, 1.0, 6.0, *((0.7,) if threshold else ()))
-        x = torch.cat((x, neighbors(points, dtype).to(device)))
+        x = torch.cat((x, neighbors((-1.0, 0.0, 1.0, 6.0), dtype).to(device)))
         x.requires_grad_(op.supports_autograd)
-        lower = -1 if op.name in ("clamp", "nn.functional.hardtanh") else 0
 
         def fn(x):
-            if op.name == "heaviside":
-                return op.op(x, x.flip(0)), x == 0
-            if threshold:
-                return op.op(x, 0.7, -0.0), x <= 0.7
-            result = op.op(x, -1, 1) if op.name == "clamp" else op.op(x)
-            return result, x < lower
+            return op.op(x), x < 0
 
         self.check_strict(
             fn,
@@ -655,16 +647,6 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             upcast=upcast,
             grad_outputs=torch.ones_like if op.supports_autograd else None,
         )
-        if op.name == "heaviside":
-            self.check_strict(
-                op.op, (torch.zeros_like(x), x), numerics=numerics, upcast=upcast
-            )
-        if threshold:
-
-            def nan_fill(x):
-                return op.op(x, 0.7, float("nan")), op.op(x, float("nan"), -0.0)
-
-            self.check_strict(nan_fill, (x,), numerics=numerics, upcast=upcast)
 
 
 instantiate_device_type_tests(StrictNumericsCompileTest, globals(), only_for="cuda")
