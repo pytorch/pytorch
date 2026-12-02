@@ -1,10 +1,7 @@
 # Owner(s): ["module: inductor"]
-"""Comparison and fallback-observation helpers shared by Inductor strict-numerics tests."""
+"""Comparison helpers shared by Inductor strict-numerics tests."""
 
-import contextlib
-from collections.abc import Iterator
 from typing import Any
-from unittest import mock
 
 import torch
 from torch.utils._pytree import tree_leaves, tree_map_only
@@ -61,31 +58,3 @@ def diff_kind(actual: Any, expected: Any) -> str:
         elif not strict_equal(a, b):
             kinds.add("value")
     return "value" if "value" in kinds or not kinds else "shape"
-
-
-@contextlib.contextmanager
-def native_fallbacks() -> Iterator[list[Any]]:
-    """Record every FallbackKernel and InplaceCopyFallback node as it is code-generated."""
-    from torch._inductor import ir
-
-    kernels: list[Any] = []
-    with contextlib.ExitStack() as stack:
-        for cls in (ir.FallbackKernel, ir.InplaceCopyFallback):
-
-            def codegen(kernel, wrapper, _original=cls.codegen):
-                kernels.append(kernel)
-                return _original(kernel, wrapper)
-
-            stack.enter_context(mock.patch.object(cls, "codegen", codegen))
-        yield kernels
-
-
-def fallback_ops(kernels: list[Any]) -> list[str]:
-    """Operator names of recorded fallbacks, excluding copies and ComplexView reinterpretations."""
-    from torch._inductor import ir
-
-    names = []
-    for kernel in kernels:
-        if not isinstance(kernel, (ir.InplaceCopyFallback, ir.ComplexView)):
-            names.append(str(kernel.op_overload))
-    return names
