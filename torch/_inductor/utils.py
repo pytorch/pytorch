@@ -101,7 +101,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from torch import SymBool, SymFloat, SymInt
-    from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
+    from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND, NumberType
     from torch.fx import GraphModule
     from torch.fx.node import Node
     from torch.nn.functional import ScalingType  # type: ignore[attr-defined]
@@ -994,6 +994,14 @@ def decode_device(device: torch.device | None | str) -> torch.device:
     return device
 
 
+def round_scalar_to_dtype(value: NumberType, dtype: torch.dtype) -> NumberType:
+    """Convert a known Python scalar to a dtype, independently of the default device."""
+    # When FakeTensorMode avoids device initialization, moving a CPU literal
+    # to an accelerator can drop its value and leave item() with an unbacked
+    # symbol. See NOTE: [torch.tensor, lift_fresh, and device movement].
+    return torch.tensor(value, dtype=dtype, device="cpu").item()
+
+
 def sympy_product(it: Iterable[sympy.Expr]) -> sympy.Expr:
     return functools.reduce(operator.mul, it, sympy.S.One)
 
@@ -1817,10 +1825,18 @@ def is_affine_indexing(index: sympy.Expr) -> bool:
         return False
 
 
-# The constructs InductorChoices.use_modular_indexing decides about.
+# The view kinds differ in what avoiding them costs: nothing for view_linear,
+# a copy for view_copy, a kernel and a pass of its own for view_pass, and an
+# intermediate that a kernel upstream stores or several users share for view.
 ModularIndexingUse = Literal[
-    "view",  # dim-merging view whose inlined loads need it
-    "reduction",  # flat split of a multi-dim reduction
+    "view",  # dim-merging view of unrealized compute whose inlined loads need it
+    "view_pass",  # the same, where realizing the compute adds a pass over it
+    "view_linear",  # dim-merging view whose inlined loads are affine anyway
+    "view_copy",  # dim-merging view of a realized buffer or a load/cast of one
+    "reduction",  # flat split of a multi-dim reduction whose loads need it
+    # flat split over dims that are row-major contiguous, or of a reduction
+    # over the same ranges and a common buffer as an earlier one that kept it
+    "reduction_linear",
     "repeat",
     "roll",
     "slice_scatter",  # strided slice_scatter
@@ -2265,6 +2281,9 @@ def is_big_gpu(index_or_device: int | torch.device = 0) -> bool:
         device = index_or_device
     else:
         device = torch.device(get_gpu_type(), index_or_device)
+
+    if device.type == torch._C._get_privateuse1_backend_name():
+        return True
 
     # Resolve the threshold outside of the cache so that changing
     # config.max_autotune_gemm_min_sms after the first call takes effect.
@@ -2748,8 +2767,8 @@ def _descriptor_shape_fits_in_int32(
 
 
 def is_gfx1250_arch(arch: str) -> bool:
-    """Return True only for gfx1250, including feature-suffixed GCN names."""
-    return arch.split(":", 1)[0] == "gfx1250"
+    """Return True for gfx1250 peer targets, including feature suffixes."""
+    return arch.split(":", 1)[0] in ("gfx1250", "gfx1250-strict")
 
 
 # The torch.version attributes are process-constant, so the parse happens once.
@@ -3114,6 +3133,65 @@ def _tma_descriptor_max_offset_fits_in_int32(
     )
 
 
+def _xpu_descriptor_operands_compatible(matrices: Sequence[IRNode]) -> bool:
+    """Whether each 2D operand can be loaded through a tensor descriptor with a
+    literal unit inner stride, in either orientation.
+
+    Decided guard-free on hints; only on acceptance are the facts the descriptor
+    relies on (unit inner stride, 16-byte aligned outer stride and offset, int32
+    sizes) installed as guards, so a rejection leaves the graph unconstrained.
+    Under AOTI, where those guards are not checked at runtime, they must instead
+    be statically provable.
+    """
+    from .virtualized import V
+
+    sizevars = V.graph.sizevars
+    aot_mode = V.graph.aot_mode
+    conditions = []
+    for mat in matrices:
+        strides = mat.get_stride()
+        if len(strides) != 2 or mat.get_name() in V.graph.unaligned_buffers:
+            return False
+        row_major = tdm_descriptor_row_major(mat)
+        if row_major is None:
+            return False
+        inner, outer = (strides[1], strides[0]) if row_major else strides
+        conditions.append(sympy.Eq(inner, 1))
+        itemsize = mat.get_dtype().itemsize
+        for nbytes in (outer * itemsize, mat.get_layout().offset * itemsize):
+            if not _bytes_aligned(sizevars.replace_backed_symbols_with_hints(nbytes)):
+                return False
+            conditions.append(sympy.Eq(Mod(nbytes, TMA_ALIGNMENT), 0))
+
+    if not _descriptor_shapes_fit_in_int32(
+        [mat.get_size() for mat in matrices], add_guards=not aot_mode
+    ):
+        return False
+    condition = sympy.And(*conditions)
+    if sizevars.statically_known_true(condition):
+        return True
+    return not aot_mode and sizevars.guard_or_false(condition)
+
+
+def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
+    """Whether the XPU mm templates may take this BF16/FP16 mm.
+    Gated to Xe2 or later by the device-ID table in torch.xpu._utils (currently
+    BMG only, where the configs were tuned); other devices keep the default templates."""
+    if not matrices or not config.triton.enable_xpu_mm_templates:
+        return False
+    if layout.device.type != "xpu" or layout.dtype not in (
+        torch.bfloat16,
+        torch.float16,
+    ):
+        return False
+    from torch.utils._triton import has_triton_stable_tma_api
+    from torch.xpu._utils import get_xpu_arch, XPUArch
+
+    if not has_triton_stable_tma_api() or get_xpu_arch(layout.device) < XPUArch.Xe2:
+        return False
+    return _xpu_descriptor_operands_compatible(matrices)
+
+
 def use_triton_tma_template(
     *matrices: IRNode, output_layout: Layout, add_guards: bool = False
 ) -> bool:
@@ -3328,7 +3406,7 @@ def use_cutlass_template(layout: Layout, m: int, n: int, k: int) -> bool:
     gemm_size = V.graph.sizevars.optimization_hint(m * n * k, fallback=-1)
     if gemm_size <= 0 or gemm_size < config.cutlass.cutlass_backend_min_gemm_size:
         return False
-    from .codegen.cutlass.utils import try_import_cutlass
+    from .codegen.cutlass.utils import is_cutlass_arch_supported, try_import_cutlass
 
     # Do not use cutlass template on ROCm
     if torch.version.hip:
@@ -3342,6 +3420,7 @@ def use_cutlass_template(layout: Layout, m: int, n: int, k: int) -> bool:
     res = (
         (config.max_autotune or config.max_autotune_gemm)
         and _use_autotune_backend("CUTLASS")
+        and is_cutlass_arch_supported(layout.device.type)
         and _use_template_for_gpu(layout, layout_dtypes)
     )
 
@@ -3367,7 +3446,7 @@ def use_nv_universal_gemm_template(
     offs: IRNode | None = None,
     g: _IntLike | None = None,
 ) -> bool:
-    """
+    r"""
     Return True if we can use the NVIDIA Universal GEMM Template.
 
     Required conditions:
@@ -3377,11 +3456,13 @@ def use_nv_universal_gemm_template(
         4. Max autotune or max autotune gemm is enabled
         5. Not in AOT Inductor mode (requires runtime JIT compilation)
         6. Base pointers are 16-byte aligned
-        7. Shape dimensions are static
 
     Note:
-        - Shape and stride constraints are handled internally by
-          cutlass.operators.get_operators() which filters incompatible kernels.
+        - This check installs no guards and does not check kernel-specific
+          shape requirements. NVUniversalGemmCaller checks those for each
+          candidate without guards, then again for the selected kernel,
+          installing guards. See Note: [NVGEMM dynamic shapes] in
+          codegen/nv_universal_gemm/nv_universal_gemm.py.
         - GroupedGemm currently only supports TN layout (column-major B).
           Any other layout will act as a noop and fall back to ATen.
     """
@@ -3403,14 +3484,6 @@ def use_nv_universal_gemm_template(
         return False
 
     if not (config.max_autotune or config.max_autotune_gemm):
-        return False
-
-    # cutlass.operators 0.2 cannot handle symbolic shapes because it hashes
-    # dimensions while evaluating its constraints.
-    dims_to_check = [m, n, k]
-    if g is not None:
-        dims_to_check.append(g)
-    if has_free_symbols(dims_to_check):
         return False
 
     # Base pointer must be 16-byte aligned. cutlass.operators can't check this at
@@ -3514,11 +3587,16 @@ def get_k_splits(m: _IntLike, n: _IntLike, k: _IntLike) -> list[int]:
 
     pow_of_2_divisors, mul_of_32_divisors, rest_of_splits = [], [], []
 
+    max_k_per_split = config.triton.decompose_k_max_k_per_split
     for d in divisors:
         kPart = k // d
 
         # Smaller than 128 might not even fit in a single tile, BLOCK_K can be 128
         if kPart < 128:
+            continue
+
+        # Long per-split chunks lose fp32 accumulation accuracy in the partial matmul
+        if max_k_per_split > 0 and kPart > max_k_per_split:
             continue
 
         # Power of 2 divisors are best performing, conform to hardware
@@ -4079,12 +4157,9 @@ def get_backend_num_stages() -> int:
 
 
 @functools.cache
-def _get_device_tflops(dtype: torch.dtype, device: torch.device) -> float:
-    is_tf32 = False
-    if device.type == "cuda":
-        is_tf32 = torch.backends.cuda.matmul.fp32_precision == "tf32"
-    elif device.type == "xpu":
-        is_tf32 = bool(torch.backends.mkldnn.allow_tf32)
+def _get_device_tflops(
+    dtype: torch.dtype, device: torch.device, is_tf32: bool
+) -> float:
     device_info_key = _get_device_info_key(device)
     ds_tops = (
         datasheet_tops(dtype, is_tf32=is_tf32, device_name=device_info_key)
@@ -4132,7 +4207,7 @@ def _get_device_tflops(dtype: torch.dtype, device: torch.device) -> float:
         if dtype in (torch.float16, torch.bfloat16) and SM80OrLater:
             return get_max_tensorcore_tflops(dtype, sm_clock, device_idx)
 
-        if torch.backends.cuda.matmul.fp32_precision == "tf32":
+        if is_tf32:
             return get_max_tensorcore_tflops(torch.float32, sm_clock, device_idx)
         else:
             return get_max_simd_tflops(torch.float32, sm_clock, device_idx)
@@ -4140,7 +4215,7 @@ def _get_device_tflops(dtype: torch.dtype, device: torch.device) -> float:
         if dtype in (torch.float16, torch.bfloat16) and SM80OrLater:
             return get_max_tensorcore_tflops(dtype)
 
-        if torch.backends.cuda.matmul.fp32_precision == "tf32":
+        if is_tf32:
             return get_max_tensorcore_tflops(torch.float32)
         else:
             return get_max_simd_tflops(torch.float32)
@@ -4171,7 +4246,13 @@ def get_device_tflops(
             exc_info=True,
         )
         return 0.0
-    return _get_device_tflops(dtype, resolved_device)
+    # TF32 can be toggled at runtime, so it must be part of the cache key.
+    is_tf32 = False
+    if resolved_device.type == "cuda":
+        is_tf32 = torch.backends.cuda.matmul.fp32_precision == "tf32"
+    elif resolved_device.type == "xpu":
+        is_tf32 = bool(torch.backends.mkldnn.allow_tf32)
+    return _get_device_tflops(dtype, resolved_device, is_tf32)
 
 
 def _current_accelerator_device() -> torch.device | None:
@@ -4660,6 +4741,22 @@ def get_cloned_parameter_buffer_name(name: str) -> str:
 
 def is_gpu(device: str | None) -> bool:
     return device in GPU_TYPES
+
+
+def triton_fp_fusion_enabled() -> bool:
+    """Whether Triton may contract multiply-adds in Inductor's kernels into FMAs.
+
+    Which multiply-adds Triton contracts can depend on the block size and
+    num_warps, so deterministic mode turns it off: otherwise the result depends
+    on the config autotuning picks.
+    """
+    from torch._inductor import config
+
+    return (
+        config.triton.enable_fp_fusion
+        and not config.emulate_precision_casts
+        and not (config.deterministic or config.batch_invariant)
+    )
 
 
 def is_rocm() -> bool:
@@ -6108,8 +6205,7 @@ def _gfx1250_scale_swizzle_cached(rocm_version: str) -> tuple[bool, bool]:
         version = tuple(int(x) for x in rocm_version.split("-")[0].split("."))
     except ValueError:
         return False, False
-    arch = _rocm_native_device_arch_name("cuda").split(":", 1)[0]
-    if not arch.startswith("gfx1250"):
+    if not is_gfx1250_arch(_rocm_native_device_arch_name("cuda")):
         return False, False
     return version >= (7, 14), version >= (10, 0)
 
