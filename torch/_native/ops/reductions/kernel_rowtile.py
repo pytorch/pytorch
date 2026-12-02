@@ -888,7 +888,7 @@ def reduce_row_tile(
     final: bool = True,
     unroll: int | None = None,
     use_tma: bool | None = None,
-    order: Literal["linear", "inner_tree"] | None = None,
+    order: Literal["unordered", "inner_tree"] | None = None,
     ragged_vector: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """Reduce 2-D `x` rows, returning outputs or raw field partials when `final=False`.
@@ -913,8 +913,8 @@ def reduce_row_tile(
     check_current(device)
     # Dispatchers resolve PYTORCH_NATIVE_INNER_TREE (reduction_order), so only an explicit
     # order="inner_tree" selects the tree here, and it raises rather than use another DAG.
-    if order not in (None, "linear", "inner_tree"):
-        raise ValueError(f"order must be None, 'linear' or 'inner_tree', got {order!r}")
+    if order not in (None, "unordered", "inner_tree"):
+        raise ValueError(f"order must be None, 'unordered' or 'inner_tree': {order!r}")
     # Rows of whole vectors at a pitch of whole vectors have no edges; normal path
     # selection folds them with one kernel per vector class.
     if ragged_vector:
