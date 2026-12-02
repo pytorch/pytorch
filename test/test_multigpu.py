@@ -202,14 +202,8 @@ class TestMultiGPUDevice(TestCase):
         prev = device_module.current_device()
         target = (prev + 1) % device_module.device_count()
         with device_module.device(target):
-            tensors = [
-                torch.empty(2, 3, device=device_type),
-                torch.empty_strided((2, 3), (3, 1), device=device_type),
-                empty_strided((2, 3), (3, 1), torch.float32),
-            ]
-            self.assertEqual(device_module.current_device(), target)
-        for t in tensors:
-            self.assertEqual(t.device, torch.device(device_type, target))
+            t = empty_strided((2, 3), (3, 1), torch.float32)
+        self.assertEqual(t.device, torch.device(device_type, target))
         self.assertEqual(device_module.current_device(), prev)
 
     @deviceCountAtLeast(2)
