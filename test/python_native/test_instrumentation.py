@@ -708,20 +708,34 @@ def _is_instrumented(decos, jit_deco, instrument_deco, combined_deco):
     )
 
 
+# Module-level @triton.jit functions that are only called from kernels, never
+# launched: Triton compiles them into their callers, and rejects undecorated ones.
+_TRITON_DEVICE_FUNCTIONS = (
+    ("triton/rounding.py", "round_toward"),
+    ("triton/rounding.py", "round_overflow"),
+)
+
+
 def _scan_for_missing_instrumentation(source, label):
     """Return (violations, n_compile_sites) for one Python source string.
 
     A compile site is any function carrying a DSL rule's ``jit_decorator`` or
-    its ``combined_decorator``. A violation is such a site that isn't fully
-    instrumented (see :func:`_is_instrumented`).
+    its ``combined_decorator``, other than _TRITON_DEVICE_FUNCTIONS. A violation
+    is such a site that isn't fully instrumented (see :func:`_is_instrumented`).
     ``n_compile_sites`` lets callers assert the scan saw something rather than
     passing vacuously.
     """
     violations = []
     n_compile_sites = 0
     tree = ast.parse(source, filename=label)
+    module_functions = {n for n in tree.body if isinstance(n, ast.FunctionDef)}
     for node in ast.walk(tree):
         if not isinstance(node, ast.FunctionDef):
+            continue
+        if node in module_functions and any(
+            label.endswith(f) and node.name == name
+            for f, name in _TRITON_DEVICE_FUNCTIONS
+        ):
             continue
         decos = _decorator_names(node)
         for dsl, jit_deco, instrument_deco, combined_deco in _DSL_INSTRUMENTATION_RULES:
@@ -902,6 +916,20 @@ class TestInstrumentationCoverage(TestCase):
         )
         self.assertEqual(jit_n, 1)
         self.assertEqual(len(jit_v), 1)
+
+        # A device function is exempt only by its name, in its own file and at
+        # module level.
+        device_file, device_name = _TRITON_DEVICE_FUNCTIONS[0]
+        jit = f"@triton.jit\ndef {device_name}(): ...\n"
+        nested = f"class K:\n    @triton.jit\n    def {device_name}(): ...\n"
+        for src, path, flagged in (
+            (jit, f"torch/_native/{device_file}", 0),
+            ("@triton.jit\ndef kernel(): ...\n", f"torch/_native/{device_file}", 1),
+            (jit, "torch/_native/elsewhere.py", 1),
+            (nested, f"torch/_native/{device_file}", 1),
+        ):
+            v, _ = _scan_for_missing_instrumentation(src, path)
+            self.assertEqual(len(v), flagged, (src, path))
 
     def test_no_raw_cute_compile_calls(self):
         # Every cute.compile() must be decorated or use the shared helper to be cached and
