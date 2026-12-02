@@ -482,13 +482,6 @@ _efficient_attention_backward(
   int64_t N = key.size(1);
   int64_t K = query.size(3);
   int64_t Kv = value.size(3);
-#ifdef USE_ROCM
-  const int64_t grid_batch = cu_seqlens_q.has_value() ? cu_seqlens_q->size(0) - 1 : B;
-  TORCH_CHECK(
-      !sdp::is_gfx120x() || (grid_batch <= sdp::kGfx120xMaxGridYZ && nH <= sdp::kGfx120xMaxGridYZ),
-      "Efficient attention backward on gfx120x does not support batch size or num_heads greater than ",
-      sdp::kGfx120xMaxGridYZ, ". Got batch size: ", grid_batch, ", num_heads: ", nH);
-#endif
 
   // Local windows can fully mask rows. Without a window, shared cumulative
   // metadata proves packed Q/K lengths match without reading them from device.
@@ -755,11 +748,72 @@ _efficient_attention_backward(
                                                 cu_seqlens_q.has_value());
     aotriton::v3::flash::attn_options opts;
     opts.deterministic = deterministic;
-    AT_CUDA_CHECK(aotriton::v3::flash::attn_bwd(
-        params,
-        aotriton::v3::flash::attn_bwd_params::kVersion,
-        stream,
-        &opts));
+    const auto* dprops = at::cuda::getCurrentDeviceProperties();
+    TORCH_CHECK(!cu_seqlens_q.has_value() ||
+                    (lse_batch_size <= dprops->maxGridSize[2] && nH <= dprops->maxGridSize[1]),
+                "Efficient attention backward on ROCm does not support more than ", dprops->maxGridSize[2],
+                " sequences or ", dprops->maxGridSize[1], " heads with cu_seqlens_q");
+    // Match forward's chunks so each chunk replays the forward's dropout RNG.
+    at::Tensor dk_acc, dv_acc;
+    sdp::aotriton_adapter::for_each_grid_chunk(
+        B, nH, nHkv, dprops->maxGridSize[2], dprops->maxGridSize[1],
+        [&](int64_t b0, int64_t b1, int64_t h0, int64_t h1) {
+          if (b0 == 0 && h0 == 0 && b1 == B && h1 == nH) {
+            AT_CUDA_CHECK(aotriton::v3::flash::attn_bwd(
+                params, aotriton::v3::flash::attn_bwd_params::kVersion, stream, &opts));
+            return;
+          }
+          const int64_t group = nH / nHkv;
+          const int64_t kv0 = h0 / group, kv1 = (h1 - 1) / group + 1;
+          auto chunk = [&](const at::Tensor& t, int64_t h_begin, int64_t h_end) {
+            auto b_sliced = t.size(0) == 1 ? t : t.slice(0, b0, b1);
+            return b_sliced.size(1) == 1 ? b_sliced : b_sliced.slice(1, h_begin, h_end);
+          };
+          // A GQA group larger than the grid limit spans several chunks, but
+          // AOTriton writes (not accumulates) dK/dV, so sum the partial results.
+          const bool split_group = h1 - h0 < group;
+          at::Tensor dk_c = chunk(dk_t, kv0, kv1), dv_c = chunk(dv_t, kv0, kv1);
+          at::Tensor dk_out = split_group ? at::empty_like(dk_c) : dk_c;
+          at::Tensor dv_out = split_group ? at::empty_like(dv_c) : dv_c;
+          at::Tensor lse_c = chunk(logsumexp, h0, h1).view({-1, max_seqlen_q});
+          at::Tensor dq_c = chunk(dq_t, h0, h1);
+          params.Q = mk_input_aotensor(chunk(q_t, h0, h1), "q");
+          params.K = mk_input_aotensor(chunk(k_t, kv0, kv1), "k");
+          params.V = mk_input_aotensor(chunk(v_t, kv0, kv1), "v");
+          params.Out = mk_input_aotensor(chunk(out_t, h0, h1), "out");
+          params.DO = mk_input_aotensor(chunk(dout_t, h0, h1), "dout");
+          params.DQ = mk_output_aotensor(dq_c, "dq");
+          params.DK = mk_output_aotensor(dk_out, "dk");
+          params.DV = mk_output_aotensor(dv_out, "dv");
+          params.L = mk_input_aotensor<2>(lse_c, "L");
+          if (bias.has_value()) {
+            params.B = mk_input_aotensor(chunk(bias.value(), h0, h1), "bias");
+          }
+          if (bias_requires_grad) {
+            params.DB = mk_output_aotensor(chunk(grad_bias, h0, h1), "db");
+          }
+          params.philox_offset2 =
+              sdp::aotriton_adapter::philox_chunk_offset(b0, h0, nH, max_seqlen_q, max_seqlen_k);
+          LazyTensorContext lazy_delta_c { .like_tensor = lse_c, .tensor_name = "delta" };
+          LazyTensorContext lazy_dq_acc_c { .like_tensor = dq_c, .tensor_name = "dq_acc" };
+          params.D = mklazy_empty_like<2>(&lazy_delta_c);
+          params.DQ_ACC = mklazy_fp32zeros<4>(&lazy_dq_acc_c);
+          AT_CUDA_CHECK(aotriton::v3::flash::attn_bwd(
+              params, aotriton::v3::flash::attn_bwd_params::kVersion, stream, &opts));
+          if (split_group) {
+            if (h0 % group == 0) {
+              dk_acc = dk_out.to(at::kFloat);
+              dv_acc = dv_out.to(at::kFloat);
+            } else {
+              dk_acc.add_(dk_out);
+              dv_acc.add_(dv_out);
+            }
+            if (h1 % group == 0) {
+              dk_c.copy_(dk_acc);
+              dv_c.copy_(dv_acc);
+            }
+          }
+        });
 #else  // DISABLE_AOTRITON
     TORCH_CHECK(false, "Attempting to use aotriton mem_eff_backward backend in a build that has not built AOTriton");
 #endif
@@ -1129,6 +1183,19 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> _scaled_dot_product_e
   if (!grad_out_.defined()) {
     return std::make_tuple(Tensor{}, Tensor{}, Tensor{}, Tensor{});
   }
+#ifdef USE_ROCM
+  // CK puts batch in grid.z; AOTriton chunks its launch grid itself.
+  const int64_t MAX_BATCH_SIZE = at::cuda::getCurrentDeviceProperties()->maxGridSize[2];
+  int64_t batch_size = query.size(0);
+  const bool chunk_batch = batch_size > MAX_BATCH_SIZE &&
+      at::globalContext().getROCmFAPreferredBackend() == at::ROCmFABackend::Ck;
+
+  if (chunk_batch) {
+    TORCH_CHECK(dropout_p == 0.0,
+                "Efficient attention backward cannot handle dropout when "
+                "the batch size exceeds (", MAX_BATCH_SIZE, ").");
+  }
+#endif
   auto grad_out_t = grad_out_.transpose(1, 2);
   auto query_t = query.transpose(1, 2);
   auto key_t = key.transpose(1, 2);
@@ -1182,6 +1249,78 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> _scaled_dot_product_e
       grad_q.transpose(1, 2), grad_k.transpose(1, 2), grad_v.transpose(1, 2), std::move(grad_bias));
   };
 
+#ifdef USE_ROCM
+  // process in chunks if batch size exceeds maximum
+  if (chunk_batch) {
+    Tensor final_grad_q, final_grad_k, final_grad_v, final_grad_bias;
+
+    auto create_permuted_output = [batch_size](const Tensor& tensor) -> Tensor {
+      if (!tensor.defined()) {
+        return Tensor{};
+      }
+      TORCH_INTERNAL_ASSERT(tensor.dim() == 4);
+      return at::empty_permuted(
+          {batch_size, tensor.size(1), tensor.size(2), tensor.size(3)},
+          {0, 2, 1, 3},
+          tensor.options());
+    };
+
+    if (grad_input_mask[0]) {
+      final_grad_q = create_permuted_output(query);
+    }
+
+    if (grad_input_mask[1]) {
+      final_grad_k = create_permuted_output(key);
+    }
+
+    if (grad_input_mask[2]) {
+      final_grad_v = create_permuted_output(value);
+    }
+    if (grad_input_mask[3] && attn_bias.defined()) {
+      final_grad_bias = at::zeros_like(attn_bias);
+    }
+
+    for (int64_t start = 0; start < batch_size; start += MAX_BATCH_SIZE) {
+      int64_t end = std::min(start + MAX_BATCH_SIZE, batch_size);
+
+      Tensor grad_out_chunk = grad_out_t.slice(0, start, end);
+      Tensor query_chunk = query_t.slice(0, start, end);
+      Tensor key_chunk = key_t.slice(0, start, end);
+      Tensor value_chunk = value_t.slice(0, start, end);
+      Tensor attn_bias_chunk;
+      if (attn_bias.defined()) {
+        attn_bias_chunk = attn_bias.slice(0, start, end);
+      } else {
+        attn_bias_chunk.reset();
+      }
+      Tensor out_chunk = out_t.slice(0, start, end);
+      Tensor logsumexp_chunk = logsumexp.numel() > 0 ? logsumexp.slice(0, start, end) : logsumexp;
+
+      auto [chunk_grad_q, chunk_grad_k, chunk_grad_v, chunk_grad_bias] =
+          process_chunk(grad_out_chunk, query_chunk, key_chunk, value_chunk,
+                      attn_bias_chunk, out_chunk, logsumexp_chunk);
+
+      if (grad_input_mask[0] && chunk_grad_q.defined()) {
+        final_grad_q.slice(0, start, end).copy_(chunk_grad_q);
+      }
+      if (grad_input_mask[1] && chunk_grad_k.defined()) {
+        final_grad_k.slice(0, start, end).copy_(chunk_grad_k);
+      }
+      if (grad_input_mask[2] && chunk_grad_v.defined()) {
+        final_grad_v.slice(0, start, end).copy_(chunk_grad_v);
+      }
+      if (grad_input_mask[3] && chunk_grad_bias.defined()) {
+        final_grad_bias.add_(chunk_grad_bias);
+      }
+    }
+
+    return std::make_tuple(
+        std::move(final_grad_q),
+        std::move(final_grad_k),
+        std::move(final_grad_v),
+        std::move(final_grad_bias));
+  }
+#endif
   return process_chunk(grad_out_t, query_t, key_t, value_t, attn_bias, out_t, logsumexp);
 }
 
