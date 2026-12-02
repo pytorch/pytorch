@@ -61,12 +61,6 @@ fake_export_no_gpu_failures = {
     xfail("geqrf"),
     xfail("sparse.sampled_addmm"),
     xfail("to_sparse"),
-    xfail("__getitem__"),
-    xfail("nn.functional.batch_norm"),
-    xfail("nn.functional.grid_sample"),
-    xfail("nn.functional.instance_norm"),
-    xfail("nn.functional.multi_margin_loss"),
-    xfail("nonzero"),
 }
 
 # CUDA-specific skip set generation
@@ -78,11 +72,6 @@ if not torch.backends.cuda.is_built():
 fake_export_failures_xpu = fake_export_failures.copy()
 if not torch.xpu._is_compiled():
     fake_export_failures_xpu |= fake_export_no_gpu_failures
-    fake_export_failures_xpu |= {
-        # https://github.com/intel/torch-xpu-ops/issues/5256
-        xfail("nn.functional.max_unpool2d"),
-        xfail("nn.functional.max_unpool2d", "grad"),
-    }
 
 fake_decomposition_failures = {
     xfail("linalg.matrix_rank"),

@@ -1,6 +1,9 @@
 #include <c10/core/impl/DeviceGuardImplInterface.h>
 #include <c10/core/impl/FakeGuardImpl.h>
+#include <c10/core/impl/FakeTensorModeTLS.h>
+#include <c10/core/impl/TorchDispatchModeTLS.h>
 #include <array>
+#include <utility>
 
 namespace c10::impl {
 
@@ -45,6 +48,62 @@ void ensureCUDADeviceGuardSet() {
 
 void ensureXPUDeviceGuardSet() {
   ensureDeviceGuardSet<DeviceType::XPU>();
+}
+
+namespace {
+
+template <DeviceType D>
+constexpr NoOpDeviceGuardImpl<D> noOpGuardFor{};
+
+// True if this thread is propagating fake tensors, so a guard taken here
+// cannot be guarding real device work.
+//
+// Both signals are needed because they cover disjoint scopes: FakeTensorMode
+// unsets its own dispatch-mode slot for the duration of __torch_dispatch__
+// (see FakeTensorMode.__torch_dispatch__, which asserts it is unset), so the
+// mode slot is set in user code and decompositions but not underneath a meta
+// kernel, while in_kernel_invocation covers exactly that inner region.
+//
+// Deliberately does not test for Meta in the included dispatch key set: that
+// bit is general-purpose TLS that return_and_correct_aliasing() sets for any
+// wrapper subclass running an inplace-view op, so it would suppress the
+// "not linked with support" error for real tensors outside fake mode.
+bool fakeTensorModeActive() {
+  if (TorchDispatchModeTLS::get_mode(TorchDispatchModeKey::FAKE).has_value()) {
+    return true;
+  }
+  // C++ fakes, and the in_kernel_invocation region of Python fakes.
+  return FakeTensorModeTLS::get_state() != nullptr ||
+      FakeTensorModeTLS::in_kernel_invocation();
+}
+
+// A NoOpDeviceGuardImpl for every device type, indexed by DeviceType. Reuses
+// the template rather than a runtime-typed copy so the no-op guard a fake gets
+// behaves exactly like the one CPU and Meta are registered with.
+template <size_t... Is>
+std::array<const DeviceGuardImplInterface*, sizeof...(Is)> noOpGuardTable(
+    std::index_sequence<Is...> /*device_types*/) {
+  static_assert(sizeof...(Is) > 0, "empty device type table");
+  return {{&noOpGuardFor<static_cast<DeviceType>(Is)>...}};
+}
+
+} // namespace
+
+const DeviceGuardImplInterface* getNoOpDeviceGuardImplForFake(DeviceType type) {
+  if (!fakeTensorModeActive()) {
+    return nullptr;
+  }
+  const auto idx = static_cast<size_t>(type);
+  if (idx >= static_cast<size_t>(DeviceType::COMPILE_TIME_MAX_DEVICE_TYPES)) {
+    return nullptr;
+  }
+  // One NoOpDeviceGuardImpl per device type, so the guard handed back always
+  // reports the type the caller asked about. Function-local statics have
+  // program lifetime, which a guard needs: it may outlive static destruction.
+  static const auto table =
+      noOpGuardTable(std::make_index_sequence<static_cast<size_t>(
+                         DeviceType::COMPILE_TIME_MAX_DEVICE_TYPES)>{});
+  return table[idx];
 }
 
 } // namespace c10::impl
