@@ -6034,31 +6034,19 @@ def make_guard_filter_entry(
 
 
 def _filter_labeled_guards(
-    sorted_guards: list[Guard], guards: torch._guards.GuardsSet
-) -> list[Guard]:
-    if not guards.guard_labels:
-        return sorted_guards
-
-    # Snapshot registrations at finalization, rather than at context entry or
-    # tracing time. Each callback sees only its own region's entries.
-    with torch.compiler._guard_filter_registry_lock:
-        registry = torch.compiler._guard_filter_registry.copy()
-    if not registry:
-        return sorted_guards
+    entries: list[GuardFilterEntry],
+    registry: dict[str, Callable[[Sequence[GuardFilterEntry]], Sequence[bool]]],
+) -> list[GuardFilterEntry]:
     batches: dict[str, list[tuple[int, GuardFilterEntry]]] = {}
-    for index, guard in enumerate(sorted_guards):
-        labels = frozenset(guards.guard_labels.get(GuardKey.from_guard(guard), ()))
-        matching_labels = labels.intersection(registry)
-        if matching_labels:
-            entry = make_guard_filter_entry(guard, labels=labels)
-            for label in sorted(matching_labels):
-                batches.setdefault(label, []).append((index, entry))
+    for index, entry in enumerate(entries):
+        for label in sorted(entry.labels.intersection(registry)):
+            batches.setdefault(label, []).append((index, entry))
 
     if not batches:
-        return sorted_guards
+        return entries
 
     # None means no matching registration, which defaults to keep.
-    decisions: list[bool | None] = [None] * len(sorted_guards)
+    decisions: list[bool | None] = [None] * len(entries)
     for label, batch in batches.items():
         results = registry[label]([entry for _, entry in batch])
         if len(results) != len(batch):
@@ -6071,9 +6059,7 @@ def _filter_labeled_guards(
         for (index, _), keep in zip(batch, results):
             decisions[index] = bool(decisions[index]) or keep
     return [
-        guard
-        for index, guard in enumerate(sorted_guards)
-        if decisions[index] is not False
+        entry for index, entry in enumerate(entries) if decisions[index] is not False
     ]
 
 
@@ -6247,22 +6233,23 @@ class CheckFunctionManager:
         # before the guard sanity check so GlobalStateGuard.check() sees
         # the true runtime state.
         with torch._C.DisableTorchFunction():
-            if guards is not None:
-                sorted_guards = _filter_labeled_guards(sorted_guards, guards)
-                package = getattr(output_graph, "package", None)
-                if (
-                    len(sorted_guards) != len(guards)
-                    and package is not None
-                    and not package.supports_regional_guard_filter_drops
-                ):
-                    # Precompile's safety report cannot account for drops that
-                    # precede its post-build global filter inspection.
-                    raise RuntimeError(
-                        "Regional guard filter drops are not supported by "
-                        "torch.compiler.precompile.capture with DynamoTracer"
-                    )
+            # Snapshot registrations before invoking any callbacks. Ignore
+            # unrelated registrations so they do not require an inspection build.
+            with torch.compiler._guard_filter_registry_lock:
+                registry: dict[
+                    str, Callable[[Sequence[GuardFilterEntry]], Sequence[bool]]
+                ] = (
+                    {
+                        label: torch.compiler._guard_filter_registry[label]
+                        for labels in guards.guard_labels.values()
+                        for label in labels
+                        if label in torch.compiler._guard_filter_registry
+                    }
+                    if guards is not None
+                    else {}
+                )
             builder: GuardBuilder | None = None
-            if guard_filter_fn:
+            if guard_filter_fn or registry:
                 # If we're filtering guards, we need to build it an extra time first
                 # because filtering depends on the builder/guard_manager results
                 builder, guard_manager = self.build_guards(
@@ -6273,30 +6260,45 @@ class CheckFunctionManager:
                     False,
                 )
 
-                filter_results = guard_filter_fn(
-                    [
-                        make_guard_filter_entry(
-                            guard,
-                            builder,
-                            labels=frozenset(
-                                guards.guard_labels.get(GuardKey.from_guard(guard), ())
-                            )
-                            if guards is not None
-                            else frozenset(),
+                entries = [
+                    make_guard_filter_entry(
+                        guard,
+                        builder,
+                        labels=frozenset(
+                            guards.guard_labels.get(GuardKey.from_guard(guard), ())
                         )
-                        for guard in sorted_guards
-                    ]
-                )
-                if len(filter_results) != len(sorted_guards):
-                    raise AssertionError(
-                        f"filter_results length ({len(filter_results)}) != "
-                        f"sorted_guards length ({len(sorted_guards)})"
+                        if guards is not None
+                        else frozenset(),
                     )
-                if not all(type(x) is bool for x in filter_results):
-                    raise AssertionError("All filter_results entries must be bool")
-                sorted_guards = [
-                    guard for i, guard in enumerate(sorted_guards) if filter_results[i]
+                    for guard in sorted_guards
                 ]
+                if registry:
+                    entries = _filter_labeled_guards(entries, registry)
+                    package = getattr(output_graph, "package", None)
+                    if (
+                        len(entries) != len(sorted_guards)
+                        and package is not None
+                        and not package.supports_regional_guard_filter_drops
+                    ):
+                        # Precompile's safety report only accounts for drops
+                        # made by its global filter.
+                        raise RuntimeError(
+                            "Regional guard filter drops are not supported by "
+                            "torch.compiler.precompile.capture with DynamoTracer"
+                        )
+                if guard_filter_fn:
+                    filter_results = guard_filter_fn(entries)
+                    if len(filter_results) != len(entries):
+                        raise AssertionError(
+                            f"filter_results length ({len(filter_results)}) != "
+                            f"sorted_guards length ({len(entries)})"
+                        )
+                    if not all(type(x) is bool for x in filter_results):
+                        raise AssertionError("All filter_results entries must be bool")
+                    entries = [
+                        entry for i, entry in enumerate(entries) if filter_results[i]
+                    ]
+                sorted_guards = [entry.orig_guard for entry in entries]
             if save_guards and any(
                 guard.create_fn_name() in _PORTABLE_FUNCTION_GUARD_TYPES
                 for guard in sorted_guards
