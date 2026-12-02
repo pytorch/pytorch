@@ -8609,12 +8609,11 @@ PyObject* torch_c_dynamo_guards_init() {
              py::object verbose_code_parts,
              py::object user_stack) -> void {
             SKIP_IF_GUARD_ALREADY_PRESENT("MRO_IDENTITY");
-            self.add_leaf_guard(
-                std::make_shared<MRO_IDENTITY>(
-                    self.get_root(),
-                    std::move(mro_ids),
-                    std::move(verbose_code_parts),
-                    std::move(user_stack)));
+            self.add_leaf_guard(std::make_shared<MRO_IDENTITY>(
+                self.get_root(),
+                std::move(mro_ids),
+                std::move(verbose_code_parts),
+                std::move(user_stack)));
           })
       .def(
           "add_none_match_guard",
