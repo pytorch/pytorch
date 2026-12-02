@@ -261,8 +261,7 @@ class TestFSDPCommContext(TestCase):
             for g in (a0, a1, a2):
                 self.assertEqual(g._post_forward_indices, [])
 
-            # Second S1 sees previous S1 (same modules) -> skips; first S1 -> S0
-            # (same-forward target still prefetches even if S0 already ran).
+            # Second S1 sees previous S1 (same modules) -> skips; first S1 -> S0.
             s1._backward_prefetch()
             self.assertEqual(prefetched, [])
             s1._backward_prefetch()
@@ -295,6 +294,12 @@ class TestFSDPCommContext(TestCase):
             self.assertEqual(prefetched, [])
             for g in (a0, a1, a2, b0, b1):
                 self.assertEqual(g._post_forward_indices, [])
+
+        # Direct post_forward_order.clear() self-heals on next mark_forward_start().
+        comm_ctx.post_forward_order.clear()
+        self.assertEqual(comm_ctx._forward_start_indices, {0, 11})
+        comm_ctx.mark_forward_start()
+        self.assertEqual(comm_ctx._forward_start_indices, {0})
 
         comm_ctx.clear_post_forward_order()
         self.assertEqual(comm_ctx.post_forward_order, [])

@@ -133,6 +133,8 @@ class FSDPCommContext:
 
     def mark_forward_start(self) -> None:
         """Record the start index of a root forward in ``post_forward_order``."""
+        if not self.post_forward_order:
+            self._forward_start_indices.clear()
         self._forward_start_indices.add(len(self.post_forward_order))
 
     def clear_post_forward_order(self) -> None:
