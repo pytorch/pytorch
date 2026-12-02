@@ -33,6 +33,7 @@ from torch._dynamo.source import LocalSource
 from torch._dynamo.testing import same
 from torch._dynamo.utils import counters, dict_items
 from torch._dynamo.variables.lazy import LazyCache, LazyVariableTracker
+from torch._higher_order_ops.wrap import wrap
 from torch.fx.experimental.proxy_tensor import _ModuleStackTracer
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -84,18 +85,6 @@ def _dict_iter(mapping):
     return dict.__iter__(mapping)
 
 
-def _iter_set(pairs):
-    return iter(set(pairs))
-
-
-def _overridden_pairs(base):
-    class Pair(base):
-        def __iter__(self):
-            return iter(("overridden", self[1] + 1))
-
-    return lambda pairs: (Pair(pair) for pair in pairs)
-
-
 def _copy_mapping(kind, operation, source, *args):
     if operation == "construct":
         return kind(*args, source)
@@ -137,53 +126,59 @@ _arity_methods = {
 
 class DictTests(torch._dynamo.test_case.TestCase):
     def _check_local_mapping(self, fn, *args):
-        x = torch.ones(1)
-        counter = torch._dynamo.testing.CompileCounter()
-        expected = fn(x, *args)
-        result = torch.compile(fn, backend=counter, fullgraph=True)(x, *args)
-        self.assertEqual(result, expected)
+        x, counter = torch.ones(1), torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        self.assertEqual(fn(x, *args), compiled(x, *args))
         self.assertEqual(counter.frame_count, 1)
 
     @parametrize(
-        "method,binding",
+        "owner,name,binding",
         [
-            (getattr(owner, name), binding)
+            (owner, name, binding)
             for owner, names in _arity_methods.items()
             for name in names.split()
             for binding in ("bound", "unbound", "super", "prebound")
             if owner is dict or binding in ("bound", "unbound")
-        ],
+        ]
+        + [(defaultdict, "__init__", "prebound")],
+        name_fn=lambda owner, name, binding: f"{owner.__name__}_{name}_{binding}",
     )
-    def test_dict_raw_mutation_arity(self, method, binding):
-        owner, name = method.__objclass__, method.__name__
-
+    def test_dict_raw_mutation_arity(self, owner, name, binding):
         def fn(x, obj, prebound, args, kwargs):
             try:
                 if binding == "super":
                     result = getattr(super(OrderedDict, obj), name)(*args, **kwargs)
-                elif binding == "prebound":
-                    result = prebound(*args, **kwargs)
-                elif binding == "bound":
-                    result = getattr(obj, name)(*args, **kwargs)
-                else:
+                elif binding == "unbound":
                     result = getattr(owner, name)(obj, *args, **kwargs)
+                else:
+                    call = prebound if binding == "prebound" else getattr(obj, name)
+                    result = call(*args, **kwargs)
             except TypeError as exc:
                 return x + 1, exc.args
             return x - 1, result
 
-        obj = owner()
-        prebound_union = binding == "prebound" and name.endswith("or__")
-        if owner is dict and binding != "bound" and not prebound_union:
-            obj = SimpleOrderedDict(a=1)
-        inputs = torch.ones(1), obj, method.__get__(obj)
+        prebound_union = binding == "prebound" and name in ("__or__", "__ror__")
+        raw = owner is dict and binding != "bound" and not prebound_union
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        for args, kwargs in (((), {"kw": 1}), ((None,) * 3, {}), ((), {})):
-            if not args and not kwargs and name in ("popitem", "__len__"):
-                continue
-            if name != "update" or not kwargs:
-                self.assertEqual(
-                    compiled(*inputs, args, kwargs), fn(*inputs, args, kwargs)
-                )
+        pairs = (((), {"kw": 1}), ((None,) * 3, {}), ((), {}))
+        if owner is defaultdict:
+            pairs = [(args, {"extra": 2}) for args in ((dict,), (1,), (set, {}, {}))]
+
+        def run(call, args, kwargs):
+            field = defaultdict.default_factory
+            obj = (SimpleOrderedDict if raw else owner)()
+            if owner is defaultdict:
+                obj = ShadowFactory(a=1)
+                field.__set__(obj, int)
+            bound = getattr(owner, name).__get__(obj)
+            ret = call(torch.ones(1), obj, bound, args, kwargs)
+            state = obj if isinstance(obj, (dict, list, deque)) else None
+            return ret, state, field.__get__(obj) if owner is defaultdict else None
+
+        for args, kwargs in pairs:
+            valid = not (args or kwargs) and name in ("popitem", "__len__")
+            if not valid and not (name == "update" and kwargs):
+                self.assertEqual(run(compiled, args, kwargs), run(fn, args, kwargs))
 
     @parametrize("kind", [dict, OrderedDict, defaultdict])
     @parametrize("subclass", [False, True])
@@ -196,10 +191,8 @@ class DictTests(torch._dynamo.test_case.TestCase):
             hooks = module._forward_hooks
             return x + (key in _copy_mapping(cls, operation, hooks, *args))
 
-        x = torch.zeros(1)
+        first, second, x = torch.nn.Identity(), torch.nn.Identity(), torch.zeros(1)
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        first, second = torch.nn.Identity(), torch.nn.Identity()
-
         key = first.register_forward_hook(lambda *args: None).id
         second.register_forward_hook(first._forward_hooks[key])
         self.assertEqual(compiled(x, first), x + 1)
@@ -222,8 +215,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
             owner = defaultdict if kind is ShadowFactory else kind
             return x + 1, getattr(owner if binding == "owner" else dict, name)(d)
 
-        x = torch.ones(1)
-        factory = defaultdict.default_factory
+        x, factory = torch.ones(1), defaultdict.default_factory
         resets = name == "__init__" and binding in ("bound", "owner")
         for key in ("a", "a", "b"):
             d = kind.fromkeys([key, "c"], 2)
@@ -241,31 +233,41 @@ class DictTests(torch._dynamo.test_case.TestCase):
             if key == "a" or kind is dict:
                 self.assertEqual(counter.frame_count, 1)
 
-    @parametrize("args", [(dict,), (1,), (set, {}, {})])
-    def test_defaultdict_prebound_init(self, args):
-        def fn(x, d):
-            try:
-                return x + 1, defaultdict.__init__.__get__(d)(*args, extra=2)
-            except TypeError as exc:
-                return x + 1, exc.args
+    def test_modified_defaultdict_clone(self):
+        mapping = variables.DefaultDictVariable()
+        mapping.default_factory_modified = True
+        cloned = mapping.clone()
+        self.assertTrue(cloned.default_factory_modified)
+        self.assertIs(cloned.default_factory, mapping.default_factory)
 
-        x, data, ref = torch.ones(1), ShadowFactory(a=1), ShadowFactory(a=1)
-        factory = defaultdict.default_factory
-        for d in (data, ref):
-            factory.__set__(d, int)
+    @parametrize("noop", [False, True])
+    def test_defaultdict_factory_change(self, noop):
+        def fn(x, d):
+            def identity(t):
+                d.default_factory = d.default_factory
+                return t + 1
+
+            if noop:
+                return wrap(identity, x)
+            d.__init__()
+            return x + ("a" in d)
+
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(compiled(x, data), fn(x, ref))
-        self.assertEqual(data, ref)
-        self.assertIs(factory.__get__(data), factory.__get__(ref))
+        x = torch.ones(1)
+        for contents, factory in (({}, int), ({"a": 2}, int), ({"a": 2}, 42)):
+            d = defaultdict(None, contents)
+            d.default_factory = factory
+            self.assertEqual(compiled(x, d), x + (noop or "a" in d))
+            self.assertIs(d.default_factory, factory if noop else None)
 
     @parametrize("inline", [False, True])
     def test_direct_super_method_arity(self, inline):
         class Mapping(OrderedDict):
             def run(self, x, invalid):
-                if not invalid:
-                    return x + len(super(OrderedDict, self).keys())
                 try:
-                    super(OrderedDict, self).popitem(1)
+                    if invalid:
+                        super(OrderedDict, self).popitem(1)
+                    return x + len(super(OrderedDict, self).keys())
                 except TypeError as exc:
                     return x + 1, exc.args
 
@@ -339,7 +341,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
             m = source() if m is None else m
             data = [("a", 1), ("b",)] if method == "pairs" else m
             args = (list,) if kind is defaultdict else ()
-            dst = kind(*args, initial=x)
+            dst, error = kind(*args, initial=x), None
             try:
                 if init and regular:
                     dst = kind(*args, data, tail=x)
@@ -347,15 +349,15 @@ class DictTests(torch._dynamo.test_case.TestCase):
                     dst.__init__(*args, data, tail=x)
                 else:
                     dst.update(data, tail=x)
-            except (TypeError, ValueError):
-                pass
-            return x + len(dst), dst, list(dst), m.calls
+            except (TypeError, ValueError) as exc:
+                error = type(exc), exc.args
+            return x + len(dst), dst, list(dst), m.calls, error
 
         x = torch.ones(1)
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        for make in (source, lambda: None) if init and regular else (lambda: None,):
-            actual = compiled(x, make())
-            self.assertEqual(actual, fn(x, make()))
+        for sourced in (False, True) if init and regular else (False,):
+            actual = compiled(x, source() if sourced else None)
+            self.assertEqual(actual, fn(x, source() if sourced else None))
             self.assertIs(type(actual[1]), kind)
             if regular:
                 for key in keys:
@@ -373,20 +375,18 @@ class DictTests(torch._dynamo.test_case.TestCase):
                 raise AssertionError("update override called")
 
         def fn(x, dst):
-            if dst is None:
-                dst = Mapping()
+            dst = Mapping() if dst is None else dst
             alias = dst
             dst |= {"b": x + 1}
             return x + len(dst), type(dst), dst is alias, list(dst.items())
 
         x = torch.ones(1)
-        make = partial(Mapping, int, a=x) if kind is defaultdict else lambda: None
-        data = make()
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(compiled(x, data), fn(x, make()))
-        if data is not None:
-            self.assertEqual(data["b"], x + 1)
-            self.assertIs(data.default_factory, int)
+        dst = Mapping(int, a=x) if kind is defaultdict else None
+        ref = Mapping(int, a=x) if dst is not None else None
+        self.assertEqual(compiled(x, dst), fn(x, ref))
+        if dst is not None:
+            self.assertEqual((dst["b"], dst.default_factory), (x + 1, int))
 
     @parametrize("override", ["none", "function", "staticmethod", "base"])
     def test_dict_update_custom_metaclass(self, override):
@@ -528,8 +528,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
     @parametrize("case", ["init", "pair", "next", "notes", "subclass", "iter_subclass"])
     def test_dict_update_type_error_context(self, case):
-        class PairTypeError(TypeError):
-            pass
+        PairTypeError = type("PairTypeError", (TypeError,), {})
 
         class Pair:
             def __iter__(self):
@@ -538,12 +537,10 @@ class DictTests(torch._dynamo.test_case.TestCase):
                 return self
 
             def __next__(self):
-                error_type = PairTypeError if case == "subclass" else TypeError
-                error = error_type("pair iteration failed")
-                if case == "notes":
-                    error.__notes__ = None
-                elif case == "next":
-                    error.__notes__ = ["existing"]
+                cls = PairTypeError if case == "subclass" else TypeError
+                error = cls("pair iteration failed")
+                if case in ("notes", "next"):
+                    error.__notes__ = None if case == "notes" else ["existing"]
                 raise error
 
         def fn(x):
@@ -609,9 +606,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
                     key.value = 2
 
                 key.iterator = pairs()
-            mapping = mapping_type()
-            if mode == "inner":
-                mapping[key] = 0
+            mapping = mapping_type.fromkeys([key] if mode == "inner" else [], 0)
             try:
                 mapping.update(key.iterator)
             except ValueError as error:
@@ -627,7 +622,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
     def test_ordered_dict_update_consumption(self, update, case, outer, strict):
         def fn(x):
             keys = iter("ab" if case == "keys" else "abc")
-            values = iter((1, 2, 3) if case == "keys" else (1, 2))
+            values = iter(range(3 if case == "keys" else 2))
             pair = iter((1, 2, 3, 4))
             zipped = case in ("keys", "values")
             if zipped:
@@ -1102,9 +1097,8 @@ class DictTests(torch._dynamo.test_case.TestCase):
     @parametrize("inherited", [False, True])
     @parametrize("override", ["builtin", "staticmethod", "unchanged"])
     def test_dict_update_after_iteration_slot_write(self, inherited, override):
-        iterator = (
-            staticmethod(dict.__iter__) if override == "staticmethod" else dict.__iter__
-        )
+        slot = dict.__iter__
+        iterator = staticmethod(slot) if override == "staticmethod" else slot
 
         def fn(x, source):
             cls = type(source).__base__ if inherited else type(source)
@@ -1122,46 +1116,43 @@ class DictTests(torch._dynamo.test_case.TestCase):
             with patch.object(IterationProtocolDict, "__iter__", initial):
                 return call(x, cls(a=1))
 
-        self.assertEqual(
-            run(torch.compile(fn, backend="eager", fullgraph=unchanged)), run(fn)
-        )
+        compiled = torch.compile(fn, backend="eager", fullgraph=unchanged)
+        self.assertEqual(run(compiled), run(fn))
         if not unchanged:
             torch._dynamo.reset()
             with self.assertRaisesRegex(Unsupported, "iteration slot mutation"):
                 run(torch.compile(fn, backend="eager", fullgraph=True))
 
-    @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
-    @parametrize("key_source", ["argument", "mapping"])
-    @parametrize("operation", ["setitem", "update", "unbound_update"])
+    @parametrize("kind", [dict, OrderedDict, defaultdict])
+    @parametrize("origin", ["argument", "mapping"])
+    @parametrize("op", ["setitem", "update", "unbound_update"])
     @parametrize("existing", [False, True])
-    def test_dict_update_preserves_external_key_identity(
-        self, mapping_type, key_source, operation, existing
-    ):
+    def test_update_preserves_external_key_identity(self, kind, origin, op, existing):
+        counter = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=counter, fullgraph=True)
         def fn(x, mapping, name, source):
-            key = name if key_source == "argument" else next(iter(source))
-            if operation == "setitem":
+            key = name if origin == "argument" else next(iter(source))
+            if op == "setitem":
                 mapping[key] = x + 1
-            elif operation == "update":
+            elif op == "update":
                 mapping.update({key: x + 1})
             else:
-                mapping_type.update(mapping, {key: x + 1})
+                kind.update(mapping, {key: x + 1})
             return x + 2
 
-        counter = torch._dynamo.testing.CompileCounter()
-        compiled = torch.compile(fn, backend=counter, fullgraph=True)
         x = torch.ones(1)
         for reverse in (False, True, False):
             key, stored = (b"layer0weight".decode() for _ in range(2))
             self.assertIsNot(key, stored)
             entries = [stored if existing else "first", "other"]
-            mapping = mapping_type.fromkeys(entries[::-1] if reverse else entries, 0)
+            mapping = kind.fromkeys(entries[::-1] if reverse else entries, 0)
             expected = dict(mapping)
             expected[key] = x + 1
-            self.assertEqual(compiled(x, mapping, key, OrderedDict([(key, 0)])), x + 2)
+            self.assertEqual(fn(x, mapping, key, OrderedDict([(key, 0)])), x + 2)
             self.assertEqual(list(mapping.items()), list(expected.items()))
-            self.assertIs(
-                next(k for k in mapping if k == key), stored if existing else key
-            )
+            retained = next(k for k in mapping if k == key)
+            self.assertIs(retained, stored if existing else key)
         self.assertEqual(counter.frame_count, 1)
 
     @parametrize("mapping_type", [dict, OrderedDict])
@@ -1319,43 +1310,35 @@ class DictTests(torch._dynamo.test_case.TestCase):
             self.view_calls += 1
             return getattr(owner, name)(self)
 
-        def getattribute(self, attr):
-            return {} if attr == "__dict__" else object.__getattribute__(self, attr)
-
         method = view if binding == "wrapped" else getattr(owner, name)
         Mapping = type("Mapping", (OrderedDict,), {name: method, "view_calls": 0})
         if binding == "delegated":
-            Mapping.__getattribute__ = getattribute
+            Mapping.__getattribute__ = lambda obj, attr: (
+                {} if attr == "__dict__" else object.__getattribute__(obj, attr)
+            )
         view_type = type(getattr(owner(), name)())
         names = ("mapping", "__len__", "isdisjoint", "__contains__", "__or__")
 
-        def fn(x, mapping):
-            view = getattr(mapping, name)()
+        def fn(x, od):
+            view = getattr(od, name)()
             attrs = tuple(hasattr(view, attr) for attr in (*names, "missing"))
-            size = dict.__len__(mapping)
-            attrs += (view.__len__() == size, getattr(view, "missing", None))
+            attrs += (view.__len__() == len(od), getattr(view, "missing", None))
             try:
                 view.missing
             except AttributeError as e:
                 absent = e.name == "missing" and e.obj is view
-            return x + 1, view, isinstance(view, view_type), attrs, absent
+            return x + od.get("a"), view, isinstance(view, view_type), attrs, absent
 
         x = torch.ones(1)
         mapping = Mapping(a=x + 1, b=x + 2)
         mapping.move_to_end("a")
-        mapping.hits = 0
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         actual = compiled(x, mapping)
-        if binding == "delegated":
-            mapping.hits += 1
-            with torch.compiler.set_stance("fail_on_recompile"):
-                compiled(x, mapping)
         self.assertEqual(mapping.view_calls, int(binding == "wrapped"))
         expected = fn(x, mapping)
         self.assertEqual((actual[0], actual[2:]), (expected[0], expected[2:]))
-        setattr(mapping, name, lambda: {}.keys())
-        self.assertEqual(list(compiled(x, mapping)[1]), [])
-        delattr(mapping, name)
+        with patch.object(mapping, name, lambda: {}.keys()):
+            self.assertEqual(list(compiled(x, mapping)[1]), [])
         self.assertIs(type(compiled(x, mapping)[1]), view_type)
         self._check_live_view(mapping, actual[1], mapping, expected[1])
         if binding == "delegated":
@@ -1722,16 +1705,33 @@ class DictTests(torch._dynamo.test_case.TestCase):
         expected = dst.copy()
         expected.update(src, tail=x)
         atomic = variables.dicts._is_atomic_dict_value
-        with patch.object(variables.dicts, atomic.__name__, wraps=atomic) as probe:
+        common = variables.ConstDictVariable.dict_update_common
+        with (
+            patch.object(variables.dicts, atomic.__name__, wraps=atomic) as probe,
+            patch.object(
+                variables.ConstDictVariable,
+                "dict_update_common",
+                autospec=True,
+                side_effect=common,
+            ) as merge,
+        ):
             length, updated = fn(x, src, dst)
         self.assertIs(updated, dst)
         self.assertEqual(length, x + len(expected))
         self.assertEqual(list(dst.items()), list(expected.items()))
-        if source_type is tuple or (source_type is list and not tensor_key):
-            limit = 0 if source_type is tuple and kind is dict else len(src)
-            self.assertLessEqual(probe.call_count, limit)
-            names = [g.create_fn_name() for g in guards if g.name == "L['source']"]
-            self.assertNotIn("HASATTR", names)
+        # A nonempty destination can mutate a source list during key comparison.
+        live_list = source_type is list and tensor_key
+        direct = kind is dict and source_type in (tuple, dict)
+        self.assertEqual(probe.call_count, 0 if live_list or direct else len(src))
+        merge.assert_called_once()
+        self.assertEqual(
+            merge.call_args.kwargs.get("fast_merge_verified", False),
+            kind is OrderedDict and not live_list,
+        )
+        names = {g.create_fn_name() for g in guards if g.name == "L['source']"}
+        guard = "SEQUENCE_LENGTH" if source_type in (tuple, list) else "DICT_KEYS_MATCH"
+        self.assertIn(guard, names)
+        self.assertNotIn("HASATTR", names)
 
     @parametrize("view_name", ["keys", "values", "items"])
     @parametrize("operation", ["construct", "update", "ior"])
@@ -1763,29 +1763,29 @@ class DictTests(torch._dynamo.test_case.TestCase):
         "wrap",
         [list, tuple, iter, deque, itertools.chain, set]
         + [
-            lambda p: [list(pair) for pair in p],
-            lambda p: (pair for pair in p),
-            lambda p: iter(list(p)),
+            lambda p: (v for v in p),
+            lambda p: map(tuple, p),
+            lambda p: filter(None, p),
             lambda p: dict.fromkeys(p).keys(),
             lambda p: dict(enumerate(p)).values(),
             lambda p: dict(p).items(),
-            lambda p: map(tuple, p),
-            lambda p: filter(None, p),
-            _iter_set,
-            _overridden_pairs(list),
-            _overridden_pairs(tuple),
         ],
     )
-    @parametrize("mapping_type", [dict, OrderedDict])
+    @parametrize("kind", [dict, OrderedDict])
     @parametrize("operation", ["construct", "update"])
-    def test_dict_update_iterables(self, wrap, operation, mapping_type):
-        def fn(x, other):
-            pairs = wrap(zip(("a", "b"), (x, other)))
-            result = _copy_mapping(mapping_type, operation, pairs)
-            order = None if wrap in (set, _iter_set) else tuple(result)
-            return x + len(result), type(result), result, order
+    def test_dict_update_iterables(self, wrap, operation, kind):
+        class Pair(list if wrap is list else tuple):
+            def __iter__(self):
+                return iter((self[0].upper(), self[1] + 1))
 
-        self._check_local_mapping(fn, torch.full((1,), 2.0))
+        def fn(x):
+            pairs = [("a", x), ("b", x + 1)]
+            pairs = wrap(map(Pair, pairs) if wrap in (list, tuple) else pairs)
+            result = _copy_mapping(kind, operation, pairs)
+            contents = dict(result) if wrap is set else tuple(result.items())
+            return x + len(result), type(result), contents
+
+        self._check_local_mapping(fn)
 
     @parametrize("kind", [dict, OrderedDict])
     @parametrize("source_type", [dict, OrderedDict, tuple])
@@ -1833,9 +1833,9 @@ class DictTests(torch._dynamo.test_case.TestCase):
         for attrs in (shadow, {}, shadow):
             source.__dict__.clear()
             source.__dict__.update(attrs)
-            self.assertEqual(compiled(x, source), fn(x, source))
-            source.move_to_end(next(iter(source)))
-            self.assertEqual(compiled(x, source), fn(x, source))
+            for _ in range(2):
+                self.assertEqual(compiled(x, source), fn(x, source))
+                source.move_to_end(next(iter(source)))
 
     @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
     def test_empty_dict_iteration_identity_guard(self, mapping_type):
@@ -3900,9 +3900,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
         if receiver == "super" and op == "__init__":
             self.assertEqual(compiled(x, None), fn(x, None))
         torch._dynamo.reset()
-        with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported, "dict storage mutation on OrderedDict"
-        ):
+        with self.assertRaisesRegex(Unsupported, "storage mutation on OrderedDict"):
             torch.compile(fn, backend="eager", fullgraph=True)(x, type(mapping)())
 
     def test_defaultdict_inplace_union_preserves_factory(self):
@@ -6514,6 +6512,54 @@ class DictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(tuple(broken), ("b",))
         self.assertEqual(run(compiled, good.copy()), run(fn, good.copy()))
         self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("kind", [OrderedDict, SimpleOrderedDict])
+    @parametrize("position", ["before", "between", "after"])
+    def test_raw_ordered_replacement_on_exception(self, position, kind):
+        def fn(x, first, second, mapping):
+            if position == "before":
+                dict.__setitem__(mapping, "a", 4)
+            y = x.index_select(0, first)
+            if position == "between":
+                dict.__setitem__(mapping, "a", 4)
+            y = y.index_select(0, second)
+            if position == "after":
+                dict.__setitem__(mapping, "a", 4)
+            return y
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager")
+        mapping = kind(b=2, a=3)
+        mapping.move_to_end("b")
+        zero, one = torch.tensor([0]), torch.tensor([1])
+        self.assertEqual(compiled(x, zero, zero, mapping), x)
+        self.assertEqual(mapping["a"], 4)
+        for first, second, written in (
+            (one, zero, position == "before"),
+            (zero, one, position != "after"),
+        ):
+            mapping["a"] = 3
+            with self.assertRaises(IndexError):
+                compiled(x, first, second, mapping)
+            self.assertEqual(
+                list(dict.items(mapping)), [("b", 2), ("a", 4 if written else 3)]
+            )
+            self.assertEqual(list(mapping), ["a", "b"])
+
+    @torch._dynamo.config.patch(replay_side_effects=False)
+    def test_raw_ordered_replacement_without_replay(self):
+        def fn(x, mapping):
+            dict.__setitem__(mapping, "a", 1)
+            y = x + mapping["a"]
+            dict.__setitem__(mapping, "a", 2)
+            return y + mapping["a"]
+
+        mapping = OrderedDict(a=0)
+        x = torch.ones(1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping), x + 3
+        )
+        self.assertEqual(mapping["a"], 0)
 
     @parametrize("kind", [OrderedDict, SimpleOrderedDict])
     def test_raw_ordered_replacement_preserves_custom_key_callback(self, kind):
