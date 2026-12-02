@@ -894,7 +894,9 @@ class TestKernelRowTile(TestCase):
         want = torch.full((rows,), float(columns), device="cuda", dtype=out)
         self.assertEqual(count, want, atol=0, rtol=0)
         var = m2 / (columns - 1)
-        self.assertEqual(var, y.double().var(dim=1).to(out), atol=1e-4, rtol=1e-4)
+        # Float64 accumulation keeps fp64 variances far inside fp32's error.
+        tol = 1e-10 if wide else 1e-4
+        self.assertEqual(var, y.double().var(dim=1).to(out), atol=tol, rtol=tol)
         for key in ("tpr1_ragged_sum", "tpr1_ragged_welford"):
             self._assert_ragged_plan(key, True)
 
@@ -952,6 +954,9 @@ class TestKernelRowTile(TestCase):
                     rt.reduce_row_tile(
                         trait, "ragged_tma", x, f32, use_tma=True, ragged_vector=True
                     )
+        # Callers written before the rename learn the new spelling.
+        with self.assertRaisesRegex(ValueError, "'linear' is now 'unordered'"):
+            rt.reduce_row_tile(trait, "old_order", x, f32, order="linear")
 
     @parametrize(
         "axis,n,kwargs,msg",

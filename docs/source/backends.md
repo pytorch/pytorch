@@ -488,7 +488,10 @@ installed, `torch.sum`, `torch.mean`, `torch.amax` and `torch.amin`, and `torch.
 `dim`, are overridden by default for float16, bfloat16 and float32 inputs. `sum`, `mean`
 and `prod` results can differ bitwise from ATen's, since the kernels accumulate in FP32 in
 a different reduction order; `amax` and `amin` results are equal in value, though the sign
-of zero and NaN payloads can differ. By default the Python `out=` overloads
+of zero and NaN payloads can differ. The overrides replace the ATen CUDA kernels, so
+internal callers such as autograd's `sum_to` and mean-reduced losses are served too,
+and a CuTeDSL compile or launch failure on a served call raises rather than falling
+back to ATen. By default the Python `out=` overloads
 (`sum.IntList_out`, `mean.out`, `mean.dtype_out`, `amax.out`, `amin.out` and
 `prod.int_out`), full `prod()` and declined inputs (such as 0-d, empty or not 16-byte
 aligned ones) stay on ATen, so `torch.sum(x, 1)` and `torch.sum(x, 1, out=o)` can differ
