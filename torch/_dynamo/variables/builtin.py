@@ -1511,6 +1511,13 @@ class BuiltinVariable(TypeVariable):
                 args: list[VariableTracker],
                 kwargs: dict[str, VariableTracker],
             ) -> VariableTracker:
+                from ..trace_rules import is_builtin_callable
+
+                # Preserve keyword-aware initializers and exception-group __new__ validation.
+                if is_builtin_callable(fn) and not issubclass(
+                    fn, (ImportError, AttributeError, NameError, BaseExceptionGroup)
+                ):
+                    no_keywords(tx, fn.__name__, kwargs)
                 return variables.ExceptionVariable.create(fn, args, kwargs)
 
             return create_exception_class_object
@@ -2684,6 +2691,9 @@ class BuiltinVariable(TypeVariable):
                 explanation=f"Dynamo doesn't have a rule to determine the type of argument {arg}",
                 hints=[*graph_break_hints.DYNAMO_BUG],
             )
+        if isinstance(arg, variables.NNModuleHooksDictVariable):
+            # Explicit isinstance observes the registry type, unlike internal slot dispatch.
+            arg._guard_type()
         isinstance_type = isinstance_type_var.as_python_constant()
         # An AsyncCollectiveTensor (ACT) input's tensor-class guard is relaxed
         # (see VariableBuilder.wrap_tensor): the cache entry does not discriminate
@@ -3641,7 +3651,7 @@ class DictBuiltinVariable(TypeVariable):
         if pydict_checkexact(args[0]) or pyanyset_checkexact(args[0]):
             value = args[1] if len(args) == 2 else ConstantVariable.create(None)
             return ConstDictVariable(
-                dict.fromkeys(args[0].items.keys(), value),  # type: ignore[arg-type]
+                dict.fromkeys(args[0].materialize_keys(), value),
                 mutation_type=ValueMutationNew(),
             )
         return DictBuiltinVariable.call_custom_dict_fromkeys(tx, self, *args, **kwargs)
@@ -3966,9 +3976,14 @@ class ListBuiltinVariable(TypeVariable):
                     install_guard(
                         obj.source.make_guard(GuardBuilder.MAPPING_KEYS_CHECK)
                     )
-                elif not isinstance(obj, variables.UnspecializedNNModuleVariable) and (
-                    obj.tp_as_sequence.sq_length is not None
-                    or obj.tp_as_mapping.mp_length is not None
+                elif (
+                    not isinstance(obj, variables.UnspecializedNNModuleVariable)
+                    # len() raises on 0-d tensors.
+                    and not (isinstance(obj, TensorVariable) and obj.ndim == 0)
+                    and (
+                        obj.tp_as_sequence.sq_length is not None
+                        or obj.tp_as_mapping.mp_length is not None
+                    )
                 ):
                     # Iterables need not be Sized. Unsized user-defined objects
                     # are guarded through the state read while tracing iteration.
@@ -4094,7 +4109,10 @@ class ByteArrayBuiltinVariable(TypeVariable):
             raise_observed_exception(type(exc), tx, args=list(exc.args))
         return VariableTracker.build(tx, table)
 
-    tp_methods = {"maketrans": Method(maketrans)}
+    tp_methods = {
+        "maketrans": Method(maketrans),
+        "fromhex": _constant_fold_classmethod("fromhex"),
+    }
 
     def call_function(
         self,
@@ -4398,14 +4416,14 @@ class FrozenSetBuiltinVariable(TypeVariable):
         # path (do-not-rehash-dict-keys).
         if isinstance(args[0], variables.ConstDictVariable):
             args[0].install_dict_order_guard(tx)
-        if isinstance(
+            items = list(args[0].materialize_keys())
+        elif isinstance(
             args[0],
             (
                 variables.SetVariable,
                 variables.FrozensetVariable,
                 variables.DictKeySetVariable,
                 variables.OrderedSetVariable,
-                variables.ConstDictVariable,
             ),
         ):
             items = list(args[0].items.keys())

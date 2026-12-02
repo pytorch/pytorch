@@ -207,6 +207,7 @@ from ..utils import (
     list_reverseiterator,
     list_reverseiterator_backing_list,
     list_reverseiterator_len,
+    module_hook_attrs,
     namedtuple_fields,
     odict_values,
     proxy_args_kwargs,
@@ -1276,7 +1277,13 @@ class VariableBuilder:
             if dup_guard is not None:
                 self.install_guards(dup_guard)
             elif (
-                is_from_attr_proxy_source(self.source)
+                isinstance(result, ConstDictVariable)
+                and any(
+                    isinstance(source, AttrSource)
+                    and source.member in module_hook_attrs
+                    for source in (self.source, result.source)
+                )
+                or is_from_attr_proxy_source(self.source)
                 or isinstance(self.source, MappingProxyMappingSource)
                 or (
                     result.source is not None
@@ -1288,10 +1295,9 @@ class VariableBuilder:
             ):
                 if result.source is None:
                     raise AssertionError("Tracked alias must have a source")
-                # make_dupe_guard cannot relate local and global sources. Reusing
-                # the tracker still requires both sources to resolve to the same
-                # object (a base module, or the mapping behind a mappingproxy), so
-                # pin each source to its compile-time object.
+                # make_dupe_guard cannot relate local and global sources, e.g.
+                # G._forward_hooks is m._forward_hooks. Reusing the tracker still
+                # requires both sources to resolve to that same object, so pin both.
                 install_guard(
                     self.source.make_guard(GuardBuilder.ID_MATCH),
                     result.source.make_guard(GuardBuilder.ID_MATCH),

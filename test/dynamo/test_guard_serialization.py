@@ -5940,6 +5940,69 @@ class TestGuardSerialization(TestGuardSerializationBase):
         )
         self._test_check_fn(ref, loaded, {"x": {"a": torch.randn(3, 2)}}, False)
 
+    def _serialize_hook_guards(self, fn, *args):
+        return self._test_serialization("NN_MODULE_HOOKS_DICT_CONTAINS", fn, *args)
+
+    @parametrize("with_kwargs", [False, True])
+    def test_forward_pre_hook_membership(self, with_kwargs):
+        def hook(module, args, *rest):
+            return ((args[0] + 1,), rest[0]) if rest else (args[0] + 1,)
+
+        def make_module(flag):
+            module = torch.nn.Identity()
+            module.register_forward_pre_hook(hook, with_kwargs=flag)
+            return module
+
+        def fn(x, module):
+            return module(x)
+
+        x = torch.ones(2)
+        ref, loaded = self._serialize_hook_guards(fn, x, make_module(with_kwargs))
+        for flag in (with_kwargs, not with_kwargs):
+            self._test_check_fn(
+                ref, loaded, {"x": x, "module": make_module(flag)}, flag == with_kwargs
+            )
+
+    @parametrize("flag_name", ["with_kwargs", "always_call"])
+    def test_nn_module_hook_membership(self, flag_name):
+        def hook(module, args, *rest):
+            return rest[-1] + 1
+
+        def make_module(flags):
+            module = torch.nn.Identity()
+            for flag in flags:
+                module.register_forward_hook(hook, **{flag_name: flag})
+            return module
+
+        suffix = "with_kwargs" if flag_name == "with_kwargs" else "always_called"
+        flags_attr = f"_forward_hooks_{suffix}"
+
+        def fn(x, module):
+            flags = getattr(module, flags_attr)
+            return x + sum(
+                index + 1
+                for index, (key, _) in enumerate(module._forward_hooks.items())
+                if key in flags
+            )
+
+        x = torch.ones(2)
+        module = make_module((False, True))
+        ref, loaded = self._serialize_hook_guards(fn, x, module)
+        self.assertIn("== (False, True)", str(ref))
+        self.assertIn("== (False, True)", str(loaded))
+        for flags in ((False, True), (True, False)):
+            inputs = {"x": x, "module": make_module(flags)}
+            self._test_check_fn(ref, loaded, inputs, flags == (False, True))
+
+        first, second = module._forward_hooks
+        flags = getattr(module, flags_attr)
+        flags[first] = flags.pop(second)
+        self._test_check_fn(ref, loaded, {"x": x, "module": module}, False)
+        flags[second] = flags.pop(first)
+        # Key storage and the membership mask stay unchanged when linked order changes.
+        module._forward_hooks.move_to_end(first)
+        self._test_check_fn(ref, loaded, {"x": x, "module": module}, True)
+
     @torch._dynamo.config.patch("skip_nnmodule_hook_guards", False)
     def test_empty_nn_module_hooks_dict(self):
         class Module(torch.nn.Module):
