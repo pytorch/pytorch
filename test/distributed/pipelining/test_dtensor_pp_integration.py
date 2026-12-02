@@ -151,7 +151,8 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
 
     @classmethod
     def backend_str(cls, device) -> str:
-        return dist.get_default_backend_for_device(cls.device_type)
+        device_type = torch.device(device).type
+        return dist.get_default_backend_for_device(device_type)
 
     def _rank_device(self, device: str) -> torch.device:
         device_type = torch.device(device).type
@@ -161,8 +162,10 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
         if torch.accelerator.is_available():
             torch.accelerator.set_device_index(rank_device)
 
-    def _make_mesh(self) -> DeviceMesh:
-        return init_device_mesh(self.device_type, (2, 2), mesh_dim_names=("pp", "tp"))
+    def _make_mesh(self, device) -> DeviceMesh:
+        return init_device_mesh(
+            torch.device(device).type, (2, 2), mesh_dim_names=("pp", "tp")
+        )
 
     def _build_baseline_and_clones(
         self,
@@ -485,7 +488,7 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
         rank_device = self._rank_device(device)
         self.init_pg(rank_device)
 
-        mesh = self._make_mesh()
+        mesh = self._make_mesh(device)
         tp_mesh = mesh["tp"]
         pp_mesh = mesh["pp"]
         pp_group = pp_mesh.get_group()
@@ -594,7 +597,7 @@ class DTensorPPIntegrationBase(MultiProcContinuousTest):
         rank_device = self._rank_device(device)
         self.init_pg(rank_device)
 
-        mesh = self._make_mesh()
+        mesh = self._make_mesh(device)
         tp_mesh = mesh["tp"]
         pp_mesh = mesh["pp"]
         pp_group = pp_mesh.get_group()
