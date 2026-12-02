@@ -850,6 +850,7 @@ class TestOrderedColRoute(TestCase):
             ("wpr", "one-warp split plan"),
             ("worker_warps", "worker_warps must be one of"),
             ("tile_columns", "tile_columns must be one of"),
+            ("nouts", "a split plan writes 1 partials, got nouts=2"),
         ],
     )
     def test_constructor_invariants_raise(self, field, error):
@@ -866,12 +867,14 @@ class TestOrderedColRoute(TestCase):
             "vec_linear": {"vec_linear": True},
             "batches": {"batches": plan.batches * 2},
             "wpr": {"shape": "split", "wpr": 1},
+            "nouts": {"shape": "split", "wpr": 2},
         }
         mapping = {"worker_warps": 3, "tile_columns": 7}
         bad = plan._replace(**invalid.get(field, {}))
         kwargs = {field: mapping[field]} if field in mapping else {}
+        nouts = 2 if field == "nouts" else 1
         with self.assertRaisesRegex(ValueError, error):
-            ct._OrderedColReduce(trait, bad, 1024, 32, 1, **kwargs)
+            ct._OrderedColReduce(trait, bad, 1024, 32, nouts, **kwargs)
 
     def test_explicit_mappings_raise_before_any_gate(self):
         # Otherwise this CPU view would fail the device check, or, being narrower than
@@ -968,12 +971,14 @@ class TestOrderedColDevice(TestCase):
 
     def test_split_plans_can_be_declined(self, device):
         """Decline split plans when no config is given or selected."""
-        if torch.cuda.get_device_capability(device) in kg._B200_CCS:
-            self.skipTest("B200's split fallback serves unbatched views by policy")
         x = torch.randn(32768, 32, device=device)
         trait = T.SumOps(acc=cutlass.Float32)
         out = [torch.float32]
-        self.assertIsNone(ct.reduce_ordered_col(trait, "decline", x, out, 1))
+        # Hopper selects no split mapping; B200's fallback would serve this view.
+        got = ct.reduce_ordered_col(trait, "decline", x, out, 1, cc=(9, 0))
+        self.assertIsNone(got)
+        got = ct.reduce_ordered_col(trait, "decline", x, out, 1, config=_FIXED)
+        self.assertIsNotNone(got)
 
     def test_split_partial_indices_stay_below_int32(self, device):
         """Split partials are indexed output * partitions + partition in Int32."""

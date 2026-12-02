@@ -114,16 +114,19 @@ import torch
 sys.modules["cutlass.cute"] = None
 from torch._native.ops.reductions import overrides as ov
 x = torch.randn(128, 512, device="cuda")
+ops = torch.backends.python_native.get_dsl_operations("cutedsl")
+assert "sum.dim_IntList" in ops and ov._dtype_cond(x, -1), "the call would not be served"
 got = torch.sum(x, dim=-1)
 with torch.backends.python_native.cutedsl.disabled():
     want = torch.sum(x, dim=-1)
-print(torch.equal(got, want), ov._runtime_ok())
+# The routed call, not the print below, ran the check.
+print(torch.equal(got, want), ov._runtime_ok.cache_info().misses, ov._runtime_ok())
 """
         env = {**os.environ, "TORCH_DISABLE_NATIVE_AOT": "1"}
         cmd = [sys.executable, "-c", script]
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(proc.stdout.split()[-2:], ["True", "False"])
+        self.assertEqual(proc.stdout.split()[-3:], ["True", "1", "False"])
         # The broad except must not hide a real import error here.
         self.assertTrue(ov._runtime_ok())
 
