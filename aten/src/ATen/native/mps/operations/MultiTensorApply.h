@@ -2,6 +2,7 @@
 #include <ATen/core/Tensor.h>
 #include <ATen/mps/MPSProfiler.h>
 #include <ATen/native/mps/OperationUtils.h>
+#include <ATen/native/mps/kernels/FusedOptimizerOps.h>
 
 static_assert(sizeof(bool) == 1);
 
@@ -17,6 +18,9 @@ struct MetadataArguments { // the size of this struct must be less than 4 kiloby
   uint64_t threadgroup_to_chunk[kmaxThreadGroups];
 };
 
+// No lr tensor: the kernels then read lr from the params struct.
+static const std::optional<at::Tensor> kNoLrTensor;
+
 struct FusedAdamEncodingFunctor {
   void operator()(id<MTLComputeCommandEncoder>& computeEncoder,
                   id<MTLBuffer>& tensorArgumentBuffer,
@@ -29,17 +33,17 @@ struct FusedAdamEncodingFunctor {
                   const bool maximize,
                   const std::optional<at::Tensor>& grad_scale,
                   const std::optional<at::Tensor>& found_inf) const {
-    mtl_setArgs(computeEncoder,
-                tensorArgumentBuffer,
-                metadata_arguments,
-                lr,
-                beta1,
-                beta2,
-                weight_decay,
-                eps,
-                maximize,
-                grad_scale,
-                found_inf);
+    const AdamParams params{static_cast<float>(lr),
+                            static_cast<float>(beta1),
+                            static_cast<float>(beta2),
+                            static_cast<float>(1 - beta1),
+                            static_cast<float>(1 - beta2),
+                            static_cast<float>(std::log(beta1)),
+                            static_cast<float>(std::log(beta2)),
+                            static_cast<float>(weight_decay),
+                            static_cast<float>(eps),
+                            maximize};
+    mtl_setArgs(computeEncoder, tensorArgumentBuffer, metadata_arguments, params, kNoLrTensor, grad_scale, found_inf);
   }
 
   void operator()(id<MTLComputeCommandEncoder>& computeEncoder,
@@ -53,17 +57,17 @@ struct FusedAdamEncodingFunctor {
                   const bool maximize,
                   const std::optional<at::Tensor>& grad_scale,
                   const std::optional<at::Tensor>& found_inf) const {
-    mtl_setArgs(computeEncoder,
-                tensorArgumentBuffer,
-                metadata_arguments,
-                lr,
-                beta1,
-                beta2,
-                weight_decay,
-                eps,
-                maximize,
-                grad_scale,
-                found_inf);
+    const AdamParams params{0,
+                            static_cast<float>(beta1),
+                            static_cast<float>(beta2),
+                            static_cast<float>(1 - beta1),
+                            static_cast<float>(1 - beta2),
+                            static_cast<float>(std::log(beta1)),
+                            static_cast<float>(std::log(beta2)),
+                            static_cast<float>(weight_decay),
+                            static_cast<float>(eps),
+                            maximize};
+    mtl_setArgs(computeEncoder, tensorArgumentBuffer, metadata_arguments, params, lr, grad_scale, found_inf);
   }
 };
 
@@ -84,18 +88,14 @@ struct FusedSgdEncodingFunctor<true> {
                   const bool is_first_step,
                   const std::optional<at::Tensor>& grad_scale,
                   const std::optional<at::Tensor>& found_inf) const {
-    mtl_setArgs(computeEncoder,
-                tensorArgumentBuffer,
-                metadata_arguments,
-                weight_decay,
-                momentum,
-                lr,
-                dampening,
-                nesterov,
-                maximize,
-                is_first_step,
-                grad_scale,
-                found_inf);
+    const SgdParams params{static_cast<float>(lr),
+                           static_cast<float>(weight_decay),
+                           static_cast<float>(momentum),
+                           static_cast<float>(dampening),
+                           nesterov,
+                           maximize,
+                           is_first_step};
+    mtl_setArgs(computeEncoder, tensorArgumentBuffer, metadata_arguments, params, kNoLrTensor, grad_scale, found_inf);
   }
 
   void operator()(id<MTLComputeCommandEncoder>& computeEncoder,
@@ -110,18 +110,14 @@ struct FusedSgdEncodingFunctor<true> {
                   const bool is_first_step,
                   const std::optional<at::Tensor>& grad_scale,
                   const std::optional<at::Tensor>& found_inf) const {
-    mtl_setArgs(computeEncoder,
-                tensorArgumentBuffer,
-                metadata_arguments,
-                weight_decay,
-                momentum,
-                lr,
-                dampening,
-                nesterov,
-                maximize,
-                is_first_step,
-                grad_scale,
-                found_inf);
+    const SgdParams params{0,
+                           static_cast<float>(weight_decay),
+                           static_cast<float>(momentum),
+                           static_cast<float>(dampening),
+                           nesterov,
+                           maximize,
+                           is_first_step};
+    mtl_setArgs(computeEncoder, tensorArgumentBuffer, metadata_arguments, params, lr, grad_scale, found_inf);
   }
 };
 
@@ -135,8 +131,8 @@ struct FusedSgdEncodingFunctor<false> {
                   const bool maximize,
                   const std::optional<at::Tensor>& grad_scale,
                   const std::optional<at::Tensor>& found_inf) const {
-    mtl_setArgs(
-        computeEncoder, tensorArgumentBuffer, metadata_arguments, weight_decay, lr, maximize, grad_scale, found_inf);
+    const SgdParams params{static_cast<float>(lr), static_cast<float>(weight_decay), 0, 0, false, maximize, false};
+    mtl_setArgs(computeEncoder, tensorArgumentBuffer, metadata_arguments, params, kNoLrTensor, grad_scale, found_inf);
   }
 
   void operator()(id<MTLComputeCommandEncoder>& computeEncoder,
@@ -147,8 +143,8 @@ struct FusedSgdEncodingFunctor<false> {
                   const bool maximize,
                   const std::optional<at::Tensor>& grad_scale,
                   const std::optional<at::Tensor>& found_inf) const {
-    mtl_setArgs(
-        computeEncoder, tensorArgumentBuffer, metadata_arguments, weight_decay, lr, maximize, grad_scale, found_inf);
+    const SgdParams params{0, static_cast<float>(weight_decay), 0, 0, false, maximize, false};
+    mtl_setArgs(computeEncoder, tensorArgumentBuffer, metadata_arguments, params, lr, grad_scale, found_inf);
   }
 };
 
