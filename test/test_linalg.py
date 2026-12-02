@@ -1504,6 +1504,7 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
     # Audit other batched cuSOLVER APIs for the batch-boundary failures seen
     # with XsyevBatched (see #166004 and #203815). Keep these small enough
     # for regular CUDA CI rather than relying on largeTensorTest.
+    @skipCPUIfNoLapack
     @skipCUDAIfRocm
     @skipCUDAIfNoCusolver
     @dtypes(torch.float32)
@@ -1519,6 +1520,7 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         self.assertEqual(singular[:, 1], scales)
         self.assertEqual(u @ torch.diag_embed(singular) @ vh, a, atol=1e-5, rtol=1e-5)
 
+    @skipCPUIfNoLapack
     @skipCUDAIfRocm
     @skipCUDAIfNoCusolver
     @dtypes(torch.float32)
@@ -2754,6 +2756,7 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
             run_test(shape)
             run_test(shape, symmetric=True)
 
+    @skipCPUIfNoLapack
     @skipCUDAIf(
         not TEST_WITH_ROCM and _get_torch_cuda_version() < (12, 8) and not torch.cuda.has_magma,
         "torch.linalg.eig requires MAGMA for CUDA versions < 12.8",
@@ -2815,6 +2818,7 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
             run_test(shape)
             run_test(shape, symmetric=True)
 
+    @skipCPUIfNoLapack
     @skipCUDAIf(
         not TEST_WITH_ROCM and _get_torch_cuda_version() < (12, 8) and not torch.cuda.has_magma,
         "torch.linalg.eig requires MAGMA for CUDA versions < 12.8",
@@ -2858,6 +2862,7 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
             run_test(shape)
             run_test(shape, symmetric=True)
 
+    @skipCPUIfNoLapack
     @skipCUDAIf(
         not TEST_WITH_ROCM and _get_torch_cuda_version() < (12, 8) and not torch.cuda.has_magma,
         "torch.linalg.eig requires MAGMA for CUDA versions < 12.8",
