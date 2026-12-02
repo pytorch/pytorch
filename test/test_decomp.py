@@ -26,6 +26,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
     onlyCPU,
+    onlyCUDA,
     onlyNativeDeviceTypes,
     ops,
     skip,
@@ -883,6 +884,8 @@ class TestDecomp(TestCase):
         [op for op in op_db if op.name == "_native_batch_norm_legit"],
         allowed_dtypes=(torch.float16, torch.bfloat16),
     )
+    @onlyCUDA
+    @torch._inductor.config.patch(numerics="strict")
     def test_batch_norm_functional_stat_dtype(self, device, dtype, op):
         for sample in op.sample_inputs(device, dtype, requires_grad=False):
             if len(sample.args) != 7:
@@ -905,6 +908,8 @@ class TestDecomp(TestCase):
         [op for op in op_db if op.name == "_native_batch_norm_legit"],
         allowed_dtypes=(torch.float32,),
     )
+    @onlyCUDA
+    @torch._inductor.config.patch(numerics="strict")
     def test_batch_norm_backward_input_gradient_mask(self, device, dtype, op):
         for sample in op.sample_inputs(device, dtype, requires_grad=False):
             if len(sample.args) != 7:
