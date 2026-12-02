@@ -125,6 +125,7 @@ class TestParityWithDDP(FSDPTest):
             FSDPInitMode.RECURSIVE,
             cpu_offload=cpu_offload,
             sharding_strategy=sharding_strategy,
+            init_kwargs={"placement_device": torch.device(device).type},
         )
 
     @skip_if_lt_x_gpu(2)
@@ -149,6 +150,7 @@ class TestParityWithDDP(FSDPTest):
             sharding_strategy=sharding_strategy,
             num_iters=1,
             mixed_precision=mixed_precision,
+            init_kwargs={"placement_device": torch.device(device).type},
         )
 
     @skip_if_lt_x_gpu(2)
@@ -166,6 +168,7 @@ class TestParityWithDDP(FSDPTest):
             FSDPInitMode.RECURSIVE,
             cpu_offload=cpu_offload,
             sharding_strategy=sharding_strategy,
+            init_kwargs={"placement_device": torch.device(device).type},
         )
 
     @skip_if_lt_x_gpu(2)
@@ -183,6 +186,7 @@ class TestParityWithDDP(FSDPTest):
             FSDPInitMode.RECURSIVE,
             cpu_offload=cpu_offload,
             sharding_strategy=sharding_strategy,
+            init_kwargs={"placement_device": torch.device(device).type},
         )
 
     @skip_if_lt_x_gpu(2)
@@ -205,7 +209,10 @@ class TestParityWithDDP(FSDPTest):
             FSDPInitMode.RECURSIVE,
             cpu_offload=cpu_offload,
             sharding_strategy=sharding_strategy,
-            init_kwargs={"delay_after_loss_ms": 50},
+            init_kwargs={
+                "placement_device": torch.device(device).type,
+                "delay_after_loss_ms": 50,
+            },
         )
 
     @skip_if_lt_x_gpu(2)
@@ -227,7 +234,10 @@ class TestParityWithDDP(FSDPTest):
             FSDPInitMode.RECURSIVE,
             cpu_offload=cpu_offload,
             sharding_strategy=sharding_strategy,
-            init_kwargs={"delay_before_reduction_ms": 50},
+            init_kwargs={
+                "placement_device": torch.device(device).type,
+                "delay_before_reduction_ms": 50,
+            },
         )
 
     def _dummy_ddp_fn(self, model):
@@ -252,6 +262,7 @@ class TestParityWithDDP(FSDPTest):
             ref_init_fn=self._dummy_ddp_fn,
             cpu_offload=cpu_offload,
             sharding_strategy=sharding_strategy,
+            init_kwargs={"placement_device": torch.device(device).type},
             **fsdp_kwargs,
         )
 
@@ -273,7 +284,10 @@ class TestParityWithDDP(FSDPTest):
             ref_init_fn=self._dummy_ddp_fn,
             cpu_offload=cpu_offload,
             sharding_strategy=sharding_strategy,
-            init_kwargs={"delay_before_free_ms": 50},
+            init_kwargs={
+                "placement_device": torch.device(device).type,
+                "delay_before_free_ms": 50,
+            },
             **fsdp_kwargs,
         )
 
