@@ -783,11 +783,10 @@ def _has_saved_lowp_output_use(node: torch.fx.Node | None) -> bool:
 
 
 def _has_lowp_pointwise_barrier(node: torch.fx.Node | None) -> bool:
-    return (
-        node is not None
-        and node.meta is not None
-        and node.meta.get("low_precision_pointwise_barrier", False)
-    )
+    if node is None or node.meta is None:
+        return False
+    key = "low_precision_pointwise_barrier"
+    return node.meta.get(key, False) or node.meta.get("custom", {}).get(key, False)
 
 
 def emulate_lowp_output_cast(x: TensorBox) -> TensorBox:
@@ -8373,19 +8372,13 @@ def div_mode(a, b, rounding_mode=None):
 
 @register_lowering([aten.mul], broadcast=True)
 def mul(a, b):
-    for tensor, scalar in ((a, b), (b, a)):
-        if (
-            isinstance(tensor, TensorBox)
-            and isinstance(scalar, (int, float, sympy.Basic))
-            and is_strict_cuda_triton(tensor.get_device())
-            and tensor.get_dtype() in (torch.float16, torch.bfloat16)
-        ):
-            return make_pointwise(ops.mul, preserve_scalar_precision=True)(
-                tensor, scalar
-            )
+    tensors = [x for x in (a, b) if isinstance(x, TensorBox)]
+    strict = any(is_strict_cuda_triton(x.get_device()) for x in tensors)
     if is_boolean_type(a) and is_boolean_type(b):
         return logical_and(a, b)
-    return make_pointwise(ops_wrapper(aten.mul.__name__))(a, b)
+    # Like add/sub, eager CUDA mul reads Python scalars in opmath.
+    fn = ops_wrapper(aten.mul.__name__)
+    return make_pointwise(fn, preserve_scalar_precision=strict)(a, b)
 
 
 register_pointwise_op("mul")
