@@ -544,6 +544,12 @@ class BackendFeature(Enum):
     # The backend wants load/store indices affine in the loop variables, so
     # Inductor avoids ModularIndexing/FloorDiv (InductorChoices.use_modular_indexing).
     PREFER_AFFINE_INDEXING = auto()
+    # The backend's scheduling implements codegen_mix_order_reduction and may
+    # decline a pair in can_fuse_mix_order. Read on CUDA and XPU only.
+    MIX_ORDER_REDUCTION = auto()
+    # The backend emits online_softmax_reduce, which prepare_softmax_online
+    # lowers to, scalar and split into (max, sum) partials. Read on CUDA and XPU.
+    ONLINE_SOFTMAX = auto()
 
 
 def get_backend_features(
