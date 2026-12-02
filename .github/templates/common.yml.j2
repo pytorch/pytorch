@@ -5,6 +5,10 @@
 
 {%- set timeout_minutes = 280 -%}
 {%- set timeout_minutes_windows_binary = 360 -%}
+{#- One runner builds every CPython of an (arch, CUDA) group: the first full
+    build (~315 min for CUDA) plus a libtorch_python/_C rebuild per extra
+    Python. -#}
+{%- set timeout_minutes_windows_binary_unified = 600 -%}
 
 {%- macro concurrency(build_environment) -%}
 concurrency:

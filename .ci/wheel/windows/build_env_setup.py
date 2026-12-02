@@ -84,6 +84,27 @@ SCCACHE_CL_URL = "https://s3.amazonaws.com/ossci-windows/sccache-cl.exe"
 RANDOMTEMP_URL = "https://github.com/peterjc123/randomtemp-rust/releases/download/v0.4/randomtemp.exe"
 
 
+def later_python_on_runner() -> bool:
+    """True for the second and later Pythons build_all.sh builds on one runner.
+
+    The toolchain those Pythons need was already set up by the first one.
+    """
+    return bool(os.environ.get("SKIP_SETUP_CLEAN"))
+
+
+def download_tool(url: str, dest: Path) -> None:
+    """Download a tool binary, reusing the copy a previous Python fetched.
+
+    The sccache server the first build starts outlives it (SCCACHE_IDLE_TIMEOUT)
+    and keeps its executable open, and Windows refuses to overwrite a running
+    executable, so a later Python must not download it again.
+    """
+    if later_python_on_runner() and dest.is_file():
+        print(f"Reusing {dest}")
+        return
+    download(url, dest)
+
+
 def find_vcvarsall(vc_year: str) -> Path:
     """Locate vcvarsall.bat via vswhere.exe.
 
@@ -248,6 +269,9 @@ def install_magma(cuda_prefix: str, build_type: str) -> Path:
     name = f"magma_{cuda_prefix}_{build_type}"
     archive = WIN_CI_DIR / f"{name}.7z"
     target = WIN_CI_DIR / name
+    if later_python_on_runner() and target.is_dir():
+        print(f"Reusing MAGMA at {target}")
+        return target
     if target.is_dir():
         # Stale extract from a previous run; clear before re-downloading.
         subprocess.run(["cmd", "/c", "rmdir", "/s", "/q", str(target)], check=False)
@@ -275,8 +299,8 @@ def setup_sccache(tmp_bin: Path) -> dict[str, str]:
     if os.environ.get("USE_SCCACHE") == "0":
         return {}
     tmp_bin.mkdir(parents=True, exist_ok=True)
-    download(SCCACHE_URL, tmp_bin / "sccache.exe")
-    download(SCCACHE_CL_URL, tmp_bin / "sccache-cl.exe")
+    download_tool(SCCACHE_URL, tmp_bin / "sccache.exe")
+    download_tool(SCCACHE_CL_URL, tmp_bin / "sccache-cl.exe")
     return {
         "SCCACHE_IDLE_TIMEOUT": "1500",
         "CC": "sccache-cl",
@@ -295,7 +319,7 @@ def setup_nvcc_wrapper(tmp_bin: Path, cuda_path: Path) -> dict[str, str]:
     """
     if os.environ.get("USE_SCCACHE") == "0":
         return {}
-    download(RANDOMTEMP_URL, tmp_bin / "randomtemp.exe")
+    download_tool(RANDOMTEMP_URL, tmp_bin / "randomtemp.exe")
     nvcc_bat = tmp_bin / "nvcc.bat"
     randomtemp = tmp_bin / "randomtemp.exe"
     sccache = tmp_bin / "sccache.exe"
