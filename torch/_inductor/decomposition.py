@@ -596,13 +596,9 @@ def silu(x: torch.Tensor) -> torch.Tensor:
 
 
 @register_decomposition(aten.gelu.default)
-@pw_cast_for_opmath
+@_strict_pw_cast(decomp_gelu)
 def gelu(a: torch.Tensor, approximate: str = "none") -> torch.Tensor:
-    if (
-        not is_strict_cuda_triton(a.device)
-        or a.dtype not in (torch.float32, torch.float64)
-        or approximate != "tanh"
-    ):
+    if approximate != "tanh":
         return cast(torch.Tensor, decomp_gelu(a, approximate))
     k_beta = math.sqrt(2) * (2 / math.sqrt(math.pi)) * 0.5
     inner = k_beta * torch.add(a, a * a * a, alpha=0.044715)
@@ -610,15 +606,11 @@ def gelu(a: torch.Tensor, approximate: str = "none") -> torch.Tensor:
 
 
 @register_decomposition(aten.softplus.default)
-@pw_cast_for_opmath
+@_strict_pw_cast(decomp_softplus)
 def softplus(
     a: torch.Tensor, beta: float | None = None, threshold: float = 20
 ) -> torch.Tensor:
-    if (
-        not is_strict_cuda_triton(a.device)
-        or a.dtype not in (torch.float32, torch.float64)
-        or beta is None
-    ):
+    if beta is None:
         return cast(torch.Tensor, decomp_softplus(a, beta, threshold))
     divisor = torch.ones((), dtype=a.dtype, device=a.device) * beta
     scaled = a * divisor
