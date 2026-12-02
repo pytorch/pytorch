@@ -9,7 +9,6 @@ import keyword
 import math
 import os
 import pickle
-import sys
 import tokenize
 import unittest
 from collections.abc import Callable, Iterable
@@ -355,8 +354,6 @@ def install_config_module(module: ModuleType) -> None:
     # Names that would shadow a class attribute get none either.
     for name, entry in config.items():
         prefix, _, attr = name.rpartition(".")
-        # Share the interned name rather than keep a copy in each descriptor
-        attr = sys.intern(attr)
         owner = type(proxies[prefix]) if prefix else cls
         if not (
             entry.deprecated
@@ -427,22 +424,8 @@ _GetDictCacheKey = tuple[tuple[str, ...], tuple[str, ...], bool]
 _ResolvedConfigChanges = tuple[list[tuple[ModuleType, str, Any]], set["ConfigModule"]]
 
 
+@dataclass(slots=True)
 class _ConfigEntry:
-    __slots__ = (
-        "default",
-        "value_type",
-        "user_override",
-        "justknob",
-        "env_value_force",
-        "env_value_default",
-        "hide",
-        "alias",
-        "implies",
-        "deprecated",
-        "deprecation_message",
-        "_deprecation_warned",
-    )
-
     # The default value specified in the configuration
     default: Any
     # The type of the configuration value
@@ -451,10 +434,10 @@ class _ConfigEntry:
     # _UNSET_SENTINEL indicates the value is not set.
     user_override: ContextVar[object]
     # The justknob to check for this config
-    justknob: str | None
+    justknob: str | None = None
     # environment variables are read at install time
-    env_value_force: Any
-    env_value_default: Any
+    env_value_force: Any = _UNSET_SENTINEL
+    env_value_default: Any = _UNSET_SENTINEL
     # Used to work around bad assumptions in unittest.mock.patch
     # The code to blame is
     # https://github.com/python/cpython/blob/94a7a4e22fb8f567090514785c69e65298acca42/Lib/unittest/mock.py#L1637
@@ -466,13 +449,13 @@ class _ConfigEntry:
     # mock.patch is unpatching itself, but it calls setattr after the delete
     # call so the final state is correct. It's just very unintuitive.
     # upstream bug - python/cpython#126886
-    hide: bool
-    alias: str | None
-    implies: dict[Any, dict[str, Any]] | None
+    hide: bool = False
+    alias: str | None = None
+    implies: dict[Any, dict[str, Any]] | None = None
     # Deprecation support
-    deprecated: bool
-    deprecation_message: str | None
-    _deprecation_warned: bool
+    deprecated: bool = False
+    deprecation_message: str | None = None
+    _deprecation_warned: bool = False
 
     def __init__(self, config: _Config, name: str) -> None:
         self.default = config.default
@@ -774,7 +757,6 @@ class ConfigModule(ModuleType):
         self, changes: dict[str, Any], *, reject_hidden: bool = False
     ) -> Callable[[], None]:
         targets: list[tuple[ModuleType, str, Any]] = []
-        modules = {self}
         changed: dict[_ImplicationConfigModule, set[str]] = {}
         external_undo: list[tuple[ModuleType, str, Any]] = []
 
@@ -804,9 +786,8 @@ class ConfigModule(ModuleType):
                     own = self._config.get(name)
                     if reject_hidden and own is not None and own.hide:
                         raise AttributeError(f"{self.__name__}.{name} does not exist")
-                    resolved, touched = self._resolve_patch_changes({name: value})
+                    resolved, _ = self._resolve_patch_changes({name: value})
                     targets.extend(resolved)
-                    modules.update(touched)
                     module, key, value = resolved[0]
                     if isinstance(module, _ImplicationConfigModule):
                         changed.setdefault(module, set()).add(key)
@@ -1379,6 +1360,10 @@ class ConfigModule(ModuleType):
                 revert()
 
         """
+        if not changes.keys() <= self._plain_patch_keys:
+            # Aliases need _set_raw_values
+            return functools.partial(self._set_raw_values, changes)
+
         entries = [self._config[name] for name in changes]
 
         def change() -> Callable[[], None]:

@@ -893,8 +893,7 @@ class CompiledFxGraph(OutputCode):
         if self.current_callable is None:
             raise AssertionError("self.current_callable must not be None")
 
-        # Autotune cache writes happen during the first call. Run it under the
-        # saved compile context, then end the bundler; later calls skip this.
+        # Autotune cache writes happen during the first call
         if (ctx := self._compile_context) is not None:
             self._compile_context = None
             with compile_context(ctx):

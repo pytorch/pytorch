@@ -1373,8 +1373,6 @@ def _coor_device_idx_ref(device_idx: int) -> int | str:
     return _COOR_DEVICE_IDX_VAR if _coor_enabled() else device_idx
 
 
-# Module globals that the generated wrapper binds the functions from
-# DeviceOpOverrides.device_exchange_functions() to.
 EXCHANGE_DEVICE = "_exchange_device"
 MAYBE_EXCHANGE_DEVICE = "_maybe_exchange_device"
 
@@ -1441,7 +1439,6 @@ class EnterDeviceContextManagerLine(WrapperLine):
 
 @dataclasses.dataclass
 class ExitDeviceContextManagerLine(WrapperLine):
-    # The matching EnterDeviceContextManagerLine.prev_device_var.
     prev_device_var: str | None = None
 
     def codegen(self, code: IndentedBuffer) -> None:

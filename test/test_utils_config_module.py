@@ -301,7 +301,7 @@ torch.testing._internal.fake_config_module3.e_func = _warnings.warn""",
                 config.get_hash(),
                 hash_value,
             )
-            # Repeated calls agree
+            # Test cached value
             self.assertEqual(
                 config.get_hash(),
                 hash_value,
@@ -516,6 +516,12 @@ torch.testing._internal.fake_config_module3.e_func = _warnings.warn""",
         self.assertFalse(config.e_bool)
         revert()
         self.assertTrue(config.e_bool)
+
+    def test_make_closure_patcher_alias(self):
+        revert = config._make_closure_patcher(e_aliased_bool=True)()
+        self.assertTrue(config2.e_aliasing_bool)
+        revert()
+        self.assertFalse(config2.e_aliasing_bool)
 
     def test_unittest_patch(self):
         with patch("torch.testing._internal.fake_config_module.e_bool", False):
