@@ -7659,12 +7659,10 @@ class TestPartitioning(AOTTestCase):
 
         self.assertEqual(make_graph(False), make_graph(True))
 
-    @parametrize("canonicalize_names", (False, True))
     @torch._functorch.config.patch(_sync_decision_cross_ranks=True)
-    def test_sync_recanonicalizes_after_late_joint_pass(self, canonicalize_names):
+    def test_sync_recanonicalizes_after_late_joint_pass(self):
         from torch._functorch._aot_autograd.graph_compile import (
             _canonicalize_joint_graph,
-            _enable_joint_graph_name_canonicalization,
         )
         from torch._functorch.partitioners import _sync_decision_cross_ranks
 
@@ -7685,8 +7683,7 @@ class TestPartitioning(AOTTestCase):
                 if node.op != "placeholder":
                     node.name = f"late_joint_pass_{ordinal}"
             physical_order = list(graph.nodes)
-            with _enable_joint_graph_name_canonicalization(canonicalize_names):
-                _sync_decision_cross_ranks(graph, [])
+            _sync_decision_cross_ranks(graph, [])
             self.assertEqual(list(graph.nodes), physical_order)
             return relu.name, neg.name
 

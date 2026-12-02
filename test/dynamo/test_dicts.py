@@ -3869,6 +3869,8 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
         graph = fx.Graph()
         x = graph.placeholder("x")
+        values = graph.placeholder("values")
+        indices = graph.placeholder("indices")
 
         # Reorderable call_function nodes must carry a tensor or symbolic
         # example_value/val, as Dynamo attaches to every data-producing node.
@@ -3878,6 +3880,20 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
         pure_call = pure(graph.call_function(torch.relu, (x,)))
         self.assertTrue(_is_safe_to_reorder(pure_call))
+
+        class OpaqueTarget:
+            __name__ = "opaque_target"
+
+            def __call__(self, x):
+                return x
+
+            def __eq__(self, other):
+                raise AssertionError("Callable equality must not run")
+
+            __hash__ = object.__hash__
+
+        opaque_target = pure(graph.call_function(OpaqueTarget(), (x,)))
+        self.assertTrue(_is_safe_to_reorder(opaque_target))
 
         inplace_method = graph.call_method("add_", (x, x))
         self.assertFalse(_is_safe_to_reorder(inplace_method))
@@ -3895,9 +3911,25 @@ class DictTests(torch._dynamo.test_case.TestCase):
         index_node = pure(graph.call_function(operator.index, (x,)))
         self.assertTrue(_is_safe_to_reorder(index_node))
 
-        # out= kwarg makes a node unsafe
-        out_node = graph.call_function(torch.add, (x, x), {"out": x})
+        # Non-None out= buffers are barriers, including tuple/list outputs.
+        out_node = pure(graph.call_function(torch.add, (x, x), {"out": x}))
         self.assertFalse(_is_safe_to_reorder(out_node))
+
+        tuple_out = pure(
+            graph.call_function(torch.sort, (x,), {"out": (values, indices)})
+        )
+        self.assertFalse(_is_safe_to_reorder(tuple_out))
+
+        list_out = pure(
+            graph.call_function(torch.sort, (x,), {"out": [values, indices]})
+        )
+        self.assertFalse(_is_safe_to_reorder(list_out))
+
+        no_out = pure(graph.call_function(torch.sort, (x,)))
+        self.assertTrue(_is_safe_to_reorder(no_out))
+
+        none_out = pure(graph.call_function(torch.sort, (x,), {"out": None}))
+        self.assertTrue(_is_safe_to_reorder(none_out))
 
         # Functions with no FX Node arguments are treated as barriers
         def _fake_state_fn():
@@ -3966,12 +3998,46 @@ class DictTests(torch._dynamo.test_case.TestCase):
         cond_node = graph.call_function(torch.ops.higher_order.cond, (x, x, x, ()))
         self.assertFalse(_is_safe_to_reorder(cond_node))
 
+    @parametrize(
+        "target",
+        [
+            subtest(torch.autograd.grad, name="public"),
+            subtest(torch._functorch.eager_transforms._autograd_grad, name="functorch"),
+            subtest(torch.autograd.functional._autograd_grad, name="functional"),
+        ],
+    )
+    def test_canonical_graph_autograd_engine_barrier(self, target):
+        from torch.fx.passes.canonicalize import _is_safe_to_reorder
+
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        node = graph.call_function(target, ((x,), (x,)))
+        node.meta["example_value"] = (torch.empty(0),)
+        self.assertFalse(node.is_impure())
+        self.assertFalse(_is_safe_to_reorder(node))
+
     @parametrize("activation", ["relu", "dropout"])
     @parametrize(
-        "positional,inplace",
-        [(False, None), (False, False), (False, True), (True, False), (True, True)],
+        "form,inplace,safe",
+        [
+            ("default", None, True),
+            ("keyword", None, True),
+            ("keyword", False, True),
+            ("keyword", True, False),
+            ("keyword", 0, True),
+            ("keyword", 1, False),
+            ("keyword", 0.0, True),
+            ("keyword", 1.0, False),
+            ("positional", None, True),
+            ("positional", False, True),
+            ("positional", True, False),
+            ("positional", 0, True),
+            ("positional", 1, False),
+            ("positional", 0.0, True),
+            ("positional", 1.0, False),
+        ],
     )
-    def test_canonical_graph_functional_inplace(self, activation, positional, inplace):
+    def test_canonical_graph_functional_inplace(self, activation, form, inplace, safe):
         from torch.fx.passes.canonicalize import _is_safe_to_reorder
 
         graph = fx.Graph()
@@ -3979,8 +4045,8 @@ class DictTests(torch._dynamo.test_case.TestCase):
         args, kwargs = (x,), {}
         if activation == "dropout":
             kwargs["training"] = False
-        if inplace is not None:
-            if positional:
+        if form != "default":
+            if form == "positional":
                 args += (inplace,) if activation == "relu" else (1.0, False, inplace)
                 kwargs.clear()
             else:
@@ -3988,7 +4054,35 @@ class DictTests(torch._dynamo.test_case.TestCase):
         target = getattr(torch.nn.functional, activation)
         node = graph.call_function(target, args, kwargs)
         node.meta["example_value"] = torch.empty(0)
-        self.assertEqual(_is_safe_to_reorder(node), inplace is not True)
+        self.assertEqual(_is_safe_to_reorder(node), safe)
+
+    @parametrize("activation", ["relu", "dropout"])
+    @parametrize("positional", [False, True])
+    @parametrize("kind", ["node", "object"])
+    def test_canonical_graph_unknown_inplace(self, activation, positional, kind):
+        from torch.fx.passes.canonicalize import _is_safe_to_reorder
+
+        class InplaceFlag:
+            def __bool__(self):
+                raise AssertionError("inplace classification must not call __bool__")
+
+            def __eq__(self, other):
+                raise AssertionError("inplace classification must not call __eq__")
+
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        inplace = graph.placeholder("inplace") if kind == "node" else InplaceFlag()
+        args, kwargs = (x,), {"inplace": inplace}
+        if activation == "dropout":
+            kwargs["training"] = False
+        if positional:
+            args += (inplace,) if activation == "relu" else (1.0, False, inplace)
+            kwargs.clear()
+        node = graph.call_function(
+            getattr(torch.nn.functional, activation), args, kwargs
+        )
+        node.meta["example_value"] = torch.empty(0)
+        self.assertFalse(_is_safe_to_reorder(node))
 
     @parametrize(
         "name",
@@ -4659,6 +4753,108 @@ instantiate_device_type_tests(
 
 class CanonicalGraphEffectsTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    @parametrize("positional", [False, True])
+    @parametrize("inplace", [True, 1])
+    @torch._dynamo.config.patch(canonicalize_output_graph_node_order=True)
+    def test_canonical_graph_truthy_inplace_alias_read(
+        self, device, positional, inplace
+    ):
+        def fn(x):
+            if positional:
+                torch.nn.functional.relu(x, inplace)
+            else:
+                torch.nn.functional.relu(x, inplace=inplace)
+            return x.abs()
+
+        counter = torch._dynamo.testing.CompileCounterWithBackend("eager")
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.tensor([-2.0, 3.0], dtype=torch.float64, device=device)
+        reference = torch.tensor([0.0, 3.0], dtype=torch.float64, device=device)
+        eager_x = x.clone()
+        self.assertEqual(fn(eager_x), reference)
+        self.assertEqual(eager_x, reference)
+        result = compiled(x)
+        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(x, reference)
+        self.assertEqual(result, reference)
+
+    @parametrize(
+        "target",
+        [
+            subtest(torch.autograd.grad, name="public"),
+            subtest(torch._functorch.eager_transforms._autograd_grad, name="functorch"),
+            subtest(torch.autograd.functional._autograd_grad, name="functional"),
+        ],
+    )
+    @parametrize("hooked", [False, True])
+    @torch._dynamo.config.patch(canonicalize_output_graph_node_order=True)
+    def test_canonical_graph_autograd_grad_hook_alias_read(
+        self, device, target, hooked
+    ):
+        def fn(x):
+            gradient = target(((x * 2).sum(),), (x,), create_graph=False)[0]
+            return x.abs(), gradient
+
+        reference = torch.tensor(
+            [11.0 if hooked else 1.0], dtype=torch.float64, device=device
+        )
+        reference_grad = torch.tensor([2.0], dtype=torch.float64, device=device)
+        reference_backward = torch.ones_like(reference)
+
+        def run(call):
+            x = torch.ones(1, dtype=torch.float64, device=device, requires_grad=True)
+            hook_gradients = []
+            if hooked:
+
+                def hook(gradient):
+                    with torch.no_grad():
+                        x.add_(10)
+                    hook_gradients.append(gradient.detach().clone())
+                    return gradient
+
+                self.addCleanup(x.register_hook(hook).remove)
+            result, gradient = call(x)
+            self.assertEqual(gradient, reference_grad)
+            self.assertEqual(x, reference)
+            self.assertEqual(hook_gradients, [reference_grad] if hooked else [])
+            self.assertEqual(result, reference)
+            result.sum().backward()
+            self.assertEqual(x.grad, reference_backward)
+            self.assertEqual(
+                hook_gradients, [reference_grad, reference_backward] if hooked else []
+            )
+
+        run(fn)
+        counter = torch._dynamo.testing.CompileCounterWithBackend("eager")
+        trace_grad = target is torch.autograd.grad
+        with torch._dynamo.config.patch(trace_autograd_ops=trace_grad):
+            run(torch.compile(fn, backend=counter, fullgraph=True))
+        self.assertEqual(counter.frame_count, 1)
+
+    @torch._dynamo.config.patch(canonicalize_output_graph_node_order=True)
+    def test_canonical_graph_tuple_out_alias_read(self, device):
+        def fn(x, values, indices):
+            torch.sort(x, out=(values, indices))
+            return values.abs()
+
+        counter = torch._dynamo.testing.CompileCounterWithBackend("eager")
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.tensor([3.0, -2.0, 1.0], dtype=torch.float64, device=device)
+        values = torch.full_like(x, 7.0)
+        indices = torch.full_like(x, -1, dtype=torch.int64)
+        reference = torch.tensor([-2.0, 1.0, 3.0], dtype=torch.float64, device=device)
+        reference_indices = torch.tensor([1, 2, 0], dtype=torch.int64, device=device)
+        eager_values, eager_indices = values.clone(), indices.clone()
+        self.assertEqual(fn(x, eager_values, eager_indices), reference.abs())
+        self.assertEqual(eager_values, reference)
+        self.assertEqual(eager_indices, reference_indices)
+
+        result = compiled(x, values, indices)
+        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(values, reference)
+        self.assertEqual(indices, reference_indices)
+        self.assertEqual(result, reference.abs())
 
     @torch._dynamo.config.patch(canonicalize_output_graph_node_order=True)
     def test_canonical_graph_rrelu_with_noise_alias_read(self, device):
