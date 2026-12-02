@@ -6397,44 +6397,6 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
             self.assertEqual(matmul(A, V) / E.max(), mm(matmul(B, V), (E / E.max()).diag_embed()),
                              atol=prec, rtol=0)
 
-    def _group_quantize_tensor_int4_mm(self, w, n_bit=4, q_group_size=16):
-        if self.device_type != 'xpu':
-            return _group_quantize_tensor(w, n_bit=n_bit, q_group_size=q_group_size)
-
-        if w.dim() != 2:
-            raise AssertionError(f"expected a 2D tensor, got {w.dim()}D")
-
-        w = w.transpose(0, 1).contiguous()
-        if q_group_size <= 1:
-            raise AssertionError(f"expected q_group_size > 1, got {q_group_size}")
-        if w.shape[-1] % q_group_size != 0:
-            raise AssertionError(
-                f"expected {w.shape[-1]} to be divisible by {q_group_size}"
-            )
-
-        to_quant = w.reshape(-1, q_group_size)
-        max_val = to_quant.amax(dim=1, keepdim=True)
-        min_val = to_quant.amin(dim=1, keepdim=True)
-        max_int = 2**n_bit - 1
-        min_int = 0
-        scales = (max_val - min_val).clamp(min=1e-6) / max_int
-        zeros = min_val + scales * (2 ** (n_bit - 1))
-
-        out = to_quant.sub(min_val).div(scales).round().clamp_(min_int, max_int)
-        out = out.to(dtype=torch.uint8).reshape(w.shape)
-        out = (out[:, 1::2] << 4 | out[:, ::2]).to(torch.uint8)
-
-        scales = scales.view(w.shape[0], -1)
-        zeros = zeros.view(w.shape[0], -1)
-        scales_and_zeros = torch.cat(
-            [
-                scales.reshape(scales.size(0), scales.size(1), 1),
-                zeros.reshape(zeros.size(0), zeros.size(1), 1),
-            ],
-            2,
-        )
-        return out, scales_and_zeros.transpose(0, 1).contiguous()
-
     @precisionOverride({torch.bfloat16: 1e-0, torch.half: 1e-3, torch.float: 1e-4, torch.double: 1e-8,
                         torch.cfloat: 1e-4, torch.cdouble: 1e-8})
     @dtypesIfCUDA(*floating_and_complex_types_and(
@@ -6846,8 +6808,11 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         b_bf16 = torch.rand((k, n), dtype=torch.bfloat16, device=device)
 
         def convert_weight_to_int4pack(b):
-            b_tmp, b_scales_and_zeros = self._group_quantize_tensor_int4_mm(
-                b, n_bit=4, q_group_size=q_group
+            b_tmp, b_scales_and_zeros = _group_quantize_tensor(
+                b,
+                n_bit=4,
+                q_group_size=q_group,
+                reverse_nibble_order=(self.device_type == "xpu"),
             )
             if self.device_type == 'cpu':
                 b_int4pack = torch._convert_weight_to_int4pack_for_cpu(
@@ -6926,8 +6891,11 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         a = torch.rand((m, k), dtype=torch.bfloat16, device=device)
         b = torch.rand((k, n), dtype=torch.bfloat16, device=device)
 
-        b_tmp, b_scales_and_zeros = self._group_quantize_tensor_int4_mm(
-            b, n_bit=4, q_group_size=q_group
+        b_tmp, b_scales_and_zeros = _group_quantize_tensor(
+            b,
+            n_bit=4,
+            q_group_size=q_group,
+            reverse_nibble_order=(self.device_type == "xpu"),
         )
 
         @torch.compile
