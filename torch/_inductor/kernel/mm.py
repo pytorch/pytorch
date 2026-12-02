@@ -150,7 +150,7 @@ persistent_mm_template = TritonTemplate(
 # carrying the 2D block IO fixes XPU needs (an even-K descriptor prefix plus an
 # odd-K tail, and split-K over the persistent tile loop) with Xe2-tuned configs
 # from its own heuristics. Kept separate so the shared template stays free of
-# Xe2-only paths; mm_xpu_non_persistent runs it with one tile per work-group.
+# Xe2-only paths; mm_xpu_non_persistent runs one work-group per tile (or K-slice).
 xpu_persistent_mm_template = TritonTemplate(
     name="mm_xpu_persistent",
     grid=persistent_mm_grid,

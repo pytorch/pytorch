@@ -583,7 +583,8 @@ class TestMaxAutotune(TestCase):
     @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
     @parametrize("template", ("mm_xpu_persistent", "mm_xpu_non_persistent"))
-    def test_max_autotune_xpu_addmm_templates(self, template: str):
+    @parametrize("bias_1d", (False, True))
+    def test_max_autotune_xpu_addmm_templates(self, template: str, bias_1d: bool):
         from torch.xpu._utils import XPUArch
 
         # Every other XPU case in this file drives `mm`. addmm resolves its config
@@ -593,53 +594,58 @@ class TestMaxAutotune(TestCase):
         M, N, K = 168, 248, 128
         a = torch.randn((M, K), dtype=torch.bfloat16, device=GPU_TYPE)
         b = torch.randn((K, N), dtype=torch.bfloat16, device=GPU_TYPE)
-        bias = torch.randn((M, N), dtype=torch.bfloat16, device=GPU_TYPE)
-        names: list[str] = []
-
-        def record_choices(choices):
-            names.extend(choice.name for choice in choices)
-            return choices
+        bias = torch.randn(
+            (N,) if bias_1d else (M, N), dtype=torch.bfloat16, device=GPU_TYPE
+        )
 
         def addmm(x, y, z):
             return torch.addmm(z, x, y)
 
-        add_preprocessing_fn(record_choices)
-        try:
-            torch._dynamo.reset()
-            with (
-                fresh_cache(),
-                mock.patch(
-                    "torch.xpu._utils.get_xpu_arch",
-                    return_value=XPUArch.Xe2,
-                ),
-                config.patch(
-                    {
-                        "max_autotune": True,
-                        "triton.native_matmul": False,
-                        "test_configs.autotune_choice_name_regex": template,
-                        # Split-K configs store through pointers; see the split-K test.
-                        "test_configs.autotune_choice_desc_regex": r"SPLIT_K=1\b",
-                    }
-                ),
-            ):
-                c_actual, code = run_and_get_code(torch.compile(addmm), a, b, bias)
-        finally:
-            clear_preprocessing_fns(clear_defaults=False)
+        torch._dynamo.reset()
+        with (
+            fresh_cache(),
+            mock.patch(
+                "torch.xpu._utils.get_xpu_arch",
+                return_value=XPUArch.Xe2,
+            ),
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "triton.native_matmul": False,
+                    "test_configs.autotune_choice_name_regex": template,
+                    # Split-K configs store through pointers; see the split-K test.
+                    "test_configs.autotune_choice_desc_regex": r"SPLIT_K=1\b",
+                }
+            ),
+        ):
+            c_actual, code = run_and_get_code(torch.compile(addmm), a, b, bias)
 
-        # The descriptor template must reach addmm at all.
-        self.assertTrue(names)
-        self.assertTrue(any(f"triton_{template}_" in name for name in names), names)
-        FileCheck().check("triton_tem_fused_addmm").check(
-            "triton.language.make_tensor_descriptor"
-        ).check("tl.load_tensor_descriptor").check("tma_descriptor0.store").run(code[0])
+        checker = (
+            FileCheck()
+            .check("triton_tem_fused_addmm")
+            .check("triton.language.make_tensor_descriptor")
+            .check("tl.load_tensor_descriptor")
+        )
+        if template == "mm_xpu_persistent":
+            checker.check("tma_descriptor0.store").run(code[0])
+        else:
+            checker.check("tl.store").run(code[0])
+            FileCheck().check_not("tma_descriptor0.store").run(code[0])
         torch.testing.assert_close(
             c_actual, torch.addmm(bias, a, b), atol=1e-2, rtol=1e-2
         )
 
     @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
-    @parametrize("template", ("mm_xpu_persistent", "mm_xpu_non_persistent"))
-    def test_max_autotune_xpu_addmm_odd_k_tail(self, template: str):
+    @parametrize(
+        "template,split_k",
+        (
+            ("mm_xpu_persistent", 1),
+            ("mm_xpu_non_persistent", 1),
+            ("mm_xpu_non_persistent", 2),
+        ),
+    )
+    def test_max_autotune_xpu_addmm_odd_k_tail(self, template: str, split_k: int):
         from torch.xpu._utils import XPUArch
 
         # XPU 2D block IO needs an even inner extent, so a descriptor declared over
@@ -675,6 +681,7 @@ class TestMaxAutotune(TestCase):
                     "max_autotune": True,
                     "triton.native_matmul": False,
                     "test_configs.autotune_choice_name_regex": template,
+                    "test_configs.autotune_choice_desc_regex": rf"SPLIT_K={split_k}\b",
                 }
             ),
         ):
@@ -728,9 +735,8 @@ class TestMaxAutotune(TestCase):
 
         ws = f"workspace_splitk_xpu_{a1.device.index}"
         # One allocation and one zero-fill serve both kernels.
-        FileCheck().check_count(f"{ws} = ", 1, exactly=True).check_count(
-            f"{ws}.zero_()", 1, exactly=True
-        ).run(code[0])
+        FileCheck().check_count(f"{ws} = ", 1, exactly=True).run(code[0])
+        FileCheck().check_count(f"{ws}.zero_()", 1, exactly=True).run(code[0])
         FileCheck().check_count("SPLIT_K : tl.constexpr = 4", 2, exactly=True).run(
             code[0]
         )

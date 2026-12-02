@@ -3584,10 +3584,10 @@ class TritonTemplate(KernelTemplate):
         def make_kernel_render(out_node, hint_override: int | None = None):
             if result is None:
                 raise AssertionError("result must not be None")
-            # ZERO_PER_GRAPH workspaces are handed back zeroed by the kernel, so
-            # they are shareable and keep the stable name from the heuristic: the
-            # wrapper then folds every call site into one allocation plus one
-            # zero-fill per graph (see WorkspaceArg.shared_name).  Every other
+            # ZERO_PER_GRAPH workspaces restore any zero-initialized region on
+            # exit, so they are shareable and keep the stable name from the
+            # heuristic: the wrapper then folds every call site into one
+            # allocation plus one zero-fill per graph (see WorkspaceArg.shared_name).  Every other
             # mode needs a fresh name per render to prevent buffer reuse of a
             # workspace a kernel may have left dirty.
             kernel_workspace_arg = workspace_arg

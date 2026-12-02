@@ -3506,10 +3506,9 @@ class TMATemplateConfigMixin(TMAWorkspaceMixin, MMTemplateConfigMixin):
     TMA-specific mixin that uses persistent configs and adds TMA options.
     This inherits from MMTemplateConfigMixin and overrides config generation.
 
-    ``ROCmPersistentTDMTemplateConfigHeuristic`` and
-    ``XPUDescriptorMMTemplateConfigMixin`` feed the same Jinja template with
-    deliberately different probes (unit-stride row-majorness, stable descriptor
-    API, no workspace). Keep all three in sync when adding a variable.
+    ``ROCmPersistentTDMTemplateConfigHeuristic`` feeds the same Jinja template
+    with deliberately different probes (unit-stride row-majorness, stable
+    descriptor API, no workspace). Keep both in sync when adding a variable.
     """
 
     def _get_template_configs_impl(
@@ -4769,7 +4768,7 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
     template (stable descriptor API) with their own Xe2-tuned pools."""
 
     # Store the output tile through a tensor descriptor when its layout allows it.
-    descriptor_store = True
+    descriptor_store = False
 
     # Size of the fixed split-K counter region, and so the largest tile count that
     # may split K. Past ~8 work-groups per Xe core the tiles already fill the GPU.
@@ -4793,7 +4792,7 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
     def _split_k_applies(
         self, kernel_inputs: MMKernelInputs, template_kwargs: dict[str, Any]
     ) -> bool:
-        """Whether a split-K config fits the counter region and gives every slice K work."""
+        """Whether a split-K config fits the counter region and K_MAIN has >= split_k tiles."""
         split_k = template_kwargs["SPLIT_K"]
         if split_k <= 1:
             return True
@@ -4803,12 +4802,14 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
         # Correctness: a tile id past the counter region would land in the partials.
         if not V.graph.sizevars.statically_known_leq(num_tiles, self.SPLIT_K_MAX_TILES):
             return False
-        k_hint = V.graph.sizevars.optimization_hint(k, fallback=0)
-        return (k_hint + bk - 1) // bk >= split_k
+        k_main = V.graph.sizevars.optimization_hint(k, fallback=0) // 2 * 2
+        return (k_main + bk - 1) // bk >= split_k
 
     def _split_k_kwargs(
         self, kernel_inputs: MMKernelInputs, template_kwargs: dict[str, Any]
     ) -> dict[str, Any]:
+        from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+
         from ...codegen.common import WorkspaceArg, WorkspaceZeroMode
 
         split_k = template_kwargs["SPLIT_K"]
@@ -4817,8 +4818,15 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
         m, n, _ = kernel_inputs.mnk_symbolic()
         bm, bn = template_kwargs["BLOCK_M"], template_kwargs["BLOCK_N"]
         num_tiles = CeilDiv(m, bm) * CeilDiv(n, bn)
+        # ZERO_PER_GRAPH merges later sites into the first site's allocation; an
+        # unbacked symbol in num_tiles would then be used before its definition.
+        tile_bound = (
+            sympy.Integer(self.SPLIT_K_MAX_TILES)
+            if free_unbacked_symbols(num_tiles)
+            else num_tiles
+        )
         # SPLIT_K_MAX_TILES int32 counters, then split_k fp32 tiles per output tile.
-        count = self.SPLIT_K_MAX_TILES + num_tiles * split_k * bm * bn
+        count = self.SPLIT_K_MAX_TILES + tile_bound * split_k * bm * bn
         # Every split-K kernel puts its counters in the same leading region and
         # re-zeroes them on exit, while the partials behind it are written before
         # they are read. So a single buffer can be shared by every split-K kernel in
@@ -4876,7 +4884,6 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
                 **template_kwargs,
                 **flags,
                 "NUM_SMS": self._num_sms(),
-                "TMA_EXPERIMENTAL_API": False,
                 # A pointer store of an addmm epilogue goes through an SLM layout conversion.
                 # A split-K reduction is the opposite: its descriptor store needs one.
                 "tma_store": store_through_descriptor
@@ -4890,6 +4897,8 @@ class XPUPersistentMMTemplateConfigHeuristic(
     XPUDescriptorMMTemplateConfigMixin, XPUConfigHeuristic
 ):
     """Persistent MM template heuristic for XPU; configs are tuned on Xe2 (BMG)."""
+
+    descriptor_store = True
 
     def __init__(self) -> None:
         super().__init__()
@@ -4920,6 +4929,9 @@ class XPUNonPersistentMMTemplateConfigHeuristic(
 ):
     """Non-persistent MM template heuristic for XPU (small M); configs are tuned on Xe2 (BMG)."""
 
+    # TODO: set descriptor_store = True once the Triton pin includes
+    # intel/intel-xpu-backend-for-triton#9015 (fixes 1-D addmm bias loads, #8829).
+
     def __init__(self) -> None:
         super().__init__()
         self.mm_configs = list(self.xpu_non_persistent_configs) + list(
@@ -4928,7 +4940,7 @@ class XPUNonPersistentMMTemplateConfigHeuristic(
         self.exhaustive_configs = self.mm_configs
 
     def _num_sms(self) -> int:
-        # Above any reachable tile count, so the grid has one work-group per tile.
+        # Above any reachable work-item count: one work-group per tile (or K-slice).
         return 2**30
 
 
