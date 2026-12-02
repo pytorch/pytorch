@@ -56,6 +56,8 @@ class GemvPolicy {
       int64_t outlen,
       int64_t K,
       int64_t align) const;
+  // gemv_t2d over a few rows of x: its 16-byte loads of B feed every row.
+  GemvConfig pick_t_rows(c10::ScalarType dt) const;
 
   // Halves vec until the matrix leading dim and storage offset are aligned.
   static GemvConfig clamp_vec(GemvConfig cfg, int64_t align);
@@ -63,5 +65,8 @@ class GemvPolicy {
  private:
   uint32_t cores_; // scales the occupancy targets with device size
 };
+
+// Rows of A up to which x @ W.t() may run on the multi-row GEMV kernels.
+constexpr int64_t kGemvRows = 8;
 
 } // namespace at::native::mps
