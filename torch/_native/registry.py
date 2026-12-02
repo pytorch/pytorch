@@ -1,5 +1,4 @@
 import logging
-import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from functools import cache
@@ -252,27 +251,6 @@ class _DispatchKeyRouter:
             if result is not NotImplemented:
                 return result
         return NotImplemented
-
-
-# Re-entrancy guard for the Dynamo shortcut in `eager_router` (see the
-# comment at its use site). Thread-local because compile sessions on one
-# thread must not mask the shortcut on another.
-_router_active = threading.local()
-
-
-def _has_cow_tensor(*args: Any, **kwargs: Any) -> bool:
-    def is_cow_tensor(arg: Any) -> bool:
-        if isinstance(arg, torch.Tensor):
-            return torch._C._is_cow_tensor(arg)  # pyrefly: ignore[missing-attribute]
-        if isinstance(arg, (list, tuple)):
-            return any(is_cow_tensor(item) for item in arg)
-        if isinstance(arg, dict):
-            return any(is_cow_tensor(item) for item in arg.values())
-        return False
-
-    return any(is_cow_tensor(arg) for arg in args) or any(
-        is_cow_tensor(arg) for arg in kwargs.values()
-    )
 
 
 # store graph structures, keyed on (lib_symbol, op_symbol, dispatch_key). The
@@ -729,10 +707,8 @@ def reenable_op_overrides(
 
     Args:
         enable_dsl_names: DSL names to re-enable
-        enable_op_symbols: Operation symbols to re-enable. Matched as bare op
-            symbols against every namespace, so ``"scatter_add"`` re-enables
-            it wherever it is registered; a qualified ``"ns::op"`` string
-            matches nothing.
+        enable_op_symbols: Exact registered symbols without namespace prefixes,
+            such as ``"add.Tensor"``.
         enable_dispatch_keys: Dispatch keys to re-enable
 
     Note:
@@ -789,10 +765,8 @@ def deregister_op_overrides(
 
     Args:
         disable_dsl_names: DSL names to disable
-        disable_op_symbols: Operation symbols to disable. Matched as bare op
-            symbols against every namespace, so ``"scatter_add"`` disables it
-            wherever it is registered; a qualified ``"ns::op"`` string matches
-            nothing.
+        disable_op_symbols: Exact registered symbols without namespace prefixes,
+            such as ``"add.Tensor"``.
         disable_dispatch_keys: Dispatch keys to disable
 
     Note:
@@ -1284,19 +1258,7 @@ def _register_overrides_from_graph(
         _orig_overload: "torch._ops.OpOverload | None" = overload,
         **kwargs: Any,
     ) -> Any:
-        r"""Redispatch to ATen while Dynamo traces; otherwise select an eager override.
-        Preserve COW inputs and bypass the shortcut on re-entrant calls."""
-        if (
-            torch.compiler.is_dynamo_compiling()
-            and _orig_overload is not None
-            and not getattr(_router_active, "on", False)
-            and not _has_cow_tensor(*args, **kwargs)
-        ):
-            _router_active.on = True
-            try:
-                return _orig_overload(*args, **kwargs)
-            finally:
-                _router_active.on = False
+        r"""Select an eager override without tracing dispatcher callbacks."""
 
         # Box Tensor-slot numbers while retaining weak result promotion.
         original_args = args

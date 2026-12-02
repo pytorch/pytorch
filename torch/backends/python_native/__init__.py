@@ -1,25 +1,30 @@
-"""
+r"""
 User-facing API for controlling DSL operation overrides.
 
 The torch.backends.python_native module provides control over DSL (Domain Specific Language)
 operation overrides defined in torch._native. This allows users to selectively enable or disable
 high-performance implementations from various DSLs like Triton and CuteDSL.
 
-The module supports both coarse-grained control (entire DSLs) and fine-grained control
-(individual operations or dispatch keys). All control operations support context managers
-for temporary state changes.
+CuTeDSL pointwise JIT overrides register at import with supported dependencies.
+Eligible SM10.x calls use them by default; floating-point results may differ from ATen.
+
+DSL, operation and dispatch-key controls affect JIT overrides only. Operation
+symbols match exact entries from ``get_dsl_operations``, including overload names.
+``disabled()`` also masks all optional native AOT kernels while active.
+Set ``TORCH_DISABLE_NATIVE_JIT=1`` or ``TORCH_DISABLE_NATIVE_AOT=1`` before import
+to disable the corresponding layer.
 
 Example usage::
 
     import torch.backends.python_native as pn
 
     # DSL-level control
-    pn.triton.enabled = False  # Disable all triton ops
-    pn.cutedsl.enabled = True  # Enable all cutedsl ops
+    pn.triton.enabled = False  # Disable Triton JIT overrides
+    pn.cutedsl.enabled = True  # Enable CuTeDSL JIT overrides
 
     # Individual operation control
-    pn.disable_operations("scaled_mm")  # Disable specific op across all DSLs
-    pn.enable_operations("scaled_mm")  # Re-enable specific op
+    pn.disable_operations("add.Tensor")  # Disable this overload across DSLs
+    pn.enable_operations("add.Tensor")  # Re-enable this overload
 
     # Context manager support
     with pn.triton.disabled():
@@ -147,13 +152,13 @@ class DSLController:
 
     @property
     def enabled(self) -> bool:
-        """Check if DSL is currently enabled."""
+        r"""Whether this DSL's JIT overrides are enabled."""
         filter_state = _get_filter_state()
         return self._dsl_name not in filter_state._dsl_names
 
     @enabled.setter
     def enabled(self, value: bool):
-        """Enable or disable the DSL."""
+        r"""Enable or disable this DSL's JIT overrides."""
         if flags_frozen():
             raise RuntimeError(
                 f"not allowed to set {self._dsl_name} DSL flags "
@@ -165,30 +170,21 @@ class DSLController:
             self.disable()
 
     def disable(self):
-        """Disable all operations for this DSL."""
+        r"""Disable this DSL's JIT overrides, except unconditional implementations."""
         dsl_module = _get_dsl_module(self._dsl_name)
         dsl_module.deregister_op_overrides()
 
     def enable(self):
-        """Re-enable all operations for this DSL."""
+        r"""Re-enable this DSL's JIT overrides."""
         reenable_op_overrides = _get_registry_functions()[1]
         reenable_op_overrides(enable_dsl_names=self._dsl_name)
 
     @contextmanager
     def disabled(self):
-        """Context manager to temporarily disable DSL.
+        r"""Temporarily disable this DSL's JIT overrides and all optional native AOT.
 
-        Also masks the native-AOT kernel stubs (kernels AOT-compiled
-        from this DSL and embedded in the aten kernels themselves) so
-        code inside the block sees stock aten behavior, e.g. for
-        reference computations in tests.
-
-        Two things stay active by design, because for them the override IS
-        the implementation and masking would change results rather than
-        performance: overrides registered with
-        `unconditional_override=True`, and ops whose AOT declaration sets
-        UNCONDITIONAL. A reference computation that must bypass those too
-        has to nest torch._native._unconditional_masked().
+        Unconditional implementations remain active. Reference tests can also
+        nest ``torch._native._unconditional_masked()`` to bypass those.
         """
         from torch import _native
 
@@ -252,63 +248,58 @@ class PythonNativeModule(PropModule):
         return get_dsl_operations(dsl_name, lib_symbol)
 
     def disable_operations(self, *op_symbols: str):
-        """Disable specific operations across all DSLs.
+        r"""Disable exact JIT override symbols across all DSLs; AOT is unchanged.
 
         Args:
-            *op_symbols (str): Names of operations to disable.
+            *op_symbols (str): Exact symbols from :func:`get_dsl_operations`.
 
         Example::
 
-            # Disable scaled matrix multiply across all DSLs
-            torch.backends.python_native.disable_operations("scaled_mm")
-
-            # Disable multiple operations
             torch.backends.python_native.disable_operations(
-                "scaled_mm", "flash_attention"
+                "add.Tensor", "add_.Tensor", "add.out"
             )
         """
         deregister_op_overrides = _get_registry_functions()[0]
         deregister_op_overrides(disable_op_symbols=list(op_symbols))
 
     def enable_operations(self, *op_symbols: str):
-        """Re-enable specific operations across all DSLs.
+        r"""Re-enable exact JIT override symbols across all DSLs; AOT is unchanged.
 
         Args:
-            *op_symbols (str): Names of operations to re-enable.
+            *op_symbols (str): Exact symbols from :func:`get_dsl_operations`.
 
         Example::
 
-            # Re-enable previously disabled operations
             torch.backends.python_native.enable_operations(
-                "scaled_mm", "flash_attention"
+                "add.Tensor", "add_.Tensor", "add.out"
             )
         """
         reenable_op_overrides = _get_registry_functions()[1]
         reenable_op_overrides(enable_op_symbols=list(op_symbols))
 
     def disable_dispatch_keys(self, *dispatch_keys: str):
-        """Disable operations at specific dispatch keys.
+        r"""Disable JIT overrides at specific dispatch keys; AOT is unchanged.
 
         Args:
             *dispatch_keys (str): Dispatch keys to disable (e.g., 'CUDA', 'CPU').
 
         Example::
 
-            # Disable all native operations on CUDA
+            # Disable CUDA JIT overrides
             torch.backends.python_native.disable_dispatch_keys("CUDA")
         """
         deregister_op_overrides = _get_registry_functions()[0]
         deregister_op_overrides(disable_dispatch_keys=list(dispatch_keys))
 
     def enable_dispatch_keys(self, *dispatch_keys: str):
-        """Re-enable operations at specific dispatch keys.
+        r"""Re-enable JIT overrides at specific dispatch keys; AOT is unchanged.
 
         Args:
             *dispatch_keys (str): Dispatch keys to re-enable (e.g., 'CUDA', 'CPU').
 
         Example::
 
-            # Re-enable native operations on CUDA
+            # Re-enable CUDA JIT overrides
             torch.backends.python_native.enable_dispatch_keys("CUDA")
         """
         reenable_op_overrides = _get_registry_functions()[1]
@@ -316,17 +307,17 @@ class PythonNativeModule(PropModule):
 
     @contextmanager
     def operations_disabled(self, *op_symbols: str):
-        """Context manager to temporarily disable operations.
+        r"""Temporarily disable exact JIT override symbols; AOT is unchanged.
 
         Args:
-            *op_symbols (str): Names of operations to temporarily disable.
+            *op_symbols (str): Exact symbols from :func:`get_dsl_operations`.
 
         Example::
 
-            with torch.backends.python_native.operations_disabled("scaled_mm"):
-                # scaled_mm is disabled across all DSLs
+            with torch.backends.python_native.operations_disabled("add.Tensor"):
+                # This overload's JIT overrides are disabled
                 result = model(input)
-            # scaled_mm is automatically re-enabled here
+            # The previous filter state is restored here
         """
         filter_state = _get_filter_state()
         previously_disabled_ops = {
