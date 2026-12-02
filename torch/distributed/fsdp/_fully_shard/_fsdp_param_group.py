@@ -129,8 +129,7 @@ class FSDPCommContext:
         # FSDPState._init_shared_state. It lives here, not per group, because
         # reduce_scatter_states is a single shared list governed by one cap.
         self.reduce_scatter_max_input_buffers: int = 1
-        self.post_forward_order = []
-        self._forward_start_indices = set()
+        self.clear_post_forward_order()
 
     def mark_forward_start(self) -> None:
         """Record the start index of a root forward in ``post_forward_order``."""

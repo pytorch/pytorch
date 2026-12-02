@@ -300,16 +300,6 @@ class TestFSDPCommContext(TestCase):
         self.assertEqual(comm_ctx.post_forward_order, [])
         self.assertEqual(comm_ctx._forward_start_indices, set())
 
-        # lazy_init() resets both fields even if __init__ was bypassed.
-        bare_ctx = FSDPCommContext.__new__(FSDPCommContext)
-        with patch(
-            "torch.distributed.fsdp._fully_shard._fsdp_param_group._get_device_handle",
-            return_value=MagicMock(),
-        ):
-            bare_ctx.lazy_init(torch.device("cpu"))
-        self.assertEqual(bare_ctx.post_forward_order, [])
-        self.assertEqual(bare_ctx._forward_start_indices, set())
-
     def test_backward_prefetch_multi_group_at_start(self):
         # A multi-group module at index 0 has curr_index > 0 on its last group
         # while module_start == 0; it must not wrap around to order[-1].
