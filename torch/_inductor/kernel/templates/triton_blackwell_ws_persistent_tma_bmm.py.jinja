@@ -4,7 +4,11 @@
     {%- else %}
     BATCH = {{size("A", 0)}}
     {%- endif %}
+    {%- if LOGICAL_M is defined %}
     M = LOGICAL_M
+    {%- else %}
+    M = {{size("A", 1)}}
+    {%- endif %}
     N = LOGICAL_N
     K = DESCRIPTOR_K
     if M == 0 or N == 0:
