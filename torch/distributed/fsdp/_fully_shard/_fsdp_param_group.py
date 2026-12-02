@@ -82,12 +82,13 @@ class FSDPCommContext:
 
     all_gather_state: AllGatherState | None = None
     active_gradient_reduction: _GradientReductionState | None = None
-    _initialized: bool = False
+    device_handle: Any = None
+    all_gather_copy_in_stream: Any = None
 
     def lazy_init(self, device: torch.device):
-        if self._initialized:
+        if self.all_gather_copy_in_stream is not None:
             return
-        self.device_handle = _get_device_handle(device.type)
+        device_handle = _get_device_handle(device.type)
         # Setting the all-gather/reduce-scatter streams to be higher priority
         # can help avoid some issues where their copies in/out are delayed and
         # block computation (this is different from high-pri NCCL streams)
@@ -95,15 +96,13 @@ class FSDPCommContext:
         # All-gather state and copy-in stream allow overlapping the next
         # copy-in with the current all-gather in forward; copy-in overlaps with
         # reduce-scatter in backward without the separate copy-in stream
-        self.all_gather_copy_in_stream = self.device_handle.Stream(
-            priority=high_priority
-        )
+        all_gather_copy_in_stream = device_handle.Stream(priority=high_priority)
         # All-gather stream allows overlapping next all-gather with current
         # forward compute
-        self.all_gather_stream = self.device_handle.Stream(priority=high_priority)
+        self.all_gather_stream = device_handle.Stream(priority=high_priority)
         # Reduce-scatter stream gives separate execution "thread" for post-
         # backward logic like pre/post-gradient division and reduce-scatter
-        self.reduce_scatter_stream = self.device_handle.Stream(priority=high_priority)
+        self.reduce_scatter_stream = device_handle.Stream(priority=high_priority)
         # The most recent post-reduce event across all param groups, recorded
         # on reduce_scatter_stream (FSDP) or all_reduce_stream (HSDP). Since
         # later events subsume earlier ones on the same stream, a single wait
@@ -113,7 +112,7 @@ class FSDPCommContext:
         # Run the HSDP all-reduces concurrently with all-gather/reduce-scatter
         # since collectives use different network resources and can overlap
         # in the typical intra-node sharding / inter-node replication case
-        self.all_reduce_stream = self.device_handle.Stream()
+        self.all_reduce_stream = device_handle.Stream()
         # All-gather/reduce-scatter states keep references to collective
         # tensors produced in one stream and used in another and accompanying
         # CUDA events for synchronization
@@ -130,7 +129,8 @@ class FSDPCommContext:
         # completed prior-forward targets under gradient accumulation.
         self._post_forward_ids: list[int] = []
         self._forward_id: int = 0
-        self._initialized = True
+        self.device_handle = device_handle
+        self.all_gather_copy_in_stream = all_gather_copy_in_stream
 
     def next_forward_id(self) -> int:
         self._forward_id += 1
@@ -178,7 +178,7 @@ class FSDPCommContext:
         if event is None:
             return
         # Calling ``unshard`` before lazy init means streams are not initialized.
-        if not hasattr(self, "all_gather_copy_in_stream"):
+        if self.all_gather_copy_in_stream is None:
             return
         self.all_gather_copy_in_stream.wait_event(event)
         self.all_gather_stream.wait_event(event)
@@ -205,7 +205,7 @@ class FSDPCommContext:
         """
         if (all_gather_state := self.all_gather_state) is None:
             return
-        if all_gather_state.event is not None and hasattr(self, "device_handle"):
+        if all_gather_state.event is not None and self.device_handle is not None:
             self.device_handle.current_stream().wait_event(all_gather_state.event)
         self.all_gather_state = None
 
@@ -417,7 +417,7 @@ class FSDPParamGroup:
         # Users may change or register parameters after construction time.
         # For example, DoRA (https://arxiv.org/abs/2402.09353) initializes linear magnitudes based on
         # other parameters (e.g. loaded from the state dict).
-        if not hasattr(self.comm_ctx, "device_handle"):
+        if self.comm_ctx.device_handle is None:
             self.comm_ctx.device_handle = _get_device_handle(self.device.type)
         if self.is_sharded and not self._reset_sharded_params:
             for fsdp_param in self.fsdp_params:

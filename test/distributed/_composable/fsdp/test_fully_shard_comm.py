@@ -189,6 +189,9 @@ class TestFSDPCommContext(TestCase):
             "torch.distributed.fsdp._fully_shard._fsdp_param_group._get_device_handle",
             return_value=device_handle,
         ):
+            # Calling unshard() before root lazy_init sets device_handle early;
+            # lazy_init() must still initialize streams on its first call.
+            comm_ctx.device_handle = device_handle
             comm_ctx.lazy_init(torch.device("cpu"))
             stream_calls_after_first = device_handle.Stream.call_count
             streams = (
