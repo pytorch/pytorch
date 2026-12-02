@@ -2545,6 +2545,18 @@ class TestDistributionsDevice(DistributionsTestCase):
         log_prob = dist.log_prob(torch.ones(3, 1))
         self.assertEqual(log_prob.shape, (2, 3, 4))
 
+    def test_half_icdf_tail_precision(self):
+        one = torch.tensor(1.0, dtype=torch.float32)
+        below_one = torch.nextafter(one, torch.zeros_like(one))
+        prob = torch.stack([one.new_tensor(1e-8), one.new_tensor(0.3), below_one])
+        # References computed in float64 from the stored float32 probabilities
+        halfnormal = 2 * math.sqrt(2) * torch.erfinv(prob.double())
+        halfcauchy = 2 * torch.tan(math.pi / 2 * prob.double())
+        tol = dict(rtol=1e-6, atol=0)
+        self.assertEqual(HalfNormal(2.0).icdf(prob), halfnormal.float(), **tol)
+        self.assertEqual(HalfCauchy(2.0).icdf(prob), halfcauchy.float(), **tol)
+        self.assertEqual(HalfCauchy(1.0).icdf(one), inf)
+
     @unittest.skipIf(not TEST_NUMPY, "NumPy not found")
     def test_halfnormal_logprob(self):
         std = torch.randn(5, 1).abs().requires_grad_()
