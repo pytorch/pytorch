@@ -22,13 +22,7 @@ from torch.distributed.fsdp._common_utils import collect_grad_tensors
 from torch.distributed.utils import _apply_to_tensors, _to_kwargs
 
 from ._fsdp_api import MixedPrecisionPolicy
-from ._fsdp_common import (
-    _cast_fp_tensor,
-    _dynamo_disable,
-    DDPMeshInfo,
-    is_bw,
-    TrainingState,
-)
+from ._fsdp_common import _cast_fp_tensor, _dynamo_disable, DDPMeshInfo, TrainingState
 from ._fsdp_param_group import _GradientReductionState, FSDPCommContext, FSDPParamGroup
 
 
@@ -365,8 +359,6 @@ class FSDPState(_State):
                 return self._cast_output_dtype(output)
             for fsdp_param_group in self._fsdp_param_groups:
                 output = fsdp_param_group.post_forward(module, input, output)
-            if not is_bw():
-                self._comm_ctx.record_post_forward(self._fsdp_param_groups)
             output = self._register_pre_backward_hook(output)
             self._training_state = TrainingState.IDLE
             if self._state_ctx.iter_forward_root is self:
@@ -405,8 +397,6 @@ class FSDPState(_State):
             logger.debug("FSDP::force_complete_post_forward")
             for fsdp_param_group in state._fsdp_param_groups:
                 output = fsdp_param_group.post_forward(None, None, output)
-            if not is_bw():
-                state._comm_ctx.record_post_forward(state._fsdp_param_groups)
             output = state._register_pre_backward_hook(output)
             state._training_state = TrainingState.IDLE
             output = state._cast_output_dtype(output)
@@ -563,7 +553,7 @@ class FSDPState(_State):
             for fsdp_param_group in state._fsdp_param_groups:
                 fsdp_param_group.finalize_backward()
         self._comm_ctx.release_all_gather_state_on_current_stream()
-        self._comm_ctx.clear_post_forward_order()
+        self._comm_ctx.post_forward_order.clear()
         # Wait on and release any retained reduce-scatter input buffers:
         # the last module's (which no later module's rs_wait clears) and,
         # when set_reduce_scatter_max_input_buffers retains more than
@@ -664,7 +654,7 @@ class FSDPState(_State):
         for event in self._comm_ctx._last_post_reduce_events.values():
             current_stream.wait_event(event)
         self._comm_ctx._last_post_reduce_events.clear()
-        self._comm_ctx.clear_post_forward_order()
+        self._comm_ctx.post_forward_order.clear()
         for state in self._state_ctx.all_states:
             state._modules_to_run_forward.clear()
             state._training_state = TrainingState.IDLE
