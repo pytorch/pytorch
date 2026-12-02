@@ -4,7 +4,8 @@ from tempfile import TemporaryDirectory
 
 import torch
 from torch._dynamo.testing import CompileCounterWithBackend
-from torch._inductor import config
+from torch._inductor import config, metrics
+from torch._inductor.utils import run_and_get_code
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -15,11 +16,7 @@ from torch.testing._internal.common_utils import (
     run_tests,
     TestCase,
 )
-from torch.testing._internal.inductor_strict_numerics import (
-    assert_strict_equal,
-    fallback_ops,
-    native_fallbacks,
-)
+from torch.testing._internal.inductor_strict_numerics import assert_strict_equal
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_leaves
 
@@ -102,7 +99,8 @@ class TestCudaNativeMv(TestCase):
         exported = torch.export.export(
             Model(), inputs(16, 257), dynamic_shapes=({0: m, 1: k}, {0: k})
         )
-        with TemporaryDirectory() as directory, native_fallbacks() as kernels:
+        metrics.reset()
+        with TemporaryDirectory() as directory:
             package = torch._inductor.aoti_compile_and_package(
                 exported,
                 package_path=str(Path(directory) / "gemv.pt2"),
@@ -121,7 +119,7 @@ class TestCudaNativeMv(TestCase):
                 with NoNativeCopy():
                     actual = loaded(x, vector)
                 assert_materialized_equal(actual, expected)
-        self.assertNotIn("aten.mv.default", fallback_ops(kernels))
+        self.assertEqual(metrics.generated_fallback_kernel_count, 0)
 
     @dtypes(
         torch.float16,
@@ -223,21 +221,23 @@ class TestCudaNativeMv(TestCase):
             return torch.mv(x[:, mask], vector[mask])
 
         counter = CompileCounterWithBackend("inductor")
-        with (
-            config.patch(
-                numerics="strict", fx_graph_cache=False, cpp_wrapper=cpp_wrapper
-            ),
-            native_fallbacks() as kernels,
-        ):
-            compiled = torch.compile(fn, backend=counter, fullgraph=True)
-            size = 64 if axis == "rows" else columns
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        size = 64 if axis == "rows" else columns
+
+        def run():
             for count in (size // 2, 1, 0, size):
                 mask = torch.arange(size, device=device) < count
                 expected = fn(x, mask, vector)
                 actual = compiled(x, mask, vector)
                 assert_materialized_equal(actual, expected)
+
+        with config.patch(
+            numerics="strict", fx_graph_cache=False, cpp_wrapper=cpp_wrapper
+        ):
+            _, code = run_and_get_code(run)
         self.assertEqual(counter.frame_count, 1)
-        self.assertNotIn("aten.mv.default", fallback_ops(kernels))
+        # The boolean index falls back, but mv runs the native GEMV launcher.
+        self.assertIn("cuda_native_mv", "\n".join(code))
 
     @dtypes(
         torch.float16,
