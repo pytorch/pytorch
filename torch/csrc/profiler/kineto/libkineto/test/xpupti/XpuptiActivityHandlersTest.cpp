@@ -29,16 +29,16 @@ static_assert(
     offsetof(pti_view_record_api, _view_kind) == 0,
     "base record must be first member");
 static_assert(
-    offsetof(pti_view_record_kernel, _view_kind) == 0,
+    offsetof(KN::pti_view_record_kernel_t, _view_kind) == 0,
     "base record must be first member");
 static_assert(
-    offsetof(pti_view_record_memory_copy, _view_kind) == 0,
+    offsetof(KN::pti_view_record_memcpy_t, _view_kind) == 0,
     "base record must be first member");
 static_assert(
-    offsetof(pti_view_record_memory_fill, _view_kind) == 0,
+    offsetof(KN::pti_view_record_memfill_t, _view_kind) == 0,
     "base record must be first member");
 static_assert(
-    offsetof(pti_view_record_memory_copy_p2p, _view_kind) == 0,
+    offsetof(KN::pti_view_record_memcpy_p2p_t, _view_kind) == 0,
     "base record must be first member");
 static_assert(
     offsetof(pti_view_record_overhead, _view_kind) == 0,
@@ -511,7 +511,7 @@ TEST_F(
   driver_record._api_id = 84;
   driver_record._api_group = static_cast<pti_api_group_id>(1);
 
-  pti_view_record_kernel kernel_record{};
+  KN::pti_view_record_kernel_t kernel_record{};
   kernel_record._view_kind._view_kind = PTI_VIEW_DEVICE_GPU_KERNEL;
   kernel_record._name = "gemm_kernel";
   kernel_record._start_timestamp = 200;
@@ -569,7 +569,7 @@ TEST_F(
   driver_record._api_id = 84;
   driver_record._api_group = static_cast<pti_api_group_id>(1);
 
-  pti_view_record_kernel kernel_record{};
+  KN::pti_view_record_kernel_t kernel_record{};
   kernel_record._view_kind._view_kind = PTI_VIEW_DEVICE_GPU_KERNEL;
   kernel_record._name = "gemm_kernel";
   kernel_record._start_timestamp = 200;
@@ -605,7 +605,7 @@ TEST_F(XpuptiActivityHandlersTest, MemcpyAndMemsetRecordsAreFlowDestinations) {
   constexpr uint32_t kMemcpyCorrelationId = 51;
   constexpr uint32_t kMemsetCorrelationId = 52;
 
-  pti_view_record_memory_copy memcpy_record{};
+  KN::pti_view_record_memcpy_t memcpy_record{};
   memcpy_record._view_kind._view_kind = PTI_VIEW_DEVICE_GPU_MEM_COPY;
   memcpy_record._name = "zeCommandListAppendMemoryCopy";
   memcpy_record._start_timestamp = 200;
@@ -618,7 +618,7 @@ TEST_F(XpuptiActivityHandlersTest, MemcpyAndMemsetRecordsAreFlowDestinations) {
   memcpy_record._mem_src = PTI_VIEW_MEMORY_TYPE_HOST;
   memcpy_record._mem_dst = PTI_VIEW_MEMORY_TYPE_DEVICE;
 
-  pti_view_record_memory_fill memset_record{};
+  KN::pti_view_record_memfill_t memset_record{};
   memset_record._view_kind._view_kind = PTI_VIEW_DEVICE_GPU_MEM_FILL;
   memset_record._name = "zeCommandListAppendMemoryFill";
   memset_record._start_timestamp = 300;
