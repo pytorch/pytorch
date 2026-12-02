@@ -192,62 +192,31 @@ class TestNativeDecompTable(TestCase):
     # Dict-level tests: fast, no export / FakeTensor required.
     # ------------------------------------------------------------------
 
-    def test_table_default_includes_core_aten_and_overrides(self):
-        """Default table = core aten decomps + registered overrides."""
-        self._register("add.Tensor", _always_true, _make_fill_impl(1))
-
-        table = native_decomp_table()
-        self.assertIn(torch.ops.aten.add.Tensor, table)
-        # Also contains a lot of default aten decomps (exact count varies by
-        # PyTorch version, but it's in the hundreds).
-        self.assertGreater(len(table), 100)
-
     def test_table_override_wins_on_conflict(self):
-        r"""Registered implementations take precedence over existing decompositions."""
         op = torch.ops.aten.silu.default
+        control = torch.ops.aten.hardswish.default
         x = torch.ones(3)
         default = torch.export.default_decompositions()[op](x)
         self._register("silu", _always_true, _make_fill_impl(99))
-        actual = native_decomp_table()[op](x)
-        self.assertEqual(actual, torch.full_like(x, 99))
-        self.assertNotEqual(actual, default)
-
-    def test_table_overrides_only(self):
-        """overrides_only=True returns just the registered overrides."""
-        self._register("add.Tensor", _always_true, _make_fill_impl(1))
-        self._register("mul.Tensor", _always_true, _make_fill_impl(2))
-
-        table = native_decomp_table(overrides_only=True)
-        self.assertEqual(len(table), 2)
-        self.assertIn(torch.ops.aten.add.Tensor, table)
-        self.assertIn(torch.ops.aten.mul.Tensor, table)
-
-    def test_deregister_removes_decomp_entry(self):
-        """Deregistering an override drops it from the decomp table."""
-        self._register("add.Tensor", _always_true, _make_fill_impl(1))
-        self.assertIn(
-            torch.ops.aten.add.Tensor, native_decomp_table(overrides_only=True)
-        )
-
-        self.registry.deregister_op_overrides(disable_dsl_names=self.dsl_name)
-
-        self.assertNotIn(
-            torch.ops.aten.add.Tensor, native_decomp_table(overrides_only=True)
-        )
+        self._register("cos", _always_true, _make_fill_impl(2))
+        table = native_decomp_table()
+        self.assertEqual(table[op](x), torch.full_like(x, 99))
+        self.assertNotEqual(table[op](x), default)
+        self.assertEqual(table[control](x), torch.nn.functional.hardswish(x))
+        only = native_decomp_table(overrides_only=True)
+        self.assertEqual(set(only), {op, torch.ops.aten.cos.default})
+        self.assertEqual(only[torch.ops.aten.cos.default](x), torch.full_like(x, 2))
 
     def test_reenable_restores_decomp_entry(self):
-        """Reenabling a deregistered override puts it back in the table."""
-        self._register("add.Tensor", _always_true, _make_fill_impl(1))
+        op, x = torch.ops.aten.cos.default, torch.ones(3)
+        native = op(x)
+        self._register("cos", _always_true, _make_fill_impl(1))
+        self.assertEqual(native_decomp_table(overrides_only=True)[op](x), x)
         self.registry.deregister_op_overrides(disable_dsl_names=self.dsl_name)
-        self.assertNotIn(
-            torch.ops.aten.add.Tensor, native_decomp_table(overrides_only=True)
-        )
-
+        self.assertNotIn(op, native_decomp_table(overrides_only=True))
+        self.assertEqual(op(x), native)
         self.registry.reenable_op_overrides(enable_dsl_names=self.dsl_name)
-
-        self.assertIn(
-            torch.ops.aten.add.Tensor, native_decomp_table(overrides_only=True)
-        )
+        self.assertEqual(native_decomp_table(overrides_only=True)[op](x), x)
 
     # ------------------------------------------------------------------
     # End-to-end tests that exercise compile_router's tracing behavior.
