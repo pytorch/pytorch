@@ -1526,17 +1526,6 @@ class GraphLowering(torch.fx.Interpreter):
             self.is_backward
             and self.bw_donated_idxs
             and self.placeholder_idx in self.bw_donated_idxs
-            # Selected native mutation values alias their original destination,
-            # although AOT's traced FakeTensor storage still looks fresh.
-            and not (
-                config.strict_pointwise
-                and isinstance(
-                    mutation := self.current_node.meta.get("original_aten_mutation"),
-                    tuple,
-                )
-                and len(mutation) == 3
-                and mutation[2]
-            )
         ):
             tensor = TensorBox.create(
                 DonatedBuffer(
