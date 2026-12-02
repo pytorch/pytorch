@@ -676,6 +676,8 @@ test_python_smoke_b200() {
   # Targeted Blackwell smoke tests including FlashAttention CuTe coverage
   install_flash_attn_cute
   install_cutlass_operators
+  # With CuTeDSL installed, every suite below also runs its eager sum, mean, amax,
+  # amin and prod through the reduction overrides.
   (
     setup_cuda_smoke_compat
     time env LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH" python test/run_test.py --include test_cuda -k "greencontext or LocalizedAllocator" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
@@ -734,7 +736,7 @@ test_python_smoke_b200() {
   time python test/run_test.py --include test_nn -k linear_cross_entropy $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
   # Unregistered overrides, or kernels that fail to import (the overrides then decline),
   # would make the two steps below compare ATen with itself. Importing the kernels
-  # first shows the import error; _runtime_ok covers any it checks beyond these.
+  # shows the import error; asserting _runtime_ok keeps this guard in step with it.
   (cd test && python -c "import torch; from torch._native.ops.reductions import kernel_coltile, kernel_general, kernel_xcta; from torch._native.ops.reductions import overrides; assert overrides._runtime_ok(), 'the reduction overrides decline'; assert 'sum.dim_IntList' in torch.backends.python_native.get_dsl_operations('cutedsl'), 'CuTeDSL reduction overrides are not registered'")
   # The CuTeDSL runtime is installed here, so the selected test_reductions checks run
   # with the sum, mean, amax, amin and prod overrides active where their conditions
