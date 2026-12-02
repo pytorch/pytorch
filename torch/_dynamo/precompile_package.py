@@ -785,9 +785,10 @@ def _compiled_as(fn: types.FunctionType, qualname: str) -> bool:
 
 def _class_statement_files(cls: type, name: str) -> list[str]:
     """
-    The files that compiled ``cls``'s own methods the way a class statement
-    named ``name`` does, for ``_defined_where_read`` to compare with the file
-    that read ``name``.
+    The files of ``cls``'s own methods whose ``__qualname__`` and
+    ``co_qualname`` are both ``name.<key>``, i.e. methods a class statement
+    named ``name`` compiled, for ``_defined_where_read`` to compare with the
+    file that read ``name``.
 
     A class has no code object, and its ``__module__`` is no better: namedtuple
     and ``type()`` stamp it from the calling frame (make_dataclass does from
@@ -824,9 +825,6 @@ def _class_statement_files(cls: type, name: str) -> list[str]:
     both annotate keys are skipped outright as well, against a version that
     stores it under its own name.
     """
-    # 3.14 stores the PEP 649 annotate function under __annotate_func__
-    # with qualname Cls.__annotate__, which the key rule refuses; the skip
-    # covers a version that stores it under its own name.
     skip = ("__annotate__", "__annotate_func__")
     files: list[str] = []
     for key, attr in vars(cls).items():
