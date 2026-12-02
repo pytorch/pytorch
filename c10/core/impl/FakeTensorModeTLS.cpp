@@ -1,5 +1,6 @@
 #include <c10/core/impl/FakeTensorModeTLS.h>
 #include <c10/core/impl/LocalDispatchKeySet.h>
+#include <c10/core/impl/TorchDispatchModeTLS.h>
 
 #include <utility>
 
@@ -66,6 +67,12 @@ void FakeTensorModeTLS::reset_state() {
   // reference to a mode can release its converter, running Python
   auto state = std::move(fakeTensorModeState.state);
   tls_set_dispatch_key_included(DispatchKey::Fake, false);
+}
+
+bool FakeTensorModeTLS::mode_active() {
+  return TorchDispatchModeTLS::get_mode(TorchDispatchModeKey::FAKE)
+             .has_value() ||
+      get_state() != nullptr;
 }
 
 static thread_local bool inKernelInvocation = false;

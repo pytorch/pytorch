@@ -21,6 +21,18 @@ static Stream stream(DeviceIndex index, StreamId sid) {
   return Stream(Stream::UNSAFE, dev(index), sid);
 }
 
+// A fake tensor on a device type that FakeTensorMode does not pin keeps
+// device index -1. Indexing current_streams (8 slots) with it is out of
+// bounds, so -1 must resolve to device 0's slot, for reads and writes.
+TEST(FakeGuardImpl, UnpinnedDeviceIndex) {
+  TestGuardImpl impl;
+  TestGuardImpl::setDeviceIndex(0);
+  TestGuardImpl::resetStreams();
+  ASSERT_EQ(impl.getStream(dev(-1)), stream(-1, 0));
+  ASSERT_EQ(impl.exchangeStream(stream(-1, 2)), stream(-1, 0));
+  ASSERT_EQ(TestGuardImpl::getCurrentStreamIdFor(0), 2);
+}
+
 // -- InlineStreamGuard -------------------------------------------------------
 
 using TestGuard = InlineStreamGuard<TestGuardImpl>;

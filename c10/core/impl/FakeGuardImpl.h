@@ -69,10 +69,10 @@ struct FakeGuardImpl final : public DeviceGuardImplInterface {
     state().current_device = d.index();
   }
   Stream getStream(Device d) const noexcept override {
-    return Stream(Stream::UNSAFE, d, state().current_streams[d.index()]);
+    return Stream(Stream::UNSAFE, d, streamFor(d.index()));
   }
   Stream exchangeStream(Stream s) const noexcept override {
-    auto& stream_id = state().current_streams[s.device_index()];
+    auto& stream_id = streamFor(s.device_index());
     auto old_id = stream_id;
     stream_id = s.id();
     return Stream(Stream::UNSAFE, s.device(), old_id);
@@ -113,6 +113,15 @@ struct FakeGuardImpl final : public DeviceGuardImplInterface {
  private:
   static detail::FakeGuardState& state() {
     return detail::getFakeGuardState(T);
+  }
+
+  // current_streams has kFakeGuardImplMaxDevices slots and its accessors are
+  // noexcept, so they must not index it with an unpinned device index: a fake
+  // tensor on a device type that FakeTensorMode does not pin keeps index -1.
+  // Treat -1 as device 0, the fake current device, like getCurrentCUDAStream.
+  static StreamId& streamFor(DeviceIndex index) {
+    AT_ASSERT(index < kFakeGuardImplMaxDevices);
+    return state().current_streams[index < 0 ? 0 : index];
   }
 };
 

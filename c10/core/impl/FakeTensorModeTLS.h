@@ -19,6 +19,12 @@ class C10_API FakeTensorModeTLS {
   static std::shared_ptr<FakeTensorMode> get_state();
   static void reset_state();
 
+  // True if a fake tensor mode, Python or C++, is installed on this thread.
+  // Note that the Python mode unsets its own dispatch-mode slot for the
+  // duration of __torch_dispatch__, so this is false underneath a meta kernel;
+  // see in_kernel_invocation() below for that inner region.
+  static bool mode_active();
+
   // Note [C++ in_kernel_invocation]
   // A Python FakeTensor reports its fake device, except inside
   // FakeTensorMode's in_kernel_invocation_manager, where a meta kernel is

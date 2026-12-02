@@ -161,6 +161,12 @@ static PyObject* THPStorage_pynew(
             "(): Storage device not recognized: ",
             device.type());
     }
+    TORCH_CHECK(
+        allocator,
+        THPStorageStr,
+        "(): no allocator registered for ",
+        device.type(),
+        ", so this device type cannot hold storage in this build");
 
     device_guard.reset_device(device);
   } else {

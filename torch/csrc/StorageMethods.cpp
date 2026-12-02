@@ -366,10 +366,7 @@ static PyObject* THPStorage_fromBuffer(
   }
 
   uint8_t* src = static_cast<uint8_t*>(buffer.buf);
-  auto fake_mode_active =
-      c10::impl::TorchDispatchModeTLS::get_mode(
-          c10::impl::TorchDispatchModeKey::FAKE) != std::nullopt ||
-      c10::impl::FakeTensorModeTLS::get_state() != nullptr;
+  auto fake_mode_active = c10::impl::FakeTensorModeTLS::mode_active();
   auto storage = c10::make_intrusive<at::StorageImpl>(
       c10::StorageImpl::use_byte_size_t(),
       size_bytes,

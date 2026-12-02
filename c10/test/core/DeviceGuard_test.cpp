@@ -3,6 +3,7 @@
 #include <c10/core/DeviceGuard.h>
 #include <c10/core/impl/DeviceGuardImplInterface.h>
 #include <c10/core/impl/FakeGuardImpl.h>
+#include <c10/core/impl/FakeTensorModeTLS.h>
 
 #include <thread>
 #include <vector>
@@ -114,4 +115,52 @@ TEST(EnsureDeviceGuardSet, NoUseAfterFreeWhenThreadsExit) {
   ASSERT_EQ(p->deviceCount(), kFakeGuardImplMaxDevices);
 
   device_guard_impl_registry[cuda_idx].store(saved);
+}
+
+// -- getDeviceGuardImpl ------------------------------------------------
+
+namespace {
+
+// Empties a registry slot for the lifetime of the object, so the device type
+// looks like a backend that is not linked into this build.  This keeps the
+// test below independent of which backends this build, or an extension loaded
+// into it, registered.
+struct UnregisteredGuardImpl {
+  explicit UnregisteredGuardImpl(DeviceType type)
+      : idx_(static_cast<size_t>(type)),
+        saved_(device_guard_impl_registry[idx_].exchange(nullptr)) {}
+  ~UnregisteredGuardImpl() {
+    device_guard_impl_registry[idx_].store(saved_);
+  }
+
+ private:
+  size_t idx_;
+  const DeviceGuardImplInterface* saved_;
+};
+
+} // namespace
+
+// A device type whose backend is not linked into this build has an empty
+// registry slot.  It gets a fake guard while a fake tensor mode is active on
+// the thread, and the "not linked with support" error at any other time.
+TEST(GetDeviceGuardImpl, FakeGuardOnlyUnderFakeMode) {
+  constexpr auto type = DeviceType::XPU;
+  UnregisteredGuardImpl unregistered(type);
+  // PrivateUse1 too: an extension may have registered a guard for it.
+  UnregisteredGuardImpl unregistered_private_use1(DeviceType::PrivateUse1);
+
+  ASSERT_FALSE(hasDeviceGuardImpl(type));
+  ASSERT_THROW(getDeviceGuardImpl(type), c10::Error);
+  {
+    InKernelInvocationGuard fake_mode;
+    const auto* p = getDeviceGuardImpl(type);
+    ASSERT_NE(p, nullptr);
+    ASSERT_EQ(p->type(), type);
+    // Not stored in the registry, so hasDeviceGuardImpl() stays false.
+    ASSERT_FALSE(hasDeviceGuardImpl(type));
+    // A PrivateUse1 guard can be registered later at runtime, so an empty slot
+    // there does not mean "fake device".
+    ASSERT_THROW(getDeviceGuardImpl(DeviceType::PrivateUse1), c10::Error);
+  }
+  ASSERT_THROW(getDeviceGuardImpl(type), c10::Error);
 }

@@ -258,6 +258,17 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
                     self=inputs, tensor1=inputs, tensor2=inputs, scalars=scalars
                 )
 
+    def test_storage_on_backend_not_linked_in(self):
+        # Under fake mode the device guard no longer raises for a backend that
+        # is not linked in, so the null allocator must be caught explicitly
+        # rather than segfaulting.  PrivateUse1 has no allocator until an
+        # extension registers one, and this file loads none.
+        with FakeTensorMode():
+            with self.assertRaisesRegex(
+                RuntimeError, "no allocator registered for privateuseone"
+            ):
+                torch.UntypedStorage(4, device="privateuseone")
+
     @skipIfTorchDynamo("Dynamo wraps a MagicMock(spec=Tensor) local as a tensor")
     def test_fake_check_on_tensor_lookalike(self):
         # These pass isinstance(obj, Tensor) through __class__ but are not Tensors

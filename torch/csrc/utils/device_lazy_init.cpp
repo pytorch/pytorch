@@ -1,5 +1,4 @@
 #include <c10/core/impl/FakeTensorModeTLS.h>
-#include <c10/core/impl/TorchDispatchModeTLS.h>
 #include <c10/util/CallOnce.h>
 #include <torch/csrc/utils/device_lazy_init.h>
 
@@ -33,9 +32,7 @@ void device_lazy_init(at::DeviceType device_type) {
     return;
   }
 
-  auto maybe_mode = c10::impl::TorchDispatchModeTLS::get_mode(
-      c10::impl::TorchDispatchModeKey::FAKE);
-  if (maybe_mode || c10::impl::FakeTensorModeTLS::get_state()) {
+  if (c10::impl::FakeTensorModeTLS::mode_active()) {
     return;
   }
 
