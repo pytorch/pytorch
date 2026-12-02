@@ -1112,8 +1112,9 @@ class FSDPParamGroup:
             return
         curr_index = self._post_forward_indices.pop()
         # FSDPState._pre_backward invokes pre_backward() for groups 0..N-1 in
-        # forward order; trigger prefetch once at index 1 for multi-group modules.
-        if self._num_param_groups > 1 and self._param_group_index != 1:
+        # forward order; trigger prefetch once on the last group so every group
+        # of this module has unsharded before queuing predecessor all-gathers.
+        if self._param_group_index != self._num_param_groups - 1:
             return
         module_start = curr_index - self._param_group_index
         if module_start <= 0:

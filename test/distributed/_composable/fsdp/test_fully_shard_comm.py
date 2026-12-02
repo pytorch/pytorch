@@ -250,14 +250,13 @@ class TestFSDPCommContext(TestCase):
             self.assertEqual(b1._post_forward_indices, [])
             prefetched.clear()
 
-            # 3-group A triggers once at index 1 and prefetches single-group S1.
+            # 3-group A triggers once on its last group (index 2) and prefetches S1.
             a0._backward_prefetch()
-            self.assertEqual(prefetched, [])
             a1._backward_prefetch()
+            self.assertEqual(prefetched, [])
+            a2._backward_prefetch()
             self.assertEqual(prefetched, [(s1, "backward")])
             prefetched.clear()
-            a2._backward_prefetch()
-            self.assertEqual(prefetched, [])
             for g in (a0, a1, a2):
                 self.assertEqual(g._post_forward_indices, [])
 
@@ -310,6 +309,39 @@ class TestFSDPCommContext(TestCase):
         self.assertEqual(comm_ctx._forward_start_indices, set())
         self.assertEqual(comm_ctx._pending_forwards, 0)
         self.assertFalse(comm_ctx._forward_recorded)
+
+    def test_backward_prefetch_multi_group_at_start(self):
+        # A multi-group module at index 0 has curr_index > 0 on its last group
+        # while module_start == 0; it must not wrap around to order[-1].
+        comm_ctx = FSDPCommContext()
+
+        def make_group(
+            modules: tuple[object, ...], index: int, num_groups: int
+        ) -> FSDPParamGroup:
+            group = FSDPParamGroup.__new__(FSDPParamGroup)
+            group.comm_ctx = comm_ctx
+            group.modules = modules
+            group._param_group_index = index
+            group._num_param_groups = num_groups
+            group._post_forward_indices = []
+            group._training_state = TrainingState.PRE_BACKWARD
+            return group
+
+        mod_a = (object(),)
+        a0, a1 = make_group(mod_a, 0, 2), make_group(mod_a, 1, 2)
+        b0 = make_group((object(),), 0, 1)
+        for group in (a0, a1, b0):
+            group._record_post_forward()
+
+        prefetched: list[FSDPParamGroup] = []
+        with patch.object(
+            FSDPParamGroup,
+            "_prefetch_unshard",
+            staticmethod(lambda target, _: prefetched.append(target)),
+        ):
+            a0._backward_prefetch()
+            a1._backward_prefetch()
+        self.assertEqual(prefetched, [])
 
 
 class TestFullyShardCustomAllReduceErrors(TestCase):
