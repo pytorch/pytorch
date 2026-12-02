@@ -9369,6 +9369,8 @@ class TritonScheduling(SIMDScheduling):
             BackendFeature.INDIRECT_INDEXING,
             BackendFeature.INPLACE_BUFFERS,
             BackendFeature.MASKED_SCATTER_WITH_INDEX,
+            BackendFeature.MIX_ORDER_REDUCTION,
+            BackendFeature.ONLINE_SOFTMAX,
             BackendFeature.SCAN,
             BackendFeature.SORT,
             BackendFeature.TRITON_TEMPLATES,
