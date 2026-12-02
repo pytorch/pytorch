@@ -1,11 +1,10 @@
-#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/xpu.h>
 #include <torch/csrc/stable/library.h>
 
 namespace {
 void* get_xpu_stream_from_pool(bool is_high_priority, int32_t device_index) {
-  return torch::stable::accelerator::getStreamFromPool<
-      torch::headeronly::DeviceType::XPU>(is_high_priority, device_index)
-      .nativeHandle();
+  auto stream = torch::stable::xpu::getStreamFromPool(is_high_priority, device_index);
+  return &stream.queue();
 }
 } // namespace
 

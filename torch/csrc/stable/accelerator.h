@@ -103,6 +103,15 @@ class Stream {
   }
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
 
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+  torch::headeronly::DeviceType device_type() const {
+    int32_t device_type = 0;
+    STABLE_TORCH_ERROR_CODE_CHECK(
+        torch_stream_device_type(stream_.get(), &device_type));
+    return static_cast<torch::headeronly::DeviceType>(device_type);
+  }
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+
  private:
   std::shared_ptr<StreamOpaque> stream_;
 };
@@ -113,49 +122,6 @@ inline Stream getCurrentStream(DeviceIndex device_index) {
       aoti_torch_get_current_stream(device_index, &stream));
   return Stream(stream);
 }
-
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
-// Acquires a pooled stream for the selected device type.
-template <torch::headeronly::DeviceType device_type>
-Stream getStreamFromPool(bool is_high_priority, DeviceIndex device_index) =
-    delete;
-
-#ifdef USE_CUDA
-template <>
-inline Stream getStreamFromPool<torch::headeronly::DeviceType::CUDA>(
-    bool is_high_priority,
-    DeviceIndex device_index) {
-  StreamHandle stream = nullptr;
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_get_cuda_stream_handle_from_pool(
-      is_high_priority, device_index, &stream));
-  return Stream(stream);
-}
-#endif // USE_CUDA
-
-#ifdef USE_XPU
-template <>
-inline Stream getStreamFromPool<torch::headeronly::DeviceType::XPU>(
-    bool is_high_priority,
-    DeviceIndex device_index) {
-  StreamHandle stream = nullptr;
-  STABLE_TORCH_ERROR_CODE_CHECK(
-      torch_get_xpu_stream_from_pool(is_high_priority, device_index, &stream));
-  return Stream(stream);
-}
-#endif
-
-#ifdef USE_MPS
-template <torch::headeronly::DeviceType device_type>
-Stream getStreamFromPool() = delete;
-
-template <>
-inline Stream getStreamFromPool<torch::headeronly::DeviceType::MPS>() {
-  StreamHandle stream = nullptr;
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_get_mps_stream_from_pool(&stream));
-  return Stream(stream);
-}
-#endif // USE_MPS
-#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 
 /**
  * @brief Gets the current device index.

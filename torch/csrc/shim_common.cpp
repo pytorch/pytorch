@@ -1261,6 +1261,15 @@ AOTITorchError torch_stream_native_handle(
   });
 }
 
+AOTITorchError torch_stream_device_type(
+    StreamHandle stream,
+    int32_t* ret_device_type) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    const auto* stream_ptr = reinterpret_cast<const c10::Stream*>(stream);
+    *ret_device_type = static_cast<int32_t>(stream_ptr->device_type());
+  });
+}
+
 AOTITorchError torch_new_generator_handle(
     AtenGeneratorHandle self,
     AtenGeneratorHandle* ret_new_generator) {

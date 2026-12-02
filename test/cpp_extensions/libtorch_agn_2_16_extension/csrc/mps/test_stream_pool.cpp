@@ -1,12 +1,11 @@
-#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/mps.h>
 #include <torch/csrc/stable/library.h>
 
 namespace {
 int64_t get_mps_stream_from_pool(bool native_handle) {
-  auto stream = torch::stable::accelerator::getStreamFromPool<
-      torch::headeronly::DeviceType::MPS>();
+  auto stream = torch::stable::mps::getStreamFromPool();
   if (native_handle) {
-    return reinterpret_cast<intptr_t>(stream.nativeHandle());
+    return reinterpret_cast<intptr_t>(stream.unwrap().nativeHandle());
   }
   return stream.id();
 }

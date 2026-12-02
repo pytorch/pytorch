@@ -1,11 +1,10 @@
-#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/cuda.h>
 #include <torch/csrc/stable/library.h>
 
 namespace {
 void* get_cuda_stream_from_pool(bool is_high_priority, int32_t device_index) {
-  return torch::stable::accelerator::getStreamFromPool<
-      torch::headeronly::DeviceType::CUDA>(is_high_priority, device_index)
-      .nativeHandle();
+  return torch::stable::cuda::getStreamFromPool(is_high_priority, device_index)
+      .stream();
 }
 } // namespace
 

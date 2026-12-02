@@ -502,6 +502,10 @@ AOTI_TORCH_EXPORT AOTITorchError torch_generator_to_pyobject(
     AtenGeneratorHandle generator,
     void** ret); // returns new reference
 
+// Uses the same device type encoding as aoti_torch_device_type_*().
+AOTI_TORCH_EXPORT AOTITorchError
+torch_stream_device_type(StreamHandle stream, int32_t* ret_device_type);
+
 // Pool shims return an owned StreamHandle. The backend owns the pooled stream.
 AOTI_TORCH_EXPORT AOTITorchError torch_get_cuda_stream_handle_from_pool(
     bool is_high_priority,
