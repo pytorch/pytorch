@@ -102,6 +102,7 @@ from .base import (
     NO_SUCH_SUBOBJ,
     readonly_setter,
     store_attr_mutation,
+    unmodeled_get,
     unmodeled_setter,
     ValueMutationNew,
     VariableTracker,
@@ -890,6 +891,9 @@ class UserFunctionVariable(BaseUserFunctionVariable):
             getset_set("__module__"),
         ),
         "__closure__": Member(_get_closure, readonly_setter),
+        # func_memberlist marks these READONLY; reads keep the existing path.
+        "__globals__": Member(unmodeled_get, readonly_setter),
+        "__builtins__": Member(unmodeled_get, readonly_setter),
     }
 
     tp_getset = {
@@ -2458,6 +2462,9 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
             getset_set("__module__"),
         ),
         "__closure__": Member(_get_closure, readonly_setter),
+        # func_memberlist marks these READONLY; reads keep the existing path.
+        "__globals__": Member(unmodeled_get, readonly_setter),
+        "__builtins__": Member(unmodeled_get, readonly_setter),
     }
 
     tp_getset = {
@@ -2875,7 +2882,13 @@ class SkipFunctionVariable(VariableTracker):
         source = self.get_source()
         if source is not None:
             install_guard(
-                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name))
+                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name)),
+                recompile_hint=(
+                    f"Dynamo traced a lookup for attribute {name!r} on function "
+                    f"{self.value.__qualname__!r} while that attribute was missing. "
+                    "The compiled trace assumes this attribute remains absent; "
+                    "adding it could change the lookup's result."
+                ),
             )
         msg = f"'{type(self.value).__name__}' object has no attribute '{name}'"
         raise_observed_exception(

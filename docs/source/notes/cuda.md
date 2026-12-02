@@ -1105,6 +1105,79 @@ The allocator knows nothing about NUMA, so placement depends on the setup:
   `MPOL_PREFERRED`: with CPU affinity alone, or on earlier ROCm, HIP takes the pages from the
   node nearest a GPU. With `pinned_use_cuda_host_register`, the thread that touches the pages
   places them, as on CUDA.
+* None of this applies to a pool that {meth}`~torch.cuda.HostMemPool.from_py_allocator` created,
+  whose memory goes wherever its callbacks put it.
+
+(cuda-host-mem-pool-allocators)=
+### Pools with their own allocator
+
+{meth}`torch.cuda.HostMemPool.from_py_allocator` creates a pool whose blocks Python callbacks
+allocate and free. The callbacks then decide where the memory goes, whichever thread allocates.
+For example, one pool per NUMA node, each backed by a CUDA memory pool of pinned memory on that
+node:
+
+```python
+from cuda.bindings import runtime
+
+import torch
+
+
+def check(result):
+    err, *values = result
+    if err != runtime.cudaError_t.cudaSuccess:
+        raise RuntimeError(f"CUDA error {err}")
+    return values[0] if values else None
+
+
+def node_pool(node: int) -> torch.cuda.HostMemPool:
+    props = runtime.cudaMemPoolProps()
+    props.allocType = runtime.cudaMemAllocationType.cudaMemAllocationTypePinned
+    props.location.type = runtime.cudaMemLocationType.cudaMemLocationTypeHostNuma
+    props.location.id = node
+    cuda_pool = check(runtime.cudaMemPoolCreate(props))
+    # Only the CPU can access the pool's memory until each GPU gets access.
+    # Without it, copies between this memory and a GPU are synchronous.
+    descs = []
+    for device in range(torch.cuda.device_count()):
+        desc = runtime.cudaMemAccessDesc()
+        desc.location.type = runtime.cudaMemLocationType.cudaMemLocationTypeDevice
+        desc.location.id = device
+        desc.flags = runtime.cudaMemAccessFlags.cudaMemAccessFlagsProtReadWrite
+        descs.append(desc)
+    check(runtime.cudaMemPoolSetAccess(cuda_pool, descs, len(descs)))
+    # Allocations from a CUDA memory pool are stream-ordered. A stream of the
+    # pool's own keeps them off the caller's streams, and waiting for it makes
+    # the memory ready when alloc returns.
+    stream = check(runtime.cudaStreamCreateWithFlags(runtime.cudaStreamNonBlocking))
+
+    def alloc(size: int) -> int | None:
+        err, ptr = runtime.cudaMallocFromPoolAsync(size, cuda_pool, stream)
+        if err != runtime.cudaError_t.cudaSuccess:
+            return None
+        check(runtime.cudaStreamSynchronize(stream))
+        return int(ptr)
+
+    def free(ptr: int, _size: int) -> None:
+        check(runtime.cudaFreeAsync(ptr, stream))
+
+    return torch.cuda.HostMemPool.from_py_allocator(alloc, free)
+
+
+pools = [node_pool(k) for k in range(2)]
+with torch.cuda.use_mem_pool(pools[1]):
+    buf = torch.empty(1024, pin_memory=True)  # on node 1, from any thread
+```
+
+The free callback gets the address and the size that the allocation callback got, possibly much
+later and on another thread. If a device has a CUDA context, the allocation callback runs with such
+a device current, as the default pinned allocator does for `cudaHostAlloc`. The allocation callback
+must return pinned host memory, such as memory from `cudaHostAlloc`, memory registered with
+`cudaHostRegister`, or memory from a CUDA memory pool on the host as above; memory of any other
+kind is given back to the free callback, and the allocation raises an error, as it does when the
+callback returns `None` or zero. The pool's blocks never come from the
+`pinned_reserve_segment_size_mb` segment, and `pinned_use_cuda_host_register` does not apply to
+them. As for a device MemPool, the allocation callback runs in relaxed capture mode during a CUDA
+graph capture.
 
 (cuda-memory-python-allocators)=
 ## Python-defined CUDA allocators
