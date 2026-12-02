@@ -605,6 +605,8 @@ def select_general_config(
     sm107 = cc in _SM107_CCS and dtype in _SM107_DTYPES
     if not (sm107 and strided and count == 1024):
         return _GeneralConfig()
+    # Only the measured total sizes switch policy, so a view's bits can change with
+    # its output count.
     size = num_o * count * dtype.itemsize
     if size not in _SM107_SIZES:
         return _GeneralConfig()
