@@ -4,7 +4,6 @@
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
-#include <torch/csrc/distributed/c10d/cuda/CUDAEventCache.hpp>
 #include <torch/csrc/distributed/c10d/NCCLUtils.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/NCCLSymmetricMemory.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/SymmetricMemory.hpp>
@@ -24,51 +23,33 @@ static_assert(
     static_cast<int>(NcclEpHtFlow::PullPush) == NCCL_EP_HT_FLOW_PULL_PUSH);
 
 struct NcclEpCommState {
-    c10::cuda::CUDAStream stream;
-    std::shared_ptr<at::cuda::CUDAEvent> ready;
     std::mutex mutex;
     std::unordered_set<void*> handles;
-
-    explicit NcclEpCommState(c10::DeviceIndex device)
-        : stream(c10::cuda::getStreamFromPool(false, device)),
-          ready(CUDAEventCache::get(device)->create(false)) {}
 };
 
 class NcclEpOperation {
  public:
-    // All ops on a group share its staging buffers, so they are serialized on
-    // the group stream, which rejoins the caller stream before returning.
     explicit NcclEpOperation(const c10::intrusive_ptr<NcclEpGroup>& group)
-        : state_(*group->comm_state),
-          lock_(state_.mutex),
-          caller_(c10::cuda::getCurrentCUDAStream(state_.stream.device_index())) {
+        : lock_(group->comm_state->mutex),
+          guard_(group->device_index),
+          stream_(c10::cuda::getCurrentCUDAStream(group->device_index)) {
         TORCH_CHECK_VALUE(group->group != nullptr, "NCCL EP group is closed");
-        state_.ready->record(caller_);
-        state_.ready->block(state_.stream);
-        guard_.emplace(state_.stream);
     }
 
     c10::cuda::CUDAStream stream() const {
-        return state_.stream;
+        return stream_;
     }
 
     void check_device(const at::Tensor& tensor) const {
         TORCH_CHECK_VALUE(
-            tensor.is_cuda() && tensor.get_device() == state_.stream.device_index(),
+            tensor.is_cuda() && tensor.get_device() == stream_.device_index(),
             "NCCL EP tensors must be on the group's CUDA device");
     }
 
-    void finish() const {
-        auto done = CUDAEventCache::get(state_.stream.device_index())->create(false);
-        done->record(state_.stream);
-        done->block(caller_);
-    }
-
  private:
-    NcclEpCommState& state_;
     std::unique_lock<std::mutex> lock_;
-    c10::cuda::CUDAStream caller_;
-    std::optional<c10::cuda::CUDAStreamGuard> guard_;
+    c10::cuda::CUDAGuard guard_;
+    c10::cuda::CUDAStream stream_;
 };
 
 // Wraps an at::Tensor as ncclEpTensor_t. Holding the at::Tensor by value bumps
@@ -175,7 +156,7 @@ static void warn_destroy_result(ncclResult_t r, const char* what) {
 }
 
 NcclEpGroup::NcclEpGroup(c10::DeviceIndex device)
-    : device_index(device), comm_state(std::make_shared<NcclEpCommState>(device)) {}
+    : device_index(device), comm_state(std::make_shared<NcclEpCommState>()) {}
 
 NcclEpGroup::~NcclEpGroup() {
     try {
@@ -350,7 +331,6 @@ c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
         handle->handle = nullptr;
         throw;
     }
-    operation.finish();
     return handle;
 }
 
@@ -398,7 +378,6 @@ void nccl_ep_update_handle(
         operation.stream()));
     handle->topk_idx = std::move(topk.t);
     handle->recv_expert_counter = std::move(expert_counter);
-    operation.finish();
 }
 
 int64_t nccl_ep_handle_get_num_recv_tokens(
@@ -407,9 +386,6 @@ int64_t nccl_ep_handle_get_num_recv_tokens(
     TORCH_CHECK(
         handle->recv_total_counter.defined(),
         "nccl_ep_handle_get_num_recv_tokens: handle has no recv_total_counter");
-    // The counter is written by the metadata kernel launched in
-    // ncclEpCreateHandle / ncclEpUpdateHandle on the group stream; item() runs
-    // under the operation's stream guard, so it reads after that kernel.
     return handle->recv_total_counter.item<int32_t>();
 }
 
@@ -595,7 +571,6 @@ static void nccl_ep_dispatch_impl(
         ep_handle, &inputs, &outputs,
         /*layout_info=*/nullptr,
         &config, stream));
-    operation.finish();
 }
 
 void nccl_ep_dispatch(
@@ -657,7 +632,6 @@ static void nccl_ep_combine_impl(
 
     NCCL_EP_CHECK(ncclEpCombine(
         ep_handle, &inputs, &outputs, &config, stream));
-    operation.finish();
 }
 
 

@@ -1856,6 +1856,46 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
             self.assertEqual(score_grads, weights)
 
     @skip_if_lt_x_gpu(2)
+    def test_routing_reuse_with_stream_handoff(self):
+        switch = self._switch()
+        producer = torch.cuda.Stream()
+        consumer = torch.cuda.Stream()
+        current = torch.cuda.current_stream()
+        producer.wait_stream(current)
+        results = []
+        with torch.cuda.stream(producer):
+            routing = switch.create_routing(self._ids(dtype=torch.int32), layout="flat")
+        for phase, shift in enumerate((1, 2, 1)):
+            with torch.cuda.stream(producer):
+                if phase:
+                    routing.handle.update(self._ids(shift, dtype=torch.int32))
+                tokens, weights, received, scores, ids = self._buffers(self.rank, phase)
+            consumer.wait_stream(producer)
+            with torch.cuda.stream(consumer):
+                other_device = (self.rank + 1) % self.world_size
+                with torch.cuda.device(other_device):
+                    switch._ep._nccl_ep_dispatch(
+                        routing.handle, tokens, weights, received, scores, ids
+                    )
+                    self.assertEqual(torch.cuda.current_device(), other_device)
+                combined = torch.zeros_like(tokens)
+                switch._ep._nccl_ep_combine(routing.handle, received, combined)
+                results.append((received[:16].clone(), scores[:16].clone(), combined))
+            producer.wait_stream(consumer)
+        with torch.cuda.stream(consumer):
+            count = routing.handle.get_num_recv_tokens()
+        current.wait_stream(producer)
+        current.wait_stream(consumer)
+        self.assertEqual(count, 16)
+        for phase, (received, scores, combined) in enumerate(results):
+            shift = (1, 2, 1)[phase]
+            expected_tokens, expected_weights = self._source(shift, phase)
+            local_tokens = self._buffers(self.rank, phase)[0]
+            self.assertEqual(received, expected_tokens, rtol=0, atol=0)
+            self.assertEqual(scores, expected_weights, rtol=0, atol=0)
+            self.assertEqual(combined, local_tokens, rtol=0, atol=0)
+
+    @skip_if_lt_x_gpu(2)
     def test_int32_routing_on_producer_stream(self):
         switch = self._switch()
         producer = torch.cuda.Stream(priority=-1)
