@@ -19,7 +19,7 @@
 #endif
 
 #if AT_MKL_ENABLED()
-#include <ATen/mkl/Vml.h>
+#include <ATen/mkl/Utils.h>
 #include <mkl.h>
 #endif
 
