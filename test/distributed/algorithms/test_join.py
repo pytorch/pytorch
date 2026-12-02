@@ -4,7 +4,6 @@ import contextlib
 import os
 import sys
 from typing import Any
-from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -26,6 +25,7 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_DEV_DBG_ASAN,
     TestCase,
 )
+from torch.testing._internal.distributed.fake_pg import FakeStore
 
 
 if TEST_WITH_DEV_DBG_ASAN:
@@ -148,19 +148,24 @@ class AllReducer(Joinable):
 
 
 class TestJoinCompilerSynchronization(TestCase):
+    def setUp(self):
+        super().setUp()
+        dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=1)
+
+    def tearDown(self):
+        dist.destroy_process_group()
+        super().tearDown()
+
     @parametrize("sync_cache", (False, True))
     @parametrize("enable", (False, True))
     @parametrize("throw", (False, True))
     def test_cache_sync_requires_early_termination(self, sync_cache, enable, throw):
         from torch._functorch import config
 
-        reducer = AllReducer(torch.device("cpu"), object())
-        with (
-            config.patch(
-                _sync_cache_decision_cross_ranks=sync_cache,
-                _sync_decision_cross_ranks=True,
-            ),
-            patch.object(dist, "get_rank", return_value=0),
+        reducer = AllReducer(torch.device("cpu"), dist.group.WORLD)
+        with config.patch(
+            _sync_cache_decision_cross_ranks=sync_cache,
+            _sync_decision_cross_ranks=True,
         ):
             if sync_cache and enable and not throw:
                 with self.assertRaisesRegex(

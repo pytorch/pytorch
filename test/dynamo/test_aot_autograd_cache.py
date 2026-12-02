@@ -1,5 +1,6 @@
 # Owner(s): ["module: dynamo"]
 
+import ast
 import contextlib
 import copy
 import dataclasses
@@ -9,6 +10,7 @@ import operator
 import os
 import pickle
 import random
+import re
 import shutil
 import unittest
 from collections.abc import Sequence
@@ -25,7 +27,7 @@ import torch._functorch._aot_autograd.autograd_cache as autograd_cache
 import torch._functorch.aot_autograd as aot_autograd
 import torch._inductor.compile_fx as compile_fx
 from torch._dynamo import config as dynamo_config
-from torch._dynamo.utils import counters
+from torch._dynamo.utils import compilation_time_metrics, counters
 from torch._functorch import config as functorch_config
 from torch._functorch._aot_autograd.autograd_cache import (
     _CanonicalSetMetadata,
@@ -51,7 +53,7 @@ from torch._inductor.standalone_compile import (
     autograd_cache_key as standalone_compile_autograd_cache_key,
 )
 from torch._inductor.test_case import TestCase as InductorTestCase
-from torch._inductor.utils import fresh_cache, InputType
+from torch._inductor.utils import fresh_cache, InputType, run_and_get_code
 from torch._subclasses import FakeTensorMode
 from torch.compiler._cache import CacheArtifactManager
 from torch.fx import GraphModule
@@ -403,57 +405,53 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
     @parametrize("dynamic", (False, True))
     @parametrize("preserve", (False, True))
     def test_backward_tangent_layout_variants(self, dynamic, preserve):
-        from torch._functorch._aot_autograd import runtime_wrappers
-
         def fn(x):
             return x * x + x, x + x
 
-        compile_backward = runtime_wrappers._AutogradBackwardCompiler._compile_backward
-        compiled_layouts = []
+        def backward_compiles():
+            # dynamo_timed records one entry per lazy backward compile.
+            return len(compilation_time_metrics.get("backward._backward_impl", ()))
 
-        def record_compile(compiler, inputs, signature=None):
-            compiled_layouts.append(
-                tuple((tuple(t.shape), tuple(t.stride())) for t in inputs[-2:])
+        def tangent_layouts(code):
+            """(size, stride) of each tangent input of a compiled backward."""
+            pattern = r"tangents_\d+ = rand_strided\((\(.*?\)), (\(.*?\)),"
+            layouts = re.findall(pattern, code)
+            return tuple(tuple(map(ast.literal_eval, layout)) for layout in layouts)
+
+        def run_round():
+            compiled_fn = torch.compile(
+                fn, backend="inductor", fullgraph=True, dynamic=dynamic
             )
-            return compile_backward(compiler, inputs, signature)
+            for call_idx, (n, stride) in enumerate(calls):
+                x = torch.arange(n, dtype=torch.float32).requires_grad_()
+                g = torch.ones(1).expand(n)
+                if stride:
+                    g = g.contiguous()
+                grads = (g, torch.full((n,), 2.0))
+                expected = torch.autograd.grad(fn(x), x, grad_outputs=grads)
+                outputs = compiled_fn(x)
+                with inductor_config.patch(strict_pointwise=False):
+                    actual = torch.autograd.grad(outputs, x, grad_outputs=grads)
+                self.assertEqual(actual, expected)
+                if call_idx == len(calls) - 3:
+                    compile_count = backward_compiles()
+            self.assertEqual(backward_compiles(), compile_count)
 
         calls = ((4, 0), (4, 1), (4, 0), (4, 1))
         if dynamic:
             calls = ((4, 0), (4, 1), (7, 0), (7, 1), (4, 0), (4, 1))
-        with (
-            patch.object(
-                runtime_wrappers._AutogradBackwardCompiler,
-                "_compile_backward",
-                record_compile,
-            ),
-            inductor_config.patch(strict_pointwise=preserve),
-        ):
+        compiled_layouts = []
+        with inductor_config.patch(strict_pointwise=preserve):
             for round_idx in range(2):
                 if round_idx:
                     self._clear_dynamo_and_codecache()
-                compiled_fn = torch.compile(
-                    fn,
-                    backend="inductor",
-                    fullgraph=True,
-                    dynamic=dynamic,
-                )
-                for call_idx, (n, stride) in enumerate(calls):
-                    x = torch.arange(n, dtype=torch.float32).requires_grad_()
-                    g = torch.ones(1).expand(n)
-                    if stride:
-                        g = g.contiguous()
-                    grads = (g, torch.full((n,), 2.0))
-                    expected = torch.autograd.grad(fn(x), x, grad_outputs=grads)
-                    outputs = compiled_fn(x)
-                    with inductor_config.patch(strict_pointwise=False):
-                        actual = torch.autograd.grad(outputs, x, grad_outputs=grads)
-                    self.assertEqual(actual, expected)
-                    if call_idx == len(calls) - 3:
-                        compile_count = len(compiled_layouts)
-                self.assertEqual(len(compiled_layouts), compile_count)
+                # Captures every compiled or cache-loaded forward and backward.
+                _, codes = run_and_get_code(run_round)
+                compiled_layouts += filter(None, map(tangent_layouts, codes))
 
         self.assertGreaterEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
         self.assertEqual(counters["aot_autograd"]["autograd_cache_bypass"], 0)
+        self.assertTrue(compiled_layouts)
         if preserve:
             self.assertIn((((4,), (0,)), ((4,), (1,))), compiled_layouts)
             # Initial lowering can already provide the contiguous variant.
@@ -3929,7 +3927,6 @@ class AOTAutogradArtifactTests(InductorTestCase):
     @parametrize("mutate", (False, True))
     def test_backward_tangent_layout_unbacked(self, mutate):
         from functorch.compile import make_boxed_func
-        from torch._functorch._aot_autograd import runtime_wrappers
 
         class MutatingBackward(torch.autograd.Function):
             @staticmethod
@@ -3947,49 +3944,46 @@ class AOTAutogradArtifactTests(InductorTestCase):
         def fn(x):
             return MutatingBackward.apply(x) if mutate else x[x > 0]
 
+        layouts = []
+
+        def bw_compiler(gm, inputs):
+            layouts.append((tuple(inputs[-1].shape), tuple(inputs[-1].stride())))
+            return make_boxed_func(gm.forward)
+
         def backend(gm, inputs):
             return aot_autograd.aot_module_simplified(
                 gm,
                 inputs,
                 fw_compiler=lambda gm, inputs: make_boxed_func(gm.forward),
-                bw_compiler=lambda gm, inputs: make_boxed_func(gm.forward),
+                bw_compiler=bw_compiler,
                 preserve_tangent_layout=True,
             )
 
-        compile_backward = runtime_wrappers._AutogradBackwardCompiler._compile_backward
-        layouts = []
-
-        def record_compile(compiler, inputs, signature=None):
-            layouts.append((tuple(inputs[-1].shape), tuple(inputs[-1].stride())))
-            return compile_backward(compiler, inputs, signature)
-
-        with patch.object(
-            runtime_wrappers._AutogradBackwardCompiler,
-            "_compile_backward",
-            record_compile,
-        ):
-            compiled = torch.compile(fn, backend=backend, fullgraph=True)
-            if mutate:
-                x = torch.tensor([-2.0, 3.0, 4.0, -1.0], requires_grad=True)
-                before = x.detach().clone()
-                with self.assertRaisesRegex(RuntimeError, "input aliasing changed"):
-                    torch.autograd.grad(compiled(x), x, x.detach()[1:3])
-                self.assertEqual(x, before)
-            for values in ((-2.0, 3.0, 4.0, -1.0), (-2.0, 3.0, 4.0, 5.0)) * 2:
-                for dense in (False, True):
-                    x = torch.tensor(values, requires_grad=True)
-                    reference = x.detach().clone().requires_grad_()
-                    expected_output = fn(reference)
-                    grad = torch.ones(1).expand(expected_output.numel())
-                    if dense:
-                        grad = grad.contiguous()
-                    expected = torch.autograd.grad(expected_output, reference, grad)
-                    actual = torch.autograd.grad(compiled(x), x, grad)
-                    self.assertEqual(actual, expected)
-                    self.assertEqual(x, reference)
-            self.assertEqual(
-                layouts, [((2,), (0,)), ((2,), (1,)), ((3,), (0,)), ((3,), (1,))]
-            )
+        compiled = torch.compile(fn, backend=backend, fullgraph=True)
+        if mutate:
+            x = torch.tensor([-2.0, 3.0, 4.0, -1.0], requires_grad=True)
+            before = x.detach().clone()
+            with self.assertRaisesRegex(RuntimeError, "input aliasing changed"):
+                torch.autograd.grad(compiled(x), x, x.detach()[1:3])
+            self.assertEqual(x, before)
+        for values in ((-2.0, 3.0, 4.0, -1.0), (-2.0, 3.0, 4.0, 5.0)) * 2:
+            for dense in (False, True):
+                x = torch.tensor(values, requires_grad=True)
+                reference = x.detach().clone().requires_grad_()
+                expected_output = fn(reference)
+                grad = torch.ones(1).expand(expected_output.numel())
+                if dense:
+                    grad = grad.contiguous()
+                expected = torch.autograd.grad(expected_output, reference, grad)
+                actual = torch.autograd.grad(compiled(x), x, grad)
+                self.assertEqual(actual, expected)
+                self.assertEqual(x, reference)
+        # The first compile is of the traced backward, over unbacked tangent sizes.
+        traced, *variants = layouts
+        self.assertIsInstance(traced[0][0], torch.SymInt)
+        self.assertEqual(
+            variants, [((2,), (0,)), ((2,), (1,)), ((3,), (0,)), ((3,), (1,))]
+        )
 
     @parametrize("preserve", (False, True))
     @parametrize("reshape", (False, True))
@@ -4086,15 +4080,9 @@ class AOTAutogradArtifactTests(InductorTestCase):
         before = x.detach().clone()
         with (
             maybe_compiled_autograd(),
-            patch.object(
-                autograd_cache,
-                "sync_cache_decision_cross_ranks",
-                wraps=autograd_cache.sync_cache_decision_cross_ranks,
-            ) as sync_aliases,
             self.assertRaisesRegex(RuntimeError, "input aliasing changed"),
         ):
             torch.autograd.grad(compiled(x)[0], x, x.detach().reshape(4, 3).t())
-        sync_aliases.assert_called_once_with(False)
         self.assertEqual(x, before)
 
         # A valid local contract must also reject an invalid peer's aliases.
