@@ -7,6 +7,7 @@ from __future__ import annotations
 import torch
 
 from ... import flydsl_utils as fu
+from ...utils.installation import deferred_installation
 from .flydsl_rmsnorm_utils import normalized_shape_1d, SUPPORTED_DTYPES
 
 
@@ -91,10 +92,14 @@ def _fused_rms_norm_impl(
 
 
 def register_flydsl_rmsnorm_overrides() -> None:
+    installation = deferred_installation(
+        supports_device=lambda i: fu._is_supported_arch(i, _SUPPORTED_ARCHES)
+    )
     fu.register_op_override(
         "aten",
         "_fused_rms_norm",
         "CUDA",
         cond=_fused_rms_norm_cond,
         impl=_fused_rms_norm_impl,
+        installation=installation,
     )
