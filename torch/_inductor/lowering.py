@@ -745,15 +745,25 @@ def _add_with_alpha_fma(a, b, alpha):
     )
     a_loader = a.make_loader()
     b_loader = b.make_loader()
+    compute_dtype = dtype
+    if dtype in (torch.float16, torch.bfloat16) and is_strict_cuda_triton(
+        a.get_device()
+    ):
+        # Eager converts alpha and both operands to opmath before the fma.
+        compute_dtype = torch.float32
 
     def inner_fn(idx):
         a_val = a_loader(idx)
         b_val = b_loader(idx)
+        if compute_dtype != dtype:
+            a_val = ops.to_dtype(a_val, compute_dtype)
+            b_val = ops.to_dtype(b_val, compute_dtype)
         if isinstance(alpha, sympy.Basic):
-            alpha_expr = ops.index_expr(alpha, dtype)
+            alpha_expr = ops.index_expr(alpha, compute_dtype)
         else:
-            alpha_expr = ops.constant(alpha, dtype)
-        return ops.fma(b_val, alpha_expr, a_val)
+            alpha_expr = ops.constant(alpha, compute_dtype)
+        result = ops.fma(b_val, alpha_expr, a_val)
+        return result if compute_dtype == dtype else ops.to_dtype(result, dtype)
 
     return Pointwise.create(
         device=a.get_device(),
@@ -8741,6 +8751,13 @@ def pow(a, b):
         return pow(a, int(b))
     elif isinstance(b, float) and b == 0.5:
         return sqrt(a)
+    elif (
+        isinstance(b, float)
+        and b == -0.5
+        and is_float_dtype(a.get_dtype())
+        and is_strict_cuda_triton(a.get_device())
+    ):
+        return rsqrt(a)
     elif isinstance(b, int) and b == 1:
         return clone(a)
 
