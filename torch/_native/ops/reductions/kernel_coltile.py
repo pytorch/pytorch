@@ -390,7 +390,7 @@ class _OrderedColReduce:
         return (
             self.R,
             self.wide,
-            self.trait.nfields,
+            self.trait.fdtypes,
             self.nouts,
             self.workers,
             self.tile_columns,
