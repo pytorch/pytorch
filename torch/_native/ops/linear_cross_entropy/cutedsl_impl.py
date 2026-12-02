@@ -19,6 +19,7 @@ import importlib
 import torch
 
 from ... import cutedsl_utils as cu
+from ...utils.installation import deferred_installation
 
 
 def _no_reduction_cond(*args: object, **kwargs: object) -> bool:
@@ -372,5 +373,13 @@ def register_linear_cross_entropy_overrides() -> None:
     # exist in the dispatcher, hence the import here.
     importlib.import_module(_DEFINING_MODULE)
 
+    installation = deferred_installation()
     for op_symbol, cond, impl in _OVERRIDES:
-        cu.register_op_override(_NAMESPACE, op_symbol, "CUDA", cond=cond, impl=impl)
+        cu.register_op_override(
+            _NAMESPACE,
+            op_symbol,
+            "CUDA",
+            cond=cond,
+            impl=impl,
+            installation=installation,
+        )
