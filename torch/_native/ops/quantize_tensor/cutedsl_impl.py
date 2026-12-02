@@ -9,6 +9,7 @@ from torch.utils._quantize_tensor_validation import (
 )
 
 from ... import cutedsl_utils as cu
+from ...utils.installation import deferred_installation
 from .blockscaled_tma.blockscaled_tma_layout import _get_quant_block_size
 from .utils import _device_capability
 
@@ -97,6 +98,7 @@ def _quantize_tensor_dual_impl(
 
 
 def register_to_dispatch() -> None:
+    installation = deferred_installation()
     cu.register_op_override(
         "aten",
         "_quantize_tensor",
@@ -104,6 +106,7 @@ def register_to_dispatch() -> None:
         cond=None,
         impl=_quantize_tensor_impl,
         unconditional_override=True,
+        installation=installation,
     )
     cu.register_op_override(
         "aten",
@@ -112,4 +115,5 @@ def register_to_dispatch() -> None:
         cond=None,
         impl=_quantize_tensor_dual_impl,
         unconditional_override=True,
+        installation=installation,
     )
