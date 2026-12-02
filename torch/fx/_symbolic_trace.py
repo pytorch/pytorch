@@ -13,16 +13,7 @@ import warnings
 from collections.abc import Callable, Iterable, Iterator
 from itertools import chain
 from types import CodeType, FunctionType, ModuleType, TracebackType
-from typing import (
-    Any,
-    get_args,
-    NamedTuple,
-    overload,
-    ParamSpec,
-    Self,
-    TypeAlias,
-    TypeVar,
-)
+from typing import Any, get_args, NamedTuple, overload, ParamSpec, TypeAlias, TypeVar
 
 import torch
 import torch.utils._pytree as pytree
@@ -1283,7 +1274,7 @@ class _Patcher:
             patch.patch()
         return self.patches_made
 
-    def __enter__(self) -> Self:
+    def __enter__(self) -> "_Patcher":
         return self
 
     def __exit__(
