@@ -46,6 +46,7 @@ from torch.utils._pytree import is_structseq_class
 from . import config, graph_break_hints, utils, variables
 from .bytecode_transformation import (
     bytecode_from_template,
+    create_build_tuple,
     create_call_function,
     create_call_method,
     create_instruction,
@@ -1738,10 +1739,10 @@ def _codegen_const_dict_or_set_mutation(ctx: SideEffectReplayContext) -> None:
             # Keep raw storage and linked iteration order separate during replay.
             for key, value in dict.items(var.items):
                 cg.foreach((key.vt, value))
-                cg.append_output(create_instruction("BUILD_TUPLE", arg=2))
-            cg.append_output(create_instruction("BUILD_TUPLE", arg=len(var.items)))
+                cg.append_output(create_build_tuple(2))
+            cg.append_output(create_build_tuple(len(var.items)))
             cg.foreach(key.vt for key in var.items)
-            cg.append_output(create_instruction("BUILD_TUPLE", arg=len(var.items)))
+            cg.append_output(create_build_tuple(len(var.items)))
             ctx.suffixes.append(
                 [*create_call_function(3, False), create_instruction("POP_TOP")]
             )

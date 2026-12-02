@@ -7624,5 +7624,15 @@
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }
+  ],
+  "GB2104": [
+    {
+      "Gb_type": "Default factory with unguardable call slot",
+      "Context": "factory type: {cls}",
+      "Explanation": "Dynamo cannot guard this factory's mutable call slot.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
   ]
 }
