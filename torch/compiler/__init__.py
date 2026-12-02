@@ -986,8 +986,8 @@ def nested_compile_region(
     With ``reuse_hash_fn``, the key must encode all dependencies. The guarantee below applies to automatic reuse.
     Note that ``nested_compile_region`` **does not** promise that a region will
     be compiled exactly once.  If the compiler detects that new input conditions
-    (shape, dtype, device, stride, globals etc.) make the cached version invalid
-    to reuse, it will transparently re-compile the region.  Using it is
+    (shape, dtype, device, stride, globals, autocast state etc.) make the cached
+    version invalid to reuse, it will transparently re-compile the region.  Using it is
     therefore *safe*: correctness is always preserved, and you pay the extra
     compilation cost only when required.
 
@@ -1002,17 +1002,20 @@ def nested_compile_region(
             Inductor config keys {supported_config_keys}.
             Warning: this is an experimental feature under development and
             not ready for use yet.
-        max_reuse_entries: Maximum entries per code object (distinct keys with ``reuse_hash_fn``). Automatic
-            reuse counts per function for closures, defaults or globals differing from the outer frame.
-            Exceeding the limit raises ``RuntimeError``.
+        max_reuse_entries: Maximum number of reuse cache entries per function
+            and autocast state before raising an error. If this limit is hit,
+            guards keep failing across invocations and hierarchical compilation
+            is not effective.
+            The budget is shared by code object. With automatic reuse, closures,
+            defaults and globals differing from the outer frame get a per-function budget.
         reuse_hash_fn: Optional callable that takes the same ``*args, **kwargs``
             as the wrapped function and returns an integer hash key. When
             provided, Dynamo traces this function to obtain a constant integer
             and uses it as the cache key for subgraph reuse, bypassing the
             automatic fingerprint/guard machinery. Two calls that produce the
-            same hash key reuse the same cached subgraph. The hash function
-            must be fully traceable (no graph breaks) and must return a
-            constant integer.
+            same hash key under the same autocast state reuse the same cached
+            subgraph. The hash function must be fully traceable (no graph
+            breaks) and must return a constant integer.
             Encode relevant defaults, aliases, globals, closures and captured shape branches in the key.
     """
 

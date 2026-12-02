@@ -387,6 +387,54 @@ class DictTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(compiled(x, mapping), fn(x, mapping))
         self.assertEqual(counter.frame_count, 2 if observe_order else 1)
 
+    @parametrize("op", ["install", "delete", "read", "write"])
+    @parametrize("subclass", [False, True])
+    def test_ordered_dict_namespace_alias(self, op, subclass):
+        calls = []
+
+        class Mapping(OrderedDict):
+            def __getattribute__(self, name):
+                if name == "__dict__":
+                    calls.append(name)
+                return super().__getattribute__(name)
+
+        def fn(x, mapping, other):
+            if op == "delete":
+                del other["keys"]
+            elif op == "write":
+                before = 0 if subclass else len(DictTests.namespace) + len(other)
+                mapping.__dict__["keys"] = tuple
+                return x + before + len(other)
+            elif op == "read":
+                state = mapping.__dict__
+                other["keys"] = tuple
+                return x + len(state)
+            else:
+                other["keys"] = tuple
+            return x + len(mapping.keys())
+
+        def run(call, alias):
+            mapping = (Mapping if subclass else OrderedDict)(a=1)
+            state = vars(mapping)
+            if op == "delete":
+                state["keys"] = tuple
+            other = state if alias else state.copy()
+            with patch.object(DictTests, "namespace", state, create=True):
+                calls.clear()
+                result = call(torch.ones(1), mapping, other)
+            return result, "keys" in state, "keys" in other, tuple(calls)
+
+        counter = torch._dynamo.testing.CompileCounter()
+        strict = torch.compile(fn, backend=counter, fullgraph=True)
+        if subclass:
+            self.assertEqual(run(strict, False), run(fn, False))
+            self.assertRaisesRegex(Unsupported, "namespace aliasing", run, strict, True)
+        compiled = torch.compile(fn, backend="eager") if subclass else strict
+        for alias in (True, False, True, False):
+            self.assertEqual(run(compiled, alias), run(fn, alias))
+        if not subclass:
+            self.assertEqual(counter.frame_count, 2)
+
     @parametrize("shadow", [False, True])
     @parametrize("copy_state", [False, True])
     def test_constant_ordered_dict_method_lookup(self, shadow, copy_state):
@@ -677,6 +725,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
         x = torch.ones(1)
         mapping = Mapping(a=x + 1, b=x + 2)
+        mapping.hits = 0
         mapping.move_to_end("a")
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         actual = compiled(x, mapping)
@@ -685,13 +734,15 @@ class DictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual((actual[0], actual[2:]), (expected[0], expected[2:]))
         with patch.object(mapping, name, lambda: {}.keys()):
             self.assertEqual(list(compiled(x, mapping)[1]), [])
-        self.assertIs(type(compiled(x, mapping)[1]), view_type)
-        self._check_live_view(mapping, actual[1], mapping, expected[1])
         if binding == "delegated":
+            mapping.hits += 1
+            with torch.compiler.set_stance("fail_on_recompile"):
+                self.assertIs(type(compiled(x, mapping)[1]), view_type)
             with patch.object(_BadCmp, "__hash__", return_value=hash(name)):
                 object.__getattribute__(mapping, "__dict__")[_BadCmp()] = 1
                 with self.assertRaisesRegex(Unsupported, "opaque instance keys"):
                     compiled(x, mapping)
+        self._check_live_view(mapping, actual[1], mapping, expected[1])
 
     @parametrize(
         "base, name, graph_break",
@@ -4503,6 +4554,80 @@ class DictGuardTests(LoggingTestCase):
         self.assertIn(
             f"(HINT: Dictionary d must {requirement} key 'scale'; "
             f"Dynamo specialized the compiled code on this key being {expectation}.",
+            failures[0],
+        )
+
+    @parametrize(
+        "mapping_type, operation",
+        [
+            subtest((dict, "getitem"), name="dict_getitem"),
+            subtest((dict, "contains"), name="dict_contains"),
+            subtest((dict, "get"), name="dict_get"),
+            subtest((dict, "get_no_default"), name="dict_get_no_default"),
+            subtest((dict, "pop"), name="dict_pop"),
+            subtest((dict, "pop_no_default"), name="dict_pop_no_default"),
+            subtest((OrderedDict, "pop"), name="ordered_pop"),
+            subtest((dict, "setdefault"), name="dict_setdefault"),
+            subtest((dict, "setdefault_no_default"), name="dict_setdefault_no_default"),
+            subtest((dict, "setitem"), name="dict_setitem"),
+            subtest((OrderedDict, "setitem"), name="ordered_setitem"),
+            subtest((dict, "delitem"), name="dict_delitem"),
+            subtest((OrderedDict, "delitem"), name="ordered_delitem"),
+            subtest((dict, "items"), name="dict_items"),
+            subtest((defaultdict, "getitem"), name="defaultdict_getitem"),
+        ],
+    )
+    def test_nan_key_recompilation_hint(self, mapping_type, operation):
+        failures = []
+
+        def fn(x, d, lookup_key):
+            if operation == "contains":
+                return x + (lookup_key in d)
+            if operation == "items":
+                return x + ((lookup_key, 3) in d.items())
+            if operation == "setitem":
+                d[lookup_key] = 5
+                return x + 1
+            try:
+                if operation == "getitem":
+                    value = d[lookup_key]
+                elif operation == "get":
+                    value = d.get(lookup_key, 5)
+                elif operation == "get_no_default":
+                    value = d.get(lookup_key)
+                elif operation == "pop":
+                    value = d.pop(lookup_key, 5)
+                elif operation == "pop_no_default":
+                    value = d.pop(lookup_key)
+                elif operation == "setdefault":
+                    value = d.setdefault(lookup_key, 5)
+                elif operation == "setdefault_no_default":
+                    value = d.setdefault(lookup_key)
+                else:
+                    del d[lookup_key]
+                    value = 1
+            except KeyError:
+                value = -1
+            return x + (value if value is not None else 0)
+
+        compiled_fn = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        present, absent = float("nan"), float("nan")
+        original = (
+            defaultdict(lambda: 7) if mapping_type is defaultdict else mapping_type()
+        )
+        original[present] = 3
+        x = torch.ones(1)
+        for key in (present, absent):
+            mapping, expected_mapping = original.copy(), original.copy()
+            self.assertEqual(compiled_fn(x, mapping, key), fn(x, expected_mapping, key))
+            self.assertEqual(list(mapping.items()), list(expected_mapping.items()))
+
+        self.assertEqual(len(failures), 1)
+        self.assertIn("___check_obj_id(lookup_key,", failures[0])
+        self.assertIn(
+            "requires a recompile: the NaN-containing key changed identity. Distinct NaN instances can hash differently because CPython uses object identity.",
             failures[0],
         )
 
