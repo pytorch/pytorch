@@ -1808,6 +1808,42 @@ class _CapturePackage(CompilePackage):
         self.note_compute()
         super().add_resume_function(python_code, python_module, function_name)
 
+    def op_devices(
+        self, backends: dict[str, BackendCacheArtifact[Any]]
+    ) -> dict[tuple[str, str], set[str]]:
+        """Each op the captured frames run, with the device types it runs on.
+
+        A graph-break op runs eagerly on its inputs' devices, or on those of any
+        compiled frame, and a graph's ops on the graph's devices.
+        """
+        from torch._functorch._aot_autograd.aot_autograd_result import (
+            BundledAOTAutogradCacheArtifact,
+        )
+        from torch._inductor.output_code import CompiledFxGraph
+        from torch._precompile import _called_op_names
+
+        op_devices: dict[tuple[str, str], set[str]] = {
+            n: set(self._device_types) for n in self.graph_break_op_names
+        }
+        for n, t in self.graph_break_op_devices:
+            op_devices.setdefault(n, set()).add(t)
+        for backend_id, artifact in backends.items():
+            # Unlike a make_fx capture, the graph's ops stay even if Inductor
+            # decomposed them, since the frame's guards can name them.
+            names = set(self.op_names.get(backend_id, ()))
+            if isinstance(artifact, BundledAOTAutogradCacheArtifact):
+                # Inductor's code also calls the ops a post-grad pass inserted,
+                # and those of the backward.
+                compiled = (artifact.content.compiled_fw, artifact.content.compiled_bw)
+                for result in (c.result for c in compiled if c is not None):
+                    if isinstance(result, CompiledFxGraph):
+                        names |= _called_op_names(result.source_code)
+            for n in names:
+                op_devices.setdefault(n, set()).update(
+                    self.device_types.get(backend_id, ())
+                )
+        return op_devices
+
 
 def _is_variantless_entry_fallback(entry: _DynamoCacheEntry) -> bool:
     # The artifact build refuses an entry frame that fell back on its first
@@ -2094,6 +2130,18 @@ class _GuardLedger:
         )
 
 
+@dataclasses.dataclass(frozen=True)
+class _CustomOpSections:
+    """The custom op sections of a multigraph artifact."""
+
+    # The modules the driver imports before it checks the ops.
+    modules: tuple[str, ...]
+    # The custom ops the captured frames run.
+    ops: tuple[tuple[str, str], ...]
+    # The kernel keys checked for each op in ``ops``.
+    keys: dict[tuple[str, str], tuple[str, ...]]
+
+
 class _CapturedBackends:
     """The backend artifacts a capture's calls compiled, by backend id."""
 
@@ -2372,9 +2420,9 @@ class PrecompileSession(Generic[_P, _R]):
             require_no_risky_drops=require_no_risky_drops,
         )
         backends = self._backends.collect()
-        op_devices = self._op_devices(backends)
+        op_devices = self._package.op_devices(backends)
         entry = self._served_entry()[0]
-        modules, ops, keys = self._custom_op_sections(entry, op_devices)
+        sections = self._custom_op_sections(entry, op_devices)
         options = None if isinstance(self._backend, str) else self._backend.config
         return _build_multigraph_artifact(
             entry,
@@ -2382,60 +2430,18 @@ class PrecompileSession(Generic[_P, _R]):
             summary,
             self._backend_name,
             self._fn,
-            custom_op_modules=modules,
-            custom_ops=ops,
-            custom_op_keys=keys,
+            custom_op_modules=sections.modules,
+            custom_ops=sections.ops,
+            custom_op_keys=sections.keys,
             inductor_options=options,
         )
-
-    def _op_devices(
-        self, backends: dict[str, BackendCacheArtifact[Any]]
-    ) -> dict[tuple[str, str], set[str]]:
-        """Each op the captured frames run, with the device types it runs on.
-
-        A graph-break op runs eagerly on its inputs' devices, or on those of any
-        compiled frame, and a graph's ops on the graph's devices.
-        """
-        from torch._functorch._aot_autograd.aot_autograd_result import (
-            BundledAOTAutogradCacheArtifact,
-        )
-        from torch._inductor.output_code import CompiledFxGraph
-        from torch._precompile import _called_op_names
-
-        package = self._package
-        op_devices: dict[tuple[str, str], set[str]] = {
-            n: set(package._device_types) for n in package.graph_break_op_names
-        }
-        for n, t in package.graph_break_op_devices:
-            op_devices.setdefault(n, set()).add(t)
-        for backend_id, artifact in backends.items():
-            # Unlike a make_fx capture, the graph's ops stay even if Inductor
-            # decomposed them, since the frame's guards can name them.
-            names = set(package.op_names.get(backend_id, ()))
-            if isinstance(artifact, BundledAOTAutogradCacheArtifact):
-                # Inductor's code also calls the ops a post-grad pass inserted,
-                # and those of the backward.
-                compiled = (artifact.content.compiled_fw, artifact.content.compiled_bw)
-                for result in (c.result for c in compiled if c is not None):
-                    if isinstance(result, CompiledFxGraph):
-                        names |= _called_op_names(result.source_code)
-            for n in names:
-                op_devices.setdefault(n, set()).update(
-                    package.device_types.get(backend_id, ())
-                )
-        return op_devices
 
     def _custom_op_sections(
         self,
         entry: _DynamoCacheEntry,
         op_devices: dict[tuple[str, str], set[str]],
-    ) -> tuple[
-        tuple[str, ...],
-        tuple[tuple[str, str], ...],
-        dict[tuple[str, str], tuple[str, ...]],
-    ]:
-        """The artifact's custom op sections: the modules to import, the custom
-        ops among ``op_devices`` and the kernel keys checked for each.
+    ) -> _CustomOpSections:
+        """The artifact's custom op sections for the ops in ``op_devices``.
 
         Warns about unregistered ops, but only those no earlier snapshot of this
         session warned about.
@@ -2472,7 +2478,7 @@ class PrecompileSession(Generic[_P, _R]):
         if not warned <= self._warned_ops:
             self._warned_ops |= warned
             _warn_unregistered_ops(found, tuple(sorted(served - set(found.modules))))
-        return modules, ops, keys
+        return _CustomOpSections(modules, ops, keys)
 
 
 def precompile_capture(
