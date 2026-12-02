@@ -282,6 +282,19 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
         with self.assertRaises(ValueError):
             first.write(source.to_view(), stranger)
 
+    def test_stream_transfers_after_close_raise(self):
+        first, second = self.make_transport_pair()
+        source = first.register_memory(torch.ones(8, dtype=torch.uint8))
+        view, mutable_view = source.to_view(), source.to_mutable_view()
+        remote = second.register_memory(torch.zeros(8, dtype=torch.uint8))
+        remote = remote.to_remote_buffer()
+        first.close()
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            first.write_stream(view, remote, stream=MagicMock())
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            first.read_stream(mutable_view, remote, stream=MagicMock())
+        self.assertFalse(first._cuda_streams)
+
     def test_connects_multiple_peers(self):
         first, second = self.make_transport_pair()
         with patch.object(_mooncake, "_load_backend", return_value=_backend()):

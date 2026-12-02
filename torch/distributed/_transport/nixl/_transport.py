@@ -502,6 +502,13 @@ class NIXLTransport(Transport):
     def _check_transfer(
         self, local_buffer: MemoryView, remote_buffer: RemoteBuffer, *, mutable: bool
     ) -> None:
+        with self._locked(None):
+            self._ensure_open()
+            self._validate_transfer(local_buffer, remote_buffer, mutable=mutable)
+
+    def _validate_transfer(
+        self, local_buffer: MemoryView, remote_buffer: RemoteBuffer, *, mutable: bool
+    ) -> None:
         expected_type = NIXLMutableMemoryView if mutable else NIXLMemoryView
         if not isinstance(local_buffer, expected_type) or (
             local_buffer._memory._transport is not self
@@ -548,7 +555,7 @@ class NIXLTransport(Transport):
         notification: bytes | None,
     ) -> _NIXLWork:
         agent = self._ensure_open()
-        self._check_transfer(local_buffer, remote_buffer, mutable=mutable)
+        self._validate_transfer(local_buffer, remote_buffer, mutable=mutable)
         local_buffer = cast(NIXLMemoryView, local_buffer)
         remote_buffer = cast(NIXLRemoteBuffer, remote_buffer)
         storage = remote_buffer.memory_type in _STORAGE_TYPES
