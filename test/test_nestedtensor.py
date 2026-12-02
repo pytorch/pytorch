@@ -6209,11 +6209,16 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
                 for d in range(nt_dim):
                     self.assertEqual(d == ragged_dim, is_nested_int(nt.shape[d]))
 
-        # error case: empty list
-        with self.assertRaisesRegex(
-            RuntimeError, "Cannot construct a nested tensor from an empty tensor list"
-        ):
-            torch.nested.nested_tensor([], layout=torch.jagged)
+        for constructor in (torch.nested.nested_tensor, torch.nested.as_nested_tensor):
+            empty = constructor([], layout=torch.jagged, device=device, dtype=dtype)
+            self.assertEqual(empty.layout, torch.jagged)
+            self.assertEqual(empty.dim(), 2)
+            self.assertEqual(empty.size(0), 0)
+            self.assertEqual(empty.values(), torch.empty(0, device=device, dtype=dtype))
+            self.assertEqual(
+                empty.offsets(), torch.zeros(1, device=device, dtype=torch.int64)
+            )
+            self.assertEqual(empty.unbind(), ())
 
         # error case: list of zero-dim tensors
         with self.assertRaisesRegex(

@@ -535,7 +535,23 @@ def jagged_from_list(
     """Constructs a NestedTensor backed by jagged layout from a list of tensors"""
 
     if len(tensors) == 0:
-        raise RuntimeError("Cannot construct a nested tensor from an empty tensor list")
+        # With no components to infer trailing dimensions from, use (0, jagged).
+        values = torch.empty(0, dtype=dtype, device=device)
+        if offsets is None:
+            offsets = values.new_zeros(1, dtype=torch.int64)
+        elif (
+            offsets.shape != (1,)
+            or offsets.dtype != torch.int64
+            or offsets.device != values.device
+            or offsets.item() != 0
+        ):
+            raise ValueError(
+                "An empty batch requires a single zero int64 offset on the values device"
+            )
+        nt = nested_view_from_values_offsets(
+            values, offsets, min_seqlen=0, max_seqlen=0
+        )
+        return nt, offsets
     if not len(set(t.dtype for t in tensors)) == 1:  # noqa: C401
         raise RuntimeError(
             "When constructing a nested tensor, all tensors in list must have the same dtype"
