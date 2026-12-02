@@ -278,21 +278,24 @@ bool TensorCheck::deviceIndexMatches(const c10::Device& device) const {
 // See note in guards.py [Note - On Export Tensor Guards]
 // Logic parallel to here must be maintained in python
 bool TensorCheck::check(const LocalState& state, const at::Tensor& v) {
-  auto check_with_strides = [&](c10::SymIntArrayRef sym_strides) {
-    return check(
-        state,
-        v.key_set(),
-        v.dtype().toScalarType(),
-        v.device(),
-        v.sym_sizes(),
-        sym_strides,
-        v.requires_grad());
-  };
   // Compressed sparse layouts don't support strides; compare against -1s.
+  std::vector<SymInt> no_strides;
+  c10::SymIntArrayRef sym_strides;
   if (at::sparse_csr::is_sparse_compressed(v)) {
-    return check_with_strides(std::vector<SymInt>(v.ndimension(), -1));
+    no_strides.assign(v.ndimension(), -1);
+    sym_strides = no_strides;
+  } else {
+    sym_strides = v.sym_strides();
   }
-  return check_with_strides(v.sym_strides());
+
+  return check(
+      state,
+      v.key_set(),
+      v.dtype().toScalarType(),
+      v.device(),
+      v.sym_sizes(),
+      sym_strides,
+      v.requires_grad());
 }
 
 bool TensorCheck::check(
@@ -2364,8 +2367,7 @@ class LAMBDA_GUARD : public LeafGuard {
     }
   }
 
-  // Runs the lambda function with the guarded value, or with no arguments if
-  // it does not take one.
+  // Runs the lambda function with the current f_locals value.
   bool check_nopybind(PyObject* value) override { // borrowed ref
     PyObject* x = call(value); // new ref
     if (x == nullptr) {
@@ -2408,7 +2410,6 @@ class LAMBDA_GUARD : public LeafGuard {
 
   // The user provided lambda function for check_fn.
   py::function _guard_check_fn;
-  // False for a lambda that takes no arguments.
   bool _takes_value;
 };
 
@@ -3061,7 +3062,6 @@ class FX_ANNOTATION : public LeafGuard {
   }
 
   py::object _traceback_dict;
-  // The annotation at compile time: a dict, or None when there was none.
   py::object _expected;
 };
 
