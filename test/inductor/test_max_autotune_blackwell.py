@@ -2463,6 +2463,76 @@ class TestBlackwellTMALoadFusion(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    @parametrize("joint", (True, False))
+    def test_blackwell_mm_reduction_epilogue_joint_decision(self, joint: bool):
+        """Row and column sums of one GEMM output fuse into the template
+        together even when each loses fused alone: the first pair's fused
+        kernel still stores the output for the other sum, and only fusing both
+        drops that store. Timings are mocked so that is always the case, so
+        the outcome must not depend on which pair is benchmarked first."""
+        reductions = 2
+        compiled: dict[str, list] = {}
+        orig_compile = Scheduler.compile_kernel
+
+        def compile_kernel(self, nodes, *args, **kwargs):
+            future, mod = orig_compile(self, nodes, *args, **kwargs)
+            compiled[mod.__file__] = list(nodes)
+            return future, mod
+
+        def ms(nodes):
+            reds = sum(n.is_reduction() for n in nodes)
+            if not any(n.is_template() for n in nodes):
+                return 0.01
+            return 0.005 if reds >= reductions else 0.05
+
+        def benchmark_codegened_module(self, mod, device):
+            return ms(compiled[mod.__file__]), mod.__file__
+
+        def benchmark_fused_nodes(self, nodes):
+            return ms(nodes), ""
+
+        orig_timings = MultiTemplateBuffer.choice_timings
+
+        def choice_timings(self, *args, **kwargs):
+            return dict.fromkeys(orig_timings(self, *args, **kwargs), 0.01)
+
+        patches = [
+            mock.patch.object(Scheduler, "compile_kernel", compile_kernel),
+            mock.patch.object(
+                Scheduler, "benchmark_codegened_module", benchmark_codegened_module
+            ),
+            mock.patch.object(
+                Scheduler, "benchmark_fused_nodes", benchmark_fused_nodes
+            ),
+            mock.patch.object(MultiTemplateBuffer, "choice_timings", choice_timings),
+        ]
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            kernels, _ = self._run_reduction(
+                lambda a, b: ((c := (a @ b).float()).sum(-1), c.sum(0)),
+                1024,
+                128,
+                256,
+                BlackwellGPUGemmConfig(128, 256, 64, 3, 8),
+                fused_ms=None,
+                unfused_ms=None,
+                **{
+                    "triton.template_reduction_epilogue": True,
+                    "triton.mix_order_reduction": False,
+                    "split_reductions": False,
+                    "triton.joint_template_reduction_epilogue": joint,
+                },
+            )
+        if joint:
+            self.assertEqual([k.split("_fused")[0] for k in kernels], ["triton_tem"])
+        else:
+            self.assertGreater(len(kernels), 1, kernels)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
     def test_blackwell_mm_reduction_epilogue_tma_load_input_partial_tile(self):
         """A row pass over a tile narrower than the output (BLOCK_N=64, N=256)
         still TMA-loads a full-size input at the tile's origin. M=1000 leaves a
