@@ -6,13 +6,28 @@ from unittest import mock
 
 import torch
 import torch.fx
+from torch._inductor import config
+from torch._inductor.codecache import (
+    BypassFxGraphCache,
+    CacheabilityValidator,
+    FxGraphCachePickler,
+    FxGraphHashDetails,
+)
 from torch._inductor.codegen import common
 from torch._inductor.codegen.common import (
     get_scheduling_for_device,
     init_backend_registration,
     register_backend_for_device,
+    register_device_backend,
 )
+from torch._inductor.custom_graph_pass import CustomGraphModulePass
+from torch._inductor.fx_passes import post_grad
+from torch._inductor.lowering import lowerings
 from torch._inductor.test_case import TestCase
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+)
 
 
 class DeviceBackendInitTest(TestCase):
@@ -384,6 +399,96 @@ class DeviceBackendInitTest(TestCase):
         torch._inductor.aot_compile(exported.module(), (x,))
         self.assertEqual(calls["n"], 1)
         self.assertIsNotNone(get_scheduling_for_device(self.device))
+
+
+@torch.library.custom_op("test_device_backends::backend_only", mutates_args=())
+def backend_only(x: torch.Tensor) -> torch.Tensor:
+    return x * 2
+
+
+@backend_only.register_fake
+def _(x: torch.Tensor) -> torch.Tensor:
+    return torch.empty_like(x)
+
+
+@instantiate_parametrized_tests
+class DeviceBackendRegistrationTest(TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.dict(common.device_backends)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @parametrize("selected", [True, False])
+    @config.patch(force_disable_caches=True)
+    def test_lowerings_and_custom_pre_pass(self, selected: bool) -> None:
+        events = []
+        pre_pass = mock.Mock(spec=CustomGraphModulePass)
+        pre_pass.side_effect = lambda gm: events.append("custom_pre_pass")
+        pre_pass.uuid.return_value = "custom_pre_pass"
+        decline = mock.Mock(return_value=None)
+        patterns = post_grad.pass_patterns[0]
+
+        def apply(graph):
+            events.append("pattern_pass")
+            return type(patterns).apply(patterns, graph)
+
+        aten = torch.ops.aten
+        register_device_backend(
+            "cpu",
+            config.cpu_backend if selected else "unselected",
+            uuid="test",
+            lowerings={
+                aten.mul.Tensor: lambda a, b: lowerings[aten.add.Tensor](a, b),
+                aten.sin.default: decline,
+            },
+            custom_pre_pass=pre_pass,
+        )
+        x, y = torch.randn(8), torch.randn(8)
+        with mock.patch.object(patterns, "apply", apply):
+            out = torch.compile(lambda x, y: (x * y).sin(), fullgraph=True)(x, y)
+        self.assertEqual(out, ((x + y) if selected else (x * y)).sin())
+        self.assertEqual(decline.call_count, int(selected))
+        expected = ["custom_pre_pass", "pattern_pass"] if selected else ["pattern_pass"]
+        self.assertEqual(events, expected)
+
+    @parametrize("declines", [True, False])
+    @config.patch(implicit_fallbacks=False, force_disable_caches=True)
+    def test_lowering_of_op_inductor_does_not_lower(self, declines: bool) -> None:
+        mul = lowerings[torch.ops.aten.mul.Tensor]
+        lowering = mock.Mock(side_effect=lambda x: None if declines else mul(x, 2))
+        op = torch.ops.test_device_backends.backend_only.default
+        register_device_backend(
+            "cpu", config.cpu_backend, uuid="test", lowerings={op: lowering}
+        )
+        x = torch.randn(8)
+        fn = torch.compile(backend_only, fullgraph=True)
+        if declines:
+            with self.assertRaisesRegex(Exception, "missing lowering"):
+                fn(x)
+        else:
+            self.assertEqual(fn(x), x * 2)
+        lowering.assert_called_once()
+
+    def test_fx_graph_cache_key(self) -> None:
+        pickler = FxGraphCachePickler(torch.fx.GraphModule({}, torch.fx.Graph()))
+
+        def key(name, uuid, pre_pass_uuid="pre_pass"):
+            pre_pass = mock.Mock(spec=CustomGraphModulePass)
+            pre_pass.uuid.return_value = pre_pass_uuid
+            register_device_backend("cpu", name, uuid=uuid, custom_pre_pass=pre_pass)
+            CacheabilityValidator(None)._check_custom_passes()
+            return pickler.dumps(FxGraphHashDetails(None, [], {}, []))
+
+        selected = config.cpu_backend
+        self.assertEqual(key(selected, "a"), key(selected, "a"))
+        self.assertNotEqual(key(selected, "a"), key(selected, "b"))
+        self.assertNotEqual(key(selected, "a"), key(selected, "a", "other"))
+        self.assertEqual(key("unselected", "a"), key("unselected", None, None))
+        with self.assertRaisesRegex(BypassFxGraphCache, "custom pre-pass"):
+            key(selected, "a", None)
+        with self.assertRaisesRegex(BypassFxGraphCache, "without a uuid"):
+            key(selected, None)
 
 
 if __name__ == "__main__":

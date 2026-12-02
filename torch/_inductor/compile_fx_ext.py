@@ -26,12 +26,12 @@ from torch._inductor.output_code import (
     CompiledFxGraphConstantsWithGm,
     OutputCode,
 )
-from torch._inductor.utils import patch_subprocess_env
+from torch._inductor.utils import get_current_backend, patch_subprocess_env
 from torch._subclasses.fake_tensor import CppFakeTensorMode, FakeTensorMode
 from torch.utils._ordered_set import OrderedSet
 
 from . import config
-from .codegen.common import custom_backend_codegen_configs
+from .codegen.common import custom_backend_codegen_configs, device_backends
 from .compile_fx import _CompileFxKwargs, _InProcessFxCompile, FxCompile, log
 from .debug import DebugContext
 from .graph import GraphLowering
@@ -555,6 +555,11 @@ class _SerializedFxCompile(FxCompile):
             log.debug(
                 "Skipping %s compile: graph contains user kernel wrappers", type(self)
             )
+            return None
+
+        # register_device_backend registrations are process-local too
+        if any(get_current_backend(device) == name for device, name in device_backends):
+            log.debug("Skipping %s compile: a device backend applies", type(self))
             return None
 
         context = torch._guards.TracingContext.try_get()

@@ -50,7 +50,13 @@ from torch.fx.passes.runtime_assert import _get_sym_val
 from torch.utils._ordered_set import OrderedSet
 
 from .. import config, inductor_prims, ir, pattern_matcher  # noqa: F401
-from ..codegen.common import BackendFeature, custom_backend_passes, has_backend_feature
+from ..codegen.common import (
+    BackendFeature,
+    custom_backend_passes,
+    device_backends,
+    get_device_backend,
+    has_backend_feature,
+)
 from ..fx_utils import (
     FakeTensorUpdater,
     get_fake_args_kwargs,
@@ -419,6 +425,19 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
         GraphTransformObserver(gm, "post_grad_custom_pre_pass").apply_graph_pass(
             post_grad_custom_pre_pass
         )
+
+    if device_backends:
+        devices = OrderedSet(
+            val.device.type
+            for node in gm.graph.nodes
+            for val in pytree.tree_leaves(node.meta.get("val"))
+            if isinstance(val, torch.Tensor)
+        )
+        for device in devices:
+            backend = get_device_backend(device)
+            if backend is not None and backend.custom_pre_pass is not None:
+                name = f"device_backend_pre_pass_{device}"
+                GraphTransformObserver(gm, name).apply_gm_pass(backend.custom_pre_pass)
 
     if torch._C._has_mkldnn:
         if (
