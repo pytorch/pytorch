@@ -433,7 +433,9 @@ def param_groups_for_muon(
     ``other_params``. Token/position embeddings and the final LM head, although
     matrix-shaped, are conventionally
     trained with a standard optimizer such as AdamW (see Keller Jordan's Muon
-    and `Building Parameter Groups`_ in Microsoft Dion); however, since naming
+    and `Building Parameter Groups
+    <https://github.com/microsoft/dion?tab=readme-ov-file#building-parameter-groups>`__
+    in Microsoft Dion); however, since naming
     conventions vary across models, this helper does **not** exclude them by
     default. Callers should pass ``exclude_name_patterns`` (typically
     ``("embed", "lm_head")``) explicitly to obtain that partition.
@@ -481,9 +483,6 @@ def param_groups_for_muon(
         ... )
         >>> optim_muon = torch.optim.Muon(muon_params, lr=0.02)
         >>> optim_adamw = torch.optim.AdamW(other_params, lr=3e-4)
-
-    .. _Building Parameter Groups:
-        https://github.com/microsoft/dion?tab=readme-ov-file#building-parameter-groups
     """
     if isinstance(exclude_name_patterns, str):
         raise TypeError(
