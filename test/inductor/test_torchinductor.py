@@ -24675,6 +24675,7 @@ if RUN_GPU:
             self.assertTrue(result.min() >= 0)
             self.assertTrue(result.max() < 8)
 
+        @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
         def test_bincount_lowering_no_graph_break(self):
             # aten.bincount has a registered make_fallback; must compile graph-break-free.
             def fn(x):
