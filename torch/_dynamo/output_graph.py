@@ -497,6 +497,8 @@ class OutputGraphGuardsState:
     compile_on_one_rank: bool = False
     # torch.fx.traceback annotation active when the frame started tracing
     fx_annotation: dict[str, Any] | None = None
+    # torch.compiler.guard_ctx label active when the frame started tracing
+    guard_context_label: str | None = None
     # ___unnamed_scope_* key -> source of the namespace it was minted for
     unnamed_scope_sources: dict[str, Source] = dc_field(default_factory=dict)
 
@@ -525,6 +527,7 @@ class OutputGraphGuardsState:
             current_device=self.current_device,
             global_state_guard=self.global_state_guard,
             fx_annotation=self.fx_annotation,
+            guard_context_label=self.guard_context_label,
             unnamed_scope_sources=self.unnamed_scope_sources,
             name_of_builtins_dict_key_in_fglobals=self.name_of_builtins_dict_key_in_fglobals,
             export=self.export,
@@ -681,6 +684,7 @@ class OutputGraphCommon(OutputGraphGuardsState):
             output_graph_guards_state.name_of_builtins_dict_key_in_fglobals,
             output_graph_guards_state.compile_on_one_rank,
             fx_annotation=output_graph_guards_state.fx_annotation,
+            guard_context_label=output_graph_guards_state.guard_context_label,
             unnamed_scope_sources=output_graph_guards_state.unnamed_scope_sources,
         )
 
@@ -854,6 +858,9 @@ class OutputGraph(OutputGraphCommon):
                 export=self.export,
             )
         self.tracing_context: TracingContext = TracingContext(fake_mode)
+        self.guard_context_label = (
+            self.tracing_context.guards_context.current_guard_label
+        )
         self.tracing_context.traced_code.append(f_code)
         self.tracing_context.cudagraph_annotation = self.cudagraph_annotation
         self.traced_code = self.tracing_context.traced_code
@@ -1284,6 +1291,7 @@ class OutputGraph(OutputGraphCommon):
         self.guards.add(GlobalStateSource().make_guard(GuardBuilder.DEFAULT_DEVICE))
 
         self.guards.add(GlobalStateSource().make_guard(GuardBuilder.FX_ANNOTATION))
+        self.guards.add(GlobalStateSource().make_guard(GuardBuilder.GUARD_CONTEXT))
 
         self.guards.add(GlobalStateSource().make_guard(GuardBuilder.GLOBAL_STATE))
         self.guards.add(
