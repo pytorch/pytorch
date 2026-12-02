@@ -124,42 +124,19 @@ class FSDPCommContext:
         self.reduce_scatter_max_input_buffers: int = 1
         # Post-forward order for implicit backward prefetching
         self.post_forward_order: list[FSDPParamGroup] = []  # will cause ref cycles
-        # Parallel to post_forward_order: forward id when each entry was
-        # recorded, used to distinguish same-forward retain_graph targets from
+        # Indices in post_forward_order where each grad-enabled root forward
+        # began, used to distinguish same-forward retain_graph targets from
         # completed prior-forward targets under gradient accumulation.
-        self._post_forward_ids: list[int] = []
-        self._forward_id: int = 0
+        self._forward_start_indices: set[int] = set()
         self.device_handle = device_handle
         self.all_gather_copy_in_stream = all_gather_copy_in_stream
 
-    def next_forward_id(self) -> int:
-        self._forward_id += 1
-        return self._forward_id
-
-    def record_post_forward(self, group: FSDPParamGroup) -> int:
-        post_forward_index = len(self.post_forward_order)
-        self.post_forward_order.append(group)
-        self._post_forward_ids.append(self._forward_id)
-        return post_forward_index
+    def mark_forward_start(self) -> None:
+        self._forward_start_indices.add(len(self.post_forward_order))
 
     def clear_post_forward_order(self) -> None:
         self.post_forward_order.clear()
-        self._post_forward_ids.clear()
-
-    def should_backward_prefetch(
-        self, curr_index: int, target_index: int, target: FSDPParamGroup
-    ) -> bool:
-        # Prefetch if the target still has a pending backward, or if it belongs
-        # to the same forward pass (e.g. a shared module reused across
-        # retain_graph=True backwards). Read _post_forward_ids lazily so a
-        # cleared order on a shared comm_ctx cannot IndexError.
-        if target._post_forward_indices:
-            return True
-        return (
-            curr_index < len(self._post_forward_ids)
-            and self._post_forward_ids[target_index]
-            == self._post_forward_ids[curr_index]
-        )
+        self._forward_start_indices.clear()
 
     def get_all_gather_streams(
         self, async_op: bool, training_state: TrainingState
@@ -718,7 +695,8 @@ class FSDPParamGroup:
     def _record_post_forward(self) -> None:
         # Since a group has one pre-backward unshard for each forward call
         # before the backward, we record each usage (with multiplicity)
-        post_forward_index = self.comm_ctx.record_post_forward(self)
+        post_forward_index = len(self.comm_ctx.post_forward_order)
+        self.comm_ctx.post_forward_order.append(self)
         self._post_forward_indices.append(post_forward_index)
 
     @_dynamo_disable
@@ -1133,8 +1111,12 @@ class FSDPParamGroup:
                 # block1.moe walks back past block1 to prefetch block0.moe then block0.
                 curr_modules = self.modules
                 target_modules: tuple[nn.Module, ...] | None = None
+                starts = self.comm_ctx._forward_start_indices
+                crossed = False
                 for step in range(1, curr_index + 1):
                     target_index = curr_index - step
+                    if (target_index + 1) in starts:
+                        crossed = True
                     target = self.comm_ctx.post_forward_order[target_index]
                     if target_modules is None:
                         if target.modules is curr_modules:
@@ -1142,18 +1124,18 @@ class FSDPParamGroup:
                         target_modules = target.modules
                     elif target.modules is not target_modules:
                         break
-                    if self.comm_ctx.should_backward_prefetch(
-                        curr_index, target_index, target
-                    ):
+                    # Prefetch if the target still has a pending backward, or
+                    # belongs to the same forward pass (e.g. retain_graph=True).
+                    if target._post_forward_indices or not crossed:
                         # Prefetch all groups of the target module in
                         # reverse forward order (highest index first),
                         # matching the explicit path in _pre_backward.
                         self._prefetch_unshard(target, "backward")
             elif curr_index > 0:
-                target_index = curr_index - 1
-                target = self.comm_ctx.post_forward_order[target_index]
-                if self.comm_ctx.should_backward_prefetch(
-                    curr_index, target_index, target
+                target = self.comm_ctx.post_forward_order[curr_index - 1]
+                if (
+                    target._post_forward_indices
+                    or curr_index not in self.comm_ctx._forward_start_indices
                 ):
                     self._prefetch_unshard(target, "backward")
 

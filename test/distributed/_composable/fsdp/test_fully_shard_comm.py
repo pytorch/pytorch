@@ -202,8 +202,8 @@ class TestFSDPCommContext(TestCase):
             )
             sentinel_group = MagicMock()
             sentinel_rs = MagicMock()
-            forward_id = comm_ctx.next_forward_id()
-            comm_ctx.record_post_forward(sentinel_group)
+            comm_ctx.mark_forward_start()
+            comm_ctx.post_forward_order.append(sentinel_group)
             comm_ctx.reduce_scatter_states.append(sentinel_rs)
 
             comm_ctx.lazy_init(torch.device("cpu"))
@@ -220,8 +220,7 @@ class TestFSDPCommContext(TestCase):
             streams,
         )
         self.assertEqual(comm_ctx.post_forward_order, [sentinel_group])
-        self.assertEqual(comm_ctx._post_forward_ids, [forward_id])
-        self.assertEqual(comm_ctx._forward_id, forward_id)
+        self.assertEqual(comm_ctx._forward_start_indices, {0})
         self.assertEqual(comm_ctx.reduce_scatter_states, [sentinel_rs])
 
 
@@ -2170,10 +2169,10 @@ class TestFullyShardPrefetch(FSDPTest):
                 self.assertEqual(sharded_unshards, [])
 
     def _test_backward_prefetch_pipelined_1f1b(self):
-        # F0, F1, B0, F2, B1, B2: B1's cross-forward prefetch target (`2`) has a
-        # different forward_id from B1's `0` yet still has a pending backward
-        # (B2), so it must still be prefetched; B2 has no remaining pending
-        # backward so `0` skips prefetching.
+        # F0, F1, B0, F2, B1, B2: B1's cross-forward prefetch target (`2`) is
+        # across a forward boundary from B1's `0` yet still has a pending
+        # backward (B2), so it must still be prefetched; B2 has no remaining
+        # pending backward so `0` skips prefetching.
         dim = 8
         model = nn.Sequential(*(nn.Linear(dim, dim) for _ in range(3)))
         for layer in model:
@@ -2284,9 +2283,9 @@ class TestFullyShardPrefetch(FSDPTest):
     def test_backward_prefetch_shared_comm_ctx_interleaved_roots(self):
         # Two FSDP roots sharing a comm_ctx without manual _lazy_init() (e.g.
         # interleaved pipeline stages): the second root's first forward must
-        # preserve the first root's post_forward_order entries, and per-forward
-        # ids must skip completed targets from another root regardless of
-        # backward order (B_b -> B_a or B_a -> B_b).
+        # preserve the first root's post_forward_order entries, and forward
+        # start boundaries must skip completed targets from another root
+        # regardless of backward order (B_b -> B_a or B_a -> B_b).
         dim = 8
         inp = torch.randn((4, dim), device=device.type)
 
@@ -2331,7 +2330,7 @@ class TestFullyShardPrefetch(FSDPTest):
         )
         self.assertEqual(bwd_prefetches, [roots[0][0]])
 
-        # Case 2: F_a, F_b, B_a, B_b (distinct forward_ids, B_a finishes first)
+        # Case 2: F_a, F_b, B_a, B_b (separate forward boundaries, B_a first)
         roots = build_shared_roots()
         for root in roots:
             root.set_is_last_backward(False)
@@ -2343,8 +2342,8 @@ class TestFullyShardPrefetch(FSDPTest):
             out_a.sum(), prefetch_key=module_key
         )
         self.assertEqual(bwd_prefetches, [roots[0][0]])
-        # root_a already ran backward and has a different forward_id, so
-        # root_b[0] must not stale-prefetch root_a[1].
+        # root_a already ran backward and lies before root_b's forward start,
+        # so root_b[0] must not stale-prefetch root_a[1].
         roots[1].set_is_last_backward(True)
         roots[1].set_reshard_after_backward(True)
         bwd_prefetches, _ = self._run_backward_and_record(

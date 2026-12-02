@@ -163,7 +163,8 @@ class FSDPState(_State):
         logger.debug("FSDP::root_pre_forward")
         self._state_ctx.iter_forward_root = self
         self._state_ctx.iter_forward_grad_enabled = torch.is_grad_enabled()
-        self._comm_ctx.next_forward_id()
+        if self._state_ctx.iter_forward_grad_enabled:
+            self._comm_ctx.mark_forward_start()
         with torch.profiler.record_function("FSDP::root_pre_forward"):
             # Wait for optimizer before implicitly prefetched all-gathers
             if (event := self._state_ctx.post_optim_event) is not None:
