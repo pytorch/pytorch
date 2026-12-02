@@ -376,9 +376,9 @@ def select_row_order(
     welford_outs: int,
     acc_bits: int,
     alignment: int,
-) -> Literal["linear", "inner_tree"]:
+) -> Literal["unordered", "inner_tree"]:
     """Pick the kernel order for an unordered row reduction: SM107's measured order at
-    an exact anchor shape, and "linear" elsewhere."""
+    an exact anchor shape, and "unordered" elsewhere."""
     if (
         cc not in _SM107_CCS
         or dtype not in _SM107_DTYPES
@@ -386,18 +386,19 @@ def select_row_order(
         or acc_bits != 32
         or alignment < tile.TRANSFER_ALIGNMENT
     ):
-        return "linear"
-    # Seed measured anchors; intermediate sizes retain their existing policy.
+        return "unordered"
+    # Seed measured anchors; intermediate sizes retain their existing policy, so a
+    # row's bits can change with M.
     size = M * N * dtype.itemsize
     if size not in _SM107_SIZES:
-        return "linear"
+        return "unordered"
     # Two-output var_mean follows var's measurements without its own.
     welford = welford_outs == nouts
     # Only argmax with int32 indices (32-bit accumulators) was measured.
     argmax = trait_type is ArgMaxOps
     simple = trait_type in _SM107_ONE_FIELD and nfields == 1
     if not (simple or argmax or welford):
-        return "linear"
+        return "unordered"
     large = size in _SM107_FULL_SIZES
     if N == 1024:
         inner = welford or (dtype == torch.bfloat16 and argmax)
@@ -416,7 +417,7 @@ def select_row_order(
         )
     if inner:
         return "inner_tree"
-    return "linear"
+    return "unordered"
 
 
 class _ItreePlan(NamedTuple):
