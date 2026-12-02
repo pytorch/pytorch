@@ -777,39 +777,19 @@ def _is_library_module(module_name: str | None) -> bool:
     return True
 
 
-def _defined_where_read(
-    value: object, global_name: str, user_stack: traceback.StackSummary | None
-) -> bool:
-    """
-    Whether ``global_name`` is a def or class statement of that name living in
-    the file that read it.
+def _compiled_as(fn: types.FunctionType, qualname: str) -> bool:
+    # functools.wraps copies __qualname__ but not the code object's own
+    # co_qualname.
+    return fn.__code__.co_qualname == qualname
 
-    ``global_name`` is the read's ``GlobalSource.global_name``; the
-    ``GuardFilterEntry.name`` spelling keeps its ``G[...]`` wrapper and is not
-    it. The reading file is the OUTERMOST frame of the guard's ``user_stack``:
-    a bare GlobalSource denotes the root frame's globals (an inlined frame with
-    other globals reads through an ``__import_`` alias or an
-    ``___unnamed_scope`` dict entry instead), while the stack is stamped at
-    first use, so its innermost frame can be a helper inlined from another
-    file. A def bound under its own name in the reading file is the one binding
-    the inlined-source checksum of that file covers. ``from impl_a import op``
-    takes only a conditional import in the reader, which no checksum sees, and
-    ``act = _impl_a if cfg.fast else _impl_b`` is a slot however close to home
-    the def is; so are ``op = Ops.op`` and a def returned by a factory, which is
-    why the name compared is ``__qualname__``, backed by the code object's own
-    name: functools.wraps copies ``__qualname__`` onto a wrapper but cannot
-    forge its ``co_qualname``, so a same-file ``wraps`` decorator a flag turns
-    on is a slot in both arms. Only a plain function or a class is judged; a
-    bound method or any other proxy that
-    forwards ``__qualname__`` and ``__code__`` is refused before an attribute
-    is read, which also keeps a proxy that answers reads by raising, such as
-    ``torch.classes.<ns>``, out of the value slot. The file is read off the
-    code object, not off ``__module__``: functools.wraps copies ``__module__``
-    along with ``__name__`` and ``__qualname__``, so ``op = torch.compile(op)``
-    behind a flag claims the reader's module while its code lives in
-    eval_frame.py. The object does not tell that shape from an unconditional
-    cross-file decorator, so ``@torch.no_grad()`` on a same-file def is not
-    waived either.
+
+def _class_statement_files(cls: type, name: str) -> list[str]:
+    """
+    The files of ``cls``'s own methods whose ``__qualname__`` and
+    ``co_qualname`` are both ``name.<key>``, i.e. methods a class statement
+    named ``name`` compiled, for ``_defined_where_read`` to compare with the
+    file that read ``name``.
+
     A class has no code object, and its ``__module__`` is no better: namedtuple
     and ``type()`` stamp it from the calling frame (make_dataclass does from
     3.12) under a BARE ``__qualname__`` (a def or class statement inside the
@@ -843,9 +823,60 @@ def _defined_where_read(
     under key ``__annotate_func__`` with ``__qualname__`` ``Cls.__annotate__``,
     so the key rule refuses it and the verdict is the same on every version;
     both annotate keys are skipped outright as well, against a version that
-    stores it under its own name. Nothing else without a code object is
-    waived, because a C-implemented wrapper such as functools.lru_cache claims
-    the reader's module the same way. A ``co_filename`` is not always a path:
+    stores it under its own name.
+    """
+    skip = ("__annotate__", "__annotate_func__")
+    files: list[str] = []
+    for key, attr in vars(cls).items():
+        if isinstance(attr, (staticmethod, classmethod)):
+            attr = attr.__func__
+        elif isinstance(attr, property):
+            attr = attr.fget
+        if not isinstance(attr, types.FunctionType) or key in skip:
+            continue
+        qualname = f"{name}.{key}"
+        if attr.__qualname__ == qualname and _compiled_as(attr, qualname):
+            files.append(attr.__code__.co_filename)
+    return files
+
+
+def _defined_where_read(
+    value: object, global_name: str, user_stack: traceback.StackSummary | None
+) -> bool:
+    """
+    Whether ``global_name`` is a def or class statement of that name living in
+    the file that read it.
+
+    ``global_name`` is the read's ``GlobalSource.global_name``; the
+    ``GuardFilterEntry.name`` spelling keeps its ``G[...]`` wrapper and is not
+    it. The reading file is the OUTERMOST frame of the guard's ``user_stack``:
+    a bare GlobalSource denotes the root frame's globals (an inlined frame with
+    other globals reads through an ``__import_`` alias or an
+    ``___unnamed_scope`` dict entry instead), while the stack is stamped at
+    first use, so its innermost frame can be a helper inlined from another
+    file. A def bound under its own name in the reading file is the one binding
+    the inlined-source checksum of that file covers. ``from impl_a import op``
+    takes only a conditional import in the reader, which no checksum sees, and
+    ``act = _impl_a if cfg.fast else _impl_b`` is a slot however close to home
+    the def is; so are ``op = Ops.op`` and a def returned by a factory, which is
+    why the name compared is ``__qualname__``, backed by the code object's own
+    name: functools.wraps copies ``__qualname__`` onto a wrapper but cannot
+    forge its ``co_qualname``, so a same-file ``wraps`` decorator a flag turns
+    on is a slot in both arms. Only a plain function or a class is judged; a
+    bound method or any other proxy that
+    forwards ``__qualname__`` and ``__code__`` is refused before an attribute
+    is read, which also keeps a proxy that answers reads by raising, such as
+    ``torch.classes.<ns>``, out of the value slot. The file is read off the
+    code object, not off ``__module__``: functools.wraps copies ``__module__``
+    along with ``__name__`` and ``__qualname__``, so ``op = torch.compile(op)``
+    behind a flag claims the reader's module while its code lives in
+    eval_frame.py. The object does not tell that shape from an unconditional
+    cross-file decorator, so ``@torch.no_grad()`` on a same-file def is not
+    waived either.
+    A class is judged by its methods instead, see ``_class_statement_files``.
+    Nothing else without a code object is waived, because a C-implemented
+    wrapper such as functools.lru_cache claims the reader's module the same
+    way. A ``co_filename`` is not always a path:
     an exec records ``<string>``, a REPL ``<stdin>``, and ``_norm`` would
     resolve either against the cwd, so a def exec'd under ``<string>`` and read
     from an exec-generated frame would collide with it and be waived. Only
@@ -861,29 +892,11 @@ def _defined_where_read(
     if value.__qualname__ != global_name:
         return False
 
-    # functools.wraps copies __qualname__ but not the code object's own
-    # co_qualname.
-    def compiled_as(fn: types.FunctionType, qualname: str) -> bool:
-        return fn.__code__.co_qualname == qualname
-
+    files: list[str] = []
     if isinstance(value, type):
-        # 3.14 stores the PEP 649 annotate function under __annotate_func__
-        # with qualname Cls.__annotate__, which the key rule refuses; the skip
-        # covers a version that stores it under its own name.
-        skip = ("__annotate__", "__annotate_func__")
-        files: list[str] = []
-        for key, attr in vars(value).items():
-            if isinstance(attr, (staticmethod, classmethod)):
-                attr = attr.__func__
-            elif isinstance(attr, property):
-                attr = attr.fget
-            if not isinstance(attr, types.FunctionType) or key in skip:
-                continue
-            qualname = f"{global_name}.{key}"
-            if attr.__qualname__ == qualname and compiled_as(attr, qualname):
-                files.append(attr.__code__.co_filename)
-    else:
-        files = [value.__code__.co_filename] if compiled_as(value, global_name) else []
+        files = _class_statement_files(value, global_name)
+    elif _compiled_as(value, global_name):
+        files = [value.__code__.co_filename]
     read = user_stack[0].filename
     if not os.path.isabs(read):
         return False
