@@ -1223,10 +1223,12 @@ c10::intrusive_ptr<CUDAPeerAllocInfo> make_peer_alloc_info(
     if (coordinate_failure) {
       const bool failed =
           storeExchange.barrier_with_error(store, world_size, local_error);
-      TORCH_CHECK(
-          !failed,
-          "SymmetricMemory rendezvous: a peer failed to import, map, or own "
-          "an allocation");
+      if (failed) {
+        C10_THROW_ERROR(
+            DistStoreError,
+            "SymmetricMemory rendezvous: a peer failed to import, map, or own "
+            "an allocation");
+      }
     } else if (use_pg) {
       pg_barrier(group, block->device_idx);
     } else {

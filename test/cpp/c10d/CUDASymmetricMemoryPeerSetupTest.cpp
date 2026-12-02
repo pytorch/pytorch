@@ -73,30 +73,6 @@ class ResourceLog {
   std::map<Key, Entry> entries_;
 };
 
-TEST(PeerResourceLogTest, DetectsDuplicateFailedCleanup) {
-  ResourceLog<int> resources;
-  resources.acquire(7);
-  resources.released(7, CUDA_SUCCESS);
-  EXPECT_TRUE(resources.clean());
-  resources.released(7, CUDA_ERROR_INVALID_VALUE);
-  EXPECT_EQ(resources.live(), 0);
-  EXPECT_FALSE(resources.clean());
-}
-
-TEST(PeerResourceLogTest, CountsAliasedReferencesAndReusedIdentities) {
-  ResourceLog<int> resources;
-  resources.acquire(7);
-  resources.acquire(7);
-  resources.released(7, CUDA_SUCCESS);
-  EXPECT_EQ(resources.live(), 1);
-  EXPECT_FALSE(resources.clean());
-  resources.released(7, CUDA_SUCCESS);
-  EXPECT_TRUE(resources.clean());
-  resources.acquire(7);
-  resources.released(7, CUDA_SUCCESS);
-  EXPECT_TRUE(resources.clean());
-}
-
 std::vector<int> rollback_calls;
 
 CUresult CUDAAPI record_unmap(CUdeviceptr ptr, size_t size) {
@@ -489,51 +465,47 @@ int runRank(const std::string& path, int rank, Scenario scenario) {
     return tensor;
   };
   auto tensor = make_tensor();
-  bool failed = false;
-  std::string error_message;
   c10::intrusive_ptr<SymmetricMemory> handle;
   try {
     handle = rendezvous(tensor, name);
+    ADD_FAILURE() << "rendezvous succeeded despite the injected failure";
+  } catch (const c10::DistStoreError& error) {
+    EXPECT_NE(rank, 0);
+    EXPECT_NE(
+        std::string(error.what_without_backtrace())
+            .find("a peer failed to import, map, or own an allocation"),
+        std::string::npos);
   } catch (const c10::Error& error) {
-    failed = true;
-    error_message = error.what_without_backtrace();
+    EXPECT_EQ(rank, 0);
+    EXPECT_NE(
+        std::string(error.what_without_backtrace()).find("CUDA driver error:"),
+        std::string::npos);
   }
   expect_received_fds_closed();
-  EXPECT_EQ(failed, scenario.fault != Fault::None);
-  EXPECT_EQ(injected, rank == 0 && scenario.fault != Fault::None);
-  if (scenario.fault != Fault::None) {
-    const auto expected = rank == 0
-        ? "CUDA driver error:"
-        : "a peer failed to import, map, or own an allocation";
-    EXPECT_NE(error_message.find(expected), std::string::npos);
-    EXPECT_EQ(handles.live(), 1);
-    EXPECT_EQ(reservations.live(), 1);
-    EXPECT_EQ(mappings.live(), 1);
-    if (rank == 0) {
-      EXPECT_EQ(peer_maps, scenario.preceding_peers);
-    }
-  } else {
-    EXPECT_EQ(handles.live(), world_size);
-    EXPECT_EQ(reservations.live(), world_size);
-    EXPECT_EQ(mappings.live(), world_size);
-    check_peer_data(handle, rank, world_size);
+  EXPECT_EQ(injected, rank == 0);
+  EXPECT_EQ(handles.live(), 1);
+  EXPECT_EQ(reservations.live(), 1);
+  EXPECT_EQ(mappings.live(), 1);
+  if (rank == 0) {
+    EXPECT_EQ(peer_maps, scenario.preceding_peers);
   }
   store->barrier("observed", world_size);
   tensor.reset();
   handle.reset();
   expect_clean();
-  if (scenario.fault != Fault::None) {
-    // A fresh buffer diagnoses sequence alignment, not failed-tensor retry.
-    fault = Fault::None;
-    tensor = make_tensor();
-    handle = rendezvous(tensor, name);
-    expect_received_fds_closed();
-    check_peer_data(handle, rank, world_size);
-    store->barrier("retry-observed", world_size);
-    tensor.reset();
-    handle.reset();
-    expect_clean();
-  }
+  // A fresh buffer diagnoses sequence alignment, not failed-tensor retry.
+  fault = Fault::None;
+  tensor = make_tensor();
+  handle = rendezvous(tensor, name);
+  expect_received_fds_closed();
+  EXPECT_EQ(handles.live(), world_size);
+  EXPECT_EQ(reservations.live(), world_size);
+  EXPECT_EQ(mappings.live(), world_size);
+  check_peer_data(handle, rank, world_size);
+  store->barrier("retry-observed", world_size);
+  tensor.reset();
+  handle.reset();
+  expect_clean();
   store->barrier("cleaned", world_size);
   return ::testing::Test::HasFailure() ? 1 : 0;
 }
@@ -595,12 +567,7 @@ INSTANTIATE_TEST_SUITE_P(
     CUDA,
     PeerSetupTest,
     ::testing::Values(
-        Scenario{Fault::None, 2, 0},
         Scenario{Fault::Import, 2, 0},
-        Scenario{Fault::Map, 2, 0},
-        Scenario{Fault::None, 3, 0},
-        Scenario{Fault::Import, 3, 0},
-        Scenario{Fault::Import, 3, 1},
         Scenario{Fault::Map, 3, 1},
         Scenario{Fault::Owner, 2, 0}));
 

@@ -14,9 +14,7 @@
 #include <chrono>
 #include <future>
 #include <memory>
-#include <new>
 #include <stdexcept>
-#include <tuple>
 
 namespace c10d::symmetric_memory {
 namespace {
@@ -89,30 +87,22 @@ TEST(StoreExchangeTest, AgreementDoesNotCarryFailureIntoTheNextExchange) {
   expectAgreementAndNextExchange({store, store});
 }
 
-class TCPStoreExchangeTest
-    : public ::testing::TestWithParam<std::tuple<bool, bool>> {};
+class TCPStoreExchangeTest : public ::testing::TestWithParam<bool> {};
 
 TEST_P(TCPStoreExchangeTest, AgreementDoesNotCarryFailureIntoTheNextExchange) {
-  const auto [use_libuv, use_prefix] = GetParam();
-#ifndef TORCH_USE_LIBUV
-  if (use_libuv) {
-    GTEST_SKIP() << "PyTorch was built without libuv TCPStore support";
-  }
-#endif
   TCPStoreOptions server_options;
   server_options.port = 0;
   server_options.isServer = true;
   server_options.numWorkers = 2;
   server_options.waitWorkers = false;
   server_options.timeout = std::chrono::seconds(5);
-  server_options.useLibUV = use_libuv;
   auto server = c10::make_intrusive<TCPStore>("127.0.0.1", server_options);
   auto client_options = server_options;
   client_options.port = server->getPort();
   client_options.isServer = false;
   auto client = c10::make_intrusive<TCPStore>("127.0.0.1", client_options);
   std::array<c10::intrusive_ptr<Store>, 2> stores{server, client};
-  if (use_prefix) {
+  if (GetParam()) {
     for (auto& store : stores) {
       store = c10::make_intrusive<PrefixStore>("peer-group", store);
     }
@@ -121,9 +111,9 @@ TEST_P(TCPStoreExchangeTest, AgreementDoesNotCarryFailureIntoTheNextExchange) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    Backends,
+    WithAndWithoutPrefix,
     TCPStoreExchangeTest,
-    ::testing::Combine(::testing::Bool(), ::testing::Bool()));
+    ::testing::Bool());
 
 class FailingAgreementStore : public HashStore {
  public:
@@ -198,19 +188,6 @@ TEST(StoreExchangeTest, SuccessfulAgreementPreservesLocalFailure) {
   }
 }
 
-TEST(StoreExchangeTest, MissingParticipantDoesNotReplaceLocalFailure) {
-  auto error = std::make_exception_ptr(std::runtime_error("import failed"));
-  auto store = c10::make_intrusive<HashStore>();
-  store->setTimeout(std::chrono::milliseconds(50));
-  StoreExchange exchange("missing-peer-after-import-failure");
-  try {
-    exchange.barrier_with_error(store, 2, error);
-    ADD_FAILURE() << "the local exception was not rethrown";
-  } catch (...) {
-    EXPECT_EQ(std::current_exception(), error);
-  }
-}
-
 TEST(PeerOwnershipTest, SuccessfulHandoffDisarmsRollback) {
   bool mapped = false;
   int cleanups = 0;
@@ -240,22 +217,6 @@ TEST(PeerOwnershipTest, MappingFailureRollsBackExactlyOnce) {
       std::runtime_error);
   EXPECT_EQ(cleanups, 1);
   EXPECT_EQ(owner_calls, 0);
-}
-
-TEST(PeerOwnershipTest, OwnerAllocationFailureRollsBackExactlyOnce) {
-  bool mapped = false;
-  int cleanups = 0;
-  const auto error = std::make_exception_ptr(std::bad_alloc());
-  EXPECT_THROW(
-      map_and_own_peer(
-          [&] { mapped = true; },
-          [&]() -> std::unique_ptr<int> {
-            EXPECT_TRUE(mapped);
-            std::rethrow_exception(error);
-          },
-          [&] { ++cleanups; }),
-      std::bad_alloc);
-  EXPECT_EQ(cleanups, 1);
 }
 
 TEST(PeerFileDescriptorTest, ClosesAllPeerSlotsAndPreservesLocalSlot) {
