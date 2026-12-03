@@ -277,8 +277,7 @@ class CudagraphsBackend:
 
 # aot_cudagraphs only applies CUDA graphs to the graph.  It is also helpful
 # for debugging and can serve as a perf baseline.
-_cudagraphs_backend = CudagraphsBackend()
-register_backend(name="cudagraphs", compiler_fn=_cudagraphs_backend)
+register_backend(name="cudagraphs", compiler_fn=CudagraphsBackend())
 
 
 def cudagraphs_inner(
