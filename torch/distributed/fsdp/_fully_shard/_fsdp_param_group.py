@@ -614,7 +614,7 @@ class FSDPParamGroup:
         if self._manual_reshard:
             return
         if self._training_state == TrainingState.FORWARD:
-            if not self._effective_reshard_after_forward:
+            if self.post_forward_mesh_info is None:
                 return
             if self._use_post_forward_mesh:
                 self._to_sharded_post_forward()
@@ -979,13 +979,11 @@ class FSDPParamGroup:
         # gradient that starts accumulating across backwards needs the cast.
         # Chosen in pre-forward and kept until post-backward so that a
         # compiled backward can use the grad_dtype its forward was traced with.
-        # Under set_defer_gradient_reduction(True), only update parameters
-        # owned by the called module so sibling modules in a grouped FSDP unit
-        # keep their forward-traced grad_dtype.
-        params = (
-            self._deferring_params_by_module.get(module, ())
-            if self._defer_gradient_reduction
-            else self._fsdp_params_deferring_grad_upcast
+        # Filter to parameters owned by the called module so standalone calls
+        # on one module in a grouped FSDP unit never mutate sibling modules'
+        # forward-traced grad_dtype.
+        params = self._deferring_params_by_module.get(
+            module, self._fsdp_params_deferring_grad_upcast
         )
         for fsdp_param in params:
             param = getattr(fsdp_param, "_unsharded_param", None)
@@ -1303,13 +1301,9 @@ class FSDPParamGroup:
         return self.reduce_grads and not self._defer_gradient_reduction
 
     @property
-    def _reshard_after_forward(self) -> bool:
-        return self._effective_reshard_after_forward
-
-    @property
     def _use_post_forward_mesh(self) -> bool:
         return (
-            self._reshard_after_forward
+            self._effective_reshard_after_forward
             and self.mesh_info != self.post_forward_mesh_info
         )
 
