@@ -276,6 +276,16 @@ class TestSubprocess(TestCase):
             self.assertEqual(_AsyncFxCompile._stat_bg_started, 2)
             self.assertEqual(_AsyncFxCompile._stat_bg_finished, 2)
 
+    def test_virtualized_serializer_interpreter(self):
+        # The serialized compile poisons every V value that
+        # _VirtualizedSerializer does not carry, and codegen reads
+        # V.interpreter for ops called outside a LoopBody.
+        from torch._inductor.compile_fx_ext import _VirtualizedSerializer
+        from torch._inductor.virtualized import NullHandler, V
+
+        with _VirtualizedSerializer.serialize().patch():
+            self.assertIsInstance(V.interpreter, NullHandler)
+
     @requires_gpu()
     @requires_triton()
     @torch._inductor.config.patch(
