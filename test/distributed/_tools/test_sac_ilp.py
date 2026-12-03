@@ -19,6 +19,7 @@ from torch.testing._internal.common_device_type import instantiate_device_type_t
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
+    skipIfXpu,
     TestCase,
 )
 from torch.testing._internal.distributed._tensor.common_dtensor import (
@@ -158,6 +159,10 @@ class TestSACILP(TestCase):
         return mod_info
 
     @unittest.skipIf(not HAS_PULP, "pulp package not installed")
+    @skipIfXpu(
+        msg="roofline runtime estimation is not enabled for xpu: "
+        "https://github.com/intel/torch-xpu-ops/issues/2340"
+    )
     def test_sac_ilp_case1(self, device):
         """
         This is a case where the memory budget is either binding or too tight,
@@ -201,6 +206,10 @@ class TestSACILP(TestCase):
             )
 
     @unittest.skipIf(not HAS_PULP, "pulp package not installed")
+    @skipIfXpu(
+        msg="roofline runtime estimation is not enabled for xpu: "
+        "https://github.com/intel/torch-xpu-ops/issues/2340"
+    )
     def test_sac_ilp_case2(self, device):
         """
         This is a case where the memory budget is not binding, meaning that no
