@@ -2822,7 +2822,7 @@ class triton:
     enable_persistent_tma_matmul = (
         os.environ.get("ENABLE_PERSISTENT_TMA_MATMUL", "0") == "1"
     )
-    # Intel XPU mm templates (mm_xpu_persistent, mm_xpu_non_persistent) for BF16/FP16.
+    # Intel XPU mm/bmm descriptor templates (mm_xpu_*, bmm_xpu_*) for BF16/FP16.
     enable_xpu_mm_templates = os.environ.get("ENABLE_XPU_MM_TEMPLATES", "1") == "1"
     # Try fusing row reductions of a Triton template's output into its epilogue,
     # for template configs whose output tile spans full rows. A fusion is kept
