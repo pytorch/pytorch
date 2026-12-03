@@ -6801,7 +6801,8 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         SM75 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (7, 5)
 
         if TEST_WITH_ROCM:
-            _test(17, k, n, use_transpose_a, use_transpose_b, True)
+            for m in (1, 8, 16, 17):
+                _test(m, k, n, use_transpose_a, use_transpose_b, True)
         else:
             if not use_transpose_a and use_transpose_b:
                 if SM80OrLater or SM70 or SM75:
@@ -6840,9 +6841,12 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         def _gen_pair(m, k, n):
             return genf_int(m, k), genf_int(k, n)
 
-        self.assertRaisesRegex(RuntimeError,
-                               r"self.size\(0\) needs to be greater than 16, but got 16",
-                               lambda: torch._int_mm(*_gen_pair(16, 8, 32)))
+        if TEST_WITH_ROCM:
+            self.assertEqual(torch._int_mm(*_gen_pair(0, 8, 32)).shape, (0, 32))
+        else:
+            self.assertRaisesRegex(RuntimeError,
+                                   r"self.size\(0\) needs to be greater than 16, but got 16",
+                                   lambda: torch._int_mm(*_gen_pair(16, 8, 32)))
         self.assertRaisesRegex(RuntimeError,
                                r"self.size\(1\) needs to be greater than 0 and a multiple of 8, but got 7",
                                lambda: torch._int_mm(*_gen_pair(17, 7, 32)))
