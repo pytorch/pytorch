@@ -9133,8 +9133,9 @@ SavedForBackwardsAOTOutput(idx=5)""",
     def test_zerotensor_unused_materialization_removed(self):
         # The unused zeros_like is removed, so the backend is not called.
         cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(lambda t: t.shape[0], backend=cnt)
-        self.assertEqual(opt_fn(torch._efficientzerotensor(3)), 3)
+        # Not t.shape[0]: a symbolic size is a graph output under dynamic shapes.
+        opt_fn = torch.compile(lambda t: t.dim(), backend=cnt)
+        self.assertEqual(opt_fn(torch._efficientzerotensor(3)), 1)
         self.assertEqual(cnt.frame_count, 0)
 
     def test_zerotensor_optimizer_grad_guarded(self):
