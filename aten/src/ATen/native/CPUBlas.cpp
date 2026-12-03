@@ -129,8 +129,8 @@ C10_DIAGNOSTIC_POP()
 // Runs a bf16/f16 gemm on MKL, which only writes f32 C, through an f32 copy of C.
 // Returns false when the ATen kernel should handle the problem instead: tiny
 // problems (same bound as mkldnn_gemm, where MKL's call overhead dominates),
-// alpha == 0 (ATen kernel still propagates inf/NaN) and skinny transa ones, and
-// bf16 matrix-vector products with only B transposed.
+// alpha == 0 (ATen kernel still propagates inf/NaN), skinny transa ones and bf16
+// matrix-vector products with transa == N and transb == T.
 template <typename scalar_t>
 bool mkl_xf16_gemm(
     TransposeType transa, TransposeType transb,
@@ -152,8 +152,10 @@ bool mkl_xf16_gemm(
   const int64_t min_cols_transa = m * k <= 1024 * 1024 ? 24 : 24 + 6 * threads;
   const bool skinny_transa = transa != TransposeType::NoTranspose &&
       transb == TransposeType::NoTranspose && n < min_cols_transa;
-  // MKL's bf16 gemm is slow for matrix-vector products with A not transposed. With B
-  // transposed the ATen kernel is much faster
+  // MKL's bf16 gemm is slow for n == 1 when A is not transposed. The flags are this
+  // column-major gemm's, so transb == T with n == 1 is a contiguous vector, e.g. v in
+  // A.t() @ v. With transb == N, e.g. x @ W for a row vector x, the ATen kernel runs single
+  // threaded and is as slow as MKL on one thread, so MKL is kept for multithreaded speedup
   const bool bf16_gemv_transb = std::is_same_v<scalar_t, at::BFloat16> && n == 1 &&
       transa == TransposeType::NoTranspose && transb != TransposeType::NoTranspose;
   if (m * n * k <= 16 * 16 * 16 || alpha == 0.0f || skinny_transa || bf16_gemv_transb ||
