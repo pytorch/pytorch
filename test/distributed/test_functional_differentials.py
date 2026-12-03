@@ -400,6 +400,20 @@ class TestFunctionalDifferentials(MultiThreadedTestCase):
         self.assertEqual(grad, expected_grad)
 
     @parametrize("device", devices)
+    @parametrize("reduce_op", ["min", "max"])
+    @parametrize("coalesced", [False, True])
+    def test_all_reduce_fp16_tie_grad_overflow(self, device, reduce_op, coalesced):
+        x = torch.ones(1, device=device, dtype=torch.float16, requires_grad=True)
+        group = dist.group.WORLD.group_name
+        if coalesced:
+            (out,) = fcols.all_reduce_coalesced([x], reduce_op, group=group)
+        else:
+            out = fcols.all_reduce(x, reduce_op, group=group)
+        grad = torch.full_like(x, 40000)
+        out.backward(grad)
+        self.assertEqual(x.grad, grad, rtol=0, atol=0)
+
+    @parametrize("device", devices)
     @parametrize("dtype", tie_dtypes)
     @parametrize("reduce_op_name, reduce_op", min_max_reduce_ops)
     def test_all_reduce_min_max_ties_backward(
