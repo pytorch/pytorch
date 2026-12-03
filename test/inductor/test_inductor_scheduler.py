@@ -2934,6 +2934,33 @@ class TestScheduler(TestCase):
         self.assertNotIn("extern_kernels.mm", code)
         self.assertNotIn(f"(1, {K}, {N})", code)
 
+    @inductor_config.patch(realize_opcount_threshold=30)
+    def test_broadcast_with_several_users_is_realized_once(self, device):
+        # Like T5's attention bias, which every layer reads: a broadcast result
+        # with more than one user is computed once and stored, instead of
+        # realizing its small input and recomputing the result in each user.
+        B, H, S = 4, 8, 64
+
+        def fn(bias, mask):
+            for _ in range(13):
+                bias = bias * 1.25 + 0.5
+            pb = bias + mask
+            return pb.sum(-1), pb.amax(-1)
+
+        torch.manual_seed(0)
+        bias = torch.randn(1, H, S, S, device=device)
+        mask = torch.randn(B, 1, 1, S, device=device)
+        expected = fn(bias, mask)
+
+        torch._dynamo.reset()
+        with fresh_inductor_cache():
+            actual, (code,) = run_and_get_code(
+                torch.compile(fn, backend="inductor", fullgraph=True), bias, mask
+            )
+
+        self.assertEqual(expected, actual)
+        self.assertIn(f"({B}, {H}, {S}, {S})", code)
+
 
 class TestScoreFusionMemory(TestCase):
     """

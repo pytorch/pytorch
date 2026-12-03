@@ -1346,6 +1346,13 @@ def needs_broadcast(sizes: Sequence[sympy.Expr], target: Sequence[sympy.Expr]) -
     )
 
 
+def sole_user_is_sum(node: torch.fx.Node | None) -> bool:
+    if node is None or len(node.users) != 1:
+        return False
+    (user,) = node.users
+    return user.target in (aten.sum.default, aten.sum.dim_IntList)
+
+
 def realize_broadcast_inputs_over_opcount(inputs: Sequence[TensorBox]) -> None:
     """
     A pointwise op inlines its inputs' inner_fns, so its opcount is about the
@@ -1356,8 +1363,12 @@ def realize_broadcast_inputs_over_opcount(inputs: Sequence[TensorBox]) -> None:
     which is much cheaper than realizing the result. For example, the M=1 mm
     decomposition (x.unsqueeze(2) * w.unsqueeze(0)).sum(1) would otherwise
     write its (1, K, N) product to memory and read it back.
+
+    Only done when the op's sole user is a sum, which the result fuses into.
+    A result with other users is worth realizing: it is computed once and
+    read by all of them, instead of being recomputed in each.
     """
-    if len(inputs) < 2:
+    if len(inputs) < 2 or not sole_user_is_sum(V.graph.current_node):
         return
     target = functools.reduce(
         broadcast_symbolic_shapes, (x.get_size() for x in inputs), ()
