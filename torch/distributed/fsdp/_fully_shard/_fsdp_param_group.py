@@ -83,6 +83,15 @@ class FSDPCommContext:
     all_gather_state: AllGatherState | None = None
     active_gradient_reduction: _GradientReductionState | None = None
 
+    def __init__(self) -> None:
+        # Post-forward order for implicit backward prefetching. Clear via
+        # clear_post_forward_order() so _forward_start_indices stays in sync.
+        self.post_forward_order: list[FSDPParamGroup] = []  # will cause ref cycles
+        # Indices in post_forward_order where each root forward began. Implicit
+        # backward prefetch stops at these boundaries so a microbatch never
+        # prefetches a prior forward's modules.
+        self._forward_start_indices: set[int] = set()
+
     def lazy_init(self, device: torch.device):
         self.device_handle = _get_device_handle(device.type)
         # Setting the all-gather/reduce-scatter streams to be higher priority
@@ -120,8 +129,18 @@ class FSDPCommContext:
         # FSDPState._init_shared_state. It lives here, not per group, because
         # reduce_scatter_states is a single shared list governed by one cap.
         self.reduce_scatter_max_input_buffers: int = 1
-        # Post-forward order for explicit backward prefetching
-        self.post_forward_order: list[FSDPParamGroup] = []  # will cause ref cycles
+        self.clear_post_forward_order()
+
+    def mark_forward_start(self) -> None:
+        """Record the start index of a root forward in ``post_forward_order``."""
+        if not self.post_forward_order:
+            self._forward_start_indices.clear()
+        self._forward_start_indices.add(len(self.post_forward_order))
+
+    def clear_post_forward_order(self) -> None:
+        """Clear ``post_forward_order`` and its recorded forward boundaries."""
+        self.post_forward_order.clear()
+        self._forward_start_indices.clear()
 
     def get_all_gather_streams(
         self, async_op: bool, training_state: TrainingState
@@ -1085,7 +1104,7 @@ class FSDPParamGroup:
         if self._param_group_index != self._num_param_groups - 1:
             return
         module_start = curr_index - self._param_group_index
-        if module_start <= 0:
+        if module_start <= 0 or module_start in self.comm_ctx._forward_start_indices:
             return
         order = self.comm_ctx.post_forward_order
         prev_last = order[module_start - 1]
