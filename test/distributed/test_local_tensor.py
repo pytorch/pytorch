@@ -294,6 +294,18 @@ class TestLocalTensorWorld2(LocalTensorWorldTest):
         for r in range(self.world_size):
             self.assertEqual(tensor._local_tensors[r], torch.full((2,), float(r)))
 
+    def test_chunk_pads_empty_ranks_with_their_own_shape(self):
+        # Under LocalTensor, torch.chunk becomes a per-rank split, which gives
+        # rank 1 (empty on dim 0) a single chunk. Its padding chunk must keep
+        # rank 1's sizes on the other dims.
+        lt = LocalTensor({0: torch.zeros(4, 2, 4), 1: torch.zeros(0, 0, 4)})
+        with LocalTensorMode(lt._ranks):
+            chunks = torch.chunk(lt, 2)
+        self.assertEqual(len(chunks), 2)
+        for chunk in chunks:
+            self.assertEqual(chunk._local_tensors[0].shape, (2, 2, 4))
+            self.assertEqual(chunk._local_tensors[1].shape, (0, 0, 4))
+
 
 class TestLocalTensorRankWorld2(LocalTensorRankTest):
     world_size = 2
@@ -1308,6 +1320,19 @@ class TestLocalTensorWorld8(LocalTensorWorldTest):
             local_res = torch.addmm(input_tensor, tensor_to_shard, tensor_to_replicate)
             full_tensor = dist_res.full_tensor()
             self.assertEqual(full_tensor, local_res)
+
+    def test_redistribute_uneven_with_empty_shards(self):
+        # (1, 1, 4) [S1, S1, S0] on 2x2x2 leaves some ranks empty on dim 0 while
+        # dim 1 is gathered; this raised "narrow unexpectedly changed concrete size".
+        with LocalTensorMode(self.world_size):
+            mesh = init_device_mesh("cpu", (2, 2, 2))
+            x = torch.arange(4.0).reshape(1, 1, 4)
+            dt = distribute_tensor(x, mesh, [Shard(1), Shard(1), Shard(0)])
+            out = dt.redistribute(mesh, [Replicate(), Replicate(), Shard(0)])
+            self.assertEqual(out.full_tensor(), x)
+            self.assertEqual(
+                out.to_local(), distribute_tensor(x, mesh, out.placements).to_local()
+            )
 
 
 from torch.distributed._local_tensor._c10d import local_p2p_op, wait_all
