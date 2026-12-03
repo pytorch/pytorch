@@ -379,9 +379,59 @@ class FSDPModule:
         the unsharded parameter storage; call :meth:`set_keep_unsharded_storage`
         to preserve it.
         """
-        state = self._get_fsdp_state()
-        for fsdp_param_group in state._fsdp_param_groups:
-            fsdp_param_group.reshard()
+        self._get_fsdp_state()._reshard()
+
+    def set_isolated_execution(self, enabled: bool) -> None:
+        """
+        Isolates forward and backward execution of this module from the rest
+        of the FSDP module hierarchy (for example, repeated chunked-loss calls
+        through an output projection after the root module's forward). This is
+        a pure state toggle that issues no collectives; calling
+        ``set_isolated_execution(False)`` is always safe in a ``finally``
+        block, including after exceptions.
+
+        While ``enabled=True``:
+
+        - Parameters unshard lazily on the first forward (if sharded) and stay
+          unsharded across subsequent forwards and backwards.
+        - Backwards accumulate gradients without reducing them and leave other
+          FSDP modules' parameters, pending gradients, and prefetch order
+          untouched.
+        - Running another FSDP module's forward or backward, or calling
+          :meth:`reshard` on this module, raises ``RuntimeError``.
+
+        After ``set_isolated_execution(False)``:
+
+        - For forward-only calls (e.g. ``torch.no_grad``), call :meth:`reshard`
+          explicitly if you want to release full parameters.
+        - If an outer backward through the rest of the model follows, run it
+          normally; shared groups (e.g. ``fully_shard([norm, output])``) stay
+          unsharded for that backward without re-gathering, and any pending
+          gradients are reduced when the outer backward finishes.
+        - If no outer backward follows (e.g. frozen decoder), call
+          :meth:`run_post_backward` explicitly.
+
+        Args:
+            enabled (bool): Whether to enable or disable isolated execution on
+                this module.
+        """
+        self._get_fsdp_state().set_isolated_execution(enabled)
+
+    def run_post_backward(self) -> None:
+        """
+        Runs FSDP's root post-backward callback explicitly for the current
+        iteration (for example, after backwards ran under
+        :meth:`set_isolated_execution` and no outer backward through the rest
+        of the model will follow).
+
+        Call :meth:`set_isolated_execution(False)` first. For all FSDP modules
+        in the hierarchy, reduces and reshards pending gradients per current
+        settings (or marks them pending when
+        :meth:`set_manual_backward_finalization` is enabled), and waits for
+        reductions when :meth:`set_is_last_backward` is true and manual
+        finalization is not active.
+        """
+        self._get_fsdp_state().run_post_backward()
 
     def set_keep_unsharded_storage(self, keep: bool, *, recurse: bool = True) -> None:
         """
