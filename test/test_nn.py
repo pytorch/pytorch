@@ -6008,12 +6008,6 @@ dynamo_wrapper_skips["xpu"] = {
     # https://github.com/intel/torch-xpu-ops/issues/5401
     'test_Hardshrink_no_batch_dim_xpu',
     'test_Softshrink_no_batch_dim_xpu',
-    'test_Conv1d_zero_batch_xpu_fp32',
-    'test_Conv2d_zero_batch_xpu_fp32',
-    'test_Conv3d_zero_batch_xpu_fp32',
-    'test_Conv1d_zero_batch_xpu_tf32',
-    'test_Conv2d_zero_batch_xpu_tf32',
-    'test_Conv3d_zero_batch_xpu_tf32',
     'test_Embedding_sparse_xpu',
     'test_EmbeddingBag_sparse_xpu',
 }
@@ -8004,22 +7998,24 @@ class TestNNDeviceType(NNTestCase):
             _, dgamma, dbeta = torch.ops.aten.native_layer_norm_backward.default(
                 grad_out, x, [N], mean, rstd, weight, bias, [False, True, True])
 
-            x_cpu, weight_cpu, bias_cpu, grad_out_cpu = (t.cpu() for t in (x, weight, bias, grad_out))
+            # fp64 reference: the fp32 CPU kernel sums M/num_threads rows per
+            # thread in fp32, so its error depends on the host's thread count.
+            x_cpu, weight_cpu, bias_cpu, grad_out_cpu = (t.cpu().double() for t in (x, weight, bias, grad_out))
             _, mean_cpu, rstd_cpu = torch.ops.aten.native_layer_norm.default(
                 x_cpu, [N], weight_cpu, bias_cpu, eps)
             _, dgamma_ref, dbeta_ref = torch.ops.aten.native_layer_norm_backward.default(
                 grad_out_cpu, x_cpu, [N], mean_cpu, rstd_cpu, weight_cpu, bias_cpu, [False, True, True])
 
             # The two-pass path (M >= kGammaBetaTwoPassMinM == 2048) reduces
-            # over all M rows in a different order than the CPU reference,
-            # so fp32 accumulation noise grows with M; its worst case is
+            # over all M rows in a different order than the reference, so
+            # fp32 accumulation noise grows with M; its worst case is
             # M=65535, just below the huge-M switch. Bump the tolerance for
             # the whole two-pass/huge-M range rather than only M > 64*1024.
             atol = 1e-3 if M >= 2048 else 1e-4
             rtol = 1e-3 if M >= 2048 else 1e-4
             msg = f"M={M}"
-            self.assertEqual(dgamma.cpu(), dgamma_ref, msg, atol=atol, rtol=rtol)
-            self.assertEqual(dbeta.cpu(), dbeta_ref, msg, atol=atol, rtol=rtol)
+            self.assertEqual(dgamma.cpu().double(), dgamma_ref, msg, atol=atol, rtol=rtol)
+            self.assertEqual(dbeta.cpu().double(), dbeta_ref, msg, atol=atol, rtol=rtol)
 
 
     @onlyAccelerator
@@ -9914,15 +9910,18 @@ class TestNNDeviceType(NNTestCase):
         unittest.skip('Lanczos mode does not support align_corners=True'),
         lambda p: p['mode'] == 'lanczos' and torch.device(p['device']).type == 'cpu' and p['antialias'] and p['align_corners'],
     )
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6206")
     def test_upsamplingBiMode2d(self, device, antialias, align_corners, mode, memory_format):
         self._test_upsamplingBiMode2d(
             device, antialias, align_corners, mode, memory_format
         )
 
-    @parametrize_test("mode", ["nearest", "nearest-exact", "bilinear", "bicubic", "lanczos"])
+    @parametrize_test("mode", ["nearest", "nearest-exact", "bilinear", "bicubic", "lanczos", "inter-area"])
     @parametrize_test("antialias", [True, False])
     @parametrize_test("dtype", [torch.uint8, torch.float32])
+    @decorateIf(
+        unittest.skip("inter-area is CPU only"),
+        lambda p: p["mode"] == "inter-area" and torch.device(p["device"]).type != "cpu",
+    )
     @decorateIf(
         unittest.skip("antialias is only supported for bilinear, bicubic and lanczos"),
         lambda p: p["antialias"] and p["mode"] not in ("bilinear", "bicubic", "lanczos"),
@@ -9946,7 +9945,7 @@ class TestNNDeviceType(NNTestCase):
             out = F.interpolate(x, size=size, mode=mode, antialias=antialias)
             expected = F.interpolate(x_ref, size=size, mode=mode, antialias=antialias)
             self.assertEqual(out, expected)
-            if dtype == torch.uint8 and torch.device(device).type == "cpu" and mode in ("bilinear", "bicubic", "lanczos"):
+            if dtype == torch.uint8 and torch.device(device).type == "cpu" and mode in ("bilinear", "bicubic", "lanczos", "inter-area"):
                 # x is recognized as channels-last, for the uint8 AVX2 / NEON kernels.
                 self.assertEqual(out.stride(), expected.stride())
             else:
@@ -10037,9 +10036,10 @@ class TestNNDeviceType(NNTestCase):
                 if needs_compiled_autograd_workaround
                 else contextlib.nullcontext()
             )
+            # Bilinear/bicubic backward is nondeterministic because of atomic adds
             nondet_tol = (
                 1e-5
-                if torch.device(input_device).type == "cuda"
+                if torch.device(input_device).type in ("cuda", "xpu")
                 else 0.0
             )
             with gradcheck_context:
@@ -10542,6 +10542,29 @@ class TestNNDeviceType(NNTestCase):
         exported = torch.export.export(resize, (x,), dynamic_shapes=({2: height},))
         other = torch.rand(1, 3, 12, 8, device=device)
         self.assertEqual(exported.module()(other), resize(other))
+
+    @onlyCPU
+    @parametrize_test("batch_size,dtype,decoder_view", [
+        (1, torch.float32, False), (2, torch.uint8, False), (1, torch.uint8, True),
+    ])
+    def test_upsamplingInterArea2d_dynamic_channels(self, device, batch_size, dtype, decoder_view):
+        class Resize(torch.nn.Module):
+            def forward(self, x):
+                return F.interpolate(x, size=(4, 6), mode="inter-area")
+
+        def make_input(c):
+            if decoder_view:
+                return torch.ones(8, 12, c, dtype=dtype, device=device).permute(2, 0, 1)[None]
+            return torch.ones(batch_size, c, 8, 12, dtype=dtype, device=device)
+
+        resize = Resize()
+        channels = torch.export.Dim("channels", min=2, max=6)
+        exported = torch.export.export(resize, (make_input(3),), dynamic_shapes=({1: channels},))
+        for c in (3, 5):
+            x = make_input(c)
+            actual, expected = exported.module()(x), resize(x)
+            self.assertEqual(actual, expected)
+            self.assertEqual(actual.stride(), expected.stride())
 
     @onlyCPU
     def test_upsamplingInterArea2d_inconsistent_scales(self, device):
@@ -11875,6 +11898,71 @@ class TestNNDeviceType(NNTestCase):
         if self.device_type == 'cuda' and self.has_cudnn():
             with torch.backends.cudnn.flags(enabled=False):
                 self._test_batchnorm_grad(device)
+
+    def _test_norm_second_order_forward_ad(self, fn, device, dtype):
+        # A norm jvp formula that consumes the kernel's saved mean/invstd is right to first
+        # order but silently drops the d(mean) and d(invstd) terms once differentiated again.
+        # gradgradcheck only covers fwd-over-rev, which stays correct either way, so the two
+        # compositions below are the only ones that expose it.
+        for t_val in (-6.0, -0.5, 0.0, 0.3, 2.5):
+            t = torch.tensor(t_val, dtype=dtype, device=device)
+            ones = torch.ones_like(t)
+
+            leaf = t.clone().requires_grad_()
+            (first,) = torch.autograd.grad(fn(leaf), leaf, create_graph=True)
+            expected = torch.autograd.grad(first, leaf)[0]
+
+            # Forward over forward: both levels go through the jvp formula.
+            nested_jvp = torch.func.jvp(lambda t: torch.func.jvp(fn, (t,), (ones,))[1], (t,), (ones,))[1]
+            self.assertEqual(nested_jvp, expected, msg=f"fwd-over-fwd at t={t_val}")
+
+            # Reverse over forward: backpropagates through the jvp formula's own graph.
+            leaf = t.clone().requires_grad_()
+            with fwAD.dual_level():
+                tangent = fwAD.unpack_dual(fn(fwAD.make_dual(leaf, ones))).tangent
+            rev_over_fwd = torch.autograd.grad(tangent, leaf)[0]
+            self.assertEqual(rev_over_fwd, expected, msg=f"rev-over-fwd at t={t_val}")
+
+    @onlyNativeDeviceTypes
+    @dtypes(torch.double)
+    @parametrize_test("normalized_shape", [(5,), (3, 5)])
+    @parametrize_test("affine", [True, False])
+    def test_layernorm_second_order_forward_ad(self, device, dtype, normalized_shape, affine):
+        make = partial(torch.randn, dtype=dtype, device=device)
+        base, coef = make(4, 3, 5), make(4, 3, 5)
+        weight = make(normalized_shape) if affine else None
+        bias = make(normalized_shape) if affine else None
+
+        def fn(t):
+            x = base + t * coef + t * t * coef.flip(0)
+            y = F.layer_norm(x, normalized_shape, weight=weight, bias=bias, eps=0.25)
+            return (y * coef).sum()
+
+        self._test_norm_second_order_forward_ad(fn, device, dtype)
+
+    def _test_norm_low_precision_forward_ad(self, fn, device, dtype):
+        # The jvp recomputes the statistics, which must be done in the op math dtype
+        # as the kernels do: compare against the same computation done in float32.
+        x = torch.randn(4, 3, 5, dtype=dtype, device=device)
+        v = torch.randn(4, 3, 5, dtype=dtype, device=device)
+
+        def tangent(x, v):
+            with fwAD.dual_level():
+                return fwAD.unpack_dual(fn(fwAD.make_dual(x, v))).tangent
+
+        actual = tangent(x, v)
+        self.assertEqual(actual.dtype, dtype)
+        self.assertEqual(actual.float(), tangent(x.float(), v.float()), atol=5e-2, rtol=5e-2)
+
+    @onlyNativeDeviceTypes
+    @dtypes(torch.bfloat16)
+    def test_layernorm_forward_ad_low_precision(self, device, dtype):
+        def fn(x):
+            weight = torch.linspace(0.5, 1.5, 5, dtype=x.dtype, device=x.device)
+            bias = torch.linspace(-1, 1, 5, dtype=x.dtype, device=x.device)
+            return F.layer_norm(x, (5,), weight, bias, eps=1e-5)
+
+        self._test_norm_low_precision_forward_ad(fn, device, dtype)
 
     @onlyAccelerator
     def test_layernorm_half_precision(self, device):
