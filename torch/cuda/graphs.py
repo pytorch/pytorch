@@ -1261,6 +1261,10 @@ class graph:
     See :ref:`CUDA Graphs <cuda-graph-semantics>` for a general introduction,
     detailed use, and constraints.
 
+    If an exception is raised inside the ``with`` block, any secondary failure
+    from ``capture_end()`` during cleanup is logged and the block's exception
+    propagates.
+
     Arguments:
         cuda_graph (torch.cuda.CUDAGraph): Graph object used for capture.
         pool (optional): Opaque token (returned by a call to :func:`~torch.cuda.graph_pool_handle()` or
@@ -1559,7 +1563,7 @@ class graph:
                 # Preserve an exception raised inside the with-block rather than
                 # masking it with a secondary capture_end() failure.
                 if args and args[0] is not None:
-                    log.warning(
+                    log.debug(
                         "CUDA graph capture_end() failed while unwinding an earlier exception",
                         exc_info=True,
                     )
@@ -1582,7 +1586,7 @@ class graph:
                 unregister_collective_annotation_hooks(self)
             _graph_node_callbacks.disarm()
             _set_annotations_enabled(False)
-        # returning None should propagate exceptions from either capture_end or stream_ctx.__exit__()
+        # returning None propagates the block's exception (if any), or any error from capture_end() / stream_ctx.__exit__() on normal exit
 
 
 _ModuleOrCallable: TypeAlias = Union["torch.nn.Module", Callable[..., object]]

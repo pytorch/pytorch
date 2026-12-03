@@ -8371,36 +8371,69 @@ def forward(self, L_pred_ : torch.Tensor, L_x_ : torch.Tensor):
         "CUDA 12.4 or greater is required for CUDA Graphs with conditional nodes",
     )
     def test_cond_cudagraph_capture_preserves_body_exception(self):
-        # Run in a subprocess so an invalidated conditional capture does not
-        # leave a private stream capturing in the parent test process.
+        # Run in a subprocess so capture-invalidation tests remain isolated.
         script = """
+import logging
+import sys
 import torch
 from torch._higher_order_ops.cond import cond
 from torch._higher_order_ops.cudagraph_conditional_nodes import (
     CUDAGraphCaptureControlFlowOpDispatchMode,
 )
+from torch._higher_order_ops.while_loop import while_loop
 
+logging.basicConfig(level=logging.DEBUG)
+mode = sys.argv[1]
 x = torch.randn(64, device="cuda:0")
 pred = torch.ones((), dtype=torch.bool, device="cuda:0")
+i0 = torch.zeros((), dtype=torch.int64, device="cuda:0")
 g = torch.cuda.CUDAGraph()
 try:
     with torch.cuda.graph(g):
         with CUDAGraphCaptureControlFlowOpDispatchMode():
-            cond(pred, lambda: (torch.cuda.synchronize(), x.sin())[1], lambda: x.cos(), ())
+            if mode == "cond":
+                cond(pred, lambda: (torch.cuda.synchronize(), x.sin())[1], lambda: x.cos(), ())
+            else:
+                while_loop(
+                    lambda i, v: i < 1,
+                    lambda i, v: (i + 1, (torch.cuda.synchronize(), v.sin())[1]),
+                    (i0, x),
+                )
     raise AssertionError("Expected AcceleratorError")
 except torch.AcceleratorError as e:
     if "cudaErrorStreamCaptureUnsupported" not in str(e):
         raise AssertionError(f"Unexpected error: {e}") from e
     if e.__context__ is not None:
         raise AssertionError(f"Unexpected __context__: {e.__context__!r}") from e
+
+if torch.cuda.is_current_stream_capturing():
+    raise AssertionError("Stream should not remain capturing after failed capture")
+
+# Verify a subsequent valid CUDA graph capture succeeds in the same process.
+g2 = torch.cuda.CUDAGraph()
+buf = torch.empty_like(x)
+with torch.cuda.graph(g2):
+    buf.copy_(x + 1.0)
+buf.zero_()
+g2.replay()
+torch.cuda.synchronize()
+if not torch.allclose(buf, x + 1.0):
+    raise AssertionError("Subsequent CUDA graph capture/replay failed")
 """
-        proc = subprocess.run(
-            [sys.executable, "-c", script],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for mode in ("cond", "while_loop"):
+            with self.subTest(mode=mode):
+                proc = subprocess.run(
+                    [sys.executable, "-c", script, mode],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn(
+                    "end_capture_to_conditional_node() failed while unwinding",
+                    proc.stderr,
+                )
 
     @unittest.skipIf(
         not TEST_CUDA_GRAPH_CONDITIONAL_NODES,

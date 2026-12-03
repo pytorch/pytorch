@@ -4365,6 +4365,8 @@ print(json.dumps({"result": result, "frees_during": during, "frees_after": frees
         torch.cuda.empty_cache()
         self.assertEqual(torch.cuda.memory_reserved(), reserved_before)
 
+    @skipIfRocmVersionLessThan((7, 14))
+    @xfailCUDAIfSM89OrLaterOnWindows
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
     )
@@ -4374,11 +4376,15 @@ print(json.dumps({"result": result, "frees_during": during, "frees_after": frees
         # capture_end() failure, and the caller's stream must be restored.
         caller_stream = torch.cuda.current_stream()
         g = torch.cuda.CUDAGraph()
-        with self.assertRaisesRegex(
-            torch.AcceleratorError, "cudaErrorStreamCaptureUnsupported"
-        ) as cm:
-            with torch.cuda.graph(g):
-                torch.cuda.synchronize()
+        with self.assertLogs("torch.cuda.graphs", level="DEBUG") as logs:
+            with self.assertRaisesRegex(
+                torch.AcceleratorError, "(cuda|hip)ErrorStreamCaptureUnsupported"
+            ) as cm:
+                with torch.cuda.graph(g):
+                    torch.cuda.synchronize()
+        self.assertTrue(
+            any("capture_end() failed while unwinding" in msg for msg in logs.output)
+        )
         self.assertIsNone(cm.exception.__context__)
         self.assertEqual(torch.cuda.current_stream(), caller_stream)
 

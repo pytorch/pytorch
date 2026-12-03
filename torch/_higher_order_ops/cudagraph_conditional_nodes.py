@@ -146,16 +146,16 @@ def _is_boolean_scalar_cuda_tensor(pred: object) -> bool:
 @contextmanager
 def _end_conditional_capture_on_exit(
     current_cuda_graph: torch.cuda.CUDAGraph,
-) -> Generator[torch.cuda.CUDAGraph, None, None]:
+) -> Generator[None, None, None]:
     # Preserve an exception raised in the conditional body if ending capture
     # fails on an already-invalidated CUDA graph capture.
     try:
-        yield current_cuda_graph
+        yield
     except BaseException:
         try:
             current_cuda_graph.end_capture_to_conditional_node()
         except BaseException:
-            log.warning(
+            log.debug(
                 "end_capture_to_conditional_node() failed while unwinding an earlier exception",
                 exc_info=True,
             )

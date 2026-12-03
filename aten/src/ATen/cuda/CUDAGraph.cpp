@@ -783,8 +783,11 @@ void CUDAGraph::end_capture_to_conditional_node() {
     _currently_capturing_graphs.erase(child_capture_id);
   }
 
+  // End pool routing and pop conditional capture stacks before checking
+  // endCaptureErr (matching capture_end_pre) so an invalidated body capture
+  // restores the outer capture stream instead of leaving a guard leaked.
   CUDAStream stream = conditional_node_streams_.top().current_stream();
-  AT_CUDA_CHECK(cudaStreamEndCapture(stream.stream(), nullptr));
+  cudaError_t endCaptureErr = cudaStreamEndCapture(stream.stream(), nullptr);
   const size_t invalid_capture_free_count =
       c10::cuda::CUDAGraphMemory::markCaptureEnd(
           capture_dev_, child_capture_id);
@@ -803,6 +806,7 @@ void CUDAGraph::end_capture_to_conditional_node() {
   conditional_node_raw_streams_.pop();
 
   route_pool_to_innermost_capture();
+  AT_CUDA_CHECK(endCaptureErr);
   TORCH_CHECK(
       invalid_capture_free_count == 0,
       "A CUDA graph allocation was freed from an invalid conditional capture "
