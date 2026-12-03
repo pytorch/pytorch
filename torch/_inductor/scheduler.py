@@ -56,7 +56,12 @@ from torch.utils._triton import has_triton
 
 from . import comms, config, config_comms, dependencies, ir, metrics
 from .analyze_preserves_zero_mask import can_codegen_without_upcasts
-from .codegen.common import BackendFeature, get_scheduling_for_device, Kernel
+from .codegen.common import (
+    BackendFeature,
+    DEFAULT_MAX_INLINE_CONSTANT_NUMEL,
+    get_scheduling_for_device,
+    Kernel,
+)
 from .comm_analysis import (
     estimate_nccl_collective_runtime,
     estimate_nccl_collective_runtime_nccl_estimator,
@@ -8042,7 +8047,9 @@ class Scheduler:
         if device is None:
             raise AssertionError("expected device to be set")
 
-        def log_fusion(ms_fused: float, ms1: float, ms2: float) -> None:
+        def log_fusion(
+            ms_fused: float, ms1: float, ms2: float, pref: float = 1.0
+        ) -> None:
             if fusion_log.isEnabledFor(logging.DEBUG):
                 if ms_fused == 0.0:
                     fusion_log.debug(
@@ -8050,12 +8057,21 @@ class Scheduler:
                         node1.get_buffer_names(),
                         node2.get_buffer_names(),
                     )
-                elif ms_fused < ms1 + ms2:
+                elif ms_fused * pref < ms1 + ms2:
                     fusion_log.debug(
                         "can fuse (benchmark): fusing %s with %s cause %sx speedup",
                         node1.get_buffer_names(),
                         node2.get_buffer_names(),
                         green_text(f"{(ms1 + ms2) / ms_fused:.3f}"),
+                    )
+                elif ms_fused < ms1 + ms2:
+                    fusion_log.debug(
+                        "cannot fuse (benchmark): fusing %s with %s cause %sx speedup, "
+                        "below the %.2fx extern preference",
+                        node1.get_buffer_names(),
+                        node2.get_buffer_names(),
+                        red_text(f"{(ms1 + ms2) / ms_fused:.3f}"),
+                        pref,
                     )
                 else:
                     fusion_log.debug(
@@ -8205,9 +8221,14 @@ class Scheduler:
 
             ms1, ms2 = float("inf"), float("inf")
             min_choice: ir.ChoiceCaller | None = None
+            # Fused template timings are scaled by this before comparing with ms1.
+            pref = 1.0
             if not get_choice_timings_async:
                 choice_timings = multi_node.choice_timings()
                 min_choice, ms1 = multi_node.get_min_choice()
+                pref = torch._inductor.select_algorithm.extern_preference_factor(
+                    min_choice, choice_timings
+                )
 
                 choice_timings_iter = sorted(
                     choice_timings.items(), key=operator.itemgetter(1)
@@ -8295,7 +8316,7 @@ class Scheduler:
                 if is_triton and not choice_supports_fusion(choice):
                     continue
 
-                if benchmark_template_fusion and unfused_time >= ms1 + ms2:
+                if benchmark_template_fusion and unfused_time * pref >= ms1 + ms2:
                     break
 
                 if template_choices >= config.max_template_fusion_benchmarked_choices:
@@ -8331,6 +8352,7 @@ class Scheduler:
 
             def benchmark_when_ready() -> bool:
                 nonlocal choice_timings, future_choices, ms1, min_choice, multi_node
+                nonlocal pref
                 min_ms_fused = float("inf")
                 ms_fused_choice = None
                 new_timings = {}
@@ -8344,6 +8366,9 @@ class Scheduler:
                         )
                     choice_timings = multi_node.choice_timings()
                     min_choice, ms1 = multi_node.get_min_choice()
+                    pref = torch._inductor.select_algorithm.extern_preference_factor(
+                        min_choice, choice_timings
+                    )
 
                     # Some choices can fail to benchmark, inf timing
                     future_choices = [
@@ -8403,7 +8428,7 @@ class Scheduler:
                     else:
                         fusible_choice = (
                             min_choice == choice
-                            or ms2 + ms1 > choice_timings[choice] + ms2_fused
+                            or ms2 + ms1 > (choice_timings[choice] + ms2_fused) * pref
                         )
 
                         is_nvgemm_choice = isinstance(choice, NVUniversalGemmCaller)
@@ -8439,10 +8464,10 @@ class Scheduler:
                                 break
 
                 if benchmark_template_fusion:
-                    log_fusion(min_ms_fused, ms1, ms2)
+                    log_fusion(min_ms_fused, ms1, ms2, pref)
 
                 if (
-                    not benchmark_template_fusion or min_ms_fused < (ms1 + ms2)
+                    not benchmark_template_fusion or min_ms_fused * pref < ms1 + ms2
                 ) and ms_fused_choice is not None:
                     is_nvgemm = isinstance(ms_fused_choice, NVUniversalGemmCaller)
                     if is_nvgemm:
@@ -10792,6 +10817,7 @@ class Scheduler:
             not template_buf.is_multi_outputs_template()
             and low_prec_fp(template_buf.dtype)
             and not prologue_node.can_codegen_in_low_precision()
+            and not config.prologue_fusion_allow_upcast
         ):
             why(
                 "prologue fusion that must be upcast to fp32 not profitable for low precision templates"
@@ -13775,6 +13801,14 @@ class BaseScheduling:  # noqa: docstring_linter
     def get_backend_features(self, device: torch.device) -> OrderedSet[BackendFeature]:
         """Return a set of .codegen.common.BackendFeature()"""
         return OrderedSet()
+
+    def max_inline_constant_numel(self, device: torch.device) -> int:
+        """Largest 1-D constant lowered to literals; larger ones stay tensor constants.
+
+        Literals become a select over the index for each element, so backends where
+        that costs more than a load can lower the limit. 0-d scalars always inline.
+        """
+        return DEFAULT_MAX_INLINE_CONSTANT_NUMEL
 
     def has_sub_parent_epilogue(self, nodes: Sequence[BaseSchedulerNode]) -> bool:
         """Whether ``nodes`` codegen through the sub-parent staged emitter.
