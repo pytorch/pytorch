@@ -6003,6 +6003,37 @@ class TestGuardSerialization(TestGuardSerializationBase):
         module._forward_hooks.move_to_end(first)
         self._test_check_fn(ref, loaded, {"x": x, "module": module}, True)
 
+    @parametrize("flag_name", ["with_kwargs", "always_call"])
+    @parametrize("replace_registry", [False, True])
+    def test_global_hook_membership(self, flag_name, replace_registry):
+        def hook(module, args, *rest):
+            return rest[-1]
+
+        hook_api = torch.nn.modules.module
+        suffix = "with_kwargs" if flag_name == "with_kwargs" else "always_called"
+        registry_name = f"_global_forward_hooks_{suffix}"
+        flags = getattr(hook_api, registry_name)
+        self.enterContext(mock.patch.dict(flags))
+        handle = self.enterContext(
+            hook_api.register_module_forward_hook(hook, **{flag_name: True})
+        )
+
+        def fn(x, module):
+            return x + sum(key in flags for key in module._forward_hooks)
+
+        x = torch.ones(2)
+        module = torch.nn.Identity()
+        local_handle = module.register_forward_hook(hook)
+        ref, loaded = self._serialize_hook_guards(fn, x, module)
+        inputs = {"x": x, "module": module, "flags": flags}
+        self._test_check_fn(ref, loaded, inputs, True)
+        replacement = collections.OrderedDict() if replace_registry else flags
+        with mock.patch.object(hook_api, registry_name, replacement):
+            self._test_check_fn(ref, loaded, inputs, True)
+            hooks = module._forward_hooks
+            hooks[handle.id] = hooks.pop(local_handle.id)
+            self._test_check_fn(ref, loaded, inputs, False)
+
     @torch._dynamo.config.patch("skip_nnmodule_hook_guards", False)
     def test_empty_nn_module_hooks_dict(self):
         class Module(torch.nn.Module):

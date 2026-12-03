@@ -1689,6 +1689,8 @@ class NNModuleHooksOrderedDictVariable(NNModuleHooksDictVariable, OrderedDictVar
 
 
 class NNModuleHookFlagsDictVariable(NNModuleHooksDictVariable):
+    GLOBAL_FLAGS = False
+
     _nonvar_fields = {
         "_hook_flag_keys",
         "_hook_flag_keys_checked",
@@ -1715,8 +1717,11 @@ class NNModuleHookFlagsDictVariable(NNModuleHooksDictVariable):
         if not (
             isinstance(hooks_source, AttrSource)
             and hooks_source.member in ("_forward_hooks", "_forward_pre_hooks")
-            and isinstance(self.source, AttrSource)
-            and hooks_source.base == self.source.base
+            and (
+                self.GLOBAL_FLAGS
+                or isinstance(self.source, AttrSource)
+                and hooks_source.base == self.source.base
+            )
         ):
             hooks_source = None
         if (
@@ -1744,6 +1749,8 @@ class NNModuleHookFlagsDictVariable(NNModuleHooksDictVariable):
                         item.python_type()
                         for stored_key in self.items:
                             stored_key.vt.python_type()
+                    if self.GLOBAL_FLAGS:
+                        self.install_dict_keys_match_guard()
                     install_guard(
                         hooks_source.base.make_guard(
                             functools.partial(
@@ -1765,6 +1772,19 @@ class NNModuleHookFlagsDictVariable(NNModuleHooksDictVariable):
 
 class NNModuleHookFlagsOrderedDictVariable(
     NNModuleHookFlagsDictVariable, OrderedDictVariable
+):
+    pass
+
+
+class NNModuleGlobalHooksDictVariable(NNModuleHookFlagsDictVariable):
+    # Global IDs may be pinned while local IDs vary across equivalent modules.
+    GLOBAL_FLAGS = True
+
+    install_dict_keys_match_guard = ConstDictVariable.install_dict_keys_match_guard
+
+
+class NNModuleGlobalHooksOrderedDictVariable(
+    NNModuleGlobalHooksDictVariable, OrderedDictVariable
 ):
     pass
 

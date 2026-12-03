@@ -1392,6 +1392,8 @@ def _unpack_fast_types() -> tuple[type, ...]:
         variables.ListReverseIteratorVariable,
         variables.ListVariable,
         variables.MappingProxyVariable,
+        variables.NNModuleGlobalHooksDictVariable,
+        variables.NNModuleGlobalHooksOrderedDictVariable,
         variables.NNModuleHookFlagsDictVariable,
         variables.NNModuleHookFlagsOrderedDictVariable,
         variables.NNModuleHooksDictVariable,
