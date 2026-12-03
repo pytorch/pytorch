@@ -7,6 +7,7 @@ import dataclasses
 import functools
 import inspect
 import io
+import json
 import logging
 import os
 import subprocess
@@ -28,6 +29,7 @@ from torch._dynamo.utils import ReinplaceCounters, ReInplaceTrigger
 from torch._higher_order_ops.reinplace_trigger import TRIGGER_DSLS
 from torch._higher_order_ops.triton_kernel_wrap import (
     generate_ttir,
+    kernel_side_table,
     maybe_unpack_host_tma_descriptor,
     triton_kernel_wrapper_functional,
     triton_kernel_wrapper_mutation,
@@ -66,6 +68,7 @@ from torch._library import capture_triton
 from torch.fx.experimental.proxy_tensor import ProxyTorchDispatchMode
 from torch.testing import FileCheck
 from torch.testing._internal import common_utils
+from torch.testing._internal.common_cuda import SM90OrLater
 from torch.testing._internal.common_device_type import largeTensorTest
 from torch.testing._internal.common_utils import parametrize, skipIfWindows, skipIfXpu
 from torch.testing._internal.inductor_utils import (
@@ -1952,7 +1955,7 @@ def forward(self, x_1, output_1):
         # What UserKernelHOPInfo.get_mutated_tensors is documented to be passed. With
         # caches on, a graph compiled before would not be lowered again.
         from torch._inductor.ir import IRNode
-        from torch._subclasses.fake_tensor import FakeTensor
+        from torch._subclasses.fake_tensor import is_fake_tensor
 
         info = get_user_kernel_hop_info(triton_kernel_wrapper_mutation)
         calls = []
@@ -1974,7 +1977,7 @@ def forward(self, x_1, output_1):
             self.assertEqual(torch.compile(f)(x, y), x + y)
         ((hop_kwargs, kernel_kwargs),) = calls
         self.assertIsInstance(hop_kwargs["kwargs"]["in_ptr0"], IRNode)
-        self.assertIsInstance(kernel_kwargs["in_ptr0"], FakeTensor)
+        self.assertTrue(is_fake_tensor(kernel_kwargs["in_ptr0"]))
 
     @common_utils.parametrize(
         "scale_layout", ["needs_fixed_stride_order", "flexible_layout"]
@@ -2475,6 +2478,30 @@ def forward(self, x_1, output_1):
         t = torch.rand(5, device=GPU_TYPE)
         compiled_func = torch.compile(call_triton, backend=backend, fullgraph=True)
         self.assertEqual(2 * t, compiled_func(t))
+
+    @requires_gpu
+    @common_utils.parametrize("backend", ["eager", "aot_eager"])
+    def test_triton_kernel_in_place_omitted_default_arg(self, backend):
+        @triton.jit
+        def scale_kernel(
+            out_ptr,
+            in_ptr,
+            n_elements,
+            BLOCK_SIZE: "tl.constexpr",
+            SCALE: "tl.constexpr" = 2.0,
+        ):
+            offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offsets < n_elements
+            x = tl.load(in_ptr + offsets, mask=mask)
+            tl.store(out_ptr + offsets, x * SCALE, mask=mask)
+
+        def f(x):
+            scale_kernel[(1,)](x, x, x.numel(), BLOCK_SIZE=16)
+            return x
+
+        t = torch.rand(5, device=GPU_TYPE)
+        expected = 2 * t
+        self.assertEqual(expected, torch.compile(f, backend=backend, fullgraph=True)(t))
 
     @requires_gpu
     @common_utils.parametrize("backend", ["eager", "aot_eager", "inductor"])
@@ -3512,6 +3539,123 @@ def forward(self, x_1, output_1):
             kernels[0].kwargs["in_ptr0"].get_name(),
             kernels[0].kwargs["in_ptr1"].get_name(),
         )
+
+    @inductor_config.patch(
+        triton_kernel_default_layout_constraint="needs_fixed_stride_order",
+        force_disable_caches=True,
+    )
+    @requires_gpu
+    def test_layout_constraint_preserves_missing_triton_scalar_metadata(self):
+        @triton.jit
+        def add_with_offset(in_ptr0, in_ptr1, out_ptr, OFFSET: tl.constexpr):
+            offsets = tl.arange(0, 32)
+            a = tl.load(in_ptr0 + offsets)
+            b = tl.load(in_ptr1 + offsets)
+            tl.store(out_ptr + offsets, a + b + OFFSET)
+
+        def f(x):
+            z = (x * 2).relu()
+            out = torch.empty_like(z)
+            add_with_offset[(1,)](z, z, out, OFFSET=0)
+            return out
+
+        run_node = GraphLowering.run_node
+        written_args = lowering._written_args
+        checked = []
+
+        def lower_node(graph, node):
+            if node.target is triton_kernel_wrapper_mutation:
+                hop_kwargs = dict(node.kwargs)
+                kernel_args = dict(hop_kwargs["kwargs"])
+                constant_args_idx = hop_kwargs["constant_args_idx"]
+                constants = dict(kernel_side_table.get_constant_args(constant_args_idx))
+                # Keep OFFSET in the FX arguments so the side table cannot mask
+                # the missing scalar metadata in the mutation analysis.
+                if "OFFSET" in constants:
+                    kernel_args["OFFSET"] = constants.pop("OFFSET")
+                    hop_kwargs["kwargs"] = kernel_args
+                    constant_args_idx = kernel_side_table.add_constant_args(constants)
+                    hop_kwargs["constant_args_idx"] = constant_args_idx
+                    node.kwargs = hop_kwargs
+                self.assertEqual(kernel_args["OFFSET"], 0)
+                fake_args, fake_kwargs = node.meta["eager_input_vals"]
+                fake_kernel_args = {**fake_kwargs["kwargs"], "OFFSET": None}
+                node.meta["eager_input_vals"] = (
+                    fake_args,
+                    {
+                        **fake_kwargs,
+                        "constant_args_idx": constant_args_idx,
+                        "kwargs": fake_kernel_args,
+                    },
+                )
+            return run_node(graph, node)
+
+        def check_written(node, args, kwargs, fake_kwargs):
+            result = written_args(node, args, kwargs, fake_kwargs)
+            if node.target is triton_kernel_wrapper_mutation:
+                self.assertEqual(kwargs["kwargs"]["OFFSET"], 0)
+                self.assertIsNone(fake_kwargs["kwargs"]["OFFSET"])
+                self.assertEqual(len(result), 1)
+                self.assertIs(result[0], kwargs["kwargs"]["out_ptr"])
+                checked.append(True)
+            return result
+
+        x = torch.randn(32, device=GPU_TYPE)
+        with (
+            mock.patch.object(GraphLowering, "run_node", lower_node),
+            mock.patch.object(lowering, "_written_args", check_written),
+        ):
+            compiled_out, (graph,) = run_and_get_graph_lowering(
+                torch.compile(f, fullgraph=True), x
+            )
+        self.assertEqual(checked, [True])
+        self.assertEqual(compiled_out, f(x))
+        (kernel,) = [
+            op for op in graph.operations if isinstance(op, UserDefinedTritonKernel)
+        ]
+        self.assertEqual(
+            kernel.kwargs["in_ptr0"].get_name(), kernel.kwargs["in_ptr1"].get_name()
+        )
+
+    @unittest.skipIf(not has_triton_package(), "requires triton")
+    def test_config_to_dict_keeps_ctas_per_cga(self):
+        import triton
+
+        from torch._inductor.runtime.triton_heuristics import (
+            _pop_config_kwargs,
+            config_to_dict,
+        )
+
+        # triton.Config keeps a list as it is given; setting the attribute works
+        # with any Triton.
+        cfg = triton.Config({"BLOCK": 64})
+        cfg.ctas_per_cga = [2, 1, 1]
+        cfg_dict = config_to_dict(cfg)
+        self.assertIsInstance(cfg_dict["ctas_per_cga"], tuple)
+        # A JSON round trip turns the cluster shape into a list.
+        for d in (cfg_dict, json.loads(json.dumps(cfg_dict))):
+            ctas_per_cga = _pop_config_kwargs({**d})["ctas_per_cga"]
+            self.assertIsInstance(ctas_per_cga, tuple)
+            self.assertEqual(ctas_per_cga, (2, 1, 1))
+
+    @unittest.skipIf(not has_triton_package(), "requires triton")
+    def test_config_from_dict_restores_ctas_per_cga(self):
+        import triton
+
+        from torch._inductor.runtime.triton_compat import _triton_config_has
+        from torch._inductor.runtime.triton_heuristics import (
+            config_from_dict,
+            config_to_dict,
+        )
+
+        if not _triton_config_has("ctas_per_cga"):
+            raise unittest.SkipTest("triton.Config has no ctas_per_cga")
+        cfg_dict = config_to_dict(triton.Config({"BLOCK": 64}, ctas_per_cga=(2, 1, 1)))
+        for d in (cfg_dict, json.loads(json.dumps(cfg_dict))):
+            config = config_from_dict(d)
+            self.assertIsInstance(config.ctas_per_cga, tuple)
+            self.assertEqual(config.ctas_per_cga, (2, 1, 1))
+            self.assertEqual(config.kwargs, {"BLOCK": 64})
 
     @requires_gpu
     def test_triton_kernel_strided_input_nonzero_offset(self):
@@ -5551,7 +5695,60 @@ def forward(self, arg0_1, arg1_1):
         # to the same kernel there; config dedup does not know the device.
         self.assertCountEqual([o.get("maxnreg") for o in options], [None, 64])
 
+    @requires_cuda_and_triton
+    @unittest.skipIf(
+        not SM90OrLater or torch.version.hip, "thread block clusters need CUDA SM90+"
+    )
+    @common_utils.parametrize("autotune_at_compile_time", [True, False])
+    def test_triton_kernel_autotune_config_ctas_per_cga(self, autotune_at_compile_time):
+        # Like test_triton_kernel_autotune_config_maxnreg, for a cluster shape. It
+        # is given as a list, which triton.Config keeps, and the generated code
+        # rebuilds it as a tuple. The last config's BLOCK_SIZE matches no other
+        # config, so it finds a precomputed grid only if config_to_dict writes a
+        # tuple.
+        from torch._inductor.runtime.triton_compat import _triton_config_has
+
+        if not _triton_config_has("ctas_per_cga"):
+            raise unittest.SkipTest("triton.Config has no ctas_per_cga")
+
+        @triton.autotune(
+            configs=[
+                triton.Config({"BLOCK_SIZE": 128}, num_warps=4),
+                triton.Config({"BLOCK_SIZE": 128}, num_warps=4, ctas_per_cga=[2, 1, 1]),
+                triton.Config({"BLOCK_SIZE": 64}, num_warps=4, ctas_per_cga=[2, 1, 1]),
+            ],
+            key=[],
+        )
+        @triton.jit
+        def add_kernel(in_ptr0, out_ptr, n_elements, BLOCK_SIZE: "tl.constexpr"):
+            pid = tl.program_id(axis=0)
+            offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offsets < n_elements
+            x = tl.load(in_ptr0 + offsets, mask=mask)
+            tl.store(out_ptr + offsets, x + 1, mask=mask)
+
+        def f(x):
+            output = torch.empty_like(x)
+            n_elements = output.numel()
+            grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+            add_kernel[grid](x, output, n_elements)
+            return output
+
+        x = torch.randn(1024, device=GPU_TYPE)
+        with inductor_config.patch(
+            {"triton.autotune_at_compile_time": autotune_at_compile_time}
+        ):
+            out, _, options = self._run_and_get_triton_compile_options(f, x)
+        self.assertEqual(out, x + 1)
+        clusters = [o.get("ctas_per_cga") for o in options]
+        self.assertCountEqual(clusters, [None, (2, 1, 1), (2, 1, 1)])
+
     @requires_gpu
+    @common_utils.decorateIf(
+        unittest.skip("compile-time autotuning only exists in inductor"),
+        lambda params: params["autotune_at_compile_time"]
+        and params["backend"] != "inductor",
+    )
     @common_utils.parametrize("backend", ["eager", "aot_eager", "inductor"])
     @common_utils.parametrize("autotune_at_compile_time", [True, False])
     def test_triton_kernel_restore_value(self, backend, autotune_at_compile_time):
@@ -6180,6 +6377,29 @@ class MutationTests(torch._inductor.test_case.TestCase):
                 "n_elements": 4,
                 "BLOCK_SIZE": 4,
             },
+            {},
+            ["out_ptr"],
+        )
+
+    @make_mutation_test
+    def test_omitted_default_arg():
+        @triton.jit
+        def scale_kernel(
+            out_ptr,
+            in_ptr,
+            n_elements,
+            BLOCK_SIZE: "tl.constexpr",
+            SCALE: "tl.constexpr" = 2.0,
+        ):
+            offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offsets < n_elements
+            x = tl.load(in_ptr + offsets, mask=mask)
+            tl.store(out_ptr + offsets, x * SCALE, mask=mask)
+
+        t = torch.randn(4)
+        return (
+            scale_kernel,
+            {"out_ptr": t, "in_ptr": t, "n_elements": 4, "BLOCK_SIZE": 4},
             {},
             ["out_ptr"],
         )
@@ -8575,6 +8795,11 @@ else:
             add_compiled(x, y).mean()
 
     @requires_gpu
+    @common_utils.decorateIf(
+        unittest.skip("compile-time autotuning only exists in inductor"),
+        lambda params: params["autotune_at_compile_time"]
+        and params["backend"] != "inductor",
+    )
     @common_utils.parametrize("backend", ["eager", "aot_eager", "inductor"])
     @common_utils.parametrize("autotune_at_compile_time", [True, False])
     def test_triton_kernel_reset_to_zero(self, backend, autotune_at_compile_time):
