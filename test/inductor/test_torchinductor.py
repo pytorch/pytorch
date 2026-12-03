@@ -9869,6 +9869,563 @@ for dtype in (torch.int32, torch.int64):
                 out, matmul_with_op(inps[0], inps[1], fn), atol=atol, rtol=rtol
             )
 
+    @torch._functorch.config.patch("donated_buffer", True)
+    def test_remove_no_ops_preserves_storage_identity_for_donated_buffer(self):
+        # https://github.com/pytorch/pytorch/issues/207750
+        # Eliminating a no-op (e.g. add(..., 0.0)) must not clobber the
+        # replacement node's FakeTensor storage identity or leave downstream
+        # view metadata pointing to the erased no-op's fresh storage; otherwise
+        # donated_buffer analysis misses the alias to a live forward output and
+        # backward overwrites it in-place.
+        def fn_elu(t, w_):
+            return torch.nn.functional.elu(
+                torch.nn.functional.linear(t, w_), alpha=0.0, inplace=True
+            )
+
+        torch.manual_seed(0)
+        w = torch.randn(2, 2, device=self.device, requires_grad=True)
+        x = torch.randn(1, 1, 2, device=self.device, requires_grad=True)
+        grad = torch.tensor([[[-1.5, 0.7]]], device=self.device)
+
+        w_ref = w.detach().clone().requires_grad_(True)
+        x_ref = x.detach().clone().requires_grad_(True)
+        y_ref = fn_elu(x_ref, w_ref)
+        y_ref_before = y_ref.detach().clone()
+        y_ref.backward(grad)
+
+        compiled = torch.compile(fn_elu)
+        y = compiled(x, w)
+        y_before = y.detach().clone()
+        y.backward(grad)
+
+        self.assertEqual(y_before, y_ref_before)
+        self.assertTrue(torch.equal(y_before, y.detach()))
+        self.assertEqual(x.grad, x_ref.grad)
+        self.assertEqual(w.grad, w_ref.grad)
+
+        # Also verify a downstream view of the eliminated no-op updates its
+        # FakeTensor storage identity so donated_buffer still sees the alias.
+        def fn_view(t, w_):
+            y_ = torch.nn.functional.linear(t, w_)
+            z_ = (y_ + 0.0).view(1, 2)
+            out2_ = torch.nn.functional.elu(y_, alpha=1.0)
+            return z_, out2_
+
+        w2 = torch.randn(2, 2, device=self.device, requires_grad=True)
+        x2 = torch.randn(1, 1, 2, device=self.device, requires_grad=True)
+        w2_ref = w2.detach().clone().requires_grad_(True)
+        x2_ref = x2.detach().clone().requires_grad_(True)
+        z_ref, out2_ref = fn_view(x2_ref, w2_ref)
+        z_ref_before = z_ref.detach().clone()
+        out2_ref.backward(grad)
+
+        z, out2 = torch.compile(fn_view)(x2, w2)
+        z_before = z.detach().clone()
+        out2.backward(grad)
+
+        self.assertEqual(z_before, z_ref_before)
+        self.assertTrue(torch.equal(z_before, z.detach()))
+        self.assertEqual(x2.grad, x2_ref.grad)
+        self.assertEqual(w2.grad, w2_ref.grad)
+
+        # Verify non-contiguous replacement feeding a contiguous view does not
+        # fail FakeTensor view replay during remove_no_ops.
+        def fn_noncontig_view(t):
+            return (torch.zeros(3, 2, device=self.device) + t.t()).view(-1)
+
+        x3 = torch.randn(2, 3, device=self.device, requires_grad=True)
+        x3_ref = x3.detach().clone().requires_grad_(True)
+        out3_ref = fn_noncontig_view(x3_ref)
+        out3_ref.sum().backward()
+
+        out3 = torch.compile(fn_noncontig_view)(x3)
+        out3.sum().backward()
+
+        self.assertEqual(out3, out3_ref)
+        self.assertEqual(x3.grad, x3_ref.grad)
+
+    def test_remove_no_ops_preserves_replacement_meta(self):
+        from torch._inductor.fx_passes.joint_graph import (
+            remove_no_ops,
+            remove_redundant_views,
+        )
+        from torch._inductor.fx_utils import get_node_storage
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.utils._ordered_set import OrderedSet
+
+        with FakeTensorMode() as fake_mode:
+            base_val = torch.empty((1, 2), device=self.device)
+            view_val = base_val.view(1, 1, 2)
+            add_val = view_val + 0.0
+            downstream_view_val = add_val.view(1, 2)
+            int_val = torch.empty((1, 2), dtype=torch.int32, device=self.device)
+            promoted_val = int_val + 0.0
+
+        graph = torch.fx.Graph()
+        base = graph.placeholder("base")
+        base.meta["val"] = base_val
+        base.meta["partitioner_tag"] = "is_forward"
+
+        view = graph.call_function(torch.ops.aten.view.default, (base, [1, 1, 2]))
+        view.meta["val"] = view_val
+        view.meta["partitioner_tag"] = "is_forward"
+
+        add = graph.call_function(torch.ops.aten.add.Tensor, (view, 0.0))
+        add.meta["val"] = add_val
+        add.meta["partitioner_tag"] = "is_backward"
+
+        downstream_view = graph.call_function(
+            torch.ops.aten.view.default, (add, [1, 2])
+        )
+        downstream_view.meta["val"] = downstream_view_val
+
+        int_inp = graph.placeholder("int_inp")
+        int_inp.meta["val"] = int_val
+        promoted = graph.call_function(torch.ops.aten.add.Tensor, (int_inp, 0.0))
+        promoted.meta["val"] = promoted_val
+        promoted.meta["partitioner_tag"] = "is_forward"
+
+        graph.output((view, downstream_view, promoted))
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        remove_no_ops(gm, OrderedSet(), OrderedSet())
+
+        self.assertEqual(get_node_storage(view), get_node_storage(base))
+        self.assertEqual(view.meta["partitioner_tag"], "is_forward")
+        self.assertEqual(get_node_storage(downstream_view), get_node_storage(base))
+
+        convert_nodes = list(
+            gm.graph.find_nodes(
+                op="call_function",
+                target=torch.ops.prims.convert_element_type.default,
+            )
+        )
+        self.assertEqual(len(convert_nodes), 1)
+        self.assertEqual(convert_nodes[0].meta["val"].dtype, torch.float32)
+        self.assertEqual(convert_nodes[0].meta["partitioner_tag"], "is_forward")
+
+        # Also verify remove_redundant_views does not clobber existing alias.meta.
+        with fake_mode:
+            src_val = torch.empty((4,), dtype=torch.float32, device=self.device)
+            v1_val = src_val.view(torch.int32)
+            v2_val = v1_val.view(torch.float32)
+
+        vgraph = torch.fx.Graph()
+        src = vgraph.placeholder("src")
+        src.meta["val"] = src_val
+        src.meta["partitioner_tag"] = "is_forward"
+        v1 = vgraph.call_function(torch.ops.aten.view.dtype, (src, torch.int32))
+        v1.meta["val"] = v1_val
+        v2 = vgraph.call_function(torch.ops.aten.view.dtype, (v1, torch.float32))
+        v2.meta["val"] = v2_val
+        v2.meta["partitioner_tag"] = "is_backward"
+        vgraph.output(v2)
+        vgm = torch.fx.GraphModule(torch.nn.Module(), vgraph)
+
+        remove_redundant_views(vgm)
+        self.assertEqual(src.meta["partitioner_tag"], "is_forward")
+
+    def test_remove_no_ops_diamond_topological_refresh(self):
+        from torch._functorch._aot_autograd.graph_compile import (
+            collect_fw_donated_buffer_idxs,
+        )
+        from torch._inductor.fx_passes.joint_graph import remove_no_ops
+        from torch._inductor.fx_utils import get_node_storage
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.utils._ordered_set import OrderedSet
+
+        with FakeTensorMode():
+            x_val = torch.empty((2, 2), device=self.device)
+            y_val = x_val + 0.0
+            v1_val = torch.ops.aten.alias.default(y_val)
+            v2_val = torch.ops.aten.alias.default(v1_val)
+            bt_val = torch.ops.aten.broadcast_tensors.default([y_val, v2_val])
+            g0_val = bt_val[0]
+            g1_val = bt_val[1]
+
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        x.meta["val"] = x_val
+        y = graph.call_function(torch.ops.aten.add.Tensor, (x, 0.0))
+        y.meta["val"] = y_val
+        v1 = graph.call_function(torch.ops.aten.alias.default, (y,))
+        v1.meta["val"] = v1_val
+        v2 = graph.call_function(torch.ops.aten.alias.default, (v1,))
+        v2.meta["val"] = v2_val
+        bt = graph.call_function(torch.ops.aten.broadcast_tensors.default, ([y, v2],))
+        bt.meta["val"] = bt_val
+        g0 = graph.call_function(operator.getitem, (bt, 0))
+        g0.meta["val"] = g0_val
+        g1 = graph.call_function(operator.getitem, (bt, 1))
+        g1.meta["val"] = g1_val
+        graph.output((g0, g1))
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        remove_no_ops(gm, OrderedSet(), OrderedSet())
+
+        self.assertEqual(
+            len(
+                list(
+                    gm.graph.find_nodes(
+                        op="call_function", target=torch.ops.aten.add.Tensor
+                    )
+                )
+            ),
+            0,
+        )
+        self.assertEqual(get_node_storage(g0), get_node_storage(x))
+        self.assertEqual(get_node_storage(g1), get_node_storage(x))
+        self.assertEqual(
+            collect_fw_donated_buffer_idxs([], [g1.meta["val"]], [], [g0.meta["val"]]),
+            [],
+        )
+
+    def test_remove_no_ops_unsupported_replay_bailout(self):
+        from torch._inductor.fx_passes.joint_graph import remove_no_ops
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.utils._ordered_set import OrderedSet
+
+        # 1) Unannotated get_attr buffer consumed alongside an aliased user:
+        # must bail out cleanly instead of raising during FakeTensor replay.
+        with FakeTensorMode():
+            x_val = torch.empty((2, 2), device=self.device)
+            y_val = x_val + 0.0
+            buf_fake = torch.empty((1, 2), device=self.device)
+            bt_val = torch.ops.aten.broadcast_tensors.default([y_val, buf_fake])
+
+        root = torch.nn.Module()
+        root.register_buffer("buf", torch.ones((1, 2), device=self.device))
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        x.meta["val"] = x_val
+        buf = graph.get_attr("buf")
+        y = graph.call_function(torch.ops.aten.add.Tensor, (x, 0.0))
+        y.meta["val"] = y_val
+        bt = graph.call_function(torch.ops.aten.broadcast_tensors.default, ([y, buf],))
+        bt.meta["val"] = bt_val
+        graph.output(bt)
+        gm = torch.fx.GraphModule(root, graph)
+
+        remove_no_ops(gm, OrderedSet(), OrderedSet())
+        self.assertEqual(
+            len(
+                list(
+                    gm.graph.find_nodes(
+                        op="call_function", target=torch.ops.aten.add.Tensor
+                    )
+                )
+            ),
+            1,
+        )
+
+        # 2) Mixed FakeTensorModes across inputs of a downstream aliased user:
+        # detect_fake_mode raises AssertionError; remove_no_ops must bail out.
+        with FakeTensorMode():
+            x1_val = torch.empty((2, 2), device=self.device)
+            y1_val = x1_val + 0.0
+            bt1_val = torch.ops.aten.broadcast_tensors.default(
+                [y1_val, torch.empty((1, 2), device=self.device)]
+            )
+        with FakeTensorMode():
+            other_val = torch.empty((1, 2), device=self.device)
+
+        mgraph = torch.fx.Graph()
+        x1 = mgraph.placeholder("x1")
+        x1.meta["val"] = x1_val
+        other = mgraph.placeholder("other")
+        other.meta["val"] = other_val
+        y1 = mgraph.call_function(torch.ops.aten.add.Tensor, (x1, 0.0))
+        y1.meta["val"] = y1_val
+        bt1 = mgraph.call_function(
+            torch.ops.aten.broadcast_tensors.default, ([y1, other],)
+        )
+        bt1.meta["val"] = bt1_val
+        mgraph.output(bt1)
+        mgm = torch.fx.GraphModule(torch.nn.Module(), mgraph)
+
+        remove_no_ops(mgm, OrderedSet(), OrderedSet())
+        self.assertEqual(
+            len(
+                list(
+                    mgm.graph.find_nodes(
+                        op="call_function", target=torch.ops.aten.add.Tensor
+                    )
+                )
+            ),
+            1,
+        )
+
+    def test_remove_no_ops_noncontig_view_and_convert_strides(self):
+        from torch._inductor.fx_passes.joint_graph import remove_no_ops
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.passes.shape_prop import _extract_tensor_metadata
+        from torch.utils._ordered_set import OrderedSet
+
+        # 1) Direct FX probe: zeros(3, 2) + x.t() feeding aten.view / _unsafe_view.
+        # Replacing the contiguous add with transposed x.t() would invalidate view;
+        # remove_no_ops must bail out so the graph remains valid and executable.
+        for view_target in (
+            torch.ops.aten.view.default,
+            torch.ops.aten._unsafe_view.default,
+        ):
+            with FakeTensorMode():
+                x_val = torch.empty((2, 3), device=self.device)
+                t_val = torch.ops.aten.permute.default(x_val, [1, 0])
+                z_val = torch.zeros((3, 2), device=self.device)
+                add_val = z_val + t_val
+                v_val = view_target(add_val, [-1])
+
+            graph = torch.fx.Graph()
+            x = graph.placeholder("x")
+            x.meta["val"] = x_val
+            t = graph.call_function(torch.ops.aten.permute.default, (x, [1, 0]))
+            t.meta["val"] = t_val
+            z = graph.call_function(
+                torch.ops.aten.full.default,
+                ([3, 2], 0),
+                {
+                    "dtype": torch.float32,
+                    "layout": torch.strided,
+                    "device": self.device,
+                },
+            )
+            z.meta["val"] = z_val
+            add = graph.call_function(torch.ops.aten.add.Tensor, (z, t))
+            add.meta["val"] = add_val
+            v = graph.call_function(view_target, (add, [-1]))
+            v.meta["val"] = v_val
+            graph.output(v)
+            gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+            remove_no_ops(gm, OrderedSet([z]), OrderedSet())
+            gm.recompile()
+            self.assertEqual(
+                len(
+                    list(
+                        gm.graph.find_nodes(
+                            op="call_function", target=torch.ops.aten.add.Tensor
+                        )
+                    )
+                ),
+                1,
+            )
+            x_real = torch.randn((2, 3), device=self.device)
+            self.assertEqual(
+                gm(x_real),
+                (torch.zeros((3, 2), device=self.device) + x_real.t()).view(-1),
+            )
+
+        # 2) Integer transposed x.t() + zeros_fp32(3, 2):
+        # (a) Without an incompatible view: convert_element_type is inserted and
+        # its val/tensor_meta reflect the true transposed stride (1, 3).
+        with FakeTensorMode():
+            ix_val = torch.empty((2, 3), dtype=torch.int32, device=self.device)
+            it_val = torch.ops.aten.permute.default(ix_val, [1, 0])
+            fz_val = torch.zeros((3, 2), dtype=torch.float32, device=self.device)
+            fadd_val = fz_val + it_val
+
+        cgraph = torch.fx.Graph()
+        ix = cgraph.placeholder("ix")
+        ix.meta["val"] = ix_val
+        it = cgraph.call_function(torch.ops.aten.permute.default, (ix, [1, 0]))
+        it.meta["val"] = it_val
+        fz = cgraph.call_function(
+            torch.ops.aten.full.default,
+            ([3, 2], 0),
+            {"dtype": torch.float32, "layout": torch.strided, "device": self.device},
+        )
+        fz.meta["val"] = fz_val
+        fadd = cgraph.call_function(torch.ops.aten.add.Tensor, (fz, it))
+        fadd.meta["val"] = fadd_val
+        fadd.meta["tensor_meta"] = _extract_tensor_metadata(fadd_val)
+        cgraph.output(fadd)
+        cgm = torch.fx.GraphModule(torch.nn.Module(), cgraph)
+
+        remove_no_ops(cgm, OrderedSet([fz]), OrderedSet())
+        cgm.recompile()
+        conv_nodes = list(
+            cgm.graph.find_nodes(
+                op="call_function",
+                target=torch.ops.prims.convert_element_type.default,
+            )
+        )
+        self.assertEqual(len(conv_nodes), 1)
+        ix_real = torch.randint(0, 10, (2, 3), dtype=torch.int32, device=self.device)
+        out_real = cgm(ix_real)
+        self.assertEqual(conv_nodes[0].meta["val"].stride(), out_real.stride())
+        self.assertEqual(conv_nodes[0].meta["tensor_meta"].stride, out_real.stride())
+
+        # (b) With an incompatible aten.view(-1): convert_element_type produces
+        # transposed strides (1, 3), so remove_no_ops must bail out cleanly.
+        with FakeTensorMode():
+            ix2_val = torch.empty((2, 3), dtype=torch.int32, device=self.device)
+            it2_val = torch.ops.aten.permute.default(ix2_val, [1, 0])
+            fz2_val = torch.zeros((3, 2), dtype=torch.float32, device=self.device)
+            fadd2_val = fz2_val + it2_val
+            fv2_val = torch.ops.aten.view.default(fadd2_val, [-1])
+
+        vgraph = torch.fx.Graph()
+        ix2 = vgraph.placeholder("ix2")
+        ix2.meta["val"] = ix2_val
+        it2 = vgraph.call_function(torch.ops.aten.permute.default, (ix2, [1, 0]))
+        it2.meta["val"] = it2_val
+        fz2 = vgraph.call_function(
+            torch.ops.aten.full.default,
+            ([3, 2], 0),
+            {"dtype": torch.float32, "layout": torch.strided, "device": self.device},
+        )
+        fz2.meta["val"] = fz2_val
+        fadd2 = vgraph.call_function(torch.ops.aten.add.Tensor, (fz2, it2))
+        fadd2.meta["val"] = fadd2_val
+        fv2 = vgraph.call_function(torch.ops.aten.view.default, (fadd2, [-1]))
+        fv2.meta["val"] = fv2_val
+        vgraph.output(fv2)
+        vgm = torch.fx.GraphModule(torch.nn.Module(), vgraph)
+
+        remove_no_ops(vgm, OrderedSet([fz2]), OrderedSet())
+        vgm.recompile()
+        self.assertEqual(
+            len(
+                list(
+                    vgm.graph.find_nodes(
+                        op="call_function", target=torch.ops.aten.add.Tensor
+                    )
+                )
+            ),
+            1,
+        )
+        self.assertEqual(
+            vgm(ix_real),
+            (
+                torch.zeros((3, 2), dtype=torch.float32, device=self.device)
+                + ix_real.t()
+            ).view(-1),
+        )
+
+    def test_remove_no_ops_collection_tensor_meta_refresh(self):
+        from torch._inductor.fx_passes.joint_graph import remove_no_ops
+        from torch._inductor.fx_utils import get_node_storage, get_storage
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.passes.shape_prop import _extract_tensor_metadata
+        from torch.utils._ordered_set import OrderedSet
+
+        with FakeTensorMode():
+            base_val = torch.empty((2, 4), device=self.device)
+            x_val = torch.ops.aten.permute.default(
+                base_val, [1, 0]
+            )  # (4, 2), stride (1, 4)
+            z_val = torch.zeros((4, 2), device=self.device)
+            y_val = z_val + x_val  # contiguous (4, 2), stride (2, 1)
+            sp_val = torch.ops.aten.split.Tensor(y_val, 2, 0)
+            g0_val = sp_val[0]
+            g1_val = sp_val[1]
+
+        graph = torch.fx.Graph()
+        base = graph.placeholder("base")
+        base.meta["val"] = base_val
+        x = graph.call_function(torch.ops.aten.permute.default, (base, [1, 0]))
+        x.meta["val"] = x_val
+        z = graph.call_function(
+            torch.ops.aten.full.default,
+            ([4, 2], 0),
+            {"dtype": torch.float32, "layout": torch.strided, "device": self.device},
+        )
+        z.meta["val"] = z_val
+        y = graph.call_function(torch.ops.aten.add.Tensor, (z, x))
+        y.meta["val"] = y_val
+        sp = graph.call_function(torch.ops.aten.split.Tensor, (y, 2, 0))
+        sp.meta["val"] = sp_val
+        sp.meta["tensor_meta"] = tuple(_extract_tensor_metadata(t) for t in sp_val)
+        g0 = graph.call_function(operator.getitem, (sp, 0))
+        g0.meta["val"] = g0_val
+        g0.meta["tensor_meta"] = _extract_tensor_metadata(g0_val)
+        g1 = graph.call_function(operator.getitem, (sp, 1))
+        g1.meta["val"] = g1_val
+        g1.meta["tensor_meta"] = _extract_tensor_metadata(g1_val)
+        graph.output((g0, g1))
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        remove_no_ops(gm, OrderedSet([z]), OrderedSet())
+
+        self.assertEqual(
+            len(
+                list(
+                    gm.graph.find_nodes(
+                        op="call_function", target=torch.ops.aten.add.Tensor
+                    )
+                )
+            ),
+            0,
+        )
+        x_storage = get_node_storage(x)
+        self.assertEqual(get_storage(sp.meta["val"][0]), x_storage)
+        self.assertEqual(get_storage(sp.meta["val"][1]), x_storage)
+        self.assertEqual(sp.meta["tensor_meta"][0].stride, x_val.stride())
+        self.assertEqual(sp.meta["tensor_meta"][1].stride, x_val.stride())
+        self.assertEqual(get_node_storage(g0), x_storage)
+        self.assertEqual(get_node_storage(g1), x_storage)
+        self.assertEqual(g0.meta["tensor_meta"].stride, x_val.stride())
+        self.assertEqual(g1.meta["tensor_meta"].stride, x_val.stride())
+
+    def test_remove_no_ops_unannotated_alias_bailout(self):
+        from torch._functorch._aot_autograd.graph_compile import (
+            collect_fw_donated_buffer_idxs,
+        )
+        from torch._inductor.fx_passes.joint_graph import remove_no_ops
+        from torch._inductor.fx_utils import get_node_storage
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.utils._ordered_set import OrderedSet
+
+        with FakeTensorMode():
+            x_val = torch.empty((4,), device=self.device)
+            y_val = x_val + 0.0
+            v1_val = torch.ops.aten.alias.default(y_val)
+            v2_val = torch.ops.aten.alias.default(v1_val)
+
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        x.meta["val"] = x_val
+        y = graph.call_function(torch.ops.aten.add.Tensor, (x, 0.0))
+        y.meta["val"] = y_val
+        # Intermediate alias intentionally omits meta["val"], while its
+        # downstream alias retains y's storage in meta["val"].
+        v1 = graph.call_function(torch.ops.aten.alias.default, (y,))
+        v2 = graph.call_function(torch.ops.aten.alias.default, (v1,))
+        v2.meta["val"] = v2_val
+        graph.output((x, v2))
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        remove_no_ops(gm, OrderedSet(), OrderedSet())
+
+        # Must retain the no-op instead of erasing it and leaving v2 with
+        # stale storage metadata that breaks donated_buffer alias checks.
+        self.assertEqual(
+            len(
+                list(
+                    gm.graph.find_nodes(
+                        op="call_function", target=torch.ops.aten.add.Tensor
+                    )
+                )
+            ),
+            1,
+        )
+        self.assertEqual(get_node_storage(v2), get_node_storage(y))
+        self.assertEqual(
+            collect_fw_donated_buffer_idxs([], [v2.meta["val"]], [], [y.meta["val"]]),
+            [],
+        )
+
+    def test_remove_no_ops_noncontig_as_strided_preserves_values(self):
+        def fn(x):
+            y = torch.zeros((3, 2), device=x.device, dtype=x.dtype) + x.t()
+            return y.as_strided((6,), (1,))
+
+        x = torch.arange(6.0, device=self.device).reshape(2, 3)
+        expected = fn(x)
+        compiled = torch.compile(fn)
+        actual = compiled(x)
+        self.assertEqual(actual, expected)
+
     def test_remove_noop_copy(self):
         def fn(x, y):
             x = x.cos()

@@ -11,12 +11,14 @@ from typing import Any
 import torch
 import torch._guards
 import torch.utils._pytree as pytree
+from torch._dispatch.python import enable_python_dispatcher
 from torch._dynamo.utils import counters
 from torch._higher_order_ops.flex_gemm import _PRESERVE_FLEX_GEMM_GEMM_OP
 from torch._inductor.constant_folding import ConstantFolder
 from torch._inductor.fx_passes.dedupe_symint_uses import _SymHashingDict
 from torch._inductor.fx_utils import (
     get_node_storage,
+    get_storage,
     rank_agnostic_device,
     rank_agnostic_passes,
 )
@@ -28,6 +30,7 @@ from torch.fx.experimental.symbolic_shapes import (
     statically_known_true,
     sym_eq,
 )
+from torch.fx.passes.shape_prop import _extract_tensor_metadata
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.utils._ordered_set import OrderedSet
 
@@ -148,6 +151,149 @@ def remove_no_ops(
         def isScalarValue(arg):
             return isinstance(arg, (int, float))
 
+        def _has_storage(val: Any, storage: int) -> bool:
+            return any(
+                isinstance(leaf, torch.Tensor)
+                and torch._C._has_storage(leaf)
+                and get_storage(leaf) == storage
+                for leaf in pytree.tree_leaves(val)
+            )
+
+        _STORAGE_LAYOUT_SENSITIVE_OPS = (
+            aten.as_strided.default,
+            aten.as_strided_copy.default,
+            aten.as_strided_scatter.default,
+            aten.view.dtype,
+            aten.view_as_complex.default,
+            aten.view_as_real.default,
+        )
+
+        def _has_same_layout(a: torch.Tensor, b: torch.Tensor) -> bool:
+            return (
+                len(a.stride()) == len(b.stride())
+                and all(
+                    statically_known_true(s1 == s2)
+                    for s1, s2 in zip(a.stride(), b.stride())
+                )
+                and statically_known_true(a.storage_offset() == b.storage_offset())
+            )
+
+        def _plan_aliased_user_refresh(
+            node: torch.fx.Node,
+            replacement_val: torch.Tensor,
+            old_storage: int,
+        ) -> dict[torch.fx.Node, Any] | None:
+            old_val = node.meta.get("val")
+            layout_changed = isinstance(old_val, torch.Tensor) and not _has_same_layout(
+                old_val, replacement_val
+            )
+            # Fast path: if every non-output direct user has `meta["val"]` and
+            # none aliases node's storage, no downstream node can inherit
+            # old_storage from node. If any non-output direct user lacks
+            # `meta["val"]`, bail out conservatively so an unannotated alias
+            # cannot hide downstream stale-storage metadata.
+            has_aliased_direct_user = False
+            for user in node.users:
+                if user.op == "output":
+                    continue
+                if "val" not in user.meta:
+                    return None
+                if layout_changed and user.target in _STORAGE_LAYOUT_SENSITIVE_OPS:
+                    return None
+                if _has_storage(user.meta["val"], old_storage):
+                    has_aliased_direct_user = True
+            if not has_aliased_direct_user:
+                return {}
+
+            planned_vals: dict[torch.fx.Node, Any] = {node: replacement_val}
+            tracked_nodes: OrderedSet[torch.fx.Node] = OrderedSet([node])
+            updates: dict[torch.fx.Node, Any] = {}
+
+            # Walk in FX graph topological order after `node` so diamond
+            # patterns (e.g. `broadcast_tensors([y, alias(alias(y))])`) see
+            # all refreshed inputs before replay.
+            cur = node.next
+            while cur is not graph._root:
+                user = cur
+                cur = cur.next
+                if not any(inp in tracked_nodes for inp in user.all_input_nodes):
+                    continue
+                if user.op == "output":
+                    continue
+                if "val" not in user.meta:
+                    return None
+                if layout_changed and user.target in _STORAGE_LAYOUT_SENSITIVE_OPS:
+                    return None
+                if not _has_storage(user.meta["val"], old_storage):
+                    continue
+                if (
+                    user.op != "call_function"
+                    or not callable(user.target)
+                    or "unbacked_bindings" in user.meta
+                    or isinstance(user.target, torch._ops.HigherOrderOperator)
+                    or hasattr(user.target, "_inductor_lowering_function")
+                    or (
+                        hasattr(user.target, "_schema")
+                        and user.target._schema.is_mutable
+                    )
+                ):
+                    return None
+
+                missing_val = False
+
+                def _resolve_arg(arg: Any) -> Any:
+                    nonlocal missing_val
+                    if isinstance(arg, torch.fx.Node):
+                        if arg in planned_vals:
+                            return planned_vals[arg]
+                        if "val" in arg.meta:
+                            return arg.meta["val"]
+                        missing_val = True
+                        return None
+                    return arg
+
+                args, kwargs = pytree.tree_map(_resolve_arg, (user.args, user.kwargs))
+                if missing_val:
+                    return None
+
+                try:
+                    fake_mode = torch._guards.detect_fake_mode((args, kwargs))
+                except Exception:
+                    return None
+                if fake_mode is None:
+                    return None
+
+                try:
+                    with fake_mode, enable_python_dispatcher():
+                        new_val = user.target(*args, **kwargs)
+                except (
+                    RuntimeError,
+                    ValueError,
+                    NotImplementedError,
+                    AssertionError,
+                    TypeError,
+                ):
+                    return None
+
+                planned_vals[user] = new_val
+                tracked_nodes.add(user)
+                updates[user] = new_val
+
+            return updates
+
+        def _apply_planned_updates(planned_updates: dict[torch.fx.Node, Any]) -> None:
+            for user, new_val in planned_updates.items():
+                user.meta["val"] = new_val
+                if "tensor_meta" in user.meta:
+                    user.meta["tensor_meta"] = pytree.tree_map(
+                        lambda x: (
+                            _extract_tensor_metadata(x)
+                            if isinstance(x, torch.Tensor)
+                            else x
+                        ),
+                        new_val,
+                    )
+
         def replace_no_op(node, replace_input_index):
             replacement = node.args[replace_input_index]
 
@@ -173,20 +319,79 @@ def remove_no_ops(
                     replacement.meta["val"],
                     ("shape", "device"),
                 ):
-                    with graph.inserting_after(node):
-                        replacement = graph.call_function(
-                            torch.ops.prims.convert_element_type.default,
-                            args=(replacement, node.meta["val"].dtype),
+                    target_dtype = node.meta["val"].dtype
+                    try:
+                        fake_mode = torch._guards.detect_fake_mode(
+                            (replacement.meta["val"],)
                         )
-                else:
-                    return
+                    except Exception:
+                        return
+                    if fake_mode is None:
+                        return
+                    try:
+                        with fake_mode, enable_python_dispatcher():
+                            new_val = torch.ops.prims.convert_element_type.default(
+                                replacement.meta["val"], target_dtype
+                            )
+                    except (
+                        RuntimeError,
+                        ValueError,
+                        NotImplementedError,
+                        AssertionError,
+                        TypeError,
+                    ):
+                        return
+
+                    old_storage = get_node_storage(node)
+                    planned_updates: dict[torch.fx.Node, Any] = {}
+                    if old_storage is not None:
+                        maybe_updates = _plan_aliased_user_refresh(
+                            node, new_val, old_storage
+                        )
+                        if maybe_updates is None:
+                            return
+                        planned_updates = maybe_updates
+
+                    with graph.inserting_after(node):
+                        conv_node = graph.call_function(
+                            torch.ops.prims.convert_element_type.default,
+                            args=(replacement, target_dtype),
+                        )
+                    conv_node.meta.update(node.meta)
+                    conv_node.meta["val"] = new_val
+                    if "tensor_meta" in conv_node.meta and isinstance(
+                        new_val, torch.Tensor
+                    ):
+                        conv_node.meta["tensor_meta"] = _extract_tensor_metadata(
+                            new_val
+                        )
+                    node.replace_all_uses_with(conv_node)
+                    graph.erase_node(node)
+                    _apply_planned_updates(planned_updates)
+                return
 
             if _aliased_by_writing_op(node, [replacement]):
                 return
 
+            old_storage = get_node_storage(node)
+            new_storage = get_node_storage(replacement)
+            planned_updates = {}
+            if old_storage is not None and old_storage != new_storage:
+                maybe_updates = _plan_aliased_user_refresh(
+                    node, replacement.meta["val"], old_storage
+                )
+                if maybe_updates is None:
+                    return
+                planned_updates = maybe_updates
+
+            # Do not overwrite replacement.meta with node.meta when reusing an
+            # existing node: node is an out-of-place op with a fresh FakeTensor
+            # storage and its own metadata, so copying node.meta onto
+            # replacement clobbers replacement's storage identity (breaking
+            # donated_buffer alias analysis) and partitioner/debug metadata.
             node.replace_all_uses_with(replacement)
-            replacement.meta.update(node.meta)
             graph.erase_node(node)
+            _apply_planned_updates(planned_updates)
 
         for node in graph.find_nodes(op="call_function", target=aten.add.Tensor):
             if len(node.args) == 2:
@@ -300,7 +505,6 @@ def remove_redundant_views(gm: torch.fx.GraphModule):
                 if alias:
                     is_needed = False
                     node.replace_all_uses_with(alias)
-                    alias.meta.update(node.meta)
                     graph.erase_node(node)
             else:
                 from_type = src.meta["val"].dtype
