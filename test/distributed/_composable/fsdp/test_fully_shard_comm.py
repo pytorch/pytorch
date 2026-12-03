@@ -3327,7 +3327,9 @@ class TestFullyShardForceSumReduction(FSDPTestContinuous):
         cls.nccl_log_dir = tempfile.TemporaryDirectory()
         os.environ["NCCL_DEBUG"] = "INFO"
         os.environ["NCCL_DEBUG_SUBSYS"] = "COLL"
-        os.environ["NCCL_DEBUG_FILE"] = cls.nccl_log_dir.name + "/nccl_log"
+        # NCCL expands %p to the pid. Ranks sharing one file would each open it
+        # with "w" and overwrite each other's lines at their own offsets.
+        os.environ["NCCL_DEBUG_FILE"] = cls.nccl_log_dir.name + "/nccl_log.%p"
         super().setUpClass()
 
     @classmethod
@@ -3342,8 +3344,12 @@ class TestFullyShardForceSumReduction(FSDPTestContinuous):
                     os.environ[k] = v
             cls.nccl_log_dir.cleanup()
 
+    @staticmethod
+    def _nccl_log_path() -> str:
+        return os.environ["NCCL_DEBUG_FILE"].replace("%p", str(os.getpid()))
+
     def _read_nccl_logs(self, offset: int) -> str:
-        with open(os.environ["NCCL_DEBUG_FILE"]) as f:
+        with open(self._nccl_log_path()) as f:
             f.seek(offset)
             return f.read()
 
@@ -3354,7 +3360,7 @@ class TestFullyShardForceSumReduction(FSDPTestContinuous):
         not TEST_CUDA, "This test verifies NCCL debug logs and is CUDA-specific"
     )
     def test_fully_shard_force_sum_reduce_scatter(self):
-        log_path = os.environ["NCCL_DEBUG_FILE"]
+        log_path = self._nccl_log_path()
         log_offset = os.path.getsize(log_path) if os.path.exists(log_path) else 0
         torch.manual_seed(42)
         model_args = ModelArgs()
@@ -3410,7 +3416,7 @@ class TestFullyShardForceSumReduction(FSDPTestContinuous):
         not TEST_CUDA, "This test verifies NCCL debug logs and is CUDA-specific"
     )
     def test_fully_shard_force_sum_both_reductions(self):
-        log_path = os.environ["NCCL_DEBUG_FILE"]
+        log_path = self._nccl_log_path()
         log_offset = os.path.getsize(log_path) if os.path.exists(log_path) else 0
         mesh = init_device_mesh(
             device.type, (2, self.world_size // 2), mesh_dim_names=("ddp", "fsdp")
