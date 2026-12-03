@@ -1230,8 +1230,23 @@ def convolution_backward_lowering(
 
                 # TODO: backward input 3D
 
+    # call_aten_dw / call_aten_dx are Python wrappers with no C++ kernel name.
+    # Under cpp_wrapper, ExternKernelOut.codegen asserts in get_kernel_name
+    # once that choice is selected. Drop the choice there. If a requested
+    # direction then has no candidate, lower the whole op through
+    # aten.convolution_backward, which has a C shim. Skipping the choice
+    # alone is not enough when that direction's only candidate is ATen.
+    aten_extern_choice_ok = not V.graph.cpp_wrapper
+    dw_needs_fallback = (
+        output_mask[1] and not choices_dw and not aten_extern_choice_ok
+    )
+    dx_needs_fallback = (
+        output_mask[0] and not choices_dx and not aten_extern_choice_ok
+    )
     # Fallback when no TRITON choices available, i.e., ndim != 2, backend config = ATEN,...
-    if not has_triton_dx_choices and not has_triton_dw_choices:
+    if (
+        not has_triton_dx_choices and not has_triton_dw_choices
+    ) or dw_needs_fallback or dx_needs_fallback:
         return aten_convolution_backward_fallback(
             grad_out,
             input,
@@ -1247,7 +1262,7 @@ def convolution_backward_lowering(
         )
 
     if output_mask[1]:
-        if (
+        if aten_extern_choice_ok and (
             torch._inductor.utils._use_conv_bwd_weight_autotune_backend("ATEN")
             or not has_triton_dw_choices
         ):
@@ -1281,7 +1296,7 @@ def convolution_backward_lowering(
         )
 
     if output_mask[0]:
-        if (
+        if aten_extern_choice_ok and (
             torch._inductor.utils._use_conv_bwd_input_autotune_backend("ATEN")
             or not has_triton_dx_choices
         ):
