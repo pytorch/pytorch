@@ -12764,6 +12764,61 @@ class TestNNDeviceType(NNTestCase):
                                                      padding_mode=padding_mode, align_corners=False)
             self.assertEqual(sample, torch.zeros([1, 1, 1, 2], device=device, dtype=dtype))
 
+    @onlyCUDA
+    @skipCUDAIfNotRocm
+    def test_bfloat16_ops_with_packed_constants(self, device):
+        # On gfx1250, a packed BF16 instruction can read an inline 1.0 as zero
+        # if LLVM selects the low half of its FP32 encoding (llvm/llvm-project#209861).
+        # Compare against FP32 on the same BF16-rounded inputs.
+        gen = torch.Generator().manual_seed(0)
+        n = 4096
+
+        def rand(*shape, low=0.0, high=1.0):
+            return (torch.rand(*shape, generator=gen) * (high - low) + low).to(torch.bfloat16)
+
+        grad = torch.randn(n, generator=gen).to(torch.bfloat16)
+        y = rand(n, low=-0.9, high=0.9)
+        p = rand(n, low=0.01, high=0.99)
+        t = rand(n)
+
+        def check(fn, *args):
+            actual = fn(*(a.to(device) for a in args)).cpu()
+            expected = fn(*(a.float() for a in args))
+            self.assertTrue(bool(actual.isfinite().all()))
+            self.assertEqual(actual.float(), expected, atol=2e-2, rtol=2e-2)
+
+        check(torch.ops.aten.tanh_backward, grad, y)
+        # On gfx1250 the one-element case could fail even when the bulk case passed.
+        # See llvm/llvm-project#227479 for a related scalar BF16 lowering fix.
+        with self.subTest(op="tanh_backward", numel=1):
+            check(torch.ops.aten.tanh_backward, grad.new_tensor([1.0]), y.new_tensor([0.5]))
+        check(torch.ops.aten.sigmoid_backward, grad, p)
+        check(lambda a, b: F.binary_cross_entropy(a, b, reduction="none"), p, t)
+        check(lambda g, a, b: torch.ops.aten.binary_cross_entropy_backward(g, a, b, None, 0),
+              grad, p, t)
+
+        # Bicubic grid_sampler_2d_backward computes the coefficients in the input
+        # dtype (BF16 here). The original reproducer returned a zero grid gradient.
+        inp = rand(1, 1, 6, 7, low=-1.0, high=1.0)
+        grid = rand(1, 3, 4, 2, low=-0.9, high=0.9)
+        grad_output = rand(1, 1, 3, 4, low=-1.0, high=1.0)
+
+        def bicubic(grad_output, inp, grid):
+            out = torch.grid_sampler_2d(inp, grid, 2, 0, False)
+            grads = torch.ops.aten.grid_sampler_2d_backward(
+                grad_output, inp, grid, 2, 0, False, [True, True])
+            return out, *grads
+
+        actual = bicubic(*(a.to(device) for a in (grad_output, inp, grid)))
+        expected = bicubic(*(a.float() for a in (grad_output, inp, grid)))
+        for name, a, e in zip(("out", "grad_input", "grad_grid"), actual, expected):
+            with self.subTest(output=name):
+                a = a.cpu().float()
+                self.assertTrue(bool(a.isfinite().all()), msg=name)
+                # Relative to the largest reference value: a BF16 sum over the 16
+                # taps rounds each product.
+                self.assertLessEqual((a - e).abs().max().item(), 0.05 * e.abs().max().item(), msg=name)
+
     def test_CTCLoss_empty_target(self, device):
         dtype = torch.float if torch.device(device).type == 'mps' else torch.double
 
