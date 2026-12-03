@@ -20,7 +20,6 @@ from torch.distributed.tensor._op_schema import (
     TensorMeta,
     TupleStrategy,
 )
-from torch.distributed.tensor._ops._math_ops import _is_spec_evenly_sharded_on_dim
 from torch.distributed.tensor._ops.single_dim_strategy import (
     _ShardingPlaceholder,
     register_single_dim_strategy,
@@ -34,6 +33,7 @@ from torch.distributed.tensor._ops.utils import (
 from torch.distributed.tensor.placement_types import (
     _is_shard_like,
     _MaskPartial,
+    _StridedShard,
     Partial,
     Placement,
     Replicate,
@@ -151,64 +151,101 @@ def _fill_partial_sum_handler(
     return self
 
 
-def _view_dtype_full_mesh_strategy_filter(
-    mesh: DeviceMesh,
-    op_schema: OpSchema,
-    input_specs: list[DTensorSpec],
-    output_specs: DTensorSpec | tuple[DTensorSpec | None, ...],
-) -> bool:
-    """Keep a last-dim shard across an element-size change only if it is even.
+def _view_dtype_redistribute_reason(
+    spec: DTensorSpec, dtype: torch.dtype
+) -> str | None:
+    """Why viewing ``spec`` as ``dtype`` would need a redistribution, or None.
 
-    A new element size rescales each rank's last dim on its own. That matches
-    the global chunking only when both the input and the output last dim are
-    evenly sharded; otherwise the local sizes no longer line up (or a shard is
-    too small to view as a larger dtype).
+    A view must keep the input placements: redistributing first would return
+    a result that no longer aliases the input.
     """
-    input_spec = input_specs[0]
-    dtype = cast(torch.dtype, op_schema.args_schema[1])
-    if input_spec.tensor_meta is None or (
-        dtype.itemsize == input_spec.tensor_meta.dtype.itemsize
+    meta = spec.tensor_meta
+    if meta is None or dtype == meta.dtype:
+        return None
+    if any(p.is_partial() for p in spec.placements):
+        return (
+            "the input has a pending Partial reduction, and reinterpreting the "
+            "bits of unreduced values does not commute with the reduction"
+        )
+    ndim = len(meta.shape)
+    if dtype.itemsize == meta.dtype.itemsize or ndim == 0:
+        return None
+    # A new element size rescales each rank's last dim on its own. That only
+    # matches the global chunking when both the input and the output last dim
+    # are evenly sharded.
+    num_shards = 1
+    for mesh_dim, placement in enumerate(spec.placements):
+        if _is_shard_like(placement) and placement.dim == ndim - 1:
+            num_shards *= spec.mesh.size(mesh_dim)
+            if isinstance(placement, _StridedShard):
+                num_shards *= placement.split_factor
+    if num_shards == 1:
+        return None
+    in_size = cast(int, meta.shape[-1])
+    out_size = in_size * meta.dtype.itemsize // dtype.itemsize
+    if guard_or_false(in_size % num_shards == 0) and guard_or_false(
+        out_size % num_shards == 0
     ):
-        return True
-    outputs = output_specs if isinstance(output_specs, tuple) else (output_specs,)
-    specs: list[DTensorSpec | None] = [input_spec, *outputs]
-    return all(
-        spec is None
-        or spec.tensor_meta is None
-        or len(spec.shape) == 0
-        or _is_spec_evenly_sharded_on_dim(spec, -1)
-        for spec in specs
+        return None
+    return (
+        f"the element size changes from {meta.dtype.itemsize} to "
+        f"{dtype.itemsize} bytes and the last dim (size {in_size} -> "
+        f"{out_size}) is not evenly sharded into {num_shards} shards, so the "
+        "local views would not match the global layout"
     )
 
 
-@register_single_dim_strategy(
-    aten.view.dtype,
-    schema_info=RuntimeSchemaInfo(1),
-    allow_unbacked_sharding=True,
-    allow_uneven_sharding=True,
-    full_mesh_strategy_filter=_view_dtype_full_mesh_strategy_filter,
-)
-def view_dtype_single_dim_strategy(
-    op: OpOverload, args_schema: ArgsType, kwargs_schema: KwargsType
-) -> list[list[Placement | _ShardingPlaceholder]]:
-    """Reinterpreting bits does not commute with any reduction.
+@register_op_strategy(aten.view.dtype, schema_info=RuntimeSchemaInfo(1))
+def view_dtype_strategy(op_schema: OpSchema) -> StrategyType:
+    """view(dtype) keeps the input placements, or raises.
 
-    Valid single-dim strategies (input -> output):
-      S(d) -> S(d)        for every dim d (when the element size changes, the
-                          last dim only if evenly sharded; see
-                          _view_dtype_full_mesh_strategy_filter)
-      P(x) -> P(x)        for x in sum/avg/min/max, only if dtype is unchanged
+    It is a view, so like the other view ops (strict_view in _view_ops.py) it
+    never redistributes its input; that would break aliasing (writes through
+    the result would not reach the input). The placements are kept when:
+      - the dtype is unchanged (any placement), or
+      - the input has no Partial placement (reinterpreting bits commutes with
+        no reduction) and, if the element size changes, the last dim is
+        evenly sharded before and after the view.
+    Otherwise this raises and asks the user to redistribute first.
     """
-    input_meta = cast(TensorMeta, args_schema[0])
-    dtype = cast(torch.dtype, args_schema[1])
-    strategies: list[list[Placement | _ShardingPlaceholder]] = [
-        [_ShardingPlaceholder(dim), _ShardingPlaceholder(dim)]
-        for dim in range(len(input_meta.shape))
-    ]
-    if dtype == input_meta.dtype:
-        for reduce_op in _PARTIAL_PASS_THROUGH_REDUCE_OPS:
-            strategies.append([Partial(reduce_op), Partial(reduce_op)])
-    return strategies
+    input_strategy = cast(OpStrategy, op_schema.args_schema[0])
+    dtype = cast(torch.dtype, op_schema.args_schema[1])
+    output_strategy = OpStrategy([])
+    for input_op_spec in input_strategy.strategies:
+        input_spec = input_op_spec.output_spec
+        reason = _view_dtype_redistribute_reason(input_spec, dtype)
+        if reason is not None:
+            raise RuntimeError(
+                f"{op_schema.op}: cannot view a DTensor with placements "
+                f"{input_spec.placements} as {dtype}: {reason}. The view would "
+                "require redistributing the input, which would break aliasing "
+                "with it. Please redistribute the tensor first (e.g. to "
+                "Replicate(), or to an even sharding of the last dim)."
+            )
+        # Same placements and shard order as the input.
+        if input_spec.use_strided_shard_as_shard_order:
+            output_spec = DTensorSpec(
+                input_spec.mesh,
+                input_spec.placements,
+                use_strided_shard_as_shard_order=True,
+            )
+        else:
+            output_spec = DTensorSpec(
+                input_spec.mesh,
+                input_spec.placements,
+                shard_order=input_spec.shard_order,
+                use_strided_shard_as_shard_order=False,
+            )
+        output_strategy.strategies.append(
+            OpSpec(
+                output_specs=output_spec,
+                input_specs=(input_spec,),
+                redistribute_cost=[
+                    generate_redistribute_costs(input_strategy, input_spec)
+                ],
+            )
+        )
+    return output_strategy
 
 
 def _partial_needs_reduce_for_dtype_cast(
