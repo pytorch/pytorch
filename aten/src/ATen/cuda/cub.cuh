@@ -61,7 +61,12 @@ auto cccl_make_reverse_iterator(Iter it) { return ::cuda::std::make_reverse_iter
 #define ATEN_CUB_TRANSFORM_ITERATOR(ValueType, ...) ::thrust::transform_iterator<__VA_ARGS__>
 #define ATEN_CUB_COUNTING_ITERATOR(...) ::thrust::counting_iterator<__VA_ARGS__>
 #define ATEN_CUB_CONSTANT_ITERATOR(...) ::thrust::constant_iterator<__VA_ARGS__>
+#ifdef USE_ROCM
+#include <thrust/functional.h>
+#define ATEN_CUB_MAXIMUM() ::thrust::maximum<>()
+#else
 #define ATEN_CUB_MAXIMUM() ::cuda::maximum<>()
+#endif
 template<class T>
 using cccl_constant_iterator = ::thrust::constant_iterator<T>;
 template<class T>
