@@ -1094,6 +1094,10 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @skipMPS
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize("out_dtype", [e4m3_type, e5m2_type])
+    @decorateIf(
+        unittest.skip("hipblaslt has no e4m3 x e5m2 -> e5m2 solution on some ROCm archs"),
+        lambda p: torch.version.hip and p["out_dtype"] == e5m2_type,
+    )
     def test_float8_scale_result(self, device, out_dtype) -> None:
         torch.manual_seed(0)
         a = torch.randint(-1, 2, (32, 16), device=device).float().to(e4m3_type)
