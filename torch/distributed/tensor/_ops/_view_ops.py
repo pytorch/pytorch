@@ -441,11 +441,7 @@ def view_groups(from_size: Shape, to_size: Shape) -> DimMap:
     - in the above, input is flattened into a single dimension and then split
       into two separate dimensions with different sizes from the input.
     """
-    from torch.fx.experimental.symbolic_shapes import (
-        free_symbols,
-        guard_or_false,
-        guard_or_true,
-    )
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
 
     from_nelem = prod(from_size)
     to_size = infer_size(from_nelem, normalize_sizes(to_size))
@@ -455,42 +451,44 @@ def view_groups(from_size: Shape, to_size: Shape) -> DimMap:
         lambda: "Total view shape does not add up",
     )
 
+    # The grouping loop matches running products of input and output
+    # sizes, which assumes they are nonzero. With a zero-size dim it can stop
+    # making progress (the products match early, leaving dims it never
+    # consumes) or reach `t % f` with a zero product. It still terminates with
+    # a valid map for most empty shapes, so keep its result there and fall back
+    # to _view_groups_empty only when it would hang or divide by zero.
+    is_empty = guard_or_false(from_nelem == 0)
+    try:
+        return _view_groups_loop(from_size, to_size, is_empty)
+    except _EmptyViewGroupsFallback:
+        return _view_groups_empty(from_size, to_size)
+
+
+class _EmptyViewGroupsFallback(Exception):
+    pass
+
+
+def _view_groups_loop(from_size: Shape, to_size: Shape, is_empty: bool) -> DimMap:
+    from torch.fx.experimental.symbolic_shapes import (
+        free_symbols,
+        guard_or_false,
+        guard_or_true,
+    )
+
     from_idx = 0
     to_idx = 0
     from_len = len(from_size)
     to_len = len(to_size)
-
     result_pp: list[DimSpec] = []
 
-    if guard_or_false(from_nelem == 0):
-        # The grouping loop below matches running products of input and output
-        # sizes, which assumes they are nonzero: with a zero-size dim the
-        # products can match early (leaving unmatched dims it never consumes,
-        # so it loops forever) or reach `t % f` with f == 0. Any two empty
-        # shapes are views of each other, so forward the leading dims that
-        # match one-to-one and put all remaining dims in one reshape group,
-        # which the usual Flatten/Split rules shard conservatively.
-        prefix = 0
-        while prefix < min(from_len, to_len) - 1 and guard_or_false(
-            from_size[prefix] == to_size[prefix]
-        ):
-            prefix += 1
-        result_pp += [InputDim(i) for i in range(prefix)]
-        flattened = Flatten.new(
-            tuple(
-                InputDim(i)
-                for i in range(prefix, from_len)
-                if guard_or_true(from_size[i] >= 1)
-            )
-        )
-        to_group_shape = tuple(to_size[prefix:])
-        result_pp += [
-            Split.new(flattened, to_group_shape, i) for i in range(len(to_group_shape))
-        ]
-        return tuple(result_pp)
+    def divisible(num: Any, den: Any) -> bool:
+        if is_empty and guard_or_false(den == 0):
+            raise _EmptyViewGroupsFallback
+        return guard_or_false(num % den == 0)
 
     while from_idx < from_len or to_idx < to_len:
         from_group_dim, to_group_shape = [], []
+        prev_idx = (from_idx, to_idx)
 
         if from_idx >= from_len:
             f = 1
@@ -519,9 +517,7 @@ def view_groups(from_size: Shape, to_size: Shape) -> DimMap:
             # produces ([1], [1]),  ([2], [2]), ([2,3], [6])
             while not guard_or_false(f == t):
                 if from_idx < from_len and (
-                    to_idx >= to_len
-                    or guard_or_false(t % f == 0)
-                    or guard_or_false(t > f)
+                    to_idx >= to_len or divisible(t, f) or guard_or_false(t > f)
                 ):  # for easier symbolic comparisons, e.g. u0*u1 > u0
                     nf = from_size[from_idx]
                     from_group_dim.append(from_idx)
@@ -529,7 +525,7 @@ def view_groups(from_size: Shape, to_size: Shape) -> DimMap:
                     f *= nf
                 elif to_idx < to_len and (
                     from_idx >= from_len
-                    or guard_or_false(f % t == 0)
+                    or divisible(f, t)
                     or guard_or_false(f > t)
                     or (free_symbols(f) and not free_symbols(t))
                 ):
@@ -574,7 +570,44 @@ def view_groups(from_size: Shape, to_size: Shape) -> DimMap:
                 Split.new(flattened, tuple(to_group_shape), i)
                 for i in range(len(to_group_shape))
             ]
+        elif is_empty and (from_idx, to_idx) == prev_idx:
+            # A singleton group backtracked without consuming any dim, so
+            # the next iteration would see the same state.
+            raise _EmptyViewGroupsFallback
 
+    if is_empty and len(result_pp) != len(to_size):
+        raise _EmptyViewGroupsFallback
+    return tuple(result_pp)
+
+
+def _view_groups_empty(from_size: Shape, to_size: Shape) -> DimMap:
+    """view_groups for zero-numel shapes the grouping loop cannot handle.
+
+    Any two empty shapes are views of each other, so forward the leading dims
+    that match one-to-one and put all remaining dims in one reshape group,
+    which the usual Flatten/Split rules shard conservatively.
+    """
+    from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
+
+    from_len = len(from_size)
+    to_len = len(to_size)
+    prefix = 0
+    while prefix < min(from_len, to_len) - 1 and guard_or_false(
+        from_size[prefix] == to_size[prefix]
+    ):
+        prefix += 1
+    result_pp: list[DimSpec] = [InputDim(i) for i in range(prefix)]
+    flattened = Flatten.new(
+        tuple(
+            InputDim(i)
+            for i in range(prefix, from_len)
+            if guard_or_true(from_size[i] >= 1)
+        )
+    )
+    to_group_shape = tuple(to_size[prefix:])
+    result_pp += [
+        Split.new(flattened, to_group_shape, i) for i in range(len(to_group_shape))
+    ]
     return tuple(result_pp)
 
 
