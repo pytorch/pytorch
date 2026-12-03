@@ -2770,19 +2770,6 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(result.full_tensor(), expected)
 
     @with_comms
-    def test_inter_area_uint8_partial(self):
-        if self.device_type != "cpu":
-            self.skipTest("inter-area is CPU only")
-        mesh = self.build_device_mesh()
-        local = torch.tensor([0, 1], dtype=torch.uint8, device=self.device_type)
-        local = local.reshape(1, 1, 1, 2).repeat(1, 5, 1, 1)
-        partial = DTensor.from_local(local, mesh, [Partial("sum")])
-
-        result = F.interpolate(partial, size=(1, 1), mode="inter-area")
-        expected = F.interpolate(partial.full_tensor(), size=(1, 1), mode="inter-area")
-        self.assertEqual(result.full_tensor(), expected)
-
-    @with_comms
     def test_integer_avg_pool_and_upsample_partial(self):
         # Integer avg_pool truncates and uint8 interpolation rounds, so
         # pooling/resizing each rank's piece and then summing is wrong.
@@ -2818,6 +2805,13 @@ class DistMathOpsTest(DTensorContinuousTestBase):
                 False,
             ),
             (
+                "inter_area_uint8",
+                local.to(torch.uint8),
+                lambda t: F.interpolate(t, size=(1, 1), mode="inter-area"),
+                False,
+                True,
+            ),
+            (
                 # Called directly: autograd never produces integer grads.
                 "avg_pool2d_backward_int64",
                 local,
@@ -2836,6 +2830,24 @@ class DistMathOpsTest(DTensorContinuousTestBase):
                 result = fn(partial)
                 self.assertEqual(result.placements[0].is_partial(), keeps_partial)
                 self.assertEqual(result.full_tensor(), fn(partial.full_tensor()))
+
+        # Nearest backward sums grads, and an integer average truncates per
+        # rank, so integer grads keep only Partial("sum").
+        from torch.distributed.tensor._dtensor_spec import TensorMeta
+        from torch.distributed.tensor._ops._math_ops import (
+            interp_upsample_1out_1in_strategy,
+        )
+
+        for op, dtype, expected in (
+            (aten.upsample_nearest2d_backward.default, torch.uint8, ["sum"]),
+            (aten.upsample_nearest2d_backward.default, torch.float32, ["sum", "avg"]),
+            (aten.upsample_nearest2d.default, torch.uint8, ["sum", "avg"]),
+            (aten.upsample_bilinear2d.default, torch.uint8, []),
+        ):
+            meta = TensorMeta(torch.Size([1, 3, 2, 2]), (12, 4, 2, 1), dtype)
+            rules = interp_upsample_1out_1in_strategy(op, (meta, [4, 4]), {})
+            partials = [r[0].reduce_op for r in rules if isinstance(r[0], Partial)]
+            self.assertEqual(partials, expected, msg=f"{op} {dtype}")
 
     @with_comms
     def test_pixel_shuffle_unshuffle(self):
