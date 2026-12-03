@@ -916,14 +916,14 @@ def max_pool3d_with_indices(
     if not torch.jit.is_scripting():
         # Check the device first; FX functional-tracing tests expect bool() on a
         # Proxy here to raise a control-flow error.
-        deterministic = torch.are_deterministic_algorithms_enabled()
-        if (input.is_cuda or input.is_xpu) and deterministic:
-            if torch.is_grad_enabled() and input.requires_grad:
-                return importlib.import_module(
-                    "torch._decomp.decompositions"
-                ).max_pool3d_with_indices(
-                    input, kernel_size, stride, padding, dilation, ceil_mode
-                )
+        if (input.is_cuda or input.is_xpu) and (
+            torch.are_deterministic_algorithms_enabled()
+        ):
+            return importlib.import_module(
+                "torch._decomp.decompositions"
+            ).max_pool3d_with_indices(
+                input, kernel_size, stride, padding, dilation, ceil_mode
+            )
     return torch._C._nn.max_pool3d_with_indices(
         input, kernel_size, stride, padding, dilation, ceil_mode
     )
