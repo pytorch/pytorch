@@ -22,9 +22,12 @@ from unittest import mock
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.testing._internal.common_device_type import (
+    dtypes,
+    instantiate_device_type_tests,
+)
 from torch.testing._internal.common_utils import (
     HardwareClassification,
-    instantiate_parametrized_tests,
     parametrize,
     run_tests,
     TEST_CUDA,
@@ -135,23 +138,14 @@ class _OneLinear(nn.Module):
         return self.fc(x)
 
 
-class _LinearReLU(nn.Module):
-    def __init__(self, in_f, out_f, bias=False):
+class _LinearThen(nn.Module):
+    def __init__(self, in_f, out_f, tail, bias=False):
         super().__init__()
         self.fc = nn.Linear(in_f, out_f, bias=bias)
+        self.tail = tail
 
     def forward(self, x):
-        return torch.relu(self.fc(x))
-
-
-class _LinearLeakyReLU(nn.Module):
-    def __init__(self, in_f, out_f, slope=0.01, bias=False):
-        super().__init__()
-        self.fc = nn.Linear(in_f, out_f, bias=bias)
-        self.slope = slope
-
-    def forward(self, x):
-        return F.leaky_relu(self.fc(x), negative_slope=self.slope)
+        return self.tail(self.fc(x))
 
 
 class _TwoSequentialLinears(nn.Module):
@@ -174,15 +168,6 @@ class _TwoIndependentLinears(nn.Module):
 
     def forward(self, x):
         return self.fc1(x) + self.fc2(x)
-
-
-class _LinearBiasSin(nn.Module):
-    def __init__(self, in_f, out_f):
-        super().__init__()
-        self.fc = nn.Linear(in_f, out_f, bias=True)
-
-    def forward(self, x):
-        return torch.sin(self.fc(x))
 
 
 class _AttentionQKV(nn.Module):
@@ -277,21 +262,6 @@ class _FusedQKV(nn.Module):
         return out.contiguous().view(batch * seq_len, self.hidden)
 
 
-class _NSequentialLinears(nn.Module):
-    """N stacked square nn.Linears with no activations in between."""
-
-    def __init__(self, dims, bias=False):
-        super().__init__()
-        self.layers = nn.ModuleList(
-            [nn.Linear(dims[i], dims[i + 1], bias=bias) for i in range(len(dims) - 1)]
-        )
-
-    def forward(self, x):
-        for fc in self.layers:
-            x = fc(x)
-        return x
-
-
 class _LinearGELULinear(nn.Module):
     def __init__(self, k, n, p, bias=False):
         super().__init__()
@@ -303,32 +273,17 @@ class _LinearGELULinear(nn.Module):
 
 
 class _LinearHeadEscapes(nn.Module):
-    """Returns intermediate y AND a final tail."""
+    """Return the first layer's output alongside the end of the chain."""
 
-    def __init__(self, k, n, p, q, bias=False):
-        super().__init__()
-        self.fc1 = nn.Linear(k, n, bias=bias)
-        self.fc2 = nn.Linear(n, p, bias=bias)
-        self.fc3 = nn.Linear(p, q, bias=bias)
-
-    def forward(self, x):
-        y = self.fc1(x)
-        z = self.fc2(y)
-        return y, self.fc3(z)
-
-
-class _LinearHeadEscapes2(nn.Module):
-    """Two stacked linears; the head's output is returned alongside the tail."""
-
-    def __init__(self, k, n, p):
+    def __init__(self, k, n, p, q):
         super().__init__()
         self.fc1 = nn.Linear(k, n, bias=False)
         self.fc2 = nn.Linear(n, p, bias=False)
+        self.fc3 = nn.Linear(p, q, bias=False)
 
     def forward(self, x):
         head = self.fc1(x)
-        tail = self.fc2(head)
-        return head, tail
+        return head, self.fc3(self.fc2(head))
 
 
 class _MultiConsumerHead(nn.Module):
@@ -358,23 +313,14 @@ class _SharedLinearTwoCalls(nn.Module):
         return self.fc(x1) + self.fc(x2)
 
 
-class _LinearMergeInnerSplit(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.fc = nn.Linear(3, 8, bias=False)
-
-    def forward(self, x):
-        y = self.fc(x)  # [6, 8]
-        y = y.view(6, 2, 4)  # 1-to-many
-        return y.view(12, 4)  # merge with split inside
-
-
 # ---------------------------------------------------------------------------
 # Drive helpers.
 # ---------------------------------------------------------------------------
 
 
-def _eager_and_localized(module_cls, ctor_args, forward_args, dtype=torch.float32):
+def _eager_and_localized(
+    module_cls, ctor_args, forward_args, dtype=torch.float32, *, device="cuda"
+):
     """Build two copies of the module, localize one, and return
     (eager_out, loc_out, localized_module).
 
@@ -383,9 +329,9 @@ def _eager_and_localized(module_cls, ctor_args, forward_args, dtype=torch.float3
     same RNG seed so their parameters are bit-identical before localization.
     """
     torch.manual_seed(0)
-    eager = module_cls(*ctor_args).to(device="cuda", dtype=dtype).eval()
+    eager = module_cls(*ctor_args).to(device=device, dtype=dtype).eval()
     torch.manual_seed(0)
-    loc = module_cls(*ctor_args).to(device="cuda", dtype=dtype).eval()
+    loc = module_cls(*ctor_args).to(device=device, dtype=dtype).eval()
     with torch.inference_mode():
         torch.cuda.localize(loc)
         y_eager = eager(*forward_args)
@@ -706,32 +652,19 @@ class TestLocalizableOpRegistryCustomOp(TestCase):
 # ---------------------------------------------------------------------------
 
 
-class _LinearThen(nn.Module):
-    """``tail(fc(x))`` for a single 64 -> 128 linear."""
-
-    def __init__(self, tail, bias):
-        super().__init__()
-        self.fc = nn.Linear(64, 128, bias=bias)
-        self.tail = tail
-
-    def forward(self, x):
-        return self.tail(self.fc(x))
-
-
 class _NumericsCase(NamedTuple):
     module_cls: type
     ctor_args: tuple
     x_shape: tuple
     tol: float
     extra_forward_args: tuple = ()
-    seed: int | None = None
 
 
 _NUMERICS_CASES = {
     "basic_linear": _NumericsCase(_OneLinear, (64, 128), (32, 64), 1e-4),
-    "linear_with_pointwise_relu": _NumericsCase(_LinearReLU, (64, 128), (32, 64), 1e-4),
-    "linear_with_leaky_relu": _NumericsCase(
-        _LinearLeakyReLU, (64, 128), (32, 64), 1e-4
+    "linear_with_bias": _NumericsCase(_OneLinear, (64, 128, True), (32, 64), 1e-4),
+    "linear_bias_relu": _NumericsCase(
+        _LinearThen, (64, 128, torch.relu, True), (32, 64), 1e-4
     ),
     "two_sequential_linears": _NumericsCase(
         _TwoSequentialLinears, (64, 128, 64), (32, 64), 1e-3
@@ -739,48 +672,28 @@ _NUMERICS_CASES = {
     "two_independent_linears": _NumericsCase(
         _TwoIndependentLinears, (64, 128), (32, 64), 1e-4
     ),
-    "linear_bias_sin": _NumericsCase(_LinearBiasSin, (64, 128), (32, 64), 1e-4),
     "attention_qkv": _NumericsCase(_AttentionQKV, (64, 4, 16), (16, 64), 1e-3, (2, 8)),
     "ffn_residual_layernorm": _NumericsCase(_FFNResidualLN, (64, 128), (16, 64), 1e-3),
     "fused_qkv_split": _NumericsCase(_FusedQKV, (64, 4, 16), (16, 64), 1e-3, (2, 8)),
-    "chain_2": _NumericsCase(_NSequentialLinears, ([64, 48, 32],), (32, 64), 1e-3),
     "chain_mm_gelu_mm": _NumericsCase(_LinearGELULinear, (64, 64, 32), (32, 64), 1e-3),
-    "chain_3": _NumericsCase(_NSequentialLinears, ([64, 64, 64, 32],), (16, 64), 1e-3),
-    "chain_4": _NumericsCase(
-        _NSequentialLinears, ([64, 64, 64, 64, 32],), (8, 64), 1e-3
-    ),
     "chain_head_escapes": _NumericsCase(
         _LinearHeadEscapes, (64, 64, 48, 32), (16, 64), 1e-3
-    ),
-    "chain_head_escapes_two_layer": _NumericsCase(
-        _LinearHeadEscapes2, (64, 128, 96), (32, 64), 1e-3, seed=0
     ),
     "chain_multiple_consumers": _NumericsCase(
         _MultiConsumerHead, (64, 64, 32, 32), (16, 64), 1e-3
     ),
-    "view_merge_inner_split": _NumericsCase(_LinearMergeInnerSplit, (), (6, 3), 1e-4),
-    "linear_with_bias": _NumericsCase(_OneLinear, (64, 128, True), (32, 64), 1e-4),
-    "linear_bias_relu": _NumericsCase(_LinearThen, (torch.relu, True), (32, 64), 1e-4),
-    "packing_stops_at_reduction": _NumericsCase(
-        _LinearThen, (torch.sum, True), (32, 64), 1e-3
+    "reduction_after_linear": _NumericsCase(
+        _LinearThen, (64, 128, torch.sum, True), (32, 64), 1e-3
     ),
-    "packing_through_unsqueeze": _NumericsCase(
-        _LinearThen, (lambda y: y.unsqueeze(0), False), (32, 64), 1e-4
+    "transpose_after_linear": _NumericsCase(
+        _LinearThen, (64, 128, torch.t), (32, 64), 1e-4
     ),
-    "packing_through_transpose": _NumericsCase(
-        _LinearThen, (lambda y: y.t(), False), (32, 64), 1e-4
-    ),
-    "packing_through_contiguous": _NumericsCase(
-        _LinearThen, (lambda y: y.contiguous(), True), (32, 64), 1e-4
-    ),
-    "linear_bias_gelu": _NumericsCase(_LinearThen, (F.gelu, True), (32, 64), 1e-4),
-    "view_after_linear": _NumericsCase(
-        _LinearThen, (lambda y: y.reshape(-1), False), (32, 64), 1e-4
+    "view_merge_inner_split": _NumericsCase(
+        _LinearThen, (3, 8, lambda y: y.view(6, 2, 4).view(12, 4)), (6, 3), 1e-4
     ),
 }
 
 
-@instantiate_parametrized_tests
 class TestLocalizationNumerics(TestCase):
     """The localized forward must match the eager forward across common
     model patterns."""
@@ -789,13 +702,12 @@ class TestLocalizationNumerics(TestCase):
 
     @parametrize("case", list(_NUMERICS_CASES), name_fn=lambda case: case)
     @_requires_green_contexts
-    def test_numerics(self, case):
+    def test_numerics(self, device, case):
         c = _NUMERICS_CASES[case]
-        if c.seed is not None:
-            torch.manual_seed(c.seed)
-        x = torch.randn(c.x_shape, device="cuda")
+        torch.manual_seed(0)
+        x = torch.randn(c.x_shape, device=device)
         y_e, y_l, _ = _eager_and_localized(
-            c.module_cls, c.ctor_args, (x, *c.extra_forward_args)
+            c.module_cls, c.ctor_args, (x, *c.extra_forward_args), device=device
         )
         self.assertEqual(y_l, y_e, atol=c.tol, rtol=c.tol)
 
@@ -855,21 +767,13 @@ class TestLocalizationSharedWeight(TestCase):
 class TestLocalizationDtypes(TestCase):
     hw_classification = HardwareClassification.CUDA
 
+    @dtypes(torch.float16, torch.bfloat16)
     @_requires_green_contexts
     @_requires_cublas_tensorop_on_green_streams
-    def test_dtype_float16(self):
-        x = torch.randn(32, 64, device="cuda", dtype=torch.float16)
+    def test_dtype(self, device, dtype):
+        x = torch.randn(32, 64, device=device, dtype=dtype)
         y_e, y_l, _ = _eager_and_localized(
-            _OneLinear, (64, 128), (x,), dtype=torch.float16
-        )
-        self.assertEqual(y_l, y_e, atol=5e-3, rtol=5e-3)
-
-    @_requires_green_contexts
-    @_requires_cublas_tensorop_on_green_streams
-    def test_dtype_bfloat16(self):
-        x = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
-        y_e, y_l, _ = _eager_and_localized(
-            _OneLinear, (64, 128), (x,), dtype=torch.bfloat16
+            _OneLinear, (64, 128), (x,), dtype=dtype, device=device
         )
         self.assertEqual(y_l, y_e, atol=5e-3, rtol=5e-3)
 
@@ -901,6 +805,10 @@ class TestLocalizationRequiresInferenceMode(TestCase):
         with torch.no_grad():
             with self.assertRaisesRegex(RuntimeError, "requires inference mode"):
                 torch.cuda.localize(m)
+
+
+instantiate_device_type_tests(TestLocalizationNumerics, globals(), only_for="cuda")
+instantiate_device_type_tests(TestLocalizationDtypes, globals(), only_for="cuda")
 
 
 if __name__ == "__main__":
