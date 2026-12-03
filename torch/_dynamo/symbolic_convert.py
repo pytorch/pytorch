@@ -1214,6 +1214,7 @@ def break_graph_if_unsupported(
                             *graph_break_hints.CAUSED_BY_EARLIER_GRAPH_BREAK,
                         ],
                         from_exc=excp,
+                        cache_eager=isinstance(excp, exc.GuardedFrameFallback),
                         skip_frame=preserve_skip_frame,
                         preserve_skip_frame_after_inline=preserve_skip_frame,
                         # Only a preserved whole-frame skip may remain
