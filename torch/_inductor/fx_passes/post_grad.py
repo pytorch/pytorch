@@ -420,6 +420,13 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
             post_grad_custom_pre_pass
         )
 
+    if config.avoid_data_dependent_size_syncs:
+        from .data_dependent_size_syncs import avoid_data_dependent_size_syncs
+
+        GraphTransformObserver(gm, "avoid_data_dependent_size_syncs").apply_graph_pass(
+            avoid_data_dependent_size_syncs
+        )
+
     if torch._C._has_mkldnn:
         if (
             config.cpp.enable_grouped_gemm_template
