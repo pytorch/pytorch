@@ -3,7 +3,7 @@
 
 Compared exactly: K == 1 is a per-element product, with no accumulation order to differ
 from the reference. Tests needing the AOT library skip without it. The AOT kernels are
-CUDA-only; the JIT-route tests (TestNativeBmmJit) also run on XPU."""
+CUDA-only; the JIT-route tests (TestNativeBmmJitDevice) also run on XPU."""
 
 import contextlib
 import types
@@ -342,7 +342,7 @@ class TestNativeAotBmmDeclaration(TestCase):
         self.assertFalse(bind(torch.empty(4, 0, 1), b)["outer"])  # empty declines
 
 
-class TestNativeBmmJit(TestCase):
+class TestNativeBmmJitDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @skipIfNoTritonDSL
@@ -396,7 +396,7 @@ instantiate_parametrized_tests(TestNativeAotBmmOuter)
 instantiate_parametrized_tests(TestNativeAotBmmDeclaration)
 instantiate_device_type_tests(TestNativeAotBmmOut, globals(), only_for="cuda")
 instantiate_device_type_tests(
-    TestNativeBmmJit, globals(), except_for=("cpu",), allow_xpu=True
+    TestNativeBmmJitDevice, globals(), except_for=("cpu",), allow_xpu=True
 )
 
 
