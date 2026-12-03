@@ -37,7 +37,7 @@ def empty_cache() -> None:
 
 
 def caching_allocator_alloc(
-    size: int, device: Device = None, stream: "torch.Stream | int | None" = None
+    size: int, device: Device = None, stream: torch.Stream | int | None = None
 ) -> int:
     r"""Perform a memory allocation using the XPU memory allocator.
 
@@ -48,11 +48,11 @@ def caching_allocator_alloc(
 
     Args:
         size (int): number of bytes to be allocated.
-        device (torch.device or int or str, optional): selected device. If it is
-            ``None`` the default XPU device is used.
+        device (torch.device or int or str, optional): selected device. It uses the current device,
+            given by :func:`~torch.xpu.current_device`, if :attr:`device` is ``None`` (default).
         stream (torch.Stream or int, optional): selected XPU stream, or an
-            ``int`` pointer to an existing SYCL queue. If it is ``None`` then
-            the current stream for the selected device is used.
+            ``int`` pointer to an existing SYCL queue (`sycl::queue*`). The caller must keep it alive until the allocation is released.
+            It uses the current stream, given by :func:`~torch.xpu.current_stream`, if :attr:`stream` is ``None`` (default).
     """
     if device is None:
         device = torch.xpu.current_device()
