@@ -418,29 +418,7 @@ pre_grad_fusion_options: dict[str, dict[str, Any]] = {}
 
 # Post grad fusion and options, set to empty dict to disable fusion.
 # Call `torch._inductor.fx_passes.group_batch_fusion.list_group_batch_fusions(False)` to see available fusions.
-# batch_linear_lhs is enabled by default on XPU with static split widths.
-# Assign a merged dict to keep these defaults; assigning a new dict replaces
-# them. Keys: devices (device types or torch.device), min_fuse_set_size,
-# static_widths_only, max_fuse_tensor_bytes_batch_linear_lhs (max fused weight
-# bytes plus copies for returned outputs), and skip_user_visible (skip
-# projections whose outputs reach the graph output; enabled in the shipped
-# default). All keys live only in the shipped entry: a partial
-# batch_linear_lhs dict drops the unset keys (devices, static_widths_only,
-# skip_user_visible, and the cap), so a partial opt-in can fuse on every device.
-# A group whose fused bytes are not statically known is declined under a cap.
-# The devices key is consumed by the graph-level group/batch fusion filter;
-# other post-grad pattern passes that read post_grad_fusion_options directly do
-# not consume it. Only batch_linear_lhs additionally checks it per node. Device
-# indices are ignored at graph level.
-post_grad_fusion_options: dict[str, dict[str, Any]] = {
-    "batch_linear_lhs": {
-        "devices": ("xpu",),
-        "min_fuse_set_size": 2,
-        "static_widths_only": True,
-        "max_fuse_tensor_bytes_batch_linear_lhs": 4 << 20,
-        "skip_user_visible": True,
-    },
-}
+post_grad_fusion_options: dict[str, dict[str, Any]] = {}
 
 # enable reordering pass for improving memory locality
 reorder_for_locality = True
@@ -1301,8 +1279,7 @@ conv_1x1_as_mm = False
 split_reductions = os.getenv("TORCHINDUCTOR_SPLIT_REDUCTIONS", "1") == "1"
 
 # A deterministic mode that skips any on device benchmarking in Inductor
-# if we know they affect numerics, and turns off Triton's FMA contraction
-# (see triton.enable_fp_fusion).  WARNING: Expect perf hit in this mode.
+# if we know they affect numerics.  WARNING: Expect perf hit in this mode.
 deterministic = os.getenv("TORCHINDUCTOR_DETERMINISTIC") == "1"
 
 # Batch-invariant mode: stable per-sample compiled kernel across batch sizes. Implies deterministic.
@@ -2507,8 +2484,7 @@ class triton:
     # Let Triton contract multiply-adds in Inductor's generated kernels into FMAs.
     # Which multiply-adds become FMAs can depend on the block size, so disable this
     # for results that do not depend on the configs autotuning picks.
-    # Deterministic mode and emulate_precision_casts also disable it. Explicit FMAs
-    # (tl.fma, e.g. in triton_helpers) are kept either way.
+    # emulate_precision_casts also disables it.
     enable_fp_fusion = os.environ.get("TORCHINDUCTOR_ENABLE_FP_FUSION", "1") == "1"
 
     # max autotune gemm with cublasLt

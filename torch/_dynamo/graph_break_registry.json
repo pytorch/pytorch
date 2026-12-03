@@ -5577,10 +5577,11 @@
   "GB1943": [
     {
       "Gb_type": "Unsupported OrderedDict instance state",
-      "Context": "operation",
-      "Explanation": "Dynamo cannot guard or reconstruct the instance namespace for {operation}.",
+      "Context": "context",
+      "Explanation": "Dynamo cannot guard or reconstruct the instance namespace for {context}.",
       "Hints": [
-        "For view lookup, call the builtin descriptor directly if that is intended, e.g. OrderedDict.keys(mapping). Otherwise, run the operation outside compiled code.",
+        "For the builtin view, call OrderedDict.{operation}(mapping) directly.",
+        "Run the operation outside compiled code.",
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     },
