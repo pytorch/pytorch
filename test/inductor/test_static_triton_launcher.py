@@ -178,6 +178,37 @@ class TestStaticTritonLauncherUnit(TestCase):
             asm={"hsaco": b"hsaco"}, global_scratch_size=0, tmem_size=1024
         ).load_kernel(0)
 
+    @parametrize(
+        "binary,version,uses_static_lds",
+        [
+            ("hsaco", (3, 9), False),
+            ("hsaco", (3, 10), True),
+            ("cubin", (3, 10), False),
+        ],
+    )
+    def test_static_lds_launches_without_dynamic_shared_memory(
+        self, binary, version, uses_static_lds
+    ):
+        shared = 135040
+        with mock.patch(
+            "torch._inductor.runtime.static_triton_launcher.get_triton_version",
+            return_value=version,
+        ):
+            kernel = self._global_scratch_kernel(
+                asm={binary: binary.encode()}, global_scratch_size=0, shared=shared
+            )
+        self.assertEqual(kernel.uses_static_lds, uses_static_lds)
+        kernel.function = None
+        kernel.C_impl = mock.Mock()
+        kernel.C_impl._load_kernel.return_value = (1, 2, 3, 4)
+        kernel.load_kernel(0)
+        kernel.run(1, 1, 1, 0, 5)
+        self.assertEqual(kernel.C_impl._load_kernel.call_args.args[2], shared)
+        self.assertEqual(
+            kernel.C_impl._launch_kernel.call_args.args[5],
+            0 if uses_static_lds else shared,
+        )
+
     def _compile_result_for_repeated_launcher(self, device=0):
         kernel = self._global_scratch_kernel(global_scratch_size=0)
         kernel.function = None
@@ -355,6 +386,41 @@ class TestStaticTritonLauncherUnit(TestCase):
         del fast_launcher
         gc.collect()
         self.assertIsNone(owner_ref())
+
+    @parametrize("uses_static_lds", [False, True])
+    def test_build_fast_launcher_static_lds(self, uses_static_lds):
+        autotuner, launcher, kernel = self._make_autotuner_and_static_launcher(
+            "hip", StaticallyLaunchedCudaKernel
+        )
+        kernel.shared = 135040
+        kernel.uses_static_lds = uses_static_lds
+        with mock.patch("torch._C._FastCudaLauncher", create=True) as fast_launcher:
+            self.assertIsNotNone(autotuner._build_fast_launcher(launcher))
+        self.assertEqual(
+            fast_launcher.call_args.args[2], 0 if uses_static_lds else 135040
+        )
+
+    @parametrize("uses_static_lds", [False, True, None])
+    def test_make_fast_launcher_static_lds(self, uses_static_lds):
+        kernel = SimpleNamespace(
+            function="function",
+            num_warps=4,
+            shared=135040,
+            arg_tys="O",
+            has_global_scratch=False,
+            has_profile_scratch=False,
+            uses_static_lds=uses_static_lds,
+        )
+        if uses_static_lds is None:
+            del kernel.uses_static_lds
+        launcher_cls = mock.Mock()
+        with mock.patch.object(
+            _FastLauncherMixin, "_fast_launcher_cls", return_value=launcher_cls
+        ):
+            _FastLauncherMixin()._make_fast_launcher(kernel)
+        self.assertEqual(
+            launcher_cls.call_args.args[2], 0 if uses_static_lds else 135040
+        )
 
     def test_build_fast_launcher_unsupported_device(self):
         # Backends that register a static launcher of their own through
@@ -539,6 +605,19 @@ class TestStaticTritonLauncherUnit(TestCase):
                 HeuristicType.POINTWISE,
             )
         return static_kernel, metadata_group
+
+
+class TestStaticTritonLauncherUnitMetadataGroup(TestCase):
+    """How the static launcher resolves the kernel cubin from a compiled
+    kernel's metadata_group: a group with exactly one binary wins, an
+    ambiguous group (zero or two binaries) rejects the static launch, and
+    reload_cubin_path rebuilds the path under TRITON_CACHE_DIR. Both tests
+    fake the compile result and touch no accelerator.
+    """
+
+    hw_classification = HardwareClassification.GENERIC
+
+    _can_statically_launch = TestStaticTritonLauncherUnit._can_statically_launch
 
     @skipIfRocm
     def test_static_launch_takes_cubin_from_metadata_group(self):
@@ -1596,7 +1675,7 @@ class _FastLauncherMixin(StaticLauncherTestMixin):
         return self._fast_launcher_cls(device)(
             kernel.function,
             kernel.num_warps,
-            kernel.shared,
+            0 if getattr(kernel, "uses_static_lds", False) else kernel.shared,
             kernel.arg_tys if arg_tys is None else arg_tys,
             n_scratch,
         )
