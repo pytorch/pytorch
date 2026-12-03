@@ -414,7 +414,10 @@ def install_builtin_method_guard(
         create = functools.partial(GuardBuilder.NATIVE_METHOD_MATCH, expected=expected)
         install_guard(source.make_guard(create))
     elif filtered:
-        exc.unimplemented_identity(f"nonportable method binding at {source.name}")
+        exc.unimplemented_identity(
+            f"nonportable method binding at {source.name}. "
+            "Pass the receiver and bind the method inside the compiled function."
+        )
     else:
         install_guard(source.make_guard(GuardBuilder.ID_MATCH))
 

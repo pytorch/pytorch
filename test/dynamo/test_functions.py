@@ -26,6 +26,7 @@ import typing
 import unittest
 import weakref
 from collections import deque, OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 from typing_extensions import NamedTuple
@@ -286,10 +287,11 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
             lambda d, _: dict.popitem(d),
         ],
     )
-    @parametrize("filtered", [False, True])
-    def test_prebound_dict_write_ordered_fallback(self, write, filtered):
+    @parametrize("context", [nullcontext, type("UserContext", (nullcontext,), {})])
+    def test_prebound_dict_write_ordered_fallback(self, write, context):
         def fn(x, mapping, setter):
-            result = x + 1 + (write(mapping, setter) is mapping)
+            with context():
+                result = x + 1 + (write(mapping, setter) is mapping)
             return result, list(dict.items(mapping)), list(mapping) if mapping else []
 
         def run(run_fn, cls):
@@ -298,8 +300,8 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
 
         backend, failures = torch._dynamo.testing.CompileCounter(), []
         hooks = {"guard_fail_fn": failures.append}
-        if filtered:
-            hooks["guard_filter_fn"] = lambda guards: [False] * len(guards)
+        if context is not nullcontext:
+            hooks["guard_filter_fn"] = torch.compiler.skip_all_guards_unsafe
         fallback = torch._dynamo.optimize(backend, **hooks)(fn)
         code = fallback._torchdynamo_orig_callable.__code__
         names = set(fn.__globals__)
@@ -7749,7 +7751,7 @@ class GraphModule(torch.nn.Module):
             methods.append([].count)
         self._check_method_bindings(fn, methods, capture, (1, 1, 2, 2, 3))
         if capture in ("aot", "cache"):
-            self._refuses_capture(fn, [1].count, capture, "nonportable method")
+            self._refuses_capture(fn, [1].count, capture, "Pass the receiver and bind")
 
     def test_export_calls_instance_bound_builtin(self):
         class Model(torch.nn.Module):
