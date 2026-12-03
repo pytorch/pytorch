@@ -3178,12 +3178,13 @@ class MiniOpTest(CustomOpTestCaseBase):
 class TestCustomOpAPI(TestCase):
     def test_op_overload_call_signature(self):
         op = torch.ops.aten.div.Tensor_mode
-        self.assertEqual(
-            str(inspect.signature(type(op).__call__)), "(self, /, *args, **kwargs)"
-        )
         for callable_op in (op, op.__call__):
-            self.assertEqual(str(inspect.signature(callable_op)), "(*args, **kwargs)")
+            params = inspect.signature(callable_op).parameters
+            self.assertEqual(list(params), ["args", "kwargs"])
+            self.assertEqual(params["args"].kind, inspect.Parameter.VAR_POSITIONAL)
+            self.assertEqual(params["kwargs"].kind, inspect.Parameter.VAR_KEYWORD)
 
+    @skipIfTorchDynamo("PyObject dispatch test is eager-only")
     def test_op_overload_bound_and_unbound_call(self):
         op = torch.ops.aten.alias.default
         x = torch.ones(2)

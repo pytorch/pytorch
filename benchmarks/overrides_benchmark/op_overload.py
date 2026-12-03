@@ -1,17 +1,14 @@
 """Measure OpOverload forwarding separately from the underlying callable."""
 
-from statistics import median
-from timeit import Timer
 from unittest.mock import patch
 
 import torch
+from torch.utils.benchmark import Timer
 
 
 def report(label, statement, namespace):
-    timer = Timer(statement, globals=namespace)
-    timer.timeit(20_000)
-    samples = timer.repeat(repeat=7, number=200_000)
-    print(f"{label}: {median(samples) * 1e9 / 200_000:.1f} ns/call")
+    sample = Timer(stmt=statement, globals=namespace).blocked_autorange(min_run_time=1)
+    print(f"{label}: {sample.median * 1e9:.1f} ns/call")
 
 
 def select_args(a, b, c, d, e, f, g, h, i, j):
@@ -30,6 +27,16 @@ def main():
     namespace = {"op": alias, "x": args[0]}
     report("ATen alias, positional", "op(x)", namespace)
     report("ATen alias, keyword", "op(self=x)", namespace)
+
+    @torch.library.custom_op("overrides_bench::clone_tensor", mutates_args=())
+    def clone_tensor(x: torch.Tensor) -> torch.Tensor:
+        return x.clone()
+
+    report(
+        "custom op, positional",
+        "op(x)",
+        {"op": torch.ops.overrides_bench.clone_tensor.default, "x": args[0]},
+    )
 
 
 if __name__ == "__main__":

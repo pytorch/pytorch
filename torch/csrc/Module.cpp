@@ -2511,71 +2511,7 @@ void _initCrashHandler() {
 } // anonymous namespace
 
 extern "C" TORCH_PYTHON_API PyObject* initModule();
-// The bound callable owns the attribute names and the thread-local flag reader.
-// Look up the target on every call: enabling Python dispatch can replace it.
-static PyObject* call_op_overload(
-    PyObject* state,
-    PyObject* const* args,
-    Py_ssize_t nargs,
-    PyObject* kwnames) {
-  if (nargs == 0) {
-    return PyErr_Format(
-        PyExc_TypeError, "OpOverload.__call__ needs an instance");
-  }
-  THPObjectPtr dispatcher(
-      PyObject_GetAttr(args[0], PyTuple_GET_ITEM(state, 0)));
-  if (!dispatcher) {
-    return nullptr;
-  }
-  bool bypass = false;
-  if (dispatcher.get() != Py_None) {
-    THPObjectPtr skip(PyObject_CallNoArgs(PyTuple_GET_ITEM(state, 3)));
-    if (!skip) {
-      return nullptr;
-    }
-    bypass = skip.get() == Py_True;
-  }
-  THPObjectPtr target(
-      PyObject_GetAttr(args[0], PyTuple_GET_ITEM(state, bypass ? 2 : 1)));
-  if (!target) {
-    return nullptr;
-  }
-  return PyObject_Vectorcall(target.get(), args + 1, nargs - 1, kwnames);
-}
-
-static int init_op_overload_call(PyObject* module) {
-  static PyMethodDef method = {
-      "__call__",
-      reinterpret_cast<PyCFunction>(
-          reinterpret_cast<void (*)()>(call_op_overload)),
-      METH_FASTCALL | METH_KEYWORDS,
-      "__call__($module, self, /, *args, **kwargs)\n--\n\n"};
-  THPObjectPtr peek(
-      PyObject_GetAttrString(module, "_peek_should_skip_torch_function"));
-  if (!peek) {
-    return -1;
-  }
-  THPObjectPtr state(Py_BuildValue(
-      "(sssO)",
-      "_pyobj_dispatcher",
-      "_op",
-      "_cpp_dispatch_handle",
-      peek.get()));
-  if (!state) {
-    return -1;
-  }
-  THPObjectPtr fn(PyCFunction_New(&method, state.get()));
-  if (!fn) {
-    return -1;
-  }
-  THPObjectPtr descriptor(PyInstanceMethod_New(fn.get()));
-  if (!descriptor) {
-    return -1;
-  }
-  return PyObject_SetAttrString(module, "_op_overload_call", descriptor.get());
-}
-
-// Separate declaration and definition for MSVC error C2491.
+// separate decl and defn for msvc error C2491
 PyObject* initModule() {
   HANDLE_TH_ERRORS
 
@@ -2625,7 +2561,6 @@ PyObject* initModule() {
       torchmodule_free};
   module = PyModule_Create(&torchmodule);
   ASSERT_TRUE(module);
-  ASSERT_TRUE(init_op_overload_call(module) == 0);
 
   auto* mod_state = static_cast<TorchModuleState*>(PyModule_GetState(module));
   mod_state->log_api_usage_seen = PyDict_New();
