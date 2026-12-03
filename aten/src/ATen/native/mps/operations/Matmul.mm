@@ -98,37 +98,25 @@ struct GemvLaunch {
   int64_t num_groups;
 };
 
-std::optional<GemvConfig> normalize_gemv_config(GemvConfig config,
-                                                c10::ScalarType dt,
-                                                bool use_t,
-                                                bool matrix_contiguous,
-                                                bool idx64,
-                                                int64_t align,
-                                                int64_t vec_xs,
-                                                int64_t vec_offset) {
-  const int vec16 = static_cast<int>(16 / c10::elementSize(dt));
+GemvConfig normalize_gemv_config(GemvConfig config,
+                                 c10::ScalarType dt,
+                                 bool use_t,
+                                 bool matrix_contiguous,
+                                 bool idx64,
+                                 int64_t align,
+                                 int64_t vec_xs,
+                                 int64_t vec_offset) {
+  const int vec16 = static_cast<int>(kGemvWideLoadBytes / c10::elementSize(dt));
+  const bool mat_ok16 = matrix_contiguous && !idx64 && (align & (vec16 - 1)) == 0;
   if (config.kernel == GemvKernel::T2D) {
-    if (!use_t || !matrix_contiguous || idx64 || (align & (vec16 - 1))) {
-      return std::nullopt;
-    }
-    return config;
+    return use_t && mat_ok16 ? config : GemvConfig{config.nsimd, matrix_contiguous ? 1 : 2};
   }
   if (config.kernel == GemvKernel::NtSk) {
-    if (use_t || !matrix_contiguous || idx64 || (align & (vec16 - 1)) || vec_xs != 1 || (vec_offset & (vec16 - 1))) {
-      return std::nullopt;
-    }
-    return config;
-  }
-  if (!use_t && config.kernel == GemvKernel::Standard && (config.nsimd == 1 || config.nsimd == 2)) {
-    if (!matrix_contiguous || idx64 || (align & (vec16 - 1)) || vec_xs != 1 || (vec_offset & (vec16 - 1))) {
-      config.nsimd = 4;
-    } else {
+    if (!use_t && mat_ok16 && vec_xs == 1 && (vec_offset & (vec16 - 1)) == 0) {
       return config;
     }
-  }
-  if (use_t && config.kernel == GemvKernel::Standard && config.vec > 2 &&
-      (!matrix_contiguous || idx64 || (align & (config.vec - 1)))) {
-    config.vec = 2;
+    const GemvTuning t = gemv_tuning(dt);
+    config = {t.nt_nsimd_lo, t.nt_vec};
   }
   return GemvPolicy::clamp_vec(config, align);
 }
@@ -175,7 +163,7 @@ GemvLaunch prepare_gemv_launch(c10::ScalarType dt,
                                int64_t vec_offset) {
   const bool use_t2d = use_t && config.kernel == GemvKernel::T2D;
   auto kernel = gemv_kernel_name(dt, config, epi, use_t, matrix_contiguous, idx64, vec_xs, vec_offset);
-  const int t2d_vec = static_cast<int>(16 / c10::elementSize(dt));
+  const int t2d_vec = static_cast<int>(kGemvWideLoadBytes / c10::elementSize(dt));
   const int64_t rows_per_tg = use_t2d               ? (c10::metal::simdgroup_size / config.kq) * t2d_vec
       : !use_t && config.kernel == GemvKernel::NtSk ? 1
       : use_t                                       ? c10::metal::simdgroup_size * config.vec
@@ -259,16 +247,7 @@ void dispatch_gemv(const Tensor& A,
   } else {
     config = gemv_use_t ? policy.pick_t(dt, outlen, K, align) : policy.pick_nt(dt, outlen, K, align);
   }
-  auto normalized = normalize_gemv_config(config, dt, gemv_use_t, matrix_contiguous, idx64, align, vec_xs, vec_offset);
-  if (normalized.has_value()) {
-    config = *normalized;
-  } else if (gemv_use_t) {
-    config.kernel = GemvKernel::Standard;
-    config.vec = matrix_contiguous ? 1 : 2;
-  } else {
-    const GemvTuning t = gemv_tuning(dt);
-    config = GemvPolicy::clamp_vec({t.nt_nsimd_lo, t.nt_vec}, align);
-  }
+  config = normalize_gemv_config(config, dt, gemv_use_t, matrix_contiguous, idx64, align, vec_xs, vec_offset);
 
   auto stream = getCurrentMPSStream();
   const auto launch =

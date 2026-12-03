@@ -63,6 +63,22 @@ struct GemvDims {
   int64_t bias_r, bias_c;
 };
 
+// Rank-1 GEMV load width and dispatch thresholds shared by Gemv.h,
+// GemmHeuristics.cpp, and Matmul.mm.
+C10_METAL_CONSTEXPR int kGemvWideLoadBytes = 16; // 128-bit vector loads
+C10_METAL_CONSTEXPR int kGemvT2dSimdgroups = 16; // simdgroups/TG for t2d
+C10_METAL_CONSTEXPR int kGemvT2dKqNarrow = 8; // t2d k-sublanes (fp32/small)
+C10_METAL_CONSTEXPR int kGemvT2dKqWide = 4; // t2d k-sublanes (wide half/bf16)
+C10_METAL_CONSTEXPR int kGemvNtSkSimdgroups = 4; // K-split simdgroups/row
+C10_METAL_CONSTEXPR int kGemvDefaultCores = 10; // fallback core count
+C10_METAL_CONSTEXPR int kGemvUltraMinCores = 60; // multi-die core threshold
+C10_METAL_CONSTEXPR int64_t kGemvLongK = 16384; // long-reduction gemv_t cutoff
+C10_METAL_CONSTEXPR int64_t kGemvSlcBytesPerCore = 1 << 20; // ~1 MB SLC/core
+// Below 4 waves/core of default gemv_nt, split K across 4 simdgroups/row.
+C10_METAL_CONSTEXPR int64_t kGemvNtMinWavesPerCore = 4;
+// Wide half/bfloat outputs use larger gemv_nt threadgroups.
+C10_METAL_CONSTEXPR int64_t kGemvNtWideOutlen = 8192;
+
 struct SvdParams {
   uint32_t m; // staged rows = max(orig m,n) >= n
   uint32_t n; // staged cols = k = min(orig m,n)

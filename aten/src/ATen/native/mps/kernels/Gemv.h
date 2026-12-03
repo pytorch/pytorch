@@ -93,12 +93,10 @@ kernel void gemv_t(device const DT* B [[buffer(0)]],
   const IDX k_start = IDX(sgid) * k_per_simd;
   const IDX k_end = min(gK, k_start + k_per_simd);
 
-  ACC_T acc0[VEC];
-  ACC_T acc1[VEC];
+  ACC_T acc0[VEC], acc1[VEC];
 #pragma unroll
   for (int i = 0; i < VEC; ++i) {
-    acc0[i] = (ACC_T)0;
-    acc1[i] = (ACC_T)0;
+    acc0[i] = acc1[i] = (ACC_T)0;
   }
 
   const bool full = (n0 + VEC) <= gN;
@@ -280,8 +278,7 @@ kernel void gemv_nt(device const DT* A [[buffer(0)]],
     return;
   }
   const device DT* Arow = &A[row * gLda];
-  ACC_T acc = (ACC_T)0;
-  ACC_T acc1 = (ACC_T)0;
+  ACC_T acc = (ACC_T)0, acc1 = (ACC_T)0;
   IDX k = IDX(lane) * VEC;
   for (; k + 3 * K_STRIDE + VEC <= gK; k += 4 * K_STRIDE) {
     Vec a0 = load_matrix<DT, VEC, STRIDED>(Arow, k + 0 * K_STRIDE, gMs);
@@ -312,10 +309,8 @@ kernel void gemv_nt(device const DT* A [[buffer(0)]],
   ACC_T s = simd_sum(acc + acc1);
   if (lane == 0) {
     if IF_CONSTEXPR (VEC > 1) {
-      if (gK & (VEC - 1)) {
-        for (IDX kk = gK & ~IDX(VEC - 1); kk < gK; ++kk) {
-          s = fma((ACC_T)load_matrix_element<DT, STRIDED>(Arow, kk, gMs), (ACC_T)x[kk * gXs], s);
-        }
+      for (IDX kk = gK & ~IDX(VEC - 1); kk < gK; ++kk) {
+        s = fma((ACC_T)load_matrix_element<DT, STRIDED>(Arow, kk, gMs), (ACC_T)x[kk * gXs], s);
       }
     }
     y[row] = apply_epilogue<EPI, DT, ACC_T>(
@@ -336,8 +331,9 @@ kernel void gemv_nt_sk(device const DT* A [[buffer(0)]],
                        uint3 tgid [[threadgroup_position_in_grid]],
                        uint sgid [[simdgroup_index_in_threadgroup]],
                        uint lane [[thread_index_in_simdgroup]]) {
-  constexpr int VEC = 16 / sizeof(DT);
-  constexpr int K_STRIDE = NSIMD * 32 * VEC;
+  using ACC_T = ::c10::metal::opmath_t<DT>;
+  constexpr int VEC = kGemvWideLoadBytes / sizeof(DT);
+  constexpr int K_STRIDE = NSIMD * int(::c10::metal::simdgroup_size) * VEC;
   using Vec = ::c10::metal::aligned_vector<DT, VEC>;
   const int gM = int(gP.n), gK = int(gP.K), gLda = int(gP.ld);
   const int row = int(tgid.x);
@@ -345,8 +341,8 @@ kernel void gemv_nt_sk(device const DT* A [[buffer(0)]],
     return;
   }
   device const DT* arow = A + long(row) * gLda;
-  float acc0 = 0.0f, acc1 = 0.0f;
-  int k = (int(sgid) * 32 + int(lane)) * VEC;
+  ACC_T acc0 = (ACC_T)0, acc1 = (ACC_T)0;
+  int k = (int(sgid) * int(::c10::metal::simdgroup_size) + int(lane)) * VEC;
   for (; k + K_STRIDE + VEC <= gK; k += 2 * K_STRIDE) {
     const Vec a0 = *reinterpret_cast<device const Vec*>(arow + k);
     const Vec a1 = *reinterpret_cast<device const Vec*>(arow + k + K_STRIDE);
@@ -354,8 +350,8 @@ kernel void gemv_nt_sk(device const DT* A [[buffer(0)]],
     const Vec x1 = *reinterpret_cast<device const Vec*>(x + k + K_STRIDE);
 #pragma unroll
     for (int i = 0; i < VEC; ++i) {
-      acc0 = fma(float(a0.v[i]), float(x0.v[i]), acc0);
-      acc1 = fma(float(a1.v[i]), float(x1.v[i]), acc1);
+      acc0 = fma(ACC_T(a0.v[i]), ACC_T(x0.v[i]), acc0);
+      acc1 = fma(ACC_T(a1.v[i]), ACC_T(x1.v[i]), acc1);
     }
   }
   for (; k + VEC <= gK; k += K_STRIDE) {
@@ -363,24 +359,22 @@ kernel void gemv_nt_sk(device const DT* A [[buffer(0)]],
     const Vec xv = *reinterpret_cast<device const Vec*>(x + k);
 #pragma unroll
     for (int i = 0; i < VEC; ++i) {
-      acc0 = fma(float(av.v[i]), float(xv.v[i]), acc0);
+      acc0 = fma(ACC_T(av.v[i]), ACC_T(xv.v[i]), acc0);
     }
   }
-  threadgroup float partials[NSIMD];
-  const float s = simd_sum(acc0 + acc1);
+  threadgroup ACC_T partials[NSIMD];
+  const ACC_T s = simd_sum(acc0 + acc1);
   if (lane == 0) {
     partials[sgid] = s;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sgid == 0) {
-    float v = simd_sum(int(lane) < NSIMD ? partials[lane] : 0.0f);
+    ACC_T v = simd_sum(int(lane) < NSIMD ? partials[lane] : (ACC_T)0);
     if (lane == 0) {
-      if (gK & (VEC - 1)) {
-        for (int kk = gK & ~(VEC - 1); kk < gK; ++kk) {
-          v = fma(float(arow[kk]), float(x[kk]), v);
-        }
+      for (int kk = gK & ~(VEC - 1); kk < gK; ++kk) {
+        v = fma(ACC_T(arow[kk]), ACC_T(x[kk]), v);
       }
-      y[row] = apply_epilogue<EPI, DT, float>(v, row, 0, bias, int(gP.bias_r), 0, alpha_beta[0], alpha_beta[1]);
+      y[row] = apply_epilogue<EPI, DT, ACC_T>(v, row, 0, bias, int(gP.bias_r), 0, alpha_beta[0], alpha_beta[1]);
     }
   }
 }
@@ -448,14 +442,6 @@ kernel void gemv_nt_sk(device const DT* A [[buffer(0)]],
   MB_GEMV_NT(DT, NSIMD, VEC, none, None, xc, true, "_strided", true)  \
   MB_GEMV_NT(DT, NSIMD, VEC, ab, Bias, xc, true, "_strided", true)
 
-#define MB_GEMV_NT_XC(DT, NSIMD, VEC)                         \
-  MB_GEMV_NT(DT, NSIMD, VEC, none, None, xc, true, "", false) \
-  MB_GEMV_NT(DT, NSIMD, VEC, ab, Bias, xc, true, "", false)
-
-#define MB_GEMV_T_C(DT, NSIMD, VEC)                \
-  MB_GEMV_T(DT, NSIMD, VEC, none, None, "", false) \
-  MB_GEMV_T(DT, NSIMD, VEC, ab, Bias, "", false)
-
 #define MB_GEMV_NT_SK(DT, NSIMD, EN, EV)                                                                            \
   template [[host_name("gemv_nt_sk_" #DT "_" #NSIMD "_" #EN)]] kernel void gemv_nt_sk<DT, NSIMD, GemmEpilogue::EV>( \
       device const DT*,                                                                                             \
@@ -472,43 +458,33 @@ kernel void gemv_nt_sk(device const DT* A [[buffer(0)]],
   MB_GEMV_NT_SK(DT, NSIMD, ab, Bias)
 
 // fp32 t: nsimd tiers {4, 8, 16, 32} at vec 2 (clamped to 1), scalar columns
-// {32, 1}; nt: nsimd {1, 2, 4, 16} at vec 4 (clamped to 2/1), plus nt_sk;
-// t2d at (16,4), (16,8).
-#define MB_GEMV_FLOAT(DT)  \
-  MB_GEMV_T_E(DT, 4, 1)    \
-  MB_GEMV_T_E(DT, 8, 1)    \
-  MB_GEMV_T_E(DT, 16, 1)   \
-  MB_GEMV_T_E(DT, 32, 1)   \
-  MB_GEMV_T_E(DT, 4, 2)    \
-  MB_GEMV_T_E(DT, 8, 2)    \
-  MB_GEMV_T_E(DT, 16, 2)   \
-  MB_GEMV_T_E(DT, 32, 2)   \
-  MB_GEMV_NT_E1(DT, 4)     \
-  MB_GEMV_NT_E1(DT, 16)    \
-  MB_GEMV_NT_EV(DT, 4, 2)  \
-  MB_GEMV_NT_EV(DT, 16, 2) \
-  MB_GEMV_NT_XC(DT, 1, 4)  \
-  MB_GEMV_NT_XC(DT, 2, 4)  \
-  MB_GEMV_NT_EV(DT, 4, 4)  \
-  MB_GEMV_NT_EV(DT, 16, 4) \
-  MB_GEMV_NT_SK_E(DT, 4)   \
-  MB_GEMV_T2D_E(DT, 16, 4) \
+// {32, 1}; nt: nsimd 4 at vec 4 (clamped to 2/1), plus nt_sk; t2d at (16,8).
+#define MB_GEMV_FLOAT(DT) \
+  MB_GEMV_T_E(DT, 4, 1)   \
+  MB_GEMV_T_E(DT, 8, 1)   \
+  MB_GEMV_T_E(DT, 16, 1)  \
+  MB_GEMV_T_E(DT, 32, 1)  \
+  MB_GEMV_T_E(DT, 4, 2)   \
+  MB_GEMV_T_E(DT, 8, 2)   \
+  MB_GEMV_T_E(DT, 16, 2)  \
+  MB_GEMV_T_E(DT, 32, 2)  \
+  MB_GEMV_NT_E1(DT, 4)    \
+  MB_GEMV_NT_EV(DT, 4, 2) \
+  MB_GEMV_NT_EV(DT, 4, 4) \
+  MB_GEMV_NT_SK_E(DT, 4)  \
   MB_GEMV_T2D_E(DT, 16, 8)
 
-// half/bf16 t: nsimd {16, 32} at vec 2 (clamped to 1) plus 8-byte {16, 4};
-// nt: nsimd {1, 2, 4, 8} at vec 8 (clamped to 4/2/1), plus nt_sk; t2d at (16,4), (16,8).
+// half/bf16 t: nsimd {16, 32} at vec 2 (clamped to 1); nt: nsimd {4, 8} at
+// vec 8 (clamped to 4/2/1), plus nt_sk; t2d at (16,4), (16,8).
 #define MB_GEMV_LP(DT)     \
   MB_GEMV_T_E(DT, 16, 1)   \
   MB_GEMV_T_E(DT, 32, 1)   \
   MB_GEMV_T_E(DT, 16, 2)   \
   MB_GEMV_T_E(DT, 32, 2)   \
-  MB_GEMV_T_C(DT, 16, 4)   \
   MB_GEMV_NT_E1(DT, 4)     \
   MB_GEMV_NT_E1(DT, 8)     \
   MB_GEMV_NT_EV(DT, 4, 2)  \
   MB_GEMV_NT_EV(DT, 4, 4)  \
-  MB_GEMV_NT_XC(DT, 1, 8)  \
-  MB_GEMV_NT_XC(DT, 2, 8)  \
   MB_GEMV_NT_EV(DT, 4, 8)  \
   MB_GEMV_NT_EV(DT, 8, 2)  \
   MB_GEMV_NT_EV(DT, 8, 4)  \
