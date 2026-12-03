@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from itertools import chain
-from typing import cast
+from typing import Any, cast
 
 import torch
 from torch._guards import detect_fake_mode
@@ -16,7 +16,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.distributed._functional_collectives import _are_we_tracing
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor._decompositions import DecompShardingStrategy
-from torch.distributed.tensor._dtensor_spec import DTensorSpec, ShardOrder, TensorMeta
+from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
 from torch.distributed.tensor._op_schema import (
     _mesh_free_schema_key,
     _rebuild_schema_from_cache,
@@ -41,7 +41,7 @@ from torch.distributed.tensor._utils import (
     compute_local_stride,
     try_find_mesh_from_args,
 )
-from torch.distributed.tensor.placement_types import _StridedShard, Placement, Shard
+from torch.distributed.tensor.placement_types import _StridedShard, Shard
 from torch.utils._pytree import tree_map
 
 
@@ -179,32 +179,23 @@ def _validate_tensor_meta_count(
 _CacheInfo = namedtuple("_CacheInfo", ["hits", "misses", "maxsize", "currsize"])
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class _CachedSpec:
-    placements: tuple[Placement, ...]
-    tensor_meta: TensorMeta | None
-    shard_order: ShardOrder
-    use_strided_shard_as_shard_order: bool | None
+    proto: dict[str, Any]
     slot_idx: int
 
     @classmethod
     def from_spec(cls, spec: DTensorSpec, slot_idx: int) -> "_CachedSpec":
-        return cls(
-            spec.placements,
-            spec.tensor_meta,
-            spec.shard_order,
-            spec.use_strided_shard_as_shard_order,
-            slot_idx,
-        )
+        proto = spec.__dict__.copy()
+        del proto["mesh"]
+        proto["_hash"] = None
+        return cls(proto, slot_idx)
 
     def to_spec(self, meshes: list[DeviceMesh]) -> DTensorSpec:
-        return DTensorSpec(
-            mesh=meshes[self.slot_idx],
-            placements=self.placements,
-            tensor_meta=self.tensor_meta,
-            shard_order=self.shard_order,
-            use_strided_shard_as_shard_order=self.use_strided_shard_as_shard_order,
-        )
+        new = DTensorSpec.__new__(DTensorSpec)
+        new.__dict__.update(self.proto)
+        new.__dict__["mesh"] = meshes[self.slot_idx]
+        return new
 
 
 @dataclass

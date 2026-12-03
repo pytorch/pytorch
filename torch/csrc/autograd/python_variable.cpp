@@ -949,6 +949,13 @@ DEFINE_CACHING_PYTHON_IMPORT_GETTER(
     py::module::import("torch._library.fake_class_registry")
         .attr("FakeScriptObject"))
 
+DEFINE_CACHING_PYTHON_IMPORT_GETTER(
+    get_dtensor_spec_new,
+    py::module::import("torch.distributed.tensor")
+        .attr("_dtensor_spec")
+        .attr("DTensorSpec")
+        .attr("__new__"))
+
 static bool arg_type_tensor_or_tensor_list_like(py::handle arg) {
   const auto dtensor_spec_class = get_dtensor_spec_class();
   const auto op_strategy_class = get_op_strategy_class();
@@ -981,6 +988,7 @@ static bool arg_type_tensor_or_tensor_list_like(py::handle arg) {
 
 #define FOR_EACH_DTENSOR_INTERNED_STRING(_)                   \
   MAYBE_FOR_EACH_PYTHON_3_10_MINUS_DTENSOR_INTERNED_STRING(_) \
+  _(_cache_key)                                               \
   _(_comparison_key)                                          \
   _(_custom_op_handlers)                                      \
   _(_local_tensor)                                            \
@@ -991,7 +999,10 @@ static bool arg_type_tensor_or_tensor_list_like(py::handle arg) {
   _(device_mesh)                                              \
   _(dtype)                                                    \
   _(get_coordinate)                                           \
+  _(_hash)                                                    \
+  _(_hash_key_no_mesh)                                        \
   _(kwargs_schema)                                            \
+  _(mesh)                                                     \
   _(ndim)                                                     \
   _(needs_pytree)                                             \
   _(needs_redistribute)                                       \
@@ -1000,15 +1011,19 @@ static bool arg_type_tensor_or_tensor_list_like(py::handle arg) {
   _(op_to_schema_info_for_single_dim_strategy)                \
   _(output_sharding)                                          \
   _(output_spec)                                              \
+  _(placements)                                               \
+  _(real_obj)                                                 \
   _(redistribute_schema)                                      \
   _(schema_info)                                              \
   _(shape)                                                    \
+  _(shard_order)                                              \
   _(sharding_propagator)                                      \
   _(size)                                                     \
   _(static_argnum)                                            \
   _(static_kwargkey)                                          \
   _(stride)                                                   \
   _(tensor_meta)                                              \
+  _(use_strided_shard_as_shard_order)                         \
   _(use_val_from_redistribute_schema)
 
 struct DTensorInternedStrings {
@@ -1281,12 +1296,12 @@ void log_sharding_prop_cache_insert_refused(
 }
 } // namespace
 
-// The four DTensorSpec fields with no DeviceMesh
+// The four DTensorSpec fields with no DeviceMesh.
+// This struct holds the spec's __dict__ with "mesh" removed and "_hash"
+// cleared. Everything needed to rebuild the spec against a live mesh without
+// running DTensorSpec __init__
 struct CachedSpec {
-  py::object placements;
-  py::object tensor_meta;
-  py::object shard_order;
-  py::object use_strided_shard_as_shard_order;
+  py::dict proto;
   uint8_t slot_idx;
 };
 
@@ -1352,15 +1367,19 @@ static bool append_cached_spec(
     py::handle spec,
     c10::ArrayRef<py::object> meshes,
     SpecVec& out) {
-  py::object mesh = spec.attr("mesh");
+  py::object mesh = spec.attr(dtensor_interned_strings.mesh);
+  py::dict proto =
+      py::reinterpret_steal<py::dict>(PyDict_Copy(spec.attr("__dict__").ptr()));
+  if (PyDict_DelItem(proto.ptr(), dtensor_interned_strings.mesh) < 0) {
+    throw py::error_already_set();
+  }
+  if (PyDict_SetItem(proto.ptr(), dtensor_interned_strings._hash, Py_None) <
+      0) {
+    throw py::error_already_set();
+  }
   for (const auto i : c10::irange(meshes.size())) {
     if (meshes[i].is(mesh)) {
-      out.push_back(CachedSpec{
-          spec.attr("placements"),
-          spec.attr(dtensor_interned_strings.tensor_meta),
-          spec.attr("shard_order"),
-          spec.attr("use_strided_shard_as_shard_order"),
-          static_cast<uint8_t>(i)});
+      out.push_back(CachedSpec{std::move(proto), static_cast<uint8_t>(i)});
       return false;
     }
   }
@@ -1447,14 +1466,18 @@ static py::object make_spec(
     const CachedSpec& c,
     c10::ArrayRef<py::object> meshes) {
   TORCH_INTERNAL_ASSERT(c.slot_idx < meshes.size());
-  py::handle mesh = meshes[c.slot_idx];
-  return checked_vectorcall(
-      get_dtensor_spec_class().ptr(),
-      mesh.ptr(),
-      c.placements.ptr(),
-      c.tensor_meta.ptr(),
-      c.shard_order.ptr(),
-      c.use_strided_shard_as_shard_order.ptr());
+  const auto cls = get_dtensor_spec_class();
+  py::object spec = checked_vectorcall(get_dtensor_spec_new().ptr(), cls.ptr());
+  py::dict d = py::reinterpret_steal<py::dict>(PyDict_Copy(c.proto.ptr()));
+  if (PyDict_SetItem(
+          d.ptr(), dtensor_interned_strings.mesh, meshes[c.slot_idx].ptr()) <
+      0) {
+    throw py::error_already_set();
+  }
+  if (PyObject_GenericSetDict(spec.ptr(), d.ptr(), nullptr) < 0) {
+    throw py::error_already_set();
+  }
+  return spec;
 }
 
 static py::object make_output_sharding(
@@ -1501,9 +1524,10 @@ static py::object make_output_sharding(
 static py::object mesh_cache_key(py::handle mesh) {
   if (Py_TYPE(mesh.ptr()) ==
       reinterpret_cast<PyTypeObject*>(get_fake_script_object_class().ptr())) {
-    return mesh.attr("real_obj").attr("_cache_key");
+    return mesh.attr(dtensor_interned_strings.real_obj)
+        .attr(dtensor_interned_strings._cache_key);
   }
-  return mesh.attr("_cache_key");
+  return mesh.attr(dtensor_interned_strings._cache_key);
 }
 
 static std::optional<NativeOpSchemaAndMeshes> create_native_op_schema(
@@ -2608,7 +2632,8 @@ static std::optional<NativeOpSchemaAndMeshes> create_native_op_schema(
                                    &comparison_key_hash](py::object arg) {
     comparison_key_hash = c10::hash_combine(
         comparison_key_hash, static_cast<size_t>(py::hash(arg)));
-    comparison_key.emplace_back(arg.attr("_hash_key_no_mesh"));
+    comparison_key.emplace_back(
+        arg.attr(dtensor_interned_strings._hash_key_no_mesh));
   };
 
   const auto handle_non_tensor_or_undefined =
@@ -2650,7 +2675,8 @@ static std::optional<NativeOpSchemaAndMeshes> create_native_op_schema(
       // sharding propagation. bail out to slow path.
       return true;
     }
-    const auto idx = static_cast<int64_t>(intern_mesh(spec.attr("mesh")));
+    const auto idx = static_cast<int64_t>(
+        intern_mesh(spec.attr(dtensor_interned_strings.mesh)));
     comparison_key.emplace_back(idx);
     comparison_key_hash = hash_combine(comparison_key_hash, idx);
     handle_dtensor_arg(std::move(spec));
