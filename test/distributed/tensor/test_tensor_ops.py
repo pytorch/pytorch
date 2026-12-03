@@ -445,11 +445,11 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
         # Every rank writes the same value, so a pending sum would give
         # world_size * value. fill_ is in-place, so it cannot reduce first.
         dist_tensor = DTensor.from_local(input_tensor.clone(), device_mesh, [Partial()])
-        with self.assertRaisesRegex(RuntimeError, "in-place operations.*full_like"):
+        with self.assertRaisesRegex(RuntimeError, "nonzero value.*full_like"):
             torch.fill_(dist_tensor, 8)
 
-        # A zero fill is exact under sum (like zero_), and the fill value is in
-        # the cache key, so a cached zero fill does not leak into a nonzero one.
+        # A zero fill is exact under sum (like zero_), and a zero fill does not
+        # change how a later nonzero fill is handled.
         dist_tensor = DTensor.from_local(input_tensor.clone(), device_mesh, [Partial()])
         torch.fill_(dist_tensor, 0)
         self.assertEqual(dist_tensor.placements, (Partial(),))
@@ -458,7 +458,7 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
             torch.zeros(dist_tensor.shape, device=self.device_type),
         )
         dist_tensor = DTensor.from_local(input_tensor.clone(), device_mesh, [Partial()])
-        with self.assertRaisesRegex(RuntimeError, "in-place operations.*full_like"):
+        with self.assertRaisesRegex(RuntimeError, "nonzero value.*full_like"):
             torch.fill_(dist_tensor, 8)
 
         for reduce_op in ("avg", "max", "min"):
@@ -471,6 +471,26 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
                 dist_tensor.full_tensor(),
                 torch.full(dist_tensor.shape, 8.0, device=self.device_type),
             )
+
+        # Python complex fill values work (the value is not hashed into the
+        # sharding cache key), including a zero fill of a pending sum.
+        complex_tensor = torch.zeros(
+            4, 4, dtype=torch.complex64, device=self.device_type
+        )
+        dist_tensor = distribute_tensor(complex_tensor, device_mesh, [Shard(0)])
+        dist_tensor.fill_(1 + 2j)
+        self.assertEqual(dist_tensor.placements, (Shard(0),))
+        self.assertEqual(
+            dist_tensor.full_tensor(), torch.full_like(complex_tensor, 1 + 2j)
+        )
+        dist_tensor = DTensor.from_local(
+            complex_tensor.clone(), device_mesh, [Partial()]
+        )
+        dist_tensor.fill_(0j)
+        self.assertEqual(dist_tensor.placements, (Partial(),))
+        self.assertEqual(dist_tensor.full_tensor(), complex_tensor)
+        with self.assertRaisesRegex(RuntimeError, "nonzero value"):
+            dist_tensor.fill_(1 + 2j)
 
     def test_view_dtype_partial(self):
         device_mesh = self.build_device_mesh()
