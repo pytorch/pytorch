@@ -2740,6 +2740,12 @@ class triton:
     blackwell_persistent_clc_two_ctas = (
         os.environ.get("TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC_TWO_CTAS", "0") == "1"
     )
+    # Keep the static schedule when there are more than this many tiles per SM.
+    # CLC adds a fixed cost per tile, which only pays off when each SM runs a few
+    # tiles (where a straggling or displaced CTA costs a large share of the kernel).
+    blackwell_persistent_clc_max_tiles_per_sm = int(
+        os.environ.get("TORCHINDUCTOR_BLACKWELL_PERSISTENT_CLC_MAX_TILES_PER_SM", "16")
+    )
 
     # Skip L1 cache for buffers that are used only once.  Disabled by default
     skip_l1_cache = os.environ.get("TORCHINDUCTOR_SKIP_L1", "0") == "1"
