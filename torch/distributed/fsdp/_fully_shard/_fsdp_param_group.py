@@ -273,6 +273,10 @@ class FSDPParamGroup:
         self._post_forward_indices: list[int] = []
         # Whether to reduce gradients at all (whether for FSDP or HSDP)
         self.reduce_grads: bool = True
+        # Depth counters for transient FSDPModule.no_reshard() / no_sync()
+        # scopes (non-destructive overrides that do not mutate policy fields)
+        self._reshard_deferral_depth: int = 0
+        self._reduction_deferral_depth: int = 0
         # Whether to all-reduce gradients for HSDP; only used if
         # `self.reduce_grads` is true, in which case setting this to false
         # means reduce-scatter but no all-reduce
@@ -363,6 +367,15 @@ class FSDPParamGroup:
         self._fsdp_params_deferring_grad_upcast = [
             p for p in self.fsdp_params if p.defers_grad_upcast
         ]
+        self._deferring_params_by_module: dict[nn.Module, list[FSDPParam]] = {}
+        for module in self.modules:
+            submodules = set(module.modules())
+            self._deferring_params_by_module[module] = [
+                p
+                for p in self._fsdp_params_deferring_grad_upcast
+                if p._module_info.module in submodules
+                or any(sm in submodules for sm in p._module_info.shared_modules)
+            ]
 
     def _init_reduce_scatter_param_order(self) -> None:
         # Cache the packing order after resolving dtypes, keeping all-gather's
@@ -594,6 +607,8 @@ class FSDPParamGroup:
 
     @_disable_functorch_if_active
     def reshard(self):
+        if self._reshard_deferral_depth > 0:
+            return
         if self._training_state == TrainingState.FORWARD:
             if not self._reshard_after_forward:
                 return
@@ -657,14 +672,21 @@ class FSDPParamGroup:
                 # No-grad forwards have no backward, and recomputation keeps the
                 # choice of the forward it recomputes
                 if torch.is_grad_enabled() and not is_bw():
-                    self._set_unsharded_grad_dtypes()
+                    self._set_unsharded_grad_dtypes(module)
             for fsdp_param in self.fsdp_params:
                 fsdp_param._restore_spmd_types(fsdp_param.unsharded_param)
             if entering_forward_pass:
                 args, kwargs = self._register_post_backward_hook(args, kwargs)
             return args, kwargs
 
-    def post_forward(self, module: nn.Module, input: Any, output: Any):
+    def post_forward(
+        self,
+        module: nn.Module,
+        input: Any,
+        output: Any,
+        *,
+        record_post_forward: bool = True,
+    ):
         logger.debug("%s", self._with_fqn("FSDP::post_forward"))
         with (
             _spmd_no_typecheck(),
@@ -674,7 +696,8 @@ class FSDPParamGroup:
             # it shouldn't change post_forward_order
             if not is_bw():
                 self.reshard()
-                self._record_post_forward()
+                if record_post_forward:
+                    self._record_post_forward()
             self._training_state = TrainingState.IDLE
             return output
 
@@ -686,7 +709,12 @@ class FSDPParamGroup:
         self._post_forward_indices.append(post_forward_index)
 
     @_dynamo_disable
-    def pre_backward(self, default_prefetch: bool, *unused: Any):
+    def pre_backward(
+        self,
+        default_prefetch: bool,
+        *unused: Any,
+        allowed_prefetch_groups: frozenset[FSDPParamGroup] | None = None,
+    ):
         if self._training_state == TrainingState.PRE_BACKWARD:
             return
         logger.debug("%s", self._with_fqn("FSDP::pre_backward"))
@@ -698,7 +726,7 @@ class FSDPParamGroup:
             self.unshard(self.unshard_async_op)  # no-op if prefetched
             self.wait_for_unshard()
             if default_prefetch:
-                self._backward_prefetch()
+                self._backward_prefetch(allowed_prefetch_groups)
 
     @_dynamo_disable
     def post_backward(self, *unused: Any):
@@ -718,9 +746,11 @@ class FSDPParamGroup:
             )
             self._training_state = TrainingState.POST_BACKWARD
             with record_function(self._with_fqn("FSDP::post_backward_reshard")):
-                if not self.reduce_grads:
+                if not self.reduce_grads or self._reduction_deferral_depth > 0:
                     self._post_backward_pending = True
-                    self._restore_unsharded_grad_dtypes()
+                    self._restore_unsharded_grad_dtypes(
+                        only_with_grad=self._reduction_deferral_depth > 0
+                    )
                     if self.reshard_after_backward:
                         self.reshard()
                     return
@@ -936,21 +966,29 @@ class FSDPParamGroup:
                     "Set reduce_dtype to the dtype its gradients already have."
                 )
 
-    def _set_unsharded_grad_dtypes(self) -> None:
+    def _set_unsharded_grad_dtypes(self, module: nn.Module) -> None:
         # Leave gradients in the dtype autograd produces, saving a cast per
         # parameter: AccumulateGrad adds them in place to existing wider
         # gradients, and the reduce-scatter copy-in upcasts the rest. Only a
         # gradient that starts accumulating across backwards needs the cast.
         # Chosen in pre-forward and kept until post-backward so that a
         # compiled backward can use the grad_dtype its forward was traced with.
-        for fsdp_param in self._fsdp_params_deferring_grad_upcast:
+        # Inside no_sync(), only update parameters owned by the called module
+        # so sibling modules in a grouped FSDP unit keep their traced grad_dtype.
+        deferred = self._reduction_deferral_depth > 0
+        params = (
+            self._deferring_params_by_module.get(module, ())
+            if deferred
+            else self._fsdp_params_deferring_grad_upcast
+        )
+        for fsdp_param in params:
             param = getattr(fsdp_param, "_unsharded_param", None)
             if param is None or not param.requires_grad:
                 continue
-            defer = self.reduce_grads or param.grad is not None
+            defer = (self.reduce_grads and not deferred) or param.grad is not None
             param.grad_dtype = None if defer else fsdp_param.unsharded_grad_dtype
 
-    def _restore_unsharded_grad_dtypes(self) -> None:
+    def _restore_unsharded_grad_dtypes(self, *, only_with_grad: bool = False) -> None:
         # Gradients produced outside a forward and its backward, e.g. by a
         # pipeline schedule's weight passes, get autograd's upcast. Widen a
         # gradient created while deferred but not reduced, so later ones
@@ -960,9 +998,12 @@ class FSDPParamGroup:
             if param is None or not param.requires_grad:
                 continue
             grad, dtype = param.grad, fsdp_param.unsharded_grad_dtype
+            if only_with_grad and grad is None:
+                continue
             if grad is not None and grad.dtype != dtype:
                 param.grad = grad.to(dtype)
-            param.grad_dtype = dtype
+            if not only_with_grad:
+                param.grad_dtype = dtype
 
     def _get_reduce_dtype(
         self, fsdp_params: list[FSDPParam], grads: list[torch.Tensor]
@@ -1072,12 +1113,15 @@ class FSDPParamGroup:
             self.device_handle.current_stream().wait_event(self._all_reduce_state.event)
         self._all_reduce_state = None
 
-    def _backward_prefetch(self) -> None:
+    def _backward_prefetch(
+        self,
+        allowed_prefetch_groups: frozenset[FSDPParamGroup] | None = None,
+    ) -> None:
         if self._training_state == TrainingState.PRE_BACKWARD:
             if not self._post_forward_indices:
                 # Can be cleared if running multiple `backward`s
                 return
-            curr_index = self._post_forward_indices.pop()
+            curr_index = self._post_forward_indices[-1]
             if self._num_param_groups > 1:
                 # Backward fires groups in reverse forward order:
                 # N-1, N-2, ..., 1, 0.  Index 1 is always the
@@ -1086,6 +1130,8 @@ class FSDPParamGroup:
                 # without holding unsharded params too long (as would
                 # happen if we prefetched from N-1).
                 if self._param_group_index != 1:
+                    if allowed_prefetch_groups is None:
+                        self._post_forward_indices.pop()
                     return
                 # E.g. fully_shard(block, shard_placement_fn=...) creates two
                 # param groups per block (dense + moe), giving
@@ -1093,6 +1139,7 @@ class FSDPParamGroup:
                 # block1.moe walks back past block1 to prefetch block0.moe then block0.
                 curr_modules = self.modules
                 target_modules: tuple[nn.Module, ...] | None = None
+                targets: list[FSDPParamGroup] = []
                 for step in range(1, curr_index + 1):
                     target = self.comm_ctx.post_forward_order[curr_index - step]
                     if target.modules is curr_modules:
@@ -1101,13 +1148,28 @@ class FSDPParamGroup:
                         target_modules = target.modules
                     elif target.modules is not target_modules:
                         break
+                    targets.append(target)
+                if allowed_prefetch_groups is not None and not all(
+                    t in allowed_prefetch_groups for t in targets
+                ):
+                    return
+                self._post_forward_indices.pop()
+                for target in targets:
                     # Prefetch all groups of the target module in
                     # reverse forward order (highest index first),
                     # matching the explicit path in _pre_backward.
                     self._prefetch_unshard(target, "backward")
             elif curr_index > 0:
                 target = self.comm_ctx.post_forward_order[curr_index - 1]
+                if (
+                    allowed_prefetch_groups is not None
+                    and target not in allowed_prefetch_groups
+                ):
+                    return
+                self._post_forward_indices.pop()
                 self._prefetch_unshard(target, "backward")
+            elif allowed_prefetch_groups is None:
+                self._post_forward_indices.pop()
 
     @staticmethod
     def _prefetch_unshard(

@@ -391,60 +391,122 @@ class FSDPModule:
         """
         self._get_fsdp_state()._reshard()
 
-    def set_fsdp_enabled(self, enabled: bool) -> None:
+    @contextmanager
+    def no_reshard(self, *, recurse: bool = True) -> Iterator[None]:
         """
-        Enables or disables FSDP management on this module so an already
-        unsharded module can be called repeatedly without triggering FSDP
-        resharding, prefetching, gradient reduction, or tree-wide backward
-        callbacks (for example, chunked loss passes through an output
-        projection). This is a pure state toggle that issues no collectives;
-        calling ``set_fsdp_enabled(True)`` is always safe in a ``finally``
-        block, including after exceptions.
+        Temporarily suppresses policy-driven parameter resharding
+        (``reshard_after_forward``, ``reshard_after_backward``, and resharding
+        on ``finalize_backward``) without mutating those settings.
 
-        Call :meth:`unshard` before calling ``set_fsdp_enabled(False)``; calling
-        it while parameters are sharded raises ``RuntimeError``. While
-        ``enabled=False``:
-
-        - Forward skips FSDP unshard/reshard, prefetching,
-          ``post_forward_order`` recording, and backward hook registration,
-          while keeping :class:`MixedPrecisionPolicy` input/output dtype casts.
-        - Unsharded parameter ``grad_dtype`` is restored to ``reduce_dtype`` so
-          repeated backwards accumulate gradients in ``reduce_dtype`` without
-          triggering FSDP post-backward reductions or callbacks.
-        - Calling another FSDP module's forward or backward (for example, a
-          forgotten ``.detach()``), or calling :meth:`reshard` on this module,
-          raises ``RuntimeError``.
-
-        After ``set_fsdp_enabled(True)``:
-
-        - For forward-only passes (for example, ``torch.no_grad``), call
-          :meth:`reshard` explicitly to release unsharded parameters.
-        - If an outer backward through the rest of the model follows, run it
-          normally; shared groups (for example, ``fully_shard([norm, output])``)
-          stay unsharded without re-gathering, and pending gradients are reduced
-          when the outer backward completes.
-        - If no outer backward follows (for example, a frozen decoder), call
-          :meth:`complete_backward_iteration` on the root ``FSDPModule``.
+        Entering and exiting issue no collectives and are safe across
+        exceptions. Call :meth:`unshard` explicitly if parameters are currently
+        sharded; explicit :meth:`reshard` still reshards immediately. Exiting
+        leaves parameters as they are until the next policy-driven reshard or
+        an explicit :meth:`reshard`.
 
         Args:
-            enabled (bool): Whether FSDP management is enabled on this module.
+            recurse (bool): Whether to apply to all ``FSDPModule`` submodules
+                or only this module (default: ``True``).
         """
-        self._get_fsdp_state().set_fsdp_enabled(enabled)
+        self_module = cast(nn.Module, self)
+        modules = list(self_module.modules()) if recurse else [self_module]
+        groups = list(
+            dict.fromkeys(
+                group
+                for module in modules
+                if isinstance(module, FSDPModule)
+                for group in module._get_fsdp_state()._fsdp_param_groups
+            )
+        )
+        for group in groups:
+            group._reshard_deferral_depth += 1
+        try:
+            yield
+        finally:
+            for group in groups:
+                group._reshard_deferral_depth -= 1
 
-    def complete_backward_iteration(self) -> None:
+    @contextmanager
+    def no_sync(self, *, recurse: bool = True) -> Iterator[None]:
         """
-        Completes the current backward iteration for the FSDP tree on the root
-        ``FSDPModule`` when backward(s) ran under :meth:`set_fsdp_enabled(False)`
-        and no outer backward through the rest of the model will follow (for
-        example, a chunked loss with a frozen decoder).
+        Temporarily defers gradient reduction (reduce-scatter / all-reduce) on
+        this module without mutating :meth:`set_requires_gradient_sync` or
+        :meth:`set_requires_all_reduce` (preserving HSDP partial-reduce
+        settings).
 
-        Must be called on the root ``FSDPModule`` after re-enabling
-        :meth:`set_fsdp_enabled(True)`. Reduces and reshards pending gradients
-        according to current FSDP settings (or marks them pending when
-        :meth:`set_manual_backward_finalization` is enabled), and waits for
-        reductions when :meth:`set_is_last_backward` is true.
+        Entering and exiting issue no collectives and are safe across
+        exceptions. While active, backwards accumulate unsharded gradients in
+        ``unsharded_grad_dtype`` (such as ``MixedPrecisionPolicy.reduce_dtype``)
+        and mark the parameter group pending for reduction at the next
+        post-backward or :meth:`finalize_backward` once exited.
+
+        Args:
+            recurse (bool): Whether to apply to all ``FSDPModule`` submodules
+                or only this module (default: ``True``).
         """
-        self._get_fsdp_state().complete_backward_iteration()
+        self_module = cast(nn.Module, self)
+        modules = list(self_module.modules()) if recurse else [self_module]
+        groups = list(
+            dict.fromkeys(
+                group
+                for module in modules
+                if isinstance(module, FSDPModule)
+                for group in module._get_fsdp_state()._fsdp_param_groups
+            )
+        )
+        for group in groups:
+            group._reduction_deferral_depth += 1
+        try:
+            yield
+        finally:
+            for group in groups:
+                group._reduction_deferral_depth -= 1
+
+    @contextmanager
+    def partial_backward(self) -> Iterator[None]:
+        """
+        Scopes any autograd backward executed within this block to this module
+        (and its ``FSDPModule`` submodules), so running backward on a submodule
+        alone (for example, per-chunk backward through an output projection)
+        does not finalize other FSDP modules in the model, clear the outer
+        ``post_forward_order``, wait for gradient reductions, or prefetch
+        modules outside the scope.
+
+        Entering and exiting issue no collectives and are safe across
+        exceptions. Must be entered after the root module's first forward and
+        outside an active backward. If backward reaches an ``FSDPModule``
+        outside the scope (for example, an un-detached input), ``RuntimeError``
+        is raised. Calling :meth:`finalize_backward` inside ``partial_backward``
+        also raises ``RuntimeError``.
+        """
+        state = self._get_fsdp_state()
+        if state._is_root is None:
+            raise RuntimeError(
+                f"{state._state_name} partial_backward needs the root forward "
+                "to run first"
+            )
+        if torch._C._current_graph_task_id() != -1:
+            raise RuntimeError(
+                f"{state._state_name} partial_backward must be entered outside backward"
+            )
+        state_ctx = state._state_ctx
+        self_module = cast(nn.Module, self)
+        scope = frozenset(
+            module._get_fsdp_state()
+            for module in self_module.modules()
+            if isinstance(module, FSDPModule)
+        )
+        prev = state_ctx.partial_backward_states
+        if prev is not None and prev != scope:
+            raise RuntimeError(
+                f"{state._state_name} partial_backward cannot nest on a "
+                "different module"
+            )
+        state_ctx.partial_backward_states = scope
+        try:
+            yield
+        finally:
+            state_ctx.partial_backward_states = prev
 
     def set_keep_unsharded_storage(self, keep: bool, *, recurse: bool = True) -> None:
         """
