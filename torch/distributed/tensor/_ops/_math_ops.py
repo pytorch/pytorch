@@ -2003,15 +2003,19 @@ def linalg_cross_strategy(
 # ---------------------------------------------------------------------------
 
 
-# Nearest modes copy elements (forward) or sum gradients (backward), so they
-# are linear for every dtype.
-_UPSAMPLE_NEAREST_OPS = [
+# Nearest modes copy elements (forward) or sum gradients (backward), so
+# Partial("sum") passes through for every dtype. Partial("avg") does too for
+# the forward ops, but the backward ops sum several grad elements, and an
+# integer average truncates per rank, so it needs floating grads there.
+_UPSAMPLE_NEAREST_FORWARD_OPS = [
     aten.upsample_nearest1d.default,
     aten.upsample_nearest2d.default,
     aten.upsample_nearest3d.default,
     aten._upsample_nearest_exact1d.default,
     aten._upsample_nearest_exact2d.default,
     aten._upsample_nearest_exact3d.default,
+]
+_UPSAMPLE_NEAREST_BACKWARD_OPS = [
     aten.upsample_nearest1d_backward.default,
     aten.upsample_nearest2d_backward.default,
     aten.upsample_nearest3d_backward.default,
@@ -2019,6 +2023,7 @@ _UPSAMPLE_NEAREST_OPS = [
     aten._upsample_nearest_exact2d_backward.default,
     aten._upsample_nearest_exact3d_backward.default,
 ]
+_UPSAMPLE_NEAREST_OPS = _UPSAMPLE_NEAREST_FORWARD_OPS + _UPSAMPLE_NEAREST_BACKWARD_OPS
 
 # Interpolating modes weight and round, so they are linear only for floating
 # dtypes.
@@ -2058,14 +2063,14 @@ def interp_upsample_1out_1in_strategy(
         [_ShardingPlaceholder(1)] * 2,
     ]
     # The interpolating modes round integer (uint8) results, so partial inputs
-    # must be reduced before resizing them. Nearest modes are linear for every
-    # dtype (see _UPSAMPLE_NEAREST_OPS).
-    if (
-        op not in _UPSAMPLE_NEAREST_OPS
-        and not cast(TensorMeta, args_schema[0]).dtype.is_floating_point
-    ):
-        return strategies
-    strategies.extend([[Partial("sum")] * 2, [Partial("avg")] * 2])
+    # must be reduced before resizing them. See _UPSAMPLE_NEAREST_OPS for the
+    # nearest modes.
+    if cast(TensorMeta, args_schema[0]).dtype.is_floating_point:
+        strategies.extend([[Partial("sum")] * 2, [Partial("avg")] * 2])
+    elif op in _UPSAMPLE_NEAREST_OPS:
+        strategies.append([Partial("sum")] * 2)
+        if op in _UPSAMPLE_NEAREST_FORWARD_OPS:
+            strategies.append([Partial("avg")] * 2)
     return strategies
 
 
