@@ -678,6 +678,10 @@ without additional arithmetic. Different GEMM shapes and execution resources can
 change kernel selection and floating-point rounding, so results may differ
 numerically.
 
+**Single-threaded use.** Localize and run modules on a given CUDA device from
+one host thread. Localized modules on the same device share memory pools
+that do not support concurrent allocator activity.
+
 ```{eval-rst}
 .. currentmodule:: torch.cuda
 

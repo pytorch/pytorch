@@ -656,6 +656,9 @@ def localize(module: nn.Module) -> nn.Module:
           ``.grad`` on a swapped parameter is cleared, and the fork/join is
           not set up to backprop through the split, so localized modules
           should not be trained.
+        * **Single-threaded.** Localize and run modules on a given CUDA
+          device from one host thread. Localized modules on the same device
+          share memory pools that do not support concurrent allocator activity.
         * **Read-only parameters.** Finish all weight changes (loading
           checkpoints, initialization, dtype/device conversion) and all saving
           or copying *before* calling :func:`localize`. After localization:
