@@ -727,7 +727,7 @@ def forward(self, arg0_1, arg1_1, arg2_1):
         # AOTAutograd rebuilt the spec with the flag defaulted to True next to
         # an explicit shard_order, which DTensorSpec rejects.
         mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
-        x = torch.randn(4, 8)
+        x = torch.randn(4, 8, device=self.device_type)
         dt = DTensor.from_local(
             x.chunk(self.world_size, dim=1)[0].contiguous(),
             mesh,
