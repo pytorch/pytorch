@@ -22,7 +22,7 @@ optimizer-specific optimizations and safety guarantees.
 
 import logging
 import weakref
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from typing import Any, cast, TYPE_CHECKING
 
 import torch
@@ -143,6 +143,11 @@ class OptimizerVariable(UserDefinedObjectVariable):
                 args, kwargs, py_args, py_kwargs
             ):
                 self._restore_state(orig_state)
+                if perf_hint_log.isEnabledFor(logging.DEBUG):
+                    perf_hint_log.warning(
+                        "Declining _init_group fast path for %s due to non-Tensor element in sourceless list arg.",
+                        type(self.value).__name__,
+                    )
                 raise ArgMappingException
             self.map_sources_and_install_guards(tx)
             self.update_list_args(tx, args, kwargs, py_args, py_kwargs)
@@ -158,8 +163,8 @@ class OptimizerVariable(UserDefinedObjectVariable):
             # recompilation and hence never result in the wrong specialization of `ret_val`.
             return ConstantVariable.create(ret_val)
         except (ArgMappingException, GuardInstallException):
-            # Decline so UDOV inlines _init_group if we can't map args or
-            # install guards correctly.
+            # Decline so UDOV inlines _init_group if we can't map args, install
+            # guards, or safely track sourceless non-Tensor list args.
             return None
 
     # LOAD_ATTR of _init_group is bound to CallMethodVariable in UDOV so the
@@ -277,6 +282,10 @@ class OptimizerVariable(UserDefinedObjectVariable):
         return {p: dict(state) for p, state in self.value.state.items()}
 
     def _restore_state(self, orig_state: dict[Any, dict[Any, Any]]) -> None:
+        # Roll back per-param state dicts in place so live opt.state[p] aliases
+        # stay valid; assumes custom _init_group only populates new keys/entries
+        # rather than rebinding state[p], mutating tensors/param_groups, or
+        # setting self attributes before populating a sourceless list.
         for p in list(self.value.state.keys()):
             if p not in orig_state:
                 del self.value.state[p]
@@ -286,14 +295,23 @@ class OptimizerVariable(UserDefinedObjectVariable):
             inner.update(saved)
 
     @staticmethod
+    def _iter_arg_pairs(
+        args: Iterable[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+        py_args: Iterable[Any],
+        py_kwargs: dict[str, Any],
+    ) -> Iterator[tuple[VariableTracker, Any]]:
+        yield from zip(args, py_args)
+        for k, py_val in py_kwargs.items():
+            yield kwargs[k], py_val
+
+    @staticmethod
     def _has_sourceless_non_tensor_list_arg(
         args: Iterable[VariableTracker],
         kwargs: dict[str, VariableTracker],
         py_args: Iterable[Any],
         py_kwargs: dict[str, Any],
     ) -> bool:
-        pairs = list(zip(args, py_args))
-        pairs.extend((kwargs[k], py_kwargs[k]) for k in py_kwargs if k in kwargs)
         return any(
             isinstance(arg, ListVariable)
             and arg.source is None
@@ -301,7 +319,9 @@ class OptimizerVariable(UserDefinedObjectVariable):
             and any(
                 val is not None and not isinstance(val, torch.Tensor) for val in py_arg
             )
-            for arg, py_arg in pairs
+            for arg, py_arg in OptimizerVariable._iter_arg_pairs(
+                args, kwargs, py_args, py_kwargs
+            )
         )
 
     def map_sources_and_install_guards(self, tx: "InstructionTranslatorBase") -> None:
@@ -442,12 +462,12 @@ class OptimizerVariable(UserDefinedObjectVariable):
         self,
         tx: "InstructionTranslatorBase",
         args: Iterable[VariableTracker],
-        kwargs: Any,
+        kwargs: dict[str, VariableTracker],
         py_args: Iterable[Any],
-        py_kwargs: Any,
+        py_kwargs: dict[str, Any],
     ) -> None:
         """Update the args and kwargs to the traced optimizer call"""
-        for arg, py_arg in zip(args, py_args):
+        for arg, py_arg in self._iter_arg_pairs(args, kwargs, py_args, py_kwargs):
             if isinstance(arg, ListVariable):
                 if not isinstance(py_arg, list):
                     raise AssertionError(
