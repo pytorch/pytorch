@@ -621,6 +621,7 @@ inplaceable_ops: dict[Callable[..., Any], InplaceableOp] = {
     aten._philox_normal.default: InplaceableOp(aten._philox_normal_.default, 0),
     aten._philox_randint.default: InplaceableOp(aten._philox_randint_.default, 0),
     aten._philox_uniform.Tensor: InplaceableOp(aten._philox_uniform_.Tensor, 0),
+    aten._philox_normal.Tensor: InplaceableOp(aten._philox_normal_.Tensor, 0),
 }
 
 inplaceable_collective_ops: dict[Callable[..., Any], InplaceableOp] = {}
@@ -770,6 +771,7 @@ def reinplace_inplaceable_ops_core(
     node_to_storage_ids: dict[torch.fx.Node, OrderedSet[int] | None] = {}
     unknown_storage_nodes = storage_to_nodes[None]
     empty_storages = OrderedSet[int]()
+    canonicalized_storages = OrderedSet[int]()
     node_order: dict[Any, int] = {}
 
     def record_copyback(node):
@@ -1260,9 +1262,7 @@ def reinplace_inplaceable_ops_core(
             ):
                 return False
 
-            if result_storages is None:
-                return False
-            if not result_storages:
+            if result_storages is not None and not result_storages:
                 continue
             # Find later writes that could clobber the functional outputs.
             mutations = OrderedSet(
@@ -1273,11 +1273,18 @@ def reinplace_inplaceable_ops_core(
                 and user is not removable_copyback
                 and writes_to_storages(user, input_storages)
             )
-            caller_owned = any(
+            check_caller_aliases = (
+                is_tensor_result
+                or coalesced_results is not None
+                or overwrite_source_storage is not None
+                or mutated_storage in canonicalized_storages
+            ) and any(
                 alias.op in ("placeholder", "get_attr") for alias in input_aliases
             )
-            if not mutations and not caller_owned:
+            if not mutations and not check_caller_aliases:
                 continue
+            if result_storages is None:
+                return False
             result_storages = include_wait_alias_storages(result_storages)
             if result_storages is None:
                 return False
@@ -1286,7 +1293,7 @@ def reinplace_inplaceable_ops_core(
                 return False
             restored_at = node_order[copy_node if copy_node is not None else node]
             # Preserve caller-visible aliasing when reusing caller-owned storage.
-            if caller_owned and result_can_change_input(
+            if check_caller_aliases and result_can_change_input(
                 result_views, result_storages, input_storages, restored_at
             ):
                 return False
@@ -1484,7 +1491,7 @@ def reinplace_inplaceable_ops_core(
                 return any(
                     get_node_storage(a) in storage_of_reinplaced_args for a in arg
                 )
-            return get_node_storage(mutated_arg) in storage_of_reinplaced_args
+            return get_node_storage(arg) in storage_of_reinplaced_args
 
         for arg in old_tensors_to_clone:
             if arg not in kwargs:
@@ -1593,6 +1600,10 @@ def reinplace_inplaceable_ops_core(
             while replacement in replacements:
                 replacement = replacements[replacement]
             rewired, ordering_only = redirect_uses(replaced, replacement, node)
+            if replaced.target is not aten.copy_.default and rewired - ordering_only:
+                storage = get_node_storage(replacement)
+                if storage is not None:
+                    canonicalized_storages.add(storage)
             for user in rewired:
                 if not (
                     user in ordering_only
@@ -1657,7 +1668,9 @@ def reinplace_inplaceable_ops_core(
                     and storage == get_node_storage(replacement)
                     and same_tensor_meta(result, replacement)
                 ):
-                    rewired, _ = redirect_uses(result, replacement, node)
+                    rewired, ordering_only = redirect_uses(result, replacement, node)
+                    if rewired - ordering_only:
+                        canonicalized_storages.add(storage)
                     redirected_users.update(rewired)
                     changed_nodes.update(rewired)
                     if result is not node and not result.users:
