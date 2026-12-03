@@ -6,7 +6,10 @@ from unittest import skipIf
 import torch
 import torch.distributed as dist
 from torch._inductor import config, metrics
-from torch._inductor.comm_analysis import estimate_nccl_collective_runtime
+from torch._inductor.comm_analysis import (
+    estimate_nccl_collective_runtime,
+    has_collective_cost_model,
+)
 from torch._inductor.compile_fx import compile_fx, compile_fx_inner
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import is_collective
@@ -318,10 +321,12 @@ class TestCommAnalysis(TestCase):
                 # We call estimate_nccl_collective_runtime in a white-box
                 # fashion here so potential issues can be surfaced in tests.
                 est = estimate_nccl_collective_runtime(snode.node)
-                self.assertNotZero(est)
-                # Also make sure estimate_nccl_collective_runtime works
-                # correctly in inductor.
-                self.assertNotZero(runtime)
+                if has_collective_cost_model(self.device):
+                    self.assertNotZero(est)
+                    self.assertNotZero(runtime)
+                else:
+                    self.assertIsNone(est)
+                    self.assertEqual(runtime, 0)
             # Make sure a collective kernel is found in graph
             self.assertTrue(found_collective)
             torch._logging.set_logs()

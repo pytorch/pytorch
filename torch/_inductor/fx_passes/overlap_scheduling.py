@@ -15,6 +15,7 @@ from torch._inductor import config
 from torch._inductor.comm_analysis import (
     _get_device_type_str,
     estimate_fx_collective_memory_footprint,
+    get_fx_collective_device,
     has_collective_cost_model,
 )
 from torch._inductor.fx_passes.bucketing import (
@@ -474,6 +475,22 @@ class OverlapScheduler:
             prioritize_bucketing_during_scheduling
         )
 
+        # Collectives without an estimate must not be reordered or bucketed.
+        self.node_estimations = gather_node_runtime_estimations(
+            gm,
+            custom_runtime_estimation,
+            collective_estimator=self.collective_estimator,
+            enable_fusion_regions=enable_fusion_regions,
+            log_estimations=True,
+        )
+        self.missing_collective_estimates = any(
+            _get_collective_node_from_wait(node) not in self.node_estimations
+            for node in self.graph.nodes
+            if _schedulable_wait_node(node)
+        )
+        if self.missing_collective_estimates:
+            return
+
         # Make all to(device) non_blocking=False,
         # They can be implicitly depending by user logic on other to(device) non_blocking=True.
         # OverlapScheduler can put reads of non_blocking device_put before blocking one.
@@ -486,15 +503,6 @@ class OverlapScheduler:
                 num_device_put_converted,
             )
 
-        # Compute initial node runtime estimates. Compute nodes use roofline model
-        # here; the alignment step in run() replaces them with benchmarked +
-        # cross-rank-aligned values.
-        self.node_estimations = gather_node_runtime_estimations(
-            gm,
-            custom_runtime_estimation,
-            enable_fusion_regions=enable_fusion_regions,
-            log_estimations=True,
-        )
         # Build structures
         stable_topological_sort(self.graph)
         self.nodes = list(self.graph.nodes)
@@ -1013,6 +1021,12 @@ class OverlapScheduler:
 
     def run(self) -> torch.fx.GraphModule:
         """Run the scheduling algorithm."""
+        if self.missing_collective_estimates:
+            warning_once(
+                log, "Skipping overlap scheduling: missing collective estimates."
+            )
+            return self.gm
+
         # All ranks must make identical decisions on overlap reordering,
         # Thus we must have identical runtime estimations across ranks.
         # For now we do benchmarking only for compute nodes.
@@ -1798,25 +1812,23 @@ def gather_node_runtime_estimations(
     nodes = list(gm.graph.nodes)
 
     # Collectives
-    collective_nodes: list[fx.Node] = []
+    collective_nodes: OrderedSet[fx.Node] = OrderedSet()
     for node in nodes:
         if _schedulable_wait_node(node):
             start = _get_collective_node_from_wait(node)
             if start is None:
                 raise AssertionError("wait node has no associated collective")
-            if start in estimations:
+            if start in collective_nodes:
                 continue
             est = estimate_collective_time(
                 start,
                 custom_runtime_estimation=custom_runtime_estimation,
                 collective_estimator=collective_estimator,
             )
-            # Collectives without any available cost model are simply not
-            # estimated (the pass-level availability check in
-            # schedule_overlap_bucketing keeps this rare).
+            # Leave missing estimates absent so the scheduler can skip the graph.
             if est is not None:
                 estimations[start] = est
-            collective_nodes.append(start)
+            collective_nodes.add(start)
 
     # Compute nodes (matmul, bmm, etc.) — analytical estimates only.
     # The alignment step in run() replaces these with benchmarked + aligned values.
@@ -1824,6 +1836,8 @@ def gather_node_runtime_estimations(
     compute_analytical: list[float] = []
 
     for node in nodes:
+        if node in collective_nodes:
+            continue
         if is_compute_node(node):
             est = estimate_roofline_runtime_ms(node)
             if custom_runtime_estimation is not None:
@@ -1868,7 +1882,7 @@ def gather_node_runtime_estimations(
         )
 
         _log_collective_benchmarks(
-            collective_nodes,
+            list(collective_nodes),
             artifact_name="fx_collectives_analytical_estimation",
         )
 
@@ -1962,10 +1976,14 @@ def schedule_overlap_bucketing(
         pre_bucketing_fsdp_collectives_bucket_cap_mb: Override bucket cap in MB for pre-bucketing.
             When None, auto-computes based on NCCL bandwidth model.
     """
-    if not gm.graph.find_nodes(
-        op="call_function",
-        target=torch.ops._c10d_functional.wait_tensor.default,
-    ):
+    collective_devices: OrderedSet[str] = OrderedSet()
+    for node in gm.graph.nodes:
+        if (start := _get_collective_node_from_wait(node)) is not None:
+            device = get_fx_collective_device(start)
+            collective_devices.add(
+                device.type if device is not None else _get_device_type_str()
+            )
+    if not collective_devices:
         return gm
 
     # Skip the pass only when no estimation source can produce collective
@@ -1984,21 +2002,21 @@ def schedule_overlap_bucketing(
         benchmark_available = False
     if (
         custom_runtime_estimation is None
-        and pge_profile_path is None
-        and not has_collective_cost_model()
+        and not pge_profile_path
         and not benchmark_available
+        and not all(has_collective_cost_model(device) for device in collective_devices)
     ):
         # The cost-based optimizations would consume invalid values, so
         # disable the pass instead.
         warning_once(
             log,
             "Skipping overlap scheduling: no collective runtime estimation "
-            "is available for device type %r. Register a backend-specific "
+            "is available for all collective device types %s. Register a backend-specific "
             "estimator via torch._inductor.comm_analysis."
             "register_collective_cost_estimator(), or select "
             "collective_estimator='benchmark' with an initialized process "
             "group, to enable the pass.",
-            _get_device_type_str(),
+            ", ".join(sorted(collective_devices)),
         )
         return gm
 

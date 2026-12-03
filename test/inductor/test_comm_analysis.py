@@ -46,10 +46,13 @@ def _get_all_gather_node(group_size, group_name):
 class TestRocmCommAnalysis(TestCase):
     def setUp(self):
         super().setUp()
-        from torch._inductor.comm_analysis import get_gpu_type
+        from torch._inductor.comm_analysis import _get_cuda_gpu_type
 
-        self.addCleanup(get_gpu_type.cache_clear)
+        self.addCleanup(_get_cuda_gpu_type.cache_clear)
         for patcher in (
+            mock.patch(
+                "torch._inductor.comm_analysis._get_device_type_str", return_value="cuda"
+            ),
             mock.patch.object(torch.version, "hip", "7.0"),
             mock.patch.object(torch.cuda, "is_available", return_value=True),
             mock.patch.object(torch.cuda, "device_count", return_value=2),
@@ -59,13 +62,13 @@ class TestRocmCommAnalysis(TestCase):
 
     @contextlib.contextmanager
     def _on_arch(self, arch, major):
-        from torch._inductor.comm_analysis import get_gpu_type
+        from torch._inductor.comm_analysis import _get_cuda_gpu_type
 
         props = SimpleNamespace(gcnArchName=arch, major=major)
-        get_gpu_type.cache_clear()
+        _get_cuda_gpu_type.cache_clear()
         with mock.patch.object(torch.cuda, "get_device_properties", return_value=props):
             yield
-        get_gpu_type.cache_clear()
+        _get_cuda_gpu_type.cache_clear()
 
     def test_cdna_keeps_gpu_model(self):
         from torch._inductor.comm_analysis import get_gpu_type, NVIDIA_GPU_TYPE
@@ -152,28 +155,28 @@ class TestNcclEstimateDeviceResolution(TestCase):
     def _destroy_pg(self):
         dist.destroy_process_group()
 
-    def test_fake_backend_falls_back_to_analytical(self):
-        """FAKE backend: _nccl_estimate returns None, falls back to analytical formula."""
+    def test_fake_backend_uses_tensor_device_and_group(self):
         pg, group_name, group_size = self._init_pg("fake")
         try:
             node = _get_all_gather_node(group_size, group_name)
             from torch._inductor.comm_analysis import (
                 estimate_nccl_collective_runtime_from_fx_node,
-                get_gpu_type,
+                NCCL_COLL,
+                register_collective_cost_estimator,
             )
 
-            est_ms = estimate_nccl_collective_runtime_from_fx_node(
-                node, use_nccl_estimator=True
+            estimator = mock.Mock(return_value=2.5)
+            register_collective_cost_estimator("cpu", estimator)
+            self.addCleanup(register_collective_cost_estimator, "cpu", None)
+            with mock.patch(
+                "torch._inductor.comm_analysis._get_device_type_str", return_value="xpu"
+            ):
+                self.assertEqual(
+                    estimate_nccl_collective_runtime_from_fx_node(node), 2.5
+                )
+            estimator.assert_called_once_with(
+                192, group_size, NCCL_COLL.ALL_GATHER, group_name
             )
-            if get_gpu_type() is None:
-                self.assertEqual(est_ms, 0)
-            else:
-                self.assertGreater(est_ms, 0)
-
-            est_ms_analytical = estimate_nccl_collective_runtime_from_fx_node(
-                node, use_nccl_estimator=False
-            )
-            self.assertEqual(est_ms, est_ms_analytical)
         finally:
             self._destroy_pg()
 
@@ -217,6 +220,46 @@ class TestNcclEstimateDeviceResolution(TestCase):
 class TestCollectiveCostEstimatorRegistry(TestCase):
     """Tests for backend-specific collective cost estimator registration."""
 
+    def test_accelerator_probe_retries_before_caching(self):
+        from torch._inductor import comm_analysis as comm
+
+        with (
+            mock.patch.object(comm, "_accelerator_device_type", None),
+            mock.patch.object(
+                torch.accelerator,
+                "current_accelerator",
+                side_effect=[RuntimeError("transient"), None, torch.device("xpu")],
+            ) as probe,
+            mock.patch.object(
+                comm, "_get_cuda_gpu_type", return_value=comm.NVIDIA_GPU_TYPE.AMPERE
+            ),
+            mock.patch.object(comm, "_cuda_has_nvlink", return_value=True),
+        ):
+            self.assertEqual(comm.get_gpu_type(), comm.NVIDIA_GPU_TYPE.AMPERE)
+            self.assertTrue(comm._has_nvlink())
+            self.assertEqual(comm.detect_interconnect(8), comm.InterconnectType.UNKNOWN)
+            self.assertIsNone(comm.get_gpu_type())
+            self.assertFalse(comm._has_nvlink())
+            self.assertEqual(probe.call_count, 3)
+            probe.assert_has_calls([mock.call(check_available=True)] * 3)
+
+    def test_non_cuda_saturation_uses_only_configured_bandwidth(self):
+        from torch._inductor import comm_analysis as comm
+
+        with (
+            mock.patch.object(comm, "_accelerator_device_type", "xpu"),
+            mock.patch.object(torch, "get_device_module") as device_module,
+            torch._inductor.config.patch(intra_node_bw=None, inter_node_bw=None),
+        ):
+            device_module.return_value.device_count.return_value = 8
+            self.assertEqual(
+                comm.compute_min_saturation_bytes(8, comm.NCCL_COLL.ALL_GATHER), 0
+            )
+            with torch._inductor.config.patch(intra_node_bw=50):
+                self.assertGreater(
+                    comm.compute_min_saturation_bytes(8, comm.NCCL_COLL.ALL_GATHER), 0
+                )
+
     def test_registered_estimator_takes_precedence(self):
         from torch._inductor.comm_analysis import (
             estimate_nccl_collective_runtime_impl,
@@ -253,8 +296,8 @@ class TestCollectiveCostEstimatorRegistry(TestCase):
 
         calls = []
 
-        def estimator(tensor_storage_size_bytes, group_size, coll):  # type: ignore[no-untyped-def]
-            calls.append((tensor_storage_size_bytes, group_size, coll))
+        def estimator(*args):  # type: ignore[no-untyped-def]
+            calls.append(args)
             return 42.0
 
         register_collective_cost_estimator("cuda", estimator)
