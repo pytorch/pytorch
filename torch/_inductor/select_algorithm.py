@@ -80,6 +80,7 @@ from .codegen.triton_utils import (
     triton_meta_device_props,
 )
 from .codegen.wrapper import pexpr
+from .compile_worker.subproc_pool import SubprocException
 from .exc import CUDACompileError
 from .fx_utils import count_flops_fx
 from .ir import ChoiceCaller, PrimitiveInfoType
@@ -4602,6 +4603,24 @@ def _classify_kernel_operation(
     return "other"
 
 
+def _worker_exception(choice: ChoiceCaller, e: SubprocException) -> Exception:
+    """The exception a compile-pool job raised (its ``__cause__``), or ``e`` itself
+    if the pool broke and no job exception came back."""
+    orig: BaseException | None = e
+    while isinstance(orig, SubprocException):
+        orig = orig.__cause__
+    if not isinstance(orig, Exception):
+        log.error(
+            "Autotune compile pool broke while compiling %s; this is a pool failure, "
+            "not a kernel compile error",
+            choice,
+            exc_info=e,
+        )
+        return e
+    log.warning("Autotune choice %s failed in a compile worker", choice, exc_info=e)
+    return orig
+
+
 class AlgorithmSelectorCache(PersistentCache):
     """
     A persistent cache for algorithm selection results used in autotuning of GEMMs
@@ -6014,11 +6033,19 @@ class AlgorithmSelectorCache(PersistentCache):
                 )
         timings = {}
         for choice in choices:
+            pool_exc = None
+            timing = float("inf")
             try:
-                if is_collective:
-                    timing = cls.benchmark_collective_choice(choice, autotune_args)
-                else:
-                    timing = cls.benchmark_choice(choice, autotune_args)
+                try:
+                    if is_collective:
+                        timing = cls.benchmark_collective_choice(choice, autotune_args)
+                    else:
+                        timing = cls.benchmark_choice(choice, autotune_args)
+                except SubprocException as e:
+                    pool_exc = e
+                if pool_exc is not None:
+                    # Handle a compile-pool job's own exception like the in-process one.
+                    raise _worker_exception(choice, pool_exc)
             except CUDACompileError:
                 if not isinstance(choice, CUTLASSTemplateCaller):
                     log.exception(
@@ -6062,9 +6089,9 @@ class AlgorithmSelectorCache(PersistentCache):
                         log.warning(e)
                         timing = float("inf")
                     else:
-                        raise e
+                        raise pool_exc or e
                 except ImportError:
-                    raise e from None
+                    raise pool_exc or e from None
 
             timings[choice] = timing
 
