@@ -512,6 +512,96 @@ if HAS_GPU_AND_TRITON:
                 self._check_tma_store_view_epilogue_fuses()
             self.assertTrue(tma_store_choices)
 
+        def _extern_preference_code(self, pref, extern_ms, template_ms, fused_ms):
+            # Injects the unfused choice timings, the 0.2 ms standalone epilogue
+            # and the fused template timing, so the fusion decision is fixed.
+            orig_init = MultiTemplateBuffer.__init__
+
+            def init(self, layout, inputs, choice_timings_fn, *args):
+                def timings_fn(hint_override):
+                    timings = choice_timings_fn(hint_override)
+                    return {
+                        c: extern_ms
+                        if isinstance(c, ExternKernelCaller)
+                        else template_ms + 1e-6 * i
+                        for i, c in enumerate(timings)
+                    }
+
+                orig_init(self, layout, inputs, timings_fn, *args)
+
+            def f(a, b):
+                return torch.relu(a @ b)
+
+            a = torch.randn(256, 256, device=GPU_TYPE, dtype=torch.float16)
+            b = torch.randn(256, 256, device=GPU_TYPE, dtype=torch.float16)
+            torch._dynamo.reset()
+            with (
+                unittest.mock.patch.object(MultiTemplateBuffer, "__init__", init),
+                unittest.mock.patch.object(
+                    Scheduler, "benchmark_fused_nodes", lambda *_: (0.2, "")
+                ),
+                unittest.mock.patch.object(
+                    Scheduler, "benchmark_codegened_module", lambda *_: (fused_ms, "")
+                ),
+                config.patch(
+                    {
+                        "max_autotune": True,
+                        "max_autotune_gemm_backends": "ATEN,TRITON",
+                        "max_autotune_extern_gemm_preference": pref,
+                        "force_disable_caches": True,
+                    }
+                ),
+            ):
+                out, code = run_and_get_code(torch.compile(f), a, b)
+            self.assertEqual(out, f(a, b), atol=1e-1, rtol=1e-2)
+            return code[0]
+
+        def test_extern_preference_template_winner_fusion(self):
+            # The template wins (1.0 * 1.5 < 1.6), so a fused kernel is compared
+            # with its raw unfused 1.0 + 0.2 ms, not with 1.0 * 1.5 + 0.2 ms, and
+            # without the preference: 1.6 ms does not fuse, 1.1 ms does.
+            code = self._extern_preference_code(1.5, 1.6, 1.0, fused_ms=1.6)
+            self.assertIn("triton_tem_", code)
+            self.assertIn("triton_poi_", code)
+            code = self._extern_preference_code(1.5, 1.6, 1.0, fused_ms=1.1)
+            self.assertIn("triton_tem_", code)
+            self.assertNotIn("triton_poi_", code)
+
+        def test_extern_preference_extern_winner_fusion(self):
+            # The preference makes the extern win over the faster template
+            # (1.0 < 0.95 * 1.1), so a fused template must beat its 1.0 + 0.2 ms
+            # by the preference: 1.1 * 1.1 does not, 0.9 * 1.1 does.
+            code = self._extern_preference_code(1.1, 1.0, 0.95, fused_ms=1.1)
+            self.assertNotIn("triton_tem_", code)
+            if not config.cpp_wrapper:
+                self.assertIn("extern_kernels.mm", code)
+            code = self._extern_preference_code(1.1, 1.0, 0.95, fused_ms=0.9)
+            self.assertIn("triton_tem_", code)
+            self.assertNotIn("triton_poi_", code)
+
+        def test_extern_preference_from_choices(self):
+            # V.choices.extern_choice_preference sets the factor: 1.1 from the
+            # handler, with the config at 1.0, gives the extern-winner decisions.
+            class ExternPreferenceChoices(InductorChoices):
+                def uuid(self):
+                    return "extern-preference-1.1"
+
+                def extern_choice_preference(self, timings):
+                    return 1.1
+
+            choices = ExternPreferenceChoices()
+            with (
+                _choices_from_config(),
+                config.patch(inductor_choices_class=lambda: choices),
+            ):
+                code = self._extern_preference_code(1.0, 1.0, 0.95, fused_ms=1.1)
+                self.assertNotIn("triton_tem_", code)
+                if not config.cpp_wrapper:
+                    self.assertIn("extern_kernels.mm", code)
+                code = self._extern_preference_code(1.0, 1.0, 0.95, fused_ms=0.9)
+                self.assertIn("triton_tem_", code)
+                self.assertNotIn("triton_poi_", code)
+
     class MultiTemplateFusionDecisionGpuTest(InductorTestCase):
         """V.choices.multi_template_fusion_decision in real compilations: the
         hook alone decides whether a MultiTemplateBuffer fuses and the
