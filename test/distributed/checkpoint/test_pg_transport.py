@@ -23,11 +23,7 @@ from torch.distributed.checkpoint._pg_transport import (
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.distributed_c10d import _get_default_group
 from torch.distributed.tensor import DTensor
-from torch.testing._internal.common_device_type import (
-    Capability,
-    instantiate_device_type_tests,
-    requires_capabilities,
-)
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import MultiProcContinuousTest
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -232,14 +228,16 @@ class PgTransportGPU(MultiProcContinuousTest):
 
     @classmethod
     def backend_str(cls, device) -> str:
-        return torch.distributed.get_default_backend_for_device(device)
+        try:
+            return torch.distributed.get_default_backend_for_device(device)
+        except ValueError as error:
+            raise unittest.SkipTest(str(error)) from error
 
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file):
         torch.get_device_module(cls.device_type).set_device(rank)
         super()._init_pg(rank, world_size, rdvz_file)
 
-    @requires_capabilities(Capability.distributed.backend)
     def setUp(self) -> None:
         if torch.get_device_module(self.device_type).device_count() < self.world_size:
             self.skipTest(f"requires {self.world_size} {self.device_type} devices")
