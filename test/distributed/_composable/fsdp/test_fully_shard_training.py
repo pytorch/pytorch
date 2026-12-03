@@ -4190,44 +4190,6 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
             dist.all_reduce(ref_param.grad, op=dist.ReduceOp.AVG)
             self.assertEqual(param.grad.full_tensor(), ref_param.grad)
 
-    def test_all_reduce_hook_runs_for_every_param_group(self):
-        mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("a", "b"))
-        bias_placement = ShardPlacementResult(Shard(0), FSDPMeshInfo(mesh["a"], 0))
-        model = nn.Linear(8, 8)
-        fully_shard(
-            model,
-            mesh=mesh["b"],
-            shard_placement_fn=lambda p: bias_placement if p is model.bias else None,
-        )
-        self.assertEqual(len(model._get_fsdp_state()._fsdp_param_groups), 2)
-        reduce_outputs: list[torch.Tensor] = []
-        model.set_all_reduce_hook(reduce_outputs.append)
-        model(torch.randn(2, 8)).sum().backward()
-        self.assertEqual(len(reduce_outputs), 2)
-
-    def test_free_and_restore_sharded_params(self):
-        model = nn.Linear(8, 8)
-        fully_shard(model, mesh=init_device_mesh("cpu", (self.world_size,)))
-        sharded_params = list(model.parameters())
-        model.unshard()
-        model._free_sharded_params()
-        for param in sharded_params:
-            self.assertEqual(param.to_local().untyped_storage().size(), 0)
-        model._restore_sharded_params()
-        new_values = [
-            torch.arange(param.numel(), dtype=param.dtype).view(param.shape)
-            for param in sharded_params
-        ]
-        with torch.no_grad():
-            for param, value in zip(sharded_params, new_values):
-                param.copy_(
-                    distribute_tensor(value, param.device_mesh, param.placements)
-                )
-        model.reshard()
-        model.unshard()
-        for param, value in zip(model.parameters(), new_values):
-            self.assertEqual(param, value)
-
 
 instantiate_parametrized_tests(TestFullyShardGradientAccumulation)
 instantiate_parametrized_tests(TestFullyShardNDTraining)

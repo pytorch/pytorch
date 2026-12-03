@@ -12,7 +12,6 @@ from typing_extensions import deprecated
 import torch
 import torch.nn as nn
 from torch.distributed._composable import contract
-from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from ._fsdp_api import (
     AllGather,
@@ -40,7 +39,6 @@ from ._fsdp_init import (
     _validate_mesh,
     _validate_module,
 )
-from ._fsdp_param import alloc_storage, free_storage
 from ._fsdp_param_group import _GradientReductionState
 from ._fsdp_state import _get_module_fsdp_state, FSDPState
 
@@ -913,18 +911,19 @@ class FSDPModule:
                 hook in. This should only be set if not using native HSDP. If
                 using native HSDP, the hook will run in the internally defined
                 all-reduce stream used by the native HSDP all-reduce.
-
-        A module with several parameter groups (meshes from ``shard_placement_fn``)
-        runs the hook on each group's reduction output.
         """
         state = self._get_fsdp_state()
-        if stream is not None and any(
-            fsdp_param_group._is_hsdp for fsdp_param_group in state._fsdp_param_groups
-        ):
-            raise ValueError("stream cannot be set when using native HSDP")
+        if len(state._fsdp_param_groups) > 1:
+            raise ValueError(
+                "set_all_reduce_hook is not supported with multiple param "
+                "groups (from per-param mesh via shard_placement_fn). "
+                "The hook would be ambiguous across groups with different meshes."
+            )
         for fsdp_param_group in state._fsdp_param_groups:
             fsdp_param_group._all_reduce_hook = hook
             if stream is not None:
+                if fsdp_param_group._is_hsdp:
+                    raise ValueError("stream cannot be set when using native HSDP")
                 fsdp_param_group._all_reduce_hook_stream = stream
 
     def set_post_optim_event(self, event: torch.Event) -> None:
@@ -1299,24 +1298,6 @@ class FSDPModule:
                 for fsdp_param_group in state._fsdp_param_groups:
                     fsdp_param_group.unshard_async_op = async_op
 
-    def _free_sharded_params(self) -> None:
-        """
-        Frees the storage of this module's sharded parameters, which inference
-        on persistent unsharded parameters (:meth:`set_keep_unsharded_storage`)
-        does not need. Call :meth:`_restore_sharded_params` before reading or
-        writing the sharded parameters or unsharding again.
-        """
-        for tensor in _sharded_param_storages(self._get_fsdp_state()):
-            free_storage(tensor)
-
-    def _restore_sharded_params(self) -> None:
-        """
-        Re-allocates the storage that :meth:`_free_sharded_params` freed, with
-        undefined values, e.g. to load new weights into the sharded parameters.
-        """
-        for tensor in _sharded_param_storages(self._get_fsdp_state()):
-            alloc_storage(tensor)
-
     def _get_fsdp_state(self) -> FSDPState:
         if (state := _get_module_fsdp_state(cast(nn.Module, self))) is None:
             raise AssertionError(f"No FSDP state found on {self}")
@@ -1409,21 +1390,6 @@ class _UnshardHandleImpl(UnshardHandle):
                 fsdp_param_group.wait_for_unshard()
             # Avoid keeping a reference
             self._fsdp_param_groups = None
-
-
-def _sharded_param_storages(state: FSDPState) -> Iterator[torch.Tensor]:
-    """The tensors whose storage holds the state's sharded parameters, the
-    inner tensors for tensor subclasses."""
-    for fsdp_param_group in state._fsdp_param_groups:
-        for fsdp_param in fsdp_param_group.fsdp_params:
-            stack = [fsdp_param._sharded_param_data]
-            while stack:
-                tensor = stack.pop()
-                if is_traceable_wrapper_subclass(tensor):
-                    names, _ = tensor.__tensor_flatten__()
-                    stack.extend(getattr(tensor, name) for name in names)
-                else:
-                    yield tensor
 
 
 def register_fsdp_forward_method(module: nn.Module, method_name: str) -> None:
