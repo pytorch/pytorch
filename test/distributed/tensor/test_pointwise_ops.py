@@ -824,6 +824,22 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
                 op(d_input)
 
     @with_comms
+    @parametrize("reduce_op", ["max", "min"])
+    def test_modified_bessel_i1_partial_max_min_with_inf(self, reduce_op):
+        # modified_bessel_i1 maps +-inf to NaN, so it must not pass a pending
+        # Partial("max"/"min") through: rank 0's -inf (inf for min) loses the
+        # reduction, but applying i1 first turns it into a NaN, which wins the
+        # NaN-propagating reductions of this test's process groups.
+        device_mesh = self.build_device_mesh()
+        rows = torch.full((self.world_size, 1), 5.0, device=self.device_type)
+        rows[0] = float("-inf") if reduce_op == "max" else float("inf")
+        sharded = distribute_tensor(rows, device_mesh, [Shard(0)])
+        d_input = sharded.amax(0) if reduce_op == "max" else sharded.amin(0)
+        self.assertEqual(d_input.placements, (Partial(reduce_op),))
+        i1 = torch.special.modified_bessel_i1
+        self.assertEqual(i1(d_input).full_tensor(), i1(d_input.full_tensor()))
+
+    @with_comms
     def test_neg_partial(self):
         # test that neg preserves Partial placement without communication
         # math: -(A1 + A2) = -A1 + -A2
@@ -1692,6 +1708,11 @@ class DistPartialNaNInfTest(DTensorTestBase):
                 pending("max", [int_max], [0], torch.int32),
                 replicate([1], torch.int32),
             ),
+            # modified_bessel_i1 turns rank 0's infinities into NaN. As with
+            # inf - inf above, column 0 breaks when the reduction propagates
+            # NaN and column 1 when it ignores NaN.
+            "modified_bessel_i1 P(max)": (torch.special.modified_bessel_i1, inf_max),
+            "modified_bessel_i1 P(min)": (torch.special.modified_bessel_i1, inf_min),
         }
 
         # Collect every mismatch instead of using subTest: the multi-process
