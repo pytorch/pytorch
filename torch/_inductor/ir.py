@@ -7343,8 +7343,13 @@ class MultiTemplateBuffer(TritonTemplateBuffer):
     def get_min_choice(
         self, hint_override: int | None = None
     ) -> tuple[ChoiceCaller, float]:
+        """The fastest choice, or the fastest extern choice when it is within
+        ``max_autotune_extern_gemm_preference`` of it, with its raw timing."""
         timings = self.choice_timings(hint_override=hint_override)
         min_choice = min(timings, key=timings.get)  # type: ignore[arg-type]
+        min_choice = torch._inductor.select_algorithm.prefer_extern_choice(
+            min_choice, timings
+        )
         return (min_choice, timings[min_choice])
 
     def finalize_as_triton_callers(
