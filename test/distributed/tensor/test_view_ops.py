@@ -838,6 +838,36 @@ class TestViewOps(DTensorContinuousTestBase):
                 dt = distribute_tensor(full, mesh, [placement])
                 out = torch.ops.aten.view_copy(dt, to_size)
                 self.assertEqual(out.full_tensor(), expected)
+                # A strict view of a shard it cannot keep raises (it used to
+                # hang or divide by zero before reaching placements).
+                for op in (torch.Tensor.view, torch.Tensor.reshape):
+                    try:
+                        out = op(dt, to_size)
+                    except RuntimeError as e:
+                        self.assertRegex(str(e), "redistribut|unevenly sharded")
+                    else:
+                        self.assertEqual(out.full_tensor(), expected)
+
+    def test_dtensor_view_empty_keeps_shard(self):
+        # Empty shapes the grouping loop handles keep its dim map, so a shard
+        # on a dim that maps one-to-one stays put with no communication.
+        mesh_1d = init_device_mesh(self.device_type, (self.world_size,))
+        mesh_2d = init_device_mesh(self.device_type, (2, self.world_size // 2))
+        full = torch.empty(6, 0, 4, device=self.device_type)
+        expected = full.view(2, 3, 0, 4)
+        for mesh, placements, out_placements in [
+            (mesh_1d, [Shard(2)], (Shard(3),)),
+            (mesh_2d, [Shard(0), Replicate()], (Shard(0), Replicate())),
+            (mesh_2d, [Replicate(), Shard(2)], (Replicate(), Shard(3))),
+            (mesh_2d, [Shard(0), Shard(2)], (Shard(0), Shard(3))),
+        ]:
+            dt = distribute_tensor(full, mesh, placements)
+            for op in (torch.Tensor.view, torch.Tensor.reshape):
+                with CommDebugMode() as comm_mode:
+                    out = op(dt, (2, 3, 0, 4))
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+                self.assertEqual(out.placements, out_placements)
+                self.assertEqual(out.full_tensor(), expected)
 
     def test_dtensor_view_op_uneven(self):
         """
