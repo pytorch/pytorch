@@ -2,12 +2,17 @@
 
 import os
 import tempfile
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 from torch._functorch import benchmark_utils
 from torch.profiler import ProfilerActivity
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TestCase,
+)
 
 
 class _FakeProf:
@@ -22,7 +27,18 @@ class _FakeProf:
             handle.write('{"traceEvents":[]}')
 
 
+def _expected_sync_count(num_runs: int = 1) -> int:
+    # dump_chrome_trace: 5 warmup + num_runs timed + 1 pre-profile + num_runs profiled
+    return 5 + num_runs + 1 + num_runs
+
+
+def _other_accelerator_type(device_type: str) -> str:
+    return "xpu" if device_type == "cuda" else "cuda"
+
+
 class TestFunctorchBenchmarkUtils(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def _mock_accelerator(self, acc_type: str):
         return patch.object(
             torch.accelerator,
@@ -30,11 +46,14 @@ class TestFunctorchBenchmarkUtils(TestCase):
             return_value=type("Acc", (), {"type": acc_type})(),
         )
 
-    def _dump(self, devices=None, num_runs=1, acc_type="cuda"):
+    def _dump(self, device, devices=None, num_runs=1, acc_type=None):
+        device_type = torch.device(device).type
+        if acc_type is None:
+            acc_type = device_type
         calls: list[object] = []
 
-        def fake_sync(device=None, /):
-            calls.append(device)
+        def fake_sync(sync_device=None, /):
+            calls.append(sync_device)
 
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -57,158 +76,173 @@ class TestFunctorchBenchmarkUtils(TestCase):
             )
         return calls
 
-    def test_devices_cpu_does_not_sync(self):
+    def test_devices_cpu_does_not_sync(self, device):
         before = benchmark_utils.synchronize
-        calls = self._dump(devices=["cpu"])
+        calls = self._dump(device, devices=["cpu"])
         self.assertEqual(calls, [])
         self.assertIs(benchmark_utils.synchronize, before)
 
-    def test_default_devices_syncs_current_accelerator(self):
-        calls = self._dump()
-        self.assertEqual(len(calls), 8)
+    def test_default_devices_syncs_current_accelerator(self, device):
+        calls = self._dump(device)
+        self.assertEqual(len(calls), _expected_sync_count())
         self.assertTrue(all(c is None for c in calls))
 
-    def test_none_synchronizes_current_accelerator(self):
-        calls = self._dump(acc_type="xpu")
-        self.assertEqual(len(calls), 8)
-        self.assertTrue(all(c is None for c in calls))
-
-    def test_explicit_cuda_does_not_act_as_sentinel_on_xpu(self):
+    def test_explicit_mismatch_does_not_act_as_sentinel(self, device):
+        device_type = torch.device(device).type
+        other = _other_accelerator_type(device_type)
         with self.assertRaisesRegex(ValueError, "do not match current accelerator"):
-            self._dump(devices=["cuda"], acc_type="xpu")
+            self._dump(device, devices=[other], acc_type=device_type)
 
-    def test_does_not_rebind_module_synchronize(self):
+    def test_does_not_rebind_module_synchronize(self, device):
         before = benchmark_utils.synchronize
-        self._dump(devices=["cuda"])
+        self._dump(device, devices=[torch.device(device).type])
         self.assertIs(benchmark_utils.synchronize, before)
-        before()
 
-    def test_explicit_device_index_is_passed_through(self):
-        calls = self._dump(devices=["cuda:1"])
-        self.assertEqual(len(calls), 8)
-        self.assertTrue(all(c == torch.device("cuda:1") for c in calls))
+    def test_explicit_device_index_is_passed_through(self, device):
+        device_type = torch.device(device).type
+        indexed = torch.device(f"{device_type}:1")
+        calls = self._dump(device, devices=[str(indexed)])
+        self.assertEqual(len(calls), _expected_sync_count())
+        self.assertTrue(all(c == indexed for c in calls))
 
-    def test_explicit_wrong_device_type_raises(self):
+    def test_explicit_wrong_device_type_raises(self, device):
+        device_type = torch.device(device).type
+        other = _other_accelerator_type(device_type)
         with self.assertRaisesRegex(ValueError, "do not match current accelerator"):
-            self._dump(devices=["cuda:0"], acc_type="xpu")
+            self._dump(device, devices=[f"{other}:0"], acc_type=device_type)
 
-    def test_cpu_then_accelerator_does_not_leak_global_sync(self):
+    def test_cpu_then_accelerator_does_not_rebind_module_synchronize(self, device):
         before = benchmark_utils.synchronize
-        cpu_calls = self._dump(devices=["cpu"])
-        gpu_calls = self._dump(devices=["cuda"])
+        device_type = torch.device(device).type
+        cpu_calls = self._dump(device, devices=["cpu"])
+        gpu_calls = self._dump(device, devices=[device_type])
         self.assertEqual(cpu_calls, [])
-        self.assertEqual(len(gpu_calls), 8)
+        self.assertEqual(len(gpu_calls), _expected_sync_count())
         self.assertIs(benchmark_utils.synchronize, before)
 
-    def test_empty_devices_raises(self):
+    def test_empty_devices_raises(self, device):
         with self.assertRaisesRegex(ValueError, "must not be empty"):
-            self._dump(devices=[])
+            self._dump(device, devices=[])
 
-    def test_invalid_device_string_raises(self):
+    def test_invalid_device_string_raises(self, device):
         with self.assertRaisesRegex(ValueError, "Invalid device entry"):
-            self._dump(devices=["not-a-device"])
+            self._dump(device, devices=["not-a-device"])
 
-    def test_explicit_devices_without_accelerator_raises(self):
-        with patch.object(torch.accelerator, "is_available", return_value=False):
+    def test_unavailable_accelerator_paths(self, device):
+        sync = MagicMock()
+        with (
+            patch.object(torch.accelerator, "is_available", return_value=False),
+            patch.object(torch.accelerator, "synchronize", sync),
+        ):
+            benchmark_utils._synchronize_for_devices(None)
             with self.assertRaisesRegex(ValueError, "Accelerator is not available"):
-                benchmark_utils._synchronize_for_devices(["cuda:0"])
-
-    def test_invalid_device_string_without_accelerator_raises(self):
-        with patch.object(torch.accelerator, "is_available", return_value=False):
+                benchmark_utils._synchronize_for_devices([device])
+            with self.assertRaisesRegex(ValueError, "Accelerator is not available"):
+                benchmark_utils._synchronize_for_devices([torch.device(device).type])
             with self.assertRaisesRegex(ValueError, "Invalid device entry"):
                 benchmark_utils._synchronize_for_devices(["not-a-device"])
+        sync.assert_not_called()
 
-    def test_none_noop_without_accelerator(self):
-        with patch.object(torch.accelerator, "is_available", return_value=False):
-            benchmark_utils._synchronize_for_devices(None)
+    def test_multiple_cpu_devices_does_not_sync(self, device):
+        self.assertEqual(self._dump(device, devices=["cpu", "cpu"]), [])
 
-    def test_explicit_cuda_without_accelerator_raises(self):
-        with patch.object(torch.accelerator, "is_available", return_value=False):
-            with self.assertRaisesRegex(ValueError, "Accelerator is not available"):
-                benchmark_utils._synchronize_for_devices(["cuda"])
+    def test_cpu_with_index_does_not_sync(self, device):
+        self.assertEqual(self._dump(device, devices=["cpu:0"]), [])
+        self.assertEqual(self._dump(device, devices=["cpu", "cpu:0"]), [])
 
-    def test_multiple_cpu_devices_does_not_sync(self):
-        calls = self._dump(devices=["cpu", "cpu"])
-        self.assertEqual(calls, [])
+    def test_mixed_cpu_index_and_accelerator(self, device):
+        device_type = torch.device(device).type
+        indexed = torch.device(f"{device_type}:1")
+        calls = self._dump(device, devices=["cpu:0", str(indexed)])
+        self.assertEqual(len(calls), _expected_sync_count())
+        self.assertTrue(all(c == indexed for c in calls))
 
-    def test_cpu_with_index_does_not_sync(self):
-        self.assertEqual(self._dump(devices=["cpu:0"]), [])
-        self.assertEqual(self._dump(devices=["cpu", "cpu:0"]), [])
+    def test_mixed_cpu_and_accelerator_devices(self, device):
+        device_type = torch.device(device).type
+        indexed = torch.device(f"{device_type}:1")
+        calls = self._dump(device, devices=["cpu", str(indexed)])
+        self.assertEqual(len(calls), _expected_sync_count())
+        self.assertTrue(all(c == indexed for c in calls))
 
-    def test_mixed_cpu_index_and_accelerator(self):
-        calls = self._dump(devices=["cpu:0", "cuda:1"])
-        self.assertEqual(len(calls), 8)
-        self.assertTrue(all(c == torch.device("cuda:1") for c in calls))
+    def test_is_device_process_label_accepts_current_accelerator(self, device):
+        device_type = torch.device(device).type
+        with self._mock_accelerator(device_type):
+            self.assertTrue(
+                benchmark_utils._is_device_process_label(f"{device_type.upper()} 0")
+            )
+        self.assertTrue(benchmark_utils._is_device_process_label("GPU 0"))
 
-    def test_mixed_cpu_and_accelerator_devices(self):
-        calls = self._dump(devices=["cpu", "cuda:1"])
-        self.assertEqual(len(calls), 8)
-        self.assertTrue(all(c == torch.device("cuda:1") for c in calls))
-
-    def test_is_device_process_label_accepts_npu_trace(self):
-        with self._mock_accelerator("npu"):
-            self.assertTrue(benchmark_utils._is_device_process_label("NPU 0"))
-
-    def test_builtin_accelerator_without_profiler_activity_raises(self):
+    def test_device_profiler_activity_for_current_accelerator(self, device):
+        device_type = torch.device(device).type
         with (
             patch.object(torch.accelerator, "is_available", return_value=True),
-            self._mock_accelerator("mps"),
+            self._mock_accelerator(device_type),
+        ):
+            activity = benchmark_utils._device_profiler_activity()
+        if device_type == "cuda":
+            self.assertEqual(activity, ProfilerActivity.CUDA)
+            return
+        enum_member = getattr(ProfilerActivity, device_type.upper(), None)
+        if enum_member is not None:
+            self.assertEqual(activity, enum_member)
+            return
+        if device_type == torch._C._get_privateuse1_backend_name():
+            self.assertEqual(activity, ProfilerActivity.PrivateUse1)
+            return
+        self.fail(f"no profiler activity mapping for {device_type!r}")
+
+    def test_unsupported_accelerator_profiler_activity_raises(self, device):
+        unsupported = f"unsupported_{torch.device(device).type}"
+        if hasattr(ProfilerActivity, unsupported.upper()):
+            self.skipTest(f"ProfilerActivity.{unsupported.upper()} exists")
+        if unsupported == torch._C._get_privateuse1_backend_name():
+            self.skipTest("privateuse1 backend name collides with unsupported fixture")
+        with (
+            patch.object(torch.accelerator, "is_available", return_value=True),
+            self._mock_accelerator(unsupported),
         ):
             with self.assertRaisesRegex(
-                RuntimeError, "not supported for accelerator 'mps'"
+                RuntimeError, f"not supported for accelerator '{unsupported}'"
             ):
                 benchmark_utils._device_profiler_activity()
 
-    def test_privateuse1_fallback_only_for_registered_backend(self):
-        privateuse1_name = torch._C._get_privateuse1_backend_name()
+    def test_privateuse1_fallback_for_registered_backend(self, device):
+        # Keep the selected device as current; only the privateuse1 name is mocked.
+        device_type = torch.device(device).type
+        if hasattr(ProfilerActivity, device_type.upper()):
+            self.skipTest(
+                f"ProfilerActivity.{device_type.upper()} exists; enum path wins"
+            )
         with (
             patch.object(torch.accelerator, "is_available", return_value=True),
-            self._mock_accelerator(privateuse1_name),
+            self._mock_accelerator(device_type),
+            patch.object(
+                torch._C, "_get_privateuse1_backend_name", return_value=device_type
+            ),
         ):
             self.assertEqual(
                 benchmark_utils._device_profiler_activity(),
                 ProfilerActivity.PrivateUse1,
             )
 
-    def test_renamed_privateuse1_without_enum_uses_privateuse1(self):
+    def test_privateuse1_enum_wins_over_fallback(self, device):
+        device_type = torch.device(device).type
+        enum_member = getattr(ProfilerActivity, device_type.upper(), None)
+        if enum_member is None:
+            self.skipTest(f"ProfilerActivity.{device_type.upper()} is absent")
         with (
             patch.object(torch.accelerator, "is_available", return_value=True),
-            self._mock_accelerator("npu"),
-            patch.object(torch._C, "_get_privateuse1_backend_name", return_value="npu"),
+            self._mock_accelerator(device_type),
+            patch.object(
+                torch._C, "_get_privateuse1_backend_name", return_value=device_type
+            ),
         ):
-            if hasattr(ProfilerActivity, "NPU"):
-                self.skipTest("ProfilerActivity.NPU is present in this build")
-            self.assertEqual(
-                benchmark_utils._device_profiler_activity(),
-                ProfilerActivity.PrivateUse1,
-            )
+            self.assertEqual(benchmark_utils._device_profiler_activity(), enum_member)
 
-    def test_unregistered_accelerator_name_raises(self):
-        with (
-            patch.object(torch.accelerator, "is_available", return_value=True),
-            self._mock_accelerator("npu"),
-        ):
-            if hasattr(ProfilerActivity, "NPU"):
-                self.skipTest("ProfilerActivity.NPU aliases npu in this build")
-            if torch._C._get_privateuse1_backend_name() == "npu":
-                self.skipTest("privateuse1 backend is registered as npu")
-            with self.assertRaisesRegex(
-                RuntimeError, "not supported for accelerator 'npu'"
-            ):
-                benchmark_utils._device_profiler_activity()
 
-    def test_renamed_privateuse1_with_enum_uses_enum(self):
-        with (
-            patch.object(torch.accelerator, "is_available", return_value=True),
-            self._mock_accelerator("npu"),
-            patch.object(torch._C, "_get_privateuse1_backend_name", return_value="npu"),
-        ):
-            if not hasattr(ProfilerActivity, "NPU"):
-                self.skipTest("ProfilerActivity.NPU is not present in this build")
-            self.assertEqual(
-                benchmark_utils._device_profiler_activity(),
-                ProfilerActivity.NPU,
-            )
+instantiate_device_type_tests(
+    TestFunctorchBenchmarkUtils, globals(), except_for="cpu", allow_xpu=True
+)
 
 
 if __name__ == "__main__":

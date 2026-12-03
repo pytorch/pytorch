@@ -269,7 +269,8 @@ def benchmark_utilization(
         return a.sum()
 
 
-    a = torch.rand(2**20, device="cuda")
+    device = torch.accelerator.current_accelerator()
+    a = torch.rand(2**20, device=device)
     utilization, mm_conv_utilization = benchmark_utilization(
         f, a, "tmp", trace_file_name="tmp_chrome_trace"
     )
@@ -290,6 +291,11 @@ def benchmark_utilization(
 
     Return:
         tuple: (GPU Utilization, percent of time spent on matmul and convolution)
+
+    Note:
+        Timing sync uses ``devices=None`` (current accelerator). Profiler activity
+        is chosen from the current accelerator, with PrivateUse1 fallback when
+        registered.
 
     """
     isExist = os.path.exists(trace_folder)
