@@ -13,9 +13,8 @@
 #include <c10/cuda/CUDAStream.h>
 #include <c10/util/FbcodeMaps.h>
 
-#include <mutex>
-
 #include <memory>
+#include <mutex>
 
 namespace {
 // Generated code launches kernels through the driver API, which needs a
@@ -23,8 +22,8 @@ namespace {
 // device already matches, leaving a new thread without one.
 void make_primary_context_current(int32_t device_index) {
   if (device_index >= 0) {
-    c10::cuda::MakePrimaryContextCurrent(
-        static_cast<c10::DeviceIndex>(device_index));
+    C10_CUDA_CHECK(c10::cuda::SetDevice(
+        static_cast<c10::DeviceIndex>(device_index), /*force=*/true));
   }
 }
 } // namespace
