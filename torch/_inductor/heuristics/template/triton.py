@@ -5232,11 +5232,12 @@ class XPUDescriptorBMMTemplateConfigMixin(MMTemplateConfigMixin):
     Unlike the mm templates there is no K tail or split-K yet.
     """
 
-    # Store the output tile through a rank-3 tensor descriptor when its layout
-    # allows it. A pointer store of the bf16/fp16 DPAS accumulator degenerates
-    # into per-element scatter (`store.ugm.d32x64t`), which costs 4.4x the scalar
-    # ALU ops, 2.1x the SEND messages and 4.2x the L3 write requests of one 2D
-    # block store, and leaves the DPAS engine at 56% instead of 74% utilization.
+    # Subclasses opt in (`descriptor_store = True`) to store the output tile
+    # through a rank-3 tensor descriptor when its layout allows it. A pointer
+    # store of the bf16/fp16 DPAS accumulator degenerates into per-element
+    # scatter (`store.ugm.d32x64t`), which costs 4.4x the scalar ALU ops, 2.1x
+    # the SEND messages and 4.2x the L3 write requests of one 2D block store,
+    # and leaves the DPAS engine at 56% instead of 74% utilization.
     descriptor_store = False
 
     def __init__(self) -> None:
@@ -5263,6 +5264,10 @@ class XPUDescriptorBMMTemplateConfigMixin(MMTemplateConfigMixin):
             self.descriptor_store
             and xpu_descriptor_store_compatible(kernel_inputs.output_layout())
         )
+        # Only pure bmm pre-casts acc before the rank-3 reshape (needed for XPU
+        # 2D block stores); baddbmm runs addmm_epilogue in fp32 so pre-casting
+        # would double-round without unlocking block stores anyway.
+        pre_cast_acc = op_name == "bmm"
         for template_kwargs in super()._get_template_configs_impl(
             kernel_inputs, op_name, **kwargs
         ):
@@ -5283,6 +5288,7 @@ class XPUDescriptorBMMTemplateConfigMixin(MMTemplateConfigMixin):
                 **flags,
                 "NUM_SMS": self._num_sms(),
                 "OUT_DTYPE": self._dtype_to_triton(kernel_inputs.out_dtype()),
+                "PRE_CAST_ACC": pre_cast_acc,
                 # `tma_store` is bound by TritonTemplate.generate's signature and
                 # only sets kernel.tma_store; the jinja source sees the kwargs, so
                 # it needs its own copy of the flag under a name it can read.
