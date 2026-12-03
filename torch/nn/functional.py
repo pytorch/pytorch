@@ -3423,6 +3423,23 @@ def gaussian_nll_loss(
         else:
             raise ValueError("var is of incorrect size")
 
+    # Reject var shapes that broadcast with input to produce an empty tensor
+    # when input itself is non-empty.  This can happen when var has a zero
+    # in a dimension that input has a non-zero size in (e.g. var=(0,1),
+    # input=(1,3)) -- broadcasting succeeds but yields zero elements, so
+    # the loss is empty and reduction="mean" silently returns NaN.
+    if input.numel() > 0:
+        try:
+            broadcast_shape = torch.broadcast_shapes(input.shape, var.shape)
+        except RuntimeError:
+            raise ValueError("var is of incorrect size")
+        if any(s == 0 for s in broadcast_shape):
+            raise ValueError(
+                f"var shape {tuple(var.shape)} broadcasts with input shape "
+                f"{tuple(input.shape)} to an empty tensor; check that var "
+                "has a non-zero size in every dimension"
+            )
+
     # Check validity of reduction mode
     if reduction != "none" and reduction != "mean" and reduction != "sum":
         raise ValueError(reduction + " is not valid")
