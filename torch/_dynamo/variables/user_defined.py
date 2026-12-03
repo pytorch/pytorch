@@ -4125,11 +4125,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 supported = (types.MethodDescriptorType, types.FunctionType)
                 pending = tx.output.side_effects.has_pending_mutation(self)
                 if not self.source or pending or not isinstance(type_attr, supported):
-                    self.unsupported_instance_state(f"{name} (custom __getattribute__)")
+                    self.unsupported_instance_state(name, "custom __getattribute__")
                 # Re-entering the delegated getter could hide an instance shadow.
                 attrs = GenericAttrSource(self.source, "__dict__")
                 if type(ns) is not dict or any(type(key) is not str for key in ns):
-                    self.unsupported_instance_state(f"{name} (opaque instance keys)")
+                    self.unsupported_instance_state(name, "opaque instance keys")
                 install_guard(attrs.make_guard(GuardBuilder.TYPE_MATCH))
                 # Positional checks reject colliding keys without calling user equality.
                 tx.output.guard_on_key_order.add(attrs)
@@ -4139,7 +4139,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     return VariableTracker.build(tx, ns[name], shadow)
                 cls = TypeSource(self.source)
                 if not (selected := mro_attr_source(tx, self.value_type, cls, name)):
-                    self.unsupported_instance_state(f"{name} (unresolved owner)")
+                    self.unsupported_instance_state(name, "unresolved owner")
                 descriptor = VariableTracker.build(tx, type_attr, selected)
                 owner = VariableTracker.build(tx, self.value_type, cls)
                 return descriptor.tp_descr_get_impl(tx, self, owner)
@@ -5490,7 +5490,7 @@ class UserDefinedOrderedDictVariable(UserDefinedDictVariable, OrderedDictVariabl
             and namespace.__name__ == "__dict__"
             and type.__subclasscheck__(namespace.__objclass__, self.value_type)
         ):
-            self.unsupported_instance_state(f"{name} (custom __dict__)")
+            self.unsupported_instance_state(name, "custom __dict__")
         if self.source is None:
             return None
         value = object.__getattribute__(self.value, "__dict__")

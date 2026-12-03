@@ -2276,16 +2276,12 @@ def _compile(
                     except Exception:
                         log.debug("Could not cache eager fallback", exc_info=True)
                     else:
-                        eager_code = code.replace()
-                        orig_code_map[eager_code] = code
-                        CleanupManager.instance[eager_code] = output.cleanups
+                        eager = code.replace()
+                        orig_code_map[eager] = code
+                        CleanupManager.instance[eager] = output.cleanups
                         output.cleanups = []
-                        e.guarded_code = GuardedCode(
-                            eager_code,
-                            guard,  # type: ignore[arg-type]
-                            compile_id,
-                            run_original=True,
-                        )
+                        entry = GuardedCode(eager, guard, compile_id, run_original=True)  # type: ignore[arg-type]
+                        e.guarded_code = entry
             tracer_output = tracer_output_for_cleanup or error_tracer_output
             if tracer_output_for_cleanup is not None:
                 tracer_output_for_cleanup._cleanup_output_graph()
