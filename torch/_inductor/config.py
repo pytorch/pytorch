@@ -2710,6 +2710,13 @@ class triton:
     template_reduction_epilogue = (
         os.environ.get("TORCHINDUCTOR_TEMPLATE_REDUCTION_EPILOGUE", "1") == "1"
     )
+    # When a Triton template reduction epilogue loses its fusion benchmark,
+    # also benchmark it fused together with the template's other reduction
+    # epilogues, and fuse if that wins: fused alone, it can lose only because
+    # the other reductions still need the template output stored.
+    joint_template_reduction_epilogue = (
+        os.environ.get("TORCHINDUCTOR_JOINT_TEMPLATE_REDUCTION_EPILOGUE", "1") == "1"
+    )
     # Should TMA store be enable from templates. TODO: Remove once we
     # can autotune over the result.
     enable_template_tma_store = os.environ.get("ENABLE_TEMPLATE_TMA_STORE", "0") == "1"
