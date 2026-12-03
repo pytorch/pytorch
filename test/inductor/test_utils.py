@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from unittest import mock
 
-from sympy import I, Integer, Max, Min, Symbol, sympify
+from sympy import I, Integer, Max, Min, Rational, Symbol, sympify
 
 import torch
 from torch._dynamo import device_interface as di
@@ -364,26 +364,29 @@ class TestUtils(TestCase):
         result = sympy_subs(expr, {q0: I})
         self.assertTrue(result.has(I))
 
-    def testIdentityIntegerCollapses(self):
+    def testIdentityNumberCollapses(self):
         expr = Identity(sympify("-6"))
         self.assertIs(type(expr), Integer)
         self.assertEqual(expr, -6)
+        expr = Identity(sympify("-6/7"))
+        self.assertIs(type(expr), Rational)
+        self.assertEqual(Max(0, -1 + expr), 0)
 
     def testIdentityComparisonNoRecursion(self):
-        expr = Identity(sympify("-6/7"))
+        expr = Identity(sympify("-6/7"), evaluate=False)
         self.assertIsInstance(expr, Identity)
         self.assertFalse(expr >= 0)
         self.assertTrue(0 >= expr)
 
     def testIdentityComparableNumbersInMinMax(self):
-        expr = Identity(sympify("-6/7"))
+        expr = Identity(sympify("-6/7"), evaluate=False)
         self.assertIsInstance(expr, Identity)
         self.assertTrue(expr.is_number)
         self.assertTrue(expr.is_comparable)
         self.assertEqual(Max(0, expr), 0)
 
     def testIdentityRationalComparisonNoRecursion(self):
-        expr = Identity(sympify("1/7"))
+        expr = Identity(sympify("1/7"), evaluate=False)
         self.assertTrue(expr >= 0)
         self.assertTrue(Max(0, expr).has(expr))
 

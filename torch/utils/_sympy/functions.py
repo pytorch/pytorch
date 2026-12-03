@@ -1397,16 +1397,16 @@ class ToFloat(sympy.Function):
 class Identity(sympy.Function):
     """
     Prevents expansion and other optimizations.
-    An integer argument is returned as is, e.g. Identity(5) is Integer(5).
+    A number argument is returned as is, e.g. Identity(5) is Integer(5).
     """
 
     precedence = 10
 
     @classmethod
     def eval(cls, arg: sympy.Expr) -> sympy.Expr | None:
-        # Nothing left to protect from expansion, and an Identity(Integer) term
-        # inside an Add is not comparable, which breaks Min/Max.
-        if isinstance(arg, sympy.Integer):
+        # Nothing left to protect from expansion, and an Identity(number) term
+        # inside an Add is not comparable (no _eval_evalf), which breaks Min/Max.
+        if arg.is_Number:
             return arg
         return None
 
