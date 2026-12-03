@@ -158,8 +158,18 @@ def _check_capture_options(options: Mapping[str, object]) -> None:
         )
 
 
+def _inductor_setting(options: Mapping[str, object], key: str) -> object:
+    # An Inductor setting as a capture's compiles see it: the capture's options
+    # over the ambient config.
+    import torch._inductor.config as inductor_config
+
+    return options.get(key, getattr(inductor_config, key))
+
+
 @contextlib.contextmanager
-def _capture_config(*, lowers_kernels: bool) -> Iterator[None]:
+def _capture_config(
+    *, lowers_kernels: bool, inductor_pins: Mapping[str, bool] | None = None
+) -> Iterator[None]:
     """The compiler configuration a multi-graph capture's calls run under.
 
     Backends serialize into the artifact (``bundled_autograd_cache``) rather
@@ -198,6 +208,8 @@ def _capture_config(*, lowers_kernels: bool) -> Iterator[None]:
     holds -- with it on, a weakref callback on a value the frame captured does
     not fire when the caller drops its reference (test/dynamo/test_repros.py
     ReproTests.test_weakref_callback).
+    ``inductor_pins`` are the Inductor settings a session reads once, when it
+    is created, and holds every captured call to.
 
     Every scope patches and restores for itself: ``config.patch`` is re-entrant
     and per-thread, so nested scopes unwind in order and a worker thread sees
@@ -239,6 +251,7 @@ def _capture_config(*, lowers_kernels: bool) -> Iterator[None]:
             {
                 **CAPTURE_INDUCTOR_PATCH,
                 **(_frozen_kernel_config() if lowers_kernels else {}),
+                **(inductor_pins or {}),
             }
         ),
         torch._dynamo.config.patch(allow_empty_graphs=True),
@@ -2133,6 +2146,16 @@ class PrecompileSession(Generic[_P, _R]):
         )
         if not isinstance(backend, str):
             _check_capture_options(backend.config)
+        # cudagraph_trees decides whether a graph can compile for CUDA graphs and,
+        # at load, how it is wrapped, so one value holds for the whole capture:
+        # the options over the ambient config, read here and recorded.
+        self._inductor_pins: dict[str, bool] = {}
+        if self._backend_name == "inductor":
+            options: Mapping[str, object] = (
+                {} if isinstance(backend, str) else backend.config
+            )
+            trees = _inductor_setting(options, "triton.cudagraph_trees")
+            self._inductor_pins["triton.cudagraph_trees"] = bool(trees)
         self._recompile_limit = recompile_limit
         self._dynamic = dynamic
         self._custom_guard_filter = guard_filter_fn is not None
@@ -2207,9 +2230,12 @@ class PrecompileSession(Generic[_P, _R]):
         limit = max(
             self._recompile_limit, torch._dynamo.config.accumulated_recompile_limit
         )
+        lowers_kernels = self._backend_name == "inductor"
         try:
             with (
-                _capture_config(lowers_kernels=self._backend_name == "inductor"),
+                _capture_config(
+                    lowers_kernels=lowers_kernels, inductor_pins=self._inductor_pins
+                ),
                 torch._dynamo.config.patch(accumulated_recompile_limit=limit),
             ):
                 return self._compiled(*args, **kwargs)
@@ -2424,7 +2450,8 @@ class PrecompileSession(Generic[_P, _R]):
 
         CUDA graphs are on if one of the backend's graphs compiled with them asked
         for. Such a graph then runs as one, or is reported as skipped again if it
-        cannot, and a graph that did not ask is not counted as skipped.
+        cannot, and a graph that did not ask is not counted as skipped. Each
+        record also holds the cudagraph_trees the capture's compiles were held to.
         """
         from torch._functorch._aot_autograd.aot_autograd_result import (
             BundledAOTAutogradCacheArtifact,
@@ -2441,7 +2468,11 @@ class PrecompileSession(Generic[_P, _R]):
                 g.cudagraphs_requested for g in graphs if isinstance(g, CompiledFxGraph)
             ]
             if flags:
-                config[backend_id] = {"triton.cudagraphs": any(flags)}
+                trees = self._inductor_pins["triton.cudagraph_trees"]
+                config[backend_id] = {
+                    "triton.cudagraphs": any(flags),
+                    "triton.cudagraph_trees": trees,
+                }
         return config
 
     def _custom_op_sections(
