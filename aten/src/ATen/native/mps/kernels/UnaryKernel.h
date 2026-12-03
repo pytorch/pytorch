@@ -10,3 +10,8 @@ struct NanToNumParams {
   T posinf;
   T neginf;
 };
+
+struct RoundDecimalsParams {
+  float ten_pow_decimals;
+  bool neg_flag;
+};
