@@ -11925,6 +11925,77 @@ class TestNNDeviceType(NNTestCase):
 
     @onlyNativeDeviceTypes
     @dtypes(torch.double)
+    @parametrize_test("training,track_running_stats", [(True, True), (True, False), (False, True)])
+    @parametrize_test("affine", [True, False])
+    def test_batchnorm_second_order_forward_ad(self, device, dtype, training, track_running_stats, affine):
+        C = 3
+        make = partial(torch.randn, dtype=dtype, device=device)
+        base, coef = make(4, C, 5), make(4, C, 5)
+        weight = make(C) if affine else None
+        bias = make(C) if affine else None
+        running_mean = make(C) if track_running_stats else None
+        running_var = make(C).abs() + 0.5 if track_running_stats else None
+
+        def fn(t):
+            x = base + t * coef + t * t * coef.flip(0)
+            # Clone the buffers: training mode updates them in place, which a functorch
+            # transform rejects as a mutation of a captured tensor.
+            y = F.batch_norm(x,
+                             running_mean.clone() if track_running_stats else None,
+                             running_var.clone() if track_running_stats else None,
+                             weight=weight, bias=bias, training=training, eps=0.25)
+            return (y * coef).sum()
+
+        self._test_norm_second_order_forward_ad(fn, device, dtype)
+
+    @onlyNativeDeviceTypes
+    @dtypes(torch.double)
+    @parametrize_test("num_groups", [1, 3, 6])
+    @parametrize_test("affine", [True, False])
+    def test_groupnorm_second_order_forward_ad(self, device, dtype, num_groups, affine):
+        # group_norm already propagates tangents through its saved statistics, via the
+        # result1/result2 forward formulas in derivatives.yaml. This guards that property,
+        # which group_norm_jvp relies on to use those statistics directly.
+        C = 6
+        make = partial(torch.randn, dtype=dtype, device=device)
+        base, coef = make(4, C, 5), make(4, C, 5)
+        weight = make(C) if affine else None
+        bias = make(C) if affine else None
+
+        def fn(t):
+            x = base + t * coef + t * t * coef.flip(0)
+            y = F.group_norm(x, num_groups, weight=weight, bias=bias, eps=0.25)
+            return (y * coef).sum()
+
+        self._test_norm_second_order_forward_ad(fn, device, dtype)
+
+    @onlyNativeDeviceTypes
+    @dtypes(torch.double)
+    @parametrize_test("use_input_stats,track_running_stats", [(True, True), (True, False), (False, True)])
+    @parametrize_test("affine", [True, False])
+    def test_instancenorm_second_order_forward_ad(self, device, dtype, use_input_stats, track_running_stats, affine):
+        # instance_norm runs batch_norm over a (1, N * C, ...) view of its input, so this
+        # covers batch_norm_jvp through that reshape.
+        C = 3
+        make = partial(torch.randn, dtype=dtype, device=device)
+        base, coef = make(4, C, 5), make(4, C, 5)
+        weight = make(C) if affine else None
+        bias = make(C) if affine else None
+        running_mean = make(C) if track_running_stats else None
+        running_var = make(C).abs() + 0.5 if track_running_stats else None
+
+        def fn(t):
+            x = base + t * coef + t * t * coef.flip(0)
+            y = F.instance_norm(x,
+                                running_mean.clone() if track_running_stats else None,
+                                running_var.clone() if track_running_stats else None,
+                                weight=weight, bias=bias, use_input_stats=use_input_stats, eps=0.25)
+            return (y * coef).sum()
+
+        self._test_norm_second_order_forward_ad(fn, device, dtype)
+
+    @onlyNativeDeviceTypes
+    @dtypes(torch.double)
     @parametrize_test("normalized_shape", [(5,), (3, 5)])
     @parametrize_test("affine", [True, False])
     def test_layernorm_second_order_forward_ad(self, device, dtype, normalized_shape, affine):
@@ -11962,6 +12033,17 @@ class TestNNDeviceType(NNTestCase):
             weight = torch.linspace(0.5, 1.5, 5, dtype=x.dtype, device=x.device)
             bias = torch.linspace(-1, 1, 5, dtype=x.dtype, device=x.device)
             return F.layer_norm(x, (5,), weight, bias, eps=1e-5)
+
+        self._test_norm_low_precision_forward_ad(fn, device, dtype)
+
+    @skipIfTorchDynamo("fwAD.make_dual reaches the native kernel under FakeTensor tracing")
+    @onlyNativeDeviceTypes
+    @dtypes(torch.bfloat16, torch.half)
+    def test_batchnorm_forward_ad_low_precision(self, device, dtype):
+        def fn(x):
+            weight = torch.linspace(0.5, 1.5, 3, dtype=x.dtype, device=x.device)
+            bias = torch.linspace(-1, 1, 3, dtype=x.dtype, device=x.device)
+            return F.batch_norm(x, None, None, weight, bias, training=True, eps=1e-5)
 
         self._test_norm_low_precision_forward_ad(fn, device, dtype)
 
