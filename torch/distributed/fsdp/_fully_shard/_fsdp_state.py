@@ -22,7 +22,14 @@ from torch.distributed.fsdp._common_utils import collect_grad_tensors
 from torch.distributed.utils import _apply_to_tensors, _to_kwargs
 
 from ._fsdp_api import MixedPrecisionPolicy
-from ._fsdp_common import _cast_fp_tensor, _dynamo_disable, DDPMeshInfo, TrainingState
+from ._fsdp_common import (
+    _cast_fp_tensor,
+    _disable_functorch_if_active,
+    _dynamo_disable,
+    DDPMeshInfo,
+    is_bw,
+    TrainingState,
+)
 from ._fsdp_param_group import _GradientReductionState, FSDPCommContext, FSDPParamGroup
 
 
@@ -421,8 +428,11 @@ class FSDPState(_State):
                 raise AssertionError(
                     "Expected manual backward finalization mode to be set"
                 )
-            # Reset per-iteration state in case a previous forward exited
-            # before post-forward completed.
+            # Reset per-iteration state. With chunked loss, each standalone
+            # per-chunk with-grad call repopulates an inner state's
+            # ``_modules_to_run_forward`` (and claims ``iter_forward_root``)
+            # because the group post-hook does not auto-close while gradients
+            # are enabled; clear both here so the next iteration starts fresh.
             self._state_ctx.iter_forward_root = None
             for state in self._state_ctx.all_states:
                 state._modules_to_run_forward.clear()
@@ -449,6 +459,7 @@ class FSDPState(_State):
                 self._comm_ctx.release_all_gather_state_on_current_stream()
             self._state_ctx.post_backward_final_callback_queued = False
 
+    @_disable_functorch_if_active
     def _reshard(self) -> None:
         """See ``FSDPModule.reshard``."""
         with _spmd_no_typecheck():
@@ -703,13 +714,15 @@ def _register_group_forward_hooks(
     state: FSDPState,
 ) -> _MultiHandle:
     """
-    Registers group forward pre and post-hooks. Inside a root forward, the
-    pre-hook tracks which modules in the group have yet to run; the post-hook
-    applies only ``mp_policy.output_dtype`` until the last module finishes (or
-    the root's post-forward calls ``_force_complete_incomplete_states``). When
-    a grouped module runs standalone outside a root forward (so
-    ``iter_forward_root is state``), each call completes the group immediately
-    instead of leaving it in ``FORWARD``.
+    Registers group forward pre and post-hooks. Inside a root forward, or
+    during with-grad / backward recomputation calls, the pre-hook tracks which
+    modules in the group have yet to run; the post-hook applies only
+    ``mp_policy.output_dtype`` until the last module finishes (or the root's
+    post-forward calls ``_force_complete_incomplete_states``). When a grouped
+    module runs standalone outside a root forward with gradients disabled and
+    outside backward (``iter_forward_root is state``, ``not is_grad_enabled()``,
+    and ``not is_bw()`` -- e.g. eval or RL logit computation), each call
+    completes the group immediately instead of leaving it in ``FORWARD``.
     """
     modules_set = set(modules)
     modules_to_run = state._modules_to_run_forward
@@ -717,7 +730,11 @@ def _register_group_forward_hooks(
     @_dynamo_disable
     @functools.wraps(state._pre_forward)
     def wrapped_pre_hook(*args: Any, **kwargs: Any):
-        if state._state_ctx.iter_forward_root is not None and len(modules_to_run) == 0:
+        if (
+            state._state_ctx.iter_forward_root is not None
+            or torch.is_grad_enabled()
+            or is_bw()
+        ) and len(modules_to_run) == 0:
             modules_to_run.update(modules_set)
         return state._pre_forward(*args, **kwargs)
 
@@ -725,7 +742,11 @@ def _register_group_forward_hooks(
         @_dynamo_disable
         @functools.wraps(state._post_forward)
         def wrapped_post_hook(hook_module: nn.Module, input: Any, output: Any) -> Any:
-            if state._state_ctx.iter_forward_root is state:
+            if (
+                state._state_ctx.iter_forward_root is state
+                and not torch.is_grad_enabled()
+                and not is_bw()
+            ):
                 modules_to_run.clear()
                 return state._post_forward(hook_module, input, output)
             if module in modules_to_run:
