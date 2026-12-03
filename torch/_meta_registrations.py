@@ -636,8 +636,8 @@ def meta_philox_key_fold_in_tensor(key, data):
         lambda: f"_philox_key_fold_in: key must have dtype uint64, got {key.dtype}",
     )
     torch._check(
-        data.dtype == torch.uint64,
-        lambda: f"_philox_key_fold_in: data must have dtype uint64, got {data.dtype}",
+        data.dtype in (torch.uint64, torch.int64),
+        lambda: f"_philox_key_fold_in: data must have dtype uint64 or int64, got {data.dtype}",
     )
     torch._check(
         data.numel() == 1,
@@ -659,6 +659,8 @@ _PHILOX_RANDINT_DTYPES = (
 
 
 def _check_philox_gen_args(op_name, self, key):
+    from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+
     torch._check(
         key.dtype == torch.uint64,
         lambda: f"{op_name}: key must have dtype uint64, got {key.dtype}",
@@ -692,13 +694,23 @@ def _check_philox_gen_args(op_name, self, key):
                 f"is not broadcastable with output shape {self.shape}"
             ),
         )
+    # Matches at::assert_no_internal_overlap in the kernels; 1 == MemOverlap::Yes.
+    if not free_unbacked_symbols(self) and torch._debug_has_internal_overlap(self) == 1:
+        raise RuntimeError(
+            "unsupported operation: more than one element of the written-to tensor "
+            "refers to a single memory location. Please clone() the tensor before "
+            "performing the operation."
+        )
 
 
-def _check_philox_distribution_args(op_name, self, key):
+def _check_philox_distribution_args(op_name, self, key, **bounds):
     torch._check(
         self.dtype.is_floating_point,
         lambda: f"{op_name}: self must be a floating point tensor, got {self.dtype}",
     )
+    # Eager validates tensor bounds before the key and output.
+    for name, bound in bounds.items():
+        _check_philox_bound(op_name, name, bound, self)
     _check_philox_gen_args(op_name, self, key)
 
 
@@ -720,16 +732,25 @@ def meta_philox_randint_(self, key, low=None, high=None):
         self.dtype in _PHILOX_RANDINT_DTYPES,
         lambda: f"_philox_randint_: self must have an integer dtype, got {self.dtype}",
     )
-    if self.dtype.itemsize == 4 and (low is not None or high is not None):
+    bits = 8 * self.dtype.itemsize
+    dtype_low = -(2 ** (bits - 1)) if self.dtype.is_signed else 0
+    if not ((low is None or low == dtype_low) and high is None):
+        # Mirrors the kernels, which reduce in a 32-bit sample for dtypes
+        # narrower than 8 bytes.
+        sample_bits = 64 if bits == 64 else 32
+        lo = dtype_low if low is None else low
+        hi = (dtype_low + 2**bits) if high is None else high
+        rng = (hi - lo) % 2**sample_bits
+        torch._check(
+            rng != 0,
+            lambda: "_philox_randint_: [low, high) must be non-empty; pass high=None for the "
+            "dtype's full range",
+        )
         # Must match the kernels' 32-bit sample range limit; see kMaxRange32.
         # A range dividing 2**32 evenly is exact at any size, so only guard the
         # ranges that actually skew.
-        dtype_low = -(2**31) if self.dtype.is_signed else 0
-        lo = dtype_low if low is None else low
-        hi = (dtype_low + 2**32) if high is None else high
-        rng = (hi - lo) % 2**32
         torch._check(
-            rng == 0 or 2**32 % rng == 0 or rng < 2**28,
+            sample_bits == 64 or 2**32 % rng == 0 or rng < 2**28,
             lambda: f"_philox_randint_: range (high - low = {rng}) does not divide 2^32 "
             f"evenly and is too large for the output dtype {self.dtype}. Each element draws "
             "only 32 random bits, so a non-dividing range >= 2^28 gives a significantly biased "
@@ -763,9 +784,13 @@ def _check_philox_bound(op_name, name, bound, self):
 
 @register_meta(aten._philox_uniform_.Tensor)
 def meta_philox_uniform_tensor_(self, key, low, high):
-    _check_philox_distribution_args("_philox_uniform_", self, key)
-    _check_philox_bound("_philox_uniform_", "low", low, self)
-    _check_philox_bound("_philox_uniform_", "high", high, self)
+    _check_philox_distribution_args("_philox_uniform_", self, key, low=low, high=high)
+    return self
+
+
+@register_meta(aten._philox_normal_.Tensor)
+def meta_philox_normal_tensor_(self, key, mean, std):
+    _check_philox_distribution_args("_philox_normal_", self, key, mean=mean, std=std)
     return self
 
 
@@ -3802,13 +3827,13 @@ def meta__adaptive_avg_pool2d_backward(grad_out, self):
                       size for non-batch dimensions, {grad_out.shape} with dimension {i} being empty",
         )
     torch._check_value(
+        self.ndim == 3 or self.ndim == 4,
+        lambda: f"adaptive_avg_pool2d_backward(): Expected 3D or 4D tensor, but got {self.shape}",
+    )
+    torch._check_value(
         self.ndim == ndim,
         lambda: f"adaptive_avg_pool2d_backward(): Expected dimensions {self.ndim} "
         f"for `grad_output` but got dimensions {ndim}",
-    )
-    torch._check_value(
-        ndim == 3 or ndim == 4,
-        lambda: f"adaptive_avg_pool2d_backward(): Expected 3D or 4D tensor, but got {self.shape}",
     )
     for i in range(ndim - 2):
         torch._check_value(
@@ -3819,6 +3844,10 @@ def meta__adaptive_avg_pool2d_backward(grad_out, self):
     torch._check_value(
         self.dtype == grad_out.dtype,
         lambda: f"expected dtype {self.dtype} for `grad_output` but got dtype {grad_out.dtype}",
+    )
+    torch._check_not_implemented(
+        self.dtype in [torch.float32, torch.float64, torch.float16, torch.bfloat16],
+        lambda: f"adaptive_avg_pool2d_backward not implemented for '{self.dtype}'",
     )
     memory_format = torch.contiguous_format
     if is_channels_last(self):
@@ -6913,6 +6942,22 @@ def meta__scaled_dot_product_efficient_attention(
     is_causal: bool = False,
     scale: float | None = None,
 ):
+    # See Note [Seed and Offset]:
+    seed = torch.empty((), dtype=torch.long, device="meta")
+    offset = torch.empty((), dtype=torch.long, device="meta")
+
+    from torch._subclasses.fake_tensor import maybe_get_fake_device
+
+    if (maybe_get_fake_device(query) or query.device).type == "mps":
+        # The Metal kernels broadcast batch dims and write an unpadded logsumexp.
+        batch_shape = torch.broadcast_shapes(
+            *(t.shape[:-3] for t in (query, key, value))
+        )
+        rows = (*batch_shape, *query.shape[-3:-1])
+        lse_rows = rows if compute_log_sumexp else (*rows[:-1], 0)
+        out = query.new_empty((*rows, value.size(-1)))
+        return out, query.new_empty(lse_rows, dtype=torch.float), seed, offset
+
     query = query.transpose(1, 2)
     key = key.transpose(1, 2)
     value = value.transpose(1, 2)
@@ -6940,10 +6985,6 @@ def meta__scaled_dot_product_efficient_attention(
 
     res = res.transpose(1, 2)
 
-    # See Note [Seed and Offset]:
-    seed = torch.empty((), dtype=torch.long, device="meta")
-    offset = torch.empty((), dtype=torch.long, device="meta")
-
     return res, logsum_exp, seed, offset
 
 
@@ -6967,6 +7008,14 @@ def meta__scaled_dot_product_efficient_backward(
     is_causal: bool = False,
     scale: float | None = None,
 ):
+    from torch._subclasses.fake_tensor import maybe_get_fake_device
+
+    if (maybe_get_fake_device(query) or query.device).type == "mps":
+        return tuple(
+            t.new_empty(t.shape) if t is not None and needed else None
+            for t, needed in zip((query, key, value, attn_bias), grad_input_mask)
+        )
+
     batch_size = query.size(0)
     num_heads_q = query.size(1)
     num_heads_k = key.size(1)
@@ -8671,7 +8720,9 @@ def meta_upsample_inter_area2d(input, output_size, scales_h=None, scales_w=None)
         lambda: f"Non-empty 4D data tensor expected but got a tensor with sizes {input.shape}",
     )
     return input.new_empty(full_output_size).to(
-        memory_format=utils.suggest_memory_format(input)
+        memory_format=utils.upsample_output_memory_format(
+            input, allow_single_channel=False
+        )
     )
 
 
