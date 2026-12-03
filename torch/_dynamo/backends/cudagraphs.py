@@ -34,13 +34,13 @@ from torch._dynamo import config
 from torch._dynamo.backends.common import aot_autograd
 from torch._dynamo.backends.debugging import boxed_nop
 from torch._inductor.cudagraph_utils import (
+    _with_fx_subgraphs,
     BoxedDeviceIndex,
     check_multiple_devices_or_any_cpu_nodes,
     format_default_skip_message,
     get_mutation_stack_trace,
     get_placeholder_info,
     log_cudagraph_skip_and_bump_counter,
-    _with_fx_subgraphs,
 )
 from torch._inductor.utils import (
     BoxedBool,
