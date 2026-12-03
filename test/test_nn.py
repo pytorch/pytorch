@@ -8877,6 +8877,7 @@ class TestNNDeviceType(NNTestCase):
         inp = torch.ones(0, 5, 24, 24, device=device)
         _test_module_empty_input(self, mod, inp, check_size=False)
 
+    @skipMPS  # MPS does not support double dtype, which gradcheck requires
     def test_CrossMapLRN2d(self, device):
         for size in (3, 4, 5, 6):
             channels = size + 4
@@ -8900,8 +8901,9 @@ class TestNNDeviceType(NNTestCase):
                 )
             )
 
-        # for odd sizes the window is symmetric and matches LocalResponseNorm
-        for size in (3, 5, 7):
+        # the window and the alpha / size divisor match LocalResponseNorm for
+        # both parities
+        for size in (3, 4, 5, 6, 7):
             x = torch.randn(2, size * 2, 3, 4, dtype=torch.double, device=device)
             self.assertEqual(
                 torch.nn.CrossMapLRN2d(size=size)(x),
