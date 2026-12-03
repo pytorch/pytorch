@@ -3,9 +3,9 @@
 A leaf module on purpose: it must stay importable without ``torch._dynamo``, so
 that the public ``torch.compiler.precompile`` surface can export these types
 without ``import torch`` loading Dynamo, while the Dynamo-side internals
-(``torch/_dynamo/precompile_package.py``, which imports this module) use them
-without an import cycle. Import-wise the types could live in
-``torch/_precompile.py``; keeping them out of it is layering: the Dynamo
+(``torch/_dynamo/precompile_package.py`` and the ``_capture_summary`` module
+it imports) use them without an import cycle. Import-wise the types could live
+in ``torch/_precompile.py``; keeping them out of it is layering: the Dynamo
 internals must not depend on the make_fx capture module, which the multi-graph
 capture session makes an importer of those internals. The types are frozen
 dataclasses of immutable fields, so they pickle, compare by value and hash.
