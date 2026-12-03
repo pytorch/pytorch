@@ -39,9 +39,9 @@ def register_rng_tracker(device_type: str, factory: RNGTrackerFactory) -> None:
 
     This is a private extension hook without backward compatibility guarantees.
 
-    Third-party backends whose RNG does not follow the CUDA philox
-    counter/offset semantics of the default :class:`OffsetBasedRNGTracker`
-    can register a factory here. It is called as
+    Backends with different RNG offset computations can register a factory.
+    Registration does not enable RNG support: the device module must already
+    provide ``set_rng_state``. The factory is called as
     ``factory(device_mesh, run_state_sync)`` whenever a new tracker is
     needed, including after an explicit reset. ``run_state_sync`` requests
     synchronization from rank 0. ``manual_seed`` and random-op dispatch
@@ -49,38 +49,33 @@ def register_rng_tracker(device_type: str, factory: RNGTrackerFactory) -> None:
     eager dispatch pass True.
 
     The factory must return an :class:`OffsetBasedRNGTracker` (subclass):
-    random ops without an explicit generator on the accelerator device run
-    through the higher-order-op path in ``torch/distributed/tensor/_dispatch.py``,
-    which only consumes ``_compute_rng_offsets`` and requires offset-based
-    RNG semantics. Override ``_compute_rng_offsets`` to customize the offset
-    computation -- it is honored by both the eager ``_distribute_region``
-    path and the compiled higher-order-op path; overriding
-    ``_distribute_region`` itself only affects the eager path.
+    both RNG paths use the existing Philox seed/offset state layout. Override
+    ``_compute_rng_offsets`` to customize the offset calculation. Accelerator
+    random ops without an explicit generator can use the higher-order op in
+    both eager and compiled execution. Only the paths that call
+    ``_distribute_region`` (such as random initialization, explicit generators,
+    and eager LocalTensor dispatch) use overrides of that method.
 
-    Only one tracker is active at a time. Selecting another RNG-capable
-    device type creates a new tracker. For compatibility, meshes without
-    tracker support can still use the active tracker. Register factories
-    before using DTensor RNG: replacing the active tracker discards its
-    settings, and subsequent lazy creation can synchronize state again.
+    Only one tracker is active at a time. Unregistered devices keep the
+    historical active-tracker reuse. Register factories before using DTensor
+    RNG: replacing an active tracker can reset its settings and resynchronize
+    state. Registering the same factory again is a no-op.
     """
     global _rng_tracker
+    if _RNG_TRACKER_REGISTRY.get(device_type) is factory:
+        return
     _RNG_TRACKER_REGISTRY[device_type] = factory
     device = getattr(_rng_tracker, "_device", None)
     if _rng_tracker is not None and (device is None or device.type == device_type):
         _rng_tracker = None
 
 
-def _get_rng_tracker(
-    device_mesh: DeviceMesh, *, allow_unsupported_mesh: bool = False
-) -> "OffsetBasedRNGTracker | None":
-    if _rng_tracker is None:
-        return None
-    device = getattr(_rng_tracker, "_device", None)
-    if device is None or device.type == device_mesh.device_type:
-        return _rng_tracker
-    if allow_unsupported_mesh and not _mesh_has_rng_state(device_mesh):
-        return _rng_tracker
-    return None
+def _get_rng_tracker(device_mesh: DeviceMesh) -> "OffsetBasedRNGTracker | None":
+    if device_mesh.device_type in _RNG_TRACKER_REGISTRY:
+        device = getattr(_rng_tracker, "_device", None)
+        if device is not None and device.type != device_mesh.device_type:
+            return None
+    return _rng_tracker
 
 
 def _get_or_create_rng_tracker(
@@ -94,18 +89,14 @@ def _get_or_create_rng_tracker(
         if not isinstance(tracker, OffsetBasedRNGTracker):
             raise TypeError(
                 "register_rng_tracker factories must produce "
-                f"OffsetBasedRNGTracker instances, got {type(tracker).__name__}. "
+                f"OffsetBasedRNGTracker instances for {device_mesh.device_type!r}, "
+                f"got {type(tracker).__name__}. "
                 "The DTensor RNG higher-order-op path requires offset-based "
                 "RNG semantics; subclass OffsetBasedRNGTracker and override "
                 "_compute_rng_offsets instead."
             )
         _rng_tracker = tracker
     return tracker
-
-
-def _mesh_has_rng_state(device_mesh: DeviceMesh) -> bool:
-    device_handle = _get_device_handle(device_mesh.device_type)
-    return device_handle is not None and hasattr(device_handle, "set_rng_state")
 
 
 def is_rng_supported_mesh(device_mesh: DeviceMesh) -> bool:
@@ -123,7 +114,8 @@ def is_rng_supported_mesh(device_mesh: DeviceMesh) -> bool:
     .. warning::
         Currently we only support correct RNG on cuda/cuda-like devices.
     """
-    if _mesh_has_rng_state(device_mesh):
+    device_handle = _get_device_handle(device_mesh.device_type)
+    if device_handle and hasattr(device_handle, "set_rng_state"):
         return True
     else:
         # TODO: Logs way too much

@@ -48,6 +48,16 @@ def get_generator_seed_for_device_type(device_type: str):
 
 
 class TestRNGTrackerCompatibility(TestCase):
+    def test_duplicate_factory_keeps_active_tracker(self):
+        tracker = SimpleNamespace(_device=torch.device("cuda"))
+        factory = OffsetBasedRNGTracker
+        with (
+            patch.dict(random._RNG_TRACKER_REGISTRY, {"cuda": factory}),
+            patch.object(random, "_rng_tracker", tracker),
+        ):
+            random.register_rng_tracker("cuda", factory)
+            self.assertIs(random._rng_tracker, tracker)
+
     def test_cpu_random_ops_keep_active_tracker(self):
         dist = torch.distributed
         dist.init_process_group("gloo", rank=0, world_size=1, store=dist.HashStore())
@@ -428,11 +438,17 @@ class DistTensorRandomOpTest(DTensorTestBase):
             self.assertIsInstance(seeded_tracker, Tracker)
 
             random.register_rng_tracker(self.device_type, Tracker)
+            self.assertIs(random._rng_tracker, seeded_tracker)
+
+            class InitTracker(Tracker):
+                pass
+
+            random.register_rng_tracker(self.device_type, InitTracker)
             torch.distributed.tensor.rand(
                 (self.world_size * 4,), device_mesh=mesh, placements=placements
             )
             init_tracker = random._rng_tracker
-            self.assertIsInstance(init_tracker, Tracker)
+            self.assertIsInstance(init_tracker, InitTracker)
             self.assertIsNot(init_tracker, seeded_tracker)
 
             random.register_rng_tracker(self.device_type, Tracker)
@@ -447,7 +463,10 @@ class DistTensorRandomOpTest(DTensorTestBase):
             self.assertEqual(sync_requests, [False, True, True, False])
 
             random.register_rng_tracker(self.device_type, lambda *_: object())
-            with self.assertRaisesRegex(TypeError, "must produce OffsetBasedRNGTracker"):
+            with self.assertRaisesRegex(
+                TypeError,
+                f"must produce OffsetBasedRNGTracker instances for {self.device_type!r}",
+            ):
                 manual_seed(42, mesh)
 
     @with_comms

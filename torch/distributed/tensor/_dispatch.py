@@ -373,7 +373,7 @@ class OpDispatcher:
             # run local op computation with potentially modified args/kwargs
             local_tensor_args = cast(tuple[object, ...], local_tensor_args)
             if op_call in self._random_ops:
-                tracker = random._get_rng_tracker(mesh, allow_unsupported_mesh=True)
+                tracker = random._get_rng_tracker(mesh)
                 if tracker is None and is_rng_supported_mesh(mesh):
                     # Default to `OffsetBasedRNGTracker` if the parallelism API did not already construct one
                     # Skip RNG state sync during tracing to avoid lazily initializing real RNG state under fake mode.
