@@ -236,6 +236,17 @@ class FSDPParamGroup:
         ]
         self.mesh_info = mesh_info
         self.post_forward_mesh_info = post_forward_mesh_info
+        # Cache int post-forward submeshes by shard size so toggling
+        # set_reshard_after_forward(False) -> set_reshard_after_forward(k)
+        # reuses the existing ProcessGroup instead of creating a new DeviceMesh.
+        self._post_forward_mesh_info_cache: dict[int, FSDPMeshInfo] = {}
+        if (
+            post_forward_mesh_info is not None
+            and post_forward_mesh_info is not mesh_info
+        ):
+            self._post_forward_mesh_info_cache[
+                post_forward_mesh_info.shard_mesh_size
+            ] = post_forward_mesh_info
         self.device = device
         self.device_handle = _get_device_handle(device.type)
         self.offload_policy = offload_policy
@@ -273,10 +284,8 @@ class FSDPParamGroup:
         self._post_forward_indices: list[int] = []
         # Whether to reduce gradients at all (whether for FSDP or HSDP)
         self.reduce_grads: bool = True
-        # Depth counters for transient FSDPModule.no_reshard() / no_sync()
-        # scopes (non-destructive overrides that do not mutate policy fields)
-        self._reshard_deferral_depth: int = 0
-        self._reduction_deferral_depth: int = 0
+        # Whether this group is currently scoped by FSDPModule.set_partial_backward(True)
+        self._partial_backward_active: bool = False
         # Whether to all-reduce gradients for HSDP; only used if
         # `self.reduce_grads` is true, in which case setting this to false
         # means reduce-scatter but no all-reduce
@@ -607,8 +616,6 @@ class FSDPParamGroup:
 
     @_disable_functorch_if_active
     def reshard(self):
-        if self._reshard_deferral_depth > 0:
-            return
         if self._training_state == TrainingState.FORWARD:
             if not self._reshard_after_forward:
                 return
@@ -652,6 +659,7 @@ class FSDPParamGroup:
         self._post_backward_pending = False
         self._partial_reduce_output_layout.clear()
         self._post_forward_indices.clear()
+        self._partial_backward_active = False
         self._training_state = TrainingState.IDLE
         self._to_sharded()
 
@@ -753,10 +761,10 @@ class FSDPParamGroup:
             )
             self._training_state = TrainingState.POST_BACKWARD
             with record_function(self._with_fqn("FSDP::post_backward_reshard")):
-                if not self.reduce_grads or self._reduction_deferral_depth > 0:
+                if not self.reduce_grads:
                     self._post_backward_pending = True
                     self._restore_unsharded_grad_dtypes(
-                        only_with_grad=self._reduction_deferral_depth > 0
+                        only_with_grad=self._partial_backward_active
                     )
                     if self.reshard_after_backward:
                         self.reshard()
@@ -980,19 +988,19 @@ class FSDPParamGroup:
         # gradient that starts accumulating across backwards needs the cast.
         # Chosen in pre-forward and kept until post-backward so that a
         # compiled backward can use the grad_dtype its forward was traced with.
-        # Inside no_sync(), only update parameters owned by the called module
-        # so sibling modules in a grouped FSDP unit keep their traced grad_dtype.
-        deferred = self._reduction_deferral_depth > 0
+        # Under partial backward, only update parameters owned by the called
+        # module so sibling modules in a grouped FSDP unit keep their traced
+        # grad_dtype.
         params = (
             self._deferring_params_by_module.get(module, ())
-            if deferred
+            if self._partial_backward_active
             else self._fsdp_params_deferring_grad_upcast
         )
         for fsdp_param in params:
             param = getattr(fsdp_param, "_unsharded_param", None)
             if param is None or not param.requires_grad:
                 continue
-            defer = (self.reduce_grads and not deferred) or param.grad is not None
+            defer = self.reduce_grads or param.grad is not None
             param.grad_dtype = None if defer else fsdp_param.unsharded_grad_dtype
 
     def _restore_unsharded_grad_dtypes(self, *, only_with_grad: bool = False) -> None:

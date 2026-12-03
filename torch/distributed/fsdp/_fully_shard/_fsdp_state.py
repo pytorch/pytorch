@@ -69,7 +69,7 @@ class FSDPStateContext(Generic[_StateType]):
         # Optional user-provided event recorded after optimizer for the
         # all-gather streams to wait on in the root pre-forward
         self.post_optim_event: torch.Event | None = None
-        # Active FSDPModule.partial_backward() state scope, if any
+        # Active FSDPModule.set_partial_backward(True) state scope, if any
         self.partial_backward_states: frozenset[_StateType] | None = None
 
 
@@ -565,18 +565,14 @@ class FSDPState(_State):
             )
         if self._state_ctx.partial_backward_states is not None:
             raise RuntimeError(
-                f"{self._state_name} finalize_backward cannot be called inside "
-                "partial_backward"
+                f"{self._state_name} finalize_backward cannot be called while "
+                "partial_backward is enabled"
             )
         param_groups = [
             group
             for fsdp_state in self._state_ctx.all_states
             for group in fsdp_state._fsdp_param_groups
         ]
-        if any(group._reduction_deferral_depth > 0 for group in param_groups):
-            raise RuntimeError(
-                f"{self._state_name} finalize_backward cannot be called inside no_sync"
-            )
         if partial_group := next(
             (
                 group
@@ -728,6 +724,7 @@ class FSDPState(_State):
         self._state_ctx.iter_forward_root = None
         self._state_ctx.post_backward_final_callback_queued = False
         self._state_ctx.manual_backward_finalization_active = None
+        self._state_ctx.partial_backward_states = None
         self._state_ctx.gradient_reduction_pending = False
         self._comm_ctx.active_gradient_reduction = None
 

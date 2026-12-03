@@ -391,123 +391,6 @@ class FSDPModule:
         """
         self._get_fsdp_state()._reshard()
 
-    @contextmanager
-    def no_reshard(self, *, recurse: bool = True) -> Iterator[None]:
-        """
-        Temporarily suppresses policy-driven parameter resharding
-        (``reshard_after_forward``, ``reshard_after_backward``, and resharding
-        on ``finalize_backward``) without mutating those settings.
-
-        Entering and exiting issue no collectives and are safe across
-        exceptions. Call :meth:`unshard` explicitly if parameters are currently
-        sharded; explicit :meth:`reshard` still reshards immediately. Exiting
-        leaves parameters as they are until the next policy-driven reshard or
-        an explicit :meth:`reshard`.
-
-        Args:
-            recurse (bool): Whether to apply to all ``FSDPModule`` submodules
-                or only this module (default: ``True``).
-        """
-        self_module = cast(nn.Module, self)
-        modules = list(self_module.modules()) if recurse else [self_module]
-        groups = list(
-            dict.fromkeys(
-                group
-                for module in modules
-                if isinstance(module, FSDPModule)
-                for group in module._get_fsdp_state()._fsdp_param_groups
-            )
-        )
-        for group in groups:
-            group._reshard_deferral_depth += 1
-        try:
-            yield
-        finally:
-            for group in groups:
-                group._reshard_deferral_depth -= 1
-
-    @contextmanager
-    def no_sync(self, *, recurse: bool = True) -> Iterator[None]:
-        """
-        Temporarily defers gradient reduction (reduce-scatter / all-reduce) on
-        this module without mutating :meth:`set_requires_gradient_sync` or
-        :meth:`set_requires_all_reduce` (preserving HSDP partial-reduce
-        settings).
-
-        Entering and exiting issue no collectives and are safe across
-        exceptions. While active, backwards accumulate unsharded gradients in
-        ``unsharded_grad_dtype`` (such as ``MixedPrecisionPolicy.reduce_dtype``)
-        and mark the parameter group pending for reduction at the next
-        post-backward or :meth:`finalize_backward` once exited.
-
-        Args:
-            recurse (bool): Whether to apply to all ``FSDPModule`` submodules
-                or only this module (default: ``True``).
-        """
-        self_module = cast(nn.Module, self)
-        modules = list(self_module.modules()) if recurse else [self_module]
-        groups = list(
-            dict.fromkeys(
-                group
-                for module in modules
-                if isinstance(module, FSDPModule)
-                for group in module._get_fsdp_state()._fsdp_param_groups
-            )
-        )
-        for group in groups:
-            group._reduction_deferral_depth += 1
-        try:
-            yield
-        finally:
-            for group in groups:
-                group._reduction_deferral_depth -= 1
-
-    @contextmanager
-    def partial_backward(self) -> Iterator[None]:
-        """
-        Scopes any autograd backward executed within this block to this module
-        (and its ``FSDPModule`` submodules), so running backward on a submodule
-        alone (for example, per-chunk backward through an output projection)
-        does not finalize other FSDP modules in the model, clear the outer
-        ``post_forward_order``, wait for gradient reductions, or prefetch
-        modules outside the scope.
-
-        Entering and exiting issue no collectives and are safe across
-        exceptions. Must be entered after the root module's first forward and
-        outside an active backward. If backward reaches an ``FSDPModule``
-        outside the scope (for example, an un-detached input), ``RuntimeError``
-        is raised. Calling :meth:`finalize_backward` inside ``partial_backward``
-        also raises ``RuntimeError``.
-        """
-        state = self._get_fsdp_state()
-        if state._is_root is None:
-            raise RuntimeError(
-                f"{state._state_name} partial_backward needs the root forward "
-                "to run first"
-            )
-        if torch._C._current_graph_task_id() != -1:
-            raise RuntimeError(
-                f"{state._state_name} partial_backward must be entered outside backward"
-            )
-        state_ctx = state._state_ctx
-        self_module = cast(nn.Module, self)
-        scope = frozenset(
-            module._get_fsdp_state()
-            for module in self_module.modules()
-            if isinstance(module, FSDPModule)
-        )
-        prev = state_ctx.partial_backward_states
-        if prev is not None and prev != scope:
-            raise RuntimeError(
-                f"{state._state_name} partial_backward cannot nest on a "
-                "different module"
-            )
-        state_ctx.partial_backward_states = scope
-        try:
-            yield
-        finally:
-            state_ctx.partial_backward_states = prev
-
     def set_keep_unsharded_storage(self, keep: bool, *, recurse: bool = True) -> None:
         """
         Sets whether to keep the unsharded parameter storage after resharding.
@@ -784,6 +667,15 @@ class FSDPModule:
                     fsdp_param_group.reduce_grads = requires_gradient_sync
                     fsdp_param_group.all_reduce_grads = requires_gradient_sync
 
+    def get_requires_gradient_sync(self) -> bool:
+        """
+        Returns whether this module reduces gradients in post-backward
+        (as configured by :meth:`set_requires_gradient_sync`). This method is
+        *not* recursive.
+        """
+        groups = self._get_fsdp_state()._fsdp_param_groups
+        return groups[0].reduce_grads if groups else True
+
     def set_requires_all_reduce(
         self, requires_all_reduce: bool, *, recurse: bool = True
     ) -> None:
@@ -800,8 +692,17 @@ class FSDPModule:
                 for fsdp_param_group in state._fsdp_param_groups:
                     fsdp_param_group.all_reduce_grads = requires_all_reduce
 
+    def get_requires_all_reduce(self) -> bool:
+        """
+        Returns whether this module all-reduces gradients in post-backward
+        (as configured by :meth:`set_requires_all_reduce` or
+        :meth:`set_requires_gradient_sync`). This method is *not* recursive.
+        """
+        groups = self._get_fsdp_state()._fsdp_param_groups
+        return groups[0].all_reduce_grads if groups else True
+
     def set_reshard_after_forward(
-        self, reshard_after_forward: bool, recurse: bool = True
+        self, reshard_after_forward: bool | int, recurse: bool = True
     ) -> None:
         """
         Sets if the module should reshard parameters after forward. This can be
@@ -809,17 +710,18 @@ class FSDPModule:
         example, this can be used to set the FSDP root module's value to
         ``True`` (since it is otherwise specially set to ``False``), or it can
         set an FSDP module's value to ``False`` for running evals and set back
-        to ``True`` for training.
+        to ``True`` (or an ``int`` group size) for training.
 
         Args:
-            reshard_after_forward (bool): Whether to reshard parameters after
-                forward.
+            reshard_after_forward (bool | int): Whether to reshard parameters
+                after forward, or the ``int`` shard group size to reshard to.
             recurse (bool): Whether to set for all FSDP submodules or just the
                 passed-in module.
         """
-        if not isinstance(reshard_after_forward, bool):
+        if not isinstance(reshard_after_forward, (bool, int)):
             raise ValueError(
-                f"reshard_after_forward should be a bool, got {type(reshard_after_forward)}"
+                "reshard_after_forward should be a bool or int, got "
+                f"{type(reshard_after_forward)}"
             )
         self_module = cast(nn.Module, self)
         modules = list(self_module.modules()) if recurse else [self_module]
@@ -830,12 +732,45 @@ class FSDPModule:
                 for fsdp_param_group in state._fsdp_param_groups:
                     if not isinstance(fsdp_param_group.mesh_info, FSDPMeshInfo):
                         raise AssertionError
-                    fsdp_param_group.post_forward_mesh_info = (
-                        _get_post_forward_mesh_info(
+                    if (
+                        not isinstance(reshard_after_forward, bool)
+                        and reshard_after_forward
+                        in fsdp_param_group._post_forward_mesh_info_cache
+                    ):
+                        fsdp_param_group.post_forward_mesh_info = (
+                            fsdp_param_group._post_forward_mesh_info_cache[
+                                reshard_after_forward
+                            ]
+                        )
+                    else:
+                        post_forward_mesh_info = _get_post_forward_mesh_info(
                             reshard_after_forward,
                             fsdp_param_group.mesh_info,
                         )
-                    )
+                        if (
+                            post_forward_mesh_info is not None
+                            and post_forward_mesh_info is not fsdp_param_group.mesh_info
+                        ):
+                            fsdp_param_group._post_forward_mesh_info_cache[
+                                post_forward_mesh_info.shard_mesh_size
+                            ] = post_forward_mesh_info
+                        fsdp_param_group.post_forward_mesh_info = post_forward_mesh_info
+
+    def get_reshard_after_forward(self) -> bool | int:
+        """
+        Returns this module's current ``reshard_after_forward`` setting
+        (``False``, ``True``, or the ``int`` shard group size). This method is
+        *not* recursive.
+        """
+        groups = self._get_fsdp_state()._fsdp_param_groups
+        if not groups:
+            return False
+        group = groups[0]
+        if group.post_forward_mesh_info is None:
+            return False
+        if group.post_forward_mesh_info is group.mesh_info:
+            return True
+        return group.post_forward_mesh_info.shard_mesh_size
 
     def set_reshard_after_backward(
         self, reshard_after_backward: bool, *, recurse: bool = True
@@ -862,6 +797,80 @@ class FSDPModule:
                 state = module._get_fsdp_state()
                 for fsdp_param_group in state._fsdp_param_groups:
                     fsdp_param_group.reshard_after_backward = reshard_after_backward
+
+    def get_reshard_after_backward(self) -> bool:
+        """
+        Returns whether this module reshards parameters after backward (as
+        configured by :meth:`set_reshard_after_backward`). This method is *not*
+        recursive.
+        """
+        groups = self._get_fsdp_state()._fsdp_param_groups
+        return groups[0].reshard_after_backward if groups else True
+
+    def set_partial_backward(self, enabled: bool) -> None:
+        """
+        Scopes subsequent autograd backwards to this module (and its
+        ``FSDPModule`` submodules) until ``set_partial_backward(False)`` is
+        called.
+
+        While enabled, running backward on this submodule alone (for example,
+        per-chunk backward through an output projection) does not finalize
+        other FSDP modules in the model, append to ``post_forward_order``,
+        wait for gradient reductions, or prefetch modules outside the scope.
+        Orthogonal to :meth:`set_manual_backward_finalization` (which defers
+        *when* the full model finalizes; ``set_partial_backward`` scopes
+        *which* submodule participates in the current backward).
+
+        Issues no collectives. ``set_partial_backward(True)`` requires the root
+        module's first forward to have run and must be called outside an active
+        backward. If backward reaches an ``FSDPModule`` outside the scope (for
+        example, an un-detached input), ``RuntimeError`` is raised. Calling
+        :meth:`finalize_backward` while ``partial_backward`` is enabled also
+        raises ``RuntimeError``.
+        """
+        state = self._get_fsdp_state()
+        if not enabled and state._is_root is None:
+            return
+        if state._is_root is None:
+            raise RuntimeError(
+                f"{state._state_name} set_partial_backward(True) needs the root "
+                "forward to run first"
+            )
+        if torch._C._current_graph_task_id() != -1:
+            raise RuntimeError(
+                f"{state._state_name} set_partial_backward must be called "
+                "outside backward"
+            )
+        state_ctx = state._state_ctx
+        self_module = cast(nn.Module, self)
+        scope = frozenset(
+            module._get_fsdp_state()
+            for module in self_module.modules()
+            if isinstance(module, FSDPModule)
+        )
+        prev = state_ctx.partial_backward_states
+        if enabled:
+            if prev is not None and prev != scope:
+                raise RuntimeError(
+                    f"{state._state_name} partial_backward is already enabled "
+                    "on a different module"
+                )
+            state_ctx.partial_backward_states = scope
+            for scoped_state in scope:
+                for group in scoped_state._fsdp_param_groups:
+                    group._partial_backward_active = True
+        else:
+            if prev is None:
+                return
+            if prev != scope:
+                raise RuntimeError(
+                    f"{state._state_name} set_partial_backward(False) must be "
+                    "called on the module that enabled it"
+                )
+            state_ctx.partial_backward_states = None
+            for scoped_state in scope:
+                for group in scoped_state._fsdp_param_groups:
+                    group._partial_backward_active = False
 
     def set_modules_to_forward_prefetch(self, modules: list[FSDPModule]) -> None:
         """
