@@ -1079,8 +1079,15 @@ print(torch.xpu.is_initialized())
         if self.expandable_segments:
             self.skipTest("Skipping OOM test for expandable segments allocator.")
         torch.xpu.memory.empty_cache()
+        torch.xpu.reset_accumulated_memory_stats()
         with self.assertRaises(torch.OutOfMemoryError):
             torch.empty(1024 * 1024 * 1024 * 1024, device="xpu")
+        self.assertEqual(torch.xpu.memory_stats()["num_ooms"], 1)
+        self.assertEqual(torch.accelerator.memory_stats()["num_ooms"], 1)
+        torch.xpu.reset_peak_memory_stats()
+        self.assertEqual(torch.xpu.memory_stats()["num_ooms"], 1)
+        torch.xpu.reset_accumulated_memory_stats()
+        self.assertEqual(torch.xpu.memory_stats()["num_ooms"], 0)
 
     @serialTest()
     def test_1mb_allocation_uses_small_block(self):
@@ -1128,8 +1135,13 @@ print(torch.xpu.is_initialized())
         self.assertEqual(fraction, torch.xpu.get_per_process_memory_fraction())
 
         application_memory = int(total_memory * 0.51)
+        torch.xpu.reset_accumulated_memory_stats()
         with self.assertRaises(torch.OutOfMemoryError):
             _ = torch.empty(application_memory, dtype=torch.int8, device="xpu")
+        self.assertEqual(torch.xpu.memory_stats()["num_ooms"], 1)
+        self.assertEqual(torch.accelerator.memory_stats()["num_ooms"], 1)
+        torch.xpu.reset_accumulated_memory_stats()
+        self.assertEqual(torch.xpu.memory_stats()["num_ooms"], 0)
 
         torch.xpu.set_per_process_memory_fraction(orig_fraction)
 
@@ -1999,6 +2011,31 @@ if __name__ == "__main__":
 
         torch.xpu.synchronize()
         self.assertTrue(s_cpu.is_pinned())
+
+    @unittest.skipIf(not Xe2_Or_Later, "XPU register/unregister not available")
+    def test_pin_memory(self):
+        import mmap
+
+        import torch.xpu._pin_memory_utils as pin_memory_utils
+
+        # mmap-backed buffers are guaranteed to be page-aligned, which
+        # pin_memory()/register_host_memory() require.
+        page_size = mmap.PAGESIZE
+        buf = mmap.mmap(-1, page_size)
+        a = torch.frombuffer(buf, dtype=torch.uint8, count=page_size)
+        if int(torch.version.xpu) < 20260200:
+            with self.assertRaisesRegex(
+                NotImplementedError,
+                "register_host_memory is not supported for the current SYCL compiler version",
+            ):
+                pin_memory_utils.pin_memory(a.data_ptr(), a.nbytes)
+            return
+
+        self.assertFalse(a.is_pinned())
+        pin_memory_utils.pin_memory(a.data_ptr(), a.nbytes)
+        self.assertTrue(a.is_pinned())
+        pin_memory_utils.unpin_memory(a.data_ptr())
+        self.assertFalse(a.is_pinned())
 
     def test_graph_is_current_stream_capturing(self):
         self.assertFalse(torch.xpu.is_current_stream_capturing())
