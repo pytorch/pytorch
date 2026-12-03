@@ -20,7 +20,9 @@ from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
 from torch.distributed.tensor._op_schema import OpSchema, OpStrategy, RuntimeSchemaInfo
 from torch.distributed.tensor._utils import try_find_mesh_from_args
 from torch.distributed.tensor.placement_types import (
+    _MaskPartial,
     _StridedShard,
+    Partial,
     Placement,
     Replicate,
     Shard,
@@ -314,22 +316,32 @@ class DecompShardingStrategy:
         tensor_specs = _extract_input_specs(op_schema)
         flat_specs, _ = tree_flatten(list(tensor_specs))
 
-        # Step 1: Collect unique placements across all DTensorSpec inputs
-        all_placements: set[Placement] = {Replicate()}
+        # Step 1: Collect unique placements across all DTensorSpec inputs.
+        # The candidate order breaks cost ties in _select_min_cost_strategy, so it
+        # must be the same on every rank. A set iterates in hash order and most
+        # placements hash integers, but Partial.__hash__ uses the reduce_op string
+        # (per-process seed) and _MaskPartial.__hash__ the mask buffer's id: keep
+        # placements with either hash out of the set and let each input try them
+        # last, in first-seen order.
+        placements: list[Placement] = []
         tree_map_only(
             DTensorSpec,
-            lambda spec: all_placements.update(spec.placements),
+            lambda spec: placements.extend(spec.placements),
             flat_specs,
         )
+        varying = (Partial.__hash__, _MaskPartial.__hash__)
+        partials = dict.fromkeys(p for p in placements if type(p).__hash__ in varying)
+        stable_placements: set[Placement] = {Replicate()}
+        stable_placements.update(p for p in placements if p not in partials)
 
-        # Step 2: For each input, use the placement set, but expand Shard/StridedShard to all tensor dims
+        # Step 2: For each input, use the set, but expand Shard/StridedShard to all tensor dims, then add the Partials
         candidates: list[list[Placement | None]] = []
         for spec in flat_specs:
             if not isinstance(spec, DTensorSpec):
                 candidates.append([None])
             else:
-                options = set(all_placements)
-                for p in all_placements:
+                options = set(stable_placements)
+                for p in stable_placements:
                     if isinstance(p, _StridedShard):
                         options |= {
                             _StridedShard(i, split_factor=p.split_factor)
@@ -337,7 +349,7 @@ class DecompShardingStrategy:
                         }
                     elif isinstance(p, Shard):
                         options |= {Shard(i) for i in range(spec.ndim)}
-                candidates.append(list(options))
+                candidates.append([*options, *partials])
 
         # pyrefly: ignore [bad-argument-type, no-matching-overload]
         return list(itertools.product(*candidates))
