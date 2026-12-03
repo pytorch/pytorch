@@ -307,7 +307,7 @@ void ProcessGroupNCCL::init(at::Device device) {
     }
   }
 
-  initNcclResources(options_c10d_->config.blocking);
+  initNcclResources(options_c10d_->config.blocking, options_c10d_->timeout);
 
   init_state_ = InitializationState::INITIALIZED;
   TracingGuard tracingGuard(name_, comm_size_, "init", rank_, sequence_number_);
@@ -329,7 +329,9 @@ ncclConfig_t ProcessGroupNCCL::commConfig() {
   return config;
 }
 
-void ProcessGroupNCCL::initNcclResources(int blocking) {
+void ProcessGroupNCCL::initNcclResources(
+    int blocking,
+    std::chrono::milliseconds timeout) {
   c10::cuda::CUDAGuard gpuGuard(device_);
   comm_nonblocking_ = getCvarInt({"NCCL_COMM_BLOCKING"}, blocking) == 0;
   registration_abort_requested_ = false;
@@ -363,10 +365,10 @@ void ProcessGroupNCCL::initNcclResources(int blocking) {
   // the communicator. Attaching raises if a MemPool segment cannot get its
   // symmetric window.
   try {
-    attachMemoryHook();
+    attachMemoryHook(timeout);
   } catch (...) {
     abortCommAndDetachMemory(
-        options_c10d_->timeout,
+        timeout,
         "NCCL Abort failed after attaching MemPools failed",
         /*ignoreErrors=*/true);
     throw;
@@ -386,7 +388,7 @@ void ProcessGroupNCCL::initFromComm(
   device_ = device;
   nccl_api_ = std::move(nccl_api);
   nccl_comm_ = comm;
-  initNcclResources(blocking);
+  initNcclResources(blocking, options_c10d_->timeout);
   init_state_ = InitializationState::INITIALIZED;
   TracingGuard tracingGuard(name_, comm_size_, "init", rank_, sequence_number_);
   TC_LOG(INFO, this) << "ProcessGroupNCCL initialized from split for rank: "

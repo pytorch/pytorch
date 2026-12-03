@@ -295,6 +295,11 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   void attachWindowAllocator(
       const std::shared_ptr<::c10d::WindowAllocator>& allocator) override;
   void registerSegment(void* ptr, size_t size, bool symmetric) override;
+  void registerSegment(
+      void* ptr,
+      size_t size,
+      bool symmetric,
+      std::chrono::milliseconds timeout);
   void deregisterSegment(void* ptr) override;
   at::Tensor allocateTensor(long size, at::TensorOptions options) override;
   bool supportsTensorAlloc(c10::DeviceIndex deviceIdx) override;
@@ -526,7 +531,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // options_c10d_->config with commName resolved for a new communicator.
   ncclConfig_t commConfig();
   void finalize();
-  void initNcclResources(int blocking);
+  void initNcclResources(int blocking, std::chrono::milliseconds timeout);
   // Adopt a child communicator and bring this backend to the INITIALIZED state,
   // sharing the parent's NcclApi.
   void initFromComm(
@@ -669,7 +674,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
 
   // Registers the segments with the communicator, and gives the attached
   // WindowAllocators' segments windows (collective).
-  void attachMemoryHook();
+  void attachMemoryHook(std::chrono::milliseconds timeout);
   // Drops every registration and window. Without a communicator (after an
   // abort), it makes no NCCL calls.
   void detachMemoryHook();
@@ -681,7 +686,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // Caller holds memory_registration_mutex_, including during async
   // registration.
   void abortCommLocked(std::chrono::milliseconds timeout);
-  bool hasLiveSymmetricSegments();
+  std::vector<size_t> liveSymmetricSegmentSizes();
 
   // Publish/retire nccl_comm_ to the symmetric-memory registry via the NCCL
   // comm-registration hook (NCCLCommRegistrationHook.hpp), so this class does
@@ -762,7 +767,9 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   RegistrationMap::iterator findContainingRegistrationLocked(const void* ptr);
   // ensureSegmentWindow for a known registration; caller must hold
   // memory_registration_mutex_.
-  ncclResult_t ensureSymmetricWindow(RegistrationMap::iterator it);
+  ncclResult_t ensureSymmetricWindow(
+      RegistrationMap::iterator it,
+      std::chrono::milliseconds timeout);
   // Guards memoryRegistrationHandles_ and registeredMemPools_:
   // register/deregister_address run on allocator threads while window ops look
   // segments up on the main thread.

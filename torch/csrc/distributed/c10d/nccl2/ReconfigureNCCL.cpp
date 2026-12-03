@@ -26,6 +26,7 @@
 
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/util/ScopeExit.h>
+#include <c10/util/StringUtil.h>
 #include <c10/util/env.h>
 #include <c10/util/irange.h>
 #include <torch/csrc/distributed/c10d/PrefixStore.hpp>
@@ -357,17 +358,11 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
   TORCH_CHECK(
       init_state_ != InitializationState::FINALIZED,
       "ProcessGroupNCCL has been finalized");
-  // Before any teardown or rendezvous, so the old communicator stays usable.
-  // Window registration is collective and a joining rank has no segments, so
-  // the windows cannot be re-created on the new communicator.
-  TORCH_CHECK(
-      !hasLiveSymmetricSegments(),
-      "Cannot reconfigure process group ",
-      name_,
-      " while a symmetric MemPool from dist._new_mem_pool has live segments; "
-      "free the pool's tensors and the pool first");
   {
-    std::lock_guard lock(memory_registration_mutex_);
+    std::unique_lock lock(memory_registration_mutex_, std::try_to_lock);
+    TORCH_CHECK(
+        lock.owns_lock(),
+        "Cannot reconfigure while NCCL memory registration or cleanup is in progress");
     TORCH_CHECK(
         !registration_abort_failed_,
         "Cannot reuse a process group after NCCL registration abort failed");
@@ -437,6 +432,53 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
         opts.uuid,
         " was already used; each reconfigure() requires a unique uuid");
   }
+
+  // initNcclResources gives the live segments of symmetric pools windows on
+  // the new communicator, which is collective. That works only if every rank
+  // is a member of the current communicator (a joining rank has no segments)
+  // and every rank holds the same segments. Each rank publishes its segment
+  // sizes before it checks them, so that every rank raises before any
+  // teardown, while the old communicator still works.
+  const bool allMembers =
+      reconfigure_uuid_ >= 0 &&
+      std::ranges::all_of(handles, [this](const auto& handle) {
+        return parseNCCLReconfigureHandle(handle).uuid == reconfigure_uuid_;
+      });
+  auto checkMembers = [&](bool liveSegments) {
+    TORCH_CHECK(
+        !liveSegments || allMembers,
+        "Cannot add ranks to process group ",
+        name_,
+        " while a symmetric MemPool from dist._new_mem_pool has live "
+        "segments; free the pool's tensors and the pool first");
+  };
+  const auto segmentSizes = liveSymmetricSegmentSizes();
+  const auto segments =
+      c10::str(segmentSizes.size(), ":", c10::Join(",", segmentSizes));
+  std::vector<std::string> segmentKeys;
+  segmentKeys.reserve(handles.size());
+  for (const auto& handle : handles) {
+    segmentKeys.push_back(c10::str("symmetric_segments/", handle));
+  }
+  prefixedStore->set(c10::str("symmetric_segments/", localHandle), segments);
+  // Raises without waiting for a joining rank, which may never publish.
+  checkMembers(!segmentSizes.empty());
+  prefixedStore->wait(segmentKeys, timeout);
+  const bool sameSegments = std::ranges::all_of(
+      prefixedStore->multiGet(segmentKeys), [&](const auto& value) {
+        return std::string(value.begin(), value.end()) == segments;
+      });
+  // Different segments mean that some rank has live segments.
+  checkMembers(!sameSegments);
+  TORCH_CHECK(
+      sameSegments,
+      "Cannot reconfigure process group ",
+      name_,
+      ": the ranks hold different live segments of symmetric MemPools from "
+      "dist._new_mem_pool (this rank: ",
+      segmentSizes.size(),
+      " segments). Every rank must allocate the same sizes from them in the "
+      "same order and free them at the same points.");
 
   // Including the current rank-0 handle prevents nonzero ranks from consuming
   // a stale ID when rank 0 rejects a reused uuid; they instead time out here.
@@ -575,7 +617,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
   // The old comm is aborted, so its kernels no longer use the queued inputs.
   finalizeOnError.release();
   workq_.finalize();
-  initNcclResources(config.blocking);
+  initNcclResources(config.blocking, timeout);
   init_state_ = InitializationState::INITIALIZED;
   TORCH_CHECK(
       rank_ == newRank && comm_size_ == newSize,

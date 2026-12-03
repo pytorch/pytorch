@@ -3002,26 +3002,154 @@ class ProcessGroupNCCL2MemPoolTest(MultiProcContinuousTest):
         finally:
             dist.destroy_process_group(group)
 
-    @requires_nccl()
-    @skip_if_lt_x_gpu(2)
-    def test_reconfigure_with_symmetric_mem_pool_raises(self) -> None:
-        backend = self._backend()
-        if not backend.supports_reconfigure:
-            self.skipTest(f"{self.backend_str(None)} does not support reconfigure")
-        self._skip_unless_symmetric()
+
+def _requires_nccl2_reconfigure(fn):
+    for decorator in (
+        skip_if_lt_x_gpu(2),
+        unittest.skipIf(
+            TEST_WITH_ROCM
+            and dist.is_nccl_available()
+            and torch.cuda.nccl.version() < (2, 30, 7),
+            "nccl2 reconfigure requires RCCL 2.30.7 or later",
+        ),
+        requires_nccl_version((2, 28), "Need NCCL 2.28+ for reconfigure"),
+        requires_nccl(),
+    ):
+        fn = decorator(fn)
+    return fn
+
+
+class ProcessGroupNCCL2ReconfigureMemPoolTest(MultiProcessTestCase):
+    """Reconfigure with a symmetric pool from dist._new_mem_pool."""
+
+    @property
+    def world_size(self) -> int:
+        return 2
+
+    @property
+    def device(self) -> torch.device:
+        return torch.device("cuda", self.rank)
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._spawn_processes()
+
+    def tearDown(self) -> None:
+        super().tearDown()
+        try:
+            os.remove(self.file_name)
+        except OSError:
+            pass
+
+    def _init(self) -> None:
+        torch.cuda.set_device(self.device)
+        self.store = dist.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            "nccl2",
+            world_size=self.world_size,
+            rank=self.rank,
+            store=self.store,
+            timeout=timedelta(seconds=60),
+            enable_reconfigure=True,
+            device_id=self.device,
+        )
+        self.backend = dist.get_backend_impl(device=self.device)
+        # In the reconfigure regime, reconfigure() creates the communicator.
+        self._reconfigure(1, self._handles(1))
+
+    def _handles(self, uuid: int) -> list[str]:
+        key = f"handles_{uuid}"
+        self.store.set(f"{key}/{self.rank}", dist._get_reconfigure_handle())
+        return [
+            self.store.get(f"{key}/{rank}").decode() for rank in range(self.world_size)
+        ]
+
+    def _reconfigure(self, uuid: int, handles: list[str]) -> None:
+        dist._reconfigure(uuid, handles, timeout=timedelta(seconds=60)).wait()
+
+    def _symmetric_tensor(self) -> tuple[torch.cuda.MemPool, torch.Tensor]:
         pool = dist._new_mem_pool([dist.group.WORLD], symmetric=True)
-        tensor = self._pool_tensor(pool)
-        with self.assertRaisesRegex(RuntimeError, "free the pool's tensors"):
-            backend.reconfigure(ReconfigureOptions())
-        # It raised before any teardown, so the communicator still works.
+        try:
+            with torch.cuda.use_mem_pool(pool):
+                tensor = torch.empty(1024 * 1024, device=self.device)
+        except RuntimeError as e:
+            if "does not support symmetric" not in str(e):
+                raise
+            self.skipTest(f"symmetric memory unsupported: {e}")
+        return pool, tensor
+
+    def _check_all_reduce(self, tensor: torch.Tensor) -> None:
+        tensor.fill_(1.0)
+        dist.all_reduce(tensor)
+        torch.cuda.synchronize()
+        self.assertEqual(tensor, torch.full_like(tensor, dist.get_world_size()))
+
+    @_requires_nccl2_reconfigure
+    def test_identity_reconfigure_replays_windows(self) -> None:
+        self._init()
+        pool, tensor = self._symmetric_tensor()
+        ptr = tensor.data_ptr()
+        self.assertTrue(self.backend._segment_has_window(ptr))
+        self._reconfigure(2, self._handles(2))
+        self.assertTrue(self.backend._segment_has_window(ptr))
         self._check_all_reduce(tensor)
-        self.assertTrue(backend._segment_has_window(tensor.data_ptr()))
         del tensor, pool
+        dist.destroy_process_group()
+
+    @_requires_nccl2_reconfigure
+    def test_shrink_replays_windows(self) -> None:
+        self._init()
+        pool, tensor = self._symmetric_tensor()
+        ptr = tensor.data_ptr()
+        handles = self._handles(2)
+        if self.rank == 0:
+            self._reconfigure(2, handles[:1])
+            self.assertTrue(self.backend._segment_has_window(ptr))
+            self._check_all_reduce(tensor)
+            del tensor, pool
+            dist.destroy_process_group()
+        else:
+            # Rank 0 aborted its side of the old communicator, so a graceful
+            # destroy here would wait for it.
+            self.backend.abort()
+            del tensor, pool
+            dist.destroy_process_group()
+
+    @_requires_nccl2_reconfigure
+    def test_reconfigure_with_different_segments_raises(self) -> None:
+        self._init()
+        pool, tensor = self._symmetric_tensor()
+        if self.rank == 1:
+            # Freeing is local to the rank, so only rank 0 keeps the segment.
+            del tensor, pool
+        with self.assertRaisesRegex(RuntimeError, "different live segments"):
+            self._reconfigure(2, self._handles(2))
+        dist.destroy_process_group()
+
+    @_requires_nccl2_reconfigure
+    def test_joining_rank_with_symmetric_pool_raises(self) -> None:
+        self._init()
+        pool, tensor = self._symmetric_tensor()
+        # The handle of a rank that is not a member of this communicator.
+        opts = dist.ProcessGroupNCCL2.Options()
+        opts.enable_reconfigure = True
+        joining = dist.ProcessGroupNCCL2(
+            dist.PrefixStore(f"joining_{self.rank}", self.store),
+            self.world_size,
+            self.world_size + 1,
+            opts,
+        )
+        handles = self._handles(2) + [joining.get_reconfigure_handle()]
+        with self.assertRaisesRegex(RuntimeError, "Cannot add ranks"):
+            self._reconfigure(2, handles)
+        # It raised before any teardown, so the communicator still works.
+        self.assertTrue(self.backend._segment_has_window(tensor.data_ptr()))
+        self._check_all_reduce(tensor)
+        del tensor, pool
+        dist.destroy_process_group()
 
 
 class ProcessGroupNCCLLazyMemPoolTest(ProcessGroupNCCL2MemPoolTest):
-    test_reconfigure_with_symmetric_mem_pool_raises = None
-
     @classmethod
     def backend_str(cls, device) -> str:
         return "nccl-lazy"
