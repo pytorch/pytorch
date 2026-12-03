@@ -1248,26 +1248,42 @@ class VariableBuilder:
         value: object,
     ) -> VariableTracker | None:
         result = lookup_tracked_variable(self.tx, value)
+        if result is None and self.tx is not None:
+            lazy_entry = self.tx.output.side_effects.lazy_id_to_variable.pop(
+                id(value), None
+            )
+            if lazy_entry is not None:
+                _, lazy_vt = lazy_entry
+                if lazy_vt.source != self.source:
+                    result = lazy_vt.realize()
         if result is None:
             return None
 
-        if self.source != result.source:
-            dup_guard = make_dupe_guard(self.source, result.source)
-            if dup_guard is not None:
+        if self.source != result.source and result.source is not None:
+            self_const = is_constant_source(self.source)
+            res_const = is_constant_source(result.source)
+            if self_const or res_const:
+                if (
+                    not isinstance(result, SymNodeVariable)
+                    and self.tx.output.package is None
+                ):
+                    for src, is_const in (
+                        (self.source, self_const),
+                        (result.source, res_const),
+                    ):
+                        if not is_const:
+                            try:
+                                install_guard(src.make_guard(GuardBuilder.ID_MATCH))
+                            except NotImplementedError:
+                                pass
+            elif (dup_guard := make_dupe_guard(self.source, result.source)) is not None:
                 self.install_guards(dup_guard)
             elif (
                 is_from_attr_proxy_source(self.source)
                 or isinstance(self.source, MappingProxyMappingSource)
-                or (
-                    result.source is not None
-                    and (
-                        is_from_attr_proxy_source(result.source)
-                        or isinstance(result.source, MappingProxyMappingSource)
-                    )
-                )
+                or is_from_attr_proxy_source(result.source)
+                or isinstance(result.source, MappingProxyMappingSource)
             ):
-                if result.source is None:
-                    raise AssertionError("Tracked alias must have a source")
                 # make_dupe_guard cannot relate local and global sources. Reusing
                 # the tracker still requires both sources to resolve to the same
                 # object (a base module, or the mapping behind a mappingproxy), so
@@ -1275,6 +1291,15 @@ class VariableBuilder:
                 install_guard(
                     self.source.make_guard(GuardBuilder.ID_MATCH),
                     result.source.make_guard(GuardBuilder.ID_MATCH),
+                )
+            elif not isinstance(result, SymNodeVariable):
+                # Cross-scope aliases skipped by make_dupe_guard: relate two
+                # guardable sources via DUPLICATE_INPUT (portable under
+                # save_guards/package).
+                self.install_guards(
+                    functools.partial(
+                        GuardBuilder.DUPLICATE_INPUT, source_b=result.source
+                    )
                 )
 
         if (
@@ -1303,6 +1328,7 @@ class VariableBuilder:
             NumpyNdarrayVariable,
             CustomClassObjectVariable,
             UserFunctionVariable,
+            FunctoolsPartialVariable,
             SkipFunctionVariable,
             PolyfilledFunctionVariable,
         }
@@ -1574,7 +1600,14 @@ class VariableBuilder:
         elif istype(value, (dict, collections.defaultdict, collections.OrderedDict)):
             self.install_guards(GuardBuilder.TYPE_MATCH)
             snapshot, reordered = _dict_items_and_order(value, self.get_source())
-            all_const = all(ConstantVariable.is_literal(k) for _, k, _ in snapshot)
+            all_const = all(
+                ConstantVariable.is_literal(k)
+                and not (type(k) is float and math.isnan(k))
+                and not (
+                    type(k) is complex and (math.isnan(k.real) or math.isnan(k.imag))
+                )
+                for _, k, _ in snapshot
+            )
 
             # For all_const, we don't have to guard on anything yet. We guard on
             # keys lazily by adding a dict_getitem entry for each accessed key.
@@ -1782,7 +1815,12 @@ class VariableBuilder:
             # Preserve cache_hash for SAC context_fn caching
             original_cache_hash = getattr(value, "cache_hash", None)
             return FunctoolsPartialVariable(
-                func_obj, args, keywords, original_cache_hash=original_cache_hash
+                func_obj,
+                args,
+                keywords,
+                original_cache_hash=original_cache_hash,
+                original_partial=value,
+                source=self.source,
             )
         elif is_typing(value):
             # typing.List, typing.Mapping, etc.

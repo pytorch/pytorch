@@ -80,6 +80,50 @@ if TYPE_CHECKING:
     from ..symbolic_convert import InstructionTranslatorBase
 
 
+def _guard_same_identity_sources(src_a: Source, src_b: Source) -> None:
+    from torch._guards import TracingContext
+
+    if src_a == src_b or TracingContext.try_get() is None:
+        return
+
+    from ..source import is_from_attr_proxy_source, MappingProxyMappingSource
+    from ..symbolic_convert import tls
+    from .builder import make_dupe_guard
+
+    try:
+        a_const = is_constant_source(src_a)
+        b_const = is_constant_source(src_b)
+        if a_const or b_const:
+            tx = getattr(tls, "current_tx", None)
+            if tx is None or tx.output.package is None:
+                for src, is_const in ((src_a, a_const), (src_b, b_const)):
+                    if not is_const:
+                        install_guard(src.make_guard(GuardBuilder.ID_MATCH))
+            return
+        dup_guard = make_dupe_guard(src_a, src_b)
+        if dup_guard is not None:
+            install_guard(src_a.make_guard(dup_guard))
+            return
+        if (
+            is_from_attr_proxy_source(src_a)
+            or isinstance(src_a, MappingProxyMappingSource)
+            or is_from_attr_proxy_source(src_b)
+            or isinstance(src_b, MappingProxyMappingSource)
+        ):
+            install_guard(
+                src_a.make_guard(GuardBuilder.ID_MATCH),
+                src_b.make_guard(GuardBuilder.ID_MATCH),
+            )
+            return
+        install_guard(
+            src_a.make_guard(
+                functools.partial(GuardBuilder.DUPLICATE_INPUT, source_b=src_b)
+            )
+        )
+    except NotImplementedError:
+        pass
+
+
 def vt_identity_compare(
     left: VariableTracker,
     right: VariableTracker,
@@ -92,17 +136,31 @@ def vt_identity_compare(
     if left is right:
         return ConstantVariable.create(True)
 
-    left_val = left.get_real_python_backed_value()
-    right_val = right.get_real_python_backed_value()
+    from .functions import FunctoolsPartialVariable
+
+    def _identity_value(vt: VariableTracker) -> object:
+        if isinstance(vt, FunctoolsPartialVariable) and vt.original_partial is not None:
+            return vt.original_partial
+        return vt.get_real_python_backed_value()
+
+    left_val = _identity_value(left)
+    right_val = _identity_value(right)
     left_known = left_val is not NO_SUCH_SUBOBJ
     right_known = right_val is not NO_SUCH_SUBOBJ
 
     if left_known and right_known:
-        return (
-            ConstantVariable.create(True)
-            if left_val is right_val
-            else ConstantVariable.create(False)
-        )
+        if left_val is right_val:
+            if (
+                left.source is not None
+                and right.source is not None
+                and (
+                    not ConstantVariable.is_base_literal(left_val)
+                    or (type(left_val) in (float, complex) and left_val != left_val)
+                )
+            ):
+                _guard_same_identity_sources(left.source, right.source)
+            return ConstantVariable.create(True)
+        return ConstantVariable.create(False)
 
     # One side has a concrete backing object, the other doesn't — they can't
     # be the same object.
@@ -851,7 +909,10 @@ def pynumber_float(
     # Mirrors PyFloat_CheckExact fast path at the top of PyNumber_Float
     # (abstract.c:1641-1643).
     if obj.is_python_constant() and isinstance(obj.as_python_constant(), float):
-        return ConstantVariable.create(float(obj.as_python_constant()))
+        val = obj.as_python_constant()
+        if type(val) is float:
+            return ConstantVariable.create(val, source=obj.source)
+        return ConstantVariable.create(float(val))
 
     if obj.tp_as_number.nb_float is not None:
         res = obj.nb_float_impl(tx)

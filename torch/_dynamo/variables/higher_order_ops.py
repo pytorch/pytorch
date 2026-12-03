@@ -1602,13 +1602,14 @@ def trace_hop_function(
         output = f.call_function(tx, args, sub_kwargs)
 
     if restore_side_effects:
-        new_side_effects = tx.output.side_effects.clone()
         if prev_side_effects is None:
             raise AssertionError(
                 "prev_side_effects must not be None when restoring side effects"
             )
+        live_side_effects = tx.output.side_effects
+        prev_side_effects.track_new_objects_reachable_from(live_side_effects, output)
         prev_side_effects.track_runahead_tensor_and_symvar_side_effects(
-            new_side_effects
+            live_side_effects
         )
         tx.output.side_effects = prev_side_effects
     return output
@@ -2034,6 +2035,12 @@ def speculate_subgraph_with_auto_output_flattening(
                 side_effect_stack=subtracer.side_effect_stack,
                 traced_sources=subtracer.traced_sources,
             )
+            if not allow_side_effects:
+                from torch._dynamo.current_scope_id import current_scope_id
+
+                tx.output.side_effects.promote_escaping_new_objects(
+                    output, max(1, current_scope_id() - 1)
+                )
 
             return (
                 output,
@@ -2172,6 +2179,18 @@ def speculate_subgraph(
                     )
                     output = _make_inlined(tx, filter_out_const_values)(
                         output, masks_to_filter_const_values
+                    )
+
+            if restore_side_effects and not always_restore:
+                from torch._dynamo.current_scope_id import current_scope_id
+
+                parent_scope = max(1, current_scope_id() - 1)
+                tx.output.side_effects.promote_escaping_new_objects(
+                    output, parent_scope
+                )
+                if treespec is not None:
+                    tx.output.side_effects.promote_escaping_new_objects(
+                        treespec, parent_scope
                     )
 
             # TODO - clean up num_intermediate_nodes_as_outputs - we do not need

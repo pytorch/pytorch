@@ -296,6 +296,7 @@ class SideEffects:
         self.keepalive = keepalive or []
         self.save_for_backward = save_for_backward or []
         self.tensor_hooks = tensor_hooks or {}
+        self.lazy_id_to_variable: dict[int, tuple[object, VariableTracker]] = {}
         # Track Compiled Autograd final callbacks that must be called at the end of Compiled Autograd backward graph.
         # Only applicable if this graph is created from Dynamo tracing in Compiled Autograd.
         self.ca_final_callbacks_var: ListVariable | None = None
@@ -467,6 +468,7 @@ class SideEffects:
             save_for_backward=self.save_for_backward,
             tensor_hooks=self.tensor_hooks,
         )
+        result.lazy_id_to_variable = dict(self.lazy_id_to_variable)
         return result
 
     def __contains__(self, item: object) -> bool:
@@ -1052,14 +1054,142 @@ class SideEffects:
     ) -> None:
         # In higher order ops we want to keep track of tensors seen in the
         # speculate_subgraph so that we don't lift them again as a new input in
-        # other speculate_subgraph or in the root tracer.
+        # other speculate_subgraph or in the root tracer. Also retain unmodified
+        # existing sourced trackers so aliases remain aligned with
+        # tx.output.variable_tracker_cache after side_effects restoration.
         for other_item in other.keepalive:
             other_id = id(other_item)
+            if other_id in self.id_to_variable:
+                continue
             other_variable = other.id_to_variable[other_id]
-            if other_id not in self.id_to_variable and isinstance(
+            if isinstance(
                 other_variable, (variables.TensorVariable, variables.SymNodeVariable)
             ):
                 self.track_object_existing(other_item, other_variable)
+            elif (
+                other_variable.source is not None
+                and not isinstance(
+                    other_variable.mutation_type,
+                    (AttributeMutationNew, ValueMutationNew),
+                )
+                and not (
+                    isinstance(other_variable.mutation_type, ValueMutationExisting)
+                    and other_variable.mutation_type.is_modified
+                )
+            ):
+                self.id_to_variable[other_id] = other_variable
+                self.keepalive.append(other_item)
+        for raw_id, entry in other.lazy_id_to_variable.items():
+            if (
+                raw_id not in self.id_to_variable
+                and raw_id not in self.lazy_id_to_variable
+            ):
+                self.lazy_id_to_variable[raw_id] = entry
+
+    def promote_escaping_new_objects(
+        self, root: VariableTracker, target_scope: int
+    ) -> None:
+        visited: set[VariableTracker] = set()
+
+        def visit(var: VariableTracker) -> None:
+            if not var.is_realized():
+                return
+            var = var.unwrap()
+            if var in visited:
+                return
+            visited.add(var)
+            if (
+                isinstance(var.mutation_type, (AttributeMutationNew, ValueMutationNew))
+                and var.mutation_type.scope > target_scope
+            ):
+                var.mutation_type.scope = target_scope
+            if (
+                isinstance(var, variables.DunderDictVariable)
+                and var.items.item not in visited
+            ):
+                VariableTracker.visit(
+                    visit,
+                    var.items.item,
+                    side_effects=self,
+                )
+
+        VariableTracker.visit(visit, root, side_effects=self)
+
+    def track_new_objects_reachable_from(
+        self, other: "SideEffects", root: VariableTracker
+    ) -> None:
+        # A higher order op body can return objects it created, e.g. a
+        # dataclass. Keep their attribute stores from `other` so the caller can
+        # still read them (e.g. to flatten the output) after `other` is dropped.
+        new_vars: list[VariableTracker] = []
+        existing_vars: set[VariableTracker] = set()
+        seen_owners: set[VariableTracker] = set()
+        visited_realized: set[VariableTracker] = set()
+        lazy_existing: list[tuple[object, VariableTracker]] = []
+
+        def visit(var: VariableTracker) -> None:
+            if not var.is_realized():
+                if (
+                    isinstance(var, variables.LazyVariableTracker)
+                    and not isinstance(
+                        var,
+                        (
+                            variables.LazyConstantVariable,
+                            variables.lazy.ComputedLazyConstantVariable,
+                        ),
+                    )
+                    and var.source is not None
+                ):
+                    lazy_existing.append((var.peek_value(), var))
+                return
+            var = var.unwrap()
+            if var in visited_realized:
+                return
+            visited_realized.add(var)
+            if isinstance(var.mutation_type, AttributeMutationNew):
+                new_vars.append(var)
+            elif var.source is not None and not isinstance(
+                var.mutation_type, ValueMutationNew
+            ):
+                existing_vars.add(var)
+            if (
+                isinstance(var, variables.DunderDictVariable)
+                and var.items.item not in seen_owners
+            ):
+                seen_owners.add(var.items.item)
+                VariableTracker.visit(
+                    visit,
+                    var.items.item,
+                    side_effects=other,
+                )
+
+        VariableTracker.visit(visit, root, side_effects=other)
+        for raw_item, lazy_vt in lazy_existing:
+            raw_id = id(raw_item)
+            if raw_id in self.id_to_variable:
+                continue
+            other_var = other.id_to_variable.get(raw_id)
+            if other_var is not None and other_var.source is not None:
+                self.id_to_variable[raw_id] = other_var
+                self.keepalive.append(raw_item)
+            elif raw_id not in self.lazy_id_to_variable:
+                self.lazy_id_to_variable[raw_id] = (raw_item, lazy_vt)
+        if not new_vars and not existing_vars:
+            return
+        live = {var for var in new_vars if var not in self.store_attr_mutations}
+        for item in other.keepalive:
+            item_id = id(item)
+            if item_id in self.id_to_variable:
+                continue
+            other_var = other.id_to_variable.get(item_id)
+            if other_var in live or other_var in existing_vars:
+                self.id_to_variable[item_id] = other_var
+                self.keepalive.append(item)
+        for var in live:
+            if var in other.store_attr_mutations:
+                self.store_attr_mutations[var] = dict(other.store_attr_mutations[var])
+            if var in other.attr_mutation_kinds:
+                self.attr_mutation_kinds[var] = dict(other.attr_mutation_kinds[var])
 
     def prune_dead_object_new(self, tx: "InstructionTranslatorBase") -> None:
         # Avoid VT cycles from e.g., recursive function.
@@ -1067,6 +1197,9 @@ class SideEffects:
         live_new_objects: set[VariableTracker] = set()
 
         def visit(var: VariableTracker) -> None:
+            if not var.is_realized():
+                return
+            var = var.unwrap()
             if var in visited:
                 return
             visited.add(var)
@@ -1080,6 +1213,11 @@ class SideEffects:
                 VariableTracker.visit(
                     visit,  # noqa: F821
                     self.store_attr_mutations[var],
+                )
+            if isinstance(var, variables.DunderDictVariable):
+                VariableTracker.visit(
+                    visit,  # noqa: F821
+                    var.items.item,
                 )
 
         def is_live(var: VariableTracker) -> bool:
@@ -1597,6 +1735,7 @@ class SideEffects:
     def clear(self) -> None:
         self.keepalive.clear()
         self.id_to_variable.clear()
+        self.lazy_id_to_variable.clear()
 
 
 @register_side_effect_replay_handler(

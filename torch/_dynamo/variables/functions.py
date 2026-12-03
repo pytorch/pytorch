@@ -4044,6 +4044,7 @@ class FunctoolsPartialVariable(VariableTracker):
 
     _nonvar_fields = {
         "original_cache_hash",
+        "original_partial",
         *VariableTracker._nonvar_fields,
     }
 
@@ -4053,6 +4054,7 @@ class FunctoolsPartialVariable(VariableTracker):
         args: list[VariableTracker],
         keywords: dict[str, VariableTracker],
         original_cache_hash: Any = None,
+        original_partial: Any = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -4065,6 +4067,7 @@ class FunctoolsPartialVariable(VariableTracker):
         self.keywords = keywords
         # Store cache_hash from the original partial for SAC context_fn caching
         self.original_cache_hash = original_cache_hash
+        self.original_partial = original_partial
 
     def python_type(self) -> type:
         return functools.partial
