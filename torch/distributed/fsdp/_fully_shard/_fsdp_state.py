@@ -27,7 +27,6 @@ from ._fsdp_common import (
     _disable_functorch_if_active,
     _dynamo_disable,
     DDPMeshInfo,
-    is_bw,
     TrainingState,
 )
 from ._fsdp_param_group import _GradientReductionState, FSDPCommContext, FSDPParamGroup
@@ -714,15 +713,14 @@ def _register_group_forward_hooks(
     state: FSDPState,
 ) -> _MultiHandle:
     """
-    Registers group forward pre and post-hooks. Inside a root forward, or
-    during with-grad / backward recomputation calls, the pre-hook tracks which
+    Registers group forward pre and post-hooks. The pre-hook tracks which
     modules in the group have yet to run; the post-hook applies only
     ``mp_policy.output_dtype`` until the last module finishes (or the root's
     post-forward calls ``_force_complete_incomplete_states``). When a grouped
-    module runs standalone outside a root forward with gradients disabled and
-    outside backward (``iter_forward_root is state``, ``not is_grad_enabled()``,
-    and ``not is_bw()`` -- e.g. eval or RL logit computation), each call
-    completes the group immediately instead of leaving it in ``FORWARD``.
+    module runs standalone outside a root forward with gradients disabled
+    (``iter_forward_root is state`` and ``not is_grad_enabled()`` -- e.g. eval
+    or RL logit computation), each call completes the group immediately instead
+    of leaving it in ``FORWARD``.
     """
     modules_set = set(modules)
     modules_to_run = state._modules_to_run_forward
@@ -730,11 +728,7 @@ def _register_group_forward_hooks(
     @_dynamo_disable
     @functools.wraps(state._pre_forward)
     def wrapped_pre_hook(*args: Any, **kwargs: Any):
-        if (
-            state._state_ctx.iter_forward_root is not None
-            or torch.is_grad_enabled()
-            or is_bw()
-        ) and len(modules_to_run) == 0:
+        if len(modules_to_run) == 0:
             modules_to_run.update(modules_set)
         return state._pre_forward(*args, **kwargs)
 
@@ -742,11 +736,13 @@ def _register_group_forward_hooks(
         @_dynamo_disable
         @functools.wraps(state._post_forward)
         def wrapped_post_hook(hook_module: nn.Module, input: Any, output: Any) -> Any:
-            if (
+            # Standalone no-grad call (e.g. eval / RL logit computation): no
+            # other module in the group will run, so complete the group now.
+            is_standalone_no_grad = (
                 state._state_ctx.iter_forward_root is state
                 and not torch.is_grad_enabled()
-                and not is_bw()
-            ):
+            )
+            if is_standalone_no_grad:
                 modules_to_run.clear()
                 return state._post_forward(hook_module, input, output)
             if module in modules_to_run:
