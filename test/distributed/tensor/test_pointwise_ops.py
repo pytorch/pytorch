@@ -813,6 +813,46 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(z.placements, (Partial("max"),))
 
     @with_comms
+    def test_linear_ops_integer_partial_avg(self):
+        # An integer Partial("avg") reduces as a wrapped sum followed by a
+        # truncating division, so linear ops cannot be deferred through it.
+        # With identical uint8 locals [1], avg is 1, but negating first gives
+        # locals [255] whose wrapped sum no longer divides back to 255.
+        if not getattr(self, "is_local_tensor_enabled", False):
+            # Reducing the partial needs an integer AVG all-reduce, which the
+            # threaded and Gloo process groups do not implement (NCCL and
+            # LocalTensor do).
+            self.skipTest("needs an integer AVG all-reduce")
+        device_mesh = self.build_device_mesh()
+        u8 = torch.uint8
+
+        def partial_avg(value, dtype):
+            local = torch.tensor([value], dtype=dtype, device=self.device_type)
+            return DTensor.from_local(local, device_mesh, [Partial("avg")])
+
+        def replicate(value, dtype):
+            full = torch.tensor([value], dtype=dtype, device=self.device_type)
+            return distribute_tensor(full, device_mesh, [Replicate()])
+
+        for name, fn, expected in [
+            ("neg", lambda: -partial_avg(1, u8), 255),
+            ("foreach_neg", lambda: torch._foreach_neg([partial_avg(1, u8)])[0], 255),
+            ("add", lambda: partial_avg(0, u8) + replicate(200, u8), 200),
+            ("radd", lambda: replicate(200, u8) + partial_avg(0, u8), 200),
+            ("mul", lambda: partial_avg(1, u8) * 255, 255),
+            ("div", lambda: partial_avg(1, torch.int32) / 2, 0.5),
+        ]:
+            out = fn()
+            self.assertNotIn(Partial("avg"), out.placements, name)
+            self.assertEqual(out.full_tensor().tolist(), [expected], msg=name)
+
+        # Floating Partial("avg") still passes through with no communication.
+        with CommDebugMode() as comm_mode:
+            out = -partial_avg(1.0, torch.float32)
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+        self.assertEqual(out.placements, (Partial("avg"),))
+
+    @with_comms
     def test_maximum_mixed_partials_redistribution(self):
         # Test that mixing Partial("max") with Partial("sum") correctly
         # redistributes the incompatible partial before computing maximum
