@@ -1093,23 +1093,17 @@ class TestUnaryUfuncs(TestCase):
         out.backward(torch.ones_like(inputTensor))
         self.assertEqual(inputTensor.grad, expetedTensor)
 
+    @parametrize("op", ["sigmoid", "tanh"])
     @dtypes(torch.half, torch.bfloat16)
-    def test_sigmoid_backward_reduced_precision(self, device, dtype):
+    def test_activation_backward_reduced_precision(self, device, dtype, op):
         # Should be computed in float and rounded once. 1027 elements cover
         # the vectorized loop and the scalar tail.
         grad = torch.randn(1027, device=device).to(dtype)
-        out = torch.rand(1027, device=device).to(dtype)
-        expected = (grad.float() * (1 - out.float()) * out.float()).to(dtype)
-        actual = torch.ops.aten.sigmoid_backward(grad, out)
-        self.assertEqual(actual, expected, atol=0, rtol=0)
-
-    @dtypes(torch.half, torch.bfloat16)
-    def test_tanh_backward_reduced_precision(self, device, dtype):
-        grad = torch.randn(1027, device=device).to(dtype)
-        out = (torch.rand(1027, device=device) * 2 - 1).to(dtype)
-        expected = (grad.float() * (1 - out.float() * out.float())).to(dtype)
-        actual = torch.ops.aten.tanh_backward(grad, out)
-        self.assertEqual(actual, expected, atol=0, rtol=0)
+        out = getattr(torch, op)(torch.randn(1027, device=device)).to(dtype)
+        g, y = grad.float(), out.float()
+        expected = g * (1 - y) * y if op == "sigmoid" else g * (1 - y * y)
+        actual = getattr(torch.ops.aten, f"{op}_backward")(grad, out)
+        self.assertEqual(actual, expected.to(dtype), atol=0, rtol=0)
 
     @skipIfNoSciPy
     @dtypes(torch.float, torch.double)
