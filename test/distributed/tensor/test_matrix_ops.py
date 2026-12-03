@@ -220,6 +220,157 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
         self.assertEqual(dist_res.full_tensor(), local_res)
 
     @with_comms
+    def test_addmv_addr_zero_beta(self):
+        # With beta=0 the decompositions never read `self`, but the kernels still
+        # require it to broadcast to the local result.
+        mesh = self.build_device_mesh()
+        inp, mat, vec = torch.randn(4), torch.randn(4, 12), torch.randn(12)
+        M, vec1, vec2 = torch.randn(4, 12), torch.randn(4), torch.randn(12)
+        for beta in (0.0, 1.0):
+            for inp_p, mat_p in ((Replicate(), Shard(0)), (Shard(0), Replicate())):
+                result = torch.addmv(
+                    distribute_tensor(inp, mesh, [inp_p]),
+                    distribute_tensor(mat, mesh, [mat_p]),
+                    distribute_tensor(vec, mesh, [Replicate()]),
+                    beta=beta,
+                    alpha=2.0,
+                )
+                expected = torch.addmv(inp, mat, vec, beta=beta, alpha=2.0)
+                self.assertEqual(result.full_tensor(), expected)
+                self.assertEqual(result.placements, (Shard(0),))
+            result = torch.addr(
+                distribute_tensor(M, mesh, [Replicate()]),
+                distribute_tensor(vec1, mesh, [Replicate()]),
+                distribute_tensor(vec2, mesh, [Shard(0)]),
+                beta=beta,
+                alpha=2.0,
+            )
+            expected = torch.addr(M, vec1, vec2, beta=beta, alpha=2.0)
+            self.assertEqual(result.full_tensor(), expected)
+            self.assertEqual(result.placements, (Shard(1),))
+
+    @with_comms
+    def test_addmv_addr_out_placement(self):
+        # out= keeps the caller's placement; calls that differ only in out's
+        # placement must not share a sharding decision.
+        mesh = self.build_device_mesh()
+        inp, mat, vec = torch.randn(8), torch.randn(8, 12), torch.randn(12)
+        expected = torch.addmv(inp, mat, vec)
+        for out_p in (Replicate(), Shard(0)):
+            out = distribute_tensor(torch.empty(8), mesh, [out_p])
+            torch.addmv(
+                distribute_tensor(inp, mesh, [Shard(0)]),
+                distribute_tensor(mat, mesh, [Replicate()]),
+                distribute_tensor(vec, mesh, [Replicate()]),
+                out=out,
+            )
+            self.assertEqual(out.placements, (out_p,))
+            self.assertEqual(
+                out.to_local().shape,
+                distribute_tensor(expected, mesh, [out_p]).to_local().shape,
+            )
+            self.assertEqual(out.full_tensor(), expected)
+
+        M, vec1, vec2 = torch.randn(8, 12), torch.randn(8), torch.randn(12)
+        expected = torch.addr(M, vec1, vec2)
+        for out_p in (Shard(0), Shard(1)):
+            out = distribute_tensor(torch.empty(8, 12), mesh, [out_p])
+            torch.addr(
+                distribute_tensor(M, mesh, [Replicate()]),
+                distribute_tensor(vec1, mesh, [Replicate()]),
+                distribute_tensor(vec2, mesh, [Replicate()]),
+                out=out,
+            )
+            self.assertEqual(out.placements, (out_p,))
+            self.assertEqual(
+                out.to_local().shape,
+                distribute_tensor(expected, mesh, [out_p]).to_local().shape,
+            )
+            self.assertEqual(out.full_tensor(), expected)
+
+    @with_comms
+    def test_addmv_empty_result_beta(self):
+        # beta changes the shape of an empty addmv, so it must be part of the
+        # sharding cache key. Going 1 -> 0 hits a stale entry whatever is
+        # already cached.
+        mesh = self.build_device_mesh()
+        inp, mat, vec = torch.ones(1), torch.empty(0, 3), torch.randn(3)
+        for beta in (1.0, 0.0):
+            result = torch.addmv(
+                *(distribute_tensor(t, mesh, [Replicate()]) for t in (inp, mat, vec)),
+                beta=beta,
+            )
+            expected = torch.addmv(inp, mat, vec, beta=beta)
+            self.assertEqual(result.shape, expected.shape)
+            self.assertEqual(result.full_tensor(), expected)
+
+    @with_comms
+    def test_addmv_integer(self):
+        # Replicate -> Partial(sum) divides an integer tensor into float, so
+        # integer inputs get no Partial strategies.
+        if self.device_type != "cpu":
+            self.skipTest("integer addmv is CPU only")
+        mesh = self.build_device_mesh()
+        inp = torch.randint(-5, 5, (8,))
+        mat, vec = torch.randint(-5, 5, (8, 12)), torch.randint(-5, 5, (12,))
+        for mat_p, vec_p in (
+            (Shard(1), Shard(0)),
+            (Replicate(), Shard(0)),
+            (Shard(1), Replicate()),
+        ):
+            result = torch.addmv(
+                distribute_tensor(inp, mesh, [Replicate()]),
+                distribute_tensor(mat, mesh, [mat_p]),
+                distribute_tensor(vec, mesh, [vec_p]),
+            )
+            self.assertEqual(result.full_tensor(), torch.addmv(inp, mat, vec))
+        result = torch.addmv(
+            DTensor.from_local(inp, mesh, [Partial()]),
+            distribute_tensor(mat, mesh, [Replicate()]),
+            distribute_tensor(vec, mesh, [Replicate()]),
+            beta=0,
+        )
+        self.assertEqual(result.full_tensor(), torch.addmv(inp, mat, vec, beta=0))
+
+    @with_comms
+    def test_addr_integer_and_bool(self):
+        # No Partial on integer or bool inputs: Replicate -> Partial(sum) would
+        # divide them into float, and a bool Partial(sum) reduces as logical or.
+        mesh = self.build_device_mesh()
+        M = torch.randint(-5, 5, (8, 12))
+        vec1, vec2 = torch.randint(-5, 5, (8,)), torch.randint(-5, 5, (12,))
+        result = torch.addr(
+            DTensor.from_local(M, mesh, [Partial()]),
+            distribute_tensor(vec1, mesh, [Replicate()]),
+            distribute_tensor(vec2, mesh, [Replicate()]),
+            beta=0,
+        )
+        self.assertEqual(result.full_tensor(), torch.addr(M, vec1, vec2, beta=0))
+
+        M_bool = DTensor.from_local(torch.rand(8, 12) > 0.5, mesh, [Partial()])
+        vec1_f, vec2_f = vec1.float(), vec2.float()
+        result = torch.addr(
+            M_bool,
+            distribute_tensor(vec1_f, mesh, [Replicate()]),
+            distribute_tensor(vec2_f, mesh, [Replicate()]),
+        )
+        expected = torch.addr(M_bool.full_tensor().cpu(), vec1_f, vec2_f)
+        self.assertEqual(result.full_tensor(), expected)
+
+        # Float inputs keep their Partial strategies next to an integer one,
+        # e.g. to write into a Partial out.
+        M_f = M.float()
+        out = DTensor.from_local(torch.zeros(8, 12), mesh, [Partial()])
+        torch.addr(
+            distribute_tensor(M_f, mesh, [Replicate()]),
+            distribute_tensor(vec1, mesh, [Replicate()]),
+            distribute_tensor(vec2_f, mesh, [Replicate()]),
+            out=out,
+        )
+        self.assertEqual(out.placements, (Partial(),))
+        self.assertEqual(out.full_tensor(), torch.addr(M_f, vec1, vec2_f))
+
+    @with_comms
     def test_addmm_auto_redistribute(self):
         device_mesh = self.build_device_mesh()
         shard0_spec = [Shard(0)]
