@@ -5,7 +5,7 @@ import json
 import threading
 from dataclasses import dataclass
 from typing import Any, cast
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import torch
 from torch.distributed._transport import (
@@ -20,6 +20,7 @@ from torch.distributed._transport import (
     Transport,
     wait_all,
 )
+from torch.distributed._transport._api import _StreamTransfer
 from torch.distributed._transport._serialization import _WireDescriptor
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -348,18 +349,22 @@ class TestTransportWork(TestCase):
         self.assertNotIsInstance(_Memory(), Storage)
         self.assertIsInstance(_Storage(), Storage)
 
-    def test_stream_transfers_retain_remote_buffers(self):
+    def test_stream_transfers_retain_buffers(self):
         transport = _TestTransport()
         ordering = MagicMock()
-        ordering.retained_buffers.return_value = [("view", "remote")]
         with patch.object(transport, "_cuda_stream", return_value=ordering):
-            transport.write_stream("view", "remote", stream=MagicMock())
+            transport.write_stream("view", "remote", stream=MagicMock(), timeout=1.0)
             transport.read_stream("view", "remote", stream=MagicMock())
-        ordering.enqueue.assert_called_with(ANY, "view", "remote")
-        self.assertEqual(ordering.enqueue.call_count, 2)
+        write, read = (call.args[0] for call in ordering.enqueue.call_args_list)
+        self.assertEqual(
+            write, _StreamTransfer(transport.write_async, "view", "remote", 1.0)
+        )
+        self.assertEqual(
+            read, _StreamTransfer(transport.read_async, "view", "remote", None)
+        )
+        ordering.retained_transfers.return_value = [write]
         transport._cuda_streams[0, 0] = ordering
-        self.assertEqual(transport._cuda_stream_views(), ["view"])
-        self.assertEqual(transport._cuda_stream_remote_buffers(), ["remote"])
+        self.assertEqual(transport._cuda_stream_transfers(), [write])
 
     def test_storage_requires_backend_support(self):
         with _TestTransport() as transport:

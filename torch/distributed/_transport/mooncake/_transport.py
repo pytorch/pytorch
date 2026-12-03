@@ -365,8 +365,8 @@ class MooncakeTransport(Transport):
             if not registration.active:
                 return
             if any(
-                cast(MooncakeMemoryView, view)._memory._registration is registration
-                for view in self._cuda_stream_views()
+                cast(MooncakeMemoryView, t.local)._memory._registration is registration
+                for t in self._cuda_stream_transfers()
             ):
                 raise RuntimeError(
                     "memory is retained by CUDA stream transfers or graphs"
