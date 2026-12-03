@@ -462,6 +462,33 @@ def view_groups(from_size: Shape, to_size: Shape) -> DimMap:
 
     result_pp: list[DimSpec] = []
 
+    if guard_or_false(from_nelem == 0):
+        # The grouping loop below matches running products of input and output
+        # sizes, which assumes they are nonzero: with a zero-size dim the
+        # products can match early (leaving unmatched dims it never consumes,
+        # so it loops forever) or reach `t % f` with f == 0. Any two empty
+        # shapes are views of each other, so forward the leading dims that
+        # match one-to-one and put all remaining dims in one reshape group,
+        # which the usual Flatten/Split rules shard conservatively.
+        prefix = 0
+        while prefix < min(from_len, to_len) - 1 and guard_or_false(
+            from_size[prefix] == to_size[prefix]
+        ):
+            prefix += 1
+        result_pp += [InputDim(i) for i in range(prefix)]
+        flattened = Flatten.new(
+            tuple(
+                InputDim(i)
+                for i in range(prefix, from_len)
+                if guard_or_true(from_size[i] >= 1)
+            )
+        )
+        to_group_shape = tuple(to_size[prefix:])
+        result_pp += [
+            Split.new(flattened, to_group_shape, i) for i in range(len(to_group_shape))
+        ]
+        return tuple(result_pp)
+
     while from_idx < from_len or to_idx < to_len:
         from_group_dim, to_group_shape = [], []
 
