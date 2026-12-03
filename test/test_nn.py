@@ -12025,6 +12025,7 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(actual.dtype, dtype)
         self.assertEqual(actual.float(), tangent(x.float(), v.float()), atol=5e-2, rtol=5e-2)
 
+    @skipIfTorchDynamo("fwAD.make_dual reaches the native kernel under FakeTensor tracing")
     @onlyNativeDeviceTypes
     @dtypes(torch.bfloat16, torch.half)
     def test_layernorm_forward_ad_low_precision(self, device, dtype):
@@ -12035,6 +12036,7 @@ class TestNNDeviceType(NNTestCase):
 
         self._test_norm_low_precision_forward_ad(fn, device, dtype)
 
+    @skipIfTorchDynamo("fwAD.make_dual reaches the native kernel under FakeTensor tracing")
     @onlyNativeDeviceTypes
     @dtypes(torch.bfloat16, torch.half)
     def test_batchnorm_forward_ad_low_precision(self, device, dtype):
