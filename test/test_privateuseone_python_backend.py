@@ -170,20 +170,22 @@ class PrivateUse1BackendTest(TestCase):
         # quotes the subclass-creation RuntimeError, same root cause.
         a_cpu = torch.randn((2, 2))
         x = wrap(a_cpu, (2, 2), torch.float32)
-        exclude_before = torch._C._dispatch_tls_local_exclude_set().raw_repr()
+        exclude_before = torch._C._dispatch_tls_local_exclude_set()
+        include_before = torch._C._dispatch_tls_local_include_set()
         detach_calls = DETACH_CALLS[0]
         with torch._subclasses.fake_tensor.FakeTensorMode() as mode:
             fx = mode.from_tensor(x)
             fv = fx.view(-1)
         self.assertEqual(tuple(fv.shape), (4,))
         self.assertEqual(fv.device.type, "npy")
-        # Pin the mechanism rather than inferring it from where a failure
-        # lands: the backend detach kernel must not be entered, and the
-        # thread-local dispatch state must be left exactly as it was found.
-        # Compare raw bits, since toString cannot show a lone backend bit.
+        # The guard changes the thread-local include set during construction
+        # and must leave both key sets as it found them (DispatchKeySet.__eq__
+        # compares raw bits).  With this fixture the unguarded detach raises
+        # inside the kernel before the counter assert runs; the counter still
+        # pins kernels that would run without failing construction.
         self.assertEqual(DETACH_CALLS[0], detach_calls)
-        exclude_after = torch._C._dispatch_tls_local_exclude_set().raw_repr()
-        self.assertEqual(exclude_after, exclude_before)
+        self.assertEqual(torch._C._dispatch_tls_local_exclude_set(), exclude_before)
+        self.assertEqual(torch._C._dispatch_tls_local_include_set(), include_before)
 
     def test_ldexp(self):
         a_cpu = torch.tensor([1.0, 2.0], dtype=torch.float32)
