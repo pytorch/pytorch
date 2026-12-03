@@ -5,7 +5,6 @@
 #include <ATen/cuda/StatelessPhilox4x32.cuh>
 #include <ATen/Dispatch.h>
 #include <ATen/Dispatch_v2.h>
-#include <ATen/EmptyTensor.h>
 #include <ATen/ExpandUtils.h>
 #include <ATen/cuda/detail/OffsetCalculator.cuh>
 #include <ATen/native/CanUse32BitIndexMath.h>
@@ -17,13 +16,11 @@
 #include <type_traits>
 
 #ifndef AT_PER_OPERATOR_HEADERS
-#include <ATen/Functions.h>
 #include <ATen/NativeFunctions.h>
 #else
 #include <ATen/ops/_philox_normal_native.h>
 #include <ATen/ops/_philox_randint_native.h>
 #include <ATen/ops/_philox_uniform_native.h>
-#include <ATen/ops/empty.h>
 #endif
 
 namespace at::native {
@@ -165,27 +162,35 @@ void philox_distribution_kernel(
     const char* op_name,
     Tensor& self, const Tensor& key,
     const sample_t& sample_func, const param_t& param_func) {
-  philox_check_gen_args(op_name, self, key);
+  TORCH_CHECK(key.scalar_type() == kUInt64,
+      op_name, ": key must have dtype uint64, got ",
+      key.scalar_type());
+  TORCH_CHECK(self.device() == key.device(),
+      op_name, ": self and key must be on the same device, got ",
+      self.device(), " and ", key.device());
+  TORCH_CHECK(key.dim() >= 1 && key.size(-1) == 2,
+      op_name, ": key must have shape (2,) or (*batch, 2), got shape ",
+      key.sizes());
+  if (key.dim() > 1) {
+    TORCH_CHECK(key.dim() == self.dim() + 1,
+        op_name, ": batched key must have ndim == output ndim + 1, "
+        "got key shape ", key.sizes(), " with output shape ", self.sizes());
+    auto key_batch = key.sizes().slice(0, self.dim());
+    TORCH_CHECK(is_expandable_to(key_batch, self.sizes()),
+        op_name, ": key batch shape ", key_batch,
+        " is not broadcastable with output shape ", self.sizes());
+  }
 
   if (self.numel() == 0) {
     return;
   }
 
-  // Vectorized stores need a contiguous, aligned output.
+  // Ensure contiguous, aligned output for vectorized stores. Clone if needed
+  // to ensure alignment; the result is copied back into self afterwards.
   constexpr int vec_bytes = elems_per_call<scalar_t> * sizeof(scalar_t);
-  bool aligned = reinterpret_cast<uintptr_t>(self.data_ptr()) % vec_bytes == 0;
-  Tensor output = self.is_contiguous() && aligned ? self : at::empty(self.sizes(), self.options());
-
-  // The kernels read each (seed, offset) pair from adjacent elements, and the
-  // single-key kernel loads it with ld_vec<16>, which needs 16-byte alignment.
-  // OffsetCalculator<1> computes key offsets in 32 bits. A key read in place
-  // must not share memory with output, and assert_no_overlap can't detect
-  // overlap with a non-dense key.
-  auto key_span = at::detail::computeStorageNbytes(key.sizes(), key.strides(), 1);
-  auto key_in = key.stride(-1) == 1 && key_span <= INT32_MAX ? key : key.contiguous();
-  bool misaligned = key.dim() == 1 && reinterpret_cast<uintptr_t>(key_in.const_data_ptr()) % 16 != 0;
-  if (misaligned || key_in.is_alias_of(output)) {
-    key_in = key_in.clone();
+  auto output = self.contiguous();
+  if (reinterpret_cast<uintptr_t>(output.data_ptr()) % vec_bytes != 0) {
+    output = output.clone();
   }
 
   constexpr int block_size = 256;
@@ -196,10 +201,11 @@ void philox_distribution_kernel(
     int64_t num_chunks = (self.numel() + epc - 1) / epc;
     int num_blocks = static_cast<int>((num_chunks + block_size - 1) / block_size);
 
+    auto key_contig = key.contiguous();
     philox_single_key_kernel<scalar_t>
         <<<num_blocks, block_size, 0, at::cuda::getCurrentCUDAStream()>>>(
         output.mutable_data_ptr<scalar_t>(),
-        key_in.const_data_ptr<uint64_t>(),
+        key_contig.data_ptr<uint64_t>(),
         self.numel(), sample_func, param_func);
   } else {
     // === Launch batched (multiple) key kernel ===
@@ -223,7 +229,7 @@ void philox_distribution_kernel(
     for (int64_t i = 0; i < key_dims; i++) {
       int64_t dim = key_dims - 1 - i;
       oc_sizes[i] = self.size(dim);
-      oc_strides[i] = key_in.size(dim) > 1 ? key_in.stride(dim) : 0;
+      oc_strides[i] = key.size(dim) > 1 ? key.stride(dim) : 0;
     }
     const int64_t* oc_strides_ptr = oc_strides.data();
     auto key_offset_calc = OffsetCalculator<1>(
@@ -237,7 +243,7 @@ void philox_distribution_kernel(
     philox_multi_key_kernel<scalar_t>
         <<<num_blocks, block_size, 0, at::cuda::getCurrentCUDAStream()>>>(
         output.mutable_data_ptr<scalar_t>(),
-        key_in.const_data_ptr<uint64_t>(),
+        key.const_data_ptr<uint64_t>(),
         num_keys, elems_per_key,
         sample_func, param_func, key_offset_calc);
   }
