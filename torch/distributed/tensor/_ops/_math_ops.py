@@ -28,6 +28,7 @@ from torch.distributed.tensor._ops.utils import (
     is_tensor_evenly_shardable_on_dim,
     normalize_dim,
     normalize_dims,
+    partial_sum_needs_reduce,
 )
 from torch.distributed.tensor._utils import (
     compute_local_shape_and_global_offset,
@@ -463,7 +464,7 @@ LINEAR_REDUCTION_OPS = [
 )
 @register_single_dim_strategy(
     LINEAR_REDUCTION_OPS,
-    schema_info=RuntimeSchemaInfo(1),
+    schema_info=RuntimeSchemaInfo(1, ["dtype"]),
     allow_uneven_sharding=True,
     allow_unbacked_sharding=False,
 )
@@ -500,6 +501,10 @@ def linear_reduction_single_dim_strategy(
         # [2, 3]: the input is [nan, 4] and its nansum is 4, but
         # nansum([nan, 1]) + nansum([2, 3]) = 6.
         strategies.remove([Partial("sum"), Partial("sum")])
+    elif op in (aten.sum.default, aten.sum.dim_IntList):
+        if partial_sum_needs_reduce(input_meta.dtype, kwargs_schema.get("dtype")):
+            # No P(sum) -> P(sum) if the output dtype is promoted reduce in the input dtype first.
+            strategies.remove([Partial("sum"), Partial("sum")])
     return strategies
 
 
@@ -802,7 +807,7 @@ _SOFTMAX_BWD_N_PLACEMENTS = 3
 
 @register_single_dim_strategy(
     [aten.cumsum.default, aten.cumprod.default, aten.logcumsumexp.default],
-    schema_info=RuntimeSchemaInfo(1),
+    schema_info=RuntimeSchemaInfo(1, ["dtype"]),
     allow_uneven_sharding=True,
     allow_unbacked_sharding=False,
 )
@@ -819,7 +824,10 @@ def scan_single_dim_strategy(
     )
     # cumsum is linear for sum/avg: partial sums/avgs propagate through
     if op == aten.cumsum.default:
-        strategies.append([Partial("sum"), Partial("sum")])
+        dtype = kwargs_schema.get("dtype")
+        # No P(sum) -> P(sum) when integer pieces wrap in their dtype before promotion.
+        if not partial_sum_needs_reduce(args_schema[0].dtype, dtype):
+            strategies.append([Partial("sum"), Partial("sum")])
         strategies.append([Partial("avg"), Partial("avg")])
     return strategies
 

@@ -603,6 +603,43 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(partial.nansum().full_tensor(), partial.full_tensor().nansum())
 
     @with_comms
+    def test_integer_partial_sum_promotion(self):
+        # Integer pieces wrap in their dtype, so promoting ops must reduce first.
+        device_mesh = self.build_device_mesh()
+        ws = self.world_size
+        rows = torch.zeros(ws, 2, dtype=torch.int8, device=self.device_type)
+        rows[0] = torch.tensor([100, 1])
+        rows[1] = torch.tensor([100, 2])
+        sharded = distribute_tensor(rows, device_mesh, [Shard(0)])
+        partial = torch.sum(sharded, 0, dtype=torch.int8)
+        self.assertEqual(partial.placements, (Partial("sum"),))
+        full = partial.full_tensor()
+
+        # Same dtype wraps alike, so these keep the Partial.
+        out = torch.sum(partial, dtype=torch.int8)
+        self.assertEqual(out.placements, (Partial("sum"),))
+        self.assertEqual(out.full_tensor(), torch.sum(full, dtype=torch.int8))
+        out = partial.to(torch.uint8)
+        self.assertEqual(out.placements, (Partial("sum"),))
+        self.assertEqual(out.full_tensor(), full.to(torch.uint8))
+
+        for fn in (
+            torch.sum,
+            lambda t: t.cumsum(0),
+            lambda t: t.to(torch.int32),
+            lambda t: t.to(torch.float32),
+        ):
+            self.assertEqual(fn(partial).full_tensor(), fn(full))
+
+        # Narrowing wraps alike too.
+        rows32 = torch.full((ws, 2), 300, dtype=torch.int32, device=self.device_type)
+        sharded32 = distribute_tensor(rows32, device_mesh, [Shard(0)])
+        partial32 = torch.sum(sharded32, 0, dtype=torch.int32)
+        out = partial32.to(torch.int8)
+        self.assertEqual(out.placements, (Partial("sum"),))
+        self.assertEqual(out.full_tensor(), partial32.full_tensor().to(torch.int8))
+
+    @with_comms
     @parametrize(
         "op_str",
         [
