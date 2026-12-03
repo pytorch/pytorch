@@ -93,6 +93,7 @@ from .schemas import (
     CacheableAOTConfig,
     ViewAndMutationMeta,
 )
+from .utils import resolve_compiled_graph_wrapper
 
 
 _CanonicalSetMetadata = collections.namedtuple(
@@ -573,7 +574,7 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
     def get_triton_source_codes_from_gm(
         self,
         gm: torch.fx.GraphModule,
-    ) -> list[str]:
+    ) -> list[tuple[str, tuple[int, ...], tuple[int, ...]]]:
         if not has_triton_package():
             raise AssertionError("Triton is not available")
 
@@ -584,6 +585,7 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
 
         triton_kernel_source_codes = []
         from torch._inductor.codegen.wrapper import (
+            user_defined_triton_kernel_specialization,
             user_defined_triton_kernel_transitive_closure_source_code,
         )
 
@@ -593,10 +595,15 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
             if isinstance(kernel, Autotuner):
                 # Grab the Inner JITFunction
                 kernel = kernel.fn
-            source_codes = user_defined_triton_kernel_transitive_closure_source_code(
+            source_code = user_defined_triton_kernel_transitive_closure_source_code(
                 kernel
             )
-            triton_kernel_source_codes.append(source_codes)
+            do_not_specialize, alignment_exclusions = (
+                user_defined_triton_kernel_specialization(kernel)
+            )
+            triton_kernel_source_codes.append(
+                (source_code, do_not_specialize, alignment_exclusions)
+            )
 
         return triton_kernel_source_codes
 
@@ -983,12 +990,17 @@ def create_fx_config(
 ) -> _CompileFxKwargs:
     if compiler_config_extra is None:
         cudagraphs = BoxedBool(torch._inductor.config.triton.cudagraphs)
+        cudagraphs_bwd_override = None
         boxed_forward_device_index = None
     else:
         cudagraphs = compiler_config_extra.cudagraphs
+        cudagraphs_bwd_override = compiler_config_extra.cudagraphs_bwd_override
         boxed_forward_device_index = compiler_config_extra.forward_device_index
     return {
         "cudagraphs": cudagraphs,
+        # In the cache key beside the forward's box: gm.meta, where the
+        # override_cudagraphs annotation lives, is cleared for the key.
+        "cudagraphs_bwd_override": cudagraphs_bwd_override,
         "boxed_forward_device_index": boxed_forward_device_index,
         "compile_region_name": compile_region_name,  # pyrefly: ignore[bad-typed-dict-key]
     }
@@ -1235,9 +1247,14 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
             cache_key, debug_lines = autograd_cache_key(
                 mod, args, aot_config, compiler_config_extra, act_input_paths
             )
-            result = AOTAutogradCache._lookup(
-                cache_key, local, remote, args, cache_info, aot_config
-            )
+            if resolve_compiled_graph_wrapper() is None:
+                result = AOTAutogradCache._lookup(
+                    cache_key, local, remote, args, cache_info, aot_config
+                )
+            else:
+                cache_info["cache_status_detailed"] = (
+                    "skipped: compiled_graph_wrapper is set"
+                )
         except Exception as e:
             record_bypass(e)
 
@@ -1253,6 +1270,8 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
             (entry, pickled_content) = result
             try:
                 fx_config = create_fx_config(compiler_config_extra, compile_region_name)
+                if compiler_config_extra is not None:
+                    fx_config["graph_id"] = compiler_config_extra.graph_id
                 compiled_fn = entry.wrap_post_compile(args, aot_config, fx_config)
                 # Make the compiled_fn serializable, where the serialize function just
                 # makes a copy of the original entry before post compile via the pickled content
