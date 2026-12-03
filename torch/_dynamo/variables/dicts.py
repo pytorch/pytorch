@@ -44,7 +44,7 @@ from ..exc import (
     unimplemented,
     Unsupported,
 )
-from ..guards import GuardBuilder, install_guard
+from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import (
     AttrSource,
     DictGetItemSource,
@@ -283,7 +283,17 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # https://github.com/python/cpython/blob/v3.13.3/Objects/dictobject.c#L3033-L3110
-        ConstDictVariable.install_dict_order_guard(self, tx)
+        name = strip_local_scope(self.source.name) if self.source else "dict"
+        ConstDictVariable.install_dict_order_guard(
+            self,
+            tx,
+            recompile_hint=(
+                f"`repr({name})` was evaluated during tracing; its text includes "
+                "insertion order. Reordering the same entries changes the required "
+                "string even when each named value still matches. If possible, "
+                "format those keys explicitly instead of calling repr(d)."
+            ),
+        )
         with repr_guard(self) as recursive:
             if recursive:
                 return VariableTracker.build(tx, "{...}")
@@ -334,7 +344,19 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         rest: list[VariableTracker],
         tree_map_kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        self.install_dict_order_guard(tx)
+        name = strip_local_scope(self.source.name) if self.source else "dict"
+        self.install_dict_order_guard(
+            tx,
+            recompile_hint=(
+                f"`tree_map(..., {name})` visited entries in insertion order while "
+                "tracing. Reordering the same entries can change the callback "
+                "sequence or order-dependent effects even when each named value "
+                "still matches. The guard is conservative even for an "
+                "order-independent callback; if possible, write the operations "
+                'for those keys explicitly, such as `fn(d["a"])` instead of '
+                "iterating the dictionary."
+            ),
+        )
         other_dicts: list[ConstDictVariable] = []
         for candidate in rest:
             candidate = candidate.realize()
@@ -386,7 +408,18 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         tree_map_kwargs: dict[str, VariableTracker],
         keypath: tuple[Any, ...],
     ) -> VariableTracker:
-        self.install_dict_order_guard(tx)
+        name = strip_local_scope(self.source.name) if self.source else "dict"
+        self.install_dict_order_guard(
+            tx,
+            recompile_hint=(
+                f"`tree_map_with_path(..., {name})` built key paths and visited "
+                "entries in insertion order while tracing. Changed keys or order "
+                "require a new path and callback sequence. The guard is conservative "
+                "even for path- and order-independent callbacks; if possible, write "
+                'the operations for those keys explicitly, such as `fn(d["a"])` '
+                "instead of iterating the dictionary."
+            ),
+        )
         other_dicts: list[ConstDictVariable] = []
         for candidate in rest:
             candidate = candidate.realize()
@@ -565,9 +598,11 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 recompile_hint=recompile_hint,
             )
 
-    def install_dict_order_guard(self, tx: "InstructionTranslatorBase") -> None:
+    def install_dict_order_guard(
+        self, tx: "InstructionTranslatorBase", *, recompile_hint: str | None = None
+    ) -> None:
         if self.source and not is_constant_source(self.source):
-            self.install_dict_keys_match_guard()
+            self.install_dict_keys_match_guard(recompile_hint=recompile_hint)
             tx.output.guard_on_key_order.add(self.source)
 
     def install_dict_contains_guard(
@@ -696,7 +731,17 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         from .iter import DictIterator
 
-        self.install_dict_order_guard(tx)
+        name = strip_local_scope(self.source.name) if self.source else "dict"
+        self.install_dict_order_guard(
+            tx,
+            recompile_hint=(
+                f"`{name}` was iterated during tracing, so Dynamo can emit a fixed "
+                "sequence of per-key work. Reordering the same entries can change "
+                "that sequence even when each named value still matches. If "
+                "possible, write the operations for those keys explicitly, such as "
+                '`fn(d["a"])` instead of iterating the dictionary.'
+            ),
+        )
         return DictIterator.create(self.items)
 
     def tp_init_impl(
@@ -726,7 +771,21 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        ConstDictVariable.install_dict_order_guard(self, tx)
+        name = strip_local_scope(self.source.name) if self.source else "dict"
+        ConstDictVariable.install_dict_order_guard(
+            self,
+            tx,
+            recompile_hint=(
+                f"`{name}.items()` created a view during tracing, and a consumer "
+                "can be unrolled in insertion order. Reordering the same entries "
+                "can change order-dependent results even though every named value "
+                "still matches. This check is installed when the view is created, "
+                "even for an unused or order-independent consumer; if possible, "
+                "write the operations for those keys explicitly, such as "
+                '`fn(d["a"])` instead of iterating the dictionary. dynamic=True '
+                "does not make dictionary order dynamic."
+            ),
+        )
         return DictItemsVariable.create(self)
 
     def dict_keys(
@@ -735,7 +794,21 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        ConstDictVariable.install_dict_order_guard(self, tx)
+        name = strip_local_scope(self.source.name) if self.source else "dict"
+        ConstDictVariable.install_dict_order_guard(
+            self,
+            tx,
+            recompile_hint=(
+                f"`{name}.keys()` created a view during tracing, and a consumer "
+                "can become a fixed sequence of per-key operations. Reordering "
+                "the same keys can change that sequence while named-value checks "
+                "still pass. The check is installed when the view is created, even "
+                "for an unused or order-independent consumer; if possible, write "
+                'the operations for those keys explicitly, such as `fn(d["a"])` '
+                "instead of iterating the dictionary. dynamic=True does not make "
+                "dictionary order dynamic."
+            ),
+        )
         return DictKeysVariable.create(self)
 
     def dict_values(
@@ -744,7 +817,21 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        ConstDictVariable.install_dict_order_guard(self, tx)
+        name = strip_local_scope(self.source.name) if self.source else "dict"
+        ConstDictVariable.install_dict_order_guard(
+            self,
+            tx,
+            recompile_hint=(
+                f"`{name}.values()` created a view during tracing, and a consumer "
+                "can be unrolled in insertion order. Reordering the same entries "
+                "can change order-dependent results even though each value still "
+                "matches under its original key. The check is installed when the "
+                "view is created, even for an unused or order-independent "
+                "consumer; if possible, write the operations for those keys "
+                'explicitly, such as `fn(d["a"])` instead of iterating the '
+                "dictionary. dynamic=True does not make dictionary order dynamic."
+            ),
+        )
         return DictValuesVariable.create(self)
 
     def _new_dict(
@@ -1017,7 +1104,18 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         # dict.__reversed__: reverse insertion-order key iterator.
         # Not a C-level slot, so it lives in tp_methods rather than call_method.
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c (dict___reversed___impl)
-        self.install_dict_order_guard(tx)
+        name = strip_local_scope(self.source.name) if self.source else "dict"
+        self.install_dict_order_guard(
+            tx,
+            recompile_hint=(
+                f"`reversed({name})` materialized the reverse key sequence during "
+                "tracing, and its consumer can become a fixed reverse sequence of "
+                "operations. Reordering the same entries changes that sequence "
+                "even when every named value still matches. If possible, write the "
+                'operations for those keys explicitly, such as `fn(d["a"])` '
+                "instead of reversing the dictionary."
+            ),
+        )
         reversed_keys: list[VariableTracker] = [
             k.vt for k in reversed(list(self.items.keys()))
         ]
@@ -1045,7 +1143,17 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
     def unpack_var_sequence(
         self, tx: "InstructionTranslatorBase"
     ) -> list[VariableTracker]:
-        self.install_dict_order_guard(tx)
+        name = strip_local_scope(self.source.name) if self.source else "dict"
+        self.install_dict_order_guard(
+            tx,
+            recompile_hint=(
+                f"Unpacking `{name}` assigned traced key positions to outputs or "
+                "targets. The same keys in a new order produce different "
+                "positions and can select different work, even though each named "
+                "value still matches. If possible, assign those keys explicitly, "
+                'such as `a = d["a"]` instead of unpacking the dictionary.'
+            ),
+        )
         return [x.vt for x in self.items]
 
     def nb_or_impl(
@@ -1176,10 +1284,22 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
     # gives move_to_end/popitem(last=) below their real backing storage.
     items: "collections.OrderedDict[HashableTracker, VariableTracker]"  # pyrefly: ignore[bad-override]
 
-    def install_dict_order_guard(self, tx: "InstructionTranslatorBase") -> None:
-        super().install_dict_order_guard(tx)
+    def install_dict_order_guard(
+        self, tx: "InstructionTranslatorBase", *, recompile_hint: str | None = None
+    ) -> None:
+        super().install_dict_order_guard(tx, recompile_hint=recompile_hint)
         if self.source and not is_constant_source(self.source):
-            install_guard(self.make_guard(GuardBuilder.ORDERED_DICT_ORDER_MATCH))
+            if recompile_hint is None:
+                name = strip_local_scope(self.source.name)
+                recompile_hint = (
+                    f"`{name}`'s OrderedDict traversal was traced as a fixed "
+                    "sequence; an earlier move_to_end() can change linked order "
+                    "without changing the base key set."
+                )
+            install_guard(
+                self.make_guard(GuardBuilder.ORDERED_DICT_ORDER_MATCH),
+                recompile_hint=recompile_hint,
+            )
 
     # OrderedDict-exclusive C methods, declared like CPython's odict tp_methods.
     # move_to_end is odict-only; popitem honors last= (vs dict's LIFO popitem).
@@ -1326,7 +1446,17 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         # Python < 3.12 uses the historical list-of-pairs form, while 3.12+
         # uses dict-style formatting.
         # https://github.com/python/cpython/blob/v3.13.3/Objects/odictobject.c#L1385-L1418
-        self.install_dict_order_guard(tx)
+        name = strip_local_scope(self.source.name) if self.source else "dict"
+        self.install_dict_order_guard(
+            tx,
+            recompile_hint=(
+                f"`repr({name})` was evaluated during tracing using OrderedDict "
+                "linked traversal order. An earlier move_to_end() can change that "
+                "order without changing the base key set, so reusing the old string "
+                "would be incorrect. If possible, format those keys explicitly "
+                "instead of calling repr(d)."
+            ),
+        )
         with repr_guard(self) as recursive:
             if recursive:
                 return VariableTracker.build(tx, "...")

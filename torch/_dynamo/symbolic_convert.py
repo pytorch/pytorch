@@ -117,7 +117,7 @@ from .exc import (
     UserError,
 )
 from .funcname_cache import get_funcname
-from .guards import GuardBuilder, install_guard
+from .guards import GuardBuilder, install_guard, strip_local_scope
 from .output_graph import (
     CodeOptions,
     GraphCompileReason,
@@ -4691,9 +4691,33 @@ class InstructionTranslatorBase(
                     except NotImplementedError:
                         pass
                 if observes_order:
-                    v.install_dict_order_guard(self)
+                    name = strip_local_scope(v.source.name) if v.source else "mapping"
+                    v.install_dict_order_guard(
+                        self,
+                        recompile_hint=(
+                            f"`{name}` was expanded into keyword arguments for a "
+                            "receiver that can observe **kwargs order or the order "
+                            "of argument errors. Reordering the same names changes "
+                            "that observed sequence, even though valid ordinary "
+                            "named parameters still bind by name. If possible, "
+                            "pass the arguments explicitly, such as "
+                            '`target(x, a=d["a"])` instead of expanding `**d`; '
+                            "otherwise preserve the mapping's key order."
+                        ),
+                    )
                 else:
-                    v.install_dict_keys_match_guard()
+                    name = strip_local_scope(v.source.name) if v.source else "mapping"
+                    v.install_dict_keys_match_guard(
+                        recompile_hint=(
+                            f"`{name}` was expanded into keyword arguments for this "
+                            "call. An added or removed name can change argument "
+                            "binding or its errors, so the old call cannot be "
+                            "reused. This receiver binds ordinary named parameters "
+                            "by name and does not observe keyword order; if "
+                            "possible, pass the arguments explicitly, such as "
+                            '`target(x, a=d["a"])` instead of expanding `**d`.'
+                        )
+                    )
                 side_effects = self.output.side_effects
                 if any(
                     cls in side_effects

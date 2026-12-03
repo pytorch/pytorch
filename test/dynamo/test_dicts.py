@@ -4588,6 +4588,92 @@ class DictGuardTests(LoggingTestCase):
             failures[0],
         )
 
+    def test_dict_order_recompile_hint(self):
+        failures = []
+
+        def fn(x, d):
+            return x + 1, list(d.items())
+
+        compiled_fn = torch._dynamo.optimize(
+            "eager",
+            nopython=True,
+            guard_fail_fn=lambda failure: failures.append(failure.reason),
+        )(fn)
+        x = torch.ones(1)
+        compiled_fn(x, {"a": 1, "b": 2})
+        compiled_fn(x, {"b": 2, "a": 1})
+
+        self.assertIn(
+            "if possible, write the operations for those keys explicitly, such "
+            'as `fn(d["a"])` instead of iterating the dictionary.',
+            failures[0],
+        )
+
+    def test_dict_repr_recompile_hint(self):
+        failures = []
+
+        def fn(x, d):
+            return x + 1, repr(d)
+
+        compiled_fn = torch._dynamo.optimize(
+            "eager",
+            nopython=True,
+            guard_fail_fn=lambda failure: failures.append(failure.reason),
+        )(fn)
+        x = torch.ones(1)
+        compiled_fn(x, {"a": 1, "b": 2})
+        compiled_fn(x, {"b": 2, "a": 1})
+
+        self.assertIn(
+            "If possible, format those keys explicitly instead of calling repr(d).",
+            failures[0],
+        )
+
+    def test_pytree_mapping_recompile_hint(self):
+        failures = []
+
+        def fn(x, d):
+            return x + 1, torch.utils._pytree.tree_map(lambda value: value + 1, d)
+
+        compiled_fn = torch._dynamo.optimize(
+            "eager",
+            nopython=True,
+            guard_fail_fn=lambda failure: failures.append(failure.reason),
+        )(fn)
+        x = torch.ones(1)
+        compiled_fn(x, {"a": 1, "b": 2})
+        compiled_fn(x, {"b": 2, "a": 1})
+
+        self.assertIn(
+            "if possible, write the operations for those keys explicitly, such "
+            'as `fn(d["a"])` instead of iterating the dictionary.',
+            failures[0],
+        )
+
+    def test_kwargs_order_recompile_hint(self):
+        failures = []
+
+        def fn(x, d):
+            def target(**kwargs):
+                return x + (next(iter(kwargs)) == "a")
+
+            return target(**d)
+
+        compiled_fn = torch._dynamo.optimize(
+            "eager",
+            nopython=True,
+            guard_fail_fn=lambda failure: failures.append(failure.reason),
+        )(fn)
+        x = torch.ones(1)
+        compiled_fn(x, {"a": 1, "b": 2})
+        compiled_fn(x, {"b": 2, "a": 1})
+
+        self.assertIn(
+            "If possible, pass the arguments explicitly, such as "
+            '`target(x, a=d["a"])` instead of expanding `**d`',
+            failures[0],
+        )
+
     @make_logging_test(recompiles=True)
     def test_cmp_or(self, records):
         @torch.compile(backend="eager", fullgraph=True)
