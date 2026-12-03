@@ -227,9 +227,7 @@ dtensor_multi_threaded_fails = {
 # Ops that fail to compile with DTensor + torch.compile(fullgraph=True).
 # These are compile-time failures, NOT numeric correctness issues.
 dtensor_compiled_fails = {
-    xfail("cartesian_prod"),
     xfail("flatten"),
-    xfail("kron"),
     xfail("ravel"),
     xfail("reshape"),
     xfail("reshape_as"),
