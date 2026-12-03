@@ -769,6 +769,14 @@ def meta_philox_uniform_tensor_(self, key, low, high):
     return self
 
 
+@register_meta(aten._philox_normal_.Tensor)
+def meta_philox_normal_tensor_(self, key, mean, std):
+    _check_philox_distribution_args("_philox_normal_", self, key)
+    _check_philox_bound("_philox_normal_", "mean", mean, self)
+    _check_philox_bound("_philox_normal_", "std", std, self)
+    return self
+
+
 @register_meta([aten._fft_c2r.default, aten._fft_c2r.out])
 @out_wrapper()
 def meta_fft_c2r(self: Tensor, dim: list[int], normalization: int, lastdim: int):
@@ -3800,13 +3808,13 @@ def meta__adaptive_avg_pool2d_backward(grad_out, self):
                       size for non-batch dimensions, {grad_out.shape} with dimension {i} being empty",
         )
     torch._check_value(
+        self.ndim == 3 or self.ndim == 4,
+        lambda: f"adaptive_avg_pool2d_backward(): Expected 3D or 4D tensor, but got {self.shape}",
+    )
+    torch._check_value(
         self.ndim == ndim,
         lambda: f"adaptive_avg_pool2d_backward(): Expected dimensions {self.ndim} "
         f"for `grad_output` but got dimensions {ndim}",
-    )
-    torch._check_value(
-        ndim == 3 or ndim == 4,
-        lambda: f"adaptive_avg_pool2d_backward(): Expected 3D or 4D tensor, but got {self.shape}",
     )
     for i in range(ndim - 2):
         torch._check_value(
@@ -3817,6 +3825,10 @@ def meta__adaptive_avg_pool2d_backward(grad_out, self):
     torch._check_value(
         self.dtype == grad_out.dtype,
         lambda: f"expected dtype {self.dtype} for `grad_output` but got dtype {grad_out.dtype}",
+    )
+    torch._check_not_implemented(
+        self.dtype in [torch.float32, torch.float64, torch.float16, torch.bfloat16],
+        lambda: f"adaptive_avg_pool2d_backward not implemented for '{self.dtype}'",
     )
     memory_format = torch.contiguous_format
     if is_channels_last(self):
@@ -6899,6 +6911,22 @@ def meta__scaled_dot_product_efficient_attention(
     is_causal: bool = False,
     scale: float | None = None,
 ):
+    # See Note [Seed and Offset]:
+    seed = torch.empty((), dtype=torch.long, device="meta")
+    offset = torch.empty((), dtype=torch.long, device="meta")
+
+    from torch._subclasses.fake_tensor import maybe_get_fake_device
+
+    if (maybe_get_fake_device(query) or query.device).type == "mps":
+        # The Metal kernels broadcast batch dims and write an unpadded logsumexp.
+        batch_shape = torch.broadcast_shapes(
+            *(t.shape[:-3] for t in (query, key, value))
+        )
+        rows = (*batch_shape, *query.shape[-3:-1])
+        lse_rows = rows if compute_log_sumexp else (*rows[:-1], 0)
+        out = query.new_empty((*rows, value.size(-1)))
+        return out, query.new_empty(lse_rows, dtype=torch.float), seed, offset
+
     query = query.transpose(1, 2)
     key = key.transpose(1, 2)
     value = value.transpose(1, 2)
@@ -6926,10 +6954,6 @@ def meta__scaled_dot_product_efficient_attention(
 
     res = res.transpose(1, 2)
 
-    # See Note [Seed and Offset]:
-    seed = torch.empty((), dtype=torch.long, device="meta")
-    offset = torch.empty((), dtype=torch.long, device="meta")
-
     return res, logsum_exp, seed, offset
 
 
@@ -6953,6 +6977,14 @@ def meta__scaled_dot_product_efficient_backward(
     is_causal: bool = False,
     scale: float | None = None,
 ):
+    from torch._subclasses.fake_tensor import maybe_get_fake_device
+
+    if (maybe_get_fake_device(query) or query.device).type == "mps":
+        return tuple(
+            t.new_empty(t.shape) if t is not None and needed else None
+            for t, needed in zip((query, key, value, attn_bias), grad_input_mask)
+        )
+
     batch_size = query.size(0)
     num_heads_q = query.size(1)
     num_heads_k = key.size(1)
@@ -8657,7 +8689,9 @@ def meta_upsample_inter_area2d(input, output_size, scales_h=None, scales_w=None)
         lambda: f"Non-empty 4D data tensor expected but got a tensor with sizes {input.shape}",
     )
     return input.new_empty(full_output_size).to(
-        memory_format=utils.suggest_memory_format(input)
+        memory_format=utils.upsample_output_memory_format(
+            input, allow_single_channel=False
+        )
     )
 
 
