@@ -2250,8 +2250,9 @@ class TestTiling(TestCase):
     def test_symbolic_inner_divisor_split(self):
         # Split rotary embedding with a dynamic head_dim: the flattened inner
         # var is indexed by `// head_dim` and `% head_dim`. Splitting it at the
-        # symbolic divisor gives a 2D kernel whose tile indices are not divided
-        # by a runtime size (the half select inside a row stays a `%`).
+        # symbolic divisor gives a 2D kernel whose x index is not divided by a
+        # runtime size (the half select inside a row stays a `%`). The quotient
+        # joins the outer dims on y, so y is still divided by the head count.
         def f(x, cos, sin):
             b, h, t, r = cos.shape
             x = x.reshape(b, t, h, -1).swapaxes(1, 2)
@@ -2270,16 +2271,16 @@ class TestTiling(TestCase):
         cos, sin = theta.cos().swapaxes(1, 2), theta.sin().swapaxes(1, 2)
         torch._dynamo.mark_dynamic(x, 1)
         torch._dynamo.mark_dynamic(x, 2)
-        torch._dynamo.mark_dynamic(cos, 2)
-        torch._dynamo.mark_dynamic(cos, 3)
-        torch._dynamo.mark_dynamic(sin, 2)
-        torch._dynamo.mark_dynamic(sin, 3)
+        for freqs in (cos, sin):
+            torch._dynamo.mark_dynamic(freqs, 1)
+            torch._dynamo.mark_dynamic(freqs, 2)
+            torch._dynamo.mark_dynamic(freqs, 3)
 
         f_c = torch.compile(f, fullgraph=True)
         out, code = run_and_get_code(f_c, x, cos, sin)
-        FileCheck().check("ynumel").check("xnumel").check_not("xindex // ks").check_not(
-            "yindex // ks"
-        ).run(code[0])
+        FileCheck().check("ynumel").check("xnumel").check_not("xindex // ks").run(
+            code[0]
+        )
         self.assertEqual(out, f(x, cos, sin))
 
     def test_mutation_deps(self):

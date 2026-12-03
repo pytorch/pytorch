@@ -6279,8 +6279,8 @@ class SIMDScheduling(BaseScheduling):
             splits = []
             split_scores = []
             # score of a split that removes runtime div/mod rather than coalescing
-            non_coalescing_score = 0
-            non_coalescing_idx = -1
+            # index of a split that removes runtime div/mod rather than coalescing
+            divmod_split_idx = None
             prod = 1
             prev_var_coalesced_score = 0
 
@@ -6304,8 +6304,7 @@ class SIMDScheduling(BaseScheduling):
                     splits.append(prod * remainder)
                     split_scores.append(var_tiling.score)
                     if not var_tiling.coalescing:
-                        non_coalescing_score = var_tiling.score
-                        non_coalescing_idx = len(split_scores) - 1
+                        divmod_split_idx = len(split_scores) - 1
 
                     splits.append(tile)
                     split_scores.append(coalesce_analysis.coalesced_by_var.get(v, 0))
@@ -6324,7 +6323,9 @@ class SIMDScheduling(BaseScheduling):
                 splits.append(prod)
                 split_scores.append(prev_var_coalesced_score)
 
-            coalesced_memory = sum(split_scores) - non_coalescing_score
+            coalesced_memory = sum(split_scores)
+            if divmod_split_idx is not None:
+                coalesced_memory -= split_scores[divmod_split_idx]
 
             # penalize splits that leave small blocks
             # where we can't fully utilize full memory transaction
@@ -6335,15 +6336,11 @@ class SIMDScheduling(BaseScheduling):
                 s = min(s, 8)
                 split_scores[i] = int(split_scores[i] * s / 8)
 
-            rank_score = sum(split_scores)
-            if non_coalescing_idx >= 0:
-                rank_score -= split_scores[non_coalescing_idx]
             sub_split = _SubSplit(
                 splits,
                 split_scores,
                 coalesced_memory,
-                rank_score,
-                non_coalescing_idx >= 0,
+                divmod_split_idx=divmod_split_idx,
             )
             scored_sub_split[key] = sub_split
             return sub_split
@@ -6416,7 +6413,7 @@ class SIMDScheduling(BaseScheduling):
         # and are poor sizes
         bad_size_additional_tiling_penalty = 1.025
         good_size_tiling_penalty = 1.005
-        divmod_split_tiebreak = 1.05
+        divmod_split_margin = 1.05
 
         total_uncoalesced = sum(coalesce_analysis.uncoalesced_addrs.values())
         # Every access is either coalesced or not under a given tiling, and the
@@ -6437,13 +6434,14 @@ class SIMDScheduling(BaseScheduling):
             # from dominating large amounts of uncoalesced memory
             uncoalesced_penalty = total_uncoalesced * 0.05
 
+            score = t[0].score
             if t[0].divmod_split:
-                # Removing runtime div/mod is worth less than any real coalescing
-                # gain: the split only beats a tiling that coalesces as much, and
-                # the margin is above the worst extra penalty for one more tile.
-                score_factor *= divmod_split_tiebreak
+                # Removing runtime div/mod is not coalescing: the split is preferred
+                # over a tiling that coalesces up to about this much more (tile-size
+                # penalties move the bound by a few percent).
+                score *= divmod_split_margin
 
-            return -(t[0].score + uncoalesced_penalty) * score_factor
+            return -(score + uncoalesced_penalty) * score_factor
 
         def make_selection(
             tiling: dict[str, sympy.Expr],
@@ -6848,14 +6846,25 @@ class _SubSplit:
     """A candidate pointwise or reduction split, and what it coalesces."""
 
     splits: list[sympy.Expr]
-    # Intra-kernel ranking scores, penalized for small blocks.
+    # Per-tile scores, penalized for small blocks. They go into the tiling scores;
+    # candidates are ranked by `rank_score`.
     split_scores: list[int]
     # Absolute coalesced memory, comparable across kernels.
     coalesced_memory: int
-    # `split_scores` summed without a split that only removes runtime div/mod.
-    rank_score: int = 0
-    # The split removes runtime div/mod: it earns a tiebreak, not coalesced bytes.
-    divmod_split: bool = False
+    # Index in `split_scores` of a split that only removes runtime div/mod.
+    divmod_split_idx: int | None = None
+
+    @property
+    def divmod_split(self) -> bool:
+        return self.divmod_split_idx is not None
+
+    @property
+    def rank_score(self) -> int:
+        # A div/mod-removing split coalesces nothing, so its score does not rank.
+        total = sum(self.split_scores)
+        if self.divmod_split_idx is not None:
+            total -= self.split_scores[self.divmod_split_idx]
+        return total
 
 
 # Use a fixed 16x heuristic for uncoalesced memory traffic.
