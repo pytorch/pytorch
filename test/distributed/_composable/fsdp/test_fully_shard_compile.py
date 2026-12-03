@@ -67,7 +67,8 @@ class TestFullyShardCompileCompute(FSDPTest):
         torch._dynamo.trace_rules.check = patched_trace_rules_check
         model = MLP(4).to(device_type)
         fully_shard(model)
-        model.compile()
+        # aot_eager exercises Dynamo + AOTAutograd tracing without Triton codegen
+        model.compile(backend="aot_eager")
         out = model(torch.randn((4, 4), device=device_type))
         out.sum().backward()
         torch.distributed.barrier()
