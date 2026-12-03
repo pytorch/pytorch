@@ -14749,6 +14749,23 @@ class TestNNDeviceType(NNTestCase):
         y_cpu.backward(grad_cpu)
         self.assertEqual(x.grad, x_cpu.grad)
 
+    @serialTest()
+    @largeTensorTest("5GB")
+    @largeMPSBufferTest(2**32 + 64)
+    def test_pixel_shuffle_unshuffle_large_offset(self, device):
+        # Views whose max element offset is 2**32 need 64-bit indexing
+        base = torch.zeros(2**32 + 64, dtype=torch.uint8, device=device)
+        x = torch.arange(1, 25, dtype=torch.uint8).view(1, 4, 3, 2)
+        S = 2**31 - 4
+        for h, w in itertools.product(range(3), range(2)):
+            base[h * S + 5 * w:h * S + 5 * w + 4] = x[0, :, h, w]
+        self.assertEqual(F.pixel_shuffle(base.as_strided(x.shape, (1, 1, S, 5)), 2).cpu(), F.pixel_shuffle(x, 2))
+        y = torch.arange(1, 9, dtype=torch.uint8).view(1, 1, 4, 2)
+        S = (2**32 - 1) // 3
+        for h in range(4):
+            base[h * S:h * S + 2] = y[0, 0, h]
+        self.assertEqual(F.pixel_unshuffle(base.as_strided(y.shape, (1, 1, S, 1)), 2).cpu(), F.pixel_unshuffle(y, 2))
+
     @skipMeta
     @expectedFailureMPS  # NotImplementedError: aten::channel_shuffle https://github.com/pytorch/pytorch/issues/77764
     def test_channel_shuffle(self, device):
