@@ -28,9 +28,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     requires_capabilities,
 )
-from torch.testing._internal.common_distributed import (
-    MultiProcContinuousForInstantiateTest,
-)
+from torch.testing._internal.common_distributed import MultiProcContinuousTest
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
@@ -166,9 +164,6 @@ def _test_pg_transport_with_mixed_content(self, device) -> None:
 
 
 def _test_pg_transport_with_sharded_tensor(self, device) -> None:
-    if device.type != "cpu":
-        torch.accelerator.set_device_index(device)
-
     state_dict = _create_sharded_tensor_state_dict(self.rank, self.world_size, device)
     transport = PGTransport(_get_default_group(), timedelta(seconds=10), device)
     print(state_dict)
@@ -206,11 +201,15 @@ def _test_pg_transport_with_sharded_tensor(self, device) -> None:
     torch.testing.assert_close(expected_local_tensor, received_local_tensor)
 
 
-class PgTransportCPU(MultiProcContinuousForInstantiateTest):
+class PgTransportCPU(MultiProcContinuousTest):
     hw_classification = HardwareClassification.CPU
 
     world_size = 8
     timeout: timedelta = timedelta(seconds=20)
+
+    @classmethod
+    def backend_str(cls, device) -> str:
+        return "gloo"
 
     def test_pg_transport(self, device) -> None:
         _test_pg_transport(self, device)
@@ -225,38 +224,48 @@ class PgTransportCPU(MultiProcContinuousForInstantiateTest):
 @skip_but_pass_in_sandcastle_if(
     not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
 )
-class PgTransportGPU(MultiProcContinuousForInstantiateTest):
+class PgTransportGPU(MultiProcContinuousTest):
     hw_classification = HardwareClassification.ACCELERATOR
 
     world_size = 2
     timeout: timedelta = timedelta(seconds=20)
 
+    @classmethod
+    def backend_str(cls, device) -> str:
+        return torch.distributed.get_default_backend_for_device(device)
+
+    @classmethod
+    def _init_pg(cls, rank, world_size, rdvz_file):
+        torch.get_device_module(cls.device_type).set_device(rank)
+        super()._init_pg(rank, world_size, rdvz_file)
+
+    @requires_capabilities(Capability.distributed.backend)
+    def setUp(self) -> None:
+        if torch.get_device_module(self.device_type).device_count() < self.world_size:
+            self.skipTest(f"requires {self.world_size} {self.device_type} devices")
+        super().setUp()
+
     @skip_but_pass_in_sandcastle_if(
         not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
-    )
-    @requires_capabilities(
-        Capability.distributed.backend,
     )
     def test_pg_transport(self, device) -> None:
-        _test_pg_transport(self, self.current_device)
+        _test_pg_transport(self, torch.device(torch.device(device).type, self.rank))
 
     @skip_but_pass_in_sandcastle_if(
         not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
-    )
-    @requires_capabilities(
-        Capability.distributed.backend,
     )
     def test_pg_transport_with_mixed_content(self, device) -> None:
-        _test_pg_transport_with_mixed_content(self, self.current_device)
+        _test_pg_transport_with_mixed_content(
+            self, torch.device(torch.device(device).type, self.rank)
+        )
 
     @skip_but_pass_in_sandcastle_if(
         not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
     )
-    @requires_capabilities(
-        Capability.distributed.backend,
-    )
     def test_pg_transport_with_sharded_tensor(self, device) -> None:
-        _test_pg_transport_with_sharded_tensor(self, self.current_device)
+        _test_pg_transport_with_sharded_tensor(
+            self, torch.device(torch.device(device).type, self.rank)
+        )
 
 
 class TestCastTensor(TestCase):
