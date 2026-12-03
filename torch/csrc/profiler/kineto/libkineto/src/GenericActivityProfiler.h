@@ -298,6 +298,10 @@ class GenericActivityProfiler {
   // these virtual member functions. We provide empty defaults because
   // GenericActivityProfiler can also be in cpuOnly mode.
   virtual void logGpuVersions() {}
+  // Bracket a trace's use of the device tracing library. acquireGpuTracing()
+  // runs before anything else in configure() touches it.
+  virtual void acquireGpuTracing() {}
+  virtual void releaseGpuTracing() {}
   virtual void setMaxGpuBufferSize([[maybe_unused]] int64_t size) {}
   virtual void enableGpuTracing() {}
   virtual void disableGpuTracing() {}

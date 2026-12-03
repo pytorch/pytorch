@@ -479,6 +479,10 @@ void GenericActivityProfiler::configure(
 
   config_ = config.clone();
 
+  if (shouldTraceGpu()) {
+    acquireGpuTracing();
+  }
+
   // Ensure we're starting in a clean state
   resetTraceData();
 
@@ -668,6 +672,9 @@ void GenericActivityProfiler::stopTraceInternal(
 void GenericActivityProfiler::resetInternal() {
   acceptCpuTraces_ = false;
   resetTraceData();
+  if (shouldTraceGpu()) {
+    releaseGpuTracing();
+  }
 }
 
 void GenericActivityProfiler::finalizeTrace(

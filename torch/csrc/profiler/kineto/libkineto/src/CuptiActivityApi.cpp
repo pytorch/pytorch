@@ -55,6 +55,13 @@ static inline void reenableCuptiCallbacks_(CuptiCallbackApi& cbapi) {
   }
 }
 
+// release() enables these domains only so that an exit callback can finalize.
+static inline void disableFinalizeCallbackDomains_(
+    CuptiCallbackApi& callbackApi) {
+  callbackApi.disableCallbackDomain(CUPTI_CB_DOMAIN_RUNTIME_API);
+  callbackApi.disableCallbackDomain(CUPTI_CB_DOMAIN_DRIVER_API);
+}
+
 CuptiActivityApi& CuptiActivityApi::singleton() {
   static auto* instance = new CuptiActivityApi();
   return *instance;
@@ -330,11 +337,9 @@ void CuptiActivityApi::bufferCompleted(
 void CuptiActivityApi::enableCuptiActivities(
     const std::set<ActivityType>& selected_activities,
     bool enablePerThreadBuffers) {
-  // Lazily support re-init of CUPTI Callbacks, if they were finalized before.
-  auto& cbapi = CuptiCallbackApi::singleton();
-  if ((tracingEnabled_ == 0u) && !cbapi.initSuccess() && cuptiLazyInit_()) {
-    reenableCuptiCallbacks_(cbapi);
-  }
+  // Already held when called from configure(); toggleCollectionDynamic() gets
+  // here without it.
+  acquire();
 
   uint32_t cuptiVersion = 0;
   CUPTI_CALL(cuptiGetVersion(&cuptiVersion));
@@ -453,8 +458,6 @@ void CuptiActivityApi::enableCuptiActivities(
       CUPTI_CALL(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_OVERHEAD));
     }
   }
-
-  tracingEnabled_ = 1;
 }
 
 void CuptiActivityApi::disableCuptiActivities(
@@ -494,66 +497,137 @@ void CuptiActivityApi::disableCuptiActivities(
   externalCorrelationEnabled_.store(false, std::memory_order_relaxed);
 }
 
-void CuptiActivityApi::teardownContext() {
-  if (!tracingEnabled_) {
-    return;
-  }
-  if (tearingDown_) {
-    return;
-  }
-  if (cuptiTearDown_()) {
-    tearingDown_ = 1;
-    LOG(INFO) << "teardownCupti starting";
+void CuptiActivityApi::acquire() {
+  auto& callbackApi = CuptiCallbackApi::singleton();
 
-    // PyTorch Profiler is synchronous, so teardown needs to be run async in
-    // this thread.
-    std::thread teardownThread([&] {
-      auto& cbapi = CuptiCallbackApi::singleton();
-      if (!cbapi.initSuccess()) {
-        cbapi.initCallbackApi();
-        if (!cbapi.initSuccess()) {
-          LOG(WARNING) << "CUPTI Callback failed to init, skipping teardown";
-          tearingDown_ = 0;
+  while (true) {
+    const auto state = state_.load();
+
+    switch (state) {
+      case LifecycleState::Available:
+        if (tryTransition(LifecycleState::Available, LifecycleState::InUse)) {
+          // Resubscribe if a previous teardown finalized CUPTI.
+          if (!callbackApi.initSuccess() && cuptiTearDown_()) {
+            // Otherwise the resubscribe turns the finalize domains back on.
+            disableFinalizeCallbackDomains_(callbackApi);
+            reenableCuptiCallbacks_(callbackApi);
+          }
           return;
         }
+        break;
+      case LifecycleState::InUse:
+        // Re-enabled mid-trace by toggleCollectionDynamic().
+        return;
+      case LifecycleState::TeardownPending:
+        // Winning this swap cancels the teardown: the callback can no longer
+        // move the state to Finalizing.
+        if (tryTransition(
+                LifecycleState::TeardownPending, LifecycleState::InUse)) {
+          state_.notify_all();
+
+          disableFinalizeCallbackDomains_(callbackApi);
+
+          return;
+        }
+        break;
+      case LifecycleState::Finalizing:
+      case LifecycleState::Resubscribing:
+        state_.wait(state);
+        break;
+    }
+  }
+}
+
+void CuptiActivityApi::release() {
+  if (state_.load() != LifecycleState::InUse) {
+    return;
+  }
+  // The state is InUse, so a previous resubscribeThread_ has finished or is
+  // about to see that its teardown was cancelled.
+  if (resubscribeThread_.joinable()) {
+    resubscribeThread_.join();
+  }
+
+  // Arm while still InUse so that no callback can finalize before the flush.
+  auto& callbackApi = CuptiCallbackApi::singleton();
+  bool armed = cuptiTearDown_();
+
+  if (armed && !callbackApi.initSuccess()) {
+    callbackApi.initCallbackApi();
+    armed = callbackApi.initSuccess();
+  }
+  // cuptiFinalize() runs in the exit callback of these APIs.
+  armed = armed &&
+      callbackApi.enableCallbackDomain(CUPTI_CB_DOMAIN_RUNTIME_API) &&
+      callbackApi.enableCallbackDomain(CUPTI_CB_DOMAIN_DRIVER_API);
+
+  if (!armed) {
+    if (cuptiTearDown_()) {
+      LOG(WARNING) << "CUPTI callbacks unavailable, skipping teardown";
+    }
+    expectTransition(LifecycleState::InUse, LifecycleState::Available);
+    return;
+  }
+  CUPTI_CALL(cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED));
+  LOG(INFO) << "teardownCupti armed, CUPTI subscriber before finalize:"
+            << callbackApi.getCuptiSubscriber();
+
+  if (!expectTransition(
+          LifecycleState::InUse, LifecycleState::TeardownPending)) {
+    return;
+  }
+
+  if (!cuptiLazyInit_()) {
+    resubscribeThread_ = std::thread([this] {
+      auto state = state_.load();
+
+      while (state == LifecycleState::TeardownPending ||
+             state == LifecycleState::Finalizing) {
+        state_.wait(state);
+        state = state_.load();
       }
-      // Subscribe callbacks to call cuptiFinalize in the exit callback of these
-      // APIs
-      bool status = cbapi.enableCallbackDomain(CUPTI_CB_DOMAIN_RUNTIME_API);
-      status = status && cbapi.enableCallbackDomain(CUPTI_CB_DOMAIN_DRIVER_API);
-      if (!status) {
-        LOG(WARNING)
-            << "CUPTI Callback failed to enable for domain, skipping teardown";
-        tearingDown_ = 0;
+      // Failing means a new trace took over CUPTI first.
+      if (!tryTransition(
+              LifecycleState::Available, LifecycleState::Resubscribing)) {
         return;
       }
+      disableFinalizeCallbackDomains_(CuptiCallbackApi::singleton());
+      reenableCuptiCallbacks_(CuptiCallbackApi::singleton());
 
-      // Force Flush before finalize
-      CUPTI_CALL(cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED));
-
-      LOG(INFO) << "  CUPTI subscriber before finalize:"
-                << cbapi.getCuptiSubscriber();
-      teardownCupti_ = 1;
-      std::unique_lock<std::mutex> lck(finalizeMutex_);
-      finalizeCond_.wait(lck, [&] { return teardownCupti_ == 0; });
-      lck.unlock();
-      LOG(INFO) << "teardownCupti complete";
-
-      teardownCupti_ = 0;
-      tracingEnabled_ = 0;
-
-      // Remove the callbacks used specifically for cuptiFinalize
-      cbapi.disableCallbackDomain(CUPTI_CB_DOMAIN_RUNTIME_API);
-      cbapi.disableCallbackDomain(CUPTI_CB_DOMAIN_DRIVER_API);
-
-      // Re-init CUPTI Callbacks if Lazy Re-init is not enabled.
-      if (!cuptiLazyInit_()) {
-        reenableCuptiCallbacks_(cbapi);
-      }
-      tearingDown_ = 0;
+      expectTransition(
+          LifecycleState::Resubscribing, LifecycleState::Available);
+      state_.notify_all();
     });
-    teardownThread.detach();
   }
+}
+
+bool CuptiActivityApi::tryBeginFinalize() {
+  return tryTransition(
+      LifecycleState::TeardownPending, LifecycleState::Finalizing);
+}
+
+void CuptiActivityApi::finishFinalize() {
+  if (expectTransition(LifecycleState::Finalizing, LifecycleState::Available)) {
+    LOG(INFO) << "teardownCupti complete";
+  }
+  state_.notify_all();
+}
+
+bool CuptiActivityApi::tryTransition(LifecycleState from, LifecycleState to) {
+  return state_.compare_exchange_strong(from, to);
+}
+
+bool CuptiActivityApi::expectTransition(
+    LifecycleState from,
+    LifecycleState to) {
+  auto found = from;
+  if (state_.compare_exchange_strong(found, to)) {
+    return true;
+  }
+  LOG(ERROR) << "CUPTI lifecycle state is " << static_cast<int>(found)
+             << ", expected " << static_cast<int>(from)
+             << " for the transition to " << static_cast<int>(to);
+  return false;
 }
 
 } // namespace KINETO_NAMESPACE
