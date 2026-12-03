@@ -6289,7 +6289,7 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
         ):
             torch.nested.nested_tensor(
                 [
-                    torch.randn(2, 3, device=device, dtype=dtype),
+                    torch.randn(2, 3, device=device, dtype=torch.float32),
                     torch.randn(2, 4, device=device, dtype=torch.float64),
                 ],
                 layout=torch.jagged,

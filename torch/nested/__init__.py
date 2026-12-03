@@ -48,9 +48,11 @@ def as_nested_tensor(
 
     Keyword arguments:
         dtype (:class:`torch.dtype`, optional): the desired type of returned nested tensor.
-            Default: if None, same :class:`torch.dtype` as leftmost tensor in the list.
+            Default: if None, same :class:`torch.dtype` as leftmost tensor in the list,
+            or the default used by :func:`torch.empty` for an empty jagged list.
         device (:class:`torch.device`, optional): the desired device of returned nested tensor.
-            Default: if None, same :class:`torch.device` as leftmost tensor in the list
+            Default: if None, same :class:`torch.device` as leftmost tensor in the list,
+            or the default used by :func:`torch.empty` for an empty jagged list.
         layout (:class:`torch.layout`, optional): the desired layout of returned nested tensor.
             Only strided and jagged layouts are supported. Default: if None, the strided layout.
 
@@ -231,11 +233,13 @@ def nested_tensor(
 
     Keyword arguments:
         dtype (:class:`torch.dtype`, optional): the desired type of returned nested tensor.
-            Default: if None, same :class:`torch.dtype` as leftmost tensor in the list.
+            Default: if None, same :class:`torch.dtype` as leftmost tensor in the list,
+            or the default used by :func:`torch.empty` for an empty jagged list.
         layout (:class:`torch.layout`, optional): the desired layout of returned nested tensor.
             Only strided and jagged layouts are supported. Default: if None, the strided layout.
         device (:class:`torch.device`, optional): the desired device of returned nested tensor.
-            Default: if None, same :class:`torch.device` as leftmost tensor in the list
+            Default: if None, same :class:`torch.device` as leftmost tensor in the list,
+            or the default used by :func:`torch.empty` for an empty jagged list.
         requires_grad (bool, optional): If autograd should record operations on the
             returned nested tensor. Default: ``False``.
         pin_memory (bool, optional): If set, returned nested tensor would be allocated in
