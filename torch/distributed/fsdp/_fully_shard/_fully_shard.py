@@ -384,10 +384,6 @@ class FSDPModule:
         to the module. This method is *not* recursive. By default, this frees
         the unsharded parameter storage; call :meth:`set_keep_unsharded_storage`
         to preserve it.
-
-        If an asynchronous :meth:`unshard` (``async_op=True``) is pending on
-        this module, ``reshard()`` waits for and discards it; a subsequent
-        ``handle.wait()`` is a no-op and the parameters remain sharded.
         """
         self._get_fsdp_state()._reshard()
 

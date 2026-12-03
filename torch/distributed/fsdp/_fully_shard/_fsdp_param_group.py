@@ -1130,13 +1130,13 @@ class FSDPParamGroup:
 
     # Utilities #
     def _to_sharded(self):
-        if self._all_gather_result is not None:
-            # Discard any unconsumed all-gather result (e.g. a backward
-            # prefetch of an unused group or an un-waited async unshard())
-            # before leaving parameters sharded
-            _wait_all_gather(self._all_gather_result)
-            self._all_gather_result = None
         if not self.is_sharded:
+            if self._all_gather_result is not None:
+                # A backward prefetch of a group that backward did not use was
+                # gathered over the post-forward mesh, which a later forward
+                # cannot copy out, so wait for it and discard it
+                _wait_all_gather(self._all_gather_result)
+                self._all_gather_result = None
             for fsdp_param in self.fsdp_params:
                 fsdp_param.to_sharded()
             self._sharded_state = ShardedState.SHARDED
