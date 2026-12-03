@@ -210,6 +210,32 @@ class CUDAAllocator : public DeviceAllocator {
         " does not yet support setNoSplit. "
         "If you need it, please file an issue describing your use case.");
   }
+  // While set, an allocation routed to the pool that finds no free block is
+  // served as if no pool were routed, instead of growing the pool.
+  virtual void setNoGrow(
+      c10::DeviceIndex device,
+      MempoolId_t mempool_id,
+      bool no_grow) {
+    TORCH_CHECK(
+        false,
+        name(),
+        " does not yet support setNoGrow. "
+        "If you need it, please file an issue describing your use case.");
+  }
+  // Moves the pool's cached segments to `stream`, so allocations on `stream`
+  // can take their free blocks, after waiting for the uses on other streams
+  // (recordStream) of blocks freed while still in use. The caller orders the
+  // old and new streams.
+  virtual void setPoolStream(
+      c10::DeviceIndex device,
+      MempoolId_t mempool_id,
+      cudaStream_t stream) {
+    TORCH_CHECK(
+        false,
+        name(),
+        " does not yet support setPoolStream. "
+        "If you need it, please file an issue describing your use case.");
+  }
 
   // returns true if the allocated blocks are equal to expected live allocations
   virtual bool checkPoolLiveAllocations(
@@ -571,6 +597,18 @@ inline void setUseOnOOM(
 }
 inline void setNoSplit(c10::DeviceIndex device, MempoolId_t mempool_id) {
   get()->setNoSplit(device, mempool_id);
+}
+inline void setNoGrow(
+    c10::DeviceIndex device,
+    MempoolId_t mempool_id,
+    bool no_grow) {
+  get()->setNoGrow(device, mempool_id, no_grow);
+}
+inline void setPoolStream(
+    c10::DeviceIndex device,
+    MempoolId_t mempool_id,
+    cudaStream_t stream) {
+  get()->setPoolStream(device, mempool_id, stream);
 }
 inline int getPoolUseCount(c10::DeviceIndex device, MempoolId_t mempool_id) {
   return get()->getPoolUseCount(device, mempool_id);

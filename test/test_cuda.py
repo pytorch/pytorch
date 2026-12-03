@@ -13399,6 +13399,104 @@ print(json.dumps({"allocs": len(alloc_calls), "frees": len(free_calls)}))
             f"but got {blocks_no_split} vs {blocks_split}",
         )
 
+    @staticmethod
+    def _pool_reserved(pool):
+        return sum(seg["total_size"] for seg in pool.snapshot())
+
+    @staticmethod
+    def _in_pool(t, pool):
+        return any(
+            seg["address"] <= t.data_ptr() < seg["address"] + seg["total_size"]
+            for seg in pool.snapshot()
+        )
+
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
+    def test_mempool_set_pool_stream(self):
+        # A pool's free blocks serve only allocations on the stream that
+        # allocated them, until setPoolStream moves the pool to another stream.
+        device = torch.cuda.current_device()
+        pool = torch.cuda.MemPool()
+        s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
+        nelem = 8 * 1024 * 1024 // 4
+
+        def alloc_on(stream):
+            with torch.cuda.stream(stream), torch.cuda.use_mem_pool(pool):
+                return torch.empty(nelem, device="cuda")
+
+        ptr = alloc_on(s1).data_ptr()  # freed: a free block of s1
+        reserved = self._pool_reserved(pool)
+
+        torch._C._cuda_setPoolStream(device, pool.id, s2.cuda_stream)
+        self.assertTrue(
+            all(seg["stream"] == s2.cuda_stream for seg in pool.snapshot())
+        )
+        t = alloc_on(s2)
+        self.assertEqual(t.data_ptr(), ptr)
+        self.assertEqual(self._pool_reserved(pool), reserved)
+        del t
+
+        torch._C._cuda_setPoolStream(device, pool.id, s1.cuda_stream)
+        self.assertTrue(
+            all(seg["stream"] == s1.cuda_stream for seg in pool.snapshot())
+        )
+        self.assertEqual(alloc_on(s1).data_ptr(), ptr)
+        # Back on s1, an allocation on s2 can't take the block: the pool grows.
+        t = alloc_on(s2)
+        self.assertNotEqual(t.data_ptr(), ptr)
+        self.assertGreater(self._pool_reserved(pool), reserved)
+
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
+    def test_mempool_set_pool_stream_waits_for_other_stream_uses(self):
+        # A block freed while another stream still uses it (record_stream) is
+        # in no free list until that use is done; setPoolStream waits for it.
+        device = torch.cuda.current_device()
+        pool = torch.cuda.MemPool()
+        side, other = torch.cuda.Stream(), torch.cuda.Stream()
+        nelem = 8 * 1024 * 1024 // 4
+        with torch.cuda.use_mem_pool(pool):
+            t = torch.ones(nelem, device="cuda")
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            torch.cuda._sleep(100_000_000)
+            t.sum()
+        t.record_stream(side)
+        ptr = t.data_ptr()
+        del t
+
+        torch._C._cuda_setPoolStream(device, pool.id, other.cuda_stream)
+        self.assertTrue(side.query())
+        with torch.cuda.stream(other), torch.cuda.use_mem_pool(pool):
+            self.assertEqual(torch.empty(nelem, device="cuda").data_ptr(), ptr)
+
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
+    def test_mempool_no_grow(self):
+        # A no-grow pool's allocation that finds no free block comes from the
+        # default pool instead of growing it.
+        device = torch.cuda.current_device()
+        pool = torch.cuda.MemPool()
+        nelem = 8 * 1024 * 1024 // 4
+        with torch.cuda.use_mem_pool(pool):
+            a = torch.empty(nelem, device="cuda")
+        reserved = self._pool_reserved(pool)
+        a_ptr = a.data_ptr()
+
+        torch._C._cuda_setNoGrow(device, pool.id, True)
+        try:
+            with torch.cuda.use_mem_pool(pool):
+                big = torch.empty(4 * nelem, device="cuda")
+                del a
+                fits = torch.empty(nelem, device="cuda")
+        finally:
+            torch._C._cuda_setNoGrow(device, pool.id, False)
+        self.assertFalse(self._in_pool(big, pool))
+        self.assertEqual(fits.data_ptr(), a_ptr)
+        self.assertEqual(self._pool_reserved(pool), reserved)
+
+        with torch.cuda.use_mem_pool(pool):
+            grown = torch.empty(4 * nelem, device="cuda")
+        self.assertTrue(self._in_pool(grown, pool))
+        self.assertGreater(self._pool_reserved(pool), reserved)
+
     @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
     @unittest.skipIf(EXPANDABLE_SEGMENTS, "not supported by expandable segments")
     @serialTest()

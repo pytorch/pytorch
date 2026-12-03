@@ -1715,6 +1715,29 @@ static void registerCudaPluggableAllocator(PyObject* module) {
       });
 
   m.def(
+      "_cuda_setNoGrow",
+      [](c10::DeviceIndex device,
+         at::cuda::MempoolId_t mempool_id,
+         bool no_grow) {
+        c10::cuda::CUDACachingAllocator::setNoGrow(
+            device, mempool_id, no_grow);
+      });
+
+  m.def(
+      "_cuda_setPoolStream",
+      [](c10::DeviceIndex device,
+         at::cuda::MempoolId_t mempool_id,
+         uintptr_t stream) {
+        // Waits for the pool's blocks still used on other streams.
+        pybind11::gil_scoped_release no_gil;
+        c10::cuda::CUDACachingAllocator::setPoolStream(
+            device,
+            mempool_id,
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            reinterpret_cast<cudaStream_t>(stream));
+      });
+
+  m.def(
       "_host_beginAllocateCurrentThreadToPool",
       [](at::cuda::MempoolId_t mempool_id) {
         at::getHostAllocator(at::kCUDA)->begin_allocate_current_thread_to_pool(
