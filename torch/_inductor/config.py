@@ -668,6 +668,17 @@ autotune_cudagraph_benchmarking_iters: int = int(
     os.environ.get("TORCHINDUCTOR_AUTOTUNE_CUDAGRAPH_BENCHMARKING_ITERS", "1")
 )
 
+# Microseconds of device-side sleep that InductorBenchmarker enqueues on CUDA after
+# each L2 flush and before the start event, stretched to the estimated runtime of
+# the benchmarked callable. Without it, a flush that finishes before the host has
+# launched the callable lets the start event fire early and host launch latency is
+# timed as kernel time. The stretch keeps back-to-back benchmark loops near 50%
+# duty, so long kernels don't trip the GPU power cap mid-benchmark. The sleep counts
+# against the benchmark duration budget. 0 disables it.
+benchmark_pre_start_sleep_us: float = float(
+    os.environ.get("TORCHINDUCTOR_BENCHMARK_PRE_START_SLEEP_US", "100")
+)
+
 
 # Modifies the number of autotuning choices displayed, set to None for all
 def _autotune_num_choices_displayed_default() -> int | None:
@@ -833,6 +844,16 @@ max_autotune_conv_bwd_input_backends = os.environ.get(
 # benchmarks can overrate templates against vendor GEMMs under concurrent,
 # power-capped serving.
 max_autotune_extern_gemm_preference: float = 1.0
+
+# Repeats of the near-tie re-benchmark, which runs only while
+# V.choices.extern_choice_preference (max_autotune_extern_gemm_preference) is > 1.0:
+# when the fastest extern choice and the fastest other choice are within that factor,
+# both are benchmarked this many more times in alternating order and their timings
+# are replaced by the minimum before the preference decides between them, so one
+# noisy timing doesn't decide the tie. 0 disables it.
+max_autotune_near_tie_rebenchmark_reps: int = int(
+    os.environ.get("TORCHINDUCTOR_MAX_AUTOTUNE_NEAR_TIE_REBENCHMARK_REPS", "3")
+)
 
 # Specify the size of the search space for GEMM autotuning.
 # DEFAULT     - balance between compile time overhead and performance

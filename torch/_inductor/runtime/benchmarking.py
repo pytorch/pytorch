@@ -617,6 +617,13 @@ class TritonBenchmarker(Benchmarker):
             raise
 
 
+@functools.cache
+def _sm_clock_khz(device_index: int) -> int:
+    """Peak SM clock of a CUDA device in kHz. torch.cuda._sleep counts cycles and
+    the SM never runs faster than this, so the sleep is at least as long as asked."""
+    return torch.cuda.get_device_properties(device_index).clock_rate
+
+
 class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
     @cached_property
     def L2_cache_size(self: Self) -> int:
@@ -639,6 +646,20 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
             if cache_size:
                 return cache_size
         return 256 * 1024 * 1024
+
+    def _pre_start_sleep_ms(self: Self, device_type: str, estimated_ms: float) -> float:
+        """Length of the device-side sleep enqueued between the L2 flush and the start
+        event; see config.benchmark_pre_start_sleep_us. 0 when disabled. Only CUDA,
+        where it is validated; ROCm has torch.cuda._sleep too but is untested."""
+        sleep_us = inductor_config.benchmark_pre_start_sleep_us
+        if sleep_us <= 0 or device_type != "cuda" or torch.version.hip is not None:
+            return 0.0
+        return max(sleep_us / 1000.0, estimated_ms)
+
+    def _pre_start_sleep(self: Self, sleep_ms: float) -> None:
+        if sleep_ms > 0:
+            clock_khz = _sm_clock_khz(torch.cuda.current_device())
+            torch.cuda._sleep(int(sleep_ms * clock_khz))
 
     def get_event_pairs(
         self: Self, iters: int, device_type: str | torch.device | None = None
@@ -765,6 +786,7 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         buffer.zero_()
 
         # estimate the runtime of `_callable`
+        estimation_sleep_ms = self._pre_start_sleep_ms(device_type, 0.0)
         event_pairs = self.get_event_pairs(estimation_iters, device_type=device_type)
         for start_event, end_event in event_pairs:
             # Clear gradients before timing (matches triton.testing.do_bench)
@@ -772,16 +794,26 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
                 for x in grad_to_none:
                     x.grad = None
             buffer.zero_()
+            self._pre_start_sleep(estimation_sleep_ms)
             start_event.record()
             _callable()
             end_event.record()
         device_interface.synchronize()
         estimated_timing = self.get_event_pairs_min_timing(event_pairs)
 
-        # adjust `benchmark_iters` to fit in the maximum benchmarking duration
-        if estimated_timing > 0:
+        # adjust `benchmark_iters` to fit in the maximum benchmarking duration,
+        # counting the pre-start sleep
+        benchmark_sleep_ms = self._pre_start_sleep_ms(device_type, estimated_timing)
+        if estimated_timing + benchmark_sleep_ms > 0:
             benchmark_iters = max(
-                min(benchmark_iters, int(max_benchmark_duration // estimated_timing)), 1
+                min(
+                    benchmark_iters,
+                    int(
+                        max_benchmark_duration
+                        // (estimated_timing + benchmark_sleep_ms)
+                    ),
+                ),
+                1,
             )
 
         # do the memory warmup
@@ -796,6 +828,7 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
                 for x in grad_to_none:
                     x.grad = None
             buffer.zero_()
+            self._pre_start_sleep(benchmark_sleep_ms)
             start_event.record()
             _callable()
             end_event.record()
