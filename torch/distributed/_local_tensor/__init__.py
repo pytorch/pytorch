@@ -311,21 +311,21 @@ def _combine_any_rank_results(rank_results: dict[int, Any]) -> Any:
     return any_v
 
 
-def _combine_rank_results(rank_results: dict[int, Any], default: Any | None) -> Any:
+def _combine_rank_results(rank_results: dict[int, Any]) -> Any:
     rank_value = next(iter(rank_results.values()))
 
     # Lists and tuples are combined element by element, recursively, so nested
     # results such as tuples of tuples work. A rank whose sequence is shorter gets
-    # ``default`` for the missing elements (e.g. aten.split returning fewer chunks
-    # on some ranks).
+    # None for the missing elements (aten.split results are padded beforehand by
+    # _pad_split_results).
     if isinstance(rank_value, (list, tuple)):
         max_rank_result_len = max(len(v) for v in rank_results.values())
         ret_list = []
         for i in range(max_rank_result_len):
             rank_col_results = {
-                r: v[i] if i < len(v) else default for r, v in rank_results.items()
+                r: v[i] if i < len(v) else None for r, v in rank_results.items()
             }
-            ret_list.append(_combine_rank_results(rank_col_results, default))
+            ret_list.append(_combine_rank_results(rank_col_results))
         return type(rank_value)(ret_list)
     else:
         return _combine_any_rank_results(rank_results)
@@ -336,6 +336,27 @@ def _zero_sized_like(tensor: torch.Tensor, dim: int) -> torch.Tensor:
     tensor_size[dim] = 0
     empty_tensor = torch.empty(*tensor_size, dtype=tensor.dtype, device=tensor.device)
     return empty_tensor
+
+
+def _pad_split_results(flat_rank_rets: dict[int, Any], flat_args: list[Any]) -> None:
+    """Pad every rank's aten.split result to the same number of chunks.
+
+    Under LocalTensor, torch.chunk becomes a per-rank split whose split size is
+    computed per rank, so ranks whose split dims differ can get different numbers
+    of chunks (an empty dim gives one). Pad each short list with empty views of
+    that rank's own input along the split dim: same sizes on the other dims,
+    dtype and dispatch keys as that rank's tensor.
+    """
+    num_chunks = max(len(chunks) for chunks in flat_rank_rets.values())
+    split_dim = 0 if len(flat_args) < 3 else flat_args[2]
+    for r, chunks in flat_rank_rets.items():
+        missing = num_chunks - len(chunks)
+        if missing:
+            tensor = _map_to_rank_local_val(flat_args[0], r)
+            end = tensor.size(split_dim)
+            flat_rank_rets[r] = list(chunks) + [
+                tensor.narrow(split_dim, end, 0) for _ in range(missing)
+            ]
 
 
 def _for_each_rank_run_func(
@@ -358,7 +379,6 @@ def _for_each_rank_run_func(
 
     flat_rank_rets = {}
 
-    default_value: Tensor | None = None
     for r in sorted(ranks):
         if use_per_rank_rng:
             if lm is None:
@@ -384,14 +404,8 @@ def _for_each_rank_run_func(
                 raise AssertionError
             lm._per_rank_rng_states[r] = _get_rng_state()
 
-        if default_value is None and func is torch.ops.aten.split.Tensor:
-            # If split happens over the dimension smaller than the number of chunks
-            # it is possible that some ranks will produce shorter lists of chunks.
-            # In order to make the result across all ranks of the same length we
-            # append empty tensors (zero size on the split dimension).
-            tensor = rank_flat_args[0]
-            split_dim = 0 if len(rank_flat_args) < 3 else rank_flat_args[2]
-            default_value = _zero_sized_like(tensor, split_dim)
+    if func is torch.ops.aten.split.Tensor:
+        _pad_split_results(flat_rank_rets, flat_args)
 
     if _is_inplace_op(func):
         alias = False
@@ -401,7 +415,7 @@ def _for_each_rank_run_func(
             # Ensure that wrapper tensor size is synchronized with its local tensors
             ret._sync_meta()
     else:
-        ret = _combine_rank_results(flat_rank_rets, default_value)
+        ret = _combine_rank_results(flat_rank_rets)
 
     if alias:
         return return_and_correct_aliasing(func, args, kwargs, ret)
