@@ -618,8 +618,8 @@ class TestBucketingTrace(torch._dynamo.test_case.TestCase):
         self.assertEqual(transposed.meta["val"].stride(), (1, 8))
 
 
-class TestBucketingTraceAccelerator(torch._dynamo.test_case.TestCase):
-    hw_classification = HardwareClassification.ACCELERATOR
+class TestBucketingTraceCUDA(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.CUDA
 
     @unittest.skipUnless(HAS_GPU, "CUDA required")
     def test_fused_all_gather_unpack_handles_mixed_dtypes(self):
@@ -4521,7 +4521,33 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
             "Mismatch between eager and compiled output.",
         )
 
-    @skip_if_lt_x_gpu(2)
+
+class TestCompileSyncPgCrossRanks(MultiProcessTestCase):
+    """
+    The compile time sync runs on a gloo process group over CPU, so unlike the rest of
+    TestSyncDecisionCrossRanks these need no accelerator.
+    """
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._spawn_processes()
+
+    @property
+    def world_size(self) -> int:
+        return 2
+
+    def _init_process_group(self, timeout: datetime.timedelta | None = None) -> None:
+        store = torch.distributed.FileStore(self.file_name, self.world_size)
+        torch.distributed.init_process_group(
+            backend="gloo",
+            world_size=self.world_size,
+            rank=self.rank,
+            store=store,
+            timeout=timeout,
+        )
+
     @requires_gloo()
     def test_regression_use_nccl_estimate_with_gloo(self):
         # Test checks that using nccl estimator option does not hard fail
@@ -4566,33 +4592,6 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
                 )
                 if not (est_ms_nccl > 0):
                     raise AssertionError(f"Expected est_ms_nccl > 0, got {est_ms_nccl}")
-
-
-class TestCompileSyncPgCrossRanks(MultiProcessTestCase):
-    """
-    The compile time sync runs on a gloo process group over CPU, so unlike the rest of
-    TestSyncDecisionCrossRanks these need no accelerator.
-    """
-
-    hw_classification = HardwareClassification.GENERIC
-
-    def setUp(self) -> None:
-        super().setUp()
-        self._spawn_processes()
-
-    @property
-    def world_size(self) -> int:
-        return 2
-
-    def _init_process_group(self, timeout: datetime.timedelta | None = None) -> None:
-        store = torch.distributed.FileStore(self.file_name, self.world_size)
-        torch.distributed.init_process_group(
-            backend="gloo",
-            world_size=self.world_size,
-            rank=self.rank,
-            store=store,
-            timeout=timeout,
-        )
 
     def test_sync_cache_decision_cross_ranks(self):
         # A cache hit on one rank and a miss on another leaves only the missing rank
