@@ -609,7 +609,7 @@ class Vectorized<ComplexFlt> {
   }
 
   DEFINE_MEMBER_OP(operator==, ComplexFlt, vec_cmpeq)
-  DEFINE_MEMBER_OP(operator!=, ComplexFlt, vec_cmpne)
+  DEFINE_MEMBER_OP(operator!=, ComplexFlt, vec_cmpne_fp)
 
   DEFINE_MEMBER_OP(operator+, ComplexFlt, vec_add)
   DEFINE_MEMBER_OP(operator-, ComplexFlt, vec_sub)
