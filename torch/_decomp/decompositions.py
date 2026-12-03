@@ -2736,6 +2736,15 @@ def native_batch_norm_backward(
     # outputs are unused either way.)
     grad_input = None
     if output_mask[0]:
+        # Same op order as before the mask check, so traced graphs keep their
+        # node order.
+        grad_mean = _broadcast_batch_norm_backward(
+            grad_output_sum * norm, broadcast_mask
+        )
+        proj_scale = _broadcast_batch_norm_backward(
+            torch.mul(dot_p * norm, invstd * invstd),  # type: ignore[operator]
+            broadcast_mask,
+        )
         if weight_cast is None:
             grad_scale = _broadcast_batch_norm_backward(invstd, broadcast_mask) * 1.0  # type: ignore[arg-type]
         else:
@@ -2743,13 +2752,6 @@ def native_batch_norm_backward(
                 invstd * weight_cast, broadcast_mask
             )
         if train:
-            grad_mean = _broadcast_batch_norm_backward(
-                grad_output_sum * norm, broadcast_mask
-            )
-            proj_scale = _broadcast_batch_norm_backward(
-                torch.mul(dot_p * norm, invstd * invstd),  # type: ignore[operator]
-                broadcast_mask,
-            )
             proj = (input_cast - mean) * proj_scale  # type: ignore[operator]
             grad_input = ((grad_out_cast - proj) - grad_mean) * grad_scale
         else:
