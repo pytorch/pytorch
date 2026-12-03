@@ -4877,7 +4877,7 @@ def sample_inputs_rms_norm(opinfo, device, dtype, requires_grad, **kwargs):
 
 def sample_inputs_rms_norm_cutedsl(opinfo, device, dtype, requires_grad, **kwargs):
     # Shapes chosen to land on the quack/cutedsl override's supported path:
-    # fp16/bf16/fp32, a supported arch, rank >= 2.
+    # fp16/bf16/fp32, arch in rmsnorm_impl.py's _SUPPORTED_ARCHES, rank >= 2.
     make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
     cases = (
         ((8, 128), (128,), {'eps': 1e-5}),
