@@ -30,7 +30,6 @@ from torch.testing._internal.common_utils import (
     TestCase,
 )
 from torch.testing._internal.inductor_utils import (
-    GPU_TYPE,
     platform_supports_tensor_descriptor,
     requires_block_ptr,
 )
@@ -92,12 +91,7 @@ class TestRecursiveLaneSplit(TestCase):
         ],
     )
     def test_storage_bits(self, device, rank, factor, dtype, persistent):
-        # is_triton_fp8_dtype_supported only asks Triton about CUDA devices, and
-        # Intel's Triton has no fnuz float8 formats.
-        if not is_triton_fp8_dtype_supported(dtype, device) or (
-            self.device_type == "xpu"
-            and dtype in (torch.float8_e4m3fnuz, torch.float8_e5m2fnuz)
-        ):
+        if not is_triton_fp8_dtype_supported(dtype, device):
             self.skipTest(f"Triton does not support {dtype} on this device")
         prefix = (4,) if rank == 2 else (2, 2)
         shape = (*prefix, factor)
@@ -638,16 +632,16 @@ class TestNestedLaneSplits(NestedLaneTestCase):
 instantiate_device_type_tests(TestNestedAsmLaneInputs, globals(), only_for="cuda")
 
 instantiate_device_type_tests(
-    TestRecursiveLaneSplit, globals(), only_for=GPU_TYPE, allow_xpu=True
+    TestRecursiveLaneSplit, globals(), except_for="cpu", allow_xpu=True
 )
 instantiate_device_type_tests(
-    TestPitchedLaneSources, globals(), only_for=GPU_TYPE, allow_xpu=True
+    TestPitchedLaneSources, globals(), except_for="cpu", allow_xpu=True
 )
 instantiate_device_type_tests(
-    TestNestedLaneForwarding, globals(), only_for=GPU_TYPE, allow_xpu=True
+    TestNestedLaneForwarding, globals(), except_for="cpu", allow_xpu=True
 )
 instantiate_device_type_tests(
-    TestNestedLaneSplits, globals(), only_for=GPU_TYPE, allow_xpu=True
+    TestNestedLaneSplits, globals(), except_for="cpu", allow_xpu=True
 )
 
 

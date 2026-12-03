@@ -4676,6 +4676,22 @@ def is_rocm() -> bool:
 def _triton_supported_fp8_dtypes(
     backend_name: str, arch: int | str, warp_size: int
 ) -> tuple[str, ...] | None:
+    return _query_triton_supported_fp8_dtypes(backend_name, arch, warp_size)
+
+
+@functools.lru_cache(None)
+def _triton_xpu_supported_fp8_dtypes(device_index: int) -> tuple[str, ...] | None:
+    # Intel's Triton takes the device capability dict as the target arch, the
+    # same value Inductor passes when compiling for XPU. A dict cannot key the
+    # cache above, so cache per device index instead.
+    return _query_triton_supported_fp8_dtypes(
+        "xpu", torch.xpu.get_device_capability(device_index), 32
+    )
+
+
+def _query_triton_supported_fp8_dtypes(
+    backend_name: str, arch: int | str | dict[str, Any], warp_size: int
+) -> tuple[str, ...] | None:
     if not has_triton_package():
         return None
 
@@ -4712,6 +4728,16 @@ def is_triton_fp8_dtype_supported(
         if device is None:
             return True
         device = torch.device(device)
+        if device.type == "xpu":
+            if not torch.xpu.is_available():
+                return True
+            device_index = device.index
+            if device_index is None:
+                device_index = torch.xpu.current_device()
+            supported_fp8_dtypes = _triton_xpu_supported_fp8_dtypes(device_index)
+            if supported_fp8_dtypes is None:
+                return True
+            return triton_dtype in supported_fp8_dtypes
         if device.type != "cuda":
             return True
         if not torch.cuda.is_available():
