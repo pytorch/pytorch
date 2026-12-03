@@ -175,6 +175,132 @@ class TestFSDPCommContext(TestCase):
         comm_ctx.all_gather_stream.wait_event.assert_not_called()
         self.assertIsNone(comm_ctx.all_gather_state)
 
+    def test_backward_prefetch_slices_predecessor_groups(self):
+        comm_ctx = FSDPCommContext()
+        comm_ctx.post_forward_order = []
+
+        def make_group(
+            modules: tuple[object, ...], index: int, num_groups: int
+        ) -> FSDPParamGroup:
+            group = FSDPParamGroup.__new__(FSDPParamGroup)
+            group.comm_ctx = comm_ctx
+            group.modules = modules
+            group._param_group_index = index
+            group._num_param_groups = num_groups
+            group._post_forward_indices = []
+            group._training_state = TrainingState.PRE_BACKWARD
+            return group
+
+        s0 = make_group((object(),), 0, 1)
+        s1 = make_group((object(),), 0, 1)
+        mod_a, mod_b, mod_c = (object(),), (object(),), (object(),)
+        a0, a1, a2 = (
+            make_group(mod_a, 0, 3),
+            make_group(mod_a, 1, 3),
+            make_group(mod_a, 2, 3),
+        )
+        b0, b1 = make_group(mod_b, 0, 2), make_group(mod_b, 1, 2)
+        c0 = make_group(mod_c, 0, 1)
+
+        # Forward order: S0 -> S1 -> S1 -> A (3 groups) -> B (2 groups) -> B -> C
+        for group in (s0, s1, s1, a0, a1, a2, b0, b1, b0, b1, c0):
+            group._record_post_forward()
+
+        prefetched: list[tuple[FSDPParamGroup, str]] = []
+        with patch.object(
+            FSDPParamGroup,
+            "_prefetch_unshard",
+            staticmethod(
+                lambda target, pass_type: prefetched.append((target, pass_type))
+            ),
+        ):
+            # Non-PRE_BACKWARD state returns without popping or prefetching.
+            c0._training_state = TrainingState.IDLE
+            c0._backward_prefetch()
+            self.assertEqual(prefetched, [])
+            self.assertEqual(c0._post_forward_indices, [10])
+            c0._training_state = TrainingState.PRE_BACKWARD
+
+            # Single-group C prefetches all groups of multi-group B in reverse.
+            c0._backward_prefetch()
+            self.assertEqual(prefetched, [(b1, "backward"), (b0, "backward")])
+            self.assertEqual(c0._post_forward_indices, [])
+            prefetched.clear()
+
+            # Groups run in forward order (0..N-1) per FSDPState._pre_backward.
+            # Second B sees previous B (same modules) -> skips.
+            b0._backward_prefetch()
+            b1._backward_prefetch()
+            self.assertEqual(prefetched, [])
+
+            # First B prefetches all 3 groups of A in reverse; group 0 skips.
+            b0._backward_prefetch()
+            self.assertEqual(prefetched, [])
+            b1._backward_prefetch()
+            self.assertEqual(
+                prefetched, [(a2, "backward"), (a1, "backward"), (a0, "backward")]
+            )
+            self.assertEqual(b0._post_forward_indices, [])
+            self.assertEqual(b1._post_forward_indices, [])
+            prefetched.clear()
+
+            # 3-group A triggers once on its last group (index 2) and prefetches S1.
+            a0._backward_prefetch()
+            a1._backward_prefetch()
+            self.assertEqual(prefetched, [])
+            a2._backward_prefetch()
+            self.assertEqual(prefetched, [(s1, "backward")])
+            prefetched.clear()
+            for g in (a0, a1, a2):
+                self.assertEqual(g._post_forward_indices, [])
+
+            # Second S1 sees previous S1 (same modules) -> skips; first S1 -> S0.
+            s1._backward_prefetch()
+            self.assertEqual(prefetched, [])
+            s1._backward_prefetch()
+            self.assertEqual(prefetched, [(s0, "backward")])
+            prefetched.clear()
+
+            # First module S0 has module_start == 0; extra call hits empty guard.
+            s0._backward_prefetch()
+            s0._backward_prefetch()
+            self.assertEqual(prefetched, [])
+            self.assertEqual(s0._post_forward_indices, [])
+
+    def test_backward_prefetch_multi_group_at_start(self):
+        # A multi-group module at index 0 has curr_index > 0 on its last group
+        # while module_start == 0; it must not wrap around to order[-1].
+        comm_ctx = FSDPCommContext()
+        comm_ctx.post_forward_order = []
+
+        def make_group(
+            modules: tuple[object, ...], index: int, num_groups: int
+        ) -> FSDPParamGroup:
+            group = FSDPParamGroup.__new__(FSDPParamGroup)
+            group.comm_ctx = comm_ctx
+            group.modules = modules
+            group._param_group_index = index
+            group._num_param_groups = num_groups
+            group._post_forward_indices = []
+            group._training_state = TrainingState.PRE_BACKWARD
+            return group
+
+        mod_a = (object(),)
+        a0, a1 = make_group(mod_a, 0, 2), make_group(mod_a, 1, 2)
+        b0 = make_group((object(),), 0, 1)
+        for group in (a0, a1, b0):
+            group._record_post_forward()
+
+        prefetched: list[FSDPParamGroup] = []
+        with patch.object(
+            FSDPParamGroup,
+            "_prefetch_unshard",
+            staticmethod(lambda target, _: prefetched.append(target)),
+        ):
+            a0._backward_prefetch()
+            a1._backward_prefetch()
+        self.assertEqual(prefetched, [])
+
 
 class TestFullyShardCustomAllReduceErrors(TestCase):
     def test_invalid_parameter_groups(self):
