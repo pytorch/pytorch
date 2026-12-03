@@ -5,6 +5,8 @@
 #include <ATen/cuda/detail/KernelUtils.h>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/TensorUtils.h>
+#include <ATen/MemoryOverlap.h>
+#include <ATen/ExpandUtils.h>
 #include <ATen/TensorOperators.h>
 #include <ATen/native/cuda/Loops.cuh>
 #include <ATen/native/Resize.h>
@@ -17,11 +19,14 @@
 #else
 #include <ATen/ops/binary_cross_entropy_backward_native.h>
 #include <ATen/ops/binary_cross_entropy_native.h>
+#include <ATen/ops/empty.h>
 #include <ATen/ops/empty_like.h>
 #include <ATen/ops/exp.h>
+#include <ATen/ops/mean.h>
 #include <ATen/ops/nll_loss_backward_native.h>
 #include <ATen/ops/nll_loss_forward_native.h>
 #include <ATen/ops/squeeze.h>
+#include <ATen/ops/sum.h>
 #endif
 
 constexpr float EPSILON = 1e-12;
@@ -62,7 +67,9 @@ void binary_cross_entropy_backward_out_kernel(Tensor& grad_input, const Tensor& 
 namespace at::native {
 
 Tensor binary_cross_entropy_cuda(const Tensor& input, const Tensor& target, const std::optional<Tensor>& weight_opt, int64_t reduction) {
-    Tensor loss = at::empty_like(input);
+    Tensor loss = reduction == at::Reduction::None
+        ? at::empty_like(input)
+        : at::empty({0}, input.options());
     return at::native::binary_cross_entropy_out_cuda(
         input, target, weight_opt, reduction, loss);
 }
@@ -72,12 +79,41 @@ Tensor& binary_cross_entropy_out_cuda(const Tensor& input, const Tensor& target,
   c10::MaybeOwned<Tensor> weight_maybe_owned = at::borrow_from_optional_tensor(weight_opt);
   const Tensor& weight = *weight_maybe_owned;
 
-  Tensor loss_squeezed = at::squeeze(loss);
+  TORCH_CHECK_VALUE(
+      reduction == at::Reduction::None || reduction == at::Reduction::Mean ||
+          reduction == at::Reduction::Sum,
+      "binary_cross_entropy: invalid reduction ", reduction);
+  Tensor input_squeezed = at::squeeze(input);
+  Tensor target_squeezed = at::squeeze(target);
+  Tensor unreduced = loss;
+  if (reduction != at::Reduction::None) {
+    // `loss` only receives the 0-d reduced value (it is resized below), so
+    // compute the elementwise loss into a temporary. `loss` is then no longer
+    // an operand of the iterator or of `mul_`, which checked it for overlap with
+    // input/target/weight, so check those here: input/target squeezed, as the
+    // iterator would, and the weight unsqueezed, as the in-place `mul_` would.
+    at::assert_no_internal_overlap(loss);
+    at::assert_no_partial_overlap(at::squeeze(loss), input_squeezed);
+    at::assert_no_partial_overlap(at::squeeze(loss), target_squeezed);
+    if (weight.defined()) {
+      at::assert_no_partial_overlap(loss, weight);
+    }
+    // squeeze(unreduced) must be the shape the iterator below writes, the
+    // broadcast of the squeezed operands. When that is the squeezed input's
+    // shape, allocate like the input (its layout, and its unsqueezed shape,
+    // which `mul_(weight)` relies on); otherwise the shape has no size-1 dims,
+    // so squeeze(empty(shape)) is that shape.
+    auto shape = at::infer_size(input_squeezed.sizes(), target_squeezed.sizes());
+    unreduced = input_squeezed.sizes() == c10::IntArrayRef(shape)
+        ? at::empty_like(input, loss.options())
+        : at::empty(shape, loss.options());
+  }
+  Tensor loss_squeezed = at::squeeze(unreduced);
 
   TensorIterator iter = TensorIteratorConfig()
       .add_output(loss_squeezed)
-      .add_owned_const_input(at::squeeze(input))
-      .add_owned_const_input(at::squeeze(target))
+      .add_const_input(input_squeezed)
+      .add_const_input(target_squeezed)
       .build();
   AT_DISPATCH_FLOATING_TYPES_AND2(at::ScalarType::Half, at::ScalarType::BFloat16, iter.common_dtype(), "binary_cross_entropy_out_cuda", [&]() {
     gpu_kernel(iter,
@@ -100,17 +136,17 @@ Tensor& binary_cross_entropy_out_cuda(const Tensor& input, const Tensor& target,
     );
   });
   if (weight.defined()) {
-    loss.mul_(weight);
+    unreduced.mul_(weight);
   }
 
   if (reduction != at::Reduction::None) {
-    Tensor loss_reduced;
+    // Resize `loss` without a warning and reduce into it.
+    loss.resize_({});
     if (reduction == at::Reduction::Mean) {
-      loss_reduced = loss.mean();
-    } else if (reduction == at::Reduction::Sum) {
-      loss_reduced = loss.sum();
+      at::mean_out(loss, unreduced, IntArrayRef{});
+    } else {
+      at::sum_out(loss, unreduced, IntArrayRef{});
     }
-    loss.resize_as_(loss_reduced).copy_(loss_reduced);
   }
 
   return loss;
