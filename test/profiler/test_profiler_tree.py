@@ -584,9 +584,7 @@ class TestProfilerTree(_TestProfilerTreeBase):
                       ...
                     torch/utils/_pytree.py(...): tree_map
                       ...
-                    torch/_ops.py(...): __call__
-                      <built-in method  of PyCapsule object at 0xXXXXXXXXXXXX>
-                        aten::add
+                    aten::add
                     torch/utils/_pytree.py(...): tree_map
                       ...
               torch/profiler/profiler.py(...): __exit__
@@ -1062,12 +1060,10 @@ class TestProfilerTreeCUDA(_TestProfilerTreeBase):
                             [memory]
                           aten::zero_
                   torch/autograd/profiler.py(...): __enter__
-                    torch/_ops.py(...): __call__
-                      <built-in method _record_function_enter of PyCapsule object at 0xXXXXXXXXXXXX>
-                        Optimizer.step#SGD.step
-                          aten::empty
-                            [memory]
-                          [memory]
+                    Optimizer.step#SGD.step
+                      aten::empty
+                        [memory]
+                      [memory]
                     [memory]
                   torch/optim/optimizer.py(...): _use_grad
                     <built-in function is_grad_enabled>
@@ -1123,8 +1119,6 @@ class TestProfilerTreeCUDA(_TestProfilerTreeBase):
                       <built-in function is_grad_enabled>
                       <built-in function _set_grad_enabled>
                   torch/autograd/profiler.py(...): __exit__
-                    torch/_ops.py(...): __call__
-                      <built-in method _record_function_exit of PyCapsule object at 0xXXXXXXXXXXXX>
               [memory]
               [memory]
               torch/profiler/profiler.py(...): __exit__

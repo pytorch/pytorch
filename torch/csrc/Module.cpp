@@ -2522,7 +2522,8 @@ static PyObject* call_op_overload(
     return PyErr_Format(
         PyExc_TypeError, "OpOverload.__call__ needs an instance");
   }
-  THPObjectPtr dispatcher(PyObject_GetAttr(args[0], PyTuple_GET_ITEM(state, 0)));
+  THPObjectPtr dispatcher(
+      PyObject_GetAttr(args[0], PyTuple_GET_ITEM(state, 0)));
   if (!dispatcher) {
     return nullptr;
   }
@@ -2548,13 +2549,18 @@ static int init_op_overload_call(PyObject* module) {
       reinterpret_cast<PyCFunction>(
           reinterpret_cast<void (*)()>(call_op_overload)),
       METH_FASTCALL | METH_KEYWORDS,
-      nullptr};
-  THPObjectPtr peek(PyObject_GetAttrString(module, "_peek_should_skip_torch_function"));
+      "__call__($module, self, /, *args, **kwargs)\n--\n\n"};
+  THPObjectPtr peek(
+      PyObject_GetAttrString(module, "_peek_should_skip_torch_function"));
   if (!peek) {
     return -1;
   }
   THPObjectPtr state(Py_BuildValue(
-      "(sssO)", "_pyobj_dispatcher", "_op", "_cpp_dispatch_handle", peek.get()));
+      "(sssO)",
+      "_pyobj_dispatcher",
+      "_op",
+      "_cpp_dispatch_handle",
+      peek.get()));
   if (!state) {
     return -1;
   }

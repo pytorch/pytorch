@@ -3,6 +3,7 @@
 
 import collections
 import contextlib
+import inspect
 import io
 import itertools
 import os
@@ -3175,6 +3176,14 @@ class MiniOpTest(CustomOpTestCaseBase):
 
 
 class TestCustomOpAPI(TestCase):
+    def test_op_overload_call_signature(self):
+        op = torch.ops.aten.div.Tensor_mode
+        self.assertEqual(
+            str(inspect.signature(type(op).__call__)), "(self, /, *args, **kwargs)"
+        )
+        for callable_op in (op, op.__call__):
+            self.assertEqual(str(inspect.signature(callable_op)), "(*args, **kwargs)")
+
     def test_op_overload_bound_and_unbound_call(self):
         op = torch.ops.aten.alias.default
         x = torch.ones(2)
