@@ -2,6 +2,8 @@
 # Owner(s): ["oncall: distributed"]
 
 import itertools
+from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -26,7 +28,7 @@ from torch.distributed.tensor._random import (
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 from torch.distributed.tensor.debug import CommDebugMode
 from torch.distributed.tensor.parallel import ColwiseParallel, parallelize_module
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_utils import run_tests, TestCase
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
     DTensorTestBase,
@@ -43,6 +45,32 @@ def get_generator_seed_for_device_type(device_type: str):
     )
 
     return _get_seed(device_type)
+
+
+class TestRNGTrackerCompatibility(TestCase):
+    def test_cpu_random_ops_keep_active_tracker(self):
+        dist = torch.distributed
+        dist.init_process_group("gloo", rank=0, world_size=1, store=dist.HashStore())
+        self.addCleanup(dist.destroy_process_group)
+        mesh = DeviceMesh("cpu", [0])
+        calls = []
+
+        def distribute_region(spec, generator=None):
+            calls.append(spec.mesh.device_type)
+            return nullcontext()
+
+        tracker = SimpleNamespace(
+            _device=torch.device("cuda"),
+            distribute_region_enabled=True,
+            _distribute_region=distribute_region,
+        )
+        with patch.object(random, "_rng_tracker", tracker):
+            for init in (torch.distributed.tensor.rand, torch.distributed.tensor.randn):
+                result = init(8, device_mesh=mesh, placements=[Replicate()])
+                self.assertEqual(result.shape, (8,))
+                result.uniform_()
+            self.assertIs(random._rng_tracker, tracker)
+            self.assertEqual(calls, ["cpu"] * 4)
 
 
 class DistTensorRandomInitTest(DTensorTestBase):
@@ -351,7 +379,6 @@ class DistTensorRandomInitTest(DTensorTestBase):
 
             def __init__(self, tracker):
                 self._tracker = tracker
-                self._device = tracker._device
 
             def _distribute_region(self, spec):
                 captured_specs.append(spec.tensor_meta)
@@ -385,17 +412,11 @@ class DistTensorRandomOpTest(DTensorTestBase):
             torch.empty(self.world_size * 4, device=self.device_type), mesh, placements
         )
         sync_requests = []
-        offsets = []
 
         class Tracker(OffsetBasedRNGTracker):
             def __init__(self, device_mesh, run_state_sync):
                 sync_requests.append(run_state_sync)
                 super().__init__(device_mesh, run_state_sync)
-
-            def _compute_rng_offsets(self, spec):
-                result = super()._compute_rng_offsets(spec)
-                offsets.append(result)
-                return result
 
         with (
             patch.dict(random._RNG_TRACKER_REGISTRY),
@@ -415,16 +436,10 @@ class DistTensorRandomOpTest(DTensorTestBase):
             self.assertIsNot(init_tracker, seeded_tracker)
 
             random.register_rng_tracker(self.device_type, Tracker)
-            offsets.clear()
-            with patch.object(
-                dispatch, "run_dtensor_rng_op", wraps=dispatch.run_dtensor_rng_op
-            ) as run_rng_op:
-                dt.uniform_()
+            dt.uniform_()
             dispatch_tracker = random._rng_tracker
             self.assertIsInstance(dispatch_tracker, Tracker)
             self.assertIsNot(dispatch_tracker, init_tracker)
-            run_rng_op.assert_called_once()
-            self.assertEqual(run_rng_op.call_args.args[:2], offsets[0])
 
             random._rng_tracker = None
             manual_seed(42, mesh)
@@ -434,6 +449,31 @@ class DistTensorRandomOpTest(DTensorTestBase):
             random.register_rng_tracker(self.device_type, lambda *_: object())
             with self.assertRaisesRegex(TypeError, "must produce OffsetBasedRNGTracker"):
                 manual_seed(42, mesh)
+
+    @with_comms
+    @skip_unless_torch_gpu
+    def test_registered_tracker_offsets_reach_hop(self):
+        mesh = self.build_device_mesh()
+        dt = distribute_tensor(
+            torch.empty(self.world_size * 4, device=self.device_type), mesh, [Shard(0)]
+        )
+
+        class Tracker(OffsetBasedRNGTracker):
+            def _compute_rng_offsets(self, spec):
+                return 4, 12
+
+        with (
+            patch.dict(random._RNG_TRACKER_REGISTRY),
+            patch.object(random, "_rng_tracker", None),
+            patch.object(
+                dispatch, "run_dtensor_rng_op", return_value=dt.to_local()
+            ) as hop,
+        ):
+            random.register_rng_tracker(self.device_type, Tracker)
+            manual_seed(42, mesh)
+            torch.rand_like(dt)
+            hop.assert_called_once()
+            self.assertEqual(hop.call_args.args[:2], (4, 12))
 
     @with_comms
     @skip_unless_torch_gpu
@@ -1136,7 +1176,8 @@ DistTensorRandomOpTestWithLocalTensor = create_local_tensor_test_class(
         # LocalTensorMode has no rule for the run_dtensor_rng_op HigherOrderOperator
         "test_run_dtensor_rng_op_rejects_non_accelerator",
         "test_run_dtensor_rng_op_on_accelerator",
-        "test_registered_rng_tracker_creation",
+        # LocalTensor dispatch uses _distribute_region instead of the HOP.
+        "test_registered_tracker_offsets_reach_hop",
     ],
 )
 

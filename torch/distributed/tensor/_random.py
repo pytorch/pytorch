@@ -42,10 +42,11 @@ def register_rng_tracker(device_type: str, factory: RNGTrackerFactory) -> None:
     Third-party backends whose RNG does not follow the CUDA philox
     counter/offset semantics of the default :class:`OffsetBasedRNGTracker`
     can register a factory here. It is called as
-    ``factory(device_mesh, run_state_sync)`` the first time a tracker is
-    needed for ``device_type``. ``run_state_sync`` requests synchronization
-    of the initial RNG state from rank 0; it is false for explicit seeding
-    and when lazily initializing during tracing.
+    ``factory(device_mesh, run_state_sync)`` whenever a new tracker is
+    needed, including after an explicit reset. ``run_state_sync`` requests
+    synchronization from rank 0. ``manual_seed`` and random-op dispatch
+    during tracing pass False; DTensor random initialization and regular
+    eager dispatch pass True.
 
     The factory must return an :class:`OffsetBasedRNGTracker` (subclass):
     random ops without an explicit generator on the accelerator device run
@@ -56,18 +57,28 @@ def register_rng_tracker(device_type: str, factory: RNGTrackerFactory) -> None:
     path and the compiled higher-order-op path; overriding
     ``_distribute_region`` itself only affects the eager path.
 
-    Only one tracker is active at a time. Selecting a different device type
-    creates a new tracker. Re-registering the active device type clears its
-    tracker so the next use picks up the new factory.
+    Only one tracker is active at a time. Selecting another RNG-capable
+    device type creates a new tracker. For compatibility, meshes without
+    tracker support can still use the active tracker. Register factories
+    before using DTensor RNG: replacing the active tracker discards its
+    settings, and subsequent lazy creation can synchronize state again.
     """
     global _rng_tracker
     _RNG_TRACKER_REGISTRY[device_type] = factory
-    if _rng_tracker is not None and _rng_tracker._device.type == device_type:
+    device = getattr(_rng_tracker, "_device", None)
+    if _rng_tracker is not None and (device is None or device.type == device_type):
         _rng_tracker = None
 
 
-def _get_rng_tracker(device_mesh: DeviceMesh) -> "OffsetBasedRNGTracker | None":
-    if _rng_tracker is not None and _rng_tracker._device.type == device_mesh.device_type:
+def _get_rng_tracker(
+    device_mesh: DeviceMesh, *, allow_unsupported_mesh: bool = False
+) -> "OffsetBasedRNGTracker | None":
+    if _rng_tracker is None:
+        return None
+    device = getattr(_rng_tracker, "_device", None)
+    if device is None or device.type == device_mesh.device_type:
+        return _rng_tracker
+    if allow_unsupported_mesh and not _mesh_has_rng_state(device_mesh):
         return _rng_tracker
     return None
 
@@ -92,9 +103,15 @@ def _get_or_create_rng_tracker(
     return tracker
 
 
+def _mesh_has_rng_state(device_mesh: DeviceMesh) -> bool:
+    device_handle = _get_device_handle(device_mesh.device_type)
+    return device_handle is not None and hasattr(device_handle, "set_rng_state")
+
+
 def is_rng_supported_mesh(device_mesh: DeviceMesh) -> bool:
     """Checks if the current device of ``device_mesh`` supports DTensor's random APIs.
-    We suggest users call this API to test the availability before using our random APIs.
+    Currently DTensor Random APIs only supports cuda/cuda-like devices. We suggest
+    users call this API to test the availability before using our random APIs.
 
     Args:
         device_mesh (:class:`DeviceMesh`): The device mesh on which we check if the
@@ -104,10 +121,9 @@ def is_rng_supported_mesh(device_mesh: DeviceMesh) -> bool:
         A bool value. True if ``device_mesh`` supports DTensor Random APIs; False otherwise.
 
     .. warning::
-        Correct RNG is only guaranteed on cuda/cuda-like devices.
+        Currently we only support correct RNG on cuda/cuda-like devices.
     """
-    device_handle = _get_device_handle(device_mesh.device_type)
-    if device_handle and hasattr(device_handle, "set_rng_state"):
+    if _mesh_has_rng_state(device_mesh):
         return True
     else:
         # TODO: Logs way too much
