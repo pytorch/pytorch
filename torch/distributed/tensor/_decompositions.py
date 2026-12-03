@@ -20,6 +20,7 @@ from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
 from torch.distributed.tensor._op_schema import OpSchema, OpStrategy, RuntimeSchemaInfo
 from torch.distributed.tensor._utils import try_find_mesh_from_args
 from torch.distributed.tensor.placement_types import (
+    _is_shard_like,
     _StridedShard,
     Placement,
     Replicate,
@@ -249,10 +250,10 @@ class DecompShardingStrategy:
         n_outputs = len(output_placements)
         strategy_schema = self.sharding_prop._wrap_with_op_strategy(op_schema)
         # Import here to avoid circular import at module load time
-        from torch.distributed.tensor._ops.utils import (
-            expand_to_full_mesh_op_strategy,
-            is_tensor_evenly_shardable,
+        from torch.distributed.tensor._ops._math_ops import (
+            _is_spec_evenly_sharded_on_dim,
         )
+        from torch.distributed.tensor._ops.utils import expand_to_full_mesh_op_strategy
 
         def avg_needs_even_inputs(
             input_specs: list[DTensorSpec],
@@ -260,23 +261,31 @@ class DecompShardingStrategy:
         ) -> bool:
             # The fake mesh has size 1, so every shard is even while tracing and
             # e.g. aten.mean's uneven-shard filter never fires. A Partial("avg")
-            # output averages per-rank results with equal weights, which is only
-            # right when every rank holds the same number of elements.
+            # output on a mesh dim averages the per-rank results along it with
+            # equal weights, which is only right when those ranks hold the same
+            # number of elements, i.e. when the tensor dims that mesh dim
+            # shards (the dims being reduced) are even. Uneven dims sharded on
+            # other mesh dims are the same along this one, so they are fine.
+            # guard_or_false: an unknown (symbolic) size rejects the strategy
+            # rather than adding a guard.
             outputs = (
                 output_specs if isinstance(output_specs, tuple) else (output_specs,)
             )
-            if not any(
-                p.is_partial("avg")
-                for spec in outputs
-                if spec is not None
-                for p in spec.placements
-            ):
-                return True
-            return all(
-                spec.tensor_meta is None
-                or is_tensor_evenly_shardable(spec.tensor_meta.shape, spec)
-                for spec in input_specs
-            )
+            for mesh_dim in range(mesh.ndim):
+                if not any(
+                    spec is not None and spec.placements[mesh_dim].is_partial("avg")
+                    for spec in outputs
+                ):
+                    continue
+                for spec in input_specs:
+                    placement = spec.placements[mesh_dim]
+                    if (
+                        spec.tensor_meta is not None
+                        and _is_shard_like(placement)
+                        and not _is_spec_evenly_sharded_on_dim(spec, placement.dim)
+                    ):
+                        return False
+            return True
 
         return expand_to_full_mesh_op_strategy(
             mesh,
