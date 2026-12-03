@@ -397,6 +397,37 @@ class TestLocalizeContract(TestCase):
             ret = torch.cuda.localize(m)
         self.assertIs(ret, m)
 
+    @_requires_green_contexts
+    def test_localize_skips_instance_forward_override(self):
+        model = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 8)).cuda()
+        model[0].forward = mock.Mock(wraps=model[0].forward)
+        with (
+            torch.inference_mode(),
+            self.assertWarnsRegex(UserWarning, "skipping Linear"),
+        ):
+            torch.cuda.localize(model)
+        self.assertFalse(any(_is_localized_tensor(p) for p in model[0].parameters()))
+        self.assertTrue(_is_localized_tensor(model[1].weight))
+
+    @_requires_green_contexts
+    def test_localize_rejects_parameter_shared_with_overridden_forward(self):
+        class OverriddenLinear(nn.Linear):
+            def forward(self, x):
+                return super().forward(x).relu()
+
+        model = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 8), OverriddenLinear(8, 8))
+        model.cuda()
+        model[2].weight = model[1].weight
+
+        with (
+            torch.inference_mode(),
+            self.assertWarnsRegex(UserWarning, "skipping OverriddenLinear"),
+            self.assertRaisesRegex(ValueError, "shares a parameter"),
+        ):
+            torch.cuda.localize(model)
+        self.assertIs(model[1].weight, model[2].weight)
+        self.assertFalse(any(_is_localized_tensor(p) for p in model.parameters()))
+
     @unittest.skipIf(not TEST_CUDA, "CUDA not available")
     def test_localize_rejects_weight_norm(self):
         from torch.nn.utils.parametrizations import weight_norm
