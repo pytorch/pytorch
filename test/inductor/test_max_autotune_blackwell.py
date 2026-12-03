@@ -2012,6 +2012,31 @@ class TestBlackwellTMALoadFusion(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    def test_blackwell_mm_col_reduction_epilogue_partials_skip_rows_past_m(self):
+        """Each tile stores its column partial at its row tile's slot. A 2-CTA
+        cluster rounds the row tile count up to even, so the store is masked
+        to tiles that start before M; otherwise the phantom last tile writes
+        into the next partial's region."""
+        _, code = self._run_reduction(
+            self.COL_OPS["sum"],
+            1000,
+            128,
+            200,
+            BlackwellGPUGemmConfig(128, 128, 64, 3, 8),
+            **{"triton.template_reduction_epilogue": True},
+        )
+        stores = [
+            line
+            for line in code.splitlines()
+            if "tl.store(" in line and "pointer_type(tl.float32)" in line
+        ]
+        self.assertTrue(stores, code)
+        self.assertTrue(all("< 1000)" in line for line in stores), stores)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
     def test_blackwell_mm_col_reduction_epilogue_with_pointwise(self):
         """A pointwise node reading the output in place fuses next to a column
         reduction."""
