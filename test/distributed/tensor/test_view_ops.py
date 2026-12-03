@@ -2516,6 +2516,36 @@ class TestViewOps(DTensorContinuousTestBase):
         with self.assertRaisesRegex(RuntimeError, "Sharding propagation failed"):
             dtensor_x.view(-1, 8)
 
+    def test_transpose_0d(self):
+        # ATen accepts dims 0 / -1 for a 0-d tensor (the transpose is the
+        # identity); the DTensor dim map used to index an empty dim list.
+        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        x = torch.tensor(3.0, device=self.device_type)
+        dx = distribute_tensor(x, mesh, [Replicate()])
+        for fn in (
+            lambda t: t.transpose(0, -1),
+            lambda t: torch.transpose_copy(t, -1, 0),
+            lambda t: torch.ops.aten.transpose.int(t, 0, 0),
+        ):
+            out = fn(dx)
+            self.assertEqual(out.placements, (Replicate(),))
+            self.assertEqual(out.full_tensor(), fn(x))
+
+    def test_transpose_copy(self):
+        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        x = torch.randn(6, 12, device=self.device_type)
+        for placement, expected in (
+            (Shard(0), Shard(1)),
+            (Shard(1), Shard(0)),
+            (Replicate(), Replicate()),
+        ):
+            dx = distribute_tensor(x, mesh, [placement])
+            with CommDebugMode() as comm_mode:
+                out = torch.transpose_copy(dx, 0, 1)
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+            self.assertEqual(out.placements, (expected,))
+            self.assertEqual(out.full_tensor(), torch.transpose_copy(x, 0, 1))
+
     def test_squeeze_(self):
         mesh_2d = init_device_mesh(self.device_type, (3, 2), mesh_dim_names=("a", "b"))
         self.init_manual_seed_for_rank()
