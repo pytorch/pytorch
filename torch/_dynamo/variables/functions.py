@@ -2965,8 +2965,7 @@ class SkipFunctionVariable(VariableTracker):
                     recompile_hint=(
                         f"Dynamo recognized {source.name} as a C built-in function "
                         "and did not trace inside it. It guards that "
-                        f"{source.name} still refers to the same function, because "
-                        "another function could behave differently. Replacing it "
+                        f"{source.name} still refers to the same function.Replacing it "
                         "can trigger recompilation even when the call's result "
                         "is ignored."
                     ),
