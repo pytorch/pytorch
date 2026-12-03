@@ -2505,6 +2505,9 @@ def infer_size(
         sizeA = a[dimA] if dimA >= 0 else 1
         sizeB = b[dimB] if dimB >= 0 else 1
 
+        # Under backed_size_oblivious, specialize a backed hint-1 dim when
+        # paired with a non-1 hint (matching _refs._broadcast_shapes), while
+        # leaving a (1, 1) pair unspecialized to unify below.
         if (
             backed_so
             and not is_nested_int(sizeA)
