@@ -186,4 +186,28 @@ __device__ __forceinline__ void quiet_block(ncclDevComm const& comm) {
   __syncthreads();
 }
 
+// nvshmemx_barrier_block: synchronizes one CTA on every rank of the comm and
+// orders the writes issued before it. CTAs that may run at the same time on
+// one comm must use different `slot`s (< kMaxBarrierSlots).
+__device__ __forceinline__ void barrier_block(
+    ncclDevComm const& comm,
+    int slot) {
+  ncclCoopCta coop;
+  if (comm.lsaSize == comm.nRanks) {
+    ncclLsaBarrierSession<ncclCoopCta> bar(
+        coop, comm, ncclTeamLsa(comm), comm.lsaBarrier, slot);
+    bar.sync(coop, cuda::memory_order_acq_rel);
+  } else if (has_gin(comm)) {
+    // Fence every GIN context, since CTAs spread their transfers over them.
+    ncclGinBarrierSession<ncclCoopCta> bar(
+        coop, ncclGinAllContexts(comm), ncclTeamTagWorld{}, slot);
+    bar.sync(
+        coop,
+        cuda::memory_order_acq_rel,
+        ncclGinFenceLevel::Put | ncclGinFenceLevel::Get);
+  } else {
+    trap_no_route(-1);
+  }
+}
+
 } // namespace c10d::nvshmem_extension::shmem
