@@ -271,9 +271,6 @@ class FSDPParamGroup:
         self._num_param_groups: int = 1
         # Group's indices in the shared post-forward order
         self._post_forward_indices: list[int] = []
-        # Whether the most recent forward on this grouped param group was a
-        # standalone call outside a root forward (see _register_group_forward_hooks)
-        self._is_standalone_group_forward: bool = False
         # Whether to reduce gradients at all (whether for FSDP or HSDP)
         self.reduce_grads: bool = True
         # Whether to all-reduce gradients for HSDP; only used if
@@ -638,7 +635,6 @@ class FSDPParamGroup:
         self._restore_unsharded_grad_dtypes()
         self._partial_reduce_output = None
         self._post_backward_pending = False
-        self._is_standalone_group_forward = False
         self._partial_reduce_output_layout.clear()
         self._post_forward_indices.clear()
         self._training_state = TrainingState.IDLE
@@ -655,7 +651,6 @@ class FSDPParamGroup:
             # autograd nodes.
             with _spmd_no_typecheck():
                 entering_forward_pass = self._training_state != TrainingState.FORWARD
-                self._is_standalone_group_forward = False
                 self._training_state = TrainingState.FORWARD
                 self.unshard(self.unshard_async_op)
                 self.wait_for_unshard()
@@ -711,12 +706,6 @@ class FSDPParamGroup:
             # This method should be idempotent and safe to call even when this
             # FSDP parameter group was not used in backward (should be a no-op)
             logger.debug("%s", self._with_fqn("FSDP::post_backward"))
-            # Standalone grouped-forward detection: grouped ``fully_shard([a, b, ...])``
-            # where a module ran standalone outside a root forward (chunked
-            # loss, 1F1B, etc.). Preserve the stream serialization for #181218
-            # now that standalone grouped forwards complete immediately to IDLE.
-            is_partial_group_backward = self._is_standalone_group_forward
-            self._is_standalone_group_forward = False
             self._training_state = TrainingState.POST_BACKWARD
             with record_function(self._with_fqn("FSDP::post_backward_reshard")):
                 if not self.reduce_grads:
@@ -853,41 +842,6 @@ class FSDPParamGroup:
                         self,
                     )
                 )
-                if is_partial_group_backward:
-                    # Serialize the default stream on this invocation's
-                    # post-accumulate event before returning to autograd.
-                    # Otherwise the next partial-group invocation's autograd
-                    # kernels queue on the default stream concurrently with
-                    # this one's accumulate on the RS stream; the caching
-                    # allocator then hands an autograd kernel a block that is
-                    # a live input/output of this accumulate, corrupting grads
-                    # on non-zero ranks. The post-accumulate event is load-
-                    # bearing (pre-accumulate reduce_scatter_event is NOT, per
-                    # MI350X); waiting at the next post_backward's entry is
-                    # too late because autograd runs between post_backwards.
-                    # No CPU sync.
-                    #
-                    # TODO(#181218): open questions on scope.
-                    #   1. Conditional vs unconditional. The same cross-stream
-                    #      hazard exists structurally in regular FSDP but has
-                    #      not been observed to fire, plausibly because
-                    #      ``reduce_scatter_states.append(...)`` ref-holds
-                    #      ``reduce_scatter_input`` and cross-layer allocator
-                    #      pressure is looser than within a group. Dropping
-                    #      the gate needs a real-model overlap-loss measurement.
-                    #   2. ROCm-specific vs cross-platform. Only observed on
-                    #      ROCm/RCCL/MI350X; CUDA FSDP passes without this fix.
-                    #      The standalone repro shows the stream-ordering
-                    #      hazard (vector 1) is cross-platform, but FSDP's
-                    #      ref-hold closes it on both. The residual FSDP-side
-                    #      race on ROCm (vector 2) is on a non-Python-reachable
-                    #      buffer — RCCL workspace or allocator fragment.
-                    #      Whether vector 2 exists on CUDA FSDP but is timing-
-                    #      masked is unresolved. See
-                    #      ``fsdp2_chunked_loss_rocm_race.md``.
-                    self.device_handle.current_stream().wait_event(
-                        self._post_reduce_event
-                    )
                 if all_reduce_input is not None:
                     if self.device.type != "cpu":
                         if all_reduce_event is None:

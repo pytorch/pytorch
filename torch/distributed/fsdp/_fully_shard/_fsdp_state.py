@@ -727,8 +727,6 @@ def _register_group_forward_hooks(
         def wrapped_post_hook(hook_module: nn.Module, input: Any, output: Any) -> Any:
             if state._state_ctx.iter_forward_root is state:
                 modules_to_run.clear()
-                for group in state._fsdp_param_groups:
-                    group._is_standalone_group_forward = True
                 return state._post_forward(hook_module, input, output)
             if module in modules_to_run:
                 modules_to_run.remove(module)
