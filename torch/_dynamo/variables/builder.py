@@ -960,8 +960,10 @@ def install_same_identity_guard(
         return True
     a_const = is_constant_source(src_a)
     b_const = is_constant_source(src_b)
+    if a_const and b_const:
+        return True
     if a_const or b_const:
-        if torch._dynamo.config.caching_precompile:
+        if torch._dynamo.config.caching_precompile and not skip_symnode:
             # CheckFunctionManager drops ID_MATCH guards when caching_precompile=True.
             return False
         if not skip_symnode:
@@ -1345,8 +1347,10 @@ class VariableBuilder:
                         "strips ID_MATCH guards."
                     ),
                     hints=[
-                        "Disable torch._dynamo.config.caching_precompile or avoid "
-                        "aliasing inputs/globals with objects returned by @assume_constant_result."
+                        (
+                            "Disable torch._dynamo.config.caching_precompile or avoid "
+                            "aliasing inputs/globals with objects returned by @assume_constant_result."
+                        )
                     ],
                 )
 

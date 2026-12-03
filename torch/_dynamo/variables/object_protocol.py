@@ -132,7 +132,7 @@ def vt_identity_compare(
             ):
                 if not _guard_same_identity_sources(left.source, right.source):
                     unimplemented(
-                        gb_type="Unguardable identity alias with caching_precompile",
+                        gb_type="Unguardable object identity match",
                         context=f"{left.source.name} -> {right.source.name}",
                         explanation=(
                             "Dynamo cannot guard a known object identity match across "
@@ -140,8 +140,10 @@ def vt_identity_compare(
                             "strips ID_MATCH guards)."
                         ),
                         hints=[
-                            "Disable torch._dynamo.config.caching_precompile or avoid "
-                            "aliasing inputs/globals with objects returned by @assume_constant_result."
+                            (
+                                "Disable torch._dynamo.config.caching_precompile or avoid "
+                                "aliasing inputs/globals with objects returned by @assume_constant_result."
+                            )
                         ],
                     )
             return ConstantVariable.create(True)
