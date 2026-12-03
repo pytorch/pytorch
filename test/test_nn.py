@@ -2119,6 +2119,14 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""")
         inputs = torch.randn((), requires_grad=True)
         self.assertTrue(gradcheck(lambda x: F.normalize(x, p=1, dim=-1), (inputs,)))
 
+    def test_normalize_script(self):
+        @torch.jit._script.script
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            return F.normalize(x)
+
+        x = torch.tensor([[1e-9, 0.0], [3.0, 4.0]])
+        self.assertEqual(fn(x), F.normalize(x, eps=1e-12))
+
     def test_state_dict(self):
         l = nn.Linear(5, 5)
         block = nn.Module()

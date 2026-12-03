@@ -6253,7 +6253,8 @@ def normalize(
         )
     norm = input.norm(p, dim, keepdim=True)
     if eps is None:
-        eps = torch.finfo(norm.dtype).eps
+        # torch.finfo is not scriptable, so TorchScript keeps the old default
+        eps = 1e-12 if torch.jit.is_scripting() else torch.finfo(norm.dtype).eps
     if out is None:
         denom = norm.clamp_min(eps).expand_as(input)
         return input / denom
