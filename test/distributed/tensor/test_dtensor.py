@@ -1,9 +1,14 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
 # Owner(s): ["oncall: distributed"]
 
+import copy
+import io
 import pathlib
+import pickle
 import tempfile
 import unittest
+from multiprocessing.reduction import ForkingPickler
+from unittest.mock import patch
 
 from numpy.testing import assert_array_equal
 
@@ -39,7 +44,9 @@ from torch.distributed.tensor.parallel import (
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.testing import make_tensor
 from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
     IS_FBCODE,
+    parametrize,
     run_tests,
     skipIfHpu,
     TestCase,
@@ -79,6 +86,34 @@ class DummyMLP(torch.nn.Module):
 
 class DTensorTest(DTensorContinuousTestBase):
     world_size = NUM_DEVICES
+
+    @with_comms
+    def test_custom_op_handler_fallthrough(self):
+        # A custom op handler that returns NotImplemented has its op dispatched as if
+        # it had no handler, while any other result is returned as is. This one
+        # re-dispatches the call once and declines the nested call, as handlers that
+        # rewrite some calls do.
+        mesh = self.build_device_mesh()
+        x = distribute_tensor(
+            torch.randn(8, 4, device=self.device_type), mesh, [Shard(0)]
+        )
+        dispatcher = DTensor._op_dispatcher
+        calls, results = [], []
+
+        def handler(op_call, args, kwargs):
+            calls.append(op_call)
+            if len(calls) == 1:
+                results.append(op_call(*args, **kwargs))
+                return results[0]
+            return NotImplemented
+
+        op = torch.ops.aten.sin.default
+        with patch.dict(dispatcher._custom_op_handlers, {op: handler}):
+            out = torch.sin(x)
+        self.assertEqual(calls, [op, op])
+        self.assertIs(out, results[0])
+        self.assertEqual(out.placements, (Shard(0),))
+        self.assertEqual(out.full_tensor(), torch.sin(x.full_tensor()))
 
     @with_comms
     def test_dtensor_constructor(self):
@@ -1931,6 +1966,52 @@ class TestMixedPartialTypes(TestCase):
         )
         # no error
         redistribute_local_tensor(tensor, current_spec, target_spec)
+
+
+class DTensorStorageOffsetTest(TestCase):
+    def setUp(self):
+        super().setUp()
+        dist.init_process_group(backend="fake", rank=0, world_size=1, store=FakeStore())
+
+    def tearDown(self):
+        super().tearDown()
+        dist.destroy_process_group()
+
+    def _make_offset_dtensor(self):
+        mesh = init_device_mesh("cpu", (1,))
+        base = torch.arange(12.0)
+        return DTensor.from_local(base[2:6], mesh, [Shard(0)], run_check=False)
+
+    def test_has_storage_data(self):
+        dt = self._make_offset_dtensor()
+        self.assertEqual(dt.storage_offset(), 2)
+        self.assertFalse(torch._C._has_storage_data(dt))
+        self.assertTrue(torch._C._has_storage_data(dt.to_local()))
+
+    @parametrize("roundtrip", ["deepcopy", "torch_save", "pickle", "forking_pickler"])
+    def test_roundtrip_with_storage_offset(self, roundtrip):
+        dt = self._make_offset_dtensor()
+        if roundtrip == "deepcopy":
+            new = copy.deepcopy(dt)
+        elif roundtrip == "torch_save":
+            buffer = io.BytesIO()
+            torch.save(dt, buffer)
+            buffer.seek(0)
+            new = torch.load(buffer, weights_only=True)
+        elif roundtrip == "pickle":
+            new = pickle.loads(pickle.dumps(dt))
+        else:
+            new = ForkingPickler.loads(ForkingPickler.dumps(dt))
+        self.assertIs(type(new), DTensor)
+        self.assertFalse(torch._C._has_storage_data(new))
+        # deepcopy clones, which resets the offset of the local tensor.
+        if roundtrip != "deepcopy":
+            self.assertEqual(new.storage_offset(), dt.storage_offset())
+        self.assertEqual(new.placements, dt.placements)
+        self.assertEqual(new.to_local(), dt.to_local())
+
+
+instantiate_parametrized_tests(DTensorStorageOffsetTest)
 
 
 if __name__ == "__main__":
