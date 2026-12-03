@@ -2615,15 +2615,16 @@ class CommonTemplate:
 
         # One-element index tensors take the broadcast load path, where the
         # fill reaches the index load through tl.where.
-        self.common(
-            fn,
-            (
-                torch.randn(13, 5, 1, 2, device=self.device),
-                torch.rand(13, 5, 1, 1, device=self.device) > 0.5,
-                torch.zeros(1, 1, dtype=torch.int64, device=self.device),
-                torch.ones(1, 1, dtype=torch.int64, device=self.device),
-            ),
+        inputs = (
+            torch.randn(13, 5, 1, 2, device=self.device),
+            torch.rand(13, 5, 1, 1, device=self.device) > 0.5,
+            torch.zeros(1, 1, dtype=torch.int64, device=self.device),
+            torch.ones(1, 1, dtype=torch.int64, device=self.device),
         )
+        self.common(fn, inputs)
+        if is_triton_backend(self.device):
+            code = run_and_get_triton_code(torch.compile(fn), *inputs)
+            self.assertIn("tl.where(", code)
 
     def test_constant_pad_float_fill_broadcast_index(self):
         def fn(a, idx2, idx3):
@@ -2656,7 +2657,11 @@ class CommonTemplate:
 
         # A one-element input is a broadcast load, so the fill is the output
         # for padded elements and goes through tl.where.
-        self.common(fn, (torch.full((1,), 3, dtype=dtype, device=self.device),))
+        a = torch.full((1,), 3, dtype=dtype, device=self.device)
+        self.common(fn, (a,))
+        if is_triton_backend(self.device):
+            code = run_and_get_triton_code(torch.compile(fn), a)
+            self.assertIn("tl.where(", code)
 
     def test__unsafe_masked_index_put_accumulate(self):
         def fn(a, mask, idx, values):
