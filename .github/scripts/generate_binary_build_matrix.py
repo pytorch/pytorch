@@ -57,8 +57,10 @@ class RocmPreviewLane(NamedTuple):
 # Preview is a stable channel, not a version; keep its external names together.
 ROCM_PREVIEW = RocmPreviewLane(arch="preview", channel="rocm-preview")
 ROCM_PREVIEW_ARCHES = [ROCM_PREVIEW.arch]
-# Matches PYTORCH_ROCM_ARCH in .ci/docker/manywheel/build.sh. Preview's
-# device-all also pulls targets torch is not built for, e.g. gfx900.
+# Matches PYTORCH_ROCM_ARCH in .ci/docker/manywheel/build.sh, except that the
+# preview build also adds gfx1250-strict, which has no device-* extra (its
+# libraries ship in device-gfx1250). Preview's device-all also pulls targets
+# torch is not built for, e.g. gfx900.
 ROCM_PREVIEW_DEVICES = "gfx908;gfx90a;gfx942;gfx950;gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1200;gfx1201;gfx1150;gfx1151;gfx1250"
 
 XPU_ARCHES = ["xpu"]
@@ -80,7 +82,7 @@ PYTORCH_EXTRA_INSTALL_REQUIREMENTS = {
             "nvidia-cublas==13.4.3.11; platform_system == 'Linux' | "
             "nvidia-cusolver==12.2.0.11; platform_system == 'Linux' | "
             "cuda-bindings>=13.0.3,<14; platform_system == 'Linux' and python_version < '3.15' | "
-            "nvidia-cudnn-cu13==9.26.0.51; platform_system == 'Linux' | "
+            "nvidia-cudnn-cu13==9.28.1.4; platform_system == 'Linux' | "
             "nvidia-cusparselt-cu13==0.8.1.post1; platform_system == 'Linux' | "
             "nvidia-nccl-cu13==2.32.3; platform_system == 'Linux' | "
             "nvidia-nvshmem-cu13==3.8.0; platform_system == 'Linux'"
@@ -88,7 +90,7 @@ PYTORCH_EXTRA_INSTALL_REQUIREMENTS = {
         "windows": (
             "cuda-toolkit[nvrtc,cudart,cupti,cufft,curand,cusolver,cusparse,cublas,cufile,nvjitlink,nvtx]==13.2.2; platform_system == 'Windows' and platform_machine == 'AMD64' | "
             "cuda-pathfinder>=1.8.5; platform_system == 'Windows' and platform_machine == 'AMD64' | "
-            "nvidia-cudnn-cu13==9.26.0.51; platform_system == 'Windows' and platform_machine == 'AMD64' | "
+            "nvidia-cudnn-cu13==9.28.1.4; platform_system == 'Windows' and platform_machine == 'AMD64' | "
             "nvidia-cusparselt-cu13==0.8.1.post1; platform_system == 'Windows' and platform_machine == 'AMD64'"
         ),
     },
@@ -99,7 +101,7 @@ PYTORCH_EXTRA_INSTALL_REQUIREMENTS = {
             "nvidia-cusolver==12.3.2.15; platform_system == 'Linux' | "
             "cuda-bindings>=13.0.3,<14; platform_system == 'Linux' and python_version < '3.15' | "
             "cupti-python==13.4.0; platform_system == 'Linux' and python_version < '3.15' | "
-            "nvidia-cudnn-cu13==9.26.0.51; platform_system == 'Linux' | "
+            "nvidia-cudnn-cu13==9.28.1.4; platform_system == 'Linux' | "
             "nvidia-cusparselt-cu13==0.8.1.post1; platform_system == 'Linux' | "
             "nvidia-nccl-cu13==2.32.3; platform_system == 'Linux' | "
             "nvidia-nvshmem-cu13==3.8.0; platform_system == 'Linux'"
@@ -107,7 +109,7 @@ PYTORCH_EXTRA_INSTALL_REQUIREMENTS = {
         "windows": (
             "cuda-toolkit[nvrtc,cudart,cupti,cufft,curand,cusolver,cusparse,cublas,cufile,nvjitlink,nvtx]==13.4.3; platform_system == 'Windows' and platform_machine == 'AMD64' | "
             "cuda-pathfinder>=1.8.5; platform_system == 'Windows' and platform_machine == 'AMD64' | "
-            "nvidia-cudnn-cu13==9.26.0.51; platform_system == 'Windows' and platform_machine == 'AMD64' | "
+            "nvidia-cudnn-cu13==9.28.1.4; platform_system == 'Windows' and platform_machine == 'AMD64' | "
             "nvidia-cusparselt-cu13==0.8.1.post1; platform_system == 'Windows' and platform_machine == 'AMD64'"
         ),
     },
@@ -116,7 +118,7 @@ PYTORCH_EXTRA_INSTALL_REQUIREMENTS = {
             "cuda-toolkit[nvrtc,cudart,cupti,cufft,cusolver,cusparse,cublas,cufile,nvjitlink,nvtx]==13.5.0; platform_system == 'Linux' | "
             "cuda-bindings>=13.0.3,<14; platform_system == 'Linux' and python_version < '3.15' | "
             "cupti-python==13.5.0; platform_system == 'Linux' and python_version < '3.15' | "
-            "nvidia-cudnn-cu13==9.27.0.42; platform_system == 'Linux' | "
+            "nvidia-cudnn-cu13==9.28.1.4; platform_system == 'Linux' | "
             "nvidia-cusparselt-cu13==0.8.1.post1; platform_system == 'Linux' | "
             "nvidia-nccl-cu13==2.32.3; platform_system == 'Linux' | "
             "nvidia-nvshmem-cu13==3.7.2; platform_system == 'Linux'"
@@ -124,7 +126,7 @@ PYTORCH_EXTRA_INSTALL_REQUIREMENTS = {
         "windows": (
             "cuda-toolkit[nvrtc,cudart,cupti,cufft,curand,cusolver,cusparse,cublas,cufile,nvjitlink,nvtx]==13.5.0; platform_system == 'Windows' and platform_machine == 'AMD64' | "
             "cuda-pathfinder>=1.8.5; platform_system == 'Windows' and platform_machine == 'AMD64' | "
-            "nvidia-cudnn-cu13==9.27.0.42; platform_system == 'Windows' and platform_machine == 'AMD64' | "
+            "nvidia-cudnn-cu13==9.28.1.4; platform_system == 'Windows' and platform_machine == 'AMD64' | "
             "nvidia-cusparselt-cu13==0.8.1.post1; platform_system == 'Windows' and platform_machine == 'AMD64'"
         ),
     },
@@ -164,7 +166,7 @@ PYTORCH_EXTRA_INSTALL_REQUIREMENTS = {
         "tbb==2023.2.0 | "
         "tcmlib==1.6.0 | "
         "umf==1.2.0 | "
-        "intel-pti==1.2.0 | "
+        "intel-pti==1.2.1 | "
         "pyzes==0.1.3; platform_system == 'Linux' and platform_machine == 'x86_64'"
     ),
 }
@@ -503,20 +505,14 @@ def generate_wheels_matrix(
             ):
                 continue
 
-            # TODO: Enable python 3.14 for rest
+            # TODO: Enable Python 3.15 on linux-s390x.
             if os not in [
                 "linux",
                 "linux-aarch64",
-                "linux-s390x",
-                "macos-arm64",
                 "windows",
-            ] and (python_version == "3.14" or python_version == "3.14t"):
-                continue
-
-            # TODO: Enable python 3.15 on non linux OSes
-            if os not in ["linux", "linux-aarch64", "windows", "macos-arm64"] and (
-                python_version == "3.15" or python_version == "3.15t"
-            ):
+                "windows-arm64",
+                "macos-arm64",
+            ] and (python_version == "3.15" or python_version == "3.15t"):
                 continue
 
             # CUDA wheels require PYTORCH_EXTRA_INSTALL_REQUIREMENTS

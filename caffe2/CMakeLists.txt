@@ -1034,13 +1034,14 @@ elseif(USE_CUDA)
   # Default value of `USE_NVSHMEM` is set in CMakeLists.txt under root, to ON.
   if(USE_NVSHMEM)
     message(STATUS "NVSHMEM_HOME set to:  '$ENV{NVSHMEM_HOME}'")
-    message(STATUS "NVSHMEM wheel installed at:  '${NVSHMEM_PY_DIR}'")
+    if(NOT NVSHMEM_PY_DIR)
+      set(NVSHMEM_PY_DIR "${Python_SITELIB}/nvidia/nvshmem")
+    endif()
+    message(STATUS "NVSHMEM wheel location:  '${NVSHMEM_PY_DIR}'")
     # Search order:
     # 1. If user has specified `NVSHMEM_HOME`, we use it;
-    # 2. If NVSHMEM wheel has been installed, we use it, see
-    # tools/setup_helpers/cmake.py, where we set `NVSHMEM_PY_DIR` to the wheel
-    # location, e.g.
-    # `/path/to/conda/lib/python3.10/site-packages/nvidia/nvshmem`,
+    # 2. If the NVSHMEM wheel has been installed, we use it; it lives in
+    # `nvidia/nvshmem` under the build interpreter's site-packages,
     # 3. Let CMake find it in the default system paths, e.g. /usr/local.
     find_library(NVSHMEM_HOST_LIB
       # In pip install case, the lib suffix is `.so.3` instead of `.so`
@@ -1504,7 +1505,20 @@ if(USE_ROCM)
     # rocSHMEM >= 3.5.0 exports the device reduce used by Triton.
     if(rocshmem_FOUND AND rocshmem_VERSION VERSION_GREATER_EQUAL "3.5.0")
       # rocSHMEM upstream ships device code for a subset of AMD gfx targets only.
+      # gfx1250-strict is its own offload target. Older rocSHMEM packages ship
+      # gfx1250 device code and not gfx1250-strict, so the strict image fails
+      # to link. Include it only when building against ROCm >= 10.3.
       set(ROCSHMEM_SUPPORTED_ARCH gfx90a gfx942 gfx950 gfx1100 gfx1201 gfx1250)
+      if(ROCM_VERSION_DEV VERSION_GREATER_EQUAL "10.3.0")
+        list(APPEND ROCSHMEM_SUPPORTED_ARCH gfx1250-strict)
+      else()
+        list(FIND PYTORCH_ROCM_ARCH "gfx1250-strict" _strict_requested)
+        if(NOT _strict_requested EQUAL -1)
+          message(STATUS
+            "Omitting gfx1250-strict from the rocSHMEM build: "
+            "requires ROCm >= 10.3 (found ${ROCM_VERSION_DEV})")
+        endif()
+      endif()
       set(_torch_rocshmem_build_arches)
       foreach(_arch ${PYTORCH_ROCM_ARCH})
         list(FIND ROCSHMEM_SUPPORTED_ARCH "${_arch}" _rocsmem_supported_idx)
@@ -2027,6 +2041,11 @@ if(BUILD_TEST)
       if(USE_CUDNN AND ${test_name} MATCHES "cudnn")
         target_link_libraries(${test_name} torch::cudnn)
       endif()
+      if(${test_name} MATCHES "tunable")
+        # GemmCommon.h includes <fmt/printf.h>, and c10 links fmt PRIVATE, so
+        # the include dir does not reach consumers of torch_library.
+        target_link_libraries(${test_name} fmt::fmt-header-only)
+      endif()
       target_include_directories(${test_name} PRIVATE $<INSTALL_INTERFACE:include>)
       target_include_directories(${test_name} PRIVATE ${Caffe2_CPU_INCLUDE})
       add_test(NAME ${test_name} COMMAND $<TARGET_FILE:${test_name}>)
@@ -2073,6 +2092,11 @@ if(BUILD_TEST)
         add_executable(${test_name} "${test_src}")
       endif()
       target_link_libraries(${test_name} torch_library gtest_main)
+      if(${test_name} MATCHES "tunable")
+        # See the CUDA loop above: GemmCommon.h needs fmt's include dir, which
+        # torch_library does not propagate.
+        target_link_libraries(${test_name} fmt::fmt-header-only)
+      endif()
       target_include_directories(${test_name} PRIVATE $<INSTALL_INTERFACE:include>)
       target_include_directories(${test_name} PRIVATE ${Caffe2_CPU_INCLUDE} ${Caffe2_HIP_INCLUDE})
       target_compile_options(${test_name} PRIVATE ${HIP_CXX_FLAGS})

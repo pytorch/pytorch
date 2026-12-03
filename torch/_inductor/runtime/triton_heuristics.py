@@ -521,6 +521,8 @@ def check_autotune_cache(
                     best_config
                 )
                 autotune_cache_info["autotune_cache_state"] = "hit"
+                if getattr(best_config, "found_by_coordesc", False):
+                    autotune_cache_info["found_by_coordesc"] = True
 
             else:
                 autotune_cache_info["autotune_cache_state"] = "miss"
@@ -930,9 +932,13 @@ class CachingAutotuner(KernelInterface):
             dynamic_scale_rblock_eligible=self._could_rblock_scale,
         )
         self.autotune_cache_info = autotune_cache_info
-        # I.e. there was an autotune cache hit
-        if len(cached_configs) == 1:
-            best_config = cached_configs[0]
+        # Only a hit changes the compile results. A miss returns the configs
+        # unchanged, so they keep the marks restored by __setstate__; gating on
+        # the state is defensive. An FX graph cache static autotuner that holds
+        # only the winner always misses, since [winner] does not hash like the
+        # configs the cache entry was saved under.
+        if autotune_cache_info.get("autotune_cache_state") == "hit":
+            (best_config,) = cached_configs
             found_by_coordesc = getattr(best_config, "found_by_coordesc", False)
             # Grab the best compiled config, if it's in the list of available ones
             best_config_hash = triton_config_to_hashable(best_config)
@@ -1234,6 +1240,14 @@ class CachingAutotuner(KernelInterface):
             and self.autotune_cache_info.get("autotune_cache_state") == "hit"
         ):
             return
+        # A cached coordesc winner on its own, e.g. an FX graph cache static
+        # autotuner whose recheck missed because [winner] does not hash like the
+        # configs the cache entry was saved under. Its halved-rblock copies are
+        # unmarked, so benchmarking them could make run() tune it again.
+        if len(self.compile_results) == 1 and getattr(
+            self.compile_results[0].config, "found_by_coordesc", False
+        ):
+            return
         if not self._could_rblock_scale:
             return
         for new_config in self._iter_rblock_scale_candidates():
@@ -1417,12 +1431,64 @@ class CachingAutotuner(KernelInterface):
             "lock": None,
             "_plugins": [],
             "fallback": None,
+            "_inductor_config_attrs": self._inductor_config_attrs(),
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
+        config_attrs = state.pop("_inductor_config_attrs", {})
         self.__dict__.update(state)
+        self._restore_inductor_config_attrs(config_attrs)
         self.lock = threading.Lock()
         self._plugins = get_caching_autotuner_plugins(self)
+
+    # Attributes Inductor sets on a triton.Config that triton.Config.__setstate__
+    # does not restore.
+    _INDUCTOR_CONFIG_ATTRS = (
+        "found_by_coordesc",
+        "found_by_combo_autotune",
+        "extra_options",
+    )
+
+    def _attr_carrying_configs(self) -> dict[str, list[Config]]:
+        return {
+            "configs": list(getattr(self, "configs", None) or ()),
+            "compile_results": [
+                result.config for result in getattr(self, "compile_results", ())
+            ],
+        }
+
+    def _inductor_config_attrs(self) -> dict[str, dict[int, dict[str, Any]]]:
+        """The Inductor-set attributes of each config and compile result config.
+
+        triton.Config.__setstate__ restores only Triton's own fields, so these
+        are lost whenever a config is unpickled or deep-copied (compile
+        workers, FX graph cache static autotuners): run() would tune a cached
+        coordesc or combo winner again, and a config would lose the
+        ``extra_options`` that triton_config_to_hashable keys on.
+        __getstate__ records them and __setstate__ puts them back.
+        """
+        result: dict[str, dict[int, dict[str, Any]]] = {}
+        for key, configs in self._attr_carrying_configs().items():
+            per_config = {}
+            for i, cfg in enumerate(configs):
+                attrs = {
+                    name: getattr(cfg, name)
+                    for name in self._INDUCTOR_CONFIG_ATTRS
+                    if hasattr(cfg, name)
+                }
+                if attrs:
+                    per_config[i] = attrs
+            result[key] = per_config
+        return result
+
+    def _restore_inductor_config_attrs(
+        self, config_attrs: dict[str, dict[int, dict[str, Any]]]
+    ) -> None:
+        configs = self._attr_carrying_configs()
+        for key, per_config in config_attrs.items():
+            for i, attrs in per_config.items():
+                for name, value in attrs.items():
+                    setattr(configs[key][i], name, value)
 
     def get_device_interface(self):
         # this code cannot run in compile workers, because it imports from torch
@@ -2436,6 +2502,24 @@ class CachingAutotuner(KernelInterface):
         # Currently num_ctas is already captured via config_to_dict(launcher.config)
         # for scratch space scaling, but is not used in the actual kernel launch.
         binary_metadata = binary.metadata
+        triton_meta = self.triton_meta
+        compiled_signature = getattr(launcher, "signature", None)
+        if compiled_signature and triton_meta is not None:
+            # Host-side TMA operands are tensordesc<> in the compiled kernel;
+            # the C++ wrapper must launch them as descriptors.
+            signature = triton_meta.get("signature", {})
+            tma_rewrites = {
+                name: sig
+                for name, sig in compiled_signature.items()
+                if isinstance(sig, str)
+                and sig.startswith("tensordesc<")
+                and signature.get(name) != sig
+            }
+            if tma_rewrites:
+                triton_meta = {
+                    **triton_meta,
+                    "signature": {**signature, **tma_rewrites},
+                }
         legacy_tensordesc_meta = (
             binary_metadata.get("tensordesc_meta")
             if isinstance(binary_metadata, dict)
@@ -2450,7 +2534,7 @@ class CachingAutotuner(KernelInterface):
                 "stream": stream,
                 "config": config_to_dict(launcher.config),
                 "inductor_meta": self.inductor_meta,
-                "triton_meta": self.triton_meta,
+                "triton_meta": triton_meta,
                 "def_args": launcher.def_args,
                 "call_args": launcher.call_args,
                 "global_scratch": launcher.global_scratch,
@@ -2481,7 +2565,7 @@ class CachingAutotuner(KernelInterface):
                 "stream": stream,
                 "config": config_to_dict(launcher.config),
                 "inductor_meta": self.inductor_meta,
-                "triton_meta": self.triton_meta,
+                "triton_meta": triton_meta,
                 "def_args": launcher.def_args,
                 "call_args": launcher.call_args,
                 "global_scratch": launcher.global_scratch,
@@ -2521,6 +2605,18 @@ class CachingAutotuner(KernelInterface):
                 self.device_props.type
             )
             asm = binary.asm.get(asm_type, None)
+
+        # AMD LDS is allocated statically since Triton 3.10:
+        # https://github.com/triton-lang/triton/pull/12715
+        # params["shared_mem"] is passed to loadKernel/launchKernel as
+        # dynamic shared memory, so a static-LDS kernel would ask for its
+        # LDS twice. Match StaticallyLaunchedTritonKernel.
+        if (
+            self.device_props.type == "hip"
+            and "hsaco" in binary.asm
+            and get_triton_version() >= (3, 10)
+        ):
+            params["shared_mem"] = 0
 
         CudaKernelParamCache.set(key, params, kernel_binary, bin_type, asm, asm_type)
         self.cuda_kernel_saved = True
@@ -2945,7 +3041,7 @@ class CachingAutotuner(KernelInterface):
             # A raw CUfunction on CUDA/HIP, the loaded kernel's capsule on XPU.
             kernel_function = kernel.function
             num_warps = kernel.num_warps
-            shared = kernel.shared
+            shared = 0 if kernel.uses_static_lds else kernel.shared
             arg_tys = kernel.arg_tys
             if kernel_function is None or num_warps is None:
                 return None
@@ -3764,6 +3860,10 @@ class TritonCompileResult(CompileResult[CompiledKernel]):
                 ]
             launcher.def_args = def_args
             launcher.call_args = call_args
+            # The compiled signature: host-side TMA operands are tensordesc<>
+            # here though triton_meta still has them as pointers. The C++
+            # wrapper launches from it (save_gpu_kernel).
+            launcher.signature = dict(compile_meta["signature"])
             kernel_metadata = getattr(self.kernel, "metadata", None)
 
             # for the scratch arguments: None indicates that the kernel doesn't
@@ -5155,6 +5255,9 @@ def _maybe_filter_configs_for_tma_restrictions(
                 pre_hook=example_config.pre_hook,
             )
         ]
+        # Unraised, the copy would repeat configs[0], which the loop below keeps anyway.
+        if config_block_sizes == example_config.kwargs:
+            new_configs = []
         # Remove configs that will not compile
         for c in configs:
             if all(
