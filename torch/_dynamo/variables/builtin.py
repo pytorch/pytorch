@@ -481,9 +481,19 @@ class TypeVariable(VariableTracker):
             raise_observed_exception(TypeError, tx, args=list(exc.args))
         return VariableTracker.build(tx, result)
 
+    # type_methods[] type___prepare__: a classmethod that ignores its arguments
+    def _type_prepare(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        return ConstDictVariable({}, mutation_type=ValueMutationNew())
+
     tp_methods = {
         "__instancecheck__": Method(_type_instancecheck),
         "__subclasscheck__": Method(_type_subclasscheck),
+        "__prepare__": Method(_type_prepare),
     }
 
     def tp_new_impl(
@@ -868,7 +878,6 @@ class BuiltinVariable(TypeVariable):
             complex,
             divmod,
             float,
-            format,
             getattr,
             hex,
             int,
@@ -1543,7 +1552,9 @@ class BuiltinVariable(TypeVariable):
 
                 handlers.append(call_binop_handlers)
 
-        self_handler = getattr(obj, f"call_{fn.__name__}", None)
+        # str.format and the builtin format share __name__ "format".
+        handler_name = "str_format" if fn is str.format else fn.__name__
+        self_handler = getattr(obj, f"call_{handler_name}", None)
         if self_handler:
 
             def call_self_handler(
@@ -2036,6 +2047,21 @@ class BuiltinVariable(TypeVariable):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         if self.fn is type and len(args) == 3:
+            if (
+                torch._dynamo.config.enable_trace_load_build_class
+                and not kwargs
+                and check_constant_args(args, kwargs)
+            ):
+                const_args = [a.as_python_constant() for a in args]
+                # CPython takes __module__ from the caller's globals, which here
+                # would be this file instead of the traced frame.
+                if "__name__" in tx.f_globals:
+                    const_args[2].setdefault("__module__", tx.f_globals["__name__"])
+                try:
+                    cls = type(*const_args)
+                except Exception as exc:
+                    raise_observed_exception(type(exc), tx, args=list(exc.args))
+                return VariableTracker.build(tx, cls)
             unimplemented(
                 gb_type="Dynamic class creation with type",
                 context="type(name, bases, namespace)",
@@ -3008,6 +3034,23 @@ class BuiltinVariable(TypeVariable):
         return pynumber_invert(tx, a)
 
     def call_format(
+        self,
+        tx: "InstructionTranslatorBase",
+        *args: VariableTracker,
+        **kwargs: VariableTracker,
+    ) -> VariableTracker | None:
+        # builtin format(value, format_spec='', /)
+        if not check_constant_args(args, kwargs):
+            return None
+        const_args = [a.as_python_constant() for a in args]
+        const_kwargs = {k: v.as_python_constant() for k, v in kwargs.items()}
+        try:
+            result = format(*const_args, **const_kwargs)
+        except Exception as exc:
+            raise_observed_exception(type(exc), tx, args=list(exc.args))
+        return VariableTracker.build(tx, result)
+
+    def call_str_format(
         self,
         tx: "InstructionTranslatorBase",
         _format_string: VariableTracker,
