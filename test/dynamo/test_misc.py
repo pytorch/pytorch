@@ -5487,7 +5487,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
 
         def region(x, m):
             copied = copy.deepcopy(m, {id(Obj()): None} if mode == "ordinary" else None)
-            return x + len(copied) + (copied["a"] is m["a"])
+            return x + len(copied) + (copied["a"] is m["a"]), () in copied
 
         x = torch.tensor(1)
         m = collections.OrderedDict(a=Obj(), b=[Obj()], c={"k": Obj()}, d=([],), e={1})
@@ -5502,7 +5502,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         nested = mode == "nested"
         run = torch.compiler.nested_compile_region(region) if nested else region
         fn = torch.compile(lambda x, m: run(x, m), backend="eager", fullgraph=True)
-        self.assertEqual(fn(x, m), 1 + len(m) + (mode == "ordinary"))
+        self.assertEqual(fn(x, m), (region(x, m)[0], mode == "export"))
         if mode == "export":
             m["".join(("last", " key"))] = m.pop("last key")
             with torch.compiler.set_stance(skip_guard_eval_unsafe=True):
