@@ -4020,7 +4020,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         ]
         # Pending per-key writes target the old dict; replay would apply them
         # to the new one.
-        # A graph break at assignment would reload the source object's original namespace.
+        # Resuming at the assignment would reload the source object's original
+        # namespace, so a rebound source requires running the whole frame eagerly.
         rebound = isinstance(
             value, variables.DunderDictVariable
         ) and se.has_pending_mutation_of_attr(
@@ -4080,7 +4081,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             for attr in (name, "__dict__")
         ):
             return
-        # Guard storage rather than re-running a user getter while building/checking guards.
         offset = type.__dict__["__dictoffset__"].__get__(cls)
         namespace = self.lookup_class_mro_attr("__dict__")
         if not guard_mro or (
@@ -4089,6 +4089,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             guard = functools.partial(GuardBuilder.HASATTR, attr=name)
             install_guard(self.source.make_guard(guard))
         elif offset and name not in object.__getattribute__(self.value, "__dict__"):
+            # Guard ordinary instance storage without re-running a user getter.
             install_not_in_instance_dict_guard(self.source, name)
 
     def generic_getattr(
@@ -4104,7 +4105,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
 
         The algorithm: MRO walk → data descriptor → instance __dict__ →
         non-data descriptor / plain class attr → dynamic fallback →
-        __getattr__ → AttributeError. Explicit base calls skip the __getattr__ hook.
+        __getattr__ → AttributeError. Only tp_getattro_impl opts into the __getattr__ hook.
         """
         source: Source | None = AttrSource(self.source, name) if self.source else None
 
@@ -4207,11 +4208,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 supported = (types.MethodDescriptorType, types.FunctionType)
                 pending = tx.output.side_effects.has_pending_mutation(self)
                 if not self.source or pending or not isinstance(type_attr, supported):
-                    self.unsupported_instance_state(f"{name} (custom __getattribute__)")
+                    self.unsupported_instance_state(name, "custom __getattribute__")
                 # Re-entering the delegated getter could hide an instance shadow.
                 attrs = GenericAttrSource(self.source, "__dict__")
                 if type(ns) is not dict or any(type(key) is not str for key in ns):
-                    self.unsupported_instance_state(f"{name} (opaque instance keys)")
+                    self.unsupported_instance_state(name, "opaque instance keys")
                 install_guard(attrs.make_guard(GuardBuilder.TYPE_MATCH))
                 # Positional checks reject colliding keys without calling user equality.
                 tx.output.guard_on_key_order.add(attrs)
@@ -4221,7 +4222,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     return VariableTracker.build(tx, ns[name], shadow)
                 cls = TypeSource(self.source)
                 if not (selected := mro_attr_source(tx, self.value_type, cls, name)):
-                    self.unsupported_instance_state(f"{name} (unresolved owner)")
+                    self.unsupported_instance_state(name, "unresolved owner")
                 descriptor = VariableTracker.build(tx, type_attr, selected)
                 owner = VariableTracker.build(tx, self.value_type, cls)
                 return descriptor.tp_descr_get_impl(tx, self, owner)
@@ -4580,12 +4581,12 @@ class UserDefinedObjectVariable(UserDefinedVariable):
 
         # Plain class variable (or MethodType, C-level non-data descriptor
         # without __get__, etc.).
-        if can_use_mro_source:
-            source = self.get_source_by_walking_mro(tx, name)
-        elif not source and self.cls_source is not None:
+        if not self.source and self.cls_source is not None:
             source = mro_attr_source(
                 tx, type(self.value), self.cls_source, name, raw_metadata=True
             )
+        elif can_use_mro_source:
+            source = self.get_source_by_walking_mro(tx, name)
         return VariableTracker.build(tx, type_attr, source)
 
     def invoke_descriptor_get(
@@ -5575,7 +5576,7 @@ class UserDefinedOrderedDictVariable(UserDefinedDictVariable, OrderedDictVariabl
             and namespace.__name__ == "__dict__"
             and type.__subclasscheck__(namespace.__objclass__, self.value_type)
         ):
-            self.unsupported_instance_state(f"{name} (custom __dict__)")
+            self.unsupported_instance_state(name, "custom __dict__")
         if self.source is None:
             return None
         value = object.__getattribute__(self.value, "__dict__")
