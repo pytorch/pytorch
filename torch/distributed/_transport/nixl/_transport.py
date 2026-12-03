@@ -379,9 +379,10 @@ class NIXLTransport(Transport):
         """Register storage with the plugin for local reads and writes.
 
         ``"FILE"`` takes a path, opened read-write until unregistration, or an
-        open file descriptor; ``"OBJ"`` takes the object key; ``"BLOCK"`` takes
-        the plugin's block device id. Object plugins reject writes at nonzero
-        offsets. See :meth:`Transport.register_storage`.
+        open file descriptor, duplicated until unregistration; ``"OBJ"`` takes
+        the object key; ``"BLOCK"`` takes the plugin's block device id. Object
+        plugins reject writes at nonzero offsets. See
+        :meth:`Transport.register_storage`.
         """
         return self._call(
             lambda: self._register_storage(memory_type, location, length), timeout
@@ -409,6 +410,9 @@ class NIXLTransport(Transport):
             if location < 0:
                 raise ValueError("location must be non-negative")
             device_id = location
+            if memory_type == "FILE":
+                # Own a duplicate so closing the caller's fd cannot retarget it.
+                owned_fd = device_id = os.dup(location)
         elif memory_type == "FILE" and isinstance(location, str):
             owned_fd = device_id = os.open(location, os.O_RDWR | os.O_CLOEXEC)
         else:
@@ -433,33 +437,31 @@ class NIXLTransport(Transport):
     def unregister_storage(
         self, storage: Storage, *, timeout: float | None = None
     ) -> None:
-        with self._locked(timeout):
-            agent = self._ensure_open()
-            if not isinstance(storage, NIXLStorage) or storage._transport is not self:
-                raise TypeError("storage was not registered by this transport")
-            registration = storage._registration
-            if not registration.active:
-                return
-            if any(
-                isinstance(t.remote, NIXLRemoteBuffer)
-                and t.remote.metadata == registration.token
-                for t in self._cuda_stream_transfers()
-            ):
-                raise RuntimeError(
-                    "storage is retained by CUDA stream transfers or graphs"
-                )
-            if any(
-                work._buffers[1].metadata == registration.token
-                for work in self._pending.values()
-            ):
-                raise RuntimeError(
-                    "storage has pending transfers; wait before unregistering"
-                )
-            agent.deregister_memory(registration.descs, backends=[self._plugin])
-            del self._storage[registration.memory_type, registration.device_id]
-            registration.release()
-            if not self._registrations and not self._storage and not self._transfers:
-                _live_transports.discard(self)
+        self._call(lambda: self._unregister_storage(storage), timeout)
+
+    def _unregister_storage(self, storage: Storage) -> None:
+        if not isinstance(storage, NIXLStorage) or storage._transport is not self:
+            raise TypeError("storage was not registered by this transport")
+        registration = storage._registration
+        if not registration.active:
+            return
+        if any(
+            cast(NIXLRemoteBuffer, t.remote).metadata == registration.token
+            for t in self._cuda_stream_transfers()
+        ):
+            raise RuntimeError("storage is retained by CUDA stream transfers or graphs")
+        if any(
+            work._buffers[1].metadata == registration.token
+            for work in self._pending.values()
+        ):
+            raise RuntimeError(
+                "storage has pending transfers; wait before unregistering"
+            )
+        self._agent.deregister_memory(registration.descs, backends=[self._plugin])
+        del self._storage[registration.memory_type, registration.device_id]
+        registration.release()
+        if not self._registrations and not self._storage and not self._transfers:
+            _live_transports.discard(self)
 
     def unregister_memory(
         self, memory: Memory, *, timeout: float | None = None
@@ -513,9 +515,12 @@ class NIXLTransport(Transport):
     def _check_transfer(
         self, local_buffer: MemoryView, remote_buffer: RemoteBuffer, *, mutable: bool
     ) -> None:
-        with self._locked(None):
-            self._ensure_open()
-            self._validate_transfer(local_buffer, remote_buffer, mutable=mutable)
+        self._call(
+            lambda: self._validate_transfer(
+                local_buffer, remote_buffer, mutable=mutable
+            ),
+            None,
+        )
 
     def _validate_transfer(
         self, local_buffer: MemoryView, remote_buffer: RemoteBuffer, *, mutable: bool
