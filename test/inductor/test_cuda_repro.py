@@ -2393,11 +2393,9 @@ class CudaReproTests(TestCase):
             ]
             compiled_out = opt_fn(*compiled_args)
 
-            t12 = arg0.view(379, 165, 2).mean(dim=2) - torch.nn.functional.relu(
-                arg5
-            ).mean(dim=0)
-            well_conditioned = t12.abs() > 1e-4
-
+            t2 = arg0.view(379, 165, 2).mean(dim=2)
+            t11 = torch.nn.functional.relu(arg5).mean(dim=0)
+            well_conditioned = (t2 - t11).abs() > 1e-4
             torch.testing.assert_close(
                 eager_out[well_conditioned],
                 compiled_out[well_conditioned],
