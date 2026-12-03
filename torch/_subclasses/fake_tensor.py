@@ -6,6 +6,7 @@ import dataclasses
 import functools
 import logging
 import math
+import operator
 import os
 import threading
 import traceback
@@ -25,7 +26,7 @@ from typing import (
     TypeVar,
     Union,
 )
-from typing_extensions import TypedDict, Unpack
+from typing_extensions import TypedDict, TypeIs, Unpack
 from weakref import ReferenceType
 
 import torch
@@ -153,9 +154,8 @@ def _pin_device_index(device: torch.device) -> torch.device:
     compare or key on a device has to pin it first, or two calls made under
     different current devices look identical when they are not.
 
-    Deliberately does not initialize the device context the way
-    FakeTensor._normalize_fake_device does around it: callers include cache-key
-    construction, which must not allocate.
+    Deliberately does not initialize the device context: callers include
+    cache-key construction, which must not allocate.
     """
     if device.index is not None or not _is_indexed_device_type(device.type):
         return device
@@ -366,14 +366,7 @@ def is_fake(x: object) -> TypeGuard[Tensor]:
 # Note [Fake mode lookups and CppFakeTensorMode]
 # maybe_get_fake_mode returns a CppFakeTensorMode for a C++ fake or a wrapper of
 # one, active_fake_mode while a C++ mode is installed, and detect_fake_mode in
-# either case. CppFakeTensorMode is not a FakeTensorMode subclass and has little of
-# its interface yet. Its from_tensor does not support tensors with nested ints.
-# Its converter's from_real_tensor rejects constants that are fakes or not plain
-# tensors, and its converter's from_meta_and_device raises NotImplementedError
-# for a pytype other than Tensor. So a caller that needs a Python
-# FakeTensorMode narrows the result with
-# torch._guards.require_python_fake_mode, which raises RuntimeError for a C++
-# mode.
+# either case. CppFakeTensorMode is not a FakeTensorMode subclass.
 def maybe_get_fake_mode(t: object) -> FakeTensorMode | CppFakeTensorMode | None:
     """The fake mode of t, a Python FakeTensorMode or, for a C++ fake or a
     wrapper of one, a CppFakeTensorMode (see Note [Fake mode lookups and
@@ -561,6 +554,8 @@ def maybe_get_fake_dispatch_keys(x: object) -> torch.DispatchKeySet | None:
 def maybe_get_fake_pytype(x: object) -> type[Tensor] | None:
     if isinstance(x, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
         return x.pytype
+    if isinstance(x, Tensor) and torch._C._is_fake_tensor(x):
+        return getattr(x, "_fake_pytype", None)
     return None
 
 
@@ -1154,11 +1149,11 @@ class CppFakeTensorMode(torch._C._CppFakeTensorMode):
         pytype: type[Tensor] | None = None,
         dispatch_keys: torch.DispatchKeySet | None = None,
     ) -> Tensor:
-        if pytype not in (None, Tensor):
-            raise NotImplementedError(
-                f"C++ fake tensors of type {pytype} are not supported yet"
-            )
         out = torch._C._from_meta_and_device(t, torch.device(device), self)
+        # Guard metadata belongs to this Python object, like FakeTensor.pytype;
+        # new tensors produced by detach/clone do not inherit it.
+        if pytype is not None:
+            out._fake_pytype = pytype
         if dispatch_keys is not None:
             torch._C._set_fake_dispatch_keys(out, dispatch_keys)
         return out
@@ -1685,6 +1680,13 @@ def _validate_and_convert_non_fake_tensors(
     flat_arg_fake_tensors: list[Tensor] = []
 
     def validate(x: T) -> T | Tensor:
+        # Keep in sync with the Storage check in FakeFallbackKernel.cpp
+        if isinstance(x, torch.UntypedStorage) and x.device.type != "meta":
+            args, kwargs = pytree.tree_unflatten(flat_args, args_spec)
+            raise RuntimeError(
+                f"Found a real storage on device {x.device} in {render_call(func, args, kwargs)}, "
+                "but a fake mode can only use fake (meta) storages. Copy it outside the mode."
+            )
         if not isinstance(x, Tensor):
             return x
 
@@ -1721,17 +1723,6 @@ def _validate_and_convert_non_fake_tensors(
 
     validated_args = [validate(a) for a in flat_args]
     return validated_args, flat_arg_fake_tensors
-
-
-@functools.cache
-def init_gpu_context(device: torch.device) -> None:
-    # Backward will error with cuda Fake Tensors if no cuda tensors have been initialized first
-    if torch.accelerator.current_accelerator(True) == device.type:
-        (
-            torch.empty(1, device=device)
-            if torch.version.hip is None
-            else torch.zeros(1, device=device)
-        )
 
 
 # Replaces mock.patch.object(mode, "allow_non_fake_inputs", True). On exit,
@@ -2054,10 +2045,7 @@ class FakeTensor(Tensor):
 
     @staticmethod
     def _normalize_fake_device(device: torch.device) -> torch.device:
-        """Normalize device by initializing GPU context and setting device index."""
-        if device.type in ("cuda", "xpu"):
-            init_gpu_context(device)
-
+        """Python counterpart of C++ normalizeFakeDevice in ATen/FakeTensor.cpp."""
         return _pin_device_index(device)
 
     @staticmethod
@@ -2457,6 +2445,15 @@ class TensorMetadata:
     ) -> None:
         # Flatten the TensorMetadata out into `result`.  Make sure to call
         # state.convert_sym_int() on any SymInts.
+        if (
+            _all_ints(self.shape)
+            and _all_ints(self.stride)
+            and type(self.storage_offset) is int
+            and not isinstance(self.storage_bytes, SymInt)
+        ):
+            # No SymInts to convert, so every value is hashable as it is.
+            result.extend(_tensor_metadata_values(self))
+            return
         for field in dataclasses.fields(self):
             value = getattr(self, field.name)
             if isinstance(value, (tuple, list, torch.Size)):
@@ -2483,6 +2480,18 @@ def _same_int_expr(a: _MetadataIntLike, b: _MetadataIntLike) -> bool:
     if isinstance(b, (_SymIntOutputStub, SymInt)):
         return False
     return a == b
+
+
+_tensor_metadata_values = operator.attrgetter(
+    *(f.name for f in dataclasses.fields(TensorMetadata))
+)
+
+
+def _all_ints(values: tuple[_MetadataIntLike, ...]) -> TypeIs[tuple[int, ...]]:
+    for v in values:
+        if type(v) is not int:
+            return False
+    return True
 
 
 def extract_tensor_metadata(t: Tensor) -> TensorMetadata:

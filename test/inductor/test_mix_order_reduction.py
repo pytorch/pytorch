@@ -11,6 +11,7 @@ from torch import nn
 from torch._dynamo.utils import same
 from torch._inductor import metrics, utils
 from torch._inductor.choices import InductorChoices
+from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen.triton import FixedTritonConfig
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.runtime.triton_heuristics import persistent_reduction
@@ -28,9 +29,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     recover_orig_fp32_precision,
     skipIfXpu,
-    TEST_XPU,
 )
-from torch.testing._internal.common_xpu import PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
 from torch.utils._triton import (
     has_triton_cuda_tma_device,
@@ -465,6 +464,53 @@ class MixOrderReductionTest(TestBase):
 
         check_one_split_size(8)
         check_one_split_size(16)
+
+    @inductor_config.patch(
+        {
+            "triton.mix_order_reduction_autotune_split_size": True,
+            # Raise instead of timing a failing benchmark module as inf.
+            "triton.disallow_failing_autotune_kernels_TESTING_ONLY": True,
+        }
+    )
+    @parametrize("dtype", (torch.float, torch.bfloat16))
+    def test_split_size_autotune_times_finish(self, dtype):
+        """Split-size autotuning also times the wrapper's finish of the
+        partials, not just the kernel."""
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+        from torch._inductor.codegen.simd import SIMDScheduling
+
+        sources = []
+        generate = SIMDScheduling._generate_kernel_code_for_mix_order_reduction
+
+        def spy(self, kernel, for_benchmark):
+            ws_name, src_code = generate(self, kernel, for_benchmark)
+            if for_benchmark:
+                sources.append(src_code)
+            return ws_name, src_code
+
+        def f(x):
+            return x.sum(dim=-1), x.sum(dim=0), (x * x).sum(dim=0)
+
+        x = torch.randn(32768, 768, dtype=dtype, device=GPU_TYPE)
+        with mock.patch.object(
+            SIMDScheduling, "_generate_kernel_code_for_mix_order_reduction", spy
+        ):
+            self.check_numeric(f, (x,), tol=1e-3 if dtype == torch.float else 1e-2)
+        self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+        self.assertTrue(sources)
+        for src in sources:
+            call = src.split("def call(args):")[1].split("def benchmark_all_configs")[0]
+            # One finish per column partial, the second offset past the first.
+            check = FileCheck().check(".run(")
+            for i in range(2):
+                check.check(f"[{i} * (").check(".view(").check(".sum(dim=0)")
+                if dtype != torch.float:
+                    check.check(f".to({dtype})")
+            check.run(call)
+            # The finish must run, not just appear in the source.
+            mod = PyCodeCache.load(src)
+            mod.call(mod.get_args())
 
     @inductor_config.patch(split_reductions=False)
     def test_non_contiguous_input(self):
@@ -1571,6 +1617,63 @@ class MixOrderReductionTest(TestBase):
         self.assertEqual(list(act[1].shape), list(ref[1].shape))
         self.assertTrue(same(ref, act, tol=1e-3))
 
+    @parametrize(
+        "split_reductions,coalesce_tiling_analysis,mutate_y",
+        [
+            (True, False, False),
+            (True, True, False),
+            (True, True, True),
+            (False, True, False),
+        ],
+    )
+    def test_leftover_pointwise_of_two_sizes(
+        self, split_reductions, coalesce_tiling_analysis, mutate_y
+    ):
+        """
+        The column sum's fused node also holds ``w + col`` (d) and
+        ``y * w[:, None]`` (d * W). Mix-order codegen computes the column sum
+        in the row-sum kernel, so these two are generated without it and fit
+        together only in the column sum's (d, W) loop. That loop must be in
+        the generated code, or this path did not run (e.g. W is not the split
+        count of the column sum).
+        """
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        def f(x, y, w):
+            outs = x.sum(dim=1), w + x.sum(dim=0), y * w[:, None]
+            if mutate_y:
+                y.copy_(y * 0.5 + 1.0)
+            return outs
+
+        M, d = 16384, 512
+        device = torch.device(
+            GPU_TYPE, torch.get_device_module(GPU_TYPE).current_device()
+        )
+        W = (
+            V.choices.reduction_split_factor(device, M, d, inner_reduction=False)
+            if split_reductions
+            else M
+        )
+        args = [
+            torch.randn(M, d, device=GPU_TYPE),
+            torch.randn(d, W, device=GPU_TYPE),
+            torch.randn(d, device=GPU_TYPE),
+        ]
+        ref_args = [a.clone() for a in args]
+        ref = f(*ref_args)
+        with inductor_config.patch(
+            {
+                "split_reductions": split_reductions,
+                "triton.coalesce_tiling_analysis": coalesce_tiling_analysis,
+            }
+        ):
+            act, (code,) = utils.run_and_get_code(torch.compile(f), *args)
+
+        self.assertTrue(same((ref, ref_args), (act, args), tol=1e-3))
+        self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+        self.assertRegex(code, rf"xnumel = {d}\n *r0_numel = {W}\n")
+
 
 class OverFusionTest(TestBase):
     """
@@ -1581,12 +1684,6 @@ class OverFusionTest(TestBase):
     regression. See #179423.
     """
 
-    @unittest.skipIf(
-        TEST_XPU and not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU,
-        "XPU: SYCL TLA backward does not guarantee precision on non-Xe2 devices. "
-        "Re-enable once oneDNN adds SDPA backward support. "
-        "See https://github.com/intel/torch-xpu-ops/issues/4094",
-    )
     @inductor_config.patch(
         {
             "triton.mix_order_reduction": True,

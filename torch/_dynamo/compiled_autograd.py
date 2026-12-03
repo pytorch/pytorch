@@ -43,8 +43,7 @@ from torch._dynamo.utils import (
 from torch._guards import compile_context, CompileContext, CompileId, Source
 from torch._logging import getArtifactLogger, trace_structured
 from torch._prims_common import clone_preserve_strides
-from torch._subclasses import FakeTensorMode
-from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx import GraphModule
 from torch.fx.experimental._backward_state import BackwardState
 from torch.fx.experimental.proxy_tensor import (
@@ -325,6 +324,18 @@ _impure_targets = OrderedSet(
 COMPILE_COUNTER = itertools.count()
 
 
+def _accumulate_gradients(
+    old_grad: torch.Tensor | None, new_grad: torch.Tensor | None
+) -> torch.Tensor | None:
+    # Undefined gradient contributions are skipped, but a defined contribution
+    # is preserved and accumulated. Returning None indicates no gradient contribution.
+    if old_grad is None:
+        return new_grad
+    if new_grad is None:
+        return old_grad
+    return torch.add(old_grad, new_grad)
+
+
 def make_compile_context(compiled_autograd_id: int) -> Any:
     return compile_context(
         CompileContext(
@@ -352,7 +363,7 @@ class AutogradCompilerInstance:
         self.proxy_mode = ProxyTorchDispatchMode(self.fx_tracer, "symbolic")
         self.hooks_proxy: Proxy | None = None
 
-    def wrap_fake(self, x: torch.Tensor, source: Source | None) -> FakeTensor:
+    def wrap_fake(self, x: torch.Tensor, source: Source | None) -> torch.Tensor:
         if not isinstance(x, torch.Tensor):
             raise AssertionError(f"Expected torch.Tensor, got {type(x)}")
         return self.fake_tensor_mode.from_tensor(x, source=source)
@@ -878,11 +889,14 @@ class AutogradCompilerInstance:
         self.bind_objects_to_proxies(outputs, new_proxy_outputs)
         return outputs
 
-    def accumulate(self, old_var: Any, new_var: Any) -> torch.Tensor:
+    def accumulate(self, old_var: Any, new_var: Any) -> torch.Tensor | None:
         old_var_proxy = self.to_proxy(old_var)
         new_var_proxy = self.to_proxy(new_var)
         proxy_out = self.fx_tracer.create_proxy(
-            "call_function", torch.add, args=(old_var_proxy, new_var_proxy), kwargs={}
+            "call_function",
+            _accumulate_gradients,
+            args=(old_var_proxy, new_var_proxy),
+            kwargs={},
         )
         result = self.allocate_dummy()
         self.bind_objects_to_proxies([result], [proxy_out])
