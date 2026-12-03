@@ -2109,15 +2109,18 @@ class TestBlackwellAutoWSConstraints(TestCase):
 @unittest.skipIf(torch.version.hip is not None, "CUDA-specific template heuristics")
 @instantiate_parametrized_tests
 class TestBlackwellAutoWSConfigs(TestCase):
+    """autoWS config selection for the Blackwell persistent-TMA template."""
+
     @parametrize(
-        "m,n,k,two_ctas,group_m",
+        "m,n,k,two_ctas,op_name,group_m",
         (
-            (5980, 8192, 4096, True, 16),  # 116 MB of operands
-            (6034, 4096, 2048, True, 8),  # 40 MB of operands
-            (5980, 8192, 4096, False, 8),  # 1-CTA keeps GROUP_M=8
+            (5980, 8192, 4096, True, "mm", 16),  # 116 MB of operands
+            (6034, 4096, 2048, True, "mm", 8),  # 40 MB of operands
+            (5980, 8192, 4096, False, "mm", 8),  # 1-CTA keeps GROUP_M=8
+            (5980, 8192, 4096, True, "scaled_mm", 8),  # only mm/addmm
         ),
     )
-    def test_two_ctas_group_m_large_operands(self, m, n, k, two_ctas, group_m):
+    def test_two_ctas_group_m_large_operands(self, m, n, k, two_ctas, op_name, group_m):
         # 2-CTA configs switch to GROUP_M=16 once A and B exceed 64 MiB.
         with mock.patch.dict(BaseHeuristicSingleton._instances, clear=True):
             heuristic = CUDABlackwellPersistentTMATemplateConfigHeuristic()
@@ -2130,10 +2133,10 @@ class TestBlackwellAutoWSConfigs(TestCase):
             autospec=True,
             side_effect=lambda self, m, n, k, configs, **kwargs: configs,
         ):
-            (out,) = heuristic.preprocess_mm_configs(m, n, k, [conf], dtype_size=2)
+            (out,) = heuristic.preprocess_mm_configs(
+                m, n, k, [conf], dtype_size=2, op_name=op_name
+            )
         self.assertEqual(out.group_m, group_m)
-
-    """autoWS config selection for the Blackwell persistent-TMA template."""
 
     @parametrize(
         "op_name,heuristic_cls",
