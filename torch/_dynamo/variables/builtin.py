@@ -2046,6 +2046,21 @@ class BuiltinVariable(TypeVariable):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         if self.fn is type and len(args) == 3:
+            if (
+                torch._dynamo.config.enable_trace_load_build_class
+                and not kwargs
+                and check_constant_args(args, kwargs)
+            ):
+                const_args = [a.as_python_constant() for a in args]
+                # CPython takes __module__ from the caller's globals, which here
+                # would be this file instead of the traced frame.
+                if "__name__" in tx.f_globals:
+                    const_args[2].setdefault("__module__", tx.f_globals["__name__"])
+                try:
+                    cls = type(*const_args)
+                except Exception as exc:
+                    raise_observed_exception(type(exc), tx, args=list(exc.args))
+                return VariableTracker.build(tx, cls)
             unimplemented(
                 gb_type="Dynamic class creation with type",
                 context="type(name, bases, namespace)",
