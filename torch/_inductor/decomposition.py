@@ -6,7 +6,6 @@ import operator
 import struct
 import sys
 from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager
 from types import NotImplementedType
 from typing import Any, cast, TypeAlias, TypeVar
 from typing_extensions import ParamSpec
@@ -468,14 +467,15 @@ def mvlgamma(self: torch.Tensor, p: int) -> torch.Tensor:
     # lgamma and after the sum, which itself accumulates in acc_type. Without the
     # intermediate rounding, an fp16 or bf16 offset add that eager rounds onto a
     # non-positive integer -- an lgamma pole, +inf -- stays just off it and finite.
-    offsets = 0.5 * torch.arange(1 - p, 1, 1, dtype=dtype, device=self.device)
+    r = _scalar_t_rounding(dtype)
+    offsets = r(0.5 * torch.arange(1 - p, 1, 1, dtype=acc, device=self.device))
+    x = self.to(acc)
     if p > 16 or has_free_unbacked_symbols((self.shape, self.stride())):
-        with _scalar_t_arithmetic():
-            total = torch.lgamma(self.unsqueeze(-1) + offsets)
-        total = total.sum(-1)
+        # Sum scalar_t terms like eager; the native sum's vector width depends on dtype.
+        terms = torch.lgamma(r(x.unsqueeze(-1) + offsets)).to(dtype)
+        total = r(terms.sum(-1, dtype=acc))
     else:
-        with _scalar_t_arithmetic():
-            terms = [torch.lgamma(self + offset) for offset in offsets.unbind(0)]
+        terms = [r(torch.lgamma(r(x + offset))) for offset in offsets.unbind(0)]
         from torch._tensor_iterator import binary_op
         from torch.utils._python_dispatch import _disable_current_modes
 
@@ -492,10 +492,8 @@ def mvlgamma(self: torch.Tensor, p: int) -> torch.Tensor:
             reduction_input = binary_op(
                 None, meta_offsets, meta_self.unsqueeze(-1)
             ).output()
-        terms = [t.to(acc) for t in terms]
-        total = _cuda_trailing_sum(terms, reduction_input).to(dtype)
-    with _scalar_t_arithmetic():
-        return total + p * (p - 1) * math.log(math.pi) * 0.25
+        total = r(_cuda_trailing_sum(terms, reduction_input))
+    return (total + p * (p - 1) * math.log(math.pi) * 0.25).to(dtype)
 
 
 if torch.distributed.is_available():
@@ -838,10 +836,13 @@ def softplus(
     return torch.where(scaled > threshold, a, result)
 
 
-def _scalar_t_arithmetic() -> AbstractContextManager[None]:
-    # fp16/bf16 nodes traced here round their inputs and output, like c10::Half and
-    # c10::BFloat16 arithmetic in a native kernel. Composite ops must stay outside.
-    return torch.fx.traceback.annotate({"low_precision_pointwise_barrier": True})
+def _scalar_t_rounding(dtype: torch.dtype) -> Callable[[torch.Tensor], torch.Tensor]:
+    # c10::Half and c10::BFloat16 arithmetic computes each operation in float and
+    # rounds the result back. Callers compute in opmath and pass each intermediate
+    # through the returned function, which is the identity for other dtypes.
+    if dtype not in (torch.float16, torch.bfloat16):
+        return lambda x: x
+    return lambda x: x.to(dtype).float()
 
 
 @register_decomposition(aten.huber_loss.default)
@@ -856,13 +857,13 @@ def huber_loss(
         and delta > 0
     ):
         return decomp_huber_loss(self, target, reduction, delta)
+    r = _scalar_t_rounding(self.dtype)
     delta_value = torch.scalar_tensor(delta, dtype=torch.float64, device=self.device)
-    with _scalar_t_arithmetic():
-        # Native abs promotes narrow inputs after the subtraction has rounded.
-        z = (self - target).abs().float()
-        delta_value = delta_value.float().to(self.dtype)
-        linear = delta_value * (z - 0.5 * delta_value)
-        return torch.where(z < delta_value, 0.5 * z * z, linear).to(self.dtype)
+    delta_value = r(delta_value.float())
+    # Native abs promotes narrow inputs after the subtraction has rounded.
+    z = r(self.float() - target.float()).abs()
+    linear = delta_value * (z - r(0.5 * delta_value))
+    return torch.where(z < delta_value, 0.5 * z * z, linear).to(self.dtype)
 
 
 @register_decomposition(aten.huber_loss_backward.default)
@@ -881,14 +882,15 @@ def huber_loss_backward(
         and delta > 0
     ):
         return decomp_huber_loss_backward(grad_output, self, target, reduction, delta)
+    r = _scalar_t_rounding(self.dtype)
+    grad = grad_output.float()
     delta_value = torch.scalar_tensor(delta, dtype=torch.float64, device=self.device)
-    with _scalar_t_arithmetic():
-        x = self - target
-        delta_value = delta_value.float().to(self.dtype)
-        negative = -1.0 * grad_output * delta_value
-        positive = 1.0 * grad_output * delta_value
-        inner = torch.where(x > delta_value, positive, 1.0 * x * grad_output)
-        return torch.where(x < -delta_value, negative, inner)
+    delta_value = r(delta_value.float())
+    x = r(self.float() - target.float())
+    negative = r(-1.0 * grad * delta_value)
+    positive = r(1.0 * grad * delta_value)
+    inner = torch.where(x > delta_value, positive, r(1.0 * x * grad))
+    return torch.where(x < -delta_value, negative, inner).to(self.dtype)
 
 
 @register_decomposition(aten.smooth_l1_loss.default)
@@ -904,13 +906,13 @@ def smooth_l1_loss(
     ):
         return decomp_smooth_l1_loss(self, target, reduction, beta)
     compute_dtype = utils.get_computation_dtype(self.dtype)
+    r = _scalar_t_rounding(self.dtype)
     beta_value = torch.scalar_tensor(beta, dtype=torch.float64, device=self.device)
-    with _scalar_t_arithmetic():
-        z = (self - target).abs().to(compute_dtype)
-        beta_value = beta_value.to(compute_dtype).to(self.dtype)
-        quadratic = 0.5 * z * z / beta_value
-        loss = torch.where(z < beta_value, quadratic, z - 0.5 * beta_value)
-        return loss.to(self.dtype)
+    beta_value = r(beta_value.to(compute_dtype))
+    z = r(self.to(compute_dtype) - target.to(compute_dtype)).abs()
+    quadratic = 0.5 * z * z / beta_value
+    loss = torch.where(z < beta_value, quadratic, z - r(0.5 * beta_value))
+    return loss.to(self.dtype)
 
 
 @register_decomposition(aten.smooth_l1_loss_backward.default)
@@ -932,13 +934,14 @@ def smooth_l1_loss_backward(
             grad_output, self, target, reduction, beta
         )
     compute_dtype = utils.get_computation_dtype(self.dtype)
+    r = _scalar_t_rounding(self.dtype)
+    grad = grad_output.to(compute_dtype)
     beta_value = torch.scalar_tensor(beta, dtype=torch.float64, device=self.device)
-    with _scalar_t_arithmetic():
-        x = self - target
-        beta_value = beta_value.to(compute_dtype).to(self.dtype)
-        inner = 1.0 * x * grad_output / beta_value
-        inner = torch.where(x > beta_value, 1.0 * grad_output, inner)
-        return torch.where(x < -beta_value, -1.0 * grad_output, inner)
+    beta_value = r(beta_value.to(compute_dtype))
+    x = r(self.to(compute_dtype) - target.to(compute_dtype))
+    inner = r(r(1.0 * x * grad) / beta_value)
+    inner = torch.where(x > beta_value, 1.0 * grad, inner)
+    return torch.where(x < -beta_value, -1.0 * grad, inner).to(self.dtype)
 
 
 @register_decomposition(aten.soft_margin_loss.default)
@@ -952,8 +955,9 @@ def soft_margin_loss(
         and self.dtype == target.dtype
     ):
         return decomp_soft_margin_loss(self, target, reduction)
-    with _scalar_t_arithmetic():
-        return torch.log1p(torch.exp(-self * target))
+    r = _scalar_t_rounding(self.dtype)
+    product = r(-self.float() * target.float())
+    return torch.log1p(r(torch.exp(product))).to(self.dtype)
 
 
 @register_decomposition(aten.soft_margin_loss_backward.default)
@@ -970,9 +974,12 @@ def soft_margin_loss_backward(
         and grad_output.dtype == self.dtype == target.dtype
     ):
         return decomp_soft_margin_loss_backward(grad_output, self, target, reduction)
-    with _scalar_t_arithmetic():
-        z = torch.exp(-target * self)
-        return target * z * -1.0 / (z + 1.0) * grad_output
+    compute_dtype = utils.get_computation_dtype(self.dtype)
+    r = _scalar_t_rounding(self.dtype)
+    x, y = self.to(compute_dtype), target.to(compute_dtype)
+    z = r(torch.exp(r(-y * x)))
+    result = r(r(y * z) * -1.0 / r(z + 1.0)) * grad_output.to(compute_dtype)
+    return result.to(self.dtype)
 
 
 @register_decomposition(aten.binary_cross_entropy_with_logits.default)
@@ -995,12 +1002,15 @@ def binary_cross_entropy_with_logits(
         return decomp_binary_cross_entropy_with_logits(
             self, target, weight, pos_weight, reduction
         )
-    log_sigmoid = torch.ops.aten.log_sigmoid.default(self)
-    with _scalar_t_arithmetic():
-        if pos_weight is not None:
-            log_sigmoid = log_sigmoid * ((pos_weight - 1.0) * target + 1.0)
-        loss = (1.0 - target) * self - log_sigmoid
-        return loss if weight is None else loss * weight
+    r = _scalar_t_rounding(self.dtype)
+    x, y = self.float(), target.float()
+    # log_sigmoid is its own fp16/bf16 kernel in eager, rounded on output.
+    log_sigmoid = torch.ops.aten.log_sigmoid.default(self).float()
+    if pos_weight is not None:
+        log_weight = r(r(r(pos_weight.float() - 1.0) * y) + 1.0)
+        log_sigmoid = r(log_sigmoid * log_weight)
+    loss = r(r(r(1.0 - y) * x) - log_sigmoid)
+    return (loss if weight is None else loss * weight.float()).to(self.dtype)
 
 
 _CUDA_BCE_EPSILON = struct.unpack("f", struct.pack("f", 1e-12))[0]
@@ -1022,15 +1032,19 @@ def binary_cross_entropy(
     ):
         return decomp_binary_cross_entropy(self, target, weight, reduction)
     _assert_binary_cross_entropy_inputs(self, target)
-    with _scalar_t_arithmetic():
-        log_input = torch.clamp_min(torch.log(self), -100)
-        log_complement = torch.clamp_min(torch.log1p(-self), -100)
-        complement = target - 1.0
-        if self.dtype in (torch.float16, torch.bfloat16):
-            loss = complement * log_complement - target * log_input
-        else:
-            loss = inductor_prims.fma(complement, log_complement, -(target * log_input))
-        return loss if weight is None else loss * weight
+    compute_dtype = utils.get_computation_dtype(self.dtype)
+    r = _scalar_t_rounding(self.dtype)
+    x, y = self.to(compute_dtype), target.to(compute_dtype)
+    log_input = torch.clamp_min(r(torch.log(x)), -100)
+    log_complement = torch.clamp_min(r(torch.log1p(-x)), -100)
+    complement = r(y - 1.0)
+    if self.dtype in (torch.float16, torch.bfloat16):
+        loss = r(r(complement * log_complement) - r(y * log_input))
+    else:
+        loss = inductor_prims.fma(complement, log_complement, -(y * log_input))
+    if weight is not None:
+        loss = loss * weight.to(compute_dtype)
+    return loss.to(self.dtype)
 
 
 @register_decomposition(aten.binary_cross_entropy_backward.default)
@@ -1055,10 +1069,13 @@ def binary_cross_entropy_backward(
     epsilon = torch.scalar_tensor(
         _CUDA_BCE_EPSILON, dtype=compute_dtype, device=self.device
     )
-    with _scalar_t_arithmetic():
-        denominator = torch.clamp_min((1.0 - self) * self, epsilon.to(self.dtype))
-        result = grad_output * (self - target) / denominator
-        return result if weight is None else result * weight
+    r = _scalar_t_rounding(self.dtype)
+    x, y = self.to(compute_dtype), target.to(compute_dtype)
+    denominator = torch.clamp_min(r(r(1.0 - x) * x), r(epsilon))
+    result = r(r(grad_output.to(compute_dtype) * r(x - y)) / denominator)
+    if weight is not None:
+        result = result * weight.to(compute_dtype)
+    return result.to(self.dtype)
 
 
 @register_decomposition(aten.mse_loss.default)
@@ -1071,9 +1088,9 @@ def mse_loss(
         and self.dtype in (torch.float16, torch.bfloat16)
         and target.dtype == self.dtype
     ):
-        with _scalar_t_arithmetic():
-            difference = self - target
-            return difference * difference
+        r = _scalar_t_rounding(self.dtype)
+        difference = r(self.float() - target.float())
+        return (difference * difference).to(self.dtype)
     return decomp_mse_loss(self, target, reduction)
 
 
@@ -1090,8 +1107,9 @@ def mse_loss_backward(
         and self.dtype in (torch.float16, torch.bfloat16)
         and grad_output.dtype == self.dtype == target.dtype
     ):
-        with _scalar_t_arithmetic():
-            return (2.0 * (self - target)) * grad_output
+        r = _scalar_t_rounding(self.dtype)
+        difference = r(self.float() - target.float())
+        return (r(2.0 * difference) * grad_output.float()).to(self.dtype)
     return decomp_mse_loss_backward(grad_output, self, target, reduction)
 
 
@@ -1389,8 +1407,9 @@ def sinc(x):
 @_strict_pw_cast(decomp_tanh_backward, opmath=False)
 def tanh_backward(grad_output: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
     if output.dtype in (torch.float16, torch.bfloat16):
-        with _scalar_t_arithmetic():
-            return grad_output * (1 - output * output)
+        r = _scalar_t_rounding(output.dtype)
+        grad, out = grad_output.float(), output.float()
+        return grad * r(1 - r(out * out))
     one = torch.ones((), dtype=output.dtype, device=output.device)
     return grad_output * torch.addcmul(one, -output, output)
 
@@ -1399,8 +1418,10 @@ def tanh_backward(grad_output: torch.Tensor, output: torch.Tensor) -> torch.Tens
 @_strict_pw_cast(decomp_sigmoid_backward, opmath=False)
 def sigmoid_backward(grad_output: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
     # CUDA associates left.
-    with _scalar_t_arithmetic():
-        return grad_output * (1 - output) * output
+    r = _scalar_t_rounding(output.dtype)
+    compute_dtype = utils.get_computation_dtype(output.dtype)
+    grad, out = grad_output.to(compute_dtype), output.to(compute_dtype)
+    return r(grad * r(1 - out)) * out
 
 
 @register_decomposition(aten.logit_backward.default)
