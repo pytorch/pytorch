@@ -7952,6 +7952,26 @@ class HigherOrderOpDeviceTests(torch._dynamo.test_case.TestCase):
                 other_list = [5]
                 self.assertEqual(opt_mut(xs, other_list), xs + 1 + 1)
                 self.assertEqual(mut_list, [1, 2, 99, 99])
+
+                shared_nan = float("nan")
+
+                @torch._dynamo.assume_constant_result
+                def get_shared_nan():
+                    return shared_nan
+
+                def check_nan_list_eq(xx, n):
+                    return xx + (10 if [n] == [get_shared_nan()] else 0)
+
+                with self.assertRaisesRegex(
+                    torch._dynamo.exc.Unsupported,
+                    "Unguardable identity alias with caching_precompile",
+                ):
+                    torch.compile(check_nan_list_eq, backend="eager", fullgraph=True)(
+                        xs, shared_nan
+                    )
+                opt_nan = torch.compile(check_nan_list_eq, backend="eager")
+                self.assertEqual(opt_nan(xs, shared_nan), xs + 10)
+                self.assertEqual(opt_nan(xs, float("nan")), xs)
         elif alias_kind == "dict_key":
 
             def check_dict_key_alias(t, fn):
