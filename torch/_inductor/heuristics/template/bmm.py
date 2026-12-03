@@ -188,6 +188,10 @@ class CUDABlackwellBMMTemplateConfigHeuristic(TemplateConfigHeuristics):
             if flatten_output and m % candidate.block_m != 0:
                 continue
             two_ctas = use_meta_ws and candidate.two_ctas and has_two_ctas()
+            # Run with one CTA, a 2CTA config would duplicate another config
+            # or overflow shared memory.
+            if candidate.two_ctas and not two_ctas:
+                continue
             # A backed dynamic M is at least 2 (0 and 1 specialize).
             if two_ctas and not is_blackwell_bmm_2cta_compatible(
                 output_batch_rows=m if static_m else 2,
