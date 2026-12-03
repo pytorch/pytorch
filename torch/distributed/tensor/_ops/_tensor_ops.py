@@ -24,6 +24,7 @@ from torch.distributed.tensor._ops.single_dim_strategy import (
     register_single_dim_strategy,
 )
 from torch.distributed.tensor._ops.utils import (
+    _INPLACE_PLACEMENT_ERROR_HINTS,
     generate_redistribute_costs,
     normalize_dim,
     register_op_strategy,
@@ -112,11 +113,51 @@ def fill_single_dim_strategy(
     return strategies
 
 
+_INPLACE_PLACEMENT_ERROR_HINTS[aten.fill_.Scalar] = (
+    "Every rank would write the value, so a pending Partial('sum') would reduce "
+    "to world_size * value. Use torch.full_like(t, value) for a new tensor, or "
+    "redistribute t to Replicate() before filling it."
+)
+
+
+def _view_dtype_full_mesh_strategy_filter(
+    mesh: DeviceMesh,
+    op_schema: OpSchema,
+    input_specs: list[DTensorSpec],
+    output_specs: DTensorSpec | tuple[DTensorSpec | None, ...],
+) -> bool:
+    """Keep a last-dim shard across an element-size change only if it is even.
+
+    A new element size rescales each rank's last dim on its own. That matches
+    the global chunking only when both the input and the output last dim are
+    evenly sharded; otherwise the local sizes no longer line up (or a shard is
+    too small to view as a larger dtype).
+    """
+    from torch.distributed.tensor._ops._math_ops import _is_spec_evenly_sharded_on_dim
+
+    input_spec = input_specs[0]
+    dtype = cast(torch.dtype, op_schema.args_schema[1])
+    if input_spec.tensor_meta is None or (
+        dtype.itemsize == input_spec.tensor_meta.dtype.itemsize
+    ):
+        return True
+    outputs = output_specs if isinstance(output_specs, tuple) else (output_specs,)
+    specs: list[DTensorSpec | None] = [input_spec, *outputs]
+    return all(
+        spec is None
+        or spec.tensor_meta is None
+        or len(spec.shape) == 0
+        or _is_spec_evenly_sharded_on_dim(spec, -1)
+        for spec in specs
+    )
+
+
 @register_single_dim_strategy(
     aten.view.dtype,
     schema_info=RuntimeSchemaInfo(1),
     allow_unbacked_sharding=True,
     allow_uneven_sharding=True,
+    full_mesh_strategy_filter=_view_dtype_full_mesh_strategy_filter,
 )
 def view_dtype_single_dim_strategy(
     op: OpOverload, args_schema: ArgsType, kwargs_schema: KwargsType
@@ -124,23 +165,16 @@ def view_dtype_single_dim_strategy(
     """Reinterpreting bits does not commute with any reduction.
 
     Valid single-dim strategies (input -> output):
-      S(d) -> S(d)        for every dim d, except the last dim when the
-                          element size changes
+      S(d) -> S(d)        for every dim d (when the element size changes, the
+                          last dim only if evenly sharded; see
+                          _view_dtype_full_mesh_strategy_filter)
       P(x) -> P(x)        for x in sum/avg/min/max, only if dtype is unchanged
-
-    A different element size rescales the last dim, so each rank's local
-    size would be rescaled independently: uneven shards no longer match the
-    global chunking, and a shard can be too small (or not a multiple of the
-    ratio) to view as a larger dtype.
     """
     input_meta = cast(TensorMeta, args_schema[0])
     dtype = cast(torch.dtype, args_schema[1])
-    ndim = len(input_meta.shape)
-    sharded_dims = range(ndim)
-    if dtype.itemsize != input_meta.dtype.itemsize:
-        sharded_dims = range(ndim - 1)
     strategies: list[list[Placement | _ShardingPlaceholder]] = [
-        [_ShardingPlaceholder(dim), _ShardingPlaceholder(dim)] for dim in sharded_dims
+        [_ShardingPlaceholder(dim), _ShardingPlaceholder(dim)]
+        for dim in range(len(input_meta.shape))
     ]
     if dtype == input_meta.dtype:
         for reduce_op in _PARTIAL_PASS_THROUGH_REDUCE_OPS:
