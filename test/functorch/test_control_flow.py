@@ -27,6 +27,7 @@ from torch._higher_order_ops.map import _fake_map
 from torch._higher_order_ops.scan import _fake_scan, scan
 from torch._higher_order_ops.schema import HopSchemaGenerator
 from torch._higher_order_ops.switch import switch
+from torch._higher_order_ops.while_loop import while_loop
 from torch._subclasses.fake_tensor import maybe_get_fake_mode
 from torch._subclasses.functional_tensor import (
     CppFunctionalizeAPI,
@@ -8380,7 +8381,6 @@ from torch._higher_order_ops.cond import cond
 from torch._higher_order_ops.cudagraph_conditional_nodes import (
     CUDAGraphCaptureControlFlowOpDispatchMode,
 )
-from torch._higher_order_ops.while_loop import while_loop
 
 # import torch initializes the "torch" logger at WARNING with propagate=False,
 # so set DEBUG directly on the module logger.
