@@ -3629,6 +3629,8 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
             config.triton.blackwell_persistent_clc_two_ctas
         ):
             return False
+        if not isinstance(kernel_inputs, MMKernelInputs):
+            return False
         m, n, k = kernel_inputs.mnk_hinted()
         if k <= template_kwargs["BLOCK_K"]:
             return False
