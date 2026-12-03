@@ -1090,9 +1090,10 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::allreduce(
       device.type(), context, inputs, opts.reduceOp, tag, seq_, opts.timeout);
   TORCH_CHECK(
       work,
-      "ProcessGroupGloo::allreduce: no creator registered for device type ",
+      "ProcessGroupGloo::allreduce: no allreduce implementation is registered ",
+      "for device type ",
       device.type(),
-      ". If you are on Windows, ensure ProcessGroupGlooCuda.cpp is compiled.");
+      " in this build of PyTorch");
 
   enqueue(work);
   return work;
