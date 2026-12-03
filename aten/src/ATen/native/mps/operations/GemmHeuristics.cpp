@@ -140,7 +140,8 @@ GemvTunings load_tuning() {
     } catch (const std::exception& e) {
       const auto* error = dynamic_cast<const c10::Error*>(&e);
       const auto* reason = error ? error->what_without_backtrace() : e.what();
-      TORCH_CHECK(false, "Invalid MPS tuning file ", path.string(), ": ", reason);
+      TORCH_CHECK(!env_path, "Invalid MPS tuning file ", path.string(), ": ", reason);
+      TORCH_WARN("Ignoring invalid MPS tuning file ", path.string(), ": ", reason);
     }
   }
   return parse_tuning(kMPSTuningJson);
