@@ -557,6 +557,7 @@ class TestDistributedStateDictSaveLoadWithCaching(ShardedTensorTestBase):
     def world_size(self) -> int:
         return 2
 
+    @skip_if_lt_x_gpu(2)
     @with_comms(init_rpc=False)
     @with_temp_dir
     def test_read_write_shard_tensor(self, device) -> None:
