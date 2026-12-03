@@ -770,7 +770,6 @@ def reinplace_inplaceable_ops_core(
     node_to_storage_ids: dict[torch.fx.Node, OrderedSet[int] | None] = {}
     unknown_storage_nodes = storage_to_nodes[None]
     empty_storages = OrderedSet[int]()
-    canonicalized_storages = OrderedSet[int]()
     node_order: dict[Any, int] = {}
 
     def record_copyback(node):
@@ -1152,6 +1151,7 @@ def reinplace_inplaceable_ops_core(
             except GuardOnDataDependentSymNode:
                 return True
 
+        # Prepare one iteration per tensor in the writable argument.
         is_tensor_list = isinstance(mutated_arg, (list, tuple))
         mutated_args = mutated_arg if is_tensor_list else [mutated_arg]
         if is_tensor_list and len(
@@ -1175,13 +1175,13 @@ def reinplace_inplaceable_ops_core(
             ):
                 return False
             coalesced_results = outputs
-        always_check_result = is_tensor_result or coalesced_results is not None
 
         for index, mutated_arg in enumerate(mutated_args):
             mutated_storage = get_node_storage(mutated_arg)
             if mutated_storage is None:
                 return False
 
+            # Select the functional outputs that could share this input's storage.
             result_index = None
             matched_result = None
             if coalesced_results is not None:
@@ -1225,6 +1225,7 @@ def reinplace_inplaceable_ops_core(
                 )
             ]
 
+            # Check mutation permission and protect readers of the old input.
             removable_copyback = copy_node_for_reinplaced_arg(node, mutated_arg)
             permission = get_input_mutation_permission(
                 node, mutated_arg, shared_view_nodes, removable_copyback
@@ -1251,6 +1252,7 @@ def reinplace_inplaceable_ops_core(
             ):
                 return False
 
+            # Check whether the functional outputs can inherit the input's layout.
             if any(
                 not result_views_preserve_layout(result, mutated_arg)
                 for result in pytree.tree_leaves(layout_values)
@@ -1258,16 +1260,11 @@ def reinplace_inplaceable_ops_core(
             ):
                 return False
 
-            if not (
-                always_check_result
-                or overwrite_source_storage is not None
-                or mutated_storage in canonicalized_storages
-            ):
-                continue
             if result_storages is None:
                 return False
             if not result_storages:
                 continue
+            # Find later writes that could clobber the functional outputs.
             mutations = OrderedSet(
                 user
                 for alias in input_aliases
@@ -1288,11 +1285,13 @@ def reinplace_inplaceable_ops_core(
             if result_views is None:
                 return False
             restored_at = node_order[copy_node if copy_node is not None else node]
+            # Preserve caller-visible aliasing when reusing caller-owned storage.
             if caller_owned and result_can_change_input(
                 result_views, result_storages, input_storages, restored_at
             ):
                 return False
 
+            # Exempt a copy-back only for the output it copies onto itself.
             result_storages_at_copy = result_storages
             if copy_node is not None:
                 source = copy_node.args[1]
@@ -1594,10 +1593,6 @@ def reinplace_inplaceable_ops_core(
             while replacement in replacements:
                 replacement = replacements[replacement]
             rewired, ordering_only = redirect_uses(replaced, replacement, node)
-            if replaced.target is not aten.copy_.default and rewired - ordering_only:
-                storage = get_node_storage(replacement)
-                if storage is not None:
-                    canonicalized_storages.add(storage)
             for user in rewired:
                 if not (
                     user in ordering_only
@@ -1662,9 +1657,7 @@ def reinplace_inplaceable_ops_core(
                     and storage == get_node_storage(replacement)
                     and same_tensor_meta(result, replacement)
                 ):
-                    rewired, ordering_only = redirect_uses(result, replacement, node)
-                    if rewired - ordering_only:
-                        canonicalized_storages.add(storage)
+                    rewired, _ = redirect_uses(result, replacement, node)
                     redirected_users.update(rewired)
                     changed_nodes.update(rewired)
                     if result is not node and not result.users:
