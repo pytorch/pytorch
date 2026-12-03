@@ -6077,6 +6077,23 @@ def _can_fuse_atomic_add_template_epilogue(
     ) and _is_atomic_add_mutation_epilogue(epilogue_node)
 
 
+def _has_row_reduction(epilogue: ir.ReductionEpilogue) -> bool:
+    """Whether the epilogue reduces rows of the template output, the only
+    reductions a tile spanning N finishes in the tile; column and batch
+    reductions store partials whatever the tile's width."""
+    from .codegen.simd import template_reduction_axis
+
+    template = epilogue.template
+    produced = OrderedSet([template.get_name()])
+    for node in epilogue.nodes:
+        produced |= node.get_buffer_names()
+    return any(
+        template_reduction_axis(node, template, produced) == 0
+        for node in epilogue.nodes
+        if node.is_reduction()
+    )
+
+
 def _order_reduction_epilogue_candidates(
     choice_timings: list[tuple[ir.ChoiceCaller, float]],
     n: sympy.Expr,
@@ -6094,13 +6111,18 @@ def _order_reduction_epilogue_candidates(
     Returns the order and the choice moved first, if any: it is benchmarked
     even if its unfused time alone exceeds the unfused total, as a fused
     1-CTA kernel can still beat a 2-CTA template plus a separate reduction."""
+    # Only Triton choices are moved, and only behind a Triton fastest host:
+    # another backend's fastest host (e.g. NVGEMM) keeps its place.
+    hosting_any = [(choice, ms) for choice, ms in choice_timings if hosts(choice)]
+    if not hosting_any or not isinstance(
+        hosting_any[0][0], ir.TritonTemplateCallerBase
+    ):
+        return choice_timings, None
     hosting: list[tuple[ir.TritonTemplateCallerBase, float]] = [
         (choice, ms)
-        for choice, ms in choice_timings
-        if isinstance(choice, ir.TritonTemplateCallerBase) and hosts(choice)
+        for choice, ms in hosting_any
+        if isinstance(choice, ir.TritonTemplateCallerBase)
     ]
-    if not hosting:
-        return choice_timings, None
 
     def in_tile(choice: ir.TritonTemplateCallerBase) -> bool:
         tile = choice.output_tile
@@ -8369,7 +8391,11 @@ class Scheduler:
                 ms2_fused = _estimate_fused_epilogue_runtime(node1, node2, ms2)
 
             reordered_choice = None
-            if template_reduction and benchmark_template_fusion:
+            if (
+                template_reduction
+                and benchmark_template_fusion
+                and _has_row_reduction(epilogue)
+            ):
                 choice_timings_iter, reordered_choice = (
                     _order_reduction_epilogue_candidates(
                         choice_timings_iter,

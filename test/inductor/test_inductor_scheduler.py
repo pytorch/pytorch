@@ -1122,11 +1122,20 @@ class TestScheduler(TestCase):
             self.assertIs(first is None, names == [c.name for c, _ in timings])
             return names
 
-        # A spanning choice within the tie goes first.
+        # A spanning choice within the tie goes first, past a faster choice
+        # that can't host the epilogue.
+        def triton_only(c):
+            return isinstance(c, ir.TritonTemplateCallerBase)
+
         self.assertEqual(
-            order([(extern, 0.9), (narrow_2cta, 1.0), (wide_2cta, 1.03)])[:2],
+            order([(extern, 0.9), (narrow_2cta, 1.0), (wide_2cta, 1.03)], triton_only)[
+                :2
+            ],
             ["wide_2cta", "extern"],
         )
+        # Another backend's fastest host (e.g. NVGEMM) keeps its place.
+        timings = [(extern, 0.9), (narrow_2cta, 1.0), (wide_2cta, 1.03)]
+        self.assertEqual(order(timings), ["extern", "narrow_2cta", "wide_2cta"])
         # Past the tie, a 2-CTA fastest gives way to the fastest 1-CTA.
         self.assertEqual(
             order([(narrow_2cta, 1.0), (wide_2cta, 1.2), (narrow_1cta, 1.1)])[0],
