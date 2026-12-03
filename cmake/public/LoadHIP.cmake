@@ -104,7 +104,8 @@ if(NOT CMAKE_HIP_COMPILER)
     if(CMAKE_VERSION VERSION_LESS 4.3 AND NOT "HIP" IN_LIST _hip_enabled_languages)
       message(FATAL_ERROR
         "PyTorch's default Windows HIP compiler (clang-cl) requires CMake 4.3 or newer. "
-        "Found CMake ${CMAKE_VERSION}.")
+        "Found CMake ${CMAKE_VERSION}. "
+        "Upgrade with: pip install \"cmake>=4.3\".")
     endif()
     set(CMAKE_HIP_COMPILER "${_hip_clang_dir}/clang-cl.exe")
   else()
