@@ -22,6 +22,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    skipIfTorchDynamo,
     TestCase,
 )
 
@@ -321,6 +322,7 @@ def _zero_operands():
 class TestScaledMmMXFP6CPU(TestCase):
     hw_classification = HardwareClassification.CPU
 
+    @skipIfTorchDynamo("the CPU kernel raises while the compiled graph runs")
     def test_cpu_raises(self):
         with self.assertRaisesRegex(NotImplementedError, "NVIDIA CUDA device"):
             _scaled_mm(*_zero_operands())
