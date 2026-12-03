@@ -2694,6 +2694,38 @@ class AOTDispatchAutogradCompileSpec:
     try_save_cache_entry: Callable[..., Any] | None
 
 
+def _get_input_alias_paths(
+    input_metas: list[PlainTensorMeta | SubclassCreationMeta],
+) -> dict[int, tuple[int, tuple[str, ...]]]:
+    paths: dict[int, tuple[int, tuple[str, ...]]] = {}
+
+    def visit(
+        meta: PlainTensorMeta | SubclassCreationMeta,
+        input_idx: int,
+        attrs: tuple[str, ...],
+        slot: int,
+    ) -> None:
+        if isinstance(meta, PlainTensorMeta):
+            paths[slot] = (input_idx, attrs)
+            return
+        slot = meta.flat_tensor_start_idx
+        for attr, child in meta.attrs.items():
+            if isinstance(child, OpaqueMeta):
+                slot += 1
+            else:
+                visit(child, input_idx, (*attrs, attr), slot)
+                slot += child.arg_count
+
+    for input_idx, meta in enumerate(input_metas):
+        slot = (
+            meta.unwrapped_idx
+            if isinstance(meta, PlainTensorMeta)
+            else meta.flat_tensor_start_idx
+        )
+        visit(meta, input_idx, (), slot)
+    return paths
+
+
 @dataclass
 class _AutogradSavedState:
     metadata: ViewAndMutationMeta
@@ -2724,22 +2756,17 @@ class _AutogradSavedState:
         num_vc_check = len(tensors_saved_with_vc_check)
         is_graph_input = self.metadata.saved_tensor_is_graph_input
         input_indices = self.metadata.saved_tensor_input_alias_indices
-        if any(idx is not None for idx in input_indices[:num_vc_check]):
-            graph_inputs = runtime_unwrap_tensor_subclasses(
-                list(graph_inputs),
-                append_symints=True,
-                subclass_metas=self.metadata.subclass_inp_meta,
-            )
+        input_paths = _get_input_alias_paths(self.metadata.subclass_inp_meta)
         tensors_to_save = []
         for i, x in enumerate(tensors_saved_with_vc_check):
             if input_indices and (input_idx := input_indices[i]) is not None:
-                input_tensor = typing.cast(Tensor, graph_inputs[input_idx])
-                if is_graph_input[i]:
-                    x = input_tensor
-                else:
-                    x = torch._C._autograd._unsafe_detach_with_version_counter(
-                        x, input_tensor
-                    )
+                arg_idx, attrs = input_paths.get(input_idx, (input_idx, ()))
+                input_tensor = graph_inputs[arg_idx]
+                for attr in attrs:
+                    input_tensor = getattr(input_tensor, attr)
+                x = torch._C._autograd._unsafe_detach_with_version_counter(
+                    x, typing.cast(Tensor, input_tensor)
+                )
             tensors_to_save.append(
                 x if is_graph_input[i] or not x._is_view() else x.detach()
             )
@@ -3372,6 +3399,7 @@ def _codegen_save_from_forward(fw_metadata: ViewAndMutationMeta) -> Callable[...
     """Codegen'd _AutogradSavedState.save_from_forward with the saved-output slices
     and per-tensor detach decisions resolved at compile time."""
     from .codegen import PySourceBuilder
+    from .subclass_codegen import _safe_attr_access
 
     def slice_src(s: slice) -> str:
         start = "" if s.start is None else s.start
@@ -3384,7 +3412,7 @@ def _codegen_save_from_forward(fw_metadata: ViewAndMutationMeta) -> Callable[...
     opaque_slice = fw_metadata.opaque_objects_saved_for_backwards_slice
     is_graph_input = fw_metadata.saved_tensor_is_graph_input
     input_indices = fw_metadata.saved_tensor_input_alias_indices
-    input_metas = fw_metadata.subclass_inp_meta
+    input_paths = _get_input_alias_paths(fw_metadata.subclass_inp_meta)
     num_no_vc_check = fw_metadata.num_tensors_saved_with_no_vc_check
     if num_no_vc_check is None:
         raise AssertionError("num_tensors_saved_with_no_vc_check must not be None")
@@ -3427,13 +3455,6 @@ def _codegen_save_from_forward(fw_metadata: ViewAndMutationMeta) -> Callable[...
             buf.bind(
                 _detach_with_counter_=torch._C._autograd._unsafe_detach_with_version_counter
             )
-            if any(isinstance(meta, SubclassCreationMeta) for meta in input_metas):
-                buf.bind(_unwrap_inputs_=runtime_unwrap_tensor_subclasses)
-                metas_name = buf.bind_value("_input_metas", input_metas)
-                buf.writeline(
-                    "graph_inputs = _unwrap_inputs_(list(graph_inputs), "
-                    f"append_symints=True, subclass_metas={metas_name})"
-                )
         names = []
         for i, graph_input in enumerate(is_graph_input):
             name = f"_t{i}"
@@ -3445,12 +3466,11 @@ def _codegen_save_from_forward(fw_metadata: ViewAndMutationMeta) -> Callable[...
                 and input_indices
                 and (input_idx := input_indices[i]) is not None
             ):
-                if graph_input:
-                    buf.writeline(f"{name} = graph_inputs[{input_idx}]")
-                else:
-                    buf.writeline(
-                        f"{name} = _detach_with_counter_({name}, graph_inputs[{input_idx}])"
-                    )
+                arg_idx, attrs = input_paths.get(input_idx, (input_idx, ()))
+                input_expr = f"graph_inputs[{arg_idx}]"
+                for attr in attrs:
+                    input_expr = _safe_attr_access(input_expr, attr)
+                buf.writeline(f"{name} = _detach_with_counter_({name}, {input_expr})")
             if not graph_input:
                 buf.writeline(f"if {name}._is_view():")
                 with buf.indent():

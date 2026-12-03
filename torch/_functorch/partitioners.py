@@ -817,6 +817,29 @@ def _extract_fwd_bwd_outputs(
     return fwd_outputs, bwd_outputs, fwd_outputs_descs, bwd_outputs_descs
 
 
+def _get_backward_dependencies(
+    joint_module: fx.GraphModule,
+    *,
+    num_fwd_outputs: int,
+    stop_at: Callable[[fx.Node], bool] | None = None,
+) -> OrderedSet[fx.Node]:
+    _, bwd_outputs, _, _ = _extract_fwd_bwd_outputs(
+        joint_module, num_fwd_outputs=num_fwd_outputs
+    )
+    backward_dependencies: OrderedSet[fx.Node] = OrderedSet()
+    backward_dependency_stack = [
+        output for output in bwd_outputs if output is not None and output.op != "output"
+    ]
+    while backward_dependency_stack:
+        node = backward_dependency_stack.pop()
+        if node in backward_dependencies:
+            continue
+        backward_dependencies.add(node)
+        if stop_at is None or not stop_at(node):
+            backward_dependency_stack.extend(node.all_input_nodes)
+    return backward_dependencies
+
+
 def _remove_by_name(saved_values: list[fx.Node], name: str) -> None:
     for saved_value in saved_values:
         if saved_value.name == name:
@@ -4236,25 +4259,15 @@ def min_cut_rematerialization_partition(
         # CSE runs before partitioning, so do not merge a forward-only value
         # with a value that is also needed by the backward graph. Otherwise the
         # partitioner may save the merged value as an extra forward output.
-        _, bwd_outputs, _, _ = _extract_fwd_bwd_outputs(
+        backward_dependencies = _get_backward_dependencies(
             joint_module, num_fwd_outputs=num_fwd_outputs
         )
-        backward_dependencies: OrderedSet[fx.Node] = OrderedSet()
 
-        backward_dependency_stack = [
-            output
-            for output in bwd_outputs
-            if output is not None and output.op != "output"
-        ]
-        while backward_dependency_stack:
-            node = backward_dependency_stack.pop()
-            if node in backward_dependencies:
-                continue
-            backward_dependencies.add(node)
-            backward_dependency_stack.extend(node.all_input_nodes)
-
-        def partition_key(node: fx.Node) -> bool:
-            return node in backward_dependencies
+        def partition_key(node: fx.Node) -> tuple[bool, bool]:
+            return (
+                node in backward_dependencies,
+                bool(node.meta.get("saved_tensor_from_data_alias", False)),
+            )
 
         cse_graph = fx_graph_cse(fx_g, extra_node_key=partition_key)
         joint_module.graph = cse_graph

@@ -1018,6 +1018,7 @@ def run_joint_graph_passes_on_hops(
         )
 
         # Step 2) and 3) - Run joint graph passes and partitioner
+        _mark_saved_tensor_data_aliases(joint_hop_gm, num_fw_outputs)
         try:
             new_fw_hop_gm, new_bw_hop_gm = partition_fn(
                 joint_hop_gm,
@@ -1949,6 +1950,55 @@ def _log_fw_bw_graphs(
     return fw_module_str, bw_module_str
 
 
+def _get_input_alias_base(node: torch.fx.Node) -> torch.fx.Node | None:
+    view_node = node
+    if node.target is operator.getitem and isinstance(node.args[0], torch.fx.Node):
+        view_node = node.args[0]
+        if _get_view_type(view_node.target) is not _ViewType.MultiOutputView:
+            return None
+    elif _get_view_type(node.target) is not _ViewType.SingleOutputView:
+        return None
+    base = view_node.args[0]
+    return base if isinstance(base, torch.fx.Node) else None
+
+
+def _mark_saved_tensor_data_aliases(
+    graph: torch.fx.GraphModule, num_fwd_outputs: int
+) -> None:
+    # The partitioner's no-op removal erases .data's independent counter origin.
+    data_input_roots: set[torch.fx.Node] = set()
+    for node in graph.graph.nodes:
+        data_origin = any(
+            target is torch._C._autograd._get_data_attr  # type: ignore[attr-defined]
+            for _, target in node.meta.get("source_fn_stack", ())
+        )
+        base = _get_input_alias_base(node)
+        if data_origin or (
+            base is not None and base.meta.get("saved_tensor_from_data_alias", False)
+        ):
+            node.meta["saved_tensor_from_data_alias"] = True
+        if data_origin:
+            root: torch.fx.Node | None = node
+            while root is not None and root.op != "placeholder":
+                root = _get_input_alias_base(root)
+            if root is not None:
+                data_input_roots.add(root)
+    if not data_input_roots:
+        return
+    from ..partitioners import _get_backward_dependencies
+
+    checked_dependencies = _get_backward_dependencies(
+        graph,
+        num_fwd_outputs=num_fwd_outputs,
+        stop_at=lambda node: is_sym_node(node)
+        or node.meta.get("saved_tensor_from_data_alias", False)
+        or node.meta.get("saved_tensor_with_no_vc_check", False),
+    )
+    for node in data_input_roots:
+        if node not in checked_dependencies:
+            node.meta["saved_tensor_from_data_alias"] = True
+
+
 def _partition_joint_graph_into_fw_bw(
     fx_g: torch.fx.GraphModule,
     joint_inputs: list[Any] | tuple[list[Any], list[Any]],
@@ -1972,6 +2022,7 @@ def _partition_joint_graph_into_fw_bw(
         + num_tokens  # See Note [Side-Effectful Tokens in AOTAutograd]
     )
 
+    _mark_saved_tensor_data_aliases(fx_g, num_inner_fwd_outputs)
     fx_g = run_joint_graph_passes_on_hops(
         fx_g, joint_inputs, aot_config, default_partition_fn=partition_fn
     )
@@ -2088,21 +2139,15 @@ def _categorize_saved_tensors_for_backward(
     }
 
     def input_alias_index(node: torch.fx.Node) -> int | None:
-        while node not in input_node_to_idx:
-            view_node = node
-            if node.target is operator.getitem and isinstance(
-                node.args[0], torch.fx.Node
-            ):
-                view_node = node.args[0]
-                if _get_view_type(view_node.target) is not _ViewType.MultiOutputView:
-                    return None
-            elif _get_view_type(node.target) is not _ViewType.SingleOutputView:
+        while True:
+            if node.meta.get("saved_tensor_from_data_alias", False):
                 return None
-            base = view_node.args[0]
-            if not isinstance(base, torch.fx.Node):
+            if node in input_node_to_idx:
+                return input_node_to_idx[node]
+            base = _get_input_alias_base(node)
+            if base is None:
                 return None
             node = base
-        return input_node_to_idx[node]
 
     for idx, node in enumerate(fw_outs_saved_for_bw):
         if is_sym_node(node):
