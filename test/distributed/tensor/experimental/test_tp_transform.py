@@ -169,7 +169,9 @@ class TensorParallelTest(DTensorContinuousTestBase):
     def test_tp_transform_list_and_static_args(self):
         # The pass must build OpSchemas with the op's RuntimeSchemaInfo: list
         # args (cat, index.Tensor) need needs_pytree, and ops differing only in
-        # non-tensor args (two permutes) must not share a cached sharding.
+        # non-tensor args (two permutes) must not share a cached sharding. A
+        # node repeated in a list arg (cat([w, w]), index_put with [i, i]) must
+        # be matched with the spec of each occurrence.
         aten = torch.ops.aten
 
         class Model(torch.nn.Module):
@@ -180,11 +182,17 @@ class TensorParallelTest(DTensorContinuousTestBase):
             def forward(self, x):
                 w = self.fc.weight  # (8, 3), Shard(0) under ColwiseParallel
                 idx = torch.tensor([0, 5], device=w.device)
+                w3 = w.t().unsqueeze(1)  # (3, 1, 8), Shard(2)
+                vals = torch.ones(2, 8, device=w.device) * x
+                rows = torch.tensor([0, 0], device=w.device)
                 return (
                     aten.cat.default([w, w], 1) + x,
                     aten.index.Tensor(w, [idx]) + x,
                     aten.permute.default(w, [1, 0]) + x,
                     aten.permute.default(w, [0, 1]) + x,
+                    # A node passed twice in a list arg: the input specs have
+                    # one entry per occurrence.
+                    aten.index_put.default(w3, [rows, rows], vals) + x,
                 )
 
         torch.manual_seed(0)
