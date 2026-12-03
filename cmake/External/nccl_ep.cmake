@@ -28,7 +28,7 @@ if(NOT __NCCL_EP_INCLUDED)
     return()
   endif()
   list(REMOVE_DUPLICATES __NCCL_EP_ARCHS)
-  set(__NCCL_EP_ARCH_ARG "-DCMAKE_CUDA_ARCHITECTURES=${__NCCL_EP_ARCHS}")
+  set(__NCCL_EP_ARCH_ARG "-DCMAKE_CUDA_ARCHITECTURES:STRING=${__NCCL_EP_ARCHS}")
 
   # EP sources are needed with both source and system NCCL.
   set(__NCCL_EP_SOURCE_DIR "${PROJECT_SOURCE_DIR}/third_party/nccl-extensions")
@@ -89,10 +89,13 @@ if(NOT __NCCL_EP_INCLUDED)
       # static-cudart libnccl_ep cannot run on a minor-older driver; the shared
       # libcudart does, matching how libtorch_cuda links it.
       -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
-      ${__NCCL_EP_ARCH_ARG}
       -DNCCL_HOME=${__NCCL_EP_NCCL_HOME}
       -DNCCL_EP_BUILDDIR=${__NCCL_BUILD_DIR}
       -DNCCL_EP_SOURCE_DIR=${__NCCL_EP_SOURCE_DIR}/nccl_ep
+    # The arch list is ;-separated, which CMAKE_ARGS would split into separate
+    # command-line arguments (leaving only the first arch); CMAKE_CACHE_ARGS
+    # passes it through an initial-cache file and keeps the list intact.
+    CMAKE_CACHE_ARGS ${__NCCL_EP_ARCH_ARG}
     BUILD_BYPRODUCTS "${__NCCL_BUILD_DIR}/lib/${__NCCL_EP_LIB}"
     INSTALL_COMMAND ""
     # In the static path NCCL (Makefile) must finish first; in the system path

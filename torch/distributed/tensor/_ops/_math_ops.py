@@ -1044,13 +1044,16 @@ def powsum_single_dim_strategy(
     dim, keepdim = _dim_keepdim_from_schema(op, args_schema)
     dims = _infer_reduction_dims(dim, ndim, op)
 
-    return _reduction_single_dim_strategy(
+    strategies = _reduction_single_dim_strategy(
         args_schema,
         reduction_dims=dims,
         keep_dim=cast(bool, keepdim),
         reduction_linear=True,
         reduction_op="sum",
     )
+    # No P(sum) -> P(sum): |x|^ord is not additive.
+    strategies.remove([Partial("sum"), Partial("sum")])
+    return strategies
 
 
 register_single_dim_strategy(
