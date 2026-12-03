@@ -48,7 +48,8 @@ if [[ "$BUILD_ENVIRONMENT" == *cuda* ]]; then
 fi
 
 if [[ "$BUILD_ENVIRONMENT" == *cuda* ]]; then
-  pip_install nccl-extensions==0.1.0
+  # Keep in sync with third_party/nccl_ep/pin.txt.
+  pip_install nccl-extensions==0.2.0
 fi
 
 # Remove onnxruntime if present to avoid interference with non-ONNX tests
@@ -476,38 +477,25 @@ test_editable() {
   assert_git_not_dirty
 }
 
-# Call from a subshell so the compat path and cleanup trap stay scoped to the caller.
+# The CUDA 13.5 image bakes the forward-compat package in at
+# /usr/local/cuda-13.5/compat (.ci/docker/common/install_cuda_compat.sh), so this
+# just activates it; it no longer fetches anything from the index at test time. Safe
+# to call from a subshell (test_cuspy) or inline (the cuda13.5 dispatch below): it
+# only ever widens CUDA_COMPAT_LIBRARY_PATH / LD_LIBRARY_PATH relative to its caller.
 setup_cuda_compat_13_5() {
   CUDA_COMPAT_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
   local driver_version
-  driver_version=$(cd test && python -c 'from torch.cuda.green_contexts import _get_driver_version; print(_get_driver_version())')
+  driver_version=$(cd test && python -c 'from torch.cuda._utils import _get_driver_version; print(_get_driver_version())')
   echo "CUDA driver API version: ${driver_version}"
   [[ "$driver_version" -lt 13050 ]] || return 0
 
-  local compat_package compat_repo_arch compat_sha256
-  CUDA_COMPAT_DIR=$(mktemp -d)
-  trap_add "rm -rf \"$CUDA_COMPAT_DIR\"" EXIT
-  case "$(dpkg --print-architecture)" in
-    amd64)
-      compat_repo_arch=x86_64
-      compat_package=cuda-compat-13-5_620.70.06-1ubuntu1_amd64.deb
-      compat_sha256=27141970a149dc70b925243368206d0affc92da017e8b6237772ff0ad1777406
-      ;;
-    arm64)
-      compat_repo_arch=sbsa
-      compat_package=cuda-compat-13-5_620.70.06-1ubuntu1_arm64.deb
-      compat_sha256=eead9673186a18108b9cdf20c1d6af3325ed788a8cbf2e25e0961709cd6444a2
-      ;;
-    *)
-      echo "Unsupported architecture for CUDA 13.5 compatibility package" >&2
-      return 1
-      ;;
-  esac
-  curl -fL --retry 3 "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/$compat_repo_arch/$compat_package" -o "$CUDA_COMPAT_DIR/$compat_package"
-  echo "$compat_sha256  $CUDA_COMPAT_DIR/$compat_package" | sha256sum --check
-  dpkg-deb --extract "$CUDA_COMPAT_DIR/$compat_package" "$CUDA_COMPAT_DIR"
-  CUDA_COMPAT_LIBRARY_PATH="$CUDA_COMPAT_DIR/usr/local/cuda-13.5/compat${CUDA_COMPAT_LIBRARY_PATH:+:$CUDA_COMPAT_LIBRARY_PATH}"
-  driver_version=$(cd test && env LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH" python -c 'from torch.cuda.green_contexts import _get_driver_version; print(_get_driver_version())')
+  local compat_dir=/usr/local/cuda-13.5/compat
+  if [[ ! -d "$compat_dir" ]]; then
+    echo "cuda-compat 13.5 package not found at $compat_dir; the CUDA 13.5 CI image should bake it in via .ci/docker/common/install_cuda_compat.sh" >&2
+    return 1
+  fi
+  CUDA_COMPAT_LIBRARY_PATH="$compat_dir${CUDA_COMPAT_LIBRARY_PATH:+:$CUDA_COMPAT_LIBRARY_PATH}"
+  driver_version=$(cd test && env LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH" python -c 'from torch.cuda._utils import _get_driver_version; print(_get_driver_version())')
   echo "CUDA driver API version with cuda-compat: ${driver_version}"
   if [[ "$driver_version" -lt 13050 ]]; then
     echo "cuda-compat 13.5 did not take effect" >&2
@@ -520,6 +508,17 @@ test_cuspy() {
     # No CPU lane exercises this CUDA/CUPTI 13.5-only shard.
     export PYTORCH_TEST_EXCLUDE_HW_CLASSIFICATION=""
     setup_cuda_compat_13_5
+    (cd test && env LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH" python - <<'PY'
+from torch.cuda._utils import _ensure_supplemental_sms_supported
+from torch.cuda.green_contexts import get_num_locality_domains
+
+_ensure_supplemental_sms_supported()
+if get_num_locality_domains(0) < 2:
+    raise RuntimeError("B200 green-context tests require multiple locality domains")
+PY
+    )
+    time env LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH" python test/run_test.py --include \
+      test_cuda -k "greencontext_locality or supplemental_sms_version" --verbose
     # The Cuspy tests skip below CUDA 13.5 + libcupti 13.5 (the CUDA 13.5 image preinstalls
     # libcupti 13.5); fail instead of passing vacuously.
     (cd test && env LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH" python -c "from torch.testing._internal.common_cuda import TEST_CUPTI_V13_5; assert TEST_CUPTI_V13_5, 'Cuspy tests need a CUDA >= 13.5 build and libcupti >= 13.5'")
@@ -588,6 +587,8 @@ PYTHON_NATIVE_CUTEDSL_SUITES=(
   python_native/test_tile_datapath
 )
 
+# PYTHON_TEST_EXTRA_OPTION is intentionally expanded as an argument list.
+# shellcheck disable=SC2086
 test_python_smoke() {
   # Smoke tests for H100/B200
   install_nvmath
@@ -609,7 +610,7 @@ setup_cuda_smoke_compat() {
 
   pip install 'cuda-bindings>=13.4,<14'
   local driver_version
-  driver_version=$(cd test && python -c 'from torch.cuda.green_contexts import _get_driver_version; print(_get_driver_version())')
+  driver_version=$(cd test && python -c 'from torch.cuda._utils import _get_driver_version; print(_get_driver_version())')
   if [[ "$driver_version" -lt 13040 ]]; then
     local compat_package compat_repo_arch compat_sha256
     CUDA_COMPAT_DIR=$(mktemp -d)
@@ -638,9 +639,10 @@ setup_cuda_smoke_compat() {
   (cd test && env LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH" python - <<'PY'
 import torch
 from torch.cuda import green_contexts
+from torch.cuda._utils import _get_driver_version
 
 torch.cuda.init()
-print(f"CUDA driver API version: {green_contexts._get_driver_version()}")
+print(f"CUDA driver API version: {_get_driver_version()}")
 green_contexts._ensure_locality_supported()
 if not green_contexts.is_localization_supported():
     raise RuntimeError("Blackwell CUDA 13.4 smoke tests require locality-domain support")
@@ -721,7 +723,59 @@ test_python_smoke_b200() {
   assert_git_not_dirty
 }
 
+test_distributed_rdma() {
+  # Single-node, multi-NIC RDMA tests for torch.distributed._transport (NIXL, Mooncake).
+  # Wheels are per CUDA major; follow the built torch so a CUDA bump fails loudly.
+  local cuda_major gpu_count
+  cuda_major=$(cd test && python -c "import torch; print(torch.version.cuda.split('.')[0])")
+  gpu_count=$(cd test && python -c "import torch; print(torch.cuda.device_count())")
+  if [[ ${gpu_count} -lt 2 ]]; then
+    echo "Need at least 2 GPUs, found: ${gpu_count}"
+    exit 1
+  fi
+  # nixl-cuXX depends on torch, so install it without deps to keep the built torch.
+  pip_install --no-deps nixl==1.5.2 "nixl-cu${cuda_major}==1.5.2"
+  pip_install "mooncake-transfer-engine-cuda${cuda_major}==0.3.14"
+  # supported() swallows import errors, which would turn a broken install into skips.
+  (cd test && python -c "import nixl, mooncake.engine")
 
+  # Tests pin each endpoint to its own NIC, round robin.
+  local rdma_devices=()
+  for port in /sys/class/infiniband/*/ports/1; do
+    [[ -e "${port}" ]] || continue
+    echo "${port}: $(cat "${port}/state" "${port}/link_layer" "${port}/rate" | tr '\n' ' ')"
+    if grep -q ACTIVE "${port}/state"; then
+      rdma_devices+=("$(basename "$(dirname "$(dirname "${port}")")")")
+    fi
+  done
+  nvidia-smi topo -m || true
+  if [[ ${#rdma_devices[@]} -lt 2 ]]; then
+    echo "Need at least 2 active RDMA ports, found: ${rdma_devices[*]}"
+    exit 1
+  fi
+  TORCH_TEST_RDMA_DEVICES=$(IFS=,; echo "${rdma_devices[*]}")
+  export TORCH_TEST_RDMA_DEVICES
+
+  # CUDA jobs exclude GENERIC test classes, which include the Mooncake tests.
+  local run_test=(env PYTORCH_TEST_EXCLUDE_HW_CLASSIFICATION= python test/run_test.py)
+
+  # Default UCX picks shared memory/cuda_ipc for same-host peers; UCX_TLS=rc forces RDMA.
+  # NIXL rejects UCX_TLS without cuda_copy when GPUs are present.
+  time env TORCH_TEST_CUDA_TRANSPORT=1 TORCH_TEST_NIXL=1 UCX_TLS=rc,self,cuda_copy "${run_test[@]}" \
+    --include \
+      distributed/test_transport_cuda_stream \
+      distributed/test_transport_nixl_native \
+    --verbose --upload-artifacts-while-running
+
+  # MC_FORCE_HCA=1 fails instead of silently falling back to NVLink without an HCA.
+  time env RUN_MOONCAKE_INTEGRATION=1 MC_FORCE_HCA=1 "${run_test[@]}" \
+    --include distributed/test_transport_mooncake --verbose --upload-artifacts-while-running
+
+  assert_git_not_dirty
+}
+
+
+# shellcheck disable=SC2086
 test_python_smoke_xpu() {
   # Smoke tests for XPU client
   time python test/run_test.py --include test_transformers test_xpu $PYTHON_TEST_EXTRA_OPTION
@@ -730,6 +784,7 @@ test_python_smoke_xpu() {
   assert_git_not_dirty
 }
 
+# shellcheck disable=SC2086
 test_dtensor() {
   # Dynamically discover all test files under test/distributed/tensor/
   # so new tests are automatically picked up.
@@ -740,6 +795,7 @@ test_dtensor() {
   assert_git_not_dirty
 }
 
+# shellcheck disable=SC2086
 test_h100_distributed() {
   # Distributed tests at H100
   # Disable NVLS: AWS H100 instances lack the IMEX channel device
@@ -751,6 +807,7 @@ test_h100_distributed() {
   assert_git_not_dirty
 }
 
+# shellcheck disable=SC2086
 _run_fabric_handle_tests() {
   # symmetric memory test
   time python test/run_test.py --include distributed/test_symmetric_memory.py  $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
@@ -786,6 +843,7 @@ test_b200_symm_mem() {
   _run_fabric_handle_tests
 }
 
+# shellcheck disable=SC2086
 test_h100_cutlass_backend() {
   # cutlass backend tests for H100
   git submodule update --init --depth 1 third_party/cutlass
@@ -793,6 +851,7 @@ test_h100_cutlass_backend() {
   TORCHINDUCTOR_CUTLASS_DIR=$(realpath "./third_party/cutlass") python test/run_test.py --include inductor/test_cutlass_evt $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
 }
 
+# shellcheck disable=SC2086
 test_native_aot() {
   # These suites exercise the Python JIT route too, so they need the DSL runtime.
   # Installed here rather than in requirements-ci.txt, which is shared by every
@@ -816,6 +875,7 @@ print('native-AOT: embedded kernels detected')
   time python test/run_test.py --include "${native_aot_tests[@]%.py}" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
 }
 
+# shellcheck disable=SC2086
 test_xpu_sycl_tla_backend() {
   # Inductor sycl-tla backend tests for XPU
   # shellcheck disable=SC1091
@@ -1249,17 +1309,12 @@ test_perf_for_dashboard() {
     esac
   done
   local inductor_model_args=()
-  local run_inductor=1
   if [[ "$suite" == "torchbench" && "$effective_backend" == "inductor" &&
         " ${DYNAMO_BENCHMARK_FLAGS[*]} " != *" --export-aot-inductor "* ]]; then
     local model
     for model in "${INDUCTOR_TORCHBENCH_MIGRATION_MODELS[@]}"; do
       inductor_model_args+=(--exclude-exact "$model")
     done
-    if [[ "${TEST_CONFIG}" == *b200* && "$TORCHBENCH_ONLY_MODELS" == "BERT_pytorch" ]]; then
-      # Re-enable B200's BERT-only Inductor subcase after https://github.com/pytorch/pytorch/issues/203757.
-      run_inductor=0
-    fi
   fi
   local modes=()
   if [[ "$DASHBOARD_TAG" == *training-true* ]]; then
@@ -1315,7 +1370,7 @@ test_perf_for_dashboard() {
         target_flag+=( --freezing)
       fi
 
-      if [[ "$run_inductor" == 1 && "$DASHBOARD_TAG" == *default-true* ]]; then
+      if [[ "$DASHBOARD_TAG" == *default-true* ]]; then
         local profiler_trace_flags=()
         if [[ "${EXPORT_PROFILER_TRACE:-0}" == "1" && "$target" == "performance" ]]; then
           profiler_trace_flags=(--export-profiler-trace --profiler-trace-name "$TEST_REPORTS_DIR/profiler_traces/${backend}_no_cudagraphs_${suite}_${dtype}_${mode}_${device}")
@@ -1325,7 +1380,7 @@ test_perf_for_dashboard() {
             "${profiler_trace_flags[@]}" \
             --output "$TEST_REPORTS_DIR/${backend}_no_cudagraphs_${suite}_${dtype}_${mode}_${device}_${target}.csv"
       fi
-      if [[ "$run_inductor" == 1 && "$DASHBOARD_TAG" == *cudagraphs-true* ]]; then
+      if [[ "$DASHBOARD_TAG" == *cudagraphs-true* ]]; then
         local profiler_trace_flags=()
         if [[ "${EXPORT_PROFILER_TRACE:-0}" == "1" && "$target" == "performance" ]]; then
           profiler_trace_flags=(--export-profiler-trace --profiler-trace-name "$TEST_REPORTS_DIR/profiler_traces/${backend}_with_cudagraphs_${suite}_${dtype}_${mode}_${device}")
@@ -1335,7 +1390,7 @@ test_perf_for_dashboard() {
             "${profiler_trace_flags[@]}" \
             --output "$TEST_REPORTS_DIR/${backend}_with_cudagraphs_${suite}_${dtype}_${mode}_${device}_${target}.csv"
       fi
-      if [[ "$run_inductor" == 1 && "$DASHBOARD_TAG" == *dynamic-true* ]]; then
+      if [[ "$DASHBOARD_TAG" == *dynamic-true* ]]; then
         local profiler_trace_flags=()
         if [[ "${EXPORT_PROFILER_TRACE:-0}" == "1" && "$target" == "performance" ]]; then
           profiler_trace_flags=(--export-profiler-trace --profiler-trace-name "$TEST_REPORTS_DIR/profiler_traces/${backend}_dynamic_${suite}_${dtype}_${mode}_${device}")
@@ -1346,7 +1401,7 @@ test_perf_for_dashboard() {
             "${profiler_trace_flags[@]}" \
             --output "$TEST_REPORTS_DIR/${backend}_dynamic_${suite}_${dtype}_${mode}_${device}_${target}.csv"
       fi
-      if [[ "$run_inductor" == 1 && "$DASHBOARD_TAG" == *cppwrapper-true* ]]; then
+      if [[ "$DASHBOARD_TAG" == *cppwrapper-true* ]]; then
         local profiler_trace_flags=()
         if [[ "${EXPORT_PROFILER_TRACE:-0}" == "1" && "$target" == "performance" ]]; then
           profiler_trace_flags=(--export-profiler-trace --profiler-trace-name "$TEST_REPORTS_DIR/profiler_traces/${backend}_cpp_wrapper_${suite}_${dtype}_${mode}_${device}")
@@ -1356,7 +1411,7 @@ test_perf_for_dashboard() {
             "${profiler_trace_flags[@]}" \
             --output "$TEST_REPORTS_DIR/${backend}_cpp_wrapper_${suite}_${dtype}_${mode}_${device}_${target}.csv"
       fi
-      if [[ "$run_inductor" == 1 && "$DASHBOARD_TAG" == *freezing_cudagraphs-true* ]] && [[ "$mode" == "inference" ]]; then
+      if [[ "$DASHBOARD_TAG" == *freezing_cudagraphs-true* ]] && [[ "$mode" == "inference" ]]; then
         local profiler_trace_flags=()
         if [[ "${EXPORT_PROFILER_TRACE:-0}" == "1" && "$target" == "performance" ]]; then
           profiler_trace_flags=(--export-profiler-trace --profiler-trace-name "$TEST_REPORTS_DIR/profiler_traces/${backend}_with_cudagraphs_freezing_${suite}_${dtype}_${mode}_${device}")
@@ -1366,7 +1421,7 @@ test_perf_for_dashboard() {
             "${profiler_trace_flags[@]}" \
             --output "$TEST_REPORTS_DIR/${backend}_with_cudagraphs_freezing_${suite}_${dtype}_${mode}_${device}_${target}.csv"
       fi
-      if [[ "$run_inductor" == 1 && "$DASHBOARD_TAG" == *freeze_autotune_cudagraphs-true* ]] && [[ "$mode" == "inference" ]]; then
+      if [[ "$DASHBOARD_TAG" == *freeze_autotune_cudagraphs-true* ]] && [[ "$mode" == "inference" ]]; then
         local profiler_trace_flags=()
         if [[ "${EXPORT_PROFILER_TRACE:-0}" == "1" && "$target" == "performance" ]]; then
           profiler_trace_flags=(--export-profiler-trace --profiler-trace-name "$TEST_REPORTS_DIR/profiler_traces/${backend}_with_cudagraphs_freezing_autotune_${suite}_${dtype}_${mode}_${device}")
@@ -1392,7 +1447,7 @@ test_perf_for_dashboard() {
             "${profiler_trace_flags[@]}" \
             --output "$TEST_REPORTS_DIR/${backend}_aot_inductor_${suite}_${dtype}_${mode}_${device}_${target}.csv"
       fi
-      if [[ "$run_inductor" == 1 && "$DASHBOARD_TAG" == *maxautotune-true* ]]; then
+      if [[ "$DASHBOARD_TAG" == *maxautotune-true* ]]; then
         local profiler_trace_flags=()
         if [[ "${EXPORT_PROFILER_TRACE:-0}" == "1" && "$target" == "performance" ]]; then
           profiler_trace_flags=(--export-profiler-trace --profiler-trace-name "$TEST_REPORTS_DIR/profiler_traces/${backend}_max_autotune_${suite}_${dtype}_${mode}_${device}")
@@ -1402,12 +1457,12 @@ test_perf_for_dashboard() {
             "${profiler_trace_flags[@]}" \
             --output "$TEST_REPORTS_DIR/${backend}_max_autotune_${suite}_${dtype}_${mode}_${device}_${target}.csv"
       fi
-      if [[ "$run_inductor" == 1 && "$DASHBOARD_TAG" == *deterministic_perf-true* ]]; then
+      if [[ "$DASHBOARD_TAG" == *deterministic_perf-true* ]]; then
         $TASKSET python "benchmarks/dynamo/$suite.py" \
             "${target_flag[@]}" --"$mode" --"$dtype" --backend "$backend" "${inductor_model_args[@]}" --disable-cudagraphs --deterministic "$@" \
             --output "$TEST_REPORTS_DIR/${backend}_deterministic_perf_${suite}_${dtype}_${mode}_${device}_${target}.csv"
       fi
-      if [[ "$run_inductor" == 1 && "$DASHBOARD_TAG" == *batch_invariant_accuracy-true* ]] && [[ "$target" == "accuracy" ]]; then
+      if [[ "$DASHBOARD_TAG" == *batch_invariant_accuracy-true* ]] && [[ "$target" == "accuracy" ]]; then
         $TASKSET python "benchmarks/dynamo/$suite.py" \
             "${target_flag[@]}" --"$mode" --"$dtype" --backend "$backend" "${inductor_model_args[@]}" --disable-cudagraphs --batch-invariant "$@" \
             --output "$TEST_REPORTS_DIR/${backend}_batch_invariant_accuracy_${suite}_${dtype}_${mode}_${device}_${target}.csv"
@@ -1947,6 +2002,18 @@ test_without_numpy() {
   popd
 }
 
+test_rocm_packed_atomic() {
+  # test_aoti_abi_check otherwise runs only in inductor_cpp_wrapper, which
+  # ROCm jobs do not select. This filter is the ROCm packed-atomic case.
+  # Same slow-config skip as test_libtorch, so slow shard 1 doesn't rerun it.
+  if [[ "$TEST_CONFIG" != "slow" ]]; then
+    mkdir -p test/test-reports/cpp
+    LD_LIBRARY_PATH="${TORCH_LIB_DIR}:${LD_LIBRARY_PATH}" "${BUILD_BIN_DIR}/test_aoti_abi_check" \
+      --gtest_filter='TestRocmPackedAtomic.*' \
+      --gtest_output=xml:test/test-reports/cpp/test_rocm_packed_atomic.xml
+  fi
+}
+
 test_libtorch() {
   local SHARD="$1"
 
@@ -1983,6 +2050,8 @@ test_libtorch_jit() {
     # cpp/test_jit times out under clang-21 ASAN+UBSAN; skip it for now and run
     # only cpp/test_lazy. TODO: re-enable once the timeout is root-caused.
     python test/run_test.py --cpp --verbose -i cpp/test_lazy -k "not CUDA"
+  elif [[ "$BUILD_ENVIRONMENT" == *rocm* ]]; then
+    python test/run_test.py --cpp --verbose -i cpp/test_jit cpp/test_lazy
   else
     # CUDA tests have already been skipped when CUDA is not available
     python test/run_test.py --cpp --verbose -i cpp/test_jit cpp/test_lazy -k "not CUDA"
@@ -2143,9 +2212,8 @@ test_distributed() {
         MPICMD="${MPIEXEC} -np 2 $TORCH_BIN_DIR/ProcessGroupMPITest"
         eval "$MPICMD"
       fi
-
-      python test/run_test.py --cpp --verbose -i cpp/ProcessGroupGlooTest
     fi
+    python test/run_test.py --cpp --verbose -i cpp/ProcessGroupGlooTest
     python test/run_test.py --cpp --verbose -i cpp/NCCLDevCommManagerTest
   fi
 }
@@ -2289,7 +2357,7 @@ test_libtorch_agnostic_targetting() {
         echo "  No CUDA detected in BUILD_ENVIRONMENT, using CPU build"
     fi
 
-    if python -m pip install torch=="${PYTORCH_VERSION}" --index-url https://download.pytorch.org/whl/${CUDA_VERSION}/; then
+    if python -m pip install torch=="${PYTORCH_VERSION}" --index-url "https://download.pytorch.org/whl/${CUDA_VERSION}/"; then
         echo "Installed PyTorch ${PYTORCH_VERSION} from release channel (${CUDA_VERSION})"
     else
         echo "  FAILED to install PyTorch 2.9.0 from release channel"
@@ -2377,7 +2445,7 @@ EOF
     # exits early on large output (causes exit code 141 with pipefail).
     grep -q "${invalid_item_name}" <<< "${test_output}" && ret=$? || ret=$?
 
-    if [ $ret -ne 0 ]; then
+    if [ "$ret" -ne 0 ]; then
         cat << EOF
 Expected the public API test '${test_name}' to identify ${invalid_item_desc}, but
 it didn't! It's possible the test may not have run. Check test/test_public_bindings.py
@@ -2531,47 +2599,47 @@ test_cpp_extensions() {
 test_vec_all_types() {
   # Runs vec_test_all_types, built once per CPU capability, for each capability
   # that dispatch can pick on this CPU.
-  if [[ "$BUILD_ENVIRONMENT" != *rocm* ]]; then
-    echo "Testing vectorized types (vec_test_all_types) for the CPU capabilities that dispatch can pick"
-    pushd build/bin
-    vec_all_tests=$(find . -maxdepth 1 -executable -name 'vec_test_all_types_*')
-    # The CPU's capability, not an ATEN_CPU_CAPABILITY override.
-    cpu_capability=$(env -u ATEN_CPU_CAPABILITY python -c "import torch; print(torch.backends.cpu.get_cpu_capability().replace(' ', ''))")
-    # Unlike most tests, deliberately run every binary and report their failures
-    # at the end, so that one CI run shows the failures of all capabilities (few
-    # contributors can run them all locally), and fail if none ran, so that these
-    # tests can't silently stop running.
-    ran=0
-    failed=""
-    for vec_all_exec in $vec_all_tests
-    do
-      # Only run the capabilities that dispatch can pick on this CPU: the others
-      # would hit illegal instructions, or for SVE, assume another vector length.
-      capability=${vec_all_exec#./vec_test_all_types_}
-      if [[ "$capability" != DEFAULT && "$capability" != "$cpu_capability" &&
-            ! ( "$capability" == AVX2 && "$cpu_capability" == AVX512 ) ]]; then
-        echo "Skipping $vec_all_exec: PyTorch uses $cpu_capability"
-        continue
-      fi
-      # Find libc10 in the installed torch, as the build tree's RPATH doesn't
-      # point to it where jobs run from a copy of the workspace (XPU). Each
-      # capability reports to its own directory, which test stats key on.
-      if ! LD_LIBRARY_PATH="${TORCH_LIB_DIR}:${LD_LIBRARY_PATH:-}" $vec_all_exec --gtest_output=xml:../../test/test-reports/vec_test_all_types_"$capability"/"$vec_all_exec".xml; then
-        failed="$failed $vec_all_exec"
-      fi
-      ran=$((ran + 1))
-    done
-    popd
-    if [[ "$ran" == 0 ]]; then
-      echo "No vec_test_all_types binary ran"
-      return 1
+  echo "Testing vectorized types (vec_test_all_types) for the CPU capabilities that dispatch can pick"
+  # The CPU's capability, not an ATEN_CPU_CAPABILITY override. Probe from test/:
+  # the repo root shadows the installed torch, and on ROCm an empty
+  # LD_LIBRARY_PATH entry makes build/bin's libtorch* symlinks miss libshm.
+  cpu_capability=$(cd test && env -u ATEN_CPU_CAPABILITY python -c "import torch; print(torch.backends.cpu.get_cpu_capability().replace(' ', ''))")
+  pushd build/bin
+  vec_all_tests=$(find . -maxdepth 1 -executable -name 'vec_test_all_types_*')
+  # Unlike most tests, deliberately run every binary and report their failures
+  # at the end, so that one CI run shows the failures of all capabilities (few
+  # contributors can run them all locally), and fail if none ran, so that these
+  # tests can't silently stop running.
+  ran=0
+  failed=""
+  for vec_all_exec in $vec_all_tests
+  do
+    # Only run the capabilities that dispatch can pick on this CPU: the others
+    # would hit illegal instructions, or for SVE, assume another vector length.
+    capability=${vec_all_exec#./vec_test_all_types_}
+    if [[ "$capability" != DEFAULT && "$capability" != "$cpu_capability" &&
+          ! ( "$capability" == AVX2 && "$cpu_capability" == AVX512 ) ]]; then
+      echo "Skipping $vec_all_exec: PyTorch uses $cpu_capability"
+      continue
     fi
-    if [[ -n "$failed" ]]; then
-      echo "Failed vec_test_all_types binaries:$failed"
-      return 1
+    # Find libc10 in the installed torch, as the build tree's RPATH doesn't
+    # point to it where jobs run from a copy of the workspace (XPU). Each
+    # capability reports to its own directory, which test stats key on.
+    if ! LD_LIBRARY_PATH="${TORCH_LIB_DIR}:${LD_LIBRARY_PATH:-}" $vec_all_exec --gtest_output=xml:../../test/test-reports/vec_test_all_types_"$capability"/"$vec_all_exec".xml; then
+      failed="$failed $vec_all_exec"
     fi
-    assert_git_not_dirty
+    ran=$((ran + 1))
+  done
+  popd
+  if [[ "$ran" == 0 ]]; then
+    echo "No vec_test_all_types binary ran"
+    return 1
   fi
+  if [[ -n "$failed" ]]; then
+    echo "Failed vec_test_all_types binaries:$failed"
+    return 1
+  fi
+  assert_git_not_dirty
 }
 
 test_docs_test() {
@@ -2749,6 +2817,18 @@ test_openreg() {
 if ! [[ "${BUILD_ENVIRONMENT}" == *libtorch* ]]; then
   (cd test && python -c "import torch; print(torch.__config__.show())")
   (cd test && python -c "import torch; print(torch.__config__.parallel_info())")
+fi
+if [[ "$BUILD_ENVIRONMENT" == *cuda13.5* && "$TEST_CONFIG" == 'default' ]]; then
+  # test_cuda.py's green-context locality-domain tests run under this config. Give
+  # them the same driver-version floor the cuspy shard gets, so the CUDA-13.5-gated
+  # supplemental-SMs path actually runs here instead of silently skipping on a
+  # runner whose host driver predates 13.5. The CUDA 13.5 image bakes the compat
+  # package in (.ci/docker/common/install_cuda_compat.sh), so this is expected to
+  # succeed; let it fail the job (set -e) if it does not, rather than quietly
+  # leaving the gated tests unexercised. (distributed, the other cuda13.5 config
+  # besides cuspy, doesn't run test_cuda.py and isn't covered here.)
+  setup_cuda_compat_13_5
+  export LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH"
 fi
 if [[ "$TEST_CONFIG" == "default" && "${CPP_FAKETENSOR:-0}" == 1 ]]; then
   install_torchvision
@@ -2986,6 +3066,9 @@ elif [[ "${SHARD_NUMBER}" == 1 && $NUM_TEST_SHARDS -gt 1 ]]; then
   test_aten
   test_vec_all_types
   test_libtorch 1
+  if [[ "${BUILD_ENVIRONMENT}" == *rocm* ]]; then
+    test_rocm_packed_atomic
+  fi
   if [[ "${BUILD_ENVIRONMENT}" == *xpu* ]]; then
     test_xpu_bin
   fi
@@ -3016,6 +3099,8 @@ elif [[ "${TEST_CONFIG}" == smoke ]]; then
   test_python_smoke
 elif [[ "${TEST_CONFIG}" == smoke_b200 ]]; then
   test_python_smoke_b200
+elif [[ "${TEST_CONFIG}" == distributed_rdma ]]; then
+  test_distributed_rdma
 elif [[ "${TEST_CONFIG}" == smoke_xpu ]]; then
   test_python_smoke_xpu
 elif [[ "${TEST_CONFIG}" == dtensor ]]; then
