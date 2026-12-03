@@ -66,10 +66,10 @@ the questions below and name the scenario in the finding: what the user writes, 
   This includes trackers returned by `TorchInGraphFunctionVariable` and other callable trackers (for example a
   context-manager object returned by a torch function).
 - A sourced context-manager or wrapper tracker reloaded through its source must keep the object's saved state and
-  identity, not rebuild it from its constructor.
-  A sourced `torch.amp.autocast` instance (other than `_UnmanagedAutocast`, which is wrapped as a user-defined
-  object) is built by `VariableBuilder` as an `AutocastModeVariable`, a `ContextWrappingVariable`, not as a `GenericContextWrappingVariable`: rules about
-  sourced or reconstructed context managers apply to it.
+  identity, not rebuild it from its constructor. A sourced `torch.amp.autocast` instance (other than
+  `_UnmanagedAutocast`, which is wrapped as a user-defined object) is built by `VariableBuilder` as an
+  `AutocastModeVariable`, a `ContextWrappingVariable`, not as a `GenericContextWrappingVariable`: rules about sourced
+  or reconstructed context managers apply to it.
 - When a PR fixes how a source is derived at some call sites, check every other path in the same class that builds a
   callable's source from the instance source (dunder fallbacks such as `__getattr__`, descriptors, wrappers), not just
   the grep hits for the helper names.
@@ -107,10 +107,10 @@ the questions below and name the scenario in the finding: what the user writes, 
 - Since Python 3.12 comprehensions are inlined (PEP 709) and save and restore the outer binding of the loop variable;
   extracting or breaking inside one must keep that binding.
 - When a fallback path cannot rebuild frame state faithfully (exception handlers, context managers, started
-  generators, side effects), it should skip the frame rather than run with wrong semantics.
-  A frame skip is not a per-call exit: a `SkipFrame` always, and `unimplemented(..., skip_frame=True)` unless it passes
-  `apply_to_code=False`, marks the code object as skipped for every later call (and records it in caching packages). Judge a new skip as disabling
-  compilation of that function from then on.
+  generators, side effects), it should skip the frame rather than run with wrong semantics. A frame skip is not a
+  per-call exit: a `SkipFrame` always, and `unimplemented(..., skip_frame=True)` unless it passes
+  `apply_to_code=False`, marks the code object as skipped for every later call (and records it in caching packages).
+  Judge a new skip as disabling compilation of that function from then on.
 - When a change alters which graph-break strategy a trace takes (comprehension extraction instead of partial-graph
   resume, or the reverse), every rule above applies to the newly chosen path: check context managers, `try`
   handlers, saved bindings, generators and side effects there, not only that exception-table entries are cleared.
@@ -129,18 +129,17 @@ the questions below and name the scenario in the finding: what the user writes, 
   `__eq__`, cache invalidation) may run between a successful guard check and dispatch of the selected code. Hold
   references until after dispatch, or drop them before the guards run.
 
-
 ## Reporting and consolidating findings in this directory
 
 The main agent applies this section when it consolidates findings and writes the review.
 
-- A reviewer that finds an eager-vs-compiled difference (a wrong value, identity, exception or recompile), or a
-  safety check (cycle detection, a mutation, aliasing or type check) that some path bypasses, reports it as a defect
-  with its scenario, never as an FYI or a design note. When findings are consolidated it stays its own finding: it is
-  not merged into a refactoring suggestion, and it is not dropped because it is rare, rated low, matches neighboring
-  code, predates the PR on a path the PR now makes reachable, or is tracked in an issue or deferred by a maintainer. This
-  does not override a finding settled in this PR's conversation (see "Re-reviews converge" in the pr-review skill).
-  If its scenario was already reachable before the PR, keep it as non-blocking.
+- A reviewer that finds an eager-vs-compiled difference (a wrong value, identity, exception or recompile), or a safety
+  check (cycle detection, a mutation, aliasing or type check) that some path bypasses, reports it as a defect with its
+  scenario, never as an FYI or a design note. When findings are consolidated it stays its own finding: it is not
+  merged into a refactoring suggestion, and it is not dropped because it is rare, rated low, matches neighboring code,
+  predates the PR on a path the PR now makes reachable, or is tracked in an issue or deferred by a maintainer. This
+  does not override a finding settled in this PR's conversation (see "Re-reviews converge" in the pr-review skill). If
+  its scenario was already reachable before the PR, keep it as non-blocking.
 - A cache keyed without the receiver or class its guard depends on is a soundness finding with a failure scenario,
   not a caveat.
 - A fact-check that refutes a claim about a group of cases (several branches, value kinds, context managers, call
@@ -157,9 +156,10 @@ the behavior above and no test would fail if that change were reverted. Give the
 for:
 
 - With every defect finding, in the same finding as the fix, a regression test that reproduces its scenario and
-  compares with eager, including on error paths (a compiled `try`/`except` around the bad call) and for
-  regressions against the merge base. Use `fullgraph=True` when the scenario has no graph break or frame skip;
-  otherwise use `fullgraph=False` and assert the frame and graph counts (`CompileCounter`). Say which existing tests of the intended behavior should stay.
+  compares with eager, including on error paths (a compiled `try`/`except` around the bad call) and for regressions
+  against the merge base. Use `fullgraph=True` when the scenario has no graph break or frame skip; otherwise use
+  `fullgraph=False` and assert the graph count (`CompileCounter.frame_count` counts compiled graphs) and, where frames
+  matter, `torch._dynamo.utils.counters["frames"]`. Say which existing tests of the intended behavior should stay.
 - For each guard-soundness gap and each "reject if present" check in the code, a test that changes that state after
   the first compile and asserts a recompile and the eager result.
 - When a PR routes a new kind of value through an existing dispatch path, the combinations it newly reaches
@@ -172,12 +172,12 @@ for:
 - For guard or source changes: a test that mutates, rebinds or adds the guarded state after the first call and
   asserts a recompile (`CompileCounter`) and the eager result, not only a first-call check.
 - For each newly reachable or widened path (a widened predicate, a new kind of receiver, a new lookup shortcut, a new
-  tracing route): a test on the path the PR actually changes (`fullgraph=True` unless the path involves a graph break), including the edge cases its sibling
-  path already handles (descriptor kinds, nested contexts, `try` blocks, graph breaks inside the new construct,
-  multiple dynamic shapes). A test that does not exercise the changed path does not count, and a test that claims to
-  hit the sourceless path needs a freshly built object, since an already-tracked object is reused with its source.
-  Reaching a class through `.__origin__` of a generic alias returns the class's existing sourced tracker when Dynamo
-  already tracks it, so such a test is on the sourced path.
+  tracing route): a test on the path the PR actually changes (`fullgraph=True` unless the path involves a graph break
+  or frame skip), including the edge cases its sibling path already handles (descriptor kinds, nested contexts, `try`
+  blocks, graph breaks inside the new construct, multiple dynamic shapes). A test that does not exercise the changed
+  path does not count, and a test that claims to hit the sourceless path needs a freshly built object, since an
+  already-tracked object is reused with its source. Reaching a class through `.__origin__` of a generic alias returns
+  the class's existing sourced tracker when Dynamo already tracks it, so such a test is on the sourced path.
 - Lifetime or cleanup tests have to go through the backend stack the change targets. `eager` and `CompileCounter`
   return `gm.forward` and skip the AOTAutograd wrappers, so also test with `aot_eager` (for example
   `CompileCounterWithBackend("aot_eager")`).

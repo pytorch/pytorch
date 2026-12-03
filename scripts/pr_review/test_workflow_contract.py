@@ -7423,7 +7423,8 @@ class TestStageAFanOut(unittest.TestCase):
         # The directory-rules reviewer is conditional in both places; dropping
         # the condition from either would spawn it on every PR a guide covers.
         condition = (
-            "only when an applicable `REVIEW.md` has a rule the PR's changes meet"
+            "only when an applicable `REVIEW.md` has a rule whose condition the PR's"
+            " changes trigger"
         )
         self.assertIn(condition, self.sections()["Fan-out"])
         self.assertIn(condition, self.skill_step(2))
