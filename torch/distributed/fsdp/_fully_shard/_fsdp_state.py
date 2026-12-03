@@ -54,6 +54,8 @@ class FSDPStateContext(Generic[_StateType]):
         # may not be the overall root set by lazy initialization in cases where
         # only a submodule runs forward (e.g. encoder-only for eval)
         self.iter_forward_root: _StateType | None = None
+        # Whether grad was enabled when iter_forward_root entered forward
+        self.iter_forward_grad_enabled: bool = True
         # Final callback should only be queued once per backward
         self.post_backward_final_callback_queued: bool = False
         # Whether to finalize backward in this backward's final callback
@@ -152,6 +154,7 @@ class FSDPState(_State):
             return args, kwargs
         logger.debug("FSDP::root_pre_forward")
         self._state_ctx.iter_forward_root = self
+        self._state_ctx.iter_forward_grad_enabled = torch.is_grad_enabled()
         with torch.profiler.record_function("FSDP::root_pre_forward"):
             # Wait for optimizer before implicitly prefetched all-gathers
             if (event := self._state_ctx.post_optim_event) is not None:
@@ -381,8 +384,11 @@ class FSDPState(_State):
             # post-backward hook is responsible for the reshard
             if self._training_state == TrainingState.PRE_BACKWARD:
                 return self._cast_output_dtype(output)
+            record_post_forward = self._state_ctx.iter_forward_grad_enabled
             for fsdp_param_group in self._fsdp_param_groups:
-                output = fsdp_param_group.post_forward(module, input, output)
+                output = fsdp_param_group.post_forward(
+                    module, input, output, record_post_forward=record_post_forward
+                )
             output = self._register_pre_backward_hook(output)
             self._training_state = TrainingState.IDLE
             if self._state_ctx.iter_forward_root is self:
@@ -419,8 +425,11 @@ class FSDPState(_State):
             if state is self or not state._modules_to_run_forward:
                 continue
             logger.debug("FSDP::force_complete_post_forward")
+            record_post_forward = self._state_ctx.iter_forward_grad_enabled
             for fsdp_param_group in state._fsdp_param_groups:
-                output = fsdp_param_group.post_forward(None, None, output)
+                output = fsdp_param_group.post_forward(
+                    None, None, output, record_post_forward=record_post_forward
+                )
             output = state._register_pre_backward_hook(output)
             state._training_state = TrainingState.IDLE
             output = state._cast_output_dtype(output)
@@ -830,7 +839,10 @@ def _register_group_forward_hooks(
     def wrapped_pre_hook(*args: Any, **kwargs: Any):
         if state._fsdp_disabled:
             return state._pre_forward(*args, **kwargs)
-        if len(modules_to_run) == 0:
+        is_standalone_no_grad = (
+            state._state_ctx.iter_forward_root is None and not torch.is_grad_enabled()
+        )
+        if not is_standalone_no_grad and len(modules_to_run) == 0:
             modules_to_run.update(modules_set)
         return state._pre_forward(*args, **kwargs)
 
@@ -840,14 +852,15 @@ def _register_group_forward_hooks(
         def wrapped_post_hook(hook_module: nn.Module, input: Any, output: Any) -> Any:
             if state._fsdp_disabled:
                 return state._post_forward(hook_module, input, output)
-            # Standalone no-grad call (e.g. eval / RL logit computation): no
-            # other module in the group will run, so complete the group now.
-            is_standalone_no_grad = (
+            # Complete immediately only when this call itself entered as
+            # standalone no-grad (modules_to_run left empty); if an earlier
+            # with-grad partial call left modules_to_run non-empty, keep the
+            # partial path so we do not free weights its autograd graph needs.
+            if (
                 state._state_ctx.iter_forward_root is state
+                and not modules_to_run
                 and not torch.is_grad_enabled()
-            )
-            if is_standalone_no_grad:
-                modules_to_run.clear()
+            ):
                 return state._post_forward(hook_module, input, output)
             if module in modules_to_run:
                 modules_to_run.remove(module)
