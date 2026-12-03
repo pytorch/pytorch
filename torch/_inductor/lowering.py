@@ -106,6 +106,7 @@ from .utils import (
     pad_listlike,
     register_op_dtype_propagation_rules,
     register_op_requires_libdevice_fp64,
+    round_scalar_to_dtype,
     sympy_product,
     use_scatter_fallback,
 )
@@ -633,6 +634,7 @@ def promote_constants(
     type_promotion_kind: ELEMENTWISE_TYPE_PROMOTION_KIND | None = None,
     round_scalar_constants: bool = False,
     round_scalars_to_tensor_dtype: bool = False,
+    preserve_scalar_precision: bool = False,
 ) -> Sequence[_T | BaseView | BaseConstant]:
     """Convert raw Python scalars and sympy expressions in inputs to IR constants.
 
@@ -642,8 +644,8 @@ def promote_constants(
     scalar operands to the common dtype: always for comparison ops
     (override_return_dtype == torch.bool) and for callers passing
     round_scalar_constants (e.g. remainder); on CPU and MPS only for ops
-    passing round_scalars_to_tensor_dtype (e.g. add/sub, whose CUDA eager
-    kernels keep scalars at opmath precision).
+    passing round_scalars_to_tensor_dtype, unless preserve_scalar_precision
+    opts into the backend's OPMATH_SCALAR_CASTING contract.
     """
     if not (override_return_dtype is None or type_promotion_kind is None):
         raise AssertionError(
@@ -675,7 +677,7 @@ def promote_constants(
     tensor_dtype = ex.get_dtype()
 
     # Round scalars to the tensor's dtype where eager does; see docstring.
-    if tensor_dtype in (
+    should_round_scalar = tensor_dtype in (
         torch.bfloat16,
         torch.float16,
     ) and (
@@ -684,11 +686,12 @@ def promote_constants(
         or (
             round_scalars_to_tensor_dtype
             and ex.get_device_or_error().type in ("cpu", "mps")
+            and not (
+                preserve_scalar_precision
+                and V.graph.has_feature(ex, BackendFeature.OPMATH_SCALAR_CASTING)
+            )
         )
-    ):
-        _round_scalar = lambda v: torch.tensor(v, dtype=tensor_dtype).item()  # noqa: E731
-    else:
-        _round_scalar = lambda v: v  # noqa: E731
+    )
 
     out = []
     for x in inputs:
@@ -696,7 +699,9 @@ def promote_constants(
             out.append(
                 ExpandView.create(
                     ir.Constant(
-                        value=_round_scalar(x),
+                        value=round_scalar_to_dtype(x, tensor_dtype)
+                        if should_round_scalar
+                        else x,
                         dtype=tensor_dtype,
                         device=ex.get_device_or_error(),
                     ),
@@ -823,7 +828,7 @@ def make_pointwise(
     triton_fallback: Callable[..., _T] | None = None,
     round_scalars_to_tensor_dtype: bool = False,
     force_output_cast: bool = False,
-    preserve_cuda_scalar_precision: bool = False,
+    preserve_scalar_precision: bool = False,
 ) -> Callable[..., TensorBox | _T]:
     """Wraps a pointwise fn and returns a function representing the pointwise in
     the define-by-run IR.
@@ -832,10 +837,11 @@ def make_pointwise(
     emulating the rounding eager applies at the op's output; see
     emulate_lowp_output_cast.
 
-    preserve_cuda_scalar_precision keeps original CUDA bf16/fp16 arithmetic
-    scalars in FP32 at emulation boundaries. Enable it only for operations whose
-    eager CUDA kernels use opmath scalars; tensor constants retain input casts.
-    Generic alpha scaling retains its existing input casts.
+    preserve_scalar_precision avoids rounding original bf16/fp16 arithmetic
+    scalars before computation on backends declaring OPMATH_SCALAR_CASTING.
+    Emulation uses FP32 scalars; otherwise they use the backend compute dtype.
+    Tensor constants retain input casts. Generic alpha scaling is not routed
+    through the FP32 scalar bypass.
     """
 
     def inner(*inputs: Any, alpha=None) -> TensorBox | _T:  # noqa: docstring_linter
@@ -854,7 +860,7 @@ def make_pointwise(
                 for index, inp in enumerate(inputs)
                 if isinstance(inp, (int, float, sympy.Basic))
             }
-            if preserve_cuda_scalar_precision
+            if preserve_scalar_precision
             else {}
         )
         current_node = (
@@ -865,6 +871,7 @@ def make_pointwise(
             inputs,
             override_return_dtype,
             round_scalars_to_tensor_dtype=round_scalars_to_tensor_dtype,
+            preserve_scalar_precision=preserve_scalar_precision,
         )
         if allow_alpha:
             if alpha is not None and alpha != 1:
@@ -884,7 +891,7 @@ def make_pointwise(
                         ):
                             return make_pointwise(
                                 lambda a, b, scale: ops.fma(b, scale, a),
-                                preserve_cuda_scalar_precision=True,
+                                preserve_scalar_precision=True,
                             )(*original_inputs, alpha)
                         return _add_with_alpha_fma(inputs[0], inputs[1], alpha)
 
@@ -937,7 +944,9 @@ def make_pointwise(
                         emulate_precision_casts
                         and inp_dtype in low_pr_fp
                         and inp_index in scalar_inputs
-                        and inp.get_device().type == "cuda"
+                        and V.graph.has_feature(
+                            inp, BackendFeature.OPMATH_SCALAR_CASTING
+                        )
                     ):
                         # Eager converts these arithmetic scalars directly to FP32.
                         # Bypass the promoted loader and tensor input-rounding casts.
@@ -1287,7 +1296,7 @@ def register_pointwise(
     use_fma_for_alpha=False,
     triton_fallback=None,
     round_scalars_to_tensor_dtype=False,
-    preserve_cuda_scalar_precision=False,
+    preserve_scalar_precision=False,
 ):
     """A pointwise function that maps ops.{name} to inputs"""
     name = name or aten_fn.__name__
@@ -1309,7 +1318,7 @@ def register_pointwise(
         use_fma_for_alpha=use_fma_for_alpha,
         triton_fallback=triton_fallback,
         round_scalars_to_tensor_dtype=round_scalars_to_tensor_dtype,
-        preserve_cuda_scalar_precision=preserve_cuda_scalar_precision,
+        preserve_scalar_precision=preserve_scalar_precision,
     )
     fn = register_lowering(
         aten_fn,
@@ -3814,8 +3823,17 @@ def _written_args(fx_node, args, kwargs, fake_kwargs):
     """The arguments that fx_node's op writes; all of them for an unknown op."""
     target = fx_node.target
     if (info := get_user_kernel_hop_info(target, "mutation")) is not None:
-        names = info.get_mutated_tensors(kwargs, fake_kwargs["kwargs"])
-        return [kwargs["kwargs"][name] for name in names]
+        kernel_args = kwargs["kwargs"]
+        fake_kernel_args = fake_kwargs["kwargs"]
+        # Eager metadata can omit scalar arguments used in mutation analysis.
+        analysis_args = {
+            name: arg
+            if fake_kernel_args[name] is None and not isinstance(arg, ir.IRNode)
+            else fake_kernel_args[name]
+            for name, arg in kernel_args.items()
+        }
+        names = info.get_mutated_tensors(kwargs, analysis_args)
+        return [kernel_args[name] for name in names]
     if isinstance(target, torch._ops.OpOverload):
         # A collective's lowering can write tensors that its schema does not mark,
         # like the irecv tensors of batch_p2p_ops (_c10d_functional_autograd too).
@@ -3907,6 +3925,7 @@ def sdpa_constraint(fx_node, *args, **kwargs):
             fx_node.target
             == aten._scaled_dot_product_efficient_attention_backward.default
             and idx in (0, 5)
+            and (meta_val.is_cuda or meta_val.is_xpu)
         ):
             if len(stride_order) != 4:
                 raise AssertionError("expected: len(stride_order) == 4")
@@ -3941,7 +3960,7 @@ def sdpa_constraint(fx_node, *args, **kwargs):
         return result
 
     def _apply_constraint_inner(idx, arg, meta_val, meta_stride_expr, stride_order):
-        if not (meta_val.is_cuda or meta_val.is_xpu):
+        if not (meta_val.is_cuda or meta_val.is_xpu or meta_val.is_mps):
             return ir.ExternKernel.require_stride_order(arg, stride_order)
 
         # This is the minimum alignment required by SDPA kernels for attention_bias.
@@ -4088,6 +4107,7 @@ if torch.mtia._is_compiled():
 # 1.5) Easy or Impossible
 make_fallback(aten._cdist_forward)  # p=2 should be feasible
 make_fallback(aten._cdist_backward)
+make_fallback(aten._upsample_inter_area2d.default)  # CPU only
 
 
 # 3) Difficult
@@ -4102,6 +4122,7 @@ make_fallback(aten.histc)
 make_fallback(aten.histogram.bin_ct)
 make_fallback(aten._histogramdd_bin_edges.default)
 make_fallback(aten._histogramdd_from_bin_cts.default)
+make_fallback(aten._histogramdd_from_bin_tensors.default)
 
 # Need templated kernel
 make_fallback(aten.addbmm)
@@ -4127,7 +4148,6 @@ make_fallback(aten._fused_moving_avg_obs_fq_helper_functional)
 
 # 4) Backwards (try py_impl'ing them) when fwd is written as a decomp
 make_fallback(aten.max_pool3d_with_indices_backward)
-make_fallback(aten._adaptive_avg_pool2d_backward, require_dense)
 make_fallback(aten._adaptive_avg_pool3d_backward)
 make_fallback(aten.adaptive_max_pool2d_backward)
 make_fallback(
@@ -4658,12 +4678,16 @@ def tensor(data, *, dtype=None, device=None, layout=None, pin_memory=False):
 
     elif isinstance(data, (float, int)):
         if _truncate_fp and isinstance(data, float):
-            data = torch.tensor(data, dtype=dtype).item()
+            data = cast(float, round_scalar_to_dtype(data, dtype))
 
         def inner_fn(index):
             return ops.constant(data, dtype)
 
-    elif len(data) == 0 or isinstance(data[0], (float, int)) and len(data) <= 8:
+    elif (
+        len(data) == 0
+        or isinstance(data[0], (float, int))
+        and len(data) <= get_max_inline_constant_numel(decode_device(device))
+    ):
         # inline small tensors
         ranges.append(sympy.Integer(len(data)))
 
@@ -5561,6 +5585,9 @@ def scatter_fallback(
 def scatter_(self, dim: int, index, src, *, reduce: str | None = None):
     if reduce not in (None, "add", "multiply"):
         raise AssertionError('expected: reduce in (None, "add", "multiply")')
+    # Early return when index is empty to avoid generating a no-op fallback kernel
+    if index.get_numel() == 0:
+        return self
     if reduce is None:
         op_overload = getattr(aten.scatter_, V.graph.current_node.target._overloadname)  # type: ignore[union-attr]
         fallback_result = scatter_fallback(
@@ -5624,6 +5651,9 @@ def scatter_reduce_(self, dim: int, index, src, reduce, *, include_self: bool = 
     if not (isinstance(self, TensorBox)):
         raise AssertionError("expected: isinstance(self, TensorBox)")
 
+    if index.get_numel() == 0:
+        return self
+
     ndim = len(self.get_size())
     if ndim == 0:
         self = view(self, [1])
@@ -5633,9 +5663,6 @@ def scatter_reduce_(self, dim: int, index, src, reduce, *, include_self: bool = 
 
     if isinstance(index, TensorBox) and len(index.get_size()) == 0:
         index = view(index, [1])
-
-    if index.get_numel() == 0:
-        return self
 
     if "int" not in str(index.get_dtype()):
         raise AssertionError('expected: "int" in str(index.get_dtype())')
@@ -6186,6 +6213,7 @@ def _pool_argmax_inner_fn(x, kernel_size, inner_fn):
         is_triton(x)
         or ir.get_device_type(x) == "mps"
         or (ir.get_device_type(x) == "cpu" and config.cpu_backend == "cpp")
+        or V.graph.has_feature(x, BackendFeature.LOGICAL_INDEX_ARGREDUCE)
     )
     if len(kernel_size) == 1 or not supports_logical_index_argreduce:
         return inner_fn
@@ -6611,6 +6639,14 @@ def pad_adaptive_loader(x, pad_val=0.0):
     return load
 
 
+def _adaptive_pooling_start_index(index, out_dim, inp_dim):
+    return FloorDiv(index * inp_dim, out_dim)
+
+
+def _adaptive_pooling_end_index(index, out_dim, inp_dim):
+    return FloorDiv((index + 1) * inp_dim + out_dim - 1, out_dim)
+
+
 def compute_indices_adaptive_pooling(start_index, end_index, h_in, w_in, h_out, w_out):
     h_start_index = functools.partial(start_index, out_dim=h_out, inp_dim=h_in)
     h_end_index = functools.partial(end_index, out_dim=h_out, inp_dim=h_in)
@@ -6765,15 +6801,9 @@ def _adaptive_avg_pool2d(x, output_size):
     h_kernel_max = V.graph.sizevars.guard_int(h_kernel_max)
     w_kernel_max = V.graph.sizevars.guard_int(w_kernel_max)
 
-    def start_index(index, out_dim, inp_dim):
-        return FloorDiv((index * inp_dim), out_dim)
-
-    def end_index(index, out_dim, inp_dim):
-        return FloorDiv((index + 1) * inp_dim + out_dim - 1, out_dim)
-
     fn_sum = _adaptive_pooling_fn(
-        start_index=start_index,
-        end_index=end_index,
+        start_index=_adaptive_pooling_start_index,
+        end_index=_adaptive_pooling_end_index,
         kernel_maxes=[h_kernel_max, w_kernel_max],
         in_sizes=[h_in, w_in],
         out_sizes=[h_out, w_out],
@@ -6795,6 +6825,124 @@ def _adaptive_avg_pool2d(x, output_size):
     )
     # TODO: should we force these to be realized?
     return rv
+
+
+fallback_adaptive_avg_pool2d_backward = fallback_handler(
+    aten._adaptive_avg_pool2d_backward.default, add_to_fallback_set=False
+)
+
+
+@register_lowering(aten._adaptive_avg_pool2d_backward, type_promotion_kind=None)
+def _adaptive_avg_pool2d_backward(grad_output, x):
+    if not isinstance(grad_output, TensorBox):
+        raise AssertionError("expected: isinstance(grad_output, TensorBox)")
+    if not isinstance(x, TensorBox):
+        raise AssertionError("expected: isinstance(x, TensorBox)")
+    if len(x.get_size()) not in (3, 4):
+        raise AssertionError("expected: len(x.get_size()) in (3, 4)")
+
+    grad_output.realize_hint()
+
+    *_, height, width = x.get_size()
+    *_, pooled_height, pooled_width = grad_output.get_size()
+    new_size = list(x.get_size())
+    dtype = x.get_dtype()
+
+    if x.get_numel() == 0:
+        return empty(new_size, dtype=dtype, device=grad_output.get_device())
+
+    h_window_size = ceildiv(pooled_height + height - 1, height)
+    w_window_size = ceildiv(pooled_width + width - 1, width)
+    if V.graph.sizevars.statically_known_multiple_of(height, pooled_height):
+        h_window_size = 1
+    elif V.graph.sizevars.statically_known_multiple_of(pooled_height, height):
+        h_window_size = pooled_height // height
+    if V.graph.sizevars.statically_known_multiple_of(width, pooled_width):
+        w_window_size = 1
+    elif V.graph.sizevars.statically_known_multiple_of(pooled_width, width):
+        w_window_size = pooled_width // width
+
+    window_size = h_window_size * w_window_size
+    if V.graph.sizevars.guard_or_true(sympy.Gt(window_size, 25)):
+        # Kernel size too big. Results in hard-to-optimize Triton code. Use fallback.
+        args, _ = require_dense(None, grad_output, x)
+        return fallback_adaptive_avg_pool2d_backward(*args)
+
+    # Only the unrolled overlap bounds need to be specialized.
+    h_window_size = V.graph.sizevars.guard_int(h_window_size)
+    w_window_size = V.graph.sizevars.guard_int(w_window_size)
+    grad_loader = grad_output.make_loader()
+
+    def round_to_input_dtype(value):
+        if dtype == torch.float16:
+            value = ops.to_dtype(value, dtype, use_compute_types=False)
+            value = ops.to_dtype(value, dtype)
+        return value
+
+    def fn(idx):
+        *prefix, h, w = idx
+        # Invert the forward bounds to find pooled indices covering this pixel.
+        pooled_h_start = _adaptive_pooling_start_index(h, height, pooled_height)
+        pooled_w_start = _adaptive_pooling_start_index(w, width, pooled_width)
+        pooled_h_end = ops.index_expr(
+            _adaptive_pooling_end_index(h, height, pooled_height),
+            torch.int64,
+        )
+        pooled_w_end = ops.index_expr(
+            _adaptive_pooling_end_index(w, width, pooled_width),
+            torch.int64,
+        )
+        gradient = None
+
+        for h_offset in range(h_window_size):
+            for w_offset in range(w_window_size):
+                pooled_h_expr = pooled_h_start + h_offset
+                pooled_w_expr = pooled_w_start + w_offset
+                pooled_h = ops.index_expr(pooled_h_expr, torch.int64)
+                pooled_w = ops.index_expr(pooled_w_expr, torch.int64)
+                mask = ops.and_(
+                    ops.lt(pooled_h, pooled_h_end), ops.lt(pooled_w, pooled_w_end)
+                )
+                grad_value = ops.masked(
+                    mask,
+                    lambda: grad_loader([*prefix, pooled_h_expr, pooled_w_expr]),
+                    0.0,
+                )
+
+                region_h = ops.index_expr(
+                    _adaptive_pooling_end_index(pooled_h_expr, pooled_height, height)
+                    - _adaptive_pooling_start_index(
+                        pooled_h_expr, pooled_height, height
+                    ),
+                    torch.int64,
+                )
+                region_w = ops.index_expr(
+                    _adaptive_pooling_end_index(pooled_w_expr, pooled_width, width)
+                    - _adaptive_pooling_start_index(pooled_w_expr, pooled_width, width),
+                    torch.int64,
+                )
+                # Eager rounds each division and accumulation to the input dtype.
+                contribution = round_to_input_dtype(
+                    ops.truediv(grad_value, round_to_input_dtype(region_h))
+                )
+                contribution = round_to_input_dtype(
+                    ops.truediv(contribution, round_to_input_dtype(region_w))
+                )
+                if gradient is None:
+                    gradient = contribution
+                else:
+                    gradient = round_to_input_dtype(ops.add(gradient, contribution))
+
+        if gradient is None:
+            raise AssertionError("expected: gradient is not None")
+        return gradient
+
+    return Pointwise.create(
+        device=grad_output.get_device(),
+        dtype=dtype,
+        inner_fn=fn,
+        ranges=new_size,
+    )
 
 
 fallback_adaptive_max_pool2d = fallback_handler(
@@ -6841,15 +6989,9 @@ def adaptive_max_pool2d(x, output_size):
         # Kernel size too big. Results in hard-to-optimize Triton code. Use fallback.
         return fallback_adaptive_max_pool2d(x, output_size)
 
-    def start_index(index, out_dim, inp_dim):
-        return FloorDiv((index * inp_dim), out_dim)
-
-    def end_index(index, out_dim, inp_dim):
-        return FloorDiv((index + 1) * inp_dim + out_dim - 1, out_dim)
-
     inner_func_max_val = _adaptive_pooling_fn(
-        start_index=start_index,
-        end_index=end_index,
+        start_index=_adaptive_pooling_start_index,
+        end_index=_adaptive_pooling_end_index,
         kernel_maxes=[h_kernel_max, w_kernel_max],
         in_sizes=[h_in, w_in],
         out_sizes=[h_out, w_out],
@@ -6857,8 +6999,8 @@ def adaptive_max_pool2d(x, output_size):
     )
 
     inner_func_max_idx = _adaptive_pooling_fn_with_idx(
-        start_index=start_index,
-        end_index=end_index,
+        start_index=_adaptive_pooling_start_index,
+        end_index=_adaptive_pooling_end_index,
         kernel_maxes=[h_kernel_max, w_kernel_max],
         in_sizes=[h_in, w_in],
         out_sizes=[h_out, w_out],
@@ -7690,6 +7832,7 @@ def _make_reduction_inner(
         is_triton(x)
         or ir.get_device_type(x) == "mps"
         or (ir.get_device_type(x) == "cpu" and config.cpu_backend == "cpp")
+        or V.graph.has_feature(x, BackendFeature.LOGICAL_INDEX_ARGREDUCE)
     )
     should_compute_logical_index = (
         reduction_type
@@ -8641,7 +8784,7 @@ add = register_pointwise(
     use_fma_for_alpha=True,
     override_fn_when_input_bool="logical_or",
     round_scalars_to_tensor_dtype=True,
-    preserve_cuda_scalar_precision=True,
+    preserve_scalar_precision=True,
 )
 
 sort_fallback = fallback_handler(aten.sort.stable, add_to_fallback_set=False)
@@ -8924,7 +9067,7 @@ sub = register_pointwise(
     aten.sub,
     allow_alpha=True,
     round_scalars_to_tensor_dtype=True,
-    preserve_cuda_scalar_precision=True,
+    preserve_scalar_precision=True,
 )
 
 
@@ -9252,7 +9395,11 @@ register_lowering(
 register_lowering(prims.nextafter, broadcast=True, type_promotion_kind=None)(nextafter)
 
 
-from .codegen.common import BackendFeature, pointwise_overrides_data
+from .codegen.common import (
+    BackendFeature,
+    get_max_inline_constant_numel,
+    pointwise_overrides_data,
+)
 
 
 def _get_pointwise_overrides(ns, name):
