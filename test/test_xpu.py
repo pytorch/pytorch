@@ -832,10 +832,16 @@ print(torch.xpu.is_initialized())
             RuntimeError, "expected other to be a torch.Event object"
         ):
             e3.elapsed_time(e1)
+        self.assertIs(s3.record_event(e1), e1)
+        s3.wait_event(e1)
         with self.assertRaisesRegex(
             RuntimeError, "expected event to be a torch.Event object"
         ):
-            s3.record_event(e1)
+            s3.record_event(123)
+        with self.assertRaisesRegex(
+            RuntimeError, "expected event to be a torch.Event object"
+        ):
+            s3.wait_event(123)
         with self.assertRaisesRegex(
             RuntimeError,
             "expected stream to be a torch.Stream or torch.xpu.Stream object",

@@ -189,6 +189,15 @@ static PyObject* THPStream_is_capturing(PyObject* _self, PyObject* noargs) {
 
 static PyObject* THPStream_wait_event(PyObject* _self, PyObject* _event) {
   HANDLE_TH_ERRORS {
+    TORCH_CHECK(
+        THPEvent_Check(_event), "expected event to be a torch.Event object");
+    if (Py_TYPE(_event) != THPEventClass) {
+      THPObjectPtr res(PyObject_CallMethod(_event, "wait", "O", _self));
+      if (!res) {
+        return nullptr;
+      }
+      Py_RETURN_NONE;
+    }
     auto self = reinterpret_cast<THPStream*>(_self);
     auto event = reinterpret_cast<THPEvent*>(_event);
     c10::Stream::unpack3(
@@ -243,10 +252,16 @@ static PyObject* THPStream_record_event(
     TORCH_CHECK(false, "parse record_event arg fails");
   }
   if (!Py_IsNone(_event)) {
-    // We expect it to be an explicit torch.Event instance.
     TORCH_CHECK(
-        Py_TYPE(_event) == THPEventClass,
-        "expected event to be a torch.Event object");
+        THPEvent_Check(_event), "expected event to be a torch.Event object");
+    if (Py_TYPE(_event) != THPEventClass) {
+      THPObjectPtr res(PyObject_CallMethod(_event, "record", "O", _self));
+      if (!res) {
+        return nullptr;
+      }
+      Py_INCREF(_event);
+      return _event;
+    }
     // Increase the refcount of the event to avoid it being destroyed.
     Py_INCREF(_event);
     _new_event = _event;
