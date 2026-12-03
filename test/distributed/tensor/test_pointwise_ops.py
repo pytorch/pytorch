@@ -480,6 +480,21 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             z = torch.ops.aten.div.Scalar(d_mixed, 0.0)
             self.assertEqual(z.placements, (Replicate(),))
             self.assertEqual(z.full_tensor(), expected_zero_div)
+            # In-place div_.Scalar cannot reduce self first, so it keeps the
+            # partial with no communication, also for a zero divisor (where
+            # the result is the accepted nan-vs-inf gap).
+            for divisor in (2.0, 0.0):
+                d_inplace = DTensor.from_local(
+                    input.clone(), device_mesh, [Partial(partial_op)]
+                )
+                with comm_mode:
+                    torch.ops.aten.div_.Scalar(d_inplace, divisor)
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+                self.assertEqual(d_inplace.placements, (Partial(partial_op),))
+                if divisor != 0.0:
+                    self.assertEqual(
+                        d_inplace.full_tensor(), expected_p_out * 2.0 / divisor
+                    )
 
         # test other partial to assert the partial not getting propagated
         d_input = DTensor.from_local(input, device_mesh, [Partial("max")])
