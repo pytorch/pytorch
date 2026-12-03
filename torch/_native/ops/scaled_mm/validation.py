@@ -16,7 +16,7 @@ def _device(t: torch.Tensor) -> torch.device:
 
 
 def _scale_blocks(
-    scale: torch.Tensor, rows, k, device: torch.device
+    name: str, scale: torch.Tensor, rows, k, device: torch.device
 ) -> tuple[object, ...]:
     """QuACK's (ceil(rows/128), K/128, 32, 4, 4) blocks for a flat SWIZZLE_32_4_4 scale."""
     # uint8 is the e8m0 bytes, which QuACK's container also accepts.
@@ -25,19 +25,20 @@ def _scale_blocks(
         or _device(scale) != device
     ):
         raise ValueError(
-            f"MXFP6 scaled_mm expected float8_e8m0fnu (or uint8) scales on {device}, "
-            f"got {scale.dtype} on {_device(scale)}"
+            f"MXFP6 scaled_mm expected a float8_e8m0fnu (or uint8) {name} on "
+            f"{device}, got {scale.dtype} on {_device(scale)}"
         )
     blocks = ((rows + 127) // 128, k // 128, 32, 4, 4)
     expected = blocks[0] * blocks[1] * 512
     torch._check_value(
         scale.numel() == expected,
-        lambda: f"MXFP6 scaled_mm expected a scale of {expected} elements, "
+        lambda: f"MXFP6 scaled_mm expected {name} to have {expected} elements, "
         f"got {scale.numel()}",
     )
     torch._check_value(
         scale.is_contiguous(),
-        lambda: f"MXFP6 scaled_mm expected a contiguous scale, got strides {scale.stride()}",
+        lambda: f"MXFP6 scaled_mm expected a contiguous {name}, got strides "
+        f"{scale.stride()}",
     )
     return blocks
 
@@ -87,10 +88,12 @@ def validate_mxfp6_scaled_mm(
         )
     device = _device(mat_a)
     if _device(mat_b) != device:
-        raise ValueError(f"MXFP6 scaled_mm expected mat_b on {device}")
+        raise ValueError(
+            f"MXFP6 scaled_mm expected mat_b on {device}, got {_device(mat_b)}"
+        )
     blocks = (
-        _scale_blocks(scale_a, m, k, device),
-        _scale_blocks(scale_b, n, k, device),
+        _scale_blocks("scale_a", scale_a, m, k, device),
+        _scale_blocks("scale_b", scale_b, n, k, device),
     )
     if out is not None and (out.dtype != out_dtype or _device(out) != device):
         raise ValueError(

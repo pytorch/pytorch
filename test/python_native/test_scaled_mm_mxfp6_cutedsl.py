@@ -5,6 +5,7 @@
 # vendored QuACK block-scaled GEMM on SM100.
 
 import math
+import threading
 import unittest
 
 import torch
@@ -180,7 +181,7 @@ class TestScaledMmMXFP6CuTeDSL(TestCase):
         strided = strided[::2].copy_(scale_b)
         bad_scales = {
             "elements": (scale_b[:-1], scale_b),
-            "contiguous scale, got strides": (strided, None),
+            "contiguous scale_b, got strides": (strided, None),
             "got torch.float8_e8m0fnu on cpu": (scale_b.cpu(), scale_b[:0].cpu()),
             "got torch.float32 on cuda": (scale_b.float(), scale_b[:0].float()),
         }
@@ -253,11 +254,44 @@ class TestScaledMmMXFP6CuTeDSL(TestCase):
         # The override replaces the generated kernel's device guard.
         a, b, scale_a, scale_b, reference = _operands(128, 256, 512)
         args = [t.to("cuda:1") for t in (a, b, scale_a, scale_b)]
-        with torch.cuda.device(0):
+        # A side stream makes a launch on the wrong device or stream race visibly.
+        # Entering the stream also switches devices, so switch back to 0 after.
+        stream = torch.cuda.Stream(device=1)
+        with torch.cuda.stream(stream), torch.cuda.device(0):
+            self.assertEqual(torch.cuda.current_device(), 0)
             out = torch.ops.aten._scaled_mm_mxfp6(*args, torch.bfloat16)
-            torch.cuda.synchronize(1)
+        stream.synchronize()
         self.assertEqual(out.device, torch.device("cuda:1"))
         self.assertMatches(out.cpu().cuda(), reference)
+
+    def test_warm_launch_skips_compile_lock(self):
+        from torch._native.cutedsl.compile_lock import CUTEDSL_COMPILE_LOCK
+
+        a, b, scale_a, scale_b, reference = _operands(128, 256, 512)
+        _scaled_mm(a, b, scale_a, scale_b)
+        results = []
+        # Another thread compiling holds the lock; a compiled shape does not wait.
+        with CUTEDSL_COMPILE_LOCK:
+            thread = threading.Thread(
+                target=lambda: results.append(_scaled_mm(a, b, scale_a, scale_b))
+            )
+            thread.start()
+            thread.join(timeout=60)
+            finished_under_lock = not thread.is_alive()
+        thread.join()
+        self.assertTrue(finished_under_lock)
+        self.assertEqual(len(results), 1)
+        self.assertMatches(results[0], reference)
+
+    def test_scaled_addmm_raises(self):
+        a, b, scale_a, scale_b, _ = _operands(128, 256, 512)
+        block = [F.ScalingType.BlockWise1x32.value]
+        swizzle = [F.SwizzleType.SWIZZLE_32_4_4.value]
+        acc = torch.zeros(128, 256, device="cuda", dtype=torch.bfloat16)
+        with self.assertRaisesRegex(NotImplementedError, "does not support MXFP6"):
+            torch._scaled_addmm(
+                acc, a, b, [scale_a], block, swizzle, [scale_b], block, swizzle
+            )
 
     def test_bias_raises(self):
         a, b, scale_a, scale_b, _ = _operands(128, 256, 512)
@@ -290,6 +324,10 @@ class TestScaledMmMXFP6CPU(TestCase):
     def test_cpu_raises(self):
         with self.assertRaisesRegex(NotImplementedError, "NVIDIA CUDA device"):
             _scaled_mm(*_zero_operands())
+
+
+class TestScaledMmMXFP6Generic(TestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     def test_invalid_calls_raise(self):
         # _scaled_mm_v2's meta rejects these before any kernel runs.

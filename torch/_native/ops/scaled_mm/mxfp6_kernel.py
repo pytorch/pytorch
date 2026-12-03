@@ -9,7 +9,14 @@ from torch._vendor.quack.blockscaled.operand import (
 
 from ...cutedsl.compile_lock import CUTEDSL_COMPILE_LOCK
 from ...cutedsl.hw_caps import caps
+from ...cutedsl.plan_cache import cached_plan
 from .validation import validate_mxfp6_scaled_mm
+
+
+# Launch metadata QuACK has already compiled for. The operand bytes' and the
+# output's shapes and strides fix the scale shapes and the config, so the key
+# subsumes QuACK's own plan key and a hit launches without compiling.
+_WARM: dict[tuple, bool] = {}
 
 
 def _config(m: int, n: int, sm_count: int):
@@ -98,8 +105,9 @@ def _launch(mat_a, mat_b, scale_a, scale_b, blocks_a, blocks_b, out, hw):
 
     from torch._vendor.quack.gemm_interface import gemm_tuned
 
-    # The first call for a config compiles in process.
-    with CUTEDSL_COMPILE_LOCK:
+    config = _config(m, n, hw.sm_count)
+
+    def run():
         gemm_tuned.fn(
             a.qdata,
             b.qdata,
@@ -108,8 +116,27 @@ def _launch(mat_a, mat_b, scale_a, scale_b, blocks_a, blocks_b, out, hw):
             SFB=b.scale,
             bs_format_a=MXFP6_E2M3_PACKED.name,
             bs_format_b=MXFP6_E2M3_PACKED.name,
-            config=_config(m, n, hw.sm_count),
+            config=config,
         )
+        return True
+
+    key = (
+        result.device,
+        result.dtype,
+        result.shape,
+        result.stride(),
+        a.qdata.shape,
+        a.qdata.stride(),
+        b.qdata.stride(),
+    )
+    if key not in _WARM:
+        # A new key compiles in process. Recheck under the lock: another thread
+        # may have compiled it while this one waited.
+        with CUTEDSL_COMPILE_LOCK:
+            if key not in _WARM:
+                cached_plan(_WARM, key, run, op="aten::_scaled_mm_mxfp6")
+                return result
+    run()
     return result
 
 
@@ -123,7 +150,8 @@ def mxfp6_scaled_mm(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """[M, K/4] x [K/4, N] float6_e2m3fn_x4 with one swizzled e8m0 scale each."""
-    # Every check runs before ``out`` is touched, even for empty products.
+    # Every check but the operands' row alignment, which needs their data
+    # pointers, runs before ``out`` is touched, even for empty products.
     blocks_a, blocks_b = validate_mxfp6_scaled_mm(
         mat_a, mat_b, scale_a, scale_b, out_dtype, out
     )
