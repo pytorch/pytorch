@@ -1491,12 +1491,13 @@ def _dtensor_init_helper(  # type: ignore[no-untyped-def]
         tensor_meta = TensorMeta(size, torch_stride, dtype)
         spec = DTensorSpec(device_mesh, tuple(placements), tensor_meta=tensor_meta)
 
-        if random.is_rng_supported_mesh(device_mesh) and not random._rng_tracker:
-            random._get_or_create_rng_tracker(device_mesh, run_state_sync=True)
+        tracker = random._get_rng_tracker(device_mesh)
+        if tracker is None and random.is_rng_supported_mesh(device_mesh):
+            tracker = random._get_or_create_rng_tracker(device_mesh, run_state_sync=True)
 
-        if random._rng_tracker is None:
+        if tracker is None:
             raise AssertionError
-        with random._rng_tracker._distribute_region(spec):
+        with tracker._distribute_region(spec):
             local_tensor = init_op(local_shape, **kwargs)
     else:
         local_tensor = init_op(local_shape, **kwargs)
