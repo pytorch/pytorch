@@ -954,12 +954,14 @@ def estimate_nccl_collective_runtime(node: ir.IRNode) -> float | None:
     group_size = get_collective_group_size(node)
     coll = get_collective_type(node)
     device = node.get_device()
+    group_name = _get_collective_group_name(node)  # type: ignore[arg-type]
+    # Compile-on-one-rank graphs can carry an FX Node here instead of a str.
     return estimate_nccl_collective_runtime_impl(
         tensor_storage_size_bytes,
         group_size,
         coll,
         device_type=device.type if device is not None else None,
-        group_name=_get_collective_group_name(node),  # type: ignore[arg-type]
+        group_name=group_name if isinstance(group_name, str) else None,
     )
 
 
