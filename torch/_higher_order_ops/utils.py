@@ -1315,6 +1315,8 @@ def check_input_alias_and_mutation_return_outputs(
                 if not arg_schema.is_write:
                     continue
                 for arg_node in pytree.tree_leaves(arg):
+                    if arg_node is None:
+                        continue
                     arg_val = _get_example_value(arg_node)
                     if not isinstance(arg_val, torch.Tensor):
                         raise AssertionError(
