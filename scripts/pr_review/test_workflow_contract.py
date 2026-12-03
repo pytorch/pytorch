@@ -7419,6 +7419,15 @@ class TestStageAFanOut(unittest.TestCase):
             count, len(names), "the Fan-out section's reviewer count is out of date"
         )
 
+    def test_fan_out_keeps_the_directory_rules_condition(self):
+        # The directory-rules reviewer is conditional in both places; dropping
+        # the condition from either would spawn it on every PR a guide covers.
+        condition = (
+            "only when an applicable `REVIEW.md` has a rule the PR's changes meet"
+        )
+        self.assertIn(condition, self.sections()["Fan-out"])
+        self.assertIn(condition, self.skill_step(2))
+
     def test_sub_agents_get_the_offline_and_security_rules(self):
         sections = self.sections()
         self.assertTrue(
