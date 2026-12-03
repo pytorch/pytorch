@@ -26,6 +26,7 @@ from ._fsdp_common import (
     _dynamo_disable,
     DDPMeshInfo,
     FSDPMeshInfo,
+    is_bw,
     ShardPlacementFnResult,
 )
 from ._fsdp_init import (
@@ -182,8 +183,10 @@ def fully_shard(
       an explicit :meth:`FSDPModule.reshard` to reuse unsharded weights across
       repeated calls. With-grad standalone calls whose inputs require no
       gradient attach a pre-backward hook to any grad-requiring output (or
-      complete immediately if outputs also require no gradient), while calls
-      with grad-requiring inputs keep the deferred partial-group path.
+      complete immediately if outputs also require no gradient) when inside
+      :meth:`FSDPModule.set_partial_backward` or when no outer forward is
+      awaiting backward; calls with grad-requiring inputs (or unscoped calls
+      while an outer forward is pending) keep the deferred partial-group path.
 
     .. note::
        If ``forward()`` or ``backward()`` raises, FSDP's per-iteration
@@ -400,19 +403,21 @@ class FSDPModule:
         settings.
 
         Issues no collectives. Does not unshard (call :meth:`unshard`
-        explicitly); explicit :meth:`reshard` still reshards immediately.
-        Disable before the final backward of the iteration (use ``finally`` for
-        exception cleanup); finalizing backward (automatically or via
-        :meth:`finalize_backward`) while active raises ``RuntimeError``.
-        Unlike persistent ``set_*`` policy setters, enabling when already
-        enabled on any target group raises ``RuntimeError`` (strict acquire to
-        catch accidental nesting); disabling is idempotent.
-        :meth:`reset_iter_state` clears this override.
+        explicitly); explicit :meth:`reshard` still reshards immediately when
+        no backward through this module is pending. Disable before the final
+        backward of the iteration (use ``finally`` for exception cleanup);
+        finalizing backward (automatically or via :meth:`finalize_backward`)
+        while active raises ``RuntimeError``. Unlike persistent ``set_*``
+        policy setters, enabling when already enabled on any target group
+        raises ``RuntimeError`` (strict acquire to catch accidental nesting);
+        disabling is idempotent. :meth:`reset_iter_state` clears this override.
 
         Args:
             enabled (bool): Whether policy-driven resharding is suppressed.
             recurse (bool): Whether to apply to all ``FSDPModule`` submodules
-                or only this module (default: ``True``).
+                or only this module's parameter group(s) (default: ``True``;
+                for a grouped ``fully_shard([a, b])`` unit, ``recurse=False``
+                still applies to the shared parameter group).
         """
         self_module = cast(nn.Module, self)
         modules = list(self_module.modules()) if recurse else [self_module]
@@ -448,21 +453,22 @@ class FSDPModule:
         settings).
 
         Unlike calling :meth:`set_requires_gradient_sync` with ``False``, this
-        override does not touch ``all_reduce_grads``, is cleared by
-        :meth:`reset_iter_state`, and updates ``grad_dtype`` only for
-        parameters owned by the called module so sibling modules in a grouped
-        FSDP unit keep their forward-traced ``grad_dtype``.
+        override does not mutate ``reduce_grads`` or ``all_reduce_grads`` and
+        is automatically cleared by :meth:`reset_iter_state`.
 
         Issues no collectives. Disable before the final backward of the
         iteration (use ``finally`` for exception cleanup); finalizing backward
         (automatically or via :meth:`finalize_backward`) while active raises
-        ``RuntimeError``. Enabling when already enabled on any target group
-        raises ``RuntimeError``; disabling is idempotent.
+        ``RuntimeError``. Unlike persistent ``set_*`` policy setters, enabling
+        when already enabled on any target group raises ``RuntimeError``;
+        disabling is idempotent.
 
         Args:
             enabled (bool): Whether gradient reduction is deferred.
             recurse (bool): Whether to apply to all ``FSDPModule`` submodules
-                or only this module (default: ``True``).
+                or only this module's parameter group(s) (default: ``True``;
+                for a grouped ``fully_shard([a, b])`` unit, ``recurse=False``
+                still applies to the shared parameter group).
         """
         self_module = cast(nn.Module, self)
         modules = list(self_module.modules()) if recurse else [self_module]
@@ -514,19 +520,25 @@ class FSDPModule:
         backward, and starting a new root forward after an unfinalized partial
         backward raises ``RuntimeError``.
 
-        Issues no collectives. Unlike persistent ``set_*`` policy setters,
+        Issues no collectives. Must be called outside an active backward.
+        Unlike persistent ``set_*`` policy setters,
         ``set_partial_backward(True)`` requires the root module's first forward
-        to have run, must be called outside an active backward, and raises
-        ``RuntimeError`` if already enabled. Disabling is idempotent and safe in
-        a ``finally`` block (including when unwinding an exception raised inside
-        backward). If backward reaches an ``FSDPModule`` outside the scope (for
-        example, an un-detached input), ``RuntimeError`` is raised. Calling
-        :meth:`finalize_backward` while active raises ``RuntimeError``.
+        to have run and raises ``RuntimeError`` if already enabled. Disabling
+        is idempotent and safe in a ``finally`` block (which runs after
+        ``backward()`` unwinds on exception). If backward reaches an
+        ``FSDPModule`` outside the scope (for example, an un-detached input),
+        ``RuntimeError`` is raised. Calling :meth:`finalize_backward` while
+        active raises ``RuntimeError``.
 
         Args:
             enabled (bool): Whether subsequent backwards are scoped to this
                 module and its ``FSDPModule`` submodules.
         """
+        if is_bw():
+            raise RuntimeError(
+                f"{self._get_fsdp_state()._state_name} set_partial_backward "
+                "must be called outside backward"
+            )
         state = self._get_fsdp_state()
         if not enabled:
             if (
@@ -546,16 +558,12 @@ class FSDPModule:
                     "called on the module that enabled it"
                 )
             state._state_ctx.partial_backward_states = None
+            state._state_ctx.partial_backward_groups = None
             return
         if state._is_root is None:
             raise RuntimeError(
                 f"{state._state_name} set_partial_backward(True) needs the root "
                 "forward to run first"
-            )
-        if torch._C._current_graph_task_id() != -1:
-            raise RuntimeError(
-                f"{state._state_name} set_partial_backward must be called "
-                "outside backward"
             )
         state_ctx = state._state_ctx
         if state_ctx.partial_backward_states is not None:
@@ -564,10 +572,14 @@ class FSDPModule:
                 "enabled; call set_partial_backward(False) first"
             )
         self_module = cast(nn.Module, self)
-        state_ctx.partial_backward_states = frozenset(
+        scope = frozenset(
             module._get_fsdp_state()
             for module in self_module.modules()
             if isinstance(module, FSDPModule)
+        )
+        state_ctx.partial_backward_states = scope
+        state_ctx.partial_backward_groups = frozenset(
+            group for s in scope for group in s._fsdp_param_groups
         )
 
     def set_keep_unsharded_storage(self, keep: bool, *, recurse: bool = True) -> None:
@@ -634,7 +646,9 @@ class FSDPModule:
         3. Run the next iteration normally.
 
         The reset waits on any in-flight all-gather/reduce-scatter events,
-        reshards every parameter group, and clears iteration trackers
+        reshards every parameter group, clears transient overrides
+        (:meth:`set_manual_reshard`, :meth:`set_defer_gradient_reduction`,
+        :meth:`set_partial_backward`), and clears iteration trackers
         (``iter_forward_root``, ``_modules_to_run_forward``, post-forward
         order, per-group training states). Any in-flight gradient
         reductions are discarded: the failed iteration's gradients are

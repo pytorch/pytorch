@@ -4179,10 +4179,11 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
             model.head.set_manual_reshard(False)
         model.set_manual_backward_finalization(False)
 
-        # set_partial_backward(True) inside an active backward raises, while
-        # set_partial_backward(False) is idempotent (safe in finally unwind).
+        # set_partial_backward(True/False) inside an active backward hook raises,
+        # while releasing in a finally block after backward unwinds succeeds.
         def _toggle_in_bw(grad):
-            model.head.set_partial_backward(False)
+            with self.assertRaisesRegex(RuntimeError, "outside backward"):
+                model.head.set_partial_backward(False)
             with self.assertRaisesRegex(RuntimeError, "outside backward"):
                 model.head.set_partial_backward(True)
             return grad
@@ -4238,7 +4239,7 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
             frozen_check.head.set_manual_reshard(False)
             with self.assertRaisesRegex(
                 RuntimeError,
-                "started a new forward after a backward under set_partial_backward",
+                "started a new forward after automatic backward finalization failed",
             ):
                 frozen_check(tokens)
             frozen_check.reset_iter_state()
@@ -4407,11 +4408,63 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
                 "started a new forward after a backward under set_partial_backward",
             ):
                 frozen_model(tokens)
+        # Same guard must fire even when the next step starts with
+        # is_last_backward=False (deferred gradient accumulation).
+        frozen_model.set_is_last_backward(False)
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "started a new forward after a backward under set_partial_backward",
+        ):
+            frozen_model(tokens)
+        frozen_model.set_is_last_backward(True)
         frozen_model.reset_iter_state()
         frozen_model(tokens)
 
+        # Trainable grouped [norm, head] (RAF=False) aborting mid-chunk after
+        # chunk 0 ran under set_partial_backward(True): skipping reset_iter_state()
+        # must raise on the next root forward instead of silently mixing grads.
+        abort_model = _ChunkedLossModel(tie=False, frozen=False)
+        fully_shard(abort_model.body, mesh=mesh, reshard_after_forward=True)
+        fully_shard([abort_model.norm, abort_model.head], mesh=mesh)
+        fully_shard(abort_model, mesh=mesh)
+        a_hidden = abort_model(tokens)
+        abort_model.head.set_manual_reshard(True)
+        abort_model.head.set_defer_gradient_reduction(True)
+        abort_model.head.set_partial_backward(True)
+        try:
+            abort_model.head.unshard()
+            c0 = a_hidden[:4].detach().requires_grad_()
+            abort_model.head(c0).sum().backward()
+            # Simulate OOM/exception on chunk 1: exit finally without outer backward.
+        finally:
+            abort_model.head.set_partial_backward(False)
+            abort_model.head.set_defer_gradient_reduction(False)
+            abort_model.head.set_manual_reshard(False)
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "started a new forward after a backward under set_partial_backward",
+        ):
+            abort_model(tokens)
+        abort_model.reset_iter_state()
+
+        # Unscoped auxiliary backward on a grouped module with detached input
+        # while an outer forward is pending must not trigger early full
+        # finalization or wipe post_forward_order.
+        aux_model = _ChunkedLossModel(tie=False, frozen=False)
+        fully_shard(aux_model.body, mesh=mesh, reshard_after_forward=True)
+        fully_shard([aux_model.norm, aux_model.head], mesh=mesh)
+        fully_shard(aux_model, mesh=mesh)
+        aux_hidden = aux_model(tokens)
+        aux_comm = aux_model.head._get_fsdp_state()._comm_ctx
+        aux_pf_before = list(aux_comm.post_forward_order)
+        self.assertGreater(len(aux_pf_before), 0)
+        aux_model.head(aux_hidden.detach()).sum().backward()
+        self.assertEqual(aux_comm.post_forward_order, aux_pf_before)
+        aux_hidden.sum().backward()
+
         # Standalone grouped sequence head(norm(c)) with detached c (no new APIs)
-        # stays on one AG + one RS per chunk and leaves iter_forward_root None.
+        # stays on 2 AG (norm+head per chunk) + 1 RS per chunk and leaves
+        # iter_forward_root None.
         seq_model = _ChunkedLossModel(tie=False, frozen=False)
         with torch.no_grad():
             for p in seq_model.parameters():

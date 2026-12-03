@@ -371,15 +371,18 @@ class FSDPParamGroup:
         self._fsdp_params_deferring_grad_upcast = [
             p for p in self.fsdp_params if p.defers_grad_upcast
         ]
-        self._deferring_params_by_module = {}
-        for module in self.modules:
-            submodules = set(module.modules())
-            self._deferring_params_by_module[module] = [
-                p
-                for p in self._fsdp_params_deferring_grad_upcast
-                if p._module_info.module in submodules
-                or any(sm in submodules for sm in p._module_info.shared_modules)
-            ]
+        if not self._fsdp_params_deferring_grad_upcast:
+            self._deferring_params_by_module = {module: [] for module in self.modules}
+        else:
+            self._deferring_params_by_module = {}
+            for module in self.modules:
+                submodules = set(module.modules())
+                self._deferring_params_by_module[module] = [
+                    p
+                    for p in self._fsdp_params_deferring_grad_upcast
+                    if p._module_info.module in submodules
+                    or any(sm in submodules for sm in p._module_info.shared_modules)
+                ]
 
     def _init_reduce_scatter_param_order(self) -> None:
         # Cache the packing order after resolving dtypes, keeping all-gather's
