@@ -1804,11 +1804,6 @@ def _legacy_load(
             return result
 
     deserialized_objects = {}
-    # Storage slices hold a raw pointer into their root's allocation, so a root
-    # must not be resized (e.g. by an oversized tensor) after a view is taken.
-    # Use the C-level nbytes: BUILD can shadow attributes on storage instances.
-    view_roots: dict[int, tuple[torch.UntypedStorage, int]] = {}
-    storage_nbytes = torch._C.StorageBase.nbytes  # pyrefly: ignore [missing-attribute]
 
     def persistent_load(saved_id):
         if not isinstance(saved_id, tuple):
@@ -1864,12 +1859,14 @@ def _legacy_load(
                 offset_bytes = offset * torch._utils._element_size(dtype)
                 view_size_bytes = view_size * torch._utils._element_size(dtype)
                 if view_key not in deserialized_objects:
+                    # The slice holds a raw pointer into the root's allocation;
+                    # an oversized tensor's set_ must not grow (free) it.
                     root = typed_storage._untyped_storage
-                    view_roots.setdefault(id(root), (root, storage_nbytes(root)))
+                    root._disable_resize()
                     # TODO: Once we decide to break serialization FC, we can
                     # stop wrapping with TypedStorage
                     deserialized_objects[view_key] = torch.storage.TypedStorage(
-                        wrap_storage=typed_storage._untyped_storage[
+                        wrap_storage=root[
                             offset_bytes : offset_bytes + view_size_bytes
                         ],
                         dtype=dtype,
@@ -1911,12 +1908,6 @@ def _legacy_load(
     unpickler = UnpicklerWrapper(f, **pickle_load_args)
     unpickler.persistent_load = persistent_load
     result = unpickler.load()
-
-    for root, nbytes in view_roots.values():
-        if storage_nbytes(root) != nbytes:
-            raise RuntimeError(
-                "Invalid checkpoint: a tensor is larger than its storage, which is shared with a storage view"
-            )
 
     deserialized_storage_keys = pickle_module.load(f, **pickle_load_args)
 

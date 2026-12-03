@@ -14,6 +14,7 @@ import pickle
 import platform
 import re
 import shutil
+import struct
 import sys
 import tempfile
 import threading
@@ -5752,7 +5753,7 @@ class TestSubclassSerialization(TestCase):
             torch.load(modified_archive, weights_only=True)
 
     def test_weights_only_legacy_view_root_resize_rejected(self):
-        # A tensor larger than its root storage resizes the root, which would
+        # A tensor larger than its root storage would reallocate the root and
         # leave a previously created storage view dangling.
         class Storage:
             def __init__(self, pid):
@@ -5766,39 +5767,33 @@ class TestSubclassSerialization(TestCase):
                 args = (self.storage, 0, (self.size,), (1,), False, OrderedDict())
                 return (torch._utils._rebuild_tensor_v2, args)
 
-        class ShadowedNbytesStorage:
-            def __reduce__(self):
-                return (torch.UntypedStorage, (16,), {"nbytes": torch.Size})
-
-        class Build:
-            def __init__(self, target, state):
-                self.target, self.state = target, state
-
-        class Pickler(pickle._Pickler):
+        class Pickler(pickle.Pickler):
             def persistent_id(self, obj):
                 return obj.pid if isinstance(obj, Storage) else None
 
-            def save(self, obj, save_persistent_id=True):
-                if not isinstance(obj, Build):
-                    return super().save(obj, save_persistent_id)
-                self.save(obj.target)
-                self.save(obj.state)
-                self.write(pickle.BUILD)
-
-        root = Storage(("storage", torch.FloatStorage, "0", "cpu", 4, None))
-        view = Storage(("storage", torch.FloatStorage, "0", "cpu", 4, ("1", 0, 4)))
-        # Swapping the root's storage for one with a shadowed nbytes must not
-        # bypass the check.
-        shadow = Build(root, {"_untyped_storage": ShadowedNbytesStorage()})
-        for objs in ([], [shadow]):
+        def load(root_tensor_size):
+            root = Storage(("storage", torch.FloatStorage, "0", "cpu", 4, None))
+            view = Storage(("storage", torch.FloatStorage, "0", "cpu", 4, ("1", 1, 2)))
             buf = io.BytesIO()
             for obj in (torch.serialization.MAGIC_NUMBER, torch.serialization.PROTOCOL_VERSION, {}):
                 pickle.dump(obj, buf, protocol=2)
-            Pickler(buf, protocol=2).dump(objs + [Tensor(view, 4), Tensor(root, 1 << 20)])
-            pickle.dump(["0", "1"], buf, protocol=2)
+            Pickler(buf, protocol=2).dump([Tensor(view, 2), Tensor(root, root_tensor_size)])
+            pickle.dump(["0"], buf, protocol=2)
+            # Record sized to match the root after any growth, so unfixed code
+            # loads successfully and returns a dangling view.
+            n = max(4, root_tensor_size)
+            buf.write(struct.pack("<q4f", n, 1, 2, 3, 4) + bytes(4 * (n - 4)))
             buf.seek(0)
-            with self.subTest(shadow=bool(objs)), self.assertRaisesRegex(RuntimeError, "larger than its storage"):
-                torch.load(buf, weights_only=True)
+            return torch.load(buf, weights_only=True)
+
+        view_tensor, root_tensor = load(4)
+        self.assertFalse(root_tensor.untyped_storage().resizable())
+        self.assertEqual(view_tensor, torch.tensor([2.0, 3.0]))
+        root_tensor[1] = 5
+        self.assertEqual(view_tensor, torch.tensor([5.0, 3.0]))
+
+        with self.assertRaisesRegex(RuntimeError, "Trying to resize storage that is not resizable"):
+            load(64)
 
     def test_weights_only_invalid_persistent_id_type_in_error_message(self):
         # Test that the error message for invalid persistent_id shows the type, not the value
