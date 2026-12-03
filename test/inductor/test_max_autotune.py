@@ -745,6 +745,57 @@ class TestMaxAutotune(TestCase):
         expected = fn(*(t.float() for t in args))
         torch.testing.assert_close(actual.float(), expected, atol=0.5, rtol=2e-2)
 
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    def test_max_autotune_xpu_addmm_unbacked_descriptor_store(self):
+        from torch.xpu._utils import XPUArch
+
+        # When M contains an unbacked symbol (381 + u0 from nonzero + cat) and
+        # an epilogue shares the static bias, Scheduler template-fusion
+        # benchmarking renders the descriptor store before scheduler.codegen().
+        # Precomputing (381 + u0) as ps0 would emit ps0 at wrapper entry before
+        # u0 is bound (UnboundLocalError in Python, undeclared u0 in cpp_wrapper).
+        def fn(mask, a, pool, w, bias):
+            idx = torch.nonzero(mask).squeeze(-1)
+            x = torch.cat([a, pool[idx]], dim=0)
+            return torch.addmm(bias, x, w) + bias
+
+        mask = torch.rand(1024, device=GPU_TYPE) > 0.5
+        a = torch.randn((381, 512), dtype=torch.bfloat16, device=GPU_TYPE)
+        pool = torch.randn((1024, 512), dtype=torch.bfloat16, device=GPU_TYPE)
+        w = torch.randn((512, 512), dtype=torch.bfloat16, device=GPU_TYPE)
+        bias = torch.randn((512,), dtype=torch.bfloat16, device=GPU_TYPE)
+
+        torch._dynamo.reset()
+        with (
+            fresh_cache(),
+            mock.patch(
+                "torch.xpu._utils.get_xpu_arch",
+                return_value=XPUArch.Xe2,
+            ),
+            config.patch(
+                {
+                    "max_autotune_gemm": True,
+                    "max_autotune_gemm_backends": "TRITON",
+                    "triton.native_matmul": False,
+                    "test_configs.autotune_choice_name_regex": "mm_xpu_persistent",
+                    "test_configs.max_mm_configs": 2,
+                }
+            ),
+        ):
+            actual, code = run_and_get_code(
+                torch.compile(fn, fullgraph=True), mask, a, pool, w, bias
+            )
+
+        FileCheck().check("triton_tem_fused_").check("make_tensor_descriptor").check(
+            ".store(["
+        ).run(code[0])
+        FileCheck().check_not("ps0 =").run(code[0])
+        FileCheck().check_not("int64_t ps0").run(code[0])
+        torch.testing.assert_close(
+            actual, fn(mask, a, pool, w, bias), atol=2e-2, rtol=2e-2
+        )
+
     def test_use_triton_tma_template_rejects_descriptor_shapes_exceeding_int32(self):
         from torch._inductor.utils import use_triton_tma_template
 

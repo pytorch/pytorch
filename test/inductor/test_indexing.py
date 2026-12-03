@@ -1116,6 +1116,17 @@ class TestPrecomputedSizeHinting(InductorTestCase):
         hint = sizevars.optimization_hint(expr)
         self.assertEqual(hint, 53)
 
+    def test_lookup_precomputed_size_keeps_unbacked_explicit(self):
+        """Expressions with unbacked symbols must not become psN symbols."""
+        sizevars = SizeVarAllocator()
+        u0 = sizevars.shape_env.create_unbacked_symint().node.expr
+        expr = u0 + 381
+
+        result = sizevars.lookup_precomputed_size(expr)
+        self.assertEqual(result, expr)
+        self.assertNotIn(expr, sizevars.precomputed_replacements)
+        self.assertEqual(len(sizevars.inv_precomputed_replacements), 0)
+
 
 class TestHintDisproves(InductorTestCase):
     """Tests for hint-disproves fast-path in statically_known_true."""
