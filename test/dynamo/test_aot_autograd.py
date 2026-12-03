@@ -50,6 +50,7 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_utils import (
     compare_equal_outs_and_grads,
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
 )
@@ -94,6 +95,8 @@ class _AOTGuardCapture:
 
 @instantiate_parametrized_tests
 class AotAutogradFallbackTests(torch._inductor.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_LSTM(self):
         # https://github.com/pytorch/torchdynamo/issues/1147
         class Repro(torch.nn.Module):
@@ -2313,6 +2316,7 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
 class StorageOverlapAnalysisTests(torch._inductor.test_case.TestCase):
     # Kept out of AotAutogradFallbackTests, which test_dynamic_shapes.py clones:
     # these already compile with dynamic=True or build their own ShapeEnv.
+    hw_classification = HardwareClassification.GENERIC
 
     def test_input_mutation_storage_overlap_analysis_uses_hints(self):
         # Overlap analysis on symbolic views of one storage must run on their
@@ -2437,6 +2441,8 @@ class StorageOverlapAnalysisTests(torch._inductor.test_case.TestCase):
 
 
 class AotAutogradFallbackTestsDevice(torch._inductor.test_case.TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     setUp = preserves_device_selection(torch._inductor.test_case.TestCase.setUp)
     setUpClass = classmethod(
         preserves_device_selection(

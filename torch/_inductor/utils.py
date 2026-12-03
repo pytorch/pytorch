@@ -2282,6 +2282,9 @@ def is_big_gpu(index_or_device: int | torch.device = 0) -> bool:
     else:
         device = torch.device(get_gpu_type(), index_or_device)
 
+    if device.type == torch._C._get_privateuse1_backend_name():
+        return True
+
     # Resolve the threshold outside of the cache so that changing
     # config.max_autotune_gemm_min_sms after the first call takes effect.
     return _is_big_gpu(device, config.max_autotune_gemm_min_sms)
@@ -4154,12 +4157,9 @@ def get_backend_num_stages() -> int:
 
 
 @functools.cache
-def _get_device_tflops(dtype: torch.dtype, device: torch.device) -> float:
-    is_tf32 = False
-    if device.type == "cuda":
-        is_tf32 = torch.backends.cuda.matmul.fp32_precision == "tf32"
-    elif device.type == "xpu":
-        is_tf32 = bool(torch.backends.mkldnn.allow_tf32)
+def _get_device_tflops(
+    dtype: torch.dtype, device: torch.device, is_tf32: bool
+) -> float:
     device_info_key = _get_device_info_key(device)
     ds_tops = (
         datasheet_tops(dtype, is_tf32=is_tf32, device_name=device_info_key)
@@ -4207,7 +4207,7 @@ def _get_device_tflops(dtype: torch.dtype, device: torch.device) -> float:
         if dtype in (torch.float16, torch.bfloat16) and SM80OrLater:
             return get_max_tensorcore_tflops(dtype, sm_clock, device_idx)
 
-        if torch.backends.cuda.matmul.fp32_precision == "tf32":
+        if is_tf32:
             return get_max_tensorcore_tflops(torch.float32, sm_clock, device_idx)
         else:
             return get_max_simd_tflops(torch.float32, sm_clock, device_idx)
@@ -4215,7 +4215,7 @@ def _get_device_tflops(dtype: torch.dtype, device: torch.device) -> float:
         if dtype in (torch.float16, torch.bfloat16) and SM80OrLater:
             return get_max_tensorcore_tflops(dtype)
 
-        if torch.backends.cuda.matmul.fp32_precision == "tf32":
+        if is_tf32:
             return get_max_tensorcore_tflops(torch.float32)
         else:
             return get_max_simd_tflops(torch.float32)
@@ -4246,7 +4246,13 @@ def get_device_tflops(
             exc_info=True,
         )
         return 0.0
-    return _get_device_tflops(dtype, resolved_device)
+    # TF32 can be toggled at runtime, so it must be part of the cache key.
+    is_tf32 = False
+    if resolved_device.type == "cuda":
+        is_tf32 = torch.backends.cuda.matmul.fp32_precision == "tf32"
+    elif resolved_device.type == "xpu":
+        is_tf32 = bool(torch.backends.mkldnn.allow_tf32)
+    return _get_device_tflops(dtype, resolved_device, is_tf32)
 
 
 def _current_accelerator_device() -> torch.device | None:
@@ -4735,22 +4741,6 @@ def get_cloned_parameter_buffer_name(name: str) -> str:
 
 def is_gpu(device: str | None) -> bool:
     return device in GPU_TYPES
-
-
-def triton_fp_fusion_enabled() -> bool:
-    """Whether Triton may contract multiply-adds in Inductor's kernels into FMAs.
-
-    Which multiply-adds Triton contracts can depend on the block size and
-    num_warps, so deterministic mode turns it off: otherwise the result depends
-    on the config autotuning picks.
-    """
-    from torch._inductor import config
-
-    return (
-        config.triton.enable_fp_fusion
-        and not config.emulate_precision_casts
-        and not (config.deterministic or config.batch_invariant)
-    )
 
 
 def is_rocm() -> bool:

@@ -15,7 +15,6 @@ from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
     check_sharded_parity,
     DoubleLinear,
-    FSDPTest,
     FSDPTestContinuous,
     FSDPTestMultiThread,
     get_devtype,
@@ -242,39 +241,6 @@ class TestFullyShardAutograd(FSDPTestContinuous):
                 _optim.step()
                 _optim.zero_grad(set_to_none=(iter_idx % 2))
 
-
-class TestFullyShardPostAccGradHookMultiThread(FSDPTestMultiThread):
-    @property
-    def world_size(self) -> int:
-        return 2
-
-    def test_post_acc_grad_hook_runs(self):
-        param_name_to_hook_count = collections.defaultdict(int)
-
-        def hook(param_name: str, param: torch.Tensor) -> None:
-            nonlocal param_name_to_hook_count
-            param_name_to_hook_count[param_name] += 1
-
-        model = MLP(8)
-        for module in (model.in_proj, model.out_proj, model):
-            fully_shard(module)
-        for param_name, param in model.named_parameters():
-            param_hook = functools.partial(hook, param_name)
-            param.register_post_accumulate_grad_hook(param_hook)
-
-        inp = torch.randn((2, 8), device=device_type)
-        model(inp).sum().backward()
-        param_names = {param_name for param_name, _ in model.named_parameters()}
-        self.assertEqual(param_names, set(param_name_to_hook_count.keys()))
-        for count in param_name_to_hook_count.values():
-            self.assertEqual(count, 1)
-
-
-class TestFullyShardPostAccGradHookMultiProcess(FSDPTest):
-    @property
-    def world_size(self) -> int:
-        return min(torch.get_device_module(device_type).device_count(), 2)
-
     @skip_if_lt_x_gpu(2)
     def test_post_acc_grad_hook_optim_parity(self):
         """
@@ -341,6 +307,33 @@ class TestFullyShardPostAccGradHookMultiProcess(FSDPTest):
             self.assertTrue(torch.equal(ref_loss, loss))
             for ref_param, param in zip(ref_model.parameters(), model.parameters()):
                 self.assertTrue(torch.equal(ref_param, param))
+
+
+class TestFullyShardPostAccGradHookMultiThread(FSDPTestMultiThread):
+    @property
+    def world_size(self) -> int:
+        return 2
+
+    def test_post_acc_grad_hook_runs(self):
+        param_name_to_hook_count = collections.defaultdict(int)
+
+        def hook(param_name: str, param: torch.Tensor) -> None:
+            nonlocal param_name_to_hook_count
+            param_name_to_hook_count[param_name] += 1
+
+        model = MLP(8)
+        for module in (model.in_proj, model.out_proj, model):
+            fully_shard(module)
+        for param_name, param in model.named_parameters():
+            param_hook = functools.partial(hook, param_name)
+            param.register_post_accumulate_grad_hook(param_hook)
+
+        inp = torch.randn((2, 8), device=device_type)
+        model(inp).sum().backward()
+        param_names = {param_name for param_name, _ in model.named_parameters()}
+        self.assertEqual(param_names, set(param_name_to_hook_count.keys()))
+        for count in param_name_to_hook_count.values():
+            self.assertEqual(count, 1)
 
 
 if __name__ == "__main__":
