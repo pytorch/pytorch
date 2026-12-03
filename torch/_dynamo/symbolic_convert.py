@@ -3527,6 +3527,9 @@ class InstructionTranslatorBase(
                 self.push(result)
                 return
         except Unsupported:
+            # A constant partial is a fresh object, so its dict read loses the effect.
+            if isinstance(obj, FunctoolsPartialVariable) and attr == "__dict__":
+                raise
             if not obj.is_python_constant():
                 raise
             if isinstance(
@@ -4177,7 +4180,7 @@ class InstructionTranslatorBase(
         ):
             return False
         return (
-            all(b.can_restore() for b in self.block_stack)
+            (not self.block_stack or all(b.can_restore() for b in self.block_stack))
             and not self.one_graph
             # Only the leaf tracer's error_on_graph_break should be used
             and (self.is_child_tracer_active or not self.error_on_graph_break)
