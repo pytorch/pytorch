@@ -181,31 +181,35 @@ class TestFSDPCommContext(TestCase):
         comm_ctx.all_gather_stream.wait_event.assert_not_called()
         self.assertIsNone(comm_ctx.all_gather_state)
 
+    @staticmethod
+    def _make_param_group(
+        comm_ctx: FSDPCommContext,
+        modules: tuple[object, ...],
+        index: int,
+        num_groups: int,
+    ) -> FSDPParamGroup:
+        group = FSDPParamGroup.__new__(FSDPParamGroup)
+        group.comm_ctx = comm_ctx
+        group.modules = modules
+        group._param_group_index = index
+        group._num_param_groups = num_groups
+        group._post_forward_indices = []
+        group._training_state = TrainingState.PRE_BACKWARD
+        return group
+
     def test_backward_prefetch_slices_predecessor_groups(self):
         comm_ctx = FSDPCommContext()
-
-        def make_group(
-            modules: tuple[object, ...], index: int, num_groups: int
-        ) -> FSDPParamGroup:
-            group = FSDPParamGroup.__new__(FSDPParamGroup)
-            group.comm_ctx = comm_ctx
-            group.modules = modules
-            group._param_group_index = index
-            group._num_param_groups = num_groups
-            group._post_forward_indices = []
-            group._training_state = TrainingState.PRE_BACKWARD
-            return group
-
-        s0 = make_group((object(),), 0, 1)
-        s1 = make_group((object(),), 0, 1)
+        s0 = self._make_param_group(comm_ctx, (object(),), 0, 1)
+        s1 = self._make_param_group(comm_ctx, (object(),), 0, 1)
         mod_a, mod_b, mod_c = (object(),), (object(),), (object(),)
         a0, a1, a2 = (
-            make_group(mod_a, 0, 3),
-            make_group(mod_a, 1, 3),
-            make_group(mod_a, 2, 3),
+            self._make_param_group(comm_ctx, mod_a, 0, 3),
+            self._make_param_group(comm_ctx, mod_a, 1, 3),
+            self._make_param_group(comm_ctx, mod_a, 2, 3),
         )
-        b0, b1 = make_group(mod_b, 0, 2), make_group(mod_b, 1, 2)
-        c0 = make_group(mod_c, 0, 1)
+        b0 = self._make_param_group(comm_ctx, mod_b, 0, 2)
+        b1 = self._make_param_group(comm_ctx, mod_b, 1, 2)
+        c0 = self._make_param_group(comm_ctx, mod_c, 0, 1)
 
         # Forward 0: S0 -> S1 -> S1 -> A (3 groups) -> B (2 groups) -> B -> C
         comm_ctx.mark_forward_start()
@@ -309,22 +313,10 @@ class TestFSDPCommContext(TestCase):
         # A multi-group module at index 0 has curr_index > 0 on its last group
         # while module_start == 0; it must not wrap around to order[-1].
         comm_ctx = FSDPCommContext()
-
-        def make_group(
-            modules: tuple[object, ...], index: int, num_groups: int
-        ) -> FSDPParamGroup:
-            group = FSDPParamGroup.__new__(FSDPParamGroup)
-            group.comm_ctx = comm_ctx
-            group.modules = modules
-            group._param_group_index = index
-            group._num_param_groups = num_groups
-            group._post_forward_indices = []
-            group._training_state = TrainingState.PRE_BACKWARD
-            return group
-
         mod_a = (object(),)
-        a0, a1 = make_group(mod_a, 0, 2), make_group(mod_a, 1, 2)
-        b0 = make_group((object(),), 0, 1)
+        a0 = self._make_param_group(comm_ctx, mod_a, 0, 2)
+        a1 = self._make_param_group(comm_ctx, mod_a, 1, 2)
+        b0 = self._make_param_group(comm_ctx, (object(),), 0, 1)
         for group in (a0, a1, b0):
             group._record_post_forward()
 
@@ -336,6 +328,27 @@ class TestFSDPCommContext(TestCase):
         ):
             a0._backward_prefetch()
             a1._backward_prefetch()
+        self.assertEqual(prefetched, [])
+
+    def test_backward_prefetch_raises_on_negative_prev_start(self):
+        comm_ctx = FSDPCommContext()
+        b1 = self._make_param_group(comm_ctx, (object(),), 1, 2)
+        c0 = self._make_param_group(comm_ctx, (object(),), 0, 1)
+        for group in (b1, c0):
+            group._record_post_forward()
+
+        prefetched: list[FSDPParamGroup] = []
+        with (
+            patch.object(
+                FSDPParamGroup,
+                "_prefetch_unshard",
+                staticmethod(lambda target, _: prefetched.append(target)),
+            ),
+            self.assertRaisesRegex(
+                AssertionError, "Expected non-negative prev_start, got -1"
+            ),
+        ):
+            c0._backward_prefetch()
         self.assertEqual(prefetched, [])
 
 
