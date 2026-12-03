@@ -1,7 +1,6 @@
 # Owner(s): ["oncall: distributed"]
 import copy
 import io
-import unittest
 
 import torch
 import torch.distributed as dist
@@ -22,14 +21,16 @@ from torch.distributed._state_dict_utils import (
 )
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import distribute_tensor, DTensor, Shard
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    skipXPUIf,
+)
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
-    TEST_XPU,
     TestCase,
 )
 from torch.testing._internal.distributed._tensor.common_dtensor import (
@@ -142,9 +143,9 @@ class TestStateDictUtils(DTensorContinuousTestBase):
         }
         self.assertEqual(state_dict, _gather_state_dict(dist_state_dict))
 
+    @skipXPUIf(True, "XPU does not support pin_memory from cudart")
     @with_comms
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(TEST_XPU, "XPU does not support pin_memory from cudart")
     def test_create_cpu_state_dict(self, device):
         device_type = torch.device(device).type
         device = torch.device(device_type)
