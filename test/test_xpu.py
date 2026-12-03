@@ -4145,19 +4145,6 @@ class TestXpuAutocast(TestAutocast):
             self.assertTrue(output.dtype is torch.float16)
             output.sum().backward()
 
-    def test_autocast_boxed_cpu_cat_stack(self):
-        unit = torch.jit.CompilationUnit(
-            "def boxed_cat_stack(a: Tensor, b: Tensor) -> Tensor:\n"
-            "    c = torch.cat([a, b], 0)\n"
-            "    return torch.stack([c, c], 0)\n"
-        )
-        a = torch.randn(1, device="cpu")
-        b = torch.randn(1, device="cpu")
-        with torch.autocast("xpu", enabled=True):
-            result = unit.boxed_cat_stack(a, b)
-        c = torch.cat([a, b], 0)
-        self.assertEqual(result, torch.stack([c, c], 0))
-
     def test_xpu_autocast_dtype(self):
         dtype = torch.get_autocast_dtype("xpu")
         self.assertEqual(dtype, torch.float16)

@@ -289,6 +289,20 @@ class TestAutocastDevice(TestCase):
             loss = res.mean()
             loss.backward()
 
+    @onlyAccelerator
+    def test_autocast_boxed_cpu_cat_stack(self, device):
+        unit = torch.jit.CompilationUnit(
+            "def boxed_cat_stack(a: Tensor, b: Tensor) -> Tensor:\n"
+            "    c = torch.cat([a, b], 0)\n"
+            "    return torch.stack([c, c], 0)\n"
+        )
+        a = torch.randn(1, device="cpu")
+        b = torch.randn(1, device="cpu")
+        with torch.autocast(device_type=device, enabled=True):
+            result = unit.boxed_cat_stack(a, b)
+        c = torch.cat([a, b], 0)
+        self.assertEqual(result, torch.stack([c, c], 0))
+
     @onlyMPS
     def test_mps_autocast_error_message(self, device):
         with self.assertWarnsRegex(
