@@ -27,6 +27,7 @@ import threading
 import warnings
 from bisect import bisect_right
 from collections.abc import Mapping, Set as AbstractSet
+from concurrent.futures import TimeoutError as FuturesTimeoutError, wait as futures_wait
 from copy import copy
 from ctypes import c_void_p, CDLL, cdll
 from datetime import timedelta
@@ -5954,11 +5955,10 @@ class LambdaFuture(CodeCacheFuture):
 
     def result(self, timeout: float | None = None) -> Callable[..., Any]:
         if timeout is not None and self.future is not None:
-            # Wait on the underlying cross-process future with the caller's
-            # timeout; raises concurrent.futures.TimeoutError if it does not
-            # resolve in time. result_fn will then consume the completed
-            # future without blocking further.
-            self.future.result(timeout=timeout)
+            # Wait on the underlying cross-process future; result_fn owns any failure from it.
+            _, not_done = futures_wait((self.future,), timeout=timeout)
+            if not_done:
+                raise FuturesTimeoutError
         return self.result_fn()
 
 
@@ -5975,16 +5975,21 @@ class StaticAutotunerFuture(CodeCacheFuture):
         # We don't store the source code on the CachingAutotuner itself
         # since it can be very large.
         self.reload_kernel_from_src: Callable[[], Any] | None = None
+        # A multi-kernel and wait() can resolve the same future; precompile it once.
+        self._resolved = False
 
     def result(self, timeout: float | None = None) -> CachingAutotuner:
         # timeout is accepted for interface parity with other CodeCacheFuture
         # subclasses; this work is synchronous in-process and has no pending
         # future to wait on.
+        if self._resolved:
+            return self.static_autotuner
         if self.reload_kernel_from_src is None:
             raise AssertionError(
                 "reload_kernel_from_src must be set before calling result()"
             )
         with dynamo_timed("StaticAutotunerFuture.warm_precompile"):
+            self.static_autotuner.restore_after_unpickle(old_values=None)
             self.static_autotuner.recheck_autotune_cache(
                 reload_kernel_from_src=self.reload_kernel_from_src
             )
@@ -5993,4 +5998,5 @@ class StaticAutotunerFuture(CodeCacheFuture):
                 reload_kernel=self.reload_kernel_from_src,
                 static_triton_bundle_key=None,  # no need to save again
             )
+            self._resolved = True
             return self.static_autotuner
