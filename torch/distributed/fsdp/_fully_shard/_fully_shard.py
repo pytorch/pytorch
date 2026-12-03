@@ -174,11 +174,15 @@ def fully_shard(
       each standalone per-chunk call) casts its inputs to ``param_dtype``
       and its output to ``output_dtype``.
     - Standalone calls to a subset of grouped modules outside a root forward
-      with gradients disabled (e.g. ``torch.no_grad()`` eval or RL logit
-      computation) complete immediately, resetting the group to ``IDLE`` and
-      releasing deferred all-gather state; with-grad standalone calls keep the
-      deferred partial-group path so per-chunk backwards do not prematurely
-      trigger the root post-backward callback.
+      with gradients disabled (e.g. ``torch.no_grad()`` or
+      ``torch.inference_mode()`` eval / RL logit computation) complete
+      immediately, resetting the group to ``IDLE`` and releasing deferred
+      all-gather state. With ``reshard_after_forward=True``, each such call
+      all-gathers and reshards; use ``reshard_after_forward=False`` followed by
+      an explicit :meth:`FSDPModule.reshard` to reuse unsharded weights across
+      repeated calls. With-grad standalone calls keep the deferred
+      partial-group path so per-chunk backwards do not prematurely trigger the
+      root post-backward callback.
 
     .. note::
        If ``forward()`` or ``backward()`` raises, FSDP's per-iteration
