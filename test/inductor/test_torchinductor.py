@@ -2608,6 +2608,39 @@ class CommonTemplate:
             ),
         )
 
+    def test__unsafe_masked_index_float_fill_broadcast_index(self):
+        def fn(a, mask, idx2, idx3, fill):
+            return aten._unsafe_masked_index(a, mask, [None, None, idx2, idx3], fill)
+
+        # One-element index tensors take the broadcast load path, where the
+        # fill reaches the index load through tl.where.
+        for fill in (0.5, -1.0, float("-inf"), float("nan")):
+            self.common(
+                functools.partial(fn, fill=fill),
+                (
+                    torch.randn(13, 5, 1, 2, device=self.device),
+                    torch.rand(13, 5, 1, 1, device=self.device) > 0.5,
+                    torch.zeros(1, 1, dtype=torch.int64, device=self.device),
+                    torch.ones(1, 1, dtype=torch.int64, device=self.device),
+                ),
+            )
+
+    def test_constant_pad_float_fill_broadcast_index(self):
+        def fn(a, idx2, idx3):
+            gathered = aten._unsafe_index.Tensor(a, [None, None, idx2, idx3])
+            return torch.nn.functional.pad(
+                gathered, (0, 0, 0, 0, 0, 0, 1, 0), value=0.5
+            )
+
+        self.common(
+            fn,
+            (
+                torch.randn(13, 5, 1, 2, device=self.device),
+                torch.zeros(1, 1, dtype=torch.int64, device=self.device),
+                torch.ones(1, 1, dtype=torch.int64, device=self.device),
+            ),
+        )
+
     def test__unsafe_masked_index_put_accumulate(self):
         def fn(a, mask, idx, values):
             return aten._unsafe_masked_index_put_accumulate(a, mask, idx, values)
