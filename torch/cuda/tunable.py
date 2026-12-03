@@ -290,6 +290,61 @@ def wildcard_fallback_is_enabled() -> bool:
     return torch._C._cuda_tunableop_wildcard_fallback_is_enabled()  # type: ignore[attr-defined]
 
 
+# The four helpers below drive the compile-time two-phase flow and are private:
+# the setters are called only by Inductor orchestration, and these Python
+# queries only by tests. The value they carry is read back on the C++ side
+# through TuningContext::IsNearestMatchEnabled/IsRecordBorrowedEnabled, not
+# through these. They are deliberately absent from __all__ and from
+# docs/source/cuda.tunable.md -- promoting them would commit us to a supported
+# contract for what is an internal compile-time mechanism.
+def _nearest_match_enable(val: bool = True) -> None:
+    r"""Allow a compile-time reuse pass to borrow a tuned solution.
+
+    Advisory policy, not an enforcement point. Setting it records an intent in
+    the tuning context for a reuse pass to read back; it changes nothing on its
+    own. TunableOp dispatch never consults it, so execution continues to
+    resolve shapes by exact match however this is set.
+
+    Borrowing means reusing the solution tuned for a shape identical except in
+    one free dimension (M, N or batch count), rounded up. A borrow is a guess
+    and is expected to be benchmarked before it is trusted.
+
+    Setting PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED=0 forces this off for the
+    process and cannot be overridden here.
+    """
+    torch._C._cuda_tunableop_nearest_match_enable(val)  # type: ignore[attr-defined]
+
+
+def _nearest_match_is_enabled() -> bool:
+    r"""Returns the reuse pass's advisory borrow setting, with the env kill
+    switch applied. Not a statement about what LookupNearest will do: it
+    borrows whenever it is called, regardless of this value.
+    """
+    return torch._C._cuda_tunableop_nearest_match_is_enabled()  # type: ignore[attr-defined]
+
+
+def _record_borrowed_enable(val: bool = True) -> None:
+    r"""Signal a compile-time reuse pass that it may persist borrowed verdicts.
+
+    Advisory policy, like _nearest_match_enable: it records an intent for a
+    reuse pass to read back. Results are normally written only during a tuning
+    pass; this signals that a pass may also persist a verdict it reached
+    without tuning. Setting it does not change what any other caller writes.
+
+    Setting PYTORCH_TUNABLEOP_RECORD_BORROWED_ENABLED=0 forces this off for the
+    process and cannot be overridden here.
+    """
+    torch._C._cuda_tunableop_record_borrowed_enable(val)  # type: ignore[attr-defined]
+
+
+def _record_borrowed_is_enabled() -> bool:
+    r"""Returns the reuse pass's advisory recording setting, with the env kill
+    switch applied. Not a statement about what RecordBorrowed will do: it
+    records whenever it is called, regardless of this value.
+    """
+    return torch._C._cuda_tunableop_record_borrowed_is_enabled()  # type: ignore[attr-defined]
+
+
 def set_max_tuning_duration(duration: int) -> None:
     r"""Set max time in milliseconds to spend tuning a given solution.
 
@@ -1038,8 +1093,42 @@ def _process_single_offline_gemm(untuned_gemm_line: str, gpu_id: int) -> None:
         X, matA = _create_matrices(
             m, n, k, lda, ldb, ldc, transA, transB, dtype, deviceid, subMatrix=subMatrix
         )
-        matA = matA.t()
-        torch.nn.functional.linear(X, matA, bias)
+        # A key carries a labelled "_act_<name>" token when _addmm_activation set
+        # an epilogue, and a trailing "_bias_None" when the call reached the Lt
+        # path without a 1-D bias; on CUDA either can appear without the other.
+        # Replay has to reproduce both or it tunes a different key and leaves
+        # the recorded one unfilled. The "act" label is what says an epilogue is
+        # there at all.
+        tokens = untuned_gemm_temp
+        no_bias = tokens[-2:] == ["bias", "None"]
+        if no_bias:
+            tokens = tokens[:-2]
+        epilogue = tokens[-1] if len(tokens) > 1 and tokens[-2] == "act" else None
+        if epilogue not in (None, "RELU", "GELU"):
+            warnings.warn(
+                f"error: unknown epilogue {epilogue}. "
+                + f"Skipped tuning for: {untuned_gemm[1]}",
+                stacklevel=2,
+            )
+            return
+
+        if no_bias:
+            # Every self that reaches this path without being 1-D leaves the
+            # bias null, and for one epilogue they share a key. On CUDA a
+            # contiguous (1, n) is the shape to replay with because it gets
+            # there with or without an epilogue, while any other 2-D self
+            # needs one. ROCm never records such a key.
+            addmm_self = torch.rand(1, n, dtype=dtype, device=deviceid)
+        else:
+            addmm_self = bias
+
+        if epilogue is not None:
+            torch._addmm_activation(addmm_self, X, matA, use_gelu=(epilogue == "GELU"))
+        elif no_bias:
+            torch.addmm(addmm_self, X, matA)
+        else:
+            matA = matA.t()
+            torch.nn.functional.linear(X, matA, bias)
     else:
         warnings.warn(f"error: unknown op {op_sig}", stacklevel=2)
 
