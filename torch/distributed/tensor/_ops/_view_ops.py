@@ -558,6 +558,14 @@ def dim_tile(ndim: int, dims: tuple[int, ...]) -> DimMap:
 
 
 def dim_transpose(ndim: int, dim1: int, dim2: int) -> DimMap:
+    if ndim == 0:
+        # ATen wraps the dims of a 0-d tensor as if it had one dim, so 0 and -1
+        # are valid and the transpose is the identity.
+        if dim1 not in (0, -1) or dim2 not in (0, -1):
+            raise AssertionError(
+                f"Expected dims in [-1, 0] for a 0-d tensor, got {dim1}, {dim2}"
+            )
+        return ()
     dim1 = normalize_dim(dim1, ndim)
     dim2 = normalize_dim(dim2, ndim)
     if not dim1 < ndim:
@@ -1495,6 +1503,9 @@ register_op_strategy_map(
 )
 register_op_strategy_map(
     aten.transpose.int, torch.transpose, schema_info=RuntimeSchemaInfo(1)
+)
+register_op_strategy_map(
+    aten.transpose_copy.int, torch.transpose, schema_info=RuntimeSchemaInfo(1)
 )
 
 
