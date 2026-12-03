@@ -18,6 +18,9 @@ class OPENREG_EXPORT OpenRegActivityProfilerSession
  public:
   explicit OpenRegActivityProfilerSession(int32_t deviceIndex = 0)
       : deviceIndex_(deviceIndex) {}
+  OpenRegActivityProfilerSession(const OpenRegActivityProfilerSession&) = delete;
+  OpenRegActivityProfilerSession& operator=(
+      const OpenRegActivityProfilerSession&) = delete;
   ~OpenRegActivityProfilerSession() override = default;
 
   void start() override;
