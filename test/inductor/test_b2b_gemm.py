@@ -578,9 +578,11 @@ class B2BGEMMTest(TestCase):
             )
         ]
         calls = []
+        dot_kwargs = {}
 
         def fake_append(choices, *args, **kwargs):
             choices.append("triton")
+            dot_kwargs.update(kwargs)
 
         def fake_autotune(name, choices, *args, **kwargs):
             calls.append((list(choices), dict(kwargs)))
@@ -607,31 +609,69 @@ class B2BGEMMTest(TestCase):
             ),
         ):
             b2b_gemm.tuned_b2b_gemm(left_assoc, None, *tensors)
-        return calls
+        return calls, dot_kwargs
 
     @parametrize("left_assoc", (False, True))
     @parametrize(
-        "device_type,inner_dtype,outer_dtype,shape,expected",
+        "device_type,inner_dtype,outer_dtype,shape,expected,dot_dtypes",
         (
-            ("xpu", torch.float16, torch.float16, (128, 16, 128, 16), "fused"),
-            ("xpu", torch.bfloat16, torch.bfloat16, (128, 16, 512, 16), "fused"),
-            ("xpu", torch.float32, torch.float32, (128, 16, 128, 16), "both"),
-            ("cuda", torch.float16, torch.float16, (128, 16, 128, 16), "both"),
+            (
+                "xpu",
+                torch.float16,
+                torch.float16,
+                (128, 16, 128, 16),
+                "fused",
+                ("tl.float16", "tl.float16"),
+            ),
+            (
+                "xpu",
+                torch.bfloat16,
+                torch.bfloat16,
+                (128, 16, 512, 16),
+                "fused",
+                ("tl.bfloat16", "tl.float32"),
+            ),
+            (
+                "xpu",
+                torch.float32,
+                torch.float32,
+                (128, 16, 128, 16),
+                "both",
+                ("tl.float32", "tl.float32"),
+            ),
+            (
+                "cuda",
+                torch.float16,
+                torch.float16,
+                (128, 16, 128, 16),
+                "both",
+                ("tl.float32", "tl.float32"),
+            ),
         ),
     )
     @torch._inductor.config.patch(
         xpu_b2b_gemm_fused_max_n_o=8192, pipeline_max_autotune_gemm=False
     )
     def test_b2b_gemm_xpu_selection(
-        self, left_assoc, device_type, inner_dtype, outer_dtype, shape, expected
+        self,
+        left_assoc,
+        device_type,
+        inner_dtype,
+        outer_dtype,
+        shape,
+        expected,
+        dot_dtypes,
     ):
-        calls = self.check_xpu_selection(
+        calls, kwargs = self.check_xpu_selection(
             left_assoc,
             device_type,
             inner_dtype,
             outer_dtype,
             shape,
             SizeVarAllocator(),
+        )
+        self.assertEqual(
+            (kwargs["INNER_DOT_DTYPE"], kwargs["OUTER_DOT_DTYPE"]), dot_dtypes
         )
         choices, kwargs = calls[0]
         if expected == "fused":
@@ -646,13 +686,12 @@ class B2BGEMMTest(TestCase):
             self.assertNotIn("return_multi_template", kwargs)
 
     def test_b2b_gemm_good_on_rejects_large_reduction(self):
-        if GPU_TYPE != "xpu":
-            self.skipTest("XPU-only selection policy")
+        # Fake XPU tensors exercise the real selection policy without hardware.
         with FakeTensorMode():
             vals = [
-                torch.empty((128, 16), device=GPU_TYPE, dtype=torch.float16),
-                torch.empty((16, 4096), device=GPU_TYPE, dtype=torch.float16),
-                torch.empty((4096, 16), device=GPU_TYPE, dtype=torch.float16),
+                torch.empty((128, 16), device="xpu", dtype=torch.float16),
+                torch.empty((16, 4096), device="xpu", dtype=torch.float16),
+                torch.empty((4096, 16), device="xpu", dtype=torch.float16),
             ]
         nodes = []
         for val in vals:

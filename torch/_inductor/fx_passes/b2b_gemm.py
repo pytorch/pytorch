@@ -12,10 +12,13 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._pytree import tree_map
 
 from ..._dynamo.utils import counters
-from .. import config as inductor_config
 from ..autotune_process import use_pipelined_autotuning
 from ..codegen.common import BackendFeature, has_backend_feature
-from ..heuristics.template.triton import mm_allow_tf32
+from ..heuristics.template.triton import (
+    b2b_gemm_fused_max_n_o,
+    mm_allow_tf32,
+    mm_dot_operand_dtype,
+)
 from ..ir import (
     ComputedBuffer,
     FixedLayout,
@@ -40,7 +43,7 @@ from ..select_algorithm import (
     TritonTemplate,
     TritonTemplateCaller,
 )
-from ..utils import ceildiv, is_bf16x9_matmul, is_gpu
+from ..utils import ceildiv, is_bf16x9_matmul, is_gpu, triton_type
 
 
 log = logging.getLogger(__name__)
@@ -104,21 +107,16 @@ b2b_gemm_left_template = TritonTemplate(
     for _ in range(num_o_block):
         c_mask = (offs_o[:, None] < O) & (offs_p[None, :] < P)
         c_ptrs = C + (offs_o[:, None] * stride_co + offs_p[None, :] * stride_cp)
-        c = tl.load(c_ptrs, mask=c_mask, other=0.0)  # BLOCK_SIZE_O * BLOCK_SIZE_P
-        if not XPU_NATIVE_DOT:
-            c = c.to(tl.float32)
+        c = tl.load(c_ptrs, mask=c_mask, other=0.0).to(OUTER_DOT_DTYPE)  # BLOCK_SIZE_O * BLOCK_SIZE_P
         acc_ab = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_O), dtype=tl.float32)
         offs_n = tl.arange(0, BLOCK_SIZE_N)
         for __ in range(num_n_block):
             a_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
             a_ptrs = A + (offs_m[:, None] * stride_am + offs_n[None, :] * stride_an)
-            a = tl.load(a_ptrs, mask=a_mask, other=0.0)  # BLOCK_SIZE_M * BLOCK_SIZE_N
+            a = tl.load(a_ptrs, mask=a_mask, other=0.0).to(INNER_DOT_DTYPE)  # BLOCK_SIZE_M * BLOCK_SIZE_N
             b_mask = (offs_n[:, None] < N) & (offs_o[None, :] < O)
             b_ptrs = B + (offs_n[:, None] * stride_bn + offs_o[None, :] * stride_bo)
-            b = tl.load(b_ptrs, mask=b_mask, other=0.0)  # BLOCK_SIZE_N * BLOCK_SIZE_O
-            if not XPU_NATIVE_DOT:
-                a = a.to(tl.float32)
-                b = b.to(tl.float32)
+            b = tl.load(b_ptrs, mask=b_mask, other=0.0).to(INNER_DOT_DTYPE)  # BLOCK_SIZE_N * BLOCK_SIZE_O
             acc_ab += tl.dot(a, b, out_dtype=tl.float32, allow_tf32=ALLOW_TF32_INNER)
             offs_n += BLOCK_SIZE_N
         # apply the subgraph
@@ -127,13 +125,7 @@ b2b_gemm_left_template = TritonTemplate(
             output_name="post_subgraph_acc_ab",
             inner_mm="acc_ab"
         ) | indent_except_first(2) }}
-        # Only XPU (XPU_NATIVE_DOT) keeps fp16 native operands so tl.dot can use
-        # the matrix units; bf16 and other devices use fp32 because casting the
-        # intermediate to bf16 loses too much precision.
-        if c.dtype == tl.float16:
-            acc += tl.dot(post_subgraph_acc_ab.to(tl.float16), c, out_dtype=tl.float32, allow_tf32=ALLOW_TF32_OUTER)
-        else:
-            acc += tl.dot(post_subgraph_acc_ab, c.to(tl.float32), out_dtype=tl.float32, allow_tf32=ALLOW_TF32_OUTER)
+        acc += tl.dot(post_subgraph_acc_ab.to(OUTER_DOT_DTYPE), c, out_dtype=tl.float32, allow_tf32=ALLOW_TF32_OUTER)
         offs_o += BLOCK_SIZE_O
 
     # store preparation
@@ -194,21 +186,16 @@ b2b_gemm_right_template = TritonTemplate(
     for _ in range(num_n_block):
         a_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
         a_ptrs = A + (offs_m[:, None] * stride_am + offs_n[None, :] * stride_an)
-        a = tl.load(a_ptrs, mask=a_mask, other=0.0)  # BLOCK_SIZE_M * BLOCK_SIZE_N
-        if not XPU_NATIVE_DOT:
-            a = a.to(tl.float32)
+        a = tl.load(a_ptrs, mask=a_mask, other=0.0).to(OUTER_DOT_DTYPE)  # BLOCK_SIZE_M * BLOCK_SIZE_N
         acc_bc = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_P), dtype=tl.float32)
         offs_o = tl.arange(0, BLOCK_SIZE_O)
         for __ in range(num_o_block):
             b_mask = (offs_n[:, None] < N) & (offs_o[None, :] < O)
             b_ptrs = B + (offs_n[:, None] * stride_bn + offs_o[None, :] * stride_bo)
-            b = tl.load(b_ptrs, mask=b_mask, other=0.0)  # BLOCK_SIZE_N * BLOCK_SIZE_O
+            b = tl.load(b_ptrs, mask=b_mask, other=0.0).to(INNER_DOT_DTYPE)  # BLOCK_SIZE_N * BLOCK_SIZE_O
             c_mask = (offs_o[:, None] < O) & (offs_p[None, :] < P)
             c_ptrs = C + (offs_o[:, None] * stride_co + offs_p[None, :] * stride_cp)
-            c = tl.load(c_ptrs, mask=c_mask, other=0.0)  # BLOCK_SIZE_O * BLOCK_SIZE_P
-            if not XPU_NATIVE_DOT:
-                b = b.to(tl.float32)
-                c = c.to(tl.float32)
+            c = tl.load(c_ptrs, mask=c_mask, other=0.0).to(INNER_DOT_DTYPE)  # BLOCK_SIZE_O * BLOCK_SIZE_P
             acc_bc += tl.dot(b, c, out_dtype=tl.float32, allow_tf32=ALLOW_TF32_INNER)
             offs_o += BLOCK_SIZE_O
         # apply the subgraph
@@ -217,11 +204,7 @@ b2b_gemm_right_template = TritonTemplate(
             output_name="post_subgraph_acc_bc",
             inner_mm="acc_bc"
         ) | indent_except_first(2) }}
-        # Same XPU fp16 native-operand choice as the left-associative template.
-        if a.dtype == tl.float16:
-            acc += tl.dot(a, post_subgraph_acc_bc.to(tl.float16), out_dtype=tl.float32, allow_tf32=ALLOW_TF32_OUTER)
-        else:
-            acc += tl.dot(a.to(tl.float32), post_subgraph_acc_bc, out_dtype=tl.float32, allow_tf32=ALLOW_TF32_OUTER)
+        acc += tl.dot(a, post_subgraph_acc_bc.to(OUTER_DOT_DTYPE), out_dtype=tl.float32, allow_tf32=ALLOW_TF32_OUTER)
         offs_n += BLOCK_SIZE_N
 
     # store preparation
@@ -435,14 +418,14 @@ def is_b2b_gemm_good_on(
     # example values above; it does not prove symbolic extent agreement.
     if 0 in (M, N, O, P) or N != B_N or B_O != O:
         return False
-    # On XPU the fused kernel falls behind normal lowering once the serial N*O
-    # reduction grows, and the opaque subgraph would block scheduler fusion, so
-    # leave those cases to the normal lowering.
+    # The fused-selection policy is per-device: it skips shapes where the
+    # fused kernel falls behind normal lowering once the serial N*O reduction
+    # grows, and the opaque subgraph would block scheduler fusion. It applies
+    # only to 16-bit inputs, where the fused kernel uses native dot operands.
     if (
-        inductor_config.xpu_b2b_gemm_fused_max_n_o >= 0
-        and fake_tensors[0].device.type == "xpu"
+        b2b_gemm_fused_max_n_o(fake_tensors[0].device.type) >= 0
         and all(t.dtype in (torch.float16, torch.bfloat16) for t in fake_tensors)
-        and N * O > inductor_config.xpu_b2b_gemm_fused_max_n_o
+        and N * O > b2b_gemm_fused_max_n_o(fake_tensors[0].device.type)
     ):
         return False
     ratios = []
@@ -608,8 +591,9 @@ def tuned_b2b_gemm(
 ) -> torch._inductor.ir.TensorBox:
     """Choose B2B GEMM candidates and autotune the fused template.
 
-    XPU 16-bit inputs load native operands. When the fused-selection policy is
-    enabled (threshold >= 0), only fused candidates are built, with the
+    16-bit inputs on devices without an fp32 dot path keep native operands
+    (see mm_dot_operand_dtype). When the fused-selection policy is enabled
+    (b2b_gemm_fused_max_n_o >= 0), only fused candidates are built, with the
     unoptimized choice as a fallback; otherwise both choices are autotuned.
     """
     # call .realize() to get rid of Pointwise
@@ -639,12 +623,21 @@ def tuned_b2b_gemm(
         torch.float16,
         torch.bfloat16,
     )
-    # Only XPU uses native 16-bit operands; other devices keep the fp32 upcast.
-    native_dot = device_type == "xpu" and is_16bit
-    # is_b2b_gemm_good_on keeps XPU 16-bit shapes below the N*O threshold, where
-    # the fused kernel wins end-to-end, so build only fused candidates and skip
-    # the autotune mis-ranking. A negative threshold disables the policy.
-    fused_only = native_dot and inductor_config.xpu_b2b_gemm_fused_max_n_o >= 0
+    # is_b2b_gemm_good_on keeps shapes below the fused-selection threshold,
+    # where the fused kernel wins end-to-end, so build only fused candidates
+    # and skip the autotune mis-ranking. A negative threshold disables the
+    # policy.
+    fused_only = b2b_gemm_fused_max_n_o(device_type) >= 0 and is_16bit
+    inner_dot_dtype = mm_dot_operand_dtype(device_type, inner_dtype)
+    outer_dot_dtype = mm_dot_operand_dtype(device_type, outer_dtype)
+    if outer_dot_dtype == torch.bfloat16:
+        # The outer dot casts the fp32 intermediate to the operand dtype, and
+        # bf16 loses too much precision there.
+        outer_dot_dtype = torch.float32
+    dot_dtypes = {
+        "INNER_DOT_DTYPE": triton_type(inner_dot_dtype),
+        "OUTER_DOT_DTYPE": triton_type(outer_dot_dtype),
+    }
 
     for config in b2b_gemm_configs:
         if is_left_assoc:
@@ -655,7 +648,7 @@ def tuned_b2b_gemm(
                 subgraphs=[subgraph_buffer],
                 ALLOW_TF32_INNER=inner_dtype != torch.float32 or allow_tf32_inner,
                 ALLOW_TF32_OUTER=outer_dtype != torch.float32 or allow_tf32_outer,
-                XPU_NATIVE_DOT=native_dot,
+                **dot_dtypes,
                 **config,
             )
         else:
@@ -666,7 +659,7 @@ def tuned_b2b_gemm(
                 subgraphs=[subgraph_buffer],
                 ALLOW_TF32_INNER=inner_dtype != torch.float32 or allow_tf32_inner,
                 ALLOW_TF32_OUTER=outer_dtype != torch.float32 or allow_tf32_outer,
-                XPU_NATIVE_DOT=native_dot,
+                **dot_dtypes,
                 **config,
             )
     # Fall back to the two-kernel choice if every fused candidate fails. Force
