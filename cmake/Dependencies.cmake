@@ -1120,10 +1120,16 @@ if(USE_ROCM)
     message("TORCH_HIP_VERSION=${TORCH_HIP_VERSION} is added as a compiler defines")
 
     if(CMAKE_BUILD_TYPE MATCHES Debug)
-       list(APPEND HIP_CXX_FLAGS -g2)
-       list(APPEND HIP_CXX_FLAGS -O0)
-       string(APPEND CMAKE_HIP_FLAGS " -fdebug-info-for-profiling")
-    endif(CMAKE_BUILD_TYPE MATCHES Debug)
+      if(CMAKE_HIP_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+        # CMake supplies corresponding Debug settings (/Od and /Zi) for clang-cl,
+        # so the GNU-style -O0 and -g2 flags are unnecessary here.
+        string(APPEND CMAKE_HIP_FLAGS " /clang:-fdebug-info-for-profiling")
+      else()
+        list(APPEND HIP_CXX_FLAGS -g2)
+        list(APPEND HIP_CXX_FLAGS -O0)
+        string(APPEND CMAKE_HIP_FLAGS " -fdebug-info-for-profiling")
+      endif()
+    endif()
 
     # Get EnVar 'USE_LAYERNORM_FAST_RECIPROCAL' (or default to on).
     if(DEFINED ENV{USE_LAYERNORM_FAST_RECIPROCAL})
