@@ -2960,7 +2960,17 @@ class SkipFunctionVariable(VariableTracker):
             if not hasattr(value, "__self__") or isinstance(
                 value.__self__, types.ModuleType
             ):
-                install_guard(source.make_guard(GuardBuilder.BUILTIN_MATCH))
+                install_guard(
+                    source.make_guard(GuardBuilder.BUILTIN_MATCH),
+                    recompile_hint=(
+                        f"Dynamo recognized {source.name} as a C built-in function "
+                        "and did not trace inside it. It guards that "
+                        f"{source.name} still refers to the same function, because "
+                        "another function could behave differently. Replacing it "
+                        "can trigger recompilation even when the call's result "
+                        "is ignored."
+                    ),
+                )
         elif not is_wrapper_or_member_descriptor(value):
             # These descriptors are not guaranteed to return the same object on
             # attribute lookup. They are unlikely to be changed, so we can skip
