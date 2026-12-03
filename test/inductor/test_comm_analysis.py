@@ -280,23 +280,27 @@ class TestCollectiveCostEstimatorRegistry(TestCase):
             register_collective_cost_estimator,
         )
 
-        register_collective_cost_estimator("cuda", lambda *args: 42.0)
+        register_collective_cost_estimator("cuda", lambda *args: 42)
         try:
+            estimate = estimate_nccl_collective_runtime_impl(
+                1024, 8, NCCL_COLL.ALL_REDUCE, device_type="cuda"
+            )
+            self.assertIs(type(estimate), float)
+            self.assertEqual(estimate, 42.0)
+        finally:
+            register_collective_cost_estimator("cuda", None)
+        # After unregistering, the built-in analytical model is used again.
+        with mock.patch(
+            "torch._inductor.comm_analysis._nccl_best_algo_time",
+            return_value=(750.0, None, None),
+        ) as model:
             self.assertEqual(
                 estimate_nccl_collective_runtime_impl(
                     1024, 8, NCCL_COLL.ALL_REDUCE, device_type="cuda"
                 ),
-                42.0,
+                0.75,
             )
-        finally:
-            register_collective_cost_estimator("cuda", None)
-        # After unregistering, the built-in analytical model is used again.
-        self.assertGreater(
-            estimate_nccl_collective_runtime_impl(
-                1024, 8, NCCL_COLL.ALL_REDUCE, device_type="cuda"
-            ),
-            0,
-        )
+            model.assert_called_once_with(1024, 8, NCCL_COLL.ALL_REDUCE)
 
     def test_trivial_inputs_short_circuit_before_registry(self):
         # group_size <= 1 and UNSUPPORTED collectives return 0 without

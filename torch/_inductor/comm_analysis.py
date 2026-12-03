@@ -1,5 +1,4 @@
 import functools
-import logging
 import math
 import operator
 from collections.abc import Callable
@@ -11,16 +10,12 @@ import sympy
 
 import torch
 import torch.utils._pytree as pytree
-from torch._logging import warning_once
 from torch.fx.experimental.symbolic_shapes import optimization_hint
 from torch.fx.operator_schemas import normalize_function
 
 from . import ir
 from .utils import get_dtype_size, snode_args_kwargs, sympy_product
 from .virtualized import V
-
-
-log = logging.getLogger(__name__)
 
 
 _accelerator_device_type: str | None = None
@@ -795,7 +790,8 @@ def estimate_nccl_collective_runtime_impl(
     registered.
 
     Args:
-        tensor_storage_size_bytes: total bytes of the collective input.
+        tensor_storage_size_bytes: input bytes in IR; input plus output bytes
+            (or the caller's size override) in FX.
         group_size: number of ranks in the collective.
         coll: collective type.
         device_type: device type the collective runs on (e.g. "cuda", "npu").
@@ -816,7 +812,8 @@ def estimate_nccl_collective_runtime_impl(
         device_type = _get_device_type_str()
     estimator = _collective_cost_estimators.get(device_type)
     if estimator is not None:
-        return estimator(tensor_storage_size_bytes, group_size, coll, group_name)
+        estimate = estimator(tensor_storage_size_bytes, group_size, coll, group_name)
+        return None if estimate is None else float(estimate)
 
     if device_type != "cuda":
         # The analytical model is calibrated against NCCL on NVIDIA
@@ -824,13 +821,6 @@ def estimate_nccl_collective_runtime_impl(
         # interconnect would produce a plausible but invalid estimate.
         # Report unsupported so callers can disable cost-based optimizations
         # until a backend-specific estimator is registered.
-        warning_once(
-            log,
-            "No collective cost estimator registered for device type %r; "
-            "collective runtime estimation is unsupported on this backend "
-            "until one is registered via register_collective_cost_estimator().",
-            device_type,
-        )
         return None
 
     time_us, _, _ = _nccl_best_algo_time(tensor_storage_size_bytes, group_size, coll)
@@ -920,7 +910,7 @@ _collective_cost_estimators: dict[str, CollectiveCostEstimator] = {}
 def register_collective_cost_estimator(
     device_type: str, estimator: CollectiveCostEstimator | None
 ) -> None:
-    """Register a collective runtime estimator for ``device_type``.
+    """Register an experimental, private collective runtime estimator.
 
     The estimator is called as ``estimator(tensor_storage_size_bytes,
     group_size, coll, group_name)`` and returns milliseconds, or ``None``
@@ -928,6 +918,9 @@ def register_collective_cost_estimator(
     process group name when available. The estimator replaces the built-in
     analytical runtime model for this device type in both IR and FX. It
     does not control interconnect detection or FSDP bucket saturation caps.
+    The size is input bytes in IR and input plus output bytes (or a caller
+    override) in FX. The callback interface may change. Analytical estimates
+    and their availability must agree across ranks.
     Pass ``None`` to unregister the estimator for ``device_type``.
     """
     if estimator is None:

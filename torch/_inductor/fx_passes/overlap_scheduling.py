@@ -773,8 +773,8 @@ class OverlapScheduler:
 
     def _align_compute_nodes_runtime_estimations_across_all_distributed_ranks(
         self,
-    ) -> None:
-        """Align runtime estimations across ranks (compute + collectives)."""
+    ) -> tuple[str, ...]:
+        """Align runtime estimates, returning collective names that prevent scheduling."""
         log.info(
             "Overlap scheduling: Aligning runtime estimations across all distributed ranks"
         )
@@ -856,6 +856,8 @@ class OverlapScheduler:
             self.compute_estimator == "analytical"
             and self.collective_estimator == "analytical"
         ):
+            if self.missing_collective_estimates:
+                return tuple(self.missing_collective_estimates)
             median_runtime_estimations = runtime_estimations
         else:
             # Single all_gather and compute medians
@@ -864,14 +866,19 @@ class OverlapScheduler:
 
             pg = _get_default_group()
             with unset_fake_temporarily():
-                gathered_runtime_estimations: list[list[float]] = [
-                    [] for _ in range(world_size)
+                gathered: list[tuple[tuple[str, ...], list[float]]] = [
+                    ((), []) for _ in range(world_size)
                 ]
                 dist.all_gather_object(
-                    gathered_runtime_estimations, runtime_estimations, pg
+                    gathered,
+                    (tuple(self.missing_collective_estimates), runtime_estimations),
+                    pg,
                 )
+                missing = tuple(OrderedSet(name for names, _ in gathered for name in names))
+                if missing:
+                    return missing
                 median_runtime_estimations = torch.median(
-                    torch.tensor(gathered_runtime_estimations), dim=0
+                    torch.tensor([estimates for _, estimates in gathered]), dim=0
                 ).values.tolist()
 
         # Cache medians
@@ -936,6 +943,7 @@ class OverlapScheduler:
                 )
 
         log.info("Overlap scheduling: Runtime estimations aligned")
+        return ()
 
     def _get_next_nodes(self) -> list[fx.Node]:
         """
@@ -1020,7 +1028,7 @@ class OverlapScheduler:
     def run(self) -> torch.fx.GraphModule:
         """Schedule overlap if the required collective estimates are available."""
         missing = tuple(self.missing_collective_estimates)
-        if "benchmark" in (self.compute_estimator, self.collective_estimator):
+        if self.collective_estimator == "benchmark":
             from torch._inductor.fx_passes.node_runtime_estimation import (
                 can_benchmark_collective,
             )
@@ -1028,23 +1036,24 @@ class OverlapScheduler:
             if can_benchmark_collective():
                 import torch.distributed as dist
                 from torch._subclasses.fake_tensor import unset_fake_temporarily
+                from torch.distributed.distributed_c10d import _get_default_group
 
                 gathered: list[tuple[str, ...]] = [()] * dist.get_world_size()
                 with unset_fake_temporarily():
-                    dist.all_gather_object(gathered, missing)
+                    dist.all_gather_object(gathered, missing, _get_default_group())
                 missing = tuple(OrderedSet(name for names in gathered for name in names))
+        elif self.compute_estimator == "benchmark":
+            # Compute-only benchmarking can exchange availability with the timings.
+            missing = ()
+        if not missing:
+            missing = self._align_compute_nodes_runtime_estimations_across_all_distributed_ranks()
         if missing:
             warning_once(
                 log,
-                "Skipping overlap scheduling: missing runtime estimates for %s.",
-                ", ".join(missing),
+                "Skipping overlap scheduling: missing collective runtime estimates.",
             )
+            log.debug("Collectives without runtime estimates: %s", ", ".join(missing))
             return self.gm
-
-        # All ranks must make identical decisions on overlap reordering,
-        # Thus we must have identical runtime estimations across ranks.
-        # For now we do benchmarking only for compute nodes.
-        self._align_compute_nodes_runtime_estimations_across_all_distributed_ranks()
 
         while self.on_path_ready or self.off_path_ready:
             if self._should_force_wait_for_memory():
@@ -1976,6 +1985,8 @@ def schedule_overlap_bucketing(
         custom_runtime_estimation: Override runtime estimation for specific nodes. Called as
             custom_runtime_estimation(node, override_size) -> float | None. To pass pre-computed
             estimations, wrap a dict: lambda node, _: estimations.get(node).
+            With analytical scheduling, all ranks must agree on collective estimates
+            and their availability. This also applies to registered models and profiles.
         collective_estimator: Method for estimating collective runtime. "analytical" uses bandwidth formulas,
             "benchmark" uses CUDA events with power-of-2 rounding and interpolation.
         compute_estimator: Method for estimating compute (ATen op) runtime. "analytical" uses roofline model
@@ -1996,6 +2007,15 @@ def schedule_overlap_bucketing(
             collective_devices.add(get_fx_collective_device(start).type)
     if not collective_devices:
         return gm
+
+    if pre_bucketing_fsdp_collectives:
+        from torch._inductor.fx_passes.fsdp import pre_bucket_fsdp_collectives
+
+        pre_bucket_fsdp_collectives(
+            gm,
+            mode=bucket_mode,
+            bucket_cap_mb=pre_bucketing_fsdp_collectives_bucket_cap_mb,
+        )
 
     # Skip the pass only when no estimation source can produce collective
     # runtimes for this backend: no custom callback, no profile-guided
@@ -2033,15 +2053,6 @@ def schedule_overlap_bucketing(
             ", ".join(sorted(unsupported_devices)),
         )
         return gm
-
-    if pre_bucketing_fsdp_collectives:
-        from torch._inductor.fx_passes.fsdp import pre_bucket_fsdp_collectives
-
-        pre_bucket_fsdp_collectives(
-            gm,
-            mode=bucket_mode,
-            bucket_cap_mb=pre_bucketing_fsdp_collectives_bucket_cap_mb,
-        )
 
     trace_structured(
         "artifact",

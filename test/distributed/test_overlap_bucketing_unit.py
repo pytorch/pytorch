@@ -1735,6 +1735,31 @@ class TestOverlapSchedulingNoMemoryLimit(InductorTestCase):
 class TestOverlapEstimatorAvailability(InductorTestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_prebucketing_runs_without_collective_cost_model(self):
+        from torch._inductor.fx_passes import fsdp, overlap_scheduling
+
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        start = graph.call_function(
+            torch.ops._c10d_functional.all_gather_into_tensor.default, (x, 2, "0")
+        )
+        start.meta["val"] = torch.empty(4)
+        graph.output(
+            graph.call_function(torch.ops._c10d_functional.wait_tensor.default, (start,))
+        )
+        gm = fx.GraphModule({}, graph)
+        with (
+            patch.object(fsdp, "pre_bucket_fsdp_collectives") as pre_bucket,
+            patch.object(overlap_scheduling, "has_collective_cost_model", return_value=False),
+            patch.object(overlap_scheduling, "OverlapScheduler") as scheduler,
+        ):
+            result = overlap_scheduling.schedule_overlap_bucketing(
+                gm, pre_bucketing_fsdp_collectives_bucket_cap_mb=32
+            )
+            self.assertIs(result, gm)
+        pre_bucket.assert_called_once_with(gm, mode=None, bucket_cap_mb=32)
+        scheduler.assert_not_called()
+
     def test_unregistered_collective_benchmark(self):
         from torch._inductor import config
         from torch._inductor.fx_passes import node_runtime_estimation as estimation
