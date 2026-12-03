@@ -86,11 +86,11 @@ class TestDistributedCheckpointing(ShardedTensorTestBase):
     def world_size(self) -> int:
         return 2
 
-    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(2)
     @requires_capabilities(
         Capability.distributed.backend,
     )
+    @with_comms(init_rpc=False)
     def test_tensor_metadata_with_missing_rank_spec(self, device) -> None:
         spec = ChunkShardingSpec(
             dim=0,
@@ -105,11 +105,11 @@ class TestDistributedCheckpointing(ShardedTensorTestBase):
 
         self.assertEqual(1, len(st_md.chunks))
 
-    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(2)
     @requires_capabilities(
         Capability.distributed.backend,
     )
+    @with_comms(init_rpc=False)
     def test_default_metadata(self, device) -> None:
         device = torch.device(self.device_type, self.rank)
         spec = ChunkShardingSpec(
@@ -317,11 +317,11 @@ class TestDistributedFailure(_FailureTestMixin, ShardedTensorTestBase):
             ],
         )
 
-    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(2)
     @requires_capabilities(
         Capability.distributed.backend,
     )
+    @with_comms(init_rpc=False)
     def test_dummy_writer_works(self, device) -> None:
         state_dict = {
             "sharded": sharded_tensor.rand(self.get_spec(), 20, 20),
@@ -331,11 +331,11 @@ class TestDistributedFailure(_FailureTestMixin, ShardedTensorTestBase):
 
         save_state_dict(state_dict, FaultyStorageWriter({}))
 
-    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(2)
     @requires_capabilities(
         Capability.distributed.backend,
     )
+    @with_comms(init_rpc=False)
     def test_dummy_reader_works(self, device) -> None:
         state_dict = {
             "sharded": sharded_tensor.rand(self.get_spec(), 20, 20),
@@ -346,11 +346,11 @@ class TestDistributedFailure(_FailureTestMixin, ShardedTensorTestBase):
 
         load_state_dict(state_dict, FaultyStorageReader(metadata, {}))
 
-    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
     @requires_capabilities(
         Capability.distributed.backend,
     )
+    @with_comms(init_rpc=False)
     def test_save_error_handling(self, device) -> None:
         state_dict = {
             "sharded": sharded_tensor.rand(self.get_spec(), 20, 20),
@@ -369,11 +369,11 @@ class TestDistributedFailure(_FailureTestMixin, ShardedTensorTestBase):
         self._test_save(state_dict, coordinator=1, fail_set_up_storage_writer=[1])
         self._test_save(state_dict, coordinator=1, fail_finish=[1])
 
-    @with_comms(init_rpc=False)
     @skip_if_lt_x_gpu(4)
     @requires_capabilities(
         Capability.distributed.backend,
     )
+    @with_comms(init_rpc=False)
     def test_load_error_handling(self, device) -> None:
         state_dict = {
             "sharded": sharded_tensor.rand(self.get_spec(), 20, 20),
