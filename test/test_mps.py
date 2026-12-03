@@ -590,6 +590,7 @@ class TestPixelShuffle(TestCaseMPS):
 
     @serialTest()
     @largeTensorTest("5GB", device="mps")
+    @largeMPSBufferTest(2**32 + 64, device="mps")
     def test_pixel_shuffle_unshuffle_large_offset(self):
         # Views whose max element offset is 2**32 must take the 64-bit indexing kernels
         base = torch.zeros(2**32 + 64, dtype=torch.uint8, device="mps")

@@ -46,5 +46,6 @@ kernel void pixel_shuffle(
 
 REGISTER_PIXEL_SHUFFLE(1, uchar);
 REGISTER_PIXEL_SHUFFLE(2, ushort);
-REGISTER_PIXEL_SHUFFLE(4, uint);
-REGISTER_PIXEL_SHUFFLE(8, ulong);
+// 4- and 8-byte elements always take 64-bit offsets, see PixelShuffle.mm
+REGISTER_PIXEL_SHUFFLE_IDX(4, uint, long, u64);
+REGISTER_PIXEL_SHUFFLE_IDX(8, ulong, long, u64);
