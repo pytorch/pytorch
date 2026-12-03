@@ -1,0 +1,78 @@
+{
+  "apple7": {
+    "gemv": {
+      "float32": {
+        "vec": 2, "nsimd_min": 4, "nsimd_max": 32, "min_k_per_simd": 32, "waves": 56,
+        "small_outlen": 1024, "t2d_kq": 4, "scalar_cols_k": 16384,
+        "nt_nsimd_lo": 16, "nt_nsimd_hi": 4, "nt_vec": 4, "nt_wide_outlen": 2048
+      },
+      "float16": {
+        "vec": 2, "nsimd_min": 16, "nsimd_max": 32, "min_k_per_simd": 32, "waves": 896,
+        "small_outlen": 1024, "t2d_kq": 8, "scalar_cols_k": 0,
+        "nt_nsimd_lo": 4, "nt_nsimd_hi": 8, "nt_vec": 8, "nt_wide_outlen": 8192
+      },
+      "bfloat16": {
+        "vec": 2, "nsimd_min": 16, "nsimd_max": 32, "min_k_per_simd": 32, "waves": 896,
+        "small_outlen": 1024, "t2d_kq": 8, "scalar_cols_k": 0,
+        "nt_nsimd_lo": 4, "nt_nsimd_hi": 8, "nt_vec": 8, "nt_wide_outlen": 8192
+      }
+    }
+  },
+  "apple8": {
+    "gemv": {
+      "float32": {
+        "vec": 2, "nsimd_min": 4, "nsimd_max": 32, "min_k_per_simd": 32, "waves": 56,
+        "small_outlen": 1024, "t2d_kq": 4, "scalar_cols_k": 16384,
+        "nt_nsimd_lo": 16, "nt_nsimd_hi": 4, "nt_vec": 4, "nt_wide_outlen": 2048
+      },
+      "float16": {
+        "vec": 2, "nsimd_min": 16, "nsimd_max": 32, "min_k_per_simd": 32, "waves": 896,
+        "small_outlen": 1024, "t2d_kq": 8, "scalar_cols_k": 0,
+        "nt_nsimd_lo": 4, "nt_nsimd_hi": 8, "nt_vec": 8, "nt_wide_outlen": 8192
+      },
+      "bfloat16": {
+        "vec": 2, "nsimd_min": 16, "nsimd_max": 32, "min_k_per_simd": 32, "waves": 896,
+        "small_outlen": 1024, "t2d_kq": 8, "scalar_cols_k": 0,
+        "nt_nsimd_lo": 4, "nt_nsimd_hi": 8, "nt_vec": 8, "nt_wide_outlen": 8192
+      }
+    }
+  },
+  "apple9": {
+    "gemv": {
+      "float32": {
+        "vec": 2, "nsimd_min": 4, "nsimd_max": 32, "min_k_per_simd": 32, "waves": 56,
+        "small_outlen": 1024, "t2d_kq": 4, "scalar_cols_k": 16384,
+        "nt_nsimd_lo": 16, "nt_nsimd_hi": 4, "nt_vec": 4, "nt_wide_outlen": 2048
+      },
+      "float16": {
+        "vec": 2, "nsimd_min": 16, "nsimd_max": 32, "min_k_per_simd": 32, "waves": 896,
+        "small_outlen": 1024, "t2d_kq": 8, "scalar_cols_k": 0,
+        "nt_nsimd_lo": 4, "nt_nsimd_hi": 8, "nt_vec": 8, "nt_wide_outlen": 8192
+      },
+      "bfloat16": {
+        "vec": 2, "nsimd_min": 16, "nsimd_max": 32, "min_k_per_simd": 32, "waves": 896,
+        "small_outlen": 1024, "t2d_kq": 8, "scalar_cols_k": 0,
+        "nt_nsimd_lo": 4, "nt_nsimd_hi": 8, "nt_vec": 8, "nt_wide_outlen": 8192
+      }
+    }
+  },
+  "apple10": {
+    "gemv": {
+      "float32": {
+        "vec": 2, "nsimd_min": 4, "nsimd_max": 32, "min_k_per_simd": 32, "waves": 56,
+        "small_outlen": 1024, "t2d_kq": 4, "scalar_cols_k": 16384,
+        "nt_nsimd_lo": 16, "nt_nsimd_hi": 4, "nt_vec": 4, "nt_wide_outlen": 2048
+      },
+      "float16": {
+        "vec": 2, "nsimd_min": 16, "nsimd_max": 32, "min_k_per_simd": 32, "waves": 896,
+        "small_outlen": 1024, "t2d_kq": 8, "scalar_cols_k": 0,
+        "nt_nsimd_lo": 4, "nt_nsimd_hi": 8, "nt_vec": 8, "nt_wide_outlen": 8192
+      },
+      "bfloat16": {
+        "vec": 2, "nsimd_min": 16, "nsimd_max": 32, "min_k_per_simd": 32, "waves": 896,
+        "small_outlen": 1024, "t2d_kq": 8, "scalar_cols_k": 0,
+        "nt_nsimd_lo": 4, "nt_nsimd_hi": 8, "nt_vec": 8, "nt_wide_outlen": 8192
+      }
+    }
+  }
+}

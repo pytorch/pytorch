@@ -14,6 +14,7 @@
 | `PYTORCH_MPS_FAST_MATH`         | If `1`, enables fast math for MPS kernels. See section 1.6.3 in the [Metal Shading Language Spec](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf). |
 | `PYTORCH_MPS_PREFER_METAL`      | If `1`, uses metal kernels instead of MPS Graph APIs. Used for matmul. |
 | `PYTORCH_MPS_METAL_VERSION`     | Caps the Metal language version used by the MPS backend, given as `major.minor` (e.g. `3.1`). Setting it below `4.0` loads the Metal 3 shader library and disables the MetalPerformancePrimitives kernels, even on macOS 26. |
+| `PYTORCH_MPS_TUNING_FILE`       | Path to a JSON file of kernel tuning constants per Apple GPU generation, used instead of `torch/share/ATen/mps_tuning.json`. A GPU takes the newest listed generation it supports. A file that is missing or fails validation raises an error. |
 | `PYTORCH_ENABLE_MPS_FALLBACK`   | If `1`, falls back to CPU when MPS ops aren't supported. |
 
 ```{note}

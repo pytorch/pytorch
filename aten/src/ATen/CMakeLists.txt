@@ -939,6 +939,14 @@ if(USE_MPS)
     set(ATen_MPS_SRCS ${ATen_MPS_SRCS} ${mps_cpp} ${mps_mm} ${mps_h} ${native_mps_cpp} ${native_mps_mm} ${native_mps_h} ${native_sparse_mps_mm})
     set(METALLIB_DEPS)
 
+    # Kernel tuning constants: built into the binary as the default and
+    # installed next to it for users to edit.
+    file(READ native/mps/mps_tuning.json MPS_TUNING_JSON)
+    file(CONFIGURE OUTPUT native/mps/MPSTuningJson.h
+         CONTENT "#include <string_view>\nconstexpr std::string_view kMPSTuningJson = R\"JSON(@MPS_TUNING_JSON@)JSON\";\n" @ONLY)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS native/mps/mps_tuning.json)
+    install(FILES native/mps/mps_tuning.json DESTINATION ${AT_INSTALL_SHARE_DIR}/ATen)
+
     if(CAN_COMPILE_METAL)
         foreach(SHADER ${native_mps_metal} ${native_mps_sparse_metal})
             cmake_path(GET SHADER STEM TGT_STEM)
