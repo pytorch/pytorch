@@ -18,6 +18,8 @@ from torch.testing import make_tensor
 from torch.testing._internal.common_cuda import SM80OrLater
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
+    onlyCPU,
+    onlyCUDA,
     preserves_device_selection,
     skipCPUIf,
     skipCUDAIf,
@@ -395,6 +397,124 @@ class TestUnbackedSymints(InductorTestCase):
         actual = torch.compile(fn, fullgraph=True, dynamic=True)(*example_inputs)
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
+
+    @staticmethod
+    def _segment_counts(cnts, mask):
+        segment_id = torch.arange(cnts.shape[0], device=cnts.device).repeat_interleave(
+            cnts
+        )[mask]
+        return cnts.new_zeros(cnts.shape[0]).index_add(
+            0, segment_id, torch.ones_like(segment_id)
+        )
+
+    @staticmethod
+    def _segment_inputs(device, num_segments, seed):
+        gen = torch.Generator(device=device).manual_seed(seed)
+        cnts = torch.randint(1, 4, (num_segments,), device=device, generator=gen)
+        mask = torch.rand(int(cnts.sum()), device=device, generator=gen) > 0.5
+        return cnts, mask
+
+    def _assert_no_host_sync(self, fn, *args):
+        if self.device_type != "cuda":
+            return
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            fn(*args)
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+
+    @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
+    @inductor_config.patch({"avoid_data_dependent_size_syncs": True})
+    @parametrize("dynamic", [False, True])
+    def test_avoid_data_dependent_size_syncs(self, device, dynamic):
+        from torch._inductor.utils import run_and_get_code
+
+        fn = torch.compile(self._segment_counts, fullgraph=True, dynamic=dynamic)
+        for num_segments, seed in ((64, 0), (70, 1), (60, 2)):
+            cnts, mask = self._segment_inputs(device, num_segments, seed)
+            actual, (code,) = run_and_get_code(fn, cnts, mask)
+            self.assertEqual(actual, self._segment_counts(cnts, mask), exact_dtype=True)
+            self.assertIn("output_size", code)
+        self._assert_no_host_sync(fn, cnts, mask)
+
+    @onlyCUDA
+    @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
+    @inductor_config.patch({"avoid_data_dependent_size_syncs": True})
+    def test_avoid_data_dependent_size_syncs_masked_values(self, device):
+        from torch._inductor.utils import run_and_get_code
+
+        def fn(cnts, mask, w, idx):
+            segment_id = torch.arange(
+                cnts.shape[0], device=cnts.device
+            ).repeat_interleave(cnts)
+            out = torch.zeros(cnts.shape[0], device=w.device).index_add(
+                0, segment_id[mask], w[mask]
+            )
+            # Out-of-range indices at masked-out positions are never read.
+            return out, torch.zeros(4, device=w.device).index_put(
+                (idx[mask],), w[mask], accumulate=True
+            )
+
+        cnts, mask = self._segment_inputs(device, 64, 0)
+        w = torch.randn(mask.shape[0], device=device)
+        w[~mask] = float("nan")
+        idx = torch.randint(0, 4, (mask.shape[0],), device=device)
+        idx[~mask] = 1000
+        compiled = torch.compile(fn, fullgraph=True, dynamic=True)
+        actual, (code,) = run_and_get_code(compiled, cnts, mask, w, idx)
+        self.assertEqual(actual, fn(cnts, mask, w, idx))
+        self._assert_no_host_sync(compiled, cnts, mask, w, idx)
+
+    @onlyCUDA
+    @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
+    @inductor_config.patch({"avoid_data_dependent_size_syncs": True})
+    def test_avoid_data_dependent_size_syncs_keeps_user_checks(self, device):
+        def fn(a, mask):
+            idx = a[mask]
+            torch._check(idx.shape[0] <= 2)
+            return torch.zeros(4, dtype=a.dtype, device=a.device).index_put(
+                (idx,), torch.ones_like(idx), accumulate=True
+            )
+
+        a = torch.tensor([0, 1, 2, 3, 0], device=device)
+        mask = torch.ones(5, dtype=torch.bool, device=device)
+        with self.assertRaisesRegex(RuntimeError, "u0 <= 2|u1 <= 2"):
+            torch.compile(fn, fullgraph=True, dynamic=True)(a, mask)
+
+    @onlyCUDA
+    @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
+    @inductor_config.patch({"avoid_data_dependent_size_syncs": True})
+    def test_avoid_data_dependent_size_syncs_skips_2d_dst(self, device):
+        def fn(a, mask):
+            idx = a[mask]
+            return torch.zeros(4, 8, dtype=a.dtype, device=a.device).index_put(
+                (idx,),
+                torch.ones(idx.shape[0], 8, dtype=a.dtype, device=a.device),
+                accumulate=True,
+            )
+
+        a = torch.randint(0, 4, (16,), device=device)
+        mask = torch.rand(16, device=device) > 0.5
+        self.assertEqual(
+            torch.compile(fn, fullgraph=True, dynamic=True)(a, mask), fn(a, mask)
+        )
+
+    @onlyCPU
+    @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
+    @inductor_config.patch({"avoid_data_dependent_size_syncs": True})
+    def test_avoid_data_dependent_size_syncs_checks_repeats(self, device):
+        # Checked on CPU: on CUDA the failing device-side assert poisons the context.
+        fn = torch.compile(self._segment_counts, fullgraph=True, dynamic=True)
+        cnts, mask = self._segment_inputs(device, 64, 0)
+        fn(cnts, mask)
+        bad_sum = cnts.clone()
+        bad_sum[0] += 1
+        negative = cnts.clone()
+        negative[0], negative[1] = -1, cnts[0] + cnts[1] + 1
+        for bad in (bad_sum, negative):
+            with self.assertRaisesRegex(RuntimeError, "inferred output_size"):
+                fn(bad, mask)
 
     @skipGPUIf(not HAS_GPU, "requires gpu and triton")
     @dynamo_config.patch({"capture_scalar_outputs": True})

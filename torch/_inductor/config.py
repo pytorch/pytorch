@@ -1505,6 +1505,12 @@ _fuse_ddp_communication_passes: list[Callable[..., None] | str] = [
 _micro_pipeline_tp: bool = False
 
 
+# Rewrite data-dependent-size ops whose output size the graph already knows so they
+# don't read it back to the host (see fx_passes/data_dependent_size_syncs.py).
+avoid_data_dependent_size_syncs: bool = (
+    os.environ.get("TORCHINDUCTOR_AVOID_DATA_DEPENDENT_SIZE_SYNCS", "0") == "1"
+)
+
 # Enable/disable partitioned scatter optimization for atomic add kernels.
 # Improves kernel performance for high-contention accumulating scatters
 # (index_put, index_add, scatter_add, scatter_reduce) at the cost of
