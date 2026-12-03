@@ -59,14 +59,20 @@ from .utils import (
     unwrap_if_wrapper,
 )
 from .variables import (
+    BoolBuiltinVariable,
     BuiltinVariable,
     ByteArrayBuiltinVariable,
+    BytesBuiltinVariable,
+    ComplexBuiltinVariable,
     DictBuiltinVariable,
+    FloatBuiltinVariable,
+    FrozenSetBuiltinVariable,
     FunctionalCallVariable,
     FunctorchHigherOrderVariable,
     GetAttrBuiltinVariable,
     HasAttrBuiltinVariable,
     InspectSignatureVariable,
+    IntBuiltinVariable,
     IterBuiltinVariable,
     ListBuiltinVariable,
     LocalGeneratorFunctionVariable,
@@ -77,9 +83,12 @@ from .variables import (
     PyTreeTreeIsLeafFunctionVariable,
     ReparametrizeModuleCallVariable,
     SetAttrBuiltinVariable,
+    SetBuiltinVariable,
     SkipFunctionVariable,
     SparseTensorCreationSkipVariable,
+    StrBuiltinVariable,
     TorchInGraphFunctionVariable,
+    TupleBuiltinVariable,
     UserFunctionVariable,
     UserMethodVariable,
 )
@@ -1178,6 +1187,7 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch._C._nn._test_warn_in_autograd",
         "torch._C._nn._upsample_bicubic2d_aa",
         "torch._C._nn._upsample_bilinear2d_aa",
+        "torch._C._nn._upsample_inter_area2d",
         "torch._C._nn._upsample_lanczos2d_aa",
         "torch._C._nn._upsample_nearest_exact1d",
         "torch._C._nn._upsample_nearest_exact2d",
@@ -1482,6 +1492,7 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch._C._will_engine_execute_node",
         "torch._C._wrap_tensor_impl",
         "torch._C._xpu_emptyCache",
+        "torch._C._xpu_exchangeDevice",
         "torch._C._xpu_getArchFlags",
         "torch._C._xpu_getCurrentStream",
         "torch._C._xpu_getCurrentRawStream",
@@ -1491,6 +1502,7 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch._C._xpu_getStreamFromExternal",
         "torch._C._xpu_isInBadFork",
         "torch._C._xpu_init",
+        "torch._C._xpu_maybeExchangeDevice",
         "torch._C._xpu_memoryStats",
         "torch._C._xpu_resetAccumulatedMemoryStats",
         "torch._C._xpu_resetPeakMemoryStats",
@@ -3582,6 +3594,8 @@ MOD_INLINELIST = [
     "torch.return_types",
     "torch.sparse",
     "torch.testing",
+    "torch.testing._creation",
+    "torch.testing._internal.common_utils",
     "torch.utils._content_store",
     "torch.utils._contextlib",
     "torch.utils._cxx_pytree",
@@ -3603,15 +3617,24 @@ if torch.distributed.is_available():
 # Modules in MOD_INLINELIST where nested graph breaks should be suppressed.
 # These are large internal modules that are inlined for correctness but whose
 # internal operations are not worth compiling as separate NGB subgraphs.
-NGB_SUPPRESS_INLINELIST: set[str] = set()
+NGB_SUPPRESS_MODULES: set[str] = set()
+
+# NGB-only module/qualname matching avoids importing test-only modules.
+NGB_SUPPRESS_FUNCTION_NAMES: dict[str, set[str]] = {
+    "torch._prims_common.wrappers": {"_maybe_resize_out"},
+    "torch.testing._comparison": {"assert_close"},
+    "torch.testing._creation": {"make_tensor"},
+    "torch.testing._internal.common_nn": {"get_new_module_tests"},
+    "torch.testing._internal.common_utils": {"TestCase.assertEqual", "TestCase.setUp"},
+}
 
 if torch.distributed.is_available():
-    NGB_SUPPRESS_INLINELIST.add("torch.distributed")
+    NGB_SUPPRESS_MODULES.add("torch.distributed")
 
-if not NGB_SUPPRESS_INLINELIST <= MOD_INLINELIST:
+if not NGB_SUPPRESS_MODULES <= MOD_INLINELIST:
     raise AssertionError(
-        "NGB_SUPPRESS_INLINELIST entries must also be in MOD_INLINELIST: "
-        f"{NGB_SUPPRESS_INLINELIST - MOD_INLINELIST}"
+        "NGB_SUPPRESS_MODULES entries must also be in MOD_INLINELIST: "
+        f"{NGB_SUPPRESS_MODULES - MOD_INLINELIST}"
     )
 
 
@@ -4125,18 +4148,19 @@ def is_torch_inline_allowed(filename: str) -> bool:
 
 
 @functools.cache
-def get_ngb_suppress_inlinelist() -> set[str]:
+def get_ngb_suppress_module_paths() -> set[str]:
     torch_dir = _module_dir(torch)
     if torch_dir is None:
         return set()
     return {
         _as_posix_path(torch_dir + m[len("torch.") :].replace(".", "/"))
-        for m in NGB_SUPPRESS_INLINELIST
+        for m in NGB_SUPPRESS_MODULES
     }
 
 
-def is_ngb_suppressed_inline(filename: str) -> bool:
-    return any(filename.startswith(d) for d in get_ngb_suppress_inlinelist())
+@functools.cache
+def is_ngb_suppressed_module(filename: str) -> bool:
+    return filename.startswith(tuple(get_ngb_suppress_module_paths()))
 
 
 @functools.cache
@@ -4159,13 +4183,22 @@ Main entry point for looking up the trace rule (the Dynamo variable) for a given
 """
 
 BUILTIN_CALLABLES = {
+    bool: BoolBuiltinVariable,
     bytearray: ByteArrayBuiltinVariable,
+    bytes: BytesBuiltinVariable,
+    complex: ComplexBuiltinVariable,
     dict: DictBuiltinVariable,
+    float: FloatBuiltinVariable,
+    frozenset: FrozenSetBuiltinVariable,
     getattr: GetAttrBuiltinVariable,
     hasattr: HasAttrBuiltinVariable,
+    int: IntBuiltinVariable,
     iter: IterBuiltinVariable,
     list: ListBuiltinVariable,
+    set: SetBuiltinVariable,
     setattr: SetAttrBuiltinVariable,
+    str: StrBuiltinVariable,
+    tuple: TupleBuiltinVariable,
 }
 
 
@@ -4331,5 +4364,6 @@ def clear_lru_cache() -> None:
     torch._dynamo.trace_rules.get_tensor_method.cache_clear()
     torch._dynamo.trace_rules.get_legacy_mod_inlinelist.cache_clear()
     torch._dynamo.trace_rules.get_mod_inlinelist.cache_clear()
-    torch._dynamo.trace_rules.get_ngb_suppress_inlinelist.cache_clear()
+    torch._dynamo.trace_rules.get_ngb_suppress_module_paths.cache_clear()
+    torch._dynamo.trace_rules.is_ngb_suppressed_module.cache_clear()
     torch._dynamo.trace_rules.dynamo_dir.cache_clear()
