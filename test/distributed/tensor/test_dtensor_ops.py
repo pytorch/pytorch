@@ -146,7 +146,6 @@ dtensor_fails = {
     xfail("masked_select"),
     xfail("nn.functional.ctc_loss"),
     # 0-dim tensor edge cases: strategies don't handle scalar tensors
-    xfail("transpose"),
     xfail("polar"),
     # conv stride+padding: TP convolution rejects stride != 1 with padding
     xfail("nn.functional.conv1d"),
@@ -228,16 +227,12 @@ dtensor_multi_threaded_fails = {
 # Ops that fail to compile with DTensor + torch.compile(fullgraph=True).
 # These are compile-time failures, NOT numeric correctness issues.
 dtensor_compiled_fails = {
-    xfail("cartesian_prod"),
     xfail("flatten"),
-    xfail("kron"),
     xfail("ravel"),
     xfail("reshape"),
     xfail("reshape_as"),
     xfail("view"),
     xfail("view_as"),
-    # No sharding strategy for aten.transpose_copy.int on 0-d inputs.
-    xfail("transpose_copy"),
     # View-type ops that decompose into as_strided (at autograd level).
     # DTensor only answers as_strided when it is a permutation of the base
     # dims, which these are not.
@@ -862,7 +857,6 @@ ops_unbacked_dtensor_dde = {
     xfail("squeeze_copy"),
     xfail("std_mean"),
     xfail("topk"),
-    xfail("transpose_copy"),
     xfail("unflatten"),
     xfail("unsqueeze_copy"),
     xfail("vdot"),

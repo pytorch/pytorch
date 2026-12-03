@@ -100,6 +100,39 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
             self.assertEqual(actual.full_tensor(), expected_tensor)
 
     @with_comms
+    def test_batch_norm_no_update(self):
+        # Eval-mode batch_norm of the training IR. It had no strategy, and its
+        # decomposition calls aten.empty, so DecompShardingStrategy failed too.
+        if self.device_type != "cpu":
+            # The eager kernel (CompositeExplicitAutograd) always calls
+            # batch_norm_cpu, so the op only runs on CPU tensors.
+            self.skipTest("aten._batch_norm_no_update only has a CPU kernel")
+        device_mesh = self.build_device_mesh()
+        C = 2 * self.world_size
+        input = torch.randn(3, C, 3, 3, device=self.device_type)
+        weight = torch.rand(C, device=self.device_type) + 0.5
+        bias = torch.randn(C, device=self.device_type)
+        running_mean = torch.randn(C, device=self.device_type)
+        running_var = torch.rand(C, device=self.device_type) + 0.5
+        op = torch.ops.aten._batch_norm_no_update.default
+        expected = op(input, weight, bias, running_mean, running_var, 0.1, 1e-5)
+
+        for input_placement, channel_placement, expected_out in (
+            (Shard(1), Shard(0), Shard(1)),
+            (Shard(0), Replicate(), Replicate()),
+        ):
+            dinput = distribute_tensor(input, device_mesh, [input_placement])
+            dchannel = [
+                distribute_tensor(t, device_mesh, [channel_placement])
+                for t in (weight, bias, running_mean, running_var)
+            ]
+            result = op(dinput, *dchannel, 0.1, 1e-5)
+            self.assertEqual(len(result), 4)
+            self.assertEqual(result[0].placements, (expected_out,))
+            for actual, expected_tensor in zip(result, expected):
+                self.assertEqual(actual.full_tensor(), expected_tensor)
+
+    @with_comms
     def test_auto_registered_explicit_out_variant(self):
         self.assertNotIn("out", torch.ops.aten.max.dim_max._schema.overload_name)
         self.assertTrue(
@@ -479,20 +512,29 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
         full = torch.cat([full, -full], dim=1)
         dt = distribute_tensor(full, device_mesh, [Shard(0)])
         # Reinterpreting bits commutes with no reduction (negative floats
-        # reverse the integer order, so not even max/min).
+        # reverse the integer order, so not even max/min). view is a view, so
+        # it cannot reduce first (the result would not alias the input): it
+        # raises and asks for a redistribution instead.
         for partial, reduce_op, expected in (
             (dt.sum(0), "sum", full.sum(0)),
             (dt.amax(0), "max", full.amax(0)),
             (dt.amin(0), "min", full.amin(0)),
         ):
             self.assertEqual(partial.placements, (Partial(reduce_op),))
-            result = partial.view(torch.int32)
+            # Same element size as float32, but still a different dtype.
+            with self.assertRaisesRegex(
+                RuntimeError, "Partial reduction.*require redistributing"
+            ):
+                partial.view(torch.int32)
+            result = partial.redistribute(device_mesh, [Replicate()]).view(torch.int32)
             self.assertEqual(result.placements, (Replicate(),))
             self.assertEqual(result.full_tensor(), expected.view(torch.int32))
             # Same dtype is a plain view, so the pending reduction is kept.
-            self.assertEqual(
-                partial.view(torch.float32).placements, (Partial(reduce_op),)
-            )
+            with CommDebugMode() as comm_mode:
+                same = partial.view(torch.float32)
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+            self.assertEqual(same.placements, (Partial(reduce_op),))
+            self.assertEqual(same.full_tensor(), expected)
 
     def test_view_dtype_last_dim_shard(self):
         device_mesh = self.build_device_mesh()
@@ -521,7 +563,12 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
             self.assertEqual(out.placements, (Shard(len(shape) - 1),))
             # Compare the bits: viewed back, the result must equal the input.
             self.assertEqual(out.full_tensor().view(dtype), x, atol=0, rtol=0)
+            # The result aliases the input.
+            out.zero_()
+            self.assertEqual(dt.full_tensor(), torch.zeros_like(x), atol=0, rtol=0)
 
+        # Otherwise the view would have to gather the last dim first, which
+        # breaks aliasing, so it raises.
         for shape, dtype, new_dtype in (
             # uneven input: local int8 widths no longer match the chunking
             ((4, ws + 1), torch.float32, torch.int8),
@@ -531,9 +578,11 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
         ):
             x = make_input(shape, dtype)
             dt = distribute_tensor(x, device_mesh, [Shard(1)])
-            out = dt.view(new_dtype)
-            self.assertNotIn(Shard(1), out.placements)
-            # Compare the bits: viewed back, the result must equal the input.
+            with self.assertRaisesRegex(
+                RuntimeError, "not evenly sharded.*require redistributing"
+            ):
+                dt.view(new_dtype)
+            out = dt.redistribute(device_mesh, [Replicate()]).view(new_dtype)
             self.assertEqual(out.full_tensor().view(dtype), x, atol=0, rtol=0)
 
         # Other dims, and the last dim with the same element size, stay sharded.
