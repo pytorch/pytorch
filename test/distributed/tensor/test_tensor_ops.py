@@ -14,7 +14,7 @@ from torch.distributed.tensor import (
     Replicate,
     Shard,
 )
-from torch.distributed.tensor._dtensor_spec import TensorMeta
+from torch.distributed.tensor._dtensor_spec import ShardOrderEntry, TensorMeta
 from torch.distributed.tensor._sharding_prop import ShardingPropagator
 from torch.distributed.tensor.debug import CommDebugMode
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
@@ -32,6 +32,8 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     LocalDTensorTestBase,
     NUM_DEVICES,
     op_strategy_context,
+    patched_distribute_tensor,
+    redistribute,
     with_comms,
 )
 
@@ -1765,6 +1767,48 @@ DistArgMaxArgMinTestWithLocalTensor = create_local_tensor_test_class(
     DistArgMaxArgMinTest,
     base_class=LocalDTensorContinuousTestBase,
 )
+
+
+class DistArgMaxArgMinShardOrderTest(LocalDTensorTestBase):
+    @property
+    def world_size(self) -> int:
+        return 8
+
+    def _check_argmax_argmin(self, dtensor, tensor):
+        for op in (torch.argmax, torch.argmin):
+            self.assertEqual(op(dtensor).full_tensor(), op(tensor))
+            self.assertEqual(op(dtensor, dim=0).full_tensor(), op(tensor, dim=0))
+
+    @with_comms
+    def test_argmax_argmin_non_default_shard_order(self):
+        # Dim 0 is sharded over mesh dim 1 first, then mesh dim 0, so rank (0, 1)
+        # holds rows 5-7 (not 3-5 as in the default order). The max (index 6)
+        # and min (index 7) are on that rank.
+        with LocalTensorMode(ranks=self.world_size):
+            mesh = init_device_mesh(self.device_type, (2, 4))
+            tensor = torch.arange(17.0, device=self.device_type).roll(-10)
+            order = (ShardOrderEntry(tensor_dim=0, mesh_dims=(1, 0)),)
+            dtensor = patched_distribute_tensor(
+                tensor, mesh, [Shard(0), Shard(0)], order
+            )
+            self._check_argmax_argmin(dtensor, tensor)
+
+    @with_comms
+    def test_argmax_argmin_partial_non_default_shard_order(self):
+        # The handler reduces the Partial mesh dim first, which also moves the
+        # data into the default shard order; indices must follow the new order.
+        with LocalTensorMode(ranks=self.world_size):
+            mesh = init_device_mesh(self.device_type, (2, 2, 2))
+            tensor = torch.arange(17.0, device=self.device_type).roll(-6)
+            order = (ShardOrderEntry(tensor_dim=0, mesh_dims=(2, 1)),)
+            replicated = patched_distribute_tensor(
+                tensor, mesh, [Replicate(), Shard(0), Shard(0)], order
+            )
+            dtensor = redistribute(
+                replicated, mesh, [Partial(), Shard(0), Shard(0)], order
+            )
+            self._check_argmax_argmin(dtensor, tensor)
+
 
 instantiate_parametrized_tests(DistTensorOpsTest)
 DistTensorOpsTestWithLocalTensor = create_local_tensor_test_class(

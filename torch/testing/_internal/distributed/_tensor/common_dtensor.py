@@ -1319,6 +1319,9 @@ def redistribute(
         new_spec.shard_order = ()
     if old_spec == new_spec:
         return dtensor_input
+    # Pass placements, shape and stride: from_local without placements treats
+    # the local tensor as Replicate, and without shape/stride it assumes even
+    # sharding, so the DTensor would report the wrong global shape.
     dtensor_input = DTensor.from_local(
         redistribute_local_tensor(
             dtensor_input.to_local(),
@@ -1327,6 +1330,9 @@ def redistribute(
             use_graph_based_transform=use_graph_based_transform,
         ),
         device_mesh,
+        placements,
+        shape=old_spec.shape,
+        stride=old_spec.stride,
     )
     dtensor_input._spec = copy.deepcopy(new_spec)
     return dtensor_input  # returns DTensor
