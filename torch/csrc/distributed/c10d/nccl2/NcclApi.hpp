@@ -201,14 +201,16 @@ class NcclApi {
   // may be calling any NCCL operation while commAbort runs.
   [[nodiscard]] virtual ncclResult_t commAbort(ncclComm_t comm) = 0;
 
-  // Revokes in-flight operations without freeing resources (upstream does
-  // not document whether other ranks must also call it). Always
-  // passes revokeFlags = NCCL_REVOKE_DEFAULT (0). May return ncclInProgress;
-  // poll commGetAsyncError until ncclSuccess. Once complete, comm is
-  // quiesced and safe for commDestroy, commSplit and commShrink. New
-  // collectives on a revoked comm return ncclInvalidUsage. splitShare and
-  // shrinkShare are disabled for a revoked parent. Returns ncclInvalidUsage
-  // without NCCL_HAS_COMM_REVOKE.
+  // Local (per NCCL 2.32 src/init.cc; not documented upstream): only sets
+  // this rank's abort flags and drains its streams and proxy; peers are not
+  // notified, so each rank revokes its own comm. Revokes in-flight operations
+  // without freeing resources. Always passes revokeFlags =
+  // NCCL_REVOKE_DEFAULT (0). May return ncclInProgress; poll
+  // commGetAsyncError until ncclSuccess. Once complete, comm is quiesced and
+  // safe for commDestroy, commSplit and commShrink. New collectives on a
+  // revoked comm return ncclInvalidUsage. splitShare and shrinkShare are
+  // disabled for a revoked parent. Returns ncclInvalidUsage without
+  // NCCL_HAS_COMM_REVOKE.
   [[nodiscard]] virtual ncclResult_t commRevoke(ncclComm_t comm) = 0;
 
   // Local. Queries progress and errors of asynchronous operations on comm.
