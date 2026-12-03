@@ -1891,6 +1891,33 @@ class DistributeWithStridedShardTest(DTensorContinuousTestBase):
         else:
             return ""
 
+    def test_debug_mode_trace_non_shard_order_source(self):
+        # DebugMode stringifies the redistribute plan. For a source whose
+        # _StridedShard is not a shard order (or a greedy plan that undoes mesh
+        # dims in another order) the trace builder used to raise, although the
+        # redistribution itself runs; it now shows the raw placements.
+        mesh = init_device_mesh(self.device_type, (4, 2))
+        x = torch.randn(16, 4, device=self.device_type)
+        sf2 = _StridedShard(0, split_factor=2)
+        for src, dst, expected_trace in (
+            ((Replicate(), sf2), (Replicate(), Replicate()), "R_S(0, 2)->RR"),
+            ((Replicate(), sf2), (Shard(1), Replicate()), "R_S(0, 2)->RR->S(1)R"),
+            (
+                (Shard(0), sf2),
+                (Replicate(), Replicate()),
+                "S(0)[0]_S(0, 2)[1]->S(0)R->RR",
+            ),
+        ):
+            dt = distribute_tensor(x, mesh, src)
+            with DebugMode(record_torchfunction=False) as debug_mode:
+                out = dt.redistribute(mesh, dst)
+            self.assertEqual(out.placements, dst)
+            self.assertEqual(out.full_tensor(), x)
+            trace = self._extract_redistribute_trace_from_debug_mode(
+                debug_mode.debug_string()
+            )
+            self.assertEqual(trace, expected_trace)
+
     def test_strided_shard_redistribution(self):
         torch.manual_seed(21)
         # 1D mesh: _StridedShard -> Replicate uses the greedy path's 1D shortcut

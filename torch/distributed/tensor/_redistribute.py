@@ -769,6 +769,10 @@ class DTensorRedistributePlanner:
         Generate a string representation of the sequence of state transitions
         (placements and shard orders) as described by the given transform_info.
 
+        If the source cannot be normalized into a shard order, or the plan does
+        not follow it (greedy-planner plans are built from the raw placements),
+        the plan is stringified on the raw placements instead of raising.
+
         Args:
             mesh: The DeviceMesh used for the redistribution.
             transform_infos: A sequence of _TransformInfo objects describing each
@@ -788,12 +792,39 @@ class DTensorRedistributePlanner:
             raise AssertionError(
                 f"dimensions mismatch {len(src_placement)} vs {mesh.ndim}"
             )
-        if use_strided_shard_as_shard_order:
-            src_placement, src_shard_order = (
-                DTensorSpec._normalize_placements_into_shard_order(
-                    src_placement, mesh, use_strided_shard_as_shard_order=True
+        try:
+            placement, shard_order = src_placement, src_shard_order
+            if use_strided_shard_as_shard_order:
+                placement, shard_order = (
+                    DTensorSpec._normalize_placements_into_shard_order(
+                        src_placement, mesh, use_strided_shard_as_shard_order=True
+                    )
                 )
+            return DTensorRedistributePlanner._stringify_transform_infos_impl(
+                transform_infos, placement, shard_order
             )
+        except (_StridedShardNotDecodableError, ValueError):
+            # The source is not a shard order, or the plan undoes mesh dims in
+            # a different order than the shard order (the greedy planner works
+            # on the raw placements). This is only a debug trace, so show the
+            # raw placements step by step instead of raising.
+            return DTensorRedistributePlanner._stringify_transform_infos_impl(
+                transform_infos, src_placement, None, literal=True
+            )
+
+    @staticmethod
+    def _stringify_transform_infos_impl(
+        transform_infos: Sequence[_TransformInfo],
+        src_placement: tuple[Placement, ...],
+        src_shard_order: ShardOrder | None,
+        literal: bool = False,
+    ) -> str:
+        """Replay transform_infos from src_placement and stringify each state.
+
+        With literal=True, only the placements are replayed and each state
+        shows its default shard order, so plans that do not follow a shard
+        order can still be stringified.
+        """
         if src_shard_order is None:
             src_shard_order = DTensorSpec.compute_default_shard_order(src_placement)
         cur_placement = list(src_placement)
@@ -812,13 +843,27 @@ class DTensorRedistributePlanner:
         for transform_info in transform_infos:
             is_flattened = isinstance(transform_info, _FlattenedTransformInfo)
 
-            _update_shard_order_and_placements(
-                transform_info, cur_placement, shard_order_dict
-            )
+            if literal:
+                mesh_dims = (
+                    transform_info.original_mesh_dims
+                    if isinstance(transform_info, _FlattenedTransformInfo)
+                    else (transform_info.mesh_dim,)
+                )
+                for mesh_dim in mesh_dims:
+                    cur_placement[mesh_dim] = transform_info.src_dst_placements[1]
+                new_shard_order = DTensorSpec.compute_default_shard_order(
+                    tuple(cur_placement)
+                )
+            else:
+                _update_shard_order_and_placements(
+                    transform_info, cur_placement, shard_order_dict
+                )
+                new_shard_order = DTensorRedistributePlanner._dict_to_ShardOrder(
+                    shard_order_dict
+                )
 
             new_state = DTensorRedistributePlanner.DistState(
-                tuple(cur_placement),
-                DTensorRedistributePlanner._dict_to_ShardOrder(shard_order_dict),
+                tuple(cur_placement), new_shard_order
             )
             state_list.append(new_state)
             is_flattened_list.append(is_flattened)
