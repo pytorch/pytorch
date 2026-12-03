@@ -776,20 +776,6 @@ class StrictNumericsFallbackTest(StrictNumericsTestCase):
             backend=_compile_without_decompositions,
         )
 
-    @ops(
-        [op for op in op_db if op.name in ("fmin", "fmax")],
-        allowed_dtypes=(torch.float32,),
-    )
-    @parametrize("numerics", NUMERICS_MODES)
-    def test_without_decompositions(self, device, dtype, op, numerics):
-        x = specials(dtype, device)
-        self.check_strict(
-            op.op,
-            (x, x.roll(1)),
-            numerics=numerics,
-            backend=_compile_without_decompositions,
-        )
-
 
 instantiate_device_type_tests(
     StrictNumericsFallbackTest, globals(), only_for=("cpu", "cuda")
