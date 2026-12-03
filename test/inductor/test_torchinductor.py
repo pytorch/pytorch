@@ -2642,18 +2642,18 @@ class CommonTemplate:
             ),
         )
 
-    @parametrize(
-        "dtype,fill",
-        (
-            (torch.uint8, -1),
-            (torch.uint8, 200),
-            (torch.int32, -7),
-            (torch.int64, 2**40),
-        ),
-    )
-    def test_constant_pad_integer_fill_broadcast(self, dtype, fill):
+    @parametrize("dtype", (torch.uint8, torch.int32, torch.int64))
+    def test_constant_pad_integer_fill_broadcast(self, dtype):
+        # Literal fills, since an int from a closure or argument becomes a
+        # SymInt under dynamic shapes, and the pad lowering can't take one.
         def fn(a):
-            return aten.constant_pad_nd(a, [2, 1], fill)
+            padded = (
+                aten.constant_pad_nd(a, [2, 1], -1),
+                aten.constant_pad_nd(a, [2, 1], 100),
+            )
+            if dtype == torch.int64:
+                padded += (aten.constant_pad_nd(a, [2, 1], 2**40),)
+            return padded
 
         # A one-element input is a broadcast load, so the fill is the output
         # for padded elements and goes through tl.where.
