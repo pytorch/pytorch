@@ -693,10 +693,17 @@ class FSDPParamGroup:
             record_function(self._with_fqn("FSDP::post_forward")),
         ):
             # for AC(fully_shard(model)), AC runs fsdp's _pre_forward
-            # it shouldn't change post_forward_order
+            # it shouldn't change post_forward_order. When grad is enabled and
+            # the output has no grad-requiring tensors (e.g. a frozen decoder
+            # layer), no pre-backward hook is registered so recording it would
+            # only trigger wasted backward prefetches later.
             if not is_bw():
                 self.reshard()
-                if record_post_forward:
+                if record_post_forward and (
+                    not torch.is_grad_enabled()
+                    or bool(collect_grad_tensors(output))
+                    or torch._C._are_functorch_transforms_active()
+                ):
                     self._record_post_forward()
             self._training_state = TrainingState.IDLE
             return output
