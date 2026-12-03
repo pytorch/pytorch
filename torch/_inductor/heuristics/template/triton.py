@@ -1795,6 +1795,41 @@ class CUDAConfigHeuristic(BaseConfigHeuristic):
             if BLOCK_N % BLOCK_M == 0
         ]
 
+    # Measured on B200: once A and B together exceed this, 2-CTA mm/addmm
+    # configs re-read B from DRAM at GROUP_M=8 and run faster at 16; below it
+    # 16 is neutral or slightly slower.
+    _TWO_CTAS_GROUP_M_MIN_OPERAND_BYTES = 64 * 2**20
+
+    def preprocess_mm_configs(
+        self,
+        m: int,
+        n: int,
+        k: int,
+        configs: list[BaseConfig],
+        **kwargs: Any,
+    ) -> Generator[TritonConfig, None, None]:
+        if (
+            kwargs.get("op_name") in ("mm", "addmm")
+            and config.max_autotune_gemm_search_space != "EXHAUSTIVE"
+            and any(getattr(c, "two_ctas", False) for c in configs)
+        ):
+            m_hint, n_hint, k_hint = (
+                int(s)
+                if isinstance(s, (int, sympy.Integer))
+                else V.graph.sizevars.optimization_hint(s, fallback=0)
+                for s in (m, n, k)
+            )
+            dtype_size = kwargs.get("dtype_size") or 2
+            operand_bytes = (m_hint + n_hint) * k_hint * dtype_size
+            if operand_bytes > self._TWO_CTAS_GROUP_M_MIN_OPERAND_BYTES:
+                configs = [
+                    dataclasses.replace(c, group_m=16)
+                    if getattr(c, "two_ctas", False) and c.group_m == 8
+                    else c
+                    for c in configs
+                ]
+        return super().preprocess_mm_configs(m, n, k, configs, **kwargs)
+
     def get_flex_attn_fwd_configs(
         self,
         head_dim: int,
