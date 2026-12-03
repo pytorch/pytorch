@@ -369,6 +369,22 @@ class FSDPState(_State):
                 self._state_ctx.iter_forward_root = None
             return self._cast_output_dtype(output)
 
+    @_dynamo_disable
+    def _complete_standalone_no_grad_forward(self, output: Any) -> Any:
+        # Standalone no-grad call on a subset of a grouped FSDP unit (e.g. eval
+        # or RL logit computation): reshard per policy, return to IDLE, and
+        # release iter_forward_root / deferred all-gather state without adding
+        # entries to post_forward_order (no backward will follow).
+        with _spmd_no_typecheck():
+            for fsdp_param_group in self._fsdp_param_groups:
+                fsdp_param_group.reshard()
+                fsdp_param_group._training_state = TrainingState.IDLE
+            self._training_state = TrainingState.IDLE
+            output = self._force_complete_incomplete_states(output)
+            self._comm_ctx.release_all_gather_state_for_comm_reuse()
+            self._state_ctx.iter_forward_root = None
+            return self._cast_output_dtype(output)
+
     def _cast_forward_inputs(
         self, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> tuple[tuple[Any, ...], dict[str, Any]]:
@@ -739,27 +755,13 @@ def _register_group_forward_hooks(
         @_dynamo_disable
         @functools.wraps(state._post_forward)
         def wrapped_post_hook(hook_module: nn.Module, input: Any, output: Any) -> Any:
-            # Complete immediately only when this call itself entered as
-            # standalone no-grad (modules_to_run left empty); if an earlier
-            # with-grad partial call left modules_to_run non-empty, keep the
-            # partial path so we do not free weights its autograd graph needs.
-            if (
+            is_standalone_no_grad = (
                 state._state_ctx.iter_forward_root is state
                 and not modules_to_run
                 and not torch.is_grad_enabled()
-            ):
-                pf_len = len(state._comm_ctx.post_forward_order)
-                output = state._post_forward(hook_module, input, output)
-                # Standalone no-grad calls have no matching backward; drop only
-                # what this call appended without disturbing prior entries.
-                del state._comm_ctx.post_forward_order[pf_len:]
-                for group in state._fsdp_param_groups:
-                    while (
-                        group._post_forward_indices
-                        and group._post_forward_indices[-1] >= pf_len
-                    ):
-                        group._post_forward_indices.pop()
-                return output
+            )
+            if is_standalone_no_grad:
+                return state._complete_standalone_no_grad_forward(output)
             if module in modules_to_run:
                 modules_to_run.remove(module)
                 if len(modules_to_run) == 0:
