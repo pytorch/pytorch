@@ -209,12 +209,17 @@ class TestInductorCompileToPythonGPUCodegen(TestCase):
         super().setUp()
         device_ops = get_device_op_overrides(GPU_TYPE)
         # Devices with exchange functions guard the body with try/finally instead
-        # of a device_guard() context manager plus set_device().
+        # of a device_guard() context manager.
+        set_device = device_ops.set_device(0)
         if device_ops.device_exchange_functions() is None:
-            self.enter_device = f"with {device_ops.device_guard(0)}:\n        {device_ops.set_device(0)}"
+            self.enter_device = (
+                f"with {device_ops.device_guard(0)}:\n        {set_device}"
+            )
             self.exit_device = ""
         else:
-            self.enter_device = "_prev_device_0 = _exchange_device(0)\n    try:"
+            self.enter_device = (
+                f"_prev_device_0 = _exchange_device(0)\n    try:\n        {set_device}"
+            )
             self.exit_device = (
                 "\n    finally:\n        _maybe_exchange_device(_prev_device_0)"
             )
