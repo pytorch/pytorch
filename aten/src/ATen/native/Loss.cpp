@@ -3,6 +3,7 @@
 #include <ATen/core/Reduction.h>
 #include <ATen/Dispatch.h>
 #include <ATen/ExpandUtils.h>
+#include <ATen/MemoryOverlap.h>
 #include <ATen/TensorIterator.h>
 #include <ATen/TensorMeta.h>
 #include <ATen/TensorOperators.h>
@@ -278,24 +279,56 @@ Tensor kl_div(const Tensor& input, const Tensor& target, int64_t reduction, bool
 }
 
 Tensor binary_cross_entropy_cpu(const Tensor& input, const Tensor& target, const std::optional<Tensor>& weight_opt, int64_t reduction) {
-    Tensor loss = at::empty_like(input);
+    Tensor loss = reduction == at::Reduction::None
+        ? at::empty_like(input)
+        : at::empty({0}, input.options());
     return at::native::binary_cross_entropy_out_cpu(
         input, target, weight_opt, reduction, loss);
 }
 
 Tensor& binary_cross_entropy_out_cpu(const Tensor& input, const Tensor& target, const std::optional<Tensor>& weight_opt, int64_t reduction, Tensor& loss) {
-    Tensor loss_squeezed = at::squeeze(loss);
+    TORCH_CHECK_VALUE(
+        reduction == at::Reduction::None || reduction == at::Reduction::Mean ||
+            reduction == at::Reduction::Sum,
+        "binary_cross_entropy: invalid reduction ", reduction);
+    Tensor input_squeezed = at::squeeze(input);
+    Tensor target_squeezed = at::squeeze(target);
+    Tensor unreduced = loss;
+    if (reduction != at::Reduction::None) {
+        // `loss` only receives the 0-d reduced value (it is resized below), so
+        // compute the elementwise loss into a temporary. `loss` is then no
+        // longer an operand of the iterator or of `mul_`, which checked it for
+        // overlap with input/target/weight, so check those here: input/target
+        // squeezed, as the iterator would, and the weight unsqueezed, as the
+        // in-place `mul_` would.
+        at::assert_no_internal_overlap(loss);
+        at::assert_no_partial_overlap(at::squeeze(loss), input_squeezed);
+        at::assert_no_partial_overlap(at::squeeze(loss), target_squeezed);
+        if (weight_opt.has_value() && weight_opt->defined()) {
+            at::assert_no_partial_overlap(loss, *weight_opt);
+        }
+        // squeeze(unreduced) must be the shape the iterator below writes, the
+        // broadcast of the squeezed operands. When that is the squeezed input's
+        // shape, allocate like the input (its layout, and its unsqueezed shape,
+        // which `mul_(weight)` relies on); otherwise the shape has no size-1
+        // dims, so squeeze(empty(shape)) is that shape.
+        auto shape = at::infer_size(input_squeezed.sizes(), target_squeezed.sizes());
+        unreduced = input_squeezed.sizes() == c10::IntArrayRef(shape)
+            ? at::empty_like(input, loss.options())
+            : at::empty(shape, loss.options());
+    }
+    Tensor loss_squeezed = at::squeeze(unreduced);
 
     auto iter = TensorIteratorConfig()
       .add_output(loss_squeezed)
-      .add_owned_const_input(at::squeeze(input))
-      .add_owned_const_input(at::squeeze(target))
+      .add_const_input(input_squeezed)
+      .add_const_input(target_squeezed)
       .build();
 
     AT_DISPATCH_FLOATING_TYPES_AND2(
         ScalarType::Half,
         ScalarType::BFloat16,
-        loss.scalar_type(),
+        unreduced.scalar_type(),
         "binary_cross_entropy",
         [&] {
           at::native::cpu_kernel(
@@ -317,11 +350,16 @@ Tensor& binary_cross_entropy_out_cpu(const Tensor& input, const Tensor& target, 
         });
 
     if (weight_opt.has_value() && weight_opt->defined()) {
-        loss.mul_(*weight_opt);
+        unreduced.mul_(*weight_opt);
     }
     if (reduction != at::Reduction::None) {
-        Tensor loss_reduced = apply_loss_reduction(loss, reduction);
-        loss.resize_as_(loss_reduced).copy_(loss_reduced);
+        // Resize `loss` without a warning and reduce into it.
+        loss.resize_({});
+        if (reduction == at::Reduction::Mean) {
+            at::mean_out(loss, unreduced, IntArrayRef{});
+        } else {
+            at::sum_out(loss, unreduced, IntArrayRef{});
+        }
     }
     return loss;
 }

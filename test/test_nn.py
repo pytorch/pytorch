@@ -48,6 +48,7 @@ from torch.testing._internal.common_nn import NNTestCase, NewModuleTest, Criteri
     module_tests, criterion_tests, loss_reference_fns, _create_basic_net, \
     ctcloss_reference, get_new_module_tests, single_batch_reference_fn, _test_bfloat16_ops, _test_module_empty_input
 from torch.testing._internal.common_device_type import dtypesIfMPS, instantiate_device_type_tests, dtypes, \
+    expectedFailureXPU, \
     dtypesIfCUDA, precisionOverride, onlyCUDA, onlyCPU, onlyAccelerator, \
     skipCUDAIf, skipCUDAIfMiopen, skipCUDAIfNoCudnn, skipCUDAIfNotRocm, largeMPSBufferTest, skipMPS, \
     onlyNativeDeviceTypes, deviceCountAtLeast, largeTensorTest, expectedFailureMeta, \
@@ -8916,6 +8917,71 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(out.untyped_storage().nbytes(), out.element_size())
         expected = (input - target).square()
         self.assertEqual(out, expected.mean() if reduction == 1 else expected.sum())
+
+    # torch-xpu-ops' binary_cross_entropy kernel still computes the elementwise
+    # loss into a squeezed view of out. TODO(anshul): link the torch-xpu-ops issue.
+    @expectedFailureXPU
+    @onlyNativeDeviceTypes
+    @dtypes(torch.float32, torch.float64)
+    @dtypesIfMPS(torch.float32)
+    @parametrize_test("reduction", [subtest(1, name="mean"), subtest(2, name="sum")])
+    @parametrize_test("out_shape", [(), (0,)])
+    @parametrize_test("weighted", [False, True])
+    def test_bce_loss_reduced_out_storage(self, device, dtype, reduction, out_shape, weighted):
+        input = torch.rand(4, 5, 6, device=device, dtype=dtype)
+        target = torch.rand_like(input)
+        weight = torch.rand_like(input) if weighted else None
+        out = torch.empty(out_shape, device=device, dtype=dtype)
+        result = torch.ops.aten.binary_cross_entropy.out(input, target, weight, reduction, out=out)
+
+        self.assertIs(result, out)
+        self.assertEqual(out.shape, ())
+        self.assertEqual(out.untyped_storage().nbytes(), out.element_size())
+        # Reference from the unreduced functional, which never writes to an out.
+        expected = F.binary_cross_entropy(input, target, weight, reduction="none")
+        self.assertEqual(out, expected.mean() if reduction == 1 else expected.sum())
+
+    # The MPS kernel requires input and target of the same shape.
+    @expectedFailureMPS
+    # torch-xpu-ops' binary_cross_entropy kernel still computes the elementwise
+    # loss into a squeezed view of out. TODO(anshul): link the torch-xpu-ops issue.
+    @expectedFailureXPU
+    @onlyNativeDeviceTypes
+    @dtypes(torch.float32)
+    @parametrize_test("reduction", [subtest(1, name="mean"), subtest(2, name="sum")])
+    def test_bce_loss_reduced_squeezed_shapes(self, device, dtype, reduction):
+        # The kernel pairs input and target after squeezing them and broadcasts
+        # the squeezed shapes: (5, 1) with (5,) gives 5 losses, (5,) with (4, 5)
+        # gives 20.
+        for input_shape, target_shape in (((5, 1), (5,)), ((5,), (4, 5))):
+            input = torch.rand(input_shape, device=device, dtype=dtype)
+            target = torch.rand(target_shape, device=device, dtype=dtype)
+            unreduced = F.binary_cross_entropy(
+                *torch.broadcast_tensors(input.squeeze(), target.squeeze()), reduction="none"
+            )
+            expected = unreduced.mean() if reduction == 1 else unreduced.sum()
+            # Deterministic mode fills uninitialized memory with NaN, so any
+            # element of the elementwise loss the kernel leaves unwritten shows.
+            with DeterministicGuard(True):
+                result = torch.ops.aten.binary_cross_entropy(input, target, None, reduction)
+                out = torch.empty((), device=device, dtype=dtype)
+                torch.ops.aten.binary_cross_entropy.out(input, target, None, reduction, out=out)
+            self.assertEqual(result, expected)
+            self.assertEqual(out, expected)
+
+    # The MPS and torch-xpu-ops functionals still allocate an input-sized result.
+    @expectedFailureMPS
+    @expectedFailureXPU
+    @onlyNativeDeviceTypes
+    @dtypes(torch.float32, torch.float64)
+    @dtypesIfMPS(torch.float32)
+    @parametrize_test("reduction", ["mean", "sum"])
+    def test_bce_loss_reduced_storage(self, device, dtype, reduction):
+        input = torch.rand(4, 5, 6, device=device, dtype=dtype)
+        loss = F.binary_cross_entropy(input, torch.rand_like(input), reduction=reduction)
+
+        self.assertEqual(loss.shape, ())
+        self.assertEqual(loss.untyped_storage().nbytes(), loss.element_size())
 
     @onlyAccelerator
     def test_mse_loss_error(self, device):

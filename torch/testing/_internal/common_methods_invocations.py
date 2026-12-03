@@ -18100,7 +18100,6 @@ op_db: list[OpInfo] = [
                 "TestJit",
                 "test_variant_consistency_jit",
             ),
-            # RuntimeError: output with shape [] doesn't match the broadcast shape [5, 5]
         ),
         skips=(
             # RuntimeError: expected int at position 0, but got: Tensor
