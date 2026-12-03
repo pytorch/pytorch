@@ -57,7 +57,24 @@ class _CheckpointTestBase(ShardedTensorTestBase):
         backend = dist.Backend.default_device_backend_map.get(self.device_type)
         if backend is None or not dist.is_backend_available(backend):
             self.skipTest(f"No distributed backend available for {self.device_type}")
+        if torch.get_device_module(self.device_type).device_count() < self.world_size:
+            self.skipTest(f"requires {self.world_size} {self.device_type} devices")
         super().setUp()
+
+    def init_pg(self, backend=None):
+        if backend is None:
+            backend = self.backend(self.device_type)
+        device = None
+        if backend != dist.Backend.GLOO:
+            device = torch.device(self.device_type, self.rank)
+            torch.get_device_module(device).set_device(device)
+        dist.init_process_group(
+            backend=backend,
+            world_size=self.world_size,
+            rank=self.rank,
+            init_method=f"file://{self.file_name}",
+            device_id=device,
+        )
 
 
 class TestDistributedCheckpointing(_CheckpointTestBase):
