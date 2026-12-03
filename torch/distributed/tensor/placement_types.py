@@ -1857,6 +1857,10 @@ class Partial(torch._C._distributed.Partial):
         if self.reduce_op == "sum":
             if tensor.is_floating_point() or tensor.is_complex():
                 return tensor / num_chunks
+            if not mesh._is_current_rank_part_of_mesh():
+                # Ranks outside the mesh hold an empty local tensor (see
+                # Replicate._make_replicate_tensor) and have no coordinate.
+                return tensor
             return Partial._keep_on_first_coordinate(
                 tensor, mesh._sym_get_coordinate(mesh_dim)
             )

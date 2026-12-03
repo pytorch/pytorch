@@ -16,7 +16,9 @@ from torch.distributed.tensor._op_schema import (
     ArgsType,
     KwargsType,
     OpSchema,
+    OpStrategy,
     RuntimeSchemaInfo,
+    TupleStrategy,
 )
 from torch.distributed.tensor._ops.single_dim_strategy import (
     _BASE_OP_ONLY_FULL_MESH_FILTERS,
@@ -185,10 +187,10 @@ def _adapt_full_mesh_strategy_filter(
 
     Filters are written for their base op: some check ``op_schema.op`` or read
     args by position. For an out variant, the out args are stripped from the
-    schema and the trailing out-arg input specs (one per output, appended by
-    ``_make_out_variant_strategy_fn``) are dropped, so the filter sees the same
-    inputs as for the base op. Filters in _BASE_OP_ONLY_FULL_MESH_FILTERS are
-    not inherited.
+    schema and the trailing out-arg input specs (appended by
+    ``_make_out_variant_strategy_fn``, and counted the same way here) are
+    dropped, so the filter sees the same inputs as for the base op. Filters in
+    _BASE_OP_ONLY_FULL_MESH_FILTERS are not inherited.
     """
     if (
         full_mesh_strategy_filter is None
@@ -196,8 +198,47 @@ def _adapt_full_mesh_strategy_filter(
     ):
         return None
     base_filter = full_mesh_strategy_filter
-    num_out_specs = _schema_tensor_output_count(base_op) if out_op is not None else 0
+    base_num_outputs = _schema_tensor_output_count(base_op)
     output_arg_name_set = set(output_arg_names)
+
+    def _count_tensor_args(value: object) -> int:
+        if isinstance(value, (OpStrategy, DTensorSpec, TensorMeta)):
+            return 1
+        if isinstance(value, TupleStrategy):
+            return len(value.children)
+        if isinstance(value, (list, tuple)):
+            return sum(_count_tensor_args(item) for item in value)
+        return 0
+
+    def _num_out_arg_specs(args_schema: ArgsType, kwargs_schema: KwargsType) -> int:
+        # Mirror _make_out_variant_strategy_fn: each out arg holding tensors
+        # appends one placement (or one per base output for a single out arg
+        # holding several tensors); an out arg with no tensor appends none.
+        if out_op is None:
+            return 0
+        out_values = [
+            value
+            for arg, value in zip(
+                (a for a in out_op._schema.arguments if not a.kwarg_only),
+                args_schema,
+            )
+            if arg.name in output_arg_name_set
+        ]
+        out_values += [
+            value
+            for name, value in kwargs_schema.items()
+            if name in output_arg_name_set
+        ]
+        num_specs = 0
+        for value in out_values:
+            tensor_count = _count_tensor_args(value)
+            if tensor_count == 0:
+                continue
+            if tensor_count > 1 and len(output_arg_names) == 1:
+                num_specs += base_num_outputs
+            else:
+                num_specs += 1
+        return num_specs
 
     def adapted(
         mesh: DeviceMesh,
@@ -207,6 +248,7 @@ def _adapt_full_mesh_strategy_filter(
     ) -> bool:
         args_schema, kwargs_schema = op_schema.args_schema, op_schema.kwargs_schema
         if out_op is not None:
+            num_out_specs = _num_out_arg_specs(args_schema, kwargs_schema)
             args_schema, kwargs_schema = _strip_output_args_for_base_call(
                 out_op, output_arg_name_set, args_schema, kwargs_schema
             )
