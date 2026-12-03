@@ -12,6 +12,7 @@ green-context-backed memory pools.  ``__torch_function__`` then forks each
 Pointwise tails (relu, bias-add, gelu, ...) consume the concatenated output.
 """
 
+import ast
 import contextlib
 import copy
 import functools
@@ -30,7 +31,6 @@ import torch
 import torch._inductor.config as inductor_config
 import torch.nn as nn
 import torch.nn.functional as F
-from torch._dynamo.utils import counters
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -354,13 +354,12 @@ def _capture_localized_aot(module, *forward_args):
             fw_compiler=aot_compiler,
         )
 
-    compiled = torch.compile(module, backend=capturing_backend, fullgraph=False)
+    compiled = torch.compile(module, backend=capturing_backend, fullgraph=True)
     with torch.inference_mode():
         compiled(*forward_args)
         torch.cuda.synchronize()
-    if not captured:
-        raise AssertionError("post-AOT graph was not captured")
-    return captured[0]
+    (graph,) = captured
+    return graph
 
 
 def _eager_and_localized(
@@ -1277,6 +1276,34 @@ class TestLocalizationCudagraphs(TestCase):
         torch._dynamo.reset()
         super().tearDown()
 
+    def _assert_localized_replay(self, device_index):
+        from torch._inductor.cudagraph_trees import ExecutionState, get_manager
+
+        manager = get_manager(device_index, create_if_none_exists=False)
+        self.assertIsNotNone(manager)
+        self.assertEqual(manager.path_state, ExecutionState.EXECUTION)
+        self.assertTrue(manager.external_pools)
+
+    @_requires_green_contexts
+    @torch.inference_mode()
+    @parametrize("case", ("fused_qkv", "bf16_linear"))
+    def test_localized_replay_numerics(self, device, case):
+        torch.manual_seed(0)
+        if case == "fused_qkv":
+            model = _FusedQKV(64, 4, 16).to(device).eval()
+            dtype, extra_args = torch.float32, (2, 8)
+        else:
+            model = nn.Linear(64, 128, bias=False, device=device, dtype=torch.bfloat16)
+            dtype, extra_args = torch.bfloat16, ()
+        inputs = [torch.randn(16, 64, device=device, dtype=dtype) for _ in range(3)]
+        expected = [model(x, *extra_args) for x in inputs]
+        torch.cuda.localize(model)
+        compiled = torch.compile(model, fullgraph=True, mode="reduce-overhead")
+        for x, ref in zip(inputs, expected):
+            torch.compiler.cudagraph_mark_step_begin()
+            self.assertEqual(compiled(x, *extra_args), ref, rtol=1e-2, atol=1e-2)
+        self._assert_localized_replay(inputs[-1].device.index)
+
     @_requires_green_contexts
     @torch.inference_mode()
     @parametrize("compiled", (False, True))
@@ -1317,8 +1344,6 @@ class TestLocalizationCudagraphs(TestCase):
     def test_call_concurrent_with_replay(self, device, caller):
         # A localized call that does not replay a CUDA graph must not get the
         # blocks a concurrent replay on another stream writes to.
-        from torch._inductor.cudagraph_trees import get_container
-
         model = nn.Linear(8, 8, bias=False, device=device)
         model.weight.fill_(1)
         x1 = torch.ones(4, 8, device=device)
@@ -1374,7 +1399,7 @@ class TestLocalizationCudagraphs(TestCase):
             torch.cuda.synchronize()
         self.assertEqual(out, torch.full_like(out, 8))
         self.assertEqual(replayed, torch.zeros_like(replayed))
-        self.assertTrue(get_container(x1.device.index).tree_manager.external_pools)
+        self._assert_localized_replay(x1.device.index)
 
     @_requires_green_contexts
     @torch.inference_mode()
@@ -1431,9 +1456,6 @@ class TestLocalizationAllocatorMeta(TestCase):
       ``with torch.cuda.use_mem_pool(...)`` around the matching
       scheduler node's allocations;
     * non-localized compiles still produce single-pool allocations.
-
-    Performance measurements live in
-    ``benchmarks/localization/test_localization_benchmark.py``.
     """
 
     hw_classification = HardwareClassification.CUDA
@@ -1443,106 +1465,45 @@ class TestLocalizationAllocatorMeta(TestCase):
         torch._dynamo.reset()
 
     @_requires_green_contexts
-    def test_per_branch_nodes_carry_paired_stream_and_mempool_meta(self):
-        """Each per-branch matmul node carries both ``stream`` and
-        ``mempool``; the two indices are paired by branch (same node
-        carries matching (stream, mempool)); the two branches use
-        distinct pairs."""
-        m = _OneLinear(4096, 4096, bias=False, dtype=torch.bfloat16).cuda().eval()
-        with torch.inference_mode():
-            torch.cuda.localize(m)
-        x = torch.randn(16, 4096, dtype=torch.bfloat16, device="cuda")
-        gm = _capture_localized_aot(m, x)
-
-        aten = torch.ops.aten
-        pairs: set = set()
-        for n in gm.graph.nodes:
-            if n.op != "call_function":
-                continue
-            if n.target not in (aten.mm.default, aten.addmm.default):
-                continue
-            c = n.meta.get("custom") or {}
-            self.assertIs(c.get("localization"), True)
-            s, a = c.get("stream"), c.get("mempool")
-            self.assertIsNotNone(
-                s,
-                f"per-branch matmul {n} should carry stream meta",
-            )
-            self.assertIsNotNone(
-                a,
-                f"per-branch matmul {n} should carry mempool meta",
-            )
-            pairs.add((s, a))
-
-        self.assertEqual(
-            len(pairs),
-            2,
-            f"expected two distinct (stream, mempool) pairs across "
-            f"the two branches, got {pairs}",
-        )
-        streams = {s for s, _ in pairs}
-        allocs = {a for _, a in pairs}
-        self.assertEqual(
-            len(streams),
-            2,
-            f"per-branch streams must be distinct, got {streams}",
-        )
-        self.assertEqual(
-            len(allocs),
-            2,
-            f"per-branch mempool indices must be distinct, got {allocs}",
-        )
-
-    @_requires_green_contexts
-    def test_cat_join_carries_no_mempool_meta(self):
-        """The trailing ``aten.cat`` produced by the dispatch join is
-        outside every branch, so it must NOT inherit either ``stream``
-        or ``mempool`` meta."""
-        m = _OneLinear(4096, 4096, bias=False, dtype=torch.bfloat16).cuda().eval()
-        with torch.inference_mode():
-            torch.cuda.localize(m)
-        x = torch.randn(16, 4096, dtype=torch.bfloat16, device="cuda")
-        gm = _capture_localized_aot(m, x)
-        cats = [
-            n
-            for n in gm.graph.nodes
-            if n.op == "call_function" and n.target is torch.ops.aten.cat.default
-        ]
-        self.assertTrue(cats, "expected at least one cat in localized graph")
-        for n in cats:
-            c = n.meta.get("custom") or {}
-            self.assertNotIn("localization", c)
-            self.assertNotIn("stream", c, f"cat {n} should not carry stream meta")
-            self.assertNotIn("mempool", c, f"cat {n} should not carry mempool meta")
-
-    @_requires_green_contexts
-    def test_output_code_wraps_per_branch_allocations(self):
-        """The inductor wrapper emits ``with torch.cuda.use_mem_pool(...)``
-        around the per-branch ``empty_strided_cuda`` calls.
-
-        The pool is looked up on every call, which cudagraph trees rely on to
-        route their recordings to each pool's ``cudagraph_pool``."""
-        from torch._inductor.utils import run_and_get_code
-
-        model = _LinearThen(4096, 4096, torch.relu).cuda().eval().to(torch.bfloat16)
+    def test_localized_branch_and_join_metadata(self):
+        model = _OneLinear(64, 128).cuda().eval()
+        x = torch.randn(16, 64, device="cuda")
         with torch.inference_mode():
             torch.cuda.localize(model)
-            x = torch.randn(16, 4096, dtype=torch.bfloat16, device="cuda")
-            _, codes = run_and_get_code(torch.compile(model, fullgraph=True), x)
+        gm = _capture_localized_aot(model, x)
 
-        self.assertTrue(codes, "no codegen captured from compile")
-        code = "\n\n".join(codes)
-        # The stream context and alignment copies may sit between the pool
-        # wrap and the allocation, so only require the allocation somewhere
-        # inside the wrapped block.
-        self.assertRegex(
-            code,
-            r"with torch\.cuda\.use_mem_pool\(\s*get_external_object_by_index\(\d+\),"
-            r"\s*device=\d+\s*\):"
-            r"(?:\n[^\n]*)*?\n\s+\w+ = empty_strided_cuda\(",
-            "expected `with use_mem_pool(..., device=N):` followed by an "
-            "indented `empty_strided_cuda(...)` call within the block",
-        )
+        num_domains = torch.cuda.green_contexts.get_num_locality_domains(x.device.index)
+        aten = torch.ops.aten
+        matmuls = [
+            node
+            for node in gm.graph.nodes
+            if node.op == "call_function"
+            and node.target in (aten.mm.default, aten.addmm.default)
+        ]
+        self.assertEqual(len(matmuls), num_domains)
+        streams, pools = set(), set()
+        for node in matmuls:
+            meta = node.meta.get("custom", {})
+            self.assertIs(meta.get("localization"), True)
+            self.assertIsNotNone(
+                meta.get("stream"), f"{node} is missing stream metadata"
+            )
+            self.assertIsNotNone(
+                meta.get("mempool"), f"{node} is missing pool metadata"
+            )
+            streams.add(meta["stream"])
+            pools.add(meta["mempool"])
+        self.assertEqual(len(streams), num_domains)
+        self.assertEqual(len(pools), num_domains)
+
+        cats = gm.graph.find_nodes(op="call_function", target=aten.cat.default)
+        self.assertTrue(cats, "expected a cat joining the localized branches")
+        for node in cats:
+            meta = node.meta.get("custom", {})
+            self.assertTrue(
+                {"localization", "stream", "mempool"}.isdisjoint(meta),
+                f"{node} unexpectedly carries branch metadata: {meta}",
+            )
 
     @_requires_green_contexts
     def test_non_localized_compile_has_no_use_mem_pool_wrap(self):
@@ -1560,32 +1521,51 @@ class TestLocalizationAllocatorMeta(TestCase):
         self.assertNotIn("use_mem_pool", "\n\n".join(codes))
 
     @_requires_green_contexts
-    def test_runtime_numerics_match_eager(self):
-        """Compiled localized forward matches eager forward to within
-        bf16 tolerance.  Confirms the use_mem_pool wraps don't perturb
-        results (they shouldn't -- they only redirect where storage is
-        allocated, not what gets computed)."""
-        torch.manual_seed(0)
-        eager_model = (
-            _LinearThen(4096, 4096, torch.relu).cuda().eval().to(torch.bfloat16)
-        )
-        loc_model = _LinearThen(4096, 4096, torch.relu).cuda().eval().to(torch.bfloat16)
-        loc_model.load_state_dict(eager_model.state_dict())
-        with torch.inference_mode():
-            torch.cuda.localize(loc_model)
+    def test_localized_allocations_and_numerics(self):
+        from torch._inductor.utils import run_and_get_code
 
+        torch.manual_seed(0)
+        model = _LinearThen(4096, 4096, torch.relu).cuda().eval().to(torch.bfloat16)
         x = torch.randn(16, 4096, dtype=torch.bfloat16, device="cuda")
         with torch.inference_mode():
-            ref = eager_model(x)
-            opt = torch.compile(loc_model, fullgraph=True)
-            out = opt(x)
-            torch.cuda.synchronize()
-        self.assertEqual(out, ref, rtol=1e-2, atol=1e-2)
+            expected = model(x)
+            torch.cuda.localize(model)
+            actual, codes = run_and_get_code(torch.compile(model, fullgraph=True), x)
+        self.assertEqual(actual, expected, rtol=1e-2, atol=1e-2)
+        self.assertTrue(codes, "no codegen captured from compile")
+
+        pool_lookups, pools_with_allocations = set(), set()
+        for code in codes:
+            for node in ast.walk(ast.parse(code)):
+                if not isinstance(node, ast.With):
+                    continue
+                for context in (item.context_expr for item in node.items):
+                    if not isinstance(context, ast.Call):
+                        continue
+                    if ast.unparse(context.func) != "torch.cuda.use_mem_pool":
+                        continue
+                    self.assertTrue(context.args, "expected a runtime pool lookup")
+                    lookup = ast.unparse(context.args[0])
+                    self.assertRegex(lookup, r"^get_external_object_by_index\(\d+\)$")
+                    keywords = [ast.unparse(keyword) for keyword in context.keywords]
+                    self.assertIn(f"device={x.device.index}", keywords)
+                    pool_lookups.add(lookup)
+                    if any(
+                        isinstance(call, ast.Call)
+                        and isinstance(call.func, ast.Name)
+                        and call.func.id == "empty_strided_cuda"
+                        for statement in node.body
+                        for call in ast.walk(statement)
+                    ):
+                        pools_with_allocations.add(lookup)
+
+        num_domains = torch.cuda.green_contexts.get_num_locality_domains(x.device.index)
+        self.assertEqual(len(pool_lookups), num_domains)
+        self.assertEqual(pools_with_allocations, pool_lookups)
 
     @_requires_green_contexts
     def test_compiled_numerics_match_eager_triton_fused(self):
-        """Companion to test_runtime_numerics_match_eager: compile with
-        max_autotune_gemm_backends="TRITON" so the matmul lowers to a
+        """Use max_autotune_gemm_backends="TRITON" so the matmul lowers to a
         Triton template instead of extern_kernels.mm, and on a workload
         (Linear -> GELU -> Linear) that gives the template a fusible
         epilogue.  The default-backend numerics path is already covered
@@ -1611,31 +1591,6 @@ class TestLocalizationAllocatorMeta(TestCase):
                 out = opt(x)
                 torch.cuda.synchronize()
         self.assertEqual(out, ref, rtol=1e-2, atol=1e-2)
-
-    @_requires_green_contexts
-    def test_fused_qkv_split_compiled(self):
-        """Compiled (reduce-overhead) companion to test_numerics_fused_qkv_split: the
-        CUDA-graph-captured localized forward must match eager."""
-        torch.manual_seed(0)
-        hidden, num_heads, head_dim, batch, seq_len = 64, 4, 16, 2, 8
-        eager_model = _FusedQKV(hidden, num_heads, head_dim).cuda().eval()
-        loc_model = _FusedQKV(hidden, num_heads, head_dim).cuda().eval()
-        loc_model.load_state_dict(eager_model.state_dict())
-        with torch.inference_mode():
-            torch.cuda.localize(loc_model)
-        x = torch.randn(batch * seq_len, hidden, device="cuda")
-        counters.clear()
-        with torch.inference_mode():
-            ref = eager_model(x, batch, seq_len)
-            opt = torch.compile(loc_model, fullgraph=True, mode="reduce-overhead")
-            # Warm up so the CUDA graph is captured + replayed.
-            for _ in range(3):
-                out = opt(x, batch, seq_len)
-            torch.cuda.synchronize()
-        self.assertEqual(out, ref, rtol=1e-2, atol=1e-2)
-        # The point of this test is the captured graph; a skip would silently
-        # downgrade it to an eager-ish run that still matches numerically.
-        self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
 
 
 class TestLocalizationRequiresInferenceMode(TestCase):
