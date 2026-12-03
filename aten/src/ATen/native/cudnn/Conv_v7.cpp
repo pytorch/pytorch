@@ -100,18 +100,23 @@ std::ostream& operator<<(std::ostream& out, const ConvolutionArgs& args) {
 //
 // ---------------------------------------------------------------------
 
+struct BenchmarkCacheKey {
+  ConvolutionParams params;
+  int64_t output_strides[2 + max_dim];
+};
+
 // TODO: Use something less heavy duty than a big honking mutex
 template <typename T>
 struct BenchmarkCache {
   std::mutex mutex;
   std::unordered_map<
-      ConvolutionParams,
+      BenchmarkCacheKey,
       T,
-      ParamsHash<ConvolutionParams>,
-      ParamsEqual<ConvolutionParams>>
+      ParamsHash<BenchmarkCacheKey>,
+      ParamsEqual<BenchmarkCacheKey>>
       map;
 
-  bool find(const ConvolutionParams& params, T* results) {
+  bool find(const BenchmarkCacheKey& params, T* results) {
     std::lock_guard<std::mutex> guard(mutex);
     auto it = map.find(params);
     if (it == map.end()) {
@@ -121,7 +126,7 @@ struct BenchmarkCache {
     return true;
   }
 
-  void insert(const ConvolutionParams& params, const T& results) {
+  void insert(const BenchmarkCacheKey& params, const T& results) {
     std::lock_guard<std::mutex> guard(mutex);
     map[params] = results;
   }
@@ -581,10 +586,16 @@ class AlgoIterator {
 
   void try_all(std::function<void(const perf_t& perf)> f) {
     bool only_use_default = args.params.deterministic && !benchmark;
+    ParamsWrapper<BenchmarkCacheKey> key;
+    key.pod.params = args.params;
+    std::copy(
+        args.output.strides().begin(),
+        args.output.strides().end(),
+        key.pod.output_strides);
 
     auto& cache = search::cache();
     perf_t algoPerf;
-    if (!only_use_default && cache.find(args.params, &algoPerf)) {
+    if (!only_use_default && cache.find(key.pod, &algoPerf)) {
       try {
         f(algoPerf);
         return;
@@ -597,7 +608,7 @@ class AlgoIterator {
       for (auto perf_iter = perf_begin; perf_iter != perf_end; ++perf_iter) {
         try {
           f(*perf_iter);
-          cache.insert(args.params, *perf_iter);
+          cache.insert(key.pod, *perf_iter);
           return true;
         } catch (c10::OutOfMemoryError&) {
           std::ignore = cudaGetLastError(); // clear CUDA error

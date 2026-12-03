@@ -4428,14 +4428,31 @@ class TestConvolutionNNCUDA(NNTestCase):
 
     @skipCUDAIfNoCudnn
     @skipCUDAIfRocm
+    @parametrize_test("benchmark", [False, True])
+    def test_cudnn_convolution_out_strided_cache(self, device, benchmark):
+        input = torch.randn(2 + benchmark, 2, 5, 5, 5, device=device)
+        weight = torch.randn(3, 2, 2, 2, 2, device=device)
+        expected = F.conv3d(input.cpu(), weight.cpu())
+        args = (input, weight, [0] * 3, [1] * 3, [1] * 3, 1, benchmark, False, False)
+        # Warm a contiguous-output entry before using the same shape with strides.
+        self.assertEqual(torch.ops.aten.cudnn_convolution.default(*args), expected)
+        output = torch.empty(2 + benchmark, 3, 8, 8, 8, device=device)
+        output = output[:, :, ::2, ::2, ::2]
+        torch.ops.aten.cudnn_convolution.out(*args, out=output)
+        self.assertEqual(output, expected)
+
+    @skipCUDAIfNoCudnn
+    @skipCUDAIfRocm
     def test_cudnn_convolution_out_double_channels_last(self, device):
-        input = torch.randn(1, 1, 3, 3, 3, device=device, dtype=torch.double)
-        weight = torch.randn(2, 1, 2, 2, 2, device=device, dtype=torch.double)
+        input = torch.randn(1, 2, 3, 3, 3, device=device, dtype=torch.double)
+        weight = torch.randn(2, 2, 2, 2, 2, device=device, dtype=torch.double)
         expected = F.conv3d(input.cpu(), weight.cpu())
         output = torch.empty_like(
             expected, device=device, memory_format=torch.channels_last_3d
         )
         args = (input, weight, [0] * 3, [1] * 3, [1] * 3, 1, False, False, False)
+        # Double forces Contiguous format for both calls, so only output strides
+        # distinguish the channels-last output from this warmed contiguous plan.
         self.assertEqual(torch.ops.aten.cudnn_convolution.default(*args), expected)
         torch.ops.aten.cudnn_convolution.out(*args, out=output)
         self.assertEqual(output, expected)

@@ -61,6 +61,8 @@ std::string repro_from_args(const ConvolutionParams& args);
 //
 // ---------------------------------------------------------------------
 
+// ConvShared supplies memory_format for tensor preparation and descriptor/cache
+// consistency. Raw functions must not infer it again from the tensors.
 void raw_cudnn_convolution_forward_out(
     const Tensor& output,
     const Tensor& input,
