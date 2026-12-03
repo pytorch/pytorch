@@ -2608,22 +2608,22 @@ class CommonTemplate:
             ),
         )
 
-    def test__unsafe_masked_index_float_fill_broadcast_index(self):
-        def fn(a, mask, idx2, idx3, fill):
+    @parametrize("fill", (0.5, -1.0, 1e30, float("-inf"), float("nan")))
+    def test__unsafe_masked_index_float_fill_broadcast_index(self, fill):
+        def fn(a, mask, idx2, idx3):
             return aten._unsafe_masked_index(a, mask, [None, None, idx2, idx3], fill)
 
         # One-element index tensors take the broadcast load path, where the
         # fill reaches the index load through tl.where.
-        for fill in (0.5, -1.0, 1e30, float("-inf"), float("nan")):
-            self.common(
-                functools.partial(fn, fill=fill),
-                (
-                    torch.randn(13, 5, 1, 2, device=self.device),
-                    torch.rand(13, 5, 1, 1, device=self.device) > 0.5,
-                    torch.zeros(1, 1, dtype=torch.int64, device=self.device),
-                    torch.ones(1, 1, dtype=torch.int64, device=self.device),
-                ),
-            )
+        self.common(
+            fn,
+            (
+                torch.randn(13, 5, 1, 2, device=self.device),
+                torch.rand(13, 5, 1, 1, device=self.device) > 0.5,
+                torch.zeros(1, 1, dtype=torch.int64, device=self.device),
+                torch.ones(1, 1, dtype=torch.int64, device=self.device),
+            ),
+        )
 
     def test_constant_pad_float_fill_broadcast_index(self):
         def fn(a, idx2, idx3):
@@ -2640,6 +2640,23 @@ class CommonTemplate:
                 torch.ones(1, 1, dtype=torch.int64, device=self.device),
             ),
         )
+
+    @parametrize(
+        "dtype,fill",
+        (
+            (torch.uint8, -1),
+            (torch.uint8, 200),
+            (torch.int32, -7),
+            (torch.int64, 2**40),
+        ),
+    )
+    def test_constant_pad_integer_fill_broadcast(self, dtype, fill):
+        def fn(a):
+            return aten.constant_pad_nd(a, [2, 1], fill)
+
+        # A one-element input is a broadcast load, so the fill is the output
+        # for padded elements and goes through tl.where.
+        self.common(fn, (torch.full((1,), 3, dtype=dtype, device=self.device),))
 
     def test__unsafe_masked_index_put_accumulate(self):
         def fn(a, mask, idx, values):

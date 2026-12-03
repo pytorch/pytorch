@@ -5598,7 +5598,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             has_tmpmask or has_rindex or self._load_other is not None
         ) and indexing.has_mask():
             if self._load_other:
-                other = f", other={self._load_other_repr(dtype)}"
+                other = f", other={constant_repr(self._load_other)}"
             elif uses_uint8_storage:
                 other = ", other=0"
             else:
@@ -5732,7 +5732,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     zero = "True"
                 else:
                     zero = "0"
-                other_val = self._load_other_repr(dtype) if self._load_other else zero
+                other_val = self._broadcast_fill(dtype) if self._load_other else zero
                 line = f"tl.where({indexing.mask_str}, {result_var}, {other_val})"
                 result_var = self.cse.generate(
                     load_buffer,
@@ -5757,22 +5757,21 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             result_var.zero_in_autotune_block = True
         return result_var
 
-    def _load_other_repr(self, dtype: torch.dtype) -> str:
-        """Render the masked-load fill value as a constant of the loaded dtype."""
-        # ops.masked sets one fill for every load in its body, including int64
-        # index loads whose lanes it masks off. A float fill on those promotes
-        # the index to float, and Triton rejects a float pointer offset.
+    def _broadcast_fill(self, dtype: torch.dtype) -> str:
+        """Render the masked-load fill for a broadcast load's tl.where."""
         value = self._load_other
         if value is None:
             raise AssertionError("expected a masked-load fill value")
-        if dtype.is_floating_point:
+        if dtype.is_floating_point or dtype == torch.bool:
             return constant_repr(value)
-        if dtype == torch.bool:
-            return repr(bool(value))
-        # Truncate like an eager cast. A fill outside the dtype's range, such as
-        # inf or nan, has no integer value, and Triton rejects an oversized literal.
-        info = torch.iinfo(dtype)
-        return repr(int(value)) if info.min <= value <= info.max else "0"
+        # ops.masked applies one fill to every load in its body, including
+        # int64 index loads. A float literal in tl.where would promote the
+        # index to float, so emit an integer of the load's dtype instead.
+        # Wrap like an eager cast; inf and nan have no integer value.
+        bits = dtype.itemsize * 8
+        value = int(value) if math.isfinite(value) else 0
+        value = (value + (1 << (bits - 1))) % (1 << bits) - (1 << (bits - 1))
+        return TritonOverrides.constant(value, dtype)
 
     @staticmethod
     def _is_zero_in_autotune_block(name: str) -> bool:
