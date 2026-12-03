@@ -846,6 +846,99 @@ def helper(x):
         self.assertFalse(compatible)
         self.assertEqual(kernel.tma_min_block_sizes, {})
 
+    @unittest.skipUnless(torch.version.hip is not None, "gfx1250 TDM is ROCm-only")
+    def test_persistent_tdm_tiles_must_fit_in_shared_memory(self):
+        # TDM stages every descriptor tile in shared memory, and a persistent
+        # reduction fixes R0_BLOCK, so a descriptor whose 16-byte minimum raises
+        # XBLOCK until another tile cannot fit must use a regular load / store.
+        xnumel = sympy.Integer(4096)
+        rnumel = sympy.Integer(512)
+        with self._graph.set_current_device(torch.device("cpu")):
+            kernel = TritonKernel(
+                {"x": xnumel, "r0_": rnumel},
+                features=SIMDKernelFeatures([], xnumel, rnumel),
+                override_persistent_reduction=True,
+                override_cooperative_reduction=False,
+            )
+        block_sizes = TritonSymbols.block_sizes
+        xblock = block_sizes[SymT.XBLOCK]
+        row_tile = BlockParameters(
+            shape=[xnumel, rnumel],
+            block_shape=[xblock, block_sizes[SymT.R0_INDEX]],
+            strides=[rnumel, sympy.Integer(1)],
+            offsets=[sympy.Integer(0), sympy.Integer(0)],
+        )
+        # Rows of a nested reduction grouped along x, whose block is a kernel-local
+        # symbol.
+        nested_tile = BlockParameters(
+            shape=[sympy.Integer(8), rnumel],
+            block_shape=[
+                sympy.Symbol("nested_X_REDUCED_BLOCK", integer=True, positive=True),
+                block_sizes[SymT.R0_INDEX],
+            ],
+            strides=[rnumel, sympy.Integer(1)],
+            offsets=[sympy.Integer(0), sympy.Integer(0)],
+        )
+
+        def transposed_store(heads):
+            # A per-row value stored through a transposed view, whose innermost
+            # block dimension is XBLOCK // heads.
+            return BlockParameters(
+                shape=[xnumel // heads],
+                block_shape=[FloorDiv(xblock, heads)],
+                strides=[sympy.Integer(1)],
+                offsets=[sympy.Integer(0)],
+            )
+
+        def compatible(buffer_name, block_params, dtype=torch.float32, for_store=False):
+            checker = TMACompatibilityChecker(
+                kernel, dtype, for_store, force=False, buffer_name=buffer_name
+            )
+            if not checker.are_block_parameters_compatible(block_params):
+                return False
+            # codegen_block_ptr registers each access that uses a descriptor.
+            kernel._device_tma_buffers.add(buffer_name)
+            return True
+
+        with (
+            self._graph.set_current_device(torch.device("cuda")),
+            V.set_kernel_handler(kernel),
+            patch.object(
+                TMACompatibilityChecker, "_gfx1250_capable", return_value=True
+            ),
+            patch(
+                "torch._inductor.codegen.triton.is_unaligned_buffer_name",
+                return_value=False,
+            ),
+            patch(
+                "torch.cuda.get_device_properties",
+                return_value=SimpleNamespace(shared_memory_per_block=320 * 1024),
+            ),
+        ):
+            self.assertTrue(compatible("buf0", row_tile))
+            self.assertTrue(compatible("buf1", row_tile, torch.bfloat16))
+            # Its size is unknown, which must not stop the other tiles from being
+            # checked.
+            self.assertTrue(compatible("buf2", nested_tile))
+            # XBLOCK >= 128 makes the row tiles 256 KB and 128 KB. Their sum
+            # exceeds the limit, but tiles that are not live together share memory.
+            self.assertTrue(compatible("buf3", transposed_store(32), for_store=True))
+            self.assertEqual(kernel.tma_min_block_sizes, {"XBLOCK": 128})
+            # XBLOCK >= 256 makes the float32 row tile 512 KB.
+            self.assertFalse(compatible("buf4", transposed_store(64), for_store=True))
+            self.assertEqual(kernel.tma_min_block_sizes, {"XBLOCK": 128})
+            # Once that buffer is removed, its tile no longer counts.
+            kernel.removed_buffers.add("buf0")
+            self.assertTrue(compatible("buf5", transposed_store(64), for_store=True))
+            self.assertEqual(kernel.tma_min_block_sizes, {"XBLOCK": 256})
+            # At XBLOCK = 256 a float32 row tile takes 512 KB, a bfloat16 one 256 KB.
+            self.assertFalse(compatible("buf6", row_tile))
+            self.assertTrue(compatible("buf7", row_tile, torch.bfloat16))
+            # Configs also keep XBLOCK >= min_xblock, at which a bfloat16 row tile
+            # takes 512 KB.
+            kernel.min_xblock = 512
+            self.assertFalse(compatible("buf8", row_tile, torch.bfloat16))
+
     def test_tma_metadata_uses_own_removed_buffers(self):
         xnumel = sympy.Integer(4096)
         rnumel = sympy.Integer(128)
