@@ -6913,11 +6913,6 @@ class TestSDPAAccelerator(NNTestCase):
         if fused_kernel == SDPBackend.FLASH_ATTENTION and is_causal and seq_len_q != seq_len_k:
             self.skipTest("Flash V2 does not accept is_casual when seq_len_q != seq_len_k")
 
-        # if torch.device(device).type == "xpu" and fused_kernel == SDPBackend.FLASH_ATTENTION:
-        #     # XPU flash kernel: head_dim restricted to {64,96,128,192}, dropout > 0 unsupported,
-        #     # and work_group_scratch_memory unavailable under SYCL Graph extension (XPUGraph).
-        #     self.skipTest("XPU flash kernel limits (head_dim/dropout/graph-capture) not supported")
-
         seed = 42
         n_heads = 4
         query = torch.rand(batch_size, n_heads, seq_len_q, head_dim,
