@@ -797,6 +797,78 @@ class TestViewOps(DTensorContinuousTestBase):
         # P(max) should NOT propagate - output should be Replicate
         self.assertIsInstance(result_pmax.placements[0], Replicate)
 
+    def test_view_groups_empty(self):
+        # The grouping loop matches running products of sizes; a zero-size dim
+        # used to make it loop forever (e.g. (6, 0) -> (0, 2, 3)) or divide by
+        # zero (e.g. (2, 0, 4) -> (4, 0)).
+        shapes = [
+            (0,), (0, 4), (4, 0), (2, 0), (6, 0), (0, 2, 3), (2, 0, 4),
+            (0, 2, 2), (3, 0, 2), (0, 1), (1, 0), (2, 3, 0),
+        ]  # fmt: skip
+        for from_size, to_size in itertools.product(shapes, shapes):
+            dim_map = view_groups(from_size, to_size)
+            self.assertEqual(len(dim_map), len(to_size))
+        # Leading dims that match are forwarded, the rest form one group.
+        self.assertEqual(
+            view_groups([4, 0, 2], [4, 2, 0]),
+            (
+                InputDim(0),
+                Split(InputDim(2), (2, 0), 0),
+                Split(InputDim(2), (2, 0), 1),
+            ),
+        )
+
+    def test_dtensor_view_empty(self):
+        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        for from_size, to_size in [
+            ((0,), (0, 4)),
+            ((0, 4), (-1,)),
+            ((6, 0), (0, 2, 3)),
+            ((2, 0, 4), (4, 0)),
+            ((0, 4), (0, 2, 2)),
+        ]:
+            full = torch.empty(from_size, device=self.device_type)
+            expected = full.view(to_size)
+            dt = distribute_tensor(full, mesh, [Replicate()])
+            for op in (torch.Tensor.view, torch.Tensor.reshape):
+                out = op(dt, to_size)
+                self.assertEqual(out.placements, (Replicate(),))
+                self.assertEqual(out.full_tensor(), expected)
+            for placement in [Replicate()] + [Shard(d) for d in range(len(from_size))]:
+                dt = distribute_tensor(full, mesh, [placement])
+                out = torch.ops.aten.view_copy(dt, to_size)
+                self.assertEqual(out.full_tensor(), expected)
+                # A strict view of a shard it cannot keep raises (it used to
+                # hang or divide by zero before reaching placements).
+                for op in (torch.Tensor.view, torch.Tensor.reshape):
+                    try:
+                        out = op(dt, to_size)
+                    except RuntimeError as e:
+                        self.assertRegex(str(e), "redistribut|unevenly sharded")
+                    else:
+                        self.assertEqual(out.full_tensor(), expected)
+
+    def test_dtensor_view_empty_keeps_shard(self):
+        # Empty shapes the grouping loop handles keep its dim map, so a shard
+        # on a dim that maps one-to-one stays put with no communication.
+        mesh_1d = init_device_mesh(self.device_type, (self.world_size,))
+        mesh_2d = init_device_mesh(self.device_type, (2, self.world_size // 2))
+        full = torch.empty(6, 0, 4, device=self.device_type)
+        expected = full.view(2, 3, 0, 4)
+        for mesh, placements, out_placements in [
+            (mesh_1d, [Shard(2)], (Shard(3),)),
+            (mesh_2d, [Shard(0), Replicate()], (Shard(0), Replicate())),
+            (mesh_2d, [Replicate(), Shard(2)], (Replicate(), Shard(3))),
+            (mesh_2d, [Shard(0), Shard(2)], (Shard(0), Shard(3))),
+        ]:
+            dt = distribute_tensor(full, mesh, placements)
+            for op in (torch.Tensor.view, torch.Tensor.reshape):
+                with CommDebugMode() as comm_mode:
+                    out = op(dt, (2, 3, 0, 4))
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+                self.assertEqual(out.placements, out_placements)
+                self.assertEqual(out.full_tensor(), expected)
+
     def test_dtensor_view_op_uneven(self):
         """
         When the sharded dimension is unchanged, the view op should not trigger any communication.
