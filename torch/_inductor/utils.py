@@ -2285,6 +2285,12 @@ def _is_big_gpu(device: torch.device, min_sms_override: int | None) -> bool:
             return False
         return True
 
+    # 68/16 is a CUDA/XPU compile-time heuristic (RTX 3080 SMs, XPU subslices).
+    # Other accelerators have no NVIDIA SM count; TRITON_TEMPLATES is the
+    # capability gate. An explicit max_autotune_gemm_min_sms still applies.
+    if min_sms_override is None and device.type not in ("cuda", "xpu"):
+        return True
+
     min_sms = min_sms_override
     if min_sms is None:
         min_sms = 16 if device.type == "xpu" else 68  # 3080
