@@ -2642,7 +2642,7 @@ def batch_norm_backward(
     eps: float,
     output_mask: list[bool],
     reserve: Tensor,
-) -> tuple[Tensor, Tensor | None, Tensor | None]:
+) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
     return native_batch_norm_backward(
         grad_out,
         input,
@@ -2669,7 +2669,7 @@ def native_batch_norm_backward(
     train: bool,
     eps: float,
     output_mask: list[bool],
-) -> tuple[Tensor, Tensor | None, Tensor | None]:
+) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
     input_dtype = input.dtype
     if weight is not None:
         weight_dtype = weight.dtype
@@ -2743,7 +2743,11 @@ def native_batch_norm_backward(
             invstd * weight_cast, broadcast_mask
         )
 
-    if train:
+    # Like the eager kernels, return None (an undefined tensor) for every
+    # output whose output_mask entry is False.
+    if not output_mask[0]:
+        grad_input = None
+    elif train:
         proj = (input_cast - mean) * proj_scale  # type: ignore[operator]
         grad_input = ((grad_out_cast - proj) - grad_mean) * grad_scale
     else:
@@ -2760,7 +2764,7 @@ def native_batch_norm_backward(
         grad_bias = None  # "None" doesn't work with vjp, should use zeros for vjp
 
     return (
-        grad_input.to(input_dtype),
+        _maybe_cast(grad_input, input_dtype),
         _maybe_cast(grad_weight, weight_dtype),
         _maybe_cast(grad_bias, weight_dtype),
     )
