@@ -11955,7 +11955,7 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(actual.float(), tangent(x.float(), v.float()), atol=5e-2, rtol=5e-2)
 
     @onlyNativeDeviceTypes
-    @dtypes(torch.bfloat16)
+    @dtypes(torch.bfloat16, torch.half)
     def test_layernorm_forward_ad_low_precision(self, device, dtype):
         def fn(x):
             weight = torch.linspace(0.5, 1.5, 5, dtype=x.dtype, device=x.device)
