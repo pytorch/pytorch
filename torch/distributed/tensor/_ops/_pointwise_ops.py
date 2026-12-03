@@ -82,7 +82,7 @@ def _common_pointwise_single_dim_strategy(
                 # see _MUL_RULES to see how _UNARY_LINEAR_RULES handles the
                 # scalar promotion case
                 if len(rule) == expected_len:
-                    placements.append(rule)
+                    placements.append([*rule])
         return placements
 
     return strategy
