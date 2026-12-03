@@ -3,6 +3,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/DeviceUtils.cuh>
 #include <ATen/cuda/detail/OffsetCalculator.cuh>
+#include <ATen/cuda/detail/ROCmArch.h>
 #include <ATen/detail/FunctionTraits.h>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/cuda/thread_constants.h>
@@ -924,6 +925,20 @@ struct ReduceOp {
   }
 };
 
+#ifdef USE_ROCM
+// reduce_kernel for the configurations that gpu_reduce_kernel launches with
+// gfx1250_only: only gfx1250 selects them, so other targets compile a stub.
+template<int nt, typename R>
+C10_LAUNCH_BOUNDS_2(nt, 4)
+__global__ void reduce_kernel_gfx1250(R reduction) {
+#if defined(__gfx1250__) || defined(__gfx1250_strict__) || defined(__SPIRV__)
+  reduction.template run<1>();
+#else
+  CUDA_KERNEL_ASSERT_MSG(false, "Fatal! reduce_kernel_gfx1250 supports only gfx1250");
+#endif
+}
+#endif
+
 template<int max_threads, typename R>
 static void launch_reduce_kernel(const ReduceConfig& config, const R& reduction) {
   dim3 block = config.block();
@@ -1021,6 +1036,124 @@ class AccumulationBuffer {
   at::DataPtr buffer_;
 };
 
+#ifdef USE_ROCM
+// 2-byte reductions along a unit-stride dim on gfx1250 (MI450, wave32), where
+// a row gets at most 32 lanes (block_width is at most a warp) that each load 4
+// elements (8 bytes) per vector. gpu_reduce_kernel runs them with 8-element
+// (16-byte, the widest load) vectors where that measured faster. A wave is
+// max(maxThreadsPerMultiProcessor / max_threads, 1) blocks of max_threads
+// (the compile-time MAX_NUM_THREADS) on every CU, and the default grid is the
+// one setReduceConfig builds with the default input_vec_size:
+// - rows of up to 2048 elements with 8 or 16 lanes of at most
+//   kShortRowValuesPerLane elements each (set by setReduceConfig) once
+//   num_rows * lanes threads fill a wave;
+// - otherwise with the lanes setReduceConfig derives for 8-element vectors
+//   (16 lanes x 32 rows for rows of 128 to 255 elements, 32 lanes from 256):
+//   rows of 512 or more elements whose default grid is at most half a wave or
+//   more than a wave, and rows of 128 to 255 elements whose default grid is
+//   more than a wave;
+// - full reductions of at least kWideMinFullReduceNumel elements.
+// Kernels that already load 8-element vectors (16-bit sum/mean) never take
+// this path, so they keep the default lanes for short rows.
+constexpr int kReduceWideInputVecSize = 8;
+constexpr int64_t kShortRowValuesPerLane = 128;
+constexpr int64_t kWideMinFullReduceNumel = int64_t{1} << 20;
+
+// Reductions that carry a pair (argmax/argmin, max/min with indices, aminmax)
+// keep their config: with 8-element vectors they measured slower at some row
+// counts.
+template <typename arg_t>
+constexpr bool reduce_arg_is_pair = false;
+template <typename T1, typename T2>
+constexpr bool reduce_arg_is_pair<thrust::pair<T1, T2>> = true;
+
+// Per-device facts for the rules above, cached for all instantiations.
+struct ReduceWideInputDevice {
+  bool gfx1250 = false;
+  int64_t num_mp = 0;
+  int64_t max_threads_per_mp = 0;
+};
+
+inline const ReduceWideInputDevice& reduce_wide_input_device(
+    c10::DeviceIndex device_index) {
+  TORCH_INTERNAL_ASSERT(
+      device_index >= 0 && device_index < C10_COMPILE_TIME_MAX_GPUS);
+  static std::array<c10::once_flag, C10_COMPILE_TIME_MAX_GPUS> once_flags;
+  static std::array<ReduceWideInputDevice, C10_COMPILE_TIME_MAX_GPUS> results;
+  c10::call_once(once_flags[device_index], [device_index] {
+    const auto* props = at::cuda::getDeviceProperties(device_index);
+    results[device_index] = {
+        at::cuda::detail::is_gfx1250(device_index),
+        props->multiProcessorCount,
+        props->maxThreadsPerMultiProcessor};
+  });
+  return results[device_index];
+}
+
+// Lanes per row for a short row of row_elems elements, or 0 to keep the
+// default (rows of more than 2048 elements, or too few rows to fill a wave).
+inline int64_t reduce_short_row_lanes(
+    const ReduceWideInputDevice& device,
+    int64_t num_rows,
+    int64_t row_elems,
+    int max_threads) {
+  int64_t lanes = kReduceWideInputVecSize;
+  while (lanes * kShortRowValuesPerLane < row_elems) {
+    lanes *= 2;
+  }
+  const int64_t wave_threads =
+      device.num_mp * std::max<int64_t>(device.max_threads_per_mp, max_threads);
+  // Rows of more than 2048 elements need a full (32-lane) warp.
+  return lanes < 32 && num_rows * lanes >= wave_threads
+      ? lanes
+      : 0;
+}
+
+// Whether a 2-byte reduction on gfx1250 takes the 8-element vectors: the
+// rules above, for a reduction that setReduceConfig vectorizes along the input
+// (one reduced dim, unit-stride and fastest-striding, rows of at least 128
+// elements; output_vec_size is then 1). The default config's blocks hold 16
+// rows (32 lanes x 16 rows of max_threads), or one row from 8192 elements,
+// where setReduceConfig splits a row across warps. This mirrors setReduceConfig
+// (its Case 1 condition, MAX_NUM_THREADS / warp_size and max_values_per_thread);
+// keep the two in sync.
+template <typename scalar_t>
+bool reduce_takes_wide_input_vec(
+    const TensorIterator& iter,
+    const ReduceWideInputDevice& device,
+    int max_threads) {
+  if (iter.ndim() == 0 || iter.num_reduce_dims() != 1) {
+    return false;
+  }
+  const auto& strides = iter.strides(iter.ntensors() - 1);
+  if (strides[0] != sizeof(scalar_t) ||
+      (iter.ndim() > 1 && strides[0] >= strides[1])) {
+    return false;
+  }
+  const int64_t num_rows = iter.num_output_elements();
+  const int64_t row_elems = iter.numel() / num_rows;
+  if (row_elems < 128) {
+    return false;
+  }
+  if (num_rows == 1) {
+    return row_elems >= kWideMinFullReduceNumel;
+  }
+  if (reduce_short_row_lanes(device, num_rows, row_elems, max_threads) != 0) {
+    return true;
+  }
+  if (row_elems >= 256 && row_elems < 512) {
+    return false;
+  }
+  const int64_t blocks = row_elems >= 8192 ? num_rows : div_up(num_rows, int64_t{16});
+  const int64_t wave_blocks =
+      device.num_mp * std::max<int64_t>(device.max_threads_per_mp / max_threads, 1);
+  if (row_elems < 256) {
+    return blocks > wave_blocks;
+  }
+  return blocks * 2 <= wave_blocks || blocks > wave_blocks;
+}
+#endif
+
 template <typename scalar_t>
 int get_output_vec_size(const TensorIterator &iter) {
   int vec_size = 4;
@@ -1046,7 +1179,7 @@ int get_output_vec_size(const TensorIterator &iter) {
   return vec_size;
 }
 
-template<typename arg_t, typename scalar_t, int vt0, int input_vec_size=vt0>
+template<typename arg_t, typename scalar_t, int vt0, int input_vec_size=vt0, bool short_rows=false>
 ReduceConfig setReduceConfig(const TensorIterator& iter){
   // Start by assuming that each thread handles a single output and all
   // the inputs for that output.
@@ -1119,6 +1252,22 @@ ReduceConfig setReduceConfig(const TensorIterator& iter){
       // we should avoid vectorization.
       config.vectorize_input = true;
       dim0 /= input_vec_size;
+#ifdef USE_ROCM
+      // reduce_takes_wide_input_vec models this branch and the default grid
+      // for gfx1250; keep it in sync with changes here.
+      if constexpr (short_rows) {
+        // At most 128 values per lane, below the split_across_warps threshold
+        // of 256 since block_height = max_threads / lanes >= 16.
+        const int64_t lanes = reduce_short_row_lanes(
+            reduce_wide_input_device(iter.device(0).index()),
+            dim1,
+            inputs_per_output,
+            mnt_wrapper<scalar_t>::MAX_NUM_THREADS);
+        if (lanes != 0) {
+          dim0 = lanes;
+        }
+      }
+#endif
     } else if (!reduction_on_fastest_striding_dimension) {
       // Case 2: "vectorize along output"
       config.output_vec_size = get_output_vec_size<scalar_t>(iter);
@@ -1195,7 +1344,9 @@ ReduceConfig setReduceConfig(const TensorIterator& iter){
   return config;
 };
 
-template <typename scalar_t, typename out_scalar_t, int vt0=4, int input_vec_size=vt0, typename ops_t, typename ident_t=double>
+// gfx1250_only: launch reduce_kernel_gfx1250. Only for a reduction along a
+// unit-stride dim (so output_vec_size is 1) on a gfx1250 device.
+template <typename scalar_t, typename out_scalar_t, int vt0=4, int input_vec_size=vt0, typename ops_t, typename ident_t=double, bool gfx1250_only=false>
 inline void gpu_reduce_kernel(TensorIterator& iter, const ops_t& ops, ident_t ident=0,
                               AccumulationBuffer* acc_buf_ptr=nullptr, int64_t base_idx=0) {
   AT_ASSERT(iter.numel() > 0 && iter.ntensors() - iter.noutputs() == 1 && iter.noutputs() >= 1);
@@ -1247,11 +1398,30 @@ inline void gpu_reduce_kernel(TensorIterator& iter, const ops_t& ops, ident_t id
     for (auto& sub_iter : iter.with_32bit_indexing()) {
       int64_t sub_iter_base_idx = sub_iter.view_offsets()[0];
 
-      gpu_reduce_kernel<scalar_t, out_scalar_t, vt0, input_vec_size>(sub_iter, ops, ident,
+      gpu_reduce_kernel<scalar_t, out_scalar_t, vt0, input_vec_size, ops_t, ident_t, gfx1250_only>(sub_iter, ops, ident,
           acc_buf_ptr, sub_iter_base_idx);
     }
     return;
   }
+
+#ifdef USE_ROCM
+  // Callers that pass a smaller vt0 (Welford var/std), pair reductions and
+  // accumulators wider than 4 bytes keep their config.
+  if constexpr (sizeof(scalar_t) == 2 && sizeof(arg_t) <= 4 &&
+                !reduce_arg_is_pair<std::decay_t<arg_t>> && vt0 >= 4 &&
+                input_vec_size < kReduceWideInputVecSize && !gfx1250_only) {
+    const auto& device = reduce_wide_input_device(iter.device(0).index());
+    if (device.gfx1250 &&
+        reduce_takes_wide_input_vec<scalar_t>(
+            iter, device, mnt_wrapper<scalar_t>::MAX_NUM_THREADS)) {
+      gpu_reduce_kernel<scalar_t, out_scalar_t, vt0, kReduceWideInputVecSize, ops_t, ident_t, /*gfx1250_only=*/true>(
+          iter, ops, ident, acc_buf_ptr, base_idx);
+      return;
+    }
+  }
+#else
+  static_assert(!gfx1250_only, "gfx1250_only is only supported on ROCm");
+#endif
 
   const char* in_data = (char*)iter.data_ptr(iter.ntensors() - 1);
   char* out_data = (char*)iter.data_ptr(0);
@@ -1264,7 +1434,7 @@ inline void gpu_reduce_kernel(TensorIterator& iter, const ops_t& ops, ident_t id
   }
   char* acc_data = acc_buf_ptr->get_acc_slice(out_data);
 
-  ReduceConfig config = setReduceConfig<arg_t, scalar_t, vt0, input_vec_size>(iter);
+  ReduceConfig config = setReduceConfig<arg_t, scalar_t, vt0, input_vec_size, gfx1250_only && sizeof(scalar_t) == 2>(iter);
   at::DataPtr buffer;
   at::DataPtr semaphores;
   if (config.should_global_reduce()) {
@@ -1296,7 +1466,17 @@ inline void gpu_reduce_kernel(TensorIterator& iter, const ops_t& ops, ident_t id
   reduce.accumulate = iter.should_accumulate();
   reduce.final_output = iter.is_final_output();
 
-  launch_reduce_kernel<mnt_wrapper<scalar_t>::MAX_NUM_THREADS>(config, reduce);
+  if constexpr (gfx1250_only) {
+#ifdef USE_ROCM
+    TORCH_INTERNAL_ASSERT(config.output_vec_size == 1);
+    reduce_kernel_gfx1250<mnt_wrapper<scalar_t>::MAX_NUM_THREADS, decltype(reduce)>
+        <<<config.grid(), config.block(), config.shared_memory_size(),
+           at::cuda::getCurrentCUDAStream()>>>(reduce);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
+  } else {
+    launch_reduce_kernel<mnt_wrapper<scalar_t>::MAX_NUM_THREADS>(config, reduce);
+  }
 }
 
 //TODO this is 100 lines of almost-copy-paste, because we have to have different template args for this function

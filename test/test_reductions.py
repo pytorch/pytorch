@@ -24,7 +24,7 @@ from torch.testing._internal.common_utils import (
     gradcheck, gradgradcheck,
     skipIfMPS,
     skipIfTorchDynamo, HardwareClassification,
-    IS_WINDOWS)
+    IS_WINDOWS, isRocmArchAnyOf, MI450_ARCH)
 from torch.testing._internal.common_device_type import (
     OpDTypes, expectedFailureMeta, instantiate_device_type_tests, dtypes, dtypesIfCUDA,
     dtypesIfCPU, dtypesIfXPU, onlyAccelerator, largeMPSBufferTest, largeTensorTest, ops,
@@ -99,6 +99,43 @@ def _reduced_shape(shape, empty_dim_as_none=False, dim=None, keepdim=False):
             result.append(1)
 
     return result
+
+def _reduce_rows_ops(dim):
+    # Order-independent results, including argmax/argmin (16-bit rounding makes
+    # ties common), must equal CPU; nansum, norms and variances are compared
+    # with a float64 reference.
+    exact = {
+        "amax": lambda t: torch.amax(t, dim),
+        "amin": lambda t: torch.amin(t, dim),
+        "argmax": lambda t: torch.argmax(t, dim),
+        "argmin": lambda t: torch.argmin(t, dim),
+        "max": lambda t: tuple(torch.max(t, dim)),
+        "min": lambda t: tuple(torch.min(t, dim)),
+        "aminmax": lambda t: tuple(torch.aminmax(t, dim=dim)),
+    }
+    approx = {
+        "nansum": lambda t: t.nansum(dim),
+        "vector_norm": lambda t: torch.linalg.vector_norm(t, dim=dim),
+        "var": lambda t: t.var(dim),
+    }
+    return exact, approx
+
+def _reduce_rows_refs(x_cpu, dims):
+    x64 = x_cpu.double()
+    refs = {}
+    for dim in dims:
+        exact, approx = _reduce_rows_ops(dim)
+        refs[dim] = ({k: f(x_cpu) for k, f in exact.items()}, {k: f(x64) for k, f in approx.items()})
+    return refs
+
+def _check_reduce_rows(test, x, refs, tol):
+    for dim, (exact_refs, approx_refs) in refs.items():
+        exact, approx = _reduce_rows_ops(dim)
+        msg = f"{tuple(x.shape)} {x.stride()} offset={x.storage_offset()} {dim=}"
+        for name, f in exact.items():
+            test.assertEqual(f(x), exact_refs[name], atol=0, rtol=0, msg=f"{name} {msg}")
+        for name, f in approx.items():
+            test.assertEqual(f(x).double(), approx_refs[name], **tol, msg=f"{name} {msg}")
 
 class TestReductionsDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
@@ -3718,6 +3755,45 @@ class TestReductionsDevice(TestCase):
         with ctx:
             self.assertEqual(torch.mean(t), expected)
 
+    @skipIfMPS
+    @dtypes(torch.bfloat16, torch.half)
+    def test_reduce_contiguous_rows_vectorized(self, device, dtype):
+        # 16-bit reductions along the contiguous dim of 64 rows: widths around
+        # the 128-element vectorization threshold and from 512 elements up
+        # (8-element vectors with the default lanes on gfx1250), tails of many
+        # lengths, starts 1 and 4 elements off, rows 515 elements apart (each
+        # row starts at a different alignment), the strided dim, rows with NaN
+        # (head, middle, tail), +-inf and ties, and full reductions on both
+        # sides of 2^20 elements. var keeps the default configuration and
+        # serves as a control.
+        torch.manual_seed(0)
+        tol = dict(atol=1e-3, rtol=2 * torch.finfo(dtype).eps)
+        for cols in (127, 128, 129, 250, 255, 256, 257, 511, 512, 1000, 1024, 1025, 1031, 2047, 2048, 2056, 5000):
+            x_cpu = torch.randn(64, cols, dtype=dtype)
+            if cols in (128, 257, 1031):
+                x_cpu[0, 0] = x_cpu[1, cols // 2] = x_cpu[2, cols - 1] = float("nan")
+                x_cpu[3, cols // 3] = float("inf")
+                x_cpu[4] = float("-inf")
+                x_cpu[5, ::7] = 9.0
+                x_cpu[6] = 1.5
+            refs = _reduce_rows_refs(x_cpu, (-1, 0))
+            _check_reduce_rows(self, x_cpu.to(device), refs, tol)
+            for shift in (1, 4):
+                flat = torch.cat([x_cpu.new_zeros(shift), x_cpu.flatten()]).to(device)
+                _check_reduce_rows(self, flat[shift:].view(64, cols), refs, tol)
+        rows_515_apart = torch.randn(4, 300, 515, dtype=dtype)
+        refs = _reduce_rows_refs(rows_515_apart[..., :512], (-1, 0))
+        _check_reduce_rows(self, rows_515_apart.to(device)[..., :512], refs, tol)
+        for numel, shift in product((2**20 - 1, 2**20 + 3), (0, 1)):
+            x_cpu = torch.randn(shift + numel, dtype=dtype)
+            if shift:
+                x_cpu[numel // 3] = float("nan")
+            xs_cpu, xs = x_cpu[shift:], x_cpu.to(device)[shift:]
+            for op in (torch.amax, torch.aminmax):
+                self.assertEqual(op(xs), op(xs_cpu), atol=0, rtol=0, msg=f"{op.__name__} {numel=} {shift=}")
+            for op in (torch.nansum, torch.linalg.vector_norm):
+                self.assertEqual(op(xs).double(), op(xs_cpu.double()), **tol, msg=f"{op.__name__} {numel=} {shift=}")
+
 
 class TestReductionsGeneric(TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -3800,6 +3876,41 @@ class TestReductionsCudaOnly(TestCase):
                 values, indices = op(t, dim)
                 is_median = (t == values.unsqueeze(dim)) | (t.isnan() & values.isnan().unsqueeze(dim))
                 self.assertEqual(indices, is_median.int().argmax(dim))
+
+    @dtypes(torch.bfloat16)
+    def test_reduce_contiguous_rows_vectorized_many_rows(self, device, dtype):
+        # The row counts at which the configuration of 16-bit contiguous rows
+        # changes on gfx1250, computed from the device properties: rows of up
+        # to 2048 elements take 8 or 16 lanes once num_rows * lanes reaches
+        # multi_processor_count * max_threads_per_multi_processor (rows of 256
+        # elements take 8 lanes, rows of 2047 or 2048 elements 16), checked one
+        # row below and at the threshold; otherwise the default grid (blocks of
+        # 16 rows) decides, against a wave of max_threads_per_multi_processor
+        # // 512 blocks on every CU: half a wave and one wave for rows of 1024
+        # or 1025 elements, one wave for rows of 200, checked at the threshold
+        # and one row above. Each case runs aligned and 1 element off; odd
+        # widths start each row at a different alignment.
+        if not isRocmArchAnyOf(MI450_ARCH):
+            self.skipTest("the row-count thresholds are those of gfx1250")
+        props = torch.cuda.get_device_properties(device)
+        num_mp = props.multi_processor_count
+        wave_threads = num_mp * max(props.max_threads_per_multi_processor, 512)
+        wave_blocks = num_mp * max(props.max_threads_per_multi_processor // 512, 1)
+        torch.manual_seed(0)
+        tol = dict(atol=1e-3, rtol=2 * torch.finfo(dtype).eps)
+        cases = ((256, wave_threads // 8, -1), (2047, wave_threads // 16, -1), (2048, wave_threads // 16, -1),
+                 (1024, 8 * wave_blocks, 1), (1025, 8 * wave_blocks, 1), (1024, 16 * wave_blocks, 1),
+                 (200, 16 * wave_blocks, 1))
+        for cols, rows, step in cases:
+            for num_rows in (rows, rows + step):
+                x_cpu = torch.randn(num_rows, cols, dtype=dtype)
+                x_cpu[0, 0] = x_cpu[num_rows - 1, cols - 1] = float("nan")
+                x_cpu[num_rows // 2, ::5] = 9.0
+                refs = _reduce_rows_refs(x_cpu, (-1,))
+                x = x_cpu.to(device)
+                _check_reduce_rows(self, x, refs, tol)
+                flat = torch.cat([x.new_zeros(1), x.flatten()])
+                _check_reduce_rows(self, flat[1:].view(num_rows, cols), refs, tol)
 
 
 class TestReductionsCpuOnly(TestCase):
