@@ -566,9 +566,10 @@ TEST_F(RNNTest, BidirectionalMultilayerGRU_CPU_vs_CUDA) {
   // TODO: Investigate why results on sm89 are much less accurate
   // See https://github.com/pytorch/pytorch/issues/141915
   auto tolerance = prop->major == 8 && prop->minor == 9 ? 2e-4 : 1e-5;
-  // GB300 (sm103) shows CPU/CUDA differences up to ~4.5e-5 in float32.
+  // GB300 (sm103) shows run-to-run CPU/CUDA differences of 4.5e-5 to 1.0e-4
+  // in float32; use the same bound as sm89.
   if (prop->major == 10 && prop->minor == 3) {
-    tolerance = 1e-4;
+    tolerance = 2e-4;
   }
 #else
   constexpr auto tolerance = 1e-5;
