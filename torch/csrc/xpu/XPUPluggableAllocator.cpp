@@ -34,6 +34,7 @@ void* XPUPluggableAllocator::raw_alloc(size_t nbytes) {
 void* XPUPluggableAllocator::raw_alloc_with_stream(
     size_t nbytes,
     sycl::queue* queue) {
+  TORCH_CHECK(queue, "Expected a non-null sycl::queue pointer.");
   auto device = c10::xpu::current_device();
   return malloc(nbytes, device, queue);
 }
