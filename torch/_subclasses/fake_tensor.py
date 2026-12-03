@@ -36,16 +36,12 @@ from torch._C._functorch import is_functorch_wrapped_tensor, is_legacy_batchedte
 from torch._custom_class_base import CustomClassBase
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._logging import dtrace_structured
-from torch._prims_common import (
-    are_strides_like_channels_last_or_false,
-    make_contiguous_strides_for,
-)
+from torch._prims_common import make_contiguous_strides_for, suggest_memory_format
 from torch._subclasses.meta_utils import (
     assert_eq,
     assert_metadata_eq,
     is_sparse_any,
     is_sparse_compressed,
-    is_sparse_compressed_layout,
     MetaConverter,
 )
 from torch._utils import _is_privateuse1_backend_available, render_call
@@ -998,12 +994,11 @@ def _enter_fake_mode(
         prev_only_lift_cpu_tensors = torch._C._only_lift_cpu_tensors()
         torch._C._set_only_lift_cpu_tensors(True)
 
-        # In the case of an accelerator build with no device available, we
+        # In the case of a CUDA/XPU build with no device available, we
         # patch the device guard to use FakeGuardImpl. This enables us to
         # trace over device kernels under FakeTensorMode.
-        acc = torch.accelerator.current_accelerator()
-        if acc is not None:
-            torch._C._ensureDeviceGuardSet(acc.type)
+        torch._C._ensureCUDADeviceGuardSet()
+        torch._C._ensureXPUDeviceGuardSet()
 
     if mode is not maybe_prev_fake_mode:
         install()
@@ -1685,6 +1680,13 @@ def _validate_and_convert_non_fake_tensors(
     flat_arg_fake_tensors: list[Tensor] = []
 
     def validate(x: T) -> T | Tensor:
+        # Keep in sync with the Storage check in FakeFallbackKernel.cpp
+        if isinstance(x, torch.UntypedStorage) and x.device.type != "meta":
+            args, kwargs = pytree.tree_unflatten(flat_args, args_spec)
+            raise RuntimeError(
+                f"Found a real storage on device {x.device} in {render_call(func, args, kwargs)}, "
+                "but a fake mode can only use fake (meta) storages. Copy it outside the mode."
+            )
         if not isinstance(x, Tensor):
             return x
 
@@ -2496,14 +2498,9 @@ def extract_tensor_metadata(t: Tensor) -> TensorMetadata:
     """
     Extract the TensorMetadata of a tensor.
     """
-    # This runs for every tensor argument of every cached FakeTensorMode op,
-    # and each property read costs a few hundred ns on a FakeTensor, so read
-    # each one once.
+    # Read layout/sparseness once (hot-path Python properties on FakeTensor).
     layout = t.layout
-    _is_sparse_any = layout is torch.sparse_coo or is_sparse_compressed_layout(layout)
-    is_sparse = t.is_sparse
-    shape = t.shape
-    stride = t.stride() if layout == torch.strided else ()
+    _is_sparse_any: bool = is_sparse_any(t)
     # Don't call is_contiguous() on a Tensor which has symbolic sizes or things
     # will go badly (guards will be messed up?). suggest_memory_format walks
     # sizes and strides, which is symbolic arithmetic for such a tensor, so
@@ -2512,25 +2509,20 @@ def extract_tensor_metadata(t: Tensor) -> TensorMetadata:
     if t._has_symbolic_sizes_strides or _is_sparse_any:
         memory_format = None
     else:
-        # suggest_memory_format(t), from the values already read.
-        memory_format = torch.contiguous_format
-        if layout == torch.strided and are_strides_like_channels_last_or_false(
-            shape, stride
-        ):
-            memory_format = (
-                torch.channels_last if len(shape) == 4 else torch.channels_last_3d
-            )
+        memory_format = suggest_memory_format(t)
         if not t.is_contiguous(memory_format=memory_format):
             memory_format = None
 
+    storage_offset = t.storage_offset()
+
     return TensorMetadata(
         t.dtype,
-        shape,
-        stride,
+        t.shape,
+        t.stride() if layout == torch.strided else (),
         t.device,
         layout,
         memory_format,
-        t.storage_offset(),
+        storage_offset,
         # Only set storage_bytes for tensors that have storage (not sparse)
         t.untyped_storage().nbytes() if not _is_sparse_any else None,
         t.requires_grad,
@@ -2538,8 +2530,8 @@ def extract_tensor_metadata(t: Tensor) -> TensorMetadata:
         t.is_conj(),
         t.is_neg(),
         t.is_inference(),
-        is_sparse,
-        t.is_coalesced() if is_sparse else None,
+        t.is_sparse,
+        t.is_coalesced() if t.is_sparse else None,
         t.dense_dim() if _is_sparse_any else None,
         t.sparse_dim() if _is_sparse_any else None,
     )
@@ -3173,9 +3165,8 @@ class FakeTensorMode(TorchDispatchMode):
                     raise _BypassDispatchCache("not our fake")
                 if arg.constant is not None:
                     raise _BypassDispatchCache("constant attribute")
-                layout = arg.layout
-                if layout is torch.sparse_coo or is_sparse_compressed_layout(layout):
-                    raise _BypassDispatchCache(f"{layout} tensor")
+                if is_sparse_any(arg):
+                    raise _BypassDispatchCache(f"{arg.layout} tensor")
                 if arg.is_mkldnn:
                     raise _BypassDispatchCache("mkldnn tensor")
                 metadata = extract_tensor_metadata(arg)
