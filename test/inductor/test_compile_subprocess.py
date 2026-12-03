@@ -6,10 +6,12 @@
 
 import contextlib
 import importlib
+import logging
 import os
 import sys
 import time
 import unittest
+import uuid
 from unittest import mock
 from unittest.mock import patch
 
@@ -34,6 +36,7 @@ from torch.testing._internal.inductor_utils import (
     RUN_CPU,
     RUN_GPU,
 )
+from torch.testing._internal.logging_utils import logs_to_string
 
 
 if IS_WINDOWS and IS_CI:
@@ -91,6 +94,20 @@ test_failures = {
         ("cpu", "cuda", "xpu"), is_skip=True
     ),
 }
+# Parametrization changes the attribute keys but preserves each template name.
+# Expand to the generated keys that copy_tests uses to look up failures.
+_subprocess_skips = (
+    "test_conv2d_backward_parametrized",
+    "test_conv2d_backward_input_layout",
+    "test_conv_transpose2d_forward_triton",
+)
+test_failures.update(
+    {
+        name: TestFailure(("cpu", "cuda", "xpu", "mps"), is_skip=True)
+        for name, fn in vars(inductor.test_torchinductor.CommonTemplate).items()
+        if getattr(fn, "__name__", None) in _subprocess_skips
+    }
+)
 
 
 class TestSubprocess(TestCase):
@@ -256,6 +273,65 @@ class TestSubprocess(TestCase):
             self.assertGreater(_AsyncFxCompile._stat_eager_runs, 0)
             self.assertEqual(_AsyncFxCompile._stat_bg_started, 2)
             self.assertEqual(_AsyncFxCompile._stat_bg_finished, 2)
+
+    def test_artifact_logging_enabled_after_worker_start(self):
+        # Start the (reused) compile worker before enabling the artifacts so it
+        # can't pick them up from TORCH_LOGS at spawn time.
+        torch.compile(lambda x: x + 1)(torch.randn(4))
+
+        stream, ctx = logs_to_string("torch._inductor.compile_fx", "post_grad_graphs")
+        with ctx():
+            torch.compile(lambda x: x * 2)(torch.randn(4))
+        self.assertEqual(stream.getvalue().count("AFTER POST GRAD"), 1)
+
+        # ir_post_fusion is off by default, so enabling it also flips propagate.
+        stream, ctx = logs_to_string("torch._inductor.debug", "ir_post_fusion")
+        with ctx():
+            torch.compile(lambda x: x * 3)(torch.randn(4))
+        self.assertEqual(stream.getvalue().count("AFTER FUSION"), 1)
+
+    def test_logger_state_configures_child_only_artifact_loggers(self):
+        from torch._inductor.compile_fx_ext import _LoggerState
+        from torch._logging import _internal
+
+        parent_log_state = _internal.LogState()
+        parent_log_state.enable_artifact("fusion")
+        logger_state = _LoggerState()
+        logger_state.log_state = parent_log_state
+
+        # This test runs many times per process (CpuTests and GPUTests inherit
+        # it), so use fresh logger names each run and unregister them after.
+        module = f"torch._inductor.test_child_only_{uuid.uuid4().hex}"
+        late_module = module + "_late"
+
+        def forget_loggers():
+            for name in (module, late_module):
+                _internal.log_registry.artifact_log_qnames.discard(name + ".__fusion")
+                logging.Logger.manager.loggerDict.pop(name + ".__fusion", None)
+                logging.Logger.manager.loggerDict.pop(name, None)
+
+        self.addCleanup(forget_loggers)
+
+        # Created after the snapshot, like an artifact logger in a module that
+        # only the compile worker has imported.
+        child_only = _internal.getArtifactLogger(module, "fusion")
+        self.assertFalse(child_only.propagate)
+
+        child_log_state = _internal._get_log_state()
+        with logger_state as captured_logs:
+            child_only.debug("child-only record")
+            # Created during the compile, like a module first imported then.
+            late = _internal.getArtifactLogger(late_module, "fusion")
+            late.debug("late record")
+        records = captured_logs.finish()
+
+        self.assertEqual(
+            [r.getMessage() for r in records], ["child-only record", "late record"]
+        )
+        self.assertIs(_internal._get_log_state(), child_log_state)
+        self.assertFalse(child_only.propagate)
+        self.assertFalse(late.propagate)
+        self.assertEqual(late.level, logging.NOTSET)
 
 
 if RUN_CPU:
