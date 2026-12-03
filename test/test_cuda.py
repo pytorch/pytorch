@@ -44,6 +44,7 @@ from torch.testing._internal.common_cuda import (
     BF16X9_API_SUPPORTED,
     blas_library_context,
     CUDA_DEVICE_IS_INTEGRATED,
+    gcn_arch_matches,
     has_device_side_assert,
     PLATFORM_SUPPORTS_GREEN_CONTEXT,
     PLATFORM_SUPPORTS_WORKQUEUE_CONFIG,
@@ -203,8 +204,8 @@ def skip_unless_blas_library_selectable(backend):
 def get_wait_for_cpu_kernel():
     """Returns a compiled CUDA/HIP spin-wait kernel that blocks the GPU stream
     until the host sets a pinned int32 flag to non-zero. On NVIDIA, requires
-    SM70+ for the relaxed-system-scope PTX load. On AMD, uses
-    __hip_atomic_load with __HIP_MEMORY_SCOPE_SYSTEM (the AMDGCN equivalent).
+    SM70+ for the relaxed-system-scope PTX load. On AMD, uses a relaxed
+    system-scope atomic load.
 
     Usage::
 
@@ -225,7 +226,7 @@ def get_wait_for_cpu_kernel():
                 int flag = 0;
                 do {
             #ifdef __HIP_PLATFORM_AMD__
-                    flag = __hip_atomic_load(pinned_cpu_flag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                    flag = __scoped_atomic_load_n(pinned_cpu_flag, __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
             #else
                     asm volatile("ld.relaxed.sys.global.s32 %0, [%1];" : "=r"(flag) : "l"(pinned_cpu_flag) : "memory");
             #endif
@@ -1014,22 +1015,18 @@ print("RETRIED")
             tensor = torch.zeros(1024, device="cuda")
             torch.cuda.empty_cache()
             total_memory = torch.cuda.get_device_properties(0).total_memory
-            fraction = 0.5
-            if CUDA_DEVICE_IS_INTEGRATED:
-                fraction = 128 * 1024**2 / total_memory
+            # Keep the limit small so the test does not depend on how much of
+            # the device other processes are holding.
+            budget = 128 * 1024**2 if CUDA_DEVICE_IS_INTEGRATED else 1024**3
+            fraction = (torch.cuda.memory_reserved() + budget) / total_memory
             torch.cuda.set_per_process_memory_fraction(fraction, 0)
 
             # Test that an allocation just below the limit is allowed.
-            if CUDA_DEVICE_IS_INTEGRATED:
-                application = (
-                    int(total_memory * fraction)
-                    - torch.cuda.max_memory_reserved()
-                    - 4 * 1024**2
-                )
-            else:
-                application = (
-                    int(total_memory * 0.499) - torch.cuda.max_memory_reserved()
-                )
+            application = (
+                int(total_memory * fraction)
+                - torch.cuda.max_memory_reserved()
+                - 4 * 1024**2
+            )
             tmp_tensor = torch.empty(application, dtype=torch.int8, device="cuda")
             del tmp_tensor
             torch.cuda.empty_cache()
@@ -1228,7 +1225,7 @@ print("RETRIED")
                     archs.extend(["gfx1100", "gfx1101", "gfx1151"])
                 if ROCM_VERSION >= (10, 3):
                     archs.extend(["gfx1170", "gfx1171"])
-                archs.append("gfx1250")
+                archs.extend(["gfx1250", "gfx1250-strict"])
                 # blasDefaultBackend() only prefers hipblaslt when every visible
                 # device matches, so device 0 alone is not enough.
                 gcn_arch_names = [
@@ -1236,7 +1233,8 @@ print("RETRIED")
                     for i in range(torch.cuda.device_count())
                 ]
                 hipblaslt_preferred = all(
-                    any(arch in name for arch in archs) for name in gcn_arch_names
+                    any(gcn_arch_matches(name, arch) for arch in archs)
+                    for name in gcn_arch_names
                 )
                 if hipblaslt_preferred:
                     self.assertTrue(default == torch._C._BlasBackend.Cublaslt)
@@ -1328,7 +1326,7 @@ print("RETRIED")
             gcn_arch = str(
                 torch.cuda.get_device_properties(0).gcnArchName.split(":", 1)[0]
             )
-            if gcn_arch in ["gfx942", "gfx950", "gfx1250"]:
+            if gcn_arch in ["gfx942", "gfx950", "gfx1250", "gfx1250-strict"]:
                 default_workspace_size = 1024 * 128 * 1024  # :1024:128
         else:
             default_workspace_size = (
@@ -10642,8 +10640,8 @@ class TestCachingHostAllocatorConfig(TestCase):
 @unittest.skipIf(not TEST_CUDA, "CUDA not available, skipping tests")
 class TestCachingHostAllocatorCudaGraph(TestCase):
     # As soon as pinned host memory allocated by a private pool is
-    # used (by copy_ in this case) during stream capture, it can never
-    # be recycled.
+    # used (by copy_ in this case) during stream capture, it is not
+    # recycled until the pool loses its last reference.
     @parametrize("use_cuda_host_register", [True, False])
     def test_pin_memory_no_use(self, use_cuda_host_register):
         # A pinned host memory block cannot be reused if it is not deleted
@@ -10828,6 +10826,596 @@ class TestCachingHostAllocatorCudaGraph(TestCase):
 
 
 @unittest.skipIf(not TEST_CUDA, "CUDA not available, skipping tests")
+class TestHostMemPool(TestCase):
+    def setUp(self):
+        super().setUp()
+        # Let pending events complete, so that the host cache is empty.
+        torch.cuda.synchronize()
+        torch._C._host_emptyCache()
+
+    def tearDown(self):
+        torch._C._host_emptyCache()
+        super().tearDown()
+
+    @contextlib.contextmanager
+    def _record_host_segments(self):
+        torch.cuda.memory._record_memory_history(
+            "state", context=None, record_pinned_host_memory=True, record_cuda=False
+        )
+        try:
+            yield
+        finally:
+            torch.cuda.memory._record_memory_history(None)
+
+    def _pool_of(self, t):
+        for seg in torch.cuda.memory._snapshot()["host_segments"]:
+            if seg["address"] == t.data_ptr():
+                return seg["segment_pool_id"]
+        self.fail(f"no host segment at {t.data_ptr():#x}")
+
+    def _allocations(self):
+        return torch.cuda.host_memory_stats()["allocations.current"]
+
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "MemPool and memory snapshot not supported")
+    def test_id_use_count_and_nesting(self):
+        hp = torch.cuda.HostMemPool()
+        other = torch.cuda.HostMemPool()
+        self.assertEqual(hp.id[0], 0)
+        self.assertGreater(hp.id[1], 0)
+        ids = {hp.id, other.id, torch.cuda.MemPool().id, torch.cuda.graph_pool_handle()}
+        self.assertEqual(len(ids), 4)
+        self.assertEqual(hp.use_count(), 1)
+
+        def alloc():
+            return torch.empty(1000, pin_memory=True)
+
+        with self._record_host_segments():
+            with torch.cuda.use_mem_pool(hp):
+                self.assertEqual(hp.use_count(), 2)
+                tensors = [alloc()]
+                with torch.cuda.use_mem_pool(other):
+                    tensors.append(alloc())
+                    with torch.cuda.use_mem_pool(hp):
+                        self.assertEqual(hp.use_count(), 3)
+                        self.assertEqual(other.use_count(), 2)
+                        tensors.append(alloc())
+                    # Routes end in reverse order only.
+                    with self.assertRaisesRegex(RuntimeError, "not the innermost"):
+                        torch._C._host_endAllocateCurrentThreadToPool(hp.id)
+                    tensors.append(alloc())
+                self.assertEqual(hp.use_count(), 2)
+                tensors.append(alloc())
+            tensors.append(alloc())
+            pools = [self._pool_of(t) for t in tensors]
+        self.assertEqual(pools, [hp.id, other.id, hp.id, other.id, hp.id, (0, 0)])
+        self.assertEqual(hp.use_count(), 1)
+
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "memory snapshot not supported")
+    def test_exit_order_is_per_context(self):
+        p = torch.cuda.HostMemPool()
+        q = torch.cuda.HostMemPool()
+        a = torch.cuda.use_mem_pool(p)
+        b = torch.cuda.use_mem_pool(q)
+        c = torch.cuda.use_mem_pool(p)
+        for ctx in (a, b, c):
+            ctx.__enter__()
+        # c, the innermost context, uses the same pool as a, yet a cannot exit.
+        with self.assertRaisesRegex(RuntimeError, "reverse order"):
+            a.__exit__(None, None, None)
+        with self._record_host_segments():
+            t = torch.empty(1000, pin_memory=True)
+            self.assertEqual(self._pool_of(t), p.id)
+        self.assertEqual(p.use_count(), 3)
+        for ctx in (c, b, a):
+            ctx.__exit__(None, None, None)
+        self.assertEqual(p.use_count(), 1)
+        self.assertEqual(q.use_count(), 1)
+
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "memory snapshot not supported")
+    def test_routes_current_thread_only(self):
+        hp = torch.cuda.HostMemPool()
+        tensors = {}
+
+        def alloc():
+            return torch.empty(1000, pin_memory=True)
+
+        with (
+            self._record_host_segments(),
+            ThreadPoolExecutor(max_workers=1) as bystander,
+        ):
+            # Start the bystander thread before entering the pool.
+            bystander.submit(lambda: None).result(timeout=60)
+            with torch.cuda.use_mem_pool(hp):
+                tensors["bystander"] = bystander.submit(alloc).result(timeout=60)
+                tensors["routed"] = alloc()
+                tensors["d2h"] = torch.ones(1000, device="cuda").to(
+                    "cpu", non_blocking=True
+                )
+                with ThreadPoolExecutor(max_workers=1) as spawned:
+                    tensors["spawned"] = spawned.submit(alloc).result(timeout=60)
+            tensors["after"] = alloc()
+            torch.cuda.synchronize()
+            self.assertEqual(self._pool_of(tensors["routed"]), hp.id)
+            self.assertEqual(self._pool_of(tensors["d2h"]), hp.id)
+            for name in ("bystander", "spawned", "after"):
+                self.assertEqual(self._pool_of(tensors[name]), (0, 0))
+
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "memory snapshot not supported")
+    def test_threads_share_pool(self):
+        hp = torch.cuda.HostMemPool()
+        num_threads = 4
+        barrier = threading.Barrier(num_threads, timeout=60)
+
+        def worker(i):
+            with torch.cuda.use_mem_pool(hp):
+                t = torch.empty(1000 * (i + 1), pin_memory=True)
+                barrier.wait()
+                use_count = hp.use_count()
+                barrier.wait()
+            return t, use_count
+
+        with (
+            self._record_host_segments(),
+            ThreadPoolExecutor(max_workers=num_threads) as executor,
+        ):
+            futures = [executor.submit(worker, i) for i in range(num_threads)]
+            results = [f.result(timeout=120) for f in futures]
+            for t, _ in results:
+                self.assertEqual(self._pool_of(t), hp.id)
+        self.assertEqual([c for _, c in results], [1 + num_threads] * num_threads)
+        self.assertEqual(hp.use_count(), 1)
+
+        # Blocks freed on this thread go back to the pool, not to the default one.
+        first_ptr = results[0][0].data_ptr()
+        ptrs = {t.data_ptr() for t, _ in results}
+        del t, results, futures
+        with torch.cuda.use_mem_pool(hp):
+            again = torch.empty(1000, pin_memory=True)
+        outside = torch.empty(1000, pin_memory=True)
+        self.assertEqual(again.data_ptr(), first_ptr)
+        self.assertNotIn(outside.data_ptr(), ptrs)
+
+    def test_exception_ends_route(self):
+        hp = torch.cuda.HostMemPool()
+        with self.assertRaisesRegex(ValueError, "boom"):
+            with torch.cuda.use_mem_pool(hp):
+                raise ValueError("boom")
+        self.assertEqual(hp.use_count(), 1)
+        with self.assertRaisesRegex(RuntimeError, "not the innermost"):
+            torch._C._host_endAllocateCurrentThreadToPool(hp.id)
+
+    def test_wrong_pool_type(self):
+        hp = torch.cuda.HostMemPool()
+        with self.assertRaisesRegex(ValueError, "device does not apply"):
+            torch.cuda.use_mem_pool(hp, device=0)
+        with self.assertRaisesRegex(TypeError, "cannot be used as a graph"):
+            torch.cuda.graph(torch.cuda.CUDAGraph(), pool=hp)
+
+    @parametrize("use_background_threads", [True, False])
+    def test_pending_copy_delays_reuse(self, use_background_threads):
+        hp = torch.cuda.HostMemPool()
+        gpu = torch.zeros(1000, device="cuda")
+        with (
+            caching_host_allocator_use_background_threads(use_background_threads),
+            torch.cuda.use_mem_pool(hp),
+        ):
+            buf = torch.ones(1000).pin_memory()
+            ptr = buf.data_ptr()
+            torch.cuda._sleep(int(1000 * get_cycles_per_ms()))  # delay the copy by 1s
+            gpu.copy_(buf, non_blocking=True)
+            del buf
+            other = torch.empty(1000, pin_memory=True)
+            self.assertNotEqual(other.data_ptr(), ptr)
+            torch.cuda.synchronize()
+            again = torch.empty(1000, pin_memory=True)
+            self.assertEqual(again.data_ptr(), ptr)
+        self.assertEqual(gpu, torch.ones(1000, device="cuda"))
+
+    @parametrize("use_cuda_host_register", [True, False])
+    def test_del_frees_cached_blocks(self, use_cuda_host_register):
+        with caching_host_allocator_use_host_register(use_cuda_host_register):
+            baseline = self._allocations()
+            hp = torch.cuda.HostMemPool()
+            gpu = torch.zeros(1000, device="cuda")
+            with torch.cuda.use_mem_pool(hp):
+                live = torch.empty(1000, pin_memory=True)
+                copied = torch.ones(1000).pin_memory()
+                cached = [
+                    torch.empty(1000 * (i + 1), pin_memory=True) for i in range(3)
+                ]
+            del cached
+            # A live pool keeps its cache.
+            torch.accelerator.empty_host_cache()
+            self.assertEqual(self._allocations(), baseline + 5)
+            torch.cuda._sleep(int(1000 * get_cycles_per_ms()))  # delay the copy by 1s
+            gpu.copy_(copied, non_blocking=True)
+            del copied
+            # Deleting the pool frees its cached blocks at once. The block of a
+            # live tensor and the one a copy still reads stay.
+            del hp
+            self.assertEqual(self._allocations(), baseline + 2)
+            live.fill_(7)
+            self.assertEqual(live.sum().item(), 7000)
+            # They wait for a later empty_host_cache().
+            del live
+            self.assertEqual(self._allocations(), baseline + 2)
+            torch.cuda.synchronize()
+            torch.accelerator.empty_host_cache()
+            self.assertEqual(self._allocations(), baseline)
+        self.assertEqual(gpu, torch.ones(1000, device="cuda"))
+
+    def test_scope_outlives_thread(self):
+        hp = torch.cuda.HostMemPool()
+
+        def scope():
+            with torch.cuda.use_mem_pool(hp):
+                yield
+
+        # The scope is entered on a thread that exits before the scope ends.
+        gen = scope()
+        thread = threading.Thread(target=next, args=(gen,))
+        thread.start()
+        thread.join()
+        # The thread's route ends when the native thread finishes, which can be
+        # just after join() returns.
+        deadline = time.monotonic() + 60
+        while hp.use_count() != 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(hp.use_count(), 1)
+        # Ending the scope on this thread leaves this thread's own route alone.
+        with torch.cuda.use_mem_pool(hp):
+            with self.assertRaisesRegex(RuntimeError, "thread that entered them"):
+                gen.close()
+            self.assertEqual(hp.use_count(), 2)
+        self.assertEqual(hp.use_count(), 1)
+
+    def test_reserve_segment_not_used(self):
+        script = """
+import torch
+size = 16 << 20
+first = torch.empty(1000, pin_memory=True)  # the start of the reserve segment
+start = first.data_ptr()
+pool = torch.cuda.HostMemPool()
+with torch.cuda.use_mem_pool(pool):
+    in_pool = torch.empty(1000, pin_memory=True)
+default = torch.empty(1000, pin_memory=True)
+print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < start + size)
+"""
+        env = os.environ.copy()
+        env["PYTORCH_CUDA_ALLOC_CONF"] = "pinned_reserve_segment_size_mb:16"
+        out = subprocess.check_output([sys.executable, "-c", script], env=env)
+        self.assertEqual(out.decode().strip().splitlines()[-1], "True False")
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "memory snapshot not supported")
+    def test_innermost_scope_wins(self):
+        # The same rule as use_mem_pool: the newest of the capture and the
+        # thread's pool context takes the capturing stream.
+        hp = torch.cuda.HostMemPool()
+        side_stream = torch.cuda.Stream()
+        with self._record_host_segments():
+            with torch.cuda.use_mem_pool(hp):
+                cached = torch.empty(1000, pin_memory=True)
+                cached_ptr = cached.data_ptr()
+                del cached
+                g = torch.cuda.CUDAGraph()
+                # Capture begun inside the context: the capture wins.
+                with torch.cuda.graph(g, capture_error_mode="thread_local"):
+                    captured = torch.empty(1000, pin_memory=True)
+                    with torch.cuda.stream(side_stream):
+                        side = torch.empty(1000, pin_memory=True)
+            self.assertEqual(self._pool_of(captured), g.pool())
+            self.assertEqual(self._pool_of(side), hp.id)
+            self.assertEqual(side.data_ptr(), cached_ptr)
+            del side
+
+            # Context entered inside the capture: the context wins, and the
+            # graph keeps the pool, as with use_mem_pool.
+            g2 = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g2, capture_error_mode="thread_local"):
+                with torch.cuda.use_mem_pool(hp):
+                    captured2 = torch.empty(1000, pin_memory=True)
+            self.assertEqual(self._pool_of(captured2), hp.id)
+            self.assertEqual(captured2.data_ptr(), cached_ptr)
+        self.assertEqual(hp.use_count(), 2)  # the pool object and g2
+        allocations = self._allocations()
+        del captured2, hp
+        self.assertEqual(self._allocations(), allocations)
+        g2.reset()
+        torch.accelerator.empty_host_cache()
+        self.assertEqual(self._allocations(), allocations - 1)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "memory snapshot not supported")
+    @parametrize("use_cuda_host_register", [True, False])
+    def test_side_stream_alloc_during_global_capture(self, use_cuda_host_register):
+        # A capture begun inside the context takes only the capturing stream:
+        # pinned allocations on another stream of this thread still go to the
+        # pool. There, querying a block's event and allocating a new block are
+        # unsafe calls under a global-mode capture, so they run relaxed.
+        hp = torch.cuda.HostMemPool()
+        gpu = torch.zeros(1000, device="cuda")
+        x = torch.zeros(1, device="cuda")
+        side_stream = torch.cuda.Stream()
+        with (
+            caching_host_allocator_use_host_register(use_cuda_host_register),
+            self._record_host_segments(),
+        ):
+            with torch.cuda.use_mem_pool(hp):
+                used = torch.ones(1000, pin_memory=True)
+                gpu.copy_(used, non_blocking=True)  # the block gets an event
+                del used
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    x.add_(1)
+                    with torch.cuda.stream(side_stream):
+                        queried = torch.empty(1000, pin_memory=True)
+                        new = torch.empty(100000, pin_memory=True)
+            self.assertEqual(self._pool_of(queried), hp.id)
+            self.assertEqual(self._pool_of(new), hp.id)
+        g.replay()
+        self.assertEqual(x.item(), 1)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_del_during_capture_frees(self):
+        hp = torch.cuda.HostMemPool()
+        with torch.cuda.use_mem_pool(hp):
+            torch.empty(1000, pin_memory=True)
+        allocations = self._allocations()
+        x = torch.zeros(1, device="cuda")
+        g = torch.cuda.CUDAGraph()
+        # The free runs in relaxed mode, so it does not break the global-mode
+        # capture of this same thread.
+        with torch.cuda.graph(g):
+            x.add_(1)
+            del hp
+            self.assertEqual(self._allocations(), allocations - 1)
+        g.replay()
+        self.assertEqual(x.item(), 1)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "private device pools not supported")
+    def test_not_a_graph_pool(self):
+        hp = torch.cuda.HostMemPool()
+        g = torch.cuda.CUDAGraph()
+        x = torch.zeros(1, device="cuda")
+        with torch.cuda.stream(torch.cuda.Stream()):
+            with self.assertRaisesRegex(RuntimeError, "belongs to a HostMemPool"):
+                g.capture_begin(pool=hp.id)
+            # The rejected call left the graph as it was.
+            g.capture_begin()
+            x.add_(1)
+            g.capture_end()
+        g.replay()
+        self.assertEqual(x.item(), 1)
+        self.assertEqual(hp.use_count(), 1)
+
+        # It also left no device allocator route to the pool.
+        device = torch.cuda.current_device()
+        torch._C._cuda_beginAllocateCurrentThreadToPool(device, hp.id)
+        torch._C._cuda_endAllocateToPool(device, hp.id)
+        torch._C._cuda_releasePool(device, hp.id)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_capture_used_block_freed_after_reset(self):
+        gpu = torch.zeros(1000, device="cuda")
+        baseline = self._allocations()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, capture_error_mode="thread_local"):
+            used = torch.ones(1000).pin_memory()
+            gpu.copy_(used, non_blocking=True)
+        g.replay()
+        torch.cuda.synchronize()
+        del used
+        g.reset()
+        torch.accelerator.empty_host_cache()
+        self.assertEqual(self._allocations(), baseline)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_shared_pool_keeps_capture_blocks_until_last_reset(self):
+        handle = torch.cuda.graph_pool_handle()
+        gpus = [torch.zeros(1000, device="cuda") for _ in range(3)]
+        baseline = self._allocations()
+        graphs = [torch.cuda.CUDAGraph() for _ in range(3)]
+        for g, gpu, value in zip(graphs[:2], gpus, (1.0, 2.0)):
+            with torch.cuda.graph(g, pool=handle, capture_error_mode="thread_local"):
+                used = torch.full((1000,), value).pin_memory()
+                gpu.copy_(used, non_blocking=True)
+            del used
+        graphs[0].reset()
+        # A new capture into the pool must not take the block graphs[1] reads.
+        g = graphs[2]
+        with torch.cuda.graph(g, pool=handle, capture_error_mode="thread_local"):
+            bufs = [torch.full((1000,), 9.0).pin_memory() for _ in range(2)]
+            gpus[2].copy_(bufs[0], non_blocking=True)
+        del bufs
+        graphs[1].replay()
+        torch.cuda.synchronize()
+        self.assertEqual(gpus[1], torch.full_like(gpus[1], 2.0))
+        graphs[1].reset()
+        graphs[2].reset()
+        torch.accelerator.empty_host_cache()
+        self.assertEqual(self._allocations(), baseline)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_capture_does_not_retain_released_pool(self):
+        # g1.reset() releases mp's host pool, which stays around while kept
+        # lives. A capture that then uses mp must not take a reference on it.
+        mp = torch.cuda.MemPool()
+        baseline = self._allocations()
+        g1 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g1, pool=mp.id, capture_error_mode="thread_local"):
+            kept = torch.empty(1000, pin_memory=True)
+        g1.reset()
+        g2 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g2, capture_error_mode="thread_local"):
+            with torch.cuda.use_mem_pool(mp):
+                torch.ones(1, device="cuda")
+        g2.reset()
+        del kept
+        torch.accelerator.empty_host_cache()
+        self.assertEqual(self._allocations(), baseline)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_loader_thread_during_global_capture(self):
+        # A thread inside a pool queries events and allocates while another
+        # thread captures in the default (global) mode.
+        hp = torch.cuda.HostMemPool()
+        gpu = torch.empty(1000, device="cuda")
+        loader_stream = torch.cuda.Stream()
+        started, finished = threading.Event(), threading.Event()
+        errors = []
+
+        def loader():
+            started.wait()
+            try:
+                with torch.cuda.use_mem_pool(hp):
+                    buf = torch.ones(1000).pin_memory()
+                    with torch.cuda.stream(loader_stream):
+                        torch.cuda._sleep(int(100 * get_cycles_per_ms()))
+                        gpu.copy_(buf, non_blocking=True)
+                    del buf
+                    torch.empty(64 << 20, dtype=torch.uint8, pin_memory=True)
+            except Exception as e:
+                errors.append(e)
+            finished.set()
+
+        thread = threading.Thread(target=loader)
+        thread.start()
+        x = torch.zeros(1, device="cuda")
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            x.add_(1)
+            started.set()
+            finished.wait(timeout=60)
+        thread.join()
+        self.assertEqual(errors, [])
+        g.replay()
+        self.assertEqual(x.item(), 1)
+
+    def _host_alloc_pool(self, alloc_calls, free_calls, free_errors):
+        from cuda.bindings import runtime
+
+        def alloc(size):
+            err, ptr = runtime.cudaHostAlloc(size, runtime.cudaHostAllocDefault)
+            if err != runtime.cudaError_t.cudaSuccess:
+                return None
+            alloc_calls.append((int(ptr), size))
+            return int(ptr)
+
+        # An exception in the free callback is only a warning.
+        def free(ptr, size):
+            free_calls.append((ptr, size))
+            (err,) = runtime.cudaFreeHost(ptr)
+            if err != runtime.cudaError_t.cudaSuccess:
+                free_errors.append(err)
+
+        return torch.cuda.HostMemPool.from_py_allocator(alloc, free)
+
+    @unittest.skipIf(TEST_WITH_ROCM, "requires CUDA runtime bindings")
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "memory snapshot not supported")
+    @requires_cuda_python_bindings
+    def test_allocator(self):
+        alloc_calls, free_calls, free_errors = [], [], []
+        hp = self._host_alloc_pool(alloc_calls, free_calls, free_errors)
+        self.assertEqual(alloc_calls, [])
+        with self._record_host_segments():
+            with torch.cuda.use_mem_pool(hp):
+                t = torch.empty(1000, pin_memory=True)
+                # Reuses the cached block.
+                del t
+                t = torch.empty(1000, pin_memory=True)
+            self.assertEqual(self._pool_of(t), hp.id)
+        outside = torch.empty(1000, pin_memory=True)
+        self.assertTrue(t.is_pinned())
+        self.assertEqual(len(alloc_calls), 1)
+        ptr, size = alloc_calls[0]
+        self.assertEqual(t.data_ptr(), ptr)
+        self.assertGreaterEqual(size, t.nbytes)
+        self.assertNotEqual(outside.data_ptr(), ptr)
+
+        gpu = torch.arange(1000, dtype=torch.float, device="cuda")
+        t.copy_(gpu, non_blocking=True)
+        torch.cuda.synchronize()
+        self.assertEqual(t, gpu.cpu())
+
+        del t
+        torch.cuda.synchronize()
+        self.assertEqual(free_calls, [])
+        del hp
+        self.assertEqual(free_calls, [(ptr, size)])
+        self.assertEqual(free_errors, [])
+
+    @unittest.skipIf(TEST_WITH_ROCM, "requires CUDA runtime bindings")
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @requires_cuda_python_bindings
+    def test_allocator_during_capture(self):
+        # The callbacks run in relaxed mode, so they do not break the
+        # global-mode capture of this same thread.
+        alloc_calls, free_calls, free_errors = [], [], []
+        hp = self._host_alloc_pool(alloc_calls, free_calls, free_errors)
+        x = torch.zeros(1, device="cuda")
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            x.add_(1)
+            with torch.cuda.use_mem_pool(hp):
+                t = torch.empty(1000, pin_memory=True)
+        self.assertEqual([p for p, _ in alloc_calls], [t.data_ptr()])
+        del t, hp
+        self.assertEqual(free_calls, [])  # g keeps the pool
+        g.replay()
+        self.assertEqual(x.item(), 1)
+        g.reset()
+        self.assertEqual(free_calls, alloc_calls)
+        self.assertEqual(free_errors, [])
+
+    @parametrize("device", ["cpu", "cuda"])
+    def test_allocator_must_return_pinned_memory(self, device):
+        # Pageable host memory and device memory are given back and rejected.
+        live = {}
+
+        def alloc(size):
+            buf = torch.empty(size, dtype=torch.uint8, device=device)
+            live[buf.data_ptr()] = buf
+            return buf.data_ptr()
+
+        def free(ptr, size):
+            del live[ptr]
+
+        hp = torch.cuda.HostMemPool.from_py_allocator(alloc, free)
+        with torch.cuda.use_mem_pool(hp):
+            with self.assertRaisesRegex(RuntimeError, "not pinned host memory"):
+                torch.empty(1000, pin_memory=True)
+        self.assertEqual(live, {})
+
+    def test_allocator_failure(self):
+        hp = torch.cuda.HostMemPool.from_py_allocator(
+            lambda size: None, lambda ptr, size: None
+        )
+        with torch.cuda.use_mem_pool(hp):
+            with self.assertRaisesRegex(RuntimeError, "failed to allocate"):
+                torch.empty(1000, pin_memory=True)
+
+
+@unittest.skipIf(not TEST_CUDA, "CUDA not available, skipping tests")
 class TestMemPool(TestCase):
     def tearDown(self):
         super().tearDown()
@@ -10862,6 +11450,31 @@ class TestMemPool(TestCase):
         # each call to torch.cuda.graph_pool_handle() or torch.cuda.MemPool()
         # increments the id
         self.assertTrue(abs(pool2[1] - pool1[1]) > 0)
+
+    @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "requires the native caching allocator")
+    def test_use_mem_pool_device_on_entry(self):
+        # With device=None, the context routes the device current on entry.
+        pool = torch.cuda.MemPool()
+        ctx = torch.cuda.use_mem_pool(pool)
+        with torch.cuda.device(1):
+            with ctx:
+                x = torch.empty(1024, device="cuda")
+        self.assertEqual(x.device.index, 1)
+        self.assertEqual([s["device"] for s in pool.snapshot()], [1])
+
+    @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "requires the native caching allocator")
+    def test_use_mem_pool_reentered_on_other_device(self):
+        pool = torch.cuda.MemPool()
+        ctx = torch.cuda.use_mem_pool(pool)
+        with torch.cuda.device(0), ctx:
+            with torch.cuda.device(1), ctx:
+                pass
+        # Both routes ended, so these go to the default pool.
+        torch.empty(1024, device="cuda:0")
+        torch.empty(1024, device="cuda:1")
+        self.assertEqual(pool.snapshot(), [])
 
     def test_memory_snapshot_preserves_argument_references(self):
         # Run in a subprocess since a refcount underflow can corrupt the interpreter.
@@ -11661,6 +12274,66 @@ for args in ((a, b), (a, b, False)):
         self.assertEqual(free_streams, [explicit_stream.cuda_stream])
         self.assertEqual(current_free_streams, [current_stream.cuda_stream])
         self.assertEqual(callback_errors, [])
+
+    @unittest.skipIf(not TEST_MULTIGPU, "requires multiple GPUs")
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "requires the native caching allocator")
+    def test_python_mempool_on_other_device(self):
+        # The allocator of a pool exists only on the device that was current when
+        # the pool was created. On another device, allocations would bypass it.
+        def alloc(size, device, stream):
+            return None
+
+        def free(ptr, size, device, stream):
+            pass
+
+        with torch.cuda.device(0):
+            pool = torch.cuda.MemPool.from_py_allocator(alloc, free)
+            plain_pool = torch.cuda.MemPool()
+        with torch.cuda.device(1):
+            pool_on_1 = torch.cuda.MemPool.from_py_allocator(alloc, free)
+        self.assertEqual(pool.allocator_device, 0)
+        self.assertEqual(pool_on_1.allocator_device, 1)
+        self.assertIsNone(plain_pool.allocator_device)
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def compiled_use_mem_pool(pool):
+            with torch.cuda.use_mem_pool(pool, device=1):
+                return torch.empty(1, device="cuda:1")
+
+        msg = "custom allocator on device 0 and cannot route allocations on device 1"
+        with self.assertRaisesRegex(RuntimeError, msg):
+            with torch.cuda.use_mem_pool(pool, device=1):
+                pass
+        with self.assertRaisesRegex(RuntimeError, msg):
+            compiled_use_mem_pool(pool)
+        with torch.cuda.device(1):
+            with self.assertRaisesRegex(RuntimeError, msg):
+                with torch.cuda.use_mem_pool(pool):
+                    pass
+            g = torch.cuda.CUDAGraph()
+            stream = torch.cuda.Stream()
+            # The outer context also restores the stream that torch.cuda.graph
+            # leaves set when capture_begin raises.
+            with torch.cuda.stream(stream):
+                with self.assertRaisesRegex(RuntimeError, msg):
+                    g.capture_begin(pool=pool)
+                with self.assertRaisesRegex(RuntimeError, msg):
+                    with torch.cuda.graph(g, pool=pool, stream=stream):
+                        pass
+                with self.assertRaisesRegex(RuntimeError, msg):
+                    torch.cuda.make_graphed_callables(
+                        torch.nn.Linear(1, 1, device="cuda:1"),
+                        (torch.ones(1, 1, device="cuda:1"),),
+                        pool=pool,
+                    )
+
+        # Pools on the device of their allocator, and pools without an
+        # allocator, still route allocations.
+        with torch.cuda.use_mem_pool(pool_on_1, device=1):
+            pass
+        with torch.cuda.use_mem_pool(plain_pool, device=1):
+            x = torch.empty(1, device="cuda:1")
+        self.assertEqual(x.device, torch.device("cuda:1"))
 
     @unittest.skipIf(TEST_WITH_ROCM, "requires CUDA runtime bindings")
     @unittest.skipIf(TEST_CUDAMALLOCASYNC, "requires the native caching allocator")
@@ -13454,6 +14127,18 @@ print(json.dumps([
         self.assertEqual(z.shape, (256, 256))
         self.assertTrue(z.is_cuda)
 
+    @unittest.skipIf(not TEST_MULTIGPU, "requires multiple GPUs")
+    @requires_cuda_python_bindings
+    def test_use_uvm_on_other_device(self):
+        from cuda.bindings import runtime
+
+        from torch.cuda._utils import _check_cuda_bindings
+
+        with torch.cuda.device(0), torch.cuda._use_uvm(device=1):
+            x = torch.empty(1024, device="cuda:1")
+        attrs = _check_cuda_bindings(runtime.cudaPointerGetAttributes(x.data_ptr()))
+        self.assertEqual(attrs.type, runtime.cudaMemoryType.cudaMemoryTypeManaged)
+
     @requires_cuda_python_bindings
     def test_use_uvm_numerics(self):
         torch.manual_seed(42)
@@ -14922,7 +15607,7 @@ class TestCompileKernel(TestCase):
         # Test error handling with more than supported shared memory size
         if torch.version.hip:
             gcn_arch = get_device_properties().gcnArchName.split(":", 1)[0]
-            if gcn_arch == "gfx1250":
+            if gcn_arch in ("gfx1250", "gfx1250-strict"):
                 max_smem = 320 * 1024
             elif gcn_arch == "gfx950":
                 max_smem = 160 * 1024
@@ -15573,33 +16258,50 @@ class TestFXMemoryProfiler(TestCase):
                 self.assertIn("e = self.relu(d)", frame["fx_original_trace"])
 
 
+@instantiate_parametrized_tests
 class TestCudaGreenContextsPlatformCheck(TestCase):
+    @parametrize(
+        "driver_version,bindings_version", [(13040, "13.5.0"), (13050, "13.4.2")]
+    )
+    def test_supplemental_sms_version(self, driver_version, bindings_version):
+        from torch.cuda import _utils, green_contexts
+
+        source = green_contexts.SMPartition(None, 0)
+        with (
+            patch.object(_utils, "_get_driver_version", return_value=driver_version),
+            patch.object(_utils, "_cuda_bindings_version", bindings_version),
+            self.assertRaisesRegex(
+                RuntimeError, "Supplemental.*driver and cuda.bindings 13.5"
+            ),
+        ):
+            source.split(locality_domain_ids=0, include_supplemental_sms=True)
+
     # Not gated on PLATFORM_SUPPORTS_GREEN_CONTEXT: this checks that evaluating it on
     # a machine without libcuda (the nogpu CI configs) does not raise.
     def test_missing_driver_library(self):
-        from torch.cuda import green_contexts
+        from torch.cuda import _utils
         from torch.testing._internal.common_cuda import (
             evaluate_platform_supports_green_context,
         )
 
-        green_contexts._get_driver_version.cache_clear()
+        _utils._get_driver_version.cache_clear()
         try:
             with (
-                patch.object(green_contexts, "_HAS_CUDA_BINDINGS", True),
+                patch.object(_utils, "_HAS_CUDA_BINDINGS", True),
                 patch.object(
-                    green_contexts, "_get_cuda_library", side_effect=OSError("missing")
+                    _utils, "_get_cuda_library", side_effect=OSError("missing")
                 ),
             ):
                 self.assertFalse(evaluate_platform_supports_green_context())
         finally:
-            green_contexts._get_driver_version.cache_clear()
+            _utils._get_driver_version.cache_clear()
 
 
 _skip_sm_splitting_unsupported = decorateIf(
     unittest.skip("SM splitting requires CUDA driver 13.1+ and at least 32 SMs"),
     lambda p: PLATFORM_SUPPORTS_GREEN_CONTEXT
     and (
-        torch.cuda.green_contexts._get_driver_version() < 13010
+        torch.cuda._utils._get_driver_version() < 13010
         or torch.cuda.get_device_properties(p["device"]).multi_processor_count < 32
     ),
 )
@@ -15616,12 +16318,10 @@ class TestCudaGreenContexts(TestCase):
         super().tearDown()
 
     def _require_sm_splitting(self, device):
-        from torch.cuda import green_contexts
+        from torch.cuda import _utils
 
-        if green_contexts._get_driver_version() < 13010:
-            self.skipTest("SM splitting requires CUDA driver 13.1+")
         try:
-            green_contexts._ensure_cuda_bindings_version(13010, "bindings 13.1+")
+            _utils._ensure_resource_partitioning_supported()
         except RuntimeError as error:
             self.skipTest(str(error))
         if torch.cuda.get_device_properties(device).multi_processor_count < 32:
@@ -15684,23 +16384,25 @@ class TestCudaGreenContexts(TestCase):
         self.assertEqual(context.sm_count, context.sm_partition.sm_count)
 
     def test_greencontext_driver_version_error(self):
-        from torch.cuda import green_contexts
+        from torch.cuda import _utils, green_contexts
         from torch.cuda._utils import _cuda_bindings_driver as drv
 
-        green_contexts._get_driver_version.cache_clear()
+        get_error_string = _utils._get_cuda_library().cuGetErrorString
+        _utils._get_driver_version.cache_clear()
         try:
-            with patch.object(green_contexts, "_get_cuda_library") as library:
+            with patch.object(_utils, "_get_cuda_library") as library:
+                library.return_value.cuGetErrorString = get_error_string
                 library.return_value.cuDriverGetVersion.return_value = (
                     drv.CUresult.CUDA_ERROR_UNKNOWN.value
                 )
                 with self.assertRaisesRegex(RuntimeError, "unknown error"):
-                    green_contexts._get_driver_version()
+                    _utils._get_driver_version()
                 with self.assertRaisesRegex(RuntimeError, "unknown error"):
                     green_contexts.is_localization_supported()
                 with self.assertRaisesRegex(RuntimeError, "unknown error"):
                     green_contexts.get_num_locality_domains()
         finally:
-            green_contexts._get_driver_version.cache_clear()
+            _utils._get_driver_version.cache_clear()
 
     def test_greencontext_resource_without_context(self, device):
         code = """
@@ -15827,6 +16529,7 @@ print(resource.sm_count, torch.cuda.is_initialized(), int(_check_cuda_bindings(d
             {"coscheduled_sm_count": (2, 2)},
             {"coscheduled_sm_count": 2, "preferred_coscheduled_sm_count": (2, 2)},
             {"coscheduled_sm_count": 2, "backfill": (False, True)},
+            {"coscheduled_sm_count": 2, "include_supplemental_sms": (False, False)},
         ],
     )
     @_skip_sm_splitting_unsupported
@@ -15870,6 +16573,15 @@ print(resource.sm_count, torch.cuda.is_initialized(), int(_check_cuda_bindings(d
             ({"num_sms": True}, "nonnegative integers"),
             ({"num_sms": "4"}, "nonnegative integers"),
             ({"backfill": 1}, "bool"),
+            ({"include_supplemental_sms": 1}, "bool"),
+            ({"include_supplemental_sms": True}, "requires locality_domain_ids"),
+            (
+                {
+                    "include_supplemental_sms": (False, True),
+                    "locality_domain_ids": (0, None),
+                },
+                "requires locality_domain_ids",
+            ),
             (
                 {"num_sms": 0, "coscheduled_sm_count": (2, 2), "backfill": True},
                 "Split group 0.*Only the last group",
@@ -15912,6 +16624,8 @@ print(resource.sm_count, torch.cuda.is_initialized(), int(_check_cuda_bindings(d
         except RuntimeError:
             self.assertFalse(green_contexts.is_localization_supported(device_id))
             self.assertEqual(green_contexts.get_num_locality_domains(device_id), 1)
+            with self.assertRaisesRegex(RuntimeError, "Locality domains require.*13.4"):
+                green_contexts.get_num_sms_per_locality_domain(device_id)
             return
         drv_device = _check_cuda_bindings(drv.cuDeviceGet(device_id))
         count = _check_cuda_bindings(
@@ -15922,21 +16636,35 @@ print(resource.sm_count, torch.cuda.is_initialized(), int(_check_cuda_bindings(d
         )
         self.assertEqual(green_contexts.get_num_locality_domains(device_id), count)
         self.assertEqual(green_contexts.is_localization_supported(device_id), count > 1)
+        sms_per_domain = None
+        if count > 1:
+            sms_per_domain = _check_cuda_bindings(
+                drv.cuDeviceGetAttribute(
+                    drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_MULTIPROCESSOR_COUNT,
+                    drv_device,
+                )
+            )
+            self.assertEqual(
+                green_contexts.get_num_sms_per_locality_domain(device_id),
+                sms_per_domain,
+            )
         code = """
 import sys
 import torch
-from torch.cuda.green_contexts import get_num_locality_domains, is_localization_supported
+from torch.cuda.green_contexts import get_num_locality_domains, get_num_sms_per_locality_domain, is_localization_supported
 from torch.cuda._utils import _check_cuda_bindings, _cuda_bindings_driver as drv
+sms = get_num_sms_per_locality_domain(int(sys.argv[1])) if int(sys.argv[2]) else None
 count = get_num_locality_domains(int(sys.argv[1]))
 is_localization_supported()
-print(count, torch.cuda.is_initialized(), int(_check_cuda_bindings(drv.cuCtxGetCurrent())))
+print(count, sms, torch.cuda.is_initialized(), int(_check_cuda_bindings(drv.cuCtxGetCurrent())))
 """
         output = subprocess.check_output(
-            [sys.executable, "-c", code, str(device_id)], text=True
+            [sys.executable, "-c", code, str(device_id), str(int(count > 1))], text=True
         )
-        self.assertEqual(output.strip(), f"{count} False 0")
+        self.assertEqual(output.strip(), f"{count} {sms_per_domain} False 0")
         for query in (
             green_contexts.get_num_locality_domains,
+            green_contexts.get_num_sms_per_locality_domain,
             green_contexts.is_localization_supported,
         ):
             with self.assertRaises(RuntimeError):
@@ -16055,6 +16783,7 @@ finally:
         self.assertRegex(result.stderr, "Cannot determine locality-domain support")
         self.assertEqual(result.stdout.strip(), "3")
 
+    @parametrize("include_supplemental_sms", [False, True, "mixed"])
     @serialTest()
     @_skip_sm_splitting_unsupported
     @decorateIf(
@@ -16062,11 +16791,24 @@ finally:
         lambda p: PLATFORM_SUPPORTS_GREEN_CONTEXT
         and not torch.cuda.green_contexts._is_locality_software_supported(),
     )
-    def test_greencontext_locality_split(self, device):
-        from torch.cuda._utils import _check_cuda_bindings, _cuda_bindings_driver as drv
+    def test_greencontext_locality_split(self, device, include_supplemental_sms):
+        from torch.cuda import green_contexts
+        from torch.cuda._utils import _cuda_bindings_driver as drv
         from torch.cuda.green_contexts import GreenContext
 
         count = self._require_locality_domains(device)
+        if include_supplemental_sms == "mixed":
+            include_supplemental_sms = [domain % 2 == 0 for domain in range(count)]
+        supplemental = (
+            [include_supplemental_sms] * count
+            if isinstance(include_supplemental_sms, bool)
+            else include_supplemental_sms
+        )
+        if any(supplemental):
+            try:
+                green_contexts._ensure_supplemental_sms_supported()
+            except RuntimeError as error:
+                self.skipTest(str(error))
         device_id = torch.device(device).index
         with self.assertRaisesRegex(
             ValueError, f"contains {count}.*0 through {count - 1}"
@@ -16077,24 +16819,42 @@ finally:
                 locality_domain_ids=count,
                 device_id=device_id,
             )
-        sms_per_domain = _check_cuda_bindings(
-            drv.cuDeviceGetAttribute(
-                drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_MULTIPROCESSOR_COUNT,
-                device_id,
+        sms_per_domain = green_contexts.get_num_sms_per_locality_domain(device_id)
+        options = (
+            {"include_supplemental_sms": include_supplemental_sms}
+            if any(supplemental)
+            else {}
+        )
+        with patch.object(
+            drv, "cuDevSmResourceSplit", wraps=drv.cuDevSmResourceSplit
+        ) as split:
+            contexts = GreenContext.split(
+                coscheduled_sm_count=2,
+                locality_domain_ids=tuple(range(count)),
+                device_id=device_id,
+                **options,
             )
-        )
-        contexts = GreenContext.split(
-            coscheduled_sm_count=2,
-            locality_domain_ids=tuple(range(count)),
-            device_id=device_id,
-        )
         self.assertEqual(
             [context.locality_domain_id for context in contexts], list(range(count))
         )
-        self.assertEqual(
-            [context.sm_count for context in contexts], [sms_per_domain] * count
+        params = split.call_args.args[3]
+        self.assertLessEqual(
+            sum(context.sm_count for context in contexts),
+            split.call_args.args[1].sm.smCount,
         )
-        self._check_disjoint_sm_ids(contexts, device)
+        locality_flag = (
+            drv.CUdevSmResourceGroup_flags.CU_DEV_SM_RESOURCE_GROUP_LOCALITY_DOMAIN_ID
+        )
+        for param, include in zip(params, supplemental):
+            flags = locality_flag
+            if include:
+                flags |= drv.CUdevSmResourceGroup_flags.CU_DEV_SM_RESOURCE_GROUP_LOCALITY_DOMAIN_SUPPLEMENTAL_SMS
+            self.assertEqual(param.flags, flags)
+        if not any(supplemental):
+            self.assertEqual(
+                [context.sm_count for context in contexts], [sms_per_domain] * count
+            )
+            self._check_disjoint_sm_ids(contexts, device)
 
     @serialTest()
     @_skip_sm_splitting_unsupported
@@ -16978,6 +17738,7 @@ instantiate_parametrized_tests(TestCudaAllocator)
 instantiate_parametrized_tests(TestMemPool)
 instantiate_parametrized_tests(TestCompileKernel)
 instantiate_parametrized_tests(TestCachingHostAllocatorCudaGraph)
+instantiate_parametrized_tests(TestHostMemPool)
 instantiate_parametrized_tests(TestCachingHostAllocatorConfig)
 instantiate_parametrized_tests(TestGDS)
 instantiate_device_type_tests(TestCudaOptims, globals())
@@ -16988,9 +17749,6 @@ instantiate_device_type_tests(TestCudaGreenContexts, globals(), except_for="cpu"
 # Tests for fp32_precision flag propagation that don't require an actual CUDA
 # device — they only exercise C++ context state management.
 class TestFP32PrecisionFlags(TestCase):
-    @unittest.skipIf(
-        IS_LINUX or TEST_WITH_SLOW, "https://github.com/pytorch/pytorch/issues/182021"
-    )
     @recover_orig_fp32_precision
     @serialTest()
     def test_generic_fp32_precision_propagates_to_cudnn_conv_rnn(self):
@@ -17003,6 +17761,102 @@ class TestFP32PrecisionFlags(TestCase):
             self.assertEqual(torch.backends.cudnn.rnn.fp32_precision, "ieee")
             self.assertEqual(torch.backends.cudnn.fp32_precision, "ieee")
             self.assertEqual(torch.backends.cuda.matmul.fp32_precision, "ieee")
+
+    # The initial state: every setting inherits from its parent.
+    _INHERITING_FP32_PRECISION = {
+        "generic.all": "none",
+        "cuda.all": "none",
+        "cuda.conv": "default",
+        "cuda.rnn": "default",
+        "cuda.matmul": "none",
+        "mkldnn.all": "none",
+        "mkldnn.conv": "none",
+        "mkldnn.rnn": "none",
+        "mkldnn.matmul": "none",
+        "float32_matmul_precision": "highest",
+        "cudnn_allow_tf32": True,
+    }
+
+    def _assert_all_inherit_generic(self):
+        with torch.backends.flags(fp32_precision="ieee"):
+            for module in (
+                torch.backends.cudnn,
+                torch.backends.cudnn.conv,
+                torch.backends.cudnn.rnn,
+                torch.backends.cuda.matmul,
+                torch.backends.mkldnn.conv,
+                torch.backends.mkldnn.rnn,
+                torch.backends.mkldnn.matmul,
+            ):
+                self.assertEqual(module.fp32_precision, "ieee", msg=module)
+
+    @recover_orig_fp32_precision
+    @serialTest()
+    def test_fp32_precision_restore_keeps_inheritance(self):
+        # Code that saves and restores the precision settings must put back
+        # what was stored, not the resolved values; writing those back pins
+        # settings that were inheriting, which then ignore their parent.
+        # torch.export loads _trace lazily, so import it for a standalone run.
+        from torch.export._trace import _ignore_backend_decomps
+
+        def export_linear():
+            torch.export.export(nn.Linear(2, 2), (torch.randn(1, 2),))
+            return contextlib.nullcontext()
+
+        restorers = {
+            "cudnn.flags": torch.backends.cudnn.flags,
+            "cudnn.flags(allow_tf32=False)": lambda: torch.backends.cudnn.flags(
+                allow_tf32=False
+            ),
+            "mkldnn.flags": torch.backends.mkldnn.flags,
+            "tf32_off": tf32_off,
+            "tf32_on": lambda: tf32_on(self),
+            "tf32_enabled": tf32_enabled,
+            "_ignore_backend_decomps": _ignore_backend_decomps,
+            "torch.export.export": export_linear,
+        }
+        for name, make_ctx in restorers.items():
+            with self.subTest(name):
+                _restore_fp32_precision(self._INHERITING_FP32_PRECISION)
+                with make_ctx():
+                    pass
+                self.assertEqual(
+                    _snapshot_fp32_precision(), self._INHERITING_FP32_PRECISION
+                )
+                self._assert_all_inherit_generic()
+
+    @recover_orig_fp32_precision
+    @serialTest()
+    def test_fp32_precision_restore_after_dynamo_compile(self):
+        # Dynamo restores cuda.matmul after tracing a frame.
+        _restore_fp32_precision(self._INHERITING_FP32_PRECISION)
+        with torch.backends.flags(fp32_precision="ieee"):
+            torch.compile(lambda x: x + 1, backend="eager")(torch.ones(1))
+        self.assertEqual(_snapshot_fp32_precision(), self._INHERITING_FP32_PRECISION)
+        self._assert_all_inherit_generic()
+
+    @recover_orig_fp32_precision
+    @serialTest()
+    def test_fp32_precision_flags_still_pin_cudnn_tf32(self):
+        _restore_fp32_precision(self._INHERITING_FP32_PRECISION)
+        with torch.backends.cudnn.flags(), torch.backends.flags(fp32_precision="ieee"):
+            self.assertEqual(torch.backends.cudnn.conv.fp32_precision, "tf32")
+            self.assertEqual(torch.backends.cudnn.rnn.fp32_precision, "tf32")
+
+    def test_fp32_precision_default_is_not_public(self):
+        for module in (
+            torch.backends,
+            torch.backends.cudnn,
+            torch.backends.cudnn.conv,
+            torch.backends.cudnn.rnn,
+            torch.backends.cuda.matmul,
+        ):
+            # common_utils freezes the torch.backends and cudnn setters.
+            with (
+                patch.object(torch.backends.m, "flags_frozen", return_value=False),
+                self.assertRaisesRegex(RuntimeError, "Unknown precision: default"),
+            ):
+                module.fp32_precision = "default"
 
 
 class TestMemoryViz(TestCase):
