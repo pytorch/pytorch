@@ -78,11 +78,6 @@ _FullMeshStrategyFilter: TypeAlias = Callable[
     bool,
 ]
 
-# Full-mesh filters that only apply to the op they are registered for (e.g.
-# because they mirror a custom op handler), so auto-registered variants of
-# that op do not inherit them.
-_BASE_OP_ONLY_FULL_MESH_FILTERS: set[_FullMeshStrategyFilter] = set()
-
 
 @dataclass
 class _SingleDimStrategyInfo:
