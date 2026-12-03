@@ -20,8 +20,11 @@ prims = torch.ops.prims
 unary_linear_ops = [aten.to.dtype]
 
 
+_PartialExtraRules = list[list[Placement]] | Callable[[ArgsType], list[list[Placement]]]
+
+
 def _common_pointwise_single_dim_strategy(
-    partial_extra_rules: list[list[Placement | _ShardingPlaceholder]] | None = None,
+    partial_extra_rules: _PartialExtraRules | None = None,
 ) -> Callable[
     [OpOverload, ArgsType, KwargsType], list[list[Placement | _ShardingPlaceholder]]
 ]:
@@ -64,17 +67,22 @@ def _common_pointwise_single_dim_strategy(
                 else:
                     shard_placements.append(Replicate())
             placements.append(shard_placements)
-        if partial_extra_rules:
+        rules = (
+            partial_extra_rules(args_schema)
+            if callable(partial_extra_rules)
+            else partial_extra_rules
+        )
+        if rules:
             n_tensors = len(tensor_arg_metas)
             expected_len = num_outputs + n_tensors
-            for rule in partial_extra_rules:
+            for rule in rules:
                 # Filter rather than assert: some ops (e.g. mul.Tensor) mix
                 # unary rules (len 2, for scalar promotion) and binary rules
                 # (len 3, for tensor-tensor), so mismatched lengths are expected.
                 # see _MUL_RULES to see how _UNARY_LINEAR_RULES handles the
                 # scalar promotion case
                 if len(rule) == expected_len:
-                    placements.append(rule)
+                    placements.append([*rule])
         return placements
 
     return strategy
@@ -99,7 +107,7 @@ _specially_registered_ops: set[OpOverload] = set()
 
 def _register_single_dim_pointwise(
     op: OpOverload,
-    partial_extra_rules: list[list[Placement]] | None = None,
+    partial_extra_rules: _PartialExtraRules | None = None,
     static_argnum: int = 0,
 ) -> None:
     if partial_extra_rules is not None:
@@ -212,16 +220,34 @@ _MUL_RULES: list[list[Placement]] = [
     [Partial("avg"), Replicate(), Partial("avg")],
 ]
 
-_DIV_RULES: list[list[Placement]] = [
-    [Partial("sum"), Partial("sum"), Replicate()],
-    [Partial("avg"), Partial("avg"), Replicate()],
-]
+
+def _scalars_avoid(arg: object, bad_value: float) -> bool:
+    """True if arg is a Python scalar (or list of them) none of which is bad_value."""
+    values = arg if isinstance(arg, (list, tuple)) else [arg]
+    return all(
+        isinstance(v, (bool, int, float, complex)) and v != bad_value for v in values
+    )
+
+
+def _div_partial_rules(args_schema: ArgsType) -> list[list[Placement]]:
+    # P(sum)/P(avg) pass through x / d because (a + b) / d = a/d + b/d. That
+    # fails for d = 0: (2 + -1) / 0 = inf, but 2/0 + -1/0 = inf - inf = nan.
+    # Only valid for ops whose scalar divisor is part of the cache key.
+    if _scalars_avoid(args_schema[1], 0):
+        return _UNARY_LINEAR_RULES
+    return []
+
 
 for op in binary_mul_ops:
     _register_single_dim_pointwise(op, _UNARY_LINEAR_RULES + _MUL_RULES)
 
+# No [P, P, R] rules: a Replicate tensor divisor may hold zeros (see
+# _div_partial_rules), so the partial is reduced first. The unary rules cover
+# Python scalar divisors, which arrive as wrapped 0-dim tensors whose value the
+# C++ sharding cache does not key on, so x / 0.0 still passes the partial
+# through.
 for op in binary_div_ops:
-    _register_single_dim_pointwise(op, _UNARY_LINEAR_RULES + _DIV_RULES)
+    _register_single_dim_pointwise(op, _UNARY_LINEAR_RULES)
 
 scalar_linear_ops = [
     aten.div.Scalar,
@@ -239,8 +265,16 @@ scalar_linear_ops = [
     aten._foreach_mul_.ScalarList,
 ]
 
+# div.Scalar keys the sharding cache on its scalar, so it can drop the partial
+# rules for a zero divisor. Foreach ops do not key on their scalars (optimizers
+# pass new ones every step, which would grow the cache), so they keep them.
 for op in scalar_linear_ops:
-    _register_single_dim_pointwise(op, _UNARY_LINEAR_RULES, static_argnum=1)
+    rules = (
+        _div_partial_rules
+        if op in (aten.div.Scalar, aten.div_.Scalar)
+        else _UNARY_LINEAR_RULES
+    )
+    _register_single_dim_pointwise(op, rules, static_argnum=1)
 
 
 # Non-decreasing unary ops: f(max(a,b)) = max(f(a),f(b)).
@@ -374,15 +408,19 @@ _NEG_RULES: list[list[Placement]] = _UNARY_LINEAR_RULES + _NON_INCREASING_RULES
 for op in neg_ops:
     _register_single_dim_pointwise(op, _NEG_RULES)
 
-# xlog1py(x, y) = x * log1p(y). Linear in x with y replicated:
-# (a+b)*log1p(y) = a*log1p(y) + b*log1p(y).
-_XLOG1PY_RULES: list[list[Placement]] = [
-    [Partial("sum"), Partial("sum"), Replicate()],
-    [Partial("avg"), Partial("avg"), Replicate()],
-]
+
+def _xlog1py_partial_rules(args_schema: ArgsType) -> list[list[Placement]]:
+    # xlog1py(x, y) = x * log1p(y) is linear in x for a fixed y, except at
+    # y = -1 where log1p(y) = -inf: xlog1py(1, -1) = -inf, but
+    # xlog1py(2, -1) + xlog1py(-1, -1) = -inf + inf = nan. Only a scalar y's
+    # value is known here, so a Replicate tensor y needs x reduced first.
+    if _scalars_avoid(args_schema[1], -1):
+        return _UNARY_LINEAR_RULES
+    return []
+
 
 for op in [aten.special_xlog1py.default, aten.special_xlog1py.other_scalar]:
-    _register_single_dim_pointwise(op, _XLOG1PY_RULES)
+    _register_single_dim_pointwise(op, _xlog1py_partial_rules)
 
 
 # All-partial-preserving unary ops: P(x)->P(x) for all x.
