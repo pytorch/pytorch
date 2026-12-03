@@ -1135,7 +1135,8 @@ class PythonPrinter(_PythonPrinter):
 
 class OpDecompositions:
     """
-    Decomposes inductor ops
+    Decomposes inductor ops into simpler ops, including the strict-mode
+    Cephes evaluations of i0 and i1.
     """
 
     @staticmethod
