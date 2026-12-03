@@ -47,7 +47,6 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
     onlyMPS,
-    onlyXPU,
     e4m3_type,
     e5m2_type,
     E4M3_MAX_POS,
@@ -2258,7 +2257,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         else:
             self.assertEqual(out, out_emulated, atol=7e-2, rtol=7e-2)
 
-    @onlyXPU
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8 or IS_WINDOWS, f8_msg)
     @parametrize("wrap_v2", [True, False])
     def test_scaled_mm_row_wise_fp32_out_with_bias(self, wrap_v2, device):
