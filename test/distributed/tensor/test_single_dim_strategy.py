@@ -2199,6 +2199,23 @@ class TestSingleDimStrategyRegistration(TestCase):
             full = out.full_tensor()._local_tensors[0]
             self.assertEqual(full, expected)
 
+            # Multi-output out variant: three out tensors are appended as
+            # input specs and must be dropped before the base filter runs.
+            go = torch.randn(ws, 3, 2, 2)
+            bwd_args = ([3], *args, [True, True, True])
+            expected = aten.convolution_backward.default(go, x, w, *bwd_args)
+            dgo = distribute_tensor(go, mesh, [Shard(0)])
+            ref = aten.convolution_backward.default(dgo, dx, dw, *bwd_args)
+            outs = [
+                distribute_tensor(torch.empty_like(e), mesh, [r.placements[0]])
+                for e, r in zip(expected, ref)
+            ]
+            aten.convolution_backward.out(
+                dgo, dx, dw, *bwd_args, out0=outs[0], out1=outs[1], out2=outs[2]
+            )
+            for o, e in zip(outs, expected):
+                self.assertEqual(o.full_tensor()._local_tensors[0], e)
+
             # pixel_shuffle's local C must be a multiple of r^2 = 4: 4 * ws
             # channels keep Shard(1), 4 * (ws + 1) (5 per rank on 4 ranks) must not.
             for channels, keeps_shard in ((4 * ws, True), (4 * (ws + 1), False)):
