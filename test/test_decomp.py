@@ -1638,6 +1638,38 @@ class DecompOneOffTests(TestCase):
             self.assertEqual(a.stride(), b.stride())
             self.assertEqual(a.dtype, b.dtype)
 
+    @parametrize("train", [True, False])
+    def test_batch_norm_backward_output_mask(self, device, train):
+        # Masked-out outputs are undefined (None) in the eager kernels; the
+        # decomposition, which is also the meta kernel, must match so that
+        # tracing (e.g. a frozen input with trainable affine params) sees the
+        # same outputs.
+        grad_out = torch.randn(2, 3, 4, 4, device=device)
+        x = torch.randn(2, 3, 4, 4, device=device)
+        weight = torch.randn(3, device=device)
+        rmean = torch.randn(3, device=device)
+        rvar = torch.rand(3, device=device) + 0.5
+        smean = torch.randn(3, device=device)
+        sinvstd = torch.rand(3, device=device) + 0.5
+        for output_mask in itertools.product([False, True], repeat=3):
+            args = (grad_out, x, weight, rmean, rvar, smean, sinvstd, train, 1e-5)
+            ref = torch.ops.aten.native_batch_norm_backward(*args, list(output_mask))
+            res = torch._decomp.decompositions.native_batch_norm_backward(
+                *args, list(output_mask)
+            )
+            meta = torch.ops.aten.native_batch_norm_backward(
+                *(a.to("meta") if isinstance(a, torch.Tensor) else a for a in args),
+                list(output_mask),
+            )
+            for mask, r, d, m in zip(output_mask, ref, res, meta):
+                if mask:
+                    self.assertEqual(d, r, atol=1e-5, rtol=1e-5)
+                    self.assertEqual(m.shape, r.shape)
+                else:
+                    self.assertIsNone(r)
+                    self.assertIsNone(d)
+                    self.assertIsNone(m)
+
     @onlyNativeDeviceTypes
     @skipIfCrossRef
     def test_elu_backward(self, device):
