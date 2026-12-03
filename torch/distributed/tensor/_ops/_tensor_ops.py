@@ -179,7 +179,7 @@ def _view_dtype_redistribute_reason(
     # split_factor groups must split evenly too. guard_or_false: an unknown
     # (symbolic) size counts as uneven rather than adding a guard.
     num_shards = 1
-    divisors: list[int] = []
+    divisors: list[int | torch.SymInt] = []
     for mesh_dim, placement in enumerate(spec.placements):
         if _is_shard_like(placement) and placement.dim == ndim - 1:
             num_shards *= spec.mesh.size(mesh_dim)
