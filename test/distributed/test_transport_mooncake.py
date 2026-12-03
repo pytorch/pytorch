@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest import skipUnless
 from unittest.mock import MagicMock, patch
 
-from transport_test_utils import TransportTestMixin
+from transport_test_utils import rdma_device, TransportTestMixin
 
 import torch
 from torch.distributed._transport import new_transport, register_transport, Storage
@@ -835,37 +835,46 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
 _RUN_INTEGRATION = os.environ.get("RUN_MOONCAKE_INTEGRATION") == "1"
 
 
-@skipUnless(
+_SKIP_INTEGRATION = skipUnless(
     _RUN_INTEGRATION and MooncakeTransport.supported(),
     "set RUN_MOONCAKE_INTEGRATION=1 with a working Mooncake install to run",
 )
-class TestMooncakeTransportIntegration(TransportTestMixin, TestCase):
-    hw_classification = HardwareClassification.GENERIC
+
+
+class _MooncakeIntegrationMixin:
     protocol = os.environ.get("MOONCAKE_PROTOCOL", "rdma")
     # For example redis://host:6379; notifications are skipped under MC_USE_TENT=1.
     metadata_server = os.environ.get("MOONCAKE_METADATA_SERVER", "P2PHANDSHAKE")
 
-    def _new_transport(self):
+    def _new_transport(self, index=0, device="cpu"):
         transport = new_transport(
             "mooncake",
-            "cpu",
+            device,
             host="127.0.0.1",
             protocol=self.protocol,
             metadata_server=self.metadata_server,
+            device_name=rdma_device(index) or "",
         )
         self.addCleanup(transport.close)
         return transport
 
-    def make_transport_pair(self):
-        first = self._new_transport()
-        second = self._new_transport()
+    def make_transport_pair(self, device="cpu"):
+        first = self._new_transport(0, device)
+        second = self._new_transport(1, device)
         self.assertEqual(first.connect(second.bind()), 0)
         self.assertEqual(second.connect(first.bind()), 0)
         return first, second
 
+
+@_SKIP_INTEGRATION
+class TestMooncakeTransportIntegration(
+    _MooncakeIntegrationMixin, TransportTestMixin, TestCase
+):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_connects_multiple_peers(self):
         first, second = self.make_transport_pair()
-        third = self._new_transport()
+        third = self._new_transport(2)
         self.assertEqual(first.connect(third.bind()), 0)
         source = torch.arange(64, dtype=torch.uint8)
         view = first.register_memory(source).to_view()
@@ -908,6 +917,38 @@ class TestMooncakeTransportIntegration(TransportTestMixin, TestCase):
                 os.pread(file.fileno(), 16, half), source[:4].numpy().tobytes()
             )
             transport.unregister_storage(storage)
+
+
+@_SKIP_INTEGRATION
+@skipUnless(torch.cuda.is_available(), "requires CUDA")
+class TestMooncakeTransportCUDAIntegration(_MooncakeIntegrationMixin, TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    def test_cuda_transfers(self):
+        # VRAM to VRAM, DRAM to VRAM and VRAM to DRAM, on different GPUs if present.
+        first, second = self.make_transport_pair(device=None)
+        devices = [torch.device("cuda", i % torch.cuda.device_count()) for i in (0, 1)]
+        # Distinct offsets per direction catch swapped sources or destinations.
+        source = torch.arange(1 << 20, dtype=torch.int32, device=devices[0])
+        vram_to_dram_source = source + 10
+        host_source = source.cpu() + 20
+        targets = [torch.zeros_like(source, device=devices[1]) for _ in range(2)]
+        host_target = torch.zeros_like(host_source)
+        read_target = torch.zeros_like(source)
+        for device in devices:
+            torch.cuda.synchronize(device)
+        source_memory = first.register_memory(source)
+        remote_vram, remote_from_dram, remote_dram = (
+            second.register_memory(target).to_remote_buffer()
+            for target in (*targets, host_target)
+        )
+        first.write(source_memory.to_view(), remote_vram)
+        first.write(first.register_memory(host_source).to_view(), remote_from_dram)
+        first.write(first.register_memory(vram_to_dram_source).to_view(), remote_dram)
+        first.read(first.register_memory(read_target).to_mutable_view(), remote_vram)
+        expected = source.cpu()
+        for target, offset in zip((*targets, host_target, read_target), (0, 20, 10, 0)):
+            self.assertEqual(target.cpu(), expected + offset)
 
 
 if __name__ == "__main__":
