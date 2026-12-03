@@ -407,7 +407,7 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
 
     def test_fill_inplace_partial(self):
         device_mesh = self.build_device_mesh()
-        input_tensor = torch.randn(4, 8)
+        input_tensor = torch.randn(4, 8, device=self.device_type)
 
         # Every rank writes the same value, so a pending sum would give
         # world_size * value. fill_ is in-place, so it cannot reduce first.
@@ -420,7 +420,10 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
         dist_tensor = DTensor.from_local(input_tensor.clone(), device_mesh, [Partial()])
         torch.fill_(dist_tensor, 0)
         self.assertEqual(dist_tensor.placements, (Partial(),))
-        self.assertEqual(dist_tensor.full_tensor(), torch.zeros(dist_tensor.shape))
+        self.assertEqual(
+            dist_tensor.full_tensor(),
+            torch.zeros(dist_tensor.shape, device=self.device_type),
+        )
         dist_tensor = DTensor.from_local(input_tensor.clone(), device_mesh, [Partial()])
         with self.assertRaisesRegex(RuntimeError, "in-place operations"):
             torch.fill_(dist_tensor, 8)
@@ -432,16 +435,17 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
             torch.fill_(dist_tensor, 8)
             self.assertEqual(dist_tensor.placements, (Partial(reduce_op),))
             self.assertEqual(
-                dist_tensor.full_tensor(), torch.full(dist_tensor.shape, 8.0)
+                dist_tensor.full_tensor(),
+                torch.full(dist_tensor.shape, 8.0, device=self.device_type),
             )
 
     def test_view_dtype_partial(self):
         device_mesh = self.build_device_mesh()
         # Each rank holds different negative values in the same column, so an
         # integer max/min over the reinterpreted bits would pick the wrong one.
-        full = -torch.arange(1.0, 2 * self.world_size + 1).reshape(
-            2 * self.world_size, 1
-        )
+        full = -torch.arange(
+            1.0, 2 * self.world_size + 1, device=self.device_type
+        ).reshape(2 * self.world_size, 1)
         full = torch.cat([full, -full], dim=1)
         dt = distribute_tensor(full, device_mesh, [Shard(0)])
         # Reinterpreting bits commutes with no reduction (negative floats
@@ -463,13 +467,19 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
         # separately, so a last-dim shard must be gathered first. Uneven
         # shards would no longer match the global chunking, and a shard with
         # fewer int8 elements than the ratio cannot be viewed as float32.
-        x = torch.randn(4, self.world_size + 1)
+        x = torch.randn(4, self.world_size + 1, device=self.device_type)
         dt = distribute_tensor(x, device_mesh, [Shard(1)])
         out = dt.view(torch.int8)
         self.assertEqual(out.placements, (Replicate(),))
         self.assertEqual(out.full_tensor(), x.view(torch.int8))
 
-        x8 = torch.randint(-128, 127, (4, 4 * self.world_size - 4), dtype=torch.int8)
+        x8 = torch.randint(
+            -128,
+            127,
+            (4, 4 * self.world_size - 4),
+            dtype=torch.int8,
+            device=self.device_type,
+        )
         dt8 = distribute_tensor(x8, device_mesh, [Shard(1)])
         out = dt8.view(torch.float32)
         self.assertEqual(out.placements, (Replicate(),))
