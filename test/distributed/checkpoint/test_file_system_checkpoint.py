@@ -185,8 +185,10 @@ class _CheckpointContinuousTest(MultiProcContinuousTest):
         device_module = torch.get_device_module(device_type)
         if device_module.device_count() < world_size:
             sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
-        super()._init_pg(rank, world_size, rdvz_file)
         device_module.set_device(rank)
+        super()._init_pg(rank, world_size, rdvz_file)
+        if dist.get_backend(cls.pg) != dist.Backend.GLOO:
+            cls.pg.bound_device_id = torch.device(device_type, rank)
 
 
 class TestDistributedStateDictSaveLoadWithSharedTensor(_CheckpointContinuousTest):
@@ -556,6 +558,21 @@ class TestDistributedStateDictSaveLoadWithCaching(ShardedTensorTestBase):
     @property
     def world_size(self) -> int:
         return 2
+
+    def init_pg(self, backend=None):
+        if backend is None:
+            backend = self.backend(self.device_type)
+        device = None
+        if backend != dist.Backend.GLOO:
+            device = torch.device(self.device_type, self.rank)
+            torch.get_device_module(device).set_device(device)
+        dist.init_process_group(
+            backend=backend,
+            world_size=self.world_size,
+            rank=self.rank,
+            init_method=f"file://{self.file_name}",
+            device_id=device,
+        )
 
     @skip_if_lt_x_gpu(2)
     @with_comms(init_rpc=False)
