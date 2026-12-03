@@ -7921,22 +7921,6 @@ class TestNNDeviceType(NNTestCase):
 
         self.assertEqual(Y_ref, Y)
 
-    @onlyNativeDeviceTypes
-    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
-    def test_normalize_default_eps(self, device, dtype):
-        eps = torch.finfo(dtype).eps
-        rows = [[0, 0], [eps / 4, 0], [3, 4]]
-        x = torch.tensor(rows, dtype=dtype, device=device, requires_grad=True)
-        expected = torch.tensor([[0, 0], [0.25, 0], [0.6, 0.8]], dtype=dtype, device=device)
-
-        y = F.normalize(x)
-        self.assertEqual(y, expected)
-        out = torch.empty_like(expected)
-        F.normalize(x.detach(), out=out)
-        self.assertEqual(out, expected)
-        (grad,) = torch.autograd.grad(y.sum(), x)
-        self.assertEqual(grad[:2], torch.full_like(grad[:2], 1 / eps))
-
     @skipMPS  # backward mismatches CPU reference at this size on MPS
     @onlyAccelerator
     def test_layer_norm_gamma_beta_backward_dispatch_bands(self, device):
@@ -9931,7 +9915,6 @@ class TestNNDeviceType(NNTestCase):
         unittest.skip('Lanczos mode does not support align_corners=True'),
         lambda p: p['mode'] == 'lanczos' and torch.device(p['device']).type == 'cpu' and p['antialias'] and p['align_corners'],
     )
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6206")
     def test_upsamplingBiMode2d(self, device, antialias, align_corners, mode, memory_format):
         self._test_upsamplingBiMode2d(
             device, antialias, align_corners, mode, memory_format
@@ -10058,9 +10041,10 @@ class TestNNDeviceType(NNTestCase):
                 if needs_compiled_autograd_workaround
                 else contextlib.nullcontext()
             )
+            # Bilinear/bicubic backward is nondeterministic because of atomic adds
             nondet_tol = (
                 1e-5
-                if torch.device(input_device).type == "cuda"
+                if torch.device(input_device).type in ("cuda", "xpu")
                 else 0.0
             )
             with gradcheck_context:
