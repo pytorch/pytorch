@@ -1808,7 +1808,7 @@ def _legacy_load(
     # must not be resized (e.g. by an oversized tensor) after a view is taken.
     # Use the C-level nbytes: BUILD can shadow attributes on storage instances.
     view_roots: dict[int, tuple[torch.UntypedStorage, int]] = {}
-    storage_nbytes = torch._C.StorageBase.nbytes
+    storage_nbytes = torch._C.StorageBase.nbytes  # pyrefly: ignore [missing-attribute]
 
     def persistent_load(saved_id):
         if not isinstance(saved_id, tuple):
