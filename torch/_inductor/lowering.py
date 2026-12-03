@@ -37,6 +37,7 @@ from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class_obj
 from torch._library.utils import get_layout_constraint_tag
 from torch._prims_common import (
+    _packed_shell_float_dtypes,
     canonicalize_dim,
     canonicalize_dims,
     check,
@@ -3030,9 +3031,34 @@ def _warn_complex_not_supported():
     )
 
 
-# There are some types (CPU) which we accept as input but not as
-# output.
-def unsupported_input_tensor(t: torch.Tensor, node=None):
+# ATen moves packed shell elements as opaque bytes. In particular, FP6 has
+# three bytes per element, which generated pointwise kernels cannot represent.
+_PACKED_SHELL_FLOAT_FALLBACKS = frozenset(
+    (
+        aten.cat.default,
+        aten.clone.default,
+        aten.copy.default,
+        aten.copy_.default,
+        aten.eq.Tensor,
+        aten.flip.default,
+        aten.gather.default,
+        aten.index.Tensor,
+        aten.index_put.default,
+        aten.index_put_.default,
+        aten.index_select.default,
+        aten.ne.Tensor,
+        aten.roll.default,
+        aten.scatter.src,
+        aten.scatter_.src,
+        aten.where.self,
+    )
+)
+
+
+# There are some types (CPU) which we accept as input but not as output.
+def unsupported_input_tensor(
+    t: torch.Tensor, node: torch.fx.Node | None = None
+) -> bool:
     "Do not support reading or writing to this tensor"
     if t.is_complex():
         # Complex views are supported with IR ComplexView
@@ -3043,6 +3069,13 @@ def unsupported_input_tensor(t: torch.Tensor, node=None):
         return True
 
     if t.is_sparse:
+        return True
+
+    if (
+        t.dtype in _packed_shell_float_dtypes
+        and node is not None
+        and node.target in _PACKED_SHELL_FLOAT_FALLBACKS
+    ):
         return True
 
     if not is_triton_fp8_dtype_supported(t.dtype, t.device):

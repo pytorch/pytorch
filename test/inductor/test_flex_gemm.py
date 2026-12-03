@@ -2980,36 +2980,72 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
     @parametrize(
         "case",
         (
-            ("tensorwise", NotImplementedError),
-            ("recipe_mismatch", NotImplementedError),
-            ("swizzle_mismatch", NotImplementedError),
-            ("data_dtype", NotImplementedError),
-            ("scale_dtype", NotImplementedError),
-            ("scale_count", NotImplementedError),
-            ("global_dtype", NotImplementedError),
-            ("global_shape", NotImplementedError),
-            ("bias", NotImplementedError),
-            ("contraction_dim", NotImplementedError),
-            ("use_fast_accum", NotImplementedError),
-            ("missing_recipe", RuntimeError),
-            ("bad_recipe_enum", RuntimeError),
-            ("bad_swizzle_enum", RuntimeError),
-            ("unknown_option", RuntimeError),
-            ("argument_count", RuntimeError),
-            ("non_tensor_scale", RuntimeError),
-            ("empty_scale", RuntimeError),
-            ("missing_backend", NotImplementedError),
-            ("TRITON", NotImplementedError),
-            ("NVGEMM", NotImplementedError),
-            ("fp6_blockwise1x16", NotImplementedError),
-            ("fp6_mixed_data", NotImplementedError),
-            ("fp6_scale_dtype", NotImplementedError),
-            ("fp6_n_major", NotImplementedError),
+            (
+                "tensorwise",
+                NotImplementedError,
+                "matching BlockWise1x32 MXFP8/MXFP6.*float8_e4m3fn data",
+            ),
+            (
+                "recipe_mismatch",
+                NotImplementedError,
+                "matching BlockWise1x32 MXFP8/MXFP6",
+            ),
+            (
+                "swizzle_mismatch",
+                NotImplementedError,
+                r"swizzles \['SWIZZLE_32_4_4'\] and \['NO_SWIZZLE'\]",
+            ),
+            (
+                "data_dtype",
+                NotImplementedError,
+                "matching BlockWise1x32 MXFP8/MXFP6.*bfloat16 data",
+            ),
+            (
+                "scale_dtype",
+                NotImplementedError,
+                "mxfp8_e4m3 scaled-mm requires .*float8_e8m0fnu scales",
+            ),
+            ("scale_count", NotImplementedError, "with 2 and 1 scales"),
+            ("global_dtype", NotImplementedError, "TensorWise scales must be scalar"),
+            ("global_shape", NotImplementedError, "TensorWise scales must be scalar"),
+            ("bias", NotImplementedError, "tensor bias is not supported"),
+            ("contraction_dim", NotImplementedError, "custom contraction"),
+            ("use_fast_accum", NotImplementedError, "fast accumulation"),
+            ("missing_recipe", RuntimeError, "missing required .* 'scale_recipe_a'"),
+            (
+                "bad_recipe_enum",
+                RuntimeError,
+                "scale_recipe_a must contain _?ScalingType values",
+            ),
+            ("bad_swizzle_enum", RuntimeError, "swizzle_b must contain _?SwizzleType"),
+            ("unknown_option", RuntimeError, r"options: \['unknown'\]"),
+            ("argument_count", RuntimeError, r"expects gemm_args=\(mat_a, mat_b"),
+            ("non_tensor_scale", RuntimeError, "scale_a must be a tensor"),
+            ("empty_scale", RuntimeError, "scale_a must be a tensor"),
+            ("missing_backend", NotImplementedError, "requires backend='QUACK'"),
+            ("TRITON", NotImplementedError, "requires backend='QUACK'"),
+            ("NVGEMM", NotImplementedError, "requires backend='QUACK'"),
+            (
+                "fp6_blockwise1x16",
+                NotImplementedError,
+                "matching BlockWise1x32 MXFP8/MXFP6.*float6_e2m3fn_x4 data",
+            ),
+            (
+                "fp6_mixed_data",
+                NotImplementedError,
+                "mxfp6_e2m3_packed scaled-mm requires .*float6_e2m3fn_x4 data",
+            ),
+            (
+                "fp6_scale_dtype",
+                NotImplementedError,
+                "mxfp6_e2m3_packed scaled-mm requires .*float8_e8m0fnu scales",
+            ),
+            ("fp6_n_major", NotImplementedError, "MXFP6 scaled-mm requires K-major"),
         ),
         name_fn=lambda case: case[0],
     )
     def test_scaled_mm_eager_rejects_invalid_inputs(self, case):
-        case, error = case
+        case, error, message = case
         nvfp4 = case in ("global_dtype", "global_shape")
         if nvfp4:
             dtype, scale_dtype, k, scale_size = (
@@ -3113,7 +3149,7 @@ class TestFlexGemmEpilogueHOP(FlexGemmTestCase):
                 "flex_gemm_hop",
                 side_effect=AssertionError("invalid input reached HOP dispatch"),
             ),
-            self.assertRaises(error) as raised,
+            self.assertRaisesRegex(error, message) as raised,
         ):
             flex_gemm(
                 F.scaled_mm,
@@ -8887,6 +8923,93 @@ class TestFlexGemmScaledMmDevice(FlexGemmTestCase):
                 acc = (a_dequantized @ b_dequantized.t()).bfloat16()
             expected = epilogue_fn(acc)
             torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.2)
+
+    def compileScaledMm(self, gemm_kwargs, epilogue_fn, **kernel_options):
+        def fn(a, b, scale_a, scale_b):
+            return flex_gemm(
+                F.scaled_mm,
+                (a, b, scale_a, scale_b),
+                epilogue_fn,
+                gemm_kwargs=gemm_kwargs,
+                kernel_options={"backend": "QUACK", **kernel_options},
+            )
+
+        return torch.compile(fn, backend="inductor", fullgraph=True)
+
+    def test_scaled_mm_mxfp6_odd_n_outputs(self, device):
+        # A bf16 row of 17 values is not 16-byte aligned, so TMA stores both
+        # outputs into padded rows.
+        a, b, scale_a, scale_b, gemm_kwargs, base = self.makeBlockScaledMm(
+            "mxfp6_e2m3_packed", 16, 17, 128, device=device
+        )
+
+        def epilogue_fn(acc):
+            return acc + 1, acc * 0.5
+
+        actual = self.compileScaledMm(gemm_kwargs, epilogue_fn)(a, b, scale_a, scale_b)
+        self.assertEqual(actual, epilogue_fn(base), rtol=0.02, atol=0.2)
+
+    @parametrize(
+        "case",
+        (
+            ("mxfp8_e4m3", "m"),
+            ("nvfp4", "m"),
+            ("mxfp6_e2m3_packed", "m"),
+            ("mxfp6_e2m3_packed", "n"),
+        ),
+        name_fn=lambda case: f"{case[0]}_empty_{case[1]}",
+    )
+    def test_scaled_mm_empty_outputs(self, device, case):
+        format_name, empty_dim = case
+        a, b, (scale_a,), (scale_b,), gemm_kwargs, base = self.makeBlockScaledMm(
+            format_name, 128, 128, 128, device=device
+        )
+        if empty_dim == "m":
+            a, scale_a, base = a[:0], scale_a[:0], base[:0]
+        else:
+            b, scale_b, base = b[:, :0], scale_b[:0], base[:, :0]
+
+        def epilogue_fn(acc):
+            return acc + 1, acc * 0.5
+
+        compiled = self.compileScaledMm(
+            gemm_kwargs, epilogue_fn, autotune=True, config=self.blockScaledConfig()
+        )
+        self.assertEqual(compiled(a, b, [scale_a], [scale_b]), epilogue_fn(base))
+
+    def test_scaled_mm_mxfp6_empty_n_output_contraction(self, device):
+        a, b, scale_a, (scale_b,), gemm_kwargs, base = self.makeBlockScaledMm(
+            "mxfp6_e2m3_packed", 128, 128, 128, device=device
+        )
+
+        def epilogue_fn(acc):
+            m, n = acc.shape
+            pairs = acc.float().view(m, n // 2, 2)
+            return (pairs[..., 0] - pairs[..., 1]).to(acc.dtype), acc.relu()
+
+        actual = self.compileScaledMm(gemm_kwargs, epilogue_fn)(
+            a, b[:, :0], scale_a, [scale_b[:0]]
+        )
+        self.assertEqual(actual, epilogue_fn(base[:, :0]))
+
+    @parametrize("operand", ("a", "b"))
+    def test_scaled_mm_mxfp6_single_row_with_unused_row_stride(self, device, operand):
+        m, n = (1, 128) if operand == "a" else (128, 1)
+        a, b, scale_a, scale_b, gemm_kwargs, base = self.makeBlockScaledMm(
+            "mxfp6_e2m3_packed", m, n, 128, device=device
+        )
+        rows = a if operand == "a" else b.mT
+        strided = torch.empty_strided(
+            rows.shape, (33, 1), dtype=rows.dtype, device=device
+        )
+        strided.view(torch.uint8).copy_(rows.view(torch.uint8))
+        if operand == "a":
+            a = strided
+        else:
+            b = strided.mT
+
+        actual = self.compileScaledMm(gemm_kwargs, torch.relu)(a, b, scale_a, scale_b)
+        self.assertEqual(actual, base.relu(), rtol=0.02, atol=0.2)
 
     @parametrize(
         "case",

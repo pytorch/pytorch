@@ -1097,7 +1097,8 @@ def check_shell_dtype_cast(src: torch.dtype, dst: torch.dtype) -> None:
         raise NotImplementedError(
             f"Casting from {src} to {dst} is not supported. "
             "torch.float6_e2m3fn_x4 packs four fp6 values into three bytes, so "
-            "there is no elementwise conversion. To decode, use .view(torch.uint8) "
+            "there is no elementwise conversion. To decode, use "
+            ".unsqueeze(-1).view(torch.uint8) "
             "and unpack each 3-byte group as a little-endian 24-bit word whose "
             "bits [6i, 6i + 6) hold value i; to encode, pack fp6 codes the same way "
             "into torch.uint8 and .view(torch.float6_e2m3fn_x4)."

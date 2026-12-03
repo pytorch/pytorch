@@ -853,6 +853,39 @@ class TestFloat6E2M3FNx4(TestCase):
             str(pack_uint6(torch.tensor([1, 2, 3, 4])).view(self.dtype)),
         )
 
+    @onlyCPU
+    def test_print_summarizes_whole_elements(self, device):
+        x = torch.arange(24, dtype=torch.uint8, device=device).view(self.dtype)
+        # summarization counts packed elements, not bytes: 8 elements fit a
+        # threshold of 8
+        with torch._tensor_str.printoptions(threshold=8):
+            summarized = str(x)
+        self.assertEqual(summarized, str(x))
+        self.assertNotIn("...", summarized)
+        # elision drops whole elements and keeps all 3 bytes of the others
+        with torch._tensor_str.printoptions(threshold=0, edgeitems=1):
+            self.assertExpectedInline(
+                str(x),
+                """\
+tensor([[ 0,  1,  2],
+        ...,
+        [21, 22, 23]], dtype=torch.float6_e2m3fn_x4)""",
+            )
+            self.assertExpectedInline(
+                str(x.view(2, 4)),
+                """\
+tensor([[[ 0,  1,  2],
+         ...,
+         [ 9, 10, 11]],
+
+        [[12, 13, 14],
+         ...,
+         [21, 22, 23]]], dtype=torch.float6_e2m3fn_x4)""",
+            )
+            self.assertExpectedInline(
+                str(x[7]), """tensor([21, 22, 23], dtype=torch.float6_e2m3fn_x4)"""
+            )
+
     def test_view_dtype(self, device):
         x = self._random(4, 8, device=device)
         x_u8 = x.view(torch.uint8)
@@ -999,7 +1032,7 @@ class TestFloat6E2M3FNx4(TestCase):
             self.assertEqual(_as_bytes(on_device.cpu()), _as_bytes(src))
 
     def test_cast_raises(self, device):
-        msg = r"view\(torch.uint8\) and unpack each 3-byte group"
+        msg = r"\.unsqueeze\(-1\)\.view\(torch\.uint8\) and unpack each 3-byte group"
         x = self._random(4, 8, device=device)
         for dtype in (torch.float32, torch.bfloat16, torch.uint8, torch.float8_e4m3fn):
             with self.assertRaisesRegex(NotImplementedError, msg):
@@ -1050,22 +1083,52 @@ class TestFloat6E2M3FNx4(TestCase):
         z = torch.from_dlpack(x[:, 1:5])
         self.assertEqual(_as_bytes(z), _as_bytes(x[:, 1:5]))
 
-    def test_dlpack_rejects_padded(self, device):
-        capsule = self._random(4, 8, device=device).__dlpack__(max_version=(1, 0))
+    def _dlpack_header(self, capsule):
+        """The DLManagedTensorVersioned that a versioned capsule points to."""
         get = ctypes.pythonapi.PyCapsule_GetPointer
         get.restype = ctypes.c_void_p
         get.argtypes = [ctypes.py_object, ctypes.c_char_p]
 
+        class DataType(ctypes.Structure):
+            _fields_ = [
+                ("code", ctypes.c_uint8),
+                ("bits", ctypes.c_uint8),
+                ("lanes", ctypes.c_uint16),
+            ]
+
         class Header(ctypes.Structure):
-            # leading fields of DLManagedTensorVersioned
+            # leading fields of DLManagedTensorVersioned and its DLTensor
             _fields_ = [
                 ("version", ctypes.c_uint32 * 2),
                 ("manager_ctx", ctypes.c_void_p),
                 ("deleter", ctypes.c_void_p),
                 ("flags", ctypes.c_uint64),
+                ("data", ctypes.c_void_p),
+                ("device", ctypes.c_int32 * 2),
+                ("ndim", ctypes.c_int32),
+                ("dtype", DataType),
             ]
 
-        header = Header.from_address(get(capsule, b"dltensor_versioned"))
+        return Header.from_address(get(capsule, b"dltensor_versioned"))
+
+    def test_dlpack_dtype(self, device):
+        x = self._random(4, 8, device=device)
+        capsule = x.__dlpack__(max_version=(1, 0))
+        header = self._dlpack_header(capsule)
+        # kDLFloat6_e2m3fn: four 6-bit lanes per element, as DLPack's sub-byte
+        # rule describes the packed bytes
+        dtype = header.dtype
+        self.assertEqual((dtype.code, dtype.bits, dtype.lanes), (15, 6, 4))
+        self.assertEqual(header.ndim, 2)
+        self.assertEqual(header.data, x.data_ptr())
+        # one 6-bit lane per element would describe a different buffer
+        dtype.lanes = 1
+        with self.assertRaisesRegex(BufferError, "only bits=6, lanes=4"):
+            torch.from_dlpack(capsule)
+
+    def test_dlpack_rejects_padded(self, device):
+        capsule = self._random(4, 8, device=device).__dlpack__(max_version=(1, 0))
+        header = self._dlpack_header(capsule)
         header.flags |= 1 << 2  # DLPACK_FLAG_BITMASK_IS_SUBBYTE_TYPE_PADDED
         with self.assertRaisesRegex(BufferError, "Padded sub-byte DLPack"):
             torch.from_dlpack(capsule)
@@ -1080,9 +1143,11 @@ class TestFloat6E2M3FNx4(TestCase):
     def test_deterministic_fill(self, device):
         x = self._random(4, 8, device=device)
         with DeterministicGuard(True, fill_uninitialized_memory=True):
-            # no NaN encoding, so uninitialized memory is filled with 0xFF
-            empty = torch.empty(4, 8, dtype=self.dtype, device=device)
-            self.assertTrue((empty.view(torch.uint8) == 0xFF).all())
+            # neither packed format has a NaN encoding, so uninitialized memory
+            # is filled with 0xFF
+            for dtype in (self.dtype, torch.float4_e2m1fn_x2):
+                empty = torch.empty(4, 8, dtype=dtype, device=device)
+                self.assertTrue((empty.view(torch.uint8) == 0xFF).all(), dtype)
             zeros = torch.zeros(4, 8, dtype=self.dtype, device=device)
             self.assertEqual(zeros.view(torch.uint8).count_nonzero().item(), 0)
             self.assertEqual(_as_bytes(x.t().clone()), _as_bytes(x).transpose(0, 1))
@@ -1264,6 +1329,75 @@ class TestPackedFloatShellOps(TestCase):
         with self.assertRaisesRegex(IndexError, "Index is supposed to be a vector"):
             torch.index_select(x, 0, index, out=out)
         self.assertEqual(out.shape, (0,))
+
+        index = torch.zeros(2, dtype=torch.float32, device=device)
+        with self.assertRaisesRegex(RuntimeError, "int32 or int64"):
+            torch.index_select(x, 0, index, out=out)
+        self.assertEqual(out.shape, (0,))
+
+    @dtypes(torch.float4_e2m1fn_x2, torch.float6_e2m3fn_x4)
+    @parametrize("indices", (subtest([1], name="nonempty"), subtest([], name="empty")))
+    def test_index_select_aliased_out_keeps_input(self, device, dtype, indices):
+        x = self._random(dtype, 3, device=device)
+        original = _as_bytes(x).clone()
+        index = torch.tensor(indices, dtype=torch.long, device=device)
+        with self.assertRaisesRegex(RuntimeError, "single memory location"):
+            torch.index_select(x, 0, index, out=x)
+        self.assertEqual(_as_bytes(x), original)
+
+    def test_where_aliased_out_cannot_broadcast(self, device):
+        dtype = torch.float6_e2m3fn_x4
+        x = self._random(dtype, 1, device=device)
+        original = _as_bytes(x).clone()
+        other = self._random(dtype, 3, device=device)
+        condition = torch.ones(3, dtype=torch.bool, device=device)
+        with self.assertRaisesRegex(RuntimeError, "doesn't match the broadcast shape"):
+            torch.where(condition, x, other, out=x)
+        self.assertEqual(_as_bytes(x), original)
+
+    @onlyCUDA
+    def test_scatter_rejects_negative_index(self, device):
+        from torch.testing._internal.common_cuda import has_device_side_assert
+
+        dtype = torch.float6_e2m3fn_x4
+        x = self._random(dtype, 3, device=device)
+        src = self._random(dtype, 1, device=device)
+        index = torch.tensor([-1], device=device)
+        self.assertEqual(_as_bytes(x.index_put((index,), src))[-1:], _as_bytes(src))
+
+        # A CUDA device assert poisons the context, so isolate it in a subprocess.
+        _, stderr = self.run_process_no_exception(f"""
+import torch
+x = torch.zeros(3, dtype=torch.float6_e2m3fn_x4, device={device!r})
+x.scatter(0, torch.tensor([-1], device=x.device), x[:1])
+torch.cuda.synchronize(x.device)
+""")
+        error = stderr.decode(errors="replace")
+        self.assertTrue(has_device_side_assert(error), error)
+
+    @onlyCPU
+    @dtypes(torch.float4_e2m1fn_x2, torch.float6_e2m3fn_x4)
+    def test_compile_movement(self, device, dtype):
+        # gather lowers to an ATen fallback; flip, roll and index_select skip
+        # Inductor's decompositions for these dtypes.
+        x = self._random(dtype, 3, device=device)
+        index = torch.tensor([1, 0], device=device)
+
+        @torch.compile(fullgraph=True)
+        def move(x, index):
+            return (
+                x.gather(0, index),
+                x.flip(0),
+                x.roll(1),
+                x.index_select(0, index),
+            )
+
+        gathered, flipped, rolled, selected = move(x, index)
+        x_bytes = _as_bytes(x)
+        self.assertEqual(_as_bytes(gathered), x_bytes[index])
+        self.assertEqual(_as_bytes(flipped), x_bytes.flip(0))
+        self.assertEqual(_as_bytes(rolled), x_bytes.roll(1, 0))
+        self.assertEqual(_as_bytes(selected), x_bytes[index])
 
     @dtypes(torch.float4_e2m1fn_x2, torch.float6_e2m3fn_x4)
     def test_duplicate_indices_write_whole_elements(self, device, dtype):
