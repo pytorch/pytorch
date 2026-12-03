@@ -71,6 +71,20 @@ def T(*shape, requires_grad=False):
 class TestFlopCounter(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_cond_isolates_branch_flop_counts(self):
+        x = torch.ones(8, 8)
+
+        def true_fn(x):
+            return (x @ x) @ x
+
+        def false_fn(x):
+            return x @ x
+
+        with FlopCounterMode() as mode:
+            x @ x
+            torch.cond(torch.tensor(True), true_fn, false_fn, (x,))
+            self.assertEqual(mode.get_total_flops(), 3 * 2 * 8**3)
+
     def test_sdpa_flop_count_gqa(self):
         """sdpa_flop_count should handle GQA where KV heads < Q heads."""
         # MHA: q_heads == kv_heads
