@@ -1264,8 +1264,9 @@ class graph:
 
     If an exception is raised inside the ``with`` block, any secondary
     ``Exception`` from ``capture_end()`` (including ``capture_end_pre()``,
-    ``instantiate()``, or capture-end hooks) is logged at ``DEBUG`` on the
-    ``torch.cuda.graphs`` logger and the block's exception propagates.
+    ``instantiate()``, or capture-end hooks) is logged on the
+    ``torch.cuda.graphs`` logger (at ``WARNING`` if ``self.capture_stream`` is
+    still capturing, otherwise ``DEBUG``) and the block's exception propagates.
 
     Arguments:
         cuda_graph (torch.cuda.CUDAGraph): Graph object used for capture.
@@ -1565,15 +1566,24 @@ class graph:
                 # Preserve an exception raised inside the with-block rather than
                 # masking it with a secondary capture_end() Exception.
                 if isinstance(exc, Exception) and args and args[0] is not None:
-                    log_fn = (
-                        log.warning
-                        if torch.cuda.is_current_stream_capturing()
-                        else log.debug
-                    )
-                    log_fn(
-                        "CUDA graph capture_end() failed while unwinding an earlier exception",
-                        exc_info=True,
-                    )
+                    # If the body switched streams before raising, retry capture_end()
+                    # on self.capture_stream so CUDA capture actually terminates.
+                    try:
+                        if torch.cuda.current_stream() != self.capture_stream:
+                            with torch.cuda.stream(self.capture_stream):
+                                self.cuda_graph.capture_end()
+                    except Exception:
+                        pass
+                    try:
+                        with torch.cuda.stream(self.capture_stream):
+                            still_capturing = torch.cuda.is_current_stream_capturing()
+                        log_fn = log.warning if still_capturing else log.debug
+                        log_fn(
+                            "CUDA graph capture_end() failed while unwinding an earlier exception",
+                            exc_info=True,
+                        )
+                    except Exception:
+                        pass
                 else:
                     raise
         finally:

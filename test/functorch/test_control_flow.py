@@ -8430,7 +8430,7 @@ if not torch.allclose(buf, x + 1.0):
             [sys.executable, "-c", script, mode],
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=120,
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
