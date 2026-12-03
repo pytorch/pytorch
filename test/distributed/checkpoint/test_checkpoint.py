@@ -7,9 +7,7 @@ from typing import Any, cast
 import torch
 import torch.distributed as dist
 import torch.futures
-import torch.nn
 from torch.distributed._shard import sharded_tensor
-from torch.distributed._shard.sharded_tensor import ShardedTensor, state_dict_hook
 from torch.distributed._shard.sharding_spec import ChunkShardingSpec
 from torch.distributed.checkpoint import (
     CheckpointException,
@@ -52,27 +50,6 @@ if TEST_WITH_DEV_DBG_ASAN:
         file=sys.stderr,
     )
     sys.exit(0)
-
-
-class TestModule(torch.nn.Module):
-    def __init__(self, device) -> None:
-        super().__init__()
-        self.device_type = torch.device(device).type
-        self.sharded: ShardedTensor = sharded_tensor.zeros(self.spec(), 4, 4)
-        self.regular = torch.nn.Parameter(torch.ones(4, 4))
-        self.extra_sharded: ShardedTensor | None = None
-        self.extra_param: torch.nn.Parameter | None = None
-        self._register_state_dict_hook(state_dict_hook)
-
-    def spec(self) -> ChunkShardingSpec:
-        # pyre-fixme [28]: Unexpected keyword argument `dim` to call `dist._sharding_spec.api.ChunkShardingSpec.__init__`.
-        return ChunkShardingSpec(
-            dim=0,
-            placements=[
-                f"rank:0/{self.device_type}:0",
-                f"rank:1/{self.device_type}:1",
-            ],
-        )
 
 
 class _CheckpointTestBase(ShardedTensorTestBase):
@@ -422,10 +399,16 @@ class TestNoDistFailure(_FailureTestMixin, TestCase):
 
 
 instantiate_device_type_tests(
-    TestDistributedCheckpointing, globals(), except_for="cpu", allow_xpu=True
+    TestDistributedCheckpointing,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 instantiate_device_type_tests(
-    TestDistributedFailure, globals(), except_for="cpu", allow_xpu=True
+    TestDistributedFailure,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 if __name__ == "__main__":
     run_tests()
