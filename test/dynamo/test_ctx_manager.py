@@ -2636,7 +2636,8 @@ class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
         )
 
     @requires_cuda_and_triton
-    def test_cuda_use_mem_pool_cond_inductor(self):
+    @parametrize("requires_grad", (False, True))
+    def test_cuda_use_mem_pool_cond_inductor(self, requires_grad):
         outer, inner = torch.cuda.MemPool(), torch.cuda.MemPool()
 
         def true_fn(x):
@@ -2648,11 +2649,18 @@ class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
             with torch.cuda.use_mem_pool(outer):
                 return torch.cond(pred, true_fn, lambda t: t.cos(), (x,))
 
-        x = torch.randn(16, device="cuda")
+        x = torch.randn(16, device="cuda", requires_grad=requires_grad)
         for pred, expected, pool in ((False, x.cos(), outer), (True, x.sin(), inner)):
             result = fn(torch.tensor(pred, device="cuda"), x)
             self.assertEqual(result, expected)
             self._assert_tensor_in_pool(result, pool)
+            if requires_grad:
+                self.assertEqual(
+                    torch.autograd.grad(result.sum(), x),
+                    torch.autograd.grad(expected.sum(), x),
+                )
+        self.assertEqual(outer.use_count(), 1)
+        self.assertEqual(inner.use_count(), 1)
 
     @requires_cuda_and_triton
     def test_cuda_use_mem_pool_nested_cond_inductor(self):
@@ -2691,6 +2699,8 @@ class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
                 self.assertEqual(result, (before, middle, middle + 2))
                 for tensor, pool in zip(result, (outer, middle_pool, outer)):
                     self._assert_tensor_in_pool(tensor, pool)
+        self.assertEqual(outer.use_count(), 1)
+        self.assertEqual(inner.use_count(), 1)
 
     @requires_cuda_and_triton
     def test_cuda_use_mem_pool_while_loop_inductor(self):
@@ -2708,9 +2718,11 @@ class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
             result = fn(torch.tensor(steps, device="cuda"), x)
             self.assertEqual(result, x + steps)
             self._assert_tensor_in_pool(result, pool)
+        self.assertEqual(pool.use_count(), 1)
 
     @requires_cuda_and_triton
-    def test_cuda_use_mem_pool_reused_subgraph_inductor(self):
+    @parametrize("requires_grad", (False, True))
+    def test_cuda_use_mem_pool_reused_subgraph_inductor(self, requires_grad):
         first, second = torch.cuda.MemPool(), torch.cuda.MemPool()
 
         @torch.compiler.nested_compile_region
@@ -2724,10 +2736,20 @@ class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
             with torch.cuda.use_mem_pool(second):
                 return region(region(x))
 
-        x = torch.randn(16, device="cuda")
+        x = torch.randn(16, device="cuda", requires_grad=requires_grad)
+        expected = x.sin().sin()
         result = fn(x)
-        self.assertEqual(result, x.sin().sin())
+        self.assertEqual(result, expected)
         self._assert_tensor_in_pool(result, second)
+        # A dead first call must leave no segments, including inactive blocks.
+        self.assertEqual(first.snapshot(include_traces=False), [])
+        if requires_grad:
+            self.assertEqual(
+                torch.autograd.grad(result.sum(), x),
+                torch.autograd.grad(expected.sum(), x),
+            )
+        self.assertEqual(first.use_count(), 1)
+        self.assertEqual(second.use_count(), 1)
 
     @requires_cuda_and_triton
     def test_cuda_use_mem_pool_distinct_pools_not_cse_inductor(self):
@@ -5157,6 +5179,7 @@ class GraphModule(torch.nn.Module):
 
 
 instantiate_parametrized_tests(CtxManagerTests)
+instantiate_parametrized_tests(CUDACtxManagerTests)
 instantiate_parametrized_tests(ContextlibContextManagerTests)
 instantiate_device_type_tests(ComprehensionGeneratorTests, globals(), allow_xpu=True)
 instantiate_device_type_tests(

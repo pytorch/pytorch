@@ -1033,6 +1033,20 @@ def run_joint_graph_passes_on_hops(
             else:
                 raise
 
+        # A reused body can be partitioned at a different call site from the
+        # one where it was first traced. Its forward nodes and their associated
+        # backward nodes carry the original annotations. Preserve the forward
+        # body's captured pool on both partitioned outputs.
+        captured = fw_hop_gm.graph.output_node().meta.get("custom", {})
+        if "mempool" in captured:
+            for partition in (new_fw_hop_gm, new_bw_hop_gm):
+                output = partition.graph.output_node()
+                output.meta["custom"] = {
+                    **output.meta.get("custom", {}),
+                    "mempool": captured["mempool"],
+                    "mempool_device": captured["mempool_device"],
+                }
+
         # Save the new forward and backward graph modules
         new_hop_graphs[identifier].new_fw_hop_gm = new_fw_hop_gm
         new_hop_graphs[identifier].new_bw_hop_gm = new_bw_hop_gm

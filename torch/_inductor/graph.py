@@ -3346,9 +3346,14 @@ class SubgraphLowering(GraphLowering):
     def __init__(self, parent: GraphLowering, *args: Any, **kwargs: Any) -> None:
         self.parent = parent
         super().__init__(*args, **kwargs)
-        # The FX output is emitted after tracing the body, outside any pool
-        # entered inside it. This captures the ambient pool even if the first
-        # call to a reused subgraph is later eliminated.
+        # Note [CUDA MemPool inheritance in subgraphs]
+        # The caller wraps the HOP in the pool active at that call site. An
+        # operation tagged with the body's captured ambient pool inherits the
+        # caller's pool. Other pool annotations still select their own pools.
+        # The AOT retrace records the captured pool on the FX output, outside
+        # any scopes entered by the body. AOTAutograd preserves that annotation
+        # when partitioning invoke_subgraph. Reused bodies can outlive the
+        # original call site, so prefer it over the current caller's annotation.
         self.inherited_mempool = self._get_node_mempool(self.graph.output_node())
         if self.inherited_mempool is None and parent.current_node is not None:
             self.inherited_mempool = self._get_node_mempool(parent.current_node)
