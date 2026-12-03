@@ -983,6 +983,59 @@ class RedistributeTest(DTensorContinuousTestBase):
                     partial_tensor.to_local(),
                 )
 
+    def test_replicate_to_partial_sum_integer(self):
+        # Partitioning by true division would turn integer locals into float,
+        # changing the dtype and losing precision for large int64 values.
+        device_mesh = self.build_device_mesh()
+        from torch.distributed.tensor._redistribute import Redistribute
+
+        big = 2**40 + 1
+        for dtype in (torch.int64, torch.int32, torch.bool):
+            if dtype == torch.bool:
+                full = torch.tensor([True, False, True], device=self.device_type)
+            else:
+                value = big if dtype == torch.int64 else 7
+                full = torch.tensor(
+                    [value, -3, 0], dtype=dtype, device=self.device_type
+                )
+            replica = distribute_tensor(full, device_mesh, [Replicate()])
+            with CommDebugMode() as comm_mode:
+                partial = Redistribute.apply(
+                    replica,
+                    device_mesh,
+                    [Partial("sum")],
+                    False,
+                    {
+                        "op_dtype": dtype,
+                        "out_dtype": dtype,
+                        "backward_options": {"op_dtype": dtype, "out_dtype": dtype},
+                    },
+                )
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+            self.assertEqual(partial.placements, (Partial("sum"),))
+            self.assertEqual(partial.to_local().dtype, dtype)
+            self.assertEqual(partial.full_tensor(), full, exact_dtype=True)
+
+            # distribute_tensor to Partial("sum") uses the same partition.
+            dt = distribute_tensor(full, device_mesh, [Partial("sum")])
+            self.assertEqual(dt.to_local().dtype, dtype)
+            self.assertEqual(dt.full_tensor(), full, exact_dtype=True)
+
+        # add(R, P(sum)) partitions the Replicate operand instead of reducing
+        # the partial one; the result must stay int64 and exact.
+        r = distribute_tensor(
+            torch.tensor([big], device=self.device_type), device_mesh, [Replicate()]
+        )
+        p = distribute_tensor(
+            torch.tensor([1], device=self.device_type), device_mesh, [Partial("sum")]
+        )
+        out = torch.add(r, p)
+        self.assertEqual(out.dtype, torch.int64)
+        self.assertEqual(out.to_local().dtype, torch.int64)
+        self.assertEqual(
+            out.full_tensor(), torch.tensor([big + 1], device=self.device_type)
+        )
+
     def test_replicate_to_partial_planner_reduce_op_collection(self):
         """
         Test that the redistribution planner correctly collects reduce ops from

@@ -100,6 +100,35 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
             self.assertEqual(actual.full_tensor(), expected_tensor)
 
     @with_comms
+    def test_batch_norm_no_update(self):
+        # Eval-mode batch_norm of the training IR. It had no strategy, and its
+        # decomposition calls aten.empty, so DecompShardingStrategy failed too.
+        device_mesh = self.build_device_mesh()
+        C = 2 * self.world_size
+        input = torch.randn(3, C, 3, 3, device=self.device_type)
+        weight = torch.rand(C, device=self.device_type) + 0.5
+        bias = torch.randn(C, device=self.device_type)
+        running_mean = torch.randn(C, device=self.device_type)
+        running_var = torch.rand(C, device=self.device_type) + 0.5
+        op = torch.ops.aten._batch_norm_no_update.default
+        expected = op(input, weight, bias, running_mean, running_var, 0.1, 1e-5)
+
+        for input_placement, channel_placement, expected_out in (
+            (Shard(1), Shard(0), Shard(1)),
+            (Shard(0), Replicate(), Replicate()),
+        ):
+            dinput = distribute_tensor(input, device_mesh, [input_placement])
+            dchannel = [
+                distribute_tensor(t, device_mesh, [channel_placement])
+                for t in (weight, bias, running_mean, running_var)
+            ]
+            result = op(dinput, *dchannel, 0.1, 1e-5)
+            self.assertEqual(len(result), 4)
+            self.assertEqual(result[0].placements, (expected_out,))
+            for actual, expected_tensor in zip(result, expected):
+                self.assertEqual(actual.full_tensor(), expected_tensor)
+
+    @with_comms
     def test_auto_registered_explicit_out_variant(self):
         self.assertNotIn("out", torch.ops.aten.max.dim_max._schema.overload_name)
         self.assertTrue(
@@ -405,21 +434,83 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
         ones_expected = torch.ones(dist_tensor.shape)
         self.assertEqual(ones_expected, ones_like_dt.full_tensor())
 
-    def test_fill_inplace_partial_sum(self):
+    def test_fill_inplace_partial(self):
         device_mesh = self.build_device_mesh()
-        shard_spec = [Partial()]
+        input_tensor = torch.randn(4, 8)
 
-        input_tensor = torch.randn(4, 8, requires_grad=True)
-        dist_tensor = DTensor.from_local(input_tensor, device_mesh, shard_spec)
-        if not (dist_tensor.shape == (4, 8)):
-            raise AssertionError(f"Expected shape (4, 8), got {dist_tensor.shape}")
+        # Every rank writes the same value, so a pending sum would give
+        # world_size * value. fill_ is in-place, so it cannot reduce first.
+        dist_tensor = DTensor.from_local(input_tensor.clone(), device_mesh, [Partial()])
+        with self.assertRaisesRegex(RuntimeError, "in-place operations"):
+            torch.fill_(dist_tensor, 8)
 
-        # inplace partial sum should keep partial
-        torch.fill_(dist_tensor, 8)
-        fill_expected = torch.full(
-            dist_tensor.shape, 8 * self.world_size, dtype=input_tensor.dtype
+        # A zero fill is exact under sum (like zero_), and the fill value is in
+        # the cache key, so a cached zero fill does not leak into a nonzero one.
+        dist_tensor = DTensor.from_local(input_tensor.clone(), device_mesh, [Partial()])
+        torch.fill_(dist_tensor, 0)
+        self.assertEqual(dist_tensor.placements, (Partial(),))
+        self.assertEqual(dist_tensor.full_tensor(), torch.zeros(dist_tensor.shape))
+        dist_tensor = DTensor.from_local(input_tensor.clone(), device_mesh, [Partial()])
+        with self.assertRaisesRegex(RuntimeError, "in-place operations"):
+            torch.fill_(dist_tensor, 8)
+
+        for reduce_op in ("avg", "max", "min"):
+            dist_tensor = DTensor.from_local(
+                input_tensor.clone(), device_mesh, [Partial(reduce_op)]
+            )
+            torch.fill_(dist_tensor, 8)
+            self.assertEqual(dist_tensor.placements, (Partial(reduce_op),))
+            self.assertEqual(
+                dist_tensor.full_tensor(), torch.full(dist_tensor.shape, 8.0)
+            )
+
+    def test_view_dtype_partial(self):
+        device_mesh = self.build_device_mesh()
+        # Each rank holds different negative values in the same column, so an
+        # integer max/min over the reinterpreted bits would pick the wrong one.
+        full = -torch.arange(1.0, 2 * self.world_size + 1).reshape(
+            2 * self.world_size, 1
         )
-        self.assertEqual(fill_expected, dist_tensor.full_tensor())
+        full = torch.cat([full, -full], dim=1)
+        dt = distribute_tensor(full, device_mesh, [Shard(0)])
+        # Reinterpreting bits commutes with no reduction (negative floats
+        # reverse the integer order, so not even max/min).
+        for partial, expected in (
+            (dt.sum(0), full.sum(0)),
+            (dt.amax(0), full.amax(0)),
+            (dt.amin(0), full.amin(0)),
+        ):
+            result = partial.view(torch.int32)
+            self.assertEqual(result.placements, (Replicate(),))
+            self.assertEqual(result.full_tensor(), expected.view(torch.int32))
+            # Same dtype is a plain view, so the pending reduction is kept.
+            self.assertEqual(partial.view(torch.float32).placements, partial.placements)
+
+    def test_view_dtype_last_dim_shard(self):
+        device_mesh = self.build_device_mesh()
+        # A different element size rescales the last dim on each rank
+        # separately, so a last-dim shard must be gathered first. Uneven
+        # shards would no longer match the global chunking, and a shard with
+        # fewer int8 elements than the ratio cannot be viewed as float32.
+        x = torch.randn(4, self.world_size + 1)
+        dt = distribute_tensor(x, device_mesh, [Shard(1)])
+        out = dt.view(torch.int8)
+        self.assertEqual(out.placements, (Replicate(),))
+        self.assertEqual(out.full_tensor(), x.view(torch.int8))
+
+        x8 = torch.randint(-128, 127, (4, 4 * self.world_size - 4), dtype=torch.int8)
+        dt8 = distribute_tensor(x8, device_mesh, [Shard(1)])
+        out = dt8.view(torch.float32)
+        self.assertEqual(out.placements, (Replicate(),))
+        self.assertEqual(out.full_tensor(), x8.view(torch.float32))
+
+        # Other dims, and the last dim with the same element size, stay sharded.
+        dt = distribute_tensor(x, device_mesh, [Shard(0)])
+        self.assertEqual(dt.view(torch.int8).placements, (Shard(0),))
+        self.assertEqual(dt.view(torch.int8).full_tensor(), x.view(torch.int8))
+        dt = distribute_tensor(x, device_mesh, [Shard(1)])
+        self.assertEqual(dt.view(torch.int32).placements, (Shard(1),))
+        self.assertEqual(dt.view(torch.int32).full_tensor(), x.view(torch.int32))
 
     def test_zeros_like_partial_sum(self):
         device_mesh = self.build_device_mesh()

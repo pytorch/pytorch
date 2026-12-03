@@ -1831,6 +1831,10 @@ class Partial(torch._C._distributed.Partial):
         * "sum": partition(v) = v / n, then sum([v/n] * n) = v
           Introduces floating-point error from the division and summation.
           Error grows with n (the number of ranks).
+          For integer and bool tensors, true division would promote to float
+          (changing the dtype and losing precision for large values), so the
+          first rank on the mesh dim keeps v and the others hold zeros,
+          which sums back exactly.
 
         * "avg": partition(v) = v, then avg([v] * n) = v
           Numerically exact (averaging identical values).
@@ -1851,13 +1855,26 @@ class Partial(torch._C._distributed.Partial):
         """
         num_chunks = mesh.size(mesh_dim=mesh_dim)
         if self.reduce_op == "sum":
-            return tensor / num_chunks
+            if tensor.is_floating_point() or tensor.is_complex():
+                return tensor / num_chunks
+            return Partial._keep_on_first_coordinate(
+                tensor, mesh._sym_get_coordinate(mesh_dim)
+            )
         elif self.reduce_op in ("avg", "min", "max"):
             return tensor
         else:
             raise ValueError(
                 f"Replicate to Partial({self.reduce_op}) conversion is not supported."
             )
+
+    @staticmethod
+    @maybe_run_for_local_tensor
+    def _keep_on_first_coordinate(
+        tensor: torch.Tensor, coordinate: IntLikeType
+    ) -> torch.Tensor:
+        # Partition for an exact sum: coordinate 0 keeps the value, the other
+        # ranks contribute zeros.
+        return tensor.clone() if coordinate == 0 else torch.zeros_like(tensor)
 
     def __hash__(self) -> int:
         return 1 + hash(self.reduce_op)
