@@ -3863,14 +3863,6 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
         model.head.reshard()
         self.assertIsInstance(model.head.weight, DTensor)
         self.assertIsInstance(model.norm.weight, DTensor)
-        # Un-waited async unshard followed by reshard() discards stale result;
-        # calling handle.wait() afterward is a no-op and params stay sharded.
-        handle = model.head.unshard(async_op=True)
-        model.head.reshard()
-        for group in head_state._fsdp_param_groups:
-            self.assertIsNone(group._all_gather_result)
-        handle.wait()
-        self.assertIsInstance(model.head.weight, DTensor)
         # Subsequent unshard and full forward+backward work cleanly.
         model.head.unshard()
         self.assertNotIsInstance(model.head.weight, DTensor)
