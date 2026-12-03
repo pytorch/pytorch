@@ -7,7 +7,6 @@ import numbers
 import operator
 from abc import ABC, abstractmethod
 from datetime import timedelta
-from functools import partial
 from typing import (
     Any,
     cast,
@@ -27,6 +26,8 @@ from ._work import _validate_timeout, wait_all
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Coroutine
+
     from ._cuda_stream import _CudaStreamOrdering
 
 
@@ -182,6 +183,18 @@ class Storage(Protocol):
     def to_remote_buffer(self, *, timeout: float | None = None) -> RemoteBuffer:
         """Return a local-only descriptor addressing this storage."""
         ...
+
+
+class _StreamTransfer(NamedTuple):
+    """A transfer enqueued on a CUDA stream, retaining its buffers."""
+
+    start: Callable[..., Coroutine[Any, Any, None]]
+    local: MemoryView
+    remote: RemoteBuffer
+    timeout: float | None
+
+    async def run(self) -> None:
+        await self.start(self.local, self.remote, timeout=self.timeout)
 
 
 class Transport(ABC):
@@ -561,10 +574,10 @@ class Transport(ABC):
         if timeout == 0:
             raise ValueError("stream transfers require a positive timeout")
         self._check_transfer(local_buffer, remote_buffer, mutable=False)
-        submit = partial(self.write_async, local_buffer, remote_buffer, timeout=timeout)
-        self._cuda_stream(stream or torch.cuda.current_stream()).enqueue(
-            submit, local_buffer, remote_buffer
+        transfer = _StreamTransfer(
+            self.write_async, local_buffer, remote_buffer, timeout
         )
+        self._cuda_stream(stream or torch.cuda.current_stream()).enqueue(transfer)
 
     def read_stream(
         self,
@@ -579,10 +592,10 @@ class Transport(ABC):
         if timeout == 0:
             raise ValueError("stream transfers require a positive timeout")
         self._check_transfer(local_buffer, remote_buffer, mutable=True)
-        submit = partial(self.read_async, local_buffer, remote_buffer, timeout=timeout)
-        self._cuda_stream(stream or torch.cuda.current_stream()).enqueue(
-            submit, local_buffer, remote_buffer
+        transfer = _StreamTransfer(
+            self.read_async, local_buffer, remote_buffer, timeout
         )
+        self._cuda_stream(stream or torch.cuda.current_stream()).enqueue(transfer)
 
     def _check_transfer(  # noqa: B027
         self, local_buffer: MemoryView, remote_buffer: RemoteBuffer, *, mutable: bool
@@ -597,20 +610,12 @@ class Transport(ABC):
             self._cuda_streams[key] = _CudaStreamOrdering(stream)
         return self._cuda_streams[key]
 
-    def _cuda_stream_views(self) -> list[MemoryView]:
-        """Return views retained by enqueued or captured stream transfers."""
+    def _cuda_stream_transfers(self) -> list[_StreamTransfer]:
+        """Return transfers retained by enqueued or captured stream work."""
         return [
-            buffers[0]
+            transfer
             for ordering in self._cuda_streams.values()
-            for buffers in ordering.retained_buffers()
-        ]
-
-    def _cuda_stream_remote_buffers(self) -> list[RemoteBuffer]:
-        """Return remote buffers retained by enqueued or captured stream transfers."""
-        return [
-            buffers[1]
-            for ordering in self._cuda_streams.values()
-            for buffers in ordering.retained_buffers()
+            for transfer in ordering.retained_transfers()
         ]
 
     def _close_cuda_streams(self) -> None:
