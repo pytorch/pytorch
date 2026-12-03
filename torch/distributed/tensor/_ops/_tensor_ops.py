@@ -7,6 +7,7 @@ import torch
 from torch._ops import OpOverload
 from torch._prims_common import IntLike
 from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor._api import DTensor as _DTensor
 from torch.distributed.tensor._dtensor_spec import DTensorSpec
 from torch.distributed.tensor._op_schema import (
     ArgsType,
@@ -95,9 +96,11 @@ def fill_single_dim_strategy(
       P(min)  -> P(min)
       P(max)  -> P(max)
 
-    P(sum) would reduce to world_size * value. A zero fill of a P(sum) input is
-    still exact; _fill_partial_sum_handler handles it before propagation, so
-    the strategy (and the sharding cache key) does not depend on the value.
+    P(sum) would reduce to the value times the size of the Partial mesh dims.
+    A zero fill of a P(sum) input (or any fill when those mesh dims have size
+    1) is still exact; _fill_partial_sum_handler handles it before
+    propagation, so the strategy (and the sharding cache key) does not depend
+    on the value.
     """
     input_meta = cast(TensorMeta, args_schema[0])
     strategies: list[list[Placement | _ShardingPlaceholder]] = [
@@ -115,26 +118,34 @@ def _fill_partial_sum_handler(
     """fill_ of a DTensor with a pending Partial("sum") reduction.
 
     Filling with zero keeps the pending sum exact (sum of zeros), so it fills
-    the local tensors in place, like zero_. A nonzero value cannot be written
-    in place: every rank would write it, so the sum would give
-    world_size * value. Other inputs dispatch as usual.
+    the local tensors in place, like zero_. So does any fill when the
+    Partial("sum") mesh dims all have size 1. Otherwise a nonzero value cannot
+    be written in place: every rank would write it, so the sum would give the
+    value times the size of the Partial mesh dims. Other inputs dispatch as
+    usual.
     """
-    from torch.distributed.tensor._api import DTensor
-
-    self = args[0]
-    if not isinstance(self, DTensor) or not any(
-        isinstance(p, Partial) and p.reduce_op == "sum" for p in self.placements
-    ):
+    # Runs before the sharding cache lookup on every DTensor fill_, so keep the
+    # common (no Partial("sum")) path cheap.
+    self = cast(_DTensor, args[0])
+    spec = self._spec
+    partial_sum_ranks: int | None = None
+    for mesh_dim, placement in enumerate(spec.placements):
+        if isinstance(placement, Partial) and placement.reduce_op == "sum":
+            partial_sum_ranks = (partial_sum_ranks or 1) * spec.mesh.size(mesh_dim)
+    if partial_sum_ranks is None:
         return NotImplemented
-    value = args[1] if len(args) > 1 else kwargs["value"]
-    if not guard_or_false(value == 0):
+    value = cast(
+        int | float | bool | complex, args[1] if len(args) > 1 else kwargs["value"]
+    )
+    if partial_sum_ranks != 1 and not guard_or_false(value == 0):
         raise RuntimeError(
-            f"{op_call}: cannot fill a DTensor with placements {self.placements} "
+            f"{op_call}: cannot fill a DTensor with placements {spec.placements} "
             "in place with a nonzero value. Every rank would write the value, so "
-            "the pending Partial reduction would combine them (world_size * value "
-            "for sum). Use `t = torch.full_like(t, value)` instead (no "
-            "communication needed), or reduce the pending sum first by "
-            "redistributing to Replicate() and fill the result."
+            "the pending Partial reduction would combine them (the value times "
+            "the size of the Partial mesh dims for sum). Use "
+            "`t = torch.full_like(t, value)` instead (no communication needed), "
+            "or reduce the pending sum first by redistributing to Replicate() "
+            "and fill the result."
         )
     self._local_tensor.fill_(value)
     return self
@@ -1511,11 +1522,6 @@ def fft_single_dim_strategy(
     raw_dims = cast(list[int], args_schema[1])
     active_dims = {normalize_dim(d, ndim) for d in raw_dims}
     return _shard_inactive_dims(ndim, active_dims) + _pass_through_partials()
-
-
-# Imported here: _api imports the _ops package, so DTensor is not available at
-# the top of this module.
-from torch.distributed.tensor._api import DTensor as _DTensor
 
 
 _DTensor._op_dispatcher._custom_op_handlers[aten.fill_.Scalar] = (
