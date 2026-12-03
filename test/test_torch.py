@@ -1609,11 +1609,14 @@ class TestTorchDeviceType(TestCase):
         for size, ks, st, pa, di, cm in test_cases:
             input = torch.randn(*size, device=device, requires_grad=True)
             grad = None
+            grad_out = None
             with DeterministicGuard(True):
                 for _ in range(5):
                     res, _ = torch.nn.functional.max_pool3d(
                         input, ks, st, pa, di, cm, return_indices=True)
-                    res.backward(torch.randn_like(res))
+                    if grad_out is None:
+                        grad_out = torch.randn_like(res)
+                    res.backward(grad_out)
                     if grad is None:
                         grad = input.grad
                     else:
