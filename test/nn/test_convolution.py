@@ -2124,9 +2124,7 @@ class TestConvolutionNNDevice(NNTestCase):
         # inputs (seen on sm103 with cuDNN 9.28), so allow a small absolute error.
         # The test is about batch-size indexing, not accumulation order.
         tol = {"atol": 1e-3, "rtol": 1e-5} if self.device_type == "cuda" else {}
-        self.assertEqual(
-            getattr(F, fn)(x, w), getattr(F, fn)(x.cpu(), w.cpu()), **tol
-        )
+        self.assertEqual(getattr(F, fn)(x, w), getattr(F, fn)(x.cpu(), w.cpu()), **tol)
 
     @dtypes(torch.float, torch.half, torch.bfloat16)
     @parametrize_test(
