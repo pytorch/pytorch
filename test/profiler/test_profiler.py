@@ -1138,6 +1138,32 @@ class TestProfiler(TestCase):
                     )
 
     @unittest.skipIf(not kineto_available(), "Kineto is required")
+    @unittest.skipIf(
+        not (IS_LINUX or IS_WINDOWS),
+        "Process names are only supported on Linux and Windows",
+    )
+    def test_profiler_process_metadata(self):
+        with profile(activities=[ProfilerActivity.CPU]) as prof:
+            torch.ones(1)
+
+        with TemporaryFileName(mode="w+") as fname:
+            prof.export_chrome_trace(fname)
+            with open(fname) as f:
+                trace = json.load(f)
+
+        pid = os.getpid()
+        metadata = {
+            event["name"]: event["args"]
+            for event in trace["traceEvents"]
+            if event.get("ph") == "M" and event.get("pid") == pid
+        }
+        self.assertEqual(
+            metadata.get("process_name"), {"name": os.path.basename(sys.executable)}
+        )
+        self.assertEqual(metadata.get("process_labels"), {"labels": "CPU"})
+        self.assertEqual(metadata.get("process_sort_index"), {"sort_index": pid})
+
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
     def test_profiler_trace_sanitizes_python_function_names(self):
         def template():
             return None
@@ -4436,7 +4462,9 @@ class TestProfilerDeviceStopped(TestCase):
         self.assertGreater(event_counts[1], 0, "Cycle 2 trace should contain events")
 
 
-instantiate_device_type_tests(TestProfilerDeviceStopped, globals(), except_for=("cpu",))
+instantiate_device_type_tests(
+    TestProfilerDeviceStopped, globals(), except_for=("cpu",), allow_xpu=True
+)
 
 
 @unittest.skipIf(not kineto_available(), "Kineto is required")
@@ -4781,7 +4809,7 @@ class TestProfilerEventsParityDevice(TestCase):
 
 
 instantiate_device_type_tests(
-    TestProfilerEventsParityDevice, globals(), except_for=("cpu",)
+    TestProfilerEventsParityDevice, globals(), except_for=("cpu",), allow_xpu=True
 )
 
 
