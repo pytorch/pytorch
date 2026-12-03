@@ -200,7 +200,9 @@ MemoryPlanner::MemoryPlanner(
     BlockRunner* block_runner,
     const BlockInfo& block_info,
     bool enable_out_variant,
-    bool manage_output_tensors) {
+    bool manage_output_tensors,
+    bool keep_managed_buffer)
+    : keep_managed_buffer_(keep_managed_buffer) {
   const auto& managed_tensor_values = block_info.managed_tensor_values();
   const auto& managed_output_tensor_values =
       block_info.managed_output_tensor_values();
@@ -269,7 +271,10 @@ MemoryPlanner::MemoryPlanner(
 }
 
 uint8_t* MemoryPlanner::allocateBuffer(size_t num_bytes) {
-  buffer_ = allocate_buffer(num_bytes);
+  if (!keep_managed_buffer_ || buffer_capacity_ < num_bytes) {
+    buffer_ = allocate_buffer(num_bytes);
+    buffer_capacity_ = num_bytes;
+  }
   uint8_t* start = static_cast<uint8_t*>(buffer_.get());
   buffer_start_ = start;
   buffer_end_ = start + num_bytes;
@@ -346,7 +351,10 @@ void MemoryPlanner::deallocate() {
   // lower than expected and trigger the debug assertion in
   // ~intrusive_ptr_target.
   deallocateManagedTensors();
-  buffer_ = {};
+  if (!keep_managed_buffer_) {
+    buffer_ = {};
+    buffer_capacity_ = 0;
+  }
 }
 
 void MemoryPlanner::deallocateOutputTensors() {
@@ -370,12 +378,14 @@ StandardMemoryPlanner::StandardMemoryPlanner(
     const BlockInfo& block_info,
     bool enable_out_variant,
     bool manage_output_tensors,
-    bool optimize_memory)
+    bool optimize_memory,
+    bool keep_managed_buffer)
     : MemoryPlanner(
           block_runner,
           block_info,
           enable_out_variant,
-          manage_output_tensors) {
+          manage_output_tensors,
+          keep_managed_buffer) {
   const auto& managed_tensor_values = block_info.managed_tensor_values();
   if (enable_out_variant) {
     const auto tensor_value_to_tensor =

@@ -149,7 +149,8 @@ class MemoryPlanner {
       BlockRunner* block_runner,
       const BlockInfo& block_info,
       bool enable_out_variant,
-      bool manage_output_tensors);
+      bool manage_output_tensors,
+      bool keep_managed_buffer);
 
   // disable copying and moving
   MemoryPlanner(const MemoryPlanner&) = delete;
@@ -262,7 +263,10 @@ class MemoryPlanner {
   std::vector<IValue*> borrowed_ivalues_needing_incref_;
 
   std::vector<std::pair<size_t, at::Tensor*>> managed_output_tensors_;
-  at::DataPtr buffer_; // allocated each time we call Run()
+  // Retained across runs when keep_managed_buffer_ is set.
+  at::DataPtr buffer_;
+  const bool keep_managed_buffer_;
+  size_t buffer_capacity_{0};
   uint8_t* buffer_start_{nullptr};
   uint8_t* buffer_end_{nullptr};
   size_t num_managed_tensors_{0};
@@ -284,7 +288,8 @@ class StandardMemoryPlanner : public MemoryPlanner {
       const BlockInfo& block_info,
       bool enable_out_variant,
       bool manage_output_tensors,
-      bool optimize_memory);
+      bool optimize_memory,
+      bool keep_managed_buffer);
 
  protected:
   void allocateManagedTensors() override;

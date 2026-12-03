@@ -176,6 +176,8 @@ struct TORCH_API StaticModuleOptions {
   bool use_maybe_copy_variants{true};
   // enable TensorExpr fusion of ops at model loading time
   bool enable_tensorexpr_fusion{false};
+  // keep the managed tensor buffer between runs (requires enable_out_variant)
+  bool keep_managed_buffer{false};
 };
 
 /*
