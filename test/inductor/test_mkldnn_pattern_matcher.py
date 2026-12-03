@@ -1998,6 +1998,15 @@ class TestWoqFusionDeviceRegistry(TestPatternMatcherBase):
         )
 
     @skipIfNoDynamoSupport
+    def test_pre_rename_privateuseone_is_accepted(self):
+        # torch.device parses the pre-rename PrivateUse1 name, so it passes
+        # validation and only matches tensors of an unrenamed backend;
+        # renamed backends must register their renamed device type.
+        register_woq_int8pack_fusion_device("privateuseone")
+        self.addCleanup(unregister_woq_int8pack_fusion_device, "privateuseone")
+        self.assertIn("privateuseone", _get_woq_int8pack_fusion_devices())
+
+    @skipIfNoDynamoSupport
     def test_register_waits_for_inflight_compile(self):
         """Concurrent registration must not mutate the allowlist mid-compile.
 

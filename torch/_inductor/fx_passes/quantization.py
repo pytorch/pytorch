@@ -1162,9 +1162,9 @@ def _validate_woq_device_type(device_type: str) -> None:
     if parsed != device_type:
         raise ValueError(
             f"expected a bare device type such as 'cuda', got {device_type!r}: "
-            "a device index (e.g. 'cuda:0') or the pre-rename 'privateuseone' "
-            "would never match (for a PrivateUse1 backend, register after "
-            "torch.utils.rename_privateuse1_backend)"
+            "a device index never matches the fusion check (for a PrivateUse1 "
+            "backend, register the renamed device type; the pre-rename "
+            "'privateuseone' name only matches tensors of an unrenamed backend)"
         )
 
 
@@ -1231,20 +1231,20 @@ def _patch_woq_int8pack_fusion_devices(devices):
     """Apply an allowlist snapshot captured in the parent process.
 
     Used by ``_run_in_child`` so the worker's pattern matching follows the
-    parent's allowlist. Mutated in place so ``from ... import`` references
-    observe the change. The swap and restore assume ``compile_lock`` is
-    held (true on the torch.compile path, which wraps the serialized
-    compile); on the unlocked direct ``compile_fx`` paths a concurrent
-    registration could interleave with them.
+    parent's allowlist. The snapshot is applied by rebinding the module
+    global, so a concurrent reader observes either the old or the new
+    allowlist and never a partially-updated one. The swap and restore
+    assume ``compile_lock`` is held (true on the torch.compile path, which
+    wraps the serialized compile); on the unlocked direct ``compile_fx``
+    paths a concurrent registration could interleave with them.
     """
-    saved = OrderedSet(_woq_int8pack_fusion_devices)
-    _woq_int8pack_fusion_devices.clear()
-    _woq_int8pack_fusion_devices.update(devices)
+    global _woq_int8pack_fusion_devices
+    saved = _woq_int8pack_fusion_devices
+    _woq_int8pack_fusion_devices = OrderedSet(devices)
     try:
         yield
     finally:
-        _woq_int8pack_fusion_devices.clear()
-        _woq_int8pack_fusion_devices.update(saved)
+        _woq_int8pack_fusion_devices = saved
 
 
 def _is_valid_concat_linear_int8_woq_optimization_pattern():
