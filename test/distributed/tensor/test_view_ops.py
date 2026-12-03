@@ -23,6 +23,7 @@ from torch.distributed.tensor._ops._view_ops import (
     _ViewShardingPropagator,
     Broadcast,
     dim_maps,
+    dim_view_as_real,
     Flatten,
     InputDim,
     propagate_shape_and_sharding,
@@ -680,6 +681,65 @@ class TestViewOps(DTensorContinuousTestBase):
         )
         self.assertEqual(list(output), [r, r])
 
+    def test_strict_view_rule_strided_and_nested_shards(self):
+        """Strict view keeps a split of nested or _StridedShard shards only if they line up.
+
+        Each case is (input shape, output shape, mesh sizes, placements, expected
+        output placements or None). None means strict view raises, while copying
+        views redistribute every placement; otherwise only the placements whose
+        output is Replicate are redistributed. Every mesh dim's output shard must
+        hold the elements of its input shard for each local shape that earlier mesh
+        dims leave, as nested Shards of 12 rows do on 3x3 but not on 2x2. Plans
+        that line up are kept, including uneven ones and any placement on a mesh
+        dim of size 1.
+        """
+        r, s0 = Replicate(), Shard(0)
+
+        def ss(dim, split_factor):
+            return _StridedShard(dim, split_factor=split_factor)
+
+        cases = [
+            ((4, 6), (6, 4), (2,), [ss(0, 2)], None),
+            ((24,), (4, 6), (2,), [ss(0, 3)], None),
+            ((1, 2, 3), (1, 3, 2), (2,), [ss(1, 3)], None),
+            ((12,), (6, 2), (2, 2), [s0, s0], None),
+            ((4, 2), (2, 4), (2, 3), [s0, s0], None),
+            ((12,), (6, 2), (3, 3), [s0, s0], [s0, s0]),
+            ((4, 12), (2, 2, 6, 2), (2, 2), [Shard(1), Shard(1)], None),
+            ((8,), (1, 4, 2), (2, 2), [s0, ss(0, 4)], [Shard(1), ss(2, 4)]),
+            ((1, 6), (2, 1, 3), (4, 2), [r, ss(1, 2)], [r, Shard(2)]),
+            ((2, 0, 3), (0, 2, 3), (2, 2, 2), [Shard(2)] * 3, [Shard(1)] * 3),
+            ((24,), (4, 6), (2, 1), [r, ss(0, 3)], [r, ss(1, 3)]),
+            ((24,), (4, 6), (1, 2), [s0, ss(0, 3)], None),
+            ((2, 8), (4, 4), (1, 2), [ss(1, 2), Shard(1)], [ss(0, 2), r]),
+            ((12,), (2, 2, 3), (1, 2, 2), [ss(0, 2), ss(0, 2), ss(0, 3)], None),
+            ((16,), (2, 4, 2), (2, 2), [ss(0, 8), ss(0, 2)], None),
+            ((2, 3, 1), (3, 2), (1, 2), [s0, s0], None),
+            ((8,), (2, 4), (2, 2), [ss(0, 4), ss(0, 2)], None),
+            ((1, 6), (2, 3, 1), (2,), [ss(1, 5)], None),
+            ((1, 6), (2, 3, 1), (2, 2), [ss(1, 6), ss(1, 3)], None),
+        ]
+        for in_shape, out_shape, mesh_sizes, placements, expected in cases:
+            with self.subTest(in_shape=in_shape, out_shape=out_shape, mesh=mesh_sizes):
+                rule = view_groups(in_shape, out_shape)
+                if expected is None:
+                    with self.assertRaisesRegex(RuntimeError, "Cannot (un)?flatten"):
+                        propagate_shape_and_sharding(
+                            placements, in_shape, rule, mesh_sizes, strict_view=True
+                        )
+                    input_tgt, output = propagate_shape_and_sharding(
+                        placements, in_shape, rule, mesh_sizes, allow_copy=True
+                    )
+                    self.assertEqual(list(input_tgt), [r] * len(placements))
+                    self.assertEqual(list(output), [r] * len(placements))
+                    continue
+                input_tgt, output = propagate_shape_and_sharding(
+                    placements, in_shape, rule, mesh_sizes, strict_view=True
+                )
+                kept = [r if o == r else p for p, o in zip(placements, expected)]
+                self.assertEqual(list(input_tgt), kept)
+                self.assertEqual(list(output), expected)
+
     def test_view_ops(self):
         mesh_shape = (dist.get_world_size() // 2, 2)
         self.device_mesh = init_device_mesh(
@@ -1138,6 +1198,80 @@ class TestViewOps(DTensorContinuousTestBase):
                 with torch.inference_mode():
                     self.assertEqual(src.reshape(target).full_tensor(), expected)
 
+    def test_view_strided_and_nested_shard_inputs(self):
+        """view of nested Shard inputs is correct or raises.
+
+        Each case is (mesh, input shape, placements, shape of a strict view applied
+        first or None, view shape, whether view raises). Kept plans must give the
+        right values; otherwise view raises, and view_copy and inference-mode
+        reshape redistribute, with correct grads.
+        """
+        aten = torch.ops.aten
+        n = self.world_size
+        mesh_2d = init_device_mesh(self.device_type, (n // 2, 2))
+        s0 = Shard(0)
+        cases = [
+            (mesh_2d, (3, 4), [s0, s0], None, [6, 2], True),
+        ]
+        for case_mesh, shape, placements, pre_shape, target, raises in cases:
+            with self.subTest(shape=shape, placements=placements, target=target):
+                x = torch.arange(math.prod(shape), dtype=torch.float).reshape(shape)
+                x.requires_grad_()
+                dt = distribute_tensor(x, case_mesh, placements)
+                src = dt if pre_shape is None else dt.view(pre_shape)
+                expected = x.reshape(target)
+                if raises:
+                    with self.assertRaisesRegex(RuntimeError, "Cannot unflatten"):
+                        src.view(target)
+                    result = aten.view_copy.default(src, target)
+                else:
+                    result = src.view(target)
+                self.assertEqual(result.full_tensor(), expected)
+                grad = torch.randn(expected.shape)
+                result.backward(distribute_tensor(grad, case_mesh, result.placements))
+                self.assertEqual(dt.grad.full_tensor(), grad.reshape(shape))
+                with torch.inference_mode():
+                    self.assertEqual(src.reshape(target).full_tensor(), expected)
+
+    def test_view_as_real_of_nested_shards(self):
+        """view_as_real keeps nested shards of the last dim and refuses wrong ones.
+
+        view_as_real widens every complex element into two adjacent real ones, so
+        nested Shards of the last dim keep every rank's elements, even unevenly,
+        without communication. A rewrite that would shard the new dim of size 2
+        raises instead.
+        """
+        for mesh_sizes, size in itertools.product([(2, 2), (1, 2)], [8, 6]):
+            with self.subTest(mesh=mesh_sizes, size=size):
+                placements = [Shard(0), Shard(0)]
+                rule = dim_view_as_real((size,))
+                _, output = propagate_shape_and_sharding(
+                    placements, (size,), rule, mesh_sizes
+                )
+                self.assertEqual(list(output), placements)
+        for placements, size, mesh_sizes in [
+            ([Shard(0), _StridedShard(0, split_factor=2)], 4, (2, 2)),
+            ([_StridedShard(0, split_factor=3)], 6, (2,)),
+        ]:
+            with self.subTest(placements=placements, size=size):
+                with self.assertRaisesRegex(RuntimeError, "Cannot unflatten unevenly"):
+                    propagate_shape_and_sharding(
+                        placements, (size,), dim_view_as_real((size,)), mesh_sizes
+                    )
+        n = self.world_size
+        meshes = [(n // 2, 2), (2, n // 2), (1, n)]
+        cases = [((6,), [Shard(0), Shard(0)]), ((4, 6), [Shard(1), Shard(1)])]
+        for mesh_shape, (shape, placements) in itertools.product(meshes, cases):
+            with self.subTest(mesh=mesh_shape, shape=shape):
+                case_mesh = init_device_mesh(self.device_type, mesh_shape)
+                x = torch.randn(shape, dtype=torch.cfloat)
+                dt = distribute_tensor(x, case_mesh, placements)
+                with CommDebugMode() as comm_mode:
+                    result = torch.view_as_real(dt)
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+                self.assertEqual(list(result.placements), placements)
+                self.assertEqual(result.full_tensor(), torch.view_as_real(x))
+
     def test_compiled_view_copy_with_dynamic_shapes(self):
         """With dynamic shapes, compiled view_copy keeps the plans eager had before.
 
@@ -1240,7 +1374,8 @@ class TestViewOps(DTensorContinuousTestBase):
         """view_copy and reshape keep the analysis for _MaskPartial inputs, so they raise.
 
         Redistributing another mesh dim's shard first would change the local
-        shape the mask was built for and return wrong values.
+        shape the mask was built for and return wrong values. Shard(1) of 6 rows
+        on 2 ranks does not line up with the 3 output rows, so the rule raises.
         """
         aten = torch.ops.aten
         n = self.world_size
@@ -1256,7 +1391,10 @@ class TestViewOps(DTensorContinuousTestBase):
                 distribute_tensor(indices, mesh, [Shard(1), Replicate()]),
             )
             self.assertIsInstance(embedded.placements[1], _MaskPartial)
-            with self.assertRaisesRegex(RuntimeError, "is invalid for input"), mode:
+            with (
+                self.assertRaisesRegex(RuntimeError, "Cannot unflatten unevenly"),
+                mode,
+            ):
                 op(embedded, [4, 3, -1])
 
     def test_dtensor_view_op_uneven(self):
