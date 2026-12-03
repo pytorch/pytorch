@@ -26,6 +26,7 @@ from ... import config
 from ...autows_utils import (
     has_clc_tile_scheduler,
     has_smem_operand_ring_first,
+    has_tile_prefetch_depth,
     has_two_ctas,
     meta_ws_enabled,
 )
@@ -3600,6 +3601,9 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
                 )
                 else 0,
             }
+            out["TILE_PREFETCH_DEPTH"] = (
+                self._clc_tile_prefetch_depth() if out["TILE_SCHEDULE"] == 2 else 1
+            )
             if two_ctas:
                 out["ctas_per_cga"] = (2, 1, 1)
             yield out
@@ -3614,10 +3618,11 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
         """Whether to schedule this autoWS config's tiles with CLC
         (config.triton.blackwell_persistent_clc). The CLC loop needs the autoWS
         while loop; only mm/addmm are validated; a single K tile has no K loop
-        to pipeline under it, 2-CTA configs are opt-in
-        (blackwell_persistent_clc_two_ctas), and many tiles per SM keep the
-        static schedule (blackwell_persistent_clc_max_tiles_per_sm; decided at
-        the size hint, so a dynamic M is judged by its hint)."""
+        to pipeline under it, and 2-CTA configs are opt-in
+        (blackwell_persistent_clc_two_ctas). Many tiles per SM keep the static
+        schedule (blackwell_persistent_clc_max_tiles_per_sm) unless a tile-id
+        prefetch depth > 1 is available and num_stages covers two tiles of K
+        steps. M and K are judged at their size hints."""
         if not (
             config.triton.blackwell_persistent_clc
             and autows
@@ -3637,8 +3642,25 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
             tiles_m = (tiles_m + 1) // 2 * 2
         tiles = tiles_m * math.ceil(n / template_kwargs["BLOCK_N"])
         num_sms = get_num_sms(two_ctas=template_kwargs.get("TWO_CTAS", False))
+        if tiles <= config.triton.blackwell_persistent_clc_max_tiles_per_sm * num_sms:
+            return True
+        # With a deeper tile-id pipeline, the per-tile cost hides as long as
+        # the operand ring (approximated by num_stages) covers two tiles of K.
+        k_tiles = math.ceil(k / template_kwargs["BLOCK_K"])
         return (
-            tiles <= config.triton.blackwell_persistent_clc_max_tiles_per_sm * num_sms
+            BlackwellTMATemplateConfigMixin._clc_tile_prefetch_depth() > 1
+            and template_kwargs["num_stages"] >= 2 * k_tiles
+        )
+
+    @staticmethod
+    def _clc_tile_prefetch_depth() -> int:
+        """Tile-id prefetch depth for the CLC loop (1 if Triton lacks the
+        option)."""
+        if not has_tile_prefetch_depth():
+            return 1
+        # Triton accepts 1..64.
+        return min(
+            64, max(1, config.triton.blackwell_persistent_clc_tile_prefetch_depth)
         )
 
     @staticmethod

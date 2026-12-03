@@ -36,22 +36,30 @@ def has_two_ctas() -> bool:
 
 
 @functools.cache
-def has_smem_operand_ring_first() -> bool:
-    """Whether Meta Triton autoWS loops accept ``smem_operand_ring_first``
-    (grow the MMA operand ring before the epilogue staging ring)."""
+def _has_autows_loop_option(name: str) -> bool:
     try:
         import triton.language as tl
     except ImportError:
         return False
     loop = getattr(tl, "range", None)
     if dataclasses.is_dataclass(loop):
-        return any(
-            f.name == "smem_operand_ring_first" for f in dataclasses.fields(loop)
-        )
+        return any(f.name == name for f in dataclasses.fields(loop))
     try:
-        return "smem_operand_ring_first" in inspect.signature(loop).parameters
+        return name in inspect.signature(loop).parameters
     except (TypeError, ValueError):
         return False
+
+
+def has_smem_operand_ring_first() -> bool:
+    """Whether Meta Triton autoWS loops accept ``smem_operand_ring_first``
+    (grow the MMA operand ring before the epilogue staging ring)."""
+    return _has_autows_loop_option("smem_operand_ring_first")
+
+
+def has_tile_prefetch_depth() -> bool:
+    """Whether Meta Triton autoWS loops accept ``tile_prefetch_depth`` (how many
+    tile ids a dynamic persistent loop's owner partition publishes ahead)."""
+    return _has_autows_loop_option("tile_prefetch_depth")
 
 
 @functools.cache
