@@ -7474,9 +7474,9 @@
     {
       "Gb_type": "Unguardable identity alias with caching_precompile",
       "Context": "{self.source.name} -> {result.source}",
-      "Explanation": "Dynamo cannot preserve pending side effects across an alias that requires an ID_MATCH guard when caching_precompile=True strips ID_MATCH guards.",
+      "Explanation": "Dynamo cannot share a tracked variable across an alias that requires an ID_MATCH guard when caching_precompile=True strips ID_MATCH guards.",
       "Hints": [
-        "Disable torch._dynamo.config.caching_precompile or avoid mutating objects returned by @assume_constant_result."
+        "Disable torch._dynamo.config.caching_precompile or avoid aliasing inputs/globals with objects returned by @assume_constant_result."
       ]
     }
   ],

@@ -7915,18 +7915,43 @@ class HigherOrderOpDeviceTests(torch._dynamo.test_case.TestCase):
                 return out + len(_global_const_list)
 
             xs = torch.ones(3, 2, device=device)
-            for caching_precompile in (False, True):
-                _global_const_list = orig_list
-                with torch._dynamo.config.patch(caching_precompile=caching_precompile):
-                    cnt_cl = CompileCounter()
-                    opt_cl = torch.compile(
-                        check_map_const_list, backend=cnt_cl, fullgraph=True
-                    )
-                    self.assertEqual(opt_cl(xs), xs + 4)
-                    self.assertEqual(cnt_cl.frame_count, 1)
-                    _global_const_list = [10, 20, 30]
-                    self.assertEqual(opt_cl(xs), xs + 5)
-                    self.assertEqual(cnt_cl.frame_count, 2)
+            cnt_cl = CompileCounter()
+            opt_cl = torch.compile(check_map_const_list, backend=cnt_cl, fullgraph=True)
+            self.assertEqual(opt_cl(xs), xs + 4)
+            self.assertEqual(cnt_cl.frame_count, 1)
+            _global_const_list = [10, 20, 30]
+            self.assertEqual(opt_cl(xs), xs + 5)
+            self.assertEqual(cnt_cl.frame_count, 2)
+
+            _global_const_list = orig_list
+            with torch._dynamo.config.patch(caching_precompile=True):
+                with self.assertRaisesRegex(
+                    torch._dynamo.exc.Unsupported,
+                    "Unguardable identity alias with caching_precompile",
+                ):
+                    torch.compile(
+                        check_map_const_list, backend="eager", fullgraph=True
+                    )(xs)
+
+                mut_list = [1, 2]
+
+                @torch._dynamo.assume_constant_result
+                def get_mut_list():
+                    return mut_list
+
+                def check_alias_and_mutate(xx, lst):
+                    n0 = len(lst)
+                    c_lst = get_mut_list()
+                    same = lst is c_lst
+                    c_lst.append(99)
+                    return xx + n0 + len(lst) + (100 if same else 0)
+
+                opt_mut = torch.compile(check_alias_and_mutate, backend="eager")
+                self.assertEqual(opt_mut(xs, mut_list), xs + 2 + 3 + 100)
+                self.assertEqual(mut_list, [1, 2, 99])
+                other_list = [5]
+                self.assertEqual(opt_mut(xs, other_list), xs + 1 + 1)
+                self.assertEqual(mut_list, [1, 2, 99, 99])
         elif alias_kind == "dict_key":
 
             def check_dict_key_alias(t, fn):

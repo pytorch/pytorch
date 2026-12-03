@@ -1331,35 +1331,6 @@ class VariableBuilder:
             return None
 
         if self.source != result.source:
-            if (
-                result.source is not None
-                and (
-                    is_constant_source(self.source) or is_constant_source(result.source)
-                )
-                and (
-                    torch._dynamo.config.caching_precompile
-                    or self.tx.output.package is not None
-                )
-                and not self.tx.output.side_effects.is_modified(result)
-            ):
-                # Do not share a single tracker across ConstantSource and a
-                # normal source when packaging or caching_precompile is active
-                # (caching_precompile strips ID_MATCH). Keep the non-constant
-                # tracker in id_to_variable and build a separate tracker for the
-                # other side so serializable guards are installed normally.
-                if is_constant_source(result.source) and not is_constant_source(
-                    self.source
-                ):
-                    self.tx.output.side_effects.id_to_variable.pop(id(value), None)
-                    return None
-                prev = self.tx.output.side_effects.id_to_variable.pop(id(value), None)
-                try:
-                    vt = self._wrap(value)
-                    vt.set_name_hint(self.get_source().name)
-                finally:
-                    if prev is not None:
-                        self.tx.output.side_effects.id_to_variable[id(value)] = prev
-                return vt
             if not install_same_identity_guard(
                 self.source,
                 result.source,
@@ -1369,13 +1340,13 @@ class VariableBuilder:
                     gb_type="Unguardable identity alias with caching_precompile",
                     context=f"{self.source.name} -> {result.source}",
                     explanation=(
-                        "Dynamo cannot preserve pending side effects across an alias "
+                        "Dynamo cannot share a tracked variable across an alias "
                         "that requires an ID_MATCH guard when caching_precompile=True "
                         "strips ID_MATCH guards."
                     ),
                     hints=[
                         "Disable torch._dynamo.config.caching_precompile or avoid "
-                        "mutating objects returned by @assume_constant_result."
+                        "aliasing inputs/globals with objects returned by @assume_constant_result."
                     ],
                 )
 
