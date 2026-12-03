@@ -26,6 +26,7 @@ import zipfile
 from unittest import mock
 
 import torch
+import torch._dynamo._library_modules as library_modules
 import torch._dynamo.precompile_package as precompile_package
 import torch._inductor.test_case
 import torch.nn.functional as F
@@ -220,7 +221,7 @@ _NOT_LIBRARY_MODULES = {
     # With no install root known, only _INSTALL_DIR_NAMES catches this one.
     "under_an_install_dir": ("graphlib", {"__file__": os.path.join(_STDLIB_ROOT, "site-packages", "graphlib", "__init__.py")}, ()),
     # No site-packages component: only the _install_roots exclusion catches this one.
-    "under_a_nested_install_root": ("graphlib", {"__file__": os.path.join(_STDLIB_ROOT, "vendored", "graphlib", "__init__.py")}, (precompile_package._norm(os.path.join(_STDLIB_ROOT, "vendored")),)),
+    "under_a_nested_install_root": ("graphlib", {"__file__": os.path.join(_STDLIB_ROOT, "vendored", "graphlib", "__init__.py")}, (library_modules._norm(os.path.join(_STDLIB_ROOT, "vendored")),)),
     "no_file_no_spec": ("graphlib", {}, None),
     # Evidence in neither direction, and a top-level name needs some. The test
     # judges this row from _STDLIB_ROOT, where the real graphlib.py sits, so an
@@ -647,17 +648,17 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # its own interpreter or patches rather than what a sibling left, and
         # again at exit, so a patched answer outlives no test.
         for name in ("_stdlib_roots", "_install_roots", "_torch_roots"):
-            roots = getattr(precompile_package, name)
+            roots = getattr(library_modules, name)
             roots.cache_clear()
             self.addCleanup(roots.cache_clear)
 
     def test_roots_locate_the_stdlib_install_and_torch_dirs(self):
         self._clear_root_caches()
-        stdlib = precompile_package._stdlib_roots()
-        install = precompile_package._install_roots()
-        torch_roots = precompile_package._torch_roots()
+        stdlib = library_modules._stdlib_roots()
+        install = library_modules._install_roots()
+        torch_roots = library_modules._torch_roots()
         self.assertTrue(stdlib and install and torch_roots)
-        norm, within = precompile_package._norm, precompile_package._within
+        norm, within = library_modules._norm, library_modules._within
         # The sets nest one way only: purelib sits inside a stdlib root (conda)
         # or platstdlib (venv; platlib on a lib64 build) and must survive the
         # exclusion, while on Windows getsitepackages() names the prefix the
@@ -680,7 +681,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # CPython absolutizes a __file__ but never resolves symlinks, so a
         # module imported through a linked prefix lies under the real root only
         # after realpath; abspath alone would put it outside every root.
-        norm, within = precompile_package._norm, precompile_package._within
+        norm, within = library_modules._norm, library_modules._within
         with tempfile.TemporaryDirectory() as tmp:
             real, link = os.path.join(tmp, "real"), os.path.join(tmp, "link")
             os.mkdir(real)
@@ -699,7 +700,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # sys._base_executable as home, so the child's base_prefix, sysconfig's
         # stdlib and sys._stdlib_dir all stay on the farm). realpath of any file
         # lands in the store, which none of those sources name.
-        norm, within = precompile_package._norm, precompile_package._within
+        norm, within = library_modules._norm, library_modules._within
         with tempfile.TemporaryDirectory() as tmp:
             store = os.path.join(tmp, "store", "lib", "python3.12")
             farm = os.path.join(tmp, "profile", "lib", "python3.12")
@@ -720,7 +721,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
                 mock.patch.object(sysconfig, "get_paths", return_value=paths),
             ):
                 self._clear_root_caches()
-                stdlib = precompile_package._stdlib_roots()
+                stdlib = library_modules._stdlib_roots()
             self.assertIn(norm(farm), stdlib)
             self.assertIn(norm(store), stdlib)
             self.assertTrue(within(norm(farm_os), stdlib))
@@ -731,7 +732,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # itself, a file rather than a directory: a third party bundled into it
         # is waived with the stdlib, which the docstring records, and an isdir
         # gate on the root would silently drop it.
-        norm, within = precompile_package._norm, precompile_package._within
+        norm, within = library_modules._norm, library_modules._within
         with tempfile.TemporaryDirectory() as tmp:
             archive = os.path.join(tmp, "library.zip")
             with zipfile.ZipFile(archive, "w") as zf:
@@ -739,7 +740,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
                 zf.writestr("queue.py", "")
             with mock.patch.object(os, "__file__", os.path.join(archive, "os.py")):
                 self._clear_root_caches()
-                stdlib = precompile_package._stdlib_roots()
+                stdlib = library_modules._stdlib_roots()
             self.assertIn(norm(archive), stdlib)
             self.assertTrue(within(norm(os.path.join(archive, "queue.py")), stdlib))
 
@@ -755,7 +756,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # config vars whenever sys.prefix moves away from the value it cached
         # (GH-126789), which would import a _sysconfigdata for the patched
         # platform however early this test primed it.
-        stdlib_roots, norm = precompile_package._stdlib_roots, precompile_package._norm
+        stdlib_roots, norm = library_modules._stdlib_roots, library_modules._norm
         sysconfig.get_paths()
         # abspath here and in the fabricated roots below: drive-qualified on
         # Windows, where 3.13's isabs rejects a bare \x and the code drops it.
@@ -784,9 +785,9 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         purelib = os.path.join(venv, "site-packages")
         paths = dict(sysconfig.get_paths())
         paths.update(stdlib=base, platstdlib=venv, purelib=purelib, platlib=purelib)
-        stdlib_roots = precompile_package._stdlib_roots
-        install_roots = precompile_package._install_roots
-        norm, within = precompile_package._norm, precompile_package._within
+        stdlib_roots = library_modules._stdlib_roots
+        install_roots = library_modules._install_roots
+        norm, within = library_modules._norm, library_modules._within
         with (
             mock.patch.object(sysconfig, "get_paths", return_value=paths),
             mock.patch.object(sys, "_stdlib_dir", frozen, create=True),
@@ -835,7 +836,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         sibling = os.path.join(prefix, "lib64", "python3")
         paths = dict(sysconfig.get_paths())
         paths.update(stdlib=stdlib, platstdlib=stdlib, purelib=purelib, platlib=platlib)
-        norm, within = precompile_package._norm, precompile_package._within
+        norm, within = library_modules._norm, library_modules._within
         with (
             mock.patch.object(sysconfig, "get_paths", return_value=paths),
             mock.patch.object(os, "__file__", os.path.join(stdlib, "os.py")),
@@ -844,8 +845,8 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             mock.patch.object(site, "getsitepackages", return_value=[sibling]),
         ):
             self._clear_root_caches()
-            stdlib_found = precompile_package._stdlib_roots()
-            install = precompile_package._install_roots()
+            stdlib_found = library_modules._stdlib_roots()
+            install = library_modules._install_roots()
         self.assertEqual(stdlib_found, (norm(stdlib),))
         self.assertTrue(within(norm(platlib), stdlib_found))
         self.assertFalse(within(norm(purelib), stdlib_found))
@@ -866,12 +867,12 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # rather than extended for the same reason it is read through getattr in
         # a try: the old-virtualenv site.py this survives does not define it.
         self._clear_root_caches()
-        above = os.path.dirname(precompile_package._stdlib_roots()[0])
+        above = os.path.dirname(library_modules._stdlib_roots()[0])
         with mock.patch.object(site, "getsitepackages", return_value=[above]):
             self._clear_root_caches()
-            stdlib = precompile_package._stdlib_roots()
-            install = precompile_package._install_roots()
-        norm, within = precompile_package._norm, precompile_package._within
+            stdlib = library_modules._stdlib_roots()
+            install = library_modules._install_roots()
+        norm, within = library_modules._norm, library_modules._within
         self.assertNotIn(norm(above), install)
         # Containment, not equality: no layout sysconfig and site can produce
         # puts an install root ON a stdlib root, so the stronger property holds
@@ -894,7 +895,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         eq = os.path.abspath(os.path.join(os.sep, "eqbuild", "lib", "python3.12"))
         paths = dict(sysconfig.get_paths())
         paths.update(stdlib=eq, platstdlib=eq, purelib=eq, platlib=eq)
-        norm, within = precompile_package._norm, precompile_package._within
+        norm, within = library_modules._norm, library_modules._within
         with (
             mock.patch.object(sysconfig, "get_paths", return_value=paths),
             mock.patch.object(os, "__file__", os.path.join(eq, "os.py")),
@@ -904,8 +905,8 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             mock.patch.object(site, "getusersitepackages", return_value=None),
         ):
             self._clear_root_caches()
-            stdlib = precompile_package._stdlib_roots()
-            install = precompile_package._install_roots()
+            stdlib = library_modules._stdlib_roots()
+            install = library_modules._install_roots()
         self.assertEqual(stdlib, (norm(eq),))
         self.assertEqual(install, (norm(eq),))
         self.assertTrue(within(norm(os.path.join(eq, "third_party.py")), install))
@@ -915,11 +916,11 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # both name the farm, whose subdirectories are real while every module
         # in them is a link into the store, so a root resolved as a directory
         # stays on the farm and matches no torch file a consumer resolves.
-        torch_roots, norm = precompile_package._torch_roots, precompile_package._norm
+        torch_roots, norm = library_modules._torch_roots, library_modules._norm
         with tempfile.TemporaryDirectory() as tmp:
             store = os.path.join(tmp, "store", "torch")
             farm = os.path.join(tmp, "farm", "torch")
-            for rel in (("_dynamo", "precompile_package.py"), ("nn", "functional.py")):
+            for rel in (("_dynamo", "_library_modules.py"), ("nn", "functional.py")):
                 os.makedirs(os.path.join(store, rel[0]), exist_ok=True)
                 os.makedirs(os.path.join(farm, rel[0]), exist_ok=True)
                 open(os.path.join(store, *rel), "w").close()
@@ -927,17 +928,17 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
                     os.symlink(os.path.join(store, *rel), os.path.join(farm, *rel))
                 except (OSError, NotImplementedError):
                     self.skipTest("symlinks unavailable")
-            own = os.path.join(farm, "_dynamo", "precompile_package.py")
+            own = os.path.join(farm, "_dynamo", "_library_modules.py")
             stub = types.SimpleNamespace(__path__=[farm])
             with (
-                mock.patch.object(precompile_package, "__file__", own),
+                mock.patch.object(library_modules, "__file__", own),
                 mock.patch.dict(sys.modules, {"torch": stub}),
             ):
                 self._clear_root_caches()
                 roots = torch_roots()
             self.assertEqual(roots, tuple(sorted((norm(farm), norm(store)))))
             functional = norm(os.path.join(farm, "nn", "functional.py"))
-            self.assertTrue(precompile_package._within(functional, roots))
+            self.assertTrue(library_modules._within(functional, roots))
 
     def test_torch_roots_drop_a_link_that_flattens_this_files_depth(self):
         # The resolved spelling is two levels up from where this file resolves,
@@ -946,15 +947,15 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # grandparent, which holds unrelated code, a torch root and waive every
         # dropped guard over that code; the spelling is skipped instead, so the
         # patched file lies under no torch root and its guards are kept.
-        torch_roots, norm = precompile_package._torch_roots, precompile_package._norm
+        torch_roots, norm = library_modules._torch_roots, library_modules._norm
         with tempfile.TemporaryDirectory() as tmp:
             base = os.path.join(tmp, "exp")
             farm = os.path.join(base, "site-packages", "torch")
             for sub in ((farm, "_dynamo"), (base, "patchdir"), (base, "my_project")):
                 os.makedirs(os.path.join(*sub))
-            target = os.path.join(base, "patchdir", "precompile_package.py")
+            target = os.path.join(base, "patchdir", "_library_modules.py")
             open(target, "w").close()
-            own = os.path.join(farm, "_dynamo", "precompile_package.py")
+            own = os.path.join(farm, "_dynamo", "_library_modules.py")
             try:
                 os.symlink(target, own)
             except (OSError, NotImplementedError):
@@ -963,14 +964,14 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             open(mymod, "w").close()
             stub = types.SimpleNamespace(__path__=[farm])
             with (
-                mock.patch.object(precompile_package, "__file__", own),
+                mock.patch.object(library_modules, "__file__", own),
                 mock.patch.dict(sys.modules, {"torch": stub}),
             ):
                 self._clear_root_caches()
                 roots = torch_roots()
             self.assertEqual(roots, (norm(farm),))
-            self.assertFalse(precompile_package._within(norm(mymod), roots))
-            self.assertFalse(precompile_package._within(norm(own), roots))
+            self.assertFalse(library_modules._within(norm(mymod), roots))
+            self.assertFalse(library_modules._within(norm(own), roots))
 
     def test_roots_drop_a_relative_interpreter_path(self):
         # A venv whose pyvenv.cfg home is relative, or a relative PYTHONHOME,
@@ -996,9 +997,9 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             mock.patch.object(site, "getusersitepackages", return_value=user_site),
         ):
             self._clear_root_caches()
-            stdlib = precompile_package._stdlib_roots()
-            install = precompile_package._install_roots()
-        norm = precompile_package._norm
+            stdlib = library_modules._stdlib_roots()
+            install = library_modules._install_roots()
+        norm = library_modules._norm
         self.assertEqual(stdlib, (os.path.dirname(norm(os.__file__)),))
         self.assertEqual(install, ())
 
@@ -1013,8 +1014,8 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             mock.patch.object(site, "getusersitepackages", return_value=user_site),
         ):
             self._clear_root_caches()
-            install = precompile_package._install_roots()
-        norm = precompile_package._norm
+            install = library_modules._install_roots()
+        norm = library_modules._norm
         self.assertIn(norm(sysconfig.get_paths()["purelib"]), install)
         self.assertIn(norm(user_site), install)
 
@@ -1028,13 +1029,13 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             mock.patch.object(site, "getusersitepackages", return_value=None),
         ):
             self._clear_root_caches()
-            install = precompile_package._install_roots()
-        norm = precompile_package._norm
+            install = library_modules._install_roots()
+        norm = library_modules._norm
         self.assertIn(norm(extra), install)
         self.assertIn(norm(sysconfig.get_paths()["purelib"]), install)
 
     def test_torch_roots_trust_torch_path_only_when_this_file_is_in_it(self):
-        torch_roots, norm = precompile_package._torch_roots, precompile_package._norm
+        torch_roots, norm = library_modules._torch_roots, library_modules._norm
         own = norm(os.path.dirname(torch.__file__))
         # abspath: drive-qualified on Windows, where 3.13's isabs rejects \x
         bogus = os.path.abspath(os.path.join(os.sep, "elsewhere", "torch"))
@@ -1043,7 +1044,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # __path__ names and two levels up from where this file resolves. They
         # are one directory on a plain checkout and two in a per-file symlink
         # farm (a Buck link-tree), so the expectation carries both.
-        resolved = norm(precompile_package.__file__)
+        resolved = norm(library_modules.__file__)
         anchored = {own, os.path.dirname(os.path.dirname(resolved))}
         self._clear_root_caches()
         with mock.patch.dict(sys.modules, {"torch": stub}):
@@ -1060,13 +1061,13 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             stub.__path__ = None
             torch_roots.cache_clear()
             self.assertEqual(set(torch_roots()), anchored)
-        with mock.patch.object(precompile_package, "__file__", None):
+        with mock.patch.object(library_modules, "__file__", None):
             torch_roots.cache_clear()
             self.assertEqual(torch_roots(), ())  # frozen: no directory to anchor to
 
     def test_classify_file_places_a_path_by_the_roots_it_lies_under(self):
-        classify, norm = precompile_package._classify_file, precompile_package._norm
-        patch_module = functools.partial(mock.patch.object, precompile_package)
+        classify, norm = library_modules._classify_file, library_modules._norm
+        patch_module = functools.partial(mock.patch.object, library_modules)
         paths = sysconfig.get_paths()
         stdlib_root = paths["stdlib"]
         stdlib_graphlib = os.path.join(stdlib_root, "graphlib.py")
@@ -1088,8 +1089,8 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # judged already by the torch-arm row, so the cache is cleared first.
         platlib_torch = os.path.join(paths["platlib"], "torch")
         installed_torch = norm(os.path.join(platlib_torch, "__init__.py"))
-        install_roots = precompile_package._install_roots()
-        self.assertTrue(precompile_package._within(installed_torch, install_roots))
+        install_roots = library_modules._install_roots()
+        self.assertTrue(library_modules._within(installed_torch, install_roots))
         classify.cache_clear()
         with patch_module("_torch_roots", return_value=(norm(platlib_torch),)):
             self.assertIs(classify(installed_torch, False), True)
@@ -1195,13 +1196,13 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
                 self.assertIs(classify(unresolved, True), True)
 
     def test_located_reads_the_file_from_the_module_dict(self):
-        located, machinery = precompile_package._located, importlib.machinery
+        located, machinery = library_modules._located, importlib.machinery
         builtin, frozen = machinery.BuiltinImporter, machinery.FrozenImporter
         stdlib_root = sysconfig.get_paths()["stdlib"]
         installed = os.path.join(stdlib_root, "site-packages", "graphlib.py")
         self._clear_root_caches()
-        self.addCleanup(precompile_package._classify_file.cache_clear)
-        precompile_package._classify_file.cache_clear()
+        self.addCleanup(library_modules._classify_file.cache_clear)
+        library_modules._classify_file.cache_clear()
         graphlib = types.ModuleType("graphlib")
         graphlib.__file__ = installed
         self.assertIs(located(graphlib, "graphlib", True), False)
@@ -1294,7 +1295,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         frozen_zip.__loader__ = frozen
         with mock.patch.object(sys, "frozen", True, create=True):
             self.assertIs(located(frozen_zip, "zipimport", True), True)
-        precompile_package._classify_file.cache_clear()
+        library_modules._classify_file.cache_clear()
         # Built in or frozen, the table is keyed on the full dotted name, and
         # looked up under the caller's name, not the module's __name__ (the
         # sys.modules entry for os.path is posixpath).
@@ -1342,7 +1343,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         module = types.ModuleType(name)
         module.__dict__.update(attrs)
         if install_roots is None:
-            install_roots = precompile_package._install_roots()
+            install_roots = library_modules._install_roots()
         if shape == "relative_file":
             self.addCleanup(os.chdir, os.getcwd())
             os.chdir(_STDLIB_ROOT)
@@ -1350,27 +1351,27 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # row, so a verdict another test left for a row's file would be read back
         # under the wrong roots; the torch roots must be read off the real torch
         # before a row replaces sys.modules['torch'].
-        self.addCleanup(precompile_package._classify_file.cache_clear)
-        precompile_package._classify_file.cache_clear()
-        precompile_package._torch_roots()
+        self.addCleanup(library_modules._classify_file.cache_clear)
+        library_modules._classify_file.cache_clear()
+        library_modules._torch_roots()
         with (
             mock.patch.dict(sys.modules, {name: module}),
             mock.patch.object(
-                precompile_package, "_install_roots", return_value=install_roots
+                library_modules, "_install_roots", return_value=install_roots
             ),
         ):
-            self.assertFalse(precompile_package._is_library_module(name))
+            self.assertFalse(library_modules._is_library_module(name))
 
     @parametrize("name", _LIBRARY_NAMES)
     def test_library_module_keeps_the_waiver_for_the_real_library(self, name):
-        precompile_package._classify_file.cache_clear()
+        library_modules._classify_file.cache_clear()
         self.assertTrue(
-            precompile_package._is_library_module(name), f"{name} lost its waiver"
+            library_modules._is_library_module(name), f"{name} lost its waiver"
         )
 
     def test_library_module_needs_location_evidence_only_at_the_top(self):
-        is_library = precompile_package._is_library_module
-        self.addCleanup(precompile_package._classify_file.cache_clear)
+        is_library = library_modules._is_library_module
+        self.addCleanup(library_modules._classify_file.cache_clear)
         with mock.patch.dict(sys.modules):
             sys.modules.pop("graphlib", None)
             self.assertFalse(is_library("graphlib"))  # a stdlib name, not imported
@@ -1390,10 +1391,10 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         name, attrs, _ = _NOT_LIBRARY_MODULES["under_a_nested_install_root"]
         vendored = types.ModuleType(name)
         vendored.__dict__.update(attrs)
-        precompile_package._classify_file.cache_clear()
+        library_modules._classify_file.cache_clear()
         with (
             mock.patch.dict(sys.modules, {name: vendored}),
-            mock.patch.object(precompile_package, "_install_roots", return_value=()),
+            mock.patch.object(library_modules, "_install_roots", return_value=()),
         ):
             self.assertTrue(is_library(name))
         # On 3.11+ a frozen stdlib module also carries an absolute __file__, so
@@ -1408,7 +1409,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # A frozen torch leaves _torch_roots nothing to anchor to, and then a
         # torch name is waived on its name alone, imported or not: the one
         # waiver with no location evidence behind it, recorded here as chosen.
-        with mock.patch.object(precompile_package, "_torch_roots", return_value=()):
+        with mock.patch.object(library_modules, "_torch_roots", return_value=()):
             self.assertTrue(is_library("torch.never_imported"))
 
     def test_reads_a_builtin_keys_on_where_the_read_comes_from(self):
@@ -1543,7 +1544,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertEqual(alias, "__import_mypkg_dot_sub_dot_mod")
         with mock.patch.dict(sys.modules, {"mypkg.sub.mod": collided}):
             self.assertIs(alias_module(alias), collided)
-        owning_module = precompile_package._owning_module
+        owning_module = library_modules._owning_module
         self.assertEqual(owning_module(F), "torch.nn.functional")
         self.assertEqual(owning_module(F.gelu), "torch._C._nn")
         self.assertIsNone(owning_module(3))
