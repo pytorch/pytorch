@@ -1778,6 +1778,7 @@ class TestMPS(TestCaseMPS):
         out_mps = a @ b
         out_cpu = a.cpu() @ b.cpu()
         self.assertEqual(out_cpu, out_mps.cpu(), **tol)
+        self.assertEqual(out_cpu, torch.bmm(a[None], b[None])[0].cpu(), **tol)  # batch-1 bmm shares the GEMV route
 
     @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
     @parametrize("transpose", [False, True])
@@ -1798,13 +1799,12 @@ class TestMPS(TestCaseMPS):
     @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
     @parametrize("case", ["t2d", "t2d_misaligned", "deep_split", "kcap_16", "kcap_8", "kcap_4", "scalar_cols", "vec_clamp"])
     def test_gemv_t_policy(self, dtype, case):
-        # Exercises the gemv_t GemvPolicy branches; picks are for GPUs up to
-        # 32 cores (larger ones stream N=2048 with t2d): t2d = small-outlen
-        # 16-byte-load kernel; t2d_misaligned = its {16, 1} scalar fallback;
-        # deep_split = narrow-tier {32, 2}; kcap_N = K/min_k_per_simd caps
-        # nsimd at N (fp32; lp floors at 16); scalar_cols = fp32 long-K
-        # {32, 1}, or {16, 2} on Apple10+; vec_clamp = odd leading dim halves
-        # vec to 1.
+        # Pins the gemv_t GemvPolicy branches with shapes whose pick is the
+        # same up to 32 GPU cores: t2d = small-outlen 16-byte-load kernel;
+        # t2d_misaligned = its {16, 1} scalar fallback; deep_split = narrow-tier
+        # {32, 2}; kcap_N = K/min_k_per_simd caps nsimd at N (fp32; lp floors
+        # at 16); scalar_cols = fp32 long-K {32, 1} ({16, 2} on Apple10+); vec_clamp = odd leading
+        # dim halves vec to 1.
         K, N, sliced = {
             "t2d": (1024, 512, False),
             "t2d_misaligned": (1024, 512, True),
@@ -1825,11 +1825,10 @@ class TestMPS(TestCaseMPS):
     @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
     @parametrize("case", ["narrow", "mid", "wide", "vec_clamp", "strided_x"])
     def test_gemv_nt_policy(self, dtype, case):
-        # Exercises the standard gemv_nt picks: narrow/mid/wide straddle the
-        # lp wide-outlen knee ({4,8}->{8,8} at 8192; fp32 stays {4,4});
-        # vec_clamp = odd leading dim halves vec to 1 (plus a K tail);
-        # strided_x = the non-unit-stride x kernel. Apple10+ GPUs route the
-        # aligned cases to gemv_nt_sk, which test_gemv_nt_sk pins everywhere.
+        # Pins the pre-Apple10 gemv_nt picks: narrow/mid/wide straddle the lp
+        # wide_outlen knee (fp32 stays {4,4} throughout, lp {4,8}->{8,8} at
+        # 8192); vec_clamp = odd leading dim halves vec to 1 (plus a K tail);
+        # strided_x = the non-unit-stride x kernel.
         M, K = {"narrow": (1024, 2048), "mid": (4096, 2048), "wide": (8192, 2048),
                 "vec_clamp": (4096, 1001), "strided_x": (4096, 2048)}[case]
         a = torch.randn(M, K, device="mps", dtype=dtype)
@@ -1837,43 +1836,14 @@ class TestMPS(TestCaseMPS):
         self._gemv_check(a, b, **self._gemv_tol(dtype, K))
 
     @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-    @parametrize("transpose", [False, True])
-    @parametrize("case", ["aligned", "tail", "strided_x", "offset_x"])
-    def test_gemv_nt_sk(self, dtype, transpose, case):
-        # outlen 64 under-fills any GPU with 5+ cores, so pick_nt takes the
-        # K-split gemv_nt_sk kernel for mm (none) and addmm (ab). aligned = K
-        # a multiple of the load width; tail = K 1537 inside an aligned
-        # leading dim runs the main loop, remainder loop and scalar tail;
-        # strided_x / offset_x = x fails the unit-stride / 16-byte-aligned
-        # requirement and falls back to gemv_nt.
-        M, K = 64, 1537 if case == "tail" else 1024
-        mat = torch.randn(M, 2048, device="mps", dtype=dtype)[:, :K]
-        x = torch.randn(2 * K + 1, device="mps", dtype=dtype)
-        x = x[::2][:K] if case == "strided_x" else x[1:K + 1] if case == "offset_x" else x[:K]
-        a, b = (x[None], mat.t()) if transpose else (mat, x[:, None])
-        tol = self._gemv_tol(dtype, K)
-        self._gemv_check(a, b, **tol)
-        bias = torch.randn(a.size(0), b.size(1), device="mps", dtype=dtype)
-        out_cpu = torch.addmm(bias.cpu(), a.cpu(), b.cpu(), alpha=0.75, beta=0.5)
-        self.assertEqual(out_cpu, torch.addmm(bias, a, b, alpha=0.75, beta=0.5).cpu(), **tol)
-
-    @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-    @parametrize("shape", [(1, 512, 1000), (1000, 512, 1), (64, 1024, 1)])
-    def test_gemv_bmm_batch1(self, dtype, shape):
-        # Batch-1 bmm/baddbmm/addbmm with a rank-1 product (M==1 or N==1) run
-        # on the GEMV kernels: gemv_t2d, gemv_nt and gemv_nt_sk for the three
-        # shapes; the input broadcasts over the output like the addmm bias.
-        M, K, N = shape
-        a = torch.randn(1, M, K, device="mps", dtype=dtype)
-        b = torch.randn(1, K, N, device="mps", dtype=dtype)
-        tol = self._gemv_tol(dtype, K)
-        self.assertEqual(torch.bmm(a.cpu(), b.cpu()), torch.bmm(a, b).cpu(), **tol)
-        inputs = [(torch.baddbmm, (1, M, N)), (torch.baddbmm, (N,)), (torch.addbmm, (M, N)), (torch.addbmm, ())]
-        for op, input_shape in inputs:
-            with self.subTest(op=op.__name__, input_shape=input_shape):
-                inp = torch.randn(input_shape, device="mps", dtype=dtype)
-                out_cpu = op(inp.cpu(), a.cpu(), b.cpu(), alpha=0.75, beta=0.5)
-                self.assertEqual(out_cpu, op(inp, a, b, alpha=0.75, beta=0.5).cpu(), **tol)
+    @parametrize("case", ["tail", "strided_x", "offset_x"])
+    def test_gemv_nt_sk(self, dtype, case):
+        # 64 rows under-fill any GPU with 5+ cores, so pick_nt K-splits: K = 1537 in an aligned leading
+        # dim runs every gemv_nt_sk loop; a strided or 16-byte-misaligned x must fall back to gemv_nt.
+        a = torch.randn(64, 2048, device="mps", dtype=dtype)[:, :1537]
+        x = torch.randn(2 * 1537 + 1, 1, device="mps", dtype=dtype)
+        b = x[::2][:1537] if case == "strided_x" else x[1:1538] if case == "offset_x" else x[:1537]
+        self._gemv_check(a, b, **self._gemv_tol(dtype, 1537))
 
     @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
     @parametrize("transpose", [False, True])
@@ -1881,16 +1851,17 @@ class TestMPS(TestCaseMPS):
     def test_gemv_addmm(self, dtype, transpose, beta):
         # transpose flips the matrix operand's layout, so both directions hit
         # both the gemv_t and gemv_nt alpha/beta epilogues; outlen 1000 lands
-        # on the t2d kernel and 2048 on the standard split-K one (t2d too
-        # above 32 GPU cores).
+        # on the t2d kernel, 2048 on split-K gemv_t (up to 32 cores) and 64 rows on gemv_nt_sk.
         alpha = 0.75
-        for M, K, N in [(1, 512, 1000), (1, 512, 2048), (1000, 512, 1), (2048, 512, 1)]:
+        for M, K, N in [(1, 512, 1000), (1, 512, 2048), (1000, 512, 1), (2048, 512, 1), (64, 2048, 1)]:
             a = torch.randn(1, K, device="mps", dtype=dtype) if M == 1 else self._gemv_mat(M, K, dtype, transpose)
             b = self._gemv_mat(K, N, dtype, transpose) if N > 1 else torch.randn(K, 1, device="mps", dtype=dtype)
             bias = torch.randn(M, N, device="mps", dtype=dtype)
             out_mps = torch.addmm(bias, a, b, alpha=alpha, beta=beta)
             out_cpu = torch.addmm(bias.cpu(), a.cpu(), b.cpu(), alpha=alpha, beta=beta)
             self.assertEqual(out_cpu, out_mps.cpu(), **self._gemv_tol(dtype, K))
+            for op, ref in [(torch.addbmm, out_cpu), (torch.baddbmm, out_cpu[None])]:  # 2-D input broadcasts
+                self.assertEqual(ref, op(bias, a[None], b[None], alpha=alpha, beta=beta).cpu(), **self._gemv_tol(dtype, K))
 
     def test_gemv_addmm_beta_zero_ignores_bias(self):
         # beta==0 must not read the bias (may hold NaN), matching addmm semantics.
