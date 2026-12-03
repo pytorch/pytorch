@@ -27,7 +27,6 @@ from torch._higher_order_ops.map import _fake_map
 from torch._higher_order_ops.scan import _fake_scan, scan
 from torch._higher_order_ops.schema import HopSchemaGenerator
 from torch._higher_order_ops.switch import switch
-from torch._higher_order_ops.while_loop import while_loop
 from torch._subclasses.fake_tensor import maybe_get_fake_mode
 from torch._subclasses.functional_tensor import (
     CppFunctionalizeAPI,
@@ -8399,10 +8398,11 @@ try:
             if mode == "cond":
                 cond(pred, lambda: (torch.cuda.synchronize(), x.sin())[1], lambda: x.cos(), ())
             else:
-                while_loop(
+                torch.ops.higher_order.while_loop(
                     lambda i, v: i < 1,
                     lambda i, v: (i + 1, (torch.cuda.synchronize(), v.sin())[1]),
                     (i0, x),
+                    (),
                 )
     raise AssertionError("Expected AcceleratorError")
 except torch.AcceleratorError as e:
