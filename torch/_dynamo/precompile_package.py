@@ -83,8 +83,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-# Built once: config.patch() allocates a class and a ContextVar each time it is
-# called, and this runs on every frame Dynamo compiles for a package.
+# Built once, since this runs on every frame Dynamo compiles for a package.
 _ALLOW_EMPTY_GRAPHS = torch._dynamo.config._make_closure_patcher(
     allow_empty_graphs=True
 )
