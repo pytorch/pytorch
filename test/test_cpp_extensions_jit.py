@@ -1451,11 +1451,10 @@ class TestRocmDlinkArgs(common.TestCase):
         # The arch order goes into build.ninja (#207065).
         archs = ["gfx1201:xnack-", "gfx1036", "gfx1201"]
         props = [mock.Mock(gcnArchName=a) for a in archs]
-        get_props = props.__getitem__
         with (
             mock.patch.dict(os.environ, {"PYTORCH_ROCM_ARCH": ""}),
             mock.patch("torch.cuda.device_count", return_value=len(props)),
-            mock.patch("torch.cuda.get_device_properties", side_effect=get_props),
+            mock.patch("torch.cuda.get_device_properties", side_effect=props),
         ):
             flags = torch.utils.cpp_extension._get_rocm_arch_flags()
         self.assertEqual(
