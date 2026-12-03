@@ -1,5 +1,6 @@
 # Owner(s): ["module: dynamo"]
 import copy
+import math
 import operator
 import random
 import re
@@ -2443,6 +2444,543 @@ class AotAutogradFallbackTestsDevice(torch._inductor.test_case.TestCase):
             torch._inductor.test_case.TestCase.setUpClass.__func__
         )
     )
+
+    def _check_saved_input_view(self, fn, x, weight, *, dynamic=False, compiled=None):
+        ref_x = x.detach().clone().double()
+        ref_weight = weight.detach().clone().double().requires_grad_()
+        expected = fn(ref_x, ref_weight)
+        expected_grad = torch.autograd.grad(expected.sum(), ref_weight)[0]
+        weight.requires_grad_(True)
+        if compiled is None:
+            compiled = torch.compile(
+                fn, backend="inductor", fullgraph=True, dynamic=dynamic
+            )
+        actual = compiled(x, weight)
+        self.assertEqual(actual, expected)
+        self.assertEqual(torch.autograd.grad(actual.sum(), weight)[0], expected_grad)
+
+        actual = compiled(x, weight)
+        x.add_(1)
+        with self.assertRaisesRegex(RuntimeError, "modified by an inplace operation"):
+            actual.sum().backward()
+
+    def _aot_inductor(
+        self,
+        fn,
+        *,
+        fw_compiler=None,
+        partition_fn=None,
+        decompositions=None,
+        dynamic=False,
+    ):
+        from functorch.compile import aot_function
+        from torch._functorch.partitioners import min_cut_rematerialization_partition
+        from torch._inductor.compile_fx import compile_fx_inner
+        from torch._inductor.decomposition import select_decomp_table
+
+        return aot_function(
+            fn,
+            fw_compiler=fw_compiler or compile_fx_inner,
+            bw_compiler=compile_fx_inner,
+            partition_fn=partition_fn or min_cut_rematerialization_partition,
+            decompositions=select_decomp_table()
+            if decompositions is None
+            else decompositions,
+            dynamic=dynamic,
+        )
+
+    @parametrize(
+        "operation,dynamic",
+        [
+            ("mm", False),
+            ("mm", True),
+            ("bmm", False),
+            ("einsum", False),
+            ("linear", False),
+            ("matmul", False),
+            ("addmm", False),
+            ("select", False),
+            ("slice", False),
+            ("split", False),
+            ("composite", False),
+        ],
+    )
+    def test_saved_input_view_version(self, device, operation, dynamic):
+        functions = {
+            "mm": lambda x, w: x @ w,
+            "bmm": torch.bmm,
+            "einsum": lambda x, w: torch.einsum("ij,jk->ik", x, w),
+            "linear": torch.nn.functional.linear,
+            "matmul": torch.matmul,
+            "addmm": lambda x, w: torch.addmm(w.sum(0), x, w),
+            "select": lambda x, w: x[0] * w,
+            "slice": lambda x, w: x[2:4] * w,
+            "split": lambda x, w: torch.split(x, 2)[1] * w,
+            "composite": lambda x, w: (x @ w).softmax(-1) @ x.t()[:3].t(),
+        }
+        shapes = {
+            "mm": ((2, 3), (3, 3)),
+            "bmm": ((2, 2, 3), (2, 3, 3)),
+            "einsum": ((2, 3), (3, 3)),
+            "linear": ((2, 2, 3), (3, 3)),
+            "matmul": ((2, 2, 3), (3, 3)),
+            "addmm": ((2, 3), (3, 3)),
+            "select": ((2, 3), (3,)),
+            "slice": ((6, 3), (2, 3)),
+            "split": ((6, 3), (2, 3)),
+            "composite": ((3, 4), (4, 3)),
+        }
+        x_shape, w_shape = shapes[operation]
+        x = torch.arange(math.prod(x_shape), dtype=torch.float64, device=device)
+        weight = torch.arange(math.prod(w_shape), dtype=torch.float64, device=device)
+        self._check_saved_input_view(
+            functions[operation],
+            x.reshape(x_shape) / 7,
+            weight.reshape(w_shape) / 5,
+            dynamic=dynamic,
+        )
+
+    @parametrize("dynamic", [False, True])
+    @parametrize("output_order", ["hidden_base", "returned_base", "detached_first"])
+    @torch._functorch.config.patch(view_replay_for_aliased_outputs=True)
+    @torch._inductor.config.patch(layout_optimization=False, keep_output_stride=False)
+    def test_returned_detached_alias_version(self, device, dynamic, output_order):
+        def forward(conv, a, b, n):
+            base = torch.cat((a, b), 1)
+            result = conv(base)
+            y, r = base[:, :n], base[:, n:]
+            if output_order == "returned_base":
+                outputs = (result, base, y, r, y.detach())
+            elif output_order == "detached_first":
+                outputs = (result, y.detach(), r, y)
+            else:
+                outputs = (result, y, r, y.detach())
+            torch._dynamo.graph_break()
+            return outputs
+
+        torch.manual_seed(123)
+        conv = torch.nn.Conv2d(16, 16, 3, padding=1, device=device, dtype=torch.float64)
+        a = torch.randn(
+            2, 8, 7, 9, device=device, dtype=torch.float64, requires_grad=True
+        )
+        b = torch.randn_like(a, requires_grad=False)
+        ref_conv = copy.deepcopy(conv)
+        ref_a = a.detach().clone().requires_grad_()
+        expected = forward(ref_conv, ref_a, b, 8)
+        expected_grads = torch.autograd.grad(
+            expected[0].square().mean(), (ref_a, *ref_conv.parameters())
+        )
+        compiled = torch.compile(forward, backend="inductor", dynamic=dynamic)
+        actual = compiled(conv, a, b, 8)
+        self.assertEqual(actual, expected)
+        self.assertEqual(
+            torch.autograd.grad(actual[0].square().mean(), (a, *conv.parameters())),
+            expected_grads,
+        )
+
+        actual = compiled(conv, a, b, 8)
+        loss = actual[0].square().mean()
+        if output_order == "returned_base":
+            aliases = [actual[1], *actual[2:]]
+            detached = actual[4]
+        elif output_order == "detached_first":
+            aliases = [actual[3]._base, *actual[1:]]
+            detached = actual[1]
+        else:
+            aliases = [actual[1]._base, *actual[1:]]
+            detached = actual[3]
+        self.assertIsNotNone(aliases[0])
+        versions = [alias._version for alias in aliases]
+        with torch.no_grad():
+            detached.add_(2)
+        self.assertEqual(
+            [alias._version - version for alias, version in zip(aliases, versions)],
+            [1] * len(aliases),
+        )
+        with self.assertRaisesRegex(RuntimeError, "modified by an inplace operation"):
+            torch.autograd.grad(loss, (a, *conv.parameters()))
+
+    @parametrize("kind", ["input", "clone", "unsafe_view"])
+    def test_saved_input_view_version_controls(self, device, kind):
+        from functorch.compile import default_partition
+        from torch._inductor.decomposition import select_decomp_table
+
+        functions = {
+            "input": lambda x, w: x * w,
+            "clone": lambda x, w: x.clone().t() * w,
+            "unsafe_view": lambda x, w: torch.ops.aten._unsafe_view(x, (3, 2)) * w,
+        }
+        x = torch.arange(6, dtype=torch.float64, device=device).reshape(2, 3) / 7
+        weight_shape = (2, 3) if kind == "input" else (3, 2)
+        weight = torch.ones(
+            weight_shape, dtype=torch.float64, device=device, requires_grad=True
+        )
+        fn = functions[kind]
+        expected = fn(x, weight)
+        expected_grad = torch.autograd.grad(expected.sum(), weight)[0]
+        decompositions = select_decomp_table().copy()
+        decompositions.pop(torch.ops.aten._unsafe_view.default, None)
+        # Save the actual root; min-cut instead saves x and recomputes these ops.
+        compiled = self._aot_inductor(
+            fn, partition_fn=default_partition, decompositions=decompositions
+        )
+        actual = compiled(x, weight)
+        self.assertEqual(actual, expected)
+        self.assertEqual(torch.autograd.grad(actual.sum(), weight)[0], expected_grad)
+
+        actual = compiled(x, weight)
+        x.add_(1)
+        if kind == "input":
+            with self.assertRaisesRegex(
+                RuntimeError, "modified by an inplace operation"
+            ):
+                actual.sum().backward()
+        else:
+            actual.sum().backward()
+            self.assertEqual(
+                weight.grad, expected_grad if kind == "clone" else x.reshape(3, 2)
+            )
+
+    def test_saved_input_view_without_version_check(self, device):
+        class NoVersionCheck(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, weight):
+                ctx.x = x.t()
+                return x @ weight
+
+            @staticmethod
+            def backward(ctx, grad):
+                return None, ctx.x @ grad
+
+        x = torch.arange(6, dtype=torch.float64, device=device).reshape(2, 3) / 7
+        weight = torch.arange(9, dtype=torch.float64, device=device).reshape(3, 3) / 5
+        weight.requires_grad_(True)
+        compiled = torch.compile(
+            NoVersionCheck.apply, backend="inductor", fullgraph=True
+        )
+        actual = compiled(x, weight)
+        self.assertEqual(actual, x @ weight)
+        x.add_(1)
+        actual.sum().backward()
+        self.assertEqual(weight.grad, x.t() @ torch.ones_like(actual))
+
+    @torch._inductor.config.patch(cpp_wrapper=True)
+    def test_saved_input_view_cpp_wrapper(self, device):
+        x = torch.arange(6, dtype=torch.float64, device=device).reshape(2, 3) / 7
+        weight = torch.arange(9, dtype=torch.float64, device=device).reshape(3, 3) / 5
+        self._check_saved_input_view(torch.matmul, x, weight)
+
+    @parametrize("offset", [0, 1])
+    def test_saved_input_view_complex_offset(self, device, offset):
+        def fn(x, weight):
+            return torch.view_as_real(x).reshape(2, 6) @ weight
+
+        torch.manual_seed(23)
+        storage = torch.randn(6 + offset, dtype=torch.complex64, device=device)
+        x = storage[offset:].view(2, 3)
+        weight = torch.randn(6, 3, device=device, requires_grad=True)
+        ref_x = x.detach().cpu().to(torch.complex128)
+        ref_weight = weight.detach().cpu().double().requires_grad_()
+        expected = fn(ref_x, ref_weight)
+        expected_grad = torch.autograd.grad(expected.sum(), ref_weight)[0]
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+        actual = compiled(x, weight)
+        self.assertEqual(actual.cpu().double(), expected, atol=2e-6, rtol=1e-5)
+        actual_grad = torch.autograd.grad(actual.sum(), weight)[0]
+        self.assertEqual(
+            actual_grad.cpu().double(), expected_grad, atol=2e-6, rtol=1e-5
+        )
+
+        actual = compiled(x, weight)
+        x.add_(1)
+        with self.assertRaisesRegex(RuntimeError, "modified by an inplace operation"):
+            actual.sum().backward()
+
+    def test_detach_with_input_version_counter(self, device):
+        detach = torch._C._autograd._unsafe_detach_with_version_counter
+        backend = torch.arange(13, dtype=torch.float64, device=device)[1:]
+        backend = backend.reshape(3, 4).t().requires_grad_()
+        owner = torch.zeros(1, device=device)
+        owner.add_(1)
+        saved = detach(backend, owner)
+        self.assertNotEqual(saved._cdata, backend._cdata)
+        self.assertEqual(
+            saved.untyped_storage()._cdata, backend.untyped_storage()._cdata
+        )
+        self.assertEqual(saved, backend)
+        self.assertEqual(
+            (saved.dtype, saved.shape, saved.stride(), saved.storage_offset()),
+            (backend.dtype, backend.shape, backend.stride(), backend.storage_offset()),
+        )
+        self.assertFalse(saved.requires_grad)
+        self.assertFalse(saved._is_view())
+        self.assertTrue(backend.requires_grad)
+        self.assertTrue(backend._is_view())
+        self.assertEqual([owner._version, saved._version, backend._version], [1, 1, 0])
+        owner.add_(1)
+        self.assertEqual([owner._version, saved._version, backend._version], [2, 2, 0])
+        with torch.no_grad():
+            backend.add_(1)
+        self.assertEqual(saved, backend)
+        self.assertEqual([owner._version, saved._version, backend._version], [2, 2, 1])
+
+        with torch.inference_mode():
+            disabled_owner = torch.zeros(1, device=device)
+        with self.assertRaisesRegex(RuntimeError, "disabled version counter"):
+            detach(backend, disabled_owner)
+        self.assertEqual(backend._version, 1)
+
+    def test_saved_input_view_subclass_indices(self, device):
+        from torch.testing._internal.two_tensor import TwoTensor
+
+        dummy = TwoTensor(
+            torch.ones(2, 3, device=device),
+            TwoTensor(torch.ones(2, 3, device=device), torch.ones(2, 3, device=device)),
+        )
+        compiled = self._aot_inductor(lambda dummy, x, w: x @ w, dynamic=True)
+        x = torch.arange(6, dtype=torch.float64, device=device).reshape(2, 3) / 7
+        weight = torch.arange(9, dtype=torch.float64, device=device).reshape(3, 3) / 5
+        self._check_saved_input_view(
+            torch.matmul, x, weight, compiled=lambda x, w: compiled(dummy, x, w)
+        )
+
+    @parametrize("operation", ["mm", "mul"])
+    def test_saved_input_view_alignment_offset(self, device, operation):
+        from torch._inductor.compile_fx import compile_fx_inner
+        from torch._inductor.utils import align_inputs_from_check_idxs, ALIGNMENT
+        from torch.utils._ordered_set import OrderedSet
+
+        def fw_compiler(gm, inputs):
+            compiled = align_inputs_from_check_idxs(
+                compile_fx_inner(gm, inputs), [0], OrderedSet()
+            )
+            compiled._boxed_call = True
+            return compiled
+
+        # Keep the original nonzero offset, which the alignment clone removes.
+        backing = torch.arange(7, dtype=torch.float64, device=device) / 7
+        x = backing[1:].reshape(2, 3)
+        self.assertEqual(x.storage_offset(), 1)
+        self.assertNotEqual(x.data_ptr() % ALIGNMENT, 0)
+        weight_shape = (3, 3) if operation == "mm" else (2, 3)
+        weight = torch.arange(
+            math.prod(weight_shape), dtype=torch.float64, device=device
+        )
+        weight = weight.reshape(weight_shape) / 5
+        fn = torch.matmul if operation == "mm" else torch.mul
+        compiled = self._aot_inductor(fn, fw_compiler=fw_compiler)
+        self._check_saved_input_view(fn, x, weight, compiled=compiled)
+
+    @torch._inductor.config.patch(
+        layout_optimization=True, force_layout_optimization=True
+    )
+    @parametrize(
+        "kind,dynamic",
+        [
+            ("input", False),
+            ("data", False),
+            ("data_forward_use", False),
+            ("data_forward_use", True),
+            ("data_detach_prefix", False),
+        ],
+    )
+    def test_saved_input_view_layout(self, device, kind, dynamic):
+        def fn(x, weight):
+            if kind == "input":
+                value = x
+            elif kind == "data_detach_prefix":
+                value = x.detach().data
+            else:
+                value = x.data
+            out = torch.nn.functional.conv2d(value, weight, padding=1)
+            return (
+                out.sum() + x.sum()
+                if kind in ("data_forward_use", "data_detach_prefix")
+                else out
+            )
+
+        torch.manual_seed(0)
+        channels = 2 if kind in ("input", "data") else 16
+        compiled = torch.compile(
+            fn, backend="inductor", fullgraph=True, dynamic=dynamic
+        )
+        for batch in (2, 3) if dynamic else (2,):
+            x = torch.randn(batch, channels, 8, 8, device=device) / 7
+            x.requires_grad_(kind != "input")
+            weight = (
+                torch.randn(3, channels, 3, 3, device=device) / 5
+            ).requires_grad_()
+            ref_x = x.detach().cpu().double()
+            ref_weight = weight.detach().cpu().double().requires_grad_()
+            expected = fn(ref_x, ref_weight)
+            expected_grad = torch.autograd.grad(expected.sum(), ref_weight)[0]
+            actual = compiled(x, weight)
+            self.assertEqual(actual.cpu().double(), expected, atol=2e-6, rtol=1e-5)
+            saved = next(
+                tensor
+                for tensor in actual.grad_fn.saved_tensors
+                if tensor.shape == x.shape
+            )
+            self.assertNotEqual(saved.stride(), x.stride())
+            self.assertEqual(
+                saved.stride(), x.contiguous(memory_format=torch.channels_last).stride()
+            )
+            actual_grad = torch.autograd.grad(actual.sum(), weight)[0]
+            self.assertEqual(
+                actual_grad.cpu().double(), expected_grad, atol=2e-6, rtol=1e-5
+            )
+
+            actual = compiled(x, weight)
+            saved = next(
+                tensor
+                for tensor in actual.grad_fn.saved_tensors
+                if tensor.shape == x.shape
+            )
+            version = saved._version
+            with torch.no_grad():
+                x.add_(1)
+            if kind != "input":
+                self.assertEqual(saved._version, version)
+                actual.sum().backward()
+                # The layout copy retains the forward's data, as it did before this fix.
+                self.assertEqual(
+                    weight.grad.cpu().double(), expected_grad, atol=2e-6, rtol=1e-5
+                )
+            else:
+                with self.assertRaisesRegex(
+                    RuntimeError, "modified by an inplace operation"
+                ):
+                    actual.sum().backward()
+
+    @parametrize("kind", ["data", "detach", "mixed"])
+    def test_saved_input_view_data_counter(self, device, kind):
+        def fn(x, weight, checked_weight):
+            if kind == "data":
+                return (x.data @ weight).sum()
+            if kind == "detach":
+                return (x.detach() @ weight).sum()
+            return (x.data @ weight).sum(), (x.detach() @ checked_weight).sum()
+
+        x = torch.arange(16, dtype=torch.float64, device=device).reshape(4, 4) / 7
+        x.requires_grad_(True)
+        weight = torch.arange(16, dtype=torch.float64, device=device) / 5
+        weight = weight.reshape(4, 4).requires_grad_()
+        checked_weight = torch.ones_like(weight, requires_grad=True)
+        ref_x = x.detach().clone().cpu().double().requires_grad_()
+        ref_weight = weight.detach().clone().cpu().double().requires_grad_()
+        ref_checked = checked_weight.detach().clone().cpu().double().requires_grad_()
+        expected = fn(ref_x, ref_weight, ref_checked)
+        ref_loss = sum(expected) if kind == "mixed" else expected
+        weights = (weight, checked_weight) if kind == "mixed" else (weight,)
+        ref_weights = (ref_weight, ref_checked) if kind == "mixed" else (ref_weight,)
+        expected_grads = torch.autograd.grad(ref_loss, ref_weights)
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+        actual = compiled(x, weight, checked_weight)
+        self.assertEqual(pytree.tree_map(lambda t: t.cpu().double(), actual), expected)
+        loss = sum(actual) if kind == "mixed" else actual
+        grads = torch.autograd.grad(loss, weights)
+        self.assertEqual(tuple(grad.cpu().double() for grad in grads), expected_grads)
+
+        actual = compiled(x, weight, checked_weight)
+        loss = sum(actual) if kind == "mixed" else actual
+        saved = (actual[0] if kind == "mixed" else actual).grad_fn.saved_tensors
+        with torch.no_grad():
+            x.add_(2)
+        if kind == "data":
+            self.assertEqual([tensor._version for tensor in saved], [0])
+            grad = torch.autograd.grad(loss, weight)[0]
+            current_grad = x.detach().cpu().double().t() @ torch.ones(4, 4).double()
+            self.assertEqual(grad.cpu().double(), current_grad)
+        else:
+            if kind == "mixed":
+                self.assertIn(1, [tensor._version for tensor in saved])
+            with self.assertRaisesRegex(
+                RuntimeError, "modified by an inplace operation"
+            ):
+                torch.autograd.grad(loss, weights)
+
+    @unittest.skipIf(not torch.distributed.is_available(), "requires distributed")
+    @parametrize("kind", ["flat", "direct", "mixed", "nested"])
+    def test_saved_input_view_async_collective(self, device, kind):
+        from torch.distributed._functional_collectives import AsyncCollectiveTensor
+        from torch.testing._internal.two_tensor import TwoTensor
+
+        op = torch.mul if kind == "direct" else torch.matmul
+
+        def fn(a, weight, extra):
+            result = op(a, weight).sum()
+            return (result, extra + 1) if kind == "mixed" else result
+
+        x = torch.arange(16, dtype=torch.float64, device=device).reshape(4, 4) / 7
+        weight = torch.arange(16, dtype=torch.float64, device=device) / 5
+        weight = weight.reshape(4, 4).requires_grad_()
+        act = AsyncCollectiveTensor(x)
+        arg = TwoTensor(act, x.clone()) if kind == "nested" else act
+        extra = (
+            TwoTensor(torch.ones_like(x), torch.zeros_like(x))
+            if kind == "mixed"
+            else None
+        )
+        ref_x = x.detach().clone().cpu().double()
+        ref_weight = weight.detach().clone().cpu().double().requires_grad_()
+        expected = op(ref_x, ref_weight).sum()
+        expected_grad = torch.autograd.grad(expected, ref_weight)[0]
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+        output = compiled(arg, weight, extra)
+        actual = output[0] if kind == "mixed" else output
+        values = (actual.a, actual.b) if kind == "nested" else (actual,)
+        for value in values:
+            self.assertEqual(value.cpu().double(), expected)
+        if kind == "mixed":
+            self.assertEqual(output[1], extra + 1)
+        for saved in actual.grad_fn.saved_tensors:
+            self.assertNotIsInstance(saved, AsyncCollectiveTensor)
+        actual.backward()
+        grads = (weight.grad.a, weight.grad.b) if kind == "nested" else (weight.grad,)
+        for grad in grads:
+            self.assertEqual(grad.cpu().double(), expected_grad)
+        if kind == "nested":
+            return
+
+        weight.grad = None
+        output = compiled(arg, weight, extra)
+        actual = output[0] if kind == "mixed" else output
+        with torch.no_grad():
+            act.add_(1)
+        with self.assertRaisesRegex(RuntimeError, "modified by an inplace operation"):
+            actual.backward()
+
+        output = compiled(arg, weight, extra)
+        actual = output[0] if kind == "mixed" else output
+        with torch.no_grad():
+            act.trigger_wait().add_(1)
+        actual.backward()
+        ref_current = x.detach().clone().cpu().double()
+        ref_weight = weight.detach().clone().cpu().double().requires_grad_()
+        current_grad = torch.autograd.grad(
+            op(ref_current, ref_weight).sum(), ref_weight
+        )[0]
+        self.assertEqual(weight.grad.cpu().double(), current_grad)
+
+    @torch._functorch.config.patch(unlift_effect_tokens=False)
+    def test_saved_input_view_effect_token(self, device):
+        from torch._functorch._aot_autograd.descriptors import ForwardTokenAOTInput
+        from torch._inductor.compile_fx import compile_fx_inner
+
+        def fn(x, weight):
+            torch.ops.aten._print("saved input view")
+            return x @ weight
+
+        def fw_compiler(gm, inputs):
+            placeholders = gm.graph.find_nodes(op="placeholder")
+            self.assertIsInstance(placeholders[0].meta["desc"], ForwardTokenAOTInput)
+            self.assertEqual(len(placeholders), 3)
+            return compile_fx_inner(gm, inputs)
+
+        x = torch.arange(6, dtype=torch.float64, device=device).reshape(2, 3) / 7
+        weight = torch.arange(9, dtype=torch.float64, device=device).reshape(3, 3) / 5
+        compiled = self._aot_inductor(fn, fw_compiler=fw_compiler)
+        self._check_saved_input_view(fn, x, weight, compiled=compiled)
 
     @onlyAccelerator
     @patch.object(torch._dynamo.config, "capture_scalar_outputs", True)

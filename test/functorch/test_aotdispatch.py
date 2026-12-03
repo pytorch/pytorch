@@ -5813,22 +5813,19 @@ class TestAOTAutogradDevice(_TestAOTAutogradBase):
 
         f_compiled = aot_function(f, nop)
 
-        def run_once(check_saved_view):
+        def run_once(check_saved_tensor):
             base = torch.randn(1024, 1024, device=device, requires_grad=True)
             non_leaf_base = base * 2
             input_view = non_leaf_base[:512]
             input_view_ref = weakref.ref(input_view)
             non_leaf_base_ref = weakref.ref(non_leaf_base)
-            saved_view_refs = []
-            saved_base_refs = []
+            saved_tensor_refs = []
 
             def pack_hook(t):
-                if t._is_view():
-                    saved_view_refs.append(weakref.ref(t))
-                    saved_base_refs.append(weakref.ref(t._base))
+                saved_tensor_refs.append(weakref.ref(t))
                 return t
 
-            if check_saved_view:
+            if check_saved_tensor:
                 with torch.autograd.graph.saved_tensors_hooks(pack_hook, lambda t: t):
                     out = f_compiled(input_view)
             else:
@@ -5841,11 +5838,10 @@ class TestAOTAutogradDevice(_TestAOTAutogradBase):
                 base,
                 input_view_ref,
                 non_leaf_base_ref,
-                saved_view_refs,
-                saved_base_refs,
+                saved_tensor_refs,
             )
 
-        warmup = run_once(check_saved_view=False)
+        warmup = run_once(check_saved_tensor=False)
         del warmup
         gc.collect()
         torch.accelerator.synchronize()
@@ -5858,26 +5854,32 @@ class TestAOTAutogradDevice(_TestAOTAutogradBase):
             base,
             input_view_ref,
             non_leaf_base_ref,
-            saved_view_refs,
-            saved_base_refs,
-        ) = run_once(check_saved_view=True)
+            saved_tensor_refs,
+        ) = run_once(check_saved_tensor=True)
         out_ref = weakref.ref(out)
         self.assertGreater(torch.accelerator.memory_allocated(), mem_before)
 
-        self.assertEqual(len(saved_view_refs), 1)
-        saved_view = saved_view_refs[0]()
-        saved_base = saved_base_refs[0]()
-        self.assertIs(saved_view, input_view)
-        self.assertIs(saved_base, non_leaf_base)
-        self.assertIsNot(saved_base, out)
-        self.assertIsNot(saved_base.grad_fn, out.grad_fn)
+        self.assertEqual(len(saved_tensor_refs), 1)
+        saved_tensor = saved_tensor_refs[0]()
+        self.assertIsNotNone(saved_tensor)
+        self.assertIsNot(saved_tensor, input_view)
+        self.assertFalse(saved_tensor.requires_grad)
+        self.assertFalse(saved_tensor._is_view())
+        self.assertIsNone(saved_tensor._base)
+        self.assertIsNone(saved_tensor.grad_fn)
+        self.assertEqual(saved_tensor, input_view)
+        self.assertEqual(saved_tensor.stride(), input_view.stride())
+        self.assertEqual(saved_tensor.storage_offset(), input_view.storage_offset())
+        self.assertEqual(
+            saved_tensor.untyped_storage().data_ptr(),
+            input_view.untyped_storage().data_ptr(),
+        )
 
-        saved_view = saved_base = None
+        saved_tensor = None
         del input_view, non_leaf_base, base
         gc.collect()
         self.assertIsNotNone(out_ref())
-        self.assertIsNotNone(input_view_ref())
-        self.assertIsNotNone(non_leaf_base_ref())
+        self.assertIsNotNone(saved_tensor_refs[0]())
 
         del out
         gc.collect()
@@ -5885,6 +5887,7 @@ class TestAOTAutogradDevice(_TestAOTAutogradBase):
         mem_after = torch.accelerator.memory_allocated()
         self.assertEqual(mem_after, mem_before)
         self.assertIsNone(out_ref())
+        self.assertIsNone(saved_tensor_refs[0]())
         self.assertIsNone(input_view_ref())
         self.assertIsNone(non_leaf_base_ref())
 

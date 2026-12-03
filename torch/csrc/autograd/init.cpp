@@ -419,7 +419,7 @@ PyObject* THPAutograd_initExtension(PyObject* _unused, PyObject* unused) {
       .def("save", &ProfilerResult::save)
       .def(
           "trace_activities",
-          [](py::object self) {
+          [](const py::object& self) {
             auto& r = self.cast<ProfilerResult&>();
             auto* activities = r.traceActivities();
             if (!activities) {
@@ -544,6 +544,21 @@ PyObject* THPAutograd_initExtension(PyObject* _unused, PyObject* unused) {
           vc.set_version(versions[i]);
         }
       });
+
+  m.def(
+      "_unsafe_detach_with_version_counter",
+      [](const at::Tensor& tensor, const at::Tensor& version_source) {
+        const auto version_counter =
+            torch::autograd::impl::version_counter(version_source);
+        TORCH_CHECK(
+            version_counter.enabled(),
+            "Cannot use a tensor with a disabled version counter as the version source");
+        auto detached = tensor.detach();
+        torch::autograd::impl::set_version_counter(detached, version_counter);
+        return detached;
+      },
+      py::arg("tensor"),
+      py::arg("version_source"));
 
   m.def("_enable_profiler_legacy", enableProfilerLegacy);
   py::class_<ProfilerDisableOptions>(m, "_ProfilerDisableOptions")
@@ -699,7 +714,7 @@ PyObject* THPAutograd_initExtension(PyObject* _unused, PyObject* unused) {
   py_context_manager<EnablePreDispatch>(_C_m, "_EnablePreDispatch");
   py_context_manager_DEPRECATED<DisableFuncTorch>(_C_m, "_DisableFuncTorch");
   py_context_manager<DisableAutocast>(_C_m, "_DisableAutocast");
-  py::class_<torch::autograd::SavedVariable>(std::move(m), "SavedTensor")
+  py::class_<torch::autograd::SavedVariable>(m, "SavedTensor")
       .def(py::init([]() -> torch::autograd::SavedVariable {
         TORCH_CHECK(
             false,
