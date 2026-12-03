@@ -43,12 +43,19 @@ from ..exc import (
     UnhandledDescriptorError,
     unimplemented,
 )
-from ..guards import GuardBuilder, install_guard
+from ..guards import (
+    GuardBuilder,
+    install_guard,
+    install_same_identity_guard,
+    is_fqn_resolvable_function,
+)
 from ..source import (
     AttrSource,
     DictGetItemSource,
     GetItemSource,
     is_constant_source,
+    is_from_closure_source,
+    is_from_flatten_script_object_source,
     is_from_skip_guard_source,
     Source,
     TypeDictSource,
@@ -58,6 +65,7 @@ from ..source import (
 from ..utils import (
     get_type_mro_no_user_code,
     has_custom_metaclass_accessor,
+    is_wrapper_or_member_descriptor,
     iter_mro_static_attrs,
     iter_mro_static_dicts,
     specialize_symnode,
@@ -80,29 +88,85 @@ if TYPE_CHECKING:
     from ..symbolic_convert import InstructionTranslatorBase
 
 
+def _is_already_identity_pinned(vt: VariableTracker, val: object) -> bool:
+    """True only when `VariableBuilder` already installed an object-identity guard (`is`) on `vt.source`."""
+    if vt.source is None or is_constant_source(vt.source):
+        return False
+    from .builtin import BuiltinVariable
+    from .misc import PythonModuleVariable, TypingVariable
+    from .torch import BaseTorchVariable, DispatchKeySetVariable
+    from .user_defined import UserDefinedClassVariable
+
+    if isinstance(vt, (BuiltinVariable, PythonModuleVariable, TypingVariable)):
+        return True
+    if type(vt) is UserDefinedClassVariable:
+        return not is_from_closure_source(vt.source)
+    if isinstance(vt, BaseTorchVariable) and not isinstance(vt, DispatchKeySetVariable):
+        return (
+            not inspect.isfunction(val)
+            and not is_wrapper_or_member_descriptor(val)
+            and not isinstance(val, torch._dynamo.compiled_autograd.Op)
+        )
+    if isinstance(vt, ConstantVariable):
+        return ConstantVariable.is_base_literal(val) and not (
+            type(val) in (float, complex) and val != val
+        )
+    return False
+
+
 def vt_identity_compare(
     left: VariableTracker,
     right: VariableTracker,
 ) -> "VariableTracker | None":
-    """Try to determine Python identity (left is right) at trace time.
+    """Try to determine Python identity (left is right) at trace time, installing
+    any required identity/aliasing guards when both sides have distinct sources.
 
     Returns ConstantVariable(True/False) if determinable, else None.
-    Mirrors the logic in BuiltinVariable's handle_is handler.
     """
     if left is right:
         return ConstantVariable.create(True)
 
-    left_val = left.get_real_python_backed_value()
-    right_val = right.get_real_python_backed_value()
+    from .functions import FunctoolsPartialVariable
+
+    def _identity_value(vt: VariableTracker) -> object:
+        if isinstance(vt, FunctoolsPartialVariable) and vt.original_partial is not None:
+            return vt.original_partial
+        return vt.get_real_python_backed_value()
+
+    left_val = _identity_value(left)
+    right_val = _identity_value(right)
     left_known = left_val is not NO_SUCH_SUBOBJ
     right_known = right_val is not NO_SUCH_SUBOBJ
 
     if left_known and right_known:
-        return (
-            ConstantVariable.create(True)
-            if left_val is right_val
-            else ConstantVariable.create(False)
-        )
+        if left_val is right_val:
+            from torch._guards import TracingContext
+
+            if (
+                left.source is not None
+                and right.source is not None
+                and left.source != right.source
+                and TracingContext.try_get() is not None
+                and not is_from_flatten_script_object_source(left.source)
+                and not is_from_flatten_script_object_source(right.source)
+                and not (
+                    _is_already_identity_pinned(left, left_val)
+                    and _is_already_identity_pinned(right, right_val)
+                )
+            ):
+                if (
+                    not is_constant_source(left.source)
+                    and not is_constant_source(right.source)
+                    and is_fqn_resolvable_function(left_val)
+                ):
+                    install_guard(
+                        left.source.make_guard(GuardBuilder.FUNCTION_MATCH),
+                        right.source.make_guard(GuardBuilder.FUNCTION_MATCH),
+                    )
+                else:
+                    install_same_identity_guard(left.source, right.source)
+            return ConstantVariable.create(True)
+        return ConstantVariable.create(False)
 
     # One side has a concrete backing object, the other doesn't — they can't
     # be the same object.
@@ -851,7 +915,10 @@ def pynumber_float(
     # Mirrors PyFloat_CheckExact fast path at the top of PyNumber_Float
     # (abstract.c:1641-1643).
     if obj.is_python_constant() and isinstance(obj.as_python_constant(), float):
-        return ConstantVariable.create(float(obj.as_python_constant()))
+        val = obj.as_python_constant()
+        if type(val) is float:
+            return ConstantVariable.create(val, source=obj.source)
+        return ConstantVariable.create(float(val))
 
     if obj.tp_as_number.nb_float is not None:
         res = obj.nb_float_impl(tx)

@@ -101,8 +101,9 @@ from torch._dynamo.source import (
     get_global_source_name,
     get_local_source_name,
     IndexedSource,
+    is_constant_source,
+    is_from_attr_proxy_source,
     is_from_flatten_script_object_source,
-    is_from_local_source,
     is_from_optimizer_source,
     is_from_skip_guard_source,
     is_from_unspecialized_builtin_nn_module_source,
@@ -159,6 +160,7 @@ from torch.utils.weak import TensorWeakRef
 
 from . import config, convert_frame, exc
 from .eval_frame import set_guard_error_hook
+from .exc import unimplemented
 from .source import (
     AttrProxySource,
     AttrSource,
@@ -7434,6 +7436,12 @@ def unique(seq: Sequence[T]) -> Generator[T, None, None]:
             seen.add(x)
 
 
+def is_fqn_resolvable_function(value: object) -> bool:
+    return isinstance(value, types.FunctionType) and FunctionPicklerBase._fqn_resolves(
+        value
+    )
+
+
 def make_dupe_guard(
     obj_source: Source, dupe_source: Source | None
 ) -> functools.partial[Any] | None:
@@ -7449,8 +7457,6 @@ def make_dupe_guard(
     # Note - we may not have a source, that is fine, it just means we had an object that is safe to have
     # leave unsourced - like a local list created and discharged entirely within a local scope.
     if dupe_source and dupe_source != obj_source:
-        ser_source_is_local = is_from_local_source(dupe_source)
-        source_is_local = is_from_local_source(obj_source)
         if is_from_flatten_script_object_source(
             dupe_source
         ) or is_from_flatten_script_object_source(obj_source):
@@ -7459,15 +7465,61 @@ def make_dupe_guard(
                 f" Please do a clone for corresponding input."
             )
 
-        # Note - both must be local, or global, or we will run afoul of a lack of merging in how we currently
-        # reconcile guards builder scopes in compile_check_fn. This technically means we miss a guard here,
-        # so maybe we should do this refactor before we land this...
-        # TODO(voz): Combine local and global guard builders.
-        if ser_source_is_local == source_is_local:
-            # Note - this is a little aggressive - these being duplicate input does not always matter.
-            # However, this should always be a sound guard to add here.
+        if not is_constant_source(obj_source) and not is_constant_source(dupe_source):
+            # GuardBuilder holds both L and G, and get_guard_manager_from_source
+            # handles both local and global sources.
             return functools.partial(GuardBuilder.DUPLICATE_INPUT, source_b=dupe_source)
     return None
+
+
+def install_same_identity_guard(
+    src_a: Source,
+    src_b: Source | None,
+    *,
+    skip_symnode: bool = False,
+) -> None:
+    """Install a `DUPLICATE_INPUT` guard (or `ID_MATCH` on the non-constant side
+    when one source is a `ConstantSource`, graph-breaking when `caching_precompile=True`
+    strips `ID_MATCH` guards) so `src_a` and `src_b` keep aliasing the same object."""
+    if src_b is None:
+        if is_from_attr_proxy_source(src_a) or isinstance(
+            src_a, MappingProxyMappingSource
+        ):
+            raise AssertionError("Tracked alias must have a source")
+        return
+    if src_a == src_b:
+        return
+    a_const = is_constant_source(src_a)
+    b_const = is_constant_source(src_b)
+    if a_const and b_const:
+        return
+    if a_const or b_const:
+        if skip_symnode:
+            return
+        if not config.caching_precompile:
+            # ConstantSource cannot participate in DUPLICATE_INPUT; pin the
+            # guardable side with ID_MATCH (which also triggers bypass_package
+            # in serialize_guards when non-portable).
+            src = src_b if a_const else src_a
+            try:
+                install_guard(src.make_guard(GuardBuilder.ID_MATCH))
+                return
+            except NotImplementedError:
+                pass
+        unimplemented(
+            gb_type="Unguardable identity alias with caching_precompile",
+            context=f"{src_a.name} -> {src_b.name}",
+            explanation=(
+                "Dynamo cannot guard an identity alias involving @assume_constant_result "
+                "when caching_precompile=True strips ID_MATCH guards."
+            ),
+            hints=[
+                "Disable torch._dynamo.config.caching_precompile or avoid aliasing inputs/globals with objects returned by @assume_constant_result."
+            ],
+        )
+    dup_guard = make_dupe_guard(src_a, src_b)
+    if dup_guard is not None:
+        install_guard(src_a.make_guard(dup_guard))
 
 
 def install_not_in_instance_dict_guard(source: Source, name: str) -> None:

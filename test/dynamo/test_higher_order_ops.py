@@ -1,4 +1,5 @@
 # Owner(s): ["module: dynamo"]
+import collections
 import enum
 import functools
 import pprint
@@ -142,6 +143,27 @@ def default_args_generator(seed_value):
             new_flat_arg.append(new_val)
         new_args = pytree.tree_unflatten(new_flat_arg, args_spec)
         yield new_args
+
+
+def _global_alias_fn_a(x):
+    return x + 1
+
+
+def _global_alias_fn_b(x):
+    return x + 2
+
+
+_global_alias_target = _global_alias_fn_a
+_global_alias_dict = {_global_alias_fn_a: 1}
+_global_const_list = [10, 20]
+
+
+class _GlobalFlagTag:
+    def __init__(self, flag: bool = True):
+        self.flag = flag
+
+
+_global_flag_tag = _GlobalFlagTag(True)
 
 
 class HigherOrderOpTests(torch._dynamo.test_case.TestCase):
@@ -7676,6 +7698,579 @@ class TestHigherOrderOpsOpInfo(torch._dynamo.test_case.TestCase):
 instantiate_device_type_tests(
     TestHigherOrderOpsOpInfo, globals(), only_for=("cuda", "xpu"), allow_xpu=True
 )
+
+
+class HigherOrderOpDeviceTests(torch._dynamo.test_case.TestCase):
+    @parametrize("hop", ("cond", "map"))
+    def test_hop_output_custom_pytree_flatten_fn_guard(self, device, hop):
+        state_cfg = {"both": True}
+
+        class Pair:
+            def __init__(self, a, b):
+                self.a = a
+                self.b = b
+
+        def flatten(p):
+            if state_cfg["both"]:
+                return [p.a, p.b], True
+            return [p.a], False
+
+        def unflatten(values, both):
+            return Pair(values[0], values[1] if both else None)
+
+        pytree.register_pytree_node(Pair, flatten, unflatten)
+        self.addCleanup(pytree._deregister_pytree_node, Pair)
+
+        if hop == "cond":
+            x = torch.randn(3, device=device)
+
+            def f(x):
+                return torch.cond(
+                    x.sum() > 0,
+                    lambda x: Pair(x.sin(), x.cos()),
+                    lambda x: Pair(x.cos(), x.sin()),
+                    (x,),
+                )
+        else:
+            x = torch.randn(2, 3, device=device)
+
+            def f(x):
+                return control_flow.map(lambda x: Pair(x.sin(), x.cos()), x)
+
+        torch._dynamo.reset()
+        cnt = CompileCounter()
+        opt_f = torch.compile(f, backend=cnt, fullgraph=True)
+        out = opt_f(x)
+        self.assertEqual(out.b, f(x).b)
+        state_cfg["both"] = False
+        out = opt_f(x)
+        self.assertIsNone(out.b)
+        self.assertEqual(out.a, f(x).a)
+        self.assertEqual(cnt.frame_count, 2)
+
+    @parametrize("flatten_kind", ("callable", "bound_method"))
+    def test_hop_output_custom_pytree_callable_flatten_fn(self, device, flatten_kind):
+        class FlattenCallable:
+            def __call__(self, p):
+                return [p.a, p.b], None
+
+        class FlattenMethod:
+            def flatten(self, p):
+                return [p.a, p.b], None
+
+        flatten = (
+            FlattenCallable() if flatten_kind == "callable" else FlattenMethod().flatten
+        )
+
+        class Pair:
+            def __init__(self, a, b):
+                self.a = a
+                self.b = b
+
+        pytree.register_pytree_node(
+            Pair, flatten, lambda values, _, cls=Pair: cls(*values)
+        )
+        self.addCleanup(pytree._deregister_pytree_node, Pair)
+
+        def f(x, cls=Pair):
+            return control_flow.map(lambda x: cls(x.sin(), x.cos()), x)
+
+        x = torch.randn(2, 3, device=device)
+        out = torch.compile(f, backend="eager", fullgraph=True)(x)
+        self.assertIsInstance(out, Pair)
+        self.assertEqual(out.a, x.sin())
+        self.assertEqual(out.b, x.cos())
+
+    def test_map_output_dict_tensor_and_object_keys(self, device):
+        tensor_key = torch.ones(1, device=device)
+        obj_key = Obj()
+
+        def f(x):
+            return control_flow.map(
+                lambda x: {tensor_key: x.sin(), obj_key: x.cos()}, x
+            )
+
+        x = torch.randn(2, 3, device=device)
+        out = torch.compile(f, backend="eager", fullgraph=True)(x)
+        self.assertEqual(list(out.keys()), [tensor_key, obj_key])
+        self.assertEqual(out[tensor_key], x.sin())
+        self.assertEqual(out[obj_key], x.cos())
+
+    @parametrize("hop", ("cond", "map"))
+    @parametrize("container", ("namedtuple", "defaultdict"))
+    def test_hop_output_namedtuple_and_defaultdict(self, device, hop, container):
+        Point = collections.namedtuple("Point", ["a", "b"])
+
+        def make_zero():
+            return 0
+
+        def make_point(x):
+            return Point(x.sin(), x.cos())
+
+        def make_defaultdict(x):
+            d = collections.defaultdict(make_zero)
+            d["a"] = x.sin()
+            return d
+
+        body = make_point if container == "namedtuple" else make_defaultdict
+        if hop == "cond":
+            x = torch.randn(3, device=device)
+
+            def f(x, body=body):
+                return torch.cond(x.sum() > 0, body, body, (x,))
+        else:
+            x = torch.randn(2, 3, device=device)
+
+            def f(x, body=body):
+                return control_flow.map(body, x)
+
+        out = torch.compile(f, backend="eager", fullgraph=True)(x)
+        self.assertEqual(type(out), type(body(x)))
+        if container == "defaultdict":
+            self.assertEqual(out["a"], x.sin())
+            self.assertIs(out.default_factory, make_zero)
+        else:
+            self.assertEqual(out.a, x.sin())
+
+    @parametrize(
+        "alias_kind",
+        (
+            "global",
+            "constant_source",
+            "map_constant_source_global_list",
+            "dict_key",
+            "map_realized_and_lazy_alias",
+            "map_flattener_nested_alias",
+            "sibling_hop_escaping_new_context",
+            "sibling_hop_escaping_new_list_context",
+            "partial_mutated_arg_constant",
+            "pinned_is_and_const_nan_dict",
+        ),
+    )
+    def test_cross_scope_and_constant_source_function_alias_guards(
+        self, device, alias_kind
+    ):
+        x = torch.ones(2, device=device)
+        if alias_kind == "global":
+            global _global_alias_target
+            _global_alias_target = _global_alias_fn_a
+
+            def restore_global():
+                global _global_alias_target
+                _global_alias_target = _global_alias_fn_a
+
+            self.addCleanup(restore_global)
+
+            def check_global_alias(t, fn):
+                return t + 1 if fn is _global_alias_target else t - 1
+
+            cnt = CompileCounter()
+            opt_global = torch.compile(check_global_alias, backend=cnt, fullgraph=True)
+            self.assertEqual(opt_global(x, _global_alias_fn_a), x + 1)
+            self.assertEqual(cnt.frame_count, 1)
+            _global_alias_target = _global_alias_fn_b
+            self.assertEqual(opt_global(x, _global_alias_fn_a), x - 1)
+            self.assertEqual(cnt.frame_count, 2)
+            self.assertEqual(opt_global(x, _global_alias_fn_b), x + 1)
+            self.assertEqual(cnt.frame_count, 3)
+        elif alias_kind == "constant_source":
+
+            @torch._dynamo.assume_constant_result
+            def pick_const_fn():
+                return _global_alias_fn_a
+
+            def check_const_alias(t, fn):
+                y = fn(t)
+                return pick_const_fn()(y)
+
+            cnt_const = CompileCounter()
+            opt_const = torch.compile(
+                check_const_alias, backend=cnt_const, fullgraph=True
+            )
+            self.assertEqual(opt_const(x, _global_alias_fn_a), x + 2)
+            self.assertEqual(opt_const(x, _global_alias_fn_a), x + 2)
+            self.assertEqual(cnt_const.frame_count, 1)
+            explained = torch._dynamo.explain(check_const_alias)(x, _global_alias_fn_a)
+            self.assertTrue(
+                any(
+                    g.name == "L['fn']" and g.create_fn_name() == "ID_MATCH"
+                    for g in explained.out_guards
+                )
+            )
+        elif alias_kind == "map_constant_source_global_list":
+            global _global_const_list
+            orig_list = _global_const_list
+
+            def restore_const_list():
+                global _global_const_list
+                _global_const_list = orig_list
+
+            self.addCleanup(restore_const_list)
+
+            @torch._dynamo.assume_constant_result
+            def get_const_list():
+                return orig_list
+
+            def check_map_const_list(xx):
+                out = control_flow.map(lambda row: row + len(get_const_list()), xx)
+                return out + len(_global_const_list)
+
+            xs = torch.ones(3, 2, device=device)
+            cnt_cl = CompileCounter()
+            opt_cl = torch.compile(check_map_const_list, backend=cnt_cl, fullgraph=True)
+            self.assertEqual(opt_cl(xs), xs + 4)
+            self.assertEqual(cnt_cl.frame_count, 1)
+            _global_const_list = [10, 20, 30]
+            self.assertEqual(opt_cl(xs), xs + 5)
+            self.assertEqual(cnt_cl.frame_count, 2)
+
+            _global_const_list = orig_list
+            from torch._dynamo.package import DynamoCache
+            from torch._dynamo.precompile_context import PrecompileContext
+
+            def _clear_precompile():
+                torch._dynamo.reset()
+                DynamoCache.clear()
+                PrecompileContext.clear()
+
+            _clear_precompile()
+            self.addCleanup(_clear_precompile)
+            with torch._dynamo.config.patch(caching_precompile=True):
+                with self.assertRaisesRegex(
+                    torch._dynamo.exc.Unsupported,
+                    "Unguardable identity alias with caching_precompile",
+                ):
+                    torch.compile(
+                        check_map_const_list, backend="eager", fullgraph=True
+                    )(xs)
+
+                mut_list = [1, 2]
+
+                @torch._dynamo.assume_constant_result
+                def get_mut_list():
+                    return mut_list
+
+                def check_alias_and_mutate(xx, lst):
+                    n0 = len(lst)
+                    c_lst = get_mut_list()
+                    same = lst is c_lst
+                    c_lst.append(99)
+                    return xx + n0 + len(lst) + (100 if same else 0)
+
+                opt_mut = torch.compile(check_alias_and_mutate, backend="eager")
+                self.assertEqual(opt_mut(xs, mut_list), xs + 2 + 3 + 100)
+                self.assertEqual(mut_list, [1, 2, 99])
+                other_list = [5]
+                self.assertEqual(opt_mut(xs, other_list), xs + 1 + 1)
+                self.assertEqual(mut_list, [1, 2, 99, 99])
+
+                shared_nan = float("nan")
+
+                @torch._dynamo.assume_constant_result
+                def get_shared_nan():
+                    return shared_nan
+
+                def check_nan_list_eq(xx, n):
+                    return xx + (10 if [n] == [get_shared_nan()] else 0)
+
+                with self.assertRaisesRegex(
+                    torch._dynamo.exc.Unsupported,
+                    "Unguardable identity alias with caching_precompile",
+                ):
+                    torch.compile(check_nan_list_eq, backend="eager", fullgraph=True)(
+                        xs, shared_nan
+                    )
+                opt_nan = torch.compile(check_nan_list_eq, backend="eager")
+                self.assertEqual(opt_nan(xs, shared_nan), xs + 10)
+                self.assertEqual(opt_nan(xs, float("nan")), xs)
+
+                shared_const_inner = [10, 20, 30]
+
+                @torch._dynamo.assume_constant_result
+                def get_const_box_a():
+                    return (shared_const_inner,)
+
+                @torch._dynamo.assume_constant_result
+                def get_const_box_b():
+                    return [shared_const_inner]
+
+                def check_two_constant_sources(xx):
+                    a_inner = get_const_box_a()[0]
+                    b_inner = get_const_box_b()[0]
+                    return (
+                        xx
+                        + len(a_inner)
+                        + len(b_inner)
+                        + (1 if a_inner is b_inner else 0)
+                    )
+
+                self.assertEqual(
+                    torch.compile(
+                        check_two_constant_sources, backend="eager", fullgraph=True
+                    )(xs),
+                    xs + 7,
+                )
+        elif alias_kind == "pinned_is_and_const_nan_dict":
+            lin = torch.nn.Linear(2, 2, device=device)
+
+            class _SubA(torch.Tensor):
+                pass
+
+            class _SubB(torch.Tensor):
+                pass
+
+            def check_pinned_is(xx, act, mod):
+                b1 = 1 if act is torch.nn.functional.gelu else 0
+                b2 = 2 if type(mod) is torch.nn.Linear else 0
+                return xx + b1 + b2
+
+            seen_guards: list[str] = []
+            cnt_p = CompileCounter()
+            opt_p = torch.compile(
+                check_pinned_is,
+                backend=cnt_p,
+                fullgraph=True,
+                options={
+                    "guard_filter_fn": lambda entries: [
+                        seen_guards.append(e.guard_type) or True for e in entries
+                    ]
+                },
+            )
+            self.assertEqual(opt_p(x, torch.nn.functional.gelu, lin), x + 3)
+            self.assertNotIn("DUPLICATE_INPUT", seen_guards)
+            self.assertEqual(opt_p(x, torch.nn.functional.relu, lin), x + 2)
+            self.assertEqual(cnt_p.frame_count, 2)
+
+            cnt_sub = CompileCounter()
+            opt_sub = torch.compile(
+                lambda t, cls: t + 1 if cls is _SubA else t - 1,
+                backend=cnt_sub,
+                fullgraph=True,
+            )
+            self.assertEqual(opt_sub(x, _SubA), x + 1)
+            self.assertEqual(opt_sub(x, _SubB), x - 1)
+            self.assertEqual(cnt_sub.frame_count, 2)
+
+            const_nan_d = {float("nan"): 7, (float("nan"),): 9}
+            nonlit = type("_KeyObj", (), {})()
+            const_mixed_d = {nonlit: 3, float("nan"): 5}
+
+            @torch._dynamo.assume_constant_result
+            def get_const_nan_d():
+                return const_nan_d
+
+            @torch._dynamo.assume_constant_result
+            def get_const_mixed_d():
+                return const_mixed_d
+
+            def read_const_nan_dicts(t):
+                d1 = get_const_nan_d()
+                d2 = get_const_mixed_d()
+                ks1 = list(d1.keys())
+                ks2 = list(d2.keys())
+                return t + d1[ks1[0]] + d1[ks1[1]] + d2[ks2[0]] + d2[ks2[1]]
+
+            self.assertEqual(
+                torch.compile(read_const_nan_dicts, backend="eager", fullgraph=True)(x),
+                x + 24,
+            )
+        elif alias_kind == "dict_key":
+
+            def check_dict_key_alias(t, fn):
+                k = next(iter(_global_alias_dict))
+                return k(t) if fn is k else fn(t)
+
+            cnt_dk = CompileCounter()
+            opt_dk = torch.compile(check_dict_key_alias, backend=cnt_dk, fullgraph=True)
+            self.assertEqual(opt_dk(x, _global_alias_fn_a), x + 1)
+            self.assertEqual(cnt_dk.frame_count, 1)
+            self.assertEqual(opt_dk(x, _global_alias_fn_b), x + 2)
+            self.assertEqual(cnt_dk.frame_count, 2)
+        elif alias_kind == "map_realized_and_lazy_alias":
+
+            class _MapTagged:
+                def __init__(self, value, tag):
+                    self.value = value
+                    self.tag = tag
+
+            pytree.register_pytree_node(
+                _MapTagged,
+                lambda s: ([s.value], s.tag),
+                lambda vals, tag: _MapTagged(vals[0], tag),
+            )
+            self.addCleanup(pytree._deregister_pytree_node, _MapTagged)
+
+            def check_map_lazy_alias(xx, tag_arg):
+                out = control_flow.map(
+                    lambda row: _MapTagged(
+                        row + (1.0 if _global_flag_tag.flag else 0.0),
+                        [tag_arg],
+                    ),
+                    xx,
+                )
+                return out.value + (10.0 if out.tag[0] is _global_flag_tag else -10.0)
+
+            xs = torch.ones(3, 2, device=device)
+            opt_map = torch.compile(
+                check_map_lazy_alias, backend="eager", fullgraph=True
+            )
+            self.assertEqual(opt_map(xs, _global_flag_tag), xs + 11.0)
+            self.assertEqual(opt_map(xs, _GlobalFlagTag(True)), xs - 9.0)
+        elif alias_kind == "map_flattener_nested_alias":
+
+            class _Holder:
+                def __init__(self, tag):
+                    self.tag = tag
+
+            class _MapHeldResult:
+                def __init__(self, value, holder):
+                    self.value = value
+                    self.holder = holder
+
+            pytree.register_pytree_node(
+                _MapHeldResult,
+                lambda s: ([s.value], s.holder.tag),
+                lambda vals, tag: _MapHeldResult(vals[0], _Holder(tag)),
+            )
+            self.addCleanup(pytree._deregister_pytree_node, _MapHeldResult)
+
+            def check_map_holder_alias(xx, holder_arg):
+                out = control_flow.map(
+                    lambda row: _MapHeldResult(
+                        row + (1.0 if _global_flag_tag.flag else 0.0),
+                        holder_arg,
+                    ),
+                    xx,
+                )
+                return out.value + (
+                    10.0 if out.holder.tag is _global_flag_tag else -10.0
+                )
+
+            xs = torch.ones(3, 2, device=device)
+            opt_held = torch.compile(
+                check_map_holder_alias, backend="eager", fullgraph=True
+            )
+            self.assertEqual(opt_held(xs, _Holder(_global_flag_tag)), xs + 11.0)
+            self.assertEqual(opt_held(xs, _Holder(_GlobalFlagTag(True))), xs - 9.0)
+        elif alias_kind in (
+            "sibling_hop_escaping_new_context",
+            "sibling_hop_escaping_new_list_context",
+        ):
+
+            class _EscTag:
+                def __init__(self, flag):
+                    self.flag = flag
+
+            class _EscBox:
+                def __init__(self, value, tag):
+                    self.value = value
+                    self.tag = tag
+                    self.cached = None
+
+            def _flatten_esc_box(b):
+                b.cached = b.value
+                return [b.cached], b.tag
+
+            pytree.register_pytree_node(
+                _EscBox,
+                _flatten_esc_box,
+                lambda vals, tag: _EscBox(vals[0], tag),
+            )
+            self.addCleanup(pytree._deregister_pytree_node, _EscBox)
+
+            xs = torch.ones(3, 2, device=device)
+            if alias_kind == "sibling_hop_escaping_new_context":
+                ok_out = torch.compile(
+                    lambda xx: control_flow.map(
+                        lambda row: _EscBox(row + 1.0, _EscTag(0)), xx
+                    ).value,
+                    backend="eager",
+                    fullgraph=True,
+                )(xs)
+                self.assertEqual(ok_out, xs + 1.0)
+
+                def bad_sibling_attr(xx):
+                    out1 = control_flow.map(
+                        lambda row: _EscBox(row + 1.0, _EscTag(0)), xx
+                    )
+                    tag = out1.tag
+
+                    def mutate_tag(row):
+                        tag.flag = 1
+                        return row + tag.flag
+
+                    out2 = control_flow.map(mutate_tag, xx)
+                    return out1.value + out2 + tag.flag
+
+                with self.assertRaisesRegex(
+                    torch._dynamo.exc.UncapturedHigherOrderOpError,
+                    "Unsafe side effect",
+                ):
+                    torch.compile(bad_sibling_attr, backend="eager", fullgraph=True)(xs)
+            else:
+
+                def bad_sibling_list(xx):
+                    out1 = control_flow.map(lambda row: _EscBox(row + 1.0, [0]), xx)
+                    tag = out1.tag
+
+                    def mutate_list(row):
+                        tag.append(1)
+                        return row + len(tag)
+
+                    out2 = control_flow.map(mutate_list, xx)
+                    return out1.value + out2 + len(tag)
+
+                with self.assertRaisesRegex(
+                    torch._dynamo.exc.UncapturedHigherOrderOpError,
+                    "Unsafe side effect",
+                ):
+                    torch.compile(bad_sibling_list, backend="eager", fullgraph=True)(xs)
+        else:
+
+            class _MetaTwoItems(type):
+                def __instancecheck__(cls, inst):
+                    return (
+                        isinstance(inst, functools.partial)
+                        and len(inst.args) == 1
+                        and len(inst.args[0]) == 2
+                    )
+
+            class _HasTwoItems(metaclass=_MetaTwoItems):
+                pass
+
+            @torch._dynamo.assume_constant_result
+            def eval_partial(fn):
+                return fn()
+
+            p_ref = functools.partial(sum, [1])
+
+            def check_partial_const(t, p_arg):
+                p_arg.args[0].append(2)
+                c = eval_partial(p_arg)
+                has_two = "[1, 2]" in repr(p_arg)
+                meta_two = isinstance(p_arg, _HasTwoItems)
+                same_id = p_arg is p_ref
+                p_arg.args[0].pop()
+                return (
+                    t
+                    + c
+                    + (10 if has_two else 0)
+                    + (100 if same_id else 0)
+                    + (1000 if meta_two else 0)
+                )
+
+            cnt_p = CompileCounter()
+            opt_p = torch.compile(check_partial_const, backend=cnt_p, fullgraph=True)
+            self.assertEqual(opt_p(x, p_ref), x + 1113)
+            self.assertEqual(p_ref.args[0], [1])
+            self.assertEqual(opt_p(x, p_ref), x + 1113)
+            self.assertEqual(cnt_p.frame_count, 1)
+            p_other = functools.partial(sum, [1])
+            self.assertEqual(opt_p(x, p_other), x + 1013)
+            self.assertEqual(p_other.args[0], [1])
+
+
+instantiate_device_type_tests(HigherOrderOpDeviceTests, globals(), allow_xpu=True)
 
 if __name__ == "__main__":
     from torch._dynamo.test_case import run_tests

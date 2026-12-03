@@ -124,7 +124,7 @@ from torch.utils.weak import TensorWeakRef
 from .. import config, graph_break_hints, mutation_guard, replay_record, trace_rules
 from ..device_interface import get_registered_device_interfaces
 from ..exc import InternalTorchDynamoError, raise_observed_exception, unimplemented
-from ..guards import GuardBuilder, install_guard, make_dupe_guard
+from ..guards import GuardBuilder, install_guard, install_same_identity_guard
 from ..pgo import (
     auto_dynamic,
     auto_unset,
@@ -148,7 +148,6 @@ from ..source import (
     GlobalSource,
     GradSource,
     is_constant_source,
-    is_from_attr_proxy_source,
     is_from_closure_source,
     is_from_global_source,
     is_from_nonlocal_source,
@@ -250,6 +249,7 @@ from .descriptors import (
     WrapperDescriptorVariable,
 )
 from .dicts import (
+    _contains_nan,
     ConstDictVariable,
     DictKeysVariable,
     MappingProxyVariable,
@@ -916,13 +916,29 @@ og_module_named_parameters_fn_ptr = torch.nn.Module.named_parameters
 
 
 def lookup_tracked_variable(
-    tx: "InstructionTranslatorBase", value: object
+    tx: "InstructionTranslatorBase",
+    value: object,
+    *,
+    exclude_source: Source | None = None,
 ) -> VariableTracker | None:
-    """The VT side effects already track for `value`, if any. Every build of
-    the same object must return it, or its pending mutations are missed."""
-    if tx is None or value not in tx.output.side_effects:
+    """Return the VT already tracked in `side_effects` for `value`, if any.
+
+    If `value` has an unrealized entry in `lazy_id_to_variable` with a source
+    distinct from `exclude_source`, pops and realizes it (which may install
+    guards and re-enter `VariableBuilder`) so both paths share one tracker.
+    """
+    if tx is None:
         return None
-    return tx.output.side_effects[value]
+    side_effects = tx.output.side_effects
+    if value in side_effects:
+        return side_effects[value]
+    lazy_entry = side_effects.lazy_id_to_variable.get(id(value))
+    if lazy_entry is not None:
+        _, lazy_vt = lazy_entry
+        if exclude_source is None or lazy_vt.source != exclude_source:
+            side_effects.lazy_id_to_variable.pop(id(value), None)
+            return lazy_vt.realize()
+    return None
 
 
 def _is_dim_dynamic_from_source_dynamism(
@@ -1247,35 +1263,16 @@ class VariableBuilder:
         self,
         value: object,
     ) -> VariableTracker | None:
-        result = lookup_tracked_variable(self.tx, value)
+        result = lookup_tracked_variable(self.tx, value, exclude_source=self.source)
         if result is None:
             return None
 
         if self.source != result.source:
-            dup_guard = make_dupe_guard(self.source, result.source)
-            if dup_guard is not None:
-                self.install_guards(dup_guard)
-            elif (
-                is_from_attr_proxy_source(self.source)
-                or isinstance(self.source, MappingProxyMappingSource)
-                or (
-                    result.source is not None
-                    and (
-                        is_from_attr_proxy_source(result.source)
-                        or isinstance(result.source, MappingProxyMappingSource)
-                    )
-                )
-            ):
-                if result.source is None:
-                    raise AssertionError("Tracked alias must have a source")
-                # make_dupe_guard cannot relate local and global sources. Reusing
-                # the tracker still requires both sources to resolve to the same
-                # object (a base module, or the mapping behind a mappingproxy), so
-                # pin each source to its compile-time object.
-                install_guard(
-                    self.source.make_guard(GuardBuilder.ID_MATCH),
-                    result.source.make_guard(GuardBuilder.ID_MATCH),
-                )
+            install_same_identity_guard(
+                self.source,
+                result.source,
+                skip_symnode=isinstance(result, SymNodeVariable),
+            )
 
         if (
             isinstance(value, torch.nn.Module)
@@ -1303,6 +1300,7 @@ class VariableBuilder:
             NumpyNdarrayVariable,
             CustomClassObjectVariable,
             UserFunctionVariable,
+            FunctoolsPartialVariable,
             SkipFunctionVariable,
             PolyfilledFunctionVariable,
         }
@@ -1574,13 +1572,18 @@ class VariableBuilder:
         elif istype(value, (dict, collections.defaultdict, collections.OrderedDict)):
             self.install_guards(GuardBuilder.TYPE_MATCH)
             snapshot, reordered = _dict_items_and_order(value, self.get_source())
-            all_const = all(ConstantVariable.is_literal(k) for _, k, _ in snapshot)
+            const_dict_src = is_constant_source(self.source)
+            all_const = all(
+                ConstantVariable.is_literal(k)
+                and (const_dict_src or not _contains_nan(k))
+                for _, k, _ in snapshot
+            )
 
             # For all_const, we don't have to guard on anything yet. We guard on
             # keys lazily by adding a dict_getitem entry for each accessed key.
             # For cases where we need to guard on all keys, we lazily put guards
             # during the dict call_method (check dicts.py)
-            if not all_const:
+            if not all_const and not const_dict_src:
                 # Guard on the key order
                 # This is not ideal, i.e., there is no need to guard on the key
                 # order. But we guard on the key order because of the complexity
@@ -1782,7 +1785,12 @@ class VariableBuilder:
             # Preserve cache_hash for SAC context_fn caching
             original_cache_hash = getattr(value, "cache_hash", None)
             return FunctoolsPartialVariable(
-                func_obj, args, keywords, original_cache_hash=original_cache_hash
+                func_obj,
+                args,
+                keywords,
+                original_cache_hash=original_cache_hash,
+                original_partial=value,
+                source=self.source,
             )
         elif is_typing(value):
             # typing.List, typing.Mapping, etc.

@@ -1727,6 +1727,16 @@
       ]
     }
   ],
+  "GB6231": [
+    {
+      "Gb_type": "Unguardable identity alias with caching_precompile",
+      "Context": "{src_a.name} -> {src_b.name}",
+      "Explanation": "Dynamo cannot guard an identity alias involving @assume_constant_result when caching_precompile=True strips ID_MATCH guards.",
+      "Hints": [
+        "Disable torch._dynamo.config.caching_precompile or avoid aliasing inputs/globals with objects returned by @assume_constant_result."
+      ]
+    }
+  ],
   "GB0098": [
     {
       "Gb_type": "Skip calling `torch.compiler.disable()`d function",
