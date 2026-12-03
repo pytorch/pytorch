@@ -1,10 +1,14 @@
 # mypy: allow-untyped-defs
+import logging
 from collections.abc import Generator
 from contextlib import contextmanager
 
 import torch
 import torch.utils._pytree as pytree
 from torch.utils._python_dispatch import TorchDispatchMode
+
+
+log = logging.getLogger(__name__)
 
 
 class CUDAGraphCaptureControlFlowOpDispatchMode(TorchDispatchMode):
@@ -140,13 +144,31 @@ def _is_boolean_scalar_cuda_tensor(pred: object) -> bool:
 
 
 @contextmanager
+def _end_conditional_capture_on_exit(
+    current_cuda_graph: torch.cuda.CUDAGraph,
+) -> Generator[torch.cuda.CUDAGraph, None, None]:
+    # Preserve an exception raised in the conditional body if ending capture
+    # fails on an already-invalidated CUDA graph capture.
+    try:
+        yield current_cuda_graph
+    except BaseException:
+        try:
+            current_cuda_graph.end_capture_to_conditional_node()
+        except BaseException:
+            log.warning(
+                "end_capture_to_conditional_node() failed while unwinding an earlier exception",
+                exc_info=True,
+            )
+        raise
+    current_cuda_graph.end_capture_to_conditional_node()
+
+
+@contextmanager
 def _if_body(pred: torch.Tensor) -> Generator[None, None, None]:
     current_cuda_graph = torch.cuda.CUDAGraph.get_currently_capturing_graph()
     current_cuda_graph.begin_capture_to_if_node(pred)
-    try:
+    with _end_conditional_capture_on_exit(current_cuda_graph):
         yield
-    finally:
-        current_cuda_graph.end_capture_to_conditional_node()
 
 
 def if_else_node(pred: torch.Tensor, true_fn, false_fn, operands):
@@ -182,10 +204,8 @@ def if_else_node(pred: torch.Tensor, true_fn, false_fn, operands):
 def _while_body(pred: torch.Tensor):
     current_cuda_graph = torch.cuda.CUDAGraph.get_currently_capturing_graph()
     current_cuda_graph.begin_capture_to_while_node(pred)
-    try:
+    with _end_conditional_capture_on_exit(current_cuda_graph):
         yield current_cuda_graph
-    finally:
-        current_cuda_graph.end_capture_to_conditional_node()
 
 
 def while_loop_node(

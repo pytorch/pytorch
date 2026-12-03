@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import logging
 import typing
 import warnings
 import weakref
@@ -14,6 +15,9 @@ from typing_extensions import ParamSpec, TypeVar
 import torch
 from torch import Tensor
 from torch.cuda._utils import _check_cuda_bindings
+
+
+log = logging.getLogger(__name__)
 
 
 try:
@@ -1552,7 +1556,15 @@ class graph:
                 # Discard the failed capture's annotations immediately.
                 if self._enable_annotations:
                     discard_capture_annotations(self.cuda_graph)
-                raise
+                # Preserve an exception raised inside the with-block rather than
+                # masking it with a secondary capture_end() failure.
+                if args and args[0] is not None:
+                    log.warning(
+                        "CUDA graph capture_end() failed while unwinding an earlier exception",
+                        exc_info=True,
+                    )
+                else:
+                    raise
         finally:
             # Unwind unconditionally. The stream context has to outlive capture_end, which
             # checks the current stream is still the one capture began on, but it must not

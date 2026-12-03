@@ -4368,6 +4368,23 @@ print(json.dumps({"result": result, "frees_during": during, "frees_after": frees
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
     )
+    def test_graph_capture_preserves_body_exception(self):
+        # An exception raised inside `with torch.cuda.graph(g):` that invalidates
+        # capture must propagate directly instead of being replaced by a secondary
+        # capture_end() failure, and the caller's stream must be restored.
+        caller_stream = torch.cuda.current_stream()
+        g = torch.cuda.CUDAGraph()
+        with self.assertRaisesRegex(
+            torch.AcceleratorError, "cudaErrorStreamCaptureUnsupported"
+        ) as cm:
+            with torch.cuda.graph(g):
+                torch.cuda.synchronize()
+        self.assertIsNone(cm.exception.__context__)
+        self.assertEqual(torch.cuda.current_stream(), caller_stream)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
     def test_graph_rng_concurrent_replay_on_different_streams(self):
         """Concurrent replay of two graphs sharing a generator on different streams.
 

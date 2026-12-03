@@ -1,6 +1,8 @@
 # Owner(s): ["module: functorch"]
 import contextlib
 import functools
+import subprocess
+import sys
 import unittest
 
 import torch
@@ -8363,6 +8365,42 @@ def forward(self, L_pred_ : torch.Tensor, L_x_ : torch.Tensor):
                 CUDAGraphCaptureControlFlowOpDispatchMode(),
             ):
                 torch.ops.higher_order.while_loop(cond_fn, body_fn, (iteration,), ())
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH_CONDITIONAL_NODES,
+        "CUDA 12.4 or greater is required for CUDA Graphs with conditional nodes",
+    )
+    def test_cond_cudagraph_capture_preserves_body_exception(self):
+        # Run in a subprocess so an invalidated conditional capture does not
+        # leave a private stream capturing in the parent test process.
+        script = """
+import torch
+from torch._higher_order_ops.cond import cond
+from torch._higher_order_ops.cudagraph_conditional_nodes import (
+    CUDAGraphCaptureControlFlowOpDispatchMode,
+)
+
+x = torch.randn(64, device="cuda:0")
+pred = torch.ones((), dtype=torch.bool, device="cuda:0")
+g = torch.cuda.CUDAGraph()
+try:
+    with torch.cuda.graph(g):
+        with CUDAGraphCaptureControlFlowOpDispatchMode():
+            cond(pred, lambda: (torch.cuda.synchronize(), x.sin())[1], lambda: x.cos(), ())
+    raise AssertionError("Expected AcceleratorError")
+except torch.AcceleratorError as e:
+    if "cudaErrorStreamCaptureUnsupported" not in str(e):
+        raise AssertionError(f"Unexpected error: {e}") from e
+    if e.__context__ is not None:
+        raise AssertionError(f"Unexpected __context__: {e.__context__!r}") from e
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
     @unittest.skipIf(
         not TEST_CUDA_GRAPH_CONDITIONAL_NODES,
