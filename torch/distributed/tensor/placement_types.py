@@ -1228,7 +1228,7 @@ class _StridedShard(torch._C._distributed.StridedShard):
             logical_dim_size,
             num_chunks,
             rank=0,
-            offset_mode=_StridedShardOffsetMode.ALL,
+            offset_mode=_StridedShardOffsetMode.NONE,
         )
         local_pad_size = max_chunk_size - local_tensor.size(self.dim)
         local_tensor_padded = pad_tensor(local_tensor, self.dim, local_pad_size)
