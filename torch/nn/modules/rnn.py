@@ -555,8 +555,8 @@ class RNN(RNNBase):
           the input sequence.  The input can also be a packed variable length sequence.
           See :func:`torch.nn.utils.rnn.pack_padded_sequence` or
           :func:`torch.nn.utils.rnn.pack_sequence` for details.
-        * **hx**: tensor of shape :math:`(D * \text{num\_layers}, H_{out})` for unbatched input or
-          :math:`(D * \text{num\_layers}, N, H_{out})` containing the initial hidden
+        * **hx**: tensor of shape :math:`(\text{num\_layers} * D, H_{out})` for unbatched input or
+          :math:`(\text{num\_layers} * D, N, H_{out})` containing the initial hidden
           state for the input sequence batch. Defaults to zeros if not provided.
 
         where:
@@ -577,8 +577,8 @@ class RNN(RNNBase):
           `(h_t)` from the last layer of the RNN, for each `t`. If a
           :class:`torch.nn.utils.rnn.PackedSequence` has been given as the input, the output
           will also be a packed sequence.
-        * **h_n**: tensor of shape :math:`(D * \text{num\_layers}, H_{out})` for unbatched input or
-          :math:`(D * \text{num\_layers}, N, H_{out})` containing the final hidden state
+        * **h_n**: tensor of shape :math:`(\text{num\_layers} * D, H_{out})` for unbatched input or
+          :math:`(\text{num\_layers} * D, N, H_{out})` containing the final hidden state
           for each element in the batch.
 
     Attributes:
@@ -600,6 +600,8 @@ class RNN(RNNBase):
         For bidirectional RNNs, forward and backward are directions 0 and 1 respectively.
         Example of splitting the output layers when ``batch_first=False``:
         ``output.view(seq_len, batch, num_directions, hidden_size)``.
+        For batched input, ``h_n.view(num_layers, num_directions, batch, hidden_size)[-1]``
+        gives the final layer's hidden state for each direction, regardless of ``batch_first``.
 
     .. note::
         ``batch_first`` argument is ignored for unbatched inputs.
@@ -891,12 +893,12 @@ class LSTM(RNNBase):
           the input sequence.  The input can also be a packed variable length sequence.
           See :func:`torch.nn.utils.rnn.pack_padded_sequence` or
           :func:`torch.nn.utils.rnn.pack_sequence` for details.
-        * **h_0**: tensor of shape :math:`(D * \text{num\_layers}, H_{out})` for unbatched input or
-          :math:`(D * \text{num\_layers}, N, H_{out})` containing the
+        * **h_0**: tensor of shape :math:`(\text{num\_layers} * D, H_{out})` for unbatched input or
+          :math:`(\text{num\_layers} * D, N, H_{out})` containing the
           initial hidden state for each element in the input sequence.
           Defaults to zeros if (h_0, c_0) is not provided.
-        * **c_0**: tensor of shape :math:`(D * \text{num\_layers}, H_{cell})` for unbatched input or
-          :math:`(D * \text{num\_layers}, N, H_{cell})` containing the
+        * **c_0**: tensor of shape :math:`(\text{num\_layers} * D, H_{cell})` for unbatched input or
+          :math:`(\text{num\_layers} * D, N, H_{cell})` containing the
           initial cell state for each element in the input sequence.
           Defaults to zeros if (h_0, c_0) is not provided.
 
@@ -920,12 +922,12 @@ class LSTM(RNNBase):
           :class:`torch.nn.utils.rnn.PackedSequence` has been given as the input, the output
           will also be a packed sequence. When ``bidirectional=True``, `output` will contain
           a concatenation of the forward and reverse hidden states at each time step in the sequence.
-        * **h_n**: tensor of shape :math:`(D * \text{num\_layers}, H_{out})` for unbatched input or
-          :math:`(D * \text{num\_layers}, N, H_{out})` containing the
+        * **h_n**: tensor of shape :math:`(\text{num\_layers} * D, H_{out})` for unbatched input or
+          :math:`(\text{num\_layers} * D, N, H_{out})` containing the
           final hidden state for each element in the sequence. When ``bidirectional=True``,
           `h_n` will contain a concatenation of the final forward and reverse hidden states, respectively.
-        * **c_n**: tensor of shape :math:`(D * \text{num\_layers}, H_{cell})` for unbatched input or
-          :math:`(D * \text{num\_layers}, N, H_{cell})` containing the
+        * **c_n**: tensor of shape :math:`(\text{num\_layers} * D, H_{cell})` for unbatched input or
+          :math:`(\text{num\_layers} * D, N, H_{cell})` containing the
           final cell state for each element in the sequence. When ``bidirectional=True``,
           `c_n` will contain a concatenation of the final forward and reverse cell states, respectively.
 
@@ -963,7 +965,11 @@ class LSTM(RNNBase):
     .. note::
         For bidirectional LSTMs, forward and backward are directions 0 and 1 respectively.
         Example of splitting the output layers when ``batch_first=False``:
-        ``output.view(seq_len, batch, num_directions, hidden_size)``.
+        ``output.view(seq_len, batch, num_directions, H_out)``.
+        For batched input, ``h_n.view(num_layers, num_directions, batch, H_out)[-1]``
+        gives the final layer's hidden state for each direction, regardless of ``batch_first``.
+        Use ``c_n.view(num_layers, num_directions, batch, hidden_size)[-1]`` for its cell state.
+        Here ``H_out`` is ``proj_size`` when projections are enabled and ``hidden_size`` otherwise.
 
     .. note::
         For bidirectional LSTMs, `h_n` is not equivalent to the last element of `output`; the
@@ -1255,8 +1261,8 @@ class GRU(RNNBase):
           the input sequence.  The input can also be a packed variable length sequence.
           See :func:`torch.nn.utils.rnn.pack_padded_sequence` or
           :func:`torch.nn.utils.rnn.pack_sequence` for details.
-        * **h_0**: tensor of shape :math:`(D * \text{num\_layers}, H_{out})` or
-          :math:`(D * \text{num\_layers}, N, H_{out})`
+        * **h_0**: tensor of shape :math:`(\text{num\_layers} * D, H_{out})` or
+          :math:`(\text{num\_layers} * D, N, H_{out})`
           containing the initial hidden state for the input sequence. Defaults to zeros if not provided.
 
         where:
@@ -1277,8 +1283,8 @@ class GRU(RNNBase):
           `(h_t)` from the last layer of the GRU, for each `t`. If a
           :class:`torch.nn.utils.rnn.PackedSequence` has been given as the input, the output
           will also be a packed sequence.
-        * **h_n**: tensor of shape :math:`(D * \text{num\_layers}, H_{out})` or
-          :math:`(D * \text{num\_layers}, N, H_{out})` containing the final hidden state
+        * **h_n**: tensor of shape :math:`(\text{num\_layers} * D, H_{out})` or
+          :math:`(\text{num\_layers} * D, N, H_{out})` containing the final hidden state
           for the input sequence.
 
     Attributes:
@@ -1300,6 +1306,8 @@ class GRU(RNNBase):
         For bidirectional GRUs, forward and backward are directions 0 and 1 respectively.
         Example of splitting the output layers when ``batch_first=False``:
         ``output.view(seq_len, batch, num_directions, hidden_size)``.
+        For batched input, ``h_n.view(num_layers, num_directions, batch, hidden_size)[-1]``
+        gives the final layer's hidden state for each direction, regardless of ``batch_first``.
 
     .. note::
         ``batch_first`` argument is ignored for unbatched inputs.
