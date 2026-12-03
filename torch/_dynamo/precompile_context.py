@@ -1,9 +1,13 @@
+"""
+Classes and implementations related to precompile
+"""
+
 import copy
 import json
 import logging
 from abc import abstractmethod
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
@@ -15,10 +19,6 @@ from torch._dynamo.package import (
     PrecompileCacheEntry,
 )
 
-
-"""
-Classes and implementations related to precompile
-"""
 
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
@@ -33,7 +33,7 @@ class BackendCacheArtifact(Generic[T]):
 
     Example implementation:
 
-    class MyPrecompileCacheArtifact(PrecompileCacheArtifact[MySerializableType]):
+    class MyPrecompileCacheArtifact(BackendCacheArtifact[MySerializableType]):
         my_field: int
 
         def after_deserialization(self) -> MySerializableType:
@@ -72,18 +72,12 @@ class BypassDynamoCacheEntry(Exception):
 
 class PrecompileContext:
     """
-    PrecompileContext is a special CacheArtifactManager for handling precompilation
-    It uses the same interface as CacheArtifactManager, but handles deserialization differently: instead
-    of placing each artifact into respective caches, it will stitch all the cache artifacts for a single key
-    together and place it into a global Precompile Cache.
-
-    PrecompileContext has two main portions: dynamo_cache_entries and backend_cache_artifacts.
-    When saving, PrecompileContext.serialize() will serialize all dynamo cache entries along with any PrecompileCacheArtifacts that
-    are needed to save those dynamo cache entries.
-
-    The following artifact types are supported by PrecompileContext:
-     - BundledAOTAutogradCacheArtifact
-
+    Process-global record of what precompile compiled: the dynamo cache entries,
+    keyed by their CompilePackage's source id, and the backend artifacts they
+    name (BundledAOTAutogradCacheArtifact, EagerCacheArtifact), keyed by backend
+    id. create_cache_entries() stitches each dynamo cache entry together with
+    its backend artifacts into a PrecompileCacheEntry, and save_to_dynamo_cache()
+    writes those to DynamoCache.
     """
 
     # Protected by the compile_lock
@@ -91,8 +85,6 @@ class PrecompileContext:
     # Each object here must be serializable
     _backend_artifacts_by_key: dict[_BackendId, BackendCacheArtifact[Any]] = {}
 
-    # On call to `serialize()`, all cache artifacts in _dynamo_cache_entries are converted
-    # into DynamoCacheArtifacts and added to _new_cache_artifacts for serialization
     _dynamo_cache_entries: dict[str, _DynamoCacheEntry] = {}
 
     @classmethod
@@ -119,6 +111,19 @@ class PrecompileContext:
             )
 
     @classmethod
+    def record_artifacts(cls, artifacts: Iterable[Any]) -> None:
+        """
+        Records each backend artifact of a loaded cache entry, in order, and
+        raises on the first one that is not a BackendCacheArtifact.
+        """
+        for artifact in artifacts:
+            if not isinstance(artifact, BackendCacheArtifact):
+                raise AssertionError(
+                    f"Expected BackendCacheArtifact, got {type(artifact)}"
+                )
+            cls.record_artifact(artifact)
+
+    @classmethod
     def record_dynamo_cache_entry(
         cls, cache_entry: _DynamoCacheEntry, key: str
     ) -> None:
@@ -142,6 +147,29 @@ class PrecompileContext:
         return cls._backend_artifacts_by_key.get(_BackendId(key))
 
     @classmethod
+    def backend_artifacts_for(
+        cls, cache_entry: _DynamoCacheEntry
+    ) -> dict[_BackendId, BackendCacheArtifact[Any]]:
+        """
+        Return the recorded artifact of every backend cache_entry names. Unlike
+        create_cache_entries, which bypasses an entry whose backend is missing,
+        this raises.
+        """
+        artifacts: dict[_BackendId, BackendCacheArtifact[Any]] = {}
+        for backend_id in cache_entry.backend_ids:
+            artifact = cls.serialize_artifact_by_key(backend_id)
+            if artifact is None:
+                raise RuntimeError(
+                    f"Backend {backend_id} is not found in the given backends"
+                )
+            if not isinstance(artifact, BackendCacheArtifact):
+                raise AssertionError(
+                    f"Expected BackendCacheArtifact, got {type(artifact)}"
+                )
+            artifacts[backend_id] = artifact
+        return artifacts
+
+    @classmethod
     def take_artifact(cls, key: str) -> BackendCacheArtifact[Any] | None:
         """
         Remove and return the backend cache artifact with the associated key, so
@@ -156,8 +184,8 @@ class PrecompileContext:
         backend_artifacts: dict[_BackendId, BackendCacheArtifact[Any]],
     ) -> dict[str, Any]:
         """
-        Return a JSON serializable debug dump of all entries in the precompile context
-        Called in serialize before serialization, and in populate_caches after deserialization
+        Return a JSON serializable debug dump of all entries in the precompile context.
+        create_cache_entries logs it as a structured trace artifact and returns it.
         """
         debug_info: defaultdict[str, list[Any]] = defaultdict(list)
         for key, cache_entry in dynamo_entries.items():
@@ -188,9 +216,7 @@ class PrecompileContext:
         dynamo_entries = cls._dynamo_cache_entries
         backend_artifacts = cls._backend_artifacts_by_key
 
-        debug_info = PrecompileContext.dump_debug_info(
-            dynamo_entries, backend_artifacts
-        )
+        debug_info = cls.dump_debug_info(dynamo_entries, backend_artifacts)
         debug_str = json.dumps(
             {"num_entries": len(dynamo_entries), "artifacts": debug_info}
         )
