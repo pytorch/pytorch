@@ -4,6 +4,7 @@ import os
 import shutil
 import sys
 import tempfile
+import unittest
 
 import torch
 import torch.distributed as dist
@@ -24,10 +25,8 @@ from torch.distributed.checkpoint import (
 from torch.distributed.checkpoint._extension import ZStandard
 from torch.distributed.checkpoint.default_planner import DefaultSavePlanner
 from torch.testing._internal.common_device_type import (
-    Capability,
     deviceCountAtLeast,
     instantiate_device_type_tests,
-    requires_capabilities,
 )
 from torch.testing._internal.common_distributed import (
     MultiProcContinuousTest,
@@ -174,13 +173,12 @@ class TestDistributedStateDictSaveLoad(TestCase):
 class _CheckpointContinuousTest(MultiProcContinuousTest):
     world_size = 2
 
-    @requires_capabilities(Capability.distributed.backend)
-    def setUp(self) -> None:
-        super().setUp()
-
     @classmethod
     def backend_str(cls, device) -> str:
-        return dist.get_default_backend_for_device(device)
+        try:
+            return dist.get_default_backend_for_device(device)
+        except ValueError as error:
+            raise unittest.SkipTest(str(error)) from error
 
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file):
@@ -195,9 +193,9 @@ class TestDistributedStateDictSaveLoadWithSharedTensor(_CheckpointContinuousTest
     hw_classification = HardwareClassification.ACCELERATOR
 
     @skip_if_lt_x_gpu(2)
-    @requires_capabilities(Capability.distributed.backend)
     @parametrize("extensions", [None, [Rot13Example()], [ZStandard()]])
     def test_read_write_shard_tensor(self, device, extensions) -> None:
+        device_type = torch.device(device).type
         paths = [tempfile.mkdtemp()]
         dist.broadcast_object_list(paths)
 
@@ -207,8 +205,8 @@ class TestDistributedStateDictSaveLoadWithSharedTensor(_CheckpointContinuousTest
         spec = ChunkShardingSpec(
             dim=0,
             placements=[
-                f"rank:0/{self.device_type}:0",
-                f"rank:1/{self.device_type}:1",
+                f"rank:0/{device_type}:0",
+                f"rank:1/{device_type}:1",
             ],
         )
 
@@ -253,9 +251,9 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
         dist.broadcast_object_list(paths)
         return paths[0]
 
-    def load_tensor(self, tensor: ShardedTensor) -> torch.Tensor:
+    def load_tensor(self, tensor: ShardedTensor, device_type: str) -> torch.Tensor:
         res = (
-            torch.zeros(tensor.shape, device=f"{self.device_type}:0")
+            torch.zeros(tensor.shape, device=f"{device_type}:0")
             if dist.get_rank() == 0
             else None
         )
@@ -263,8 +261,8 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
         return res
 
     @skip_if_lt_x_gpu(2)
-    @requires_capabilities(Capability.distributed.backend)
     def test_load_with_different_shard_plan(self, device) -> None:
+        device_type = torch.device(device).type
         path = self.get_file_path()
 
         # We hardcode the assumption of how many shards are around
@@ -275,18 +273,18 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
             ChunkShardingSpec(
                 dim=0,
                 placements=[
-                    f"rank:0/{self.device_type}:0",
-                    f"rank:1/{self.device_type}:1",
+                    f"rank:0/{device_type}:0",
+                    f"rank:1/{device_type}:1",
                 ],
             ),
             # pyre-fixme [28]: Unexpected keyword argument `dim` to call `dist._sharding_spec.api.ChunkShardingSpec.__init__`.
             ChunkShardingSpec(
                 dim=0,
                 placements=[
-                    f"rank:0/{self.device_type}:0",
-                    f"rank:1/{self.device_type}:1",
-                    f"rank:1/{self.device_type}:1",
-                    f"rank:0/{self.device_type}:0",
+                    f"rank:0/{device_type}:0",
+                    f"rank:1/{device_type}:1",
+                    f"rank:1/{device_type}:1",
+                    f"rank:0/{device_type}:0",
                 ],
             ),
             # This requires the tensors to be [10, 20]
@@ -295,27 +293,27 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
                     ShardMetadata(
                         shard_offsets=[0, 0],
                         shard_sizes=[2, 20],
-                        placement=f"rank:0/{self.device_type}:0",
+                        placement=f"rank:0/{device_type}:0",
                     ),
                     ShardMetadata(
                         shard_offsets=[2, 0],
                         shard_sizes=[1, 20],
-                        placement=f"rank:1/{self.device_type}:1",
+                        placement=f"rank:1/{device_type}:1",
                     ),
                     ShardMetadata(
                         shard_offsets=[3, 0],
                         shard_sizes=[3, 20],
-                        placement=f"rank:0/{self.device_type}:0",
+                        placement=f"rank:0/{device_type}:0",
                     ),
                     ShardMetadata(
                         shard_offsets=[6, 0],
                         shard_sizes=[3, 20],
-                        placement=f"rank:1/{self.device_type}:1",
+                        placement=f"rank:1/{device_type}:1",
                     ),
                     ShardMetadata(
                         shard_offsets=[9, 0],
                         shard_sizes=[1, 20],
-                        placement=f"rank:0/{self.device_type}:0",
+                        placement=f"rank:0/{device_type}:0",
                     ),
                 ]
             ),
@@ -325,12 +323,12 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
                     ShardMetadata(
                         shard_offsets=[0, 0],
                         shard_sizes=[8, 20],
-                        placement=f"rank:1/{self.device_type}:1",
+                        placement=f"rank:1/{device_type}:1",
                     ),
                     ShardMetadata(
                         shard_offsets=[8, 0],
                         shard_sizes=[2, 20],
-                        placement=f"rank:0/{self.device_type}:0",
+                        placement=f"rank:0/{device_type}:0",
                     ),
                 ]
             ),
@@ -366,9 +364,13 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
                 )
 
                 dist.barrier()
-                store_tensor = self.load_tensor(model_to_save.sharded_tensor)
+                store_tensor = self.load_tensor(
+                    model_to_save.sharded_tensor, device_type
+                )
                 dist.barrier()
-                load_tensor = self.load_tensor(model_to_load.sharded_tensor)
+                load_tensor = self.load_tensor(
+                    model_to_load.sharded_tensor, device_type
+                )
 
                 if dist.get_rank() == 0:
                     self.assertTrue(
@@ -377,8 +379,8 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
                     )
 
     @skip_if_lt_x_gpu(2)
-    @requires_capabilities(Capability.distributed.backend)
     def test_load_rowwise_to_colwise(self, device) -> None:
+        device_type = torch.device(device).type
         path = self.get_file_path()
         self.assertEqual(self.world_size, dist.get_world_size())
 
@@ -386,8 +388,8 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
         src_spec = ChunkShardingSpec(
             dim=0,
             placements=[
-                f"rank:0/{self.device_type}:0",
-                f"rank:1/{self.device_type}:1",
+                f"rank:0/{device_type}:0",
+                f"rank:1/{device_type}:1",
             ],
         )
 
@@ -395,8 +397,8 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
         dst_spec = ChunkShardingSpec(
             dim=1,
             placements=[
-                f"rank:0/{self.device_type}:0",
-                f"rank:1/{self.device_type}:1",
+                f"rank:0/{device_type}:0",
+                f"rank:1/{device_type}:1",
             ],
         )
 
@@ -406,7 +408,7 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
         dist.barrier()
 
         model_to_save = MyShardedModel3(src_spec).to(
-            torch.device(self.device_type, self.rank)
+            torch.device(device_type, self.rank)
         )
         model_to_save._register_state_dict_hook(state_dict_hook)
         state_dict_to_save = model_to_save.state_dict()
@@ -415,7 +417,7 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
         save_state_dict(state_dict=state_dict_to_save, storage_writer=fs_writer)
 
         model_to_load = MyShardedModel3(dst_spec).to(
-            torch.device(self.device_type, self.rank)
+            torch.device(device_type, self.rank)
         )
         model_to_load._register_state_dict_hook(state_dict_hook)
         state_dict_to_load_to = model_to_load.state_dict()
@@ -425,14 +427,13 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
         load_state_dict(state_dict=state_dict_to_load_to, storage_reader=fs_reader)
 
         # We can't use torch.allclose since each ST has a different sharding spec
-        store_tensor = self.load_tensor(model_to_save.sharded_tensor)
-        load_tensor = self.load_tensor(model_to_load.sharded_tensor)
+        store_tensor = self.load_tensor(model_to_save.sharded_tensor, device_type)
+        load_tensor = self.load_tensor(model_to_load.sharded_tensor, device_type)
 
         if dist.get_rank() == 0:
             self.assertTrue(torch.allclose(store_tensor, load_tensor))
 
     @skip_if_lt_x_gpu(2)
-    @requires_capabilities(Capability.distributed.backend)
     def test_save_load_bytes(self, device) -> None:
         path = self.get_file_path()
 
@@ -450,8 +451,8 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
         self.assertEqual("string", state_dict_to_load["bytes1"])
 
     @skip_if_lt_x_gpu(2)
-    @requires_capabilities(Capability.distributed.backend)
     def test_switch_between_sharded_tensor_to_tensor(self, device) -> None:
+        device_type = torch.device(device).type
         path = self.get_file_path()
         tensor_size = 32
 
@@ -459,17 +460,17 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
             ChunkShardingSpec(
                 dim=0,
                 placements=[
-                    f"rank:0/{self.device_type}:0",
-                    f"rank:1/{self.device_type}:1",
+                    f"rank:0/{device_type}:0",
+                    f"rank:1/{device_type}:1",
                 ],
             ),
             ChunkShardingSpec(
                 dim=0,
                 placements=[
-                    f"rank:0/{self.device_type}:0",
-                    f"rank:1/{self.device_type}:1",
-                    f"rank:1/{self.device_type}:1",
-                    f"rank:0/{self.device_type}:0",
+                    f"rank:0/{device_type}:0",
+                    f"rank:1/{device_type}:1",
+                    f"rank:1/{device_type}:1",
+                    f"rank:0/{device_type}:0",
                 ],
             ),
             EnumerableShardingSpec(
@@ -477,12 +478,12 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
                     ShardMetadata(
                         shard_offsets=[0],
                         shard_sizes=[8],
-                        placement=f"rank:1/{self.device_type}:1",
+                        placement=f"rank:1/{device_type}:1",
                     ),
                     ShardMetadata(
                         shard_offsets=[8],
                         shard_sizes=[tensor_size - 8],
-                        placement=f"rank:0/{self.device_type}:0",
+                        placement=f"rank:0/{device_type}:0",
                     ),
                 ]
             ),
@@ -491,12 +492,12 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
                     ShardMetadata(
                         shard_offsets=[0],
                         shard_sizes=[10],
-                        placement=f"rank:0/{self.device_type}:0",
+                        placement=f"rank:0/{device_type}:0",
                     ),
                     ShardMetadata(
                         shard_offsets=[10],
                         shard_sizes=[tensor_size - 10],
-                        placement=f"rank:1/{self.device_type}:1",
+                        placement=f"rank:1/{device_type}:1",
                     ),
                 ]
             ),
@@ -507,7 +508,7 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
                 save_dict = {
                     "sharded": sharded_tensor.rand(save_spec, tensor_size),
                     "replicated": torch.rand(
-                        tensor_size, device=torch.device(self.device_type, self.rank)
+                        tensor_size, device=torch.device(device_type, self.rank)
                     ),
                 }
 
@@ -517,7 +518,7 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
                 # Freaky Friday the tensors
                 load_dict = {
                     "sharded": torch.zeros(
-                        tensor_size, device=torch.device(self.device_type, self.rank)
+                        tensor_size, device=torch.device(device_type, self.rank)
                     ),
                     "replicated": sharded_tensor.zeros(load_spec, tensor_size),
                 }
@@ -525,8 +526,10 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
                 fs_reader = FileSystemReader(path=path)
                 load_state_dict(state_dict=load_dict, storage_reader=fs_reader)
 
-                save_dict_sharded = self.load_tensor(save_dict["sharded"])
-                load_dict_replicated = self.load_tensor(load_dict["replicated"])
+                save_dict_sharded = self.load_tensor(save_dict["sharded"], device_type)
+                load_dict_replicated = self.load_tensor(
+                    load_dict["replicated"], device_type
+                )
 
                 if dist.get_rank() == 0:
                     self.assertTrue(
@@ -542,21 +545,27 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
 class TestDistributedStateDictSaveLoadWithCaching(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    def setUp(self) -> None:
+        backend = dist.Backend.default_device_backend_map.get(self.device_type)
+        if backend is None or not dist.is_backend_available(backend):
+            self.skipTest(f"No distributed backend available for {self.device_type}")
+        super().setUp()
+
     @property
     def world_size(self) -> int:
         return 2
 
-    @requires_capabilities(Capability.distributed.backend)
     @deviceCountAtLeast(2)
     @with_comms(init_rpc=False)
     @with_temp_dir
     def test_read_write_shard_tensor(self, devices) -> None:
+        device_type = torch.device(devices[0]).type
         # pyre-fixme [28]: Unexpected keyword argument `dim` to call `dist._sharding_spec.api.ChunkShardingSpec.__init__`.
         spec = ChunkShardingSpec(
             dim=0,
             placements=[
-                f"rank:0/{self.device_type}:0",
-                f"rank:1/{self.device_type}:1",
+                f"rank:0/{device_type}:0",
+                f"rank:1/{device_type}:1",
             ],
         )
 
@@ -630,16 +639,16 @@ class TestDistributedStateDictSaveLoadWithCaching(ShardedTensorTestBase):
 instantiate_device_type_tests(
     TestDistributedStateDictSaveLoadWithSharedTensor,
     globals(),
-    except_for="cpu",
+    except_for=["cpu"],
     allow_xpu=True,
 )
 instantiate_device_type_tests(
-    TestDistributedReshardOnLoad, globals(), except_for="cpu", allow_xpu=True
+    TestDistributedReshardOnLoad, globals(), except_for=["cpu"], allow_xpu=True
 )
 instantiate_device_type_tests(
     TestDistributedStateDictSaveLoadWithCaching,
     globals(),
-    except_for="cpu",
+    except_for=["cpu"],
     allow_xpu=True,
 )
 
