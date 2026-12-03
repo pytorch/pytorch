@@ -612,6 +612,27 @@ class TestFSDPUseOrigParamsUnshardReshard(FSDPTestContinuous):
     def world_size(self) -> int:
         return 2
 
+    @classmethod
+    def backend_str(cls, device=None):
+        try:
+            return dist.get_default_backend_for_device(device or cls.device_type)
+        except ValueError as error:
+            raise unittest.SkipTest(str(error)) from error
+
+    @classmethod
+    def _init_pg(cls, rank, world_size, rdvz_file):
+        os.environ["TORCH_NCCL_DESYNC_DEBUG"] = "0"
+        torch.get_device_module(cls.device_type).set_device(rank)
+        # FSDPTestContinuous would bind the default accelerator again.
+        super(FSDPTestContinuous, cls)._init_pg(rank, world_size, rdvz_file)
+        if dist.get_backend(cls.pg) != dist.Backend.GLOO:
+            cls.pg.bound_device_id = torch.device(cls.device_type, rank)
+
+    def setUp(self):
+        if torch.get_device_module(self.device_type).device_count() < self.world_size:
+            self.skipTest(f"requires {self.world_size} {self.device_type} devices")
+        super().setUp()
+
     def _get_fsdp_models_and_optims(
         self,
         sharding_strategy: ShardingStrategy,
@@ -627,9 +648,7 @@ class TestFSDPUseOrigParamsUnshardReshard(FSDPTestContinuous):
             "sharding_strategy": sharding_strategy,
             "cpu_offload": cpu_offload,
             "use_orig_params": False,
-            "device_id": torch.device(
-                torch.device(device).type, torch.accelerator.current_device_index()
-            ),
+            "device_id": torch.device(torch.device(device).type, self.rank),
         }
         fsdp_model = TransformerWithSharedParams.init(
             self.process_group,
