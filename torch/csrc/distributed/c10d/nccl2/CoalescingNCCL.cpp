@@ -42,9 +42,29 @@ class CompletedWork : public ::c10d::Work {
 
 } // namespace
 
+ProcessGroupNCCL::CoalescingGuard::CoalescingGuard(ProcessGroupNCCL& pg) {
+  if (!pg.coalescing_active_ && !pg.time_estimate_active_) {
+    pg.coalescing_active_ = true;
+    owner_ = &pg;
+  }
+}
+
+ProcessGroupNCCL::CoalescingGuard::~CoalescingGuard() {
+  if (owner_) {
+    owner_->closeCoalescing();
+  }
+}
+
+void ProcessGroupNCCL::CoalescingGuard::finish() {
+  if (auto* pg = std::exchange(owner_, nullptr)) {
+    pg->endCoalescedGroup();
+  }
+}
+
 void ProcessGroupNCCL::endCoalescedGroup() {
-  TORCH_INTERNAL_ASSERT(coalescing_depth_ > 0);
-  if (--coalescing_depth_ || !nccl_group_active_) {
+  TORCH_INTERNAL_ASSERT(coalescing_active_);
+  coalescing_active_ = false;
+  if (!nccl_group_active_) {
     return;
   }
   nccl_group_active_ = false;
@@ -151,15 +171,8 @@ void ProcessGroupNCCL::endCoalescedGroup() {
       "NCCL coalescing window was cancelled");
 }
 
-// Unwind one internal C++ scope if issuing a native operation throws.
-void ProcessGroupNCCL::unwindCoalescedGroup() noexcept {
-  if (--coalescing_depth_ == 0) {
-    closeCoalescing();
-  }
-}
-
 void ProcessGroupNCCL::closeCoalescing() noexcept {
-  coalescing_depth_ = 0;
+  coalescing_active_ = false;
   if (!time_estimate_active_) {
     coalescing_configs_.clear();
   }
@@ -180,15 +193,15 @@ void ProcessGroupNCCL::closeCoalescing() noexcept {
 
 void ProcessGroupNCCL::startCoalescing() {
   TORCH_CHECK(
-      coalescing_depth_ == 0,
+      !coalescing_active_,
       "startCoalescing called while a batch is already active");
   TORCH_CHECK(!time_estimate_active_, "Cannot coalesce during time estimation");
-  ++coalescing_depth_;
+  coalescing_active_ = true;
 }
 
 c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::endCoalescing() {
   TORCH_CHECK(
-      coalescing_depth_ == 1,
+      coalescing_active_,
       "endCoalescing called without a matching startCoalescing");
   auto works = pending_works_;
   endCoalescedGroup();

@@ -453,9 +453,20 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
       bool retain_inputs = true);
 
  private:
-  // Leave one logical scope. Only the outermost scope issues its native group.
+  // Standalone operations own their group. Inside a window, its caller owns it.
+  class CoalescingGuard {
+   public:
+    explicit CoalescingGuard(ProcessGroupNCCL& pg);
+    ~CoalescingGuard();
+    CoalescingGuard(const CoalescingGuard&) = delete;
+    CoalescingGuard& operator=(const CoalescingGuard&) = delete;
+    void finish();
+
+   private:
+    ProcessGroupNCCL* owner_ = nullptr;
+  };
+
   void endCoalescedGroup();
-  void unwindCoalescedGroup() noexcept;
   void closeCoalescing() noexcept;
   void finishWork(
       const c10::intrusive_ptr<WorkNCCL>& work,
@@ -756,7 +767,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   std::mutex abort_hooks_mutex_;
 
   // Issuance is serialized by the caller, as in the legacy NCCL backend.
-  size_t coalescing_depth_ = 0;
+  bool coalescing_active_ = false;
   bool nccl_group_active_ = false;
   std::vector<c10::intrusive_ptr<WorkNCCL>> pending_works_;
   std::vector<std::shared_ptr<const void>> coalescing_configs_;

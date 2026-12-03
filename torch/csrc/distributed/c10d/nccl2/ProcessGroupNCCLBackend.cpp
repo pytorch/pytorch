@@ -8,8 +8,6 @@
 
 #ifdef USE_C10D_NCCL
 
-#include <c10/util/ScopeExit.h>
-
 #include <torch/csrc/distributed/c10d/nccl2/ProcessGroupNCCL.hpp>
 
 #include <algorithm>
@@ -215,8 +213,7 @@ c10::intrusive_ptr<::c10d::Backend::Options> ProcessGroupNCCL::
 void ProcessGroupNCCL::startTimeEstimate() {
 #ifdef NCCL_SIM_INFO_INITIALIZER
   checkInitialized();
-  TORCH_CHECK(
-      coalescing_depth_ == 0, "Cannot estimate inside a coalescing group");
+  TORCH_CHECK(!coalescing_active_, "Cannot estimate inside a coalescing group");
   NCCL_CHECK(
       nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
   time_estimate_active_ = true;
@@ -241,7 +238,7 @@ float ProcessGroupNCCL::endTimeEstimate() {
 MaterializedCollectiveConfig ProcessGroupNCCL::materializeConfig(
     const OptionalCollectiveConfig& config) {
   auto materialized = materializeCollConfig(config);
-  if ((coalescing_depth_ || time_estimate_active_) && materialized.owner) {
+  if ((coalescing_active_ || time_estimate_active_) && materialized.owner) {
     coalescing_configs_.push_back(materialized.owner);
   }
   return materialized;
@@ -535,9 +532,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::allreduce_coalesced(
     checkTensorDevice(tensor);
     getNcclDataType(tensor);
   }
-  ++coalescing_depth_;
-  auto cleanup =
-      c10::make_scope_exit([this] { unwindCoalescedGroup(); });
+  CoalescingGuard group(*this);
   ++sequence_number_;
   std::vector<c10::intrusive_ptr<WorkNCCL>> works;
   works.reserve(tensors.size());
@@ -549,8 +544,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::allreduce_coalesced(
         operationTimeout(opts.timeout),
         config));
   }
-  cleanup.release();
-  endCoalescedGroup();
+  group.finish();
   return coalesceWorks(std::move(works), tensors);
 }
 
@@ -630,9 +624,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::allgather_coalesced(
   TORCH_CHECK(
       !inputTensors.empty() && outputTensorLists.size() == inputTensors.size(),
       "Input and output tensor lists must have the same nonzero size");
-  ++coalescing_depth_;
-  auto cleanup =
-      c10::make_scope_exit([this] { unwindCoalescedGroup(); });
+  CoalescingGuard group(*this);
   ++sequence_number_;
   std::vector<c10::intrusive_ptr<WorkNCCL>> works;
   std::vector<at::Tensor> outputs;
@@ -650,8 +642,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::allgather_coalesced(
         outputTensorLists.at(i).begin(),
         outputTensorLists.at(i).end());
   }
-  cleanup.release();
-  endCoalescedGroup();
+  group.finish();
   return coalesceWorks(std::move(works), std::move(outputs));
 }
 
@@ -664,9 +655,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::
   TORCH_CHECK(
       !inputs.empty() && outputs.size() == inputs.size(),
       "Input and output tensor lists must have the same nonzero size");
-  ++coalescing_depth_;
-  auto cleanup =
-      c10::make_scope_exit([this] { unwindCoalescedGroup(); });
+  CoalescingGuard group(*this);
   ++sequence_number_;
   std::vector<c10::intrusive_ptr<WorkNCCL>> works;
   works.reserve(inputs.size());
@@ -679,8 +668,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::
         config));
     works.back()->setOutputs({outputs.at(i)});
   }
-  cleanup.release();
-  endCoalescedGroup();
+  group.finish();
   return coalesceWorks(std::move(works), outputs);
 }
 
@@ -852,9 +840,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::
   TORCH_CHECK(
       !outputs.empty() && inputs.size() == outputs.size(),
       "Input and output tensor lists must have the same nonzero size");
-  ++coalescing_depth_;
-  auto cleanup =
-      c10::make_scope_exit([this] { unwindCoalescedGroup(); });
+  CoalescingGuard group(*this);
   ++sequence_number_;
   std::vector<c10::intrusive_ptr<WorkNCCL>> works;
   works.reserve(outputs.size());
@@ -868,8 +854,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::
         config));
     works.back()->setOutputs({outputs.at(i)});
   }
-  cleanup.release();
-  endCoalescedGroup();
+  group.finish();
   return coalesceWorks(std::move(works), outputs);
 }
 

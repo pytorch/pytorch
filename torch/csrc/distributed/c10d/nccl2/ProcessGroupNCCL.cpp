@@ -2,8 +2,6 @@
 
 #ifdef USE_C10D_NCCL
 
-#include <c10/util/ScopeExit.h>
-
 #include <torch/csrc/distributed/c10d/nccl2/ProcessGroupNCCL.hpp>
 
 #include <algorithm>
@@ -836,9 +834,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::sendImpl(
       name_, comm_size_, "send", dst, sequence_number_, tensor, tensor);
 
   c10::cuda::CUDAGuard device_guard(device_);
-  ++coalescing_depth_;
-  auto cleanup =
-      c10::make_scope_exit([this] { unwindCoalescedGroup(); });
+  CoalescingGuard group(*this);
   cudaStream_t stream = getOperationStream(async_op);
   auto work = createWork(stream, timeout, tensor, async_op);
   work->recordStart("send", tensor);
@@ -854,8 +850,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::sendImpl(
           stream),
       "NCCL Send failed");
   finishWork(work, stream, async_op);
-  cleanup.release();
-  endCoalescedGroup();
+  group.finish();
   return work;
 }
 
@@ -873,9 +868,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::recvImpl(
       name_, comm_size_, "recv", src, sequence_number_, tensor, tensor);
 
   c10::cuda::CUDAGuard device_guard(device_);
-  ++coalescing_depth_;
-  auto cleanup =
-      c10::make_scope_exit([this] { unwindCoalescedGroup(); });
+  CoalescingGuard group(*this);
   cudaStream_t stream = getOperationStream(async_op);
   auto work = createWork(stream, timeout, tensor, async_op);
   work->recordStart("recv", tensor);
@@ -891,8 +884,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::recvImpl(
           stream),
       "NCCL Recv failed");
   finishWork(work, stream, async_op);
-  cleanup.release();
-  endCoalescedGroup();
+  group.finish();
   return work;
 }
 
