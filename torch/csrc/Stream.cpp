@@ -193,9 +193,7 @@ static PyObject* THPStream_wait_event(PyObject* _self, PyObject* _event) {
         THPEvent_Check(_event), "expected event to be a torch.Event object");
     if (Py_TYPE(_event) != THPEventClass) {
       THPObjectPtr res(PyObject_CallMethod(_event, "wait", "O", _self));
-      if (!res) {
-        return nullptr;
-      }
+      TORCH_CHECK_PYTHON(res);
       Py_RETURN_NONE;
     }
     auto self = reinterpret_cast<THPStream*>(_self);
@@ -256,15 +254,10 @@ static PyObject* THPStream_record_event(
         THPEvent_Check(_event), "expected event to be a torch.Event object");
     if (Py_TYPE(_event) != THPEventClass) {
       THPObjectPtr res(PyObject_CallMethod(_event, "record", "O", _self));
-      if (!res) {
-        return nullptr;
-      }
-      Py_INCREF(_event);
-      return _event;
+      TORCH_CHECK_PYTHON(res);
+      return Py_NewRef(_event);
     }
-    // Increase the refcount of the event to avoid it being destroyed.
-    Py_INCREF(_event);
-    _new_event = _event;
+    _new_event = Py_NewRef(_event);
   } else {
     _new_event = THPEvent_new(
         static_cast<c10::DeviceType>(self->device_type),
