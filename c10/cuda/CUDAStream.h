@@ -17,7 +17,7 @@
  * Each device has a default stream and up to four priority pools. The number
  * of pools depends on the runtime's supported priority range. On CUDA, the
  * first pool request for a device creates all streams in its priority pools.
- * On ROCm, each pooled stream is created when its native handle is first
+ * On ROCm/HIP, each pooled stream is created when its native handle is first
  * requested (see Note [HIP Lazy Streams]).
  *
  * Each priority pool contains 32 streams, returned in round-robin order.
