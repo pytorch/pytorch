@@ -1159,11 +1159,13 @@ def reinplace_inplaceable_ops_core(
         ) != len(mutated_args):
             return False
 
+        result_value = node.meta.get("val")
+        is_tensor_result = isinstance(result_value, torch.Tensor)
         wrapped = node.target is torch.ops.higher_order.with_effects
         target = node.args[1] if wrapped else node.target
         coalesced_results = None
         if is_tensor_list and target in inplaceable_collective_ops:
-            outputs = node.meta.get("val")
+            outputs = result_value
             if wrapped:
                 if not isinstance(outputs, tuple) or len(outputs) != 2:
                     return False
@@ -1173,19 +1175,33 @@ def reinplace_inplaceable_ops_core(
             ):
                 return False
             coalesced_results = outputs
+        always_check_result = is_tensor_result or coalesced_results is not None
 
         for index, mutated_arg in enumerate(mutated_args):
             mutated_storage = get_node_storage(mutated_arg)
             if mutated_storage is None:
                 return False
 
-            v2_index = v2_result = v2_storage = None
-            if node.target is torch.ops.higher_order.auto_functionalized_v2:
+            result_index = None
+            matched_result = None
+            if coalesced_results is not None:
+                matched_result = coalesced_results[index]
+                if not isinstance(
+                    matched_result, torch.Tensor
+                ) or not torch._C._has_storage(matched_result):
+                    return False
+            elif node.target is torch.ops.higher_order.auto_functionalized_v2:
                 selected = auto_functionalized_v2_result(node, mutated_arg)
                 if selected is None:
                     return False
-                v2_index, v2_result = selected
-                v2_storage = get_storage(v2_result)
+                result_index, matched_result = selected
+
+            layout_values = result_value if matched_result is None else matched_result
+            result_storages = (
+                node_to_storage_ids[node]
+                if matched_result is None
+                else OrderedSet([get_storage(matched_result)])
+            )
 
             tensor = mutated_arg.meta["val"]
             overlap = torch._debug_has_internal_overlap(tensor)
@@ -1226,21 +1242,15 @@ def reinplace_inplaceable_ops_core(
             ):
                 return False
 
-            result_value = node.meta.get("val")
             if overwrite_source_storage is not None and (
                 is_tensor_list
                 or (
-                    not isinstance(result_value, torch.Tensor)
+                    not is_tensor_result
                     and any(user.target is not operator.getitem for user in node.users)
                 )
             ):
                 return False
 
-            layout_values = (
-                coalesced_results[index] if coalesced_results is not None else v2_result
-            )
-            if layout_values is None:
-                layout_values = result_value
             if any(
                 not result_views_preserve_layout(result, mutated_arg)
                 for result in pytree.tree_leaves(layout_values)
@@ -1248,25 +1258,12 @@ def reinplace_inplaceable_ops_core(
             ):
                 return False
 
-            result_storages = empty_storages
-            if (
-                overwrite_source_storage is not None
+            if not (
+                always_check_result
+                or overwrite_source_storage is not None
                 or mutated_storage in canonicalized_storages
-                or isinstance(result_value, torch.Tensor)
             ):
-                result_storages = (
-                    node_to_storage_ids[node]
-                    if v2_storage is None
-                    else OrderedSet([v2_storage])
-                )
-            if coalesced_results is not None:
-                result = coalesced_results[index]
-                if not isinstance(result, torch.Tensor) or not torch._C._has_storage(
-                    result
-                ):
-                    return False
-                result_storage = get_storage(result)
-                result_storages = OrderedSet([result_storage])
+                continue
             if result_storages is None:
                 return False
             if not result_storages:
@@ -1301,15 +1298,13 @@ def reinplace_inplaceable_ops_core(
                 source = copy_node.args[1]
                 copied_results = []
                 if (
-                    v2_index is not None
+                    result_index is not None
                     and source.target is operator.getitem
-                    and source.args == (node, v2_index)
+                    and source.args == (node, result_index)
                 ):
                     copied_results = [source]
                 elif overwrite_source_storage in result_storages:
-                    results = (
-                        [node] if isinstance(result_value, torch.Tensor) else node.users
-                    )
+                    results = [node] if is_tensor_result else node.users
                     copied_results = [
                         result
                         for result in results
