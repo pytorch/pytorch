@@ -17,6 +17,7 @@ from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
     check_sharded_parity,
     FSDPTest,
+    FSDPTestContinuous,
     get_devtype,
     MLP,
     patch_reduce_scatter,
@@ -29,40 +30,10 @@ from torch.testing._internal.common_utils import run_tests
 device_type = torch.device(get_devtype())
 
 
-class TestFullyShardFrozen(FSDPTest):
+class _FullyShardFrozenBase:
     @property
     def world_size(self) -> int:
         return min(4, torch.get_device_module(device_type).device_count())
-
-    @skip_if_lt_x_gpu(2)
-    def test_train_mixed_requires_grad_per_group(self):
-        """
-        Tests training parity with DDP when mixing frozen and non-frozen
-        parameters in the same FSDP communication group. This checks that
-        the reduce-scatters reduce the expected numel and that they are called
-        via the custom autograd function backward (i.e. that they are not
-        delayed until the end of backward).
-        """
-        self.run_subtests(
-            {
-                "reshard_after_forward": [False, True],
-                "use_activation_checkpointing": [False, True],
-                "freeze_after_init": [False, True],
-            },
-            self._test_train_mixed_requires_grad_per_group,
-        )
-
-    # reshard_after_forward=2 makes every fully_shard call build a new post-forward
-    # mesh, and its NCCL communicators hold /dev/shm until the processes exit.
-    # Full AC x freeze_after_init coverage lives in
-    # test_train_mixed_requires_grad_per_group, so run one representative combo.
-    @skip_if_lt_x_gpu(2)
-    def test_train_mixed_requires_grad_per_group_reshard_to_2(self):
-        self._test_train_mixed_requires_grad_per_group(
-            reshard_after_forward=2,
-            use_activation_checkpointing=True,
-            freeze_after_init=False,
-        )
 
     def _test_train_mixed_requires_grad_per_group(
         self,
@@ -145,6 +116,40 @@ class TestFullyShardFrozen(FSDPTest):
                 # backward, not the final callback (except possibly that of the
                 # first MLP, which does not have an input that requires grad)
                 self.assertTrue(backward_count >= num_mlps - 1)
+
+
+class TestFullyShardFrozenReshardToInt(_FullyShardFrozenBase, FSDPTest):
+    # reshard_after_forward=2 makes every fully_shard call build a new post-forward
+    # mesh, and its NCCL communicators hold /dev/shm until the processes exit.
+    # Full AC x freeze_after_init coverage lives in
+    # test_train_mixed_requires_grad_per_group, so run one representative combo.
+    @skip_if_lt_x_gpu(2)
+    def test_train_mixed_requires_grad_per_group_reshard_to_2(self):
+        self._test_train_mixed_requires_grad_per_group(
+            reshard_after_forward=2,
+            use_activation_checkpointing=True,
+            freeze_after_init=False,
+        )
+
+
+class TestFullyShardFrozen(_FullyShardFrozenBase, FSDPTestContinuous):
+    @skip_if_lt_x_gpu(2)
+    def test_train_mixed_requires_grad_per_group(self):
+        """
+        Tests training parity with DDP when mixing frozen and non-frozen
+        parameters in the same FSDP communication group. This checks that
+        the reduce-scatters reduce the expected numel and that they are called
+        via the custom autograd function backward (i.e. that they are not
+        delayed until the end of backward).
+        """
+        self.run_subtests(
+            {
+                "reshard_after_forward": [False, True],
+                "use_activation_checkpointing": [False, True],
+                "freeze_after_init": [False, True],
+            },
+            self._test_train_mixed_requires_grad_per_group,
+        )
 
     @skip_if_lt_x_gpu(2)
     def test_train_mixed_requires_grad_across_groups(self):

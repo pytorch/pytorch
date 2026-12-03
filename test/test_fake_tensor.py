@@ -1949,6 +1949,49 @@ def forward(self, x_1):
         self.assertIs(mod_copied.a, mod_copied.b)
         self.assertEqual(mod_copied.b.storage()._cdata, mod_copied.a.storage()._cdata)
 
+    @parametrize(
+        "mode_cls", [FakeTensorMode, CppFakeTensorMode], name_fn=lambda c: c.__name__
+    )
+    def test_deepcopy_real_tensor_in_fake_mode(self, mode_cls):
+        x = torch.randn(3, device="cpu")
+        msg = r"real storage on device cpu.*fake \(meta\) storages"
+        copies = {
+            "tensor": lambda: copy.deepcopy(x),
+            "storage clone": lambda: x.untyped_storage().clone(),
+            "storage deepcopy": lambda: copy.deepcopy(x.untyped_storage()),
+        }
+        for name, fn in copies.items():
+            with (
+                self.subTest(name),
+                mode_cls(),
+                self.assertNoLogs("torch._subclasses.fake_tensor", "ERROR"),
+                self.assertRaisesRegex(RuntimeError, msg),
+            ):
+                fn()
+
+    @parametrize(
+        "mode_cls", [FakeTensorMode, CppFakeTensorMode], name_fn=lambda c: c.__name__
+    )
+    def test_deepcopy_real_tensor_in_fake_mode_no_dispatch(self, mode_cls):
+        x = torch.randn(3, device="cpu")
+        with mode_cls(), no_dispatch():
+            y = copy.deepcopy(x)
+        self.assertEqual(x, y)
+
+    @parametrize(
+        "mode_cls", [FakeTensorMode, CppFakeTensorMode], name_fn=lambda c: c.__name__
+    )
+    def test_deepcopy_real_tensor_in_fake_mode_real_ops_mode(self, mode_cls):
+        class RealOpsMode(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                with no_dispatch():
+                    return func(*args, **(kwargs or {}))
+
+        x = torch.randn(3, device="cpu")
+        with mode_cls(), RealOpsMode():
+            y = copy.deepcopy(x)
+        self.assertEqual(x, y)
+
     @unittest.skipIf(
         TEST_WITH_TORCHDYNAMO, "isinstance check for FakeTensor won't work with compile"
     )
@@ -5998,7 +6041,6 @@ class TestFakeTensorPreferDeviceType(TestCase):
     ):
         # Synthetic accelerator indices must not initialize GPU contexts.
         with (
-            patch("torch._subclasses.fake_tensor.init_gpu_context", lambda _: None),
             patch(
                 "torch._subclasses.fake_tensor._avoid_device_init", return_value=True
             ),
