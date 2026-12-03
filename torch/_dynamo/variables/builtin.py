@@ -878,7 +878,6 @@ class BuiltinVariable(TypeVariable):
             complex,
             divmod,
             float,
-            format,
             getattr,
             hex,
             int,
@@ -1553,7 +1552,9 @@ class BuiltinVariable(TypeVariable):
 
                 handlers.append(call_binop_handlers)
 
-        self_handler = getattr(obj, f"call_{fn.__name__}", None)
+        # str.format and the builtin format share __name__ "format".
+        handler_name = "str_format" if fn is str.format else fn.__name__
+        self_handler = getattr(obj, f"call_{handler_name}", None)
         if self_handler:
 
             def call_self_handler(
@@ -3033,6 +3034,23 @@ class BuiltinVariable(TypeVariable):
         return pynumber_invert(tx, a)
 
     def call_format(
+        self,
+        tx: "InstructionTranslatorBase",
+        *args: VariableTracker,
+        **kwargs: VariableTracker,
+    ) -> VariableTracker | None:
+        # builtin format(value, format_spec='', /)
+        if not check_constant_args(args, kwargs):
+            return None
+        const_args = [a.as_python_constant() for a in args]
+        const_kwargs = {k: v.as_python_constant() for k, v in kwargs.items()}
+        try:
+            result = format(*const_args, **const_kwargs)
+        except Exception as exc:
+            raise_observed_exception(type(exc), tx, args=list(exc.args))
+        return VariableTracker.build(tx, result)
+
+    def call_str_format(
         self,
         tx: "InstructionTranslatorBase",
         _format_string: VariableTracker,
