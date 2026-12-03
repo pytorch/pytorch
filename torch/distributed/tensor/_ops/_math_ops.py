@@ -396,22 +396,18 @@ LINEAR_REDUCTION_OP_MAP = {
     aten.any.default: "sum",
     aten.any.dim: "sum",
     aten.any.dims: "sum",
-    aten.any.out: "sum",
     aten.sum.default: "sum",
     aten.sum.dim_IntList: "sum",
     prims.sum.default: "sum",
     # These are only valid when there is no padding
     aten.prod.default: "product",
     aten.prod.dim_int: "product",
-    aten.prod.int_out: "product",
     prims.prod.default: "product",
     aten.max.default: "max",
     aten.min.default: "min",
     aten.amax.default: "max",
-    aten.amax.out: "max",
     prims.amax.default: "max",
     aten.amin.default: "min",
-    aten.amin.out: "min",
     prims.amin.default: "min",
     aten.nansum.default: "sum",
 }
@@ -432,13 +428,11 @@ NON_LINEAR_BOOL_REDUCTION_OPS = [
     aten.any.default,
     aten.any.dim,
     aten.any.dims,
-    aten.any.out,
 ]
 
 MEAN_REDUCTION_OPS = [
     aten.mean.default,
     aten.mean.dim,
-    aten.mean.out,
 ]
 
 ARGMAX_ARGMIN_OPS = {
@@ -690,8 +684,11 @@ def _argmax_argmin_full_mesh_strategy_filter(
     applying the normal redistribute_schema. It only materializes Partial inputs
     and reduction-dim shards to Replicate, so sharding propagation must not pick
     a target input spec that would require retargeting those placements to a
-    non-reduction shard.
+    non-reduction shard. Variants such as argmax.out inherit this filter but
+    go through the normal dispatch path, so it does not apply to them.
     """
+    if op_schema.op not in ARGMAX_ARGMIN_OPS:
+        return True
     args_schema = op_schema.args_schema
     input_strategy = args_schema[0]
     if not isinstance(input_strategy, OpStrategy):
@@ -1161,8 +1158,9 @@ def pooling_single_dim_strategy(
     # S(0) for batch dim — always valid
     strategies.append([_ShardingPlaceholder(0)] * n)
 
-    # avg_pool is linear: Partial(sum) and Partial(avg) pass through unchanged.
-    if op in AVG_POOL_OPS:
+    # avg_pool is linear for floating inputs: Partial(sum) and Partial(avg)
+    # pass through unchanged. Integer avg_pool truncates, so it is not.
+    if op in AVG_POOL_OPS and input_meta.dtype.is_floating_point:
         strategies.append([Partial("sum")] * n)
         strategies.append([Partial("avg")] * n)
 
@@ -1828,38 +1826,48 @@ def linalg_cross_strategy(
 # ---------------------------------------------------------------------------
 
 
+# Nearest modes copy elements (forward) or sum gradients (backward), so they
+# are linear for every dtype.
+_UPSAMPLE_NEAREST_OPS = [
+    aten.upsample_nearest1d.default,
+    aten.upsample_nearest2d.default,
+    aten.upsample_nearest3d.default,
+    aten._upsample_nearest_exact1d.default,
+    aten._upsample_nearest_exact2d.default,
+    aten._upsample_nearest_exact3d.default,
+    aten.upsample_nearest1d_backward.default,
+    aten.upsample_nearest2d_backward.default,
+    aten.upsample_nearest3d_backward.default,
+    aten._upsample_nearest_exact1d_backward.default,
+    aten._upsample_nearest_exact2d_backward.default,
+    aten._upsample_nearest_exact3d_backward.default,
+]
+
+# Interpolating modes weight and round, so they are linear only for floating
+# dtypes.
+_UPSAMPLE_INTERP_OPS = [
+    # Forward ops
+    aten._upsample_bilinear2d_aa.default,
+    aten._upsample_bicubic2d_aa.default,
+    aten._upsample_lanczos2d_aa.default,
+    aten._upsample_inter_area2d.default,
+    aten.upsample_bicubic2d.default,
+    aten.upsample_bilinear2d.default,
+    aten.upsample_linear1d.default,
+    aten.upsample_trilinear3d.default,
+    # Backward ops
+    aten._upsample_bilinear2d_aa_backward.default,
+    aten._upsample_bicubic2d_aa_backward.default,
+    aten._upsample_lanczos2d_aa_backward.default,
+    aten.upsample_bicubic2d_backward.default,
+    aten.upsample_bilinear2d_backward.default,
+    aten.upsample_linear1d_backward.default,
+    aten.upsample_trilinear3d_backward.default,
+]
+
+
 @register_single_dim_strategy(
-    [
-        # Forward ops
-        aten.upsample_nearest1d.default,
-        aten.upsample_nearest2d.default,
-        aten.upsample_nearest3d.default,
-        aten._upsample_nearest_exact1d.default,
-        aten._upsample_nearest_exact2d.default,
-        aten._upsample_nearest_exact3d.default,
-        aten._upsample_bilinear2d_aa.default,
-        aten._upsample_bicubic2d_aa.default,
-        aten._upsample_lanczos2d_aa.default,
-        aten._upsample_inter_area2d.default,
-        aten.upsample_bicubic2d.default,
-        aten.upsample_bilinear2d.default,
-        aten.upsample_linear1d.default,
-        aten.upsample_trilinear3d.default,
-        # Backward ops
-        aten.upsample_nearest1d_backward.default,
-        aten.upsample_nearest2d_backward.default,
-        aten.upsample_nearest3d_backward.default,
-        aten._upsample_nearest_exact1d_backward.default,
-        aten._upsample_nearest_exact2d_backward.default,
-        aten._upsample_nearest_exact3d_backward.default,
-        aten._upsample_bilinear2d_aa_backward.default,
-        aten._upsample_bicubic2d_aa_backward.default,
-        aten._upsample_lanczos2d_aa_backward.default,
-        aten.upsample_bicubic2d_backward.default,
-        aten.upsample_bilinear2d_backward.default,
-        aten.upsample_linear1d_backward.default,
-        aten.upsample_trilinear3d_backward.default,
-    ],
+    _UPSAMPLE_NEAREST_OPS + _UPSAMPLE_INTERP_OPS,
     schema_info=RuntimeSchemaInfo(1),
 )
 def interp_upsample_1out_1in_strategy(
@@ -1872,13 +1880,78 @@ def interp_upsample_1out_1in_strategy(
         [_ShardingPlaceholder(0)] * 2,
         [_ShardingPlaceholder(1)] * 2,
     ]
-    # uint8 inter-area rounds, so partial inputs must be reduced before resize.
+    # The interpolating modes round integer (uint8) results, so partial inputs
+    # must be reduced before resizing them. Nearest modes are linear for every
+    # dtype (see _UPSAMPLE_NEAREST_OPS).
     if (
-        op == aten._upsample_inter_area2d.default
-        and cast(TensorMeta, args_schema[0]).dtype == torch.uint8
+        op not in _UPSAMPLE_NEAREST_OPS
+        and not cast(TensorMeta, args_schema[0]).dtype.is_floating_point
     ):
         return strategies
     strategies.extend([[Partial("sum")] * 2, [Partial("avg")] * 2])
+    return strategies
+
+
+def _pixel_shuffle_input_granularity(
+    op: torch._ops.OpOverload, factor: int
+) -> list[int]:
+    """Per-rank block size each of (C, H, W) must be a multiple of for the local op."""
+    if op == aten.pixel_shuffle.default:
+        return [factor * factor, 1, 1]
+    return [1, factor, factor]
+
+
+def _pixel_shuffle_full_mesh_strategy_filter(
+    mesh: DeviceMesh,
+    op_schema: OpSchema,
+    input_specs: list[DTensorSpec],
+    output_specs: DTensorSpec | tuple[DTensorSpec | None, ...],
+) -> bool:
+    """Require equal per-rank blocks of C/H/W that are multiples of the granularity.
+
+    The local kernel needs pixel_shuffle's local C to be a multiple of r^2 and
+    pixel_unshuffle's local H/W to be multiples of r. Even blocks also make the
+    output chunks (scaled by r^2 or r) line up with torch.chunk's layout.
+    """
+    input_spec = input_specs[0]
+    shape = input_spec.shape
+    ndim = len(shape)
+    granularity = _pixel_shuffle_input_granularity(
+        op_schema.op, cast(int, op_schema.args_schema[1])
+    )
+    num_shards = [1] * ndim
+    for mesh_dim, placement in enumerate(input_spec.placements):
+        if _is_shard_like(placement):
+            if isinstance(placement, _StridedShard) and placement.dim >= ndim - 3:
+                return False
+            num_shards[placement.dim] *= mesh.size(mesh_dim)
+    return all(
+        guard_or_false(shape[ndim - 3 + i] % (num_shards[ndim - 3 + i] * g) == 0)
+        for i, g in enumerate(granularity)
+        if num_shards[ndim - 3 + i] > 1
+    )
+
+
+@register_single_dim_strategy(
+    [aten.pixel_shuffle.default, aten.pixel_unshuffle.default],
+    schema_info=RuntimeSchemaInfo(1),
+    allow_uneven_sharding=True,
+    full_mesh_strategy_filter=_pixel_shuffle_full_mesh_strategy_filter,
+)
+def pixel_shuffle_strategy(
+    op: torch._ops.OpOverload,
+    args_schema: tuple[Any, ...],
+    kwargs_schema: dict[str, Any],
+) -> list[list[Placement | _ShardingPlaceholder]]:
+    # Every input dim maps to the same output dim (C, H, W are rescaled by the
+    # factor, which the full-mesh filter checks). The op is a permutation of
+    # elements, so every pending reduction passes through.
+    ndim = _get_ndim(args_schema[0])
+    strategies: list[list[Placement | _ShardingPlaceholder]] = [
+        [_ShardingPlaceholder(dim)] * 2 for dim in range(ndim)
+    ]
+    for reduce_op in ("sum", "avg", "max", "min"):
+        strategies.append([Partial(reduce_op)] * 2)
     return strategies
 
 
@@ -1906,12 +1979,16 @@ def interp_pool_1out_2in_strategy(
     spatial_rank = POOL_SPATIAL_RANK[op]
     if len(input_meta.shape) >= spatial_rank + 2:
         strategies.append([_ShardingPlaceholder(1)] * 3)
-    if op not in (aten.max_unpool2d.default, aten.max_unpool3d.default):
-        # The avg-pool backward ops are linear in grad_output and only read the
-        # shape of self, so P(sum/avg) pass through. max_unpool is excluded:
-        # overlapping windows give duplicate indices, and it overwrites rather
-        # than accumulates at them, so summing per-rank partial results would
-        # mix values from different duplicates.
+    if (
+        op not in (aten.max_unpool2d.default, aten.max_unpool3d.default)
+        and input_meta.dtype.is_floating_point
+    ):
+        # The avg-pool backward ops are linear in grad_output (for floating
+        # dtypes; integer division truncates, as in the forward) and only read
+        # the shape of self, so P(sum/avg) pass through. max_unpool is
+        # excluded: overlapping windows give duplicate indices, and it
+        # overwrites rather than accumulates at them, so summing per-rank
+        # partial results would mix values from different duplicates.
         for reduce_op in ("sum", "avg"):
             p = Partial(reduce_op)
             strategies.append([p, p, Replicate()])
