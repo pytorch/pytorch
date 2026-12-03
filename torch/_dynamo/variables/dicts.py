@@ -53,10 +53,11 @@ from ..source import (
     ConstantSource,
     ConstDictKeySource,
     DictGetItemSource,
+    GlobalSource,
     is_constant_source,
     is_from_local_source,
-    is_from_optimizer_source,
-    is_from_skip_guard_source,
+    OptimizerSource,
+    SkipGuardSource,
     Source,
     TypeDictSource,
 )
@@ -1403,6 +1404,15 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
     # gives move_to_end/popitem(last=) below their real backing storage.
     items: "collections.OrderedDict[HashableTracker, VariableTracker]"  # pyrefly: ignore[bad-override]
 
+    @staticmethod
+    def _namespace_guard_source(source: Source) -> Source:
+        # Captured globals and optimizer internals still have mutable namespaces.
+        if isinstance(source, ConstantSource):
+            return GlobalSource(source.source_name)
+        if isinstance(source, (OptimizerSource, SkipGuardSource)):
+            return source.base
+        return source
+
     def _instance_dict(
         self, tx: "InstructionTranslatorBase"
     ) -> "ConstDictVariable | None":
@@ -1410,19 +1420,16 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
             return self.get_dict_vt(tx)
         if type(self) is not OrderedDictVariable:
             return None
-        source = AttrSource(self.source, "__dict__")
-        # assume_constant_result stores its return on the output graph, outside the frame.
-        constants: dict[Source, Any] = {}
-        if isinstance(base := source.get_base(), ConstantSource):
-            constants[base] = tx.output.nn_modules[base.source_name]
-        value = tx.output.resolve_source_value(source, constants)
+        source: Source = AttrSource(self.source, "__dict__")
+        if is_constant_source(source):
+            source = source.clone(self._namespace_guard_source)
+        value = tx.output.resolve_source_value(source)
         tx.output.ordered_dict_namespaces[source] = value, self
         return VariableTracker.build(tx, value, source, realize=True)
 
     @classmethod
     def guard_namespace_mutations(cls, tx: "InstructionTranslatorBase") -> None:
-        # A write can come through a separate input before or after looking up
-        # the namespace. Check the source relationships once tracing is complete.
+        # A separate input can mutate the namespace before or after its lookup.
         effects = tx.output.side_effects
         existing = (ValueMutationExisting, AttributeMutationExisting)
         inputs = {
@@ -1433,6 +1440,7 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
             and isinstance(var.mutation_type, existing)
         }
         modified = {var: src for var, src in inputs.items() if effects.is_modified(var)}
+        guard_source = functools.cache(lambda s: s.clone(cls._namespace_guard_source))
         for source, (value, owner) in tx.output.ordered_dict_namespaces.items():
             namespace = effects.id_to_variable.get(id(value))
             written = namespace in modified or owner in effects.store_attr_mutations
@@ -1440,23 +1448,15 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
                 for other in (src, *tx.output.dict_alias_sources.get(var, ())):
                     if source == other:
                         continue
-                    same = var is namespace
-                    unavailable = any(
-                        is_constant_source(s)
-                        or is_from_skip_guard_source(s)
-                        or is_from_optimizer_source(s)
-                        for s in (source, other)
-                    )
-                    # Subclass attribute writes use a separate instance-state tracker.
-                    if unavailable or (same and type(owner) is not cls):
-                        cls.unsupported_instance_state("namespace aliasing")
-                    check = (
-                        GuardBuilder.DUPLICATE_INPUT
-                        if same
-                        else GuardBuilder.NOT_DUPLICATE_INPUT
-                    )
-                    guard = functools.partial(check, source_b=other)
-                    install_guard(source.make_guard(guard))
+                    if var is namespace:
+                        # Subclass attribute writes use a separate instance-state tracker.
+                        if type(owner) is not cls:
+                            cls.unsupported_instance_state("namespace aliasing")
+                        check = GuardBuilder.DUPLICATE_INPUT
+                    else:
+                        check = GuardBuilder.NOT_DUPLICATE_INPUT
+                    guard = functools.partial(check, source_b=guard_source(other))
+                    install_guard(guard_source(source).make_guard(guard))
 
     tp_getset = {"__dict__": GetSet(_instance_dict, unmodeled_setter)}
 
@@ -1541,13 +1541,17 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         )
 
     @staticmethod
-    def unsupported_instance_state(operation: str) -> NoReturn:
+    def unsupported_instance_state(operation: str, detail: str = "") -> NoReturn:
+        context = f"{operation} ({detail})" if detail else operation
+        view_lookup = operation in ("keys", "items", "values")
         unimplemented(
             gb_type="Unsupported OrderedDict instance state",
-            context=operation,
-            explanation=f"Dynamo cannot guard or reconstruct the instance namespace for {operation}.",
+            context=context,
+            explanation=f"Dynamo cannot guard or reconstruct the instance namespace for {context}.",
             hints=[
-                "For view lookup, call the builtin descriptor directly if that is intended, e.g. OrderedDict.keys(mapping). Otherwise, run the operation outside compiled code.",
+                f"For the builtin view, call OrderedDict.{operation}(mapping) directly."
+                if view_lookup
+                else "Run the operation outside compiled code.",
                 *graph_break_hints.SUPPORTABLE,
             ],
         )
