@@ -100,6 +100,35 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
             self.assertEqual(actual.full_tensor(), expected_tensor)
 
     @with_comms
+    def test_batch_norm_no_update(self):
+        # Eval-mode batch_norm of the training IR. It had no strategy, and its
+        # decomposition calls aten.empty, so DecompShardingStrategy failed too.
+        device_mesh = self.build_device_mesh()
+        C = 2 * self.world_size
+        input = torch.randn(3, C, 3, 3, device=self.device_type)
+        weight = torch.rand(C, device=self.device_type) + 0.5
+        bias = torch.randn(C, device=self.device_type)
+        running_mean = torch.randn(C, device=self.device_type)
+        running_var = torch.rand(C, device=self.device_type) + 0.5
+        op = torch.ops.aten._batch_norm_no_update.default
+        expected = op(input, weight, bias, running_mean, running_var, 0.1, 1e-5)
+
+        for input_placement, channel_placement, expected_out in (
+            (Shard(1), Shard(0), Shard(1)),
+            (Shard(0), Replicate(), Replicate()),
+        ):
+            dinput = distribute_tensor(input, device_mesh, [input_placement])
+            dchannel = [
+                distribute_tensor(t, device_mesh, [channel_placement])
+                for t in (weight, bias, running_mean, running_var)
+            ]
+            result = op(dinput, *dchannel, 0.1, 1e-5)
+            self.assertEqual(len(result), 4)
+            self.assertEqual(result[0].placements, (expected_out,))
+            for actual, expected_tensor in zip(result, expected):
+                self.assertEqual(actual.full_tensor(), expected_tensor)
+
+    @with_comms
     def test_auto_registered_explicit_out_variant(self):
         self.assertNotIn("out", torch.ops.aten.max.dim_max._schema.overload_name)
         self.assertTrue(

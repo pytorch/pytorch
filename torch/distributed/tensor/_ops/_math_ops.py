@@ -2125,6 +2125,7 @@ BATCH_NORM_3OUT_OPS = [
 
 BATCH_NORM_4OUT_OPS = [
     aten._batch_norm_with_update.default,
+    aten._batch_norm_no_update.default,
 ]
 
 
