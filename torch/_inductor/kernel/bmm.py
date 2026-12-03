@@ -205,6 +205,9 @@ BLACKWELL_BMM_MAX_AUTOTUNE_CONFIGS = (
     BlackwellBMMConfig(64, 64, 128, 5, 4),
     BlackwellBMMConfig(128, 128, 128, 3, 8),
     BlackwellBMMConfig(128, 256, 64, 4, 8),
+    # Offered only where paired CTAs run (Meta autoWS and a safe output).
+    BlackwellBMMConfig(128, 256, 64, 5, 8, two_ctas=True),
+    BlackwellBMMConfig(128, 128, 128, 4, 4, two_ctas=True),
 )
 
 
