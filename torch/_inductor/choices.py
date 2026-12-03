@@ -579,6 +579,14 @@ class InductorChoices:
         """Hook to override the autotuning best choice after benchmarking."""
         return best_choice
 
+    def extern_choice_preference(self, timings: dict[ChoiceCaller, float]) -> float:
+        """Factor by which another choice must beat the fastest ExternKernelCaller
+        choice of an autotuned op, given the op's benchmark ``timings``. It applies
+        at autotuning selection, in ``MultiTemplateBuffer.get_min_choice`` and in
+        the MultiTemplateBuffer fusion decisions; values <= 1.0 disable it. The
+        default is config.max_autotune_extern_gemm_preference."""
+        return config.max_autotune_extern_gemm_preference
+
     def multi_template_fusion_decision(
         self,
         scheduler: Scheduler,
