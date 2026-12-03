@@ -89,13 +89,6 @@ class ContextWrappingVariable(VariableTracker):
                 f"Sequence, got {type(target_values).__name__}"
             )
 
-    def tp_richcompare_impl(
-        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
-    ) -> VariableTracker:
-        from .object_protocol import object_richcompare
-
-        return object_richcompare(self, tx, other, op)
-
     def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         if hasattr(self, "_call_func"):
             self._call_func(tx, self.target_values)
@@ -216,31 +209,25 @@ class GenericContextWrappingVariable(UserDefinedObjectVariable):
         return type(self.cm_obj).__name__
 
     def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        from .builder import VariableBuilder
-
         source = None if self.source is None else AttrSource(self.source, "__enter__")
-        return variables.UserMethodVariable(
-            VariableBuilder.create_internal_user_function(
-                self.cm_obj.__enter__.__func__,
-                source=source and AttrSource(source, "__func__"),
-            ),
-            self,
-            source=source,
+        return self.bind_class_function(
+            tx,
+            "__enter__",
+            self.cm_obj.__enter__.__func__,
+            method_source=source,
+            fn_source=source and AttrSource(source, "__func__"),
         ).call_function(tx, [], {})
 
     def exit(
         self, tx: "InstructionTranslatorBase", *args: VariableTracker
     ) -> VariableTracker:
-        from .builder import VariableBuilder
-
         source = None if self.source is None else AttrSource(self.source, "__exit__")
-        x = variables.UserMethodVariable(
-            VariableBuilder.create_internal_user_function(
-                self.cm_obj.__exit__.__func__,
-                source=source and AttrSource(source, "__func__"),
-            ),
-            self,
-            source=source,
+        x = self.bind_class_function(
+            tx,
+            "__exit__",
+            self.cm_obj.__exit__.__func__,
+            method_source=source,
+            fn_source=source and AttrSource(source, "__func__"),
         ).call_function(tx, list(args), {})
         tx.active_generic_context_managers.pop()
         return x
@@ -1766,10 +1753,13 @@ class DynamoConfigPatchVariable(ContextWrappingVariable):
         super().__init__(
             target_values=(target_values_tuple,), initial_values=None, **kwargs
         )
+        # Save the raw override rather than the resolved value so that exiting
+        # leaves a previously unset key unset.
+        entries = torch._dynamo.config._config  # type: ignore[attr-defined]
         # pyrefly: ignore [implicit-any]
         initial_values_dict = {}
         for key, _ in target_values_tuple:
-            initial_values_dict[key] = torch._dynamo.config.__getattr__(key)  # type: ignore[attr-defined]
+            initial_values_dict[key] = entries[key].user_override.get()
         self.initial_values = (tuple(initial_values_dict.items()),)
 
     def _call_func(self, tx: "InstructionTranslatorBase", values: Any) -> None:
@@ -1895,13 +1885,6 @@ class WithEnterFunctionVariable(VariableTracker):
         super().__init__(**kwargs)
         self.ctx = ctx
 
-    def tp_richcompare_impl(
-        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
-    ) -> VariableTracker:
-        from .object_protocol import object_richcompare
-
-        return object_richcompare(self, tx, other, op)
-
     def python_type(self) -> type:
         return types.MethodType
 
@@ -1954,13 +1937,6 @@ class WithExitFunctionVariable(VariableTracker):
         ctx: ContextWrappingVariable | GenericContextWrappingVariable, target: Any
     ) -> "WithExitFunctionVariable":
         return WithExitFunctionVariable(ctx, target)
-
-    def tp_richcompare_impl(
-        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
-    ) -> VariableTracker:
-        from .object_protocol import object_richcompare
-
-        return object_richcompare(self, tx, other, op)
 
     def __init__(
         self,
