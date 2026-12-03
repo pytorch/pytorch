@@ -2834,6 +2834,60 @@ class DistMathOpsTest(DTensorContinuousTestBase):
                 self.assertEqual(result.full_tensor(), fn(partial.full_tensor()))
 
     @with_comms
+    def test_pixel_shuffle_unshuffle(self):
+        # The local kernel needs pixel_shuffle's local C to be a multiple of
+        # r^2 and pixel_unshuffle's local H/W to be multiples of r, and the
+        # rescaled output chunks must match torch.chunk's layout.
+        mesh = self.build_device_mesh()
+        ws = self.world_size
+        r = 2
+        unshuffle = lambda t: F.pixel_unshuffle(t, r)  # noqa: E731
+        shuffle = lambda t: F.pixel_shuffle(t, r)  # noqa: E731
+        # (fn, shape, shard dim, stays sharded)
+        cases = [
+            (unshuffle, (2 * ws - 1, 2, 4, 4), 0, True),  # uneven batch is fine
+            (unshuffle, (1, ws, 4, 4), 1, True),
+            (unshuffle, (1, 2, r * ws, 4), 2, True),
+            (unshuffle, (1, 2, 4, r * ws), 3, True),
+            (unshuffle, (1, ws + 1, 4, 4), 1, False),  # output chunks misalign
+            (
+                unshuffle,
+                (1, 2, r * (ws + 1), 4),
+                2,
+                False,
+            ),  # local H not a multiple of r
+            (shuffle, (1, r * r * ws, 2, 2), 1, True),
+            (
+                shuffle,
+                (1, r * r * (ws + 1), 2, 2),
+                1,
+                False,
+            ),  # local C not a multiple of r^2
+            (shuffle, (1, 4, ws, 2), 2, True),
+            (shuffle, (1, 4, ws + 1, 2), 2, False),  # output chunks misalign
+        ]
+        for fn, shape, dim, stays_sharded in cases:
+            x = (
+                torch.arange(torch.Size(shape).numel(), device=self.device_type)
+                .view(shape)
+                .float()
+            )
+            dx = distribute_tensor(x, mesh, [Shard(dim)])
+            with CommDebugMode() as comm_mode:
+                out = fn(dx)
+            self.assertEqual(out.full_tensor(), fn(x))
+            self.assertEqual(out.placements == (Shard(dim),), stays_sharded)
+            if stays_sharded:
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+
+        partial = DTensor.from_local(
+            torch.randn(1, 4, 2, 2, device=self.device_type), mesh, [Partial("max")]
+        )
+        out = shuffle(partial)
+        self.assertEqual(out.placements, (Partial("max"),))
+        self.assertEqual(out.full_tensor(), shuffle(partial.full_tensor()))
+
+    @with_comms
     def test_interpolation_upsample_ops(self):
         """Test forward and backward for F.interpolate with DTensor.
 
@@ -3079,7 +3133,7 @@ class TestIntegerPartialStrategyGates(TestCase):
         # Integer avg_pool (and its backward) truncates and integer
         # interpolation rounds, so Partial must not pass through them. Nearest
         # backward sums grads, and an integer average truncates per rank, so
-        # integer grads keep only Partial("sum").
+        # integer grads keep only Partial("sum") (complex grads keep both).
         from torch.distributed.tensor._dtensor_spec import TensorMeta
         from torch.distributed.tensor._ops._math_ops import (
             interp_pool_1out_2in_strategy,
@@ -3104,6 +3158,9 @@ class TestIntegerPartialStrategyGates(TestCase):
         for op, dtype, expected in (
             (aten.upsample_nearest2d_backward.default, torch.uint8, ["sum"]),
             (aten.upsample_nearest2d_backward.default, torch.float32, ["sum", "avg"]),
+            # complex grads do not truncate, so Partial("avg") is kept
+            (aten.upsample_nearest2d_backward.default, torch.complex64, ["sum", "avg"]),
+            (aten.upsample_nearest2d.default, torch.complex64, ["sum", "avg"]),
             (aten.upsample_nearest2d.default, torch.uint8, ["sum", "avg"]),
             (aten.upsample_bilinear2d.default, torch.uint8, []),
             (aten.upsample_bilinear2d.default, torch.float32, ["sum", "avg"]),

@@ -2006,7 +2006,8 @@ def linalg_cross_strategy(
 # Nearest modes copy elements (forward) or sum gradients (backward), so
 # Partial("sum") passes through for every dtype. Partial("avg") does too for
 # the forward ops, but the backward ops sum several grad elements, and an
-# integer average truncates per rank, so it needs floating grads there.
+# integer average truncates per rank, so it needs non-integer (floating or
+# complex) grads there.
 _UPSAMPLE_NEAREST_FORWARD_OPS = [
     aten.upsample_nearest1d.default,
     aten.upsample_nearest2d.default,
@@ -2065,12 +2066,77 @@ def interp_upsample_1out_1in_strategy(
     # The interpolating modes round integer (uint8) results, so partial inputs
     # must be reduced before resizing them. See _UPSAMPLE_NEAREST_OPS for the
     # nearest modes.
-    if cast(TensorMeta, args_schema[0]).dtype.is_floating_point:
+    dtype = cast(TensorMeta, args_schema[0]).dtype
+    if dtype.is_floating_point:
         strategies.extend([[Partial("sum")] * 2, [Partial("avg")] * 2])
     elif op in _UPSAMPLE_NEAREST_OPS:
         strategies.append([Partial("sum")] * 2)
-        if op in _UPSAMPLE_NEAREST_FORWARD_OPS:
+        # Only integer/bool grads truncate an average in the backward ops.
+        if op in _UPSAMPLE_NEAREST_FORWARD_OPS or dtype.is_complex:
             strategies.append([Partial("avg")] * 2)
+    return strategies
+
+
+def _pixel_shuffle_input_granularity(
+    op: torch._ops.OpOverload, factor: int
+) -> list[int]:
+    """Per-rank block size each of (C, H, W) must be a multiple of for the local op."""
+    if op == aten.pixel_shuffle.default:
+        return [factor * factor, 1, 1]
+    return [1, factor, factor]
+
+
+def _pixel_shuffle_full_mesh_strategy_filter(
+    mesh: DeviceMesh,
+    op_schema: OpSchema,
+    input_specs: list[DTensorSpec],
+    output_specs: DTensorSpec | tuple[DTensorSpec | None, ...],
+) -> bool:
+    """Require equal per-rank blocks of C/H/W that are multiples of the granularity.
+
+    The local kernel needs pixel_shuffle's local C to be a multiple of r^2 and
+    pixel_unshuffle's local H/W to be multiples of r. Even blocks also make the
+    output chunks (scaled by r^2 or r) line up with torch.chunk's layout.
+    """
+    input_spec = input_specs[0]
+    shape = input_spec.shape
+    ndim = len(shape)
+    granularity = _pixel_shuffle_input_granularity(
+        op_schema.op, cast(int, op_schema.args_schema[1])
+    )
+    num_shards = [1] * ndim
+    for mesh_dim, placement in enumerate(input_spec.placements):
+        if _is_shard_like(placement):
+            if isinstance(placement, _StridedShard) and placement.dim >= ndim - 3:
+                return False
+            num_shards[placement.dim] *= mesh.size(mesh_dim)
+    return all(
+        guard_or_false(shape[ndim - 3 + i] % (num_shards[ndim - 3 + i] * g) == 0)
+        for i, g in enumerate(granularity)
+        if num_shards[ndim - 3 + i] > 1
+    )
+
+
+@register_single_dim_strategy(
+    [aten.pixel_shuffle.default, aten.pixel_unshuffle.default],
+    schema_info=RuntimeSchemaInfo(1),
+    allow_uneven_sharding=True,
+    full_mesh_strategy_filter=_pixel_shuffle_full_mesh_strategy_filter,
+)
+def pixel_shuffle_strategy(
+    op: torch._ops.OpOverload,
+    args_schema: tuple[Any, ...],
+    kwargs_schema: dict[str, Any],
+) -> list[list[Placement | _ShardingPlaceholder]]:
+    # Every input dim maps to the same output dim (C, H, W are rescaled by the
+    # factor, which the full-mesh filter checks). The op is a permutation of
+    # elements, so every pending reduction passes through.
+    ndim = _get_ndim(args_schema[0])
+    strategies: list[list[Placement | _ShardingPlaceholder]] = [
+        [_ShardingPlaceholder(dim)] * 2 for dim in range(ndim)
+    ]
+    for reduce_op in ("sum", "avg", "max", "min"):
+        strategies.append([Partial(reduce_op)] * 2)
     return strategies
 
 
@@ -2244,6 +2310,7 @@ BATCH_NORM_3OUT_OPS = [
 
 BATCH_NORM_4OUT_OPS = [
     aten._batch_norm_with_update.default,
+    aten._batch_norm_no_update.default,
 ]
 
 
