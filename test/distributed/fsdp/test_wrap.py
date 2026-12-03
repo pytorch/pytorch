@@ -36,7 +36,6 @@ from torch.nn.modules.batchnorm import _BatchNorm
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
-    _move_to_device,
     DEVICEInitMode,
     DummyProcessGroup,
     FSDPInitMode,
@@ -165,38 +164,29 @@ class TestFSDPWrap(FSDPTestContinuous):
     def setUp(self) -> None:
         super().setUp()
 
-    def _get_linear(self, fin, fout):
-        return nn.Linear(fin, fout, bias=False)
+    @staticmethod
+    def _get_linear(device):
+        return nn.Linear(1, 1, bias=False).to(device)
 
-    def _get_already_wrapped_fsdp(
-        self, device_init_mode=DEVICEInitMode.DEVICE_BEFORE, nested=False
-    ) -> FSDP:
-        fn_self = self
+    def _get_already_wrapped_fsdp(self, device, device_init_mode, nested) -> FSDP:
+        init_device = (
+            device if device_init_mode == DEVICEInitMode.DEVICE_BEFORE else "cpu"
+        )
+        linear = functools.partial(self._get_linear, init_device)
 
         class MyModel(nn.Module):
             def __init__(self, nested):
                 super().__init__()
-                # TODO: test the various init modes.
-                move_to_device = device_init_mode == DEVICEInitMode.DEVICE_BEFORE
                 # if nested=True, the FSDP module will be nested one layer deep
                 # and we should pick that up.
                 if nested:
                     self.lin1 = nn.Sequential(
-                        _move_to_device(fn_self._get_linear(1, 1), move_to_device),
-                        FSDP(
-                            _move_to_device(fn_self._get_linear(1, 1), move_to_device)
-                        ),
+                        linear(), FSDP(linear(), device_id=device)
                     )
                 else:
-                    self.lin1 = FSDP(
-                        _move_to_device(fn_self._get_linear(1, 1), move_to_device)
-                    )
-                self.lin2 = FSDP(
-                    _move_to_device(fn_self._get_linear(1, 1), move_to_device)
-                )
-                self.lin3 = FSDP(
-                    _move_to_device(fn_self._get_linear(1, 1), move_to_device)
-                )
+                    self.lin1 = FSDP(linear(), device_id=device)
+                self.lin2 = FSDP(linear(), device_id=device)
+                self.lin3 = FSDP(linear(), device_id=device)
 
             def forward(self, input: torch.Tensor) -> torch.Tensor:
                 return self.lin3(self.lin2(self.lin1(input)))
@@ -214,11 +204,10 @@ class TestFSDPWrap(FSDPTestContinuous):
         Test that an error is raised if we attempt to wrap when submodules are
         already FSDP.
         """
-        wrapped_fsdp = self._get_already_wrapped_fsdp(
-            nested=nested, device_init_mode=device_init_mode
-        )
+        device = torch.device(torch.device(device).type, self.rank)
+        wrapped_fsdp = self._get_already_wrapped_fsdp(device, device_init_mode, nested)
         if device_init_mode == DEVICEInitMode.DEVICE_AFTER:
-            wrapped_fsdp = wrapped_fsdp.to(device=torch.device(device).type)
+            wrapped_fsdp = wrapped_fsdp.to(device)
 
         wrapped_module_name = "lin1.1" if nested else "lin1"
         with self.assertRaisesRegex(
@@ -343,15 +332,16 @@ class TestFSDPWrap(FSDPTestContinuous):
             # they don't work together, expected
             return
 
-        device_type = torch.device(device).type
-        move_to_device = device_init_mode == DEVICEInitMode.DEVICE_BEFORE
+        device = torch.device(torch.device(device).type, self.rank)
+        init_device = (
+            device if device_init_mode == DEVICEInitMode.DEVICE_BEFORE else "cpu"
+        )
+        linear = functools.partial(self._get_linear, init_device)
 
         class Nested(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
-                self.nested_lin = _move_to_device(
-                    nn.Linear(1, 1, bias=False), move_to_device
-                )
+                self.nested_lin = linear()
 
             def forward(self, input):
                 return self.nested_lin(input)
@@ -359,9 +349,9 @@ class TestFSDPWrap(FSDPTestContinuous):
         class MyModel(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
-                self.lin1 = _move_to_device(nn.Linear(1, 1, bias=False), move_to_device)
-                self.lin2 = _move_to_device(nn.Linear(1, 1, bias=False), move_to_device)
-                self.lin3 = _move_to_device(nn.Linear(1, 1, bias=False), move_to_device)
+                self.lin1 = linear()
+                self.lin2 = linear()
+                self.lin3 = linear()
                 self.lin4 = Nested()
 
             def forward(self, input):
@@ -374,12 +364,13 @@ class TestFSDPWrap(FSDPTestContinuous):
                 size_based_auto_wrap_policy,
                 min_num_params=0,  # wrap all modules
             ),
+            device_id=device,
             cpu_offload=cpu_offload,
             backward_prefetch=backward_prefetch,
             forward_prefetch=forward_prefetch,
         )
         if device_init_mode == DEVICEInitMode.DEVICE_AFTER:
-            wrapped_model = wrapped_model.to(device=device_type)
+            wrapped_model = wrapped_model.to(device)
 
         modules_in_fsdp_graph_order = [
             wrapped_model.module.lin1,
@@ -398,7 +389,7 @@ class TestFSDPWrap(FSDPTestContinuous):
 
         # Run model a few times for sanity check.
         optim = torch.optim.SGD(wrapped_model.parameters(), lr=1e-2, momentum=0.9)
-        inp = torch.ones(1).to(device=device_type)
+        inp = torch.ones(1).to(device)
         for _ in range(6):
             optim.zero_grad()
             loss = wrapped_model(inp).sum()
