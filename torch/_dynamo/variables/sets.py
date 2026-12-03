@@ -27,7 +27,7 @@ from torch.utils._ordered_set import OrderedSet
 from .. import variables
 from ..bytecode_transformation import create_call_function, create_instruction
 from ..exc import raise_observed_exception, raise_type_error
-from ..guards import GuardBuilder, install_guard
+from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import is_constant_source, is_from_local_source
 from ..utils import (
     _item_debug_repr,
@@ -269,7 +269,16 @@ class BaseSetVariable(VariableTracker):
         from .dicts import ConstDictVariable
 
         if isinstance(other, ConstDictVariable):
-            other.install_dict_order_guard(tx)
+            name = strip_local_scope(other.source.name) if other.source else "dict"
+            other.install_dict_order_guard(
+                tx,
+                recompile_hint=(
+                    f"`{name}` supplied dictionary keys to `set.isdisjoint()`; "
+                    "to match python, dynamo must trace until the first key match. "
+                    "To match potential generator side effects, the key order replay "
+                    "must exactly match. Keep the key set and order stable."
+                ),
+            )
         if isinstance(other, (BaseSetVariable, ConstDictVariable)):
             yield from other.items.keys()
             return
@@ -285,7 +294,17 @@ class BaseSetVariable(VariableTracker):
         from .dicts import ConstDictVariable
 
         if isinstance(other, ConstDictVariable):
-            other.install_dict_order_guard(tx)
+            name = strip_local_scope(other.source.name) if other.source else "dict"
+            other.install_dict_order_guard(
+                tx,
+                recompile_hint=(
+                    f"`{name}` supplied dictionary keys as a set-operation operand "
+                    "during tracing. Reloading the old elements cannot discover a "
+                    "new key, so the operand must be rebuilt when the key set "
+                    "changes. The order check is conservative for a mathematical "
+                    "set result. Keep the key set and order stable."
+                ),
+            )
         if isinstance(other, (BaseSetVariable, ConstDictVariable)):
             return list(other.items.keys())
         return [HashableTracker(x) for x in unpack_iterable(tx, other)]

@@ -1015,7 +1015,30 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         # __getitem__; else treat arg as iterable of (key, value) pairs.
         # kwargs are always merged on top.
         # ref: https://github.com/python/cpython/blob/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Objects/dictobject.c#L3571
-        self.install_dict_keys_match_guard()
+        name = strip_local_scope(self.source.name) if self.source else "dict"
+        if self.should_reconstruct_all:
+            self.install_dict_order_guard(
+                tx,
+                recompile_hint=(
+                    f"`{name}.update()` replays a destination already marked for "
+                    "full reconstruction. Dynamo clears and rebuilds it from traced "
+                    "entries, so both the key set and order must match; otherwise "
+                    "unrelated keys can be dropped or the rebuilt order can be "
+                    "stale. Keeping the same keys in the same order avoids this "
+                    "failure."
+                ),
+            )
+        else:
+            self.install_dict_keys_match_guard(
+                recompile_hint=(
+                    f"`{name}.update()` recorded its starting key set because a "
+                    "dictionary replay can rebuild the destination. Without it, an "
+                    "unrelated key added after tracing could be dropped. The "
+                    "complete-key-set check is conservative when this update only "
+                    "needs to replay changed entries. Keeping the same key set "
+                    "avoids this failure."
+                )
+            )
         check_positional(tx, "update", len(args), 0, 1)
         if args or kwargs:
             tx.output.side_effects.mutation(self)
@@ -1024,7 +1047,20 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             if isinstance(other, ConstDictVariable):
                 # NB - Guard on all the keys of the other dict to ensure
                 # correctness.
-                other.install_dict_keys_match_guard()
+                other_name = (
+                    strip_local_scope(other.source.name) if other.source else "dict"
+                )
+                other.install_dict_order_guard(
+                    tx,
+                    recompile_hint=(
+                        f"`{other_name}` was the incoming mapping for "
+                        f"`{name}.update()`; Dynamo enumerated its keys while "
+                        "tracing to generate the concrete merge writes. A newly "
+                        "added incoming key would otherwise be omitted. Keeping "
+                        "the same incoming keys in the same order avoids this "
+                        "failure."
+                    ),
+                )
                 self.items.update(other.items)
             elif isinstance(
                 other,
@@ -1070,7 +1106,17 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             value = args[1] if len(args) == 2 else ConstantVariable.create(None)
             generic_setitem(tx, self, args[0], value)
             return value
-        self.install_dict_keys_match_guard()
+        name = strip_local_scope(self.source.name) if self.source else "dict"
+        self.install_dict_keys_match_guard(
+            recompile_hint=(
+                f"`{name}.setdefault()` specialized on whether the requested key "
+                "was present, then recorded the corresponding return value and "
+                "dictionary writeback. The complete-key-set check also protects "
+                "unrelated entries, so an unrelated key change can recompile even "
+                "when the requested key did not change. Keeping the same key set "
+                "avoids this failure."
+            )
+        )
         key = self._lookup_key(
             tx,
             args[0],
@@ -1196,7 +1242,29 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             return super().mp_ass_subscript_impl(tx, key, value)
 
         # value=None signals delete (CPython NULL sentinel).
-        self.install_dict_keys_match_guard()
+        name = strip_local_scope(self.source.name) if self.source else "dict"
+        if value is None:
+            self.install_dict_keys_match_guard(
+                recompile_hint=(
+                    f"`del {name}[key]` requires the complete starting key set "
+                    "because Dynamo replays deletion by clearing and rebuilding "
+                    "the dictionary from traced survivors. Without it, an "
+                    "unrelated key added after tracing could be dropped or a "
+                    "traced survivor removed at runtime could reappear. Keeping "
+                    "the same key set avoids this failure."
+                )
+            )
+        else:
+            self.install_dict_keys_match_guard(
+                recompile_hint=(
+                    f"`{name}[key] = value` uses a complete key-set guard due to "
+                    "dynamo side effect replay tracking. This guard ensures the "
+                    "resulting dict has the correct key order. The write itself "
+                    "may be replayable with narrower key-presence checks, so Dynamo may be able to support "
+                    "assignment-specific guards in the future. Keeping the same "
+                    "key set avoids this failure."
+                )
+            )
         site_orig = (
             f"{self.source.name if self.source else 'dict'}["
             f"{key.source.name if key.source else 'key'}]"
@@ -1222,7 +1290,16 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
 
     def mp_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         """Mapping length for dict objects."""
-        self.install_dict_keys_match_guard()
+        name = strip_local_scope(self.source.name) if self.source else "dict"
+        self.install_dict_keys_match_guard(
+            recompile_hint=(
+                f"`len({name})` was replaced with the entry count seen while "
+                "tracing. Dynamo checks the complete key set to keep that count "
+                "valid, so replacing one key with another can recompile even when "
+                "the length is unchanged. Keeping the same key set avoids this "
+                "failure."
+            )
+        )
         return VariableTracker.build(tx, len(self.items))
 
     def clone(self, **kwargs: Any) -> VariableTracker:
@@ -1338,8 +1415,26 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
                     explanation="The OrderedDict has instance attributes, or a pending dictionary write could have modified them. Dynamo cannot preserve this state when tracing the copy.",
                     hints=["Copy the OrderedDict outside the compiled region."],
                 )
-            install_guard(instance_dict.make_guard(GuardBuilder.SEQUENCE_LENGTH))
-            self.install_dict_order_guard(tx)
+            name = strip_local_scope(self.source.name)
+            install_guard(
+                instance_dict.make_guard(GuardBuilder.SEQUENCE_LENGTH),
+                recompile_hint=(
+                    f"`{name}.__dict__` was empty when `{name}.__reduce_ex__()` "
+                    "was traced. The empty-instance-state guard prevents a "
+                    "reconstructed OrderedDict from silently omitting an attribute "
+                    "added later."
+                ),
+            )
+            self.install_dict_order_guard(
+                tx,
+                recompile_hint=(
+                    f"`{name}.__reduce_ex__()` recorded the OrderedDict iterator "
+                    "and reconstruction sequence in traced entry order. Reordering "
+                    "the same entries must reconstruct the new sequence rather "
+                    "than reuse the old constant result. Keeping traversal order "
+                    "stable avoids this failure."
+                ),
+            )
 
         reduced = self.as_python_constant().__reduce_ex__(args[0].as_python_constant())
         return variables.TupleVariable(

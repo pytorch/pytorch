@@ -54,7 +54,7 @@ from ..exc import (
     UserError,
     UserErrorType,
 )
-from ..guards import GuardBuilder, install_guard
+from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import (
     AttrSource,
     GetItemSource,
@@ -4128,7 +4128,17 @@ class FrozenSetBuiltinVariable(TypeVariable):
         # instead of re-hashing, mirroring CPython's set_update_internal fast
         # path (do-not-rehash-dict-keys).
         if isinstance(args[0], variables.ConstDictVariable):
-            args[0].install_dict_order_guard(tx)
+            name = strip_local_scope(args[0].source.name) if args[0].source else "dict"
+            args[0].install_dict_order_guard(
+                tx,
+                recompile_hint=(
+                    f"`frozenset({name})` reused `{name}`'s cached key hashes while tracing, "
+                    "matching CPython's dict-to-set fast path. The traced snapshot cannot "
+                    "discover a newly added key, and it guards insertion order because the "
+                    "resulting frozenset's concrete iteration order can depend on it. Keep the "
+                    "key set and order stable to avoid this recompile."
+                ),
+            )
         if isinstance(
             args[0],
             (

@@ -66,6 +66,7 @@ from ..guards import (
     install_guard,
     install_not_in_instance_dict_guard,
     is_portable_function_guard,
+    strip_local_scope,
 )
 from ..source import (
     AttrSource,
@@ -1671,7 +1672,16 @@ class UserDefinedClassVariable(UserDefinedVariable):
             # Constant-folded constructors can consume mapping insertion order.
             for arg in [*args, *kwargs.values()]:
                 if isinstance(arg, variables.ConstDictVariable):
-                    arg.install_dict_order_guard(tx)
+                    name = strip_local_scope(arg.source.name) if arg.source else "dict"
+                    arg.install_dict_order_guard(
+                        tx,
+                        recompile_hint=(
+                            f"`Dynamo specialized on the result of the "
+                            f"`{self.value.__qualname__}(...)` call evaluated with `{name}`. "
+                            f"`{name}` must keep the same keys in the same order for that "
+                            "specialization to apply."
+                        ),
+                    )
             # constant fold
             return VariableTracker.build(
                 tx,

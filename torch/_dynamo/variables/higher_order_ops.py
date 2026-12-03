@@ -61,6 +61,7 @@ from ..exc import (
     unimplemented,
     Unsupported,
 )
+from ..guards import strip_local_scope
 from ..source import AttrSource, DictGetItemSource
 from ..utils import (
     proxy_args_kwargs,
@@ -4266,7 +4267,21 @@ def _guard_flex_gemm_constant(vt: VariableTracker) -> Any:
     """Specialize static metadata and guard nested option key sets."""
     vt = vt.realize()
     if isinstance(vt, ConstDictVariable):
-        vt.install_dict_keys_match_guard()
+        name = strip_local_scope(vt.source.name) if vt.source else "dict"
+        option_role = (
+            "a nested option mapping"
+            if isinstance(vt.source, DictGetItemSource)
+            else "the FlexGEMM kernel_options mapping"
+        )
+        vt.install_dict_keys_match_guard(
+            recompile_hint=(
+                f"`{name}` ({option_role}) became static "
+                "kernel-option metadata while tracing, including option names in "
+                "nested dictionaries. A newly added option name would otherwise "
+                "be omitted from the specialization. Keep the same option keys, "
+                "including nested option keys."
+            )
+        )
         return {
             key.vt.as_python_constant(): _guard_flex_gemm_constant(value)
             for key, value in vt.items.items()

@@ -4482,14 +4482,175 @@ class DictGuardTests(LoggingTestCase):
             )
         else:
             self.assertIn(
-                "This guard was installed by internal Dynamo tracing. "
-                "Please see the user stack trace to find the traced user "
-                "call resulting in this guard installation. Dynamo recorded "
-                "the dictionary's complete key set rather than rediscovering "
-                "keys on each call; a new key could otherwise be omitted "
-                "from a result or mutation replay.",
+                "`len(d)` was replaced with the entry count seen while tracing",
                 failures[0],
             )
+
+    def test_dict_update_recompile_hint(self):
+        failures = []
+
+        def fn(x, d, other):
+            d.update(other)
+            return x + 1, d
+
+        compiled_fn = torch._dynamo.optimize(
+            "eager",
+            nopython=True,
+            guard_fail_fn=lambda failure: failures.append(failure.reason),
+        )(fn)
+        x = torch.ones(1)
+        compiled_fn(x, {"a": 1}, {"b": 2})
+        compiled_fn(x, {"a": 1, "c": 3}, {"b": 2, "z": 4})
+
+        self.assertIn("`d.update()` recorded its starting key set", failures[0])
+
+    def test_dict_update_other_order_is_preserved(self):
+        def fn(x, d, other):
+            d.update(other)
+            return x + 1, d
+
+        compiled_fn = torch._dynamo.optimize("eager", nopython=True)(fn)
+        x = torch.ones(1)
+        compiled_fn(x, {"a": 1}, {"x": 2, "y": 3})
+        result = compiled_fn(x, {"a": 1}, {"y": 3, "x": 2})
+
+        expected_d = {"a": 1}
+        expected = fn(x, expected_d, {"y": 3, "x": 2})
+        self.assertEqual(list(result[1]), list(expected[1]))
+
+    def test_dict_update_self_order_is_preserved_after_reconstruction(self):
+        def fn(x, d, other):
+            del d["gone"]
+            d.update(other)
+            return x + 1, d
+
+        compiled_fn = torch._dynamo.optimize("eager", nopython=True)(fn)
+        x = torch.ones(1)
+        compiled_fn(x, {"a": 1, "b": 2, "gone": 3}, {"x": 4, "y": 5})
+        result = compiled_fn(x, {"b": 2, "a": 1, "gone": 3}, {"x": 4, "y": 5})
+
+        expected_d = {"b": 2, "a": 1, "gone": 3}
+        expected = fn(x, expected_d, {"x": 4, "y": 5})
+        self.assertEqual(list(result[1]), list(expected[1]))
+
+    def test_dict_setitem_recompile_hint(self):
+        failures = []
+
+        def fn(x, d):
+            d["scale"] = 2
+            return x + 1, d
+
+        compiled_fn = torch._dynamo.optimize(
+            "eager",
+            nopython=True,
+            guard_fail_fn=lambda failure: failures.append(failure.reason),
+        )(fn)
+        x = torch.ones(1)
+        compiled_fn(x, {"kept": 1})
+        compiled_fn(x, {"kept": 1, "unrelated": 3})
+
+        self.assertIn("`d[key] = value` uses a complete key-set guard", failures[0])
+
+    def test_dict_delitem_recompile_hint(self):
+        failures = []
+
+        def fn(x, d):
+            del d["gone"]
+            return x + 1, d
+
+        compiled_fn = torch._dynamo.optimize(
+            "eager",
+            nopython=True,
+            guard_fail_fn=lambda failure: failures.append(failure.reason),
+        )(fn)
+        x = torch.ones(1)
+        compiled_fn(x, {"a": 1, "gone": 2})
+        compiled_fn(x, {"a": 1, "b": 3, "gone": 2})
+
+        self.assertIn(
+            "`del d[key]` requires the complete starting key set", failures[0]
+        )
+
+    def test_ordered_dict_reduce_recompile_hint(self):
+        failures = []
+
+        def fn(x, d):
+            result = d.__reduce_ex__(4)
+            return x + 1, list(result[-1])
+
+        compiled_fn = torch._dynamo.optimize(
+            "eager",
+            nopython=True,
+            guard_fail_fn=lambda failure: failures.append(failure.reason),
+        )(fn)
+        x = torch.ones(1)
+        compiled_fn(x, OrderedDict(a=1, b=2))
+        compiled_fn(x, OrderedDict(b=2, a=1))
+
+        self.assertIn(
+            "`d.__reduce_ex__()` recorded the OrderedDict iterator", failures[0]
+        )
+
+    def test_flex_gemm_options_recompile_hint(self):
+        from torch._higher_order_ops import flex_gemm
+
+        failures = []
+
+        def fn(x, other, d):
+            return flex_gemm(torch.mm, (x, other), torch.relu, kernel_options=d)
+
+        compiled_fn = torch._dynamo.optimize(
+            "eager",
+            nopython=True,
+            dynamic=True,
+            guard_fail_fn=lambda failure: failures.append(failure.reason),
+        )(fn)
+        x = other = torch.ones(2, 2)
+        compiled_fn(x, other, {"backend": "TRITON"})
+        compiled_fn(x, other, {"backend": "TRITON", "config": {"tile_m": 64}})
+
+        self.assertIn(
+            "`d` (the FlexGEMM kernel_options mapping) became static", failures[0]
+        )
+
+    def test_set_disjoint_recompile_hint(self):
+        failures = []
+
+        def fn(x, d):
+            return x + {"a"}.isdisjoint(d)
+
+        compiled_fn = torch._dynamo.optimize(
+            "eager",
+            nopython=True,
+            guard_fail_fn=lambda failure: failures.append(failure.reason),
+        )(fn)
+        x = torch.ones(1)
+        compiled_fn(x, {"b": 2})
+        compiled_fn(x, {"a": 1})
+
+        self.assertIn("`d` supplied dictionary keys to `set.isdisjoint()`", failures[0])
+
+    def test_constant_folded_constructor_recompile_hint(self):
+        failures = []
+
+        def fn(x, d):
+            fields = enum.Enum("Fields", d)
+            return x + (fields.b.name == "a")
+
+        compiled_fn = torch._dynamo.optimize(
+            "eager",
+            nopython=True,
+            guard_fail_fn=lambda failure: failures.append(failure.reason),
+        )(fn)
+        x = torch.ones(1)
+        compiled_fn(x, {"a": 1, "b": 1})
+        compiled_fn(x, {"b": 1, "a": 1})
+
+        self.assertIn(
+            "Dynamo specialized on the result of the `Enum(...)` call evaluated "
+            "with `d`",
+            failures[0],
+        )
 
     def test_complete_mapping_snapshot_hint_arguments(self):
         value = dicts_variables.ConstDictVariable({}, source=LocalSource("d"))
@@ -4696,7 +4857,7 @@ class DictGuardTests(LoggingTestCase):
         self.assertEqual(y, x.cos())
         record = self.getRecord(records, "d2")
         self.assertIn(
-            """KeyError on d2[5]""",
+            "`d2` was the incoming mapping for `dict.update()`",
             munge_exc(record.getMessage()),
         )
 
@@ -4723,7 +4884,7 @@ class DictGuardTests(LoggingTestCase):
         self.assertEqual(y, x.cos())
         record = self.getRecord(records, "d1")
         self.assertIn(
-            """KeyError on d1[3]""",
+            "`d1` was the incoming mapping for `d2.update()`",
             munge_exc(record.getMessage()),
         )
 
