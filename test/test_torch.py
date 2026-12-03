@@ -1613,7 +1613,7 @@ class TestTorchDeviceType(TestCase):
                 for _ in range(5):
                     res, _ = torch.nn.functional.max_pool3d(
                         input, ks, st, pa, di, cm, return_indices=True)
-                    res.backward(torch.ones_like(res))
+                    res.backward(torch.randn_like(res))
                     if grad is None:
                         grad = input.grad
                     else:
