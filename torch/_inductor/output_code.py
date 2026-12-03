@@ -648,6 +648,7 @@ class CompiledFxGraph(OutputCode):
     kernel_free_cudagraph: bool
 
     cudagraph_info: CudagraphCachedInfo | None
+    cudagraphs_requested: bool
     partition_maps: list[GraphPartitionMap] | None
     partition_plan: GraphPartitionPlan
     has_uncaptured_partition: bool
@@ -757,6 +758,10 @@ class CompiledFxGraph(OutputCode):
         self.inputs_to_check = ()
 
         cudagraph_info = None
+        # Whether the graph compiled with CUDA graphs asked for. Lowering can
+        # still keep it out of them (disabled_cudagraphs_reason), which leaves
+        # no cudagraph_info, as when they were not asked for.
+        self.cudagraphs_requested = bool(cudagraphs)
         if cudagraphs:
             # check cudagraph disabling reasons from inductor lowering
             if self.disabled_cudagraphs_reason:

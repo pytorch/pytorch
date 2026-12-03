@@ -2376,6 +2376,7 @@ class PrecompileSession(Generic[_P, _R]):
             custom_op_modules=modules,
             custom_ops=ops,
             custom_op_keys=keys,
+            cudagraph_config=self._cudagraph_config(backends),
             inductor_options=options,
         )
 
@@ -2415,6 +2416,33 @@ class PrecompileSession(Generic[_P, _R]):
                     package.device_types.get(backend_id, ())
                 )
         return op_devices
+
+    def _cudagraph_config(
+        self, backends: dict[str, BackendCacheArtifact[Any]]
+    ) -> dict[str, dict[str, bool]]:
+        """Per Inductor backend, the config load post-compiles it under.
+
+        CUDA graphs are on if one of the backend's graphs compiled with them asked
+        for. Such a graph then runs as one, or is reported as skipped again if it
+        cannot, and a graph that did not ask is not counted as skipped.
+        """
+        from torch._functorch._aot_autograd.aot_autograd_result import (
+            BundledAOTAutogradCacheArtifact,
+        )
+        from torch._inductor.output_code import CompiledFxGraph
+
+        config: dict[str, dict[str, bool]] = {}
+        for backend_id, artifact in backends.items():
+            if not isinstance(artifact, BundledAOTAutogradCacheArtifact):
+                continue
+            compiled = (artifact.content.compiled_fw, artifact.content.compiled_bw)
+            graphs = [c.result for c in compiled if c is not None]
+            flags = [
+                g.cudagraphs_requested for g in graphs if isinstance(g, CompiledFxGraph)
+            ]
+            if flags:
+                config[backend_id] = {"triton.cudagraphs": any(flags)}
+        return config
 
     def _custom_op_sections(
         self,
