@@ -495,7 +495,7 @@ class AutogradFunctionTests(torch._dynamo.test_case.TestCase):
             def backward(ctx, grad_output):
                 return grad_output
 
-        class Holder:  # spoofed metadata must not override the actual type
+        class Holder:
             __class__, __name__, __self__ = types.BuiltinMethodType, "apply", Function
             __eq__ = staticmethod(bool)
 
@@ -512,8 +512,7 @@ class AutogradFunctionTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(opt_fn(x), x + 1)
         self.assertEqual(opt_fn(x, holder.target), fn(x, holder.target))
 
-        exported = dynamo_graph_capture_for_export(fn)(x)
-        self.assertEqual(exported(x), fn(x))
+        self.assertEqual(dynamo_graph_capture_for_export(fn)(x)(x), fn(x))
 
         replacement = Function.__subclasshook__
         self.assertIs(replacement.__self__, Function)
