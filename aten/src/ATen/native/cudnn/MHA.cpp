@@ -169,13 +169,12 @@ void run_cudnn_SDP_bprop_nestedtensor(
 #else // AT_CUDNN_ENABLED && CUDNN_VERSION >= 8900 && CUDNN_FRONTEND_VERSION >=
       // 10100
 #if AT_CUDNN_ENABLED()
+#include <ATen/cudnn/Handle.h>
+#include <cudnn.h>
 #include <cudnn_frontend.h>
 #endif
 
 #include <ATen/cuda/CUDAContext.h>
-#if AT_CUDNN_ENABLED()
-#include <ATen/cudnn/Handle.h>
-#endif
 #include <ATen/native/cudnn/MHA.h>
 #include <ATen/native/transformers/cuda/sdp_utils.h>
 #include <ATen/native/transformers/sdp_utils.h>
@@ -188,9 +187,6 @@ void run_cudnn_SDP_bprop_nestedtensor(
 
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/util/safe_conv.h>
-#if AT_CUDNN_ENABLED()
-#include <cudnn.h>
-#endif
 
 #include <cstdint>
 #include <iostream>
