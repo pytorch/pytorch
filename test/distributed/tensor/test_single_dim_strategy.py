@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from torch.distributed._local_tensor import LocalTensor, LocalTensorMode
 from torch.distributed.tensor import (
     DeviceMesh,
@@ -2156,10 +2157,18 @@ class TestSingleDimStrategyRegistration(TestCase):
         propagator = DTensor._op_dispatcher.sharding_propagator
         registry = propagator.op_single_dim_strategy_funcs
         aten = torch.ops.aten
-        self.assertIs(
-            registry[aten.mean.dtype_out].full_mesh_strategy_filter,
-            registry[aten.mean.dim].full_mesh_strategy_filter,
-        )
+        # Variants get the base op's filter, adapted to see base-op calls. The
+        # argmax/argmin filter mirrors argminmax_handler, which argmax.out does
+        # not go through, so it is not inherited.
+        for op in (
+            aten.mean.dtype_out,
+            aten.convolution.out,
+            aten.convolution_backward.out,
+            aten.pixel_shuffle.out,
+            aten.pixel_unshuffle.out,
+        ):
+            self.assertIsNotNone(registry[op].full_mesh_strategy_filter, msg=str(op))
+        self.assertIsNone(registry[aten.argmax.out].full_mesh_strategy_filter)
         # The out placement decides the output placement, so it must be in the
         # sharding cache key.
         for op in (aten.sum.IntList_out, aten.mean.dtype_out, aten.amax.out):
@@ -2169,6 +2178,46 @@ class TestSingleDimStrategyRegistration(TestCase):
                     op
                 ].static_kwargkey,
             )
+
+    def test_autogen_out_variants_with_op_specific_filters(self):
+        # The convolution filter checks op_schema.op and the pixel_shuffle
+        # filter picks its granularity from it, so the out variants must reach
+        # them as their base ops.
+        aten = torch.ops.aten
+        mesh = DeviceMesh("cpu", torch.arange(self.world_size))
+        ws = self.world_size
+        with LocalTensorMode(self.world_size):
+            x = torch.randn(ws, 4, 4, 4)
+            w = torch.randn(3, 4, 3, 3)
+            args = ([1, 1], [0, 0], [1, 1], False, [0, 0], 1)
+            expected = aten.convolution.default(x, w, None, *args)
+            dx = distribute_tensor(x, mesh, [Shard(0)])
+            dw = distribute_tensor(w, mesh, [Replicate()])
+            out = distribute_tensor(torch.empty_like(expected), mesh, [Shard(0)])
+            self.assertIs(aten.convolution.out(dx, dw, None, *args, out=out), out)
+            self.assertEqual(out.placements, (Shard(0),))
+            full = out.full_tensor()._local_tensors[0]
+            self.assertEqual(full, expected)
+
+            # pixel_shuffle's local C must be a multiple of r^2 = 4: 4 * ws
+            # channels keep Shard(1), 4 * (ws + 1) (5 per rank on 4 ranks) must not.
+            for channels, keeps_shard in ((4 * ws, True), (4 * (ws + 1), False)):
+                x = torch.randn(1, channels, 2, 2)
+                expected = F.pixel_shuffle(x, 2)
+                dx = distribute_tensor(x, mesh, [Shard(1)])
+                out_placement = Shard(1) if keeps_shard else Replicate()
+                out = distribute_tensor(
+                    torch.empty_like(expected), mesh, [out_placement]
+                )
+                self.assertIs(aten.pixel_shuffle.out(dx, 2, out=out), out)
+                full = out.full_tensor()._local_tensors[0]
+                self.assertEqual(full, expected)
+                if not keeps_shard:
+                    out = distribute_tensor(
+                        torch.empty_like(expected), mesh, [Shard(1)]
+                    )
+                    with self.assertRaises(RuntimeError):
+                        aten.pixel_shuffle.out(dx, 2, out=out)
 
     def test_hand_registered_reductions_have_no_out_args(self):
         # Their strategies emit no placement for out=; autogen derives the out
