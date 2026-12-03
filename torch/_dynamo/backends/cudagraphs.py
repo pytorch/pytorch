@@ -40,6 +40,7 @@ from torch._inductor.cudagraph_utils import (
     get_mutation_stack_trace,
     get_placeholder_info,
     log_cudagraph_skip_and_bump_counter,
+    _with_fx_subgraphs,
 )
 from torch._inductor.utils import (
     BoxedBool,
@@ -134,12 +135,11 @@ def check_for_skip(aot_model: torch.fx.GraphModule, num_fixed: int) -> str | Non
     device = next(iter(device_node_mapping))
     # XPU doesn't support cond node currently
     if device.type != "cuda":
-        for node in aot_model.graph.nodes:
-            if node.target in (
-                torch.ops.higher_order.cond,
-                torch.ops.higher_order.while_loop,
-            ):
-                return format_default_skip_message(f"incompatible op ({node.name})")
+        hops = torch.ops.higher_order
+        for gm in _with_fx_subgraphs(aot_model):
+            for node in gm.graph.nodes:
+                if node.target in (hops.cond, hops.switch, hops.while_loop):
+                    return format_default_skip_message(f"incompatible op ({node.name})")
 
     if node := get_first_incompatible_cudagraph_node(aot_model):
         return format_default_skip_message(f"incompatible op ({node.name})")
@@ -279,7 +279,6 @@ class CudagraphsBackend:
 # for debugging and can serve as a perf baseline.
 _cudagraphs_backend = CudagraphsBackend()
 register_backend(name="cudagraphs", compiler_fn=_cudagraphs_backend)
-register_backend(name="acceleratorgraphs", compiler_fn=_cudagraphs_backend)
 
 
 def cudagraphs_inner(
