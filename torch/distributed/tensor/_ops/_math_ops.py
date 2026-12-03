@@ -1826,38 +1826,48 @@ def linalg_cross_strategy(
 # ---------------------------------------------------------------------------
 
 
+# Nearest modes copy elements (forward) or sum gradients (backward), so they
+# are linear for every dtype.
+_UPSAMPLE_NEAREST_OPS = [
+    aten.upsample_nearest1d.default,
+    aten.upsample_nearest2d.default,
+    aten.upsample_nearest3d.default,
+    aten._upsample_nearest_exact1d.default,
+    aten._upsample_nearest_exact2d.default,
+    aten._upsample_nearest_exact3d.default,
+    aten.upsample_nearest1d_backward.default,
+    aten.upsample_nearest2d_backward.default,
+    aten.upsample_nearest3d_backward.default,
+    aten._upsample_nearest_exact1d_backward.default,
+    aten._upsample_nearest_exact2d_backward.default,
+    aten._upsample_nearest_exact3d_backward.default,
+]
+
+# Interpolating modes weight and round, so they are linear only for floating
+# dtypes.
+_UPSAMPLE_INTERP_OPS = [
+    # Forward ops
+    aten._upsample_bilinear2d_aa.default,
+    aten._upsample_bicubic2d_aa.default,
+    aten._upsample_lanczos2d_aa.default,
+    aten._upsample_inter_area2d.default,
+    aten.upsample_bicubic2d.default,
+    aten.upsample_bilinear2d.default,
+    aten.upsample_linear1d.default,
+    aten.upsample_trilinear3d.default,
+    # Backward ops
+    aten._upsample_bilinear2d_aa_backward.default,
+    aten._upsample_bicubic2d_aa_backward.default,
+    aten._upsample_lanczos2d_aa_backward.default,
+    aten.upsample_bicubic2d_backward.default,
+    aten.upsample_bilinear2d_backward.default,
+    aten.upsample_linear1d_backward.default,
+    aten.upsample_trilinear3d_backward.default,
+]
+
+
 @register_single_dim_strategy(
-    [
-        # Forward ops
-        aten.upsample_nearest1d.default,
-        aten.upsample_nearest2d.default,
-        aten.upsample_nearest3d.default,
-        aten._upsample_nearest_exact1d.default,
-        aten._upsample_nearest_exact2d.default,
-        aten._upsample_nearest_exact3d.default,
-        aten._upsample_bilinear2d_aa.default,
-        aten._upsample_bicubic2d_aa.default,
-        aten._upsample_lanczos2d_aa.default,
-        aten._upsample_inter_area2d.default,
-        aten.upsample_bicubic2d.default,
-        aten.upsample_bilinear2d.default,
-        aten.upsample_linear1d.default,
-        aten.upsample_trilinear3d.default,
-        # Backward ops
-        aten.upsample_nearest1d_backward.default,
-        aten.upsample_nearest2d_backward.default,
-        aten.upsample_nearest3d_backward.default,
-        aten._upsample_nearest_exact1d_backward.default,
-        aten._upsample_nearest_exact2d_backward.default,
-        aten._upsample_nearest_exact3d_backward.default,
-        aten._upsample_bilinear2d_aa_backward.default,
-        aten._upsample_bicubic2d_aa_backward.default,
-        aten._upsample_lanczos2d_aa_backward.default,
-        aten.upsample_bicubic2d_backward.default,
-        aten.upsample_bilinear2d_backward.default,
-        aten.upsample_linear1d_backward.default,
-        aten.upsample_trilinear3d_backward.default,
-    ],
+    _UPSAMPLE_NEAREST_OPS + _UPSAMPLE_INTERP_OPS,
     schema_info=RuntimeSchemaInfo(1),
 )
 def interp_upsample_1out_1in_strategy(
@@ -1870,11 +1880,11 @@ def interp_upsample_1out_1in_strategy(
         [_ShardingPlaceholder(0)] * 2,
         [_ShardingPlaceholder(1)] * 2,
     ]
-    # Nearest modes only copy elements, so they are linear for every dtype.
     # The interpolating modes round integer (uint8) results, so partial inputs
-    # must be reduced before resizing them.
+    # must be reduced before resizing them. Nearest modes are linear for every
+    # dtype (see _UPSAMPLE_NEAREST_OPS).
     if (
-        "nearest" not in op._schema.name
+        op not in _UPSAMPLE_NEAREST_OPS
         and not cast(TensorMeta, args_schema[0]).dtype.is_floating_point
     ):
         return strategies
@@ -1969,12 +1979,16 @@ def interp_pool_1out_2in_strategy(
     spatial_rank = POOL_SPATIAL_RANK[op]
     if len(input_meta.shape) >= spatial_rank + 2:
         strategies.append([_ShardingPlaceholder(1)] * 3)
-    if op not in (aten.max_unpool2d.default, aten.max_unpool3d.default):
-        # The avg-pool backward ops are linear in grad_output and only read the
-        # shape of self, so P(sum/avg) pass through. max_unpool is excluded:
-        # overlapping windows give duplicate indices, and it overwrites rather
-        # than accumulates at them, so summing per-rank partial results would
-        # mix values from different duplicates.
+    if (
+        op not in (aten.max_unpool2d.default, aten.max_unpool3d.default)
+        and input_meta.dtype.is_floating_point
+    ):
+        # The avg-pool backward ops are linear in grad_output (for floating
+        # dtypes; integer division truncates, as in the forward) and only read
+        # the shape of self, so P(sum/avg) pass through. max_unpool is
+        # excluded: overlapping windows give duplicate indices, and it
+        # overwrites rather than accumulates at them, so summing per-rank
+        # partial results would mix values from different duplicates.
         for reduce_op in ("sum", "avg"):
             p = Partial(reduce_op)
             strategies.append([p, p, Replicate()])
