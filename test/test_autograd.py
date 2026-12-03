@@ -14531,6 +14531,19 @@ class TestAutogradDeviceType(TestCase):
         )
         self.assertEqual(x.grad, expected, equal_nan=True)
 
+        y = x.detach().unsqueeze(1).repeat(1, 2, 1).requires_grad_()
+        torch.logsumexp(y, dim=(1, 2), keepdim=True).sum().backward()
+        expected[1] /= 2
+        self.assertEqual(y.grad, expected.unsqueeze(1).repeat(1, 2, 1), equal_nan=True)
+
+    def test_logsumexp_backward_overflow(self, device):
+        # The float16 result overflows to inf although every input is finite.
+        x = torch.zeros(1, 70000, device=device, dtype=torch.half, requires_grad=True)
+        out = torch.logsumexp(x, dim=1)
+        self.assertEqual(out.item(), float("inf"))
+        out.sum().backward()
+        self.assertEqual(x.grad, torch.zeros_like(x))
+
     @dtypes(torch.double)
     def test_cdist_gradgrad(self, device, dtype):
         # Second-order (double) backward for cdist / _cdist_backward. p < 1 is
