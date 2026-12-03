@@ -1160,8 +1160,7 @@ class TestFullyShard1DTrainingCompose(FSDPTest):
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_partial_group_releases_deferred_all_gather_after_backward(self):
-        """Standalone grouped-module forward completes and releases deferred
-        all-gather state immediately without leaking across backward."""
+        """Standalone grouped forward releases deferred all-gather state immediately."""
         dim, vocab_size = 32, 128
         model = ChunkedHeadModel(dim, vocab_size, tie=False).to(device_type)
         fully_shard([model.norm, model.head])
@@ -1170,11 +1169,12 @@ class TestFullyShard1DTrainingCompose(FSDPTest):
 
         hidden = model(tokens, skip_head=True)
         chunk = hidden.detach().requires_grad_()
-        out = model.head(chunk)
+        logits = model.head(chunk)
         comm_ctx = model.head._get_fsdp_state()._comm_ctx
-        # Standalone grouped forward closes immediately and frees all_gather_state.
+        # Standalone grouped forward completes immediately, releasing any
+        # deferred all-gather state before backward even runs.
         self.assertIsNone(comm_ctx.all_gather_state)
-        out.sum().backward()
+        logits.sum().backward()
         self.assertIsNone(comm_ctx.all_gather_state)
 
         # Pipeline schedules use non-final backwards while accumulating grads.
@@ -3868,7 +3868,7 @@ def _chunked_head_loss(
     outer_backward_follows = hidden.requires_grad
     total_loss, hidden_grads = hidden.new_zeros(()), []
     model.head.unshard()
-    model.head.set_fsdp_hooks_enabled(False)
+    model.head.set_fsdp_enabled(False)
     try:
         for index, (chunk, label) in enumerate(
             zip(hidden.detach().chunk(4), labels.chunk(4))
@@ -3885,11 +3885,11 @@ def _chunked_head_loss(
                 if outer_backward_follows:
                     hidden_grads.append(chunk.grad)
     finally:
-        model.head.set_fsdp_hooks_enabled(True)
+        model.head.set_fsdp_enabled(True)
     if not torch.is_grad_enabled():
         model.head.reshard()
     elif not outer_backward_follows:
-        model.head.run_post_backward()
+        model.complete_backward_iteration()
     return total_loss, torch.cat(hidden_grads) if hidden_grads else None
 
 
@@ -3920,7 +3920,7 @@ def _backward_prefetch_order(model: _ChunkedLossModel) -> list:
     ]
 
 
-class TestFullyShardDisableFSDPHooks(FSDPTestContinuous):
+class TestFullyShardSetFSDPEnabled(FSDPTestContinuous):
     world_size = (
         4
         if device_type.type == "cpu"
@@ -3954,7 +3954,7 @@ class TestFullyShardDisableFSDPHooks(FSDPTestContinuous):
             self.assertEqual(param.grad.full_tensor(), ref_param.grad, msg=name)
 
     @skip_if_lt_x_gpu(4, allow_cpu=True)
-    def test_fsdp_hooks_disabled_parity(self):
+    def test_set_fsdp_enabled_parity(self):
         self.run_subtests(
             {
                 "layout": ["separate", "grouped", "tied"],
@@ -4061,7 +4061,7 @@ class TestFullyShardDisableFSDPHooks(FSDPTestContinuous):
         head_hook.remove()
 
     @skip_if_lt_x_gpu(4, allow_cpu=True)
-    def test_fsdp_hooks_disabled_exception(self):
+    def test_set_fsdp_enabled_exception(self):
         mesh = init_device_mesh(device_type.type, (self.world_size,))
         model, ref_model = self._init_models(mesh, "grouped", frozen=False)
         model.set_requires_gradient_sync(False)
@@ -4092,11 +4092,11 @@ class TestFullyShardDisableFSDPHooks(FSDPTestContinuous):
             self.assertRaisesRegex(RuntimeError, "forward boom"),
         ):
             model.head.unshard()
-            model.head.set_fsdp_hooks_enabled(False)
+            model.head.set_fsdp_enabled(False)
             try:
                 model.head(hidden.detach())
             finally:
-                model.head.set_fsdp_hooks_enabled(True)
+                model.head.set_fsdp_enabled(True)
         self.assertEqual(head_state._training_state, TrainingState.IDLE)
         for group in head_state._fsdp_param_groups:
             self.assertEqual(group._training_state, TrainingState.IDLE)
@@ -4118,7 +4118,7 @@ class TestFullyShardDisableFSDPHooks(FSDPTestContinuous):
         self._check_grads(model, ref_model)
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
-    def test_fsdp_hooks_disabled_mp_policy_and_reduce_dtype(self):
+    def test_set_fsdp_enabled_mp_policy_and_reduce_dtype(self):
         # Keeps MixedPrecisionPolicy input/output casts and restores grad_dtype
         # to reduce_dtype so chunk 0 creates float32 grads and later chunks
         # accumulate in float32.
@@ -4139,7 +4139,7 @@ class TestFullyShardDisableFSDPHooks(FSDPTestContinuous):
         self.assertEqual(hidden.dtype, torch.float32)
         chunks = [c.detach().requires_grad_() for c in hidden.chunk(2)]
         model.head.unshard()
-        model.head.set_fsdp_hooks_enabled(False)
+        model.head.set_fsdp_enabled(False)
         try:
             for idx, chunk in enumerate(chunks):
                 output = model.head(chunk)
@@ -4149,14 +4149,14 @@ class TestFullyShardDisableFSDPHooks(FSDPTestContinuous):
                 output.sum().backward()
                 self.assertEqual(model.head.weight.grad.dtype, torch.float32)
         finally:
-            model.head.set_fsdp_hooks_enabled(True)
+            model.head.set_fsdp_enabled(True)
         hidden.backward(torch.cat([c.grad for c in chunks]))
         self.assertEqual(model.head.weight.grad.dtype, torch.float32)
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
-    def test_fsdp_hooks_disabled_skips_regather_when_reshard_after_forward(self):
+    def test_set_fsdp_enabled_skips_regather_when_reshard_after_forward(self):
         # Even with reshard_after_forward=True ("always"), a shared head group
-        # stays unsharded after set_fsdp_hooks_enabled(True) so norm's outer
+        # stays unsharded after set_fsdp_enabled(True) so norm's outer
         # backward does not re-gather it, across untied (2 microbatches) and
         # tied weights.
         mesh = init_device_mesh(device_type.type, (self.world_size,))
@@ -4203,12 +4203,12 @@ class TestFullyShardDisableFSDPHooks(FSDPTestContinuous):
             self._check_grads(model, ref_model)
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
-    def test_manual_backward_finalization_reduces_unsharded_grads_without_post_backward(
+    def test_manual_backward_finalization_with_complete_backward_iteration(
         self,
     ):
         # Under manual_backward_finalization=True (e.g. PP with frozen decoder),
-        # finalize_backward() must reduce unsharded grads accumulated while FSDP
-        # hooks were disabled even if run_post_backward() was not called.
+        # root.complete_backward_iteration() marks groups pending without
+        # reducing early, and root.finalize_backward() reduces once at the end.
         mesh = init_device_mesh(device_type.type, (self.world_size,))
         model, ref_model = self._init_models(mesh, "grouped", frozen=True)
         model.set_manual_backward_finalization(True)
@@ -4220,14 +4220,15 @@ class TestFullyShardDisableFSDPHooks(FSDPTestContinuous):
             labels = torch.randint(32, (16,), device=device_type.type)
             hidden = model(tokens)
             model.head.unshard()
-            model.head.set_fsdp_hooks_enabled(False)
+            model.head.set_fsdp_enabled(False)
             try:
                 for chunk, label in zip(hidden.detach().chunk(2), labels.chunk(2)):
                     nn.functional.cross_entropy(
                         model.head(chunk), label, reduction="sum"
                     ).backward()
             finally:
-                model.head.set_fsdp_hooks_enabled(True)
+                model.head.set_fsdp_enabled(True)
+            model.complete_backward_iteration()
             nn.functional.cross_entropy(
                 ref_model.head(ref_model(tokens)), labels, reduction="sum"
             ).backward()
@@ -4255,6 +4256,9 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
         with torch.no_grad():
             model.head(model(torch.randint(16, (2, 4)), skip_head=True))
         head_state = model.head._get_fsdp_state()
+        # Standalone grouped forward closes immediately without leaving FORWARD
+        # or iter_forward_root dangling; reshard_after_forward=False keeps params
+        # unsharded until explicit reshard().
         self.assertNotIsInstance(model.head.weight, DTensor)
         self.assertFalse(head_state._modules_to_run_forward)
         self.assertEqual(head_state._training_state, TrainingState.IDLE)
@@ -4270,6 +4274,7 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
         model.head.reshard()
         for group in head_state._fsdp_param_groups:
             self.assertIsNone(group._all_gather_result)
+        # Subsequent unshard and full forward+backward work cleanly.
         model.head.unshard()
         self.assertNotIsInstance(model.head.weight, DTensor)
         model.head.reshard()
@@ -4283,7 +4288,11 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
             self.assertEqual(param.grad.full_tensor(), ref_param.grad)
 
     def test_reshard_mid_root_forward_preserves_iter_forward_root(self):
+        # Explicit reshard() on the root during its own forward must reshard
+        # unconditionally (even with reshard_after_forward=False on root) and
+        # must not wipe iter_forward_root or skip _force_complete_incomplete_states.
         mesh = init_device_mesh("cpu", (self.world_size,))
+        saw_sharded_mid_forward = False
 
         class _ReshardMidForwardModel(nn.Module):
             def __init__(self):
@@ -4293,8 +4302,10 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
                 self.head = nn.Linear(8, 16)
 
             def forward(self, tokens):
+                nonlocal saw_sharded_mid_forward
                 h = self.embed(tokens)
                 self.reshard()
+                saw_sharded_mid_forward = isinstance(self.embed.weight, DTensor)
                 return self.norm(h)
 
         model = _ReshardMidForwardModel()
@@ -4302,13 +4313,14 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
         fully_shard(model, mesh=mesh)
         with torch.no_grad():
             model(torch.arange(8).view(2, 4))
+        self.assertTrue(saw_sharded_mid_forward)
         head_state = model.head._get_fsdp_state()
         self.assertIsNone(head_state._state_ctx.iter_forward_root)
         self.assertFalse(head_state._modules_to_run_forward)
         self.assertEqual(head_state._training_state, TrainingState.IDLE)
         self.assertIsInstance(model.head.weight, DTensor)
 
-    def test_fsdp_hooks_disabled_guards_and_edge_cases(self):
+    def test_set_fsdp_enabled_guards_and_edge_cases(self):
         mesh = init_device_mesh("cpu", (self.world_size,))
         model = _ChunkedLossModel(tie=False, frozen=False)
         fully_shard(model.body, mesh=mesh)
@@ -4317,59 +4329,62 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
         tokens = torch.arange(8)
         hidden = model(tokens)
 
-        # Running with hooks disabled while still sharded raises.
-        model.head.set_fsdp_hooks_enabled(False)
-        try:
-            with self.assertRaisesRegex(RuntimeError, "must be unsharded"):
-                model.head(hidden.detach())
-        finally:
-            model.head.set_fsdp_hooks_enabled(True)
+        # Calling set_fsdp_enabled(False) while sharded raises immediately.
+        with self.assertRaisesRegex(RuntimeError, "must be unsharded"):
+            model.head.set_fsdp_enabled(False)
 
         model.head.unshard()
-        model.head.set_fsdp_hooks_enabled(False)
+        model.head.set_fsdp_enabled(False)
         try:
-            # Calling reshard() while hooks are disabled raises.
+            # Calling reshard() while FSDP is disabled raises.
             with self.assertRaisesRegex(RuntimeError, "Cannot call reshard"):
                 model.head.reshard()
-            # Calling run_post_backward() while hooks are disabled raises.
+            # Calling complete_backward_iteration() on a non-root raises.
+            with self.assertRaisesRegex(RuntimeError, "must be called on the root"):
+                model.head.complete_backward_iteration()
+            # Calling complete_backward_iteration() while FSDP is disabled raises.
             with self.assertRaisesRegex(
-                RuntimeError, "requires set_fsdp_hooks_enabled\\(True\\) first"
+                RuntimeError, "requires set_fsdp_enabled\\(True\\) first"
             ):
-                model.head.run_post_backward()
-            # Overlapping set_fsdp_hooks_enabled(False) on another module raises.
+                model.complete_backward_iteration()
+            # Overlapping set_fsdp_enabled(False) on another module raises.
+            model.body.unshard()
             with self.assertRaisesRegex(RuntimeError, "cannot overlap"):
-                model.body.set_fsdp_hooks_enabled(False)
+                model.body.set_fsdp_enabled(False)
             # Calling another FSDP module's forward raises.
             with self.assertRaisesRegex(
-                RuntimeError, "Forward while .* has FSDP hooks disabled"
+                RuntimeError, "Forward while .* has set_fsdp_enabled\\(False\\)"
             ):
                 model.body(hidden.detach())
         finally:
-            model.head.set_fsdp_hooks_enabled(True)
+            model.head.set_fsdp_enabled(True)
         model.reset_iter_state()
 
         # Un-detached backward reaching another FSDP module raises.
         hidden = model(tokens)
         model.head.unshard()
-        model.head.set_fsdp_hooks_enabled(False)
+        model.head.set_fsdp_enabled(False)
         try:
             with self.assertRaisesRegex(
-                RuntimeError, "Backward while .* has FSDP hooks disabled"
+                RuntimeError, "Backward while .* has set_fsdp_enabled\\(False\\)"
             ):
                 model.head(hidden).sum().backward()
         finally:
-            model.head.set_fsdp_hooks_enabled(True)
+            model.head.set_fsdp_enabled(True)
         model.reset_iter_state()
 
-        # run_post_backward() initializes manual_backward_finalization_active
-        # and leaves post_backward_final_callback_queued False.
+        # complete_backward_iteration() on non-root fails even after re-enabling.
         hidden = model(tokens)
         head_state = model.head._get_fsdp_state()
         model.head.unshard()
-        model.head.set_fsdp_hooks_enabled(False)
+        model.head.set_fsdp_enabled(False)
         model.head(hidden.detach()).sum().backward()
-        model.head.set_fsdp_hooks_enabled(True)
-        model.head.run_post_backward()
+        model.head.set_fsdp_enabled(True)
+        with self.assertRaisesRegex(RuntimeError, "must be called on the root"):
+            model.head.complete_backward_iteration()
+        # Calling complete_backward_iteration() on root initializes
+        # manual_backward_finalization_active and reduces/reshards cleanly.
+        model.complete_backward_iteration()
         self.assertFalse(head_state._state_ctx.post_backward_final_callback_queued)
         self.assertIsInstance(model.head.weight, DTensor)
         self.assertIsNotNone(model.head.weight.grad)
@@ -4396,11 +4411,11 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
         h = two_head(torch.randn(4, 8))
         chunk = h.detach().requires_grad_()
         two_head.head_a.unshard()
-        two_head.head_a.set_fsdp_hooks_enabled(False)
+        two_head.head_a.set_fsdp_enabled(False)
         try:
             two_head.head_a(chunk).sum().backward()
         finally:
-            two_head.head_a.set_fsdp_hooks_enabled(True)
+            two_head.head_a.set_fsdp_enabled(True)
         h.backward(chunk.grad)
         self.assertIsInstance(two_head.head_a.weight, DTensor)
         self.assertIsNotNone(two_head.head_a.weight.grad)

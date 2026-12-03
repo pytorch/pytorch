@@ -706,16 +706,6 @@ class FSDPParamGroup:
             # This method should be idempotent and safe to call even when this
             # FSDP parameter group was not used in backward (should be a no-op)
             logger.debug("%s", self._with_fqn("FSDP::post_backward"))
-            # Partial-group-forward detection: grouped ``fully_shard([a, b, ...])``
-            # where the forward ran only a subset of the group's modules (chunked
-            # loss, 1F1B, etc.). The wrapped post-hook took its partial path, so
-            # ``state._post_forward`` never ran and no ``_pre_backward`` hook was
-            # registered — ``pre_backward`` therefore never fired and state stays
-            # at FORWARD instead of transitioning IDLE → PRE_BACKWARD.
-            is_partial_group_backward = (
-                len(self.modules) > 1  # grouped (structural)
-                and self._training_state == TrainingState.FORWARD  # partial path taken
-            )
             self._training_state = TrainingState.POST_BACKWARD
             with record_function(self._with_fqn("FSDP::post_backward_reshard")):
                 if not self.reduce_grads:
@@ -852,41 +842,6 @@ class FSDPParamGroup:
                         self,
                     )
                 )
-                if is_partial_group_backward:
-                    # Serialize the default stream on this invocation's
-                    # post-accumulate event before returning to autograd.
-                    # Otherwise the next partial-group invocation's autograd
-                    # kernels queue on the default stream concurrently with
-                    # this one's accumulate on the RS stream; the caching
-                    # allocator then hands an autograd kernel a block that is
-                    # a live input/output of this accumulate, corrupting grads
-                    # on non-zero ranks. The post-accumulate event is load-
-                    # bearing (pre-accumulate reduce_scatter_event is NOT, per
-                    # MI350X); waiting at the next post_backward's entry is
-                    # too late because autograd runs between post_backwards.
-                    # No CPU sync.
-                    #
-                    # TODO(#181218): open questions on scope.
-                    #   1. Conditional vs unconditional. The same cross-stream
-                    #      hazard exists structurally in regular FSDP but has
-                    #      not been observed to fire, plausibly because
-                    #      ``reduce_scatter_states.append(...)`` ref-holds
-                    #      ``reduce_scatter_input`` and cross-layer allocator
-                    #      pressure is looser than within a group. Dropping
-                    #      the gate needs a real-model overlap-loss measurement.
-                    #   2. ROCm-specific vs cross-platform. Only observed on
-                    #      ROCm/RCCL/MI350X; CUDA FSDP passes without this fix.
-                    #      The standalone repro shows the stream-ordering
-                    #      hazard (vector 1) is cross-platform, but FSDP's
-                    #      ref-hold closes it on both. The residual FSDP-side
-                    #      race on ROCm (vector 2) is on a non-Python-reachable
-                    #      buffer — RCCL workspace or allocator fragment.
-                    #      Whether vector 2 exists on CUDA FSDP but is timing-
-                    #      masked is unresolved. See
-                    #      ``fsdp2_chunked_loss_rocm_race.md``.
-                    self.device_handle.current_stream().wait_event(
-                        self._post_reduce_event
-                    )
                 if all_reduce_input is not None:
                     if self.device.type != "cpu":
                         if all_reduce_event is None:
@@ -1130,9 +1085,9 @@ class FSDPParamGroup:
     # Utilities #
     def _to_sharded(self):
         if self._all_gather_result is not None:
-            # A pending unshard (e.g. a backward prefetch of a group that
-            # backward did not use, or an un-waited async unshard()) must be
-            # waited on and discarded even if the group is still sharded.
+            # Discard any unconsumed all-gather result (e.g. a backward
+            # prefetch of an unused group or an un-waited async unshard())
+            # before leaving parameters sharded
             _wait_all_gather(self._all_gather_result)
             self._all_gather_result = None
         if not self.is_sharded:
