@@ -1040,6 +1040,11 @@ class _ShmemCompareOp(Enum):
 
 # Check if NVSHMEM is available on current system.
 def _is_nvshmem_available() -> bool: ...
+
+# Whether the NVSHMEM backend is built on NCCL instead of libnvshmem. Only
+# defined in builds with the NVSHMEM backend.
+_nvshmem_on_nccl: bool
+
 def _is_nccl_symmem_available() -> bool: ...
 def _register_external_nccl_comm(
     group_name: str, comm_ptr: int, device: torch.device

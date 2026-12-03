@@ -43,11 +43,13 @@ from torch.testing._internal.inductor_utils import IS_H100, requires_triton
 
 
 shmem_backend = shmem_triton.get_shmem_backend_module()
+NVSHMEM_ON_NCCL = not TEST_WITH_ROCM and shmem_backend._on_nccl()
 
 
 def requires_h100():
+    # The NCCL-based implementation has no H100-specific code.
     return skip_but_pass_in_sandcastle_if(
-        (not TEST_WITH_ROCM) and not IS_H100,
+        (not TEST_WITH_ROCM) and not IS_H100 and not NVSHMEM_ON_NCCL,
         "NVSHMEM Triton tests require H100.",
     )
 
@@ -1043,7 +1045,7 @@ class SHMEMTritonTest(MultiProcContinuousTest):
     def test_triton_sum_reduce(self, dtype) -> None:
         if TEST_WITH_ROCM and dtype not in ROCSHMEM_REDUCE_SUPPORTED_DTYPES:
             self.skipTest(f"rocSHMEM does not support {dtype} reduce")
-        if not TEST_WITH_ROCM and dtype == torch.float64:
+        if not TEST_WITH_ROCM and not NVSHMEM_ON_NCCL and dtype == torch.float64:
             self.skipTest("NVSHMEM float64 reduce: Tensor-likes are not close")
         torch.manual_seed(42 + self.rank)
         self._init_device()
@@ -1191,7 +1193,7 @@ class SHMEMTritonTest(MultiProcContinuousTest):
     def test_triton_prod_reduce(self, dtype) -> None:
         if TEST_WITH_ROCM and dtype not in ROCSHMEM_REDUCE_SUPPORTED_DTYPES:
             self.skipTest(f"rocSHMEM does not support {dtype} reduce")
-        if not TEST_WITH_ROCM and dtype == torch.float64:
+        if not TEST_WITH_ROCM and not NVSHMEM_ON_NCCL and dtype == torch.float64:
             self.skipTest("NVSHMEM float64 reduce: Tensor-likes are not close")
         torch.manual_seed(42 + self.rank)
         self._init_device()
