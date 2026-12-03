@@ -87,6 +87,27 @@ def _native_worker(rank, connection):
         torch.testing.assert_close(
             target, torch.arange(1024, dtype=torch.float32) + 11 - rank
         )
+        connection.send_bytes(b"checked")
+        if _receive(connection) != b"checked":
+            raise AssertionError("unexpected control-plane message")
+        with transport.prepare_write_batch(
+            [(source_memory.to_view(), remote_target)]
+        ) as batch:
+            for step in range(1, 3):
+                source.add_(1)
+                if step == 1:
+                    transport.write_batch(batch)
+                else:
+                    transport.write_batch(batch, async_op=True).wait()
+                connection.send_bytes(b"replayed")
+                if _receive(connection) != b"replayed":
+                    raise AssertionError("unexpected control-plane message")
+                torch.testing.assert_close(
+                    target, torch.arange(1024, dtype=torch.float32) + 11 - rank + step
+                )
+                connection.send_bytes(b"checked")
+                if _receive(connection) != b"checked":
+                    raise AssertionError("unexpected control-plane message")
         transport.unregister_memory(source_memory)
         transport.unregister_memory(target_memory)
         asyncio.run(transport.close_async(timeout=5))
@@ -176,6 +197,19 @@ def _multi_peer_worker(rank, connections):
             for target, values in zip(targets, expected):
                 want = torch.cat([values[512:], -values[:512]])
                 torch.testing.assert_close(target, want)
+            with transport.prepare_read_batch(pairs) as batch:
+                for step in range(3):
+                    for target in targets:
+                        target.zero_()
+                    if step == 0:
+                        transport.read_batch(batch)
+                    elif step == 1:
+                        transport.read_batch(batch, async_op=True).wait()
+                    else:
+                        asyncio.run(transport.read_batch_async(batch))
+                    for target, values in zip(targets, expected):
+                        want = torch.cat([values[512:], -values[:512]])
+                        torch.testing.assert_close(target, want)
         else:
             connections[0].send_bytes(transport.bind())
             # Registered after bind(), so only its own partial metadata describes it.

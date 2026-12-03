@@ -136,7 +136,11 @@ class _NIXLWork(_PollingWork):
                 except BaseException as error:
                     if self._error is None:
                         self._error = error
-                    return False
+                    # NIXL raises nixlNotPostedError when transfer() failed before
+                    # posting; treat it as terminal so wait()/close() do not hang.
+                    if type(error).__name__ != "nixlNotPostedError":
+                        return False
+                    self._state = "ERR"
             if self._state == "PROC":
                 return False
             if self._state != "DONE" and self._error is None:

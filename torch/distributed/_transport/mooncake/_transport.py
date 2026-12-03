@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from datetime import timedelta
 from importlib import import_module
 from threading import Condition, RLock, Thread
-from typing import Any, cast, Literal, TYPE_CHECKING
+from typing import Any, cast, TYPE_CHECKING
 
 import torch
 
@@ -20,7 +20,6 @@ from .._api import (
     MutableMemoryView,
     Notification,
     PeerId,
-    PreparedBatch,
     RemoteBuffer,
     Transport,
     Work,
@@ -46,8 +45,6 @@ _MAX_NOTIFICATION_SIZE = 2048
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from .._api import Memory
 
 
@@ -375,11 +372,6 @@ class MooncakeTransport(Transport):
                     "memory is retained by CUDA stream transfers or graphs"
                 )
             if any(
-                cast(MooncakeMemoryView, view)._memory._registration is registration
-                for view in self._prepared_batch_views()
-            ):
-                raise RuntimeError("memory is retained by an open prepared batch")
-            if any(
                 work._buffers[0]._memory._registration is registration
                 for work in self._pending.values()
                 if not work.is_completed()
@@ -611,24 +603,6 @@ class MooncakeTransport(Transport):
             notification=notification,
         )
 
-    def _prepare_batch(
-        self,
-        operation: Literal["WRITE", "READ"],
-        transfers: Sequence[tuple[MemoryView, RemoteBuffer]],
-        *,
-        timeout: float | None,
-    ) -> PreparedBatch:
-        _validate_timeout(timeout)
-        pairs = list(transfers)
-        with self._locked(timeout):
-            self._ensure_open()
-            mutable = operation == "READ"
-            for local, remote in pairs:
-                self._check_transfer(local, remote, mutable=mutable)
-            batch = PreparedBatch(self, operation, pairs)
-            self._register_prepared_batch(batch)
-            return batch
-
     async def _transfer_async(
         self,
         opcode: str,
@@ -772,7 +746,6 @@ class MooncakeTransport(Transport):
             self._poller_stopped = True
             self._poll_cv.notify()
         self._notifier.shutdown(wait=False)
-        self._release_prepared_batches()
         engine = self._engine
         for key, registration in list(self._registrations.items()):
             if registration.pinned:

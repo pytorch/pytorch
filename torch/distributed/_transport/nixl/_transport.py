@@ -72,94 +72,82 @@ class _NIXLPreparedBatch(PreparedBatch):
         self,
         transport: NIXLTransport,
         operation: Literal["WRITE", "READ"],
-        transfers: list[tuple[MemoryView, RemoteBuffer]],
         groups: list[tuple[Any, list[NIXLMemoryView], tuple[Any, Any]]],
+        registrations: tuple[_Registration, ...],
     ) -> None:
-        super().__init__(transport, operation, transfers)
-        self._nixl_transport = transport
+        self._transport = transport
+        self._operation = operation
         self._groups = groups
+        self._registrations = registrations
+        self._active_work: _BatchWork | None = None
+        self._closed = False
 
-    def _submit_prepared(
-        self, deadline: float | None
-    ) -> tuple[list[Work], Exception | None]:
-        transport = self._nixl_transport
-        works: list[Work] = []
-        try:
-            with transport._locked(_remaining(deadline)):
-                agent = transport._ensure_open()
-                for handle, views, descriptors in self._groups:
-                    remaining = _remaining(deadline)
-                    if remaining == 0:
-                        error = TimeoutError(
-                            "transport batch timed out before dispatch"
-                        )
-                        if not works:
-                            raise error
-                        return works, error
-                    work = _NIXLWork(transport, views, remaining, release_handle=False)
-                    work._handle = handle
-                    work._descriptors = descriptors
-                    transport._post(agent, work, None)
-                    works.append(work)
-                    if work._error is not None:
-                        if isinstance(work._error, Exception):
-                            return works, work._error
-                        raise work._error
-                    if work._state not in ("PROC", "DONE"):
-                        return works, None
-                return works, None
-        except BaseException:
-            if works:
-                batch = _BatchWork(works, None, _remaining(deadline))
-                with self._lock:
-                    if self._state != "closed":
-                        self._active_work = batch
-            raise
-
-    def _release_handles_locked(self, agent: Any) -> None:
-        transport = self._nixl_transport
+    def _release_locked(self, agent: Any) -> None:
         while self._groups:
             handle = self._groups[-1][0]
             try:
                 agent.release_xfer_handle(handle)
             except BaseException:
-                transport._closing = True
-                _live_transports.add(transport)
+                self._transport._closing = True
+                _live_transports.add(self._transport)
                 raise
-            transport._transfers.pop(id(handle), None)
+            self._transport._transfers.pop(id(handle), None)
             self._groups.pop()
+        for reg in self._registrations:
+            reg.prepared_refs -= 1
+        self._registrations = ()
+        self._active_work = None
+        self._closed = True
+        self._transport._prepared_batches.discard(self)
         if (
-            not transport._closing
-            and not transport._registrations
-            and not transport._transfers
-            and not transport._remote_agents
+            not self._transport._closing
+            and not self._transport._registrations
+            and not self._transport._transfers
         ):
-            _live_transports.discard(transport)
+            _live_transports.discard(self._transport)
 
-    def _release_prepared(self, deadline: float | None) -> None:
-        transport = self._nixl_transport
-        with transport._locked(_remaining(deadline)):
-            if transport._closed:
-                self._groups.clear()
+    def close(self, *, timeout: float | None = None) -> None:
+        _validate_timeout(timeout)
+        timeout = self._transport._timeout if timeout is None else timeout
+        deadline = time.monotonic() + timeout
+        deferred_error: BaseException | None = None
+        while True:
+            with self._transport._locked(max(0.0, deadline - time.monotonic())):
+                if self._closed:
+                    break
+                if self._transport._closed:
+                    self._groups.clear()
+                    self._registrations = ()
+                    self._active_work = None
+                    self._closed = True
+                    self._transport._prepared_batches.discard(self)
+                    break
+                active = self._active_work
+                if active is None or active.is_completed():
+                    self._release_locked(self._transport._agent)
+                    break
+            remaining_s = deadline - time.monotonic()
+            if remaining_s <= 0:
+                raise TimeoutError(
+                    "transport wait timed out; operation remains pending"
+                )
+            try:
+                completed = active.wait(timedelta(seconds=remaining_s))
+            except BaseException as failure:
+                if not active.is_completed():
+                    raise
+                if not isinstance(failure, Exception):
+                    if not any(failure is w.exception() for w in active._works):
+                        raise
+                    if deferred_error is None:
+                        deferred_error = failure
             else:
-                self._release_handles_locked(transport._agent)
-            transport._discard_prepared_batch(self)
-
-    async def _release_prepared_async(self, deadline: float | None) -> None:
-        transport = self._nixl_transport
-        lock_deadline = (
-            time.monotonic() + transport._timeout if deadline is None else deadline
-        )
-        async with transport._locked_async(lock_deadline):
-            if transport._closed:
-                self._groups.clear()
-            else:
-                self._release_handles_locked(transport._agent)
-            transport._discard_prepared_batch(self)
-
-    def _close_from_transport(self) -> None:
-        self._release_handles_locked(self._nixl_transport._agent)
-        super()._close_from_transport()
+                if not completed or not active.is_completed():
+                    raise TimeoutError(
+                        "transport wait timed out; operation remains pending"
+                    )
+        if deferred_error is not None:
+            raise deferred_error
 
 
 class NIXLTransport(Transport):
@@ -241,6 +229,7 @@ class NIXLTransport(Transport):
         self._registrations: dict[tuple[int, int, str], _Registration] = {}
         self._transfers: dict[int, Any] = {}
         self._pending: dict[int, _NIXLWork] = {}
+        self._prepared_batches: set[_NIXLPreparedBatch] = set()
         self._operation_lock = RLock()
         self._name: str = self._agent.name
         # Notification state, guarded by _operation_lock.
@@ -477,10 +466,7 @@ class NIXLTransport(Transport):
                 raise RuntimeError(
                     "memory is retained by CUDA stream transfers or graphs"
                 )
-            if any(
-                cast(NIXLMemoryView, view)._memory._registration is registration
-                for view in self._prepared_batch_views()
-            ):
+            if registration.prepared_refs:
                 raise RuntimeError("memory is retained by an open prepared batch")
             if any(
                 view._memory._registration is registration
@@ -529,15 +515,7 @@ class NIXLTransport(Transport):
             raise ValueError("remote buffer does not belong to a connected peer")
         if local_buffer.size() > remote_buffer.length:
             raise ValueError("local view does not fit in the remote buffer")
-        registration = local_buffer._memory._registration
-        registration.ensure_active()
-        if registration.tensor.data_ptr() != registration.address or (
-            registration.tensor.numel() * registration.tensor.element_size()
-            != registration.length
-        ):
-            raise RuntimeError(
-                "registered tensor was resized or its storage was replaced"
-            )
+        local_buffer._memory._registration.ensure_valid()
 
     def _submit(
         self,
@@ -730,6 +708,22 @@ class NIXLTransport(Transport):
             groups.setdefault(key, []).append((view, remote))
         return groups
 
+    def prepare_write_batch(
+        self,
+        transfers: Sequence[tuple[MemoryView, RemoteBuffer]],
+        *,
+        timeout: float | None = None,
+    ) -> PreparedBatch:
+        return self._prepare_batch("WRITE", transfers, timeout=timeout)
+
+    def prepare_read_batch(
+        self,
+        transfers: Sequence[tuple[MutableMemoryView, RemoteBuffer]],
+        *,
+        timeout: float | None = None,
+    ) -> PreparedBatch:
+        return self._prepare_batch("READ", transfers, timeout=timeout)
+
     def _prepare_batch(
         self,
         operation: Literal["WRITE", "READ"],
@@ -751,6 +745,13 @@ class NIXLTransport(Transport):
                 deadline,
                 timeout_message="transport batch timed out during prepare",
             )
+            registrations = tuple(
+                {
+                    id(reg): reg
+                    for local, _ in pairs
+                    for reg in (cast(NIXLMemoryView, local)._memory._registration,)
+                }.values()
+            )
             prepared: list[tuple[Any, list[NIXLMemoryView], tuple[Any, Any]]] = []
             try:
                 for group_pairs in groups.values():
@@ -760,8 +761,8 @@ class NIXLTransport(Transport):
                         agent, operation, group_pairs
                     )
                     self._transfers[id(handle)] = handle
-                    _live_transports.add(self)
                     prepared.append((handle, views, descriptors))
+                    _live_transports.add(self)
             except BaseException:
                 for handle, _, _ in prepared:
                     try:
@@ -774,13 +775,104 @@ class NIXLTransport(Transport):
                     not self._closing
                     and not self._registrations
                     and not self._transfers
-                    and not self._remote_agents
                 ):
                     _live_transports.discard(self)
                 raise
-            batch = _NIXLPreparedBatch(self, operation, pairs, prepared)
-            self._register_prepared_batch(batch)
+            for reg in registrations:
+                reg.prepared_refs += 1
+            batch = _NIXLPreparedBatch(self, operation, prepared, registrations)
+            self._prepared_batches.add(batch)
             return batch
+
+    def _transfer_batch(
+        self,
+        operation: Literal["WRITE", "READ"],
+        transfers: Sequence[tuple[MemoryView, RemoteBuffer]] | PreparedBatch,
+        *,
+        async_op: bool,
+        timeout: float | None,
+    ) -> int | Work:
+        if isinstance(transfers, _NIXLPreparedBatch):
+            return self._submit_prepared_batch(
+                operation, transfers, async_op=async_op, timeout=timeout
+            )
+        return super()._transfer_batch(
+            operation, transfers, async_op=async_op, timeout=timeout
+        )
+
+    def _submit_prepared_batch(
+        self,
+        operation: Literal["WRITE", "READ"],
+        batch: _NIXLPreparedBatch,
+        *,
+        async_op: bool,
+        timeout: float | None,
+    ) -> int | Work:
+        _validate_timeout(timeout)
+        if batch._transport is not self:
+            raise TypeError("prepared batch does not belong to this transport")
+        if batch._operation != operation:
+            raise TypeError(f"expected a {operation.lower()} prepared batch")
+        timeout = self._timeout if timeout is None else timeout
+        deadline = time.monotonic() + timeout
+        work_batch: _BatchWork | None = None
+        with self._locked(max(0.0, deadline - time.monotonic())):
+            agent = self._ensure_open()
+            if batch._closed:
+                raise RuntimeError("prepared batch is closed")
+            if batch._active_work is not None and not batch._active_work.is_completed():
+                raise RuntimeError("prepared batch already has a submission in flight")
+            if batch._active_work is not None and any(
+                cast(_NIXLWork, w)._state != "DONE"
+                or cast(_NIXLWork, w)._error is not None
+                for w in batch._active_work._works
+            ):
+                raise RuntimeError(
+                    "prepared batch failed; close and prepare a new batch"
+                )
+            for reg in batch._registrations:
+                reg.ensure_valid()
+            works: list[Work] = []
+            dispatch_error: Exception | None = None
+            try:
+                for handle, views, _ in batch._groups:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    if remaining == 0:
+                        error = TimeoutError(
+                            "transport batch timed out before dispatch"
+                        )
+                        if not works:
+                            raise error
+                        dispatch_error = error
+                        break
+                    work = _NIXLWork(self, views, remaining, release_handle=False)
+                    work._handle = handle
+                    self._post(agent, work, None)
+                    works.append(work)
+                    if work._error is not None:
+                        if isinstance(work._error, Exception):
+                            dispatch_error = work._error
+                            break
+                        raise work._error
+                    if work._state not in ("PROC", "DONE"):
+                        break
+            except BaseException:
+                if works:
+                    batch._active_work = _BatchWork(works, None, None)
+                raise
+            if works or dispatch_error is not None:
+                work_batch = _BatchWork(
+                    works,
+                    dispatch_error,
+                    timeout if async_op else max(0.0, deadline - time.monotonic()),
+                )
+                batch._active_work = work_batch
+        if work_batch is None:
+            return _BatchWork([], None, timeout) if async_op else 0
+        if async_op:
+            return work_batch
+        work_batch.wait()
+        return 0
 
     def _submit_batch(
         self,
@@ -943,7 +1035,8 @@ class NIXLTransport(Transport):
         if self._closed:
             return 0
         agent = self._agent
-        self._release_prepared_batches()
+        for batch in list(self._prepared_batches):
+            batch._release_locked(agent)
         for key, handle in list(self._transfers.items()):
             agent.release_xfer_handle(handle)
             del self._transfers[key]

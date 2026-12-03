@@ -58,10 +58,20 @@ class _Registration:
     device_id: int
     memory_type: str
     active: bool = True
+    prepared_refs: int = 0
 
     def ensure_active(self) -> None:
         if not self.active:
             raise RuntimeError("memory has been unregistered")
+
+    def ensure_valid(self) -> None:
+        self.ensure_active()
+        if self.tensor.data_ptr() != self.address or (
+            self.tensor.numel() * self.tensor.element_size() != self.length
+        ):
+            raise RuntimeError(
+                "registered tensor was resized or its storage was replaced"
+            )
 
 
 class NIXLMemoryView:

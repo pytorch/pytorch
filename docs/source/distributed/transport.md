@@ -33,14 +33,13 @@ for `read_batch_async`/`write_batch_async`, time spent waiting for an executor
 thread. No transfer starts once the deadline has passed; the batch fails with
 `TimeoutError` after any started transfers settle.
 
-`prepare_write_batch` and `prepare_read_batch` validate a sequence of pairs once
-and return a `PreparedBatch` handle that can be passed repeatedly to
-`write_batch`/`write_batch_async` or `read_batch`/`read_batch_async`, letting
-backends such as NIXL reuse prepared request handles across steps. At most one
-submission may be in flight per prepared batch: a wait timeout leaves the batch
-busy until its backend transfers become terminal, and any failure retires the
-batch (close it and prepare a new one). Local registrations referenced by an
-open `PreparedBatch` stay registered until `batch.close()` or `transport.close()`.
+Backends that support reusable request handles (such as NIXL) implement
+`prepare_write_batch` and `prepare_read_batch`, returning a `PreparedBatch`
+handle that can be passed repeatedly to `write_batch`/`write_batch_async` or
+`read_batch`/`read_batch_async`; other backends raise `NotImplementedError`.
+At most one submission may be in flight per prepared batch, and referenced local
+registrations cannot be unregistered until `batch.close()` or
+`transport.close()`.
 
 Ordinary reads and writes are not ordered on CUDA streams. The API does not
 provide tracing. Views and remote buffers support `slice(offset, length)`
