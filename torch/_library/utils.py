@@ -718,6 +718,13 @@ def is_impure(
         if op in _side_effectful_functions:
             return True
 
+        from torch._higher_order_ops.user_kernel_hop import (
+            is_user_kernel_mutation_hop,
+        )
+
+        if is_user_kernel_mutation_hop(op):
+            return True
+
         return False
 
     # Impure since it mutates RNG state
