@@ -982,9 +982,10 @@ def _sfdp_replacement_32(query, key, value, attn_bias, attn_mask, sinks, scale_f
     counters["inductor"]["fuse_attention"] += 1
     mask = (attn_bias + attn_mask).to(dtype=query.dtype)
     mask = mask.expand(*sinks.shape[:-1], key.size(-2))
-    mask = torch.cat([mask, sinks.to(dtype=query.dtype)], dim=-1)
-    zero_key = key.new_zeros(*key.shape[:-2], 1, key.size(-1))
-    zero_value = value.new_zeros(*value.shape[:-2], 1, value.size(-1))
+    pad = sinks.new_full((*sinks.shape[:-1], 7), float("-inf"), dtype=query.dtype)
+    mask = torch.cat([mask, sinks.to(dtype=query.dtype), pad], dim=-1)
+    zero_key = key.new_zeros(*key.shape[:-2], 8, key.size(-1))
+    zero_value = value.new_zeros(*value.shape[:-2], 8, value.size(-1))
     return _scaled_dot_product_attention(
         query,
         torch.cat([key, zero_key], dim=-2),
