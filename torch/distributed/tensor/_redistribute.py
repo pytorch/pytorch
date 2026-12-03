@@ -113,9 +113,9 @@ def use_min_cost_redistribution_plan(enabled: bool = True):
 
     **Cache Considerations:**
 
-    The redistribution planner caches transform info for performance via the `@cache`
-    decorator on `_gen_transform_infos`. If you need to change the algorithm selection
-    for the same input specs, clear the cache using `_gen_transform_infos.cache_clear()`
+    The redistribution planner caches transform info for performance via the `_transform_infos_cache`
+    in `_gen_transform_infos`. If you need to change the algorithm selection
+    for the same input specs, clear the cache using `clear_transform_infos_cache()`
     to ensure the new setting takes effect and doesn't reuse cached results from a
     previous run.
 
@@ -663,10 +663,11 @@ def get_redistribute_planner(
 
     cache_key = (weakref.ref(device_mesh), dtensor_meta)
     cached = _planner_cache.get(cache_key)
-    if cached is None or cached._device_mesh_ref() is None:
+    if cached is None:
         cached = DTensorRedistributePlanner(device_mesh, dtensor_meta)
         _planner_cache[cache_key] = cached
-
+        # A dead weakref key can never match again so drop the entry with the mesh.
+        weakref.finalize(device_mesh, lambda: _planner_cache.pop(cache_key, None))
     return cached
 
 
@@ -861,7 +862,7 @@ class DTensorRedistributePlanner:
         mesh = self._device_mesh_ref()
         if mesh is None:
             raise RuntimeError(
-                "DTensorRedistributePlanner outlived its DeviceMesh. The planner"
+                "DTensorRedistributePlanner outlived its DeviceMesh. The planner "
                 "cache should have rebuilt this entry against the live mesh."
             )
         return mesh

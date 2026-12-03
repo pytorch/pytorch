@@ -1296,7 +1296,6 @@ void log_sharding_prop_cache_insert_refused(
 }
 } // namespace
 
-// The four DTensorSpec fields with no DeviceMesh.
 // This struct holds the spec's __dict__ with "mesh" removed and "_hash"
 // cleared. Everything needed to rebuild the spec against a live mesh without
 // running DTensorSpec __init__
