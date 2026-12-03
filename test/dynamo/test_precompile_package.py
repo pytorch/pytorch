@@ -27,6 +27,7 @@ from unittest import mock
 
 import torch
 import torch._dynamo._library_modules as library_modules
+import torch._dynamo._risky_drops as risky_drops
 import torch._dynamo.precompile_package as precompile_package
 import torch._inductor.test_case
 import torch.nn.functional as F
@@ -1413,7 +1414,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             self.assertTrue(is_library("torch.never_imported"))
 
     def test_reads_a_builtin_keys_on_where_the_read_comes_from(self):
-        reads_a_builtin = precompile_package._reads_a_builtin
+        reads_a_builtin = risky_drops._reads_a_builtin
         self.assertTrue(reads_a_builtin(DictGetItemSource(_BUILTINS_DICT, "len"), len))
         # A builtin parked in a slot, a user table keyed by a builtin's name and
         # user code injected into builtins are all reads from a slot; the lint
@@ -1502,7 +1503,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertEqual(refused, ["ExceptionGroup"])
 
     def test_dynamo_synthesized_covers_only_the_resume_function_list(self):
-        synthesized = precompile_package._is_dynamo_synthesized
+        synthesized = risky_drops._is_dynamo_synthesized
         resume_fns = LocalSource("__nested_resume_fns")
         entry = GetItemSource(resume_fns, 0)
         self.assertTrue(synthesized(resume_fns))
@@ -1528,7 +1529,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertFalse(synthesized(LocalSource("x")))
 
     def test_alias_module_and_owning_module(self):
-        alias_module = precompile_package._dynamo_alias_module
+        alias_module = risky_drops._dynamo_alias_module
         self.assertIs(alias_module("__import_torch_dot_nn_dot_functional"), F)
         # A user global is no alias even when its tail past the prefix length
         # names a module; an unknown tail and a torch_package module, which
@@ -1551,7 +1552,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertIsNone(owning_module(types.SimpleNamespace(__module__=3)))
 
     def test_defined_where_read_needs_the_name_and_the_file(self):
-        defined_where_read = precompile_package._defined_where_read
+        defined_where_read = risky_drops._defined_where_read
         self.assertTrue(defined_where_read(_user_op, "_user_op", _HERE))
         # Paths are compared normalized, so another spelling of the file matches.
         unnormalized = os.path.join(
@@ -1595,7 +1596,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertTrue(defined_where_read(forked["_user_op"], "_user_op", _HERE))
 
     def test_defined_where_read_takes_the_file_off_the_code_object(self):
-        defined_where_read = precompile_package._defined_where_read
+        defined_where_read = risky_drops._defined_where_read
         # functools.wraps copies __module__ along with __name__ and __qualname__,
         # so a wrapper minted in another file claims this one; its code object
         # does not. A C-implemented wrapper has no code object and is not
@@ -1643,7 +1644,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertFalse(defined_where_read(fake, "_user_op", _HERE))
 
     def test_defined_where_read_refuses_a_pseudo_filename(self):
-        defined_where_read = precompile_package._defined_where_read
+        defined_where_read = risky_drops._defined_where_read
 
         # A co_filename is not always a path: an exec-generated frame records
         # <string>, and so does a def exec'd under it, so realpath would resolve
@@ -1672,7 +1673,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertFalse(defined_where_read(nul_op, "_user_op", _HERE))
 
     def test_defined_where_read_judges_a_class_by_its_own_methods(self):
-        defined_where_read = precompile_package._defined_where_read
+        defined_where_read = risky_drops._defined_where_read
         # A class has no code object; its methods tell. A class statement
         # compiled its defs in this file under its own qualname prefix, and a
         # class with no such def fails closed.
@@ -1753,7 +1754,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertFalse(defined_where_read(Model.ns, "precompile_package_test", _HERE))
 
     def test_defined_where_read_refuses_a_class_minted_for_the_file(self):
-        defined_where_read = precompile_package._defined_where_read
+        defined_where_read = risky_drops._defined_where_read
         # namedtuple and type() (make_dataclass from 3.12) stamp __module__
         # from the calling frame under a BARE __qualname__, so a class a
         # library mints for this file claims it exactly like a class statement
@@ -1809,7 +1810,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertFalse(defined_where_read(imported["Point"], "Point", _HERE))
 
     def test_defined_where_read_skips_the_compiler_annotate_function(self):
-        defined_where_read = precompile_package._defined_where_read
+        defined_where_read = risky_drops._defined_where_read
 
         # On 3.14 the compiler stores the PEP 649 annotate function of an
         # annotated class body in its __dict__, compiled in this file, under
@@ -1873,7 +1874,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             fn, backend="eager", options={"guard_filter_fn": record}
         )
         compiled(torch.ones(2))
-        reads_a_builtin = precompile_package._reads_a_builtin
+        reads_a_builtin = risky_drops._reads_a_builtin
         self.assertTrue(
             any(reads_a_builtin(e.orig_guard.originating_source, e.value) for e in seen)
         )
@@ -1884,9 +1885,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         }
         alias = "__import_torch_dot_nn_dot_modules_dot_linear"
         self.assertIn(alias, aliases)
-        self.assertIs(
-            precompile_package._dynamo_alias_module(alias), torch.nn.modules.linear
-        )
+        self.assertIs(risky_drops._dynamo_alias_module(alias), torch.nn.modules.linear)
 
         class Act:
             def __call__(self, v):
@@ -1909,7 +1908,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             outer, backend="eager", options={"guard_filter_fn": record}
         )
         compiled(torch.ones(2), Act())
-        synthesized = precompile_package._is_dynamo_synthesized
+        synthesized = risky_drops._is_dynamo_synthesized
         verdicts: dict[str, dict[str, bool]] = collections.defaultdict(dict)
         for e in seen:
             r = root(e)
@@ -1951,7 +1950,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             _entry(AttrSource(GlobalSource("__import_torch_dot__dynamo_dot_config"), "verbose"), False),  # from torch._dynamo.config import verbose, inlined: recovered from the alias, still a config module
         ]  # fmt: skip
         with mock.patch.dict(sys.modules, {"mypkg.layers": layers}):
-            namespaces = precompile_package._module_namespaces(entries)
+            namespaces = risky_drops._module_namespaces(entries)
         self.assertEqual(
             set(namespaces),
             {
@@ -1979,8 +1978,8 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             (GlobalSource("config"), torch._dynamo.config),
         ]
         entries = [_entry(s, m) for s, m in modules] + [entry]
-        namespaces = precompile_package._module_namespaces(entries)
-        self.assertEqual(precompile_package._is_risky_drop(entry, namespaces), risky)
+        namespaces = risky_drops._module_namespaces(entries)
+        self.assertEqual(risky_drops._is_risky_drop(entry, namespaces), risky)
 
     def test_risky_drop_sees_the_slot_behind_a_nested_resume(self):
         # With nested_graph_breaks the callee's locals reach the caller's resume
@@ -2020,8 +2019,8 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
                     fn, backend="eager", options={"guard_filter_fn": record}
                 )
                 compiled(torch.ones(2))
-            namespaces = precompile_package._module_namespaces(seen)
-            is_risky = precompile_package._is_risky_drop
+            namespaces = risky_drops._module_namespaces(seen)
+            is_risky = risky_drops._is_risky_drop
             verdicts = {
                 e.orig_guard.originating_source.name: is_risky(e, namespaces)
                 for e in seen
