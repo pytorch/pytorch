@@ -5853,6 +5853,16 @@ class TestSparseAnyGeneric(TestCase):
 class TestSparseAnyOnlyCPU(TestCase):
     hw_classification = HardwareClassification.CPU
 
+    def test_sparse_coo_tensor_invariants_empty_indices_size(self):
+        indices = torch.empty((2, 0), dtype=torch.long)
+        values = torch.empty(0)
+
+        with self.assertRaisesRegex(RuntimeError, "negative dimension"):
+            torch.sparse_coo_tensor(indices, values, (-1, 0), check_invariants=True)
+
+        tensor = torch.sparse_coo_tensor(indices, values, (0, 2), check_invariants=True)
+        self.assertEqual(tensor.shape, (0, 2))
+
     @all_sparse_layouts('layout', include_strided=False)
     @torch.sparse.check_sparse_tensor_invariants(enable=False)
     def test_check_sparse_tensor_invariants(self, layout):
