@@ -286,6 +286,10 @@ for op in scalar_linear_ops:
 # to a number can give a different result when applied before the reduction.
 # This excludes sign, sgn and nan_to_num (NaN -> 0): for P(max) of [nan, 5],
 # sign(max(nan, 5)) = 0 but max(sign(nan), sign(5)) = 1.
+# Conversely, ops must not map a number to NaN, including +-inf. This excludes
+# special_modified_bessel_i1 (NaN at +-inf): for P(max) of [-inf, 5] the result
+# is i1(5), but max(i1(-inf), i1(5)) is NaN where the reduction propagates NaN;
+# for [inf, 5] it is NaN, but NCCL ignores the NaN and returns i1(5).
 non_decreasing_unary_ops = [
     aten.asinh.default,
     aten.asinh_.default,
@@ -339,8 +343,6 @@ non_decreasing_unary_ops = [
     aten.trunc.out,
     # hardshrink: x if |x|>lambd else 0. Non-decreasing on entire domain.
     aten.hardshrink.default,
-    # I1(x) is monotonically non-decreasing for all real x.
-    aten.special_modified_bessel_i1.default,
     # threshold(x, t, v): x if x > t else v. Non-decreasing for v <= t (the
     # common case, including the default v=0, t=0).
     aten.threshold.default,
