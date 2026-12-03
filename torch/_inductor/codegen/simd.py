@@ -1049,6 +1049,8 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
     sexpr: Callable[[sympy.Expr], str] = pexpr
     kexpr: Callable[[sympy.Expr], str]
     allow_block_ptr: bool = False
+    # Dropped from its MultiKernel instead of failing the compile if it repeats a choice or its Triton compile fails.
+    optional: bool = False
     # pyrefly: ignore [bad-override]
     kernel_name: str
 
@@ -4432,6 +4434,9 @@ class SIMDScheduling(BaseScheduling):
             node2
         )
 
+        # Read before the conversion below changes the groups of node2's
+        # reductions.
+        fused_group = node2.group[1]
         converted_nodes, kernel_features = self._mix_order_kernel_features(
             node1, node2_reductions, numel, rnumel
         )
@@ -4493,8 +4498,17 @@ class SIMDScheduling(BaseScheduling):
 
         kernel.deallocate_workspaces()
 
+        if not self.scheduler:
+            raise AssertionError("expected self.scheduler to be set")
+        node2_epilogue = [
+            node
+            for node in node2_epilogue
+            if node.get_name() not in self.scheduler.removed_ops
+        ]
         if node2_epilogue:
-            self._codegen_nodes(node2_epilogue)
+            self._codegen_nodes(
+                node2_epilogue, self._kernel_group(node2_epilogue, fused_group)
+            )
 
         self.free_buffers_in_scheduler()
 
@@ -5000,19 +5014,41 @@ class SIMDScheduling(BaseScheduling):
                         value_resolver=value_resolver,
                     )
 
+    @staticmethod
+    def _kernel_group(
+        nodes: Sequence[BaseSchedulerNode],
+        fused_group: tuple[Any, ...] | None = None,
+    ) -> tuple[Any, ...]:
+        """
+        (numel, rnumel) of one kernel for ``nodes``: ``group[1]`` of the first
+        reduction node, or of ``nodes[0]`` if there is no reduction.
+
+        ``fused_group`` is ``group[1]`` of the fused node that held ``nodes``.
+        It is returned instead only if there is no reduction and the nodes have
+        different ``group[1]``: mix-order codegen can remove the only reduction
+        of a fused node, and the pointwise nodes left can then fit together only
+        in the fused node's loop.
+        """
+        _, group = max(nodes, key=lambda x: int(x.is_reduction())).group
+        if (
+            fused_group is not None
+            and not any(node.is_reduction() for node in nodes)
+            and any(node.group[1] != group for node in nodes)
+        ):
+            return fused_group
+        return group
+
     def _codegen_nodes(
         self,
         nodes: Sequence[scheduler.SchedulerNode],
+        group: tuple[Any, ...],
         coalesce_analysis: CoalesceVarAnalysis | None = None,
     ):
-        if not self.scheduler:
-            raise AssertionError("expected self.scheduler to be set")
-        nodes = [
-            node for node in nodes if node.get_name() not in self.scheduler.removed_ops
-        ]
-        if not nodes:
-            return
-        _, (numel, rnumel) = max(nodes, key=lambda x: int(x.is_reduction())).group
+        """
+        Generate a kernel for ``nodes`` in the loop ``group`` (from ``_kernel_group``).
+        The caller drops removed ops from ``nodes`` and does not pass an empty list.
+        """
+        numel, rnumel = group
         node_schedule = self.generate_node_schedule(nodes, numel, rnumel)
         schedule_log.debug("Schedule:\n %s", node_schedule)
 
@@ -5146,16 +5182,18 @@ class SIMDScheduling(BaseScheduling):
         if split is not None and split[2] < len(nodes):
             return self._codegen_native_matmul_row_epilogue(nodes)
 
+        group = self._kernel_group(nodes, node.group[1])
         if torch._inductor.config.triton.coalesce_tiling_analysis:
             if len(nodes) != len(node.get_nodes()):
                 if not self.scheduler:
                     raise AssertionError("expected self.scheduler to be set")
                 node = scheduler.FusedSchedulerNode(self.scheduler, nodes)
+                node.group = (node.group[0], group)
             coalesce_analysis = node.get_coalesce_analysis()
         else:
             coalesce_analysis = None
 
-        return self._codegen_nodes(nodes, coalesce_analysis)  # type: ignore[arg-type]
+        return self._codegen_nodes(nodes, group, coalesce_analysis)  # type: ignore[arg-type]
 
     def _kernel_features_from_nodes(
         self,
@@ -5177,7 +5215,7 @@ class SIMDScheduling(BaseScheduling):
                 coalesce_analysis=coalesce_analysis,
                 indexing_node_schedule=[*outer_schedule, *row_nodes],
             )
-        _, (numel, rnumel) = max(nodes, key=lambda x: int(x.is_reduction())).group
+        numel, rnumel = self._kernel_group(nodes)
         return SIMDKernelFeatures(
             self.generate_node_schedule(nodes, numel, rnumel),
             numel,
@@ -5417,11 +5455,16 @@ class SIMDScheduling(BaseScheduling):
             kernel_features.reduction_numel,
             kernel_features.coalesce_analysis,
         )
-        kernels = self.create_kernel_choices(
-            kernel_features,
-            [tiling],
-            {"features": kernel_features, "tiling_scores": tiling_score},
-        )
+        kernel_kwargs = {"features": kernel_features, "tiling_scores": tiling_score}
+        # Preserve the 3-arg call when off for out-of-tree SIMDScheduling subclasses.
+        if config.triton.autotune_tensor_descriptor != "off":
+            kernels = self.create_kernel_choices(
+                kernel_features, [tiling], kernel_kwargs, allow_tma_variants=True
+            )
+        else:
+            kernels = self.create_kernel_choices(
+                kernel_features, [tiling], kernel_kwargs
+            )
         for kernel in kernels:
             self.codegen_node_schedule_with_kernel(node_schedule, kernel)
         return kernels
@@ -5439,19 +5482,48 @@ class SIMDScheduling(BaseScheduling):
         Runs once, after all the leaves exist: the merged workspace size is part of
         each source.
         """
+        num_choices = len(kernels)
         MultiKernel.merge_workspaces_inplace(kernels)
 
         # Collect config_patches from operations (e.g., decomposition ops with
         # coordinate_descent_tuning) and apply during kernel codegen
         config_patches = self._collect_config_patches(node_schedule)
 
-        for kernel in kernels:
+        baseline_sig = None
+        has_optional = (
+            config.triton.autotune_tensor_descriptor != "off"
+            and len(kernels) > 1
+            and any(k.optional for k in kernels)
+        )
+        if has_optional:
+            _, baseline_args, _, baseline_types = kernels[0].args.python_argdefs()
+            baseline_sig = (baseline_args, baseline_types)
+        for kernel in list(kernels):
+            if has_optional and kernel.optional:
+                _, call_args, _, arg_types = kernel.args.python_argdefs()
+                # MultiKernel.call_kernel passes one set of call args to every choice.
+                if baseline_sig is None or (call_args, arg_types) != baseline_sig:
+                    raise AssertionError(
+                        f"optional kernel takes {call_args}, baseline takes {baseline_sig}"
+                    )
             with V.set_kernel_handler(kernel), config.patch(**config_patches):
                 src_code = kernel.codegen_kernel()
+            src_hash = code_hash(src_code)
+            # A TMA choice whose accesses all fell back to tl.load repeats an earlier one.
+            if (
+                has_optional
+                and kernel.optional
+                and any(k.code_hash == src_hash for k in kernels)
+            ):
+                kernels.remove(kernel)
+                continue
             kernel_name = self.define_kernel(src_code, node_schedule, kernel)
             log.debug("Generating kernel code with kernel_name: %s", kernel_name)
             kernel.kernel_name = kernel_name
-            kernel.code_hash = code_hash(src_code)
+            kernel.code_hash = src_hash
+        if len(kernels) != num_choices:
+            # Kernel.__init__ also counted the choices dropped above.
+            metrics.generated_kernel_count -= num_choices - len(kernels)
 
     def _launch_kernel_and_cleanup(
         self,
@@ -5478,7 +5550,12 @@ class SIMDScheduling(BaseScheduling):
             self.free_buffers_in_scheduler()
 
     def create_kernel_choices(
-        self, kernel_features: SIMDKernelFeatures, kernel_args, kernel_kwargs
+        self,
+        kernel_features: SIMDKernelFeatures,
+        kernel_args,
+        kernel_kwargs,
+        *,
+        allow_tma_variants: bool = False,
     ) -> list[SIMDKernel]:
         return [
             self.kernel_type(
@@ -6697,6 +6774,15 @@ class SIMDScheduling(BaseScheduling):
             tiling = []
             for var, numel in var_ranges:
                 index = BlockPatternMatcher.get_subexpr_involving_symbol(dep.index, var)
+
+                # Modular matching would keep the full range for an affine fragment.
+                factored_index = BlockPatternMatcher.factor_index_expr(index, var)
+                if (
+                    BlockPatternMatcher.match_affine_block_expr(factored_index, var)
+                    is not None
+                ):
+                    tiling.append(numel)
+                    continue
 
                 # Heuristic to bound the maximum dimensionality of the block.
                 num_dims = max(
