@@ -342,7 +342,8 @@ class TestIterators(torch._dynamo.test_case.TestCase):
         optimizer = torch.optim.SGD([x], lr=0.1)
         for strict in (True, False):
             torch._dynamo.reset()
-            run = torch.compile(fn, backend="eager", fullgraph=strict)
+            counter = torch._dynamo.testing.CompileCounter()
+            run = torch.compile(fn, backend=counter, fullgraph=strict)
             for alias in (False, True):
                 optimizer.state = {"a": 1}
                 mapping = optimizer.state if alias else optimizer.state.copy()
@@ -350,17 +351,13 @@ class TestIterators(torch._dynamo.test_case.TestCase):
                     reason = (
                         "pending mutation" if alias else "cannot guard against an alias"
                     )
-                    self.assertRaisesRegex(
-                        Unsupported,
-                        reason + r" of L\['optimizer'\]\.state",
-                        run,
-                        x,
-                        mapping,
-                        optimizer,
-                    )
+                    reason += r" of L\['optimizer'\]\.state"
+                    with self.assertRaisesRegex(Unsupported, reason):
+                        run(x, mapping, optimizer)
                 else:
                     result, keys = run(x, mapping, optimizer)
                     self.assertEqual((result, list(keys)), (x + 1, list(mapping)))
+                    self.assertEqual(counter.frame_count, 0)
 
     @make_dynamo_test
     def test_list_iteration(self):
