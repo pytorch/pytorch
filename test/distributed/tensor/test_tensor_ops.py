@@ -442,14 +442,14 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
         device_mesh = self.build_device_mesh()
         input_tensor = torch.randn(4, 8, device=self.device_type)
 
-        # Every rank writes the same value, so a pending sum would give
-        # world_size * value. fill_ is in-place, so it cannot reduce first.
+        # Every rank writes the same value, so a pending sum would give the
+        # value times the size of the Partial mesh dims. fill_ is in-place, so
+        # it cannot reduce first.
         dist_tensor = DTensor.from_local(input_tensor.clone(), device_mesh, [Partial()])
         with self.assertRaisesRegex(RuntimeError, "nonzero value.*full_like"):
             torch.fill_(dist_tensor, 8)
 
-        # A zero fill is exact under sum (like zero_), and a zero fill does not
-        # change how a later nonzero fill is handled.
+        # A zero fill is exact under sum (like zero_).
         dist_tensor = DTensor.from_local(input_tensor.clone(), device_mesh, [Partial()])
         torch.fill_(dist_tensor, 0)
         self.assertEqual(dist_tensor.placements, (Partial(),))
@@ -457,9 +457,19 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
             dist_tensor.full_tensor(),
             torch.zeros(dist_tensor.shape, device=self.device_type),
         )
-        dist_tensor = DTensor.from_local(input_tensor.clone(), device_mesh, [Partial()])
-        with self.assertRaisesRegex(RuntimeError, "nonzero value.*full_like"):
-            torch.fill_(dist_tensor, 8)
+
+        # A Partial("sum") over a size-1 mesh dim sums one value, so any fill
+        # is exact.
+        mesh_2d = init_device_mesh(self.device_type, (1, self.world_size))
+        dist_tensor = DTensor.from_local(
+            input_tensor.clone(), mesh_2d, [Partial(), Shard(0)]
+        )
+        torch.fill_(dist_tensor, 8)
+        self.assertEqual(dist_tensor.placements, (Partial(), Shard(0)))
+        self.assertEqual(
+            dist_tensor.full_tensor(),
+            torch.full(dist_tensor.shape, 8.0, device=self.device_type),
+        )
 
         for reduce_op in ("avg", "max", "min"):
             dist_tensor = DTensor.from_local(
@@ -474,7 +484,7 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
 
         # Python complex fill values work (the value is not hashed into the
         # sharding cache key), including a zero fill of a pending sum.
-        complex_tensor = torch.zeros(
+        complex_tensor = torch.randn(
             4, 4, dtype=torch.complex64, device=self.device_type
         )
         dist_tensor = distribute_tensor(complex_tensor, device_mesh, [Shard(0)])
@@ -488,7 +498,7 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
         )
         dist_tensor.fill_(0j)
         self.assertEqual(dist_tensor.placements, (Partial(),))
-        self.assertEqual(dist_tensor.full_tensor(), complex_tensor)
+        self.assertEqual(dist_tensor.full_tensor(), torch.zeros_like(complex_tensor))
         with self.assertRaisesRegex(RuntimeError, "nonzero value"):
             dist_tensor.fill_(1 + 2j)
 
@@ -503,20 +513,31 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
         dt = distribute_tensor(full, device_mesh, [Shard(0)])
         # Reinterpreting bits commutes with no reduction (negative floats
         # reverse the integer order, so not even max/min).
-        for partial, expected in (
-            (dt.sum(0), full.sum(0)),
-            (dt.amax(0), full.amax(0)),
-            (dt.amin(0), full.amin(0)),
+        for partial, reduce_op, expected in (
+            (dt.sum(0), "sum", full.sum(0)),
+            (dt.amax(0), "max", full.amax(0)),
+            (dt.amin(0), "min", full.amin(0)),
         ):
+            self.assertEqual(partial.placements, (Partial(reduce_op),))
             result = partial.view(torch.int32)
             self.assertEqual(result.placements, (Replicate(),))
             self.assertEqual(result.full_tensor(), expected.view(torch.int32))
             # Same dtype is a plain view, so the pending reduction is kept.
-            self.assertEqual(partial.view(torch.float32).placements, partial.placements)
+            self.assertEqual(
+                partial.view(torch.float32).placements, (Partial(reduce_op),)
+            )
 
     def test_view_dtype_last_dim_shard(self):
         device_mesh = self.build_device_mesh()
         ws = self.world_size
+
+        def make_input(shape, dtype):
+            if dtype == torch.int8:
+                return torch.randint(
+                    -128, 128, shape, dtype=dtype, device=self.device_type
+                )
+            return torch.randn(shape, dtype=dtype, device=self.device_type)
+
         # A different element size rescales the last dim on each rank
         # separately, which matches the global chunking only when both the
         # input and the output last dim are evenly sharded.
@@ -525,13 +546,14 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
             ((4 * ws,), torch.float32, torch.int8),  # 1-D, even
             ((4, 4 * ws), torch.int8, torch.float32),  # even, larger dtype
         ):
-            x = torch.randn(shape, device=self.device_type).to(dtype)
+            x = make_input(shape, dtype)
             dt = distribute_tensor(x, device_mesh, [Shard(len(shape) - 1)])
             with CommDebugMode() as comm_mode:
                 out = dt.view(new_dtype)
             self.assertEqual(comm_mode.get_total_counts(), 0)
             self.assertEqual(out.placements, (Shard(len(shape) - 1),))
-            self.assertEqual(out.full_tensor(), x.view(new_dtype))
+            # Compare the bits: viewed back, the result must equal the input.
+            self.assertEqual(out.full_tensor().view(dtype), x, atol=0, rtol=0)
 
         for shape, dtype, new_dtype in (
             # uneven input: local int8 widths no longer match the chunking
@@ -540,11 +562,12 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
             ((4, 4), torch.int8, torch.float32),
             ((4, 4 * ws - 4), torch.int8, torch.float32),
         ):
-            x = torch.randn(shape, device=self.device_type).to(dtype)
+            x = make_input(shape, dtype)
             dt = distribute_tensor(x, device_mesh, [Shard(1)])
             out = dt.view(new_dtype)
             self.assertNotIn(Shard(1), out.placements)
-            self.assertEqual(out.full_tensor(), x.view(new_dtype))
+            # Compare the bits: viewed back, the result must equal the input.
+            self.assertEqual(out.full_tensor().view(dtype), x, atol=0, rtol=0)
 
         # Other dims, and the last dim with the same element size, stay sharded.
         x = torch.randn(4, ws + 1, device=self.device_type)
