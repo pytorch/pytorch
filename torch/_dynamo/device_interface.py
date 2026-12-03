@@ -231,12 +231,10 @@ class DeviceInterface:
 
     @staticmethod
     def allow_tf32() -> bool:
-        """Whether the backend permits Triton GEMM templates to use TF32.
+        """Whether the backend permits MM templates to set ALLOW_TF32.
 
-        Read through ``mm_allow_tf32`` by the mm, bmm, decompose_k and B2B GEMM
-        templates; CUDA applies an additional shape threshold there. The
-        ``tl.dot`` precision of generated pointwise/reduction kernels and
-        FlexAttention, and device TFLOPS, do not use this method.
+        CUDA applies an additional shape threshold at the call site. bmm,
+        tl.dot input precision, and device TFLOPS do not use this method.
         """
         return False
 
