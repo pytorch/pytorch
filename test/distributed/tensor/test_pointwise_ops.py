@@ -834,23 +834,59 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             full = torch.tensor([value], dtype=dtype, device=self.device_type)
             return distribute_tensor(full, device_mesh, [Replicate()])
 
+        # Locals [0], [1], [0], [1], ...: the truncated average is 0, while
+        # dividing first averages to 0.25.
+        alternating = DTensor.from_local(
+            map_local_for_rank(
+                self.rank,
+                lambda rank: torch.tensor(
+                    [rank % 2], dtype=torch.int32, device=self.device_type
+                ),
+            ),
+            device_mesh,
+            [Partial("avg")],
+        )
+
         for name, fn, expected in [
             ("neg", lambda: -partial_avg(1, u8), 255),
             ("foreach_neg", lambda: torch._foreach_neg([partial_avg(1, u8)])[0], 255),
             ("add", lambda: partial_avg(0, u8) + replicate(200, u8), 200),
             ("radd", lambda: replicate(200, u8) + partial_avg(0, u8), 200),
             ("mul", lambda: partial_avg(1, u8) * 255, 255),
-            ("div", lambda: partial_avg(1, torch.int32) / 2, 0.5),
+            ("div", lambda: alternating / 2, 0.0),
         ]:
             out = fn()
             self.assertNotIn(Partial("avg"), out.placements, name)
             self.assertEqual(out.full_tensor().tolist(), [expected], msg=name)
 
-        # Floating Partial("avg") still passes through with no communication.
-        with CommDebugMode() as comm_mode:
-            out = -partial_avg(1.0, torch.float32)
-        self.assertEqual(comm_mode.get_total_counts(), 0)
-        self.assertEqual(out.placements, (Partial("avg"),))
+    @with_comms
+    def test_linear_ops_float_partial_avg_with_integer_operand(self):
+        # Only the operands placed at Partial("avg") need a floating dtype: a
+        # floating Partial("avg") combined with an integer or bool Replicate
+        # tensor computes in floating point, so it still passes through.
+        device_mesh = self.build_device_mesh()
+        local = torch.tensor([1.0, 2.0], device=self.device_type)
+        int_r = distribute_tensor(
+            torch.tensor([2, 3], device=self.device_type), device_mesh, [Replicate()]
+        )
+        mask_r = distribute_tensor(
+            torch.tensor([True, False], device=self.device_type),
+            device_mesh,
+            [Replicate()],
+        )
+        for name, fn, expected in [
+            ("neg", lambda x: -x, [-1.0, -2.0]),
+            ("add", lambda x: x + int_r, [3.0, 5.0]),
+            ("mul_mask", lambda x: x * mask_r, [1.0, 0.0]),
+            ("div", lambda x: x / int_r, [0.5, 2.0 / 3.0]),
+            ("mul_", lambda x: x.mul_(int_r), [2.0, 6.0]),
+        ]:
+            x = DTensor.from_local(local.clone(), device_mesh, [Partial("avg")])
+            with CommDebugMode() as comm_mode:
+                out = fn(x)
+            self.assertEqual(comm_mode.get_total_counts(), 0, msg=name)
+            self.assertEqual(out.placements, (Partial("avg"),), msg=name)
+            self.assertEqual(out.full_tensor().tolist(), expected, msg=name)
 
     @with_comms
     def test_maximum_mixed_partials_redistribution(self):
