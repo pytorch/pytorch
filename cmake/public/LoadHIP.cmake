@@ -47,6 +47,14 @@ else()
   endif()
 endif()
 
+# Native clang-cl HIP needs the compiler-mode and runtime fixes in CMake 4.3:
+# https://gitlab.kitware.com/cmake/cmake/-/merge_requests/11663
+if(WIN32 AND CMAKE_VERSION VERSION_LESS 4.3)
+  message(FATAL_ERROR
+    "ROCm builds on Windows require CMake 4.3 or newer for native clang-cl HIP support. "
+    "Found CMake ${CMAKE_VERSION}.")
+endif()
+
 # MAGMA_HOME
 if(NOT DEFINED ENV{MAGMA_HOME})
   set(MAGMA_HOME ${ROCM_PATH}/magma)

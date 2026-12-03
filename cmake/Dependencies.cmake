@@ -1063,8 +1063,16 @@ if(USE_ROCM)
     # CMAKE_HIP_FLAGS: flags passed to the HIP compiler for device code.
     # Architecture is handled by CMAKE_HIP_ARCHITECTURES (set in LoadHIP.cmake).
     string(APPEND CMAKE_HIP_FLAGS " --offload-compress")
-    set(CMAKE_HIP_STANDARD ${CMAKE_CXX_STANDARD})
-    set(CMAKE_HIP_STANDARD_REQUIRED ON)
+    if(WIN32)
+      # Let CMake select the current compiler's standard flag. clang-cl needs
+      # -std:c++20 rather than the GNU-style driver's -std=c++20.
+      set(CMAKE_HIP_STANDARD ${CMAKE_CXX_STANDARD})
+      set(CMAKE_HIP_STANDARD_REQUIRED ON)
+    else()
+      # Here HIP uses the GNU-style driver, so select ISO C++20 directly.
+      # HIP_STANDARD with the default HIP_EXTENSIONS=ON would select gnu++20.
+      string(APPEND CMAKE_HIP_FLAGS " -std=c++20")
+    endif()
     # Pass device library path for theRock nightly builds
     if(DEFINED ENV{HIP_DEVICE_LIB_PATH})
       file(TO_CMAKE_PATH "$ENV{HIP_DEVICE_LIB_PATH}" _hip_device_lib_path)
