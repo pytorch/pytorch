@@ -3954,23 +3954,81 @@ def forward(self, arg0_1, arg1_1):
             """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have different autograd ._base tensors: input 0 (a) and input 1 (b) have ._base fields that point to different tensors.""",
         )
 
-    def test_merge_view_inputs_error_mixed_base_states(self):
-        # Inference mode (no requires_grad) skips site-1, reaching site-3.
-        def make_inputs():
-            x = torch.randn(10)
-            v1 = x[0:5]  # _base = x
-            v2 = torch.empty(5)
-            v2.set_(x.untyped_storage(), 0, (5,), (1,))  # _base=None
-            return [v1, v2]
+    def test_merge_view_inputs_mixed_base_states_inference(self):
+        # https://github.com/pytorch/pytorch/issues/205159
+        # Without gradients, aliased inputs where only some have ._base set
+        # (a backend may return an alias with ._base=None next to one that kept
+        # it) are merged into the shared ._base instead of raising, as long as
+        # the ._base=None alias lies within its numel elements.
+        def f(a, b):
+            a.mul_(2)
+            return a + b[:5]
 
-        def fn(a, b):
+        def inp_callable():
+            x = torch.arange(10.0)
+            v1 = x[0:5]  # _base = x
+            v2 = x.detach()  # _base=None
+            return [x], [v1, v2]
+
+        self.verify_aot_autograd(f, inp_callable, test_mutation=True)
+        self.verify_aot_autograd(f, inp_callable, test_mutation=True, dynamic=True)
+
+    def _mixed_base_states_inputs(self, base_offset, other_offset, other_size):
+        st = torch.arange(16.0).untyped_storage()
+        x = torch.empty(0)
+        x.set_(st, base_offset, (8,), (1,))
+        v1 = x[0:4]  # _base = x
+        v2 = torch.empty(0)
+        v2.set_(st, other_offset, (other_size,), (1,))  # _base=None
+        return x, v1, v2
+
+    def test_merge_view_inputs_mixed_base_states_nonzero_offset(self):
+        # https://github.com/pytorch/pytorch/issues/205159
+        # When the shared ._base does not start at storage offset 0, regenerating
+        # the ._base=None alias from it used to count the offset twice and
+        # silently read the wrong elements. It must raise instead.
+        def f(a, b):
             a.mul_(2)
             return a + b
 
         self._check_merge_view_inputs_error(
-            fn,
+            f,
+            lambda: self._mixed_base_states_inputs(2, 2, 4)[1:],
+            """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have mixed autograd ._base states: ['input 0 (a)'] have ._base set, while ['input 1 (b)'] have ._base=None (and are not the synthetic base or a view within a contiguous synthetic base at storage offset 0).""",
+        )
+
+    def test_merge_view_inputs_mixed_base_states_non_contiguous_base(self):
+        # A non-contiguous ._base has holes: elements inside its min/max range
+        # are not written back, so mutations of an alias there would be lost.
+        def f(a, b):
+            b.mul_(2)
+            return a + b[:2]
+
+        def make_inputs():
+            st = torch.arange(8.0).untyped_storage()
+            x = torch.empty(0)
+            x.set_(st, 0, (4,), (2,))
+            v2 = torch.empty(0)
+            v2.set_(st, 1, (3,), (2,))
+            return [x[0:2], v2]
+
+        self._check_merge_view_inputs_error(
+            f,
             make_inputs,
-            """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have mixed autograd ._base states: ['input 0 (a)'] have ._base set, while ['input 1 (b)'] have ._base=None (and are not the synthetic base).""",
+            """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have mixed autograd ._base states: ['input 1 (a)'] have ._base set, while ['input 0 (b)'] have ._base=None (and are not the synthetic base or a view within a contiguous synthetic base at storage offset 0).""",
+        )
+
+    def test_merge_view_inputs_mixed_base_states_outside_extent(self):
+        # A ._base=None alias reaching outside of the shared ._base would be
+        # rebuilt from it and its mutations lost. It must raise instead.
+        def f(a, b):
+            b.mul_(2)
+            return a + b[:4]
+
+        self._check_merge_view_inputs_error(
+            f,
+            lambda: self._mixed_base_states_inputs(0, 2, 8)[1:],
+            """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have mixed autograd ._base states: ['input 1 (a)'] have ._base set, while ['input 0 (b)'] have ._base=None (and are not the synthetic base or a view within a contiguous synthetic base at storage offset 0).""",
         )
 
     def test_output_aliases_multiple_inputs_get_correct_one(self):
