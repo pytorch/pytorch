@@ -344,7 +344,9 @@ class TestFSDPCommContext(TestCase):
                 "_prefetch_unshard",
                 staticmethod(lambda target, _: prefetched.append(target)),
             ),
-            self.assertRaisesRegex(AssertionError, "prev_start=-1"),
+            self.assertRaisesRegex(
+                AssertionError, "Expected non-negative prev_start, got -1"
+            ),
         ):
             c0._backward_prefetch()
         self.assertEqual(prefetched, [])
