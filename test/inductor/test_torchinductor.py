@@ -3402,6 +3402,14 @@ class CommonTemplate:
 
         self.common(fn, (torch.rand(3, n),), check_lowp=False)
 
+    @parametrize("n", (100, 125, 1000))
+    def test_int64_reduction_odd_size(self, n):
+        def fn(x):
+            return x.prod(-1), x.amax(-1), x.amin(-1), x.argmax(-1), x.sum(-1)
+
+        x = torch.randint(0, 2, (3, n)) * 2 - 1
+        self.common(fn, (x,), check_lowp=False)
+
     def test_sum_dtype(self):
         sum_dtype = torch.double if self.device != "mps" else torch.bfloat16
 
