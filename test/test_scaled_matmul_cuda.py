@@ -52,7 +52,6 @@ from torch.testing._internal.common_device_type import (
     E4M3_MAX_POS,
     E5M2_MAX_POS,
     expectedFailureCUDA,
-    expectedFailureXPU,
     skipCUDAIf,
     skipMPS,
     skipXPU,
