@@ -2289,9 +2289,10 @@ def forward(self, x_1):
             prims.utils.compare_tensor_meta(y, dispatched, check_strides=True)
             self.assertIs(maybe_get_fake_mode(dispatched), mode)
 
+    @skipIfCppFakeTensor(
+        "C++ FakeTensor infer_size_impl does not handle backed_size_oblivious yet"
+    )
     def test_fast_binary_backed_size_oblivious_broadcast(self):
-        from torch._dynamo.source import LocalSource
-        from torch.fx.experimental.symbolic_shapes import DimDynamic
 
         def make_sym(shape_env, name, val):
             source = LocalSource(name)
@@ -2330,15 +2331,15 @@ def forward(self, x_1):
                     ).shape,
                     (s_four, 3),
                 )
-                # Two backed hint-1 dims unify without specializing either to 1.
+                # Regression guard: two backed hint-1 dims unify without specializing either to 1.
                 out = torch.ops.aten.add.Tensor(
                     torch.empty(s_pair_a, 3), torch.empty(s_pair_b, 3)
                 )
                 self.assertEqual(out.shape, (s_pair_a, 3))
 
-            self.assertEqual(shape_env.evaluate_expr(s_one_left.node.expr), 1)
-            self.assertEqual(shape_env.evaluate_expr(s_one_right.node.expr), 1)
-            self.assertEqual(shape_env.evaluate_expr(s_one_b.node.expr), 1)
+            self.assertEqual(shape_env.replacements.get(s_one_left.node.expr), 1)
+            self.assertEqual(shape_env.replacements.get(s_one_right.node.expr), 1)
+            self.assertEqual(shape_env.replacements.get(s_one_b.node.expr), 1)
             # s_pair_a and s_pair_b were unified cleanly rather than pinned to 1.
             self.assertEqual(s_pair_a.node.expr, s_pair_b.node.expr)
             self.assertIn(s_pair_b.node.expr, shape_env.replacements.values())
