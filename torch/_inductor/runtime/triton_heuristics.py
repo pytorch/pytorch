@@ -57,7 +57,7 @@ from ..utils import (
     triton_version_uses_attrs_dict,
     XPU_KERNEL_FORMAT,
 )
-from . import triton_helpers
+from . import runtime_utils, triton_helpers
 from .autotune_cache import AutotuneCache
 from .benchmarking import benchmarker
 from .coordinate_descent_tuner import CoordescTuner
@@ -749,6 +749,11 @@ class CachingAutotuner(KernelInterface):
 
         self.fn = fn
         self.device_props: DeviceProperties = triton_meta["device"]
+        if (
+            self.device_props.type.replace("hip", "cuda")
+            == runtime_utils.autotune_worker_device_type
+        ):
+            self.device_props = self.device_props._replace(index=0)
         # device may be None under compile-on-one-rank (rank-agnostic); it is resolved to
         # the current device at load time (see _resolve_load_device), not baked here.
         self.triton_meta: TritonMeta = cast(

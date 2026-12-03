@@ -5415,6 +5415,41 @@ class TestMaxAutotuneSubproc(TestCase):
             child.join()
             self.assertNotEqual(0, child.exitcode)
 
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON and torch.cuda.device_count() >= 2,
+        "requires Triton and two CUDA devices",
+    )
+    @parametrize("multi_device", (True, False))
+    def test_autotune_subproc_nonzero_device(self, multi_device):
+        with (
+            config.patch(
+                max_autotune=True,
+                max_autotune_gemm_backends="TRITON",
+                autotune_in_subproc=True,
+                autotune_multi_device=multi_device,
+                autotune_fallback_to_aten=False,
+                compile_threads=1,
+                compile_worker_mode="process",
+            ),
+            fresh_cache(),
+            torch.cuda.device(1),
+        ):
+            pool = TuningProcessPool()
+            self.addCleanup(pool.shutdown)
+            with (
+                mock.patch(
+                    "torch._inductor.autotune_process.get_tuning_process_pool",
+                    return_value=pool,
+                ),
+                mock.patch.object(pool, "benchmark", wraps=pool.benchmark) as benchmark,
+            ):
+                a = torch.randn(64, 64, device=GPU_TYPE, dtype=torch.float16)
+                b = torch.randn_like(a)
+                expected = torch.mm(a, b)
+                actual = torch.compile(torch.mm, fullgraph=True)(a, b)
+                benchmark.assert_called()
+                self.assertEqual(actual, expected, rtol=1e-2, atol=1e-2)
+
     @parametrize("autotune_in_subproc", (True, False))
     @parametrize("autotune_multi_device", (True, False))
     def test_max_autotune_mm_plus_mm(self, autotune_in_subproc, autotune_multi_device):

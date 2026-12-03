@@ -39,6 +39,7 @@ from torch._inductor.codecache import (
     XPUCodeCache,
 )
 from torch._inductor.compile_worker.timer import Timer
+from torch._inductor.runtime import runtime_utils
 from torch._inductor.utils import (
     apply_subprocess_env,
     clear_caches,
@@ -219,7 +220,9 @@ class TuningProcess:
             else "0",
         }
         if self.device is not None:
-            env[get_visible_devices_env_var()] = str(self.device)
+            gpu_type = get_gpu_type()
+            env[get_visible_devices_env_var(gpu_type)] = str(self.device)
+            cmd.append(f"--single-device={gpu_type}")
         self.process = subprocess.Popen(
             cmd,
             env=env,
@@ -581,7 +584,11 @@ class TensorMeta:
         return rand_strided(
             self.sizes,
             self.strides,
-            device=self.device,
+            device=(
+                torch.device(self.device.type, 0)
+                if self.device.type == runtime_utils.autotune_worker_device_type
+                else self.device
+            ),
             dtype=self.dtype,
             extra_size=self.offset,
         )
@@ -1054,7 +1061,7 @@ class TritonBenchmarkRequest(BenchmarkRequest):
         else:
             device_type = out.device.type
             device_interface = get_interface_for_device(device_type)
-            device_index = self.output_tensor_meta.device.index
+            device_index = out.device.index
 
         is_debug_autotuner = isinstance(
             getattr(mod, self.kernel_name),

@@ -25,6 +25,10 @@ if TYPE_CHECKING:
     from .triton_compat import Config
 
 
+# A tuning subprocess pinned to one accelerator addresses it as logical device 0.
+autotune_worker_device_type: str | None = None
+
+
 def conditional_product(*args: int) -> int:
     return functools.reduce(operator.mul, [x for x in args if x])
 
