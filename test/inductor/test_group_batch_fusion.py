@@ -20,12 +20,18 @@ from torch._inductor.test_case import run_tests, TestCase
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.testing._internal.common_cuda import BF16X9_SUPPORTED
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    skipIf,
+    skipMPSIf,
+)
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     recover_orig_fp32_precision,
 )
-from torch.testing._internal.inductor_utils import GPU_TYPE, requires_gpu
+from torch.testing._internal.inductor_utils import HAS_MPS, HAS_TRITON, requires_triton
 
 
 try:
@@ -436,76 +442,10 @@ class _TestDropoutMixedArgs(torch.nn.Module):
         return (dropout, dropout_1, dropout_2, dropout_3, dropout_4)
 
 
-@instantiate_parametrized_tests
-class TestGroupBatchFusion(TestCase):
-    def compare_pred(self, module, traced, input, rtol=1e-3, atol=1e-3):
-        ref = module(*input)
-        res = traced(*input)
-        self.assertEqual(ref, res, rtol=rtol, atol=atol)
+class TestGroupBatchFusionCuda(TestCase):
+    hw_classification = HardwareClassification.CUDA
 
-    def compare_parameters(self, module, traced):
-        ref_params = dict(module.named_parameters())
-        res_params = dict(traced.named_parameters())
-        self.assertEqual(set(res_params), {"_orig_mod." + key for key in ref_params})
-        for key, ref_param in ref_params.items():
-            self.assertEqual(
-                res_params["_orig_mod." + key],
-                ref_param,
-                rtol=0,
-                atol=0,
-                msg=key,
-            )
-
-    def compare_gradients(self, module, traced, rtol=1e-3, atol=1e-3):
-        ref_grad = {key: param.grad for key, param in module.named_parameters()}
-        res_grad = {key: param.grad for key, param in traced.named_parameters()}
-        self.assertEqual(set(res_grad), {"_orig_mod." + key for key in ref_grad})
-        for key, ref_value in ref_grad.items():
-            self.assertEqual(
-                res_grad["_orig_mod." + key],
-                ref_value,
-                rtol=rtol,
-                atol=atol,
-                msg=key,
-            )
-
-    @requires_gpu()
-    @unittest.skipIf(not has_fbgemm, "requires fbgemm")
-    @torch._inductor.config.patch(
-        pre_grad_fusion_options={},
-        post_grad_fusion_options={
-            "group_linear": {"require_fbgemm": True},
-        },
-    )
-    def test_group_linear_fusion(self):
-        z = 10
-        for has_bias in [True, False]:
-            counters.clear()
-            module = MyModule(z, has_bias).to(GPU_TYPE)
-            ref_module = copy.deepcopy(module)
-            input = [torch.randn(z, z, device=GPU_TYPE)]
-            traced = torch.compile(module)
-            ref = ref_module(*input)
-            res = traced(*input)
-            self.compare_pred(ref_module, traced, input)
-            self.assertEqual(
-                counters["inductor"]["group_linear"],
-                2,
-            )
-            ref.sum().backward()
-            res.sum().backward()
-            self.compare_parameters(ref_module, traced)
-            # Fused fbgemm GMM gradients use a different accumulation order
-            # than eager FP32 mm. Measured max abs diff is 1.4e-3 on
-            # seq1.6.weight; a real grouping bug would be O(1).
-            self.compare_gradients(ref_module, traced, rtol=1e-2, atol=1e-2)
-            self.assertEqual(
-                counters["inductor"]["group_linear"],
-                4,
-            )
-            counters.clear()
-
-    @requires_gpu()
+    @requires_triton()
     @unittest.skipUnless(
         BF16X9_SUPPORTED, "requires CUDA 12.9+ and compute capability 10.0 or 10.3"
     )
@@ -516,98 +456,20 @@ class TestGroupBatchFusion(TestCase):
     )
     def test_bfx9_skips_group_linear_fusion(self):
         torch.backends.cuda.matmul.fp32_precision = "bfx9"
-        inputs = (torch.randn(10, 10, device=GPU_TYPE),)
+        inputs = (torch.randn(10, 10, device="cuda"),)
         for has_bias in (False, True):
             with self.subTest(has_bias=has_bias):
                 counters.clear()
-                module = MyModule(10, has_bias).to(GPU_TYPE)
+                module = MyModule(10, has_bias).to("cuda")
                 expected = module(*inputs)
                 actual = torch.compile(module)(*inputs)
                 self.assertEqual(actual, expected)
                 self.assertEqual(counters["inductor"]["group_linear"], 0)
 
-    @requires_gpu()
-    @unittest.skipIf(not has_fbgemm, "requires fbgemm")
-    @torch._inductor.config.patch(
-        pre_grad_fusion_options={},
-        post_grad_fusion_options={
-            "group_linear": {"require_fbgemm": True},
-        },
-    )
-    def test_group_linear_fusion_different_shapes(self):
-        counters.clear()
-        module = MyModule2().eval().to(GPU_TYPE)
-        ref_module = copy.deepcopy(module)
-        input = [torch.rand(4, 24, device=GPU_TYPE)]
-        traced = torch.compile(module)
-        ref = ref_module(*input)
-        res = traced(*input)
-        self.compare_pred(ref_module, traced, input)
-        self.assertEqual(
-            counters["inductor"]["group_linear"],
-            1,
-        )
-        self.assertEqual(
-            counters["inductor"]["batch_fusion"],
-            0,
-        )
-        ref.sum().backward()
-        res.sum().backward()
-        self.compare_parameters(ref_module, traced)
-        self.compare_gradients(ref_module, traced)
-        self.assertEqual(
-            counters["inductor"]["group_linear"],
-            2,
-        )
-        counters.clear()
 
-    @requires_gpu()
-    @unittest.skipIf(GPU_TYPE == "mps", "welford_reduce is yet not implemented for MPS")
-    @torch._inductor.config.patch(
-        pre_grad_fusion_options={"batch_layernorm": {}},
-        post_grad_fusion_options={},
-    )
-    def test_batch_layer_norm_fusion(self):
-        for has_weight in [True, False]:
-            for has_bias in [True, False]:
-                counters.clear()
-                module = MyModule3(GPU_TYPE, has_weight, has_bias).to(GPU_TYPE)
-                ref_module = copy.deepcopy(module)
-                input = [torch.randn(2, 5, 50, device=GPU_TYPE)]
-                traced = torch.compile(module)
-                ref = ref_module(*input)
-                res = traced(*input)
-                self.compare_pred(ref_module, traced, input)
-                self.assertEqual(counters["inductor"]["batch_layernorm"], 2)
-                ref.sum().backward()
-                res.sum().backward()
-                self.compare_parameters(ref_module, traced)
-                # Fused FP32 reductions differ by up to 5.4e-7 locally.
-                self.compare_gradients(ref_module, traced, rtol=1e-5, atol=1e-5)
-                counters.clear()
-
-    @requires_gpu()
-    @torch._inductor.config.patch(
-        post_grad_fusion_options={"batch_linear_lhs": {}},
-    )
-    def test_batch_linear_lhs_fusion(self):
-        z = 10
-        for has_bias in [True, False]:
-            counters.clear()
-            module = MyModule4(z, GPU_TYPE, has_bias)
-            ref_module = copy.deepcopy(module)
-            input = [torch.randn(20, z, device=GPU_TYPE)]
-            traced = torch.compile(module)
-            ref = ref_module(*input)
-            res = traced(*input)
-            self.compare_pred(ref_module, traced, input)
-            self.assertEqual(counters["inductor"]["batch_linear_lhs"], 2)
-            ref.sum().backward()
-            res.sum().backward()
-            self.compare_parameters(ref_module, traced)
-            # Fused FP32 gradients differ by up to 4.8e-6 locally.
-            self.compare_gradients(ref_module, traced, rtol=1e-5, atol=1e-5)
-            counters.clear()
+@instantiate_parametrized_tests
+class TestGroupBatchFusion(TestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     @parametrize("dynamic", [False, True])
     @torch._inductor.config.patch(
@@ -1652,8 +1514,315 @@ class TestGroupBatchFusion(TestCase):
         self.assertEqual(actual[0].stride(), expected[0].stride())
         self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
 
-    @requires_gpu()
-    def test_as_strided_storage_offset_after_mm_fusion(self):
+    def test_batch_aten_sub_preserves_alpha(self):
+        class Model(torch.nn.Module):
+            def forward(self, *args):
+                # Two fusion groups: five subs with alpha=2.0, five with
+                # alpha=3.5.
+                alphas = [2.0] * 5 + [3.5] * 5
+                return tuple(
+                    torch.ops.aten.sub.Tensor(
+                        args[2 * i], args[2 * i + 1], alpha=alphas[i]
+                    )
+                    for i in range(10)
+                )
+
+        inputs = [torch.randn(16, 16) for _ in range(20)]
+        model = Model()
+        with FakeTensorMode() as fake_mode:
+            fake_inputs = [fake_mode.from_tensor(t) for t in inputs]
+            gm = make_fx(model)(*fake_inputs)
+            apply_group_batch_fusion(gm.graph, BatchSubPostGradFusion())
+
+        fused_sub_nodes = [
+            n
+            for n in gm.graph.nodes
+            if n.op == "call_function" and n.target == torch.ops.aten.sub.Tensor
+        ]
+        self.assertEqual(len(fused_sub_nodes), 2)
+        alphas = {n.kwargs.get("alpha") for n in fused_sub_nodes}
+        self.assertEqual(alphas, {2.0, 3.5})
+
+        res = gm(*inputs)
+        ref = model(*inputs)
+        self.assertEqual(res, ref)
+
+    def test_batch_aten_sub_normalizes_default_alpha(self):
+        # The dispatcher elides kwargs equal to their schema defaults, so
+        # sub(x, y) and sub(x, y, alpha=1) trace to identical nodes and
+        # fuse into a single group: keying on node.kwargs loses no fusion
+        # opportunity for default-valued kwargs.
+        class Model(torch.nn.Module):
+            def forward(self, *args):
+                bare = [
+                    torch.ops.aten.sub.Tensor(args[2 * i], args[2 * i + 1])
+                    for i in range(5)
+                ]
+                explicit = [
+                    torch.ops.aten.sub.Tensor(
+                        args[10 + 2 * i], args[11 + 2 * i], alpha=1
+                    )
+                    for i in range(5)
+                ]
+                return tuple(bare + explicit)
+
+        inputs = [torch.randn(16, 16) for _ in range(20)]
+        model = Model()
+        with FakeTensorMode() as fake_mode:
+            fake_inputs = [fake_mode.from_tensor(t) for t in inputs]
+            gm = make_fx(model)(*fake_inputs)
+            apply_group_batch_fusion(gm.graph, BatchSubPostGradFusion())
+
+        fused_sub_nodes = [
+            n
+            for n in gm.graph.nodes
+            if n.op == "call_function" and n.target == torch.ops.aten.sub.Tensor
+        ]
+        self.assertEqual(len(fused_sub_nodes), 1)
+        self.assertEqual(dict(fused_sub_nodes[0].kwargs), {})
+
+        res = gm(*inputs)
+        ref = model(*inputs)
+        self.assertEqual(res, ref)
+
+    @config.patch(
+        is_predispatch=True,
+        pre_grad_fusion_options={"batch_clamp": {}},
+    )
+    def test_math_op_fusion_predispatch_positional_args(self):
+        counters.clear()
+
+        def fn(x):
+            return torch.stack(
+                [torch.clamp(x + i, -1.0, 1.0) for i in range(5)]
+                + [torch.clamp(x + i, 0.0, 2.0) for i in range(5, 10)]
+            )
+
+        x = torch.randn(8)
+        self.assertEqual(fn(x), torch.compile(fn, fullgraph=True)(x))
+        self.assertEqual(counters["inductor"]["batch_clamp"], 2)
+        counters.clear()
+
+    @config.patch(
+        is_predispatch=True,
+        pre_grad_fusion_options={"batch_clamp": {}},
+    )
+    def test_math_op_fusion_predispatch_keyword_input(self):
+        counters.clear()
+
+        def fn(x):
+            return torch.stack(
+                [torch.clamp(input=x, min=-1.0, max=1.0) for _ in range(5)]
+            )
+
+        x = torch.randn(8)
+        self.assertEqual(fn(x), torch.compile(fn, fullgraph=True)(x))
+        self.assertEqual(counters["inductor"]["batch_clamp"], 1)
+        counters.clear()
+
+    @config.patch(
+        is_predispatch=True,
+        pre_grad_fusion_options={"batch_clamp": {}},
+    )
+    def test_math_op_fusion_predispatch_normalizes_args(self):
+        counters.clear()
+
+        def fn(x):
+            return torch.stack(
+                [torch.clamp(x + i, -1.0) for i in range(3)]
+                + [torch.clamp(input=x + i, min=-1.0, max=None) for i in range(3, 6)]
+            )
+
+        x = torch.randn(8)
+        self.assertEqual(fn(x), torch.compile(fn, fullgraph=True)(x))
+        self.assertEqual(counters["inductor"]["batch_clamp"], 1)
+        counters.clear()
+
+    @config.patch(
+        is_predispatch=True,
+        pre_grad_fusion_options={"batch_clamp": {}},
+    )
+    def test_math_op_fusion_predispatch_skips_tensor_bounds(self):
+        counters.clear()
+
+        def fn(x, bound):
+            return torch.stack([torch.clamp(x + i, min=bound) for i in range(5)])
+
+        x, bound = torch.randn(8), torch.randn(8)
+        self.assertEqual(fn(x, bound), torch.compile(fn, fullgraph=True)(x, bound))
+        self.assertEqual(counters["inductor"]["batch_clamp"], 0)
+        counters.clear()
+
+    @config.patch(pre_grad_fusion_options={"batch_dropout": {}})
+    def test_batch_dropout_pre_grad_fusion_skips_inplace(self):
+        counters.clear()
+
+        def fn(x):
+            return [
+                torch.nn.functional.dropout(s, p=0.05, training=True, inplace=True)
+                for s in (x + 1).split([20, 20, 20, 20, 20], 1)
+            ]
+
+        torch.compile(fn)(torch.randn(10, 100))
+        self.assertEqual(counters["inductor"]["batch_dropout"], 0)
+        counters.clear()
+
+
+class TestGroupBatchFusionAccelerator(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def compare_pred(self, module, traced, input, rtol=1e-3, atol=1e-3):
+        ref = module(*input)
+        res = traced(*input)
+        self.assertEqual(ref, res, rtol=rtol, atol=atol)
+
+    def compare_parameters(self, module, traced):
+        ref_params = dict(module.named_parameters())
+        res_params = dict(traced.named_parameters())
+        self.assertEqual(set(res_params), {"_orig_mod." + key for key in ref_params})
+        for key, ref_param in ref_params.items():
+            self.assertEqual(
+                res_params["_orig_mod." + key],
+                ref_param,
+                rtol=0,
+                atol=0,
+                msg=key,
+            )
+
+    def compare_gradients(self, module, traced, rtol=1e-3, atol=1e-3):
+        ref_grad = {key: param.grad for key, param in module.named_parameters()}
+        res_grad = {key: param.grad for key, param in traced.named_parameters()}
+        self.assertEqual(set(res_grad), {"_orig_mod." + key for key in ref_grad})
+        for key, ref_value in ref_grad.items():
+            self.assertEqual(
+                res_grad["_orig_mod." + key],
+                ref_value,
+                rtol=rtol,
+                atol=atol,
+                msg=key,
+            )
+
+    @skipIf(not (HAS_MPS or HAS_TRITON), "requires triton or MPS")
+    @unittest.skipIf(not has_fbgemm, "requires fbgemm")
+    @torch._inductor.config.patch(
+        pre_grad_fusion_options={},
+        post_grad_fusion_options={
+            "group_linear": {"require_fbgemm": True},
+        },
+    )
+    def test_group_linear_fusion(self, device):
+        z = 10
+        for has_bias in [True, False]:
+            counters.clear()
+            module = MyModule(z, has_bias, device).to(device)
+            ref_module = copy.deepcopy(module)
+            input = [torch.randn(z, z, device=device)]
+            traced = torch.compile(module)
+            ref = ref_module(*input)
+            res = traced(*input)
+            self.compare_pred(ref_module, traced, input)
+            self.assertEqual(
+                counters["inductor"]["group_linear"],
+                2,
+            )
+            ref.sum().backward()
+            res.sum().backward()
+            self.compare_parameters(ref_module, traced)
+            # Fused fbgemm GMM gradients use a different accumulation order
+            # than eager FP32 mm. Measured max abs diff is 1.4e-3 on
+            # seq1.6.weight; a real grouping bug would be O(1).
+            self.compare_gradients(ref_module, traced, rtol=1e-2, atol=1e-2)
+            self.assertEqual(
+                counters["inductor"]["group_linear"],
+                4,
+            )
+            counters.clear()
+
+    @skipIf(not (HAS_MPS or HAS_TRITON), "requires triton or MPS")
+    @unittest.skipIf(not has_fbgemm, "requires fbgemm")
+    @torch._inductor.config.patch(
+        pre_grad_fusion_options={},
+        post_grad_fusion_options={
+            "group_linear": {"require_fbgemm": True},
+        },
+    )
+    def test_group_linear_fusion_different_shapes(self, device):
+        counters.clear()
+        module = MyModule2().eval().to(device)
+        ref_module = copy.deepcopy(module)
+        input = [torch.rand(4, 24, device=device)]
+        traced = torch.compile(module)
+        ref = ref_module(*input)
+        res = traced(*input)
+        self.compare_pred(ref_module, traced, input)
+        self.assertEqual(
+            counters["inductor"]["group_linear"],
+            1,
+        )
+        self.assertEqual(
+            counters["inductor"]["batch_fusion"],
+            0,
+        )
+        ref.sum().backward()
+        res.sum().backward()
+        self.compare_parameters(ref_module, traced)
+        self.compare_gradients(ref_module, traced)
+        self.assertEqual(
+            counters["inductor"]["group_linear"],
+            2,
+        )
+        counters.clear()
+
+    @skipMPSIf(True, "welford_reduce is yet not implemented for MPS")
+    @requires_triton()
+    @torch._inductor.config.patch(
+        pre_grad_fusion_options={"batch_layernorm": {}},
+        post_grad_fusion_options={},
+    )
+    def test_batch_layer_norm_fusion(self, device):
+        for has_weight in [True, False]:
+            for has_bias in [True, False]:
+                counters.clear()
+                module = MyModule3(device, has_weight, has_bias).to(device)
+                ref_module = copy.deepcopy(module)
+                input = [torch.randn(2, 5, 50, device=device)]
+                traced = torch.compile(module)
+                ref = ref_module(*input)
+                res = traced(*input)
+                self.compare_pred(ref_module, traced, input)
+                self.assertEqual(counters["inductor"]["batch_layernorm"], 2)
+                ref.sum().backward()
+                res.sum().backward()
+                self.compare_parameters(ref_module, traced)
+                # Fused FP32 reductions differ by up to 5.4e-7 locally.
+                self.compare_gradients(ref_module, traced, rtol=1e-5, atol=1e-5)
+                counters.clear()
+
+    @skipIf(not (HAS_MPS or HAS_TRITON), "requires triton or MPS")
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={"batch_linear_lhs": {}},
+    )
+    def test_batch_linear_lhs_fusion(self, device):
+        z = 10
+        for has_bias in [True, False]:
+            counters.clear()
+            module = MyModule4(z, device, has_bias)
+            ref_module = copy.deepcopy(module)
+            input = [torch.randn(20, z, device=device)]
+            traced = torch.compile(module)
+            ref = ref_module(*input)
+            res = traced(*input)
+            self.compare_pred(ref_module, traced, input)
+            self.assertEqual(counters["inductor"]["batch_linear_lhs"], 2)
+            ref.sum().backward()
+            res.sum().backward()
+            self.compare_parameters(ref_module, traced)
+            # Fused FP32 gradients differ by up to 4.8e-6 locally.
+            self.compare_gradients(ref_module, traced, rtol=1e-5, atol=1e-5)
+            counters.clear()
+
+    @skipIf(not (HAS_MPS or HAS_TRITON), "requires triton or MPS")
+    def test_as_strided_storage_offset_after_mm_fusion(self, device):
         """
         Post-grad batch linear fusion rewrites parallel mm nodes into a
         batched bmm followed by select views. The select outputs preserve the
@@ -1741,8 +1910,8 @@ class TestGroupBatchFusion(TestCase):
                 return torch.bmm(q, k), k, v
 
         torch.manual_seed(42)
-        model = QKVModel().to(GPU_TYPE).eval()
-        x = torch.randn(1, 8, 64, device=GPU_TYPE)
+        model = QKVModel().to(device).eval()
+        x = torch.randn(1, 8, 64, device=device)
 
         torch._dynamo.reset()
         with torch.no_grad():
@@ -1757,11 +1926,11 @@ class TestGroupBatchFusion(TestCase):
         for ref_t, res_t in zip(ref, res):
             self.assertEqual(ref_t, res_t, rtol=1e-3, atol=1e-3)
 
-    @requires_gpu()
+    @skipIf(not (HAS_MPS or HAS_TRITON), "requires triton or MPS")
     @torch._inductor.config.patch(
         post_grad_fusion_options={"batch_linear_lhs": {}},
     )
-    def test_batch_linear_lhs_fusion_nn_linear_inlined(self):
+    def test_batch_linear_lhs_fusion_nn_linear_inlined(self, device):
         # Same shape pattern as test_batch_linear_lhs_fusion, but the linears
         # are produced through nn.Linear modules. Dynamo inlines those to
         # torch._C._nn.linear, which the upstream matcher used to miss.
@@ -1780,9 +1949,9 @@ class TestGroupBatchFusion(TestCase):
         z, n = 10, 10
         for has_bias in [True, False]:
             counters.clear()
-            module = M(z, n, has_bias).to(GPU_TYPE)
+            module = M(z, n, has_bias).to(device)
             ref_module = copy.deepcopy(module)
-            input = [torch.randn(20, z, device=GPU_TYPE)]
+            input = [torch.randn(20, z, device=device)]
             traced = torch.compile(module)
             ref = ref_module(*input)
             res = traced(*input)
@@ -1795,17 +1964,17 @@ class TestGroupBatchFusion(TestCase):
             self.compare_gradients(ref_module, traced, rtol=1e-5, atol=1e-5)
             counters.clear()
 
-    @requires_gpu()
+    @skipIf(not (HAS_MPS or HAS_TRITON), "requires triton or MPS")
     @torch._inductor.config.patch(
         pre_grad_fusion_options={"batch_linear": {}},
         post_grad_fusion_options={},
     )
-    def test_batch_linear_pre_grad_fusion(self):
+    def test_batch_linear_pre_grad_fusion(self, device):
         for has_bias in [True, False]:
             counters.clear()
-            module = MyModule5(GPU_TYPE, has_bias)
+            module = MyModule5(device, has_bias)
             ref_module = copy.deepcopy(module)
-            input = [torch.randn(50, 500, device=GPU_TYPE)]
+            input = [torch.randn(50, 500, device=device)]
             traced = torch.compile(module)
             ref = ref_module(*input)
             res = traced(*input)
@@ -1820,7 +1989,7 @@ class TestGroupBatchFusion(TestCase):
             self.compare_gradients(ref_module, traced, rtol=1e-4, atol=1e-4)
             counters.clear()
 
-    @requires_gpu()
+    @skipIf(not (HAS_MPS or HAS_TRITON), "requires triton or MPS")
     @torch._inductor.config.patch(
         pre_grad_fusion_options={
             "batch_relu": {},
@@ -1833,10 +2002,10 @@ class TestGroupBatchFusion(TestCase):
             "batch_aten_div": {},
         },
     )
-    def test_pointwise_op_fusion(self):
+    def test_pointwise_op_fusion(self, device):
         counters.clear()
-        module = _TestPointwiseOps(GPU_TYPE)
-        ref_input = torch.randn(50, 1000, requires_grad=True, device=GPU_TYPE)
+        module = _TestPointwiseOps(device)
+        ref_input = torch.randn(50, 1000, requires_grad=True, device=device)
         res_input = ref_input.detach().clone().requires_grad_(True)
         traced = torch.compile(module)
         ref = module(ref_input)
@@ -1854,7 +2023,7 @@ class TestGroupBatchFusion(TestCase):
         self.assertEqual(ref_input.grad, res_input.grad, rtol=1e-5, atol=1e-5)
         counters.clear()
 
-    @requires_gpu()
+    @skipIf(not (HAS_MPS or HAS_TRITON), "requires triton or MPS")
     @torch._inductor.config.patch(
         pre_grad_fusion_options={},
         post_grad_fusion_options={
@@ -1862,10 +2031,10 @@ class TestGroupBatchFusion(TestCase):
             "batch_aten_sub": {},
         },
     )
-    def test_pointwise_math_ops_with_alpha_fusion(self):
+    def test_pointwise_math_ops_with_alpha_fusion(self, device):
         counters.clear()
-        module = _TestPointwiseOpsWithAlpha(GPU_TYPE)
-        input_ref = [torch.randn(50, 1000, requires_grad=True, device=GPU_TYPE)]
+        module = _TestPointwiseOpsWithAlpha(device)
+        input_ref = [torch.randn(50, 1000, requires_grad=True, device=device)]
         input_res = [input_ref[0].detach().clone().requires_grad_(True)]
         traced = torch.compile(module)
         ref = module(*input_ref)
@@ -1878,78 +2047,7 @@ class TestGroupBatchFusion(TestCase):
         self.assertEqual(input_ref[0].grad, input_res[0].grad, rtol=1e-5, atol=1e-5)
         counters.clear()
 
-    def test_batch_aten_sub_preserves_alpha(self):
-        class Model(torch.nn.Module):
-            def forward(self, *args):
-                # Two fusion groups: five subs with alpha=2.0, five with
-                # alpha=3.5.
-                alphas = [2.0] * 5 + [3.5] * 5
-                return tuple(
-                    torch.ops.aten.sub.Tensor(
-                        args[2 * i], args[2 * i + 1], alpha=alphas[i]
-                    )
-                    for i in range(10)
-                )
-
-        inputs = [torch.randn(16, 16) for _ in range(20)]
-        model = Model()
-        with FakeTensorMode() as fake_mode:
-            fake_inputs = [fake_mode.from_tensor(t) for t in inputs]
-            gm = make_fx(model)(*fake_inputs)
-            apply_group_batch_fusion(gm.graph, BatchSubPostGradFusion())
-
-        fused_sub_nodes = [
-            n
-            for n in gm.graph.nodes
-            if n.op == "call_function" and n.target == torch.ops.aten.sub.Tensor
-        ]
-        self.assertEqual(len(fused_sub_nodes), 2)
-        alphas = {n.kwargs.get("alpha") for n in fused_sub_nodes}
-        self.assertEqual(alphas, {2.0, 3.5})
-
-        res = gm(*inputs)
-        ref = model(*inputs)
-        self.assertEqual(res, ref)
-
-    def test_batch_aten_sub_normalizes_default_alpha(self):
-        # The dispatcher elides kwargs equal to their schema defaults, so
-        # sub(x, y) and sub(x, y, alpha=1) trace to identical nodes and
-        # fuse into a single group: keying on node.kwargs loses no fusion
-        # opportunity for default-valued kwargs.
-        class Model(torch.nn.Module):
-            def forward(self, *args):
-                bare = [
-                    torch.ops.aten.sub.Tensor(args[2 * i], args[2 * i + 1])
-                    for i in range(5)
-                ]
-                explicit = [
-                    torch.ops.aten.sub.Tensor(
-                        args[10 + 2 * i], args[11 + 2 * i], alpha=1
-                    )
-                    for i in range(5)
-                ]
-                return tuple(bare + explicit)
-
-        inputs = [torch.randn(16, 16) for _ in range(20)]
-        model = Model()
-        with FakeTensorMode() as fake_mode:
-            fake_inputs = [fake_mode.from_tensor(t) for t in inputs]
-            gm = make_fx(model)(*fake_inputs)
-            apply_group_batch_fusion(gm.graph, BatchSubPostGradFusion())
-
-        fused_sub_nodes = [
-            n
-            for n in gm.graph.nodes
-            if n.op == "call_function" and n.target == torch.ops.aten.sub.Tensor
-        ]
-        self.assertEqual(len(fused_sub_nodes), 1)
-        self.assertEqual(dict(fused_sub_nodes[0].kwargs), {})
-
-        res = gm(*inputs)
-        ref = model(*inputs)
-        self.assertEqual(res, ref)
-
-    @requires_gpu()
+    @skipIf(not (HAS_MPS or HAS_TRITON), "requires triton or MPS")
     @torch._inductor.config.patch(
         pre_grad_fusion_options={},
         post_grad_fusion_options={
@@ -1959,10 +2057,10 @@ class TestGroupBatchFusion(TestCase):
             "unbind_stack_aten_pass": {},
         },
     )
-    def test_pointwise_op_fusion_post_grad(self):
+    def test_pointwise_op_fusion_post_grad(self, device):
         counters.clear()
-        module = _TestPointwiseOpsPostGrad(GPU_TYPE)
-        ref_input = torch.randn(50, 1000, requires_grad=True, device=GPU_TYPE)
+        module = _TestPointwiseOpsPostGrad(device)
+        ref_input = torch.randn(50, 1000, requires_grad=True, device=device)
         res_input = ref_input.detach().clone().requires_grad_(True)
         traced = torch.compile(module)
         ref = module(ref_input)
@@ -1978,7 +2076,7 @@ class TestGroupBatchFusion(TestCase):
         self.assertEqual(ref_input.grad, res_input.grad, rtol=1e-5, atol=1e-5)
         counters.clear()
 
-    @requires_gpu()
+    @skipIf(not (HAS_MPS or HAS_TRITON), "requires triton or MPS")
     @torch._dynamo.config.patch(canonicalize_output_graph_node_order=False)
     @torch._inductor.config.patch(
         pre_grad_fusion_options={},
@@ -1994,14 +2092,14 @@ class TestGroupBatchFusion(TestCase):
             "unbind_stack_aten_pass": {},
         },
     )
-    def test_gate_fusion_post_grad(self):
+    def test_gate_fusion_post_grad(self, device):
         counters.clear()
         size = 20
-        module = _TestHighwaySelfGating(d_model=10, size=size, device=GPU_TYPE)
+        module = _TestHighwaySelfGating(d_model=10, size=size, device=device)
         ref_module = copy.deepcopy(module)
         input = [
             [
-                torch.randn(10, 10, requires_grad=True, device=GPU_TYPE)
+                torch.randn(10, 10, requires_grad=True, device=device)
                 for i in range(size)
             ]
         ]
@@ -2022,7 +2120,7 @@ class TestGroupBatchFusion(TestCase):
         self.compare_gradients(ref_module, traced, rtol=1e-5, atol=1e-5)
         counters.clear()
 
-    @requires_gpu()
+    @skipIf(not (HAS_MPS or HAS_TRITON), "requires triton or MPS")
     @torch._inductor.config.patch(
         pre_grad_fusion_options={
             "normalization_pass": {},
@@ -2033,12 +2131,12 @@ class TestGroupBatchFusion(TestCase):
             "unbind_stack_to_slices_pass": {},
         },
     )
-    def test_math_op_fusion(self):
+    def test_math_op_fusion(self, device):
         counters.clear()
-        module = _TestMathOps(GPU_TYPE)
+        module = _TestMathOps(device)
         input = [
             torch.tensor(
-                [float("nan"), float("inf"), -float("inf"), 3.14], device=GPU_TYPE
+                [float("nan"), float("inf"), -float("inf"), 3.14], device=device
             )
         ]
         traced = torch.compile(module)
@@ -2054,85 +2152,17 @@ class TestGroupBatchFusion(TestCase):
         self.assertTrue(torch.allclose(ref, res))
         counters.clear()
 
-    @config.patch(
-        is_predispatch=True,
-        pre_grad_fusion_options={"batch_clamp": {}},
-    )
-    def test_math_op_fusion_predispatch_positional_args(self):
-        counters.clear()
-
-        def fn(x):
-            return torch.stack(
-                [torch.clamp(x + i, -1.0, 1.0) for i in range(5)]
-                + [torch.clamp(x + i, 0.0, 2.0) for i in range(5, 10)]
-            )
-
-        x = torch.randn(8)
-        self.assertEqual(fn(x), torch.compile(fn, fullgraph=True)(x))
-        self.assertEqual(counters["inductor"]["batch_clamp"], 2)
-        counters.clear()
-
-    @config.patch(
-        is_predispatch=True,
-        pre_grad_fusion_options={"batch_clamp": {}},
-    )
-    def test_math_op_fusion_predispatch_keyword_input(self):
-        counters.clear()
-
-        def fn(x):
-            return torch.stack(
-                [torch.clamp(input=x, min=-1.0, max=1.0) for _ in range(5)]
-            )
-
-        x = torch.randn(8)
-        self.assertEqual(fn(x), torch.compile(fn, fullgraph=True)(x))
-        self.assertEqual(counters["inductor"]["batch_clamp"], 1)
-        counters.clear()
-
-    @config.patch(
-        is_predispatch=True,
-        pre_grad_fusion_options={"batch_clamp": {}},
-    )
-    def test_math_op_fusion_predispatch_normalizes_args(self):
-        counters.clear()
-
-        def fn(x):
-            return torch.stack(
-                [torch.clamp(x + i, -1.0) for i in range(3)]
-                + [torch.clamp(input=x + i, min=-1.0, max=None) for i in range(3, 6)]
-            )
-
-        x = torch.randn(8)
-        self.assertEqual(fn(x), torch.compile(fn, fullgraph=True)(x))
-        self.assertEqual(counters["inductor"]["batch_clamp"], 1)
-        counters.clear()
-
-    @config.patch(
-        is_predispatch=True,
-        pre_grad_fusion_options={"batch_clamp": {}},
-    )
-    def test_math_op_fusion_predispatch_skips_tensor_bounds(self):
-        counters.clear()
-
-        def fn(x, bound):
-            return torch.stack([torch.clamp(x + i, min=bound) for i in range(5)])
-
-        x, bound = torch.randn(8), torch.randn(8)
-        self.assertEqual(fn(x, bound), torch.compile(fn, fullgraph=True)(x, bound))
-        self.assertEqual(counters["inductor"]["batch_clamp"], 0)
-        counters.clear()
-
-    @requires_gpu()
+    @skipIf(not (HAS_MPS or HAS_TRITON), "requires triton or MPS")
     @torch._inductor.config.patch(
         pre_grad_fusion_options={
             "normalization_pass": {},
             "batch_dropout": {},
         }
     )
-    def test_batch_dropout_pre_grad_fusion(self):
+    def test_batch_dropout_pre_grad_fusion(self, device):
         counters.clear()
-        module = _TestDropout(GPU_TYPE)
-        input = [torch.randn(10, 100, requires_grad=True, device=GPU_TYPE)]
+        module = _TestDropout(device)
+        input = [torch.randn(10, 100, requires_grad=True, device=device)]
         traced = torch.compile(module)
         module(*input)
         traced(*input)
@@ -2140,36 +2170,22 @@ class TestGroupBatchFusion(TestCase):
         self.assertEqual(counters["inductor"]["batch_dropout"], 1)
         counters.clear()
 
-    @requires_gpu()
+    @skipIf(not (HAS_MPS or HAS_TRITON), "requires triton or MPS")
     @torch._inductor.config.patch(
         pre_grad_fusion_options={
             "normalization_pass": {},
             "batch_dropout": {},
         }
     )
-    def test_batch_dropout_pre_grad_fusion_mixed_args(self):
+    def test_batch_dropout_pre_grad_fusion_mixed_args(self, device):
         counters.clear()
-        module = _TestDropoutMixedArgs(GPU_TYPE)
-        input = [torch.randn(10, 100, requires_grad=True, device=GPU_TYPE)]
+        module = _TestDropoutMixedArgs(device)
+        input = [torch.randn(10, 100, requires_grad=True, device=device)]
         traced = torch.compile(module)
         module(*input)
         traced(*input)
         self.assertEqual(counters["inductor"]["normalization_pass"], 1)
         self.assertEqual(counters["inductor"]["batch_dropout"], 1)
-        counters.clear()
-
-    @config.patch(pre_grad_fusion_options={"batch_dropout": {}})
-    def test_batch_dropout_pre_grad_fusion_skips_inplace(self):
-        counters.clear()
-
-        def fn(x):
-            return [
-                torch.nn.functional.dropout(s, p=0.05, training=True, inplace=True)
-                for s in (x + 1).split([20, 20, 20, 20, 20], 1)
-            ]
-
-        torch.compile(fn)(torch.randn(10, 100))
-        self.assertEqual(counters["inductor"]["batch_dropout"], 0)
         counters.clear()
 
 
@@ -2217,20 +2233,22 @@ class _TestMixedDtypeBMMFusionModule(torch.nn.Module):
         return fp32_output, bf16_output
 
 
-@requires_gpu()
-@torch._inductor.config.patch(
-    post_grad_fusion_options={"batch_linear_post_grad": {"require_fbgemm": False}}
-)
-class TestPostGradBatchLinearFusion(TestCase):
-    def test_batch_linear_post_grad_fusion_mixed_dtype(self):
+class TestPostGradBatchLinearFusionAccelerator(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @skipIf(not (HAS_MPS or HAS_TRITON), "requires triton or MPS")
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={"batch_linear_post_grad": {"require_fbgemm": False}}
+    )
+    def test_batch_linear_post_grad_fusion_mixed_dtype(self, device):
         # Grouping only on shape would batch the fp32 and bf16 addmms together;
         # the stack lowers to aten.cat, which type-promotes instead of erroring,
         # and the promoted operand then fails a downstream mm/addmm.
         counters.clear()
-        pt1_module = _TestMixedDtypeBMMFusionModule().to(GPU_TYPE)
-        fp32_inputs = [torch.randn(10, 10, device=GPU_TYPE) for _ in range(5)]
+        pt1_module = _TestMixedDtypeBMMFusionModule().to(device)
+        fp32_inputs = [torch.randn(10, 10, device=device) for _ in range(5)]
         bf16_inputs = [
-            torch.randn(10, 10, device=GPU_TYPE, dtype=torch.bfloat16) for _ in range(5)
+            torch.randn(10, 10, device=device, dtype=torch.bfloat16) for _ in range(5)
         ]
         eager_fp32, eager_bf16 = pt1_module(fp32_inputs, bf16_inputs)
         pt2_module = torch.compile(pt1_module)
@@ -2241,11 +2259,15 @@ class TestPostGradBatchLinearFusion(TestCase):
         # Each dtype still forms its own batch, so fusion is not merely disabled.
         self.assertEqual(counters["inductor"]["batch_linear_post_grad"], 2)
 
-    def test_batch_linear_post_grad_fusion(self):
-        pt1_module = _TestBMMFusionModule().to(GPU_TYPE)
+    @skipIf(not (HAS_MPS or HAS_TRITON), "requires triton or MPS")
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={"batch_linear_post_grad": {"require_fbgemm": False}}
+    )
+    def test_batch_linear_post_grad_fusion(self, device):
+        pt1_module = _TestBMMFusionModule().to(device)
         inputs = []
         for _ in range(10):
-            inputs.append(torch.randn(10, 10).to(GPU_TYPE))
+            inputs.append(torch.randn(10, 10).to(device))
         eager_output = pt1_module(inputs)
         pt2_module = torch.compile(pt1_module)
         pt2_output = pt2_module(inputs)
@@ -2257,7 +2279,8 @@ class TestPostGradBatchLinearFusion(TestCase):
 
 
 class TestFindIndependentSubsetGreedy(TestCase):
-    # Helper function to build a Graph from a data description.
+    hw_classification = HardwareClassification.GENERIC
+
     def build_graph(self, desc):
         # desc: {
         #   "n1": ["n2", "n3"],
@@ -2912,6 +2935,8 @@ class CatLinearTwoUserMod(torch.nn.Module):
     post_grad_fusion_options={},
 )
 class TestCatLinearFusion(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def _fires(self, module, parts, traffic_floor=0):
         # unit-test tensors never reach the real 512 MiB floor, so unless a test
         # is exercising the floor, drop it to 0 and let the shape gates decide.
@@ -3050,74 +3075,6 @@ class TestCatLinearFusion(TestCase):
         parts = [torch.randn(4, 16), torch.randn(4, 16)]
         self.assertEqual(self._fires(m, parts), 0)
 
-    @requires_gpu()
-    def test_cat_linear_numerics(self):
-        from unittest import mock
-
-        from torch._inductor.fx_passes import group_batch_fusion as gbf
-
-        for has_bias in [True, False]:
-            counters.clear()
-            torch._dynamo.reset()
-            module = CatLinearMod(
-                [176, 176], 64, has_bias=has_bias, device=GPU_TYPE
-            ).to(torch.bfloat16)
-            parts = [
-                torch.randn(64, 176, device=GPU_TYPE, dtype=torch.bfloat16),
-                torch.randn(64, 176, device=GPU_TYPE, dtype=torch.bfloat16),
-            ]
-            ref = module(parts)
-            with mock.patch.object(gbf, "CAT_LINEAR_CAT_TRAFFIC_FLOOR_BYTES", 0):
-                res = torch.compile(module)(parts)
-            self.assertEqual(counters["inductor"]["cat_linear"], 1)
-            self.assertEqual(ref, res, rtol=1.6e-2, atol=1e-2)
-            counters.clear()
-
-    @requires_gpu()
-    def test_cat_linear_numerics_backward(self):
-        # forward is not enough: the rewrite has to keep the backward correct too.
-        # grads reach the shared weight through the differentiable slices (one
-        # slice per piece), and the bias grad flows only through out_0 since bias
-        # rides on the first piece. Compare W.grad, bias.grad, and the per-part
-        # input grads eager-vs-compiled at the same bf16 tol as the fwd test.
-        from unittest import mock
-
-        from torch._inductor.fx_passes import group_batch_fusion as gbf
-
-        for has_bias in [True, False]:
-            counters.clear()
-            torch._dynamo.reset()
-            module = CatLinearMod(
-                [176, 176], 64, has_bias=has_bias, device=GPU_TYPE
-            ).to(torch.bfloat16)
-            base = [
-                torch.randn(64, 176, device=GPU_TYPE, dtype=torch.bfloat16),
-                torch.randn(64, 176, device=GPU_TYPE, dtype=torch.bfloat16),
-            ]
-
-            def run(compiled):
-                module.zero_grad(set_to_none=True)
-                parts = [p.detach().clone().requires_grad_(True) for p in base]
-                fn = torch.compile(module) if compiled else module
-                fn(parts).sum().backward()
-                return (
-                    module.lin.weight.grad.detach().clone(),
-                    module.lin.bias.grad.detach().clone() if has_bias else None,
-                    [p.grad.detach().clone() for p in parts],
-                )
-
-            w_ref, b_ref, in_ref = run(False)
-            with mock.patch.object(gbf, "CAT_LINEAR_CAT_TRAFFIC_FLOOR_BYTES", 0):
-                w_res, b_res, in_res = run(True)
-
-            self.assertEqual(counters["inductor"]["cat_linear"], 1)
-            self.assertEqual(w_ref, w_res, rtol=1.6e-2, atol=1e-2)
-            if has_bias:
-                self.assertEqual(b_ref, b_res, rtol=1.6e-2, atol=1e-2)
-            for gr, gs in zip(in_ref, in_res):
-                self.assertEqual(gr, gs, rtol=1.6e-2, atol=1e-2)
-            counters.clear()
-
     def test_cat_linear_numerics_cpu(self):
         from unittest import mock
 
@@ -3175,6 +3132,109 @@ class TestCatLinearFusion(TestCase):
                 self.assertEqual(gr, gs)
             counters.clear()
 
+
+class TestCatLinearFusionAccelerator(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @skipIf(not (HAS_MPS or HAS_TRITON), "requires triton or MPS")
+    @torch._inductor.config.patch(
+        pre_grad_fusion_options={"cat_linear": {}},
+        post_grad_fusion_options={},
+    )
+    def test_cat_linear_numerics(self, device):
+        from unittest import mock
+
+        from torch._inductor.fx_passes import group_batch_fusion as gbf
+
+        for has_bias in [True, False]:
+            counters.clear()
+            torch._dynamo.reset()
+            module = CatLinearMod([176, 176], 64, has_bias=has_bias, device=device).to(
+                torch.bfloat16
+            )
+            parts = [
+                torch.randn(64, 176, device=device, dtype=torch.bfloat16),
+                torch.randn(64, 176, device=device, dtype=torch.bfloat16),
+            ]
+            ref = module(parts)
+            with mock.patch.object(gbf, "CAT_LINEAR_CAT_TRAFFIC_FLOOR_BYTES", 0):
+                res = torch.compile(module)(parts)
+            self.assertEqual(counters["inductor"]["cat_linear"], 1)
+            self.assertEqual(ref, res, rtol=1.6e-2, atol=1e-2)
+            counters.clear()
+
+    @skipIf(not (HAS_MPS or HAS_TRITON), "requires triton or MPS")
+    @torch._inductor.config.patch(
+        pre_grad_fusion_options={"cat_linear": {}},
+        post_grad_fusion_options={},
+    )
+    def test_cat_linear_numerics_backward(self, device):
+        # forward is not enough: the rewrite has to keep the backward correct too.
+        # grads reach the shared weight through the differentiable slices (one
+        # slice per piece), and the bias grad flows only through out_0 since bias
+        # rides on the first piece. Compare W.grad, bias.grad, and the per-part
+        # input grads eager-vs-compiled at the same bf16 tol as the fwd test.
+        from unittest import mock
+
+        from torch._inductor.fx_passes import group_batch_fusion as gbf
+
+        for has_bias in [True, False]:
+            counters.clear()
+            torch._dynamo.reset()
+            module = CatLinearMod([176, 176], 64, has_bias=has_bias, device=device).to(
+                torch.bfloat16
+            )
+            base = [
+                torch.randn(64, 176, device=device, dtype=torch.bfloat16),
+                torch.randn(64, 176, device=device, dtype=torch.bfloat16),
+            ]
+
+            def run(compiled):
+                module.zero_grad(set_to_none=True)
+                parts = [p.detach().clone().requires_grad_(True) for p in base]
+                fn = torch.compile(module) if compiled else module
+                fn(parts).sum().backward()
+                return (
+                    module.lin.weight.grad.detach().clone(),
+                    module.lin.bias.grad.detach().clone() if has_bias else None,
+                    [p.grad.detach().clone() for p in parts],
+                )
+
+            w_ref, b_ref, in_ref = run(False)
+            with mock.patch.object(gbf, "CAT_LINEAR_CAT_TRAFFIC_FLOOR_BYTES", 0):
+                w_res, b_res, in_res = run(True)
+
+            self.assertEqual(counters["inductor"]["cat_linear"], 1)
+            self.assertEqual(w_ref, w_res, rtol=1.6e-2, atol=1e-2)
+            if has_bias:
+                self.assertEqual(b_ref, b_res, rtol=1.6e-2, atol=1e-2)
+            for gr, gs in zip(in_ref, in_res):
+                self.assertEqual(gr, gs, rtol=1.6e-2, atol=1e-2)
+            counters.clear()
+
+
+instantiate_device_type_tests(
+    TestGroupBatchFusionAccelerator,
+    globals(),
+    except_for="cpu",
+    allow_mps=True,
+    allow_xpu=True,
+)
+instantiate_device_type_tests(TestGroupBatchFusionCuda, globals(), only_for="cuda")
+instantiate_device_type_tests(
+    TestPostGradBatchLinearFusionAccelerator,
+    globals(),
+    except_for="cpu",
+    allow_mps=True,
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestCatLinearFusionAccelerator,
+    globals(),
+    except_for="cpu",
+    allow_mps=True,
+    allow_xpu=True,
+)
 
 if __name__ == "__main__":
     run_tests()
