@@ -236,12 +236,13 @@ Adafactor.__doc__ = (
         beta2_decay (float, optional): the decay rate of beta2. beta2 standardly refers
             to the coefficient used for computing the running average of the gradient
             squared. (default: -0.8)
-        eps (Tuple[float, float], optional): epsilon1 is the term added to the denominator
-            of the update calculation to improve numerical stability. This use of epsilon1
-            deviates from the algorithm written in the paper! See note below for more details.
-            epsilon2 is the term used to avoid having too small a weight update when applying
-            parameter scaling. If epsilon1 is None, it is ``torch.finfo(param.dtype).eps``
-            for each parameter. (default: (None, 1e-3))
+        eps (Tuple[Optional[float], float], optional): epsilon1 is the term added
+            to the denominator of the update calculation to improve numerical
+            stability. This use of epsilon1 deviates from the algorithm written in
+            the paper! See note below for more details. If epsilon1 is None, it is
+            ``torch.finfo(param.dtype).eps`` for each parameter. epsilon2 is the
+            term used to avoid having too small a weight update when applying
+            parameter scaling. (default: (None, 1e-3))
         d (float, optional): the clipping threshold, used to avoid larger-than-desired
             updates.
         weight_decay (float, optional): weight decay coefficient (default: 1e-2)
@@ -490,7 +491,7 @@ def _multi_tensor_adafactor(
     grouped_tensors = _group_tensors_by_device_dtype_and_is_multidim(
         [params, grads, row_vars, col_vars, variances, state_steps]  # type: ignore[list-item]
     )
-    for (_, _, is_multidim), (
+    for (_, dtype, is_multidim), (
         (
             device_params_,
             device_grads_,
@@ -503,16 +504,15 @@ def _multi_tensor_adafactor(
         device_params = cast(list[Tensor], device_params_)
         device_grads = cast(list[Tensor], device_grads_)
         device_state_steps = cast(list[Tensor], device_state_steps_)
-        # dtype is not a reliable group key (it is None when compiling), so the
-        # default eps1 is resolved per tensor
+        # When dtype grouping is deferred, resolve the default epsilon per tensor.
         clamp_eps1: float | list[float]
         clamp_eps1_sq: float | list[float]
-        if eps1 is None:
+        if eps1 is None and dtype is None:
             clamp_eps1 = [torch.finfo(p.dtype).eps for p in device_params]
             clamp_eps1_sq = [e * e for e in clamp_eps1]
         else:
-            clamp_eps1 = eps1
-            clamp_eps1_sq = eps1 * eps1
+            clamp_eps1 = eps1 if eps1 is not None else torch.finfo(dtype).eps
+            clamp_eps1_sq = clamp_eps1 * clamp_eps1
 
         if maximize:
             device_grads = torch._foreach_neg(device_grads)  # type: ignore[assignment]
