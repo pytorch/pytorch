@@ -123,7 +123,12 @@ from torch.utils.weak import TensorWeakRef
 
 from .. import config, graph_break_hints, mutation_guard, replay_record, trace_rules
 from ..device_interface import get_registered_device_interfaces
-from ..exc import InternalTorchDynamoError, raise_observed_exception, unimplemented
+from ..exc import (
+    InternalTorchDynamoError,
+    raise_observed_exception,
+    unimplemented,
+    UnsafeScriptObjectError,
+)
 from ..guards import GuardBuilder, install_guard, make_dupe_guard
 from ..pgo import (
     auto_dynamic,
@@ -916,13 +921,87 @@ og_module_named_parameters_fn_ptr = torch.nn.Module.named_parameters
 
 
 def lookup_tracked_variable(
-    tx: "InstructionTranslatorBase", value: object
+    tx: "InstructionTranslatorBase",
+    value: object,
+    *,
+    exclude_source: Source | None = None,
 ) -> VariableTracker | None:
     """The VT side effects already track for `value`, if any. Every build of
     the same object must return it, or its pending mutations are missed."""
-    if tx is None or value not in tx.output.side_effects:
+    if tx is None:
         return None
-    return tx.output.side_effects[value]
+    side_effects = tx.output.side_effects
+    if value in side_effects:
+        return side_effects[value]
+    lazy_entry = side_effects.lazy_id_to_variable.get(id(value))
+    if lazy_entry is not None:
+        _, lazy_vt = lazy_entry
+        if exclude_source is None or lazy_vt.source != exclude_source:
+            side_effects.lazy_id_to_variable.pop(id(value), None)
+            return lazy_vt.realize()
+    return None
+
+
+def install_same_identity_guard(
+    src_a: Source,
+    src_b: Source | None,
+    *,
+    skip_symnode: bool = False,
+    catch_unsafe_script_object: bool = False,
+) -> bool:
+    """Install a guard ensuring `src_a` and `src_b` continue to alias the same object."""
+    if src_b is None:
+        if is_from_attr_proxy_source(src_a) or isinstance(
+            src_a, MappingProxyMappingSource
+        ):
+            raise AssertionError("Tracked alias must have a source")
+        return True
+    if src_a == src_b:
+        return True
+    a_const = is_constant_source(src_a)
+    b_const = is_constant_source(src_b)
+    if a_const or b_const:
+        if torch._dynamo.config.caching_precompile:
+            # CheckFunctionManager drops ID_MATCH guards when caching_precompile=True.
+            return False
+        if not skip_symnode:
+            # ConstantSource cannot participate in DUPLICATE_INPUT; pin the
+            # guardable side(s) with ID_MATCH (which also triggers bypass_package
+            # in serialize_guards when non-portable).
+            for src, is_const in ((src_a, a_const), (src_b, b_const)):
+                if not is_const:
+                    try:
+                        install_guard(src.make_guard(GuardBuilder.ID_MATCH))
+                    except NotImplementedError:
+                        return False
+        return True
+    try:
+        dup_guard = make_dupe_guard(src_a, src_b)
+    except UnsafeScriptObjectError:
+        if not catch_unsafe_script_object:
+            raise
+        return False
+    if dup_guard is not None:
+        install_guard(src_a.make_guard(dup_guard))
+    elif (
+        is_from_attr_proxy_source(src_a)
+        or isinstance(src_a, MappingProxyMappingSource)
+        or is_from_attr_proxy_source(src_b)
+        or isinstance(src_b, MappingProxyMappingSource)
+    ):
+        if torch._dynamo.config.caching_precompile:
+            return False
+        install_guard(
+            src_a.make_guard(GuardBuilder.ID_MATCH),
+            src_b.make_guard(GuardBuilder.ID_MATCH),
+        )
+    elif not skip_symnode:
+        install_guard(
+            src_a.make_guard(
+                functools.partial(GuardBuilder.DUPLICATE_INPUT, source_b=src_b)
+            )
+        )
+    return True
 
 
 def _is_dim_dynamic_from_source_dynamism(
@@ -1247,59 +1326,57 @@ class VariableBuilder:
         self,
         value: object,
     ) -> VariableTracker | None:
-        result = lookup_tracked_variable(self.tx, value)
-        if result is None and self.tx is not None:
-            lazy_entry = self.tx.output.side_effects.lazy_id_to_variable.pop(
-                id(value), None
-            )
-            if lazy_entry is not None:
-                _, lazy_vt = lazy_entry
-                if lazy_vt.source != self.source:
-                    result = lazy_vt.realize()
+        result = lookup_tracked_variable(self.tx, value, exclude_source=self.source)
         if result is None:
             return None
 
-        if self.source != result.source and result.source is not None:
-            self_const = is_constant_source(self.source)
-            res_const = is_constant_source(result.source)
-            if self_const or res_const:
-                if (
-                    not isinstance(result, SymNodeVariable)
-                    and self.tx.output.package is None
-                ):
-                    for src, is_const in (
-                        (self.source, self_const),
-                        (result.source, res_const),
-                    ):
-                        if not is_const:
-                            try:
-                                install_guard(src.make_guard(GuardBuilder.ID_MATCH))
-                            except NotImplementedError:
-                                pass
-            elif (dup_guard := make_dupe_guard(self.source, result.source)) is not None:
-                self.install_guards(dup_guard)
-            elif (
-                is_from_attr_proxy_source(self.source)
-                or isinstance(self.source, MappingProxyMappingSource)
-                or is_from_attr_proxy_source(result.source)
-                or isinstance(result.source, MappingProxyMappingSource)
-            ):
-                # make_dupe_guard cannot relate local and global sources. Reusing
-                # the tracker still requires both sources to resolve to the same
-                # object (a base module, or the mapping behind a mappingproxy), so
-                # pin each source to its compile-time object.
-                install_guard(
-                    self.source.make_guard(GuardBuilder.ID_MATCH),
-                    result.source.make_guard(GuardBuilder.ID_MATCH),
+        if self.source != result.source:
+            if (
+                result.source is not None
+                and (
+                    is_constant_source(self.source) or is_constant_source(result.source)
                 )
-            elif not isinstance(result, SymNodeVariable):
-                # Cross-scope aliases skipped by make_dupe_guard: relate two
-                # guardable sources via DUPLICATE_INPUT (portable under
-                # save_guards/package).
-                self.install_guards(
-                    functools.partial(
-                        GuardBuilder.DUPLICATE_INPUT, source_b=result.source
-                    )
+                and (
+                    torch._dynamo.config.caching_precompile
+                    or self.tx.output.package is not None
+                )
+                and not self.tx.output.side_effects.is_modified(result)
+            ):
+                # Do not share a single tracker across ConstantSource and a
+                # normal source when packaging or caching_precompile is active
+                # (caching_precompile strips ID_MATCH). Keep the non-constant
+                # tracker in id_to_variable and build a separate tracker for the
+                # other side so serializable guards are installed normally.
+                if is_constant_source(result.source) and not is_constant_source(
+                    self.source
+                ):
+                    self.tx.output.side_effects.id_to_variable.pop(id(value), None)
+                    return None
+                prev = self.tx.output.side_effects.id_to_variable.pop(id(value), None)
+                try:
+                    vt = self._wrap(value)
+                    vt.set_name_hint(self.get_source().name)
+                finally:
+                    if prev is not None:
+                        self.tx.output.side_effects.id_to_variable[id(value)] = prev
+                return vt
+            if not install_same_identity_guard(
+                self.source,
+                result.source,
+                skip_symnode=isinstance(result, SymNodeVariable),
+            ):
+                unimplemented(
+                    gb_type="Unguardable identity alias with caching_precompile",
+                    context=f"{self.source.name} -> {result.source}",
+                    explanation=(
+                        "Dynamo cannot preserve pending side effects across an alias "
+                        "that requires an ID_MATCH guard when caching_precompile=True "
+                        "strips ID_MATCH guards."
+                    ),
+                    hints=[
+                        "Disable torch._dynamo.config.caching_precompile or avoid "
+                        "mutating objects returned by @assume_constant_result."
+                    ],
                 )
 
         if (

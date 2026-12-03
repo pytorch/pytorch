@@ -7915,13 +7915,18 @@ class HigherOrderOpDeviceTests(torch._dynamo.test_case.TestCase):
                 return out + len(_global_const_list)
 
             xs = torch.ones(3, 2, device=device)
-            cnt_cl = CompileCounter()
-            opt_cl = torch.compile(check_map_const_list, backend=cnt_cl, fullgraph=True)
-            self.assertEqual(opt_cl(xs), xs + 4)
-            self.assertEqual(cnt_cl.frame_count, 1)
-            _global_const_list = [10, 20, 30]
-            self.assertEqual(opt_cl(xs), xs + 5)
-            self.assertEqual(cnt_cl.frame_count, 2)
+            for caching_precompile in (False, True):
+                _global_const_list = orig_list
+                with torch._dynamo.config.patch(caching_precompile=caching_precompile):
+                    cnt_cl = CompileCounter()
+                    opt_cl = torch.compile(
+                        check_map_const_list, backend=cnt_cl, fullgraph=True
+                    )
+                    self.assertEqual(opt_cl(xs), xs + 4)
+                    self.assertEqual(cnt_cl.frame_count, 1)
+                    _global_const_list = [10, 20, 30]
+                    self.assertEqual(opt_cl(xs), xs + 5)
+                    self.assertEqual(cnt_cl.frame_count, 2)
         elif alias_kind == "dict_key":
 
             def check_dict_key_alias(t, fn):

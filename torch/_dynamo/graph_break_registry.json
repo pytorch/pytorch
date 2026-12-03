@@ -7470,6 +7470,16 @@
       ]
     }
   ],
+  "GB1405": [
+    {
+      "Gb_type": "Unguardable identity alias with caching_precompile",
+      "Context": "{self.source.name} -> {result.source}",
+      "Explanation": "Dynamo cannot preserve pending side effects across an alias that requires an ID_MATCH guard when caching_precompile=True strips ID_MATCH guards.",
+      "Hints": [
+        "Disable torch._dynamo.config.caching_precompile or avoid mutating objects returned by @assume_constant_result."
+      ]
+    }
+  ],
   "GB8811": [
     {
       "Gb_type": "OrderedDict storage differs from linked keys",

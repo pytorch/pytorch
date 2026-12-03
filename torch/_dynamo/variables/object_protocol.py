@@ -80,48 +80,20 @@ if TYPE_CHECKING:
     from ..symbolic_convert import InstructionTranslatorBase
 
 
-def _guard_same_identity_sources(src_a: Source, src_b: Source) -> None:
+def _guard_same_identity_sources(src_a: Source, src_b: Source) -> bool:
     from torch._guards import TracingContext
 
     if src_a == src_b or TracingContext.try_get() is None:
-        return
+        return True
 
-    from ..source import is_from_attr_proxy_source, MappingProxyMappingSource
-    from ..symbolic_convert import tls
-    from .builder import make_dupe_guard
+    from .builder import install_same_identity_guard
 
     try:
-        a_const = is_constant_source(src_a)
-        b_const = is_constant_source(src_b)
-        if a_const or b_const:
-            tx = getattr(tls, "current_tx", None)
-            if tx is None or tx.output.package is None:
-                for src, is_const in ((src_a, a_const), (src_b, b_const)):
-                    if not is_const:
-                        install_guard(src.make_guard(GuardBuilder.ID_MATCH))
-            return
-        dup_guard = make_dupe_guard(src_a, src_b)
-        if dup_guard is not None:
-            install_guard(src_a.make_guard(dup_guard))
-            return
-        if (
-            is_from_attr_proxy_source(src_a)
-            or isinstance(src_a, MappingProxyMappingSource)
-            or is_from_attr_proxy_source(src_b)
-            or isinstance(src_b, MappingProxyMappingSource)
-        ):
-            install_guard(
-                src_a.make_guard(GuardBuilder.ID_MATCH),
-                src_b.make_guard(GuardBuilder.ID_MATCH),
-            )
-            return
-        install_guard(
-            src_a.make_guard(
-                functools.partial(GuardBuilder.DUPLICATE_INPUT, source_b=src_b)
-            )
+        return install_same_identity_guard(
+            src_a, src_b, catch_unsafe_script_object=True
         )
     except NotImplementedError:
-        pass
+        return False
 
 
 def vt_identity_compare(
@@ -158,7 +130,8 @@ def vt_identity_compare(
                     or (type(left_val) in (float, complex) and left_val != left_val)
                 )
             ):
-                _guard_same_identity_sources(left.source, right.source)
+                if not _guard_same_identity_sources(left.source, right.source):
+                    return None
             return ConstantVariable.create(True)
         return ConstantVariable.create(False)
 

@@ -279,6 +279,7 @@ class SideEffects:
             ],
         ]
         | None = None,
+        lazy_id_to_variable: dict[int, tuple[object, VariableTracker]] | None = None,
     ) -> None:
         super().__init__()
         self.output_graph_weakref = weakref.ref(output_graph)
@@ -296,7 +297,7 @@ class SideEffects:
         self.keepalive = keepalive or []
         self.save_for_backward = save_for_backward or []
         self.tensor_hooks = tensor_hooks or {}
-        self.lazy_id_to_variable: dict[int, tuple[object, VariableTracker]] = {}
+        self.lazy_id_to_variable = lazy_id_to_variable or {}
         # Track Compiled Autograd final callbacks that must be called at the end of Compiled Autograd backward graph.
         # Only applicable if this graph is created from Dynamo tracing in Compiled Autograd.
         self.ca_final_callbacks_var: ListVariable | None = None
@@ -450,7 +451,7 @@ class SideEffects:
         ref = self.output_graph_weakref()
         if ref is None:
             raise AssertionError("output_graph weakref is dead during clone")
-        result = self.__class__(
+        return self.__class__(
             output_graph=ref,
             id_to_variable=dict(self.id_to_variable),
             store_attr_mutations={
@@ -467,9 +468,8 @@ class SideEffects:
             keepalive=list(self.keepalive),
             save_for_backward=self.save_for_backward,
             tensor_hooks=self.tensor_hooks,
+            lazy_id_to_variable=dict(self.lazy_id_to_variable),
         )
-        result.lazy_id_to_variable = dict(self.lazy_id_to_variable)
-        return result
 
     def __contains__(self, item: object) -> bool:
         return id(item) in self.id_to_variable
@@ -1089,6 +1089,12 @@ class SideEffects:
     def promote_escaping_new_objects(
         self, root: VariableTracker, target_scope: int
     ) -> None:
+        # `tx.output.subtracer(...)` increments `current_scope_id()` by 1 while
+        # tracing a HOP body. New objects returned from that HOP body and
+        # retained via `track_new_objects_reachable_from` become owned by the
+        # enclosing caller (`target_scope = current_scope_id() - 1`), so sibling
+        # subtracers at `current_scope_id()` properly treat mutating them as an
+        # outer-scope side effect (`is_side_effect_safe`).
         visited: set[VariableTracker] = set()
 
         def visit(var: VariableTracker) -> None:
