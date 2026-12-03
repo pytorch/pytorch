@@ -209,11 +209,12 @@ class PrecompileSummary:
             never empty however the exception was raised.
     """
 
-    # The producer's rules live in torch._dynamo.precompile_package:
-    # default_guard_filter_fn (dropped_guards), _pins_a_value (wont_generalize),
-    # _INVARIANT_DROPPABLE_GUARD_TYPES (policy_dropped_guards); a bypassed frame is
-    # one OutputGraph.bypass_package flagged; dropped_guard_code holds the
-    # Guard.code_list a GuardBuilder method rendered.
+    # The producer's rules live in torch._dynamo.precompile_package and
+    # torch._dynamo._guard_facts: default_guard_filter_fn (dropped_guards),
+    # _pins_a_value (wont_generalize), _INVARIANT_DROPPABLE_GUARD_TYPES
+    # (policy_dropped_guards); a bypassed frame is one OutputGraph.bypass_package
+    # flagged; dropped_guard_code holds the Guard.code_list a GuardBuilder method
+    # rendered.
 
     frames: int
     resume_functions: int
