@@ -8411,8 +8411,9 @@ except torch.AcceleratorError as e:
     if e.__context__ is not None:
         raise AssertionError(f"Unexpected __context__: {e.__context__!r}") from e
 
-if torch.cuda.is_current_stream_capturing():
-    raise AssertionError("Stream should not remain capturing after failed capture")
+with torch.cuda.stream(torch.cuda.graph.default_capture_stream):
+    if torch.cuda.is_current_stream_capturing():
+        raise AssertionError("Stream should not remain capturing after failed capture")
 
 # Verify a subsequent valid CUDA graph capture succeeds in the same process.
 g2 = torch.cuda.CUDAGraph()

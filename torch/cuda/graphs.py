@@ -175,7 +175,8 @@ class _RetainedCallbacks:
 # code stays free of consumer knowledge and a consumer sees captures of graphs it did not build
 # (an inductor or NCCL capture); registering a hook is the opt-in. Keyed by RemovableHandle id.
 # The fan-out (_run_global_hooks) swallows per-hook errors so one consumer cannot break a graph
-# lifecycle step for another -- unlike the per-graph hooks, whose errors propagate to the owner.
+# lifecycle step for another -- unlike the per-graph hooks, whose errors propagate to the owner
+# (unless logged and suppressed while unwinding an exception in torch.cuda.graph.__exit__).
 _global_capture_start_hooks: OrderedDict[int, Callable[[CUDAGraph], None]] = (
     OrderedDict()
 )
@@ -1564,7 +1565,12 @@ class graph:
                 # Preserve an exception raised inside the with-block rather than
                 # masking it with a secondary capture_end() Exception.
                 if isinstance(exc, Exception) and args and args[0] is not None:
-                    log.debug(
+                    log_fn = (
+                        log.warning
+                        if torch.cuda.is_current_stream_capturing()
+                        else log.debug
+                    )
+                    log_fn(
                         "CUDA graph capture_end() failed while unwinding an earlier exception",
                         exc_info=True,
                     )
@@ -1587,7 +1593,8 @@ class graph:
                 unregister_collective_annotation_hooks(self)
             _graph_node_callbacks.disarm()
             _set_annotations_enabled(False)
-        # returning None propagates the block's exception (if any), or any error from capture_end() / stream_ctx.__exit__() on normal exit
+        # returning None propagates the block's exception when capture_end() raises an Exception;
+        # non-Exception BaseExceptions from capture_end() and errors in finally still propagate.
 
 
 _ModuleOrCallable: TypeAlias = Union["torch.nn.Module", Callable[..., object]]
