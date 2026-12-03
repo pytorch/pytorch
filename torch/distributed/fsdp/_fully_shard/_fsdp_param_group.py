@@ -1171,7 +1171,13 @@ class FSDPParamGroup:
         prev_last = order[module_start - 1]
         if prev_last.modules is self.modules:
             return
-        prev_start = max(0, module_start - (prev_last._param_group_index + 1))
+        prev_start = module_start - (prev_last._param_group_index + 1)
+        if prev_start < 0:
+            raise AssertionError(
+                f"Expected non-negative prev_start, got {prev_start} "
+                f"(module_start={module_start}, "
+                f"prev_group_idx={prev_last._param_group_index})"
+            )
         for idx in range(module_start - 1, prev_start - 1, -1):
             self._prefetch_unshard(order[idx], "backward")
 
