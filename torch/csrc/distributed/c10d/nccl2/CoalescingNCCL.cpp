@@ -8,6 +8,8 @@
 #include <c10/util/ScopeExit.h>
 #include <torch/csrc/distributed/c10d/nccl2/Logging.hpp>
 
+#include <utility>
+
 namespace c10d::nccl2 {
 namespace {
 
@@ -40,52 +42,45 @@ class CompletedWork : public ::c10d::Work {
 
 } // namespace
 
+void ProcessGroupNCCL::clearCoalescedWorks() {
+  nccl_group_active_ = false;
+  auto works = std::exchange(pending_works_, {});
+  coalescing_configs_.clear();
+  // Works that never reached groupEnd are absent from the watchdog queue.
+  // Complete their already-returned result futures when the issuer unwinds.
+  const auto status = getError() == ::c10d::ErrorType::TIMEOUT
+      ? WorkNCCL::WorkStatus::TIMEDOUT
+      : WorkNCCL::WorkStatus::ERROR;
+  for (const auto& work : works) {
+    auto& state = work->state_;
+    state->setTerminalStatus(status);
+    state->releaseEphemeralTimeout();
+    state->publishResult();
+    work->completeFuture();
+  }
+}
+
 void ProcessGroupNCCL::endCoalescedGroup() {
   TORCH_INTERNAL_ASSERT(coalescing_depth_ > 0);
   if (--coalescing_depth_) {
     return;
   }
-  auto cleanup = c10::make_scope_exit([&] {
-    pending_works_.clear();
-    issued_works_ = 0;
-    coalescing_configs_.clear();
-  });
-  flushCoalescedGroup();
-  TORCH_CHECK_WITH(
-      DistBackendError,
-      pending_works_.empty() || getError() == ::c10d::ErrorType::SUCCESS,
-      "NCCL coalescing window was cancelled");
-}
-
-void ProcessGroupNCCL::flushCoalescedGroup() {
-  if (!nccl_group_active_ || time_estimate_active_) {
+  if (!nccl_group_active_) {
     return;
   }
+  auto cleanup = c10::make_scope_exit([this] { clearCoalescedWorks(); });
   c10::cuda::CUDAGuard guard(device_);
   TORCH_CHECK_WITH(
       DistBackendError,
       getError() == ::c10d::ErrorType::SUCCESS,
       "NCCL coalescing window was cancelled");
-  finishCoalescedGroup(nccl_api_->groupEnd());
-}
-
-std::optional<ncclResult_t> ProcessGroupNCCL::
-    endCoalescedGroupForCancellation() {
-  // Native group state is thread-local. A watchdog can still abort the
-  // communicator, but cannot end the issuer's group on its behalf.
-  if (native_group_thread_.load() != std::this_thread::get_id()) {
-    return std::nullopt;
-  }
-#ifdef NCCL_SIM_INFO_INITIALIZER
-  c10::cuda::CUDAGuard guard(device_);
-  ncclSimInfo_t info = NCCL_SIM_INFO_INITIALIZER;
-  auto result = nccl_api_->groupSimulateEnd(&info);
-  nccl_group_active_ = false;
-  native_group_thread_ = std::thread::id{};
-  return result;
-#else
-  return std::nullopt;
-#endif
+  const auto result = nccl_api_->groupEnd();
+  cleanup.release();
+  finishCoalescedGroup(result);
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      getError() == ::c10d::ErrorType::SUCCESS,
+      "NCCL coalescing window was cancelled");
 }
 
 void ProcessGroupNCCL::cancelCoalescing() {
@@ -93,17 +88,14 @@ void ProcessGroupNCCL::cancelCoalescing() {
   if (--coalescing_depth_) {
     return;
   }
-  auto cleanup = c10::make_scope_exit([&] {
-    pending_works_.clear();
-    issued_works_ = 0;
-    coalescing_configs_.clear();
-    time_estimate_active_ = false;
-  });
   if (nccl_group_active_) {
-    auto result = endCoalescedGroupForCancellation();
-    TORCH_CHECK(result.has_value(), "NCCL cannot discard this open group");
-    finishCoalescedGroup(*result, /*simulated=*/true, /*cancelled=*/true);
+    // A fatal window is abandoned on the issuing thread. Both groupEnd and
+    // groupSimulateEnd can launch pending P2P transfers on nonblocking comms.
+    auto expected = CommState::NORMAL;
+    comm_state_.compare_exchange_strong(expected, CommState::ERROR);
   }
+  time_estimate_active_ = false;
+  clearCoalescedWorks();
 }
 
 void ProcessGroupNCCL::cancelCoalescedGroupNoThrow() noexcept {
@@ -116,23 +108,22 @@ void ProcessGroupNCCL::cancelCoalescedGroupNoThrow() noexcept {
 
 void ProcessGroupNCCL::finishCoalescedGroup(
     ncclResult_t result,
-    bool simulated,
-    bool cancelled) {
+    bool simulated) {
   const auto issued_at = std::chrono::steady_clock::now();
   nccl_group_active_ = false;
-  native_group_thread_ = std::thread::id{};
-  std::vector<c10::intrusive_ptr<WorkNCCL>> participants(
-      pending_works_.begin() + static_cast<std::ptrdiff_t>(issued_works_),
-      pending_works_.end());
-  issued_works_ = pending_works_.size();
-  auto collect_failures = c10::make_scope_exit([&] {
+  auto participants = std::exchange(pending_works_, {});
+  auto complete_futures = c10::make_scope_exit([&] {
     for (const auto& work : participants) {
+      if (!work->state_->endEventRecorded.load() && !work->exception()) {
+        work->state_->setTerminalStatus(WorkNCCL::WorkStatus::ERROR);
+      }
       const auto status = work->status();
       if (status == WorkNCCL::WorkStatus::ERROR ||
           status == WorkNCCL::WorkStatus::TIMEDOUT) {
         work->state_->releaseEphemeralTimeout();
         work->state_->publishResult();
       }
+      work->completeFuture();
     }
   });
   auto configs = std::move(coalescing_configs_);
@@ -148,8 +139,11 @@ void ProcessGroupNCCL::finishCoalescedGroup(
       work->state_->setTerminalStatus(status);
     }
   };
-  if (getError() != ::c10d::ErrorType::SUCCESS) {
-    fail(WorkNCCL::WorkStatus::ERROR);
+  const auto comm_error = getError();
+  if (comm_error != ::c10d::ErrorType::SUCCESS) {
+    fail(comm_error == ::c10d::ErrorType::TIMEOUT
+             ? WorkNCCL::WorkStatus::TIMEDOUT
+             : WorkNCCL::WorkStatus::ERROR);
     if (nccl_comm_) {
       waitForNcclCompletion(
           *nccl_api_,
@@ -192,13 +186,6 @@ void ProcessGroupNCCL::finishCoalescedGroup(
   } catch (...) {
     on_failure(WorkNCCL::WorkStatus::ERROR);
     throw;
-  }
-  if (cancelled) {
-    for (const auto& work : participants) {
-      work->recordTensorStreams();
-    }
-    fail(WorkNCCL::WorkStatus::ERROR);
-    return;
   }
   std::exception_ptr copy_error;
   for (const auto& work : participants) {

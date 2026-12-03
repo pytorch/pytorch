@@ -612,7 +612,6 @@ cudaStream_t ProcessGroupNCCL::getOperationStream(bool async_op) {
         nccl_api_->groupStart(),
         "NCCL GroupStart failed");
     nccl_group_active_ = true;
-    native_group_thread_ = std::this_thread::get_id();
   }
   auto device = device_.index();
   auto current_stream = at::cuda::getCurrentCUDAStream(device);

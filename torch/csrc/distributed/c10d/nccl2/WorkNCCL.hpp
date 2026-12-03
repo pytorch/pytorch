@@ -93,6 +93,8 @@ class WorkNCCL : public c10d::Work {
   std::vector<at::Tensor> result() override;
   c10::intrusive_ptr<c10::ivalue::Future> getFuture() override;
   c10::intrusive_ptr<c10::ivalue::Future> getFutureResult() override;
+  static TORCH_API c10::intrusive_ptr<c10::ivalue::Future>
+  getPendingCoalescedFuture(::c10d::Work& work);
   bool hasFutureResult() const override {
     return true;
   }
@@ -204,6 +206,8 @@ class WorkNCCL : public c10d::Work {
   // Make the current stream wait on the work's end event (the c10d "wait"
   // semantics for CUDA work: order subsequent current-stream ops after this).
   void synchronizeInternal();
+  c10::intrusive_ptr<c10::ivalue::Future> getOrCreateFuture();
+  void completeFuture();
 
   std::shared_ptr<State> state_;
   std::shared_ptr<InputTensorShelf> inputTensors_;

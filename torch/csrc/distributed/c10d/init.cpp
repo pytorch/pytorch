@@ -5100,6 +5100,19 @@ such as `dist.all_reduce(tensor, async_op=True)`.
               "get_future",
               [](::c10d::Work& work)
                   -> std::shared_ptr<jit::PythonFutureWrapper> {
+#ifdef USE_C10D_NCCL
+                // The coalesced frontends return a future while the issuing
+                // thread still owns the window that will complete it.
+                if (auto pending =
+                        ::c10d::nccl2::WorkNCCL::getPendingCoalescedFuture(work)) {
+                  auto future =
+                      std::make_shared<jit::PythonFutureWrapper>(pending);
+                  future->wait_dependencies.push_back({
+                      c10::weak_intrusive_ptr<c10::ivalue::Future>(pending),
+                      "End the NCCL coalescing window before waiting on this future"});
+                  return future;
+                }
+#endif
                 return std::make_shared<jit::PythonFutureWrapper>(
                     work.getFuture());
               },

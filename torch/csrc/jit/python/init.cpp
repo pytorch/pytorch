@@ -2230,7 +2230,7 @@ void initJITBindings(PyObject* module) {
           TORCH_CHECK(f, "Future can't be None");
           asList.push_back(f->fut);
         }
-        return std::make_shared<jit::PythonFutureWrapper>(
+        auto all = std::make_shared<jit::PythonFutureWrapper>(
             c10::collectAll(asList),
             /* unwrap_func */ [futures](const py::object& /*unused*/) {
               // Throw errors when calling wait() on the returned Future if
@@ -2247,6 +2247,13 @@ void initJITBindings(PyObject* module) {
                 fut->wait();
               }
             });
+        for (const auto& f : futures) {
+          all->wait_dependencies.insert(
+              all->wait_dependencies.end(),
+              f->wait_dependencies.begin(),
+              f->wait_dependencies.end());
+        }
+        return all;
       },
       py::call_guard<py::gil_scoped_release>());
 

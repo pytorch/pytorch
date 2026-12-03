@@ -221,7 +221,6 @@ void ProcessGroupNCCL::startTimeEstimate() {
       nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
   ++coalescing_depth_;
   nccl_group_active_ = true;
-  native_group_thread_ = std::this_thread::get_id();
   time_estimate_active_ = true;
 #else
   TORCH_CHECK(false, "NCCL time estimation requires NCCL 2.22 or later");
@@ -233,16 +232,16 @@ float ProcessGroupNCCL::endTimeEstimate() {
   TORCH_CHECK(time_estimate_active_, "No time estimate is active");
   auto cleanup =
       c10::make_scope_exit([this] { cancelCoalescedGroupNoThrow(); });
-  if (!nccl_group_active_) {
-    time_estimate_active_ = false;
-    TORCH_CHECK(false, "NCCL time estimation was cancelled");
-  }
+  TORCH_CHECK(
+      nccl_group_active_ && getError() == ::c10d::ErrorType::SUCCESS,
+      "NCCL time estimation was cancelled");
   ncclSimInfo_t simInfo = NCCL_SIM_INFO_INITIALIZER;
   const auto result = nccl_api_->groupSimulateEnd(&simInfo);
   time_estimate_active_ = false;
-  finishCoalescedGroup(result, /*simulated=*/true);
+  // The estimator owns the outermost scope and has already ended its group.
+  --coalescing_depth_;
   cleanup.release();
-  endCoalescedGroup();
+  finishCoalescedGroup(result, /*simulated=*/true);
   return simInfo.estimatedTime;
 #else
   TORCH_CHECK(false, "NCCL time estimation requires NCCL 2.22 or later");
@@ -539,6 +538,13 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::allreduce_coalesced(
     const ::c10d::AllreduceCoalescedOptions& opts) {
   const auto config = materializeConfig(opts.config);
   TORCH_CHECK(!tensors.empty(), "Tensor list must be nonempty");
+  checkInitialized();
+  // Reject malformed inputs before adding the first tensor to a native group.
+  for (const auto& tensor : tensors) {
+    ensureTensorContiguous(tensor);
+    checkTensorDevice(tensor);
+    getNcclDataType(tensor);
+  }
   ++coalescing_depth_;
   auto cleanup =
       c10::make_scope_exit([this] { cancelCoalescedGroupNoThrow(); });

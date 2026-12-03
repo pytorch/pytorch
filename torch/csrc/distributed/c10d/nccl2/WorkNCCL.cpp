@@ -601,25 +601,20 @@ uint64_t WorkNCCL::getSequencenumber() const {
   return state_->seq;
 }
 
-c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFuture() {
-  // The async coalesced collective APIs return the tensor future directly.
-  if (coalescedSize_ &&
-      !state_->endEventRecorded.load(std::memory_order_acquire) &&
-      !exception()) {
-    const auto& pending = state_->comm->pending_works_;
-    TORCH_CHECK(
-        pending.size() - state_->comm->issued_works_ == coalescedSize_ &&
-            pending.back().get() == this,
-        "End the NCCL coalescing window before requesting a work future");
-    state_->comm->flushCoalescedGroup();
+c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getPendingCoalescedFuture(
+    ::c10d::Work& work) {
+  auto* nccl = dynamic_cast<WorkNCCL*>(&work);
+  if (nccl && nccl->coalescedSize_ && !nccl->state_->endEventRecorded.load() &&
+      !nccl->exception()) {
+    return nccl->getOrCreateFuture();
   }
-  TORCH_CHECK(
-      state_->endEventRecorded.load(std::memory_order_acquire) || exception(),
-      "End the NCCL coalescing window before requesting a work future");
+  return nullptr;
+}
+
+c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getOrCreateFuture() {
   if (future_) {
     return future_;
   }
-
   std::vector<c10::Device> devices;
   for (const auto& tensor : outputs_) {
     if (tensor.device().type() != c10::DeviceType::CPU) {
@@ -629,28 +624,44 @@ c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFuture() {
   future_ = c10::make_intrusive<c10::ivalue::Future>(
       c10::ListType::create(c10::TensorType::get()), devices);
 
+  return future_;
+}
+
+c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFuture() {
+  TORCH_CHECK(
+      state_->endEventRecorded.load() || exception(),
+      "End the NCCL coalescing window before requesting a work future");
+  getOrCreateFuture();
+  completeFuture();
+  return future_;
+}
+
+void WorkNCCL::completeFuture() {
+  if (!future_ || future_->completed()) {
+    return;
+  }
   if (auto error = exception()) {
     future_->setError(error);
-    return future_;
+    return;
   }
-
-  // Without a device the future records no CUDA event, so order the current
-  // stream here instead (this includes barriers, which have no outputs).
-  if (devices.empty()) {
-    synchronize();
-    future_->markCompleted(c10::IValue(outputs_));
-    return future_;
-  }
-
-  // The future's events must follow both the collective and its output copies.
-  at::cuda::CUDAStreamGuard guard(state_->stream);
-  for (const auto& dev : future_->devices()) {
-    if (dev != state_->stream.device()) {
-      state_->events->end->block(at::cuda::getCurrentCUDAStream(dev.index()));
+  try {
+    if (future_->devices().empty()) {
+      synchronize();
+    } else {
+      // Record the future's events after the collective and its output copies.
+      at::cuda::CUDAStreamGuard guard(state_->stream);
+      for (const auto& dev : future_->devices()) {
+        if (dev != state_->stream.device()) {
+          state_->events->end->block(at::cuda::getCurrentCUDAStream(dev.index()));
+        }
+      }
+      future_->markCompleted(c10::IValue(outputs_));
+      return;
     }
+    future_->markCompleted(c10::IValue(outputs_));
+  } catch (...) {
+    future_->setErrorIfNeeded(std::current_exception());
   }
-  future_->markCompleted(c10::IValue(outputs_));
-  return future_;
 }
 
 c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFutureResult() {

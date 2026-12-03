@@ -3547,10 +3547,12 @@ def _coalescing_manager(
             raise
     cm = _CoalescingManager()
     try:
-        yield cm
+        try:
+            yield cm
+        finally:
+            _world.pg_coalesce_state.pop(group, None)
 
         work = None
-        op_list = _world.pg_coalesce_state.pop(group)
         if op_list:
             # Collectives supporting "Fast Path" coalescing are captured.
             # See implementation in corresponding collective APIs.
@@ -3609,7 +3611,6 @@ def _coalescing_manager(
                 )
 
     except BaseException:
-        _world.pg_coalesce_state.pop(group, None)
         if device:
             try:
                 backend = group._get_backend(device)

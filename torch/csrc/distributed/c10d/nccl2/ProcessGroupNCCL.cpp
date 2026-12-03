@@ -688,7 +688,6 @@ void ProcessGroupNCCL::finalize() {
 }
 
 void ProcessGroupNCCL::abortNcclComm() {
-  const auto group_result = endCoalescedGroupForCancellation();
   detachMemoryHook();
   retireComm();
   if (nccl_comm_) {
@@ -699,9 +698,6 @@ void ProcessGroupNCCL::abortNcclComm() {
         options_c10d_->timeout,
         "NCCL Abort failed");
     nccl_comm_ = nullptr;
-  }
-  if (group_result) {
-    finishCoalescedGroup(*group_result);
   }
 }
 
@@ -794,7 +790,6 @@ void ProcessGroupNCCL::revokeNcclComm() {
   if (revoked_.exchange(true)) {
     return;
   }
-  const auto group_result = endCoalescedGroupForCancellation();
   TC_LOG(INFO, this) << "Calling abort hooks before commRevoke.";
   runAbortHooks();
   detachMemoryHook();
@@ -813,9 +808,6 @@ void ProcessGroupNCCL::revokeNcclComm() {
                           << rank_ << "; continuing teardown (best-effort): "
                           << e.what();
     }
-  }
-  if (group_result) {
-    finishCoalescedGroup(*group_result);
   }
 }
 

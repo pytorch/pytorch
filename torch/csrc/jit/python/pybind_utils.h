@@ -139,6 +139,12 @@ struct VISIBILITY_HIDDEN PythonFutureWrapper
   }
 
   py::object wait() {
+    if (!done()) {
+      for (const auto& dependency : wait_dependencies) {
+        auto source = dependency.source.lock();
+        TORCH_CHECK(!source || source->completed(), dependency.error);
+      }
+    }
     fut->wait();
     if (jit::tracer::isTracing()) {
       auto graph = jit::tracer::getTracingState()->graph;
@@ -160,7 +166,7 @@ struct VISIBILITY_HIDDEN PythonFutureWrapper
     // vector, but Future does not acquire GIL on destruction.
     auto pf = std::make_shared<PythonFunctionGuard>(std::move(cb));
 
-    return std::make_shared<jit::PythonFutureWrapper>(fut->then(
+    auto child = std::make_shared<jit::PythonFutureWrapper>(fut->then(
         // Capture a copy of the ivalue::Future instead of the `this` pointer
         // because the PythonFutureWrapper object could have been deleted
         // when the callbacks are fired. For example, RPC only captures the
@@ -191,6 +197,8 @@ struct VISIBILITY_HIDDEN PythonFutureWrapper
           }
         },
         PyObjectType::get()));
+    child->wait_dependencies = wait_dependencies;
+    return child;
   }
 
   void add_done_callback(py::function cb) {
@@ -267,6 +275,13 @@ struct VISIBILITY_HIDDEN PythonFutureWrapper
   // unwrap_func works like a callback for the value returned by
   // PythonFutureWrapper::wait().
   std::optional<UnwrapFunc> unwrap_func;
+  // Sources the caller must finish issuing before waiting on this future.
+  // Weak references keep chained futures from retaining their source tensors.
+  struct WaitDependency {
+    c10::weak_intrusive_ptr<c10::ivalue::Future> source;
+    const char* error;
+  };
+  std::vector<WaitDependency> wait_dependencies;
 
  private:
   std::shared_ptr<PythonFutureWrapper> getPtr() {

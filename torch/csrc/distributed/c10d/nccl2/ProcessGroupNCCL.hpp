@@ -457,14 +457,9 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // Leave one logical scope. Only the outermost scope issues its native group.
   void endCoalescedGroup();
   void cancelCoalescedGroupNoThrow() noexcept;
-  // Issue the open native group while preserving the enclosing logical window.
-  void flushCoalescedGroup();
+  void clearCoalescedWorks();
   // Poll the native end result before recording each work's completion event.
-  void finishCoalescedGroup(
-      ncclResult_t result,
-      bool simulated = false,
-      bool cancelled = false);
-  std::optional<ncclResult_t> endCoalescedGroupForCancellation();
+  void finishCoalescedGroup(ncclResult_t result, bool simulated = false);
   void closeCoalescing();
   void finishWork(
       const c10::intrusive_ptr<WorkNCCL>& work,
@@ -767,10 +762,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // Issuance is serialized by the caller, as in the legacy NCCL backend.
   size_t coalescing_depth_ = 0;
   bool nccl_group_active_ = false;
-  // Only the issuing thread can close a native NCCL group during abort.
-  std::atomic<std::thread::id> native_group_thread_{std::thread::id{}};
   std::vector<c10::intrusive_ptr<WorkNCCL>> pending_works_;
-  size_t issued_works_ = 0;
   std::vector<std::shared_ptr<const void>> coalescing_configs_;
 
   bool time_estimate_active_ = false;
