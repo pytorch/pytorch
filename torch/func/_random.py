@@ -28,6 +28,16 @@ def _as_int64(value: int) -> int:
     return ((value + 2**63) % 2**64) - 2**63
 
 
+def _wrap_scalar_as_float64(
+    value: float | torch.Tensor, device: torch.device
+) -> torch.Tensor:
+    # Wrap as float64 to match the scalar overloads. torch.full fills on device,
+    # avoiding torch.tensor's host-to-device copy.
+    if isinstance(value, torch.Tensor):
+        return value
+    return torch.full((), value, dtype=torch.float64, device=device)
+
+
 def key(
     seed: int, *, device: torch.device | None = None, impl: str = "philox4x32-10"
 ) -> torch.Tensor:
@@ -54,6 +64,20 @@ def key(
         For the ``"philox4x32-10"`` algorithm, the key is a uint64 tensor of
         shape ``(2,)`` encoding a ``(seed, offset)`` pair. The offset determines
         the starting position in the Philox output stream.
+
+        Each Philox call on a ``(seed, offset)`` pair produces 128 random bits,
+        which yield ``E = 4`` values for dtypes of 32 bits or fewer, or ``E = 2``
+        for 64-bit dtypes. Each value of :func:`uniform`, :func:`randint`, and
+        :func:`bits` comes from its own ``128 / E`` bits, while :func:`normal`
+        derives each pair of values from each pair's worth of bits via the
+        Box-Muller transform. Element ``i`` (in row-major order) of a key's
+        output, or of each slice a batched key generates, is value ``i % E`` of
+        the call at ``(offset + i // E) % 2**64``. Thus the key
+        ``torch.tensor([seed, offset + k], dtype=torch.uint64)`` skips the
+        first ``k * E`` elements, generating a contiguous range of the output
+        starting there (e.g. a row shard of a parameter) directly. Such keys
+        share counters with :func:`split` and :func:`fold_in` children of the
+        original key, so don't both shift and derive from the same key.
 
     Example::
 
@@ -95,10 +119,10 @@ def split(key: torch.Tensor, num: int = 2) -> torch.Tensor:
 def fold_in(key: torch.Tensor, data: int | torch.Tensor) -> torch.Tensor:
     r"""Deterministically derive a new key by folding in an integer value.
 
-    ``data`` may be a Python ``int`` or a single-item ``uint64`` tensor on the
-    same device as ``key``. Note that passing ``data`` as a tensor prevents it
-    from being baked into a captured CUDA graph, so the graph can be replayed
-    with a different value without recapture.
+    ``data`` may be a Python ``int`` or a single-item ``uint64`` or ``int64``
+    tensor on the same device as ``key``. Note that passing ``data`` as a
+    tensor prevents it from being baked into a captured CUDA graph, so the graph
+    can be replayed with a different value without recapture.
 
     Equivalent to ``split(key, data + 1)[data]``, but more efficient when
     only a single derived key is needed. Useful for associating a key with
@@ -110,13 +134,10 @@ def fold_in(key: torch.Tensor, data: int | torch.Tensor) -> torch.Tensor:
     Args:
         key (Tensor): A PRNG key returned by :func:`key`, :func:`split`, or
             :func:`fold_in`.
-        data (int or Tensor): The value to fold into the key, interpreted as
-            uint64. An ``int`` must be within the inclusive range
-            ``[-0x8000_0000_0000_0000, 0xffff_ffff_ffff_ffff]``. Negative inputs
-            are remapped to positive values with the formula
-            ``0x1_0000_0000_0000_0000 + data``. A tensor must have dtype
-            ``uint64``, contain a single value, and reside on the same device
-            as ``key``.
+        data (int or Tensor): The value to fold in, within
+            ``[-2**63, 2**64 - 1]``. A value gives the same key whether passed
+            as an ``int``, ``uint64``, or ``int64``; negative values are
+            treated as ``2**64 + data``.
 
     Returns:
         A new key tensor with the same shape as ``key``.
@@ -148,8 +169,8 @@ def normal_(
     key: torch.Tensor,
     result: torch.Tensor,
     *,
-    mean: float = 0.0,
-    std: float = 1.0,
+    mean: float | torch.Tensor = 0.0,
+    std: float | torch.Tensor = 1.0,
 ) -> torch.Tensor:
     r"""Fill ``result`` in-place with normal random values from a PRNG key.
 
@@ -161,12 +182,19 @@ def normal_(
     dimensions of ``result`` must be broadcastable with ``*batch`` and each key
     independently generates its slice of the output.
 
+    Gradients flow to tensor ``mean`` / ``std`` as for a reparameterized sample
+    (like :meth:`torch.distributions.Distribution.rsample`).
+
     Args:
         key (Tensor): A PRNG key returned by :func:`key`, :func:`split`, or
             :func:`fold_in`.
         result (Tensor): The output tensor to fill in-place.
-        mean (float): Mean of the normal distribution. Default: ``0.0``.
-        std (float): Standard deviation of the normal distribution. Default: ``1.0``.
+        mean (float or Tensor): Mean of the normal distribution. A
+            floating-point tensor must broadcast to ``result`` and gives a mean
+            per element. Default: ``0.0``.
+        std (float or Tensor): Standard deviation of the normal distribution.
+            A floating-point tensor must broadcast to ``result`` and gives a
+            standard deviation per element. Default: ``1.0``.
 
     Returns:
         ``result``, filled with normal random values.
@@ -177,14 +205,19 @@ def normal_(
         >>> result = torch.empty(1000, device="cuda")  # doctest: +SKIP
         >>> torch.func._random.normal_(key, result)  # doctest: +SKIP
     """
-    return torch.ops.aten._philox_normal_(result, key, mean, std)
+    if not isinstance(mean, torch.Tensor) and not isinstance(std, torch.Tensor):
+        return torch.ops.aten._philox_normal_(result, key, mean, std)
+
+    mean = _wrap_scalar_as_float64(mean, result.device)
+    std = _wrap_scalar_as_float64(std, result.device)
+    return torch.ops.aten._philox_normal_.Tensor(result, key, mean, std)
 
 
 def normal(
     key: torch.Tensor,
     *shape: tuple[int, ...],
-    mean: float = 0.0,
-    std: float = 1.0,
+    mean: float | torch.Tensor = 0.0,
+    std: float | torch.Tensor = 1.0,
     dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     r"""Generate normally distributed random values from a PRNG key.
@@ -198,12 +231,19 @@ def normal(
     dimensions of ``shape`` must be broadcastable with ``*batch`` and each key
     independently generates its slice of the output.
 
+    Gradients flow to tensor ``mean`` / ``std`` as for a reparameterized sample
+    (like :meth:`torch.distributions.Distribution.rsample`).
+
     Args:
         key (Tensor): A PRNG key returned by :func:`key`, :func:`split`, or
             :func:`fold_in`.
         *shape (int): The desired output shape.
-        mean (float): Mean of the normal distribution. Default: ``0.0``.
-        std (float): Standard deviation of the normal distribution. Default: ``1.0``.
+        mean (float or Tensor): Mean of the normal distribution. A
+            floating-point tensor must broadcast to ``shape`` and gives a mean
+            per element. Default: ``0.0``.
+        std (float or Tensor): Standard deviation of the normal distribution.
+            A floating-point tensor must broadcast to ``shape`` and gives a
+            standard deviation per element. Default: ``1.0``.
         dtype (:class:`torch.dtype`, optional): The desired dtype. Default: ``torch.float32``.
 
     Returns:
@@ -267,13 +307,8 @@ def uniform_(
     if not isinstance(low, torch.Tensor) and not isinstance(high, torch.Tensor):
         return torch.ops.aten._philox_uniform_(result, key, low, high)
 
-    def wrap_scalar(bound):
-        # float64 matches the scalar overload's double rounding.
-        if isinstance(bound, torch.Tensor):
-            return bound
-        return torch.tensor(bound, dtype=torch.float64, device=result.device)
-
-    low, high = wrap_scalar(low), wrap_scalar(high)
+    low = _wrap_scalar_as_float64(low, result.device)
+    high = _wrap_scalar_as_float64(high, result.device)
     return torch.ops.aten._philox_uniform_.Tensor(result, key, low, high)
 
 

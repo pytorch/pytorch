@@ -20,6 +20,7 @@ import torch._inductor.async_compile
 import torch._ops
 from torch import dtype as torch_dtype
 from torch._inductor.runtime.runtime_utils import dynamo_timed
+from torch._utils_internal import get_file_path
 from torch.fx.experimental.symbolic_shapes import ConvertIntKey, DivideByKey, SymTypes
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import CleanDiv, FloorDiv, Mod, ModularIndexing
@@ -633,9 +634,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
             f"torch/csrc/inductor/aoti_torch/generated/extend/c_shim_{self.device}.h"
         )
         extend_aoti_c_shim_path = os.path.join(
-            os.path.dirname(torch.__file__),
-            "include",
-            extend_aoti_c_shim_include,
+            get_file_path("torch"), "include", extend_aoti_c_shim_include
         )
         if os.path.exists(extend_aoti_c_shim_path):
             self.header.splice(f"#include <{extend_aoti_c_shim_include}>")
@@ -3149,8 +3148,12 @@ class CppWrapperCpu(PythonWrapperCodegen):
         outer_carried_inputs = [
             buf.codegen_reference() for buf in while_loop.carried_inputs
         ]
+        # Captured view references may be owning temporaries. Preserve one owner
+        # across the condition, body, and all iterations instead of deleting the
+        # same raw handle after the first subgraph call.
         outer_additional_inputs = [
-            buf.codegen_reference() for buf in while_loop.additional_inputs
+            self.create_tmp_raii_handle_var_if_needed(buf.codegen_reference())
+            for buf in while_loop.additional_inputs
         ]
         carried_output_names = self._get_while_loop_carried_output_names(while_loop)
         cond_result_name = f"{name}_cond_result"
@@ -4575,8 +4578,7 @@ if (!custom_op_wrapper) {
 
             # Handle optional tensors as a special case, as above.
             if isinstance(element_type, torch.TensorType):
-                base_handle = self.val_to_arg_str(val, element_type)
-                return f"&temporary_reference({base_handle}.get())"
+                return f"&temporary_reference({arg_str}.get())"
 
             var_name = f"var_{next(self.arg_var_id)}"
             if isinstance(element_type, torch.DeviceObjType):
