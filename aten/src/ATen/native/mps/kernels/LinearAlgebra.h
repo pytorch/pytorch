@@ -63,6 +63,30 @@ struct GemvDims {
   int64_t bias_r, bias_c;
 };
 
+// Rank-1 GEMV load width and dispatch thresholds shared by Gemv.h,
+// GemmHeuristics.cpp, and Matmul.mm.
+C10_METAL_CONSTEXPR int kGemvWideLoadBytes = 16; // 128-bit vector loads
+C10_METAL_CONSTEXPR int kGemvT2dSimdgroups = 16; // simdgroups/TG for t2d
+C10_METAL_CONSTEXPR int kGemvT2dKqNarrow = 8; // t2d k-sublanes (fp32/small)
+C10_METAL_CONSTEXPR int kGemvT2dKqWide = 4; // t2d k-sublanes (wide half/bf16)
+C10_METAL_CONSTEXPR int kGemvNtSkSimdgroups = 4; // K-split simdgroups/row
+C10_METAL_CONSTEXPR int kGemvDefaultCores = 10; // fallback core count
+// Smallest M2/M3 Ultra (multi-die) GPU; Max GPUs top out at 40 cores.
+C10_METAL_CONSTEXPR int kGemvUltraMinCores = 60;
+C10_METAL_CONSTEXPR int64_t kGemvLongK = 16384; // long-reduction gemv_t cutoff
+// Matrix bytes/core past which Apple10+ splits K: half the ~1 MB/core SLC
+// share.
+C10_METAL_CONSTEXPR int64_t kGemvNtSkBytesPerCore = 1 << 19;
+// A 32-bit-index gemv K loop steps at most this far past K (gemv_nt_sk at 2x
+// unroll, at most one element per load byte); closer than that to INT32_MAX
+// the host dispatches the _i64 kernels.
+C10_METAL_CONSTEXPR int64_t kGemvMaxKOvershoot =
+    2 * kGemvNtSkSimdgroups * c10::metal::simdgroup_size * kGemvWideLoadBytes;
+// Below 4 waves/core of default gemv_nt, split K across 4 simdgroups/row.
+C10_METAL_CONSTEXPR int64_t kGemvNtMinWavesPerCore = 4;
+// Wide half/bfloat outputs use larger gemv_nt threadgroups.
+C10_METAL_CONSTEXPR int64_t kGemvNtWideOutlen = 8192;
+
 struct SvdParams {
   uint32_t m; // staged rows = max(orig m,n) >= n
   uint32_t n; // staged cols = k = min(orig m,n)
