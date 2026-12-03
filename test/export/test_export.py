@@ -15182,20 +15182,8 @@ def forward(self, x, b_t, y):
         self.assertEqual(lowered.module()(x, y).dtype, torch.bfloat16)
         self.assertIn("torch.ops.aten._to_copy.default", lowered.graph_module.code)
 
-    def _check_autocast_casts_inputs(self, device):
-        class Model(torch.nn.Module):
-            def forward(self, q, k, v):
-                with torch.autocast(device, dtype=torch.bfloat16):
-                    return F.scaled_dot_product_attention(q, k, v)
-
-        # Only autocast makes the dtypes of q, k and v match.
-        q = torch.randn(1, 4, 8, 16, device=device)
-        k = torch.randn(1, 4, 8, 16, device=device)
-        v = torch.randn(1, 4, 8, 16, dtype=torch.bfloat16, device=device)
-        self._test_export_same_as_eager(Model(), (q, k, v))
-
     def test_export_autocast_casts_inputs(self):
-        self._check_autocast_casts_inputs("cpu")
+        _check_export_autocast_casts_inputs(self, "cpu")
 
     def test_export_nested_autocast_dtypes(self):
         class Model(torch.nn.Module):
@@ -19941,25 +19929,29 @@ class TestExportRNN(TorchTestCase):
         self.assertEqual(eager_out, export_out)
 
 
+def _check_export_autocast_casts_inputs(test_case, device):
+    # Autocast needs a device type ("cuda"); inputs use the concrete device.
+    device_type = torch.device(device).type
+
+    class Model(torch.nn.Module):
+        def forward(self, q, k, v):
+            with torch.autocast(device_type, dtype=torch.bfloat16):
+                return F.scaled_dot_product_attention(q, k, v)
+
+    # Only autocast makes the dtypes of q, k and v match.
+    q = torch.randn(1, 4, 8, 16, device=device)
+    k = torch.randn(1, 4, 8, 16, device=device)
+    v = torch.randn(1, 4, 8, 16, dtype=torch.bfloat16, device=device)
+    args = (q, k, v)
+    test_case.assertEqual(export(Model(), args).module()(*args), Model()(*args))
+
+
 @unittest.skipIf(not torchdynamo.is_dynamo_supported(), "dynamo isn't support")
 class TestExportAutocast(TorchTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     def test_export_autocast_casts_inputs(self, device):
-        # Inputs use the selected device; autocast uses that device's type.
-        device_type = torch.device(device).type
-
-        class Model(torch.nn.Module):
-            def forward(self, q, k, v):
-                with torch.autocast(device_type, dtype=torch.bfloat16):
-                    return F.scaled_dot_product_attention(q, k, v)
-
-        # Only autocast makes the dtypes of q, k and v match.
-        q = torch.randn(1, 4, 8, 16, device=device)
-        k = torch.randn(1, 4, 8, 16, device=device)
-        v = torch.randn(1, 4, 8, 16, dtype=torch.bfloat16, device=device)
-        exported_program = export(Model(), (q, k, v))
-        self.assertEqual(exported_program.module()(q, k, v), Model()(q, k, v))
+        _check_export_autocast_casts_inputs(self, device)
 
 
 @unittest.skipIf(not torchdynamo.is_dynamo_supported(), "dynamo isn't support")
