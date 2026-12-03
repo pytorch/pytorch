@@ -22,9 +22,10 @@ GemvConfig t2d(int nsimd, int kq) {
 
 } // namespace
 
-// One profile for all GPU generations: sweep-fitted on M5 Pro and biased
-// toward oversubscription, since on unmeasured hardware extra simdgroups only
-// add reduction overhead while missing ones leave memory latency exposed.
+// One tuning profile for all GPU generations (GemvPolicy layers the Apple10+
+// picks on top): sweep-fitted on M5 Pro and biased toward oversubscription,
+// since on unmeasured hardware extra simdgroups only add reduction overhead
+// while missing ones leave memory latency exposed.
 // nsimd_min and nsimd_max must match the built MB_GEMV_* kernels, since the
 // snap assumes contiguous powers of two.
 GemvTuning gemv_tuning(c10::ScalarType dt) {
@@ -35,7 +36,6 @@ GemvTuning gemv_tuning(c10::ScalarType dt) {
       .min_k_per_simd = 32,
       .waves = 896,
       .small_outlen = 1024,
-      .t2d_kq = kGemvT2dKqNarrow,
       .scalar_cols_k = 0,
       .nt_nsimd_lo = 4,
       .nt_nsimd_hi = 8,
@@ -45,7 +45,6 @@ GemvTuning gemv_tuning(c10::ScalarType dt) {
     // far fewer waves and rewards backing off the K-split on wide outputs.
     t.nsimd_min = 4;
     t.waves = 56;
-    t.t2d_kq = kGemvT2dKqWide;
     t.scalar_cols_k = kGemvLongK; // long fp32 reductions prefer scalar columns when narrow
     t.nt_nsimd_hi = t.nt_nsimd_lo;
     t.nt_vec = 4;
@@ -53,10 +52,11 @@ GemvTuning gemv_tuning(c10::ScalarType dt) {
   return t;
 }
 
-GemvPolicy::GemvPolicy(uint32_t cores) : cores_(cores) {}
+GemvPolicy::GemvPolicy(uint32_t cores, bool is_apple10_plus) : cores_(cores), is_apple10_plus_(is_apple10_plus) {}
 
 GemvPolicy GemvPolicy::current() {
-  static const GemvPolicy policy(at::mps::MPSDevice::getInstance()->getCoreCount());
+  static const bool is_apple10_plus = at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_10_PLUS);
+  static const GemvPolicy policy(at::mps::MPSDevice::getInstance()->getCoreCount(), is_apple10_plus);
   return policy;
 }
 
@@ -66,12 +66,12 @@ GemvConfig GemvPolicy::pick_t(c10::ScalarType dt, int64_t outlen, int64_t K, int
   const int64_t block_n = int64_t{c10::metal::simdgroup_size} * t.vec;
 
   // Very long fp32 reductions prefer scalar columns unless wide enough on
-  // Apple10+ or multi-die GPUs to fill every core with 8-byte loads.
+  // Apple10+ or multi-die GPUs to fill every core with 8-byte loads; those take
+  // vec-wide loads at 1/vec the K-split, the same bytes per threadgroup.
   if (t.scalar_cols_k && K >= t.scalar_cols_k && outlen >= t.small_outlen) {
-    const bool use_vec2 =
-        (at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_10_PLUS) || cores >= kGemvUltraMinCores) &&
-        outlen >= int64_t{c10::metal::simdgroup_size} * cores;
-    return use_vec2 ? clamp_vec({t.nsimd_max / 2, t.vec}, align) : GemvConfig{t.nsimd_max, 1};
+    const bool fills_cores = outlen >= int64_t{c10::metal::simdgroup_size} * cores;
+    const bool use_vec2 = (is_apple10_plus_ || cores >= kGemvUltraMinCores) && fills_cores;
+    return use_vec2 ? clamp_vec({t.nsimd_max / t.vec, t.vec}, align) : GemvConfig{t.nsimd_max, 1};
   }
   // Small outputs stay cache-resident, and outputs below one standard block
   // per core under-fill gemv_t, so stream them with 16-byte-load t2d.
@@ -116,8 +116,7 @@ GemvConfig GemvPolicy::pick_nt(c10::ScalarType dt, int64_t outlen, int64_t K, in
   const int64_t ntsk_stride = int64_t{kGemvNtSkSimdgroups} * c10::metal::simdgroup_size * vec16;
   const bool use_ntsk = (align & (vec16 - 1)) == 0 && K >= ntsk_stride &&
       (outlen < kGemvNtMinWavesPerCore * t.nt_nsimd_lo * cores ||
-       (at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_10_PLUS) && K >= 2 * ntsk_stride &&
-        outlen * K * elem_size >= kGemvSlcBytesPerCore * cores / 2));
+       (is_apple10_plus_ && K >= 2 * ntsk_stride && outlen * K * elem_size >= kGemvNtSkBytesPerCore * cores));
   if (use_ntsk) {
     return {.nsimd = kGemvNtSkSimdgroups, .vec = static_cast<int>(vec16), .kernel = GemvKernel::NtSk};
   }

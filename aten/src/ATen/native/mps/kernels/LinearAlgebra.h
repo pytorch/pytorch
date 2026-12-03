@@ -71,9 +71,17 @@ C10_METAL_CONSTEXPR int kGemvT2dKqNarrow = 8; // t2d k-sublanes (fp32/small)
 C10_METAL_CONSTEXPR int kGemvT2dKqWide = 4; // t2d k-sublanes (wide half/bf16)
 C10_METAL_CONSTEXPR int kGemvNtSkSimdgroups = 4; // K-split simdgroups/row
 C10_METAL_CONSTEXPR int kGemvDefaultCores = 10; // fallback core count
-C10_METAL_CONSTEXPR int kGemvUltraMinCores = 60; // multi-die core threshold
+// Smallest M2/M3 Ultra (multi-die) GPU; Max GPUs top out at 40 cores.
+C10_METAL_CONSTEXPR int kGemvUltraMinCores = 60;
 C10_METAL_CONSTEXPR int64_t kGemvLongK = 16384; // long-reduction gemv_t cutoff
-C10_METAL_CONSTEXPR int64_t kGemvSlcBytesPerCore = 1 << 20; // ~1 MB SLC/core
+// Matrix bytes/core past which Apple10+ splits K: half the ~1 MB/core SLC
+// share.
+C10_METAL_CONSTEXPR int64_t kGemvNtSkBytesPerCore = 1 << 19;
+// A 32-bit-index gemv K loop steps at most this far past K (gemv_nt_sk at 2x
+// unroll, at most one element per load byte); closer than that to INT32_MAX
+// the host dispatches the _i64 kernels.
+C10_METAL_CONSTEXPR int64_t kGemvMaxKOvershoot =
+    2 * kGemvNtSkSimdgroups * c10::metal::simdgroup_size * kGemvWideLoadBytes;
 // Below 4 waves/core of default gemv_nt, split K across 4 simdgroups/row.
 C10_METAL_CONSTEXPR int64_t kGemvNtMinWavesPerCore = 4;
 // Wide half/bfloat outputs use larger gemv_nt threadgroups.

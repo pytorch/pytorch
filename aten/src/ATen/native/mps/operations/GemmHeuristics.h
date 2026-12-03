@@ -29,7 +29,6 @@ struct GemvTuning {
   int min_k_per_simd; // fewest K elements worth one simdgroup
   int waves; // target simdgroups per core, sets the occupancy knees
   int small_outlen; // at or below this, use t2d
-  int t2d_kq; // t2d k-sublane count
   int scalar_cols_k; // K at or above this uses scalar columns, 0 to disable
   int nt_nsimd_lo;
   int nt_nsimd_hi;
@@ -38,11 +37,11 @@ struct GemvTuning {
 
 GemvTuning gemv_tuning(c10::ScalarType dt);
 
-// One shape-based launch heuristic shared by every GPU generation; only the
-// device core count scales the occupancy targets.
+// Shape-based launch heuristic: the device core count scales the occupancy
+// targets, and Apple10+ (M5) GPUs take the wide-load picks on large operands.
 class GemvPolicy {
  public:
-  explicit GemvPolicy(uint32_t cores);
+  GemvPolicy(uint32_t cores, bool is_apple10_plus);
 
   static GemvPolicy current();
 
@@ -62,6 +61,7 @@ class GemvPolicy {
 
  private:
   uint32_t cores_; // scales the occupancy targets with device size
+  bool is_apple10_plus_;
 };
 
 } // namespace at::native::mps
