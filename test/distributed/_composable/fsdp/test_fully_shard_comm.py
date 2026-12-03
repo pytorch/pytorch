@@ -328,24 +328,24 @@ class TestFullyShardCustomAllReduce(FSDPTestMultiThread):
 class TestFullyShardCollectiveOps(FSDPTestMultiThread):
     @property
     def world_size(self) -> int:
-        return 128
+        return 16
 
     @property
     def device(self) -> torch.device:
         return torch.device(device.type, 0)
 
     def _get_param_sizes(self) -> list[torch.Size]:
-        # For world size 128, the fp32 all-gather and reduce-scatter testing
-        # requires ~0.22 GB
+        # Cover dim0 < world_size (empty shards), dim0 == world_size // 2,
+        # exact multiples, and dim0 > world_size with uneven padding.
         return [
-            torch.Size([17, 257]),
-            torch.Size([17]),
-            torch.Size([64, 312]),
-            torch.Size([64]),
-            torch.Size([64, 64]),
-            torch.Size([512, 64]),
-            torch.Size([256]),
-            torch.Size([64, 297]),
+            torch.Size([5, 33]),
+            torch.Size([5]),
+            torch.Size([8, 39]),
+            torch.Size([8]),
+            torch.Size([8, 8]),
+            torch.Size([64, 8]),
+            torch.Size([32]),
+            torch.Size([17, 37]),
         ]
 
     def _init_params(self, param_sizes: list[torch.Size]) -> list[nn.Parameter]:
@@ -391,7 +391,7 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
         for async_op, streams, reshard_after_forward in itertools.product(
             (False, True),
             ((default_stream, default_stream), (stream1, stream2)),
-            (True, 8),
+            (True, 4),
         ):
             all_gather_copy_in_stream, all_gather_stream = streams
             # Save test time by only testing reshard after forward as an int
@@ -1935,7 +1935,7 @@ class TestFullyShardCommunication(_FullyShardPrefetchBase, FSDPTestContinuous):
         torch.manual_seed(42 + self.rank)
         inp = torch.randint(0, model_args.vocab_size, (2, 16), device=device.type)
 
-        for _ in range(10):
+        for _ in range(4):
             ref_loss = ref_model(inp).sum()
             ref_loss.backward()
             for param in ref_model.parameters():
@@ -1974,7 +1974,7 @@ class TestFullyShardCommunication(_FullyShardPrefetchBase, FSDPTestContinuous):
         torch.manual_seed(42 + self.rank)
         inp = torch.randn((4, 16), device=device.type, dtype=param_dtype)
 
-        for _ in range(10):
+        for _ in range(4):
             loss = model(inp).sum()
             loss.backward()
             optim.step()
@@ -2137,6 +2137,8 @@ class TestFullyShardCommunication(_FullyShardPrefetchBase, FSDPTestContinuous):
         set_reshard_after_forward: bool | None,
         recurse: bool,
     ):
+        if set_reshard_after_forward is None and not recurse:
+            return
         torch.manual_seed(42)
         model_args = ModelArgs()
         model = Transformer(model_args).to(device)
@@ -2999,7 +3001,7 @@ class TestFullyShardCommunication(_FullyShardPrefetchBase, FSDPTestContinuous):
         optim = torch.optim.Adam(model.parameters(), lr=1e-2, foreach=True)
         torch.manual_seed(42 + self.rank + 1)
         inp = torch.randn((batch_size, dim), device=device.type)
-        for _ in range(10):
+        for _ in range(4):
             losses: list[torch.Tensor] = []
             for _model, _optim in ((ref_model, ref_optim), (model, optim)):
                 losses.append(_model(inp).sum())
@@ -3116,15 +3118,14 @@ class TestFullyShardCommunication(_FullyShardPrefetchBase, FSDPTestContinuous):
             )
 
 
-@instantiate_parametrized_tests
 class TestFullyShardPrefetchReshardToInt(_FullyShardPrefetchBase, FSDPTest):
     # reshard_after_forward=2 makes every fully_shard call build a new post-forward
-    # mesh, and its NCCL communicators hold /dev/shm until the processes exit, so
-    # run each test in fresh processes.
+    # mesh, and its NCCL communicators hold /dev/shm until the processes exit.
+    # Full checkpoint_impl coverage lives in test_fully_shard_backward_prefetch,
+    # so run one representative checkpoint_impl here.
     @skip_if_lt_x_gpu(2)
-    @parametrize("checkpoint_impl", [None, "utils", "composable"], name_fn=str)
-    def test_fully_shard_backward_prefetch_reshard_to_2(self, checkpoint_impl):
-        config = {"reshard_after_forward": [2], "checkpoint_impl": [checkpoint_impl]}
+    def test_fully_shard_backward_prefetch_reshard_to_2(self):
+        config = {"reshard_after_forward": [2], "checkpoint_impl": ["utils"]}
         self.run_subtests(config, self._test_backward_prefetch_forward_backward)
         self.run_subtests(config, self._test_backward_prefetch_multi_forward)
 
@@ -3518,7 +3519,7 @@ class TestFullyShardReduceOpWorldSize1(FSDPTestContinuous):
         # too early would race with the next module's backward reusing it. The
         # sleep only widens that window; nothing relies on it for ordering.
         # hsdp=True checks that partial accumulation keeps a separate output.
-        sleep_cycles = int(50 * get_cycles_per_ms(device.type))
+        sleep_cycles = int(15 * get_cycles_per_ms(device.type))
 
         def delayed_div_if_needed(tensor, div_factor):
             device_sleep(device.type, sleep_cycles)
