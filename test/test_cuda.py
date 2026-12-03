@@ -13469,6 +13469,25 @@ print(json.dumps({"allocs": len(alloc_calls), "frees": len(free_calls)}))
             self.assertEqual(torch.empty(nelem, device="cuda").data_ptr(), ptr)
 
     @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
+    def test_mempool_set_pool_stream_rejected_during_capture(self):
+        device = torch.cuda.current_device()
+        pool = torch.cuda.MemPool()
+        x = torch.ones(16, device="cuda")
+        g = torch.cuda.CUDAGraph()
+        raised = False
+        with torch.cuda.graph(g):
+            y = x * 2
+            try:
+                torch._C._cuda_setPoolStream(
+                    device, pool.id, torch.cuda.current_stream().cuda_stream
+                )
+            except RuntimeError:
+                raised = True
+        self.assertTrue(raised)
+        g.replay()
+        self.assertTrue(torch.equal(y, x * 2))
+
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
     def test_mempool_no_grow(self):
         # A no-grow pool's allocation that finds no free block comes from the
         # default pool instead of growing it.

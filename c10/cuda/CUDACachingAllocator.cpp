@@ -3415,6 +3415,10 @@ class DeviceCachingAllocator {
   void setPoolStream(MempoolId_t mempool_id, cudaStream_t stream) {
     auto context = maybeGatherContext(RecordContext::STATE);
     std::lock_guard<std::recursive_mutex> lock(mutex);
+    // A capture may be allocating from the pool under its current stream.
+    TORCH_CHECK(
+        !capture_tracker_.hasActiveCaptures(),
+        "setPoolStream: not allowed while a CUDA graph capture is underway");
     auto it = graph_pools.find(mempool_id);
     TORCH_CHECK(it != graph_pools.end(), "setPoolStream: unknown pool");
     // A block freed while another stream still used it (recordStream) waits
