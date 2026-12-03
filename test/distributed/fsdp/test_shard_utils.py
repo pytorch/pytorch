@@ -23,27 +23,26 @@ class TestShardUtilsDistributed(FSDPTest):
     def world_size(self):
         return 2
 
-    def _create_tensor(self, *size):
+    def _create_tensor(self, device_type, *size):
         # Keep everything deterministic.
         torch.manual_seed(0)
-        return torch.rand(*size).to(device=self.device_type)
+        return torch.rand(*size).to(device=device_type)
 
     @skip_if_lt_x_gpu(2)
     def test_create_chunk_sharded_tensor(self, device):
+        device_type = torch.device(device).type
         for size in ((1,), (1, 6), (12,), (12, 6), (25,), (25, 6)):
-            tensor = self._create_tensor(*size)
+            tensor = self._create_tensor(device_type, *size)
 
             sharded_tensor = _create_chunk_sharded_tensor(
                 tensor,
                 self.rank,
                 self.world_size,
-                torch.accelerator.device_count(),
+                torch.get_device_module(device_type).device_count(),
                 _get_default_group(),
             )
             output = (
-                torch.empty(*size).to(device=self.device_type)
-                if self.rank == 0
-                else None
+                torch.empty(*size).to(device=device_type) if self.rank == 0 else None
             )
             sharded_tensor.gather(0, output)
             if self.rank == 0:
@@ -57,18 +56,19 @@ class TestShardUtilsDistributedDTensor(DTensorTestBase):
     def world_size(self):
         return 2
 
-    def _create_tensor(self, *size):
+    def _create_tensor(self, device_type, *size):
         # Keep everything deterministic.
         torch.manual_seed(0)
-        return torch.rand(*size).to(device=self.device_type)
+        return torch.rand(*size).to(device=device_type)
 
     @with_comms
     @skip_if_lt_x_gpu(2)
     def test_create_chunk_dtensor(self, device):
+        device_type = torch.device(device).type
         device_mesh = self.build_device_mesh()
 
         for size in ((1,), (1, 6), (12,), (12, 6), (25,), (25, 6)):
-            tensor = self._create_tensor(*size)
+            tensor = self._create_tensor(device_type, *size)
             tensor_chunks = torch.chunk(tensor, self.world_size, dim=0)
 
             dtensor = _create_chunk_dtensor(tensor, self.rank, device_mesh)
