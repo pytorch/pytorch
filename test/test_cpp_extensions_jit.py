@@ -859,6 +859,9 @@ with tempfile.TemporaryDirectory() as build_directory:
 
     @torch.compiler.disable
     def test_storage_dealloc_releases_gil_for_native_deleter(self):
+        if not getattr(sys, "_is_gil_enabled", lambda: True)():
+            self.skipTest("requires the GIL to be enabled")
+
         # This test checks final-reference destruction timing, which Dynamo
         # may change by retaining references across graph breaks.
         source = r"""
@@ -938,7 +941,7 @@ with tempfile.TemporaryDirectory() as build_directory:
         }
         } // namespace
 
-        PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+        PYBIND11_MODULE(TORCH_EXTENSION_NAME, m, pybind11::mod_gil_not_used()) {
           m.def("make_tensor", &make_tensor);
           m.def("reset", &reset);
           m.def("wait_for_observer", &wait_for_observer);
