@@ -19,6 +19,7 @@ from torch.distributed.tensor._ops._pointwise_ops import (
     _common_pointwise_single_dim_strategy,
 )
 from torch.distributed.tensor._ops.single_dim_strategy import (
+    _BASE_OP_ONLY_FULL_MESH_FILTERS,
     _ShardingPlaceholder,
     register_single_dim_strategy,
 )
@@ -687,11 +688,8 @@ def _argmax_argmin_full_mesh_strategy_filter(
     applying the normal redistribute_schema. It only materializes Partial inputs
     and reduction-dim shards to Replicate, so sharding propagation must not pick
     a target input spec that would require retargeting those placements to a
-    non-reduction shard. Variants such as argmax.out inherit this filter but
-    go through the normal dispatch path, so it does not apply to them.
+    non-reduction shard.
     """
-    if op_schema.op not in ARGMAX_ARGMIN_OPS:
-        return True
     args_schema = op_schema.args_schema
     input_strategy = args_schema[0]
     if not isinstance(input_strategy, OpStrategy):
@@ -716,6 +714,11 @@ def _argmax_argmin_full_mesh_strategy_filter(
             if not target_placement.is_replicate():
                 return False
     return True
+
+
+# argmax.out / argmin.out go through the normal dispatch path, not
+# argminmax_handler, so they must not inherit this filter.
+_BASE_OP_ONLY_FULL_MESH_FILTERS.add(_argmax_argmin_full_mesh_strategy_filter)
 
 
 @register_single_dim_strategy(
@@ -2000,15 +2003,19 @@ def linalg_cross_strategy(
 # ---------------------------------------------------------------------------
 
 
-# Nearest modes copy elements (forward) or sum gradients (backward), so they
-# are linear for every dtype.
-_UPSAMPLE_NEAREST_OPS = [
+# Nearest modes copy elements (forward) or sum gradients (backward), so
+# Partial("sum") passes through for every dtype. Partial("avg") does too for
+# the forward ops, but the backward ops sum several grad elements, and an
+# integer average truncates per rank, so it needs floating grads there.
+_UPSAMPLE_NEAREST_FORWARD_OPS = [
     aten.upsample_nearest1d.default,
     aten.upsample_nearest2d.default,
     aten.upsample_nearest3d.default,
     aten._upsample_nearest_exact1d.default,
     aten._upsample_nearest_exact2d.default,
     aten._upsample_nearest_exact3d.default,
+]
+_UPSAMPLE_NEAREST_BACKWARD_OPS = [
     aten.upsample_nearest1d_backward.default,
     aten.upsample_nearest2d_backward.default,
     aten.upsample_nearest3d_backward.default,
@@ -2016,6 +2023,7 @@ _UPSAMPLE_NEAREST_OPS = [
     aten._upsample_nearest_exact2d_backward.default,
     aten._upsample_nearest_exact3d_backward.default,
 ]
+_UPSAMPLE_NEAREST_OPS = _UPSAMPLE_NEAREST_FORWARD_OPS + _UPSAMPLE_NEAREST_BACKWARD_OPS
 
 # Interpolating modes weight and round, so they are linear only for floating
 # dtypes.
@@ -2055,14 +2063,14 @@ def interp_upsample_1out_1in_strategy(
         [_ShardingPlaceholder(1)] * 2,
     ]
     # The interpolating modes round integer (uint8) results, so partial inputs
-    # must be reduced before resizing them. Nearest modes are linear for every
-    # dtype (see _UPSAMPLE_NEAREST_OPS).
-    if (
-        op not in _UPSAMPLE_NEAREST_OPS
-        and not cast(TensorMeta, args_schema[0]).dtype.is_floating_point
-    ):
-        return strategies
-    strategies.extend([[Partial("sum")] * 2, [Partial("avg")] * 2])
+    # must be reduced before resizing them. See _UPSAMPLE_NEAREST_OPS for the
+    # nearest modes.
+    if cast(TensorMeta, args_schema[0]).dtype.is_floating_point:
+        strategies.extend([[Partial("sum")] * 2, [Partial("avg")] * 2])
+    elif op in _UPSAMPLE_NEAREST_OPS:
+        strategies.append([Partial("sum")] * 2)
+        if op in _UPSAMPLE_NEAREST_FORWARD_OPS:
+            strategies.append([Partial("avg")] * 2)
     return strategies
 
 
