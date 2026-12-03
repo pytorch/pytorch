@@ -322,10 +322,10 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
             first.write_stream(memory.to_view(), remote, stream=MagicMock())
             first.read_stream(memory.to_mutable_view(), remote, stream=MagicMock())
         self.assertEqual(cuda_stream.return_value.enqueue.call_count, 2)
+        transfer = cuda_stream.return_value.enqueue.call_args.args[0]
+        transfer = transfer._replace(remote=remote.slice(32))
         with (
-            patch.object(
-                first, "_cuda_stream_remote_buffers", return_value=[remote.slice(32)]
-            ),
+            patch.object(first, "_cuda_stream_transfers", return_value=[transfer]),
             self.assertRaisesRegex(RuntimeError, "CUDA stream"),
         ):
             first.unregister_storage(storage)

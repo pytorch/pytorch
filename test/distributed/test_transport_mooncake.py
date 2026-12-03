@@ -681,10 +681,10 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
             transport.write_stream(source_view, remote, stream=MagicMock())
             transport.read_stream(destination_view, remote, stream=MagicMock())
         self.assertEqual(cuda_stream.return_value.enqueue.call_count, 2)
+        transfer = cuda_stream.return_value.enqueue.call_args.args[0]
+        transfer = transfer._replace(remote=remote[8:])
         with (
-            patch.object(
-                transport, "_cuda_stream_remote_buffers", return_value=[remote[8:]]
-            ),
+            patch.object(transport, "_cuda_stream_transfers", return_value=[transfer]),
             self.assertRaisesRegex(RuntimeError, "CUDA stream"),
         ):
             transport.unregister_storage(storage)
