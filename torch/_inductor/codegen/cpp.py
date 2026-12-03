@@ -125,6 +125,10 @@ VECTORIZABLE_RTYPES = OrderedSet(
     ]
 )
 
+# Reductions with one accumulator per lane (see
+# config.cpp.vertical_reduction_num_vectors).
+SINGLE_ACCUMULATOR_RTYPES = OrderedSet(["max", "min", "sum", "prod"])
+
 PYTHON_TO_CPP = {
     "Tensor": "at::Tensor",
     "int": "long",
@@ -4159,6 +4163,11 @@ class TilingSelect:
         fn_list,
         var_sizes_list,
     ) -> tuple[list[int], list[int], KernelOpStats]:
+        """
+        Pick the vectorization tiling for a kernel: returns the tiling factors,
+        the loop indices they apply to and op stats. Empty lists mean the kernel
+        is not vectorized.
+        """
         # TODO(jgong5): support alternative tiling factors and data types
         loop_bodies = _get_loop_body(fn_list)
         all_dtypes = _get_dtype_from_loopbodies(loop_bodies)
@@ -4333,10 +4342,112 @@ class TilingSelect:
                         break
 
             if len(tiling_indices) == 1:
+                max_vectors = self._vertical_reduction_max_vectors(
+                    dtype, all_dtypes, loop_bodies, call_ranges
+                )
+                if max_vectors > 1:
+                    tiling_factor = self._vertical_reduction_tiling_factor(
+                        tiling_factor,
+                        max_vectors,
+                        tiling_indices[0],
+                        group,
+                        reduction_group,
+                    )
                 return [tiling_factor], tiling_indices, stats
             if len(tiling_indices) == 2:
                 return [tiling_factor, tiling_factor], tiling_indices, stats
         return [], [], KernelOpStats()
+
+    @staticmethod
+    def _vertical_reduction_max_vectors(
+        dtype: torch.dtype,
+        all_dtypes: OrderedSet[torch.dtype],
+        loop_bodies: list[LoopBody],
+        call_ranges: Sequence[sympy.Expr],
+    ) -> int:
+        """
+        Max vectors per tile for a vertical reduction:
+        config.cpp.vertical_reduction_num_vectors split across the kernel's
+        reductions, each needing one accumulator register per vector. 1 (no
+        widening) unless the kernel runs on one thread, has no 64-bit values,
+        and has only fp32 single-accumulator reductions.
+        """
+        num_vectors = config.cpp.vertical_reduction_num_vectors
+        if (
+            num_vectors <= 1
+            or dtype != torch.float
+            or any(d.itemsize > 4 for d in all_dtypes)
+        ):
+            return 1
+        # Wider tiles leave fewer chunks for threads and can flip the loop nest
+        # to a per-tile parallel reduction (LoopNest.max_parallel_depth), so
+        # only widen kernels that run on one thread anyway: the same
+        # work-per-thread check as CppKernel.decide_parallel_depth.
+        threads = parallel_num_threads()
+        if threads > 1:
+            work = sympy_product(call_ranges)
+            if (
+                config.cpp.dynamic_threads
+                or has_free_symbols([work])
+                or int(work) // threads >= config.cpp.min_chunk_size
+            ):
+                return 1
+        reductions = [
+            node
+            for body in loop_bodies
+            for graph in [
+                body.root_block.graph,
+                *(block.graph for block in body.subblocks.values()),
+            ]
+            for node in graph.nodes
+            if node.target == "reduction"
+        ]
+        # Reduction node args: (ops, dtype, src_dtype, reduction_type, value).
+        if not reductions or any(
+            node.args[1] != torch.float or node.args[3] not in SINGLE_ACCUMULATOR_RTYPES
+            for node in reductions
+        ):
+            return 1
+        return num_vectors // len(reductions)
+
+    @staticmethod
+    def _vertical_reduction_tiling_factor(
+        tiling_factor: int,
+        num_vectors: int,
+        tiling_index: int,
+        group: Sequence[sympy.Expr],
+        reduction_group: Sequence[sympy.Expr],
+    ) -> int:
+        """
+        Widen a vertical reduction's tile (vectorized along a non-reduction
+        dim) to at most ``num_vectors`` vectors, keeping the tail under one
+        vector. Otherwise return ``tiling_factor``.
+        """
+        if len(reduction_group) == 0:
+            # Not a reduction.
+            return tiling_factor
+        # Loops are ordered group + reduction_group (CppKernel.set_ranges), so
+        # an index >= len(group) is a horizontal reduction, the same rule as
+        # CppVecKernel.reduction.
+        if tiling_index < 0:
+            tiling_index += len(group) + len(reduction_group)
+        first_reduction_loop = len(group)
+        if tiling_index >= first_reduction_loop:
+            return tiling_factor
+        size = group[tiling_index]
+        if has_free_symbols([size]):
+            # Size unknown until run time.
+            return tiling_factor
+        size = int(size)
+        # Widest tile whose leftover is under one vector, i.e. the same tail as
+        # a single-vector tile (though vectorizing that tail is judged against
+        # the wider tile). With 8-wide vectors and num_vectors=8:
+        # 128 -> 64, 56 -> 56, 100 -> 48, 90 -> 8.
+        for n in range(num_vectors, 1, -1):
+            width = n * tiling_factor
+            if size >= width and size % width < tiling_factor:
+                return width
+        return tiling_factor
 
     def _select_tiling_indices(
         self,
