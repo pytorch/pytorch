@@ -410,14 +410,17 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         comm_mode = CommDebugMode()
 
         # 1. test the partial input DTensor / scalar/replicate input
-        # This is mathematically sound: (a1 + a2) / b = a1/b + a2/b
+        # (a1 + a2) / b = a1/b + a2/b holds for a nonzero b. A tensor divisor's
+        # values are unknown during propagation and may be zero
+        # ((2 + -1) / 0 = inf, but 2/0 + -1/0 = nan), so only a Python scalar
+        # divisor keeps the partial.
         input = torch.full((8, 8), 2.0, device=self.device_type)
 
-        # test for different types of other inputs
+        # test for different types of other inputs: (other, keeps partial)
         other_inps = (
-            2.0,  # scalar
-            torch.tensor(2.0, device=self.device_type),  # scalar tensor
-            torch.full((8, 8), 2.0, device=self.device_type),  # tensor
+            (2.0, True),  # scalar
+            (torch.tensor(2.0, device=self.device_type), False),  # scalar tensor
+            (torch.full((8, 8), 2.0, device=self.device_type), False),  # tensor
         )
 
         for partial_op in ["sum", "avg"]:
@@ -427,7 +430,7 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
 
             d_input = DTensor.from_local(input, device_mesh, [Partial(partial_op)])
 
-            for other_inp in other_inps:
+            for other_inp, keeps_partial in other_inps:
                 if isinstance(other_inp, Tensor) and other_inp.numel() > 1:
                     d_other = distribute_tensor(other_inp, device_mesh, [Replicate()])
                 else:
@@ -436,11 +439,32 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
                 with comm_mode:
                     z = d_input / d_other
 
-                comm_counts = comm_mode.get_total_counts()
-                self.assertEqual(comm_counts, 0)
                 self.assertTrue(isinstance(z, DTensor))
-                self.assertEqual(z.placements, (Partial(partial_op),))
+                if keeps_partial:
+                    self.assertEqual(comm_mode.get_total_counts(), 0)
+                    self.assertEqual(z.placements, (Partial(partial_op),))
+                else:
+                    self.assertEqual(z.placements, (Replicate(),))
                 self.assertEqual(z.full_tensor(), expected_p_out)
+
+            # A zero divisor would turn mixed-sign per-rank terms into inf - inf.
+            mixed = map_local_for_rank(
+                self.rank,
+                lambda rank: torch.full(
+                    (8, 8),
+                    float(self.world_size) if rank == 0 else -1.0,
+                    device=self.device_type,
+                ),
+            )
+            d_mixed = DTensor.from_local(mixed, device_mesh, [Partial(partial_op)])
+            expected_zero_div = d_mixed.full_tensor() / 0.0
+            zero = distribute_tensor(
+                torch.zeros(8, 8, device=self.device_type), device_mesh, [Replicate()]
+            )
+            self.assertEqual((d_mixed / zero).full_tensor(), expected_zero_div)
+            z = torch.ops.aten.div.Scalar(d_mixed, 0.0)
+            self.assertEqual(z.placements, (Replicate(),))
+            self.assertEqual(z.full_tensor(), expected_zero_div)
 
         # test other partial to assert the partial not getting propagated
         d_input = DTensor.from_local(input, device_mesh, [Partial("max")])
@@ -451,6 +475,31 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         z = d_input / d_other
         self.assertEqual(z.placements, (Replicate(),))
         self.assertEqual(z.to_local(), input / 2.0)
+
+    @with_comms
+    def test_xlog1py_partial(self):
+        # xlog1py(x, -1) = x * -inf, so mixed-sign per-rank terms of a pending
+        # sum give -inf + inf = nan. A tensor y may hold -1, a scalar y is known.
+        device_mesh = self.build_device_mesh()
+        mixed = map_local_for_rank(
+            self.rank,
+            lambda rank: torch.full(
+                (4,),
+                float(self.world_size) if rank == 0 else -1.0,
+                device=self.device_type,
+            ),
+        )
+        d_x = DTensor.from_local(mixed, device_mesh, [Partial("sum")])
+        x = d_x.full_tensor()
+        y = torch.tensor([-1.0, 0.5, -1.0, 2.0], device=self.device_type)
+        d_y = distribute_tensor(y, device_mesh, [Replicate()])
+        out = torch.special.xlog1py(d_x, d_y)
+        self.assertEqual(out.placements, (Replicate(),))
+        self.assertEqual(out.full_tensor(), torch.special.xlog1py(x, y))
+        for scalar, keeps_partial in ((0.5, True), (-1.0, False)):
+            out = torch.special.xlog1py(d_x, scalar)
+            self.assertEqual(out.placements[0].is_partial(), keeps_partial)
+            self.assertEqual(out.full_tensor(), torch.special.xlog1py(x, scalar))
 
     @with_comms
     def test_masked_fill_scalar(self):
@@ -526,6 +575,31 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             "in-place operations that require placement changes are not supported",
         ):
             partial_dt.clamp_(max=10)
+
+    @with_comms
+    def test_inplace_binary_empty_shard_replicate_rhs(self):
+        # A Shard(0) self with fewer rows than ranks has empty shards. The
+        # Replicate RHS must be sharded to match it, since self cannot be
+        # redistributed (FSDP2 + Muon on [1, N] params, issue #207121).
+        device_mesh = self.build_device_mesh()
+        for rows in (1, self.world_size + 1):
+            x = torch.arange(rows * 8, device=self.device_type).view(rows, 8).float()
+            y = torch.linspace(-1, 1, rows * 8, device=self.device_type).view(rows, 8)
+            dx = distribute_tensor(x, device_mesh, [Shard(0)])
+            dy = distribute_tensor(y, device_mesh, [Replicate()])
+            dx.add_(dy)
+            self.assertEqual(dx.placements, (Shard(0),))
+            self.assertEqual(dx.full_tensor(), x + y)
+            dx.mul_(dy)
+            self.assertEqual(dx.full_tensor(), (x + y) * y)
+
+            # Out-of-place reuses the existing layout instead of gathering.
+            dx = distribute_tensor(x, device_mesh, [Shard(0)])
+            with CommDebugMode() as comm_mode:
+                out = dx + dy
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+            self.assertEqual(out.placements, (Shard(0),))
+            self.assertEqual(out.full_tensor(), x + y)
 
     @with_comms
     def test_mul_div_scalar_partial(self):
@@ -1479,7 +1553,7 @@ class TestPointwiseRuleValidation(TestCase):
             # (op_name, category, expected_true_positives)
             ("add", "binary_additive", 61),
             ("mul", "binary_mul", 49),
-            ("div", "binary_div", 67),
+            ("div", "binary_div", 51),
             ("sigmoid", "non_decreasing_unary", 5),
             ("erfc", "non_increasing_unary", 5),
             ("neg", "neg", 6),
