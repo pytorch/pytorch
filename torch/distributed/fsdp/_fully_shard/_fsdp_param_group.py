@@ -236,17 +236,6 @@ class FSDPParamGroup:
         ]
         self.mesh_info = mesh_info
         self.post_forward_mesh_info = post_forward_mesh_info
-        # Cache int post-forward submeshes by shard size so toggling
-        # set_reshard_after_forward(False) -> set_reshard_after_forward(k)
-        # reuses the existing ProcessGroup instead of creating a new DeviceMesh.
-        self._post_forward_mesh_info_cache: dict[int, FSDPMeshInfo] = {}
-        if (
-            post_forward_mesh_info is not None
-            and post_forward_mesh_info is not mesh_info
-        ):
-            self._post_forward_mesh_info_cache[
-                post_forward_mesh_info.shard_mesh_size
-            ] = post_forward_mesh_info
         self.device = device
         self.device_handle = _get_device_handle(device.type)
         self.offload_policy = offload_policy
@@ -284,8 +273,14 @@ class FSDPParamGroup:
         self._post_forward_indices: list[int] = []
         # Whether to reduce gradients at all (whether for FSDP or HSDP)
         self.reduce_grads: bool = True
-        # Whether this group is currently scoped by FSDPModule.set_partial_backward(True)
-        self._partial_backward_active: bool = False
+        # Non-destructive runtime overrides (FSDPModule.set_manual_reshard /
+        # set_defer_gradient_reduction); combined via AND with persistent policy
+        # fields without mutating them.
+        self._manual_reshard: bool = False
+        self._defer_gradient_reduction: bool = False
+        # Populated by _init_mp_dtypes(); maps each module in self.modules to
+        # its grad-upcast-deferring FSDPParams for module-local grad_dtype updates
+        self._deferring_params_by_module: dict[nn.Module, list[FSDPParam]] = {}
         # Whether to all-reduce gradients for HSDP; only used if
         # `self.reduce_grads` is true, in which case setting this to false
         # means reduce-scatter but no all-reduce
@@ -376,7 +371,7 @@ class FSDPParamGroup:
         self._fsdp_params_deferring_grad_upcast = [
             p for p in self.fsdp_params if p.defers_grad_upcast
         ]
-        self._deferring_params_by_module: dict[nn.Module, list[FSDPParam]] = {}
+        self._deferring_params_by_module = {}
         for module in self.modules:
             submodules = set(module.modules())
             self._deferring_params_by_module[module] = [
@@ -616,8 +611,10 @@ class FSDPParamGroup:
 
     @_disable_functorch_if_active
     def reshard(self):
+        if self._manual_reshard:
+            return
         if self._training_state == TrainingState.FORWARD:
-            if not self._reshard_after_forward:
+            if not self._effective_reshard_after_forward:
                 return
             if self._use_post_forward_mesh:
                 self._to_sharded_post_forward()
@@ -657,9 +654,10 @@ class FSDPParamGroup:
         self._restore_unsharded_grad_dtypes()
         self._partial_reduce_output = None
         self._post_backward_pending = False
+        self._manual_reshard = False
+        self._defer_gradient_reduction = False
         self._partial_reduce_output_layout.clear()
         self._post_forward_indices.clear()
-        self._partial_backward_active = False
         self._training_state = TrainingState.IDLE
         self._to_sharded()
 
@@ -701,17 +699,10 @@ class FSDPParamGroup:
             record_function(self._with_fqn("FSDP::post_forward")),
         ):
             # for AC(fully_shard(model)), AC runs fsdp's _pre_forward
-            # it shouldn't change post_forward_order. When grad is enabled and
-            # the output has no grad-requiring tensors (e.g. a frozen decoder
-            # layer), no pre-backward hook is registered so recording it would
-            # only trigger wasted backward prefetches later.
+            # it shouldn't change post_forward_order
             if not is_bw():
                 self.reshard()
-                if record_post_forward and (
-                    not torch.is_grad_enabled()
-                    or bool(collect_grad_tensors(output))
-                    or torch._C._are_functorch_transforms_active()
-                ):
+                if record_post_forward:
                     self._record_post_forward()
             self._training_state = TrainingState.IDLE
             return output
@@ -761,12 +752,12 @@ class FSDPParamGroup:
             )
             self._training_state = TrainingState.POST_BACKWARD
             with record_function(self._with_fqn("FSDP::post_backward_reshard")):
-                if not self.reduce_grads:
+                if not self._effective_reduce_grads:
                     self._post_backward_pending = True
                     self._restore_unsharded_grad_dtypes(
-                        only_with_grad=self._partial_backward_active
+                        only_with_grad=self._defer_gradient_reduction
                     )
-                    if self.reshard_after_backward:
+                    if self._effective_reshard_after_backward:
                         self.reshard()
                     return
                 self._post_backward_pending = False
@@ -777,7 +768,7 @@ class FSDPParamGroup:
                     self._take_unsharded_grads_to_reduce()
                 )
                 self._restore_unsharded_grad_dtypes()
-                if self.reshard_after_backward:
+                if self._effective_reshard_after_backward:
                     self.reshard()
             # Recycle prior modules' reduce-scatter input buffers, keeping at most
             # `max_input_buffers` in flight: reclaim the oldest (wait on its last
@@ -988,19 +979,19 @@ class FSDPParamGroup:
         # gradient that starts accumulating across backwards needs the cast.
         # Chosen in pre-forward and kept until post-backward so that a
         # compiled backward can use the grad_dtype its forward was traced with.
-        # Under partial backward, only update parameters owned by the called
-        # module so sibling modules in a grouped FSDP unit keep their traced
-        # grad_dtype.
+        # Under set_defer_gradient_reduction(True), only update parameters
+        # owned by the called module so sibling modules in a grouped FSDP unit
+        # keep their forward-traced grad_dtype.
         params = (
             self._deferring_params_by_module.get(module, ())
-            if self._partial_backward_active
+            if self._defer_gradient_reduction
             else self._fsdp_params_deferring_grad_upcast
         )
         for fsdp_param in params:
             param = getattr(fsdp_param, "_unsharded_param", None)
             if param is None or not param.requires_grad:
                 continue
-            defer = self.reduce_grads or param.grad is not None
+            defer = self._effective_reduce_grads or param.grad is not None
             param.grad_dtype = None if defer else fsdp_param.unsharded_grad_dtype
 
     def _restore_unsharded_grad_dtypes(self, *, only_with_grad: bool = False) -> None:
@@ -1164,8 +1155,9 @@ class FSDPParamGroup:
                     elif target.modules is not target_modules:
                         break
                     targets.append(target)
-                if allowed_prefetch_groups is not None and not all(
-                    t in allowed_prefetch_groups for t in targets
+                if allowed_prefetch_groups is not None and (
+                    not targets
+                    or not all(t in allowed_prefetch_groups for t in targets)
                 ):
                     return
                 self._post_forward_indices.pop()
@@ -1299,8 +1291,20 @@ class FSDPParamGroup:
 
     # Properties #
     @property
+    def _effective_reshard_after_forward(self) -> bool:
+        return self.post_forward_mesh_info is not None and not self._manual_reshard
+
+    @property
+    def _effective_reshard_after_backward(self) -> bool:
+        return self.reshard_after_backward and not self._manual_reshard
+
+    @property
+    def _effective_reduce_grads(self) -> bool:
+        return self.reduce_grads and not self._defer_gradient_reduction
+
+    @property
     def _reshard_after_forward(self) -> bool:
-        return self.post_forward_mesh_info is not None
+        return self._effective_reshard_after_forward
 
     @property
     def _use_post_forward_mesh(self) -> bool:

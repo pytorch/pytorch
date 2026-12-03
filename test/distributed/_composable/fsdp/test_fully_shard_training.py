@@ -4101,7 +4101,9 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
                 dist.all_reduce(ref_param.grad, op=dist.ReduceOp.AVG)
                 self.assertEqual(param.grad.full_tensor(), ref_param.grad)
 
-    def test_policy_getters_and_partial_backward_guards(self):
+    def test_design_a_overrides_guards_and_composability(self):
+        from torch.distributed._composable.replicate_with_fsdp import replicate
+
         mesh = init_device_mesh("cpu", (self.world_size,))
         model = _ChunkedLossModel(tie=False, frozen=False)
         fully_shard(model.body, mesh=mesh, reshard_after_forward=True)
@@ -4116,47 +4118,65 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
             model.head.set_partial_backward(True)
 
         hidden = model(tokens)
-        head_state = model.head._get_fsdp_state()
-        comm_ctx = head_state._comm_ctx
-        pf_len_before = len(comm_ctx.post_forward_order)
-        self.assertGreater(pf_len_before, 0)
+        head_group = model.head._get_fsdp_state()._fsdp_param_group
 
-        # Policy getters mirror setters faithfully.
-        self.assertTrue(model.head.get_reshard_after_forward())
-        self.assertTrue(model.head.get_reshard_after_backward())
-        self.assertTrue(model.head.get_requires_gradient_sync())
-        self.assertTrue(model.head.get_requires_all_reduce())
-        model.head.set_reshard_after_forward(False, recurse=False)
-        model.head.set_reshard_after_backward(False, recurse=False)
-        model.head.set_requires_gradient_sync(False, recurse=False)
-        self.assertFalse(model.head.get_reshard_after_forward())
-        self.assertFalse(model.head.get_reshard_after_backward())
-        self.assertFalse(model.head.get_requires_gradient_sync())
-        self.assertFalse(model.head.get_requires_all_reduce())
-        # Restore with HSDP partial-reduce (RS=True, AR=False).
-        model.head.set_requires_gradient_sync(True, recurse=False)
-        model.head.set_requires_all_reduce(False, recurse=False)
-        self.assertTrue(model.head.get_requires_gradient_sync())
-        self.assertFalse(model.head.get_requires_all_reduce())
-        model.head.set_requires_all_reduce(True, recurse=False)
-        model.head.set_reshard_after_forward(True, recurse=False)
-        model.head.set_reshard_after_backward(True, recurse=False)
-
-        # set_partial_backward(True) is idempotent on the same module, rejects
-        # a different module, rejects mismatched disable, and blocks finalize_backward.
-        model.set_manual_backward_finalization(True)
-        model.head.set_partial_backward(True)
-        model.head.set_partial_backward(True)
-        with self.assertRaisesRegex(RuntimeError, "already enabled on a different"):
-            model.body.set_partial_backward(True)
-        with self.assertRaisesRegex(RuntimeError, "called on the module that enabled"):
-            model.body.set_partial_backward(False)
+        # Strict acquire raises on duplicate enable; release is idempotent.
+        model.head.set_manual_reshard(True)
         with self.assertRaisesRegex(
-            RuntimeError, "cannot be called while partial_backward is enabled"
+            RuntimeError, "set_manual_reshard\\(True\\) is already enabled"
         ):
-            model.finalize_backward()
+            model.head.set_manual_reshard(True)
+        model.head.set_manual_reshard(False)
+        model.head.set_manual_reshard(False)
+
+        model.head.set_defer_gradient_reduction(True)
+        with self.assertRaisesRegex(
+            RuntimeError, "set_defer_gradient_reduction\\(True\\) is already enabled"
+        ):
+            model.head.set_defer_gradient_reduction(True)
+        model.head.set_defer_gradient_reduction(False)
+        model.head.set_defer_gradient_reduction(False)
+
+        model.head.set_partial_backward(True)
+        with self.assertRaisesRegex(
+            RuntimeError, "set_partial_backward\\(True\\) is already enabled"
+        ):
+            model.head.set_partial_backward(True)
+        with self.assertRaisesRegex(
+            RuntimeError, "set_partial_backward\\(True\\) is already enabled"
+        ):
+            model.body.set_partial_backward(True)
+        with self.assertRaisesRegex(
+            RuntimeError, "must be called on the module that enabled it"
+        ):
+            model.body.set_partial_backward(False)
         model.head.set_partial_backward(False)
         model.head.set_partial_backward(False)
+
+        # finalize_backward (both async_op=False and True) rejects any active override.
+        model.set_manual_backward_finalization(True)
+        for async_op in (False, True):
+            model.head.set_partial_backward(True)
+            with self.assertRaisesRegex(
+                RuntimeError, "cannot be called while set_partial_backward\\(True\\)"
+            ):
+                model.finalize_backward(async_op=async_op)
+            model.head.set_partial_backward(False)
+
+            model.head.set_defer_gradient_reduction(True)
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "cannot be called while set_defer_gradient_reduction\\(True\\)",
+            ):
+                model.finalize_backward(async_op=async_op)
+            model.head.set_defer_gradient_reduction(False)
+
+            model.head.set_manual_reshard(True)
+            with self.assertRaisesRegex(
+                RuntimeError, "cannot be called while set_manual_reshard\\(True\\)"
+            ):
+                model.finalize_backward(async_op=async_op)
+            model.head.set_manual_reshard(False)
         model.set_manual_backward_finalization(False)
 
         # set_partial_backward inside an active backward raises.
@@ -4169,10 +4189,9 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
         probe.register_hook(_toggle_in_bw)
         (probe * 2).sum().backward()
 
-        # Un-detached backward reaching an FSDP module outside partial_backward raises.
-        model.head.set_reshard_after_forward(False, recurse=False)
-        model.head.set_reshard_after_backward(False, recurse=False)
-        model.head.set_requires_gradient_sync(False, recurse=False)
+        # Un-detached backward reaching an FSDP module outside scope raises.
+        model.head.set_manual_reshard(True)
+        model.head.set_defer_gradient_reduction(True)
         model.head.set_partial_backward(True)
         try:
             model.head.unshard()
@@ -4182,57 +4201,173 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
                 model.head(hidden).sum().backward()
         finally:
             model.head.set_partial_backward(False)
-            model.head.set_reshard_after_forward(True, recurse=False)
-            model.head.set_reshard_after_backward(True, recurse=False)
-            model.head.set_requires_gradient_sync(True, recurse=False)
+            model.head.set_defer_gradient_reduction(False)
+            model.head.set_manual_reshard(False)
         model.reset_iter_state()
 
-        # set_partial_backward skips post_forward_order recording, preserves outer
-        # post_forward_order, and filters explicit backward prefetch outside scope.
+        # Mid-forward and mid-backward exceptions inside partial_backward recover
+        # cleanly via reset_iter_state(), which clears all 3 overrides.
+        hidden = model(tokens)
+        model.head.set_manual_reshard(True)
+        model.head.set_defer_gradient_reduction(True)
+        model.head.set_partial_backward(True)
+        model.head.unshard()
+
+        def _boom_fwd(x):
+            raise RuntimeError("mid-forward boom")
+
+        with (
+            mock.patch.object(model.head, "forward", _boom_fwd),
+            self.assertRaisesRegex(RuntimeError, "mid-forward boom"),
+        ):
+            model.head(hidden.detach())
+        model.reset_iter_state()
+        self.assertFalse(head_group._manual_reshard)
+        self.assertFalse(head_group._defer_gradient_reduction)
+        self.assertIsNone(
+            model.head._get_fsdp_state()._state_ctx.partial_backward_states
+        )
+
+        # Mid-backward exception (after final callback queued) recovers cleanly.
+        hidden = model(tokens)
+        model.head.set_manual_reshard(True)
+        model.head.set_defer_gradient_reduction(True)
+        model.head.set_partial_backward(True)
+        model.head.unshard()
+        c = hidden.detach().requires_grad_()
+        out = model.head(c)
+
+        def _boom_bw(grad):
+            raise RuntimeError("mid-backward boom")
+
+        out.register_hook(_boom_bw)
+        with self.assertRaisesRegex(RuntimeError, "mid-backward boom"):
+            out.sum().backward()
+        model.reset_iter_state()
+        self.assertFalse(
+            model.head._get_fsdp_state()._state_ctx.post_backward_final_callback_queued
+        )
+
+        # Implicit _backward_prefetch (NO explicit prefetch set) and explicit
+        # forward/backward prefetch both stay inside partial_backward scope and
+        # preserve outer post_forward_order & _post_forward_indices.
         sep_model = _ChunkedLossModel(tie=False, frozen=False)
         fully_shard(sep_model.body, mesh=mesh, reshard_after_forward=True)
         fully_shard(sep_model.norm, mesh=mesh, reshard_after_forward=True)
         fully_shard(sep_model.head, mesh=mesh, reshard_after_forward=True)
         fully_shard(sep_model, mesh=mesh)
-        sep_model.head.set_modules_to_backward_prefetch([sep_model.body])
         sep_hidden = sep_model(tokens)
         sep_comm = sep_model.head._get_fsdp_state()._comm_ctx
         sep_pf_before = list(sep_comm.post_forward_order)
+        norm_group = sep_model.norm._get_fsdp_state()._fsdp_param_group
         body_group = sep_model.body._get_fsdp_state()._fsdp_param_group
+        norm_indices_before = list(norm_group._post_forward_indices)
         self.assertTrue(body_group.is_sharded)
-        sep_model.head.set_reshard_after_forward(False, recurse=False)
-        sep_model.head.set_reshard_after_backward(False, recurse=False)
-        sep_model.head.set_requires_gradient_sync(False, recurse=False)
+        self.assertTrue(norm_group.is_sharded)
+        sep_model.head.set_manual_reshard(True)
+        sep_model.head.set_defer_gradient_reduction(True)
         sep_model.head.set_partial_backward(True)
         try:
             sep_model.head.unshard()
             c = sep_hidden.detach().requires_grad_()
             sep_model.head(c).sum().backward()
             self.assertEqual(sep_comm.post_forward_order, sep_pf_before)
+            self.assertEqual(norm_group._post_forward_indices, norm_indices_before)
+            self.assertTrue(body_group.is_sharded)
+            self.assertTrue(norm_group.is_sharded)
+            # Explicit reshard() still works inside set_manual_reshard(True).
+            sep_model.head.reshard()
+            self.assertIsInstance(sep_model.head.weight, DTensor)
+        finally:
+            sep_model.head.set_partial_backward(False)
+            sep_model.head.set_defer_gradient_reduction(False)
+            sep_model.head.set_manual_reshard(False)
+        sep_model.reset_iter_state()
+
+        # Explicit forward & backward prefetch to outside-scope modules is skipped.
+        sep_model.head.set_modules_to_forward_prefetch([sep_model.body])
+        sep_model.head.set_modules_to_backward_prefetch([sep_model.body])
+        sep_hidden = sep_model(tokens)
+        sep_model.head.set_manual_reshard(True)
+        sep_model.head.set_defer_gradient_reduction(True)
+        sep_model.head.set_partial_backward(True)
+        try:
+            sep_model.head.unshard()
+            c = sep_hidden.detach().requires_grad_()
+            sep_model.head(c).sum().backward()
             self.assertTrue(body_group.is_sharded)
         finally:
             sep_model.head.set_partial_backward(False)
-            sep_model.head.set_reshard_after_forward(True, recurse=False)
-            sep_model.head.set_reshard_after_backward(True, recurse=False)
-            sep_model.head.set_requires_gradient_sync(True, recurse=False)
+            sep_model.head.set_defer_gradient_reduction(False)
+            sep_model.head.set_manual_reshard(False)
         sep_model.reset_iter_state()
 
-        # int reshard_after_forward round-trips via get/set and reuses the cached
-        # post_forward_mesh_info (no new DeviceMesh / ProcessGroup per toggle).
-        int_model = _ChunkedLossModel(tie=False, frozen=False)
-        fully_shard(int_model.body, mesh=mesh, reshard_after_forward=2)
+        # P1 fail-fast: frozen decoder forgetting to disable partial_backward
+        # before its final backward raises on the next root forward instead of
+        # silently dropping gradients.
+        frozen_model = _ChunkedLossModel(tie=False, frozen=True)
+        fully_shard(frozen_model.body, mesh=mesh, reshard_after_forward=True)
+        fully_shard([frozen_model.norm, frozen_model.head], mesh=mesh)
+        fully_shard(frozen_model, mesh=mesh)
+        f_hidden = frozen_model(tokens)
+        # Frozen-output post_forward_order guard: frozen body & norm produced
+        # grad-free outputs, so post_forward_order stays empty.
+        f_comm = frozen_model.head._get_fsdp_state()._comm_ctx
+        self.assertEqual(f_comm.post_forward_order, [])
+        frozen_model.head.set_manual_reshard(True)
+        frozen_model.head.set_defer_gradient_reduction(True)
+        frozen_model.head.set_partial_backward(True)
+        try:
+            frozen_model.head.unshard()
+            frozen_model.head(f_hidden.detach()).sum().backward()
+        finally:
+            frozen_model.head.set_partial_backward(False)
+            frozen_model.head.set_defer_gradient_reduction(False)
+            frozen_model.head.set_manual_reshard(False)
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "started a new forward after a backward under set_partial_backward",
+        ):
+            frozen_model(tokens)
+        frozen_model.reset_iter_state()
+        # After reset_iter_state(), forward succeeds cleanly.
+        frozen_model(tokens)
+
+        # HSDP (RS=True, AR=False) and int reshard_after_forward are preserved
+        # untouched by set_manual_reshard / set_defer_gradient_reduction.
+        mesh_2d = init_device_mesh("cpu", (2, 2), mesh_dim_names=("rep", "shard"))
+        hsdp_model = _ChunkedLossModel(tie=False, frozen=False)
+        fully_shard(hsdp_model.body, mesh=mesh_2d, reshard_after_forward=1)
         fully_shard(
-            [int_model.norm, int_model.head], mesh=mesh, reshard_after_forward=2
+            [hsdp_model.norm, hsdp_model.head], mesh=mesh_2d, reshard_after_forward=1
         )
-        fully_shard(int_model, mesh=mesh)
-        head_group = int_model.head._get_fsdp_state()._fsdp_param_group
-        pf_mesh_before = head_group.post_forward_mesh_info
-        self.assertEqual(int_model.head.get_reshard_after_forward(), 2)
-        int_model.head.set_reshard_after_forward(False, recurse=False)
-        self.assertFalse(int_model.head.get_reshard_after_forward())
-        int_model.head.set_reshard_after_forward(2, recurse=False)
-        self.assertEqual(int_model.head.get_reshard_after_forward(), 2)
-        self.assertIs(head_group.post_forward_mesh_info, pf_mesh_before)
+        fully_shard(hsdp_model, mesh=mesh_2d)
+        hsdp_model.set_requires_gradient_sync(True)
+        hsdp_model.set_requires_all_reduce(False)
+        hsdp_group = hsdp_model.head._get_fsdp_state()._fsdp_param_group
+        pf_mesh_before = hsdp_group.post_forward_mesh_info
+        hsdp_model.head.set_manual_reshard(True)
+        hsdp_model.head.set_defer_gradient_reduction(True)
+        self.assertTrue(hsdp_group.reduce_grads)
+        self.assertFalse(hsdp_group.all_reduce_grads)
+        self.assertFalse(hsdp_group._effective_reduce_grads)
+        self.assertFalse(hsdp_group._effective_reshard_after_forward)
+        self.assertFalse(hsdp_group._effective_reshard_after_backward)
+        hsdp_model.head.set_defer_gradient_reduction(False)
+        hsdp_model.head.set_manual_reshard(False)
+        self.assertTrue(hsdp_group.reduce_grads)
+        self.assertFalse(hsdp_group.all_reduce_grads)
+        self.assertIs(hsdp_group.post_forward_mesh_info, pf_mesh_before)
+
+        # ReplicateModule (DDPMeshInfo) is a clean no-op for both overrides.
+        rep_mod = nn.Linear(8, 8)
+        replicate(rep_mod, mesh=mesh)
+        rep_mod.set_manual_reshard(True)
+        rep_mod.set_manual_reshard(True)  # no-op, does not raise
+        rep_mod.set_manual_reshard(False)
+        rep_mod.set_defer_gradient_reduction(True)
+        rep_mod.set_defer_gradient_reduction(True)  # no-op, does not raise
+        rep_mod.set_defer_gradient_reduction(False)
 
 
 class _ChunkedLossModel(nn.Module):
@@ -4270,56 +4405,49 @@ def _chunked_head_loss(
     *,
     num_outputs: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Runs the head and its backward chunk by chunk using FSDP2's explicit
-    set_* policy APIs + ``set_partial_backward``."""
+    """Runs the head and its backward chunk by chunk under ``set_manual_reshard`` /
+    ``set_defer_gradient_reduction`` / ``set_partial_backward``."""
     outer_backward_follows = hidden.requires_grad
     run_backward = torch.is_grad_enabled()
     chunks = list(zip(hidden.detach().chunk(4), labels.chunk(4)))
     total_loss, hidden_grads = hidden.new_zeros(()), []
-    head = model.head
-    prev_raf = head.get_reshard_after_forward()
-    prev_rab = head.get_reshard_after_backward()
-    prev_sync = head.get_requires_gradient_sync()
-    prev_ar = head.get_requires_all_reduce()
 
-    def _restore() -> None:
-        head.set_reshard_after_forward(prev_raf, recurse=False)
-        if run_backward:
-            head.set_partial_backward(False)
-            head.set_reshard_after_backward(prev_rab, recurse=False)
-            head.set_requires_gradient_sync(prev_sync, recurse=False)
-            head.set_requires_all_reduce(prev_ar, recurse=False)
+    def _release() -> None:
+        model.head.set_partial_backward(False)
+        model.head.set_defer_gradient_reduction(False)
+        model.head.set_manual_reshard(False)
 
-    head.set_reshard_after_forward(False, recurse=False)
-    if run_backward:
-        head.set_reshard_after_backward(False, recurse=False)
-        head.set_requires_gradient_sync(False, recurse=False)
-        head.set_partial_backward(True)
-    head.unshard()
     try:
+        model.head.set_manual_reshard(True)
+        if run_backward:
+            model.head.set_defer_gradient_reduction(True)
+            model.head.set_partial_backward(True)
+        model.head.unshard()
         for index, (chunk, label) in enumerate(chunks):
             if index == fail_at_chunk:
                 raise RuntimeError("chunk failure")
             chunk = chunk.detach().requires_grad_(outer_backward_follows)
             if num_outputs == 1:
-                loss = nn.functional.cross_entropy(head(chunk), label, reduction="sum")
+                loss = nn.functional.cross_entropy(
+                    model.head(chunk), label, reduction="sum"
+                )
             else:
-                logits_a = head(chunk)
-                logits_b = head(chunk * 0.5)
+                logits_a = model.head(chunk)
+                logits_b = model.head(chunk * 0.5)
                 loss = nn.functional.cross_entropy(
                     logits_a, label, reduction="sum"
                 ) + 0.25 * nn.functional.cross_entropy(logits_b, label, reduction="sum")
             total_loss += loss.detach()
             if run_backward:
                 if index == len(chunks) - 1 and not outer_backward_follows:
-                    _restore()
+                    _release()
                 loss.backward()
                 if outer_backward_follows:
                     hidden_grads.append(chunk.grad)
     finally:
-        _restore()
+        _release()
     if not run_backward:
-        head.reshard()
+        model.head.reshard()
     return total_loss, torch.cat(hidden_grads) if hidden_grads else None
 
 
@@ -4465,7 +4593,7 @@ class TestFullyShardPartialBackward(FSDPTestContinuous):
             ref_loss.backward()
             self.assertEqual(loss, ref_loss)
         self._check_grads(model, ref_model)
-        # Eval under no_grad uses policy save/restore + reshard() with <=1 AG across 4 chunks.
+        # Eval under no_grad uses set_manual_reshard + reshard() with <=1 AG.
         with torch.no_grad():
             tokens = torch.randint(32, (16,), device=device_type.type)
             labels = torch.randint(32, (16,), device=device_type.type)
@@ -4502,7 +4630,9 @@ class TestFullyShardPartialBackward(FSDPTestContinuous):
         ):
             _chunked_head_loss(model, hidden, labels, fail_at_chunk=2)
         reduce_scatter.assert_not_called()
-        self.assertTrue(model.head.get_requires_gradient_sync())
+        head_group = model.head._get_fsdp_state()._fsdp_param_group
+        self.assertFalse(head_group._manual_reshard)
+        self.assertFalse(head_group._defer_gradient_reduction)
         self.assertIsNone(
             model.head._get_fsdp_state()._state_ctx.partial_backward_states
         )
@@ -4542,15 +4672,10 @@ class TestFullyShardPartialBackward(FSDPTestContinuous):
             norm_grad_dtype_before = model.norm.weight.grad_dtype
             chunks = [c.detach().requires_grad_() for c in hidden.chunk(2)]
             label_chunks = labels.chunk(2)
-            prev_raf = model.head.get_reshard_after_forward()
-            prev_rab = model.head.get_reshard_after_backward()
-            prev_sync = model.head.get_requires_gradient_sync()
-            prev_ar = model.head.get_requires_all_reduce()
-            model.head.set_reshard_after_forward(False, recurse=False)
-            model.head.set_reshard_after_backward(False, recurse=False)
-            model.head.set_requires_gradient_sync(False, recurse=False)
-            model.head.set_partial_backward(True)
             try:
+                model.head.set_manual_reshard(True)
+                model.head.set_defer_gradient_reduction(True)
+                model.head.set_partial_backward(True)
                 model.head.unshard()
                 for idx, (chunk, lbl) in enumerate(zip(chunks, label_chunks)):
                     out = model.head(chunk)
@@ -4566,10 +4691,8 @@ class TestFullyShardPartialBackward(FSDPTestContinuous):
                     )
             finally:
                 model.head.set_partial_backward(False)
-                model.head.set_reshard_after_forward(prev_raf, recurse=False)
-                model.head.set_reshard_after_backward(prev_rab, recurse=False)
-                model.head.set_requires_gradient_sync(prev_sync, recurse=False)
-                model.head.set_requires_all_reduce(prev_ar, recurse=False)
+                model.head.set_defer_gradient_reduction(False)
+                model.head.set_manual_reshard(False)
             hidden.backward(torch.cat([c.grad for c in chunks]))
             b_hidden = baseline(tokens)
             nn.functional.cross_entropy(
@@ -4586,19 +4709,18 @@ class TestFullyShardPartialBackward(FSDPTestContinuous):
                 atol=5e-2,
                 msg=lambda msg, name=name: f"{name}: {msg}",
             )
-        # Non-deferred (sync=True): root forward sets norm.weight.grad_dtype to None,
-        # and partial_backward keeps norm.weight.grad_dtype as None while head accumulates fp32.
+        # Non-deferred (sync=True): root forward sets norm.weight.grad_dtype=None;
+        # set_defer_gradient_reduction(True) on head leaves norm's grad_dtype=None.
         model.zero_grad(set_to_none=True)
         model.set_requires_gradient_sync(True)
         model.set_reshard_after_backward(True)
         model.set_is_last_backward(True)
         hidden = model(tokens)
         self.assertIsNone(model.norm.weight.grad_dtype)
-        model.head.set_reshard_after_forward(False, recurse=False)
-        model.head.set_reshard_after_backward(False, recurse=False)
-        model.head.set_requires_gradient_sync(False, recurse=False)
-        model.head.set_partial_backward(True)
         try:
+            model.head.set_manual_reshard(True)
+            model.head.set_defer_gradient_reduction(True)
+            model.head.set_partial_backward(True)
             model.head.unshard()
             c0 = hidden.detach().requires_grad_()
             model.head(c0).sum().backward()
@@ -4606,9 +4728,8 @@ class TestFullyShardPartialBackward(FSDPTestContinuous):
             self.assertIsNone(model.norm.weight.grad_dtype)
         finally:
             model.head.set_partial_backward(False)
-            model.head.set_reshard_after_forward(False, recurse=False)
-            model.head.set_reshard_after_backward(True, recurse=False)
-            model.head.set_requires_gradient_sync(True, recurse=False)
+            model.head.set_defer_gradient_reduction(False)
+            model.head.set_manual_reshard(False)
         hidden.backward(c0.grad)
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
@@ -4649,7 +4770,7 @@ class TestFullyShardPartialBackward(FSDPTestContinuous):
         mesh = init_device_mesh(device_type.type, (self.world_size,))
         model, ref_model = self._init_models(mesh, "grouped", frozen=True)
         model.set_manual_backward_finalization(True)
-        model.set_requires_gradient_sync(True)
+        model.set_requires_gradient_sync(True)  # leftover True on mb 0
         model.set_reshard_after_backward(False)
         rs_count = 0
         orig_rs = dist.reduce_scatter_single
