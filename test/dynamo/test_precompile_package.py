@@ -26,6 +26,7 @@ import zipfile
 from unittest import mock
 
 import torch
+import torch._dynamo._guard_facts as guard_facts
 import torch._dynamo._library_modules as library_modules
 import torch._dynamo._risky_drops as risky_drops
 import torch._dynamo.precompile_package as precompile_package
@@ -2037,14 +2038,14 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # what makes the never-drop claim enforceable:
         # a guard type added to GuardBuilder fails here until someone triages
         # it into exactly one of the four sets.
-        from torch._dynamo.guards import GuardBuilder
-        from torch._dynamo.precompile_package import (
+        from torch._dynamo._guard_facts import (
             _IDENTITY_GUARD_TYPES,
             _INVARIANT_DROPPABLE_GUARD_TYPES,
             _NOOP_GUARD_TYPES,
             _SHAPE_BEARING_GUARD_TYPES,
             _UNMODELLED_GUARD_TYPES,
         )
+        from torch._dynamo.guards import GuardBuilder
 
         # dir() rather than vars(): a guard method added on GuardBuilderBase or
         # a future mixin is a GuardBuilder guard type too.
@@ -2064,7 +2065,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             sorted(guard_types - classified),
             [],
             "unclassified GuardBuilder guard type(s): add each to exactly one "
-            "policy set in torch/_dynamo/precompile_package.py (KEPT until then)",
+            "policy set in torch/_dynamo/_guard_facts.py (KEPT until then)",
         )
         self.assertEqual(
             sorted(classified - guard_types),
@@ -2081,7 +2082,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # EMPTY_NN_MODULE_HOOKS_DICT emits nothing under the default config and
         # a SEQUENCE_LENGTH on the hook dicts otherwise, so whether a report may
         # treat it as a marker depends on the config the frame compiled under.
-        from torch._dynamo.precompile_package import _is_noop_guard_type
+        from torch._dynamo._guard_facts import _is_noop_guard_type
 
         self.assertTrue(_is_noop_guard_type("GRAD_MODE"))
         self.assertFalse(_is_noop_guard_type("TENSOR_MATCH"))
@@ -2094,7 +2095,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # Both directions matter: anything run-varying that survives makes the
         # committed report churn, and anything meaningful that is erased makes
         # two variants guarding different values render one fact.
-        from torch._dynamo.precompile_package import _normalize
+        from torch._dynamo._guard_facts import _normalize
 
         cases = {
             "___check_obj_id(G['fn'], 140311678493200), type=<class 'function'>": "___check_obj_id(G['fn'], <id>), type=<class 'function'>",
@@ -2119,7 +2120,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # both the same digest, _object_identity names them identically, and the
         # guard that split the two compilations is reported as an invariant of
         # each.
-        from torch._dynamo.precompile_package import _code_fingerprint, _stable_consts
+        from torch._dynamo._guard_facts import _code_fingerprint, _stable_consts
 
         pairs = {
             "tuple const": (lambda x: x * (1, 2), lambda x: x * (1, 3)),
@@ -2156,11 +2157,11 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # has to agree in a fresh interpreter; within one process any two calls
         # trivially agree, which is why the positive case above cannot catch a
         # regression that puts an address back (repr of an arbitrary const).
-        from torch._dynamo.precompile_package import _code_fingerprint
+        from torch._dynamo._guard_facts import _code_fingerprint
 
         src = "lambda x: (x * 2, 'a', (lambda y: y + 1), x in {1, 2})"
         probe = (
-            "from torch._dynamo.precompile_package import _code_fingerprint;"
+            "from torch._dynamo._guard_facts import _code_fingerprint;"
             f"print(_code_fingerprint(compile({src!r}, '<p>', 'eval')))"
         )
         out = subprocess.run(
@@ -2171,7 +2172,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         )
 
     def test_object_identity_puts_the_digest_before_the_truncation_point(self):
-        from torch._dynamo.precompile_package import _code_fingerprint, _object_identity
+        from torch._dynamo._guard_facts import _code_fingerprint, _object_identity
 
         self.assertEqual(
             _object_identity(torch.nn.functional), "is module torch.nn.functional"
@@ -2194,7 +2195,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
     def test_value_fingerprint_dispatches_on_the_guard_type(self):
         from torch.compiler._precompile_types import GuardFact
 
-        fingerprint = precompile_package._value_fingerprint
+        fingerprint = guard_facts._value_fingerprint
         src = LocalSource("x")
         x = torch.zeros(2, 3)
         with torch.inference_mode():
@@ -2211,7 +2212,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertEqual(fingerprint(_entry(LocalSource("n"), 1, "TYPE_MATCH")), "")
         self.assertEqual(
             fingerprint(_entry(_OWN, _user_op, "ID_MATCH")),
-            precompile_package._object_identity(_user_op),
+            guard_facts._object_identity(_user_op),
         )
         grad_mode = _entry(src, None, "GRAD_MODE", has_value=False)
         with torch.no_grad():
@@ -2237,13 +2238,13 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             )
             for v in rendered
         ]
-        ordered = sorted(facts, key=precompile_package._fact_order)
+        ordered = sorted(facts, key=guard_facts._fact_order)
         self.assertEqual([f.value for f in ordered], sorted(rendered))
 
     def test_saved_hooks_fingerprint_mirrors_what_the_guard_stores(self):
         from torch._dynamo.guards import _saved_tensors_hooks_fingerprint
 
-        fingerprint = precompile_package._saved_hooks_fingerprint
+        fingerprint = guard_facts._saved_hooks_fingerprint
         self.assertEqual(fingerprint(), "hooks=None")
         # The guard stores None for hooks it cannot inline, so plain-Python
         # hooks are one value to it and must be one value here.
@@ -2264,7 +2265,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             self.assertNotEqual(fingerprint(), rendered)
 
     def test_wont_generalize_cancels_pins_only_within_a_frame(self):
-        from torch._dynamo.precompile_package import (
+        from torch._dynamo._guard_facts import (
             _pins_a_value,
             _SHAPE_BEARING_GUARD_TYPES,
             _VALUE_EQUALITY_GUARD_TYPES,
@@ -2351,7 +2352,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertEqual(_wont_generalize({("TENSOR_MATCH", "x")}, guard_sets), ())
 
     def test_varying_guard_slots_are_the_differing_and_present_in_some_ones(self):
-        from torch._dynamo.precompile_package import _varying_guard_slots
+        from torch._dynamo._guard_facts import _varying_guard_slots
         from torch.compiler._precompile_types import GuardFact
 
         def fact(guard_type, source, code=(), value="", enforced=True):
