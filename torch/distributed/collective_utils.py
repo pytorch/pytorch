@@ -343,12 +343,11 @@ def _check_rng_sync_internal(
         return _check_philox_rng_sync(generator, group)
     else:
         # Every other device (cpu and in-tree mps/mtia as well as
-        # out-of-tree accelerators) falls back to comparing the full generator
-        # state tensors. This requires a generator whose get_state() returns
-        # a CPU uint8 tensor, which is the documented contract and what every
-        # in-tree generator returns, and a process group whose backend can
-        # all-gather CPU tensors; see the error path in
-        # _check_full_state_rng_sync for backends that cannot meet them.
+        # out-of-tree accelerators) falls back to comparing full generator
+        # state digests. The state is summarized locally, so the state
+        # tensor's device does not matter; the gather only requires the
+        # group's backend to support CPU tensors, like any all_gather of
+        # CPU-side bookkeeping data.
         return _check_full_state_rng_sync(generator, group)
 
 

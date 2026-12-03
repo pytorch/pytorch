@@ -15,7 +15,6 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.testing import FileCheck
 from torch.testing._internal.common_distributed import (
     MultiProcessTestCase,
-    skip_if_lt_x_gpu,
 )
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -138,13 +137,14 @@ class TestCollectiveUtils(MultiProcessTestCase):
             all_gather(data_or_fn=func)
 
     @parametrize("device", ["cpu", "cuda"])
-    @skip_if_lt_x_gpu(4)
     def test_check_rng_sync(
         self,
         device,
     ) -> None:
-        if device == "cuda" and not torch.cuda.is_available():
-            self.skipTest("Cuda is not available")
+        # The cpu variant runs on gloo alone, so it must not be gated behind
+        # the GPU-count skip; only the cuda variant needs an actual GPU.
+        if device == "cuda" and torch.cuda.device_count() < 4:
+            self.skipTest(f"Requires 4 GPUs, got {torch.cuda.device_count()}")
         store = c10d.FileStore(self.file_name, self.world_size)
         c10d.init_process_group(
             backend="gloo", store=store, rank=self.rank, world_size=self.world_size
@@ -268,7 +268,7 @@ class TestUtils(TestCase):
 
     def test_check_full_state_rng_sync_rejects_unsupported_state(self):
         # Generators whose get_state() does not return a tensor must fail with
-        # a clear error instead of an obscure collective failure.
+        # a clear error instead of an AttributeError deep in _state_digest.
         import torch.distributed.collective_utils as collective_utils
 
         group = mock.sentinel.group
