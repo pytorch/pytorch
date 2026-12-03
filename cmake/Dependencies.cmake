@@ -1008,8 +1008,7 @@ if(USE_ROCM)
 
     # HIP_CXX_FLAGS: applied to targets via target_compile_options (definitions, warnings).
     # These are used for both HIP device code and C++ code that needs HIP defines.
-    # MSVC runtime library flags for HIP are handled via CMAKE_HIP_COMPILE_OPTIONS_MSVC_RUNTIME_LIBRARY_*
-    # mappings in LoadHIP.cmake (Windows) or -fPIC (Linux).
+    # CMake selects HIP's MSVC runtime flags via CMAKE_MSVC_RUNTIME_LIBRARY.
     if(NOT WIN32)
       string(APPEND CMAKE_HIP_FLAGS " -fPIC")
     endif()
@@ -1127,6 +1126,7 @@ if(USE_ROCM)
 
     # needed for compat with newer versions of hip-clang that introduced C++20 mangling rules
     if(CMAKE_HIP_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+      # Enable C++ exception handling; CMake adds /EHsc to C++ defaults but not HIP.
       string(APPEND CMAKE_HIP_FLAGS " /EHsc -Xclang -fclang-abi-compat=17")
     else()
       string(APPEND CMAKE_HIP_FLAGS " -fclang-abi-compat=17")
