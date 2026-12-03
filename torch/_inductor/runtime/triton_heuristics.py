@@ -142,8 +142,9 @@ class NoTritonConfigsError(RuntimeError):
     pass
 
 
-# No compiled config could be loaded, even with pipelining disabled. Not a
-# NoTritonConfigsError, which benchmark fusion takes to mean the fusion is invalid.
+# No compiled config could be loaded, even with pipelining disabled or smaller
+# reduction blocks. Not a NoTritonConfigsError, which benchmark fusion takes to mean
+# the fusion is invalid.
 class NoTritonLaunchersError(RuntimeError):
     pass
 
@@ -158,6 +159,13 @@ _PINNED_CONFIG_ERRORS = (
     torch.cuda.OutOfMemoryError,
     IntelGPUError,
 )
+
+# Errors that rule out one config at compile time; the other configs are still tried.
+_CONFIG_COMPILE_ERRORS = (OutOfResources, PTXASError, IntelGPUError)
+
+# A config running out of a resource such as shared memory, which the retries in
+# _make_launchers try to avoid.
+_OUT_OF_RESOURCES_ERRORS = (OutOfResources, torch.cuda.OutOfMemoryError)
 
 
 def _should_enable_triton_debug_asserts(inductor_meta: InductorMeta) -> bool:
@@ -712,6 +720,9 @@ class CachingAutotuner(KernelInterface):
 
     # Set for a pinned kernel: builds it unpinned, for the configs to fall back to.
     fallback: Callable[[], CachingAutotuner] | None = None
+    # Rebuilds the kernel from source once fn.fn was dropped for pickling. None
+    # when the kernel cannot be rebuilt, as when torch.compiler.precompile froze it.
+    _reload_kernel: Callable[[], CachingAutotuner] | None = None
     # The state set after __init__ that falling back keeps, rather than taking the
     # unpinned instance's: the held lock, and the launch a lazy precompile from run()
     # is part of.
@@ -1038,7 +1049,7 @@ class CachingAutotuner(KernelInterface):
         for c in self.configs:
             try:
                 compile_results.append(self._precompile_config(c))
-            except (OutOfResources, PTXASError, IntelGPUError) as e:
+            except _CONFIG_COMPILE_ERRORS as e:
                 exc_msg = f"{type(e).__name__}: {e}"
         if len(compile_results) == 0:
             raise NoTritonConfigsError(f"No valid triton configs. {exc_msg}")
@@ -1250,6 +1261,60 @@ class CachingAutotuner(KernelInterface):
         self.compile_results = [result]
         return result.make_launcher()
 
+    def compile_with_smaller_rblock(self, config) -> LauncherType | None:
+        """
+        Looped reductions choose their reduction blocks at runtime. When no
+        config can launch because it runs out of a resource (e.g. tensor
+        descriptor tiles staged in shared memory), recompile `config` with its
+        largest reduction block that can still shrink halved, until a launcher is
+        created. On success this replaces `compile_results` and returns the
+        launcher; it returns None when it does not apply or no candidate
+        launches. Must run under the caller's DeviceGuard.
+        """
+        # Deterministic and strict reductions must keep their reduction order.
+        if (
+            self.heuristic_type != HeuristicType.REDUCTION
+            or self.deterministic_mode
+            or "strict_reduction_rblock" in self.inductor_meta
+        ):
+            return None
+        from torch.compiler._no_compile import is_compilation_forbidden
+
+        # Precompile serving must not compile new configs.
+        frozen = self.fn.fn is None and self._reload_kernel is None
+        if frozen or is_compilation_forbidden():
+            return None
+        cfg = config
+        while True:
+            rblock_names = [
+                name
+                for name, value in cfg.kwargs.items()
+                if "BLOCK" in name
+                and prefix_is_reduction(name.lower())
+                and not self.coordesc_tuner.value_too_small(name, value // 2)
+            ]
+            if not rblock_names:
+                return None
+            largest = max(rblock_names, key=cfg.kwargs.__getitem__)
+            cfg = copy.deepcopy(cfg)
+            cfg.kwargs[largest] //= 2
+            log.debug("Out of resources; trying %s=%d", largest, cfg.kwargs[largest])
+            self._ensure_kernel_loaded()
+            try:
+                result = self._precompile_config(cfg)
+            except _CONFIG_COMPILE_ERRORS:
+                continue
+            launcher, exc = self._make_launcher(result)
+            if launcher is not None:
+                self.compile_results = [result]
+                return launcher
+            log.debug("Launching %s failed: %s", cfg, exc)
+            out_of_resources = isinstance(exc, _OUT_OF_RESOURCES_ERRORS)
+            # A live exception would pin this frame and its callers until cyclic GC.
+            exc = None
+            if not out_of_resources:
+                return None
+
     def _make_launcher(
         self, compile_result: _KernelCompileResult
     ) -> tuple[LauncherType, None] | tuple[None, Exception]:
@@ -1290,8 +1355,9 @@ class CachingAutotuner(KernelInterface):
                 if len(launchers) == 0:
                     result = self.compile_results[-1]
                     config = result.config
+                    out_of_resources = isinstance(exc, _OUT_OF_RESOURCES_ERRORS)
                     if (
-                        isinstance(exc, (OutOfResources, torch.cuda.OutOfMemoryError))
+                        out_of_resources
                         and (
                             config.num_stages > 1
                             or config.kwargs.get("NUM_STAGES", 1) > 1
@@ -1300,6 +1366,11 @@ class CachingAutotuner(KernelInterface):
                     ):
                         log.debug("Retrying with num_stages=1 after: %s", exc)
                         self.launchers = [self.compile_by_disabling_pipelining(config)]
+                        return
+                    if out_of_resources and (
+                        launcher := self.compile_with_smaller_rblock(config)
+                    ):
+                        self.launchers = [launcher]
                         return
                     raise NoTritonLaunchersError(
                         f"No valid triton configs. {type(exc).__name__}: {exc}"
@@ -1345,10 +1416,8 @@ class CachingAutotuner(KernelInterface):
         callback. No-op when the function is already present.
         """
         if self.fn.fn is None:
-            if not hasattr(self, "_reload_kernel"):
-                raise AssertionError("_reload_kernel attribute not set")
-            if not callable(self._reload_kernel):
-                raise AssertionError("_reload_kernel must be callable")
+            if self._reload_kernel is None:
+                raise AssertionError("_reload_kernel must be set")
             self.fn = self._reload_kernel().fn
 
     def prepare_for_pickle(self) -> tuple[Any, ...]:
