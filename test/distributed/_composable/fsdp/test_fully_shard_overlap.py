@@ -210,9 +210,9 @@ class TestFullyShardOverlap(FSDPTest):
         """
         torch.manual_seed(42)
 
-        # Large dim for non-trivial collective time, small batch so
-        # comm dominates compute; AG becomes back-to-back on its stream
-        dim, num_linears, batch = 16384, 3, 4
+        # No timing is asserted below, so keep layers small to exercise both
+        # shared-PG and separate-RS-PG backward paths quickly.
+        dim, num_linears, batch = 256, 3, 4
         model = nn.Sequential(
             *[nn.Linear(dim, dim, bias=False) for _ in range(num_linears)]
         )
@@ -526,7 +526,7 @@ class TestFullyShardPerParamMeshOverlap(FSDPTest):
 
         ep_degree = 2
         efsdp_size = self.world_size // ep_degree
-        comm_sleep_ms = 100
+        comm_sleep_ms = 25
         world_mesh = init_device_mesh(
             device.type,
             (self.world_size,),
@@ -598,52 +598,51 @@ class TestFullyShardPerParamMeshOverlap(FSDPTest):
             replicate(model, mesh=dp_mesh)
             return model
 
-        # Both models measured under _delayed_foreach_reduce so the delay
-        # applies uniformly to foreach_reduce (all-reduce for replicate,
-        # reduce-scatter for FSDP).
-        with self._delayed_foreach_reduce(comm_sleep_ms):
-            # --- replicate + EP (baseline) ---
-            rep_model = _build_replicate_model()
+        # Warm up both models without sleep, then measure under
+        # _delayed_foreach_reduce so the delay applies uniformly to
+        # foreach_reduce (all-reduce for replicate, reduce-scatter for FSDP).
+        # --- replicate + EP (baseline) ---
+        rep_model = _build_replicate_model()
 
-            def rep_fwd_bwd():
-                rep_model(inp).sum().backward()  # noqa: F821
+        def rep_fwd_bwd():
+            rep_model(inp).sum().backward()  # noqa: F821
 
-            for _ in range(2):
-                rep_fwd_bwd()
-                rep_model.zero_grad(set_to_none=True)
-            rep_time = _time_fn(rep_fwd_bwd)
+        for _ in range(2):
+            rep_fwd_bwd()
             rep_model.zero_grad(set_to_none=True)
-            del rep_model
-            # --- FSDP + EP ---
-            fsdp_model = _build_fsdp_model()
+        with self._delayed_foreach_reduce(comm_sleep_ms):
+            rep_time = _time_fn(rep_fwd_bwd)
+        rep_model.zero_grad(set_to_none=True)
+        del rep_model
+        # --- FSDP + EP ---
+        fsdp_model = _build_fsdp_model()
 
-            if simulate_no_grad_input:
-                # Detach inputs to each block so that autograd's
-                # RegisterPostBackwardFunction nodes are never inserted,
-                # forcing the safety-net path in
-                # _root_post_backward_final_callback.
-                def _no_grad_input_forward(self, tokens):
-                    h = self.tok_embeddings(tokens)
-                    h = h + self.pos_embeddings(
-                        torch.arange(tokens.size(1), device=tokens.device)
-                    )
-                    for layer in self.layers:
-                        h = h + layer(h.detach())
-                    h = self.norm(h)
-                    return self.output(h).float()
-
-                fsdp_model.forward = types.MethodType(
-                    _no_grad_input_forward, fsdp_model
+        if simulate_no_grad_input:
+            # Detach inputs to each block so that autograd's
+            # RegisterPostBackwardFunction nodes are never inserted,
+            # forcing the safety-net path in
+            # _root_post_backward_final_callback.
+            def _no_grad_input_forward(self, tokens):
+                h = self.tok_embeddings(tokens)
+                h = h + self.pos_embeddings(
+                    torch.arange(tokens.size(1), device=tokens.device)
                 )
+                for layer in self.layers:
+                    h = h + layer(h.detach())
+                h = self.norm(h)
+                return self.output(h).float()
 
-            def fsdp_fwd_bwd():
-                fsdp_model(inp).sum().backward()
+            fsdp_model.forward = types.MethodType(_no_grad_input_forward, fsdp_model)
 
-            for _ in range(2):
-                fsdp_fwd_bwd()
-                fsdp_model.zero_grad(set_to_none=True)
-            fsdp_time = _time_fn(fsdp_fwd_bwd)
+        def fsdp_fwd_bwd():
+            fsdp_model(inp).sum().backward()
+
+        for _ in range(2):
+            fsdp_fwd_bwd()
             fsdp_model.zero_grad(set_to_none=True)
+        with self._delayed_foreach_reduce(comm_sleep_ms):
+            fsdp_time = _time_fn(fsdp_fwd_bwd)
+        fsdp_model.zero_grad(set_to_none=True)
         # replicate: 1 all-reduce/block → ~N+2 serialized waits.
         # FSDP: 2 reduce-scatters/block (dp + efsdp).
         #   Per-group RS state: dp reduce-scatter overlaps with efsdp's

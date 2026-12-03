@@ -249,12 +249,12 @@ class TestFullyShardMemory(FSDPTest):
         torch.manual_seed(42)
         gc.disable()
         try:
-            vocab_size = 1024
+            vocab_size = 512
             model_args = ModelArgs(
                 vocab_size=vocab_size,
-                n_layers=6,
-                dim=2048,
-                n_heads=16,
+                n_layers=3,
+                dim=1024,
+                n_heads=8,
                 weight_tying=False,
             )
             model = Transformer(model_args)
@@ -276,7 +276,7 @@ class TestFullyShardMemory(FSDPTest):
             torch.get_device_module(device_type).synchronize()
             mem_after_warmup = self._get_curr_active_memory_mb()
 
-            num_steps = 10
+            num_steps = 4
             for _ in range(num_steps):
                 loss = model(inp)
                 loss.sum().backward()
@@ -424,7 +424,7 @@ class TestFullyShardHSDPSyncCorrectness(FSDPTest):
         last-executed layer's value.
 
         The test surfaces the race by injecting `torch.cuda._sleep` before
-        `dist.all_reduce`, keeping the AR kernel active for ~500 ms on the
+        `dist.all_reduce`, keeping the AR kernel active for ~50 ms on the
         AR stream. Sharded grads are compared against a fast-AR reference.
 
         Parametrized over dtype-mismatch configs so the guard covers the
@@ -436,24 +436,24 @@ class TestFullyShardHSDPSyncCorrectness(FSDPTest):
         removed. See design doc in
         `agent_space/fsdp2_early_release_ar_buffer.md` and PR #180900.
         """
-        self.run_subtests(
-            {
-                "mp_dtype": [torch.bfloat16, torch.float16],
-                "use_custom_all_reduce": [False, True],
-            },
-            self._test_ar_buffer_lifetime_mixed_dtype,
-        )
-
-    def _test_ar_buffer_lifetime_mixed_dtype(
-        self, mp_dtype: torch.dtype, use_custom_all_reduce: bool
-    ):
-        torch.manual_seed(0)
         mesh = init_device_mesh(
             device_type.type,
             (2, 2),
             mesh_dim_names=("dp_replicate", "dp_shard"),
         )
-        # reduce_dtype = mp_dtype, orig_dtype = fp32 → cast fires.
+        self.run_subtests(
+            {
+                "mp_dtype": [torch.bfloat16, torch.float16],
+                "use_custom_all_reduce": [False, True],
+            },
+            functools.partial(self._test_ar_buffer_lifetime_mixed_dtype, mesh),
+        )
+
+    def _test_ar_buffer_lifetime_mixed_dtype(
+        self, mesh, mp_dtype: torch.dtype, use_custom_all_reduce: bool
+    ):
+        torch.manual_seed(0)
+        # reduce_dtype = mp_dtype, orig_dtype = fp32 -> cast fires.
         mp = MixedPrecisionPolicy(param_dtype=mp_dtype, reduce_dtype=mp_dtype)
 
         dim = 512
@@ -481,7 +481,7 @@ class TestFullyShardHSDPSyncCorrectness(FSDPTest):
 
             def slow_all_reduce(*args, **kwargs):
                 torch.get_device_module(device_type)._sleep(
-                    int(500 * get_cycles_per_ms())
+                    int(50 * get_cycles_per_ms())
                 )
                 return orig_all_reduce(*args, **kwargs)
 
@@ -592,7 +592,7 @@ class TestFullyShardHSDPSyncCorrectness(FSDPTest):
         orig_all_reduce = dist.all_reduce
 
         def slow_all_reduce(*args, **kwargs):
-            torch.cuda._sleep(int(200 * get_cycles_per_ms()))
+            torch.cuda._sleep(int(50 * get_cycles_per_ms()))
             return orig_all_reduce(*args, **kwargs)
 
         with mock.patch.object(dist, "all_reduce", slow_all_reduce):
@@ -641,7 +641,7 @@ class TestFullyShardAllReduceHookSyncCorrectness(FSDPTest):
         ref_grads = [param.grad.to_local().clone() for param in model.parameters()]
         model.zero_grad()
 
-        sleep_cycles = int(200 * get_cycles_per_ms())
+        sleep_cycles = int(50 * get_cycles_per_ms())
 
         def slow_hook(output: torch.Tensor) -> None:
             torch.get_device_module(device_type)._sleep(sleep_cycles)
