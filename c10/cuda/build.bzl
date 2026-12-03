@@ -21,7 +21,10 @@ def define_targets(rules, extra_defines=[]):
         ),
         defines = ["USE_CUDA"] + extra_defines,
         linkstatic = True,
-        local_defines = ["C10_BUILD_MAIN_LIB"],
+        local_defines = [
+            "C10_BUILD_MAIN_LIB",
+            "PYTORCH_C10_DRIVER_API_SUPPORTED",
+        ],
         target_compatible_with = rules.requires_cuda_enabled(),
         visibility = ["//visibility:public"],
         deps = [
@@ -30,7 +33,10 @@ def define_targets(rules, extra_defines=[]):
             "//c10/macros",
             "//c10/util:base",
             "@cuda",
-        ],
+        ] + rules.select({
+            "@bazel_tools//src/conditions:windows": ["@fmt"],
+            "//conditions:default": [],
+        }),
         # This library uses registration. Don't let registered
         # entities be removed.
         alwayslink = True,
