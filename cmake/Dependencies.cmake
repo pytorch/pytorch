@@ -1007,8 +1007,8 @@ if(USE_ROCM)
     if(BUILD_SHARED_LIBS AND UNIX AND NOT APPLE AND ROCM_PATH MATCHES "[\\/]_rocm_sdk_")
       foreach(_rocm_rel IN ITEMS
           _rocm_sdk_core/lib
-          _rocm_sdk_core/lib/host-math/lib
           _rocm_sdk_core/lib/rocm_sysdeps/lib
+          _rocm_sdk_core/lib/host-math/lib
           _rocm_sdk_libraries/lib
           _rocm_sdk_core/lib/llvm/lib)
         list(APPEND CMAKE_INSTALL_RPATH "${_rpath_portable_origin}/../../${_rocm_rel}")
