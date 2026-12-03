@@ -2255,6 +2255,16 @@ class cpp:
     # Whether to enable masked vectorization for the tail_loop.
     enable_loop_tail_vec = True
 
+    # Max SIMD accumulator vectors for vertical reductions (vectorized along a non-reduction
+    # dim, e.g. sum_k p[k] * v[k, c] over c). N > 1 uses an at::vec::VectorizedN tile of up
+    # to N // (number of reductions) vectors when the dim has a static size, keeping the
+    # tail under one vector. Only kernels that run on one thread (wider tiles leave fewer
+    # chunks for threads), have no 64-bit values and only fp32 sum/max/min/prod
+    # reductions are widened. Too many vectors spill registers (e.g. 16 on AVX2).
+    vertical_reduction_num_vectors = int(
+        os.environ.get("TORCHINDUCTOR_CPP_VERTICAL_REDUCTION_NUM_VECTORS", "1")
+    )
+
     # Whether to enable concat linear for cpu device
     # Currently concat linear on CPU not always have benefit, depends on linear'shape or
     # computing resource. We set this default to False to avoid regressions. User and
