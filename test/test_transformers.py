@@ -149,13 +149,11 @@ def _cudnn_supports_d192_attention():
     return is_sm90_or_sm10x and cudnn_version >= 91100
 
 
-def _hipdnn_trains_mixed_head_dims():
-    # hipDNN's gfx950 and gfx11 engines run forward and backward with Q/K and V head
-    # dims that differ (192/128, 256/64); gfx942 has no backward engine for them.
-    return (
-        TEST_WITH_ROCM
-        and PLATFORM_SUPPORTS_CUDNN_ATTENTION
-        and evaluate_gfx_arch_within(["gfx950", "gfx11"])
+def _hipdnn_serves(query, key, value):
+    # On ROCm, PyTorch asks hipDNN whether an engine serves the forward graph, and the
+    # backward graph for inputs that require grad, before selecting CUDNN_ATTENTION.
+    return TEST_WITH_ROCM and torch.backends.cuda.can_use_cudnn_attention(
+        SDPAParams(query, key, value, None, 0.0, False, False)
     )
 
 
@@ -4714,11 +4712,10 @@ class TestSDPAAccelerator(NNTestCase):
             self.assertEqual(actual.contiguous(), math_ref.contiguous().to(dtype), atol=1e-3, rtol=1e-2)
 
         # cuDNN d_qk=256, d_v=64 bprop is unsupported on the d256 support surface.
-        if _cudnn_d256_mixed_head_dim_bprop_unsupported() or _hipdnn_trains_mixed_head_dims():
+        if _cudnn_d256_mixed_head_dim_bprop_unsupported() or _hipdnn_serves(query, key, value):
             test()
         else:
-            # ROCm does not query hipDNN before dispatch, so the graph build fails instead.
-            with self.assertRaisesRegex(RuntimeError, "No available kernel.|No engine configurations available"):
+            with self.assertRaisesRegex(RuntimeError, "No available kernel."):
                 test()
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cuDNN Attention is not supported on this system")
@@ -4790,11 +4787,10 @@ class TestSDPAAccelerator(NNTestCase):
 
         # head_dim=192 support on SM 9.0 (Hopper) and SM 10.x (Blackwell) requires cuDNN >= 9.11.0 (91100)
         # This is a special case for DeepSeek model dimensions
-        if _cudnn_supports_d192_attention() or _hipdnn_trains_mixed_head_dims():
+        if _cudnn_supports_d192_attention() or _hipdnn_serves(query, key, value):
             test()
         else:
-            # ROCm does not query hipDNN before dispatch, so the graph build fails instead.
-            with self.assertRaisesRegex(RuntimeError, "No available kernel.|No engine configurations available"):
+            with self.assertRaisesRegex(RuntimeError, "No available kernel."):
                 test()
 
     def test_flash_attention_rejects_different_dk_dv(self, device):

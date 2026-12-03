@@ -25,7 +25,7 @@
 #include <cudnn_frontend_version.h>
 #endif
 #elif AT_HIPDNN_ENABLED()
-#include <ATen/hipdnn/cudnn_compat.h>
+#include <ATen/hipdnn/GraphSupport.h>
 #endif
 
 #include <c10/core/SymBool.h>
@@ -763,6 +763,27 @@ bool check_cudnn_tensor_shapes(sdp_params const& params, bool debug) {
   }
   (void)s_q;
   (void)s_k;
+#if AT_HIPDNN_ENABLED()
+  // Ask hipDNN whether an engine on this device serves the graphs, so that
+  // configurations it declines fall through to another backend.
+  std::string reason;
+  if (!at::native::hipdnn::check_support_mha(
+          params.query,
+          params.key,
+          params.value,
+          params.attn_mask,
+          params.dropout,
+          params.is_causal,
+          input_requires_grad(params),
+          debug ? &reason : nullptr)) {
+    if (debug) {
+      TORCH_WARN(
+          "hipDNN has no engine for this attention graph on the current device: ",
+          reason);
+    }
+    return false;
+  }
+#endif // AT_HIPDNN_ENABLED()
   return true;
 #else
   long cudnn_version = at::detail::getCUDAHooks().versionRuntimeCuDNN();
@@ -1020,18 +1041,9 @@ bool check_cudnn_layout(sdp_params const& params, bool debug) {
 
 bool check_cudnn_hardware_support(sdp_params const& params, bool debug) {
 #if defined(USE_ROCM)
-  static const bool allow_experimental_archs =
-      c10::utils::check_env("TORCH_ROCM_HIPDNN_SDPA_ENABLE_EXPERIMENTAL") == true;
-  if (!allow_experimental_archs &&
-      !at::detail::getCUDAHooks().isGPUArch({"gfx942", "gfx950", "gfx11"})) {
-    if (debug) {
-      TORCH_WARN(
-          "hipDNN SDPA is only supported on gfx942, gfx950 and gfx11. Set "
-          "TORCH_ROCM_HIPDNN_SDPA_ENABLE_EXPERIMENTAL=1 to try it anyway.");
-    }
-    return false;
-  }
+  // hipDNN decides per device, in check_cudnn_tensor_shapes.
   (void)params;
+  (void)debug;
   return true;
 #else
   using sm80 = SMVersion<8, 0>;

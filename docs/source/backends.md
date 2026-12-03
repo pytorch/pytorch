@@ -231,15 +231,14 @@ These backends include:
 
 On ROCm, :attr:`~torch.nn.attention.SDPBackend.CUDNN_ATTENTION` is served by
 hipDNN's cuDNN-compatibility layer when PyTorch is built against ROCm 10.3 or
-later with hipDNN available, and is supported on gfx942, gfx950 and gfx11
-devices only. On gfx950 and gfx11 it is first in the default backend priority
-order. PyTorch does not ask hipDNN whether it can serve a configuration, so a
-configuration with no hipDNN engine (forward, or backward when gradients are
-required) raises an error rather than falling back to flash or
-memory-efficient attention. Set ``TORCH_CUDNN_SDPA_DEPRIORITIZED=1`` to keep
-it out of the default order; it can still be requested explicitly with
+later with hipDNN available. Before selecting it, PyTorch asks hipDNN whether an
+engine on the current device serves the configuration (forward, and backward
+when gradients are required), and remembers the answer for each input layout;
+a configuration hipDNN declines falls back to flash or memory-efficient
+attention. On gfx950 and gfx11 it is first in the default backend priority
+order. Set ``TORCH_CUDNN_SDPA_DEPRIORITIZED=1`` to keep it out of the default
+order; it can still be requested explicitly with
 :func:`torch.nn.attention.sdpa_kernel`.
-``TORCH_ROCM_HIPDNN_SDPA_ENABLE_EXPERIMENTAL=1`` allows other architectures.
 
 
 ```{eval-rst}

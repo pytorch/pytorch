@@ -518,8 +518,8 @@ def is_hipdnn_sdpa_available() -> bool:
     Returns whether hipDNN may be used as the backend for
     scaled-dot-product-attention on ROCm, i.e. whether
     :attr:`~torch.nn.attention.SDPBackend.CUDNN_ATTENTION` was built.
-    Availability on the current device additionally depends on the GPU
-    architecture; use :func:`can_use_cudnn_attention` for a per-input answer.
+    Whether hipDNN serves given inputs on the current device is decided per
+    input; use :func:`can_use_cudnn_attention` for that answer.
     """
     # pyrefly: ignore [missing-attribute]
     return torch._C._is_hipdnn_sdpa_available()
