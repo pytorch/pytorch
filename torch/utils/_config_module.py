@@ -371,6 +371,9 @@ def install_config_module(module: ModuleType) -> None:
         if entry.alias is None and name not in implications and name not in sources
     )
     module.__class__ = cls
+    # A module-level __getattr__ (PEP 562), since defining one on the class makes
+    # CPython route every attribute read on the module through a slow slot wrapper.
+    module.__dict__["__getattr__"] = module._resolve_attr  # type: ignore[attr-defined]
     module._get_dict_dirty_keys_var = ContextVar(  # pyrefly: ignore[missing-attribute]
         f"{module.__name__}._get_dict_dirty_keys", default=None
     )  # type: ignore[attr-defined]
@@ -505,9 +508,9 @@ class _ConfigEntry:
                 )
 
 
-# Names, entries, and prior user overrides, from _set_plain_overrides. Their hide
-# flags were all False.
-_PlainPrior = list[tuple[str, _ConfigEntry, object]]
+# Entries and prior user overrides, from _set_plain_overrides. Their hide flags
+# were all False.
+_PlainPrior = list[tuple[_ConfigEntry, object]]
 
 
 def _matches_implication_type(value: object, value_type: Any) -> bool:
@@ -651,7 +654,8 @@ class ConfigModule(ModuleType):
                         self._get_dict_dirty_keys_var.set(None)
             config.hide = False
 
-    def __getattr__(self, name: str) -> Any:
+    def _resolve_attr(self, name: str) -> Any:
+        """The module's __getattr__, installed by install_config_module."""
         try:
             config = self._config[name]
 
@@ -874,22 +878,20 @@ class ConfigModule(ModuleType):
             # Warn before changing anything, in case warnings are errors
             if entry.deprecated:
                 self._warn_if_deprecated(name, entry)
-            prior.append((name, entry, entry.user_override.get()))
+            prior.append((entry, entry.user_override.get()))
         if "_custom_ops_profile" in changes:
             self._enable_cpp_fake_custom_op_profiles(changes["_custom_ops_profile"])
-        for (_, entry, _), value in zip(prior, changes.values()):
+        for (entry, _), value in zip(prior, changes.values()):
             entry.user_override.set(value)
         self._mark_dirty(changes)
         return prior
 
-    def _restore_overrides(self, prior: _PlainPrior) -> None:
-        names = []
-        for name, entry, value in prior:
+    def _restore_overrides(self, changes: dict[str, Any], prior: _PlainPrior) -> None:
+        for entry, value in prior:
             entry.user_override.set(value)
             # Undoes a __delattr__ during the patch
             entry.hide = False
-            names.append(name)
-        self._mark_dirty(names)
+        self._mark_dirty(changes)
 
     def _is_default(self, name: str) -> bool:
         """
@@ -1260,8 +1262,8 @@ class ConfigModule(ModuleType):
 
                 warn_once(f"key {k} with value {v} is not understood by this config")
 
-    def get_config_copy(self) -> dict[str, Any]:
-        return self._get_dict()
+    def get_config_copy(self, *, readonly_values: bool = False) -> dict[str, Any]:
+        return self._get_dict(readonly_values=readonly_values)
 
     def _save_user_overrides(self) -> dict[str, Any]:
         saved = {}
@@ -1277,8 +1279,13 @@ class ConfigModule(ModuleType):
         for k, v in saved.items():
             self._config[k].user_override.set(v)
 
-    def get_serializable_config_copy(self) -> dict[str, Any]:
-        return self._get_dict(ignored_keys=getattr(self, "_save_config_ignore", []))
+    def get_serializable_config_copy(
+        self, *, readonly_values: bool = False
+    ) -> dict[str, Any]:
+        return self._get_dict(
+            ignored_keys=getattr(self, "_save_config_ignore", []),
+            readonly_values=readonly_values,
+        )
 
     def patch(
         self,
@@ -1361,7 +1368,7 @@ class ConfigModule(ModuleType):
 
         """
         if not changes.keys() <= self._plain_patch_keys:
-            # Aliases need _set_raw_values
+            # Aliases and implications need _set_raw_values
             return functools.partial(self._set_raw_values, changes)
 
         entries = [self._config[name] for name in changes]
@@ -1435,9 +1442,9 @@ class _ImplicationConfigModule(ConfigModule):
             if implied is not _UNSET_SENTINEL:
                 self._warn_if_deprecated(name, self._config[name])
                 return implied
-        return super().__getattr__(name)
+        return super()._resolve_attr(name)
 
-    def __getattr__(self, name: str) -> Any:
+    def _resolve_attr(self, name: str) -> Any:
         return self._get_resolved_value(name, {})
 
     def _is_default(self, name: str) -> bool:
@@ -1494,10 +1501,6 @@ class _ImplicationConfigModule(ConfigModule):
         return hashlib.md5(
             super().get_hash() + self._implication_hash, usedforsecurity=False
         ).digest()
-
-    def _make_closure_patcher(self, **changes: dict[str, Any]) -> Any:
-        # Opt-in modules validate on apply and revert; persistent conflicting changes raise.
-        return functools.partial(self._set_raw_values, changes)
 
 
 class ContextDecorator(contextlib.ContextDecorator):
@@ -1563,10 +1566,9 @@ class _ConfigPatch(ContextDecorator):
         if self.changes.keys() <= config._plain_patch_keys:
             undo = config._set_plain_overrides(self.changes)
         else:
-            # Aliases and implications need _set_raw_values. Like __getattr__,
-            # ordinary modules reject keys and alias targets hidden by __delattr__.
-            reject_hidden = not isinstance(config, _ImplicationConfigModule)
-            undo = config._set_raw_values(self.changes, reject_hidden=reject_hidden)
+            # Aliases and implications need _set_raw_values. Like __getattr__, reject
+            # keys and alias targets hidden by __delattr__.
+            undo = config._set_raw_values(self.changes, reject_hidden=True)
         _patch_undo_stack.set((*_patch_undo_stack.get(), (self, undo)))
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
@@ -1582,7 +1584,7 @@ class _ConfigPatch(ContextDecorator):
         if callable(undo):
             undo()
         else:
-            self.config._restore_overrides(undo)
+            self.config._restore_overrides(self.changes, undo)
 
 
 class SubConfigProxy:

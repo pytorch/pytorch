@@ -16,7 +16,7 @@ import secrets
 import sys
 import tempfile
 from collections.abc import Callable, Iterator
-from itertools import chain, count, takewhile
+from itertools import chain, count
 from typing import Any, cast, Literal, Protocol, TYPE_CHECKING
 
 import sympy
@@ -1423,15 +1423,12 @@ class EnterDeviceContextManagerLine(WrapperLine):
             else:
                 idx = self.device_idx
             if self.prev_device_var is not None:
-                # The exchange function also does set_device()'s work, so no
-                # set_device() line follows.
                 code.writeline(f"{self.prev_device_var} = {EXCHANGE_DEVICE}({idx})")
                 code.writeline("try:")
-                code.do_indent()
             else:
                 code.writeline(f"with {V.graph.device_ops.device_guard(idx)}:")
-                code.do_indent()
-                code.writeline(V.graph.device_ops.set_device(idx))
+            code.do_indent()
+            code.writeline(V.graph.device_ops.set_device(idx))
 
     def codegen_fx(self, converter: FxConverter) -> FxConversionFunc:
         return converter._generate_enter_device_context_manager
@@ -1445,15 +1442,6 @@ class ExitDeviceContextManagerLine(WrapperLine):
         if not V.graph.cpp_wrapper:
             code.do_unindent()
             if self.prev_device_var is not None:
-                # Unlike a device_guard() body, which always holds set_device(),
-                # the try body can be empty, e.g. when every kernel is elided.
-                # Deferred lines may render as nothing, so only plain lines count.
-                try_line = f"{code.prefix()}try:"
-                lines = reversed(code.get_lines_ref())
-                body = takewhile(lambda li: li != try_line, lines)
-                if not any(isinstance(li, str) and li for li in body):
-                    with code.indent():
-                        code.writeline("pass")
                 code.writeline("finally:")
                 with code.indent():
                     code.writeline(f"{MAYBE_EXCHANGE_DEVICE}({self.prev_device_var})")
@@ -3380,8 +3368,7 @@ class PythonWrapperCodegen(CodeGen):
             # Bind the functions to module globals once, so call() does not look
             # up torch._C attributes on every run.
             for name, fn in zip((EXCHANGE_DEVICE, MAYBE_EXCHANGE_DEVICE), exchange_fns):
-                if not self.imports.contains(line := f"{name} = {fn}"):
-                    self.imports.writeline(line)
+                self.add_import_once(f"{name} = {fn}")
         prev_device_var = self._device_guard_prev_var()
         self._device_guard_depth += 1
         if num_streams > 1:

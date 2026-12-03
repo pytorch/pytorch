@@ -104,6 +104,12 @@ class TestConfigModule(TestCase):
         ):
             config.does_not_exist = 0
 
+    def test_no_class_getattr(self):
+        # A class-level __getattr__ slows every attribute read on the module
+        for mod in (config, implied_config):
+            for cls in type(mod).__mro__:
+                self.assertNotIn("__getattr__", vars(cls), cls)
+
     def test_write_clears_hide(self):
         # hide is set by __delattr__ (the mock.patch path); a write must clear it.
         entry = config._config["e_bool"]
@@ -1066,6 +1072,12 @@ class TestConfigImplications(TestCase):
                 "strict",
             )
             self.assertNotEqual(implied_config.get_hash(), cached_hash)
+
+    def test_make_closure_patcher_unrelated_key(self):
+        revert = implied_config._make_closure_patcher(unrelated=2)()
+        self.assertEqual(implied_config.unrelated, 2)
+        revert()
+        self.assertEqual(implied_config.unrelated, 1)
 
     def test_lazy_alias_changes_are_atomic(self):
         cfg = self._make_config(
