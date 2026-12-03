@@ -30,11 +30,19 @@ mkdir -p "${PARENT_OUT_DIR}"
 BUILD_DEPS_PREFIX="$(cygpath -w "${RUNNER_TEMP:-/tmp}/pytorch-build-deps")"
 export BUILD_DEPS_PREFIX
 
-# ninja appends one line per finished build step, so the growth of its log is
-# the number of steps an iteration ran.
-NINJA_LOG="$(cd "${SCRIPTPATH}/../../.." && pwd)/build/.ninja_log"
-ninja_log_lines() {
-    if [[ -f "${NINJA_LOG}" ]]; then wc -l < "${NINJA_LOG}"; else echo 0; fi
+# The object files an iteration wrote are the number of sources it compiled
+# (MSVC, nvcc and icx all write .obj). A marker touched before the build marks
+# the start; it lives outside build/, which spin clean deletes in the first
+# iteration. ninja's own log is no measure: it has one line per output, and the
+# codegen steps rerun their thousands of outputs for every Python.
+BUILD_DIR="$(cd "${SCRIPTPATH}/../../.." && pwd)/build"
+ITER_MARKER="${RUNNER_TEMP:-/tmp}/pytorch-build-iteration-start"
+objects_compiled() {
+    if [[ -d "${BUILD_DIR}" ]]; then
+        find "${BUILD_DIR}" -type f -name '*.obj' -newer "${ITER_MARKER}" | wc -l
+    else
+        echo 0
+    fi
 }
 
 iter=0
@@ -52,11 +60,7 @@ for desired in ${DESIRED_PYTHONS}; do
         export SKIP_SETUP_CLEAN=1
     fi
 
-    # spin clean deletes build/ (and the log) in the first iteration.
-    log_lines_before=0
-    if [[ "${iter}" -gt 0 ]]; then
-        log_lines_before=$(ninja_log_lines)
-    fi
+    touch "${ITER_MARKER}"
 
     # A child bash per Python, so PATH and the env each build sources do not
     # leak into the next one.
@@ -65,25 +69,29 @@ for desired in ${DESIRED_PYTHONS}; do
         bash "${SCRIPTPATH}/build.sh"
 
     iter_elapsed=$(( $(date +%s) - iter_start ))
-    iter_steps=$(( $(ninja_log_lines) - log_lines_before ))
+    iter_objects=$(objects_compiled)
     echo "::endgroup::"
 
     if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
         if [[ ! -s "${GITHUB_STEP_SUMMARY}" ]]; then
-            printf '| Python | Build time | Build steps |\n|---|---:|---:|\n' >> "${GITHUB_STEP_SUMMARY}"
+            printf '| Python | Build time | Objects compiled |\n|---|---:|---:|\n' >> "${GITHUB_STEP_SUMMARY}"
         fi
         printf '| %s | %dm %ds | %d |\n' "${desired}" "$((iter_elapsed/60))" "$((iter_elapsed%60))" \
-            "${iter_steps}" >> "${GITHUB_STEP_SUMMARY}"
+            "${iter_objects}" >> "${GITHUB_STEP_SUMMARY}"
     fi
 
-    # A later Python should only rebuild libtorch_python and _C. Fail now if it
-    # rebuilt most of the tree, rather than after the remaining Pythons each
-    # take a full build and the job times out.
+    # A later Python should only recompile libtorch_python and _C. Fail now if
+    # it recompiled most of the tree, rather than after the remaining Pythons
+    # each take a full build and the job times out.
     if [[ "${iter}" -eq 0 ]]; then
-        first_steps="${iter_steps}"
-    elif (( iter_steps * 2 > first_steps )); then
-        echo "Python ${desired} ran ${iter_steps} build steps, more than half of the" \
-            "first build's ${first_steps}: build/ was not reused incrementally." >&2
+        first_objects="${iter_objects}"
+        if [[ "${first_objects}" -eq 0 ]]; then
+            echo "::warning::No .obj files found under ${BUILD_DIR} after the first build;" \
+                "not checking that later Pythons build incrementally."
+        fi
+    elif (( first_objects > 0 && iter_objects * 2 > first_objects )); then
+        echo "Python ${desired} compiled ${iter_objects} objects, more than half of the" \
+            "first build's ${first_objects}: build/ was not reused incrementally." >&2
         exit 1
     fi
 
