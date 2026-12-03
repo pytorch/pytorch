@@ -154,7 +154,7 @@ def _end_conditional_capture_on_exit(
     except BaseException:
         try:
             current_cuda_graph.end_capture_to_conditional_node()
-        except BaseException:
+        except Exception:
             log.debug(
                 "end_capture_to_conditional_node() failed while unwinding an earlier exception",
                 exc_info=True,

@@ -1261,9 +1261,10 @@ class graph:
     See :ref:`CUDA Graphs <cuda-graph-semantics>` for a general introduction,
     detailed use, and constraints.
 
-    If an exception is raised inside the ``with`` block, any secondary failure
-    from ``capture_end()`` during cleanup is logged and the block's exception
-    propagates.
+    If an exception is raised inside the ``with`` block, any secondary
+    ``Exception`` from ``capture_end()`` (including ``capture_end_pre()``,
+    ``instantiate()``, or capture-end hooks) is logged at ``DEBUG`` on the
+    ``torch.cuda.graphs`` logger and the block's exception propagates.
 
     Arguments:
         cuda_graph (torch.cuda.CUDAGraph): Graph object used for capture.
@@ -1556,13 +1557,13 @@ class graph:
             # keep_graph=True the remap is owned by the later instantiate()/replay().
             try:
                 self.cuda_graph.capture_end()
-            except BaseException:
+            except BaseException as exc:
                 # Discard the failed capture's annotations immediately.
                 if self._enable_annotations:
                     discard_capture_annotations(self.cuda_graph)
                 # Preserve an exception raised inside the with-block rather than
-                # masking it with a secondary capture_end() failure.
-                if args and args[0] is not None:
+                # masking it with a secondary capture_end() Exception.
+                if isinstance(exc, Exception) and args and args[0] is not None:
                     log.debug(
                         "CUDA graph capture_end() failed while unwinding an earlier exception",
                         exc_info=True,

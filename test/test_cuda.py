@@ -4382,9 +4382,7 @@ print(json.dumps({"result": result, "frees_during": during, "frees_after": frees
             ) as cm:
                 with torch.cuda.graph(g):
                     torch.cuda.synchronize()
-        self.assertTrue(
-            any("capture_end() failed while unwinding" in msg for msg in logs.output)
-        )
+        self.assertIn("capture_end() failed while unwinding", "\n".join(logs.output))
         self.assertIsNone(cm.exception.__context__)
         self.assertEqual(torch.cuda.current_stream(), caller_stream)
 

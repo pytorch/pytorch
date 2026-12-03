@@ -8370,7 +8370,8 @@ def forward(self, L_pred_ : torch.Tensor, L_x_ : torch.Tensor):
         not TEST_CUDA_GRAPH_CONDITIONAL_NODES,
         "CUDA 12.4 or greater is required for CUDA Graphs with conditional nodes",
     )
-    def test_cond_cudagraph_capture_preserves_body_exception(self):
+    @parametrize("mode", ["cond", "while_loop"])
+    def test_conditional_cudagraph_capture_preserves_body_exception(self, mode):
         # Run in a subprocess so capture-invalidation tests remain isolated.
         script = """
 import logging
@@ -8382,7 +8383,11 @@ from torch._higher_order_ops.cudagraph_conditional_nodes import (
 )
 from torch._higher_order_ops.while_loop import while_loop
 
-logging.basicConfig(level=logging.DEBUG)
+# import torch initializes the "torch" logger at WARNING with propagate=False,
+# so set DEBUG directly on the module logger.
+logging.getLogger("torch._higher_order_ops.cudagraph_conditional_nodes").setLevel(
+    logging.DEBUG
+)
 mode = sys.argv[1]
 x = torch.randn(64, device="cuda:0")
 pred = torch.ones((), dtype=torch.bool, device="cuda:0")
@@ -8420,20 +8425,18 @@ torch.cuda.synchronize()
 if not torch.allclose(buf, x + 1.0):
     raise AssertionError("Subsequent CUDA graph capture/replay failed")
 """
-        for mode in ("cond", "while_loop"):
-            with self.subTest(mode=mode):
-                proc = subprocess.run(
-                    [sys.executable, "-c", script, mode],
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                    check=False,
-                )
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertIn(
-                    "end_capture_to_conditional_node() failed while unwinding",
-                    proc.stderr,
-                )
+        proc = subprocess.run(
+            [sys.executable, "-c", script, mode],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(
+            "end_capture_to_conditional_node() failed while unwinding",
+            proc.stderr,
+        )
 
     @unittest.skipIf(
         not TEST_CUDA_GRAPH_CONDITIONAL_NODES,
