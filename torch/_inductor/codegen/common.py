@@ -380,40 +380,12 @@ class DeviceOpOverrides:
         """Return the qualified names of an (exchange, restore) function pair, or
         None.
 
-        exchange(idx) makes idx the current device and returns the previous one.
-        It must also do set_device()'s work. restore(prev_idx) switches back.
-        Generated Python code calls them in a try/finally instead of entering
-        device_guard() and calling set_device(), which avoids a Python context
-        manager on every call. None keeps device_guard() and set_device().
+        exchange(idx) makes idx the current device and returns the previous one;
+        restore(prev_idx) switches back. The wrapper calls them in a try/finally
+        instead of entering device_guard(), which avoids a Python context
+        manager on every call. None keeps device_guard().
         """
         return None
-
-    @contextlib.contextmanager
-    def python_device_guard(
-        self, code: IndentedBuffer, device_idx: DeviceIdx
-    ) -> Iterator[None]:
-        """Context manager that writes a device guard into code: whatever is
-        written inside it runs on device_idx.
-
-        For standalone generated code, such as kernel benchmark harnesses. The
-        wrapper uses Enter/ExitDeviceContextManagerLine instead, which bind the
-        exchange functions to module globals once.
-        """
-        exchange_fns = self.device_exchange_functions()
-        if exchange_fns is None:
-            code.writeline(f"with {self.device_guard(device_idx)}:")
-            with code.indent():
-                code.writeline(self.set_device(device_idx))
-                yield
-            return
-        exchange, restore = exchange_fns
-        code.writeline(f"_prev_device = {exchange}({device_idx})")
-        code.writeline("try:")
-        with code.indent():
-            yield
-        code.writeline("finally:")
-        with code.indent():
-            code.writeline(f"{restore}(_prev_device)")
 
     def current_device_idx_expr(self) -> str:
         # Runtime expression evaluating to the current device index. Used under
@@ -566,6 +538,9 @@ def register_backend_for_device(
     custom_backend_codegen_configs[device] = device_custom_config
 
 
+DEFAULT_MAX_INLINE_CONSTANT_NUMEL = 8
+
+
 class BackendFeature(Enum):
     FOREACH = auto()
     BUCKETIZE = auto()
@@ -615,6 +590,15 @@ def has_backend_feature(
     if not isinstance(feature, BackendFeature):
         raise AssertionError(f"expected BackendFeature, got {type(feature)}")
     return feature in get_backend_features(device)
+
+
+def get_max_inline_constant_numel(device: torch.device) -> int:
+    """Size limit for lowering a 1-D constant on ``device`` to literals."""
+    init_backend_registration()
+    scheduling_ctor = get_scheduling_for_device(device.type)
+    if scheduling_ctor is None:
+        return DEFAULT_MAX_INLINE_CONSTANT_NUMEL
+    return scheduling_ctor(None).max_inline_constant_numel(device)
 
 
 def get_scheduling_for_device(device: str) -> SchedulingConstructor | None:
