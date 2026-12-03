@@ -16,7 +16,7 @@ from ...kernel.bmm import (
     is_blackwell_bmm_2cta_compatible,
 )
 from ...kernel_inputs import KernelInputs, MMKernelInputs
-from ...utils import can_use_tma, get_num_sms, has_free_symbols
+from ...utils import can_use_tma, get_num_sms, has_free_symbols, use_host_side_tma
 from .base import TemplateConfigHeuristics
 from .triton import mm_allow_tf32
 
@@ -90,7 +90,7 @@ class CUDABlackwellBMMTemplateConfigHeuristic(TemplateConfigHeuristics):
         # Host descriptors are built from the base buffer, so they cannot carry a
         # storage offset, and one aliased kernel arg cannot hold two descriptors.
         host_side_tma = (
-            config.triton.enable_host_side_tma
+            use_host_side_tma()
             and all(
                 node.get_layout().offset == 0
                 for node, broadcast in ((mat1, a_broadcast), (mat2, b_broadcast))

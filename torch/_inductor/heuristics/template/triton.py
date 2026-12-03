@@ -57,6 +57,7 @@ from ...utils import (
     TMA_DESCRIPTOR_SIZE,
     tma_inner_dim,
     triton_type,
+    use_host_side_tma,
     use_triton_xpu_template,
     using_b200,
     using_rocm_rdna3,
@@ -3582,7 +3583,7 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
                 "NUM_SMS": get_num_sms(two_ctas=two_ctas),
                 "WARP_SPECIALIZE": ws,
                 "FLATTEN": flatten,
-                "HOST_SIDE_TMA": config.triton.enable_host_side_tma,
+                "HOST_SIDE_TMA": use_host_side_tma(),
             }
             if two_ctas:
                 out["ctas_per_cga"] = (2, 1, 1)

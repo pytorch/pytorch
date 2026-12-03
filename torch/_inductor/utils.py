@@ -3192,6 +3192,20 @@ def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
     return _xpu_descriptor_operands_compatible(matrices)
 
 
+def use_host_side_tma() -> bool:
+    """Whether the Blackwell persistent GEMM templates should take host-side TMA
+    descriptors: config.triton.enable_host_side_tma, or a graph compiled for CUDA
+    graphs with config.triton.host_side_tma_with_cudagraphs (descriptors are
+    baked into the captured kernel params, so replay pays no host cost)."""
+    from .virtualized import V
+
+    if config.triton.enable_host_side_tma:
+        return True
+    return config.triton.host_side_tma_with_cudagraphs and getattr(
+        V.graph, "cudagraphs_enabled", False
+    )
+
+
 def use_triton_tma_template(
     *matrices: IRNode, output_layout: Layout, add_guards: bool = False
 ) -> bool:
