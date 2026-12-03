@@ -461,7 +461,8 @@ def register_package(
 
     Args:
         priority: Indicates the priority associated with the tagger and deserializer, where a lower
-            value indicates higher priority.
+            value indicates higher priority. Entries with equal priorities are
+            tried in registration order.
         tagger: Callable that takes in a storage object and returns its tagged device as a string
             or None.
         deserializer: Callable that takes in storage object and a device string and returns a storage

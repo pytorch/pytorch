@@ -1146,7 +1146,12 @@ class TestSerialization(TestCase, SerializationMixin):
 
             priorities = [entry[0] for entry in torch.serialization._package_registry]
             self.assertEqual(priorities, sorted(priorities))
-            tied = [entry for entry in torch.serialization._package_registry if entry[0] == 30]
+            tied = [
+                entry
+                for entry in torch.serialization._package_registry
+                if entry[1] in (tag_a, tag_b)
+            ]
+            self.assertEqual([entry[0] for entry in tied], [30, 30])
             self.assertIs(tied[0][1], tag_a)
             self.assertIs(tied[1][1], tag_b)
         finally:
