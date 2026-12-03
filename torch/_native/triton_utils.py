@@ -341,6 +341,7 @@ def register_op_override(
     *,
     allow_multiple_override: bool = False,
     unconditional_override: bool = False,
+    enable_eager: bool = True,
 ) -> None:
     """
     See torch/_native/registry.py for the underlying implementation
@@ -366,6 +367,7 @@ def register_op_override(
         ),
         allow_multiple_override=allow_multiple_override,
         unconditional_override=unconditional_override,
+        enable_eager=enable_eager,
     )
 
 

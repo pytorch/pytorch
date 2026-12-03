@@ -72,6 +72,7 @@ class _OverrideNode:
     unconditional_override: bool = False
     active: bool = True
     try_initialize_runtime: _OpRuntimeInitFn | None = None
+    enable_eager: bool = True
 
 
 # (op_symbol, dispatch_key, graph) -> graph. The namespace is deliberately not
@@ -687,6 +688,7 @@ def register_op_override(
     try_initialize_runtime: _OpRuntimeInitFn | None = None,
     allow_multiple_override: bool = False,
     unconditional_override: bool = False,
+    enable_eager: bool = True,
 ) -> None:
     """
     Register a passed override function to the dispatcher.
@@ -717,13 +719,16 @@ def register_op_override(
             user-facing filters -- deregister_op_overrides() and
             python_native.<dsl>.disabled() leave it installed, because
             masking it would change results rather than just performance.
+        enable_eager: Include this override in eager dispatch. If False, the
+            override is only available through the compile/export decomp table.
 
     Raises:
         ValueError: If lib_symbol is not in _ALLOWED_LIB_SYMBOLS, if
             dispatch_key is in _DISALLOWED_DISPATCH_KEYS (Meta /
             CompositeImplicitAutograd / CompositeExplicitAutograd), or if cond
-            is None without unconditional_override=True, or if
-            try_initialize_runtime is provided with unconditional_override=True.
+            is None without unconditional_override=True, or if eager dispatch
+            is disabled or a runtime initializer is provided with
+            unconditional_override=True.
     """
     if lib_symbol not in _ALLOWED_LIB_SYMBOLS:
         raise ValueError(
@@ -738,6 +743,11 @@ def register_op_override(
             f"installed at a backend key (e.g. CPU, CUDA, XPU); the router's fake "
             f"kernel redispatches to the overridden op and would recurse "
             f"otherwise."
+        )
+
+    if unconditional_override and not enable_eager:
+        raise ValueError(
+            "enable_eager cannot be False with unconditional_override=True"
         )
 
     if unconditional_override and try_initialize_runtime is not None:
@@ -773,6 +783,7 @@ def register_op_override(
             impl_fn=impl,
             try_initialize_runtime=try_initialize_runtime,
             unconditional_override=unconditional_override,
+            enable_eager=enable_eager,
             node_id=node_id,
         )
     )
@@ -992,6 +1003,7 @@ def _register_overrides_from_graph(
     lib = _get_or_create_library(dispatch_key)
 
     cond_impl: list[tuple[_OpCondFn, str, _OpRuntimeInitFn | None]] = []
+    eager_cond_impl = cond_impl  # Split only when a compile-only override is active.
 
     # node.node_id is minted once at `register_op_override` time and is
     # stable across reorder / deregister / reenable -- never regenerate it
@@ -1003,7 +1015,13 @@ def _register_overrides_from_graph(
 
         if enable:
             _register_node_impl(lib, node, dispatch_key)
-            cond_impl.append((node.cond_fn, node.node_id, node.try_initialize_runtime))
+            entry = (node.cond_fn, node.node_id, node.try_initialize_runtime)
+            if eager_cond_impl is cond_impl:
+                if not node.enable_eager:
+                    eager_cond_impl = cond_impl.copy()
+            elif node.enable_eager:
+                eager_cond_impl.append(entry)
+            cond_impl.append(entry)
             node.active = True
         else:
             node.active = False
@@ -1033,15 +1051,14 @@ def _register_overrides_from_graph(
     # An op missing from the dispatcher has already failed by this point:
     # `_register_node_impl` above needs its schema. That is what a namespace
     # whose defining module was never imported trips on.
-    fallback_kernel = torch.library.get_kernel(
-        f"{lib_symbol}::{op_symbol}", dispatch_key
+    fallback_kernel = (
+        torch.library.get_kernel(f"{lib_symbol}::{op_symbol}", dispatch_key)
+        if eager_cond_impl
+        else None
     )
 
-    # Build the router closures. Both share a first-match-wins loop over
-    # `cond_impl`; they differ in
-    #   (a) whether cond exceptions fail loudly or silently,
-    #   (b) whether a matching candidate initializes its runtime, and
-    #   (c) what to do when no candidate matches.
+    # Build the router closures. Both use first-match-wins, but the eager
+    # router considers only eager-enabled entries and initializes their runtime.
     #
     # Eager routers run on real tensors where cond exceptions indicate a
     # genuine bug. A failed runtime initialization declines that candidate so
@@ -1063,6 +1080,7 @@ def _register_overrides_from_graph(
     coverage = aot_manifest.get_coverage(op_symbol, dispatch_key)
 
     def _dispatch(
+        candidates,
         args,
         kwargs,
         *,
@@ -1072,7 +1090,7 @@ def _register_overrides_from_graph(
         # covers() degrades exceptions to "uncovered", so this is safe on FakeTensors.
         if coverage is not None and coverage.covers(args, kwargs):
             return _NO_MATCH
-        for cond, impl_name, try_initialize_runtime in cond_impl:
+        for cond, impl_name, try_initialize_runtime in candidates:
             try:
                 matched = cond(*args, **kwargs)
             except Exception:
@@ -1136,6 +1154,7 @@ def _register_overrides_from_graph(
                 _router_active.on = False
 
         result = _dispatch(
+            eager_cond_impl,
             args,
             kwargs,
             swallow_cond_exceptions=False,
@@ -1147,6 +1166,7 @@ def _register_overrides_from_graph(
 
     def compile_router(*args, **kwargs):
         result = _dispatch(
+            cond_impl,
             args,
             kwargs,
             swallow_cond_exceptions=True,
@@ -1157,7 +1177,8 @@ def _register_overrides_from_graph(
         return result
 
     # Eager path: install a fresh override for this (lib, op, key).
-    _install_override(lib_symbol, op_symbol, dispatch_key, eager_router)
+    if eager_cond_impl:
+        _install_override(lib_symbol, op_symbol, dispatch_key, eager_router)
 
     # Compile / export path: record the router in our own decomp table.
     # Callers opt in via `native_decomp_table()` -- we deliberately do NOT

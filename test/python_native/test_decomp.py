@@ -267,6 +267,33 @@ class TestNativeDecompTable(TestCase):
         ep = self._export_add(_always_true, _make_fill_impl(7))
         self.assertGraphRoutedToNative(ep)
 
+    def test_compile_only_override_keeps_eager_behavior(self):
+        register_op_override(
+            self.dsl_name,
+            "aten",
+            "bmm",
+            "CPU",
+            _always_true,
+            _make_fill_impl(7),
+            enable_eager=False,
+        )
+        self.registry._register_all_overrides()
+
+        x = torch.ones(1, 2, 2)
+        self.assertEqual(torch.bmm(x, x), torch.full_like(x, 2))
+
+        self._register("bmm", _always_true, _make_fill_impl(3))
+        self.assertEqual(torch.bmm(x, x), torch.full_like(x, 3))
+
+        class Bmm(torch.nn.Module):
+            def forward(self, x, y):
+                return torch.bmm(x, y)
+
+        ep = torch.export.export(Bmm(), (x, x)).run_decompositions(
+            native_decomp_table()
+        )
+        self.assertEqual(ep.module()(x, x), torch.full_like(x, 7))
+
     def test_export_with_non_matching_cond_preserves_aten(self):
         """When cond returns False, the decomp falls through -- graph keeps aten::<op>."""
         ep = self._export_add(_always_false, _make_fill_impl(-1))

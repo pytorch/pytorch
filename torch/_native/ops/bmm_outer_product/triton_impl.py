@@ -1,4 +1,5 @@
 import functools
+import os
 
 import torch
 
@@ -87,7 +88,7 @@ def _bmm_outer_product_cond(
     )
 
 
-def _register_for_dispatch_key(dispatch_key: str) -> None:
+def _register_for_dispatch_key(dispatch_key: str, *, enable_eager: bool = True) -> None:
     tu.register_op_override(
         "aten",
         "bmm",
@@ -95,10 +96,13 @@ def _register_for_dispatch_key(dispatch_key: str) -> None:
         cond=_bmm_outer_product_cond,
         impl=_bmm_outer_product_impl,
         allow_multiple_override=True,
+        enable_eager=enable_eager,
     )
 
 
 def register_to_dispatch() -> None:
     _register_for_dispatch_key("CUDA")
     if torch.xpu._is_compiled():
-        _register_for_dispatch_key("XPU")
+        _register_for_dispatch_key(
+            "XPU", enable_eager=os.getenv("TORCH_NATIVE_ENABLE_XPU_BMM_EAGER") == "1"
+        )
