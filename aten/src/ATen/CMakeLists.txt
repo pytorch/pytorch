@@ -450,8 +450,10 @@ IF(USE_MSLK)
     )
 
     target_include_directories(mslk PRIVATE
-      ${MSLK_THIRD_PARTY}/cutlass/include
-      ${MSLK_THIRD_PARTY}/cutlass/tools/util/include
+      # PyTorch's CUTLASS, not MSLK's external/cutlass: that one is v4.3.0, which has no SM107, so these
+      # kernels built for sm_107a (Rubin) were stubs that fail at launch.
+      ${PROJECT_SOURCE_DIR}/third_party/cutlass/include
+      ${PROJECT_SOURCE_DIR}/third_party/cutlass/tools/util/include
       ${mslk_cuh}
       ${MSLK_INCLUDE} # includes mslk/gemm/gemm_torch.h, mslk/utils/utils.h, mslk/utils/tuning_cache.hpp
     )
