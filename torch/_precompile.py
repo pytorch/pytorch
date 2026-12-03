@@ -2783,8 +2783,8 @@ def _reject_uninstallable_entry(frames: list[dict[str, Any]], entry: Any) -> Non
     Dynamo bypassed it, Dynamo gave up on it at its first call, or it produced
     no guarded code (a thin wrapper).
     """
+    from torch._dynamo._capture_summary import _variantless_entry_fallback_message
     from torch._dynamo.package import SerializedCode
-    from torch._dynamo.precompile_package import _variantless_entry_fallback_message
 
     entry_frame = next((f for f in frames if f["is_entry"]), None)
     if entry_frame is None:
