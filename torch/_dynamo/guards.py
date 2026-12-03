@@ -424,7 +424,10 @@ def install_builtin_method_guard(
         create = functools.partial(GuardBuilder.NATIVE_METHOD_MATCH, expected=expected)
         install_guard(source.make_guard(create))
     elif filtered:
-        exc.unimplemented_identity(f"nonportable method binding at {source.name}")
+        exc.unimplemented_identity(
+            f"nonportable method binding at {source.name}. "
+            "Pass the receiver and bind the method inside the compiled function."
+        )
     else:
         install_guard(source.make_guard(GuardBuilder.ID_MATCH))
 
@@ -5223,6 +5226,7 @@ def _pickle_state(
         if "__dict__" in namespace and (
             type(desc := namespace["__dict__"]) is not types.GetSetDescriptorType
             or desc.__name__ != "__dict__"
+            or base_cls is functools.partial  # vars() would change nested partials
             or (desc.__objclass__ is not object and desc.__objclass__ is not base_cls)
         ):
             return _PickleState.OPAQUE
@@ -5247,8 +5251,7 @@ def _pickle_state(
             return _PickleState.OPAQUE
     if base is object:
         if not is_generic_getattr(cls):
-            # BUILD calls the fallback on load. Only a RETURN (including
-            # RETURN_GENERATOR) can provide a setter on a new, empty instance.
+            # BUILD can obtain a setter from __getattr__ only if the fallback can return.
             fallback = lookup(cls, "__getattr__", None)
             if (
                 lookup(cls, "__getattribute__") is not object.__getattribute__
