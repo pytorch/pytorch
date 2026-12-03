@@ -4808,8 +4808,6 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
     def _split_k_kwargs(
         self, kernel_inputs: MMKernelInputs, template_kwargs: dict[str, Any]
     ) -> dict[str, Any]:
-        from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
-
         from ...codegen.common import WorkspaceArg, WorkspaceZeroMode
 
         split_k = template_kwargs["SPLIT_K"]
@@ -4818,33 +4816,32 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
         m, n, _ = kernel_inputs.mnk_symbolic()
         bm, bn = template_kwargs["BLOCK_M"], template_kwargs["BLOCK_N"]
         num_tiles = CeilDiv(m, bm) * CeilDiv(n, bn)
-        # ZERO_PER_GRAPH merges later sites into the first site's allocation; an
-        # unbacked symbol in num_tiles would then be used before its definition.
-        tile_bound = (
-            sympy.Integer(self.SPLIT_K_MAX_TILES)
-            if free_unbacked_symbols(num_tiles)
-            else num_tiles
-        )
-        # SPLIT_K_MAX_TILES int32 counters, then split_k fp32 tiles per output tile.
-        count = self.SPLIT_K_MAX_TILES + tile_bound * split_k * bm * bn
-        # Every split-K kernel puts its counters in the same leading region and
-        # re-zeroes them on exit, while the partials behind it are written before
-        # they are read. So a single buffer can be shared by every split-K kernel in
-        # the graph: ZERO_PER_GRAPH makes the wrapper allocate it once and zero it
-        # once per graph call, and `WorkspaceArg.maximum` grows it to the largest
-        # request. A unique name per call site would instead emit one allocation and
-        # one zero-fill for each of them - see `WorkspaceArg.shared_name`.
         device = kernel_inputs.device()
-        return {
-            "SPLIT_K_MAX_TILES": self.SPLIT_K_MAX_TILES,
-            "workspace_arg": WorkspaceArg(
-                count=count,
-                zero_mode=WorkspaceZeroMode.ZERO_PER_GRAPH,
-                device=device,
-                outer_name=WorkspaceArg.shared_name("splitk", device),
-                dtype=torch.int32,
-            ),
-        }
+        # Keep arrival counters and partial tiles in separate workspaces:
+        # - counters (fixed 1 KiB): ZERO_PER_GRAPH and shared across every
+        #   split-K kernel in the graph, so the wrapper zero-fills only 1 KiB
+        #   once per graph call and each kernel re-zeroes its counters on exit.
+        # - partials: UNINITIALIZED (written before read), so no memset runs
+        #   and the buffer is freed right after the kernel instead of staying
+        #   live across the whole graph (and unbacked symbols in num_tiles are
+        #   allocated at the call site where they are already defined).
+        counters = WorkspaceArg(
+            count=sympy.Integer(self.SPLIT_K_MAX_TILES),
+            zero_mode=WorkspaceZeroMode.ZERO_PER_GRAPH,
+            device=device,
+            outer_name=WorkspaceArg.shared_name("splitk", device),
+            inner_name="ws_ptr",
+            dtype=torch.int32,
+        )
+        partials = WorkspaceArg(
+            count=num_tiles * split_k * bm * bn,
+            zero_mode=WorkspaceZeroMode.UNINITIALIZED,
+            device=device,
+            outer_name=WorkspaceArg.unique_name(),
+            inner_name="partials_ptr",
+            dtype=torch.float32,
+        )
+        return {"workspace_args": (counters, partials)}
 
     def _get_template_configs_impl(
         self,

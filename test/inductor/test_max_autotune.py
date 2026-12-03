@@ -700,9 +700,9 @@ class TestMaxAutotune(TestCase):
     def test_max_autotune_xpu_addmm_split_k_shared_workspace(self):
         from torch.xpu._utils import XPUArch
 
-        # Two split-K kernels share one workspace. The second has more tiles than
-        # the first, so if the counter region grew with the tile count its
-        # counters would land on partials the first kernel left behind.
+        # Two split-K kernels share only the fixed 1 KiB counter workspace
+        # (ZERO_PER_GRAPH); each kernel keeps its own uninitialized fp32
+        # partials workspace so runtime never zero-fills the partials.
         K = 512
         a1 = torch.randn((256, K), dtype=torch.bfloat16, device=GPU_TYPE)
         b1 = torch.randn((K, 256), dtype=torch.bfloat16, device=GPU_TYPE)
@@ -734,9 +734,25 @@ class TestMaxAutotune(TestCase):
             actual, code = run_and_get_code(torch.compile(fn), *args)
 
         ws = f"workspace_splitk_xpu_{a1.device.index}"
-        # One allocation and one zero-fill serve both kernels.
-        FileCheck().check_count(f"{ws} = ", 1, exactly=True).run(code[0])
+        # One 1 KiB counter allocation and one zero-fill serve both kernels;
+        # the two per-call fp32 partials buffers are uninitialized and freed.
+        FileCheck().check_count(
+            f"{ws} = empty_strided_xpu((256, ), (1, ), torch.int32)", 1, exactly=True
+        ).run(code[0])
         FileCheck().check_count(f"{ws}.zero_()", 1, exactly=True).run(code[0])
+        FileCheck().check_count(".zero_()", 1, exactly=True).run(code[0])
+        self.assertEqual(
+            len(
+                re.findall(
+                    r"workspace_\d+ = empty_strided_xpu\([^\n]+torch\.float32\)", code[0]
+                )
+            ),
+            2,
+        )
+        self.assertEqual(
+            len(re.findall(r"\bdel\b[^\n]*\bworkspace_\d+\b", code[0])),
+            2,
+        )
         FileCheck().check_count("SPLIT_K : tl.constexpr = 4", 2, exactly=True).run(
             code[0]
         )
@@ -3639,6 +3655,162 @@ class TestMaxAutotune(TestCase):
         self.assertEqual(key(a, a), key(b, b))
         self.assertEqual(key(a, b), key(b, a))
         self.assertIn("'input_aliasing': (0, 1)", key(a, b))
+
+    def test_triton_benchmark_request_multiple_workspaces(self):
+        """TritonBenchmarkRequest must materialize multiple workspace placeholders
+        in order, zero-filling only those marked zero_fill=True, while preserving
+        legacy single workspace_size/workspace_zero_fill behavior."""
+        from types import SimpleNamespace
+
+        from torch._inductor.autotune_process import TensorMeta, TritonCPUBenchmarkRequest
+        from torch._inductor.select_algorithm import WORKSPACE_ARG_PLACEHOLDER
+
+        captured_args: list[object] = []
+
+        class FakeKernel:
+            with_bandwidth_info = True
+
+            def run(self, *args, **kwargs):
+                captured_args.extend(args)
+
+        fake_mod = SimpleNamespace(fake_kernel=FakeKernel())
+        out = torch.empty((4, 4), dtype=torch.float32, device="cpu")
+        meta = TensorMeta(
+            device=out.device,
+            dtype=out.dtype,
+            sizes=out.shape,
+            strides=out.stride(),
+            offset=0,
+        )
+
+        # Multi-workspace path: one zero-filled, one uninitialized.
+        bmreq = TritonCPUBenchmarkRequest(
+            kernel_name="fake_kernel",
+            input_tensor_meta=[meta],
+            output_tensor_meta=meta,
+            extra_args=[
+                4,
+                WORKSPACE_ARG_PLACEHOLDER,
+                WORKSPACE_ARG_PLACEHOLDER,
+                1,
+                1,
+                1,
+            ],
+            module_path="fake.py",
+            module_cache_key="fake_key",
+            num_stages=1,
+            num_warps=4,
+            workspace_specs=((64, True), (256, False)),
+        )
+        with patch(
+            "torch._inductor.autotune_process.PyCodeCache.load_by_key_path",
+            return_value=fake_mod,
+        ):
+            run_fn = bmreq.make_run_fn(out, out=out)
+            run_fn()
+
+        # captured_args: (in0, out, 4, ws0, ws1, 1, 1, 1)
+        ws0, ws1 = captured_args[3], captured_args[4]
+        self.assertIsInstance(ws0, torch.Tensor)
+        self.assertIsInstance(ws1, torch.Tensor)
+        self.assertEqual(ws0.shape, (64,))
+        self.assertEqual(ws0.dtype, torch.uint8)
+        self.assertTrue(torch.all(ws0 == 0))
+        self.assertEqual(ws1.shape, (256,))
+        self.assertEqual(ws1.dtype, torch.uint8)
+
+        # Legacy single-workspace kwargs still work unchanged.
+        captured_args.clear()
+        legacy_bmreq = TritonCPUBenchmarkRequest(
+            kernel_name="fake_kernel",
+            input_tensor_meta=[meta],
+            output_tensor_meta=meta,
+            extra_args=[WORKSPACE_ARG_PLACEHOLDER, 1, 1, 1],
+            module_path="fake.py",
+            module_cache_key="fake_key",
+            num_stages=1,
+            num_warps=4,
+            workspace_size=32,
+            workspace_zero_fill=True,
+        )
+        with patch(
+            "torch._inductor.autotune_process.PyCodeCache.load_by_key_path",
+            return_value=fake_mod,
+        ):
+            legacy_bmreq.make_run_fn(out, out=out)()
+
+        self.assertEqual(captured_args[2].shape, (32,))
+        self.assertTrue(torch.all(captured_args[2] == 0))
+
+    def test_xpu_split_k_kwargs_separates_counters_and_partials(self):
+        """Split-K must keep fixed 1 KiB ZERO_PER_GRAPH counters separate from
+        UNINITIALIZED fp32 partials, and cache keys must bypass on workspace tuples."""
+        import itertools
+        from types import SimpleNamespace
+
+        import sympy
+
+        from torch._inductor.codegen.common import WorkspaceZeroMode
+        from torch._inductor.heuristics.template.triton import (
+            XPUNonPersistentMMTemplateConfigHeuristic,
+        )
+        from torch._inductor.virtualized import V
+
+        heuristic = XPUNonPersistentMMTemplateConfigHeuristic()
+        dev = torch.device("xpu:0")
+        m_sym = sympy.Symbol("u0", integer=True, positive=True)
+        fake_inputs = SimpleNamespace(
+            mnk_symbolic=lambda: (m_sym, sympy.Integer(256), sympy.Integer(1024)),
+            device=lambda: dev,
+        )
+        fake_graph = SimpleNamespace(workspace_id=itertools.count())
+        with V.set_graph_handler(fake_graph):
+            kw = heuristic._split_k_kwargs(
+                fake_inputs,
+                {"SPLIT_K": 4, "BLOCK_M": 64, "BLOCK_N": 64},
+            )
+
+        self.assertNotIn("workspace_arg", kw)
+        self.assertNotIn("SPLIT_K_MAX_TILES", kw)
+        ws_args = kw["workspace_args"]
+        self.assertEqual(len(ws_args), 2)
+        counters, partials = ws_args
+
+        self.assertEqual(counters.count, sympy.Integer(heuristic.SPLIT_K_MAX_TILES))
+        self.assertEqual(counters.zero_mode, WorkspaceZeroMode.ZERO_PER_GRAPH)
+        self.assertEqual(counters.dtype, torch.int32)
+        self.assertEqual(counters.inner_name, "ws_ptr")
+        self.assertEqual(counters.outer_name, WorkspaceArg.shared_name("splitk", dev))
+
+        self.assertEqual(partials.zero_mode, WorkspaceZeroMode.UNINITIALIZED)
+        self.assertEqual(partials.dtype, torch.float32)
+        self.assertEqual(partials.inner_name, "partials_ptr")
+        self.assertIn(m_sym, partials.count.free_symbols)
+
+        # GeneratedCodeCache.make_key must refuse to cache when workspace_args is non-empty.
+        layout = FixedLayout(torch.device("cpu"), torch.float32, [8, 8], [8, 1])
+        a = Buffer(name="buf_a", layout=layout)
+        self.assertIsNone(
+            GeneratedCodeCache().make_key(
+                input_nodes=(a,),
+                num_stages=1,
+                num_warps=4,
+                call_sizes=[8, 8],
+                prefix_args=0,
+                suffix_args=0,
+                epilogue_fn=identity,
+                epilogue_fn_hash=None,
+                tma_store=False,
+                tma_load_for_template_epilogue=False,
+                transpose_discontiguous_tensor_descriptors_override=None,
+                subgraphs=None,
+                workspace_arg=ws_args,
+                layout=layout,
+                num_consumer_groups=0,
+                num_buffers_warp_spec=0,
+                kwargs={},
+            )
+        )
 
     @unittest.skipUnless(HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
     @config.patch(

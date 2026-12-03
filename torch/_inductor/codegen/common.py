@@ -190,9 +190,8 @@ class WorkspaceArg(CodegenSymbol):
         `unique_name` gives every workspace a fresh name, which forces one
         allocation and one zero-fill per call site.  That is required for
         ZERO_ON_CALL, where a kernel may leave the buffer dirty, but it defeats
-        sharing for ZERO_PER_GRAPH: those kernels restore the zero-initialized
-        region before returning (and only write scratch data outside it), so one
-        buffer can serve all of them.  Because
+        sharing for ZERO_PER_GRAPH: those kernels re-zero the buffer before
+        returning, so one buffer can serve all of them.  Because
         `PythonWrapperCodegen.generate_workspace_allocation` merges same-named
         ZERO_PER_GRAPH workspaces through `WorkspaceArg.maximum`, handing out a
         stable name turns N per-call-site allocations plus N zero-fills into a
