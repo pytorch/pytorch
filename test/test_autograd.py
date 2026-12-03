@@ -14507,6 +14507,30 @@ class TestAutogradDeviceType(TestCase):
         torch.logsumexp(x, dim=1).sum().backward()
         self.assertEqual(x.grad, torch.full_like(x, 0.5))
 
+        y = torch.full(
+            (2, 3, 4), offset, device=device, dtype=dtype, requires_grad=True
+        )
+        torch.logsumexp(y, dim=(0, 2), keepdim=True).sum().backward()
+        self.assertEqual(y.grad, torch.full_like(y, 0.125))
+
+    @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    def test_logsumexp_backward_nonfinite(self, device, dtype):
+        inf, nan = float("inf"), float("nan")
+        x = torch.tensor(
+            [[inf, 1.0, 2.0], [-inf, 1.0, 2.0], [-inf, -inf, -inf], [nan, 1.0, 2.0]],
+            device=device,
+            dtype=dtype,
+            requires_grad=True,
+        )
+        torch.logsumexp(x, dim=1).sum().backward()
+        p1, p2 = torch.tensor([1.0, 2.0], dtype=torch.double).softmax(0).tolist()
+        expected = torch.tensor(
+            [[nan, 0.0, 0.0], [0.0, p1, p2], [nan, nan, nan], [nan, nan, nan]],
+            device=device,
+            dtype=dtype,
+        )
+        self.assertEqual(x.grad, expected, equal_nan=True)
+
     @dtypes(torch.double)
     def test_cdist_gradgrad(self, device, dtype):
         # Second-order (double) backward for cdist / _cdist_backward. p < 1 is

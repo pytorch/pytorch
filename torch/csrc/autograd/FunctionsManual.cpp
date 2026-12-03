@@ -1131,10 +1131,11 @@ Tensor logsumexp_backward(
   }
   // exp(self - result) is softmax(self) only if result is exact. Rounding
   // result scales every entry of a slice by the same factor, which is far from
-  // 1 when |result| is large. Normalizing cancels that factor. Slices with a
-  // non-finite result keep the unnormalized value.
+  // 1 when |result| is large. Normalizing cancels that factor. The sum is NaN
+  // only when result is non-finite, and then every entry of the slice is 0 or
+  // NaN, so any finite divisor keeps the unnormalized value.
   auto exps = (self - result).exp();
-  auto sums = at::where(result.isfinite(), exps.sum(dim, /*keepdim=*/true), 1);
+  auto sums = exps.sum(dim, /*keepdim=*/true).nan_to_num(1);
   return (grad / sums.conj()) * exps.conj();
 }
 
