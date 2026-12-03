@@ -265,7 +265,6 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
 #endif
   }
   void startCoalescing() override;
-  void cancelCoalescing();
   c10::intrusive_ptr<::c10d::Work> endCoalescing() override;
   void startTimeEstimate() override;
   float endTimeEstimate() override;
@@ -456,11 +455,8 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
  private:
   // Leave one logical scope. Only the outermost scope issues its native group.
   void endCoalescedGroup();
-  void cancelCoalescedGroupNoThrow() noexcept;
-  void clearCoalescedWorks();
-  // Poll the native end result before recording each work's completion event.
-  void finishCoalescedGroup(ncclResult_t result, bool simulated = false);
-  void closeCoalescing();
+  void unwindCoalescedGroup() noexcept;
+  void closeCoalescing() noexcept;
   void finishWork(
       const c10::intrusive_ptr<WorkNCCL>& work,
       cudaStream_t stream,

@@ -219,8 +219,6 @@ void ProcessGroupNCCL::startTimeEstimate() {
       coalescing_depth_ == 0, "Cannot estimate inside a coalescing group");
   NCCL_CHECK(
       nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
-  ++coalescing_depth_;
-  nccl_group_active_ = true;
   time_estimate_active_ = true;
 #else
   TORCH_CHECK(false, "NCCL time estimation requires NCCL 2.22 or later");
@@ -229,19 +227,11 @@ void ProcessGroupNCCL::startTimeEstimate() {
 
 float ProcessGroupNCCL::endTimeEstimate() {
 #ifdef NCCL_SIM_INFO_INITIALIZER
-  TORCH_CHECK(time_estimate_active_, "No time estimate is active");
-  auto cleanup =
-      c10::make_scope_exit([this] { cancelCoalescedGroupNoThrow(); });
-  TORCH_CHECK(
-      nccl_group_active_ && getError() == ::c10d::ErrorType::SUCCESS,
-      "NCCL time estimation was cancelled");
   ncclSimInfo_t simInfo = NCCL_SIM_INFO_INITIALIZER;
   const auto result = nccl_api_->groupSimulateEnd(&simInfo);
   time_estimate_active_ = false;
-  // The estimator owns the outermost scope and has already ended its group.
-  --coalescing_depth_;
-  cleanup.release();
-  finishCoalescedGroup(result, /*simulated=*/true);
+  coalescing_configs_.clear();
+  NCCL_CHECK(nccl_api_, nccl_comm_, result, "NCCL GroupSimulateEnd failed");
   return simInfo.estimatedTime;
 #else
   TORCH_CHECK(false, "NCCL time estimation requires NCCL 2.22 or later");
@@ -251,7 +241,7 @@ float ProcessGroupNCCL::endTimeEstimate() {
 MaterializedCollectiveConfig ProcessGroupNCCL::materializeConfig(
     const OptionalCollectiveConfig& config) {
   auto materialized = materializeCollConfig(config);
-  if (coalescing_depth_ && materialized.owner) {
+  if ((coalescing_depth_ || time_estimate_active_) && materialized.owner) {
     coalescing_configs_.push_back(materialized.owner);
   }
   return materialized;
@@ -547,7 +537,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::allreduce_coalesced(
   }
   ++coalescing_depth_;
   auto cleanup =
-      c10::make_scope_exit([this] { cancelCoalescedGroupNoThrow(); });
+      c10::make_scope_exit([this] { unwindCoalescedGroup(); });
   ++sequence_number_;
   std::vector<c10::intrusive_ptr<WorkNCCL>> works;
   works.reserve(tensors.size());
@@ -642,7 +632,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::allgather_coalesced(
       "Input and output tensor lists must have the same nonzero size");
   ++coalescing_depth_;
   auto cleanup =
-      c10::make_scope_exit([this] { cancelCoalescedGroupNoThrow(); });
+      c10::make_scope_exit([this] { unwindCoalescedGroup(); });
   ++sequence_number_;
   std::vector<c10::intrusive_ptr<WorkNCCL>> works;
   std::vector<at::Tensor> outputs;
@@ -676,7 +666,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::
       "Input and output tensor lists must have the same nonzero size");
   ++coalescing_depth_;
   auto cleanup =
-      c10::make_scope_exit([this] { cancelCoalescedGroupNoThrow(); });
+      c10::make_scope_exit([this] { unwindCoalescedGroup(); });
   ++sequence_number_;
   std::vector<c10::intrusive_ptr<WorkNCCL>> works;
   works.reserve(inputs.size());
@@ -864,7 +854,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::
       "Input and output tensor lists must have the same nonzero size");
   ++coalescing_depth_;
   auto cleanup =
-      c10::make_scope_exit([this] { cancelCoalescedGroupNoThrow(); });
+      c10::make_scope_exit([this] { unwindCoalescedGroup(); });
   ++sequence_number_;
   std::vector<c10::intrusive_ptr<WorkNCCL>> works;
   works.reserve(outputs.size());

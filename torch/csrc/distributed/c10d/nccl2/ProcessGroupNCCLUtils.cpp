@@ -533,11 +533,14 @@ void ProcessGroupNCCL::finishWork(
   if (nccl_group_active_) {
     work->acceptedInGroup_ = true;
     work->deferSyncWait_ = !async_op;
-    work->recordEnd(/*record_event=*/false);
+    work->finishProfiling();
     return;
   }
-  work->runOutputCopies();
+  if (!time_estimate_active_) {
+    work->runOutputCopies();
+  }
   work->recordEnd();
+  work->finishProfiling();
   enqueueWork(work, stream);
 }
 
@@ -605,7 +608,7 @@ void ProcessGroupNCCL::drainRetiredGraphWork() {
 
 cudaStream_t ProcessGroupNCCL::getOperationStream(bool async_op) {
   c10::cuda::CUDAGuard gpuGuard(device_);
-  if (coalescing_depth_ && !nccl_group_active_) {
+  if (coalescing_depth_ && !nccl_group_active_ && !time_estimate_active_) {
     NCCL_CHECK(
         nccl_api_,
         nccl_comm_,

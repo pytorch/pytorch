@@ -216,11 +216,7 @@ ncclResult_t NCCLException::getResult() const noexcept {
 }
 
 ProcessGroupNCCL::~ProcessGroupNCCL() {
-  try {
-    closeCoalescing();
-  } catch (const std::exception& e) {
-    TC_LOG(ERROR, this) << e.what();
-  }
+  closeCoalescing();
   if (init_state_ == InitializationState::INITIALIZED) {
     TC_LOG(WARNING, this)
         << "ProcessGroupNCCL " << name_
@@ -842,7 +838,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::sendImpl(
   c10::cuda::CUDAGuard device_guard(device_);
   ++coalescing_depth_;
   auto cleanup =
-      c10::make_scope_exit([this] { cancelCoalescedGroupNoThrow(); });
+      c10::make_scope_exit([this] { unwindCoalescedGroup(); });
   cudaStream_t stream = getOperationStream(async_op);
   auto work = createWork(stream, timeout, tensor, async_op);
   work->recordStart("send", tensor);
@@ -879,7 +875,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::recvImpl(
   c10::cuda::CUDAGuard device_guard(device_);
   ++coalescing_depth_;
   auto cleanup =
-      c10::make_scope_exit([this] { cancelCoalescedGroupNoThrow(); });
+      c10::make_scope_exit([this] { unwindCoalescedGroup(); });
   cudaStream_t stream = getOperationStream(async_op);
   auto work = createWork(stream, timeout, tensor, async_op);
   work->recordStart("recv", tensor);

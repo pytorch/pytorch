@@ -129,7 +129,8 @@ class WorkNCCL : public c10d::Work {
   void recordStart(
       std::string_view coll_name,
       at::ArrayRef<at::Tensor> inputs = {});
-  void recordEnd(bool record_event = true);
+  void finishProfiling();
+  void recordEnd();
   void runOutputCopies();
   void recordTensorStreams();
   void failOutputCopy(const std::string& error);
@@ -208,6 +209,7 @@ class WorkNCCL : public c10d::Work {
   void synchronizeInternal();
   c10::intrusive_ptr<c10::ivalue::Future> getOrCreateFuture();
   void completeFuture();
+  void finishCoalescedWork();
 
   std::shared_ptr<State> state_;
   std::shared_ptr<InputTensorShelf> inputTensors_;

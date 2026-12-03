@@ -234,15 +234,15 @@ void WorkNCCL::failOutputCopy(const std::string& error) {
   }
 }
 
-void WorkNCCL::recordEnd(bool record_event) {
-  if (record_event) {
-    state_->events->end->record(state_->stream);
-    state_->endEventRecorded.store(true, std::memory_order_release);
-  }
-
+void WorkNCCL::finishProfiling() {
   if (recordFunction_ && recordFunction_->isActive()) {
     recordFunction_->end();
   }
+}
+
+void WorkNCCL::recordEnd() {
+  state_->events->end->record(state_->stream);
+  state_->endEventRecorded.store(true, std::memory_order_release);
 }
 
 bool WorkNCCL::State::setTerminalStatus(
@@ -636,6 +636,22 @@ c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFuture() {
   return future_;
 }
 
+void WorkNCCL::finishCoalescedWork() {
+  if (!state_->endEventRecorded.load() && !exception()) {
+    // An unissued work never reaches the watchdog queue.
+    const auto error = state_->comm->getError();
+    state_->setTerminalStatus(
+        error == ::c10d::ErrorType::TIMEOUT ? WorkStatus::TIMEDOUT
+                                            : WorkStatus::ERROR);
+  }
+  const auto current = status();
+  if (current == WorkStatus::TIMEDOUT || current == WorkStatus::ERROR) {
+    state_->releaseEphemeralTimeout();
+    state_->publishResult();
+  }
+  completeFuture();
+}
+
 void WorkNCCL::completeFuture() {
   if (!future_ || future_->completed()) {
     return;
@@ -652,7 +668,8 @@ void WorkNCCL::completeFuture() {
       at::cuda::CUDAStreamGuard guard(state_->stream);
       for (const auto& dev : future_->devices()) {
         if (dev != state_->stream.device()) {
-          state_->events->end->block(at::cuda::getCurrentCUDAStream(dev.index()));
+          state_->events->end->block(
+              at::cuda::getCurrentCUDAStream(dev.index()));
         }
       }
       future_->markCompleted(c10::IValue(outputs_));
