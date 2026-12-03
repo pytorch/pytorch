@@ -4554,6 +4554,32 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
             AOTAutogradCachePickler(gm2).get_hash(gm2),
         )
 
+    def test_graph_module_hash_with_string_annotation_globals(self):
+        # Under `from __future__ import annotations`, symbolic_trace records
+        # string annotations, and codegen emits them as `str` globals.
+        def make_gm(annotation):
+            def pack(x: annotation) -> annotation:
+                return x * 2
+
+            return torch.fx.symbolic_trace(pack)
+
+        gm1 = make_gm("torch.Tensor")
+        gm2 = make_gm("torch.Tensor")
+        gm3 = make_gm("Tensor")
+        self.assertIn(
+            "torch.Tensor",
+            [obj for obj in gm1.recompile().globals.values() if isinstance(obj, str)],
+        )
+
+        self.assertEqual(
+            AOTAutogradCachePickler(gm1).get_hash(gm1),
+            AOTAutogradCachePickler(gm2).get_hash(gm2),
+        )
+        self.assertNotEqual(
+            AOTAutogradCachePickler(gm1).get_hash(gm1),
+            AOTAutogradCachePickler(gm3).get_hash(gm3),
+        )
+
     def test_sanitize_gm_for_cache(self):
         def fn(x):
             y = torch.sin(x)
