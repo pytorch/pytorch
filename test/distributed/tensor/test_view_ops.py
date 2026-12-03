@@ -292,6 +292,45 @@ class TestViewOps(DTensorContinuousTestBase):
         self.assertEqual(input_tgt, [Replicate()])
         self.assertEqual(output, [Replicate()])
 
+    def test_broadcast_dim_shard_falls_back_to_replicate(self):
+        rule = dim_maps[torch.broadcast_to](torch.empty(3, 1), (2, 3, 4))
+        for src, mesh_sizes, expected_tgt, expected_out in (
+            ([Shard(1)], (2,), [Replicate()], [Replicate()]),
+            ([Shard(0)], (2,), [Shard(0)], [Shard(1)]),
+            (
+                [Shard(0), Shard(1)],
+                (2, 2),
+                [Shard(0), Replicate()],
+                [Shard(1), Replicate()],
+            ),
+        ):
+            with self.subTest(src=src):
+                input_tgt, output = propagate_shape_and_sharding(
+                    src, (3, 1), rule, mesh_sizes
+                )
+                self.assertEqual(input_tgt, expected_tgt)
+                self.assertEqual(output, expected_out)
+
+    def test_expand_shard_on_broadcast_dim(self):
+        x = torch.arange(3.0, device=self.device_type).reshape(3, 1)
+        ops = {
+            "expand": lambda t: t.expand(3, 4),
+            "expand_copy": lambda t: torch.ops.aten.expand_copy.default(t, [3, 4]),
+            "broadcast_to": lambda t: torch.broadcast_to(t, (2, 3, 4)),
+        }
+        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        for name, op in ops.items():
+            with self.subTest(op=name):
+                result = op(distribute_tensor(x, mesh, [Shard(1)]))
+                self.assertEqual(result.placements, (Replicate(),))
+                self.assertEqual(result.full_tensor(), op(x))
+
+        mesh_2d = init_device_mesh(self.device_type, (self.world_size // 2, 2))
+        x = torch.arange(6.0, device=self.device_type).reshape(6, 1)
+        result = distribute_tensor(x, mesh_2d, [Shard(0), Shard(1)]).expand(6, 4)
+        self.assertEqual(result.placements, (Shard(0), Replicate()))
+        self.assertEqual(result.full_tensor(), x.expand(6, 4))
+
     def test_double_shard_split_validation(self):
         """[Shard(0), Shard(0)] through Split correctly validates divisibility."""
         # Compatible: reshape (24,)→(6,4) with [Shard(0), Shard(0)] on mesh (2,3)
