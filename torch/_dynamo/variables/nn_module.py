@@ -655,6 +655,9 @@ class NNModuleVariable(VariableTracker):
             if attr_source is not None:
                 install_guard(attr_source.make_guard(GuardBuilder.TYPE_MATCH))
         if subobj is NO_SUCH_SUBOBJ:
+            if name not in base_dict:
+                # Guard the instance lookup even if the registries and __getattr__ miss.
+                install_not_in_instance_dict_guard(self.source, name)
             for field in ("_parameters", "_buffers", "_modules"):
                 if field not in base_dict:
                     continue
@@ -692,9 +695,6 @@ class NNModuleVariable(VariableTracker):
                     base=base, tx=tx, name=name, obj_source=self.source
                 )
                 if result is not None:
-                    # __getattr__ only runs after the normal lookup misses, so a
-                    # later instance dict write would shadow what it returned.
-                    install_not_in_instance_dict_guard(self.source, name)
                     return result
                 # if we can't find a __getattr__, we can't parse this, raise attribute error
                 raise_observed_exception(
@@ -702,10 +702,6 @@ class NNModuleVariable(VariableTracker):
                     tx,
                     args=[f"'{type(base).__name__}' object has no attribute '{name}'"],
                 )
-
-        if object_member and name not in base_dict:
-            # A registered entry is only visible while the instance dict lacks it.
-            install_not_in_instance_dict_guard(self.source, name)
 
         if name == "forward":
             guard_to_detect_forward_monkeypatching(self.source, base)
