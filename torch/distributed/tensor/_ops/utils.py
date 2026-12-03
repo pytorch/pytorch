@@ -389,6 +389,11 @@ def generate_redistribute_costs(
     return redistribute_costs
 
 
+# Op-specific advice appended to the in-place placement error, for ops whose
+# out-of-place version is not a useful suggestion.
+_INPLACE_PLACEMENT_ERROR_HINTS: dict[torch._ops.OpOverload, str] = {}
+
+
 def expand_to_full_mesh_op_strategy(
     mesh: DeviceMesh,
     op_schema: OpSchema,
@@ -680,11 +685,14 @@ def expand_to_full_mesh_op_strategy(
     # raise a clear error message instead of returning an empty OpStrategy
     # (which would later cause a cryptic "min() arg is an empty sequence" error)
     if not all_strategies and blocking_inplace_input_placements is not None:
+        hint = _INPLACE_PLACEMENT_ERROR_HINTS.get(
+            op_schema.op,
+            "Please use the out-of-place version of this operation instead.",
+        )
         raise RuntimeError(
             f"{op_schema.op}: in-place operations that require placement changes "
             f"are not supported. The input has placement {blocking_inplace_input_placements}, "
-            f"but no valid strategy preserves this placement. "
-            f"Please use the out-of-place version of this operation instead."
+            f"but no valid strategy preserves this placement. {hint}"
         )
     if not all_strategies:
         raise RuntimeError(
