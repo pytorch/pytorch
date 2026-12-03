@@ -664,7 +664,14 @@ class FSDPParamGroup:
                 args, kwargs = self._register_post_backward_hook(args, kwargs)
             return args, kwargs
 
-    def post_forward(self, module: nn.Module, input: Any, output: Any):
+    def post_forward(
+        self,
+        module: nn.Module,
+        input: Any,
+        output: Any,
+        *,
+        record_post_forward: bool = True,
+    ):
         logger.debug("%s", self._with_fqn("FSDP::post_forward"))
         with (
             _spmd_no_typecheck(),
@@ -674,7 +681,7 @@ class FSDPParamGroup:
             # it shouldn't change post_forward_order
             if not is_bw():
                 self.reshard()
-                if torch.is_grad_enabled():
+                if record_post_forward:
                     self._record_post_forward()
             self._training_state = TrainingState.IDLE
             return output
@@ -1142,13 +1149,14 @@ class FSDPParamGroup:
             self._sharded_state = ShardedState.SHARDED
 
     def _to_sharded_post_forward(self):
-        if not self.is_sharded_post_forward:
-            # Check every parameter before resharding any
-            for fsdp_param in self.fsdp_params:
-                fsdp_param.check_post_forward_reshard()
-            for fsdp_param in self.fsdp_params:
-                fsdp_param.to_sharded_post_forward()
-            self._sharded_state = ShardedState.SHARDED_POST_FORWARD
+        if self.is_sharded or self.is_sharded_post_forward:
+            return
+        # Check every parameter before resharding any
+        for fsdp_param in self.fsdp_params:
+            fsdp_param.check_post_forward_reshard()
+        for fsdp_param in self.fsdp_params:
+            fsdp_param.to_sharded_post_forward()
+        self._sharded_state = ShardedState.SHARDED_POST_FORWARD
 
     def _to_unsharded(self):
         if not self.is_unsharded:
