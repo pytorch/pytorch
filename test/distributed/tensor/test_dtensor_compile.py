@@ -720,6 +720,47 @@ def forward(self, arg0_1, arg1_1, arg2_1):
         )
         self.assertEqual(out.shape, (global_bs * slen, dim))
 
+    def test_strided_shard_view_output_unflatten(self):
+        # A view that flattens a sharded dim into a later position returns a
+        # _StridedShard spec with use_strided_shard_as_shard_order=False.
+        # __tensor_flatten__ / __tensor_unflatten__ used to drop that flag, so
+        # AOTAutograd rebuilt the spec with the flag defaulted to True next to
+        # an explicit shard_order, which DTensorSpec rejects.
+        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        x = torch.randn(4, 8, device=self.device_type)
+        dt = DTensor.from_local(
+            x.chunk(self.world_size, dim=1)[0].contiguous(),
+            mesh,
+            [Shard(1)],
+            shape=x.shape,
+            stride=x.stride(),
+            run_check=False,
+        )
+
+        def fn(t):
+            return t.view(32) * 2
+
+        eager_out = fn(dt)
+        compiled_out = torch.compile(fn, backend="aot_eager", fullgraph=True)(dt)
+        self.assertEqual(
+            compiled_out.placements,
+            (_StridedShard(dim=0, split_factor=4),),
+        )
+        self.assertEqual(compiled_out.placements, eager_out.placements)
+        self.assertEqual(compiled_out.to_local(), eager_out.to_local())
+
+        # Flatten / unflatten round-trips the flag for both kinds of spec.
+        for t in (eager_out, dt):
+            inner, ctx = t.__tensor_flatten__()
+            rebuilt = DTensor.__tensor_unflatten__(
+                {name: getattr(t, name) for name in inner}, ctx, t.shape, t.stride()
+            )
+            self.assertEqual(rebuilt._spec, t._spec)
+            self.assertEqual(
+                rebuilt._spec.use_strided_shard_as_shard_order,
+                t._spec.use_strided_shard_as_shard_order,
+            )
+
     def test_device_mesh_compile(self):
         def fn(x: DeviceMesh):
             # test size()

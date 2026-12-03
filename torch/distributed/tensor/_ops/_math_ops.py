@@ -2006,7 +2006,8 @@ def linalg_cross_strategy(
 # Nearest modes copy elements (forward) or sum gradients (backward), so
 # Partial("sum") passes through for every dtype. Partial("avg") does too for
 # the forward ops, but the backward ops sum several grad elements, and an
-# integer average truncates per rank, so it needs floating grads there.
+# integer average truncates per rank, so it needs non-integer (floating or
+# complex) grads there.
 _UPSAMPLE_NEAREST_FORWARD_OPS = [
     aten.upsample_nearest1d.default,
     aten.upsample_nearest2d.default,
@@ -2065,11 +2066,13 @@ def interp_upsample_1out_1in_strategy(
     # The interpolating modes round integer (uint8) results, so partial inputs
     # must be reduced before resizing them. See _UPSAMPLE_NEAREST_OPS for the
     # nearest modes.
-    if cast(TensorMeta, args_schema[0]).dtype.is_floating_point:
+    dtype = cast(TensorMeta, args_schema[0]).dtype
+    if dtype.is_floating_point:
         strategies.extend([[Partial("sum")] * 2, [Partial("avg")] * 2])
     elif op in _UPSAMPLE_NEAREST_OPS:
         strategies.append([Partial("sum")] * 2)
-        if op in _UPSAMPLE_NEAREST_FORWARD_OPS:
+        # Only integer/bool grads truncate an average in the backward ops.
+        if op in _UPSAMPLE_NEAREST_FORWARD_OPS or dtype.is_complex:
             strategies.append([Partial("avg")] * 2)
     return strategies
 
@@ -2307,6 +2310,7 @@ BATCH_NORM_3OUT_OPS = [
 
 BATCH_NORM_4OUT_OPS = [
     aten._batch_norm_with_update.default,
+    aten._batch_norm_no_update.default,
 ]
 
 
