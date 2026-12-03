@@ -6,7 +6,6 @@ import operator
 import struct
 import sys
 from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager
 from types import NotImplementedType
 from typing import Any, cast, TypeAlias, TypeVar
 from typing_extensions import ParamSpec
@@ -677,10 +676,13 @@ def softplus(
     return torch.where(scaled > threshold, a, result)
 
 
-def _scalar_t_arithmetic() -> AbstractContextManager[None]:
-    # fp16/bf16 nodes traced here round their inputs and output, like c10::Half and
-    # c10::BFloat16 arithmetic in a native kernel. Composite ops must stay outside.
-    return torch.fx.traceback.annotate({"low_precision_pointwise_barrier": True})
+def _scalar_t_rounding(dtype: torch.dtype) -> Callable[[torch.Tensor], torch.Tensor]:
+    # c10::Half and c10::BFloat16 arithmetic computes each operation in float and
+    # rounds the result back. Callers compute in opmath and pass each intermediate
+    # through the returned function, which is the identity for other dtypes.
+    if dtype not in (torch.float16, torch.bfloat16):
+        return lambda x: x
+    return lambda x: x.to(dtype).float()
 
 
 @register_decomposition(aten.logaddexp2.default)
@@ -876,8 +878,9 @@ def sinc(x):
 @_strict_pw_cast(decomp_tanh_backward, opmath=False)
 def tanh_backward(grad_output: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
     if output.dtype in (torch.float16, torch.bfloat16):
-        with _scalar_t_arithmetic():
-            return grad_output * (1 - output * output)
+        r = _scalar_t_rounding(output.dtype)
+        grad, out = grad_output.float(), output.float()
+        return grad * r(1 - r(out * out))
     one = torch.ones((), dtype=output.dtype, device=output.device)
     return grad_output * torch.addcmul(one, -output, output)
 
@@ -886,8 +889,10 @@ def tanh_backward(grad_output: torch.Tensor, output: torch.Tensor) -> torch.Tens
 @_strict_pw_cast(decomp_sigmoid_backward, opmath=False)
 def sigmoid_backward(grad_output: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
     # CUDA associates left.
-    with _scalar_t_arithmetic():
-        return grad_output * (1 - output) * output
+    r = _scalar_t_rounding(output.dtype)
+    compute_dtype = utils.get_computation_dtype(output.dtype)
+    grad, out = grad_output.to(compute_dtype), output.to(compute_dtype)
+    return r(grad * r(1 - out)) * out
 
 
 @register_decomposition(aten.logit_backward.default)
