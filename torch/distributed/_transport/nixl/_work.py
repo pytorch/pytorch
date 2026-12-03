@@ -157,4 +157,4 @@ class _NIXLWork(_PollingWork):
             # unregister_memory()/close() remove the transport's retention root.
             return True
         finally:
-            transport._operation_lock.release()
+            transport._release_operation_lock()
