@@ -245,6 +245,34 @@ class DeterministicTest(TestCase):
             self.assertEqual(result.view(torch.int32), compiled(x).view(torch.int32))
         self.assertEqual(result.view(torch.int32), eager.view(torch.int32))
 
+    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
+    def test_embedding_dense_backward_deterministic_matches_eager(self):
+        from torch._inductor.utils import run_and_get_code
+
+        def fn(grad, indices):
+            return torch.ops.aten.embedding_dense_backward(grad, indices, 8, -1, False)
+
+        # Many indices into few rows: outside deterministic mode, both eager and
+        # the decomposition accumulate with atomics here.
+        grad = torch.randn(65536, 64, device=GPU_TYPE)
+        indices = torch.randint(0, 8, (65536,), device=GPU_TYPE)
+
+        _, (code,) = run_and_get_code(torch.compile(fn), grad, indices)
+        if GPU_TYPE == "cuda":
+            self.assertNotIn("embedding_dense_backward.default(", code)
+
+        torch._dynamo.reset()
+        torch.use_deterministic_algorithms(True, warn_only=False)
+        eager = fn(grad, indices)
+        compiled = torch.compile(fn)
+        result, (code,) = run_and_get_code(compiled, grad, indices)
+        self.assertIn("embedding_dense_backward.default(", code)
+        for _ in range(5):
+            self.assertEqual(
+                result.view(torch.int32), compiled(grad, indices).view(torch.int32)
+            )
+        self.assertEqual(result.view(torch.int32), eager.view(torch.int32))
+
     def test_reorder_for_locality_preserves_randint_order(self):
         with inductor_config.patch(fallback_random=True):
 
