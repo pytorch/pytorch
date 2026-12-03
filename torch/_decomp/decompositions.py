@@ -2730,38 +2730,33 @@ def native_batch_norm_backward(
     grad_output_sum = torch.sum(grad_out_cast, reduction_axes)  # type: ignore[arg-type]
     dot_p = torch.sum(grad_out_cast * (input_cast - mean), reduction_axes)  # type: ignore[operator]
 
-    grad_mean = _broadcast_batch_norm_backward(grad_output_sum * norm, broadcast_mask)
-    proj_scale = _broadcast_batch_norm_backward(
-        torch.mul(dot_p * norm, invstd * invstd),  # type: ignore[operator]
-        broadcast_mask,
-    )
+    # Return None (an undefined tensor) for every output whose output_mask
+    # entry is False, like the native CPU/CUDA kernels. (The cudnn / miopen /
+    # mkldnn backward kernels ignore the mask and return all three; masked-out
+    # outputs are unused either way.)
+    grad_input = None
+    if output_mask[0]:
+        if weight_cast is None:
+            grad_scale = _broadcast_batch_norm_backward(invstd, broadcast_mask) * 1.0  # type: ignore[arg-type]
+        else:
+            grad_scale = _broadcast_batch_norm_backward(
+                invstd * weight_cast, broadcast_mask
+            )
+        if train:
+            grad_mean = _broadcast_batch_norm_backward(
+                grad_output_sum * norm, broadcast_mask
+            )
+            proj_scale = _broadcast_batch_norm_backward(
+                torch.mul(dot_p * norm, invstd * invstd),  # type: ignore[operator]
+                broadcast_mask,
+            )
+            proj = (input_cast - mean) * proj_scale  # type: ignore[operator]
+            grad_input = ((grad_out_cast - proj) - grad_mean) * grad_scale
+        else:
+            grad_input = grad_out_cast * grad_scale
 
-    if weight_cast is None:
-        grad_scale = _broadcast_batch_norm_backward(invstd, broadcast_mask) * 1.0  # type: ignore[arg-type]
-    else:
-        grad_scale = _broadcast_batch_norm_backward(
-            invstd * weight_cast, broadcast_mask
-        )
-
-    # Like the eager kernels, return None (an undefined tensor) for every
-    # output whose output_mask entry is False.
-    if not output_mask[0]:
-        grad_input = None
-    elif train:
-        proj = (input_cast - mean) * proj_scale  # type: ignore[operator]
-        grad_input = ((grad_out_cast - proj) - grad_mean) * grad_scale
-    else:
-        grad_input = grad_out_cast * grad_scale
-
-    if output_mask[1]:
-        grad_weight = dot_p * invstd
-    else:
-        grad_weight = None  # "None" doesn't work with vjp, should use zeros for vjp
-
-    if output_mask[2]:
-        grad_bias = grad_output_sum
-    else:
-        grad_bias = None  # "None" doesn't work with vjp, should use zeros for vjp
+    grad_weight = dot_p * invstd if output_mask[1] else None
+    grad_bias = grad_output_sum if output_mask[2] else None
 
     return (
         _maybe_cast(grad_input, input_dtype),
