@@ -42,6 +42,8 @@ def _has_autows_loop_option(name: str) -> bool:
     except ImportError:
         return False
     loop = getattr(tl, "range", None)
+    if loop is None:
+        return False
     if dataclasses.is_dataclass(loop):
         return any(f.name == name for f in dataclasses.fields(loop))
     try:
