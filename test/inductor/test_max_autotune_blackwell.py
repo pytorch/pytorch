@@ -3972,35 +3972,42 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
             "batch_and_n_sum": lambda a, b: (a @ b).float().sum((0, 2)),
             "sum": lambda a, b: (a @ b).float().sum(),
         }
-        kernels, code = self._run_bmm_reduction(
-            ops.get(case, self.BMM_OPS["batch_sum"]),
-            # 3 tiles per batch and more tiles than SMs, 37 row tiles per
-            # batch (38 under 2CTA), or 1 tile per batch.
-            *{
-                "tiles_per_batch": (512, 128, 64, 384),
-                "two_ctas": (4, 37 * 128, 64, 128),
-            }.get(case, (300, 96, 64, 128)),
-            BlackwellBMMConfig(
-                128,
-                128,
-                64,
-                3,
-                8,
-                epilogue_subtile=2 if case == "subtiled" else 1,
-                two_ctas=case == "two_ctas",
-            ),
-            **{"triton.enable_template_tma_store": case == "two_ctas"},
-        )
-        # The unfused sum is its own kernel (pointwise over a batch of 4).
+        # The scheduler's choice pre-check, not a failed compile, rejects it.
+        from torch._inductor.codegen import simd
+
+        orig_fits = simd.tile_fits_reduction_epilogue
+        judged_two_ctas = []
+
+        def tile_fits(tile, template, nodes, two_ctas=False):
+            judged_two_ctas.append(two_ctas)
+            return orig_fits(tile, template, nodes, two_ctas)
+
+        with mock.patch.object(simd, "tile_fits_reduction_epilogue", tile_fits):
+            kernels, code = self._run_bmm_reduction(
+                ops.get(case, self.BMM_OPS["batch_sum"]),
+                # 3 tiles per batch and more tiles than SMs, 37 row tiles per
+                # batch (38 under 2CTA), or 1 tile per batch.
+                *{
+                    "tiles_per_batch": (512, 128, 64, 384),
+                    "two_ctas": (16, 37 * 128, 64, 128),
+                }.get(case, (300, 96, 64, 128)),
+                BlackwellBMMConfig(
+                    128,
+                    128,
+                    64,
+                    3,
+                    8,
+                    epilogue_subtile=2 if case == "subtiled" else 1,
+                    two_ctas=case == "two_ctas",
+                ),
+                **{"triton.enable_template_tma_store": case == "two_ctas"},
+            )
         self.assertTrue(
-            any(
-                k.startswith(("triton_red", "triton_per", "triton_poi"))
-                for k in kernels
-            ),
-            kernels,
+            any(k.startswith(("triton_red", "triton_per")) for k in kernels), kernels
         )
         if case == "two_ctas":
             self.assertIn("TWO_CTAS : tl.constexpr = True", code)
+            self.assertIn(True, judged_two_ctas)
 
 
 @instantiate_parametrized_tests

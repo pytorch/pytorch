@@ -5163,7 +5163,7 @@ class TritonTemplate(KernelTemplate):
             ),
             hint_override=hint_override,
             output_tile=result.output_tile,
-            output_two_ctas=bool(result.kernel_options.get("TWO_CTAS", False)),
+            output_two_ctas=bool(result.kernel_options["meta"].get("TWO_CTAS", False)),
         )
 
 

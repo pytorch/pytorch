@@ -1116,8 +1116,11 @@ class TestScheduler(TestCase):
 
         def order(timings, hosts=lambda c: True):
             with V.set_graph_handler(Mock(sizevars=SizeVarAllocator())):
-                ordered = _order_reduction_epilogue_candidates(timings, n, hosts)
-            return [c.name for c, _ in ordered]
+                ordered, first = _order_reduction_epilogue_candidates(timings, n, hosts)
+            names = [c.name for c, _ in ordered]
+            # The choice moved first is reported, so it bypasses the early-out.
+            self.assertIs(first is None, names == [c.name for c, _ in timings])
+            return names
 
         # A spanning choice within the tie goes first.
         self.assertEqual(
