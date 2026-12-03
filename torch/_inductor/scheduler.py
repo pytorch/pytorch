@@ -6077,6 +6077,73 @@ def _can_fuse_atomic_add_template_epilogue(
     ) and _is_atomic_add_mutation_epilogue(epilogue_node)
 
 
+def _has_row_reduction(epilogue: ir.ReductionEpilogue) -> bool:
+    """Whether the epilogue reduces rows of the template output, the only
+    reductions a tile spanning N finishes in the tile; column and batch
+    reductions store partials whatever the tile's width."""
+    from .codegen.simd import template_reduction_axis
+
+    template = epilogue.template
+    produced = OrderedSet([template.get_name()])
+    for node in epilogue.nodes:
+        produced |= node.get_buffer_names()
+    return any(
+        template_reduction_axis(node, template, produced) == 0
+        for node in epilogue.nodes
+        if node.is_reduction()
+    )
+
+
+def _order_reduction_epilogue_candidates(
+    choice_timings: list[tuple[ir.ChoiceCaller, float]],
+    n: sympy.Expr,
+    hosts: Callable[[ir.ChoiceCaller], bool],
+    tie: float = 0.05,
+) -> tuple[list[tuple[ir.ChoiceCaller, float]], ir.ChoiceCaller | None]:
+    """Order the template choices to fusion-benchmark for a reduction
+    epilogue, so the first one tried (usually the only one, see
+    max_template_fusion_benchmarked_choices) is the one most likely to win
+    fused. A tile spanning the output's N finishes row reductions in the tile;
+    a narrower one stores partials that the wrapper reduces after the kernel.
+    So when the fastest choice that hosts the epilogue needs partials, a choice
+    within tie of it that doesn't goes first; failing that, a 2-CTA choice
+    gives way to the fastest 1-CTA one, whose fused kernel may still win.
+    Returns the order and the choice moved first, if any: it is benchmarked
+    even if its unfused time alone exceeds the unfused total, as a fused
+    1-CTA kernel can still beat a 2-CTA template plus a separate reduction."""
+    # Only Triton choices are moved, and only behind a Triton fastest host:
+    # another backend's fastest host (e.g. NVGEMM) keeps its place.
+    hosting_any = [(choice, ms) for choice, ms in choice_timings if hosts(choice)]
+    if not hosting_any or not isinstance(
+        hosting_any[0][0], ir.TritonTemplateCallerBase
+    ):
+        return choice_timings, None
+    hosting: list[tuple[ir.TritonTemplateCallerBase, float]] = [
+        (choice, ms)
+        for choice, ms in hosting_any
+        if isinstance(choice, ir.TritonTemplateCallerBase)
+    ]
+
+    def in_tile(choice: ir.TritonTemplateCallerBase) -> bool:
+        tile = choice.output_tile
+        return tile is not None and V.graph.sizevars.statically_known_geq(
+            tile[1] * tile[2], n
+        )
+
+    best, best_ms = hosting[0]
+    first: ir.TritonTemplateCallerBase | None = None
+    if not in_tile(best):
+        first = next(
+            (c for c, ms in hosting if in_tile(c) and ms <= best_ms * (1 + tie)),
+            None,
+        )
+        if first is None and best.output_two_ctas:
+            first = next((c for c, _ in hosting if not c.output_two_ctas), None)
+    if first is None:
+        return choice_timings, None
+    return sorted(choice_timings, key=lambda item: item[0] is not first), first
+
+
 def _is_prologue_fusion_enabled(template_node: BaseSchedulerNode) -> bool:
     """Check per-template flag, fall back to global config."""
     tb = template_node.get_template_node()
@@ -8323,6 +8390,20 @@ class Scheduler:
                 ms2 = node2._get_estimated_runtime()
                 ms2_fused = _estimate_fused_epilogue_runtime(node1, node2, ms2)
 
+            reordered_choice = None
+            if (
+                template_reduction
+                and benchmark_template_fusion
+                and _has_row_reduction(epilogue)
+            ):
+                choice_timings_iter, reordered_choice = (
+                    _order_reduction_epilogue_candidates(
+                        choice_timings_iter,
+                        multi_node.get_size()[-1],
+                        lambda c: choice_supports_fusion(c),
+                    )
+                )
+
             future_choices: list[tuple[Any, LambdaFuture | None, ModuleType]] = []
             template_choices = 0
             for choice, unfused_time in choice_timings_iter:
@@ -8350,7 +8431,11 @@ class Scheduler:
                 if is_triton and not choice_supports_fusion(choice):
                     continue
 
-                if benchmark_template_fusion and unfused_time >= ms1 + ms2:
+                if (
+                    benchmark_template_fusion
+                    and unfused_time >= ms1 + ms2
+                    and choice is not reordered_choice
+                ):
                     break
 
                 if template_choices >= config.max_template_fusion_benchmarked_choices:
