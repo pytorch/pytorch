@@ -29,16 +29,16 @@ static auto& lib = MetalShaderLibrary::getBundledLibrary();
 #endif
 
 static SoftmaxParams<uint32_t> narrow_params(const SoftmaxParams<uint64_t>& params) {
-  SoftmaxParams<uint32_t> result{.dim_size = c10::safe_conv<uint32_t>(params.dim_size, "uint32_t"),
-                                 .num_rows = c10::safe_conv<uint32_t>(params.num_rows, "uint32_t"),
-                                 .inner_size = c10::safe_conv<uint32_t>(params.inner_size, "uint32_t"),
-                                 .chunk_size = c10::safe_conv<uint32_t>(params.chunk_size, "uint32_t"),
-                                 .n_chunks = c10::safe_conv<uint32_t>(params.n_chunks, "uint32_t"),
+  SoftmaxParams<uint32_t> result{.dim_size = c10::safe_conv<uint32_t>(params.dim_size, "softmax dimension size"),
+                                 .num_rows = c10::safe_conv<uint32_t>(params.num_rows, "number of softmax rows"),
+                                 .inner_size = c10::safe_conv<uint32_t>(params.inner_size, "softmax inner size"),
+                                 .chunk_size = c10::safe_conv<uint32_t>(params.chunk_size, "softmax chunk size"),
+                                 .n_chunks = c10::safe_conv<uint32_t>(params.n_chunks, "number of softmax chunks"),
                                  .ndim = params.ndim,
                                  .dim = params.dim};
   for (const auto d : c10::irange(params.ndim)) {
-    result.sizes[d] = c10::safe_conv<uint32_t>(params.sizes[d], "uint32_t");
-    result.strides[d] = c10::safe_conv<uint32_t>(params.strides[d], "uint32_t");
+    result.sizes[d] = c10::safe_conv<uint32_t>(params.sizes[d], "softmax source size");
+    result.strides[d] = c10::safe_conv<uint32_t>(params.strides[d], "softmax source stride");
   }
   return result;
 }
@@ -98,6 +98,9 @@ static void softmax_mps_impl(const std::string& kernel,
   const auto n_chunks = std::clamp(split_target_groups / num_rows, uint64_t(1), ceil_div(dim_size, split_min_chunk));
   const auto chunk_size = ceil_div(dim_size, n_chunks);
   const bool use_split = contiguous_rows && !use_row_kernel && n_chunks > 1;
+  // the block kernel only implements the forward ops, which have no aux input
+  const bool use_block_kernel = contiguous_rows && !use_row_kernel && !use_split && !aux &&
+      dim_size <= uint64_t(kSoftmaxBlockElems) * kSoftmaxMaxThreads;
   // double the width for 2-byte dtypes so a threadgroup row spans a full 128-byte cache line
   const auto max_tg_x = uint64_t((self.element_size() == 2 ? 2u : 1u) * c10::metal::simdgroup_size);
   const auto tg_x = std::min(inner_size, max_tg_x);
@@ -113,6 +116,9 @@ static void softmax_mps_impl(const std::string& kernel,
       uint64_t(1), std::min(strided_target_groups / col_groups, dim_size / (strided_min_elems_per_thread * tg_y)));
   const auto strided_chunk_size = ceil_div(dim_size, strided_chunks);
   const bool use_strided_split = !use_row_kernel && !use_split && strided_chunks > 1;
+  // the serial kernel only implements the forward ops, which have no aux input
+  const bool use_serial =
+      !contiguous_rows && !aux && dim_size <= kSoftmaxSerialMaxDim && num_rows >= kSoftmaxSerialMinRows;
   SoftmaxParams<uint64_t> params{.dim_size = dim_size,
                                  .num_rows = num_rows,
                                  .inner_size = inner_size,
@@ -142,11 +148,20 @@ static void softmax_mps_impl(const std::string& kernel,
         const auto group = MTLSizeMake(kSoftmaxThreads, 1, 1);
         run_softmax(stream, kernel + "_partial", use_u32, grid, group, params, self_, aux, partials);
         run_softmax(stream, kernel + "_finalize", use_u32, grid, group, params, self_, aux, output, partials);
+      } else if (use_block_kernel) {
+        constexpr auto simd = uint64_t(c10::metal::simdgroup_size);
+        const auto grid = MTLSizeMake(num_rows, 1, 1);
+        const auto group = MTLSizeMake(ceil_div(dim_size, kSoftmaxBlockElems * simd) * simd, 1, 1);
+        run_softmax(stream, kernel + "_block", use_u32, grid, group, params, self_, aux, output);
       } else if (use_strided_split) {
         const auto grid = MTLSizeMake(ceil_div(inner_size, tg_x), num_rows / inner_size, strided_chunks);
         const auto group = MTLSizeMake(tg_x, tg_y, 1);
         run_softmax(stream, kernel + "_strided_partial", use_u32, grid, group, params, self_, aux, partials);
         run_softmax(stream, kernel + "_strided_finalize", use_u32, grid, group, params, self_, aux, output, partials);
+      } else if (use_serial) {
+        const auto grid = MTLSizeMake(ceil_div(num_rows, uint64_t(kSoftmaxThreads)), 1, 1);
+        const auto group = MTLSizeMake(kSoftmaxThreads, 1, 1);
+        run_softmax(stream, kernel + "_serial", use_u32, grid, group, params, self_, aux, output);
       } else {
         const auto grid = MTLSizeMake(ceil_div(inner_size, tg_x), num_rows / inner_size, 1);
         const auto group = MTLSizeMake(tg_x, tg_y, 1);

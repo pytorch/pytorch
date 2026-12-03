@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import json
 import logging
 import os
 from functools import partial
@@ -36,9 +37,12 @@ from torch._guards import compile_context, CompileContext
 from torch._higher_order_ops.wrap import inductor_compiled_code
 from torch._inductor.cudagraph_utils import (
     BoxedDeviceIndex,
+    check_current_accelerator_for_cudagraphs,
+    check_rng_state_for_cudagraphs,
     cudagraph_trees_clone_live_user_visible_outputs,
     CudagraphCachedInfo,
     CudagraphMetadata,
+    format_default_skip_message,
     get_input_storage_mutation_info,
     get_input_storage_mutation_reason,
     get_partition_cudagraph_metadata,
@@ -52,6 +56,7 @@ from torch._inductor.utils import (
     BoxedBool,
     CUDAGraphWrapperMetadata,
     GraphPartitionMap,
+    GraphPartitionPlan,
     InputType,
     is_gpu,
     output_node,
@@ -67,7 +72,7 @@ from .runtime.autotune_cache import AutotuneCacheBundler
 
 if TYPE_CHECKING:
     from collections import Counter
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from torch._inductor import metrics
     from torch._inductor.graph import GraphLowering
@@ -83,7 +88,7 @@ if TYPE_CHECKING:
     _BoxedCallable: TypeAlias = Callable[[Sequence[InputType]], object]
 
     class CompiledFnRunner(Protocol):
-        """Runner emitted by the Python wrapper when graph_partition is on.
+        """Runner emitted by the Python wrapper for a graph that uses graph partition.
 
         codegen writes a Runner class (see codegen/wrapper.py) whose partitions
         hold the per-partition callables and whose recursively_apply_fns rewrites
@@ -96,6 +101,53 @@ if TYPE_CHECKING:
 
 
 log = logging.getLogger(__name__)
+
+_FX_GRAPH_RUNNABLE_IDENTITY_PREFIX = "# torch._inductor.fx_graph_runnable: "
+
+
+def _fx_graph_runnable_identity(fx_kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    if fx_kwargs.get("is_backward", False):
+        graph_role = "backward"
+    elif fx_kwargs.get("is_inference", False):
+        graph_role = "inference"
+    else:
+        graph_role = "forward"
+    return {
+        "graph_id": fx_kwargs.get("graph_id"),
+        "graph_role": graph_role,
+    }
+
+
+def fx_graph_runnable_metadata(fx_kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    identity = _fx_graph_runnable_identity(fx_kwargs)
+    return {
+        "name": "fx_graph_runnable",
+        "encoding": "string",
+        **identity,
+    }
+
+
+def annotate_fx_graph_runnable(source: str, fx_kwargs: Mapping[str, Any]) -> str:
+    """Put the graph identity in the runnable payload for offline consumers."""
+    if not source:
+        return source
+    if source.startswith(_FX_GRAPH_RUNNABLE_IDENTITY_PREFIX):
+        _, separator, source = source.partition("\n")
+        if not separator:
+            return ""
+    identity = _fx_graph_runnable_identity(fx_kwargs)
+    compile_id = CompileContext.current_compile_id()
+    identity.update(
+        compiled_autograd_id=(
+            compile_id.compiled_autograd_id if compile_id is not None else None
+        ),
+        frame_id=compile_id.frame_id if compile_id is not None else None,
+        frame_compile_id=(
+            compile_id.frame_compile_id if compile_id is not None else None
+        ),
+    )
+    identity = json.dumps(identity, sort_keys=True)
+    return f"{_FX_GRAPH_RUNNABLE_IDENTITY_PREFIX}{identity}\n{source}"
 
 
 @dataclasses.dataclass
@@ -224,6 +276,42 @@ def prepare_cudagraph_post_compile(
         boxed_forward_device_index.set(compiled_graph.device_index())
 
 
+def _get_runtime_cudagraph_fail_reason(
+    compiled_graph: CompiledFxGraph,
+) -> str | None:
+    if config.cudagraph_policy is not None:
+        return None
+
+    device_types = [
+        device_type
+        for device_type in compiled_graph.device_types
+        if device_type not in ("cpu", "meta")
+    ]
+    if len(device_types) != 1:
+        return format_default_skip_message(
+            f"expected one accelerator device, got {device_types}"
+        )
+    device_type = device_types[0]
+    if not config.triton.cudagraph_trees and device_type != "cuda":
+        return format_default_skip_message(
+            f"non-Tree cudagraph capture requires CUDA, got {device_type!r}"
+        )
+    if reason := check_current_accelerator_for_cudagraphs(device_type):
+        return reason
+    if reason := check_rng_state_for_cudagraphs(device_type):
+        return reason
+
+    if config.triton.cudagraph_trees:
+        from torch._inductor.graph_tree_backend import is_graph_tree_backend_available
+
+        if not is_graph_tree_backend_available():
+            return format_default_skip_message(
+                "no Graph Trees backend registered for the current accelerator"
+            )
+
+    return None
+
+
 def cudagraph_post_compile(
     example_inputs: Sequence[InputType],
     compiled_graph: CompiledFxGraph,
@@ -243,7 +331,7 @@ def cudagraph_post_compile(
     if compiled_graph.cudagraph_info is None:
         raise AssertionError("compiled_graph.cudagraph_info must not be None")
     cached_info = compiled_graph.cudagraph_info
-    cudagraph_fail_reasons = cached_info.cudagraph_fail_reasons
+    cudagraph_fail_reasons = list(cached_info.cudagraph_fail_reasons)
     is_inference = compiled_graph.fx_kwargs["is_inference"]
     is_backward = compiled_graph.fx_kwargs["is_backward"]
 
@@ -253,6 +341,9 @@ def cudagraph_post_compile(
         maybe_handle_backward_generation(compiled_graph, boxed_forward_device_index)
         log_cudagraph_skip_and_bump_counter("skipping cudagraphs due to bisector")
         return
+
+    if runtime_reason := _get_runtime_cudagraph_fail_reason(compiled_graph):
+        cudagraph_fail_reasons.append(runtime_reason)
 
     if not cudagraph_fail_reasons:
         fx_kwargs = compiled_graph.fx_kwargs
@@ -349,7 +440,10 @@ def cudagraph_partition_post_compile(
 
     if compiled_graph.cudagraph_info is None:
         raise AssertionError("compiled_graph.cudagraph_info must not be None")
-    cudagraph_fail_reasons = compiled_graph.cudagraph_info.cudagraph_fail_reasons
+    cudagraph_fail_reasons = list(compiled_graph.cudagraph_info.cudagraph_fail_reasons)
+    runtime_reason = _get_runtime_cudagraph_fail_reason(compiled_graph)
+    if runtime_reason:
+        cudagraph_fail_reasons.append(runtime_reason)
 
     if (
         cudagraph_fail_reasons
@@ -359,6 +453,8 @@ def cudagraph_partition_post_compile(
         # cudagraphify is not called if there are no partitions
         BoxedBool.disable(cudagraphs)
         maybe_handle_backward_generation(compiled_graph, boxed_forward_device_index)
+        if runtime_reason:
+            log_cudagraph_skip_and_bump_counter(runtime_reason)
         return
 
     if compiled_graph.current_callable is None:
@@ -553,6 +649,7 @@ class CompiledFxGraph(OutputCode):
 
     cudagraph_info: CudagraphCachedInfo | None
     partition_maps: list[GraphPartitionMap] | None
+    partition_plan: GraphPartitionPlan
     has_uncaptured_partition: bool
     compile_region_name: str | None
     fx_kwargs: _CompileFxKwargs
@@ -652,6 +749,7 @@ class CompiledFxGraph(OutputCode):
         self.extern_libs_key = None
         self.cudagraph_info = None
         self.partition_maps = graph.partition_maps
+        self.partition_plan = graph.partition_plan
         self.has_uncaptured_partition = graph.has_uncaptured_partition
         self._defers_input_alignment = getattr(graph, "_defers_input_alignment", False)
         storage_mutation_info = get_input_storage_mutation_info(gm)
@@ -872,7 +970,8 @@ class CompiledFxGraph(OutputCode):
         This runs whether or not we have a cache hit, and always runs directly after we get a CompiledFxGraph.
         The results of this function are *not* saved in the cache itself.
         """
-        if config.graph_partition and _unstable_customized_partition_wrapper.wrapper:
+        customized_wrapper = _unstable_customized_partition_wrapper.wrapper
+        if self.partition_plan.uses_graph_partition and customized_wrapper:
             # Mechanically apply user-specified cudagraph wrappers without modification
             if self.recursively_apply_fns is None:
                 raise AssertionError("self.recursively_apply_fns must not be None")
@@ -883,7 +982,6 @@ class CompiledFxGraph(OutputCode):
                 CUDAGraphWrapperMetadata(num_partitions, i)
                 for i in range(num_partitions)
             ]
-            customized_wrapper = _unstable_customized_partition_wrapper.wrapper
             customized_wrappers_with_metadata = [
                 lambda f, m=metadata: customized_wrapper(f, m)
                 for metadata in wrapper_metadatas
@@ -921,6 +1019,24 @@ class CompiledFxGraph(OutputCode):
                 else:
                     counters["inductor"]["cudagraph_skips"] += 1
                 BoxedBool.disable(cudagraphs)
+            elif self.cudagraph_info is None:
+                # The graph compiled without CUDA graphs, so it has nothing to be
+                # wrapped with. A bundled AOTAutograd entry gets here when it is
+                # post-compiled under another triton.cudagraphs than it compiled
+                # under (deserialize_bundled_cache_entry reads the ambient flag),
+                # or holds a backward that an override_cudagraphs kept out beside
+                # its CUDA graphed forward: the two share its box.
+                reason = (
+                    "the graph having been compiled without them (triton.cudagraphs "
+                    "was off, or an override_cudagraphs kept it out)"
+                )
+                if any(is_gpu(device) for device in self.device_types):
+                    log_cudagraph_skip_and_bump_counter(
+                        format_default_skip_message(reason)
+                    )
+                else:
+                    counters["inductor"]["cudagraph_skips"] += 1
+                BoxedBool.disable(cudagraphs)
             else:
                 if is_backward:
                     if "boxed_forward_device_index" not in graph_kwargs:
@@ -937,9 +1053,9 @@ class CompiledFxGraph(OutputCode):
                         "boxed_forward_device_index", None
                     )
 
-                if config.graph_partition and policy is None:
-                    # With graph_partition=True, we skip some cudagraph checks
-                    # if it's supported with partition, so we use
+                if self.partition_plan.cudagraphs_per_partition and policy is None:
+                    # When the partitions are for CUDA Graphs, we skip some
+                    # cudagraph checks if it's supported with partition, so we use
                     # cudagraph_partition_post_compile.  When a CUDAGraphPolicy
                     # is active, we use cudagraph_post_compile instead so the
                     # policy controls wrapping via policy.cudagraphify().
@@ -969,7 +1085,7 @@ class CompiledFxGraph(OutputCode):
         )
 
         if self._original_gm is None and self._serialized_original_gm is not None:
-            from torch._subclasses import FakeTensorMode
+            from torch._subclasses.fake_tensor import FakeTensorMode
             from torch.fx._graph_pickler import GraphPickler
             from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
