@@ -68,11 +68,10 @@ importlib.import_module("filelock")
 max_block: int = TRITON_MAX_BLOCK["X"]
 
 
-def _get_no_split_threshold() -> int:
-    if torch.cuda.is_available():
-        props = DeviceProperties.create(
-            torch.device("cuda", torch.cuda.current_device())
-        )
+def _get_no_split_threshold(device) -> int:
+    device = torch.device(device)
+    if device.type == "cuda":
+        props = DeviceProperties.create(device)
         # These tests reduce the whole view to one output, so xnumel is 1.
         return V.choices._inner_reduction_no_split_threshold(
             props, xnumel=1, num_sm=props.multi_processor_count
@@ -855,7 +854,9 @@ class TritonBlockPointerTest(BlockDescriptorTestBase):
         # On SM100+, larger max_block means reductions that previously needed 2
         # kernels now fit in a single persistent kernel with fewer block pointers.
         reduction_numel = math.prod(view_size)
-        if num_triton_kernels == 2 and reduction_numel <= _get_no_split_threshold():
+        if num_triton_kernels == 2 and reduction_numel <= _get_no_split_threshold(
+            device
+        ):
             num_triton_kernels = 1
             if num_block_pointers is not None:
                 num_block_pointers = max(num_block_pointers - 2, 0)
@@ -1149,7 +1150,9 @@ class TritonBlockPointerTest(BlockDescriptorTestBase):
 
         # On SM100+, these reductions fit in a single persistent kernel.
         reduction_numel = math.prod(view_size)
-        if num_triton_kernels == 2 and reduction_numel <= _get_no_split_threshold():
+        if num_triton_kernels == 2 and reduction_numel <= _get_no_split_threshold(
+            device
+        ):
             num_triton_kernels = 1
             num_block_pointers = 1
 
@@ -1227,7 +1230,7 @@ class TritonBlockPointerTest(BlockDescriptorTestBase):
         reduction_numel = math.prod(size)
         if (
             expected_num_triton_kernels == 2
-            and reduction_numel <= _get_no_split_threshold()
+            and reduction_numel <= _get_no_split_threshold(device)
         ):
             expected_num_triton_kernels = 1
             expected_num_block_pointers = 1
@@ -1271,9 +1274,8 @@ class TritonBlockPointerTest(BlockDescriptorTestBase):
         expected_num_triton_kernels = 1 if cooperative_reductions else 2
 
         # On SM100+, these reductions fit in a single persistent kernel.
-        if (
-            expected_num_triton_kernels == 2
-            and view.numel() <= _get_no_split_threshold()
+        if expected_num_triton_kernels == 2 and view.numel() <= _get_no_split_threshold(
+            device
         ):
             expected_num_triton_kernels = 1
             expected_num_block_pointers = 0
