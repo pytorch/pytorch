@@ -38,7 +38,7 @@ from torch.testing._internal.common_utils import (  # type: ignore[attr-defined]
     TestCase,
 )
 from torch.testing._internal.distributed.fake_pg import FakeStore
-from torch.testing._internal.inductor_utils import HAS_GPU
+from torch.testing._internal.inductor_utils import requires_triton
 
 
 def load_test_module(name):
@@ -287,7 +287,7 @@ class TestWithNCCL(DistributedTestBase):
             else:
                 self.assertEqual(output, 0 * input)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_triton()
     @skip_if_lt_x_gpu(2)
     # https://github.com/pytorch/pytorch/issues/126338
     def test_inductor_dtypeview_memory_leak(self, device):
@@ -553,7 +553,7 @@ class TestWithNCCL(DistributedTestBase):
         )
         self.assertEqual(torch._C._distributed_c10d._get_work_registry_size(), 1)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_triton()
     @skip_if_lt_x_gpu(2)
     @fresh_cache()
     def test_threading(self, device):
@@ -1099,7 +1099,7 @@ class CompileTest(TestCase):
         if dist.is_initialized():
             dist.destroy_process_group()
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_triton()
     @fresh_cache()
     @torch._inductor.config.patch(
         {"aten_distributed_optimizations.enable_simple_overlap": False}
@@ -1155,7 +1155,7 @@ class CompileTest(TestCase):
         AOTIRunnerUtil.run(func, (arg,))
         torch.accelerator.synchronize()
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_triton()
     @fresh_cache()
     def test_inductor_all_reduce_coalesced(self, device):
         device = torch.device(torch.device(device).type, self.rank)
@@ -1197,7 +1197,7 @@ class CompileTest(TestCase):
 
         torch.accelerator.synchronize()
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_triton()
     @fresh_cache()
     def test_inductor_inplace_op_on_view(self, device):
         device = torch.device(torch.device(device).type, self.rank)
@@ -1224,7 +1224,7 @@ class CompileTest(TestCase):
             .run(code)
         )
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_triton()
     @fresh_cache()
     def test_inductor_all_reduce_non_contig_input(self, device):
         device = torch.device(torch.device(device).type, self.rank)
@@ -1254,7 +1254,7 @@ class CompileTest(TestCase):
         if "torch.ops._c10d_functional.wait_tensor.default" not in code:
             raise AssertionError("Expected wait_tensor.default in code")
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_triton()
     @unittest.skipIf(
         torch._inductor.config.triton.native_matmul, "no extern_kernels.mm"
     )
@@ -1299,7 +1299,7 @@ class CompileTest(TestCase):
                 "Expected wait_tensor return value to not be used in code"
             )
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_triton()
     @fresh_cache()
     def test_inductor_all_gather_into_tensor_single(self, device):
         device = torch.device(torch.device(device).type, self.rank)
@@ -1335,7 +1335,7 @@ class CompileTest(TestCase):
         TEST_WITH_TORCHINDUCTOR or IS_LINUX,
         "https://github.com/pytorch/pytorch/issues/146806",
     )
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_triton()
     @fresh_cache()
     def test_inductor_all_gather_into_tensor_coalesced(self, device):
         device = torch.device(torch.device(device).type, self.rank)
@@ -1367,7 +1367,7 @@ class CompileTest(TestCase):
 
         torch.accelerator.synchronize()
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_triton()
     @fresh_cache()
     def test_inductor_all_reduce_output_stride_matches_eager(self, device):
         device = torch.device(torch.device(device).type, self.rank)
@@ -1388,7 +1388,7 @@ class CompileTest(TestCase):
         self.assertEqual(compiled_y.stride(), eager_y.stride())
         self.assertEqual(compiled_z.stride(), eager_z.stride())
 
-    @unittest.skipIf(not HAS_GPU, "This is a GPU test!")
+    @requires_triton()
     @fresh_cache()
     def test_wait_tensor(self, device):
         device = torch.device(torch.device(device).type, self.rank)
@@ -1412,7 +1412,7 @@ class CompileTest(TestCase):
         AOTIRunnerUtil.run(func, (arg,))
         torch.accelerator.synchronize()
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_triton()
     @fresh_cache()
     def test_inductor_reduce_scatter_tensor_single(self, device):
         device = torch.device(torch.device(device).type, self.rank)
@@ -1440,7 +1440,7 @@ class CompileTest(TestCase):
         AOTIRunnerUtil.run(func, (arg,))
         torch.accelerator.synchronize()
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_triton()
     @fresh_cache()
     def test_inductor_reduce_scatter_tensor_coalesced(self, device):
         device = torch.device(torch.device(device).type, self.rank)
@@ -1474,7 +1474,7 @@ class CompileTest(TestCase):
 
         torch.accelerator.synchronize()
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_triton()
     @fresh_cache()
     def test_inductor_all_to_all_single(self, device):
         device = torch.device(torch.device(device).type, self.rank)
@@ -1520,7 +1520,7 @@ class CompileTest(TestCase):
             .run(code)
         )
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_triton()
     @fresh_cache()
     @torch._inductor.config.patch(
         {"aten_distributed_optimizations.enable_simple_overlap": False}
@@ -1563,7 +1563,7 @@ class CompileTest(TestCase):
         AOTIRunnerUtil.run(func, (arg,))
         torch.accelerator.synchronize()
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_triton()
     @fresh_cache()
     def test_ranks_and_tag(self, device):
         device = torch.device(torch.device(device).type, self.rank)
@@ -1584,7 +1584,7 @@ class CompileTest(TestCase):
         code = run_and_get_triton_code(compiled, arg)
         (FileCheck().check("all_reduce_.default(buf0, 'avg', '0')").run(code))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_triton()
     @fresh_cache()
     def test_compile_all_gather_into_tensor_out(self, device):
         device = torch.device(torch.device(device).type, self.rank)
@@ -1613,7 +1613,7 @@ class CompileTest(TestCase):
             .run(code)
         )
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_triton()
     @fresh_cache()
     def test_compile_reduce_scatter_tensor_out(self, device):
         device = torch.device(torch.device(device).type, self.rank)
