@@ -398,3 +398,7 @@ is_reduced_floating_point
 # torch/headeronly/util/irange.h
 integer_range
 irange
+
+# torch/headeronly/cpu/vec/sve/vec_float.h
+exp_u20_fast_path
+fexp_u20
