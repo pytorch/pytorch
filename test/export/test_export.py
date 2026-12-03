@@ -15197,10 +15197,6 @@ def forward(self, x, b_t, y):
     def test_export_autocast_casts_inputs(self):
         self._check_autocast_casts_inputs("cpu")
 
-    @requires_gpu
-    def test_export_autocast_casts_inputs_gpu(self):
-        self._check_autocast_casts_inputs(GPU_TYPE)
-
     def test_export_nested_autocast_dtypes(self):
         class Model(torch.nn.Module):
             def __init__(self):
@@ -19946,6 +19942,27 @@ class TestExportRNN(TorchTestCase):
 
 
 @unittest.skipIf(not torchdynamo.is_dynamo_supported(), "dynamo isn't support")
+class TestExportAutocast(TorchTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_export_autocast_casts_inputs(self, device):
+        # Inputs use the selected device; autocast uses that device's type.
+        device_type = torch.device(device).type
+
+        class Model(torch.nn.Module):
+            def forward(self, q, k, v):
+                with torch.autocast(device_type, dtype=torch.bfloat16):
+                    return F.scaled_dot_product_attention(q, k, v)
+
+        # Only autocast makes the dtypes of q, k and v match.
+        q = torch.randn(1, 4, 8, 16, device=device)
+        k = torch.randn(1, 4, 8, 16, device=device)
+        v = torch.randn(1, 4, 8, 16, dtype=torch.bfloat16, device=device)
+        exported_program = export(Model(), (q, k, v))
+        self.assertEqual(exported_program.module()(q, k, v), Model()(q, k, v))
+
+
+@unittest.skipIf(not torchdynamo.is_dynamo_supported(), "dynamo isn't support")
 class TestExportAutocastException(TorchTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -20183,6 +20200,7 @@ def _clone_export_device_test_class(cls):
 _DEVICE_EXPORT_TEST_SPECS = (
     (TestExportAccelerator, {"except_for": "cpu", "allow_xpu": True}),
     (TestExportRNN, {"except_for": "cpu", "allow_xpu": True}),
+    (TestExportAutocast, {"except_for": "cpu", "allow_xpu": True}),
     (TestExportAutocastException, {"except_for": "cpu", "allow_xpu": True}),
     (TestExportTriton, {"except_for": "cpu", "allow_xpu": True}),
     (TestExportAssociativeScan, {"except_for": "cpu", "allow_xpu": True}),
@@ -20202,6 +20220,9 @@ instantiate_device_type_tests(
 )
 instantiate_device_type_tests(
     TestExportRNN, globals(), except_for="cpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestExportAutocast, globals(), except_for="cpu", allow_xpu=True
 )
 instantiate_device_type_tests(
     TestExportAutocastException, globals(), except_for="cpu", allow_xpu=True
