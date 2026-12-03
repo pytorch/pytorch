@@ -564,7 +564,7 @@ def estimate_nccl_collective_runtime_nccl_estimator(snode) -> float | None:  # t
         # No backend registered for this device (e.g. a CPU-only process
         # group queried with an accelerator device).
         return None
-    if not getattr(backend, "_supports_time_estimate", False):
+    if not backend._supports_time_estimate:
         return None
 
     fn = eval(py_kernel_name)
@@ -1031,7 +1031,8 @@ def estimate_fx_collective_memory_footprint(fx_node: torch.fx.Node) -> int:
     return size if not is_all_reduce(fx_node) else size // 2
 
 
-def get_fx_collective_device(node: torch.fx.Node) -> torch.device | None:
+def get_fx_collective_device(node: torch.fx.Node) -> torch.device:
+    """Use the collective's tensor device, or the current accelerator without metadata."""
     for val in pytree.tree_leaves(node.meta.get("val")):
         if isinstance(val, torch.Tensor):
             return val.device
@@ -1039,7 +1040,7 @@ def get_fx_collective_device(node: torch.fx.Node) -> torch.device | None:
         for val in pytree.tree_leaves(arg.meta.get("val")):
             if isinstance(val, torch.Tensor):
                 return val.device
-    return None
+    return torch.device(_get_device_type_str())
 
 
 def estimate_nccl_collective_runtime_from_fx_node(
@@ -1087,7 +1088,7 @@ def estimate_nccl_collective_runtime_from_fx_node(
             f"expected fx_node.target to be an OpOverload, got {type(fx_node.target)}"
         )
     coll = get_collective_type_from_kernel_name(fx_node.target.name())
-    device = get_fx_collective_device(fx_node) or torch.device(_get_device_type_str())
+    device = get_fx_collective_device(fx_node)
 
     def _nccl_estimate() -> float | None:
         # TODO: Refactor with estimate_nccl_collective_runtime_nccl_estimator
@@ -1102,8 +1103,7 @@ def estimate_nccl_collective_runtime_from_fx_node(
             backend = pg._get_backend(device)
         except RuntimeError:
             return None
-        # getattr: out-of-tree backends may not expose the property.
-        if not getattr(backend, "_supports_time_estimate", False):
+        if not backend._supports_time_estimate:
             return None
 
         flat_args, flat_args_pytree_spec = pytree.tree_flatten((args, kwargs))

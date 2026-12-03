@@ -156,6 +156,11 @@ class TestNcclEstimateDeviceResolution(TestCase):
         dist.destroy_process_group()
 
     def test_fake_backend_uses_tensor_device_and_group(self):
+        from torch._inductor import comm_analysis as comm
+
+        registry = mock.patch.object(comm, "_collective_cost_estimators", {})
+        registry.start()
+        self.addCleanup(registry.stop)
         pg, group_name, group_size = self._init_pg("fake")
         try:
             node = _get_all_gather_node(group_size, group_name)
@@ -219,6 +224,14 @@ class TestNcclEstimateDeviceResolution(TestCase):
 
 class TestCollectiveCostEstimatorRegistry(TestCase):
     """Tests for backend-specific collective cost estimator registration."""
+
+    def setUp(self):
+        super().setUp()
+        from torch._inductor import comm_analysis as comm
+
+        registry = mock.patch.object(comm, "_collective_cost_estimators", {})
+        registry.start()
+        self.addCleanup(registry.stop)
 
     def test_accelerator_probe_retries_before_caching(self):
         from torch._inductor import comm_analysis as comm

@@ -13,7 +13,6 @@ import torch.fx as fx
 from torch._dynamo.utils import counters, dynamo_timed
 from torch._inductor import config
 from torch._inductor.comm_analysis import (
-    _get_device_type_str,
     estimate_fx_collective_memory_footprint,
     get_fx_collective_device,
     has_collective_cost_model,
@@ -483,19 +482,20 @@ class OverlapScheduler:
             enable_fusion_regions=enable_fusion_regions,
             log_estimations=True,
         )
-        self.missing_collective_estimates = any(
-            _get_collective_node_from_wait(node) not in self.node_estimations
+        self.missing_collective_estimates = OrderedSet(
+            start.name
             for node in self.graph.nodes
-            if _schedulable_wait_node(node)
+            if (start := _get_collective_node_from_wait(node)) is not None
+            and start not in self.node_estimations
         )
-        if self.missing_collective_estimates:
-            return
 
         # Make all to(device) non_blocking=False,
         # They can be implicitly depending by user logic on other to(device) non_blocking=True.
         # OverlapScheduler can put reads of non_blocking device_put before blocking one.
         # This results in dirty reads.
-        num_device_put_converted = make_all_device_put_sync(gm)
+        num_device_put_converted = 0
+        if not self.missing_collective_estimates:
+            num_device_put_converted = make_all_device_put_sync(gm)
         if num_device_put_converted > 0:
             log.warning(
                 "overlap_scheduling converted %d device_put operations from "
@@ -504,7 +504,8 @@ class OverlapScheduler:
             )
 
         # Build structures
-        stable_topological_sort(self.graph)
+        if not self.missing_collective_estimates:
+            stable_topological_sort(self.graph)
         self.nodes = list(self.graph.nodes)
         self.node_idx = {n: i for i, n in enumerate(self.nodes)}
         self._parent_lists: list[list[fx.Node]] = [
@@ -724,10 +725,7 @@ class OverlapScheduler:
                 if start is None:
                     raise AssertionError("wait node has no associated collective")
                 if start not in self.node_estimations:
-                    raise AssertionError(
-                        f"Missing estimation for collective {start.name}. "
-                        f"Ensure custom_runtime_estimation returns a value for this node."
-                    )
+                    continue
                 self.wait_to_start[node] = start
                 # For coalesced collectives, multiple waits share the same
                 # start node. Only register the first wait as the representative.
@@ -1020,10 +1018,26 @@ class OverlapScheduler:
         return [heapq.heappop(self.on_path_ready)[1]]
 
     def run(self) -> torch.fx.GraphModule:
-        """Run the scheduling algorithm."""
-        if self.missing_collective_estimates:
+        """Schedule overlap if the required collective estimates are available."""
+        missing = tuple(self.missing_collective_estimates)
+        if "benchmark" in (self.compute_estimator, self.collective_estimator):
+            from torch._inductor.fx_passes.node_runtime_estimation import (
+                can_benchmark_collective,
+            )
+
+            if can_benchmark_collective():
+                import torch.distributed as dist
+                from torch._subclasses.fake_tensor import unset_fake_temporarily
+
+                gathered: list[tuple[str, ...]] = [()] * dist.get_world_size()
+                with unset_fake_temporarily():
+                    dist.all_gather_object(gathered, missing)
+                missing = tuple(OrderedSet(name for names in gathered for name in names))
+        if missing:
             warning_once(
-                log, "Skipping overlap scheduling: missing collective estimates."
+                log,
+                "Skipping overlap scheduling: missing runtime estimates for %s.",
+                ", ".join(missing),
             )
             return self.gm
 
@@ -1979,10 +1993,7 @@ def schedule_overlap_bucketing(
     collective_devices: OrderedSet[str] = OrderedSet()
     for node in gm.graph.nodes:
         if (start := _get_collective_node_from_wait(node)) is not None:
-            device = get_fx_collective_device(start)
-            collective_devices.add(
-                device.type if device is not None else _get_device_type_str()
-            )
+            collective_devices.add(get_fx_collective_device(start).type)
     if not collective_devices:
         return gm
 
@@ -2000,23 +2011,26 @@ def schedule_overlap_bucketing(
         benchmark_available = can_benchmark_collective()
     else:
         benchmark_available = False
+    unsupported_devices = [
+        device for device in collective_devices if not has_collective_cost_model(device)
+    ]
     if (
         custom_runtime_estimation is None
         and not pge_profile_path
         and not benchmark_available
-        and not all(has_collective_cost_model(device) for device in collective_devices)
+        and unsupported_devices
     ):
         # The cost-based optimizations would consume invalid values, so
         # disable the pass instead.
         warning_once(
             log,
             "Skipping overlap scheduling: no collective runtime estimation "
-            "is available for all collective device types %s. Register a backend-specific "
+            "is available for device types %s. Register a backend-specific "
             "estimator via torch._inductor.comm_analysis."
             "register_collective_cost_estimator(), or select "
             "collective_estimator='benchmark' with an initialized process "
             "group, to enable the pass.",
-            ", ".join(sorted(collective_devices)),
+            ", ".join(sorted(unsupported_devices)),
         )
         return gm
 

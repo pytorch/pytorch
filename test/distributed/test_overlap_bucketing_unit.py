@@ -52,9 +52,12 @@ import torch._dynamo.test_case
 
 def _fixed_collective_runtime(node, _):
     from torch._inductor.fx_passes.bucketing import _get_collective_node_from_wait
+    from torch._inductor.fx_passes.overlap_scheduling import estimate_roofline_runtime_ms
 
     if any(_get_collective_node_from_wait(user) is node for user in node.users):
         return 0.01
+    if node.op == "call_function":
+        return estimate_roofline_runtime_ms(node) or None
     return None
 
 
@@ -1728,13 +1731,21 @@ class TestOverlapSchedulingNoMemoryLimit(InductorTestCase):
         # The collective is actually prefetched across the compute gap.
         self.assertTrue(scheduler.collective_info[ag].hiding_nodes)
 
+
+class TestOverlapEstimatorAvailability(InductorTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_unregistered_collective_benchmark(self):
         from torch._inductor import config
         from torch._inductor.fx_passes import node_runtime_estimation as estimation
+        from torch._inductor.fx_passes import overlap_scheduling
         from torch._inductor.fx_passes.overlap_scheduling import (
             schedule_overlap_bucketing,
         )
+        from torch.testing._internal.distributed.fake_pg import FakeStore
 
+        dist.init_process_group(backend="fake", rank=0, world_size=4, store=FakeStore())
+        self.addCleanup(dist.destroy_process_group)
         group_name = dist.distributed_c10d._get_default_group().group_name
 
         def func(x):
@@ -1762,8 +1773,12 @@ class TestOverlapSchedulingNoMemoryLimit(InductorTestCase):
             self.assertEqual(counters["inductor"][counter], previous)
 
             with patch.object(estimation, "can_benchmark_collective", return_value=True):
-                with config.patch(deterministic=True):
+                with (
+                    config.patch(deterministic=True),
+                    patch.object(overlap_scheduling, "OverlapScheduler") as scheduler,
+                ):
                     schedule_overlap_bucketing(gm, **options)
+                    scheduler.assert_not_called()
                 bench.assert_not_called()
 
                 bench.return_value = (None, "")
