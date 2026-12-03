@@ -18,11 +18,12 @@ from .._api import (
     MutableMemoryView,
     Notification,
     PeerId,
+    PreparedBatch,
     RemoteBuffer,
     Transport,
     Work,
 )
-from .._work import _FutureWork, _validate_timeout, wait_all
+from .._work import _BatchWork, _FutureWork, _validate_timeout, wait_all
 from ._memory import (
     _Registration,
     NIXLMemory,
@@ -34,6 +35,8 @@ from ._work import _live_transports, _NIXLWork
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from .._api import Memory
 
 
@@ -54,6 +57,101 @@ def _agent_name(name: str | bytes) -> str:
 
 
 _Pair = tuple[NIXLMemoryView, NIXLRemoteBuffer]
+
+
+class _NIXLPreparedBatch(PreparedBatch):
+    def __init__(
+        self,
+        transport: NIXLTransport,
+        operation: Literal["WRITE", "READ"],
+        transfers: list[tuple[MemoryView, RemoteBuffer]],
+        groups: list[tuple[Any, list[NIXLMemoryView], tuple[Any, Any]]],
+    ) -> None:
+        super().__init__(transport, operation, transfers)
+        self._nixl_transport = transport
+        self._groups = groups
+
+    def _submit_prepared(
+        self, deadline: float | None
+    ) -> tuple[list[Work], Exception | None]:
+        transport = self._nixl_transport
+        works: list[Work] = []
+        try:
+            with transport._locked(_remaining(deadline)):
+                agent = transport._ensure_open()
+                for handle, views, descriptors in self._groups:
+                    remaining = _remaining(deadline)
+                    if remaining == 0:
+                        error = TimeoutError(
+                            "transport batch timed out before dispatch"
+                        )
+                        if not works:
+                            raise error
+                        return works, error
+                    work = _NIXLWork(transport, views, remaining, release_handle=False)
+                    work._handle = handle
+                    work._descriptors = descriptors
+                    transport._post(agent, work, None)
+                    works.append(work)
+                    if work._error is not None:
+                        if isinstance(work._error, Exception):
+                            return works, work._error
+                        raise work._error
+                    if work._state not in ("PROC", "DONE"):
+                        return works, None
+                return works, None
+        except BaseException:
+            if works:
+                batch = _BatchWork(works, None, _remaining(deadline))
+                with self._lock:
+                    if self._state != "closed":
+                        self._active_work = batch
+            raise
+
+    def _release_handles_locked(self, agent: Any) -> None:
+        transport = self._nixl_transport
+        while self._groups:
+            handle = self._groups[-1][0]
+            try:
+                agent.release_xfer_handle(handle)
+            except BaseException:
+                transport._closing = True
+                _live_transports.add(transport)
+                raise
+            transport._transfers.pop(id(handle), None)
+            self._groups.pop()
+        if (
+            not transport._closing
+            and not transport._registrations
+            and not transport._transfers
+            and not transport._remote_agents
+        ):
+            _live_transports.discard(transport)
+
+    def _release_prepared(self, deadline: float | None) -> None:
+        transport = self._nixl_transport
+        with transport._locked(_remaining(deadline)):
+            if transport._closed:
+                self._groups.clear()
+            else:
+                self._release_handles_locked(transport._agent)
+            transport._discard_prepared_batch(self)
+
+    async def _release_prepared_async(self, deadline: float | None) -> None:
+        transport = self._nixl_transport
+        lock_deadline = (
+            time.monotonic() + transport._timeout if deadline is None else deadline
+        )
+        async with transport._locked_async(lock_deadline):
+            if transport._closed:
+                self._groups.clear()
+            else:
+                self._release_handles_locked(transport._agent)
+            transport._discard_prepared_batch(self)
+
+    def _close_from_transport(self) -> None:
+        self._release_handles_locked(self._nixl_transport._agent)
+        super()._close_from_transport()
 
 
 class NIXLTransport(Transport):
@@ -368,6 +466,11 @@ class NIXLTransport(Transport):
                     "memory is retained by CUDA stream transfers or graphs"
                 )
             if any(
+                cast(NIXLMemoryView, view)._memory._registration is registration
+                for view in self._prepared_batch_views()
+            ):
+                raise RuntimeError("memory is retained by an open prepared batch")
+            if any(
                 view._memory._registration is registration
                 for work in self._pending.values()
                 for view in work._views
@@ -467,10 +570,10 @@ class NIXLTransport(Transport):
                 self._remote_agents.remove(loaded_name)
             raise ValueError("remote buffer metadata names a different agent")
 
-    def _prepare(
-        self, agent: Any, operation: str, pairs: list[_Pair], timeout: float | None
-    ) -> _NIXLWork:
-        """Create one request; all pairs share a remote agent and memory types."""
+    def _initialize_group(
+        self, agent: Any, operation: str, pairs: list[_Pair]
+    ) -> tuple[Any, list[NIXLMemoryView], tuple[Any, Any]]:
+        """Build descriptors and a NIXL request handle for one homogeneous group."""
         local_entries, remote_entries = [], []
         for view, remote in pairs:
             reg, size = view._memory._registration, view.size()
@@ -480,21 +583,30 @@ class NIXLTransport(Transport):
         local_type = view._memory._registration.memory_type
         local_descs = agent.get_xfer_descs(local_entries, mem_type=local_type)
         remote_descs = agent.get_xfer_descs(remote_entries, mem_type=remote.memory_type)
-        work = _NIXLWork(self, [view for view, _ in pairs], timeout)
-        # A request handle belongs to exactly one live Work. Reusing a handle
-        # while its previous transfer is pending corrupts native request state.
-        work._handle = agent.initialize_xfer(
+        # A request handle belongs to at most one live Work at a time. Reusing a
+        # handle while its previous transfer is pending corrupts native state.
+        handle = agent.initialize_xfer(
             operation,
             local_descs,
             remote_descs,
             remote.agent_name,
             backends=[self._plugin],
         )
-        work._descriptors = (local_descs, remote_descs)
+        return handle, [view for view, _ in pairs], (local_descs, remote_descs)
+
+    def _prepare(
+        self, agent: Any, operation: str, pairs: list[_Pair], timeout: float | None
+    ) -> _NIXLWork:
+        """Create one request; all pairs share a remote agent and memory types."""
+        handle, views, descriptors = self._initialize_group(agent, operation, pairs)
+        work = _NIXLWork(self, views, timeout)
+        work._handle = handle
+        work._descriptors = descriptors
         return work
 
     def _post(self, agent: Any, work: _NIXLWork, notification: bytes | None) -> None:
-        self._transfers[id(work)] = work._handle
+        if work._release_handle:
+            self._transfers[id(work)] = work._handle
         self._pending[id(work)] = work
         _live_transports.add(self)
         try:
@@ -575,6 +687,89 @@ class NIXLTransport(Transport):
             notification=notification,
         )
 
+    def _group_batch(
+        self,
+        agent: Any,
+        operation: Literal["WRITE", "READ"],
+        transfers: list[tuple[MemoryView, RemoteBuffer]],
+        deadline: float | None,
+        *,
+        timeout_message: str = "transport batch timed out before dispatch",
+    ) -> dict[tuple[str, str, str], list[_Pair]]:
+        mutable = operation == "READ"
+        for local_buffer, remote_buffer in transfers:
+            self._check_transfer(local_buffer, remote_buffer, mutable=mutable)
+        # A NIXL descriptor list has one memory type, and a request one peer.
+        groups: dict[tuple[str, str, str], list[_Pair]] = {}
+        loaded: set[tuple[str, bytes]] = set()
+        for local_buffer, remote_buffer in transfers:
+            view = cast(NIXLMemoryView, local_buffer)
+            remote = cast(NIXLRemoteBuffer, remote_buffer)
+            if view.size() == 0:
+                continue
+            # Each remote registration carries its own partial metadata.
+            if (remote.agent_name, remote.metadata) not in loaded:
+                if _remaining(deadline) == 0:
+                    raise TimeoutError(timeout_message)
+                self._load_remote_agent(agent, remote)
+                loaded.add((remote.agent_name, remote.metadata))
+            local_type = view._memory._registration.memory_type
+            key = (remote.agent_name, local_type, remote.memory_type)
+            groups.setdefault(key, []).append((view, remote))
+        return groups
+
+    def _prepare_batch(
+        self,
+        operation: Literal["WRITE", "READ"],
+        transfers: Sequence[tuple[MemoryView, RemoteBuffer]],
+        *,
+        timeout: float | None,
+    ) -> PreparedBatch:
+        _validate_timeout(timeout)
+        timeout = self._timeout if timeout is None else timeout
+        # timeout=0 means non-blocking lock acquisition; positive timeouts bound prepare.
+        deadline = None if timeout == 0 else time.monotonic() + timeout
+        pairs = list(transfers)
+        with self._locked(timeout):
+            agent = self._ensure_open()
+            groups = self._group_batch(
+                agent,
+                operation,
+                pairs,
+                deadline,
+                timeout_message="transport batch timed out during prepare",
+            )
+            prepared: list[tuple[Any, list[NIXLMemoryView], tuple[Any, Any]]] = []
+            try:
+                for group_pairs in groups.values():
+                    if _remaining(deadline) == 0:
+                        raise TimeoutError("transport batch timed out during prepare")
+                    handle, views, descriptors = self._initialize_group(
+                        agent, operation, group_pairs
+                    )
+                    self._transfers[id(handle)] = handle
+                    _live_transports.add(self)
+                    prepared.append((handle, views, descriptors))
+            except BaseException:
+                for handle, _, _ in prepared:
+                    try:
+                        agent.release_xfer_handle(handle)
+                        self._transfers.pop(id(handle), None)
+                    except BaseException:
+                        self._closing = True
+                        _live_transports.add(self)
+                if (
+                    not self._closing
+                    and not self._registrations
+                    and not self._transfers
+                    and not self._remote_agents
+                ):
+                    _live_transports.discard(self)
+                raise
+            batch = _NIXLPreparedBatch(self, operation, pairs, prepared)
+            self._register_prepared_batch(batch)
+            return batch
+
     def _submit_batch(
         self,
         operation: Literal["WRITE", "READ"],
@@ -591,26 +786,7 @@ class NIXLTransport(Transport):
         deadline: float | None,
     ) -> tuple[list[Work], Exception | None]:
         agent = self._ensure_open()
-        mutable = operation == "READ"
-        for local_buffer, remote_buffer in transfers:
-            self._check_transfer(local_buffer, remote_buffer, mutable=mutable)
-        # A NIXL descriptor list has one memory type, and a request one peer.
-        groups: dict[tuple[str, str, str], list[_Pair]] = {}
-        loaded: set[tuple[str, bytes]] = set()
-        for local_buffer, remote_buffer in transfers:
-            view = cast(NIXLMemoryView, local_buffer)
-            remote = cast(NIXLRemoteBuffer, remote_buffer)
-            if view.size() == 0:
-                continue
-            # Each remote registration carries its own partial metadata.
-            if (remote.agent_name, remote.metadata) not in loaded:
-                if _remaining(deadline) == 0:
-                    raise TimeoutError("transport batch timed out before dispatch")
-                self._load_remote_agent(agent, remote)
-                loaded.add((remote.agent_name, remote.metadata))
-            local_type = view._memory._registration.memory_type
-            key = (remote.agent_name, local_type, remote.memory_type)
-            groups.setdefault(key, []).append((view, remote))
+        groups = self._group_batch(agent, operation, transfers, deadline)
         # Requests start one at a time, without rollback: a request NIXL rejects
         # stops dispatch and is reported after the started ones finish, per the
         # backend-agnostic batch contract in Transport._transfer_batch.
@@ -755,6 +931,7 @@ class NIXLTransport(Transport):
         if self._closed:
             return 0
         agent = self._agent
+        self._release_prepared_batches()
         for key, handle in list(self._transfers.items()):
             agent.release_xfer_handle(handle)
             del self._transfers[key]

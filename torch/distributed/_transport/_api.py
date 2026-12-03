@@ -5,6 +5,7 @@ import builtins
 import contextlib
 import numbers
 import operator
+import threading
 import time
 from abc import ABC, abstractmethod
 from datetime import timedelta
@@ -162,6 +163,237 @@ class Memory(Protocol):
     def to_remote_buffer(self, *, timeout: float | None = None) -> RemoteBuffer: ...
 
 
+class PreparedBatch:
+    """A batch of reads or writes validated once for repeated submission.
+
+    Pass the handle to :meth:`Transport.write_batch` /
+    :meth:`Transport.write_batch_async` (for a write batch) or
+    :meth:`Transport.read_batch` / :meth:`Transport.read_batch_async` (for a
+    read batch). At most one submission may be in flight at a time. A wait
+    timeout does not free the batch: it stays busy until every transfer is
+    terminal in the backend. Any transfer or dispatch failure retires the batch;
+    close it and prepare a new one. Local registrations are retained until
+    ``close()`` or transport close.
+    """
+
+    def __init__(
+        self,
+        transport: Transport,
+        operation: Literal["WRITE", "READ"],
+        transfers: list[tuple[MemoryView, RemoteBuffer]],
+    ) -> None:
+        self._transport = transport
+        self._operation = operation
+        self._transfers = transfers
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._state: Literal["ready", "in_flight", "retired", "closing", "closed"] = (
+            "ready"
+        )
+        self._active_work: Work | None = None
+        self._submitting = False
+        self._closing_active = False
+
+    def _retained_views(self) -> list[MemoryView]:
+        return [local for local, _ in self._transfers]
+
+    def _finish_work(self, work: Work) -> None:
+        error = work.exception()
+        with self._lock:
+            if self._active_work is not work or self._state != "in_flight":
+                return
+            self._active_work = None
+            self._state = "ready" if error is None else "retired"
+
+    def _begin_submit(self) -> None:
+        with self._lock:
+            active = (
+                self._active_work
+                if self._state == "in_flight" and not self._submitting
+                else None
+            )
+        if active is not None and active.is_completed():
+            self._finish_work(active)
+        with self._lock:
+            if self._state in ("closing", "closed"):
+                raise RuntimeError("prepared batch is closed")
+            if self._state == "retired":
+                raise RuntimeError(
+                    "prepared batch retired after a failure; close and prepare again"
+                )
+            if self._state == "in_flight":
+                raise RuntimeError("prepared batch already has a submission in flight")
+            self._state = "in_flight"
+            self._submitting = True
+
+    def _submit_prepared(
+        self, deadline: float | None
+    ) -> tuple[list[Work], Exception | None]:
+        return self._transport._submit_batch(self._operation, self._transfers, deadline)
+
+    def _submit(
+        self,
+        *,
+        async_op: bool,
+        timeout: float | None,
+        deadline: float | None,
+    ) -> int | Work:
+        self._begin_submit()
+        works: list[Work] = []
+        try:
+            works, dispatch_error = self._submit_prepared(deadline)
+            remaining = _remaining(deadline)
+            batch = _BatchWork(
+                works, dispatch_error, timeout if async_op else remaining
+            )
+        except BaseException:
+            with self._cond:
+                if works and self._active_work is None and self._state != "closed":
+                    self._active_work = _BatchWork(works, None, None)
+                if self._state == "in_flight":
+                    self._state = "retired"
+                self._submitting = False
+                self._cond.notify_all()
+            raise
+        if not works and dispatch_error is None:
+            with self._cond:
+                if self._state == "in_flight":
+                    self._state = "ready"
+                self._submitting = False
+                self._cond.notify_all()
+            return batch if async_op else 0
+        with self._cond:
+            if self._state != "closed":
+                self._active_work = batch
+            self._submitting = False
+            self._cond.notify_all()
+        if async_op:
+            return batch
+        try:
+            batch.wait()
+        finally:
+            if batch.is_completed():
+                self._finish_work(batch)
+        return 0
+
+    def _release_prepared(self, deadline: float | None) -> None:
+        """Release backend-owned resources; called only after DMA is terminal."""
+
+    async def _release_prepared_async(self, deadline: float | None) -> None:
+        """Async counterpart to ``_release_prepared``."""
+        self._release_prepared(deadline)
+
+    def _close_from_transport(self) -> None:
+        """Close when the parent transport closes (caller holds backend lock)."""
+        with self._cond:
+            self._active_work = None
+            self._state = "closed"
+            self._cond.notify_all()
+        self._transport._discard_prepared_batch(self)
+
+    def _acquire_close(self, deadline: float | None) -> tuple[bool, Work | None]:
+        with self._cond:
+            if self._state == "closed":
+                return True, None
+            self._state = "closing"
+            while self._submitting or self._closing_active:
+                remaining = _remaining(deadline)
+                if remaining == 0:
+                    raise TimeoutError(
+                        "prepared batch close timed out waiting for active operation"
+                    )
+                self._cond.wait(remaining)
+            if self._state == "closed":
+                return True, None
+            self._closing_active = True
+            return False, self._active_work
+
+    async def _acquire_close_async(
+        self, deadline: float | None
+    ) -> tuple[bool, Work | None]:
+        delay = 0.0
+        while True:
+            with self._cond:
+                if self._state == "closed":
+                    return True, None
+                self._state = "closing"
+                if not self._submitting and not self._closing_active:
+                    self._closing_active = True
+                    return False, self._active_work
+            remaining = _remaining(deadline)
+            if remaining == 0:
+                raise TimeoutError(
+                    "prepared batch close timed out waiting for active operation"
+                )
+            await asyncio.sleep(delay if remaining is None else min(delay, remaining))
+            delay = min(max(delay * 2, 1e-6), 1e-3)
+
+    def _release_close_active(self) -> None:
+        with self._cond:
+            self._closing_active = False
+            self._cond.notify_all()
+
+    def _finish_close(self) -> None:
+        with self._cond:
+            self._active_work = None
+            self._state = "closed"
+        self._transport._discard_prepared_batch(self)
+
+    def close(self, *, timeout: float | None = None) -> None:
+        """Drain any in-flight submission and release prepared resources."""
+        _validate_timeout(timeout)
+        timeout = self._transport._default_timeout if timeout is None else timeout
+        deadline = None if timeout is None else time.monotonic() + timeout
+        already_closed, active = self._acquire_close(deadline)
+        if already_closed:
+            return
+        try:
+            if active is not None and not active.is_completed():
+                remaining = timedelta(0)
+                if deadline is not None:
+                    remaining = timedelta(
+                        seconds=max(deadline - time.monotonic(), 1e-6)
+                    )
+                try:
+                    active.wait(remaining)
+                except BaseException as failure:
+                    if not active.is_completed() or (
+                        not isinstance(failure, Exception)
+                        and failure is not active.exception()
+                    ):
+                        raise
+            self._release_prepared(deadline)
+            self._finish_close()
+        finally:
+            self._release_close_active()
+
+    async def close_async(self, *, timeout: float | None = None) -> None:
+        """Await any in-flight submission and release prepared resources."""
+        _validate_timeout(timeout)
+        timeout = self._transport._default_timeout if timeout is None else timeout
+        deadline = None if timeout is None else time.monotonic() + timeout
+        already_closed, active = await self._acquire_close_async(deadline)
+        if already_closed:
+            return
+        try:
+            if active is not None and not active.is_completed():
+                try:
+                    await wait_all((active,), timeout=_remaining(deadline))
+                except Exception:
+                    if not active.is_completed():
+                        raise
+            await self._release_prepared_async(deadline)
+            self._finish_close()
+        finally:
+            self._release_close_active()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+
 class Transport(ABC):
     """Base class for one-sided tensor transports.
 
@@ -235,6 +467,8 @@ class Transport(ABC):
         self.device = torch.device(device) if device is not None else None
         self._default_timeout: float | None = None
         self._cuda_streams: dict[tuple[int, int], _CudaStreamOrdering] = {}
+        self._prepared_batches_lock = threading.Lock()
+        self._prepared_batches: set[PreparedBatch] = set()
 
     def _check_device(self, device: torch.device) -> None:
         if self.device is not None and (
@@ -456,7 +690,9 @@ class Transport(ABC):
     ) -> None:
         """Unregister memory after coordinating with peers to stop remote access.
 
-        Wait for locally submitted transfers using this registration first.
+        Wait for locally submitted transfers and close prepared batches using
+        this registration first. Backends implementing unregistration should
+        reject registrations whose views appear in ``_prepared_batch_views()``.
         Reused registrations share one lifetime: unregistering any handle
         invalidates all aliases, existing views, and exported descriptors.
         Register the tensor again and exchange fresh descriptors before reuse.
@@ -499,18 +735,23 @@ class Transport(ABC):
 
     def write_batch(
         self,
-        transfers: Sequence[tuple[MemoryView, RemoteBuffer]],
+        transfers: Sequence[tuple[MemoryView, RemoteBuffer]] | PreparedBatch,
         *,
         async_op: bool = False,
         timeout: float | None = None,
     ) -> int | Work:
         """Write each local view to its remote buffer as one batch.
 
+        ``transfers`` may be a sequence of ``(local_view, remote_buffer)`` pairs
+        or a :class:`PreparedBatch` returned by :meth:`prepare_write_batch`.
         Backends with native batching may override ``write_batch``/``read_batch``
         directly (for example, to return a single backend-specific ``Work``), or
-        override ``_submit_batch`` to reuse ``_BatchWork``. Overrides must
-        validate every pair before starting any, honor ``timeout``, and follow
-        the non-atomic batch contract on ``Transport``.
+        override ``_submit_batch`` to reuse ``_BatchWork``. Direct overrides of
+        ``write_batch``/``read_batch`` must also override ``_prepare_batch`` to
+        support prepared batches; otherwise ``prepare_*_batch`` raises
+        ``NotImplementedError``. Overrides must validate every pair before
+        starting any, honor ``timeout``, and follow the non-atomic batch
+        contract on ``Transport``.
         """
         return self._transfer_batch(
             "WRITE", transfers, async_op=async_op, timeout=timeout
@@ -518,23 +759,67 @@ class Transport(ABC):
 
     def read_batch(
         self,
-        transfers: Sequence[tuple[MutableMemoryView, RemoteBuffer]],
+        transfers: Sequence[tuple[MutableMemoryView, RemoteBuffer]] | PreparedBatch,
         *,
         async_op: bool = False,
         timeout: float | None = None,
     ) -> int | Work:
         """Read each remote buffer into its local view as one batch.
 
-        See ``write_batch`` for backend override requirements.
+        ``transfers`` may be a sequence of ``(local_view, remote_buffer)`` pairs
+        or a :class:`PreparedBatch` returned by :meth:`prepare_read_batch`. See
+        ``write_batch`` for backend override requirements.
         """
         return self._transfer_batch(
             "READ", transfers, async_op=async_op, timeout=timeout
         )
 
-    def _transfer_batch(
+    def prepare_write_batch(
+        self,
+        transfers: Sequence[tuple[MemoryView, RemoteBuffer]],
+        *,
+        timeout: float | None = None,
+    ) -> PreparedBatch:
+        """Validate and prepare a write batch for repeated submission."""
+        return self._prepare_batch("WRITE", transfers, timeout=timeout)
+
+    def prepare_read_batch(
+        self,
+        transfers: Sequence[tuple[MutableMemoryView, RemoteBuffer]],
+        *,
+        timeout: float | None = None,
+    ) -> PreparedBatch:
+        """Validate and prepare a read batch for repeated submission."""
+        return self._prepare_batch("READ", transfers, timeout=timeout)
+
+    def _prepare_batch(
         self,
         operation: Literal["WRITE", "READ"],
         transfers: Sequence[tuple[MemoryView, RemoteBuffer]],
+        *,
+        timeout: float | None,
+    ) -> PreparedBatch:
+        method_name = "read_batch" if operation == "READ" else "write_batch"
+        if type(self)._prepare_batch is Transport._prepare_batch and getattr(
+            type(self), method_name
+        ) is not getattr(Transport, method_name):
+            raise NotImplementedError(
+                f"{type(self).__name__} overrides {method_name} directly and does not "
+                "implement prepared batches"
+            )
+        _validate_timeout(timeout)
+        pairs = list(transfers)
+        mutable = operation == "READ"
+        for local, remote in pairs:
+            self._check_transfer(local, remote, mutable=mutable)
+        batch = PreparedBatch(self, operation, pairs)
+        self._register_prepared_batch(batch)
+        return batch
+
+    def _transfer_batch(
+        self,
+        operation: Literal["WRITE", "READ"],
+        transfers: Sequence[tuple[MemoryView, RemoteBuffer]] | PreparedBatch,
         *,
         async_op: bool,
         timeout: float | None,
@@ -542,6 +827,14 @@ class Transport(ABC):
         _validate_timeout(timeout)
         timeout = self._default_timeout if timeout is None else timeout
         deadline = None if timeout is None else time.monotonic() + timeout
+        if isinstance(transfers, PreparedBatch):
+            if transfers._transport is not self:
+                raise TypeError("prepared batch does not belong to this transport")
+            if transfers._operation != operation:
+                raise TypeError(f"expected a {operation.lower()} prepared batch")
+            return transfers._submit(
+                async_op=async_op, timeout=timeout, deadline=deadline
+            )
         # A batch is not atomic. If dispatch fails partway, the started Works
         # settle before the error is reported, though some destinations may
         # already be written and a failed backend Work may still pin buffers.
@@ -659,6 +952,27 @@ class Transport(ABC):
             ordering.close()
         self._cuda_streams.clear()
 
+    def _register_prepared_batch(self, batch: PreparedBatch) -> None:
+        with self._prepared_batches_lock:
+            self._prepared_batches.add(batch)
+
+    def _discard_prepared_batch(self, batch: PreparedBatch) -> None:
+        with self._prepared_batches_lock:
+            self._prepared_batches.discard(batch)
+
+    def _prepared_batch_views(self) -> list[MemoryView]:
+        """Return views retained by open prepared batches."""
+        with self._prepared_batches_lock:
+            batches = list(self._prepared_batches)
+        return [view for batch in batches for view in batch._retained_views()]
+
+    def _release_prepared_batches(self) -> None:
+        """Release open prepared batches during transport close."""
+        with self._prepared_batches_lock:
+            batches = list(self._prepared_batches)
+        for batch in batches:
+            batch._close_from_transport()
+
     async def write_async(
         self,
         local_buffer: MemoryView,
@@ -719,7 +1033,7 @@ class Transport(ABC):
 
     async def write_batch_async(
         self,
-        transfers: Sequence[tuple[MemoryView, RemoteBuffer]],
+        transfers: Sequence[tuple[MemoryView, RemoteBuffer]] | PreparedBatch,
         *,
         timeout: float | None = None,
     ) -> None:
@@ -728,7 +1042,7 @@ class Transport(ABC):
 
     async def read_batch_async(
         self,
-        transfers: Sequence[tuple[MutableMemoryView, RemoteBuffer]],
+        transfers: Sequence[tuple[MutableMemoryView, RemoteBuffer]] | PreparedBatch,
         *,
         timeout: float | None = None,
     ) -> None:
@@ -738,7 +1052,7 @@ class Transport(ABC):
     async def _transfer_batch_async(
         self,
         transfer_batch: Callable[..., int | Work],
-        transfers: Sequence[tuple[MemoryView, RemoteBuffer]],
+        transfers: Sequence[tuple[MemoryView, RemoteBuffer]] | PreparedBatch,
         timeout: float | None,
     ) -> None:
         _validate_timeout(timeout)
@@ -753,11 +1067,19 @@ class Transport(ABC):
 
         # Dispatch may wait on backend locks, so keep it off the event loop.
         work = cast(Work, await asyncio.to_thread(dispatch))
-        await wait_all((work,), timeout=_remaining(deadline))
+        try:
+            await wait_all((work,), timeout=_remaining(deadline))
+        finally:
+            if isinstance(transfers, PreparedBatch) and work.is_completed():
+                transfers._finish_work(work)
 
     @abstractmethod
     def close(self, *, timeout: float | None = None) -> None:
-        """Drain outstanding operations and release transport resources."""
+        """Drain outstanding operations and release transport resources.
+
+        Backends should call ``_release_prepared_batches()`` during cleanup
+        after draining pending transfers.
+        """
 
     async def close_async(self, *, timeout: float | None = None) -> None:
         """Await cleanup when supported by the backend.

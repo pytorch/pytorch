@@ -109,10 +109,13 @@ class _NIXLWork(_PollingWork):
         transport: NIXLTransport,
         views: list[NIXLMemoryView],
         timeout: float | None,
+        *,
+        release_handle: bool = True,
     ) -> None:
         super().__init__(timeout)
         self._transport = transport
         self._views = views
+        self._release_handle = release_handle
         self._descriptors: Any = None
         self._handle: Any = None
         self._state = "PROC"
@@ -138,17 +141,18 @@ class _NIXLWork(_PollingWork):
                 return False
             if self._state != "DONE" and self._error is None:
                 self._error = RuntimeError(f"NIXL transfer failed: {self._state}")
-            try:
-                transport._agent.release_xfer_handle(self._handle)
-                transport._transfers.pop(id(self))
-            except BaseException as error:
-                # Keep unreleased handles for close; disallow new requests so
-                # an old Work's identity cannot be reused as a new handle key.
-                # This is a one-way shutdown latch: close may be retried, but
-                # the transport must never accept new transfers after this error.
-                transport._closing = True
-                if self._error is None:
-                    self._error = error
+            if self._release_handle:
+                try:
+                    transport._agent.release_xfer_handle(self._handle)
+                    transport._transfers.pop(id(self))
+                except BaseException as error:
+                    # Keep unreleased handles for close; disallow new requests so
+                    # an old Work's identity cannot be reused as a new handle key.
+                    # This is a one-way shutdown latch: close may be retried, but
+                    # the transport must never accept new transfers after this error.
+                    transport._closing = True
+                    if self._error is None:
+                        self._error = error
             transport._pending.pop(id(self))
             # Lock-free readers use the recorded error and finalized bookkeeping.
             # Publish completion last; completed Works are never reset.

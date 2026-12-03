@@ -540,6 +540,23 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
             self.assertTrue(work.wait(timedelta(seconds=30)))
         self.assertEqual(self._receive(second), [(first.peer_id, b"x")])
 
+    def test_prepared_batch_closed_and_timeout_zero(self):
+        first, second = self.make_transport_pair()
+        src = torch.arange(8, dtype=torch.uint8)
+        dst = torch.zeros(8, dtype=torch.uint8)
+        view = first.register_memory(src).to_view()
+        remote = second.register_memory(dst).to_remote_buffer()
+        batch = first.prepare_write_batch([(view, remote)], timeout=0)
+        self.assertEqual(first.write_batch(batch), 0)
+        self.assertEqual(dst, src)
+        batch.close()
+
+        first.close()
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            first.prepare_write_batch([])
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            first.prepare_read_batch([])
+
 
 _RUN_INTEGRATION = os.environ.get("RUN_MOONCAKE_INTEGRATION") == "1"
 

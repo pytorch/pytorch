@@ -592,6 +592,226 @@ class TestTransportBatch(TestCase):
         with patch.object(transport, "write", blocking_write):
             asyncio.run(run())
 
+    def test_prepared_batch_one_in_flight_and_timeout_stays_busy(self):
+        transport = _ScriptedTransport()
+        batch = transport.prepare_write_batch([_PAIR])
+        work = transport.write_batch(batch, async_op=True)
+        with self.assertRaisesRegex(RuntimeError, "in flight"):
+            transport.write_batch(batch)
+        with self.assertRaisesRegex(TimeoutError, "remains pending"):
+            work.wait(timedelta(milliseconds=10))
+        # A wait timeout does not free the batch while DMA is still pending.
+        with self.assertRaisesRegex(RuntimeError, "in flight"):
+            transport.write_batch(batch)
+        transport.transfers[0].set_result(None)
+        self.assertTrue(work.wait())
+        # Once terminal and successful, the batch can be submitted again.
+        work2 = transport.write_batch(batch, async_op=True)
+        transport.transfers[1].set_result(None)
+        self.assertTrue(work2.wait())
+
+        # A sync submit timeout also keeps the batch busy until terminal.
+        with self.assertRaisesRegex(TimeoutError, "remains pending"):
+            transport.write_batch(batch, timeout=0.01)
+        with self.assertRaisesRegex(RuntimeError, "in flight"):
+            transport.write_batch(batch)
+        transport.transfers[2].set_result(None)
+
+        # An asyncio submit timeout also keeps the batch busy until terminal.
+        clock = SimpleNamespace(now=0.0)
+        clock.monotonic = lambda: clock.now
+        orig_write = transport.write
+
+        def write_and_expire(*args, **kwargs):
+            work = orig_write(*args, **kwargs)
+            clock.now = 1.0
+            return work
+
+        with (
+            patch.object(_api, "time", clock),
+            patch.object(transport, "write", side_effect=write_and_expire),
+        ):
+            with self.assertRaisesRegex(TimeoutError, "remain pending"):
+                asyncio.run(transport.write_batch_async(batch, timeout=0.5))
+        with self.assertRaisesRegex(RuntimeError, "in flight"):
+            transport.write_batch(batch)
+        transport.transfers[3].set_result(None)
+        work3 = transport.write_batch(batch, async_op=True)
+        transport.transfers[4].set_result(None)
+        self.assertTrue(work3.wait())
+        batch.close()
+
+    def test_prepared_batch_failure_retires(self):
+        transport = _ScriptedTransport()
+        batch = transport.prepare_write_batch([_PAIR])
+        work = transport.write_batch(batch, async_op=True)
+        transport.transfers[0].set_exception(RuntimeError("transfer failed"))
+        with self.assertRaisesRegex(RuntimeError, "transfer failed"):
+            work.wait()
+        with self.assertRaisesRegex(RuntimeError, "retired"):
+            transport.write_batch(batch)
+        # Closing a retired batch succeeds cleanly so callers can release it.
+        batch.close()
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            transport.write_batch(batch)
+
+        # Dispatch failure also retires the batch.
+        failing = _ScriptedTransport(fail_dispatch_at=0)
+        batch2 = failing.prepare_write_batch([_PAIR])
+        with self.assertRaisesRegex(RuntimeError, "dispatch failed"):
+            failing.write_batch(batch2)
+        with self.assertRaisesRegex(RuntimeError, "retired"):
+            failing.write_batch(batch2)
+        batch2.close()
+
+        # Asyncio transfer failure retires the batch immediately on completion.
+        async_transport = _ScriptedTransport()
+        batch3 = async_transport.prepare_write_batch([_PAIR])
+
+        async def run_failing():
+            task = asyncio.create_task(async_transport.write_batch_async(batch3))
+            while not async_transport.transfers:
+                await asyncio.sleep(0)
+            async_transport.transfers[0].set_exception(RuntimeError("async failed"))
+            with self.assertRaisesRegex(RuntimeError, "async failed"):
+                await asyncio.wait_for(task, 5)
+
+        asyncio.run(run_failing())
+        self.assertEqual(batch3._state, "retired")
+        with self.assertRaisesRegex(RuntimeError, "retired"):
+            async_transport.write_batch(batch3)
+        batch3.close()
+
+    def test_prepared_batch_close_drains_and_retries(self):
+        transport = _ScriptedTransport()
+        batch = transport.prepare_write_batch([_PAIR])
+        transport.write_batch(batch, async_op=True)
+        with patch.object(
+            batch, "_release_prepared", wraps=batch._release_prepared
+        ) as release:
+            with self.assertRaisesRegex(TimeoutError, "remains pending"):
+                batch.close(timeout=0.01)
+            self.assertEqual(release.call_count, 0)
+            self.assertIn(batch, transport._prepared_batches)
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                transport.write_batch(batch)
+            transport.transfers[0].set_result(None)
+            batch.close(timeout=1)
+            self.assertEqual(release.call_count, 1)
+        self.assertNotIn(batch, transport._prepared_batches)
+
+        # Same retryable drain behavior on close_async.
+        batch2 = transport.prepare_write_batch([_PAIR])
+        transport.write_batch(batch2, async_op=True)
+        with patch.object(
+            batch2, "_release_prepared", wraps=batch2._release_prepared
+        ) as release:
+            with self.assertRaisesRegex(TimeoutError, "remain pending"):
+                asyncio.run(batch2.close_async(timeout=0.01))
+            self.assertEqual(release.call_count, 0)
+            self.assertIn(batch2, transport._prepared_batches)
+            transport.transfers[1].set_result(None)
+            asyncio.run(batch2.close_async(timeout=1))
+            self.assertEqual(release.call_count, 1)
+        self.assertNotIn(batch2, transport._prepared_batches)
+
+    def test_prepared_batch_close_async_cancellation_propagates(self):
+        transport = _ScriptedTransport()
+        batch = transport.prepare_write_batch([_PAIR])
+        transport.write_batch(batch, async_op=True)
+
+        async def cancel_and_complete(works, *, timeout=None):
+            transport.transfers[0].set_result(None)
+            raise asyncio.CancelledError
+
+        with (
+            patch.object(_api, "wait_all", side_effect=cancel_and_complete),
+            patch.object(
+                batch, "_release_prepared", wraps=batch._release_prepared
+            ) as release,
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(batch.close_async(timeout=1))
+            self.assertEqual(release.call_count, 0)
+            self.assertIn(batch, transport._prepared_batches)
+            asyncio.run(batch.close_async(timeout=1))
+            self.assertEqual(release.call_count, 1)
+        self.assertNotIn(batch, transport._prepared_batches)
+
+    def test_prepared_batch_close_waits_for_submit_and_serializes(self):
+        transport = _ScriptedTransport()
+        batch = transport.prepare_write_batch([_PAIR])
+        entered = threading.Event()
+        proceed = threading.Event()
+        orig_submit = batch._submit_prepared
+
+        def gated_submit(deadline):
+            entered.set()
+            if not proceed.wait(5):
+                raise RuntimeError("timed out waiting to finish submit")
+            return orig_submit(deadline)
+
+        async def run():
+            submit_task = asyncio.create_task(transport.write_batch_async(batch))
+            while not entered.is_set():
+                await asyncio.sleep(0)
+            submit_task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await submit_task
+            close_task = asyncio.create_task(batch.close_async(timeout=5))
+            await asyncio.sleep(0)
+            self.assertFalse(close_task.done())
+            proceed.set()
+            while not transport.transfers:
+                await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            # Still draining the work dispatched by the cancelled submit.
+            self.assertFalse(close_task.done())
+            transport.transfers[0].set_result(None)
+            await asyncio.wait_for(close_task, 5)
+
+        with patch.object(batch, "_submit_prepared", side_effect=gated_submit):
+            asyncio.run(run())
+        self.assertNotIn(batch, transport._prepared_batches)
+
+        # Concurrent close() calls serialize and run release exactly once.
+        batch2 = transport.prepare_write_batch([_PAIR])
+        in_release = threading.Event()
+        finish_release = threading.Event()
+        calls = 0
+
+        def gated_release(deadline):
+            nonlocal calls
+            calls += 1
+            in_release.set()
+            if not finish_release.wait(5):
+                raise RuntimeError("timed out waiting to finish release")
+
+        with patch.object(batch2, "_release_prepared", side_effect=gated_release):
+            first = threading.Thread(target=batch2.close, kwargs={"timeout": 5})
+            second = threading.Thread(target=batch2.close, kwargs={"timeout": 5})
+            first.start()
+            self.assertTrue(in_release.wait(5))
+            second.start()
+            finish_release.set()
+            first.join(5)
+            second.join(5)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(calls, 1)
+
+    def test_prepare_batch_rejects_direct_batch_override(self):
+        class _CustomBatchTransport(_ScriptedTransport):
+            def write_batch(self, transfers, *, async_op=False, timeout=None):
+                return 0
+
+        transport = _CustomBatchTransport()
+        with self.assertRaisesRegex(NotImplementedError, "write_batch"):
+            transport.prepare_write_batch([_PAIR])
+        # Unoverridden read_batch still supports the default prepared batch path.
+        batch = transport.prepare_read_batch([_PAIR])
+        batch.close()
+
 
 if __name__ == "__main__":
     run_tests()
