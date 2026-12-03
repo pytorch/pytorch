@@ -8,6 +8,7 @@ from torch._inductor import config
 from torch._inductor.autows_utils import (
     has_clc_tile_scheduler,
     has_meta_ws,
+    has_two_ctas,
     meta_ws_enabled,
 )
 from torch._inductor.heuristics.registry import (
@@ -212,9 +213,13 @@ class TestMaxAutotuneBlackwell(TestCase):
         not (has_meta_ws() and has_clc_tile_scheduler()),
         "Needs Meta Triton autoWS with the CLC tile scheduler",
     )
-    def test_blackwell_persistent_tma_clc_tile_schedule(self):
+    @parametrize("two_ctas", (False, True))
+    def test_blackwell_persistent_tma_clc_tile_schedule(self, two_ctas):
         # With CLC on, the autoWS template's tile loop is a CLC while loop over
-        # a grid of all tiles, and the result matches eager.
+        # a grid of all tiles, and the result matches eager. TMA store is on,
+        # which also offers the 2-CTA configs.
+        if two_ctas and not has_two_ctas():
+            self.skipTest("Triton lacks tl.dot(two_ctas=)")
         M, N, K = 1024, 512, 512
         a = torch.randn(M, K, dtype=torch.bfloat16, device=GPU_TYPE)
         b = torch.randn(K, N, dtype=torch.bfloat16, device=GPU_TYPE)
@@ -223,18 +228,23 @@ class TestMaxAutotuneBlackwell(TestCase):
                 "max_autotune": True,
                 "triton.enable_persistent_tma_matmul": True,
                 "triton.enable_template_autows": True,
+                "triton.enable_template_tma_store": True,
+                "triton.enable_host_side_tma": False,
                 "triton.blackwell_persistent_clc": True,
+                "triton.blackwell_persistent_clc_two_ctas": two_ctas,
                 "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
-                "test_configs.autotune_choice_desc_regex": "TILE_SCHEDULE=2",
+                "test_configs.autotune_choice_desc_regex": (
+                    f"(?=.*TILE_SCHEDULE=2)(?=.*TWO_CTAS={two_ctas})"
+                ),
             }
         ):
             c_actual, code = run_and_get_code(torch.compile(torch.mm), a, b)
         torch.testing.assert_close(
             c_actual, (a.float() @ b.float()).to(torch.bfloat16), atol=1e-2, rtol=1e-2
         )
-        FileCheck().check("tl.clc_tile_scheduler()").check("sched.advance()").run(
-            code[0]
-        )
+        FileCheck().check(f"TWO_CTAS : tl.constexpr = {two_ctas}").check(
+            "tl.clc_tile_scheduler()"
+        ).check("tma_descriptor0.store").check("sched.advance()").run(code[0])
 
     @unittest.skipIf(
         not has_datacenter_blackwell_tma_device(),
