@@ -3691,6 +3691,9 @@ class TestFullyShardCudaGraph(FSDPTestContinuous):
         fully_shard(model[0], mesh=mesh)
         fully_shard(model[1], mesh=mesh)
         fully_shard(model, mesh=mesh)
+        # Misprefetch model[1] during model[0]'s backward so finalize_backward
+        # sees a pending all-gather to clean up inside CUDA graph capture.
+        model[0].set_modules_to_backward_prefetch([model[1]])
         static_inputs = [torch.randn(4, 8, device=device) for _ in range(2)]
 
         def run_accumulation() -> None:
