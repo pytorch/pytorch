@@ -1167,6 +1167,19 @@ void fakeFallback(
     return;
   }
 
+  // Keep in sync with the Storage check in validate() in fake_tensor.py
+  for (const auto i : c10::irange(num_arguments)) {
+    const auto& arg = (*stack)[arguments_begin + i];
+    TORCH_CHECK(
+        !arg.isStorage() || arg.toStorage().device().is_meta(),
+        "Found a real storage on device ",
+        arg.toStorage().device(),
+        " in ",
+        op.operator_name(),
+        ", but a fake mode can only use fake (meta) storages. Copy it outside "
+        "the mode.");
+  }
+
   bool has_mode_fakes = false;
   bool has_python_inputs = false;
   const auto input_values = torch::jit::last(*stack, num_arguments);
