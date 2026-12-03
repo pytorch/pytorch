@@ -32,11 +32,7 @@ from torch.distributed.checkpoint.planner import (
 )
 from torch.distributed.checkpoint.storage import WriteResult
 from torch.futures import Future
-from torch.testing._internal.common_device_type import (
-    Capability,
-    instantiate_device_type_tests,
-    requires_capabilities,
-)
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -79,7 +75,15 @@ class TestModule(torch.nn.Module):
         )
 
 
-class TestDistributedCheckpointing(ShardedTensorTestBase):
+class _CheckpointTestBase(ShardedTensorTestBase):
+    def setUp(self) -> None:
+        backend = dist.Backend.default_device_backend_map.get(self.device_type)
+        if backend is None or not dist.is_backend_available(backend):
+            self.skipTest(f"No distributed backend available for {self.device_type}")
+        super().setUp()
+
+
+class TestDistributedCheckpointing(_CheckpointTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @property
@@ -87,15 +91,13 @@ class TestDistributedCheckpointing(ShardedTensorTestBase):
         return 2
 
     @skip_if_lt_x_gpu(2)
-    @requires_capabilities(
-        Capability.distributed.backend,
-    )
     @with_comms(init_rpc=False)
     def test_tensor_metadata_with_missing_rank_spec(self, device) -> None:
+        device_type = torch.device(device).type
         spec = ChunkShardingSpec(
             dim=0,
             placements=[
-                f"rank:1/{self.device_type}:1",
+                f"rank:1/{device_type}:1",
             ],
         )
 
@@ -106,12 +108,9 @@ class TestDistributedCheckpointing(ShardedTensorTestBase):
         self.assertEqual(1, len(st_md.chunks))
 
     @skip_if_lt_x_gpu(2)
-    @requires_capabilities(
-        Capability.distributed.backend,
-    )
     @with_comms(init_rpc=False)
     def test_default_metadata(self, device) -> None:
-        device = torch.device(self.device_type, self.rank)
+        device = torch.device(torch.device(device).type, self.rank)
         spec = ChunkShardingSpec(
             dim=0,
             placements=[
@@ -306,25 +305,23 @@ class _FailureTestMixin:
         self._test_dist_failure(_load, kwargs)
 
 
-class TestDistributedFailure(_FailureTestMixin, ShardedTensorTestBase):
+class TestDistributedFailure(_FailureTestMixin, _CheckpointTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    def get_spec(self):
+    def get_spec(self, device):
+        device_type = torch.device(device).type
         return ChunkShardingSpec(
             dim=0,
             placements=[
-                f"rank:{r}/{self.device_type}:{r}" for r in range(dist.get_world_size())
+                f"rank:{r}/{device_type}:{r}" for r in range(dist.get_world_size())
             ],
         )
 
     @skip_if_lt_x_gpu(2)
-    @requires_capabilities(
-        Capability.distributed.backend,
-    )
     @with_comms(init_rpc=False)
     def test_dummy_writer_works(self, device) -> None:
         state_dict = {
-            "sharded": sharded_tensor.rand(self.get_spec(), 20, 20),
+            "sharded": sharded_tensor.rand(self.get_spec(device), 20, 20),
             "replicated": torch.rand(10, 10),
             "bytes": [1, 2, 3, 4],
         }
@@ -332,13 +329,10 @@ class TestDistributedFailure(_FailureTestMixin, ShardedTensorTestBase):
         save_state_dict(state_dict, FaultyStorageWriter({}))
 
     @skip_if_lt_x_gpu(2)
-    @requires_capabilities(
-        Capability.distributed.backend,
-    )
     @with_comms(init_rpc=False)
     def test_dummy_reader_works(self, device) -> None:
         state_dict = {
-            "sharded": sharded_tensor.rand(self.get_spec(), 20, 20),
+            "sharded": sharded_tensor.rand(self.get_spec(device), 20, 20),
             "replicated": torch.rand(10, 10),
             "bytes": [1, 2, 3, 4],
         }
@@ -347,13 +341,10 @@ class TestDistributedFailure(_FailureTestMixin, ShardedTensorTestBase):
         load_state_dict(state_dict, FaultyStorageReader(metadata, {}))
 
     @skip_if_lt_x_gpu(4)
-    @requires_capabilities(
-        Capability.distributed.backend,
-    )
     @with_comms(init_rpc=False)
     def test_save_error_handling(self, device) -> None:
         state_dict = {
-            "sharded": sharded_tensor.rand(self.get_spec(), 20, 20),
+            "sharded": sharded_tensor.rand(self.get_spec(device), 20, 20),
             "replicated": torch.rand(10, 10),
             "bytes": [1, 2, 3, 4],
         }
@@ -370,13 +361,10 @@ class TestDistributedFailure(_FailureTestMixin, ShardedTensorTestBase):
         self._test_save(state_dict, coordinator=1, fail_finish=[1])
 
     @skip_if_lt_x_gpu(4)
-    @requires_capabilities(
-        Capability.distributed.backend,
-    )
     @with_comms(init_rpc=False)
     def test_load_error_handling(self, device) -> None:
         state_dict = {
-            "sharded": sharded_tensor.rand(self.get_spec(), 20, 20),
+            "sharded": sharded_tensor.rand(self.get_spec(device), 20, 20),
             "replicated": torch.rand(10, 10),
             "bytes": [1, 2, 3, 4],
         }
