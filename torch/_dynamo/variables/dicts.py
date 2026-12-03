@@ -124,7 +124,11 @@ def _contains_nan(value: Any) -> bool:
 def _guard_nan_key(key: VariableTracker, *, site_orig: str | None = None) -> None:
     # CONSTANT_MATCH accepts distinct NaNs, but dictionary lookups depend
     # on their identity, including NaNs nested inside tuple keys.
-    if key.source and _contains_nan(_get_literal_key(key)):
+    if (
+        key.source
+        and not is_constant_source(key.source)
+        and _contains_nan(_get_literal_key(key))
+    ):
         install_guard(
             key.make_guard(GuardBuilder.ID_MATCH),
             recompile_hint=(

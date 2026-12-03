@@ -249,6 +249,7 @@ from .descriptors import (
     WrapperDescriptorVariable,
 )
 from .dicts import (
+    _contains_nan,
     ConstDictVariable,
     DictKeysVariable,
     MappingProxyVariable,
@@ -1571,10 +1572,10 @@ class VariableBuilder:
         elif istype(value, (dict, collections.defaultdict, collections.OrderedDict)):
             self.install_guards(GuardBuilder.TYPE_MATCH)
             snapshot, reordered = _dict_items_and_order(value, self.get_source())
-            from .dicts import _contains_nan
-
+            const_dict_src = is_constant_source(self.source)
             all_const = all(
-                ConstantVariable.is_literal(k) and not _contains_nan(k)
+                ConstantVariable.is_literal(k)
+                and (const_dict_src or not _contains_nan(k))
                 for _, k, _ in snapshot
             )
 
@@ -1582,7 +1583,7 @@ class VariableBuilder:
             # keys lazily by adding a dict_getitem entry for each accessed key.
             # For cases where we need to guard on all keys, we lazily put guards
             # during the dict call_method (check dicts.py)
-            if not all_const:
+            if not all_const and not const_dict_src:
                 # Guard on the key order
                 # This is not ideal, i.e., there is no need to guard on the key
                 # order. But we guard on the key order because of the complexity

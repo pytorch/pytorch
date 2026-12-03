@@ -7844,6 +7844,7 @@ class HigherOrderOpDeviceTests(torch._dynamo.test_case.TestCase):
             "sibling_hop_escaping_new_context",
             "sibling_hop_escaping_new_list_context",
             "partial_mutated_arg_constant",
+            "pinned_is_and_const_nan_dict",
         ),
     )
     def test_cross_scope_and_constant_source_function_alias_guards(
@@ -8009,35 +8010,70 @@ class HigherOrderOpDeviceTests(torch._dynamo.test_case.TestCase):
                     )(xs),
                     xs + 7,
                 )
+        elif alias_kind == "pinned_is_and_const_nan_dict":
+            lin = torch.nn.Linear(2, 2, device=device)
 
-            with torch._dynamo.config.patch(use_lamba_guard_for_object_aliasing=False):
-                lin = torch.nn.Linear(2, 2, device=device)
+            class _SubA(torch.Tensor):
+                pass
 
-                def check_pinned_is(xx, act, mod):
-                    b1 = 1 if act is torch.nn.functional.gelu else 0
-                    b2 = 2 if type(mod) is torch.nn.Linear else 0
-                    return xx + b1 + b2
+            class _SubB(torch.Tensor):
+                pass
 
-                seen_guards: list[str] = []
+            def check_pinned_is(xx, act, mod):
+                b1 = 1 if act is torch.nn.functional.gelu else 0
+                b2 = 2 if type(mod) is torch.nn.Linear else 0
+                return xx + b1 + b2
 
-                def _cap_backend(gm, _inps):
-                    return gm
+            seen_guards: list[str] = []
+            cnt_p = CompileCounter()
+            opt_p = torch.compile(
+                check_pinned_is,
+                backend=cnt_p,
+                fullgraph=True,
+                options={
+                    "guard_filter_fn": lambda entries: [
+                        seen_guards.append(e.guard_type) or True for e in entries
+                    ]
+                },
+            )
+            self.assertEqual(opt_p(x, torch.nn.functional.gelu, lin), x + 3)
+            self.assertNotIn("DUPLICATE_INPUT", seen_guards)
+            self.assertEqual(opt_p(x, torch.nn.functional.relu, lin), x + 2)
+            self.assertEqual(cnt_p.frame_count, 2)
 
-                cnt_p = CompileCounter()
-                opt_p = torch.compile(
-                    check_pinned_is,
-                    backend=cnt_p,
-                    fullgraph=True,
-                    options={
-                        "guard_filter_fn": lambda entries: [
-                            seen_guards.append(e.guard_type) or True for e in entries
-                        ]
-                    },
-                )
-                self.assertEqual(opt_p(xs, torch.nn.functional.gelu, lin), xs + 3)
-                self.assertNotIn("DUPLICATE_INPUT", seen_guards)
-                self.assertEqual(opt_p(xs, torch.nn.functional.relu, lin), xs + 2)
-                self.assertEqual(cnt_p.frame_count, 2)
+            cnt_sub = CompileCounter()
+            opt_sub = torch.compile(
+                lambda t, cls: t + 1 if cls is _SubA else t - 1,
+                backend=cnt_sub,
+                fullgraph=True,
+            )
+            self.assertEqual(opt_sub(x, _SubA), x + 1)
+            self.assertEqual(opt_sub(x, _SubB), x - 1)
+            self.assertEqual(cnt_sub.frame_count, 2)
+
+            const_nan_d = {float("nan"): 7, (float("nan"),): 9}
+            nonlit = type("_KeyObj", (), {})()
+            const_mixed_d = {nonlit: 3, float("nan"): 5}
+
+            @torch._dynamo.assume_constant_result
+            def get_const_nan_d():
+                return const_nan_d
+
+            @torch._dynamo.assume_constant_result
+            def get_const_mixed_d():
+                return const_mixed_d
+
+            def read_const_nan_dicts(t):
+                d1 = get_const_nan_d()
+                d2 = get_const_mixed_d()
+                ks1 = list(d1.keys())
+                ks2 = list(d2.keys())
+                return t + d1[ks1[0]] + d1[ks1[1]] + d2[ks2[0]] + d2[ks2[1]]
+
+            self.assertEqual(
+                torch.compile(read_const_nan_dicts, backend="eager", fullgraph=True)(x),
+                x + 24,
+            )
         elif alias_kind == "dict_key":
 
             def check_dict_key_alias(t, fn):

@@ -7478,7 +7478,9 @@ def install_same_identity_guard(
     *,
     skip_symnode: bool = False,
 ) -> None:
-    """Install a guard ensuring `src_a` and `src_b` continue to alias the same object."""
+    """Install a `DUPLICATE_INPUT` guard (or `ID_MATCH` on the non-constant side
+    when one source is a `ConstantSource`, graph-breaking when `caching_precompile=True`
+    strips `ID_MATCH` guards) so `src_a` and `src_b` keep aliasing the same object."""
     if src_b is None:
         if is_from_attr_proxy_source(src_a) or isinstance(
             src_a, MappingProxyMappingSource

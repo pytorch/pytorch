@@ -89,18 +89,19 @@ if TYPE_CHECKING:
 
 
 def _is_already_identity_pinned(vt: VariableTracker, val: object) -> bool:
+    """True only when `VariableBuilder` already installed an object-identity guard (`is`) on `vt.source`."""
     if vt.source is None or is_constant_source(vt.source):
         return False
     from .builtin import BuiltinVariable
     from .misc import PythonModuleVariable, TypingVariable
-    from .torch import BaseTorchVariable
+    from .torch import BaseTorchVariable, DispatchKeySetVariable
     from .user_defined import UserDefinedClassVariable
 
     if isinstance(vt, (BuiltinVariable, PythonModuleVariable, TypingVariable)):
         return True
-    if isinstance(vt, UserDefinedClassVariable):
+    if type(vt) is UserDefinedClassVariable:
         return not is_from_closure_source(vt.source)
-    if isinstance(vt, BaseTorchVariable):
+    if isinstance(vt, BaseTorchVariable) and not isinstance(vt, DispatchKeySetVariable):
         return (
             not inspect.isfunction(val)
             and not is_wrapper_or_member_descriptor(val)
@@ -117,10 +118,10 @@ def vt_identity_compare(
     left: VariableTracker,
     right: VariableTracker,
 ) -> "VariableTracker | None":
-    """Try to determine Python identity (left is right) at trace time.
+    """Try to determine Python identity (left is right) at trace time, installing
+    any required identity/aliasing guards when both sides have distinct sources.
 
     Returns ConstantVariable(True/False) if determinable, else None.
-    Mirrors the logic in BuiltinVariable's handle_is handler.
     """
     if left is right:
         return ConstantVariable.create(True)
