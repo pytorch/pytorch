@@ -4,6 +4,7 @@
 #include <torch/csrc/distributed/c10d/symm_mem/CUDASymmetricMemoryTypes.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/CUDASymmetricMemoryUtils.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/NVSHMEMSymmetricMemoryKernels.hpp>
+#include <torch/csrc/distributed/c10d/symm_mem/nvshmem_nccl/ShmemDeviceState.hpp>
 
 #include <ATen/ceil_div.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -19,6 +20,7 @@
 namespace c10d::symmetric_memory {
 
 using nvshmem_extension::NCCLGroupComm;
+using nvshmem_extension::ShmemDeviceContext;
 
 namespace {
 
@@ -117,6 +119,12 @@ class NVSHMEMPeerAllocInfo : public c10::intrusive_ptr_target {
         signal_pads_.data(),
         arr_size,
         cudaMemcpyHostToDevice));
+    // The signal pad starts the allocation, so the signal pad pointers are the
+    // allocation's base on each peer.
+    if (group_comm_.spans_world) {
+      device_state_slot_ = ShmemDeviceContext::get(device_idx_)
+                               .add(alloc_base, total_size, signal_pads_dev_);
+    }
 
     // Not checked: a fabric manager in a bad NVLink SHARP state should cost
     // multicast, not the allocation.
@@ -136,6 +144,9 @@ class NVSHMEMPeerAllocInfo : public c10::intrusive_ptr_target {
       return;
     }
     c10::cuda::CUDAGuard guard(device_idx_);
+    if (device_state_slot_ >= 0) {
+      ShmemDeviceContext::get(device_idx_).remove(device_state_slot_);
+    }
     auto res = ncclCommWindowDeregister(group_comm_.comm, window_);
     if (res != ncclSuccess) {
       LOG(WARNING) << "ncclCommWindowDeregister failed: "
@@ -157,6 +168,7 @@ class NVSHMEMPeerAllocInfo : public c10::intrusive_ptr_target {
   void** signal_pads_dev_{nullptr};
   bool world_within_cuda_p2p_{false};
   void* mc_addr_{nullptr}; // data buffer base in the multicast mapping
+  int device_state_slot_{-1};
 
   friend class NVSHMEMSymmetricMemory;
 };
