@@ -674,8 +674,8 @@ def propagate_shape_and_sharding(
     - An output dimension that maps directly to an input dimension is sharded equally
     - An output dimension that is a flattened set of input dimensions can be sharded:
       the first sharded dim stays as Shard, non-first sharded dims become _StridedShard,
-      and a _StridedShard of the first dim stays only if it lines up with the
-      flattened dim
+      and a _StridedShard stays only if it lines up with the flattened dim, with its
+      split factor scaled by the dims flattened before it where needed
     - An output dimension that is a split of the input dimension can only be sharded
       if the leftmost split size is divisible by the mesh dimension, and only if each
       mesh dimension's output shards then hold its input shards' elements (see
@@ -792,6 +792,10 @@ class _ViewShardingPropagator:
         # Populated by _analyze_split.
         self.matched_strided_mesh_dims: set[int] = set()
         self.strict_replicate_fallback: set[tuple[int, int]] = set()
+        # Output split factor of each mesh dim whose _StridedShard a Flatten keeps:
+        # the input one or that scaled by the dims flattened before it. Populated
+        # by _analyze_strided_flatten, read by _rewrite_strided_shard's fallback.
+        self.flattened_split_factors: dict[int, int] = {}
 
     # ------------------------------------------------------------------
     # Public API: analyze → rewrite_output_placements
@@ -827,7 +831,9 @@ class _ViewShardingPropagator:
         for output_dim, cmd in enumerate(self.rule):
             in_dims = self._analyze_dim(cmd)
             if isinstance(cmd, Flatten):
-                self._analyze_strided_flatten(cmd)
+                strided_dims = self._analyze_strided_flatten(cmd)
+                if self.strict_view:
+                    in_dims += [d for d in strided_dims if d not in in_dims]
                 for in_dim in in_dims:
                     if in_dim.input_dim in input_to_output_tensor_dims:
                         raise AssertionError(
@@ -1151,31 +1157,39 @@ class _ViewShardingPropagator:
             for r in _distinct_chunk_ranks((piece, rest), mesh_size)
         }
 
-    def _analyze_strided_flatten(self, cmd: Flatten) -> None:
-        """Raise unless every ``_StridedShard`` on the first input dim of ``cmd`` lines up.
+    def _analyze_strided_flatten(self, cmd: Flatten) -> list[InputDim]:
+        """Pick the output split factor of every ``_StridedShard`` that ``cmd`` keeps.
 
-        The flattened dim keeps the split factor, which holds the same elements on
-        every rank only if the pieces and chunks of the input dim, scaled by the dims
-        flattened after it, are those of the flattened dim, for every local shape the
-        earlier mesh dims leave. Strict view raises the error; view_copy and
-        inference-mode reshape replicate the reshaped dims instead, except for
-        ``_MaskPartial`` inputs (see ``propagate_shape_and_sharding``). Empty tensors
-        and symbolic sizes count as lining up.
+        The flattened dim holds the same elements as the input only if one split
+        factor fits every local shape that earlier mesh dims leave (see
+        ``_chunk_layout``): the input one or, for a dim flattened after others,
+        that scaled by their local size. Raises otherwise; strict view raises the
+        error, and view_copy and inference-mode reshape replicate the reshaped
+        dims instead, except for ``_MaskPartial`` inputs (see
+        ``propagate_shape_and_sharding``). Returns the input dims whose
+        ``_StridedShard`` is kept. Empty tensors and symbolic sizes count as
+        lining up.
         """
         from torch.fx.experimental.symbolic_shapes import statically_known_true
 
         dims = [cast(InputDim, d).input_dim for d in cmd.input_dims]
-        if not any(
-            isinstance(p, _StridedShard) and p.dim == dims[0]
-            for p in self.input_src_placements
-        ):
-            return
+        kept = list(
+            dict.fromkeys(
+                InputDim(p.dim)
+                for mesh_dim, p in enumerate(self.input_src_placements)
+                if isinstance(p, _StridedShard)
+                and p.dim in dims
+                and self.shard_allowed[p.dim][mesh_dim]
+            )
+        )
+        if not kept:
+            return []
         sizes = tuple(self.global_input_shape[d] for d in dims)
         if not all(isinstance(s, int) for s in sizes) or statically_known_true(
             math.prod(self.global_input_shape) == 0
         ):
-            return
-        shapes = {sizes}
+            return []
+        shapes, floor_shape = {sizes}, list(sizes)
         for mesh_dim, p in enumerate(self.input_src_placements):
             if not (
                 isinstance(p, Shard | _StridedShard)
@@ -1186,25 +1200,48 @@ class _ViewShardingPropagator:
             idx, mesh_size = dims.index(p.dim), self.mesh_sizes[mesh_dim]
             sf = p.split_factor if isinstance(p, _StridedShard) else 1
             if not isinstance(sf, int):
-                return
-            checked = shapes if isinstance(p, _StridedShard) and idx == 0 else set()
-            for size, *trailing in checked:
-                scale = math.prod(trailing)
-                if size * scale == 0:
-                    continue
-                layout = self._chunk_layout(size, sf, mesh_size, scale)
-                if layout != self._chunk_layout(size * scale, sf, mesh_size):
-                    raise RuntimeError(
-                        f"Cannot flatten unevenly sharded tensor: {p} on mesh "
-                        f"dimension {mesh_dim} does not line up with the flattened "
-                        f"dimension (local size {size} of dimension {p.dim}). "
-                        f"Please redistribute the tensor before this operation."
+                return []
+            # _rewrite_plain_shard gives a plain Shard the split factor of the local
+            # sizes floor division leaves; a _StridedShard keeps its split factor or
+            # scales it by the dims flattened before it, whichever fits every shape.
+            nonempty = [shape for shape in shapes if math.prod(shape)]
+            if isinstance(p, Shard):
+                candidates = [math.prod(floor_shape[:idx])]
+            else:
+                scaled = sorted({sf * math.prod(shape[:idx]) for shape in nonempty})
+                candidates = list(dict.fromkeys([sf, *scaled]))
+            split_factors = [
+                c
+                for c in candidates
+                if c > 0
+                and all(
+                    self._chunk_layout(
+                        shape[idx],
+                        sf,
+                        mesh_size,
+                        math.prod(shape[idx + 1 :]),
+                        math.prod(shape[:idx]),
                     )
+                    == self._chunk_layout(math.prod(shape), c, mesh_size)
+                    for shape in nonempty
+                )
+            ]
+            if nonempty and not split_factors:
+                raise RuntimeError(
+                    f"Cannot flatten unevenly sharded tensor: {p} on mesh "
+                    f"dimension {mesh_dim} does not line up with the flattened "
+                    f"dimension of dimensions {dims}. "
+                    f"Please redistribute the tensor before this operation."
+                )
+            if isinstance(p, _StridedShard):
+                self.flattened_split_factors[mesh_dim] = split_factors[0]
+            floor_shape[idx] //= mesh_size
             shapes = {
                 shape[:idx] + (s,) + shape[idx + 1 :]
                 for shape in shapes
                 for s in self._local_sizes(shape[idx], sf, mesh_size)
             }
+        return kept
 
     def _analyze_split(self, cmd: Split) -> list[InputDim]:
         """Fill self.shard_allowed for Split; return shardable input dims."""
@@ -1214,15 +1251,45 @@ class _ViewShardingPropagator:
         if len(in_dims) == 0:
             return []
         in_dim = in_dims[0]
+        if self.strict_view and isinstance(cmd.input_dim, Flatten):
+            # Strict _analyze_flatten lists a Shard of a later flattened dim first
+            # when the first dim has none, which leaves a _StridedShard of the
+            # first dim without an output dim.
+            first = cast(InputDim, cmd.input_dim.input_dims[0])
+            if in_dim != first and any(
+                isinstance(p, _StridedShard) and p.dim == first.input_dim
+                for p in self.input_src_placements
+            ):
+                raise RuntimeError(
+                    f"Cannot unflatten tensor with _StridedShard placement on "
+                    f"dimension {first.input_dim} and Shard placement on dimension "
+                    f"{in_dim.input_dim}. "
+                    f"Please redistribute the tensor before this operation."
+                )
         if isinstance(cmd.input_dim, Flatten):
             # A plain Shard on a non-first flattened input dim would need an
             # intermediate _StridedShard before this Split. The combined
             # Flatten+Split rewrite does not preserve that placement exactly,
-            # so redistribute that mesh dim instead of raising later.
+            # so redistribute that mesh dim instead of raising later. Strict
+            # view raises for a _StridedShard there, which the rewrite cannot
+            # map either, unless it holds everything (a mesh dim of size 1) on
+            # the dim the rewrite maps; view_copy and reshape redistribute it.
             for flat_dim in cmd.input_dim.input_dims[1:]:
                 if not isinstance(flat_dim, InputDim):
                     raise AssertionError(f"Expected InputDim, got {type(flat_dim)}")
                 for mesh_dim, placement in enumerate(self.input_src_placements):
+                    if (
+                        self.strict_view
+                        and isinstance(placement, _StridedShard)
+                        and placement.dim == flat_dim.input_dim
+                        and (self.mesh_sizes[mesh_dim] > 1 or flat_dim != in_dim)
+                    ):
+                        raise RuntimeError(
+                            f"Cannot unflatten tensor with _StridedShard placement: "
+                            f"{placement} on mesh dimension {mesh_dim} shards a "
+                            f"non-first flattened dimension. "
+                            f"Please redistribute the tensor before this operation."
+                        )
                     if (
                         isinstance(placement, Shard)
                         and placement.dim == flat_dim.input_dim
@@ -1371,11 +1438,15 @@ class _ViewShardingPropagator:
         tgt_shard_dims: list[int],
         p: _StridedShard,
         mesh_dim: int,
-    ) -> int | None:
-        """Find an output dim where SS stays as SS.
+        local_tensor_shapes: list[int],
+    ) -> tuple[int, int | torch.SymInt | None] | None:
+        """Find an output dim where SS stays as SS, and its split factor there.
 
         Returns the first output dim whose Split can accommodate the combined
-        sharding (mesh_size * split_factor), or ``None`` if no dim fits.
+        sharding (mesh_size * split_factor), or ``None`` if no dim fits. The split
+        factor there is the input one if it holds the same elements (see
+        ``_strided_split_lines_up``), else, in strict view,
+        ``split_factor / prod(group_shape[:split_id])`` if that does, else ``None``.
         """
         total_shard = cast(Any, self.mesh_sizes[mesh_dim]) * p.split_factor
         input_dim_size = cast(Any, self.global_input_shape[p.dim])
@@ -1405,7 +1476,17 @@ class _ViewShardingPropagator:
                     flattened_shard_size >= inner_size
                     and flattened_shard_size % inner_size == 0
                 ):
-                    return candidate_dim
+                    args = (cmd, p, mesh_dim, local_tensor_shapes)
+                    if self._strided_split_lines_up(*args, p.split_factor):
+                        return candidate_dim, p.split_factor
+                    outer = math.prod(cmd.group_shape[: cmd.split_id])
+                    if (
+                        self.strict_view
+                        and p.split_factor % outer == 0
+                        and self._strided_split_lines_up(*args, p.split_factor // outer)
+                    ):
+                        return candidate_dim, p.split_factor // outer
+                    return candidate_dim, None
         return None
 
     def _check_nested_splits(
@@ -1522,6 +1603,51 @@ class _ViewShardingPropagator:
                     )
             shapes = next_shapes
         return None
+
+    def _strided_split_lines_up(
+        self,
+        cmd: Split,
+        p: _StridedShard,
+        mesh_dim: int,
+        local_tensor_shapes: list[int],
+        split_factor: int | torch.SymInt,
+    ) -> bool:
+        """Whether ``_StridedShard(split_factor)`` on ``cmd``'s output dim holds ``p``'s elements.
+
+        ``p`` shards the first input dim of the split group. The output dim
+        repeats its split ``prod(group_shape[:split_id])`` times; both must
+        describe the flattened group in the same way (see ``_chunk_layout``).
+        Empty tensors, symbolic sizes and splits that change the element count
+        (view_as_real) count as lining up.
+        """
+        from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+        if statically_known_true(math.prod(self.global_input_shape) == 0):
+            return True
+        src = cmd.input_dim
+        dims = [cast(InputDim, d).input_dim for d in src.inputs()] or [
+            cast(InputDim, src).input_dim
+        ]
+        size = local_tensor_shapes[p.dim]
+        scale = math.prod(local_tensor_shapes[d] for d in dims[dims.index(p.dim) + 1 :])
+        out_size = cmd.group_shape[cmd.split_id]
+        outer = math.prod(cmd.group_shape[: cmd.split_id])
+        inner = math.prod(cmd.group_shape[cmd.split_id + 1 :])
+        in_sf, out_sf = p.split_factor, split_factor
+        sizes = (size, scale, out_size, outer, inner)
+        if (
+            not (
+                isinstance(in_sf, int)
+                and isinstance(out_sf, int)
+                and all(isinstance(v, int) for v in sizes)
+            )
+            or size * scale != outer * out_size * inner
+        ):
+            return True
+        mesh_size = self.mesh_sizes[mesh_dim]
+        return self._chunk_layout(size, in_sf, mesh_size, scale) == self._chunk_layout(
+            out_size, out_sf, mesh_size, inner, outer
+        )
 
     def _rewrite_plain_shard(
         self,
@@ -1650,7 +1776,7 @@ class _ViewShardingPropagator:
         unflatten (Split rule): the split_factor may resolve to contiguous
         sharding (producing Shard) or stay as _StridedShard.  For
         identity/flatten rules, falls through to the fallback and keeps the
-        placement as-is.
+        placement with the split factor ``_analyze_strided_flatten`` picked.
 
         Returns the output placement and a new local_tensor_shapes with this
         mesh dim's division applied.
@@ -1675,6 +1801,15 @@ class _ViewShardingPropagator:
                 )
                 if not _split_factor_matches(expected_sf, p.split_factor):
                     continue
+                if not self._strided_split_lines_up(
+                    cmd, p, mesh_dim, local_tensor_shapes, 1
+                ):
+                    raise RuntimeError(
+                        f"Cannot unflatten unevenly sharded tensor: {p} on mesh "
+                        f"dimension {mesh_dim} does not split output dimension "
+                        f"{candidate_dim} evenly. "
+                        f"Please redistribute the tensor before this operation."
+                    )
                 strided_shard_claimed_dims.add(ClaimedDim(p.dim, candidate_dim))
                 new_shapes = list(local_tensor_shapes)
                 new_shapes[p.dim] //= self.mesh_sizes[mesh_dim]
@@ -1682,8 +1817,33 @@ class _ViewShardingPropagator:
 
         # Phase 2: keep SS as SS.  Phase 1 is tried first because we prefer
         # resolving to the simpler Shard when possible.
-        tgt_shard_dim = self._find_keep_ss_dim(tgt_shard_dims, p, mesh_dim)
-
+        kept = self._find_keep_ss_dim(tgt_shard_dims, p, mesh_dim, local_tensor_shapes)
+        tgt_shard_dim, split_factor = kept if kept else (None, p.split_factor)
+        if split_factor is None:
+            # In strict view, an earlier mesh dim, e.g. one of size 1 that holds
+            # everything, may have claimed the output dim that this mesh dim resolves
+            # to in Phase 1; use it, and leave the check to _check_nested_splits.
+            # view_copy and reshape redistribute instead, as for the split factor
+            # _find_keep_ss_dim divides only in strict view.
+            for candidate_dim in input_to_output_tensor_dims[p.dim]:
+                cmd = self.rule[candidate_dim]
+                if (
+                    self.strict_view
+                    and ClaimedDim(p.dim, candidate_dim) in strided_shard_claimed_dims
+                    and isinstance(cmd, Split)
+                    and _split_factor_matches(
+                        self._expected_split_factor(cmd, p.dim, mesh_dim, placements),
+                        p.split_factor,
+                    )
+                ):
+                    new_shapes = list(local_tensor_shapes)
+                    new_shapes[p.dim] //= self.mesh_sizes[mesh_dim]
+                    return Shard(candidate_dim), new_shapes
+            raise RuntimeError(
+                f"Cannot unflatten tensor with _StridedShard placement: "
+                f"{p} does not split output dimension {tgt_shard_dim} evenly. "
+                f"Please redistribute the tensor before this operation."
+            )
         if tgt_shard_dim is None:
             if self.strict_view and any(
                 isinstance(self.rule[d], Split) for d in tgt_shard_dims
@@ -1702,13 +1862,13 @@ class _ViewShardingPropagator:
                     f"on mesh dim {mesh_dim}."
                 )
             # Fallback for identity/flatten: tgt_shard_dims has exactly one
-            # element, so [0] is correct.  For Split rules this is unreachable
-            # in practice — the analysis phase rejects mismatched split_factors
-            # via shard_allowed, forcing redistribution before we get here.
+            # element, so [0] is correct. A non-strict Split gets here when no
+            # output dim fits; _check_nested_splits then checks the placement.
             tgt_shard_dim = tgt_shard_dims[0]
+            split_factor = self.flattened_split_factors.get(mesh_dim, split_factor)
         new_shapes = list(local_tensor_shapes)
         new_shapes[p.dim] //= self.mesh_sizes[mesh_dim]
-        return _StridedShard(tgt_shard_dim, split_factor=p.split_factor), new_shapes
+        return _StridedShard(tgt_shard_dim, split_factor=split_factor), new_shapes
 
 
 def register_op_strategy_map(
