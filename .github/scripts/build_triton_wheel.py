@@ -15,22 +15,27 @@ REPO_DIR = SCRIPT_DIR.parent.parent
 
 
 def read_triton_pin(device: str = "cuda") -> str:
+    pin_dir = REPO_DIR / ".ci" / "docker" / "ci_commit_pins"
     triton_file = "triton.txt"
     if device == "xpu":
         triton_file = "triton-xpu.txt"
     elif device == "rocm" and sys.platform == "win32":
+        # No CI docker image uses the Windows pins, so they live outside .ci/docker.
+        pin_dir = REPO_DIR / ".github" / "ci_commit_pins"
         triton_file = "triton-windows.txt"
-    with open(REPO_DIR / ".ci" / "docker" / "ci_commit_pins" / triton_file) as f:
+    with open(pin_dir / triton_file) as f:
         return f.read().strip()
 
 
 def read_triton_version(device: str = "cuda") -> str:
+    version_dir = REPO_DIR / ".ci" / "docker"
     triton_version_file = "triton_version.txt"
     if device == "xpu":
         triton_version_file = "triton_xpu_version.txt"
     elif device == "rocm" and sys.platform == "win32":
+        version_dir = REPO_DIR / ".github" / "ci_commit_pins"
         triton_version_file = "triton_windows_version.txt"
-    with open(REPO_DIR / ".ci" / "docker" / triton_version_file) as f:
+    with open(version_dir / triton_version_file) as f:
         return f.read().strip()
 
 

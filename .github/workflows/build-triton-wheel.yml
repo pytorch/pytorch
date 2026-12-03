@@ -20,8 +20,8 @@ on:
       - .github/scripts/windows/build_triton.bat
       - .ci/docker/ci_commit_pins/triton.txt
       - .ci/docker/ci_commit_pins/triton-xpu.txt
-      - .ci/docker/ci_commit_pins/triton-windows.txt
-      - .ci/docker/triton_windows_version.txt
+      - .github/ci_commit_pins/triton-windows.txt
+      - .github/ci_commit_pins/triton_windows_version.txt
   workflow_dispatch:
   pull_request:
     paths:
@@ -34,8 +34,8 @@ on:
       - .github/scripts/windows/build_triton.bat
       - .ci/docker/ci_commit_pins/triton.txt
       - .ci/docker/ci_commit_pins/triton-xpu.txt
-      - .ci/docker/ci_commit_pins/triton-windows.txt
-      - .ci/docker/triton_windows_version.txt
+      - .github/ci_commit_pins/triton-windows.txt
+      - .github/ci_commit_pins/triton_windows_version.txt
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event_name == 'workflow_dispatch' }}
