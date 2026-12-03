@@ -37,6 +37,7 @@ from torch._inductor.ir import GraphPartitionSignature
 from torch._inductor.loop_body import LoopBody, MemoryEntry, MemoryUsageType
 from torch._inductor.scheduler import (
     _get_benchmarkable_extern_fn,
+    _order_reduction_epilogue_candidates,
     _producer_fusion_enabled_inputs,
     BaseSchedulerNode,
     ExternKernelSchedulerNode,
@@ -1095,6 +1096,52 @@ class TestScheduler(TestCase):
             possible = scheduler.get_possible_fusions(nodes, False)
         self.assertEqual(possible, [(template, pointwise), (reduction, pointwise)])
         self.assertTrue(scheduler._template_reductions_deferred_this_round)
+
+    def test_order_reduction_epilogue_candidates(self):
+        """The choice fusion-benchmarked first for a reduction epilogue: one
+        whose tile spans N and so finishes row reductions in the tile, when it
+        ties the fastest; else, when the fastest is 2-CTA, the fastest 1-CTA."""
+
+        def choice(name, cols, two_ctas):
+            c = ir.TritonTemplateCallerBase(name, [], Mock(), "")
+            c.output_tile = (128, cols, 1)
+            c.output_two_ctas = two_ctas
+            return c
+
+        n = sympy.Integer(256)
+        narrow_2cta = choice("narrow_2cta", 128, True)
+        wide_2cta = choice("wide_2cta", 256, True)
+        narrow_1cta = choice("narrow_1cta", 128, False)
+        extern = ir.ChoiceCaller("extern", [], Mock(), "")
+
+        def order(timings, hosts=lambda c: True):
+            with V.set_graph_handler(Mock(sizevars=SizeVarAllocator())):
+                ordered = _order_reduction_epilogue_candidates(timings, n, hosts)
+            return [c.name for c, _ in ordered]
+
+        # A spanning choice within the tie goes first.
+        self.assertEqual(
+            order([(extern, 0.9), (narrow_2cta, 1.0), (wide_2cta, 1.03)])[:2],
+            ["wide_2cta", "extern"],
+        )
+        # Past the tie, a 2-CTA fastest gives way to the fastest 1-CTA.
+        self.assertEqual(
+            order([(narrow_2cta, 1.0), (wide_2cta, 1.2), (narrow_1cta, 1.1)])[0],
+            "narrow_1cta",
+        )
+        # A spanning fastest, or a 1-CTA fastest, keeps the timing order.
+        timings = [(wide_2cta, 1.0), (narrow_1cta, 1.1)]
+        self.assertEqual(order(timings), ["wide_2cta", "narrow_1cta"])
+        timings = [(narrow_1cta, 1.0), (narrow_2cta, 1.2)]
+        self.assertEqual(order(timings), ["narrow_1cta", "narrow_2cta"])
+        # Choices that can't host the epilogue are never moved first.
+        self.assertEqual(
+            order(
+                [(narrow_2cta, 1.0), (wide_2cta, 1.01)],
+                hosts=lambda c: c is not wide_2cta,
+            )[0],
+            "narrow_2cta",
+        )
 
     def test_choice_supports_reduction_epilogue(self):
         template = self._mock_base_snode("template")
