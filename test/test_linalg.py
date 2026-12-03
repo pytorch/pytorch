@@ -10222,26 +10222,31 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
             raise unittest.SkipTest(f"cuBLASLt offered no candidate that the flags forbid:\n{log}")
         params_key = re.sub(r"\d+", "*", params_sig) if wildcard else params_sig
 
-        prev_bf16 = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+        prev_bf16 = (
+            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
+            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction_split_k,
+        )
         with self._tunableop_ctx(), blas_library_context("cublaslt"):
             torch.cuda.tunable.tuning_enable(False)
-            torch.cuda.tunable.wildcard_fallback_enable(wildcard)
-            with open(torch.cuda.tunable.get_filename(), "w") as file:
-                file.writelines(f"Validator,{key},{value}\n" for key, value in torch.cuda.tunable.get_validators())
-                file.write(f"{op_sig},{params_key},{names[0]},0.1\n")
-            self.assertTrue(torch.cuda.tunable.read_file())
-
-            A = torch.randn(m, k, device=device, dtype=dtype)
-            B = torch.randn(k, n, device=device, dtype=dtype)
             try:
+                torch.cuda.tunable.wildcard_fallback_enable(wildcard)
+                with open(torch.cuda.tunable.get_filename(), "w") as file:
+                    file.writelines(f"Validator,{key},{value}\n" for key, value in torch.cuda.tunable.get_validators())
+                    file.write(f"{op_sig},{params_key},{names[0]},0.1\n")
+                self.assertTrue(torch.cuda.tunable.read_file())
+
+                A = torch.randn(m, k, device=device, dtype=dtype)
+                B = torch.randn(k, n, device=device, dtype=dtype)
                 torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (False, allow_splitk)
-                out = torch.mm(A, B)
+                # The forbidden solution must be rejected in favor of the untuned path.
+                warning = f"TunableOp: the cuBLASLt solution {re.escape(names[0])} uses a reduction scheme"
+                with self.assertWarnsOnceRegex(UserWarning, warning):
+                    out = torch.mm(A, B)
                 torch.cuda.tunable.enable(False)
                 ref = torch.mm(A, B)
             finally:
                 torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = prev_bf16
                 torch.cuda.tunable.wildcard_fallback_enable(False)
-        # The forbidden solution must be rejected in favor of the untuned path.
         self.assertEqual(out, ref, atol=0, rtol=0, msg=names[0])
 
     @skipIfRocm
