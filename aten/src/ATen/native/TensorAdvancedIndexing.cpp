@@ -79,6 +79,7 @@
 #include <ATen/Functions.h>
 #include <ATen/NativeFunctions.h>
 #else
+#include <ATen/ops/_assert_async.h>
 #include <ATen/ops/_gather_sparse_backward.h>
 #include <ATen/ops/_gather_sparse_backward_native.h>
 #include <ATen/ops/_index_put_impl.h>
@@ -1987,25 +1988,32 @@ Tensor& index_select_out_as_bytes(
       self.scalar_type() == result.scalar_type(),
       "index_select(): self and result must have the same scalar type");
   dim = maybe_wrap_dim(dim, self.dim());
+  TORCH_CHECK_INDEX(
+      index.dim() <= 1, "index_select(): Index is supposed to be a vector");
+  TORCH_CHECK(
+      index.scalar_type() == ScalarType::Long ||
+          index.scalar_type() == ScalarType::Int,
+      "index_select(): Expected dtype int32 or int64 for index");
+  at::assert_no_internal_overlap(result);
+  at::assert_no_overlap(result, self);
+  at::assert_no_overlap(result, index);
+  auto result_size = self.sizes().vec();
   if (self.dim() == 0) {
-    // Select along a size-1 dim so the trailing byte dim is never indexed.
     TORCH_CHECK(
         index.numel() == 1,
         "index_select(): Index to scalar can have only 1 value, got ",
         index.numel(),
         " value(s)");
-    at::native::resize_output(result, {});
-    auto result_1d = result.view({1});
-    index_select_out_as_bytes(self.view({1}), dim, index, result_1d);
-    return result;
+  } else {
+    result_size[dim] = index.numel();
   }
-  TORCH_CHECK_INDEX(
-      index.dim() <= 1, "index_select(): Index is supposed to be a vector");
-  auto result_size = self.sizes().vec();
-  result_size[dim] = index.numel();
   at::native::resize_output(result, result_size);
-  auto result_bytes = as_element_bytes(result);
-  at::index_select_out(result_bytes, as_element_bytes(self), dim, index);
+  // Select along a size-1 dim for scalars, not the trailing byte dim.
+  auto result_bytes =
+      as_element_bytes(result.dim() == 0 ? result.view({1}) : result);
+  const auto self_bytes =
+      as_element_bytes(self.dim() == 0 ? self.view({1}) : self);
+  at::index_select_out(result_bytes, self_bytes, dim, index);
   return result;
 }
 
@@ -2452,6 +2460,8 @@ TORCH_IMPL_FUNC(scatter_src_out)
         mut_out.copy_(self);
       }
       if (index.numel() > 0) {
+        // index_put_ checks the upper bound but wraps negative indices.
+        at::_assert_async(index.amin().ge(0), "scatter(): index out of bounds");
         auto atleast_1d = [](const Tensor& t) {
           return t.dim() == 0 ? t.view({1}) : t;
         };
