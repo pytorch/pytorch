@@ -40,7 +40,11 @@ from torch._prims_common import (
     compute_required_storage_length,
     make_channels_last_strides_for,
 )
-from torch._subclasses.fake_tensor import is_fake_tensor
+from torch._subclasses.fake_tensor import (
+    CppFakeTensorMode,
+    FakeTensorMode,
+    is_fake_tensor,
+)
 from torch._utils_internal import full_aoti_runtime_assert
 from torch.fx.experimental._backward_state import BackwardState
 from torch.fx.experimental.symbolic_shapes import (
@@ -69,6 +73,7 @@ from .codegen.common import (
     FileBackedGraphModule,
     get_backend_features,
     get_device_op_overrides,
+    get_max_inline_constant_numel,
     get_wrapper_codegen_for_device,
     init_backend_registration,
     WorkspaceArg,
@@ -120,6 +125,7 @@ from .utils import (
     get_donated_idxs,
     get_sympy_Expr_dtype,
     GraphPartitionMap,
+    GraphPartitionPlan,
     is_same_tensor,
     maybe_get_suppress_shape_guards_ctx,
     normalize_name,
@@ -423,6 +429,7 @@ class GraphLowering(torch.fx.Interpreter):
         inputs_to_check: Sequence[int] | None = None,
         fx_wrapper: bool = False,
         get_decomp_fn: Callable[..., dict[Any, Callable[..., Any]]] | None = None,
+        partition_plan: GraphPartitionPlan | None = None,
     ) -> None:
         super().__init__(gm)
         self.get_decomp_fn = get_decomp_fn
@@ -552,6 +559,9 @@ class GraphLowering(torch.fx.Interpreter):
         self.mutated_inputs: OrderedSet[str] = OrderedSet()
         self.mutated_input_idxs: list[int] = []
         self.name_to_buffer: dict[str, ir.Buffer] = {}
+        # ((device, ranges, reduction ranges), buffer read) of split reductions
+        # -> whether they keep the flat split (Reduction._split_reduction_ranges)
+        self.reductions_keeping_flat_split: dict[tuple[object, str], bool] = {}
         self.name_to_users: defaultdict[str, list[ir.IRNode]] = defaultdict(list)
         # Buffers that share memory through a realized alias (e.g. the output of a
         # fallback view kernel such as aten.view.dtype), in both directions: the
@@ -608,6 +618,14 @@ class GraphLowering(torch.fx.Interpreter):
         # aot_inductor.cudagraphs rejects such graphs.
         self.input_as_strided_node: torch.fx.Node | None = None
         self.kernel_free_cudagraph: bool = False
+        # How this compile is split into partitions, and what for. Without a
+        # plan it follows config.graph_partition, which is patched off during
+        # cpp_wrapper/fx_wrapper/AOT lowering (maybe_disable_graph_partition).
+        self.partition_plan = (
+            GraphPartitionPlan.from_config()
+            if partition_plan is None
+            else partition_plan
+        )
 
         # only keeping one node per device for stack trace purposes
         self.device_node_mapping: dict[torch.device, torch.fx.Node] = {}
@@ -1015,6 +1033,7 @@ class GraphLowering(torch.fx.Interpreter):
             is_inference=self.is_inference,
             is_backward=self.is_backward,
             name=self.qualify_name(subgraph_name),
+            partition_plan=GraphPartitionPlan.no_partition(),
         )
 
     def find_nodes_prefer_channels_last(self) -> OrderedSet[Node]:
@@ -1098,7 +1117,7 @@ class GraphLowering(torch.fx.Interpreter):
             self.device_node_mapping[device] = V.graph.current_node
 
     @property
-    def fake_mode(self) -> torch._subclasses.fake_tensor.FakeTensorMode:
+    def fake_mode(self) -> FakeTensorMode | CppFakeTensorMode:
         return V.fake_mode
 
     @property
@@ -1643,7 +1662,9 @@ class GraphLowering(torch.fx.Interpreter):
         """
         True if this is a small constant attr that will be inlined.
         """
-        return len(t.shape) == 1 and t.shape[0] <= 8
+        return len(t.shape) == 1 and t.shape[0] <= get_max_inline_constant_numel(
+            t.device
+        )
 
     # pyrefly: ignore [bad-override]
     def get_attr(
