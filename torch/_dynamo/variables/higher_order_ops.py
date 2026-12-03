@@ -2036,11 +2036,7 @@ def speculate_subgraph_with_auto_output_flattening(
                 traced_sources=subtracer.traced_sources,
             )
             if not allow_side_effects:
-                from torch._dynamo.current_scope_id import current_scope_id
-
-                tx.output.side_effects.promote_escaping_new_objects(
-                    output, max(1, current_scope_id() - 1)
-                )
+                tx.output.side_effects.promote_escaping_new_objects(output)
 
             return (
                 output,
@@ -2182,16 +2178,9 @@ def speculate_subgraph(
                     )
 
             if restore_side_effects and not always_restore:
-                from torch._dynamo.current_scope_id import current_scope_id
-
-                parent_scope = max(1, current_scope_id() - 1)
-                tx.output.side_effects.promote_escaping_new_objects(
-                    output, parent_scope
-                )
+                tx.output.side_effects.promote_escaping_new_objects(output)
                 if treespec is not None:
-                    tx.output.side_effects.promote_escaping_new_objects(
-                        treespec, parent_scope
-                    )
+                    tx.output.side_effects.promote_escaping_new_objects(treespec)
 
             # TODO - clean up num_intermediate_nodes_as_outputs - we do not need
             # after AC moved to auto_output_flattening

@@ -123,13 +123,8 @@ from torch.utils.weak import TensorWeakRef
 
 from .. import config, graph_break_hints, mutation_guard, replay_record, trace_rules
 from ..device_interface import get_registered_device_interfaces
-from ..exc import (
-    InternalTorchDynamoError,
-    raise_observed_exception,
-    unimplemented,
-    UnsafeScriptObjectError,
-)
-from ..guards import GuardBuilder, install_guard, make_dupe_guard
+from ..exc import InternalTorchDynamoError, raise_observed_exception, unimplemented
+from ..guards import GuardBuilder, install_guard, install_same_identity_guard
 from ..pgo import (
     auto_dynamic,
     auto_unset,
@@ -153,7 +148,6 @@ from ..source import (
     GlobalSource,
     GradSource,
     is_constant_source,
-    is_from_attr_proxy_source,
     is_from_closure_source,
     is_from_global_source,
     is_from_nonlocal_source,
@@ -926,8 +920,12 @@ def lookup_tracked_variable(
     *,
     exclude_source: Source | None = None,
 ) -> VariableTracker | None:
-    """The VT side effects already track for `value`, if any. Every build of
-    the same object must return it, or its pending mutations are missed."""
+    """Return the VT already tracked in `side_effects` for `value`, if any.
+
+    If `value` has an unrealized entry in `lazy_id_to_variable` with a source
+    distinct from `exclude_source`, pops and realizes it (which may install
+    guards and re-enter `VariableBuilder`) so both paths share one tracker.
+    """
     if tx is None:
         return None
     side_effects = tx.output.side_effects
@@ -940,70 +938,6 @@ def lookup_tracked_variable(
             side_effects.lazy_id_to_variable.pop(id(value), None)
             return lazy_vt.realize()
     return None
-
-
-def install_same_identity_guard(
-    src_a: Source,
-    src_b: Source | None,
-    *,
-    skip_symnode: bool = False,
-    catch_unsafe_script_object: bool = False,
-) -> bool:
-    """Install a guard ensuring `src_a` and `src_b` continue to alias the same object."""
-    if src_b is None:
-        if is_from_attr_proxy_source(src_a) or isinstance(
-            src_a, MappingProxyMappingSource
-        ):
-            raise AssertionError("Tracked alias must have a source")
-        return True
-    if src_a == src_b:
-        return True
-    a_const = is_constant_source(src_a)
-    b_const = is_constant_source(src_b)
-    if a_const and b_const:
-        return True
-    if a_const or b_const:
-        if torch._dynamo.config.caching_precompile and not skip_symnode:
-            # CheckFunctionManager drops ID_MATCH guards when caching_precompile=True.
-            return False
-        if not skip_symnode:
-            # ConstantSource cannot participate in DUPLICATE_INPUT; pin the
-            # guardable side(s) with ID_MATCH (which also triggers bypass_package
-            # in serialize_guards when non-portable).
-            for src, is_const in ((src_a, a_const), (src_b, b_const)):
-                if not is_const:
-                    try:
-                        install_guard(src.make_guard(GuardBuilder.ID_MATCH))
-                    except NotImplementedError:
-                        return False
-        return True
-    try:
-        dup_guard = make_dupe_guard(src_a, src_b)
-    except UnsafeScriptObjectError:
-        if not catch_unsafe_script_object:
-            raise
-        return False
-    if dup_guard is not None:
-        install_guard(src_a.make_guard(dup_guard))
-    elif (
-        is_from_attr_proxy_source(src_a)
-        or isinstance(src_a, MappingProxyMappingSource)
-        or is_from_attr_proxy_source(src_b)
-        or isinstance(src_b, MappingProxyMappingSource)
-    ):
-        if torch._dynamo.config.caching_precompile:
-            return False
-        install_guard(
-            src_a.make_guard(GuardBuilder.ID_MATCH),
-            src_b.make_guard(GuardBuilder.ID_MATCH),
-        )
-    elif not skip_symnode:
-        install_guard(
-            src_a.make_guard(
-                functools.partial(GuardBuilder.DUPLICATE_INPUT, source_b=src_b)
-            )
-        )
-    return True
 
 
 def _is_dim_dynamic_from_source_dynamism(
@@ -1333,26 +1267,11 @@ class VariableBuilder:
             return None
 
         if self.source != result.source:
-            if not install_same_identity_guard(
+            install_same_identity_guard(
                 self.source,
                 result.source,
                 skip_symnode=isinstance(result, SymNodeVariable),
-            ):
-                unimplemented(
-                    gb_type="Unguardable identity alias with caching_precompile",
-                    context=f"{self.source.name} -> {result.source}",
-                    explanation=(
-                        "Dynamo cannot share a tracked variable across an alias "
-                        "that requires an ID_MATCH guard when caching_precompile=True "
-                        "strips ID_MATCH guards."
-                    ),
-                    hints=[
-                        (
-                            "Disable torch._dynamo.config.caching_precompile or avoid "
-                            "aliasing inputs/globals with objects returned by @assume_constant_result."
-                        )
-                    ],
-                )
+            )
 
         if (
             isinstance(value, torch.nn.Module)
@@ -1652,12 +1571,10 @@ class VariableBuilder:
         elif istype(value, (dict, collections.defaultdict, collections.OrderedDict)):
             self.install_guards(GuardBuilder.TYPE_MATCH)
             snapshot, reordered = _dict_items_and_order(value, self.get_source())
+            from .dicts import _contains_nan
+
             all_const = all(
-                ConstantVariable.is_literal(k)
-                and not (type(k) is float and math.isnan(k))
-                and not (
-                    type(k) is complex and (math.isnan(k.real) or math.isnan(k.imag))
-                )
+                ConstantVariable.is_literal(k) and not _contains_nan(k)
                 for _, k, _ in snapshot
             )
 

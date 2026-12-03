@@ -52,6 +52,7 @@ from .bytecode_transformation import (
     Instruction,
 )
 from .codegen import PyCodegen
+from .current_scope_id import current_scope_id
 from .exc import collapse_resume_frames, get_stack_above_dynamo, unimplemented
 from .source import AttrSource, GlobalSource, LocalCellSource, Source, TempLocalSource
 from .utils import (
@@ -297,6 +298,8 @@ class SideEffects:
         self.keepalive = keepalive or []
         self.save_for_backward = save_for_backward or []
         self.tensor_hooks = tensor_hooks or {}
+        # Maps `id(obj)` to `(obj, lazy_vt)` for unrealized sourced containers/objects
+        # (holding a strong ref to `obj` so `id(obj)` stays valid until realized).
         self.lazy_id_to_variable = lazy_id_to_variable or {}
         # Track Compiled Autograd final callbacks that must be called at the end of Compiled Autograd backward graph.
         # Only applicable if this graph is created from Dynamo tracing in Compiled Autograd.
@@ -1087,7 +1090,7 @@ class SideEffects:
                 self.lazy_id_to_variable[raw_id] = entry
 
     def promote_escaping_new_objects(
-        self, root: VariableTracker, target_scope: int
+        self, root: VariableTracker, target_scope: int | None = None
     ) -> None:
         # `tx.output.subtracer(...)` increments `current_scope_id()` by 1 while
         # tracing a HOP body. New objects returned from that HOP body and
@@ -1095,6 +1098,8 @@ class SideEffects:
         # enclosing caller (`target_scope = current_scope_id() - 1`), so sibling
         # subtracers at `current_scope_id()` properly treat mutating them as an
         # outer-scope side effect (`is_side_effect_safe`).
+        if target_scope is None:
+            target_scope = max(1, current_scope_id() - 1)
         visited: set[VariableTracker] = set()
 
         def visit(var: VariableTracker) -> None:
@@ -1154,8 +1159,13 @@ class SideEffects:
             visited_realized.add(var)
             if isinstance(var.mutation_type, AttributeMutationNew):
                 new_vars.append(var)
-            elif var.source is not None and not isinstance(
-                var.mutation_type, ValueMutationNew
+            elif (
+                var.source is not None
+                and not isinstance(var.mutation_type, ValueMutationNew)
+                and not (
+                    isinstance(var.mutation_type, ValueMutationExisting)
+                    and var.mutation_type.is_modified
+                )
             ):
                 existing_vars.add(var)
             if (

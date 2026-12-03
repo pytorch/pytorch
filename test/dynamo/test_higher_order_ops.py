@@ -7924,6 +7924,16 @@ class HigherOrderOpDeviceTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(cnt_cl.frame_count, 2)
 
             _global_const_list = orig_list
+            from torch._dynamo.package import DynamoCache
+            from torch._dynamo.precompile_context import PrecompileContext
+
+            def _clear_precompile():
+                torch._dynamo.reset()
+                DynamoCache.clear()
+                PrecompileContext.clear()
+
+            _clear_precompile()
+            self.addCleanup(_clear_precompile)
             with torch._dynamo.config.patch(caching_precompile=True):
                 with self.assertRaisesRegex(
                     torch._dynamo.exc.Unsupported,
@@ -7964,7 +7974,7 @@ class HigherOrderOpDeviceTests(torch._dynamo.test_case.TestCase):
 
                 with self.assertRaisesRegex(
                     torch._dynamo.exc.Unsupported,
-                    "Unguardable object identity match",
+                    "Unguardable identity alias with caching_precompile",
                 ):
                     torch.compile(check_nan_list_eq, backend="eager", fullgraph=True)(
                         xs, shared_nan
@@ -7999,6 +8009,35 @@ class HigherOrderOpDeviceTests(torch._dynamo.test_case.TestCase):
                     )(xs),
                     xs + 7,
                 )
+
+            with torch._dynamo.config.patch(use_lamba_guard_for_object_aliasing=False):
+                lin = torch.nn.Linear(2, 2, device=device)
+
+                def check_pinned_is(xx, act, mod):
+                    b1 = 1 if act is torch.nn.functional.gelu else 0
+                    b2 = 2 if type(mod) is torch.nn.Linear else 0
+                    return xx + b1 + b2
+
+                seen_guards: list[str] = []
+
+                def _cap_backend(gm, _inps):
+                    return gm
+
+                cnt_p = CompileCounter()
+                opt_p = torch.compile(
+                    check_pinned_is,
+                    backend=cnt_p,
+                    fullgraph=True,
+                    options={
+                        "guard_filter_fn": lambda entries: [
+                            seen_guards.append(e.guard_type) or True for e in entries
+                        ]
+                    },
+                )
+                self.assertEqual(opt_p(xs, torch.nn.functional.gelu, lin), xs + 3)
+                self.assertNotIn("DUPLICATE_INPUT", seen_guards)
+                self.assertEqual(opt_p(xs, torch.nn.functional.relu, lin), xs + 2)
+                self.assertEqual(cnt_p.frame_count, 2)
         elif alias_kind == "dict_key":
 
             def check_dict_key_alias(t, fn):

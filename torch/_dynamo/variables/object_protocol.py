@@ -43,12 +43,19 @@ from ..exc import (
     UnhandledDescriptorError,
     unimplemented,
 )
-from ..guards import GuardBuilder, install_guard
+from ..guards import (
+    GuardBuilder,
+    install_guard,
+    install_same_identity_guard,
+    is_fqn_resolvable_function,
+)
 from ..source import (
     AttrSource,
     DictGetItemSource,
     GetItemSource,
     is_constant_source,
+    is_from_closure_source,
+    is_from_flatten_script_object_source,
     is_from_skip_guard_source,
     Source,
     TypeDictSource,
@@ -58,6 +65,7 @@ from ..source import (
 from ..utils import (
     get_type_mro_no_user_code,
     has_custom_metaclass_accessor,
+    is_wrapper_or_member_descriptor,
     iter_mro_static_attrs,
     iter_mro_static_dicts,
     specialize_symnode,
@@ -80,20 +88,29 @@ if TYPE_CHECKING:
     from ..symbolic_convert import InstructionTranslatorBase
 
 
-def _guard_same_identity_sources(src_a: Source, src_b: Source) -> bool:
-    from torch._guards import TracingContext
-
-    if src_a == src_b or TracingContext.try_get() is None:
-        return True
-
-    from .builder import install_same_identity_guard
-
-    try:
-        return install_same_identity_guard(
-            src_a, src_b, catch_unsafe_script_object=True
-        )
-    except NotImplementedError:
+def _is_already_identity_pinned(vt: VariableTracker, val: object) -> bool:
+    if vt.source is None or is_constant_source(vt.source):
         return False
+    from .builtin import BuiltinVariable
+    from .misc import PythonModuleVariable, TypingVariable
+    from .torch import BaseTorchVariable
+    from .user_defined import UserDefinedClassVariable
+
+    if isinstance(vt, (BuiltinVariable, PythonModuleVariable, TypingVariable)):
+        return True
+    if isinstance(vt, UserDefinedClassVariable):
+        return not is_from_closure_source(vt.source)
+    if isinstance(vt, BaseTorchVariable):
+        return (
+            not inspect.isfunction(val)
+            and not is_wrapper_or_member_descriptor(val)
+            and not isinstance(val, torch._dynamo.compiled_autograd.Op)
+        )
+    if isinstance(vt, ConstantVariable):
+        return ConstantVariable.is_base_literal(val) and not (
+            type(val) in (float, complex) and val != val
+        )
+    return False
 
 
 def vt_identity_compare(
@@ -122,30 +139,31 @@ def vt_identity_compare(
 
     if left_known and right_known:
         if left_val is right_val:
+            from torch._guards import TracingContext
+
             if (
                 left.source is not None
                 and right.source is not None
-                and (
-                    not ConstantVariable.is_base_literal(left_val)
-                    or (type(left_val) in (float, complex) and left_val != left_val)
+                and left.source != right.source
+                and TracingContext.try_get() is not None
+                and not is_from_flatten_script_object_source(left.source)
+                and not is_from_flatten_script_object_source(right.source)
+                and not (
+                    _is_already_identity_pinned(left, left_val)
+                    and _is_already_identity_pinned(right, right_val)
                 )
             ):
-                if not _guard_same_identity_sources(left.source, right.source):
-                    unimplemented(
-                        gb_type="Unguardable object identity match",
-                        context=f"{left.source.name} -> {right.source.name}",
-                        explanation=(
-                            "Dynamo cannot guard a known object identity match across "
-                            "these sources (for example, when caching_precompile=True "
-                            "strips ID_MATCH guards)."
-                        ),
-                        hints=[
-                            (
-                                "Disable torch._dynamo.config.caching_precompile or avoid "
-                                "aliasing inputs/globals with objects returned by @assume_constant_result."
-                            )
-                        ],
+                if (
+                    not is_constant_source(left.source)
+                    and not is_constant_source(right.source)
+                    and is_fqn_resolvable_function(left_val)
+                ):
+                    install_guard(
+                        left.source.make_guard(GuardBuilder.FUNCTION_MATCH),
+                        right.source.make_guard(GuardBuilder.FUNCTION_MATCH),
                     )
+                else:
+                    install_same_identity_guard(left.source, right.source)
             return ConstantVariable.create(True)
         return ConstantVariable.create(False)
 

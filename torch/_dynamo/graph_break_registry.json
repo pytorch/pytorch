@@ -72,17 +72,6 @@
       ]
     }
   ],
-  "GB7568": [
-    {
-      "Gb_type": "Unguardable object identity match",
-      "Context": "{left.source.name} -> {right.source.name}",
-      "Explanation": "Dynamo cannot guard a known object identity match across these sources (for example, when caching_precompile=True strips ID_MATCH guards).",
-      "Hints": [
-        "Disable torch._dynamo.config.caching_precompile or avoid ",
-        "aliasing inputs/globals with objects returned by @assume_constant_result."
-      ]
-    }
-  ],
   "GB2861": [
     {
       "Gb_type": "Untraceable C tp_hash",
@@ -1735,6 +1724,16 @@
       "Explanation": "This is not supported.",
       "Hints": [
         "Don't use a deque with `maxlen` specified."
+      ]
+    }
+  ],
+  "GB6231": [
+    {
+      "Gb_type": "Unguardable identity alias with caching_precompile",
+      "Context": "{src_a.name} -> {src_b.name}",
+      "Explanation": "Dynamo cannot guard an identity alias involving @assume_constant_result when caching_precompile=True strips ID_MATCH guards.",
+      "Hints": [
+        "Disable torch._dynamo.config.caching_precompile or avoid aliasing inputs/globals with objects returned by @assume_constant_result."
       ]
     }
   ],
@@ -7478,25 +7477,6 @@
       "Hints": [
         "Clone one of the aliased inputs before the call, or stop mutating it.",
         "Please open an issue."
-      ]
-    }
-  ],
-  "GB1405": [
-    {
-      "Gb_type": "Unguardable identity alias with caching_precompile",
-      "Context": "{self.source.name} -> {result.source}",
-      "Explanation": "Dynamo cannot share a tracked variable across an alias that requires an ID_MATCH guard when caching_precompile=True strips ID_MATCH guards.",
-      "Hints": [
-        "Disable torch._dynamo.config.caching_precompile or avoid ",
-        "aliasing inputs/globals with objects returned by @assume_constant_result."
-      ]
-    },
-    {
-      "Gb_type": "Unguardable identity alias with caching_precompile",
-      "Context": "{self.source.name} -> {result.source}",
-      "Explanation": "Dynamo cannot share a tracked variable across an alias that requires an ID_MATCH guard when caching_precompile=True strips ID_MATCH guards.",
-      "Hints": [
-        "Disable torch._dynamo.config.caching_precompile or avoid aliasing inputs/globals with objects returned by @assume_constant_result."
       ]
     }
   ],
