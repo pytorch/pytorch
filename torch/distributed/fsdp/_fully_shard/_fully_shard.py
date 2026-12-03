@@ -381,51 +381,53 @@ class FSDPModule:
         """
         self._get_fsdp_state()._reshard()
 
-    @contextmanager
-    def local_pass(self, *, finalize_backward: bool = True) -> Iterator[None]:
+    def set_isolated_pass(self, isolated_pass: bool) -> None:
         """
-        Runs one or more local forwards (and optionally backwards) through this
-        module alone within a step -- for example, the output projection of a
-        chunked loss that processes detached decoder hidden states chunk by
-        chunk after the root module's forward. Call it after the root module's
-        forward. Within the scope:
+        Marks this module as running isolated forward/backward passes on its
+        own (for example, chunked loss passes through an output projection
+        after the root module's forward). This is a pure state toggle that
+        issues no collectives; calling ``set_isolated_pass(False)`` is always
+        safe in a ``finally`` block, including after exceptions.
 
-        - The module's parameters are all-gathered once on entry and stay
-          unsharded until exit.
-        - Each call of the module completes its parameter group's forward
-          without changing the root forward state or backward prefetch order.
+        While ``isolated_pass=True``:
+
+        - Parameters unshard lazily on the first forward (if sharded) and stay
+          unsharded across subsequent forwards and backwards.
         - Backwards accumulate gradients without reducing them and leave other
           FSDP modules' parameters, pending gradients, and prefetch order
-          intact. Running another FSDP module's forward or backward inside the
-          scope raises ``RuntimeError``.
+          untouched.
+        - Running another FSDP module's forward or backward, or calling
+          :meth:`reshard` on this module, raises ``RuntimeError``.
 
-        On exit, if at least one backward ran within the scope, the module's
-        gradients are reduced and its parameters resharded per its settings
-        (:meth:`set_requires_gradient_sync`, :meth:`set_requires_all_reduce`,
-        :meth:`set_reshard_after_backward`), except:
+        After ``set_isolated_pass(False)``:
 
-        - With ``finalize_backward=False`` and a parameter group that already
-          ran in the root forward (e.g. ``fully_shard([norm, output])``), the
-          group stays unsharded so the outer backward reduces and reshards it
-          together with its sibling modules without re-gathering.
-        - With :meth:`set_manual_backward_finalization`,
-          :meth:`finalize_backward` owns gradient reduction and residency.
-
-        With ``finalize_backward=True`` (the default), exiting also finishes
-        backward for the FSDP tree (waiting for reductions when
-        :meth:`set_is_last_backward` is true). Exiting after forward-only calls
-        (e.g. ``torch.no_grad``) reshards the module. Exiting on an exception
-        reshards without collectives; call :meth:`reset_iter_state` on the root
-        module to recover. Existing FSDP settings are not mutated.
+        - For forward-only passes (e.g. ``torch.no_grad``), call :meth:`reshard`
+          explicitly if you want to release full parameters.
+        - If an outer backward through the rest of the model follows, run it
+          normally; shared groups (e.g. ``fully_shard([norm, output])``) stay
+          unsharded for that backward without re-gathering, and any pending
+          gradients are reduced when the outer backward finishes.
+        - If no outer backward follows (e.g. frozen decoder), call
+          :meth:`finish_isolated_backward` explicitly.
 
         Args:
-            finalize_backward (bool): Whether exiting this scope finishes the
-                current backward pass for the FSDP tree (default: ``True``).
-                Pass ``False`` when an outer backward through the rest of the
-                model follows this scope in the same step.
+            isolated_pass (bool): Whether to enable or disable isolated pass
+                mode on this module.
         """
-        with self._get_fsdp_state()._local_pass(finalize_backward):
-            yield
+        self._get_fsdp_state().set_isolated_pass(isolated_pass)
+
+    def finish_isolated_backward(self) -> None:
+        """
+        Finishes the FSDP tree's backward pass after backward(s) ran under
+        :meth:`set_isolated_pass` and no outer backward through the rest of the
+        model will follow (for example, a chunked loss with a frozen decoder).
+
+        Call :meth:`set_isolated_pass(False)` first. Reduces and reshards any
+        accumulated gradients according to current FSDP settings (or marks them
+        pending when :meth:`set_manual_backward_finalization` is enabled), and
+        waits for reductions when :meth:`set_is_last_backward` is true.
+        """
+        self._get_fsdp_state().finish_isolated_backward()
 
     def set_keep_unsharded_storage(self, keep: bool, *, recurse: bool = True) -> None:
         """

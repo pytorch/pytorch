@@ -3862,11 +3862,12 @@ def _chunked_head_loss(
     labels: torch.Tensor,
     fail_at_chunk: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Runs the head and its backward chunk by chunk in ``local_pass``.
+    """Runs the head and its backward chunk by chunk under ``set_isolated_pass``.
     Returns the loss and the gradient for ``hidden``, if it requires one."""
     outer_backward_follows = hidden.requires_grad
     total_loss, hidden_grads = hidden.new_zeros(()), []
-    with model.head.local_pass(finalize_backward=not outer_backward_follows):
+    model.head.set_isolated_pass(True)
+    try:
         for index, (chunk, label) in enumerate(
             zip(hidden.detach().chunk(4), labels.chunk(4))
         ):
@@ -3881,6 +3882,12 @@ def _chunked_head_loss(
                 loss.backward()
                 if outer_backward_follows:
                     hidden_grads.append(chunk.grad)
+    finally:
+        model.head.set_isolated_pass(False)
+    if not torch.is_grad_enabled():
+        model.head.reshard()
+    elif not outer_backward_follows:
+        model.head.finish_isolated_backward()
     return total_loss, torch.cat(hidden_grads) if hidden_grads else None
 
 
@@ -3911,7 +3918,7 @@ def _backward_prefetch_order(model: _ChunkedLossModel) -> list:
     ]
 
 
-class TestFullyShardLocalPass(FSDPTestContinuous):
+class TestFullyShardIsolatedPass(FSDPTestContinuous):
     world_size = (
         4
         if device_type.type == "cpu"
@@ -3945,7 +3952,7 @@ class TestFullyShardLocalPass(FSDPTestContinuous):
             self.assertEqual(param.grad.full_tensor(), ref_param.grad, msg=name)
 
     @skip_if_lt_x_gpu(4, allow_cpu=True)
-    def test_local_pass_parity(self):
+    def test_isolated_pass_parity(self):
         self.run_subtests(
             {
                 "layout": ["separate", "grouped", "tied"],
@@ -3953,10 +3960,10 @@ class TestFullyShardLocalPass(FSDPTestContinuous):
                 "deferred": [False, True],
                 "replicate": [False, True],
             },
-            self._test_local_pass_parity,
+            self._test_isolated_pass_parity,
         )
 
-    def _test_local_pass_parity(
+    def _test_isolated_pass_parity(
         self, layout: str, outer_backward_follows: bool, deferred: bool, replicate: bool
     ):
         mesh = init_device_mesh(
@@ -4054,7 +4061,7 @@ class TestFullyShardLocalPass(FSDPTestContinuous):
         head_hook.remove()
 
     @skip_if_lt_x_gpu(4, allow_cpu=True)
-    def test_local_pass_exception(self):
+    def test_isolated_pass_exception(self):
         mesh = init_device_mesh(device_type.type, (self.world_size,))
         model, ref_model = self._init_models(mesh, "grouped", frozen=False)
         model.set_requires_gradient_sync(False)
@@ -4073,8 +4080,9 @@ class TestFullyShardLocalPass(FSDPTestContinuous):
         del hidden
         model.reset_iter_state()
         self.assertEqual(_fsdp_policies(model), policies)
-        # Mid-forward exception inside local_pass reshards unconditionally even
-        # when reshard_after_forward=False and leaves training state IDLE.
+        # Mid-forward exception under set_isolated_pass(True): set_isolated_pass(False)
+        # in finally resets state to IDLE with zero collectives, and explicit
+        # reshard() / reset_iter_state() recovers cleanly.
         hidden = model(tokens)
         head_state = model.head._get_fsdp_state()
 
@@ -4085,12 +4093,16 @@ class TestFullyShardLocalPass(FSDPTestContinuous):
             mock.patch.object(model.head, "forward", failing_forward),
             self.assertRaisesRegex(RuntimeError, "forward boom"),
         ):
-            with model.head.local_pass(finalize_backward=False):
+            model.head.set_isolated_pass(True)
+            try:
                 model.head(hidden.detach())
-        self.assertIsInstance(model.head.weight, DTensor)
+            finally:
+                model.head.set_isolated_pass(False)
         self.assertEqual(head_state._training_state, TrainingState.IDLE)
         for group in head_state._fsdp_param_groups:
             self.assertEqual(group._training_state, TrainingState.IDLE)
+        model.head.reshard()
+        self.assertIsInstance(model.head.weight, DTensor)
         del hidden
         model.reset_iter_state()
         # The next step starts over cleanly
@@ -4107,7 +4119,7 @@ class TestFullyShardLocalPass(FSDPTestContinuous):
         self._check_grads(model, ref_model)
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
-    def test_local_pass_accumulates_in_reduce_dtype(self):
+    def test_isolated_pass_accumulates_in_reduce_dtype(self):
         # The chunks' gradients accumulate across backwards, so chunk 0 starts
         # in the reduce dtype and subsequent chunks keep accumulating in float32.
         torch.manual_seed(42)
@@ -4122,21 +4134,25 @@ class TestFullyShardLocalPass(FSDPTestContinuous):
         fully_shard(model, mp_policy=mp_policy)
         hidden = model(torch.randint(32, (16,), device=device_type.type))
         chunks = [c.detach().requires_grad_() for c in hidden.chunk(2)]
-        with model.head.local_pass(finalize_backward=False):
+        model.head.set_isolated_pass(True)
+        try:
             for idx, chunk in enumerate(chunks):
                 output = model.head(chunk)
                 if idx == 0:
                     self.assertEqual(model.head.weight.grad_dtype, torch.float32)
                 output.sum().backward()
                 self.assertEqual(model.head.weight.grad.dtype, torch.float32)
+        finally:
+            model.head.set_isolated_pass(False)
         hidden.backward(torch.cat([c.grad for c in chunks]))
         self.assertEqual(model.head.weight.grad.dtype, torch.float32)
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
-    def test_local_pass_skips_regather_when_reshard_after_forward(self):
+    def test_isolated_pass_skips_regather_when_reshard_after_forward(self):
         # Even with reshard_after_forward=True ("always"), a shared head group
-        # stays unsharded out of local_pass so norm's outer backward does not
-        # re-gather it, across both untied (multi-microbatch) and tied weights.
+        # stays unsharded after set_isolated_pass(False) so norm's outer
+        # backward does not re-gather it, across untied (multi-microbatch) and
+        # tied weights.
         mesh = init_device_mesh(device_type.type, (self.world_size,))
         for tie in (False, True):
             torch.manual_seed(42)
@@ -4157,6 +4173,9 @@ class TestFullyShardLocalPass(FSDPTestContinuous):
                 hidden = model(tokens)
                 loss, hidden_grad = _chunked_head_loss(model, hidden, labels)
                 self.assertNotIsInstance(model.head.weight, DTensor)
+                self.assertIsNone(
+                    model.head._get_fsdp_state()._comm_ctx.all_gather_state
+                )
                 all_gather_single = dist.all_gather_single
                 bwd_all_gathers = 0
 
@@ -4254,7 +4273,7 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
         self.assertEqual(head_state._training_state, TrainingState.IDLE)
         self.assertIsInstance(model.head.weight, DTensor)
 
-    def test_local_pass_guards_and_edge_cases(self):
+    def test_isolated_pass_guards_and_edge_cases(self):
         mesh = init_device_mesh("cpu", (self.world_size,))
         model = _ChunkedLossModel(tie=False, frozen=False)
         fully_shard(model.body, mesh=mesh)
@@ -4263,41 +4282,56 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
         tokens = torch.arange(8)
         hidden = model(tokens)
 
-        # Calling reshard() inside local_pass raises.
-        with self.assertRaisesRegex(RuntimeError, "Cannot call reshard"):
-            with model.head.local_pass(finalize_backward=False):
+        # Calling reshard() while set_isolated_pass(True) is active raises.
+        model.head.set_isolated_pass(True)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "Cannot call reshard"):
                 model.head.reshard()
-        model.reset_iter_state()
-
-        # Calling another FSDP module's forward inside local_pass raises.
-        hidden = model(tokens)
-        with self.assertRaisesRegex(RuntimeError, "Forward inside .* local_pass"):
-            with model.head.local_pass(finalize_backward=False):
+            # Calling finish_isolated_backward() while still enabled raises.
+            with self.assertRaisesRegex(
+                RuntimeError, "requires set_isolated_pass\\(False\\) first"
+            ):
+                model.head.finish_isolated_backward()
+            # Overlapping set_isolated_pass(True) on another module raises.
+            with self.assertRaisesRegex(RuntimeError, "cannot overlap"):
+                model.body.set_isolated_pass(True)
+            # Calling another FSDP module's forward raises.
+            with self.assertRaisesRegex(
+                RuntimeError, "Forward inside .* isolated pass"
+            ):
                 model.body(hidden.detach())
+        finally:
+            model.head.set_isolated_pass(False)
         model.reset_iter_state()
 
         # Un-detached backward reaching another FSDP module raises instead of
         # silently corrupting state.
         hidden = model(tokens)
-        with self.assertRaisesRegex(RuntimeError, "Backward inside .* local_pass"):
-            with model.head.local_pass(finalize_backward=False):
+        model.head.set_isolated_pass(True)
+        try:
+            with self.assertRaisesRegex(
+                RuntimeError, "Backward inside .* isolated pass"
+            ):
                 model.head(hidden).sum().backward()
+        finally:
+            model.head.set_isolated_pass(False)
         model.reset_iter_state()
 
-        # finalize_backward=True when post_backward fires without _pre_backward
-        # (e.g. direct grad on inputs only) initializes manual_backward_finalization_active
-        # and does not wedge post_backward_final_callback_queued.
+        # finish_isolated_backward() when post_backward ran without _pre_backward
+        # initializes manual_backward_finalization_active and leaves
+        # post_backward_final_callback_queued False.
         hidden = model(tokens)
         head_state = model.head._get_fsdp_state()
-        with model.head.local_pass(finalize_backward=True):
-            # Simulate post-backward without final callback having run
-            for group in head_state._fsdp_param_groups:
-                group._training_state = TrainingState.POST_BACKWARD
+        model.head.set_isolated_pass(True)
+        for group in head_state._fsdp_param_groups:
+            group._training_state = TrainingState.POST_BACKWARD
+        model.head.set_isolated_pass(False)
+        model.head.finish_isolated_backward()
         self.assertFalse(head_state._state_ctx.post_backward_final_callback_queued)
         model.reset_iter_state()
 
-        # Grouped modules that did NOT run in root.forward() (_post_forward_indices
-        # empty) must still reduce & reshard on exit even with finalize_backward=False.
+        # Grouped modules that did NOT run in root.forward() still get reduced
+        # and resharded when outer backward's final callback runs.
         class _TwoHeadModel(nn.Module):
             def __init__(self):
                 super().__init__()
@@ -4316,12 +4350,14 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
         fully_shard(two_head, mesh=mesh)
         h = two_head(torch.randn(4, 8))
         chunk = h.detach().requires_grad_()
-        with two_head.head_a.local_pass(finalize_backward=False):
+        two_head.head_a.set_isolated_pass(True)
+        try:
             two_head.head_a(chunk).sum().backward()
-        # head_a's group did not run in root.forward(), so it reduced & resharded on exit.
+        finally:
+            two_head.head_a.set_isolated_pass(False)
+        h.backward(chunk.grad)
         self.assertIsInstance(two_head.head_a.weight, DTensor)
         self.assertIsNotNone(two_head.head_a.weight.grad)
-        h.backward(chunk.grad)
 
 
 instantiate_parametrized_tests(TestFullyShardGradientAccumulation)
