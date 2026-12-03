@@ -1862,12 +1862,14 @@ class _LocalizationMemPool(MemPool):
         cudagraph_allocator: _cuda_CUDAAllocator | None = None,
     ) -> None:
         super().__init__(allocator)
+        self._device = torch.cuda.current_device()
         self._cudagraph_allocator = cudagraph_allocator
         self.cudagraph_pool = MemPool(cudagraph_allocator)
         self.tree_manager: weakref.ReferenceType[Any] | None = None
 
     def _renew_cudagraph_pool(self) -> None:
-        self.cudagraph_pool = MemPool(self._cudagraph_allocator)
+        with torch.cuda.device(self._device):
+            self.cudagraph_pool = MemPool(self._cudagraph_allocator)
 
 
 class HostMemPool(_HostMemPool):
