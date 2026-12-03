@@ -2743,6 +2743,149 @@ def forward(self, x_1, output_1):
         self.assertEqual(torch_result, compiled_result)
 
     @requires_gpu
+    @inductor_config.patch(force_disable_caches=True)
+    def test_triton_kernel_reinplace_input_view_before_second_write(self):
+        from torch._inductor.fx_passes import post_grad
+
+        def f(x):
+            view = x[:16]
+            mul2_inplace_kernel[(1,)](view, view.numel(), BLOCK_SIZE=16)
+            x[8:].add_(3)
+            return x
+
+        remaining_clones = []
+        reinplace = post_grad.reinplace_inplaceable_ops
+
+        def record_clones(updater, graph, **kwargs):
+            reinplace(updater, graph, **kwargs)
+            remaining_clones.extend(
+                tuple(node.kwargs["tensors_to_clone"])
+                for node in graph.find_nodes(
+                    op="call_function", target=triton_kernel_wrapper_functional
+                )
+            )
+
+        eager_input = torch.arange(32, dtype=torch.float32, device=GPU_TYPE)
+        compiled_input = eager_input.clone()
+        expected = f(eager_input)
+        with mock.patch.object(post_grad, "reinplace_inplaceable_ops", record_clones):
+            actual = torch.compile(f, fullgraph=True)(compiled_input)
+
+        self.assertEqual(actual, expected)
+        self.assertEqual(compiled_input, eager_input)
+        self.assertTrue(torch._C._is_alias_of(actual, compiled_input))
+        self.assertEqual(remaining_clones, [()])
+
+    @mock.patch.dict(_user_kernel_hops)
+    @parametrize(
+        "dsl",
+        [
+            common_utils.subtest(
+                "triton",
+                decorators=[unittest.skipUnless(has_triton_package(), "requires Triton")],
+            ),
+            "scale",
+        ],
+    )
+    @parametrize("case", ["chained_writeback", "read_old_view", "direct_writeback"])
+    def test_user_kernel_reinplace_input_view_clones(self, dsl, case):
+        from torch._guards import detect_fake_mode
+        from torch._inductor.fx_passes.post_grad import (
+            decompose_user_kernel_wrapper_functional,
+        )
+        from torch._inductor.fx_passes.reinplace import reinplace_inplaceable_ops
+        from torch._inductor.fx_utils import FakeTensorUpdater
+        from torch._inductor.virtualized import V
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        if dsl == "triton":
+            import triton
+            from triton import language as tl
+
+            from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
+
+            @triton.jit
+            def kernel(ptr):
+                offsets = tl.arange(0, 16)
+                tl.store(ptr + offsets, tl.load(ptr + offsets) * 2)
+
+            kernel_idx = kernel_side_table.add_kernel(kernel)
+            constant_args_idx = kernel_side_table.add_constant_args({})
+            functional = triton_kernel_wrapper_functional
+            mutated_arg = "ptr"
+        else:
+            register_user_kernel_hop(scale_kernel_hop_info)
+            functional = scale_kernel_wrapper_functional
+            mutated_arg = "out"
+
+        def f(x, indices, values):
+            view = x[:16]
+            if dsl == "triton":
+                updated = functional(
+                    kernel_idx=kernel_idx,
+                    constant_args_idx=constant_args_idx,
+                    grid=[(1,)],
+                    tma_descriptor_metadata={},
+                    kwargs={"ptr": view},
+                    tensors_to_clone=["ptr"],
+                )["ptr"]
+            else:
+                updated = functional(
+                    scale=2,
+                    kwargs={"x": view.clone(), "out": view},
+                    tensors_to_clone=["out"],
+                )["out"]
+            old = view.clone() if case == "read_old_view" else None
+            first = x.slice_scatter(updated, 0, 0, 16)
+            if case == "direct_writeback":
+                output = first.index_put((indices,), values) * 2
+                x.copy_(first)
+                return output
+
+            second = first.slice_scatter(first[8:] + 3, 0, 8)
+            x.copy_(second)
+            return old if case == "read_old_view" else second
+
+        def eager(x, indices, values):
+            old = x[:16].clone() if case == "read_old_view" else None
+            x[:16].mul_(2)
+            if case == "direct_writeback":
+                return x.index_put((indices,), values) * 2
+            x[8:].add_(3)
+            return old if case == "read_old_view" else x
+
+        actual_input = torch.arange(32, dtype=torch.float32)
+        expected_input = actual_input.clone()
+        indices = torch.tensor([0])
+        values = torch.tensor([99.0])
+        gm = make_fx(f, tracing_mode="fake")(actual_input, indices, values)
+        fake_mode = detect_fake_mode([node.meta.get("val") for node in gm.graph.nodes])
+        with V.set_fake_mode(fake_mode):
+            reinplace_inplaceable_ops(FakeTensorUpdater(gm), gm.graph)
+            (hop,) = gm.graph.find_nodes(
+                op="call_function", target=functional
+            )
+            expected_clones = [mutated_arg] if case == "read_old_view" else []
+            self.assertEqual(hop.kwargs["tensors_to_clone"], expected_clones)
+            decompose_user_kernel_wrapper_functional(gm.graph)
+
+        if dsl == "triton":
+            # Execute the decomposed graph on CPU using the equivalent ATen write.
+            (mutation,) = gm.graph.find_nodes(
+                op="call_function", target=triton_kernel_wrapper_mutation
+            )
+            ptr = mutation.kwargs["kwargs"]["ptr"]
+            mutation.target = torch.ops.aten.mul_.Scalar
+            mutation.args = (ptr, 2)
+            mutation.kwargs = {}
+        gm.graph.lint()
+        gm.recompile()
+
+        expected = eager(expected_input, indices, values)
+        self.assertEqual(gm(actual_input, indices, values), expected)
+        self.assertEqual(actual_input, expected_input)
+
+    @requires_gpu
     @common_utils.parametrize("grad", [False, True])
     def test_triton_kernel_multi_kernel(self, grad):
         @triton.jit

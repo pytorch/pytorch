@@ -1074,6 +1074,86 @@ def reinplace_inplaceable_ops_core(
     def all_can_inplace(node, mutated_args):
         return all(can_inplace(node, arg) for arg in mutated_args)
 
+    def find_kernel_view_writeback(node, arg, result):
+        # Functionalization writes a mutated view back via a scatter. If the
+        # scatter itself can update the input base, the kernel can do its job
+        # directly when no one observes the old view between the two nodes.
+        if len(node.users) != 1 or len(result.users) != 1:
+            return None
+        scatter = next(iter(result.users))
+        if scatter.target is not _generalized_scatter:
+            return None
+        base, src, view_ops = scatter.args
+        # AOTAutograd exposes mutated inputs and lifted module state as
+        # placeholders. Match their copyback epilogues here.
+        if (
+            src is not result
+            or base.op != "placeholder"
+            or node.meta.get("custom")
+            or scatter.meta.get("custom")
+            or any(
+                user.target is torch.ops.higher_order.control_deps
+                for user in scatter.users
+            )
+            or not same_tensor_meta(result, arg, skip_storage_offset=True)
+            or not same_tensor_meta(scatter, base)
+        ):
+            return None
+
+        # Match the inverse view replay to the kernel argument.
+        view = arg
+        for op in reversed(view_ops):
+            if (
+                view.target is not op.target
+                or view.args[1:] != op.args
+                or view.kwargs != op.kwargs
+            ):
+                return None
+            view = view.args[0]
+        storage = get_node_storage(base)
+        # can_inplace(scatter, base) checks overlap on the base. The kernel
+        # writes the view, so require proven non-overlap on that destination,
+        # including rejecting an indeterminate overlap result.
+        if (
+            view is not base
+            or arg is base
+            or storage is None
+            or get_node_storage(arg) != storage
+            or torch._debug_has_internal_overlap(arg.meta["val"]) != 0
+        ):
+            return None
+        if any(
+            get_node_storage(other) == storage
+            for key, value in node.kwargs["kwargs"].items()
+            if key != result.args[1]
+            for other in pytree.tree_leaves(value)
+            if isinstance(other, torch.fx.Node)
+        ):
+            return None
+
+        # The first writeback must commit this scatter, possibly followed by
+        # other view writes. Those writes and their copyback stay in the graph.
+        copyback = min(
+            get_input_copybacks_after_candidate(scatter, base),
+            key=node_order.__getitem__,
+            default=None,
+        )
+        if copyback is None:
+            return None
+        updated_base = copyback.args[1]
+        while (
+            updated_base is not scatter and updated_base.target is _generalized_scatter
+        ):
+            updated_base = updated_base.args[0]
+        if updated_base is not scatter:
+            return None
+
+        if any_use_of_views_after_node(
+            node, storage_to_nodes[storage], copy_node=scatter, mutated_arg=None
+        ) or not can_inplace(scatter, base):
+            return None
+        return scatter, base, storage, copyback
+
     def log_inplace_results(
         node_name,
         old_tensors_to_clone,
@@ -1177,7 +1257,14 @@ def reinplace_inplaceable_ops_core(
         return indices
 
     def reinplace_and_refine_tensors_to_clone(
-        old_tensors_to_clone, kwargs, node_name, trigger, replacements, output_indices
+        old_tensors_to_clone,
+        kwargs,
+        node_name,
+        trigger,
+        replacements,
+        output_indices,
+        *,
+        allow_view_writeback=False,
     ):
         tensors_to_clone: list[str] = []
         storage_of_reinplaced_args = OrderedSet[int | None]()
@@ -1235,11 +1322,36 @@ def reinplace_inplaceable_ops_core(
                 not tensor_with_same_storage_already_reinplaced(mutated_arg)
                 and outputs_safe
             )
-            if should_attempt_reinplace and can_inplace(node, mutated_arg):
+            can_reinplace = should_attempt_reinplace and can_inplace(node, mutated_arg)
+            writeback = None
+            if (
+                should_attempt_reinplace
+                and not can_reinplace
+                and allow_view_writeback
+                and len(old_tensors_to_clone) == 1
+                and len(output_replacements) == 1
+            ):
+                writeback = find_kernel_view_writeback(
+                    node, mutated_arg, next(iter(output_replacements))
+                )
+            if can_reinplace or writeback is not None:
                 # In general, we probably do not need those optimizations.
                 copy_node = copy_node_for_reinplaced_arg(node, mutated_arg)
                 if copy_node is not None:
                     replacements[copy_node] = copy_node.args[0]
+                if writeback is not None:
+                    scatter, base, storage, copyback = writeback
+                    if copyback.args[1] is scatter:
+                        # A self-copy cannot serve as an overwrite for later
+                        # reinplace candidates.
+                        replacements[copyback] = base
+                    replacements[scatter] = base
+                    canonicalized_storages.add(storage)
+                    log.debug(
+                        "reinplaced %s through input view writeback %s",
+                        node_name,
+                        scatter.name,
+                    )
                 replacements.update(output_replacements)
                 if isinstance(mutated_arg, (list, tuple)):
                     for a in mutated_arg:
@@ -1575,6 +1687,7 @@ def reinplace_inplaceable_ops_core(
                 user_kernel_hop.reinplace_trigger,
                 replacements,
                 {arg: arg for arg in old_tensors_to_clone},
+                allow_view_writeback=True,
             )
 
             kwargs = dict(node.kwargs)
