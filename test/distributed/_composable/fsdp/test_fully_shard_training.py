@@ -4232,6 +4232,15 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
             self.assertFalse(
                 frozen_check.head._get_fsdp_state()._state_ctx.post_backward_final_callback_queued
             )
+            # Continuing without reset_iter_state() must raise on the next root forward
+            # instead of silently doubling gradients on the following step.
+            frozen_check.head.set_defer_gradient_reduction(False)
+            frozen_check.head.set_manual_reshard(False)
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "started a new forward after a backward under set_partial_backward",
+            ):
+                frozen_check(tokens)
             frozen_check.reset_iter_state()
 
         # Mid-forward and mid-backward exceptions inside partial_backward recover
@@ -4341,9 +4350,12 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
         x = torch.randn(4, 8, requires_grad=True)
         _ = parent_mod(x)
         sub0_group = parent_mod.sub[0]._get_fsdp_state()._fsdp_param_group
+        sub1_group = parent_mod.sub[1]._get_fsdp_state()._fsdp_param_group
         p_body_group = parent_mod.body._get_fsdp_state()._fsdp_param_group
         sub0_indices_before = list(sub0_group._post_forward_indices)
+        sub1_indices_before = list(sub1_group._post_forward_indices)
         self.assertGreater(len(sub0_indices_before), 0)
+        self.assertGreater(len(sub1_indices_before), 0)
         parent_mod.sub.set_manual_reshard(True)
         parent_mod.sub.set_defer_gradient_reduction(True)
         parent_mod.sub.set_partial_backward(True)
@@ -4355,10 +4367,12 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
             ) as mock_p_body_unshard:
                 c = torch.randn(4, 8, requires_grad=True)
                 parent_mod.sub(c).sum().backward()
-            # Outside-scope body was not prefetched and sub[0]'s outer index stayed intact.
+            # Outside-scope body was not prefetched and neither sub[0] nor sub[1]
+            # popped outer _post_forward_indices.
             self.assertEqual(mock_p_body_unshard.call_count, 0)
             self.assertIsNone(p_body_group._all_gather_result)
             self.assertEqual(sub0_group._post_forward_indices, sub0_indices_before)
+            self.assertEqual(sub1_group._post_forward_indices, sub1_indices_before)
         finally:
             parent_mod.sub.set_partial_backward(False)
             parent_mod.sub.set_defer_gradient_reduction(False)
@@ -4452,6 +4466,10 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
         with torch.no_grad():
             rep_mod(torch.zeros(4, 8))
         rep_mod.set_manual_reshard(True)
+        with self.assertRaisesRegex(
+            RuntimeError, "set_manual_reshard\\(True\\) is already enabled"
+        ):
+            rep_mod.set_manual_reshard(True)
         rep_mod.set_manual_reshard(False)
         rep_mod.set_defer_gradient_reduction(True)
         rep_mod.set_partial_backward(True)

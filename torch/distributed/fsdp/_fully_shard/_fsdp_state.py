@@ -155,8 +155,6 @@ class FSDPState(_State):
         self, module: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> tuple[tuple[Any, ...], dict[str, Any]]:
         self._lazy_init()
-        if self._state_ctx.iter_forward_root is not None:
-            return args, kwargs
         if (
             self._is_root
             and self._state_ctx.unfinalized_partial_backward
@@ -172,6 +170,8 @@ class FSDPState(_State):
                 "set_defer_gradient_reduction / set_manual_reshard before the "
                 "final backward, or call reset_iter_state() to discard."
             )
+        if self._state_ctx.iter_forward_root is not None:
+            return args, kwargs
         logger.debug("FSDP::root_pre_forward")
         self._state_ctx.iter_forward_root = self
         with torch.profiler.record_function("FSDP::root_pre_forward"):
@@ -513,6 +513,20 @@ class FSDPState(_State):
                     "Expected manual backward finalization mode to be set"
                 )
             scope = self._state_ctx.partial_backward_states
+            is_auto_finalize = (
+                scope is None
+                and self._state_ctx.is_last_backward
+                and not manual_finalization
+            )
+            if is_auto_finalize:
+                try:
+                    self._validate_no_active_overrides(
+                        "automatic backward finalization"
+                    )
+                except BaseException:
+                    self._state_ctx.unfinalized_partial_backward = True
+                    self._state_ctx.post_backward_final_callback_queued = False
+                    raise
             states = (
                 self._state_ctx.all_states
                 if scope is None
@@ -548,18 +562,7 @@ class FSDPState(_State):
                 self._state_ctx.unfinalized_partial_backward = True
             else:
                 self._state_ctx.unfinalized_partial_backward = False
-            if (
-                scope is None
-                and self._state_ctx.is_last_backward
-                and not manual_finalization
-            ):
-                try:
-                    self._validate_no_active_overrides(
-                        "automatic backward finalization"
-                    )
-                except BaseException:
-                    self._state_ctx.post_backward_final_callback_queued = False
-                    raise
+            if is_auto_finalize:
                 self.wait_for_gradient_reduction()
             else:
                 # A partial grouped forward can retain the last all-gather result
@@ -572,19 +575,25 @@ class FSDPState(_State):
         if self._state_ctx.partial_backward_states is not None:
             raise RuntimeError(
                 f"{self._state_name} {caller} cannot run while "
-                "set_partial_backward(True) is active"
+                "set_partial_backward(True) is active; disable overrides before "
+                "finalizing or call reset_iter_state() to discard this iteration"
             )
         for fsdp_state in self._state_ctx.all_states:
             for group in fsdp_state._fsdp_param_groups:
+                fqn = group._module_fqn or "<root>"
                 if group._defer_gradient_reduction:
                     raise RuntimeError(
                         f"{self._state_name} {caller} cannot run while "
-                        "set_defer_gradient_reduction(True) is active"
+                        f"set_defer_gradient_reduction(True) is active on {fqn}; "
+                        "disable overrides before finalizing or call "
+                        "reset_iter_state() to discard this iteration"
                     )
                 if group._manual_reshard:
                     raise RuntimeError(
                         f"{self._state_name} {caller} cannot run while "
-                        "set_manual_reshard(True) is active"
+                        f"set_manual_reshard(True) is active on {fqn}; disable "
+                        "overrides before finalizing or call reset_iter_state() "
+                        "to discard this iteration"
                     )
 
     @_disable_functorch_if_active

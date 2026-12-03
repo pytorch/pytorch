@@ -982,9 +982,7 @@ class FSDPParamGroup:
         # Filter to parameters owned by the called module so standalone calls
         # on one module in a grouped FSDP unit never mutate sibling modules'
         # forward-traced grad_dtype.
-        params = self._deferring_params_by_module.get(
-            module, self._fsdp_params_deferring_grad_upcast
-        )
+        params = self._deferring_params_by_module[module]
         for fsdp_param in params:
             param = getattr(fsdp_param, "_unsharded_param", None)
             if param is None or not param.requires_grad:
@@ -1158,7 +1156,8 @@ class FSDPParamGroup:
                     or not all(t in allowed_prefetch_groups for t in targets)
                 ):
                     return
-                self._post_forward_indices.pop()
+                if allowed_prefetch_groups is None:
+                    self._post_forward_indices.pop()
                 for target in targets:
                     # Prefetch all groups of the target module in
                     # reverse forward order (highest index first),
@@ -1171,7 +1170,8 @@ class FSDPParamGroup:
                     and target not in allowed_prefetch_groups
                 ):
                     return
-                self._post_forward_indices.pop()
+                if allowed_prefetch_groups is None:
+                    self._post_forward_indices.pop()
                 self._prefetch_unshard(target, "backward")
             elif allowed_prefetch_groups is None:
                 self._post_forward_indices.pop()
@@ -1289,8 +1289,8 @@ class FSDPParamGroup:
 
     # Properties #
     @property
-    def _effective_reshard_after_forward(self) -> bool:
-        return self.post_forward_mesh_info is not None and not self._manual_reshard
+    def _reshard_after_forward(self) -> bool:
+        return self.post_forward_mesh_info is not None
 
     @property
     def _effective_reshard_after_backward(self) -> bool:
@@ -1303,7 +1303,7 @@ class FSDPParamGroup:
     @property
     def _use_post_forward_mesh(self) -> bool:
         return (
-            self._effective_reshard_after_forward
+            self._reshard_after_forward
             and self.mesh_info != self.post_forward_mesh_info
         )
 

@@ -404,10 +404,10 @@ class FSDPModule:
         Disable before the final backward of the iteration (use ``finally`` for
         exception cleanup); finalizing backward (automatically or via
         :meth:`finalize_backward`) while active raises ``RuntimeError``.
-        Enabling when already enabled on any target group raises
-        ``RuntimeError``; disabling is idempotent. :meth:`reset_iter_state`
-        clears this override. Has no effect on replicated (``DDPMeshInfo``)
-        groups, which have no sharded parameter state to hold.
+        Unlike persistent ``set_*`` policy setters, enabling when already
+        enabled on any target group raises ``RuntimeError`` (strict acquire to
+        catch accidental nesting); disabling is idempotent.
+        :meth:`reset_iter_state` clears this override.
 
         Args:
             enabled (bool): Whether policy-driven resharding is suppressed.
@@ -422,7 +422,6 @@ class FSDPModule:
                 for module in modules
                 if isinstance(module, FSDPModule)
                 for group in module._get_fsdp_state()._fsdp_param_groups
-                if isinstance(group.mesh_info, FSDPMeshInfo)
             )
         )
         if enabled:
@@ -506,21 +505,27 @@ class FSDPModule:
         *when* the full model finalizes; ``set_partial_backward`` scopes
         *which* submodule participates in the current backward). When no outer
         backward through the rest of the model follows (for example, a frozen
-        decoder), disable ``set_partial_backward(False)``,
+        decoder), release all active overrides (calling
+        ``set_partial_backward(False)``,
         ``set_defer_gradient_reduction(False)``, and
-        ``set_manual_reshard(False)`` **before** the final chunk's backward so
-        autograd's post-backward callback finishes the step cleanly; leaving a
-        partial backward unfinalized raises ``RuntimeError`` on the next root
-        forward.
+        ``set_manual_reshard(False)``) **before** the final chunk's backward so
+        autograd's post-backward callback finishes the step cleanly; do not call
+        ``optimizer.step()`` directly after a partial backward without a full
+        backward, and starting a new root forward after an unfinalized partial
+        backward raises ``RuntimeError``.
 
-        Issues no collectives. ``set_partial_backward(True)`` requires the root
-        module's first forward to have run, must be called outside an active
-        backward, and raises ``RuntimeError`` if already enabled. Disabling is
-        idempotent and safe in a ``finally`` block (including when unwinding an
-        exception raised inside backward). If backward reaches an
-        ``FSDPModule`` outside the scope (for example, an un-detached input),
-        ``RuntimeError`` is raised. Calling :meth:`finalize_backward` while
-        active raises ``RuntimeError``.
+        Issues no collectives. Unlike persistent ``set_*`` policy setters,
+        ``set_partial_backward(True)`` requires the root module's first forward
+        to have run, must be called outside an active backward, and raises
+        ``RuntimeError`` if already enabled. Disabling is idempotent and safe in
+        a ``finally`` block (including when unwinding an exception raised inside
+        backward). If backward reaches an ``FSDPModule`` outside the scope (for
+        example, an un-detached input), ``RuntimeError`` is raised. Calling
+        :meth:`finalize_backward` while active raises ``RuntimeError``.
+
+        Args:
+            enabled (bool): Whether subsequent backwards are scoped to this
+                module and its ``FSDPModule`` submodules.
         """
         state = self._get_fsdp_state()
         if not enabled:
