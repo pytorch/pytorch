@@ -8,13 +8,14 @@
 
 #ifdef USE_C10D_NCCL
 
+#include <c10/util/ScopeExit.h>
+
 #include <torch/csrc/distributed/c10d/nccl2/ProcessGroupNCCL.hpp>
 
 #include <algorithm>
 #include <atomic>
 #include <optional>
 #include <string>
-#include <unordered_set>
 
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/util/irange.h>
@@ -88,81 +89,6 @@ std::vector<uint64_t> normalizeSplitSizes(
   }
   return out;
 }
-
-c10::intrusive_ptr<c10::ivalue::Future> makeResultFuture() {
-  return c10::make_intrusive<c10::ivalue::Future>(c10::AnyEnumType::get());
-}
-
-c10::IValue resultValue(::c10d::WorkResult r) {
-  return c10::IValue(static_cast<uint8_t>(r));
-}
-
-} // namespace
-
-struct CoalescedBatchResult {
-  // Completes with the batch work's result: the window's p2p ops, not the
-  // window work returned when the window also holds collectives.
-  c10::intrusive_ptr<c10::ivalue::Future> future = makeResultFuture();
-  // The batch work, once issued.
-  c10::intrusive_ptr<WorkNCCL> work;
-};
-
-namespace {
-
-// c10d::Work used for empty coalescing windows and for the per-op sentinels
-// returned while a coalescing batch is being accumulated. The sentinels report
-// as completed and successful at once, but their result future and duration
-// are the batch's: the result is pending until the batch completes, may end
-// COMM_ERROR or TIMEOUT, and never completes if the batch never reaches the
-// watchdog (graph capture) or the window is never ended (an exception inside
-// _coalescing_manager, abort or destroy with the window open). Waiting on it
-// inside the window, or in blocking-wait mode (no watchdog) without waiting on
-// the window's work, hangs.
-class CompletedWork : public ::c10d::Work {
- public:
-  explicit CompletedWork(
-      std::vector<at::Tensor> outputs = {},
-      std::shared_ptr<CoalescedBatchResult> batch = nullptr)
-      : outputs_(std::move(outputs)), batch_(std::move(batch)) {}
-  bool isCompleted() override {
-    return true;
-  }
-  bool isSuccess() const override {
-    return true;
-  }
-  bool wait(std::chrono::milliseconds /*timeout*/ = kNoTimeout) override {
-    return true;
-  }
-  void synchronize() override {}
-  std::vector<at::Tensor> result() override {
-    return outputs_;
-  }
-  c10::intrusive_ptr<c10::ivalue::Future> getFutureResult() override {
-    if (batch_) {
-      return batch_->future;
-    }
-    auto result = makeResultFuture();
-    result->markCompleted(resultValue(::c10d::WorkResult::SUCCESS));
-    return result;
-  }
-  bool hasFutureResult() const override {
-    return true;
-  }
-  float getDuration() const override {
-    if (!batch_) {
-      return Work::getDuration();
-    }
-    TORCH_CHECK(
-        batch_->work,
-        "Duration unavailable: the coalescing window's batch was not issued "
-        "(window still open, or issuing it failed)");
-    return batch_->work->getDuration();
-  }
-
- private:
-  std::vector<at::Tensor> outputs_;
-  std::shared_ptr<CoalescedBatchResult> batch_;
-};
 
 // NCCL's encryption key is process-global and reread for every new socket,
 // including those of live communicators and NCCL's RAS thread. Set it at most
@@ -286,43 +212,17 @@ c10::intrusive_ptr<::c10d::Backend::Options> ProcessGroupNCCL::
       options_c10d_);
 }
 
-bool ProcessGroupNCCL::supportsTimeEstimation() const {
-#ifdef NCCL_SIM_INFO_INITIALIZER
-  // NCCL's environment override takes precedence over the communicator config.
-  return !options_c10d_->enable_reconfigure &&
-      options_c10d_->config.blocking != 0 &&
-      c10::utils::get_env("NCCL_COMM_BLOCKING") !=
-      std::optional<std::string>("0");
-#else
-  return false;
-#endif
-}
-
 void ProcessGroupNCCL::startTimeEstimate() {
-  TORCH_CHECK(
-      supportsTimeEstimation(),
-      "NCCL time estimation requires a blocking communicator");
-  TORCH_CHECK(
-      coalescing_thread_.owner == nullptr,
-      "Cannot estimate inside a coalescing group");
 #ifdef NCCL_SIM_INFO_INITIALIZER
   checkInitialized();
   TORCH_CHECK(
-      supportsTimeEstimation(),
-      "NCCL time estimation requires a blocking communicator");
-  beginCoalescedGroup();
-  try {
-    NCCL_CHECK(
-        nccl_api_,
-        nccl_comm_,
-        nccl_api_->groupStart(),
-        "NCCL GroupStart failed");
-    nccl_group_active_ = true;
-    time_estimate_active_ = true;
-  } catch (...) {
-    endCoalescedGroup();
-    throw;
-  }
+      coalescing_depth_ == 0, "Cannot estimate inside a coalescing group");
+  NCCL_CHECK(
+      nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
+  ++coalescing_depth_;
+  nccl_group_active_ = true;
+  native_group_thread_ = std::this_thread::get_id();
+  time_estimate_active_ = true;
 #else
   TORCH_CHECK(false, "NCCL time estimation requires NCCL 2.22 or later");
 #endif
@@ -330,10 +230,9 @@ void ProcessGroupNCCL::startTimeEstimate() {
 
 float ProcessGroupNCCL::endTimeEstimate() {
 #ifdef NCCL_SIM_INFO_INITIALIZER
-  TORCH_CHECK(
-      isCoalescingThread() && time_estimate_active_,
-      "No time estimate is active");
-  CoalescingGuard group(*this, /*start=*/false);
+  TORCH_CHECK(time_estimate_active_, "No time estimate is active");
+  auto cleanup =
+      c10::make_scope_exit([this] { cancelCoalescedGroupNoThrow(); });
   if (!nccl_group_active_) {
     time_estimate_active_ = false;
     TORCH_CHECK(false, "NCCL time estimation was cancelled");
@@ -341,8 +240,9 @@ float ProcessGroupNCCL::endTimeEstimate() {
   ncclSimInfo_t simInfo = NCCL_SIM_INFO_INITIALIZER;
   const auto result = nccl_api_->groupSimulateEnd(&simInfo);
   time_estimate_active_ = false;
-  finishCoalescedGroup(result);
-  group.finish();
+  finishCoalescedGroup(result, /*simulated=*/true);
+  cleanup.release();
+  endCoalescedGroup();
   return simInfo.estimatedTime;
 #else
   TORCH_CHECK(false, "NCCL time estimation requires NCCL 2.22 or later");
@@ -351,9 +251,8 @@ float ProcessGroupNCCL::endTimeEstimate() {
 
 MaterializedCollectiveConfig ProcessGroupNCCL::materializeConfig(
     const OptionalCollectiveConfig& config) {
-  checkCoalescingThread();
   auto materialized = materializeCollConfig(config);
-  if (isCoalescingThread() && materialized.owner) {
+  if (coalescing_depth_ && materialized.owner) {
     coalescing_configs_.push_back(materialized.owner);
   }
   return materialized;
@@ -630,17 +529,6 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::coalesceWorks(
   TORCH_INTERNAL_ASSERT(!works.empty());
   auto work = std::move(works.back());
   works.pop_back();
-  // The coalesced work stands in for its per-tensor works in the coalescing
-  // window, so a window holding one *_coalesced op returns that op's work.
-  if (isCoalescingThread() && coalescing_batch_) {
-    std::unordered_set<const WorkNCCL*> folded;
-    for (const auto& w : works) {
-      folded.insert(w.get());
-    }
-    std::erase_if(coalescing_works_, [&](const auto& w) {
-      return folded.count(w.get());
-    });
-  }
   work->setChildren(std::move(works));
   work->setOutputs(std::move(outputs));
   return work;
@@ -651,7 +539,9 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::allreduce_coalesced(
     const ::c10d::AllreduceCoalescedOptions& opts) {
   const auto config = materializeConfig(opts.config);
   TORCH_CHECK(!tensors.empty(), "Tensor list must be nonempty");
-  CoalescingGuard group(*this);
+  ++coalescing_depth_;
+  auto cleanup =
+      c10::make_scope_exit([this] { cancelCoalescedGroupNoThrow(); });
   ++sequence_number_;
   std::vector<c10::intrusive_ptr<WorkNCCL>> works;
   works.reserve(tensors.size());
@@ -663,7 +553,8 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::allreduce_coalesced(
         operationTimeout(opts.timeout),
         config));
   }
-  group.finish();
+  cleanup.release();
+  endCoalescedGroup();
   return coalesceWorks(std::move(works), tensors);
 }
 
@@ -729,16 +620,9 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::allgather(
   auto staging = at::empty(
       {static_cast<int64_t>(getSize()) * input.numel()},
       input.options().memory_format(at::MemoryFormat::Contiguous));
-  auto work =
-      allGatherSingleImpl(staging, input, opts.asyncOp, timeout, config);
+  auto work = allGatherSingleImpl(
+      staging, input, opts.asyncOp, timeout, config, outputList);
   work->setOutputs(outputList);
-  auto rows = staging.view({getSize(), input.numel()});
-  flushCoalescedGroup();
-  work->wait();
-  for (int r = 0; r < getSize(); ++r) {
-    outputList.at(r).copy_(rows[r].view_as(outputList.at(r)));
-  }
-  work->setOutputsStream(at::cuda::getCurrentCUDAStream(device_.index()));
   return work;
 }
 
@@ -750,7 +634,9 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::allgather_coalesced(
   TORCH_CHECK(
       !inputTensors.empty() && outputTensorLists.size() == inputTensors.size(),
       "Input and output tensor lists must have the same nonzero size");
-  CoalescingGuard group(*this);
+  ++coalescing_depth_;
+  auto cleanup =
+      c10::make_scope_exit([this] { cancelCoalescedGroupNoThrow(); });
   ++sequence_number_;
   std::vector<c10::intrusive_ptr<WorkNCCL>> works;
   std::vector<at::Tensor> outputs;
@@ -762,12 +648,14 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::allgather_coalesced(
         opts.asyncOp,
         operationTimeout(opts.timeout),
         config));
+    works.back()->setOutputs(outputTensorLists.at(i));
     outputs.insert(
         outputs.end(),
         outputTensorLists.at(i).begin(),
         outputTensorLists.at(i).end());
   }
-  group.finish();
+  cleanup.release();
+  endCoalescedGroup();
   return coalesceWorks(std::move(works), std::move(outputs));
 }
 
@@ -780,7 +668,9 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::
   TORCH_CHECK(
       !inputs.empty() && outputs.size() == inputs.size(),
       "Input and output tensor lists must have the same nonzero size");
-  CoalescingGuard group(*this);
+  ++coalescing_depth_;
+  auto cleanup =
+      c10::make_scope_exit([this] { cancelCoalescedGroupNoThrow(); });
   ++sequence_number_;
   std::vector<c10::intrusive_ptr<WorkNCCL>> works;
   works.reserve(inputs.size());
@@ -791,8 +681,10 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::
         opts.asyncOp,
         operationTimeout(opts.timeout),
         config));
+    works.back()->setOutputs({outputs.at(i)});
   }
-  group.finish();
+  cleanup.release();
+  endCoalescedGroup();
   return coalesceWorks(std::move(works), outputs);
 }
 
@@ -964,7 +856,9 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::
   TORCH_CHECK(
       !outputs.empty() && inputs.size() == outputs.size(),
       "Input and output tensor lists must have the same nonzero size");
-  CoalescingGuard group(*this);
+  ++coalescing_depth_;
+  auto cleanup =
+      c10::make_scope_exit([this] { cancelCoalescedGroupNoThrow(); });
   ++sequence_number_;
   std::vector<c10::intrusive_ptr<WorkNCCL>> works;
   works.reserve(outputs.size());
@@ -976,8 +870,10 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::
         opts.asyncOp,
         operationTimeout(opts.timeout),
         config));
+    works.back()->setOutputs({outputs.at(i)});
   }
-  group.finish();
+  cleanup.release();
+  endCoalescedGroup();
   return coalesceWorks(std::move(works), outputs);
 }
 
@@ -1071,10 +967,6 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::send(
     int dstRank,
     [[maybe_unused]] int tag) {
   TORCH_CHECK(tensors.size() == 1, "Only single tensor supported");
-  if (isCoalescingThread() && coalescing_batch_.has_value()) {
-    coalescing_batch_->send(tensors.at(0), dstRank);
-    return c10::make_intrusive<CompletedWork>(tensors, coalescing_result_);
-  }
   auto work = sendImpl(
       tensors.at(0), dstRank, /*async_op=*/true, options_c10d_->timeout);
   work->setOutputs(tensors);
@@ -1086,128 +978,9 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::recv(
     int srcRank,
     [[maybe_unused]] int tag) {
   TORCH_CHECK(tensors.size() == 1, "Only single tensor supported");
-  if (isCoalescingThread() && coalescing_batch_.has_value()) {
-    coalescing_batch_->recv(tensors.at(0), srcRank);
-    return c10::make_intrusive<CompletedWork>(tensors, coalescing_result_);
-  }
   auto work = recvImpl(
       tensors.at(0), srcRank, /*async_op=*/true, options_c10d_->timeout);
   work->setOutputs(tensors);
-  return work;
-}
-
-void ProcessGroupNCCL::closeCoalescing() {
-  if (!isCoalescingThread()) {
-    TORCH_CHECK(
-        !coalescing_claimed_.test(std::memory_order_acquire),
-        "Cannot destroy a process group coalescing on another thread");
-    return;
-  }
-  coalescing_batch_.reset();
-  auto result = std::move(coalescing_result_);
-  auto works = std::move(coalescing_works_);
-  coalescing_works_.clear();
-  coalescing_depth_ = 1;
-  try {
-    if (time_estimate_active_) {
-      endTimeEstimate();
-    } else {
-      endCoalescedGroup();
-    }
-  } catch (const std::exception& e) {
-    TC_LOG(ERROR, this) << "Failed to close coalescing during teardown: "
-                        << e.what();
-  }
-  if (result && !result->future->completed()) {
-    result->future->markCompleted(resultValue(::c10d::WorkResult::COMM_ERROR));
-  }
-}
-
-void ProcessGroupNCCL::startCoalescing() {
-  TORCH_CHECK(
-      !isCoalescingThread() || !coalescing_batch_.has_value(),
-      "startCoalescing called while a batch is already active");
-  beginCoalescedGroup();
-  coalescing_works_.clear();
-  coalescing_batch_.emplace();
-  coalescing_result_ = std::make_shared<CoalescedBatchResult>();
-}
-
-c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::endCoalescing() {
-  TORCH_CHECK(
-      isCoalescingThread() && coalescing_batch_.has_value(),
-      "endCoalescing called without a matching startCoalescing");
-  CoalescingGuard group(*this, /*start=*/false);
-  auto batch = std::move(*coalescing_batch_);
-  coalescing_batch_.reset();
-  auto works = std::move(coalescing_works_);
-  coalescing_works_.clear();
-  auto batch_result = std::move(coalescing_result_);
-  if (getError() != ::c10d::ErrorType::SUCCESS) {
-    group.finish();
-    if (!batch_result->future->completed()) {
-      batch_result->future->markCompleted(
-          resultValue(::c10d::WorkResult::COMM_ERROR));
-    }
-    return c10::make_intrusive<CompletedWork>();
-  }
-  if (!batch.ops.empty()) {
-    c10::intrusive_ptr<WorkNCCL> work;
-    try {
-      work =
-          batch_op_issue(batch.ops, /*async_op=*/true, options_c10d_->timeout);
-    } catch (...) {
-      batch_result->future->markCompleted(
-          resultValue(::c10d::WorkResult::COMM_ERROR));
-      throw;
-    }
-    works.push_back(work);
-    batch_result->work = work;
-    // Not getFutureResult(): it polls the work, which is illegal under a
-    // graph capture. Captures only the future: batch_result holds the work.
-    work->state_->futureWorkResult->addCallback(
-        [result = batch_result->future](c10::ivalue::Future& f) {
-          result->markCompleted(
-              f.hasError() ? resultValue(::c10d::WorkResult::COMM_ERROR)
-                           : f.value());
-        });
-  }
-  group.finish();
-  if (works.empty()) {
-    return c10::make_intrusive<CompletedWork>();
-  }
-  if (works.size() == 1) {
-    return works.front();
-  }
-
-  // A fresh work rather than one of the ops' own, whose duration and
-  // completion must stay per op. It runs on internal_stream_ if any op ran
-  // off the current stream (async or on a side stream), so the current stream
-  // is not made to wait, and waits for every op issued on another stream, so
-  // it completes after every op in the window. It is enqueued so the watchdog
-  // completes its result future.
-  c10::cuda::CUDAGuard device_guard(device_);
-  cudaStream_t current = at::cuda::getCurrentCUDAStream(device_.index());
-  bool off_current =
-      std::any_of(works.begin(), works.end(), [&](const auto& w) {
-        return internal_stream_ && w->state_->stream.stream() != current;
-      });
-  cudaStream_t stream = getOperationStream(off_current);
-  auto timeout = works.front()->getTimeout();
-  for (const auto& w : works) {
-    timeout = std::max(timeout, w->getTimeout());
-  }
-  auto work = c10::make_intrusive<WorkNCCL>(
-      this, stream, timeout, std::vector<at::Tensor>{});
-  work->setSequenceNumber(works.back()->getSequencenumber());
-  work->setDurationStart(*works.front());
-  // Under graph capture nothing else may hold the inputs once the caller drops
-  // the ops' works.
-  work->retainInputs(works);
-  work->recordStart("coalesced");
-  work->waitFor(works);
-  work->recordEnd();
-  enqueueWork(work, stream);
   return work;
 }
 

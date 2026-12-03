@@ -353,12 +353,6 @@ c10::intrusive_ptr<::c10d::Work> makeCompletedWork() {
 
 c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
     const ::c10d::ReconfigureOptions& opts) {
-  reconfiguring_.fetch_add(1);
-  auto reconfiguring =
-      c10::make_scope_exit([this] { reconfiguring_.fetch_sub(1); });
-  TORCH_CHECK(
-      !coalescing_claimed_.test(),
-      "Cannot reconfigure a process group with an active coalescing scope");
   std::lock_guard reconfigureLock(reconfigure_mutex_);
   TORCH_CHECK(
       init_state_ != InitializationState::FINALIZED,

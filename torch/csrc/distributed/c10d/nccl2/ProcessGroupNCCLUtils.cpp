@@ -420,7 +420,6 @@ void ProcessGroupNCCL::timeoutWatchdog() noexcept {
 }
 
 void ProcessGroupNCCL::checkInitialized() {
-  checkCoalescingThread();
   if (options_c10d_->lazy_init &&
       init_state_ == InitializationState::UNINITIALIZED &&
       getBoundDeviceId().has_value()) {
@@ -488,31 +487,19 @@ bool ProcessGroupNCCL::getGraphCaptureMode() {
 c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::createWork(
     cudaStream_t stream,
     std::chrono::milliseconds timeout,
-    const std::vector<at::Tensor>& inputTensors) {
-  // Only create the work object without enqueuing it
+    at::ArrayRef<at::Tensor> inputs,
+    bool retain_inputs) {
+  const bool grouped = nccl_group_active_;
   auto [workTimeout, ownedTimeout] = applyEphemeralTimeout(timeout);
-  auto work =
-      c10::make_intrusive<WorkNCCL>(this, stream, workTimeout, inputTensors);
+  auto work = c10::make_intrusive<WorkNCCL>(
+      this,
+      stream,
+      workTimeout,
+      (retain_inputs || grouped) ? inputs : at::TensorList{});
   work->setOwnedEphemeralTimeout(ownedTimeout);
   work->setSequenceNumber(sequence_number_);
-  if (isCoalescingThread() && nccl_group_active_) {
-    group_works_.push_back(work);
-  }
-  return work;
-}
-
-c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::createWork(
-    cudaStream_t stream,
-    std::chrono::milliseconds timeout,
-    const at::Tensor& inputTensor) {
-  // Single-tensor overload to avoid vector allocation
-  auto [workTimeout, ownedTimeout] = applyEphemeralTimeout(timeout);
-  auto work =
-      c10::make_intrusive<WorkNCCL>(this, stream, workTimeout, inputTensor);
-  work->setOwnedEphemeralTimeout(ownedTimeout);
-  work->setSequenceNumber(sequence_number_);
-  if (isCoalescingThread() && nccl_group_active_) {
-    group_works_.push_back(work);
+  if (grouped) {
+    pending_works_.push_back(work);
   }
   return work;
 }
@@ -539,246 +526,18 @@ void ProcessGroupNCCL::addEphemeralTimeout(
   ephemeral_timeout_active_ += timeout;
 }
 
-thread_local ProcessGroupNCCL::CoalescingThreadState
-    ProcessGroupNCCL::coalescing_thread_;
-
-ProcessGroupNCCL::CoalescingThreadState::~CoalescingThreadState() {
-  if (owner) {
-    owner->closeCoalescing();
-  }
-}
-
-ProcessGroupNCCL::CoalescingGuard::CoalescingGuard(
-    ProcessGroupNCCL& pg,
-    bool start)
-    : pg_(pg) {
-  if (start) {
-    pg_.beginCoalescedGroup();
-  }
-}
-
-ProcessGroupNCCL::CoalescingGuard::~CoalescingGuard() {
-  if (active_) {
-    try {
-      pg_.endCoalescedGroup();
-    } catch (const std::exception& e) {
-      TC_LOG(ERROR, &pg_) << "Failed to close coalescing group: " << e.what();
-    }
-  }
-}
-
-void ProcessGroupNCCL::CoalescingGuard::finish() {
-  active_ = false;
-  pg_.endCoalescedGroup();
-}
-
-bool ProcessGroupNCCL::isCoalescingThread() const {
-  return coalescing_thread_.owner.get() == this;
-}
-
-void ProcessGroupNCCL::checkCoalescingThread() const {
-  TORCH_CHECK(
-      !coalescing_claimed_.test(std::memory_order_acquire) ||
-          isCoalescingThread(),
-      "Cannot issue operations while another thread is coalescing this process group");
-  TORCH_CHECK(
-      coalescing_thread_.owner == nullptr || isCoalescingThread(),
-      "Cannot issue operations on another process group inside a coalescing group");
-}
-
-std::unique_lock<std::recursive_timed_mutex> ProcessGroupNCCL::
-    acquireCoalescingLock(bool deferIfCoalescing) {
-  std::unique_lock<std::recursive_timed_mutex> lock(
-      coalescing_mutex_, std::defer_lock);
-  do {
-    if (coalescing_claimed_.test(std::memory_order_acquire) &&
-        !isCoalescingThread()) {
-      TORCH_CHECK(
-          deferIfCoalescing,
-          "Cannot issue operations while another thread is coalescing this process group");
-      return lock;
-    }
-  } while (!lock.try_lock_for(std::chrono::milliseconds(1)));
-  return lock;
-}
-
-void ProcessGroupNCCL::beginCoalescedGroup() {
-  checkCoalescingThread();
-  if (!isCoalescingThread()) {
-    auto lock = acquireCoalescingLock();
-    TORCH_CHECK(
-        !coalescing_claimed_.test_and_set(),
-        "Cannot coalesce the same process group concurrently on multiple threads");
-    if (reconfiguring_.load() != 0) {
-      coalescing_claimed_.clear(std::memory_order_release);
-      TORCH_CHECK(false, "Cannot coalesce a process group during reconfigure");
-    }
-    coalescing_thread_.owner =
-        c10::intrusive_ptr<ProcessGroupNCCL>::unsafe_reclaim_from_nonowning(
-            this);
-    coalescing_thread_.lock = std::move(lock);
-  }
-  ++coalescing_depth_;
-}
-
-void ProcessGroupNCCL::endCoalescedGroup() {
-  TORCH_INTERNAL_ASSERT(isCoalescingThread() && coalescing_depth_ > 0);
-  if (--coalescing_depth_ != 0) {
-    return;
-  }
-  std::exception_ptr error;
-  try {
-    flushCoalescedGroup();
-  } catch (...) {
-    error = std::current_exception();
-  }
-  auto finalized = std::move(finalized_works_);
-  finalized_works_.clear();
-  coalescing_configs_.clear();
-  auto owner = std::move(coalescing_thread_.owner);
-  auto lock = std::move(coalescing_thread_.lock);
-  coalescing_claimed_.clear(std::memory_order_release);
-  lock.unlock();
-  for (const auto& work : finalized) {
-    const auto status = work->status();
-    if (status == WorkNCCL::WorkStatus::ERROR ||
-        status == WorkNCCL::WorkStatus::TIMEDOUT) {
-      work->state_->releaseEphemeralTimeout();
-      work->state_->publishResult();
-    }
-    work->completeFuture();
-  }
-  if (error) {
-    std::rethrow_exception(error);
-  }
-}
-
-void ProcessGroupNCCL::flushCoalescedGroup() {
-  if (!isCoalescingThread() || !nccl_group_active_ || time_estimate_active_) {
-    return;
-  }
-  c10::cuda::CUDAGuard guard(device_);
-  if (getError() != ::c10d::ErrorType::SUCCESS && nccl_comm_) {
-    if (options_c10d_->enable_reconfigure) {
-      revokeNcclComm();
-    } else {
-      abortNcclComm();
-    }
-    return;
-  }
-  const auto result = nccl_api_->groupEnd();
-  finishCoalescedGroup(result);
-}
-
-std::optional<ncclResult_t> ProcessGroupNCCL::
-    endCoalescedGroupForCancellation() {
-  if (!isCoalescingThread() || !nccl_group_active_) {
-    return std::nullopt;
-  }
-  c10::cuda::CUDAGuard guard(device_);
-  ncclResult_t result;
-#ifdef NCCL_SIM_INFO_INITIALIZER
-  if (supportsTimeEstimation()) {
-    // Consume a blocking group without launching its pending collectives.
-    ncclSimInfo_t info = NCCL_SIM_INFO_INITIALIZER;
-    result = nccl_api_->groupSimulateEnd(&info);
-  } else
-#endif
-  {
-    result = nccl_api_->groupEnd();
-  }
-  nccl_group_active_ = false;
-  return result;
-}
-
-void ProcessGroupNCCL::finishCoalescedGroup(ncclResult_t result) {
-  const auto issued_at = std::chrono::steady_clock::now();
-  nccl_group_active_ = false;
-  auto participants = std::move(group_works_);
-  group_works_.clear();
-  finalized_works_.insert(
-      finalized_works_.end(), participants.begin(), participants.end());
-  auto works = std::move(deferred_works_);
-  deferred_works_.clear();
-  auto configs = std::move(coalescing_configs_);
-  coalescing_configs_.clear();
-  auto timeout = participants.empty() ? options_c10d_->timeout
-                                      : participants.front()->getTimeout();
-  for (const auto& work : participants) {
-    work->state_->workStartTime = issued_at;
-    timeout = std::min(timeout, work->getTimeout());
-  }
-  const auto fail = [&](WorkNCCL::WorkStatus status) {
-    for (const auto& work : participants) {
-      work->state_->setTerminalStatus(status);
-    }
-  };
-  if (getError() != ::c10d::ErrorType::SUCCESS) {
-    fail(WorkNCCL::WorkStatus::ERROR);
-    if (nccl_comm_) {
-      waitForNcclCompletion(
-          *nccl_api_,
-          nccl_comm_,
-          result,
-          options_c10d_->timeout,
-          "NCCL GroupEnd failed after revoke");
-    } else {
-      // Native abort already joined the nonblocking group job.
-      if (result != ncclInProgress) {
-        NCCL_CHECK_IGNORE(
-            nccl_api_, result, "NCCL GroupEnd failed after abort");
-      }
-    }
-    return;
-  }
-  const auto on_failure = [&](WorkNCCL::WorkStatus status) {
-    if (result == ncclInProgress) {
-      try {
-        if (!options_c10d_->enable_reconfigure) {
-          stopWatchdog();
-        }
-        handleBlockingWaitFailure(status, reconfigure_uuid_);
-      } catch (const std::exception& e) {
-        TC_LOG(ERROR, this)
-            << "Failed to cancel coalesced launch: " << e.what();
-      }
-    }
-    fail(status);
-  };
-  try {
-    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - issued_at);
-    waitForNcclCompletion(
-        *nccl_api_,
-        nccl_comm_,
-        result,
-        timeout - elapsed,
-        "NCCL GroupEnd failed");
-  } catch (const c10::DistBackendError&) {
-    on_failure(WorkNCCL::WorkStatus::TIMEDOUT);
-    throw;
-  } catch (...) {
-    on_failure(WorkNCCL::WorkStatus::ERROR);
-    throw;
-  }
-  for (const auto& work : works) {
-    work->recordEnd();
-    enqueueWork(work, work->state_->stream);
-  }
-}
-
 void ProcessGroupNCCL::finishWork(
     const c10::intrusive_ptr<WorkNCCL>& work,
-    cudaStream_t stream) {
-  const bool coalescing = isCoalescingThread();
-  work->recordEnd(!coalescing || !nccl_group_active_);
-  if (coalescing && coalescing_batch_) {
-    coalescing_works_.push_back(work);
-  }
-  if (coalescing && nccl_group_active_) {
-    deferred_works_.push_back(work);
+    cudaStream_t stream,
+    bool async_op) {
+  if (nccl_group_active_) {
+    work->acceptedInGroup_ = true;
+    work->deferSyncWait_ = !async_op;
+    work->recordEnd(/*record_event=*/false);
     return;
   }
+  work->runOutputCopies();
+  work->recordEnd();
   enqueueWork(work, stream);
 }
 
@@ -845,15 +604,15 @@ void ProcessGroupNCCL::drainRetiredGraphWork() {
 }
 
 cudaStream_t ProcessGroupNCCL::getOperationStream(bool async_op) {
-  checkCoalescingThread();
   c10::cuda::CUDAGuard gpuGuard(device_);
-  if (isCoalescingThread() && !nccl_group_active_) {
+  if (coalescing_depth_ && !nccl_group_active_) {
     NCCL_CHECK(
         nccl_api_,
         nccl_comm_,
         nccl_api_->groupStart(),
         "NCCL GroupStart failed");
     nccl_group_active_ = true;
+    native_group_thread_ = std::this_thread::get_id();
   }
   auto device = device_.index();
   auto current_stream = at::cuda::getCurrentCUDAStream(device);

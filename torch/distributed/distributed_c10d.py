@@ -3612,7 +3612,14 @@ def _coalescing_manager(
         _world.pg_coalesce_state.pop(group, None)
         if device:
             try:
-                group._end_coalescing(device)
+                backend = group._get_backend(device)
+                while is_gloo_available() and isinstance(backend, _ProcessGroupWrapper):
+                    backend = backend.wrapped_pg
+                cancel = getattr(backend, "_cancel_coalescing", None)
+                if cancel is None:
+                    group._end_coalescing(device)
+                else:
+                    cancel()
             except Exception:
                 logger.warning(
                     "Failed to close coalescing after an exception", exc_info=True

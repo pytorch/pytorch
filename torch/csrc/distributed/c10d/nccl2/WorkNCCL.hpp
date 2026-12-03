@@ -71,12 +71,7 @@ class WorkNCCL : public c10d::Work {
       ProcessGroupNCCL* comm,
       cudaStream_t stream,
       std::chrono::milliseconds timeout_ms,
-      const std::vector<at::Tensor>& inputTensors);
-  WorkNCCL(
-      ProcessGroupNCCL* comm,
-      cudaStream_t stream,
-      std::chrono::milliseconds timeout_ms,
-      at::Tensor inputTensor);
+      at::ArrayRef<at::Tensor> inputTensors);
   ~WorkNCCL() override;
 
   WorkNCCL(const WorkNCCL&) = delete;
@@ -111,12 +106,6 @@ class WorkNCCL : public c10d::Work {
   void setOutputs(std::vector<at::Tensor> outputs) {
     outputs_ = std::move(outputs);
   }
-  // Stream that wrote outputs_ after the collective, when not the work's own
-  // stream. getFuture() completes on it, so set it before the first call.
-  void setOutputsStream(at::cuda::CUDAStream stream) {
-    TORCH_INTERNAL_ASSERT(!future_, "setOutputsStream() after getFuture()");
-    outputsStream_ = stream;
-  }
   void setChildren(std::vector<c10::intrusive_ptr<WorkNCCL>> children);
   // Makes getDuration() measure from where first's duration starts.
   void setDurationStart(const WorkNCCL& first);
@@ -139,7 +128,9 @@ class WorkNCCL : public c10d::Work {
       std::string_view coll_name,
       at::ArrayRef<at::Tensor> inputs = {});
   void recordEnd(bool record_event = true);
-  void completeFuture();
+  void runOutputCopies();
+  void recordTensorStreams();
+  void failOutputCopy(const std::string& error);
 
   friend class ProcessGroupNCCL;
   friend class WorkNCCLQueue;
@@ -216,10 +207,15 @@ class WorkNCCL : public c10d::Work {
 
   std::shared_ptr<State> state_;
   std::shared_ptr<InputTensorShelf> inputTensors_;
+  bool acceptedInGroup_ = false;
+  bool deferSyncWait_ = false;
+  size_t coalescedSize_ = 0;
+  std::atomic<bool> outputCopyFailed_{false};
+  c10::intrusive_ptr<WorkNCCL> copyErrorParent_;
   std::vector<at::Tensor> outputs_;
   std::optional<at::RecordFunction> recordFunction_;
   c10::intrusive_ptr<c10::ivalue::Future> future_;
-  std::optional<at::cuda::CUDAStream> outputsStream_;
+  std::vector<std::pair<at::Tensor, at::Tensor>> outputCopies_;
 };
 
 class WorkNCCLQueue {
