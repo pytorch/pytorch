@@ -256,6 +256,8 @@ from .dicts import (
     ConstDictVariable,
     DictKeysVariable,
     MappingProxyVariable,
+    NNModuleGlobalHooksDictVariable,
+    NNModuleGlobalHooksOrderedDictVariable,
     OrderedDictVariable,
 )
 from .distributed import WorldMetaClassVariable
@@ -1277,7 +1279,8 @@ class VariableBuilder:
             if dup_guard is not None:
                 self.install_guards(dup_guard)
             elif (
-                isinstance(result, ConstDictVariable)
+                isinstance(result, NNModuleGlobalHooksDictVariable)
+                or isinstance(result, ConstDictVariable)
                 and any(
                     isinstance(source, AttrSource)
                     and source.member in module_hook_attrs
@@ -1599,6 +1602,11 @@ class VariableBuilder:
             return self.tx.output.side_effects.track_object_existing(value, result)
         elif istype(value, (dict, collections.defaultdict, collections.OrderedDict)):
             self.install_guards(GuardBuilder.TYPE_MATCH)
+            hook_api = torch.nn.modules.module
+            global_flags = istype(value, (dict, collections.OrderedDict)) and (
+                value is hook_api._global_forward_hooks_with_kwargs
+                or value is hook_api._global_forward_hooks_always_called
+            )
             snapshot, reordered = _dict_items_and_order(value, self.get_source())
             all_const = all(ConstantVariable.is_literal(k) for _, k, _ in snapshot)
 
@@ -1644,7 +1652,14 @@ class VariableBuilder:
 
             result = _build_dict_items(snapshot, build_key_value, reordered=reordered)
 
-            if istype(value, collections.defaultdict):
+            if global_flags:
+                flags_cls = (
+                    NNModuleGlobalHooksOrderedDictVariable
+                    if istype(value, collections.OrderedDict)
+                    else NNModuleGlobalHooksDictVariable
+                )
+                result = flags_cls(result, source=self.source)
+            elif istype(value, collections.defaultdict):
                 factory_source = AttrSource(self.source, "default_factory")
                 result = DefaultDictVariable(
                     result,  # type: ignore[arg-type]
