@@ -379,9 +379,61 @@ class FSDPModule:
         the unsharded parameter storage; call :meth:`set_keep_unsharded_storage`
         to preserve it.
         """
-        state = self._get_fsdp_state()
-        for fsdp_param_group in state._fsdp_param_groups:
-            fsdp_param_group.reshard()
+        self._get_fsdp_state()._reshard()
+
+    def set_fsdp_hooks_enabled(self, enabled: bool) -> None:
+        """
+        Enables or disables FSDP's forward and backward lifecycle hooks on this
+        module so an already-unsharded module can be called repeatedly without
+        triggering FSDP resharding, prefetching, gradient reduction, or
+        tree-wide backward callbacks (for example, chunked loss passes through
+        an output projection). This is a pure state toggle that issues no
+        collectives; calling ``set_fsdp_hooks_enabled(True)`` is always safe in
+        a ``finally`` block, including after exceptions.
+
+        Before running the module with ``enabled=False``, call :meth:`unshard`
+        explicitly (a no-op if already unsharded). While ``enabled=False``:
+
+        - Forward skips FSDP unshard/reshard, prefetching, ``post_forward_order``
+          recording, and autograd hook registration, while keeping
+          :class:`MixedPrecisionPolicy` input/output dtype casts.
+        - Unsharded parameter ``grad_dtype`` is restored to ``reduce_dtype`` so
+          repeated backwards accumulate gradients in ``reduce_dtype`` without
+          triggering FSDP post-backward hooks or callbacks.
+        - Calling another FSDP module's forward or backward (e.g. a forgotten
+          ``.detach()``), or calling :meth:`reshard` on this module, raises
+          ``RuntimeError``.
+
+        After ``set_fsdp_hooks_enabled(True)``:
+
+        - For forward-only passes (e.g. ``torch.no_grad``), call :meth:`reshard`
+          explicitly to release unsharded parameters.
+        - If an outer backward through the rest of the model follows, run it
+          normally; shared groups (e.g. ``fully_shard([norm, output])``) stay
+          unsharded without re-gathering, and pending gradients are reduced
+          when the outer backward completes.
+        - If no outer backward follows (e.g. frozen decoder), call
+          :meth:`run_post_backward` explicitly.
+
+        Args:
+            enabled (bool): Whether FSDP lifecycle hooks are enabled on this
+                module.
+        """
+        self._get_fsdp_state().set_fsdp_hooks_enabled(enabled)
+
+    def run_post_backward(self) -> None:
+        """
+        Runs FSDP's post-backward completion callback for the FSDP tree after
+        backward(s) executed with :meth:`set_fsdp_hooks_enabled(False)` and no
+        outer backward through the rest of the model will follow (for example,
+        a chunked loss with a frozen decoder).
+
+        Call :meth:`set_fsdp_hooks_enabled(True)` first. Reduces and reshards
+        pending gradients according to current FSDP settings (or marks them
+        pending when :meth:`set_manual_backward_finalization` is enabled), and
+        waits for reductions when :meth:`set_is_last_backward` is true.
+        """
+        self._get_fsdp_state().run_post_backward()
 
     def set_keep_unsharded_storage(self, keep: bool, *, recurse: bool = True) -> None:
         """

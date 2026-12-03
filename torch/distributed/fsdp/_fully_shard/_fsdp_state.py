@@ -3,7 +3,7 @@
 import functools
 import logging
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any, Generic, TYPE_CHECKING, TypeVar
 
@@ -62,6 +62,8 @@ class FSDPStateContext(Generic[_StateType]):
         # Optional user-provided event recorded after optimizer for the
         # all-gather streams to wait on in the root pre-forward
         self.post_optim_event: torch.Event | None = None
+        # The FSDPState currently in FSDPModule.set_fsdp_hooks_enabled(False), if any
+        self.hooks_disabled_state: _StateType | None = None
 
 
 class FSDPState(_State):
@@ -132,13 +134,7 @@ class FSDPState(_State):
                 self._post_forward, prepend=False
             )
         else:
-            hook_handle = _register_group_forward_hooks(
-                modules,
-                self._pre_forward,
-                self._post_forward,
-                self._modules_to_run_forward,
-                self._cast_output_dtype,
-            )
+            hook_handle = _register_group_forward_hooks(modules, self)
             self._pre_forward_hook_handle = hook_handle
             self._post_forward_hook_handle = hook_handle
 
@@ -305,6 +301,10 @@ class FSDPState(_State):
                         module_fqn += f", {module_name}"
                         fsdp_param_group._module_fqn = module_fqn
 
+    @property
+    def _hooks_disabled(self) -> bool:
+        return self._state_ctx.hooks_disabled_state is self
+
     @_dynamo_disable
     def _pre_forward(
         self, module: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]
@@ -316,6 +316,22 @@ class FSDPState(_State):
             raise RuntimeError(
                 "The previous gradient reduction must be waited on before forward"
             )
+        if (
+            disabled := self._state_ctx.hooks_disabled_state
+        ) is not None and disabled is not self:
+            raise RuntimeError(
+                f"Forward while {disabled._state_name} has FSDP hooks disabled "
+                f"called another FSDP module ({self._state_name}); call "
+                "set_fsdp_hooks_enabled(True) before running other FSDP modules."
+            )
+        if self._hooks_disabled:
+            for fsdp_param_group in self._fsdp_param_groups:
+                if not fsdp_param_group.is_unsharded:
+                    raise RuntimeError(
+                        f"{self._state_name} must be unsharded before running with "
+                        "set_fsdp_hooks_enabled(False); call unshard() first."
+                    )
+            return self._cast_forward_inputs(args, kwargs)
         # When composing with module-hook-based activation checkpointing, the
         # pre-backward hook is responsible for the unshard
         if self._training_state == TrainingState.PRE_BACKWARD:
@@ -353,6 +369,8 @@ class FSDPState(_State):
     @_dynamo_disable
     def _post_forward(self, module: nn.Module, input: Any, output: Any) -> Any:
         with _spmd_no_typecheck():
+            if self._hooks_disabled:
+                return self._cast_output_dtype(output)
             # When composing with module-hook-based activation checkpointing, the
             # post-backward hook is responsible for the reshard
             if self._training_state == TrainingState.PRE_BACKWARD:
@@ -405,6 +423,14 @@ class FSDPState(_State):
 
     @_dynamo_disable
     def _pre_backward(self, grad: torch.Tensor) -> torch.Tensor:
+        if (
+            disabled := self._state_ctx.hooks_disabled_state
+        ) is not None and disabled is not self:
+            raise RuntimeError(
+                f"Backward while {disabled._state_name} has FSDP hooks disabled "
+                f"reached another FSDP module ({self._state_name}); detach inputs "
+                "and do not nest FSDP modules inside it."
+            )
         with _spmd_no_typecheck():
             self._training_state = TrainingState.PRE_BACKWARD
             self._register_root_post_backward_final_callback()
@@ -459,6 +485,66 @@ class FSDPState(_State):
                 self._comm_ctx.release_all_gather_state_on_current_stream()
             self._state_ctx.post_backward_final_callback_queued = False
 
+    def set_fsdp_hooks_enabled(self, enabled: bool) -> None:
+        """See ``FSDPModule.set_fsdp_hooks_enabled``."""
+        state_ctx = self._state_ctx
+        if not enabled:
+            if self._is_root is None:
+                raise RuntimeError(
+                    f"{self._state_name} set_fsdp_hooks_enabled(False) needs the "
+                    "root forward to run first"
+                )
+            if (
+                state_ctx.hooks_disabled_state is not None
+                and state_ctx.hooks_disabled_state is not self
+            ):
+                raise RuntimeError(
+                    f"{self._state_name} set_fsdp_hooks_enabled(False) cannot "
+                    f"overlap with {state_ctx.hooks_disabled_state._state_name}"
+                )
+            state_ctx.hooks_disabled_state = self
+            # Restore unsharded grad_dtype (e.g. reduce_dtype) in case a prior
+            # sibling forward in a shared group deferred the upcast to None.
+            for group in self._fsdp_param_groups:
+                group._restore_unsharded_grad_dtypes()
+        elif state_ctx.hooks_disabled_state is self:
+            state_ctx.hooks_disabled_state = None
+
+    def run_post_backward(self) -> None:
+        """See ``FSDPModule.run_post_backward``."""
+        state_ctx = self._state_ctx
+        if self._is_root is None:
+            raise RuntimeError(
+                f"{self._state_name} run_post_backward needs the root forward "
+                "to run first"
+            )
+        if state_ctx.hooks_disabled_state is not None:
+            raise RuntimeError(
+                f"{self._state_name} run_post_backward requires "
+                "set_fsdp_hooks_enabled(True) first"
+            )
+        if state_ctx.manual_backward_finalization_active is None:
+            state_ctx.manual_backward_finalization_active = (
+                state_ctx.manual_backward_finalization
+            )
+        state_ctx.post_backward_final_callback_queued = True
+        try:
+            self._root_post_backward_final_callback()
+        except BaseException:
+            state_ctx.post_backward_final_callback_queued = False
+            raise
+
+    def _reshard(self) -> None:
+        """See ``FSDPModule.reshard``."""
+        if self._hooks_disabled:
+            raise RuntimeError(
+                f"Cannot call reshard() on {self._state_name} while "
+                "set_fsdp_hooks_enabled(False) is active"
+            )
+        with _spmd_no_typecheck():
+            for fsdp_param_group in self._fsdp_param_groups:
+                fsdp_param_group._to_sharded()
+
     def finalize_backward(self, *, wait_for_gradient_reduction: bool = True) -> None:
         if self._is_root is None:
             return
@@ -469,7 +555,12 @@ class FSDPState(_State):
             # these reductions, so no inter-autograd wait is needed.
             for fsdp_state in reversed(self._state_ctx.all_states):
                 for group in reversed(fsdp_state._fsdp_param_groups):
-                    if group._post_backward_pending:
+                    has_unsharded_grads = any(
+                        getattr(p, "_unsharded_param", None) is not None
+                        and p.unsharded_param.grad is not None
+                        for p in group.fsdp_params
+                    )
+                    if group._post_backward_pending or has_unsharded_grads:
                         group.post_backward()
                     elif group.reshard_after_backward:
                         with _spmd_no_typecheck():
@@ -661,6 +752,7 @@ class FSDPState(_State):
             for fsdp_param_group in state._fsdp_param_groups:
                 fsdp_param_group._reset_iter_state()
         self._state_ctx.iter_forward_root = None
+        self._state_ctx.hooks_disabled_state = None
         self._state_ctx.post_backward_final_callback_queued = False
         self._state_ctx.manual_backward_finalization_active = None
         self._state_ctx.gradient_reduction_pending = False
@@ -704,48 +796,47 @@ class RegisterPreBackwardFunction(torch.autograd.Function):
 
 def _register_group_forward_hooks(
     modules: Sequence[nn.Module],
-    pre_hook: Callable,
-    post_hook: Callable,
-    modules_to_run: set[nn.Module],
-    cast_output_dtype: Callable[[Any], Any],
+    state: FSDPState,
 ) -> _MultiHandle:
     """
-    Registers group forward pre and post-hooks. The pre-hook runs on every
-    module pre-forward; downstream state gating ensures one-shot work
-    (root setup, post_backward hook registration) fires once per group
-    pass. The post-hook runs on every module's post-forward: on the
-    partial path (group not yet complete) it applies only the
-    ``mp_policy.output_dtype`` cast so standalone per-module callers
-    observe the same output dtype semantics as the non-grouped case; on
-    the last module it runs the full ``post_hook`` (which reshards,
-    registers the pre-backward hook, and itself casts output_dtype). If
-    a module never runs forward, the post-hook does not fire for it and
-    ``_force_complete_incomplete_states`` finishes the group from the
-    root's post-forward.
+    Registers group forward pre and post-hooks. Inside a root forward, the
+    pre-hook tracks which modules in the group have yet to run; the post-hook
+    applies only ``mp_policy.output_dtype`` until the last module finishes (or
+    the root's post-forward calls ``_force_complete_incomplete_states``). When
+    a grouped module runs standalone outside a root forward (so
+    ``iter_forward_root is state``), each call completes the group immediately
+    instead of leaving it in ``FORWARD``. When
+    ``FSDPModule.set_fsdp_hooks_enabled(False)`` is active, both hooks delegate
+    directly so only mixed-precision input/output casts run.
     """
     modules_set = set(modules)
+    modules_to_run = state._modules_to_run_forward
 
     @_dynamo_disable
-    @functools.wraps(pre_hook)
+    @functools.wraps(state._pre_forward)
     def wrapped_pre_hook(*args: Any, **kwargs: Any):
-        if len(modules_to_run) == 0:
+        if (
+            state._state_ctx.iter_forward_root is not None
+            and not state._hooks_disabled
+            and len(modules_to_run) == 0
+        ):
             modules_to_run.update(modules_set)
-        return pre_hook(*args, **kwargs)
+        return state._pre_forward(*args, **kwargs)
 
     def get_wrapped_post_hook(module: nn.Module):
         @_dynamo_disable
-        @functools.wraps(post_hook)
+        @functools.wraps(state._post_forward)
         def wrapped_post_hook(hook_module: nn.Module, input: Any, output: Any) -> Any:
-            # Full path fires once, when this invocation completes the
-            # group. Otherwise apply only the output_dtype cast so every
-            # module in the group (including repeat invocations such as
-            # per-chunk standalone head calls) produces output in the
-            # mp_policy's output_dtype.
+            if state._hooks_disabled:
+                return state._post_forward(hook_module, input, output)
+            if state._state_ctx.iter_forward_root is state:
+                modules_to_run.clear()
+                return state._post_forward(hook_module, input, output)
             if module in modules_to_run:
                 modules_to_run.remove(module)
                 if len(modules_to_run) == 0:
-                    return post_hook(hook_module, input, output)
-            return cast_output_dtype(output)
+                    return state._post_forward(hook_module, input, output)
+            return state._cast_output_dtype(output)
 
         return wrapped_post_hook
 
