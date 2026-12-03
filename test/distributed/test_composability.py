@@ -27,7 +27,6 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_distributed import (
     MultiProcContinuousTest,
-    requires_nccl,
     skip_if_lt_x_gpu,
 )
 from torch.testing._internal.common_utils import (
@@ -524,7 +523,6 @@ class ComposabilityTest(MultiProcContinuousTest):
         model(inputs[0]).sum().backward()
         self.assertEqual(state._comm_ctx.reduce_scatter_states, [])
 
-    @requires_nccl()
     @skip_if_lt_x_gpu(2)
     def test_pp_fsdp_deferred_reduction_rejects_shared_comm_ctx(
         self, device
