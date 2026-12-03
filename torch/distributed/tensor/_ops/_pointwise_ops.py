@@ -1,5 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 import torch
 from torch._ops import OpOverload
@@ -96,6 +96,29 @@ _FUSED_OP_SCALAR_IDX = 5
 # when partial_extra_rules is not None, to avoid double-registration from tag discovery.
 _specially_registered_ops: set[OpOverload] = set()
 
+# Linear ops whose Partial("avg") rules hold only for floating (and complex)
+# dtypes; populated below. An integer Partial("avg") reduces as a wrapped sum
+# followed by a truncating division, which commutes with neither wraparound
+# nor truncation. E.g. uint8 P(avg) with locals [0], [1] is 0, but negating
+# first gives locals [0], [255], which average to 127; int32 P(avg) [0], [1]
+# times 2 gives avg([0, 2]) = 1 instead of 0 * 2 = 0. Integer Partial("sum")
+# stays exact (sums are linear modulo 2**bits).
+_avg_needs_floating_ops: set[OpOverload] = set()
+
+
+def _is_exact_avg_dtype(dtype: torch.dtype) -> bool:
+    return dtype.is_floating_point or dtype.is_complex
+
+
+def _tensor_metas(args: ArgsType, kwargs: KwargsType) -> Iterator[TensorMeta]:
+    # TensorMeta is a NamedTuple, so pytree would flatten it; look one level
+    # into lists for the foreach ops.
+    for arg in (*args, *kwargs.values()):
+        if isinstance(arg, TensorMeta):
+            yield arg
+        elif isinstance(arg, (list, tuple)):
+            yield from (a for a in arg if isinstance(a, TensorMeta))
+
 
 def _register_single_dim_pointwise(
     op: OpOverload,
@@ -118,6 +141,10 @@ def _register_single_dim_pointwise(
         _fn: Callable = inner_fn,
     ) -> list[list[Placement | _ShardingPlaceholder]]:
         strategies = _fn(op, args, kwargs)
+        if op in _avg_needs_floating_ops and not all(
+            _is_exact_avg_dtype(m.dtype) for m in _tensor_metas(args, kwargs)
+        ):
+            strategies = [s for s in strategies if Partial("avg") not in s]
         kw_names = [k for k, v in kwargs.items() if isinstance(v, TensorMeta)]
         if not kw_names:
             return strategies
@@ -385,6 +412,16 @@ _XLOG1PY_RULES: list[list[Placement]] = [
 
 for op in [aten.special_xlog1py.default, aten.special_xlog1py.other_scalar]:
     _register_single_dim_pointwise(op, _XLOG1PY_RULES)
+
+# The linear rules above forward Partial("avg"); see _avg_needs_floating_ops.
+_avg_needs_floating_ops.update(
+    binary_additive_ops
+    + binary_mul_ops
+    + binary_div_ops
+    + scalar_linear_ops
+    + neg_ops
+    + [aten.special_xlog1py.default, aten.special_xlog1py.other_scalar]
+)
 
 
 # All-partial-preserving unary ops: P(x)->P(x) for all x.
