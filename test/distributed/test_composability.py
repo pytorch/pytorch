@@ -1,5 +1,6 @@
 # Owner(s): ["oncall: distributed"]
 import copy
+import unittest
 from typing import ClassVar
 
 import torch
@@ -95,6 +96,20 @@ def loss_fn(y, target, scale=1e-4):
 
 class ComposabilityTest(MultiProcContinuousTest):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    @classmethod
+    def setUpClass(cls):
+        # Probe backend availability before process-group setup: without
+        # this, get_default_backend_for_device raises at class-init time,
+        # before any per-test skip can run (error instead of skip on
+        # accelerators with no registered distributed backend).
+        try:
+            torch.distributed.get_default_backend_for_device(cls.device_type)
+        except (ValueError, KeyError, RuntimeError):
+            raise unittest.SkipTest(
+                f"no distributed backend registered for {cls.device_type}"
+            )
+        super().setUpClass()
 
     @classmethod
     # device=None keeps this override callable under framework versions that
