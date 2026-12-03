@@ -1859,10 +1859,14 @@ def _legacy_load(
                 offset_bytes = offset * torch._utils._element_size(dtype)
                 view_size_bytes = view_size * torch._utils._element_size(dtype)
                 if view_key not in deserialized_objects:
+                    # The slice holds a raw pointer into the root's allocation;
+                    # an oversized tensor's set_ must not grow (free) it.
+                    root = typed_storage._untyped_storage
+                    root._disable_resize()
                     # TODO: Once we decide to break serialization FC, we can
                     # stop wrapping with TypedStorage
                     deserialized_objects[view_key] = torch.storage.TypedStorage(
-                        wrap_storage=typed_storage._untyped_storage[
+                        wrap_storage=root[
                             offset_bytes : offset_bytes + view_size_bytes
                         ],
                         dtype=dtype,

@@ -14,6 +14,7 @@ import pickle
 import platform
 import re
 import shutil
+import struct
 import sys
 import tempfile
 import threading
@@ -5750,6 +5751,49 @@ class TestSubclassSerialization(TestCase):
 
         with self.assertRaisesRegex(RuntimeError, r"record size \(20 bytes\) does not match expected size \(40 bytes"):
             torch.load(modified_archive, weights_only=True)
+
+    def test_weights_only_legacy_view_root_resize_rejected(self):
+        # A tensor larger than its root storage would reallocate the root and
+        # leave a previously created storage view dangling.
+        class Storage:
+            def __init__(self, pid):
+                self.pid = pid
+
+        class Tensor:
+            def __init__(self, storage, size):
+                self.storage, self.size = storage, size
+
+            def __reduce__(self):
+                args = (self.storage, 0, (self.size,), (1,), False, OrderedDict())
+                return (torch._utils._rebuild_tensor_v2, args)
+
+        class Pickler(pickle.Pickler):
+            def persistent_id(self, obj):
+                return obj.pid if isinstance(obj, Storage) else None
+
+        def load(root_tensor_size):
+            root = Storage(("storage", torch.FloatStorage, "0", "cpu", 4, None))
+            view = Storage(("storage", torch.FloatStorage, "0", "cpu", 4, ("1", 1, 2)))
+            buf = io.BytesIO()
+            for obj in (torch.serialization.MAGIC_NUMBER, torch.serialization.PROTOCOL_VERSION, {}):
+                pickle.dump(obj, buf, protocol=2)
+            Pickler(buf, protocol=2).dump([Tensor(view, 2), Tensor(root, root_tensor_size)])
+            pickle.dump(["0"], buf, protocol=2)
+            # Record sized to match the root after any growth, so unfixed code
+            # loads successfully and returns a dangling view.
+            n = max(4, root_tensor_size)
+            buf.write(struct.pack("<q4f", n, 1, 2, 3, 4) + bytes(4 * (n - 4)))
+            buf.seek(0)
+            return torch.load(buf, weights_only=True)
+
+        view_tensor, root_tensor = load(4)
+        self.assertFalse(root_tensor.untyped_storage().resizable())
+        self.assertEqual(view_tensor, torch.tensor([2.0, 3.0]))
+        root_tensor[1] = 5
+        self.assertEqual(view_tensor, torch.tensor([5.0, 3.0]))
+
+        with self.assertRaisesRegex(RuntimeError, "Trying to resize storage that is not resizable"):
+            load(64)
 
     def test_weights_only_invalid_persistent_id_type_in_error_message(self):
         # Test that the error message for invalid persistent_id shows the type, not the value
