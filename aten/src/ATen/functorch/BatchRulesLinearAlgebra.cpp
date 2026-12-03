@@ -746,6 +746,90 @@ _scaled_dot_product_cudnn_attention_batch_rule(
   );
 }
 
+std::tuple<Tensor, std::optional<int64_t>, Tensor, std::optional<int64_t>, Tensor, std::optional<int64_t>, Tensor, std::optional<int64_t>, SymInt, SymInt, Tensor, std::optional<int64_t>, Tensor, std::optional<int64_t>, Tensor, std::optional<int64_t>>
+_scaled_dot_product_fused_attention_overrideable_batch_rule(
+  const Tensor& query, std::optional<int64_t> query_bdim,
+  const Tensor& key, std::optional<int64_t> key_bdim,
+  const Tensor& value, std::optional<int64_t> value_bdim,
+  const std::optional<Tensor>& attn_bias, std::optional<int64_t> attn_bias_bdim,
+  double dropout_p,
+  bool is_causal,
+  bool return_debug_mask,
+  std::optional<double> scale
+) {
+  if (dropout_p > 0) {
+    auto maybe_layer = maybeCurrentDynamicLayer();
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+    RandomnessType randomness = maybe_layer->randomness();
+    auto any_tensor_batched = query_bdim.has_value() || key_bdim.has_value() ||
+        value_bdim.has_value() || attn_bias_bdim.has_value();
+    check_randomness(randomness, any_tensor_batched);
+  }
+  auto batch_size = attn_bias.has_value() && attn_bias->defined()
+      ? get_bdim_size4(query, query_bdim, key, key_bdim, value, value_bdim, *attn_bias, attn_bias_bdim)
+      : get_bdim_size3(query, query_bdim, key, key_bdim, value, value_bdim);
+  auto query_ = moveBatchDimToFront(query, query_bdim);
+  auto key_ = moveBatchDimToFront(key, key_bdim);
+  auto value_ = moveBatchDimToFront(value, value_bdim);
+  query_ = ensure_has_bdim(query_, query_bdim.has_value(), batch_size);
+  key_ = ensure_has_bdim(key_, key_bdim.has_value(), batch_size);
+  value_ = ensure_has_bdim(value_, value_bdim.has_value(), batch_size);
+
+  std::optional<Tensor> attn_bias_;
+  if (attn_bias.has_value() && attn_bias->defined()) {
+    auto bias = moveBatchDimToFront(*attn_bias, attn_bias_bdim);
+    bias = ensure_has_bdim(bias, attn_bias_bdim.has_value(), batch_size);
+    while (bias.dim() < query_.dim()) {
+      bias = bias.unsqueeze(1);
+    }
+    auto q_batch = query_.sym_size(1);
+    if (bias.sym_size(1) != q_batch) {
+      auto target_sizes = bias.sym_sizes().vec();
+      target_sizes[1] = q_batch;
+      bias = bias.expand_symint(target_sizes);
+    }
+    attn_bias_ = bias.flatten(0, 1);
+  }
+
+  query_ = query_.flatten(0, 1);
+  key_ = key_.flatten(0, 1);
+  value_ = value_.flatten(0, 1);
+
+  auto [res0, res1, res2, res3, res4, res5, res6, res7, res8] = at::_scaled_dot_product_fused_attention_overrideable(
+      query_, key_, value_, attn_bias_, dropout_p, is_causal, return_debug_mask, scale);
+
+  res0 = reshape_dim_outof(0, batch_size, res0);
+  std::optional<int64_t> res1_bdim;
+  if (res1.defined()) {
+    res1 = reshape_dim_outof(0, batch_size, res1);
+    res1_bdim = 0;
+  } else {
+    res1_bdim = std::nullopt;
+  }
+  // res2 and res3 (cum_seq_q and cum_seq_k) are always empty / [0] for dense tensors
+  // res4 and res5 (max_q and max_k) are SymInts, so they don't need reshaping
+  // res6 and res7 (philox seed and offset) are always non-batched
+  std::optional<int64_t> res8_bdim;
+  if (return_debug_mask && res8.defined()) {
+    res8 = reshape_dim_outof(0, batch_size, res8);
+    res8_bdim = 0;
+  } else {
+    res8_bdim = std::nullopt;
+  }
+
+  return std::make_tuple(
+    std::move(res0), 0,
+    std::move(res1), res1_bdim,
+    std::move(res2), std::nullopt,
+    std::move(res3), std::nullopt,
+    std::move(res4),
+    std::move(res5),
+    std::move(res6), std::nullopt,
+    std::move(res7), std::nullopt,
+    std::move(res8), res8_bdim
+  );
+}
+
 }
 
 #define LINALG_CHECK_MATRIX_UNARY_BATCH_RULE(fn, num_out) SINGLE_ARG(\
@@ -879,6 +963,7 @@ TORCH_LIBRARY_IMPL(aten, FuncTorchBatched, m) {
   VMAP_SUPPORT(_scaled_dot_product_flash_attention, _scaled_dot_product_flash_attention_batch_rule);
   VMAP_SUPPORT2(_scaled_dot_product_flash_attention, quantized, _scaled_dot_product_flash_attention_quantized_batch_rule);
   VMAP_SUPPORT(_scaled_dot_product_cudnn_attention, _scaled_dot_product_cudnn_attention_batch_rule);
+  VMAP_SUPPORT(_scaled_dot_product_fused_attention_overrideable, _scaled_dot_product_fused_attention_overrideable_batch_rule);
 
   VMAP_SUPPORT(_linalg_check_errors, _linalg_check_errors_batch_rule);
 
