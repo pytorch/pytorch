@@ -996,6 +996,17 @@ endif()
 
 # ---[ HIP
 if(USE_ROCM)
+  # PyTorch on Windows with ROCm uses clang-cl for CMAKE_C_COMPILER,
+  # CMAKE_CXX_COMPILER, and CMAKE_HIP_COMPILER, as CMake does not support mixing
+  # compiler frontend variants. Using clang-cl for CMAKE_HIP_COMPILER requires
+  # CMake 4.3 or newer:
+  # https://gitlab.kitware.com/cmake/cmake/-/merge_requests/11663
+  if(WIN32 AND CMAKE_VERSION VERSION_LESS 4.3)
+    message(FATAL_ERROR
+      "Building PyTorch with ROCm on Windows requires CMake 4.3 or newer for native clang-cl HIP support. "
+      "Found CMake ${CMAKE_VERSION}.")
+  endif()
+
   include(${CMAKE_CURRENT_LIST_DIR}/public/LoadHIP.cmake)
   if(PYTORCH_FOUND_HIP)
     message(INFO "Compiling with HIP for AMD.")

@@ -47,14 +47,6 @@ else()
   endif()
 endif()
 
-# Native clang-cl HIP needs the compiler-mode and runtime fixes in CMake 4.3:
-# https://gitlab.kitware.com/cmake/cmake/-/merge_requests/11663
-if(WIN32 AND CMAKE_VERSION VERSION_LESS 4.3)
-  message(FATAL_ERROR
-    "ROCm builds on Windows require CMake 4.3 or newer for native clang-cl HIP support. "
-    "Found CMake ${CMAKE_VERSION}.")
-endif()
-
 # MAGMA_HOME
 if(NOT DEFINED ENV{MAGMA_HOME})
   set(MAGMA_HOME ${ROCM_PATH}/magma)
@@ -108,6 +100,12 @@ if(NOT CMAKE_HIP_COMPILER)
     set(_hip_clang_dir "${ROCM_PATH}/lib/llvm/bin")
   endif()
   if(WIN32)
+    get_property(_hip_enabled_languages GLOBAL PROPERTY ENABLED_LANGUAGES)
+    if(CMAKE_VERSION VERSION_LESS 4.3 AND NOT "HIP" IN_LIST _hip_enabled_languages)
+      message(FATAL_ERROR
+        "PyTorch's default Windows HIP compiler (clang-cl) requires CMake 4.3 or newer. "
+        "Found CMake ${CMAKE_VERSION}.")
+    endif()
     set(CMAKE_HIP_COMPILER "${_hip_clang_dir}/clang-cl.exe")
   else()
     set(CMAKE_HIP_COMPILER "${_hip_clang_dir}/clang++")
