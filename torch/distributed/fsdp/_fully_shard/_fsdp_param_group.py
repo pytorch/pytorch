@@ -664,14 +664,7 @@ class FSDPParamGroup:
                 args, kwargs = self._register_post_backward_hook(args, kwargs)
             return args, kwargs
 
-    def post_forward(
-        self,
-        module: nn.Module,
-        input: Any,
-        output: Any,
-        *,
-        record_post_forward: bool = True,
-    ):
+    def post_forward(self, module: nn.Module, input: Any, output: Any):
         logger.debug("%s", self._with_fqn("FSDP::post_forward"))
         with (
             _spmd_no_typecheck(),
@@ -681,8 +674,7 @@ class FSDPParamGroup:
             # it shouldn't change post_forward_order
             if not is_bw():
                 self.reshard()
-                if record_post_forward:
-                    self._record_post_forward()
+                self._record_post_forward()
             self._training_state = TrainingState.IDLE
             return output
 
