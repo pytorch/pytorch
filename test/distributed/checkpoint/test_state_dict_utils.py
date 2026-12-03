@@ -1,7 +1,12 @@
 # Owner(s): ["oncall: distributed"]
+import contextlib
 import copy
+import gc
 import io
+import mmap
+import sys
 import unittest
+from unittest import mock
 
 import torch
 import torch.distributed as dist
@@ -19,6 +24,7 @@ from torch.distributed._state_dict_utils import (
     _distribute_tensors,
     _gather_state_dict,
     _offload_state_dict_to_cpu,
+    _pin_shared_memory,
 )
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import distribute_tensor, DTensor, Shard
@@ -36,6 +42,20 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 )
 from torch.testing._internal.distributed.fake_pg import FakeStore
 from torch.testing._internal.two_tensor import TwoTensor
+
+
+@contextlib.contextmanager
+def _skip_if_xpu_cannot_pin(test_case):
+    """Skip when XPU cannot register host memory (needs SYCL 2026.2+ and driver support)."""
+    try:
+        yield
+    except RuntimeError as e:
+        if TEST_XPU and (
+            isinstance(e, NotImplementedError)
+            or "ext_oneapi_register_host_memory" in str(e)
+        ):
+            test_case.skipTest(str(e))
+        raise
 
 
 class TestStateDictUtils(DTensorContinuousTestBase):
@@ -137,7 +157,6 @@ class TestStateDictUtils(DTensorContinuousTestBase):
 
     @with_comms
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(TEST_XPU, "XPU does not support pin_memory from cudart")
     def test_create_cpu_state_dict(self):
         device = torch.device(self.device_type)
         rank = dist.get_rank()
@@ -243,9 +262,10 @@ class TestStateDictUtils(DTensorContinuousTestBase):
         _verify(cpu_state_dict)
         cpu_state_dict = _create_cpu_state_dict(state_dict, share_memory=True)
         _verify(cpu_state_dict)
-        cpu_state_dict = _create_cpu_state_dict(
-            state_dict, share_memory=True, pin_memory=True
-        )
+        with _skip_if_xpu_cannot_pin(self):
+            cpu_state_dict = _create_cpu_state_dict(
+                state_dict, share_memory=True, pin_memory=True
+            )
         _verify(cpu_state_dict)
         _verify_weakref_finalize(cpu_state_dict)
 
@@ -341,6 +361,55 @@ class TestCreateCpuStateDictStorageOffset(TestCase):
 
 
 instantiate_parametrized_tests(TestCreateCpuStateDictStorageOffset)
+
+
+@unittest.skipIf(not TEST_XPU, "covers the page-rounded XPU pinning of shared memory")
+class TestCreateCpuStateDictSharedPinnedXPU(TestCase):
+    def test_share_and_pin(self):
+        # Pinned memory is created once, kept alive for the copies and freed once: on some
+        # drivers XPU host registration breaks when pinned ranges are freed and re-created.
+        mp = torch.multiprocessing
+        self.addCleanup(mp.set_sharing_strategy, mp.get_sharing_strategy())
+        pin_utils = torch.xpu._pin_memory_utils
+        numels = (1, 1025, 1048577)
+        strategies = sorted(mp.get_all_sharing_strategies())
+        state_dict = {
+            f"w{n}": torch.arange(n, dtype=torch.float32, device="xpu") for n in numels
+        }
+        with (
+            mock.patch.object(sys, "unraisablehook") as hook,
+            mock.patch.object(
+                pin_utils, "unpin_memory", wraps=pin_utils.unpin_memory
+            ) as unpin,
+        ):
+            cpu_state_dicts = []
+            for strategy in strategies:
+                mp.set_sharing_strategy(strategy)
+                with _skip_if_xpu_cannot_pin(self):
+                    cpu_state_dicts.append(
+                        _create_cpu_state_dict(
+                            state_dict, share_memory=True, pin_memory=True
+                        )
+                    )
+            for cpu_state_dict in cpu_state_dicts:
+                _copy_state_dict(state_dict, cpu_state_dict, non_blocking=True)
+            torch.xpu.synchronize()
+            for cpu_state_dict in cpu_state_dicts:
+                for k, v in state_dict.items():
+                    self.assertTrue(cpu_state_dict[k].is_shared())
+                    self.assertTrue(cpu_state_dict[k].is_pinned())
+                    self.assertEqual(cpu_state_dict[k], v.cpu())
+            unpin.assert_not_called()
+            del cpu_state_dicts, cpu_state_dict
+            gc.collect()
+            self.assertEqual(unpin.call_count, len(strategies) * len(numels))
+            for call in unpin.call_args_list:
+                self.assertEqual(call.args[0] % mmap.PAGESIZE, 0)
+        hook.assert_not_called()
+
+    def test_pin_rejects_non_shared(self):
+        with self.assertRaisesRegex(AssertionError, "share_memory_"):
+            _pin_shared_memory(torch.empty(3))
 
 
 if __name__ == "__main__":
