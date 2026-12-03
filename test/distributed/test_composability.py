@@ -23,9 +23,7 @@ from torch.distributed.pipelining.schedules import (
 )
 from torch.distributed.tensor import DTensor
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.testing._internal.common_device_type import (
-    instantiate_device_type_tests,
-)
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import (
     MultiProcContinuousTest,
     skip_if_lt_x_gpu,
@@ -105,10 +103,10 @@ class ComposabilityTest(MultiProcContinuousTest):
         # accelerators with no registered distributed backend).
         try:
             torch.distributed.get_default_backend_for_device(cls.device_type)
-        except (ValueError, KeyError, RuntimeError):
+        except (ValueError, KeyError, RuntimeError) as e:
             raise unittest.SkipTest(
                 f"no distributed backend registered for {cls.device_type}"
-            )
+            ) from e
         super().setUpClass()
 
     @classmethod
@@ -153,7 +151,14 @@ class ComposabilityTest(MultiProcContinuousTest):
 
     # build a pipeline stage
     def _build_pp_stage(
-        self, pp_group, full_model, total_layers, apply_dp, stage_idx, num_stages, device
+        self,
+        pp_group,
+        full_model,
+        total_layers,
+        apply_dp,
+        stage_idx,
+        num_stages,
+        device,
     ):
         # divide the model (e.g. 8 layers) by the number of stages
         layers_per_stage = total_layers // num_stages
@@ -271,7 +276,9 @@ class ComposabilityTest(MultiProcContinuousTest):
         ref_model.to(device)
 
         # Prepare inputs
-        inputs, input_local, _ = self._rand_microbatches(dp_mesh, num_microbatches, dim, device=device)
+        inputs, input_local, _ = self._rand_microbatches(
+            dp_mesh, num_microbatches, dim, device=device
+        )
         targets, target_local, _ = self._rand_microbatches(
             dp_mesh, num_microbatches, dim
         )
@@ -441,9 +448,7 @@ class ComposabilityTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(4)
     @skipIfRocm
     @parametrize("defer_reduce_grad_wait", [False, True])
-    def test_pp_fsdp_outer_gradient_accumulation(
-        self, device, defer_reduce_grad_wait
-    ):
+    def test_pp_fsdp_outer_gradient_accumulation(self, device, defer_reduce_grad_wait):
         device = torch.device(device).type
         torch.get_device_module(device).set_device(torch.device(device, self.rank))
         device_mesh = self._get_mesh((self.world_size, 1), ("dp", "pp"))
@@ -456,8 +461,12 @@ class ComposabilityTest(MultiProcContinuousTest):
         total_microbatches = microbatches_per_step * total_steps
         model = nn.Sequential(MLPModule(dim)).to(device)
         ref_model = copy.deepcopy(model)
-        _, inputs, _ = self._rand_microbatches(dp_mesh, total_microbatches, dim, device=device)
-        _, targets, _ = self._rand_microbatches(dp_mesh, total_microbatches, dim, device=device)
+        _, inputs, _ = self._rand_microbatches(
+            dp_mesh, total_microbatches, dim, device=device
+        )
+        _, targets, _ = self._rand_microbatches(
+            dp_mesh, total_microbatches, dim, device=device
+        )
 
         def make_schedule(model, n_microbatches):
             for layer in model.children():
@@ -539,9 +548,7 @@ class ComposabilityTest(MultiProcContinuousTest):
         self.assertEqual(state._comm_ctx.reduce_scatter_states, [])
 
     @skip_if_lt_x_gpu(2)
-    def test_pp_fsdp_deferred_reduction_rejects_shared_comm_ctx(
-        self, device
-    ):
+    def test_pp_fsdp_deferred_reduction_rejects_shared_comm_ctx(self, device):
         device = torch.device(device).type
         torch.get_device_module(device).set_device(torch.device(device, self.rank))
         device_mesh = self._get_mesh((self.world_size, 1), ("dp", "pp"))
