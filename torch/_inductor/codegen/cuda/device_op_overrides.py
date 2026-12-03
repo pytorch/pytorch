@@ -23,7 +23,7 @@ class CUDADeviceOpOverrides(DeviceOpOverrides):
         return f"from torch._C import _cuda_getCurrentRawStream as {name}"
 
     def set_device(self, device_idx: DeviceIdx) -> str:
-        return f"torch.cuda.set_device({device_idx})"
+        return f"torch._C._cuda_setDevice({device_idx})"
 
     def synchronize(self) -> str:
         return "torch.cuda.synchronize()"
@@ -32,12 +32,7 @@ class CUDADeviceOpOverrides(DeviceOpOverrides):
         return f"torch.cuda._DeviceGuard({device_idx})"
 
     def device_exchange_functions(self) -> tuple[str, str] | None:
-        # The enter and exit of torch.cuda._DeviceGuard, except that the enter
-        # also makes the CUDA context current, as set_device() does.
-        return (
-            "torch._C._cuda_exchangeDeviceWithContext",
-            "torch._C._cuda_maybeExchangeDevice",
-        )
+        return ("torch._C._cuda_exchangeDevice", "torch._C._cuda_maybeExchangeDevice")
 
     def current_device_idx_expr(self) -> str:
         return "torch.cuda.current_device()"

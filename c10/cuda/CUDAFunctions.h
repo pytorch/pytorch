@@ -52,10 +52,6 @@ C10_CUDA_API DeviceIndex ExchangeDevice(DeviceIndex device);
 
 C10_CUDA_API DeviceIndex MaybeExchangeDevice(DeviceIndex device);
 
-// Makes device's primary context current on this thread, which a new thread
-// may lack even when device is already current; device must be current.
-C10_CUDA_API void MakePrimaryContextCurrent(DeviceIndex device);
-
 C10_CUDA_API void SetTargetDevice();
 
 enum class SyncDebugMode { L_DISABLED = 0, L_WARN, L_ERROR };
