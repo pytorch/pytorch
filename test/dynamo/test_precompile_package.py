@@ -2409,6 +2409,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         )
 
     def test_summarize_reads_the_frame_lists_off_the_entry(self):
+        from torch._dynamo._capture_summary import _summarize
         from torch._dynamo.package import (
             _DynamoCacheEntry,
             _DynamoCodeCacheEntry,
@@ -2416,7 +2417,6 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             SerializedCode,
             SourceInfo,
         )
-        from torch._dynamo.precompile_package import _summarize
         from torch.compiler._precompile_types import GuardFact
 
         def entry(
