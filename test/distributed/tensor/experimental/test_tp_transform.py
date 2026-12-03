@@ -165,6 +165,45 @@ class TensorParallelTest(DTensorContinuousTestBase):
             },
         )
 
+    @with_comms
+    def test_tp_transform_list_and_static_args(self):
+        # The pass must build OpSchemas with the op's RuntimeSchemaInfo: list
+        # args (cat, index.Tensor) need needs_pytree, and ops differing only in
+        # non-tensor args (two permutes) must not share a cached sharding.
+        aten = torch.ops.aten
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.fc = torch.nn.Linear(3, 8, bias=False)
+
+            def forward(self, x):
+                w = self.fc.weight  # (8, 3), Shard(0) under ColwiseParallel
+                idx = torch.tensor([0, 5], device=w.device)
+                return (
+                    aten.cat.default([w, w], 1) + x,
+                    aten.index.Tensor(w, [idx]) + x,
+                    aten.permute.default(w, [1, 0]) + x,
+                    aten.permute.default(w, [0, 1]) + x,
+                )
+
+        torch.manual_seed(0)
+        model = Model().to(device=self.device_type)
+        inputs = (torch.tensor(1.0, device=self.device_type),)
+        with torch.no_grad():
+            res = model(*inputs)
+            exported_program = torch.export.export(model, inputs, strict=True)
+        tp_exported_program = tensor_parallel_transformation(
+            exported_program,
+            self.rank,
+            self.world_size,
+            self.device_type,
+            {"fc": ColwiseParallel},
+        )
+        with torch.no_grad():
+            tp_res = tp_exported_program.module()(*inputs)
+        self.assertEqual(res, tp_res)
+
 
 if __name__ == "__main__":
     run_tests()

@@ -530,13 +530,26 @@ def _get_op_schema(node: Node, placement_strategies: dict[Node, OpSpec]) -> OpSc
     """
     Util function to construct the operator schema of a node.
     """
+    op = cast(torch._ops.OpOverload, node.target)
     args_schema_list = pytree.tree_map_only(
         Node, lambda arg: placement_strategies[arg].output_specs, node.args
     )
+    # Use the op's registered RuntimeSchemaInfo, as DTensor dispatch does:
+    # needs_pytree lets propagation see the specs of tensors inside list args
+    # (e.g. cat, index.Tensor), and static_argnum / static_kwargkey put the
+    # non-tensor args into the sharding cache key (otherwise permute(w, [1, 0])
+    # and permute(w, [0, 1]) share one cached output sharding).
+    sharding_propagator = DTensor._op_dispatcher.sharding_propagator
+    schema_info = sharding_propagator.op_to_schema_info.get(op)
+    if schema_info is None:
+        schema_info = sharding_propagator.op_to_schema_info_for_single_dim_strategy.get(
+            op
+        )
     op_schema = OpSchema(
-        op=cast(torch._ops.OpOverload, node.target),
+        op=op,
         args_schema=tuple(args_schema_list),
         kwargs_schema=cast(dict[str, object], node.kwargs),
+        schema_info=schema_info,
     )
     return op_schema
 
