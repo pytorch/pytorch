@@ -6924,6 +6924,25 @@ static Tensor _norm_jvp(
   return result_t;
 }
 
+// Helper for {batch,layer}_norms below only
+// Computes (mean, invstd) of `input_p` over `dims` (keepdim) in the op math
+// dtype, as the kernels do. This is used instead of the kernels' saved
+// mean/invstd, which are non-differentiable outputs: they carry no tangent, so
+// consuming them silently drops the d(mean) and d(invstd) terms once the jvp
+// formula is itself differentiated.
+static std::tuple<Tensor, Tensor> _mean_invstd(
+    const Tensor& input_p,
+    IntArrayRef dims,
+    double eps) {
+  const auto opmath = at::toOpMathType(input_p.scalar_type());
+  auto [var_p, mean_p] = at::var_mean(
+      input_p.to(opmath),
+      dims,
+      /*correction=*/c10::Scalar(0),
+      /*keepdim=*/true);
+  return {std::move(mean_p), at::rsqrt(var_p + at::Scalar(eps))};
+}
+
 // Helper for {batch,layer,group}_norms below only
 // Computes the jvp for `input * weight + bias` where weight and bias may be
 // undefined Possibly modifies the input inplace
@@ -6978,15 +6997,7 @@ Tensor batch_norm_jvp(
   Tensor invstd_p;
   Tensor result_t;
   if (train) {
-    // Derive the statistics from input_p rather than reusing the kernel's
-    // save_mean/save_invstd. Those are non-differentiable outputs, so they
-    // carry no tangent, and consuming them silently drops the d(mean) and
-    // d(invstd) terms once this formula is itself differentiated. Recomputing
-    // keeps the jvp a pure function of its differentiable inputs.
-    auto [var_p, mean_out] = at::var_mean(
-        input_p, dims, /*correction=*/c10::Scalar(0), /*keepdim=*/true);
-    mean_p = std::move(mean_out);
-    invstd_p = 1 / at::sqrt(var_p + at::Scalar(eps));
+    std::tie(mean_p, invstd_p) = _mean_invstd(input_p, dims, eps);
     result_t = _norm_jvp(input_p, input_t, mean_p, invstd_p, dims, numel);
   } else {
     TORCH_INTERNAL_ASSERT(
@@ -7003,7 +7014,8 @@ Tensor batch_norm_jvp(
   }
 
   std::optional<Tensor> result_p = weight_p.defined()
-      ? std::optional<Tensor>((input_p - mean_p) * invstd_p)
+      ? std::optional<Tensor>(
+            ((input_p - mean_p) * invstd_p).to(input_p.scalar_type()))
       : std::nullopt;
   return _affine_jvp(
       result_p,
@@ -7020,29 +7032,26 @@ Tensor layer_norm_jvp(
     const Tensor& weight_t,
     const Tensor& bias_p,
     const Tensor& bias_t,
-    const Tensor& saved_mean,
-    const Tensor& saved_invstd,
-    c10::SymIntArrayRef normalized_shape) {
+    c10::SymIntArrayRef normalized_shape,
+    double eps) {
   auto dims = std::vector<int64_t>{};
-  auto view_size = input_t.sizes().vec();
   auto view_size_affine = input_t.sizes().vec();
 
   int64_t numel = 1;
-  for (const auto i : c10::irange(view_size.size())) {
-    if (i < view_size.size() - normalized_shape.size()) {
+  for (const auto i : c10::irange(view_size_affine.size())) {
+    if (i < view_size_affine.size() - normalized_shape.size()) {
       view_size_affine[i] = 1;
     } else {
       numel *= input_t.size(static_cast<int64_t>(i));
-      view_size[i] = 1;
       dims.push_back(static_cast<int64_t>(i));
     }
   }
-  auto mean_p = saved_mean.view(view_size);
-  auto invstd_p = saved_invstd.view(view_size);
+  auto [mean_p, invstd_p] = _mean_invstd(input_p, dims, eps);
   auto result_t = _norm_jvp(input_p, input_t, mean_p, invstd_p, dims, numel);
 
   std::optional<Tensor> result_p = weight_p.defined()
-      ? std::optional<Tensor>((input_p - mean_p) * invstd_p)
+      ? std::optional<Tensor>(
+            ((input_p - mean_p) * invstd_p).to(input_p.scalar_type()))
       : std::nullopt;
   return _affine_jvp(
       result_p,
@@ -9048,8 +9057,8 @@ Tensor grid_sampler_3d_jvp(
 std::tuple<Tensor, Tensor> philox_uniform_bounds_backward(
     const Tensor& grad,
     const Tensor& key,
-    const Tensor& low,
-    const Tensor& high,
+    c10::SymIntArrayRef low_sizes,
+    c10::SymIntArrayRef high_sizes,
     std::array<bool, 2> grad_input_mask) {
   if (!grad.defined()) {
     return std::tuple<Tensor, Tensor>(Tensor(), Tensor());
@@ -9057,9 +9066,52 @@ std::tuple<Tensor, Tensor> philox_uniform_bounds_backward(
   // The standard sample is regenerated from the key rather than saved.
   auto u = at::empty_like(grad)._philox_uniform_(key);
   return {
-      grad_input_mask[0] ? at::sum_to(grad * (1 - u), low.sym_sizes())
-                         : Tensor(),
-      grad_input_mask[1] ? at::sum_to(grad * u, high.sym_sizes()) : Tensor()};
+      grad_input_mask[0] ? at::sum_to(grad * (1 - u), low_sizes) : Tensor(),
+      grad_input_mask[1] ? at::sum_to(grad * u, high_sizes) : Tensor()};
+}
+
+Tensor philox_uniform_bounds_jvp(
+    const Tensor& low_t,
+    const Tensor& high_t,
+    const Tensor& key,
+    const Tensor& result) {
+  // The standard sample is regenerated from the key rather than saved.
+  auto u = at::empty_like(result)._philox_uniform_(key);
+  return (low_t + (high_t - low_t) * u).to(result.scalar_type());
+}
+
+std::tuple<Tensor, Tensor> philox_normal_params_backward(
+    const Tensor& grad,
+    const Tensor& key,
+    c10::SymIntArrayRef mean_sizes,
+    c10::SymIntArrayRef std_sizes,
+    std::array<bool, 2> grad_input_mask) {
+  if (!grad.defined()) {
+    return std::tuple<Tensor, Tensor>(Tensor(), Tensor());
+  }
+  Tensor grad_std;
+  if (grad_input_mask[1]) {
+    // The standard sample is regenerated from the key rather than saved.
+    // Note: For half/bf16, z is rounded to grad's dtype, as is grad * z.
+    auto z = at::empty_like(grad)._philox_normal_(key);
+    grad_std = at::sum_to(grad * z, std_sizes);
+  }
+  return {
+      grad_input_mask[0] ? at::sum_to(grad, mean_sizes) : Tensor(), grad_std};
+}
+
+Tensor philox_normal_params_jvp(
+    const Tensor& mean_t,
+    const Tensor& std_t,
+    const Tensor& key,
+    const Tensor& result) {
+  if (std_t._is_zerotensor()) {
+    return mean_t.expand_symint(result.sym_sizes()).to(result.scalar_type());
+  }
+  // The standard sample is regenerated from the key rather than saved.
+  // Note: For half/bf16, z is rounded to result's dtype, as is the tangent.
+  auto z = at::empty_like(result)._philox_normal_(key);
+  return (mean_t + std_t * z).to(result.scalar_type());
 }
 
 } // namespace torch::autograd::generated::details
