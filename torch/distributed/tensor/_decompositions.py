@@ -303,6 +303,19 @@ class DecompShardingStrategy:
 
         result = tree_map(get_placement, output)
         if isinstance(result, (tuple, list)):
+            num_tensor_returns = sum(
+                isinstance(r.type, torch.TensorType)
+                for r in op_schema.op._schema.returns
+            )
+            if (
+                len(result) == num_tensor_returns > 1
+                and isinstance(output, (tuple, list))
+                and all(p is not None or o is None for p, o in zip(result, output))
+            ):
+                # One entry per Tensor return, keeping None for an undefined
+                # (None) output, e.g. a masked-out grad of a *_backward op, so
+                # later outputs keep their positions.
+                return tuple(result)
             flat = [p for p in result if p is not None]
             return flat[0] if len(flat) == 1 else tuple(flat)
         return result
