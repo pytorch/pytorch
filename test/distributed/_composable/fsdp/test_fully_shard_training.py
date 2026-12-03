@@ -1160,7 +1160,7 @@ class TestFullyShard1DTrainingCompose(FSDPTest):
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_partial_group_releases_deferred_all_gather_after_backward(self):
-        """Root backward releases state retained by a partial forward."""
+        """Standalone grouped forward releases deferred all-gather state immediately."""
         dim, vocab_size = 32, 128
         model = ChunkedHeadModel(dim, vocab_size, tie=False).to(device_type)
         fully_shard([model.norm, model.head])
@@ -1169,11 +1169,13 @@ class TestFullyShard1DTrainingCompose(FSDPTest):
 
         hidden = model(tokens, skip_head=True)
         chunk = hidden.detach().requires_grad_()
-        model.head(chunk).sum().backward()
+        logits = model.head(chunk)
         comm_ctx = model.head._get_fsdp_state()._comm_ctx
-        # The standalone head forward leaves this deferred state for the root
-        # backward boundary to release.
-        self.assertIsNotNone(comm_ctx.all_gather_state)
+        # Standalone grouped forward completes immediately, releasing any
+        # deferred all-gather state before backward even runs.
+        self.assertIsNone(comm_ctx.all_gather_state)
+        logits.sum().backward()
+        self.assertIsNone(comm_ctx.all_gather_state)
 
         # Pipeline schedules use non-final backwards while accumulating grads.
         model.set_is_last_backward(False)
@@ -3827,6 +3829,88 @@ class TestFullyShardCudaGraph(FSDPTest):
                 graph.replay()
                 for graph_grad, ref_grad in zip(graph_grads, ref_grads):
                     self.assertEqual(graph_grad, ref_grad)
+
+
+class TestFullyShardModuleMethods(FSDPTestMultiThread):
+    @property
+    def world_size(self) -> int:
+        return 4
+
+    def test_standalone_grouped_forward_auto_completes(self):
+        mesh = init_device_mesh("cpu", (self.world_size,))
+        model = ChunkedHeadModel(8, 16, tie=False)
+        with torch.no_grad():
+            for param in model.parameters():
+                dist.broadcast(param, src=0)
+        ref_model = copy.deepcopy(model)
+        fully_shard([model.norm, model.head], mesh=mesh, reshard_after_forward=False)
+        fully_shard(model, mesh=mesh)
+        with torch.no_grad():
+            model.head(model(torch.randint(16, (2, 4)), skip_head=True))
+        head_state = model.head._get_fsdp_state()
+        # Standalone grouped forward closes immediately without leaving FORWARD
+        # or iter_forward_root dangling; reshard_after_forward=False keeps params
+        # unsharded until explicit reshard().
+        self.assertNotIsInstance(model.head.weight, DTensor)
+        self.assertFalse(head_state._modules_to_run_forward)
+        self.assertEqual(head_state._training_state, TrainingState.IDLE)
+        for group in head_state._fsdp_param_groups:
+            self.assertEqual(group._training_state, TrainingState.IDLE)
+        self.assertIsNone(head_state._state_ctx.iter_forward_root)
+        self.assertIsNone(head_state._comm_ctx.all_gather_state)
+        model.head.reshard()
+        self.assertIsInstance(model.head.weight, DTensor)
+        self.assertIsInstance(model.norm.weight, DTensor)
+        # Un-waited async unshard followed by reshard() discards stale result.
+        model.head.unshard(async_op=True)
+        model.head.reshard()
+        for group in head_state._fsdp_param_groups:
+            self.assertIsNone(group._all_gather_result)
+        # Subsequent unshard and full forward+backward work cleanly.
+        model.head.unshard()
+        self.assertNotIsInstance(model.head.weight, DTensor)
+        model.head.reshard()
+        tokens = torch.arange(8).view(2, 4) + self.rank
+        model(tokens).sum().backward()
+        ref_model(tokens).sum().backward()
+        for (_, param), ref_param in zip(
+            model.named_parameters(), ref_model.parameters()
+        ):
+            dist.all_reduce(ref_param.grad, op=dist.ReduceOp.AVG)
+            self.assertEqual(param.grad.full_tensor(), ref_param.grad)
+
+    def test_reshard_mid_root_forward_preserves_iter_forward_root(self):
+        # Explicit reshard() on the root during its own forward must reshard
+        # unconditionally (even with reshard_after_forward=False on root) and
+        # must not wipe iter_forward_root or skip _force_complete_incomplete_states.
+        mesh = init_device_mesh("cpu", (self.world_size,))
+        saw_sharded_mid_forward = False
+
+        class _ReshardMidForwardModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed = nn.Embedding(16, 8)
+                self.norm = nn.LayerNorm(8)
+                self.head = nn.Linear(8, 16)
+
+            def forward(self, tokens):
+                nonlocal saw_sharded_mid_forward
+                h = self.embed(tokens)
+                self.reshard()
+                saw_sharded_mid_forward = isinstance(self.embed.weight, DTensor)
+                return self.norm(h)
+
+        model = _ReshardMidForwardModel()
+        fully_shard([model.norm, model.head], mesh=mesh, reshard_after_forward=True)
+        fully_shard(model, mesh=mesh)
+        with torch.no_grad():
+            model(torch.arange(8).view(2, 4))
+        self.assertTrue(saw_sharded_mid_forward)
+        head_state = model.head._get_fsdp_state()
+        self.assertIsNone(head_state._state_ctx.iter_forward_root)
+        self.assertFalse(head_state._modules_to_run_forward)
+        self.assertEqual(head_state._training_state, TrainingState.IDLE)
+        self.assertIsInstance(model.head.weight, DTensor)
 
 
 instantiate_parametrized_tests(TestFullyShardGradientAccumulation)

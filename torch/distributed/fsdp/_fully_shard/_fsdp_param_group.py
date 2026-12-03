@@ -271,6 +271,9 @@ class FSDPParamGroup:
         self._num_param_groups: int = 1
         # Group's indices in the shared post-forward order
         self._post_forward_indices: list[int] = []
+        # Whether the most recent forward on this grouped param group was a
+        # standalone call outside a root forward (see _register_group_forward_hooks)
+        self._is_standalone_group_forward: bool = False
         # Whether to reduce gradients at all (whether for FSDP or HSDP)
         self.reduce_grads: bool = True
         # Whether to all-reduce gradients for HSDP; only used if
@@ -635,6 +638,7 @@ class FSDPParamGroup:
         self._restore_unsharded_grad_dtypes()
         self._partial_reduce_output = None
         self._post_backward_pending = False
+        self._is_standalone_group_forward = False
         self._partial_reduce_output_layout.clear()
         self._post_forward_indices.clear()
         self._training_state = TrainingState.IDLE
@@ -651,6 +655,7 @@ class FSDPParamGroup:
             # autograd nodes.
             with _spmd_no_typecheck():
                 entering_forward_pass = self._training_state != TrainingState.FORWARD
+                self._is_standalone_group_forward = False
                 self._training_state = TrainingState.FORWARD
                 self.unshard(self.unshard_async_op)
                 self.wait_for_unshard()
@@ -706,16 +711,12 @@ class FSDPParamGroup:
             # This method should be idempotent and safe to call even when this
             # FSDP parameter group was not used in backward (should be a no-op)
             logger.debug("%s", self._with_fqn("FSDP::post_backward"))
-            # Partial-group-forward detection: grouped ``fully_shard([a, b, ...])``
-            # where the forward ran only a subset of the group's modules (chunked
-            # loss, 1F1B, etc.). The wrapped post-hook took its partial path, so
-            # ``state._post_forward`` never ran and no ``_pre_backward`` hook was
-            # registered — ``pre_backward`` therefore never fired and state stays
-            # at FORWARD instead of transitioning IDLE → PRE_BACKWARD.
-            is_partial_group_backward = (
-                len(self.modules) > 1  # grouped (structural)
-                and self._training_state == TrainingState.FORWARD  # partial path taken
-            )
+            # Standalone grouped-forward detection: grouped ``fully_shard([a, b, ...])``
+            # where a module ran standalone outside a root forward (chunked
+            # loss, 1F1B, etc.). Preserve the stream serialization for #181218
+            # now that standalone grouped forwards complete immediately to IDLE.
+            is_partial_group_backward = self._is_standalone_group_forward
+            self._is_standalone_group_forward = False
             self._training_state = TrainingState.POST_BACKWARD
             with record_function(self._with_fqn("FSDP::post_backward_reshard")):
                 if not self.reduce_grads:
@@ -1129,13 +1130,13 @@ class FSDPParamGroup:
 
     # Utilities #
     def _to_sharded(self):
+        if self._all_gather_result is not None:
+            # Discard any unconsumed all-gather result (e.g. a backward
+            # prefetch of an unused group or an un-waited async unshard())
+            # before leaving parameters sharded
+            _wait_all_gather(self._all_gather_result)
+            self._all_gather_result = None
         if not self.is_sharded:
-            if self._all_gather_result is not None:
-                # A backward prefetch of a group that backward did not use was
-                # gathered over the post-forward mesh, which a later forward
-                # cannot copy out, so wait for it and discard it
-                _wait_all_gather(self._all_gather_result)
-                self._all_gather_result = None
             for fsdp_param in self.fsdp_params:
                 fsdp_param.to_sharded()
             self._sharded_state = ShardedState.SHARDED
