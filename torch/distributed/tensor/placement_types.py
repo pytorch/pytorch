@@ -1834,7 +1834,9 @@ class Partial(torch._C._distributed.Partial):
           For integer and bool tensors, true division would promote to float
           (changing the dtype and losing precision for large values), so the
           first rank on the mesh dim keeps v and the others hold zeros,
-          which sums back exactly.
+          which sums back exactly. Note that dividing such a partial by a
+          scalar 0 (which keeps Partial("sum")) then gives 0 / 0 = nan on the
+          zero ranks, so the sum is nan instead of inf.
 
         * "avg": partition(v) = v, then avg([v] * n) = v
           Numerically exact (averaging identical values).
@@ -1861,24 +1863,20 @@ class Partial(torch._C._distributed.Partial):
                 # Ranks outside the mesh hold an empty local tensor (see
                 # Replicate._make_replicate_tensor) and have no coordinate.
                 return tensor
-            return Partial._keep_on_first_coordinate(
-                tensor, mesh._sym_get_coordinate(mesh_dim)
+            # Branch-free on the coordinate: it is symbolic (unbacked) when
+            # compiling on one rank, so a Python `if` on it cannot trace.
+            coordinate = torch.scalar_tensor(
+                mesh._sym_get_coordinate(mesh_dim),
+                dtype=torch.int64,
+                device=tensor.device,
             )
+            return torch.where(coordinate == 0, tensor, torch.zeros_like(tensor))
         elif self.reduce_op in ("avg", "min", "max"):
             return tensor
         else:
             raise ValueError(
                 f"Replicate to Partial({self.reduce_op}) conversion is not supported."
             )
-
-    @staticmethod
-    @maybe_run_for_local_tensor
-    def _keep_on_first_coordinate(
-        tensor: torch.Tensor, coordinate: IntLikeType
-    ) -> torch.Tensor:
-        # Partition for an exact sum: coordinate 0 keeps the value, the other
-        # ranks contribute zeros.
-        return tensor.clone() if coordinate == 0 else torch.zeros_like(tensor)
 
     def __hash__(self) -> int:
         return 1 + hash(self.reduce_op)
