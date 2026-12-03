@@ -1882,7 +1882,11 @@ class ComboKernel(Kernel):
         with result.indent():
             if coor_preamble:
                 result.writeline(coor_preamble)
-            with V.graph.device_ops.python_device_guard(result, index):
+            result.writeline(f"with {V.graph.device_ops.device_guard(index)}:")
+            with result.indent():
+                result.writeline(
+                    V.graph.device_ops.set_device(index)
+                )  # no-op to ensure context
                 stream_name = get_raw_stream_name(device.index)
                 result.writeline(f"{stream_name} = get_raw_stream({index})")
                 result.writeline(
@@ -1894,7 +1898,11 @@ class ComboKernel(Kernel):
         with result.indent():
             if coor_preamble:
                 result.writeline(coor_preamble)
-            with V.graph.device_ops.python_device_guard(result, index):
+            result.writeline(f"with {V.graph.device_ops.device_guard(index)}:")
+            with result.indent():
+                result.writeline(
+                    V.graph.device_ops.set_device(index)
+                )  # no-op to ensure context
                 result.writeline(
                     f"return {str(Placeholder.KERNEL_NAME)}.benchmark_all_configs(*args)"
                 )
