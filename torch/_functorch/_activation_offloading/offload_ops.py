@@ -11,12 +11,14 @@ module-level registry, so ``ao.wait_tensor`` takes only the tensor itself
 Offload pattern:
     cpu_tensor = ao.offload(gpu_tensor)
     cpu_tensor = ao.wait_tensor(cpu_tensor, keepalive=gpu_tensor)
-        keepalive frees the GPU tensor's storage after the D2H copy completes.
+        keepalive keeps the GPU tensor alive until the D2H copy completes; the
+        graph frees it after its last use, like any other buffer.
 
 Reload pattern:
     gpu_tensor = ao.reload(cpu_tensor, device)
     gpu_tensor = ao.wait_tensor(gpu_tensor, keepalive=cpu_tensor)
-        keepalive frees the CPU tensor's storage after the H2D copy completes.
+        keepalive frees the CPU tensor's storage after the H2D copy completes,
+        unless the backward retains the graph (retain_graph or create_graph).
 
 The optional ``last_use_of_storage`` arg creates a dependency on a tensor whose
 storage must outlive the async transfer but is not otherwise connected by a
@@ -234,11 +236,15 @@ def _(
 #
 # ``keepalive`` is the source tensor of the async transfer. It creates a
 # graph dependency that extends the source tensor's lifetime until the
-# compute stream has waited on the transfer completion event. After the
-# wait, the op frees the source tensor's storage via ``resize_(0)`` since
-# it is no longer needed:
-#   - Offload (D2H): keepalive is the GPU tensor; freed after the D2H copy.
-#   - Reload (H2D): keepalive is the CPU tensor; freed after the H2D copy.
+# compute stream has waited on the transfer completion event:
+#   - Offload (D2H): keepalive is the GPU tensor. The op leaves its storage
+#     alone: the graph frees the buffer after this op, its last use, and
+#     Inductor can hand the buffer to a later kernel of the same graph, so
+#     freeing the storage here would leave that kernel without memory.
+#   - Reload (H2D): keepalive is the CPU tensor, a saved tensor of the
+#     backward. The op frees its storage via ``resize_(0)`` (or returns it to
+#     the pinned pool) unless the backward retains the graph, since another
+#     backward reloads the same CPU tensor.
 #
 # ``last_use_of_storage`` is an optional tensor whose storage is shared with
 # other live tensors (views/aliases). Passing it here tells the scheduler
@@ -254,6 +260,14 @@ _lib.define(
 )
 
 
+def _can_release_reload_source() -> bool:
+    # Outside backward nothing else reloads the CPU tensor. A backward that
+    # keeps its graph keeps the saved tensors for a later backward.
+    if torch._C._current_graph_task_id() == -1:
+        return True
+    return not torch._C._autograd._get_current_graph_task_keep_graph()
+
+
 @torch.library.impl("ao::wait_tensor", "CompositeExplicitAutograd")
 def _ao_wait_tensor(
     tensor: torch.Tensor,
@@ -264,14 +278,12 @@ def _ao_wait_tensor(
     current_stream = torch.accelerator.current_stream(device)
 
     current_stream.wait_event(completion_event)
-    if keepalive is not None:
-        if keepalive.is_pinned():
-            # Return CPU pinned buffer to pool for reuse
-            _pool_free(keepalive.view(-1))
-        else:
-            storage = keepalive.untyped_storage()
-            if storage.size() > 0:
-                storage.resize_(0)
+    if (
+        keepalive is not None
+        and keepalive.device.type == "cpu"
+        and _can_release_reload_source()
+    ):
+        _pool_free(keepalive)
     return tensor
 
 
