@@ -5769,8 +5769,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             return constant_repr(value)
         if dtype == torch.bool:
             return repr(bool(value))
-        # Truncate like an eager cast. inf and nan have no integer value.
-        return repr(int(value)) if math.isfinite(value) else "0"
+        # Truncate like an eager cast. A fill outside the dtype's range, such as
+        # inf or nan, has no integer value, and Triton rejects an oversized literal.
+        info = torch.iinfo(dtype)
+        return repr(int(value)) if info.min <= value <= info.max else "0"
 
     @staticmethod
     def _is_zero_in_autotune_block(name: str) -> bool:

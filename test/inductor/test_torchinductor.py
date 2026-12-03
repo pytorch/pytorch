@@ -2614,7 +2614,7 @@ class CommonTemplate:
 
         # One-element index tensors take the broadcast load path, where the
         # fill reaches the index load through tl.where.
-        for fill in (0.5, -1.0, float("-inf"), float("nan")):
+        for fill in (0.5, -1.0, 1e30, float("-inf"), float("nan")):
             self.common(
                 functools.partial(fn, fill=fill),
                 (
