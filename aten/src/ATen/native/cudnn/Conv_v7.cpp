@@ -674,6 +674,7 @@ static inline void split_batch_dim_to_32bit_out(
     bool benchmark,
     bool deterministic,
     bool allow_tf32,
+    at::MemoryFormat memory_format,
     int64_t max_worksize,
     func_t func_32bit) {
   constexpr int64_t int_max = std::numeric_limits<int>::max();
@@ -692,7 +693,8 @@ static inline void split_batch_dim_to_32bit_out(
         groups,
         benchmark,
         deterministic,
-        allow_tf32);
+        allow_tf32,
+        memory_format);
     return;
   }
   // else, if C * D1 * D2 * ... <= int_max, then we just need to split across
@@ -721,7 +723,8 @@ static inline void split_batch_dim_to_32bit_out(
           groups,
           benchmark,
           deterministic,
-          allow_tf32);
+          allow_tf32,
+          memory_format);
     }
     return;
   }
@@ -764,13 +767,12 @@ void raw_cudnn_convolution_forward_out_32bit(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   auto dataType = getCudnnDataType(input);
 
   ConvolutionArgs args{input, output, weight};
   args.handle = getCudnnHandle();
-  at::MemoryFormat memory_format =
-      cudnn_conv_suggest_memory_format(input, weight);
   setConvolutionParams(
       &args.params,
       input,
@@ -847,7 +849,8 @@ void raw_cudnn_convolution_forward_out_v7(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   split_batch_dim_to_32bit_out(
       output,
       input,
@@ -859,6 +862,7 @@ void raw_cudnn_convolution_forward_out_v7(
       benchmark,
       deterministic,
       allow_tf32,
+      memory_format,
       1024 * 1024 * 256,
       raw_cudnn_convolution_forward_out_32bit);
 }
@@ -879,13 +883,12 @@ void raw_cudnn_convolution_backward_input_out_32bit(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   auto dataType = getCudnnDataType(grad_output);
 
   ConvolutionArgs args{grad_input, grad_output, weight};
   args.handle = getCudnnHandle();
-  at::MemoryFormat memory_format =
-      cudnn_conv_suggest_memory_format(grad_input, weight);
   setConvolutionParams(
       &args.params,
       grad_input,
@@ -965,7 +968,8 @@ void raw_cudnn_convolution_backward_input_out_v7(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   split_batch_dim_to_32bit_out(
       grad_input,
       grad_output,
@@ -977,6 +981,7 @@ void raw_cudnn_convolution_backward_input_out_v7(
       benchmark,
       deterministic,
       allow_tf32,
+      memory_format,
       1024 * 1024 * 128,
       raw_cudnn_convolution_backward_input_out_32bit);
 }
@@ -997,13 +1002,12 @@ void raw_cudnn_convolution_backward_weight_out_32bit(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   auto dataType = getCudnnDataType(input);
 
   ConvolutionArgs args{input, grad_output, grad_weight};
   args.handle = getCudnnHandle();
-  at::MemoryFormat memory_format =
-      cudnn_conv_suggest_memory_format(input, grad_weight);
   setConvolutionParams(
       &args.params,
       input,
@@ -1084,7 +1088,8 @@ void raw_cudnn_convolution_backward_weight_out_v7(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   constexpr int64_t int_max = std::numeric_limits<int>::max();
   const int64_t ni = input.numel();
   const int64_t no = grad_output.numel();
@@ -1101,7 +1106,8 @@ void raw_cudnn_convolution_backward_weight_out_v7(
         groups,
         benchmark,
         deterministic,
-        allow_tf32);
+        allow_tf32,
+        memory_format);
     return;
   }
   // else, if C * D1 * D2 * ... <= int_max, then we just need to split across
@@ -1138,7 +1144,8 @@ void raw_cudnn_convolution_backward_weight_out_v7(
           groups,
           benchmark,
           deterministic,
-          allow_tf32);
+          allow_tf32,
+          memory_format);
       grad_weight_accumulator.add_(grad_weight_);
     }
     grad_weight.copy_(grad_weight_accumulator);
@@ -1174,12 +1181,11 @@ void raw_cudnn_convolution_add_relu_out_v7(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   auto dataType = getCudnnDataType(input);
   ConvolutionArgs args{input, output, weight};
   args.handle = getCudnnHandle();
-  at::MemoryFormat memory_format =
-      cudnn_conv_suggest_memory_format(input, weight);
   setConvolutionParams(
       &args.params,
       input,
@@ -1272,7 +1278,8 @@ void raw_cudnn_convolution_add_relu_fallback_out(
     int64_t groups,
     bool benchmark,
     bool deterministic,
-    bool allow_tf32) {
+    bool allow_tf32,
+    at::MemoryFormat memory_format) {
   // cuDNN Conv-Bias-Activation:
   // y = act ( alpha1 * conv(x) + alpha2 * z + bias )
   // In pytorch function `raw_cudnn_convolution_add_relu_out`: alpha1 is 1,
@@ -1288,7 +1295,8 @@ void raw_cudnn_convolution_add_relu_fallback_out(
       groups,
       benchmark,
       deterministic,
-      allow_tf32);
+      allow_tf32,
+      memory_format);
   at::Tensor alpha_mul_z_add_bias =
       at::native::reshape_bias(input.dim(), bias).add(z, alpha);
   output.add_(alpha_mul_z_add_bias);

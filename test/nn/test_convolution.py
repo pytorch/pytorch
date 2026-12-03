@@ -4426,6 +4426,56 @@ class TestConvolutionNNCUDA(NNTestCase):
     _do_cuda_memory_leak_check = True
     _do_cuda_non_default_stream = True
 
+    @skipCUDAIfNoCudnn
+    @skipCUDAIfRocm
+    def test_cudnn_convolution_out_double_channels_last(self, device):
+        input = torch.randn(1, 1, 3, 3, 3, device=device, dtype=torch.double)
+        weight = torch.randn(2, 1, 2, 2, 2, device=device, dtype=torch.double)
+        expected = F.conv3d(input.cpu(), weight.cpu())
+        output = torch.empty_like(
+            expected, device=device, memory_format=torch.channels_last_3d
+        )
+        args = (input, weight, [0] * 3, [1] * 3, [1] * 3, 1, False, False, False)
+        self.assertEqual(torch.ops.aten.cudnn_convolution.default(*args), expected)
+        torch.ops.aten.cudnn_convolution.out(*args, out=output)
+        self.assertEqual(output, expected)
+        self.assertTrue(output.is_contiguous(memory_format=torch.channels_last_3d))
+
+    @skipCUDAIfNoCudnn
+    @skipCUDAIfRocm
+    @parametrize_test("dim", [2, 3])
+    @parametrize_test("kernel_size", [1, 2])
+    @parametrize_test("benchmark", [False, True])
+    @parametrize_test("channels_last_first", [False, True])
+    def test_cudnn_conv_transpose_memory_format_cache(
+        self, device, dim, kernel_size, benchmark, channels_last_first
+    ):
+        conv = F.conv_transpose2d if dim == 2 else F.conv_transpose3d
+        memory_format = torch.channels_last if dim == 2 else torch.channels_last_3d
+        # Keep each layout order and benchmark setting on a separate cache key.
+        batch = 1 + 2 * benchmark + channels_last_first
+        input = torch.randn((batch, 2) + (2,) * dim, device=device)
+        # Singleton dimensions make the layouts ambiguous: kernel_size=2 exposes
+        # the backward-data cache collision, kernel_size=1 the backward-filter one.
+        shape = (2, 1) + (kernel_size,) * dim
+        weight = torch.randn(shape, device=device, requires_grad=True)
+        grad_output = torch.randn((batch, 1) + (3 - kernel_size,) * dim, device=device)
+        padding = kernel_size - 1
+        ref_weight = weight.detach().cpu().requires_grad_()
+        expected = conv(input.cpu(), ref_weight, padding=padding)
+        (expected_grad,) = torch.autograd.grad(expected, ref_weight, grad_output.cpu())
+
+        formats = [torch.contiguous_format, memory_format]
+        if channels_last_first:
+            formats.reverse()
+        with cudnn.flags(enabled=True, benchmark=benchmark, allow_tf32=False):
+            for fmt in formats:
+                formatted_input = input.contiguous(memory_format=fmt)
+                output = conv(formatted_input, weight, padding=padding)
+                (grad_weight,) = torch.autograd.grad(output, weight, grad_output)
+                self.assertEqual(output, expected)
+                self.assertEqual(grad_weight, expected_grad)
+
     @onlyCUDA
     @skipCUDAIfNoCudnn
     @skipCUDAIfRocm
