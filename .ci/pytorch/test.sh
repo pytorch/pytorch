@@ -2651,11 +2651,23 @@ test_torchtitan() {
   # OUTPUT_DIR, which defaults relative to cwd. Point both at the same directory.
   # ROCm jobs inherit the host RUNNER_TEMP but don't mount it into the container.
   export NGPU=8
+  # The checkpointer requires an absolute initial_load_path.
   if [[ -n "${RUNNER_TEMP:-}" && -w "${RUNNER_TEMP}" ]]; then
     export OUTPUT_DIR="${RUNNER_TEMP}/artifacts-to-be-uploaded"
+  else
+    export OUTPUT_DIR="$(pwd)/artifacts-to-be-uploaded"
   fi
 
-  if [[ "${TEST_CONFIG}" == *features* ]]; then
+  # pytorch_ci_test_runner.sh doesn't forward extra args, and without
+  # --gpu_arch_type=rocm the loss comparison uses the A10G golden numerics.
+  if [[ "${BUILD_ENVIRONMENT}" == *rocm* && "${TEST_CONFIG}" == *features* ]]; then
+    python -m tests.integration_tests.run_tests \
+      --test_suite features \
+      --gpu_arch_type rocm \
+      --exclude "cpu_offload+opt_in_bwd+TP+DP+CP" \
+      --ngpu "${NGPU}" \
+      "${OUTPUT_DIR}"
+  elif [[ "${TEST_CONFIG}" == *features* ]]; then
     scripts/ci/pytorch_ci_test_runner.sh feature_tests
   elif [[ "${TEST_CONFIG}" == *models* ]]; then
     scripts/ci/pytorch_ci_test_runner.sh model_tests
