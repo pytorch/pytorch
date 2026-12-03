@@ -52,6 +52,9 @@ c10::DeleterFnPtr XPUPluggableAllocator::raw_deleter() const {
 }
 
 void XPUPluggableAllocator::raw_delete(void* ptr) {
+  if (!ptr) {
+    return;
+  }
   sycl::queue* queue = nullptr;
   c10::DeviceIndex device_idx = -1;
   size_t size = 0;
