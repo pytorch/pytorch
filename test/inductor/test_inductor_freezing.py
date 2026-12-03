@@ -13,8 +13,13 @@ import torch
 from torch import nn
 from torch._dynamo.utils import counters
 from torch._inductor import config
+from torch._inductor.freezing_utils import is_frozen_param
 from torch._inductor.test_case import TestCase as InductorTestCase
-from torch._inductor.utils import override_lowering, run_and_get_code
+from torch._inductor.utils import (
+    override_lowering,
+    run_and_get_code,
+    run_and_get_graph_lowering,
+)
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import SM80OrLater, tf32_on_and_off
 from torch.testing._internal.common_utils import IS_FBCODE, TEST_WITH_SLOW_GRADCHECK
@@ -392,6 +397,28 @@ class OptimizeForInferenceTemplate(TestCase):
                     mm_invoke, count=1, exactly=True
                 ).run(code[0])
                 self.assertEqual(out_eager, out)
+
+    @config.patch({"cpp.enable_concat_linear": True, "fx_graph_cache": False})
+    def test_mm_concat_shared_weights_single_constant(self):
+        class MM(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.lin1 = torch.nn.Linear(16, 16, bias=False)
+                self.lin2 = torch.nn.Linear(16, 16, bias=False)
+
+            def forward(self, inp1, inp2):
+                return [
+                    lin(inp) for inp in (inp1, inp2) for lin in (self.lin1, self.lin2)
+                ]
+
+        inp1 = torch.rand(8, 16, device=self.device)
+        inp2 = torch.rand(8, 16, device=self.device)
+
+        with torch.no_grad():
+            compiled = torch.compile(MM().to(self.device))
+            _, (graph,) = run_and_get_graph_lowering(compiled, inp1, inp2)
+            num_frozen_params = sum(map(is_frozen_param, graph.constants.values()))
+            self.assertEqual(num_frozen_params, 1)
 
     def test_static_indices_cudagraph(self):
         if self.device != "cuda":
