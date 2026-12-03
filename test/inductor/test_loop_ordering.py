@@ -2132,6 +2132,35 @@ class MemoryCoalescingTest(MockSchedulerTest):
             self.assertTrue(code)
             FileCheck().check("YBLOCK").check("XBLOCK").run(code[0])
 
+    def test_min_tiling_block_is_inclusive(self):
+        suggested = []
+
+        def fn(nodes):
+            self.assertTrue(len(nodes) == 1)
+            split = nodes[0].get_coalesce_analysis().suggested_split
+            suggested.append(None if split is None else split.tiling_factor)
+            return nodes
+
+        def forward(permute):
+            clone = torch.ops.aten.clone.default(
+                permute, memory_format=torch.contiguous_format
+            )
+            view = torch.ops.aten.view.default(clone, [-1, 32])
+            return torch.ops.aten.amax.default(view, [1])
+
+        arg0 = torch.randn([256, 4096], device=GPU_TYPE, dtype=torch.bfloat16)
+        permute = torch.ops.aten.permute.default(arg0, [1, 0])
+
+        patches = {
+            "_post_fusion_custom_pass": fn,
+            "triton.coalesce_tiling_analysis": True,
+        }
+        with inductor_config.patch(patches), torch.no_grad():
+            out = torch.compile(forward)(permute)
+
+        self.assertEqual(out, forward(permute))
+        self.assertEqual(suggested, [8])
+
 
 layouts = ("cont", "NHWC", "T")
 
@@ -2211,7 +2240,7 @@ class TestTiling(TestCase):
         f_c = torch.compile(f, dynamic=dynamic)
         out, code = run_and_get_code(f_c, *inps)
 
-        FileCheck().check_dag("znumel").check_dag("ynumel").check_dag("xnumel").run(
+        FileCheck().check_dag("z0_numel").check_dag("ynumel").check_dag("xnumel").run(
             code[0]
         )
         self.assertEqual(out, f(*inps))
