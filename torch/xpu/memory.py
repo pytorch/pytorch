@@ -51,8 +51,10 @@ def caching_allocator_alloc(
         device (torch.device or int or str, optional): selected device. It uses the current device,
             given by :func:`~torch.xpu.current_device`, if :attr:`device` is ``None`` (default).
         stream (torch.Stream or int, optional): selected XPU stream, or an
-            ``int`` pointer to an existing SYCL queue (`sycl::queue*`). The caller must keep it alive until the allocation is released.
-            It uses the current stream, given by :func:`~torch.xpu.current_stream`, if :attr:`stream` is ``None`` (default).
+            ``int`` pointer to an existing SYCL queue (``sycl::queue*``). A raw queue must outlive the allocation
+            and its cached memory, i.e. until after :func:`~torch.xpu.caching_allocator_delete` and
+            :func:`~torch.xpu.empty_cache`. It uses the current stream, given by :func:`~torch.xpu.current_stream`,
+            if :attr:`stream` is ``None`` (default).
     """
     if device is None:
         device = torch.xpu.current_device()
