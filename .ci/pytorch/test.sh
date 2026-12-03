@@ -2655,7 +2655,7 @@ test_torchtitan() {
   if [[ -n "${RUNNER_TEMP:-}" && -w "${RUNNER_TEMP}" ]]; then
     export OUTPUT_DIR="${RUNNER_TEMP}/artifacts-to-be-uploaded"
   else
-    export OUTPUT_DIR="$(pwd)/artifacts-to-be-uploaded"
+    export OUTPUT_DIR="${PWD}/artifacts-to-be-uploaded"
   fi
 
   # pytorch_ci_test_runner.sh doesn't forward extra args, and without
