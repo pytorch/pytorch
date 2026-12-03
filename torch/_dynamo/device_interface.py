@@ -62,7 +62,8 @@ class DeviceInterface:
 
         Receives the operand torch.device (same convention as
         supports_pad_mm). Returning True routes mm/bmm through the GPU
-        thresholds (first dimension >= 10240, other dimensions < 32); these
+        thresholds (the exact shape rules differ between mm and bmm -- see
+        torch/_inductor/fx_passes/decompose_mem_bound_mm.py); these
         thresholds are shared with cuda/xpu and read once at import from
         config.post_grad_fusion_options, so an opting-in backend cannot tune
         them separately. Returning False, the default, keeps mm/bmm out of
