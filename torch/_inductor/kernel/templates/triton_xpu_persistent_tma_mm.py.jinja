@@ -35,13 +35,13 @@
 
     {%- if SPLIT_K | default(1) > 1 %}
 
-    # ws_ptr (int32): SPLIT_K_MAX_TILES arrival counters, then SPLIT_K fp32 partial tiles per tile.
-    # The fixed counter region is what lets split-K kernels share the workspace.
+    # ws_ptr (int32): SPLIT_K_MAX_TILES arrival counters, zeroed once per graph and shared.
+    # partials_ptr (float32): SPLIT_K partial tiles per output tile, uninitialized per call.
     # The last split to arrive reduces and runs the epilogue, and re-zeroes its counter.
     k_tiles = tl.cdiv(K_MAIN, BLOCK_K)
     k_per_split = tl.cdiv(k_tiles, SPLIT_K)
-    counters = ws_ptr
-    partials = (ws_ptr + SPLIT_K_MAX_TILES).to(tl.pointer_type(tl.float32))
+    counters = ws_ptr.to(tl.pointer_type(tl.int32))
+    partials = partials_ptr.to(tl.pointer_type(tl.float32))
     part_offs = tl.arange(0, BLOCK_M)[:, None] * BLOCK_N + tl.arange(0, BLOCK_N)[None, :]
     # NUM_SMS may be 2**30; a pipeliner-peeled next iteration must stay in range.
     loop_step = min(NUM_SMS, num_tiles * SPLIT_K)
