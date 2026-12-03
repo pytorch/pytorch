@@ -158,8 +158,8 @@ fi
 
 if [[ "$PYTHON_ARCH" == amd64 ]]; then
     # A fresh venv per DESIRED_PYTHON keeps the pip deps of the Pythons built
-    # on this runner apart. It must outlive this script: CMake caches paths
-    # into it (the pip MKL under Library/), which later Pythons reuse.
+    # on this runner apart. It must outlive this script: the build runs in it,
+    # and build.sh pins the first venv's cmake and ninja for later Pythons.
     VENV_DIR="${RUNNER_TEMP:-$WIN_CI_DIR}/venv-py${DESIRED_PYTHON}"
     "$PYDIR/$PYTHON_EXE_NAME" -m venv --clear "$VENV_DIR"
     VENV_PYTHON="$VENV_DIR/Scripts/python.exe"

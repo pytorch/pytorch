@@ -463,14 +463,17 @@ def main() -> None:
             "Expected one of: cpu, cuda, xpu."
         )
 
-    # Point CMake at the running Python's Library/ tree so it finds the pip
-    # MKL (mkl-static/mkl-include). Without it, BLAS resolves to Eigen and
-    # torch.backends.mkl.is_available() is False (the smoke test fails on it).
+    # Point CMake at the Library/ tree build_install_deps.py installs the pip
+    # MKL (mkl-static/mkl-include) into: BUILD_DEPS_PREFIX, shared by every
+    # Python build_all.sh builds, else the running Python's prefix. Without it,
+    # BLAS resolves to Eigen and torch.backends.mkl.is_available() is False
+    # (the smoke test fails on it).
     # Prepend rather than assign: the XPU oneAPI vars.bat sets its own
     # CMAKE_PREFIX_PATH, and an earlier assignment was being overwritten by
     # that merge, so XPU silently lost the MKL prefix. cpu/cuda are unaffected
     # since nothing else touches CMAKE_PREFIX_PATH there.
-    mkl_prefix = str(Path(sys.prefix) / "Library")
+    deps_prefix = os.environ.get("BUILD_DEPS_PREFIX") or sys.prefix
+    mkl_prefix = str(Path(deps_prefix) / "Library")
     device_prefix = env_out.get("CMAKE_PREFIX_PATH", "")
     env_out["CMAKE_PREFIX_PATH"] = (
         f"{mkl_prefix};{device_prefix}" if device_prefix else mkl_prefix

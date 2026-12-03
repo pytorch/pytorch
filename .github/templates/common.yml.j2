@@ -7,8 +7,9 @@
 {%- set timeout_minutes_windows_binary = 360 -%}
 {#- One runner builds every CPython of an (arch, CUDA) group: the first full
     build (~315 min for CUDA) plus a libtorch_python/_C rebuild per extra
-    Python. -#}
-{%- set timeout_minutes_windows_binary_unified = 600 -%}
+    Python. 1440 is the most a job can use: its GITHUB_TOKEN expires after
+    24 hours. -#}
+{%- set timeout_minutes_windows_binary_unified = 1440 -%}
 
 {%- macro concurrency(build_environment) -%}
 concurrency:

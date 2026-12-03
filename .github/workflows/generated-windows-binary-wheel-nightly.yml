@@ -50,7 +50,7 @@ jobs:
     if: ${{ github.repository_owner == 'pytorch' }}
     needs: get-label-type
     runs-on: "${{ needs.get-label-type.outputs.scale-config-label-type }}windows.12xlarge"
-    timeout-minutes: 600
+    timeout-minutes: 1440
     env:
       PYTORCH_ROOT: ${{ github.workspace }}
       PACKAGE_TYPE: wheel
@@ -408,7 +408,7 @@ jobs:
     if: ${{ github.repository_owner == 'pytorch' }}
     needs: get-label-type
     runs-on: "${{ needs.get-label-type.outputs.scale-config-label-type }}windows.12xlarge"
-    timeout-minutes: 600
+    timeout-minutes: 1440
     env:
       PYTORCH_ROOT: ${{ github.workspace }}
       PACKAGE_TYPE: wheel
@@ -766,7 +766,7 @@ jobs:
     if: ${{ github.repository_owner == 'pytorch' }}
     needs: get-label-type
     runs-on: "${{ needs.get-label-type.outputs.scale-config-label-type }}windows.12xlarge"
-    timeout-minutes: 600
+    timeout-minutes: 1440
     env:
       PYTORCH_ROOT: ${{ github.workspace }}
       PACKAGE_TYPE: wheel
@@ -1124,7 +1124,7 @@ jobs:
     if: ${{ github.repository_owner == 'pytorch' }}
     needs: get-label-type
     runs-on: "${{ needs.get-label-type.outputs.scale-config-label-type }}windows.12xlarge"
-    timeout-minutes: 600
+    timeout-minutes: 1440
     env:
       PYTORCH_ROOT: ${{ github.workspace }}
       PACKAGE_TYPE: wheel
@@ -1482,7 +1482,7 @@ jobs:
     if: ${{ github.repository_owner == 'pytorch' }}
     needs: get-label-type
     runs-on: "${{ needs.get-label-type.outputs.scale-config-label-type }}windows.12xlarge"
-    timeout-minutes: 600
+    timeout-minutes: 1440
     env:
       PYTORCH_ROOT: ${{ github.workspace }}
       PACKAGE_TYPE: wheel
