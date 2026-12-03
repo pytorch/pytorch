@@ -1617,6 +1617,58 @@ class TestBlackwellAutoWSConfigs(TestCase):
         self.assertTrue(configs[0]["WARP_SPECIALIZE"])
         self.assertEqual(configs[0]["FLATTEN"], not global_meta_ws)
 
+    @parametrize("num_warps", (2, 4))
+    @parametrize("use_meta_ws", (False, True))
+    @parametrize("supported", (False, True))
+    def test_smem_operand_ring_first(self, num_warps, use_meta_ws, supported):
+        # autoWS configs ask the memory planner to grow the MMA operand ring
+        # before the epilogue staging ring, when the Triton build supports it.
+        mat1, mat2 = mock.Mock(), mock.Mock()
+        mat1.get_dtype.return_value = torch.bfloat16
+        mat2.get_dtype.return_value = torch.bfloat16
+        kernel_inputs = MMKernelInputs([mat1, mat2], mat1_idx=0, mat2_idx=1)
+        base = {
+            "A_ROW_MAJOR": True,
+            "BLOCK_M": 128,
+            "BLOCK_N": 128,
+            "BLOCK_K": 64,
+            "num_stages": 3,
+            "num_warps": num_warps,
+            "WARP_SPECIALIZE": True,
+            "FLATTEN": False,
+            "USE_META_WS": use_meta_ws,
+        }
+        with (
+            mock.patch.dict(BaseHeuristicSingleton._instances, clear=True),
+            mock.patch(
+                "torch._inductor.heuristics.template.triton.has_smem_operand_ring_first",
+                return_value=supported,
+            ),
+            mock.patch.object(
+                CUDABlackwellPersistentTMATemplateConfigHeuristic,
+                "_autows_constraints_ok",
+                return_value=True,
+            ),
+            mock.patch.object(
+                TMATemplateConfigMixin,
+                "_get_template_configs_impl",
+                return_value=iter([base]),
+            ),
+            mock.patch.object(
+                CUDABlackwellPersistentTMATemplateConfigHeuristic,
+                "_allow_tf32",
+                return_value=False,
+            ),
+        ):
+            heuristic = CUDABlackwellPersistentTMATemplateConfigHeuristic()
+            configs = list(heuristic._get_template_configs_impl(kernel_inputs, "mm"))
+        self.assertEqual(len(configs), 1)
+        # num_warps < 4 turns warp specialization off for the config.
+        self.assertEqual(
+            configs[0]["SMEM_OPERAND_RING_FIRST"],
+            use_meta_ws and supported and num_warps >= 4,
+        )
+
 
 @instantiate_parametrized_tests
 class TestBlackwellBMMTemplate(TestCase):
