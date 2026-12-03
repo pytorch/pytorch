@@ -20,7 +20,7 @@
 HIDDEN_NAMESPACE_BEGIN(torch, headeronly, vec)
 
 // Implementation copied from Arm Optimized Routines:
-// https://github.com/ARM-software/optimized-routines/blob/master/math/aarch64/sve/expf.c
+// https://github.com/ARM-software/optimized-routines/blob/v26.07/math/aarch64/sve/expf.c
 static inline svfloat32_t exp_u20_fast_path(svfloat32_t values) {
   // For |x| >= 0x1.5d5e2ap+6f (~87.34), exp(x) may overflow or become
   // subnormal, which FEXPA does not handle accurately; callers should handle
