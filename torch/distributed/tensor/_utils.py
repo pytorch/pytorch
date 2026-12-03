@@ -14,7 +14,7 @@ from torch.distributed import RankType
 from torch.distributed._local_tensor import maybe_run_for_local_tensor
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor._collective_utils import redistribute_cost
-from torch.distributed.tensor._dtensor_spec import DTensorSpec
+from torch.distributed.tensor._dtensor_spec import DTensorSpec, ShardOrder
 from torch.distributed.tensor._op_schema import OpSchema
 from torch.distributed.tensor.placement_types import (
     _is_shard_like,
@@ -98,6 +98,8 @@ def compute_local_shape_and_global_offset(
     mesh: DeviceMesh,
     placements: Sequence[Placement],
     skip_offset: bool = False,
+    *,
+    shard_order: ShardOrder | None = None,
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """
     Compute the local tensor shape and the global offsets into the original tensor
@@ -133,6 +135,12 @@ def compute_local_shape_and_global_offset(
         skip_offset (bool): If True, skip computing the global offsets and return an empty
             tuple for global_offset. This can improve performance when only the local shape
             is needed. Defaults to False.
+        shard_order (ShardOrder, optional): The order in which each tensor dim is
+            sharded over its mesh dims. Pass ``shard_order`` of the same
+            ``DTensorSpec`` as ``placements``; it must list exactly the mesh dims
+            with a Shard placement. Leave it None when ``_StridedShard``
+            placements encode the order. Defaults to left to right over the
+            mesh dims.
 
     Return:
         local_shape: the shape of the DTensor's _local_tensor on the current rank.
@@ -146,7 +154,8 @@ def compute_local_shape_and_global_offset(
         With ``local_shape``, it describes the local tensor only if the local tensor
         is one chunk: a rectangle of consecutive rows and columns of the global
         tensor. A ``_StridedShard`` can leave a rank holding several separate chunks.
-        For such placements, use :func:`compute_local_shape_and_chunks`.
+        For such placements, use :func:`compute_local_shape_and_chunks`, which
+        assumes the default (left to right) shard order.
 
     """
     empty_offset = ()
@@ -155,7 +164,12 @@ def compute_local_shape_and_global_offset(
         return ((0,), empty_offset)
 
     return _compute_local_shape_and_global_offset(
-        global_shape, mesh.shape, mesh._sym_get_coordinate, placements, skip_offset
+        global_shape,
+        mesh.shape,
+        mesh._sym_get_coordinate,
+        placements,
+        skip_offset,
+        shard_order=shard_order,
     )
 
 
@@ -213,6 +227,8 @@ def _compute_local_shape_and_global_offset(
     my_coordinate: list[int] | Callable[[int], RankType] | None,
     placements: Sequence[Placement],
     skip_offset: bool = False,
+    *,
+    shard_order: ShardOrder | None = None,
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """
     Suppose you have a full tensor with size global_shape, and you have sharded
@@ -237,6 +253,10 @@ def _compute_local_shape_and_global_offset(
         skip_offset (bool): If True, skip computing the global offsets and return an empty
             tuple for global_offset. This can improve performance when only the local shape
             is needed. Defaults to False.
+        shard_order (Optional[ShardOrder]): The order in which each tensor dim is
+            sharded over its mesh dims; it must list exactly the mesh dims with a
+            Shard placement. Leave it None when ``_StridedShard`` placements
+            encode the order. Defaults to left to right.
 
     Returns:
         tuple: A tuple containing:
@@ -257,7 +277,8 @@ def _compute_local_shape_and_global_offset(
         coordinate_lookup = my_coordinate
 
     local_shape = list(global_shape)
-    # Perform shard from left to right. For example,
+    # Shard over the mesh dims in shard order (by default left to right; the
+    # relative order of different tensor dims does not matter). For example,
     #   global tensor: [0, 1, 2, 3, 4, 5, 6, 7]
     #   placements: S(0), SS(0, split_factor=2)
     #   mesh_shape: (2, 2)
@@ -269,8 +290,25 @@ def _compute_local_shape_and_global_offset(
     #   {0: [1, 3]} on my_coordinate [0, 1]
     #   {0: [4, 6]} on my_coordinate [1, 0]
     #   {0: [5, 7]} on my_coordinate [1, 1]
+    mesh_dims: Sequence[int] = range(len(placements))
+    if shard_order is not None:
+        mesh_dims = [m for entry in shard_order for m in entry.mesh_dims]
+        sharded = [
+            m for m, p in enumerate(placements) if isinstance(p, (Shard, _StridedShard))
+        ]
+        if sorted(mesh_dims) != sharded or any(
+            placements[m].dim != entry.tensor_dim  # type: ignore[attr-defined]
+            for entry in shard_order
+            for m in entry.mesh_dims
+        ):
+            raise AssertionError(
+                f"shard_order {shard_order} must list each mesh dim with a Shard "
+                f"placement ({sharded}) exactly once, under the tensor dim it "
+                f"shards; placements are {placements}"
+            )
     shard_dim_to_global_offsets = {}
-    for mesh_dim, placement in enumerate(placements):
+    for mesh_dim in mesh_dims:
+        placement = placements[mesh_dim]
         if not isinstance(placement, (Shard, _StridedShard)):
             continue
         shard_dim = placement.dim
@@ -316,7 +354,8 @@ def compute_local_shape_and_chunks(
     :func:`compute_local_shape_and_global_offset` returns where the local tensor
     starts in the global tensor, which describes it only if it is one chunk of
     consecutive rows and columns. A ``_StridedShard`` can leave a rank holding
-    several separate chunks. The chunks describe the local tensor either way. Each is
+    several separate chunks. The chunks describe the local tensor either way, for
+    the default (left to right) shard order. Each is
     a rectangle of consecutive indices along every dim, of the global tensor and of
     the local tensor: chunk ``i`` starts at ``global_offsets[i]`` in the global
     tensor and at ``local_offsets[i]`` in the local tensor, and has shape

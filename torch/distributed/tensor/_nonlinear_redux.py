@@ -6,7 +6,7 @@ import torch
 import torch.distributed._functional_collectives as funcol
 import torch.distributed.tensor._api as dtensor
 from torch._logging import LazyString
-from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
+from torch.distributed.tensor._dtensor_spec import DTensorSpec, ShardOrder, TensorMeta
 from torch.distributed.tensor._op_schema import OpSchema, OutputSharding
 from torch.distributed.tensor._redistribute import redistribute_local_tensor
 from torch.distributed.tensor._utils import (
@@ -63,6 +63,7 @@ def _prep_arguments(
     torch.Size,
     "torch.distributed.device_mesh.DeviceMesh",
     tuple[Placement, ...],
+    ShardOrder | None,
     int | None,
     bool,
 ]:
@@ -74,6 +75,7 @@ def _prep_arguments(
         global_shape: The global shape of the DTensor
         device_mesh: The device mesh
         placements: The placements tuple
+        shard_order: The shard order of local_tensor (after any redistribution)
         dim: The reduction dimension (can be None)
         keepdim: Whether to keep the reduced dimension
     """
@@ -106,8 +108,17 @@ def _prep_arguments(
         placements = input_dtensor.placements
     local_tensor = input_dtensor.to_local()
     global_shape = input_dtensor.shape
+    shard_order = input_dtensor._spec.shard_order
 
-    return local_tensor, global_shape, device_mesh, placements, dim, keepdim
+    return (
+        local_tensor,
+        global_shape,
+        device_mesh,
+        placements,
+        shard_order,
+        dim,
+        keepdim,
+    )
 
 
 def _get_expected_shape(
@@ -154,10 +165,11 @@ def _convert_to_global_idxs(
     device_mesh: "torch.distributed.device_mesh.DeviceMesh",
     placements: tuple[Placement, ...],
     dim: int | None,
+    shard_order: ShardOrder | None,
 ) -> tuple[int, torch.Tensor]:
     """Convert local indices to global indices."""
     local_shape, global_offset = compute_local_shape_and_global_offset(
-        global_shape, device_mesh, placements
+        global_shape, device_mesh, placements, shard_order=shard_order
     )
 
     if dim is None:
@@ -226,9 +238,15 @@ def argminmax_handler(
     if op_call not in _ARGMINMAX_REDUCTION_OPS:
         raise NotImplementedError(f"Unsupported reduction op: {op_call}")
 
-    local_tensor, global_shape, device_mesh, placements, dim, keepdim = _prep_arguments(
-        str(op_call), args, kwargs
-    )
+    (
+        local_tensor,
+        global_shape,
+        device_mesh,
+        placements,
+        shard_order,
+        dim,
+        keepdim,
+    ) = _prep_arguments(str(op_call), args, kwargs)
     output_sharding = _get_output_sharding(op_call, args, kwargs)
 
     expected_shape = _get_expected_shape(local_tensor, dim, keepdim)
@@ -252,7 +270,12 @@ def argminmax_handler(
         )
 
     gather_dim, gathered_idxs = _convert_to_global_idxs(
-        local_idx, global_shape, device_mesh, placements, dim
+        local_idx,
+        global_shape,
+        device_mesh,
+        placements,
+        dim,
+        shard_order,
     )
     gathered_redux, gather_idxs = _gather_tensors(
         gather_dim, gathered_idxs, local_redux, device_mesh, shard_mesh_dims
@@ -278,9 +301,15 @@ def minmax_dim_handler(
 
     This is a pure function handler that doesn't require instantiation.
     """
-    local_tensor, global_shape, device_mesh, placements, dim, keepdim = _prep_arguments(
-        str(op_call), args, kwargs
-    )
+    (
+        local_tensor,
+        global_shape,
+        device_mesh,
+        placements,
+        shard_order,
+        dim,
+        keepdim,
+    ) = _prep_arguments(str(op_call), args, kwargs)
     output_sharding = _get_output_sharding(op_call, args, kwargs)
 
     expected_shape = _get_expected_shape(local_tensor, dim, keepdim)
@@ -303,7 +332,12 @@ def minmax_dim_handler(
         )
 
     gather_dim, gathered_idxs = _convert_to_global_idxs(
-        local_idx, global_shape, device_mesh, placements, dim
+        local_idx,
+        global_shape,
+        device_mesh,
+        placements,
+        dim,
+        shard_order,
     )
 
     gathered_redux, gather_idxs = _gather_tensors(
