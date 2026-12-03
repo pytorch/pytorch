@@ -34,6 +34,7 @@ from torch._inductor.heuristics.template.flex_gemm import (
 from torch._inductor.kernel.flex_gemm import lowering
 from torch._inductor.ops_handler import ReductionType
 from torch._inductor.utils import run_and_get_code
+from torch._native.registry import get_dsl_operations
 from torch._subclasses.fake_tensor import is_fake, maybe_get_fake_mode
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import (
@@ -53,7 +54,6 @@ from torch.testing._internal.common_quantized import (
     to_blocked as to_blocked_reference,
     to_mxfp,
 )
-from torch._native.registry import get_dsl_operations
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
