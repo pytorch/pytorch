@@ -605,6 +605,28 @@ class TestValueRanges(TestCase):
                 r = ValueRangeAnalysis.python_mod(ValueRanges(x, x), y_range)
                 self.assertIn(result, r, lambda msg: f"{msg}\nx={x}, y={y}, result={result}, range={r}")
 
+        # Test with float divisors
+        # result is in range [0, y] for y > 0 and [y, 0] for y < 0
+        r = ValueRangeAnalysis.python_mod(ValueRanges(0.0, 100.0), ValueRanges(0.5, 0.5))
+        self.assertEqual(r, ValueRanges(0.0, 0.5))
+        r = ValueRangeAnalysis.python_mod(ValueRanges(-100.0, 100.0), ValueRanges(-0.5, -0.5))
+        self.assertEqual(r, ValueRanges(-0.5, 0.0))
+        r = ValueRangeAnalysis.python_mod(ValueRanges(-100.0, 100.0), ValueRanges(-2.5, 0.25))
+        self.assertEqual(r, ValueRanges(-2.5, 0.25))
+        for x in [*range(-20, 21), -1e-20, 1e-20]:
+            for y in [0.25, 0.5, 1.5, -0.25, -0.5, -1.5]:
+                result = float(x) % y
+                r = ValueRangeAnalysis.python_mod(ValueRanges(float(x), float(x)), ValueRanges(y, y))
+                self.assertIn(result, r)
+
+        # unknown integer check
+        r = ValueRangeAnalysis.python_mod(ValueRanges.unknown(), ValueRanges(3, 3))
+        self.assertEqual(r, ValueRanges(0, 2))
+        self.assertTrue(r.is_int)
+
+        r = ValueRangeAnalysis.python_mod(ValueRanges(0, 10), ValueRanges.unknown())
+        self.assertEqual(r, ValueRanges.unknown())
+
     def test_truncdiv(self):
         V = ValueRanges
         self.assertEqual(ValueRangeAnalysis.truncdiv(V(2, int_oo), V(1, int_oo)), V(0, int_oo))
