@@ -134,9 +134,7 @@ def try_import_cutlass() -> bool:
                         raise AssertionError(
                             f"{dst_link} is not a symlink. Try to remove {dst_link} manually and try again."
                         )
-                    if os.path.realpath(os.readlink(dst_link)) != os.path.realpath(
-                        src_path,
-                    ):
+                    if not os.path.samefile(dst_link, src_path):
                         raise AssertionError(
                             f"Symlink at {dst_link} does not point to {src_path}"
                         )
@@ -181,6 +179,24 @@ def try_import_cutlass() -> bool:
             cutlass_python_path,
         )
     return False
+
+
+def is_cutlass_arch_supported(device_type: str) -> bool:
+    if device_type != "cuda":
+        return device_type == "xpu"
+
+    from ..cuda.compile_utils import _cuda_arch_number
+
+    arch = get_cuda_arch()
+    if arch is None:
+        return False
+    try:
+        capability = _cuda_arch_number(arch)
+    except ValueError:
+        return False
+    # Keys of cc_map; cutlass_cppgen is deprecated, so this set is frozen:
+    # https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/python/cutlass_cppgen/backend/evt/passes/util.py
+    return capability in (80, 86, 89, 90, 100, 101, 103)
 
 
 def _normalize_xpu_arch(arch: str) -> str:

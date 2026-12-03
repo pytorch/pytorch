@@ -1949,6 +1949,49 @@ def forward(self, x_1):
         self.assertIs(mod_copied.a, mod_copied.b)
         self.assertEqual(mod_copied.b.storage()._cdata, mod_copied.a.storage()._cdata)
 
+    @parametrize(
+        "mode_cls", [FakeTensorMode, CppFakeTensorMode], name_fn=lambda c: c.__name__
+    )
+    def test_deepcopy_real_tensor_in_fake_mode(self, mode_cls):
+        x = torch.randn(3, device="cpu")
+        msg = r"real storage on device cpu.*fake \(meta\) storages"
+        copies = {
+            "tensor": lambda: copy.deepcopy(x),
+            "storage clone": lambda: x.untyped_storage().clone(),
+            "storage deepcopy": lambda: copy.deepcopy(x.untyped_storage()),
+        }
+        for name, fn in copies.items():
+            with (
+                self.subTest(name),
+                mode_cls(),
+                self.assertNoLogs("torch._subclasses.fake_tensor", "ERROR"),
+                self.assertRaisesRegex(RuntimeError, msg),
+            ):
+                fn()
+
+    @parametrize(
+        "mode_cls", [FakeTensorMode, CppFakeTensorMode], name_fn=lambda c: c.__name__
+    )
+    def test_deepcopy_real_tensor_in_fake_mode_no_dispatch(self, mode_cls):
+        x = torch.randn(3, device="cpu")
+        with mode_cls(), no_dispatch():
+            y = copy.deepcopy(x)
+        self.assertEqual(x, y)
+
+    @parametrize(
+        "mode_cls", [FakeTensorMode, CppFakeTensorMode], name_fn=lambda c: c.__name__
+    )
+    def test_deepcopy_real_tensor_in_fake_mode_real_ops_mode(self, mode_cls):
+        class RealOpsMode(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                with no_dispatch():
+                    return func(*args, **(kwargs or {}))
+
+        x = torch.randn(3, device="cpu")
+        with mode_cls(), RealOpsMode():
+            y = copy.deepcopy(x)
+        self.assertEqual(x, y)
+
     @unittest.skipIf(
         TEST_WITH_TORCHDYNAMO, "isinstance check for FakeTensor won't work with compile"
     )
@@ -2857,6 +2900,76 @@ class TestFakeTensorDevice(_TestFakeTensorHelpers, TestCase):
         self.assertTrue(out[1].is_contiguous())
         self.checkMetaProps(out[0], out[1])
 
+    @parametrize(
+        "op_name",
+        [
+            "upsample_nearest2d",
+            "_upsample_nearest_exact2d",
+            "upsample_bilinear2d",
+            "upsample_bicubic2d",
+            "_upsample_bilinear2d_aa",
+            "_upsample_bicubic2d_aa",
+            "_upsample_lanczos2d_aa",
+            "_upsample_inter_area2d",
+            "upsample_nearest3d",
+            "_upsample_nearest_exact3d",
+            "upsample_trilinear3d",
+        ],
+    )
+    def test_upsample_channels_last_view_with_size1_batch(self, device, op_name):
+        on_cpu = torch.device(device).type == "cpu"
+        cpu_only = op_name in ("_upsample_lanczos2d_aa", "_upsample_inter_area2d")
+        if cpu_only and not on_cpu:
+            self.skipTest(f"{op_name} is CPU only")
+        op = getattr(torch.ops.aten, op_name).default
+        spatial = (5, 6) if op_name.endswith(("2d", "2d_aa")) else (4, 5, 6)
+        args = ([2 * s for s in spatial],)
+        if "nearest" not in op_name and op_name != "_upsample_inter_area2d":
+            args += (False,)
+        # uint8 views are recognized as channels-last on CPU; trilinear has no uint8 kernel.
+        dtype = torch.uint8 if on_cpu and "trilinear" not in op_name else torch.float32
+        out = []
+        mode = FakeTensorMode()
+        for context in [contextlib.nullcontext, lambda: mode]:
+            with context():
+                # Channels-last except for the stride of the size-1 batch dim.
+                x = torch.empty(*spatial, 3, dtype=dtype, device=device)
+                x = x.movedim(-1, 0)[None]
+                out.append(op(x, *args))
+        self.checkMetaProps(out[0], out[1])
+
+    @parametrize(
+        "op_name",
+        [
+            "upsample_bilinear2d",
+            "upsample_bicubic2d",
+            "_upsample_bilinear2d_aa",
+            "_upsample_bicubic2d_aa",
+            "_upsample_lanczos2d_aa",
+            "_upsample_inter_area2d",
+        ],
+    )
+    @parametrize("resize_out", [True, False])
+    def test_upsample_channels_last_view_out(self, device, op_name, resize_out):
+        if torch.device(device).type != "cpu":
+            self.skipTest("The singleton-batch uint8 layout rule is CPU only")
+
+        op = getattr(torch.ops.aten, op_name).out
+        args = ([4, 6],) if op_name == "_upsample_inter_area2d" else ([4, 6], False)
+        x = torch.zeros((8, 12, 3), dtype=torch.uint8, device=device)
+        x = x.movedim(-1, 0)[None]
+        shape = (0,) if resize_out else (1, 3, 4, 6)
+        out = x.new_empty(shape)
+        self.assertIs(op(x, *args, out=out), out)
+        expected_format = torch.channels_last if resize_out else torch.contiguous_format
+        self.assertTrue(out.is_contiguous(memory_format=expected_format))
+
+        with FakeTensorMode() as mode:
+            fake_x = mode.from_tensor(x)
+            fake_out = fake_x.new_empty(shape)
+            self.assertIs(op(fake_x, *args, out=fake_out), fake_out)
+        self.checkMetaProps(out, fake_out)
+
     @onlyAccelerator
     def test_cpu_fallback(self, device):
         with FakeTensorMode(allow_fallback_kernels=False):
@@ -3732,6 +3845,21 @@ class TestFakeTensorConverter(TestCase):
             y_conv.add_(1)
         self.assertEqual(x_conv._version, version + 1)
         self.assertEqual(y_conv._version, x_conv._version)
+
+    @parametrize("cpp_fakes", [False, True])
+    @parametrize("view_fn", [torch.view_as_real, torch.real, torch.imag])
+    def test_convert_dense_view_of_subclass_inside_op(self, cpp_fakes, view_fn):
+        from torch._subclasses.complex_tensor import ComplexTensor
+
+        view = view_fn(ComplexTensor(torch.randn(5, 3), torch.randn(5, 3)))
+        mode_cls = CppFakeTensorMode if cpp_fakes else FakeTensorMode
+
+        with mode_cls(allow_non_fake_inputs=True) as mode:
+            out = torch.empty(view.shape) + view
+
+        self.assertIs(maybe_get_fake_mode(out), mode)
+        self.assertEqual(out.shape, view.shape)
+        self.assertEqual(out.dtype, view.dtype)
 
     @xfailIfTorchDynamo
     def test_separate_tensor_storages_non_view(self):
@@ -5913,7 +6041,6 @@ class TestFakeTensorPreferDeviceType(TestCase):
     ):
         # Synthetic accelerator indices must not initialize GPU contexts.
         with (
-            patch("torch._subclasses.fake_tensor.init_gpu_context", lambda _: None),
             patch(
                 "torch._subclasses.fake_tensor._avoid_device_init", return_value=True
             ),

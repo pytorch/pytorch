@@ -46,6 +46,7 @@ from torch.testing._internal.common_cuda import (
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
+    onlyMPS,
     e4m3_type,
     e5m2_type,
     E4M3_MAX_POS,
@@ -55,7 +56,6 @@ from torch.testing._internal.common_device_type import (
     skipCUDAIf,
     skipMPS,
     skipXPU,
-    skipXPUIf,
     skipCUDAIfNotRocm,
 )
 
@@ -239,10 +239,14 @@ def round_up(x: int, y: int) -> int:
     return ((x + y - 1) // y) * y
 
 
+def is_gfx1250_family() -> bool:
+    return evaluate_gfx_arch_within(["gfx1250", "gfx1250-strict"])
+
+
 def rocm_nvfp4_supported() -> bool:
     if not torch.version.hip:
         return False
-    return evaluate_gfx_arch_within(["gfx1250"]) and _get_torch_rocm_version() >= (10, 0)
+    return is_gfx1250_family() and _get_torch_rocm_version() >= (10, 0)
 
 
 def mx_swizzle_for(device, mat_dtype) -> SwizzleType:
@@ -254,7 +258,7 @@ def mx_swizzle_for(device, mat_dtype) -> SwizzleType:
     """
     if not torch.version.hip and "xpu" not in device and "mps" not in device:
         return SwizzleType.SWIZZLE_32_4_4
-    if torch.version.hip and evaluate_gfx_arch_within(["gfx1250"]) and rocm_mx_swizzle(mat_dtype):
+    if torch.version.hip and is_gfx1250_family() and rocm_mx_swizzle(mat_dtype):
         return SwizzleType.SWIZZLE_128
     return SwizzleType.SWIZZLE_32_8 if rocm_mx_swizzle(mat_dtype) else SwizzleType.NO_SWIZZLE
 
@@ -684,19 +688,23 @@ def _2d_grouped_tensor_to_blocked_scaled(t, MN, G, offs, format='mxfp8'):
 
             # Convert scales to blocked format.
             if torch.version.cuda:
-                t_scale_slice_blocked = to_blocked(
+                t_scale_slice = to_blocked(
                     t_scale_slice
                 )  # (round_up(M, 128), round_up(K_group//32, 4))
-            t_blocked_scale_list.append(t_scale_slice_blocked)
+            t_blocked_scale_list.append(t_scale_slice)
 
     # Assemble the full XQ and WQ
     tq = torch.cat(t_list, dim=1).contiguous()
     th = torch.cat(th_list, dim=1).contiguous()
 
     # Combine all XQ groups blocked scales into one tensor.
-    t_blocked_scales = torch.cat(t_blocked_scale_list, dim=0)
-    MN_rounded = round_up(MN, 128)
-    t_blocked_scales = t_blocked_scales.reshape(MN_rounded, -1)
+    if torch.version.cuda:
+        t_blocked_scales = torch.cat(t_blocked_scale_list, dim=0)
+        MN_rounded = round_up(MN, 128)
+        t_blocked_scales = t_blocked_scales.reshape(MN_rounded, -1)
+    else:
+        # Unswizzled (MN, total_K // block) scales, each group's blocks following the previous group's
+        t_blocked_scales = torch.cat(t_blocked_scale_list, dim=1).contiguous()
 
     # Global scales only exist for nvfp4
     t_global_scales = None
@@ -1126,21 +1134,22 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         self.assertEqual(high_precision, unscaled)
 
     @onlyAccelerator
-    @skipMPS
     @skipXPU  # XPU scaled grouped mm does not support 2d x 2d yet
     @unittest.skipIf(not PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM, mxfp8_grouped_mm_skip_msg)
     @parametrize("G", [1, 4, 16])
     @parametrize("M", [2048, 2049])
     @parametrize("N", [8192])
     @parametrize("K", [16640])
-    @parametrize("format", ["mxfp8"] + (["nvfp4", "mxfp4"] if torch.version.cuda else []))
+    @parametrize("format", ["mxfp8"] + (["nvfp4", "mxfp4"] if torch.version.cuda else ["nvfp4"] if torch.backends.mps.is_available() else []))
     @parametrize("use_out", [False, True])
     def test_mxfp8_nvfp4_scaled_grouped_mm_2d_2d(self, G, M, N, K, format, use_out, device):
         torch.manual_seed(42)
 
         total_K = K  # Alias for clarity, communicating this consists of several groups along this dim
+        # On MPS, NVFP4 groups of K may start at any block, half of them 8 bytes past a 16-byte boundary
+        multiple_of = 16 if format == "nvfp4" and torch.device(device).type == "mps" else 32
         input_group_end_offsets = generate_jagged_offs(
-            G, total_K, multiple_of=32, device=device
+            G, total_K, multiple_of=multiple_of, device=device
         )
         X = torch.randn((M, total_K), dtype=torch.bfloat16, device=device) * 0.1
         W = torch.randn((N, total_K), dtype=torch.bfloat16, device=device) * 0.01
@@ -1207,13 +1216,13 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         torch.testing.assert_close(y_lp, y_bf16, atol=8.0e-2, rtol=8.0e-2)
 
     @onlyAccelerator
-    @skipMPS
     @unittest.skipIf(not PLATFORM_SUPPORTS_MXFP8_GROUPED_GEMM, mxfp8_grouped_mm_skip_msg)
     @parametrize("G", [1, 4, 16])
-    @parametrize("M", [16640])
+    # The decode-sized M, with no more rows than groups, takes the MPS few rows kernels
+    @parametrize("M", [16640, subtest(16, decorators=[onlyMPS])])
     @parametrize("N", [8192])
     @parametrize("K", [4096])
-    @parametrize("format", ["mxfp8"] + (["nvfp4", "mxfp4"] if torch.version.cuda or torch.version.xpu else []))
+    @parametrize("format", ["mxfp8"] + (["nvfp4", "mxfp4"] if torch.version.cuda or torch.version.xpu else ["nvfp4"] if torch.backends.mps.is_available() else []))
     @parametrize("use_out", [False, True])
     def test_mxfp8_scaled_grouped_mm_2d_3d(self, G, M, N, K, format, use_out, device):
         torch.manual_seed(42)
@@ -1225,7 +1234,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         X = torch.randn((total_M, K), dtype=torch.bfloat16, device=device) * 0.1
         W = torch.randn((G, N, K), dtype=torch.bfloat16, device=device) * 0.01
         input_group_end_offsets = generate_jagged_offs(
-            G, total_M, multiple_of=32, device=device
+            G, total_M, multiple_of=32 if total_M >= 32 else 1, device=device
         )
 
         # For each constituent 2d subtensor in the 3d weights, quantize and convert scale to blocked format separately,
@@ -1431,7 +1440,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize("output_dtype", [torch.bfloat16, torch.float16, torch.float32])
@@ -1458,7 +1466,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     def test_scaled_addmm_wgrad_accumulation(self, device):
@@ -1480,7 +1487,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize("inplace", [False, True])
@@ -1508,7 +1514,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize("inplace", [False, True])
@@ -1526,7 +1531,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5775")
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize("fake", [False, True])
@@ -1591,7 +1595,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     def test_scaled_addmm_validation(self, device):
@@ -1624,7 +1627,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 )
 
         expected = scaled_addmm(input, *args)
-        if torch.device(device).type == "cuda":
+        if torch.device(device).type in ("cuda", "xpu"):
             misaligned = input.new_empty(input.numel() + 1)[1:].view_as(input)
             with self.assertRaisesRegex(ValueError, "16-byte aligned"):
                 scaled_addmm_(misaligned, *args)
@@ -1633,7 +1636,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         aligned_16 = input.new_empty(input.numel() + alignment_offset)[
             alignment_offset:
         ].view_as(input)
-        if torch.device(device).type == "cuda":
+        if torch.device(device).type in ("cuda", "xpu"):
             self.assertEqual(aligned_16.data_ptr() % 32, 16)
         aligned_16.copy_(input)
         self.assertIs(scaled_addmm_(aligned_16, *args), aligned_16)
@@ -1669,7 +1672,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, mx_skip_msg)
     @parametrize("output_dtype", [torch.bfloat16, torch.float16, torch.float32])
@@ -1680,12 +1682,11 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         mat2_ref = torch.eye(n, k, device=device, dtype=torch.bfloat16)
         mat1 = mat1_ref.to(e4m3_type)
         mat2 = mat2_ref.to(e4m3_type).t()
-        scale_a = to_blocked(
-            torch.ones(m, k // 32, device=device, dtype=torch.float8_e8m0fnu)
-        )
-        scale_b = to_blocked(
-            torch.ones(n, k // 32, device=device, dtype=torch.float8_e8m0fnu)
-        )
+        swizzle = mx_swizzle_for(device, mat1.dtype)
+        scale_a = torch.ones(m, k // 32, device=device, dtype=torch.float8_e8m0fnu)
+        scale_b = torch.ones(n, k // 32, device=device, dtype=torch.float8_e8m0fnu)
+        if swizzle == SwizzleType.SWIZZLE_32_4_4:
+            scale_a, scale_b = to_blocked(scale_a), to_blocked(scale_b)
 
         args = (
             mat1,
@@ -1696,8 +1697,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             ScalingType.BlockWise1x32,
         )
         kwargs = {
-            "swizzle_a": SwizzleType.SWIZZLE_32_4_4,
-            "swizzle_b": SwizzleType.SWIZZLE_32_4_4,
+            "swizzle_a": swizzle,
+            "swizzle_b": swizzle,
         }
         actual = scaled_addmm(input, *args, **kwargs)
         reference = (
@@ -1709,7 +1710,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, mx_skip_msg)
     @parametrize("two_level", [False, True])
@@ -1723,13 +1723,11 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         mat2_ref = torch.eye(n, k, device=device, dtype=torch.bfloat16)
         mat1 = _bfloat16_to_float4_e2m1fn_x2(mat1_ref)
         mat2 = _bfloat16_to_float4_e2m1fn_x2(mat2_ref).t()
-        scale_a = to_blocked(
-            torch.ones(m, k // 16, device=device, dtype=torch.float8_e4m3fn)
-        )
-        scale_b = to_blocked(
-            torch.ones(n, k // 16, device=device, dtype=torch.float8_e4m3fn)
-        )
-        swizzle = SwizzleType.SWIZZLE_32_4_4
+        swizzle = mx_swizzle_for(device, mat1.dtype)
+        scale_a = torch.ones(m, k // 16, device=device, dtype=torch.float8_e4m3fn)
+        scale_b = torch.ones(n, k // 16, device=device, dtype=torch.float8_e4m3fn)
+        if swizzle == SwizzleType.SWIZZLE_32_4_4:
+            scale_a, scale_b = to_blocked(scale_a), to_blocked(scale_b)
         gemm_scale = 1.0
         if two_level:
             global_scale_a = torch.full((1,), 0.5, device=device)
@@ -1794,7 +1792,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     def test_scaled_addmm_fullgraph(self, device):
@@ -1839,7 +1836,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     def test_scaled_addmm_cudagraph(self, device):
@@ -2802,7 +2798,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             # NO_SWIZZLE requires M and N multiples of 16 and K a multiple of 128.
             if not rocm_mx_swizzle(mat_dtype) and not (M % 16 == 0 and K % 128 == 0 and N % 16 == 0):
                 raise unittest.SkipTest("M and N must be multiples of 16 and K must be a multiple of 128 for NO_SWIZZLE on ROCm, skipping")
-            if recipe == "mxfp4" and evaluate_gfx_arch_within(["gfx1250"]) and (M % 2 != 0 or N % 2 != 0 or K % 32 != 0):
+            if recipe == "mxfp4" and is_gfx1250_family() and (M % 2 != 0 or N % 2 != 0 or K % 32 != 0):
                 raise unittest.SkipTest("gfx1250 MX FP4 requires even M and N and K a multiple of 32, skipping")
 
         if torch.version.hip and recipe == "nvfp4" and rocm_nvfp4_supported() and (M % 2 != 0 or N % 2 != 0 or K % 16 != 0):
@@ -3094,7 +3090,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         )
         if not torch.version.hip:
             swizzle = SwizzleType.SWIZZLE_32_4_4
-        elif evaluate_gfx_arch_within(["gfx1250"]) and rocm_mx_swizzle(x_lowp.dtype):
+        elif is_gfx1250_family() and rocm_mx_swizzle(x_lowp.dtype):
             swizzle = SwizzleType.SWIZZLE_128
         elif rocm_mx_swizzle(x_lowp.dtype):
             swizzle = SwizzleType.SWIZZLE_32_8
@@ -3178,7 +3174,9 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     def scaled_grouped_mm_helper(self, alist, blist, ascalelist, bscalelist, outlist, use_fast_accum):
         for a, b, ascale, bscale, out in zip(alist, blist, ascalelist, bscalelist, outlist):
+            # Explicit recipes, since a single row's (1, 1) scale would be inferred as TensorWise
             out_ref = scaled_mm_wrap(a, b.t(), ascale.view(-1, 1), bscale.view(1, -1),
+                                     scale_recipe_a=ScalingType.RowWise, scale_recipe_b=ScalingType.RowWise,
                                      out_dtype=torch.bfloat16, use_fast_accum=use_fast_accum)
             self.assertEqual(out, out_ref, atol=5e-2, rtol=5e-4)
 
@@ -3191,10 +3189,13 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8_GROUPED_GEMM, f8_grouped_msg)
     @parametrize("fast_accum", [False, True])
     # AMD does not support non-contiguous inputs yet
-    @parametrize("strided", [False] + ([True] if torch.version.cuda else []))
+    @parametrize("strided", [False] + ([True] if torch.version.cuda or torch.backends.mps.is_available() else []))
     # AMD does not support NVFP4
-    @parametrize("wrap_v2", [True, False])
-    def test_scaled_grouped_gemm_2d_2d(self, fast_accum, strided, wrap_v2, device):
+    # v1 _scaled_grouped_mm has no MPS kernel
+    @parametrize("wrap_v2", [True, subtest(False, decorators=[skipMPS])])
+    # A group with no K writes zeros, which the MPS Metal 4.1 kernel does separately
+    @parametrize("empty_group", [False, subtest(True, decorators=[onlyMPS])])
+    def test_scaled_grouped_gemm_2d_2d(self, fast_accum, strided, wrap_v2, empty_group, device):
 
         fp8_dtype = e4m3_type
         m, n, k, n_groups = 16, 32, 64, 4
@@ -3203,6 +3204,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         scale_a = torch.rand(m * n_groups, device=device, dtype=torch.float32)
         scale_b = torch.rand(n * n_groups, device=device, dtype=torch.float32)
         offs = torch.arange(k, n_groups * k + 1, k, device=device, dtype=torch.int32)
+        if empty_group:
+            offs[0] = 0
         f = scaled_grouped_mm_wrap
         out = f(a, b.t(),
                 scale_a,
@@ -3229,18 +3232,20 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8_GROUPED_GEMM, f8_grouped_msg)
     @parametrize("fast_accum", [False, True])
     # AMD does not support non-contiguous inputs yet
-    @parametrize("strided", [False] + ([True] if torch.version.cuda else []))
+    @parametrize("strided", [False] + ([True] if torch.version.cuda or torch.backends.mps.is_available() else []))
     @parametrize(
         "wrap_v2",
         [
             True,
-            subtest(False, decorators=[skipXPU]),  # v1 _scaled_grouped_mm has no XPU kernel
+            subtest(False, decorators=[skipXPU, skipMPS]),  # v1 _scaled_grouped_mm has no XPU or MPS kernel
         ],
     )
-    def test_scaled_grouped_gemm_2d_3d(self, fast_accum, strided, wrap_v2, device):
+    # One row per group takes the MPS few rows kernel
+    @parametrize("m", [16, subtest(1, decorators=[onlyMPS])])
+    def test_scaled_grouped_gemm_2d_3d(self, fast_accum, strided, wrap_v2, m, device):
 
         fp8_dtype = e4m3_type
-        m, n, k, n_groups = 16, 32, 64, 4
+        n, k, n_groups = 32, 64, 4
         s_int = int(strided)
         a = torch.randn(m * n_groups, k * (1 + s_int), device=device).to(fp8_dtype)[:, :k]
         b = torch.randn(n_groups * (1 + s_int), n, k * (1 + s_int), device=device).to(fp8_dtype)[::(1 + s_int), :, :k]
@@ -3282,8 +3287,9 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8_GROUPED_GEMM, f8_grouped_msg)
     @parametrize("fast_accum", [False, True])
     # AMD does not support non-contiguous inputs yet
-    @parametrize("strided", [False] + ([True] if torch.version.cuda else []))
-    @parametrize("wrap_v2", [True, False])
+    @parametrize("strided", [False] + ([True] if torch.version.cuda or torch.backends.mps.is_available() else []))
+    # v1 _scaled_grouped_mm has no MPS kernel
+    @parametrize("wrap_v2", [True, subtest(False, decorators=[skipMPS])])
     def test_scaled_grouped_gemm_3d_3d(self, fast_accum, strided, wrap_v2, device):
 
         fp8_dtype = e4m3_type
@@ -3309,8 +3315,9 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8_GROUPED_GEMM, f8_grouped_msg)
     @parametrize("fast_accum", [False, True])
     # AMD does not support non-contiguous inputs yet
-    @parametrize("strided", [False] + ([True] if torch.version.cuda else []))
-    @parametrize("wrap_v2", [True, False])
+    @parametrize("strided", [False] + ([True] if torch.version.cuda or torch.backends.mps.is_available() else []))
+    # v1 _scaled_grouped_mm has no MPS kernel
+    @parametrize("wrap_v2", [True, subtest(False, decorators=[skipMPS])])
     def test_scaled_grouped_gemm_3d_2d(self, fast_accum, strided, wrap_v2, device):
 
         fp8_dtype = e4m3_type
@@ -3428,19 +3435,23 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         block_recipe = ScalingType.BlockWise1x16 if recipe == "nvfp4" else ScalingType.BlockWise1x32
         swizzle = mx_swizzle_for(device, A.dtype)
 
-        compiled_scaled_mm = torch.compile(scaled_mm_wrap, backend="inductor")
-        C = compiled_scaled_mm(
-            A,
-            B.t(),
-            A_scale,
-            B_scale,
-            scale_recipe_a=block_recipe,
-            scale_recipe_b=block_recipe,
-            swizzle_a=swizzle,
-            swizzle_b=swizzle,
-            out_dtype=torch.bfloat16,
-            use_fast_accum=False,
-        )
+        # Quantizing A in the graph makes Inductor generate the kernels that pack it
+        @torch.compile(backend="inductor")
+        def quantize_and_scaled_mm(a):
+            return scaled_mm_wrap(
+                _bfloat16_to_float4_e2m1fn_x2(a),
+                B.t(),
+                A_scale,
+                B_scale,
+                scale_recipe_a=block_recipe,
+                scale_recipe_b=block_recipe,
+                swizzle_a=swizzle,
+                swizzle_b=swizzle,
+                out_dtype=torch.bfloat16,
+                use_fast_accum=False,
+            )
+
+        C = quantize_and_scaled_mm(A_ref)
         torch.testing.assert_close(C, C_ref, atol=0, rtol=0)
 
 
@@ -3481,12 +3492,12 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 out_dtype=torch.bfloat16, use_fast_accum=False,
             )
 
-        if evaluate_gfx_arch_within(["gfx1250"]):
+        if is_gfx1250_family():
             # Rejected in check_mx_swizzle, before the K alignment check.
             with self.subTest(swizzle="NO_SWIZZLE", mkn=(16, 128, 16)):
                 with self.assertRaisesRegex(
                     NotImplementedError,
-                    "gfx1250 MX block scaling requires SWIZZLE_128",
+                    "gfx1250/gfx1250-strict MX block scaling requires SWIZZLE_128",
                 ):
                     ones_mm(16, 128, 16, SwizzleType.NO_SWIZZLE)
         else:
@@ -3499,7 +3510,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
         if not rocm_mx_swizzle(mat_dtype):
             return
-        swizzle = SwizzleType.SWIZZLE_128 if evaluate_gfx_arch_within(["gfx1250"]) else SwizzleType.SWIZZLE_32_8
+        swizzle = SwizzleType.SWIZZLE_128 if is_gfx1250_family() else SwizzleType.SWIZZLE_32_8
         swizzle_name = "SWIZZLE_128" if swizzle == SwizzleType.SWIZZLE_128 else "SWIZZLE_32_8"
         with self.subTest(swizzle=swizzle_name, mkn=(32, 16, 32)):
             with self.assertRaisesRegex(ValueError, f"K must be a multiple of 32 for (gfx1250 MX FP4 )?{swizzle_name}"):
@@ -3509,7 +3520,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             # regardless of swizzle. M is not.
             got = ones_mm(8, 32, 16, swizzle)
             self.assertEqual(got, torch.full((8, 16), 32, device=device, dtype=torch.bfloat16))
-        if evaluate_gfx_arch_within(["gfx1250"]) and fp4:
+        if is_gfx1250_family() and fp4:
             with self.subTest(swizzle="SWIZZLE_128", mkn=(3, 32, 16)):
                 with self.assertRaisesRegex(ValueError, "gfx1250 MX FP4 SWIZZLE_128"):
                     ones_mm(3, 32, 16, SwizzleType.SWIZZLE_128)
@@ -3602,7 +3613,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=torch.float8_e8m0fnu)
         B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=torch.float8_e8m0fnu)
 
-        if evaluate_gfx_arch_within(["gfx1250"]):
+        if is_gfx1250_family():
             # At K=128 the gfx1250 order is the identity, so a linear buffer
             # has the right count. A 32x8-padded buffer is the wrong size.
             expected = M * round_up(ceil_div(K, BLOCK_SIZE), 4)
@@ -3667,11 +3678,11 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         C_ref = A_ref @ B_ref.t()
         sqnr_target = 15.0 if recipe == "mxfp4" else 15.8
 
-        if evaluate_gfx_arch_within(["gfx1250"]):
+        if is_gfx1250_family():
             # v1 hard-wires NO_SWIZZLE. gfx1250 cannot read that order.
             with self.assertRaisesRegex(
                 NotImplementedError,
-                "gfx1250 MX block scaling requires SWIZZLE_128",
+                "gfx1250/gfx1250-strict MX block scaling requires SWIZZLE_128",
             ):
                 scaled_mm_wrap(A, B.t(), A_scale.flatten(), B_scale.flatten(),
                                out_dtype=torch.bfloat16, wrap_v2=False)
@@ -5185,7 +5196,7 @@ print("tunableop_keys_ok")
         # already a valid SWIZZLE_128 buffer. gfx1250 rejects NO_SWIZZLE.
         # gfx950 still accepts it.
         gfx1250_swizzle = {}
-        if evaluate_gfx_arch_within(["gfx1250"]):
+        if is_gfx1250_family():
             gfx1250_swizzle = {
                 "swizzle_a": SwizzleType.SWIZZLE_128,
                 "swizzle_b": SwizzleType.SWIZZLE_128,
@@ -5447,7 +5458,7 @@ print("tunableop_keys_ok")
         if torch.version.hip:
             with self.assertRaisesRegex(
                 NotImplementedError,
-                r"NVFP4 block scaling on ROCm requires gfx1250 with ROCm 10\.0 and SWIZZLE_128",
+                r"NVFP4 block scaling on ROCm requires gfx1250/gfx1250-strict with ROCm 10\.0 and SWIZZLE_128",
             ):
                 _ = torch.nn.functional.scaled_mm(
                     x,

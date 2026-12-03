@@ -59,6 +59,7 @@ from torch._inductor.codecache import (
     TensorMetadata,
     TensorMetadataAndValues,
 )
+from torch._inductor.codegen.cpp import CppScheduling
 from torch._inductor.codegen.cuda import compile_utils as cuda_compile_utils
 from torch._inductor.codegen.cuda.compile_utils import cuda_compile_command
 from torch._inductor.cpp_builder import normalize_path_separator
@@ -81,6 +82,7 @@ from torch._inductor.utils import clear_caches, fresh_cache
 from torch._library import capture_triton
 from torch._subclasses import FakeTensorMode
 from torch._subclasses.fake_tensor import maybe_get_fake_mode
+from torch._utils_internal import get_file_path
 from torch.compiler._cache import (
     CacheArtifact,
     CacheArtifactFactory,
@@ -102,6 +104,7 @@ from torch.testing._internal.common_utils import (
     IS_SANDCASTLE,
     parametrize,
     skipIfCppFakeTensor,
+    skipIfWindowsXPU,
 )
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
@@ -795,6 +798,25 @@ class TestFxGraphCache(TestCase):
             self.assertEqual(torch.compile(fn)(a, b), fn(a, b))
         self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
         self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+
+    def test_lookup_graph_preserves_positional_evaluate_guards(self) -> None:
+        shape_env = mock.Mock()
+        evaluate_guards = mock.Mock()
+        with (
+            mock.patch.object(FxGraphCache, "_get_shape_env", return_value=shape_env),
+            mock.patch.object(
+                FxGraphCache,
+                "find_guarded_entry",
+                return_value=(None, None, {}),
+            ) as find_entry,
+        ):
+            graph, cache_info = FxGraphCache._lookup_graph(
+                "key", [], True, None, mock.sentinel.constants, evaluate_guards
+            )
+
+        self.assertIsNone(graph)
+        self.assertEqual(cache_info, {})
+        self.assertIs(find_entry.call_args.args[3], evaluate_guards)
 
     def _check_cpu_thread_count_cache_key_no_input(self, return_expr):
         script = textwrap.dedent(
@@ -4322,6 +4344,49 @@ class TestFxGraphCacheHashing(TestCase):
         data = pickler.dumps(large)
         self.assertIsInstance(pickle.loads(data), TensorMetadata)
 
+    def test_backend_inline_constant_limit(self):
+        """
+        A backend's 1-D inline limit decides both the cache key and the lowering.
+        """
+        param = torch.nn.Parameter(torch.rand(4))
+        param._is_frozen_param = True
+        gm = torch.fx.GraphModule({}, torch.fx.Graph())
+        gm._has_frozen_params = True
+        gm._frozen_param0 = param
+
+        def fn(x):
+            return x * torch.tensor([0.5, 1.0, 1.5, 2.0])
+
+        x = torch.rand(3, 4)
+        add_tensor_constant = GraphLowering.add_tensor_constant
+        for limit, inlined in ((None, True), (0, False)):
+            override = (
+                mock.patch.object(
+                    CppScheduling, "max_inline_constant_numel", return_value=limit
+                )
+                if limit is not None
+                else nullcontext()
+            )
+            with (
+                self.subTest(limit=limit),
+                override,
+                mock.patch.object(
+                    GraphLowering,
+                    "add_tensor_constant",
+                    autospec=True,
+                    side_effect=add_tensor_constant,
+                ) as add,
+                fresh_cache(),
+            ):
+                self.assertEqual(GraphLowering.can_inline_constant(param), inlined)
+                key = pickle.loads(FxGraphCachePickler(gm).dumps(param))
+                self.assertIsInstance(
+                    key, TensorMetadataAndValues if inlined else TensorMetadata
+                )
+                torch._dynamo.reset()
+                self.assertEqual(torch.compile(fn)(x), fn(x))
+                self.assertEqual(add.called, not inlined)
+
     def test_hash_fake_tensors(self):
         """
         Test hashing (pickling) FakeTensors with various characteristics.
@@ -4527,6 +4592,18 @@ class TestFxGraphCacheHashing(TestCase):
                     {"inductor_choices_class": OtherChoices, "triton.tlx_mode": None}
                 ):
                     self.assertIsInstance(V.choices, OtherChoices)
+            delattr(threadlocal, _choices._key)
+            # A handler created while TLX was off is left alone: the key must not
+            # install TLX, since the lowering keeps using that handler.
+            with config.patch(
+                {"inductor_choices_class": ModelChoices, "triton.tlx_mode": None}
+            ):
+                self.assertIsInstance(V.choices, ModelChoices)
+            with mock.patch.object(
+                tlx, "_install", side_effect=fake_install
+            ) as install:
+                self.assertEqual(key(ModelChoices, "allow"), no_install_key)
+                install.assert_not_called()
         finally:
             if hasattr(threadlocal, _choices._key):
                 delattr(threadlocal, _choices._key)
@@ -5581,6 +5658,7 @@ class TestAutotuneCache(TestCase):
 
     @requires_gpu_and_triton
     @unittest.skipIf(not HAS_XPU_AND_TRITON and not SM80OrLater, "Requires SM80+")
+    @skipIfWindowsXPU(msg="https://github.com/intel/torch-xpu-ops/issues/6167")
     @config.patch({"use_static_triton_launcher": True})
     @config.patch({"fx_graph_cache": True})
     @config.patch({"fx_graph_remote_cache": False})
@@ -6284,7 +6362,7 @@ class TestVecISACheckBuild(TestCase):
 
         env = cpu_vec_isa.VecISA._build_probe_env()
 
-        torch_lib = os.path.join(os.path.dirname(torch.__file__), "lib")
+        torch_lib = os.path.join(get_file_path("torch"), "lib")
         value = env.get("LD_LIBRARY_PATH", "")
         self.assertEqual(
             value.split(os.pathsep)[0],
@@ -6306,7 +6384,7 @@ class TestVecISACheckBuild(TestCase):
         compiler = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
         if compiler is None:
             raise unittest.SkipTest("no C compiler available")
-        torch_lib = os.path.join(os.path.dirname(torch.__file__), "lib")
+        torch_lib = os.path.join(get_file_path("torch"), "lib")
         if not os.path.isfile(os.path.join(torch_lib, "libc10.so")):
             raise unittest.SkipTest("libc10.so not found in torch lib dir")
 
