@@ -111,10 +111,10 @@ struct is_floating_point
               std::is_same_v<T, torch::headeronly::BFloat16>> {};
 
 template <typename T>
-C10_HIDDEN constexpr bool is_floating_point_v = is_floating_point<T>::value;
+constexpr bool is_floating_point_v = is_floating_point<T>::value;
 
 template <typename T>
-C10_HIDDEN constexpr bool is_integer_v = std::is_integral_v<T>;
+constexpr bool is_integer_v = std::is_integral_v<T>;
 
 template <typename T>
 struct is_reduced_floating_point
@@ -124,7 +124,7 @@ struct is_reduced_floating_point
               std::is_same_v<T, torch::headeronly::BFloat16>> {};
 
 template <typename T>
-C10_HIDDEN constexpr bool is_reduced_floating_point_v =
+constexpr bool is_reduced_floating_point_v =
     is_reduced_floating_point<T>::value;
 
 template <typename T>
@@ -135,7 +135,7 @@ struct is_8bit_integer
 };
 
 template <typename T>
-C10_HIDDEN constexpr bool is_8bit_integer_v = is_8bit_integer<T>::value;
+constexpr bool is_8bit_integer_v = is_8bit_integer<T>::value;
 
 template <size_t n>
 struct int_of_size;
@@ -174,8 +174,7 @@ struct is_vec_specialized_for : std::bool_constant<false> {
 };
 
 template <typename T>
-C10_HIDDEN constexpr bool is_vec_specialized_for_v =
-    is_vec_specialized_for<T>::value;
+constexpr bool is_vec_specialized_for_v = is_vec_specialized_for<T>::value;
 
 // The result of comparing two Vectorized<T>. On SVE it is a predicate
 // register, which compares produce and selects consume directly; elsewhere it
