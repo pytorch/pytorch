@@ -3156,7 +3156,7 @@ class PrecompiledModule(PrecompiledRunnable):
             raise ValueError(
                 f"precompile tracer must be 'make_fx' or 'dynamo', got {tracer!r}."
             )
-        from torch._dynamo.precompile_package import FROZEN_KERNEL_PINS
+        from torch._dynamo._capture_patches import FROZEN_KERNEL_PINS
         from torch._inductor.standalone_compile import STANDALONE_PYTHON_PINS
 
         options = inductor_options or {}
@@ -3290,7 +3290,7 @@ class PrecompiledModule(PrecompiledRunnable):
         # aliasing -- composed in, not reimplemented here) plus an opaque cache (the
         # save_cache_artifacts bundle that primes the inductor cache on load, or None
         # for uncacheable graphs).
-        from torch._dynamo.precompile_package import _frozen_kernel_config
+        from torch._dynamo._capture_patches import _frozen_kernel_config
         from torch._functorch import aot_autograd
         from torch._inductor.exc import InductorError
         from torch._inductor.standalone_compile import NoRunnableInductorModuleError

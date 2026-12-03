@@ -26,6 +26,7 @@ import zipfile
 from unittest import mock
 
 import torch
+import torch._dynamo._capture_patches as capture_patches
 import torch._dynamo._guard_facts as guard_facts
 import torch._dynamo._library_modules as library_modules
 import torch._dynamo._risky_drops as risky_drops
@@ -2698,7 +2699,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
     def test_capture_config_is_scoped_per_entry_and_per_thread(self):
         import torch._functorch.config as functorch_config
         import torch._inductor.config as inductor_config
-        from torch._dynamo.precompile_package import _capture_config
+        from torch._dynamo._capture_patches import _capture_config
 
         def flags():
             return (
@@ -2727,7 +2728,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         ):
             self.assertEqual(flags(), ambient)
             torch._logging._internal.warning_once.cache_clear()
-            with self.assertLogs(precompile_package.log, "WARNING") as logs:
+            with self.assertLogs(capture_patches.log, "WARNING") as logs:
                 with _capture_config(lowers_kernels=True):
                     self.assertEqual(flags(), captured)
                 self.assertEqual(flags(), ambient)
@@ -2740,7 +2741,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             self.assertIn("autotune_at_compile_time=False", logs.output[0])
             self.assertIn("multi_kernel=1 to 0", logs.output[1])
             with (
-                self.assertLogs(precompile_package.log, "WARNING") as logs,
+                self.assertLogs(capture_patches.log, "WARNING") as logs,
                 inductor_config.patch("triton.multi_kernel", 2),
                 _capture_config(lowers_kernels=True),
             ):
@@ -2789,15 +2790,15 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         session = precompile_package.precompile_capture(fn, backend="eager")
         with inductor_config.patch(ambient):
             torch._logging._internal.warning_once.cache_clear()
-            with self.assertNoLogs(precompile_package.log, "WARNING"):
+            with self.assertNoLogs(capture_patches.log, "WARNING"):
                 with session as call:
                     _, *seen = call(torch.ones(2))
         self.assertEqual(seen, [False, 1])
 
     def test_capture_config_refuses_disabled_caches_and_honours_strict(self):
         import torch._functorch.config as functorch_config
+        from torch._dynamo._capture_patches import _capture_config
         from torch._dynamo.exc import PackageError
-        from torch._dynamo.precompile_package import _capture_config
 
         # Backends reach the artifact through the bundled AOTAutograd cache, so
         # a capture with caches forced off would record nothing; say so up front.
@@ -2816,8 +2817,8 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             self.assertFalse(functorch_config.strict_autograd_cache)
 
     def test_allow_empty_graphs_convert_frame_keeps_a_no_op_frame_compilable(self):
+        from torch._dynamo._capture_patches import _AllowEmptyGraphsConvertFrame
         from torch._dynamo.convert_frame import ConvertFrame
-        from torch._dynamo.precompile_package import _AllowEmptyGraphsConvertFrame
         from torch._dynamo.testing import CompileCounter
 
         def fn(x, flag):
@@ -2851,9 +2852,9 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         self.assertFalse(torch._dynamo.config.allow_empty_graphs)
 
     def test_allow_empty_graphs_convert_frame_refuses_a_ddp_optimizer_frame(self):
+        from torch._dynamo._capture_patches import _AllowEmptyGraphsConvertFrame
         from torch._dynamo.hooks import Hooks
         from torch._dynamo.package import CompilePackage
-        from torch._dynamo.precompile_package import _AllowEmptyGraphsConvertFrame
         from torch._dynamo.testing import CompileCounter
         from torch.nn.parallel import DistributedDataParallel
 
@@ -2904,9 +2905,9 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
     def test_allow_empty_graphs_convert_frame_reverts_the_flag_when_the_compile_raises(
         self,
     ):
+        from torch._dynamo._capture_patches import _AllowEmptyGraphsConvertFrame
         from torch._dynamo.convert_frame import ConvertFrame
         from torch._dynamo.hooks import Hooks
-        from torch._dynamo.precompile_package import _AllowEmptyGraphsConvertFrame
 
         seen = []
 
