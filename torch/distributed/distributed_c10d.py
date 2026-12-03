@@ -3537,18 +3537,22 @@ def _coalescing_manager(
         raise ValueError(
             "ProcessGroup has non-empty op list at the start of coalescing"
         )
-    if device:
-        group._start_coalescing(device)
     cm = _CoalescingManager()
+    backend_started = False
     try:
+        if device:
+            group._start_coalescing(device)
+            backend_started = True
         yield cm
     except BaseException:
         # Discard the captured ops: issuing a partial coalesced batch would
         # corrupt the collective sequence, and leaving the entry behind would
         # poison the fast paths of later collectives on this group. End the
         # backend coalescing so the group stays usable for error handling.
+        # Note this fires (rather than discards) any old-style send/recv ops
+        # the backend already queued; there is no backend-level discard.
         _world.pg_coalesce_state.pop(group, None)
-        if device:
+        if backend_started:
             group._end_coalescing(device)
         raise
 
