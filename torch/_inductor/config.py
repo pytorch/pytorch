@@ -331,6 +331,12 @@ epilogue_fusion_with_atomic_add = False
 # fuse pointwise into template prologues
 prologue_fusion = prologue_fusion_enabled()
 
+# Fuse prologues that must compute in fp32 into low-precision templates too (e.g.
+# a bit-feature expansion feeding an fp16 GEMM), skipping the check that such a
+# prologue is not profitable. Without benchmark_template_fusion nothing measures
+# whether such a fusion pays off.
+prologue_fusion_allow_upcast: bool = False
+
 # do epilogue fusions before other fusions
 epilogue_fusion_first = False
 
@@ -418,29 +424,7 @@ pre_grad_fusion_options: dict[str, dict[str, Any]] = {}
 
 # Post grad fusion and options, set to empty dict to disable fusion.
 # Call `torch._inductor.fx_passes.group_batch_fusion.list_group_batch_fusions(False)` to see available fusions.
-# batch_linear_lhs is enabled by default on XPU with static split widths.
-# Assign a merged dict to keep these defaults; assigning a new dict replaces
-# them. Keys: devices (device types or torch.device), min_fuse_set_size,
-# static_widths_only, max_fuse_tensor_bytes_batch_linear_lhs (max fused weight
-# bytes plus copies for returned outputs), and skip_user_visible (skip
-# projections whose outputs reach the graph output; enabled in the shipped
-# default). All keys live only in the shipped entry: a partial
-# batch_linear_lhs dict drops the unset keys (devices, static_widths_only,
-# skip_user_visible, and the cap), so a partial opt-in can fuse on every device.
-# A group whose fused bytes are not statically known is declined under a cap.
-# The devices key is consumed by the graph-level group/batch fusion filter;
-# other post-grad pattern passes that read post_grad_fusion_options directly do
-# not consume it. Only batch_linear_lhs additionally checks it per node. Device
-# indices are ignored at graph level.
-post_grad_fusion_options: dict[str, dict[str, Any]] = {
-    "batch_linear_lhs": {
-        "devices": ("xpu",),
-        "min_fuse_set_size": 2,
-        "static_widths_only": True,
-        "max_fuse_tensor_bytes_batch_linear_lhs": 4 << 20,
-        "skip_user_visible": True,
-    },
-}
+post_grad_fusion_options: dict[str, dict[str, Any]] = {}
 
 # enable reordering pass for improving memory locality
 reorder_for_locality = True
@@ -838,6 +822,17 @@ max_autotune_conv_bwd_weight_backends = os.environ.get(
 max_autotune_conv_bwd_input_backends = os.environ.get(
     "TORCHINDUCTOR_MAX_AUTOTUNE_BWD_INPUT_CONV_BACKENDS", _conv_default_backends
 ).upper()
+
+# When > 1.0, autotuning keeps the fastest ExternKernelCaller choice (cuBLAS,
+# hipBLASLt, ...) unless another choice beats it by this factor; values <= 1.0
+# disable it. It applies to every autotuned op with extern choices (mm, conv,
+# custom-op fallbacks) and to MultiTemplateBuffer fusion decisions, benchmarked
+# or estimated, where a fused template must beat an extern winner plus the fused
+# prologue or epilogue by the factor. This is the default of
+# V.choices.extern_choice_preference, which can set the factor per op. Isolated
+# benchmarks can overrate templates against vendor GEMMs under concurrent,
+# power-capped serving.
+max_autotune_extern_gemm_preference: float = 1.0
 
 # Specify the size of the search space for GEMM autotuning.
 # DEFAULT     - balance between compile time overhead and performance
@@ -1301,8 +1296,7 @@ conv_1x1_as_mm = False
 split_reductions = os.getenv("TORCHINDUCTOR_SPLIT_REDUCTIONS", "1") == "1"
 
 # A deterministic mode that skips any on device benchmarking in Inductor
-# if we know they affect numerics, and turns off Triton's FMA contraction
-# (see triton.enable_fp_fusion).  WARNING: Expect perf hit in this mode.
+# if we know they affect numerics.  WARNING: Expect perf hit in this mode.
 deterministic = os.getenv("TORCHINDUCTOR_DETERMINISTIC") == "1"
 
 # Batch-invariant mode: stable per-sample compiled kernel across batch sizes. Implies deterministic.
@@ -2507,8 +2501,7 @@ class triton:
     # Let Triton contract multiply-adds in Inductor's generated kernels into FMAs.
     # Which multiply-adds become FMAs can depend on the block size, so disable this
     # for results that do not depend on the configs autotuning picks.
-    # Deterministic mode and emulate_precision_casts also disable it. Explicit FMAs
-    # (tl.fma, e.g. in triton_helpers) are kept either way.
+    # emulate_precision_casts also disables it.
     enable_fp_fusion = os.environ.get("TORCHINDUCTOR_ENABLE_FP_FUSION", "1") == "1"
 
     # max autotune gemm with cublasLt
@@ -2785,6 +2778,13 @@ class triton:
     # K is symbolic.
     decompose_k_max_k_per_split = int(
         os.environ.get("TORCHINDUCTOR_DECOMPOSE_K_MAX_K_PER_SPLIT", "16384")
+    )
+
+    # Output tile size used to estimate how many tiles a decompose-K split launches,
+    # for pruning split choices that rarely win. 0 disables the pruning, which is
+    # also skipped for symbolic shapes and the EXHAUSTIVE search space.
+    decompose_k_min_output_tile_size: int = int(
+        os.environ.get("TORCHINDUCTOR_DECOMPOSE_K_MIN_OUTPUT_TILE_SIZE", "64")
     )
 
     # Programmatic Dependent Launch improves launch latency on Nvidia Hopper+ devices

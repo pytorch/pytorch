@@ -3859,6 +3859,8 @@ class SIMDScheduling(BaseScheduling):
             node2
         )
 
+        # Read before the loop below changes the groups of node2's reductions.
+        fused_group = node2.group[1]
         converted_nodes = []
         for subnode in node2_reductions:
             subnode.cancel_reduction_split()
@@ -4008,8 +4010,17 @@ class SIMDScheduling(BaseScheduling):
 
         kernel.deallocate_workspaces()
 
+        if not self.scheduler:
+            raise AssertionError("expected self.scheduler to be set")
+        node2_epilogue = [
+            node
+            for node in node2_epilogue
+            if node.get_name() not in self.scheduler.removed_ops
+        ]
         if node2_epilogue:
-            self._codegen_nodes(node2_epilogue)
+            self._codegen_nodes(
+                node2_epilogue, self._kernel_group(node2_epilogue, fused_group)
+            )
 
         self.free_buffers_in_scheduler()
 
@@ -4515,19 +4526,41 @@ class SIMDScheduling(BaseScheduling):
                         value_resolver=value_resolver,
                     )
 
+    @staticmethod
+    def _kernel_group(
+        nodes: Sequence[BaseSchedulerNode],
+        fused_group: tuple[Any, ...] | None = None,
+    ) -> tuple[Any, ...]:
+        """
+        (numel, rnumel) of one kernel for ``nodes``: ``group[1]`` of the first
+        reduction node, or of ``nodes[0]`` if there is no reduction.
+
+        ``fused_group`` is ``group[1]`` of the fused node that held ``nodes``.
+        It is returned instead only if there is no reduction and the nodes have
+        different ``group[1]``: mix-order codegen can remove the only reduction
+        of a fused node, and the pointwise nodes left can then fit together only
+        in the fused node's loop.
+        """
+        _, group = max(nodes, key=lambda x: int(x.is_reduction())).group
+        if (
+            fused_group is not None
+            and not any(node.is_reduction() for node in nodes)
+            and any(node.group[1] != group for node in nodes)
+        ):
+            return fused_group
+        return group
+
     def _codegen_nodes(
         self,
         nodes: Sequence[scheduler.SchedulerNode],
+        group: tuple[Any, ...],
         coalesce_analysis: CoalesceVarAnalysis | None = None,
     ):
-        if not self.scheduler:
-            raise AssertionError("expected self.scheduler to be set")
-        nodes = [
-            node for node in nodes if node.get_name() not in self.scheduler.removed_ops
-        ]
-        if not nodes:
-            return
-        _, (numel, rnumel) = max(nodes, key=lambda x: int(x.is_reduction())).group
+        """
+        Generate a kernel for ``nodes`` in the loop ``group`` (from ``_kernel_group``).
+        The caller drops removed ops from ``nodes`` and does not pass an empty list.
+        """
+        numel, rnumel = group
         node_schedule = self.generate_node_schedule(nodes, numel, rnumel)
         schedule_log.debug("Schedule:\n %s", node_schedule)
 
@@ -4661,16 +4694,18 @@ class SIMDScheduling(BaseScheduling):
         if split is not None and split[2] < len(nodes):
             return self._codegen_native_matmul_row_epilogue(nodes)
 
+        group = self._kernel_group(nodes, node.group[1])
         if torch._inductor.config.triton.coalesce_tiling_analysis:
             if len(nodes) != len(node.get_nodes()):
                 if not self.scheduler:
                     raise AssertionError("expected self.scheduler to be set")
                 node = scheduler.FusedSchedulerNode(self.scheduler, nodes)
+                node.group = (node.group[0], group)
             coalesce_analysis = node.get_coalesce_analysis()
         else:
             coalesce_analysis = None
 
-        return self._codegen_nodes(nodes, coalesce_analysis)  # type: ignore[arg-type]
+        return self._codegen_nodes(nodes, group, coalesce_analysis)  # type: ignore[arg-type]
 
     def _kernel_features_from_nodes(
         self,
@@ -4692,7 +4727,7 @@ class SIMDScheduling(BaseScheduling):
                 coalesce_analysis=coalesce_analysis,
                 indexing_node_schedule=[*outer_schedule, *row_nodes],
             )
-        _, (numel, rnumel) = max(nodes, key=lambda x: int(x.is_reduction())).group
+        numel, rnumel = self._kernel_group(nodes)
         return SIMDKernelFeatures(
             self.generate_node_schedule(nodes, numel, rnumel),
             numel,
@@ -6242,6 +6277,15 @@ class SIMDScheduling(BaseScheduling):
             tiling = []
             for var, numel in var_ranges:
                 index = BlockPatternMatcher.get_subexpr_involving_symbol(dep.index, var)
+
+                # Modular matching would keep the full range for an affine fragment.
+                factored_index = BlockPatternMatcher.factor_index_expr(index, var)
+                if (
+                    BlockPatternMatcher.match_affine_block_expr(factored_index, var)
+                    is not None
+                ):
+                    tiling.append(numel)
+                    continue
 
                 # Heuristic to bound the maximum dimensionality of the block.
                 num_dims = max(

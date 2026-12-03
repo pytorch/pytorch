@@ -1680,6 +1680,13 @@ def _validate_and_convert_non_fake_tensors(
     flat_arg_fake_tensors: list[Tensor] = []
 
     def validate(x: T) -> T | Tensor:
+        # Keep in sync with the Storage check in FakeFallbackKernel.cpp
+        if isinstance(x, torch.UntypedStorage) and x.device.type != "meta":
+            args, kwargs = pytree.tree_unflatten(flat_args, args_spec)
+            raise RuntimeError(
+                f"Found a real storage on device {x.device} in {render_call(func, args, kwargs)}, "
+                "but a fake mode can only use fake (meta) storages. Copy it outside the mode."
+            )
         if not isinstance(x, Tensor):
             return x
 
