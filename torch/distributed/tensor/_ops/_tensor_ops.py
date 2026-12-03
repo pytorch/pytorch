@@ -19,12 +19,12 @@ from torch.distributed.tensor._op_schema import (
     TensorMeta,
     TupleStrategy,
 )
+from torch.distributed.tensor._ops._math_ops import _is_spec_evenly_sharded_on_dim
 from torch.distributed.tensor._ops.single_dim_strategy import (
     _ShardingPlaceholder,
     register_single_dim_strategy,
 )
 from torch.distributed.tensor._ops.utils import (
-    _INPLACE_PLACEMENT_ERROR_HINTS,
     generate_redistribute_costs,
     normalize_dim,
     register_op_strategy,
@@ -81,7 +81,6 @@ def propagate_single_input_single_dim_strategy(
 
 @register_single_dim_strategy(
     aten.fill_.Scalar,
-    schema_info=RuntimeSchemaInfo(1),
     allow_unbacked_sharding=True,
     allow_uneven_sharding=True,
 )
@@ -95,29 +94,50 @@ def fill_single_dim_strategy(
       P(avg)  -> P(avg)
       P(min)  -> P(min)
       P(max)  -> P(max)
-      P(sum)  -> P(sum)   only if the fill value is 0
 
-    P(sum) with a nonzero value would reduce to world_size * value. The value
-    is part of the sharding cache key (``RuntimeSchemaInfo(1)``).
+    P(sum) would reduce to world_size * value. A zero fill of a P(sum) input is
+    still exact; _fill_partial_sum_handler handles it before propagation, so
+    the strategy (and the sharding cache key) does not depend on the value.
     """
     input_meta = cast(TensorMeta, args_schema[0])
     strategies: list[list[Placement | _ShardingPlaceholder]] = [
         [_ShardingPlaceholder(dim), _ShardingPlaceholder(dim)]
         for dim in range(len(input_meta.shape))
     ]
-    reduce_ops = ["avg", "min", "max"]
-    if guard_or_false(args_schema[1] == 0):
-        reduce_ops.append("sum")
-    for reduce_op in reduce_ops:
+    for reduce_op in ("avg", "min", "max"):
         strategies.append([Partial(reduce_op), Partial(reduce_op)])
     return strategies
 
 
-_INPLACE_PLACEMENT_ERROR_HINTS[aten.fill_.Scalar] = (
-    "Every rank would write the value, so a pending Partial('sum') would reduce "
-    "to world_size * value. Use torch.full_like(t, value) for a new tensor, or "
-    "redistribute t to Replicate() before filling it."
-)
+def _fill_partial_sum_handler(
+    op_call: OpOverload, args: tuple[object, ...], kwargs: dict[str, object]
+) -> object:
+    """fill_ of a DTensor with a pending Partial("sum") reduction.
+
+    Filling with zero keeps the pending sum exact (sum of zeros), so it fills
+    the local tensors in place, like zero_. A nonzero value cannot be written
+    in place: every rank would write it, so the sum would give
+    world_size * value. Other inputs dispatch as usual.
+    """
+    from torch.distributed.tensor._api import DTensor
+
+    self = args[0]
+    if not isinstance(self, DTensor) or not any(
+        isinstance(p, Partial) and p.reduce_op == "sum" for p in self.placements
+    ):
+        return NotImplemented
+    value = args[1] if len(args) > 1 else kwargs["value"]
+    if not guard_or_false(value == 0):
+        raise RuntimeError(
+            f"{op_call}: cannot fill a DTensor with placements {self.placements} "
+            "in place with a nonzero value. Every rank would write the value, so "
+            "the pending Partial reduction would combine them (world_size * value "
+            "for sum). Use `t = torch.full_like(t, value)` instead (no "
+            "communication needed), or reduce the pending sum first by "
+            "redistributing to Replicate() and fill the result."
+        )
+    self._local_tensor.fill_(value)
+    return self
 
 
 def _view_dtype_full_mesh_strategy_filter(
@@ -133,8 +153,6 @@ def _view_dtype_full_mesh_strategy_filter(
     evenly sharded; otherwise the local sizes no longer line up (or a shard is
     too small to view as a larger dtype).
     """
-    from torch.distributed.tensor._ops._math_ops import _is_spec_evenly_sharded_on_dim
-
     input_spec = input_specs[0]
     dtype = cast(torch.dtype, op_schema.args_schema[1])
     if input_spec.tensor_meta is None or (
@@ -1493,3 +1511,13 @@ def fft_single_dim_strategy(
     raw_dims = cast(list[int], args_schema[1])
     active_dims = {normalize_dim(d, ndim) for d in raw_dims}
     return _shard_inactive_dims(ndim, active_dims) + _pass_through_partials()
+
+
+# Imported here: _api imports the _ops package, so DTensor is not available at
+# the top of this module.
+from torch.distributed.tensor._api import DTensor as _DTensor
+
+
+_DTensor._op_dispatcher._custom_op_handlers[aten.fill_.Scalar] = (
+    _fill_partial_sum_handler
+)
