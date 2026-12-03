@@ -41,7 +41,10 @@ def should_exclude(key):
     if test_file == "UNKNOWN":
         return True
     # Policy: "pass rate" does not include inductor, export, or dynamo tests.
-    return test_file.startswith(("inductor/", "export/", "dynamo/"))
+    return test_file.startswith(("inductor/", "export/", "dynamo/")) or test_file in {
+        "higher_order_ops/test_backward_higher_order_ops.py",
+        "higher_order_ops/test_higher_order_ops.py",
+    }
 
 
 def compute_pass_rate(eager_dir, dynamo_dir):

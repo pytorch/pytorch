@@ -1,6 +1,9 @@
 # Owner(s): ["module: dynamo"]
+import sys
 import unittest
 import warnings
+from pathlib import Path
+from unittest import mock
 
 from torch._dynamo import config
 from torch._dynamo.testing import make_test_cls_with_patches
@@ -14,7 +17,6 @@ try:
         test_ctx_manager,
         test_export,
         test_functions,
-        test_higher_order_ops,
         test_misc,
         test_modules,
         test_repros,
@@ -26,13 +28,17 @@ except ImportError:
     import test_ctx_manager
     import test_export
     import test_functions
-    import test_higher_order_ops
     import test_misc
 
     import test_modules
     import test_repros
     import test_sdpa
     import test_subgraphs
+
+
+test_dir = Path(__file__).resolve().parents[1]
+with mock.patch.object(sys, "path", [*sys.path, str(test_dir)]):
+    from higher_order_ops import test_higher_order_ops
 
 
 test_classes = {}

@@ -1407,7 +1407,7 @@
 # owner: @aorenste @bohnstingl
 # /test/higher_order_ops/
 /torch/_higher_order_ops/ @aorenste @bohnstingl
-/test/test_hop_infra.py @aorenste @bohnstingl
+/test/higher_order_ops/test_hop_infra.py @aorenste @bohnstingl
 # label: module: dynamic shapes
 # owner: @laithsakka
 /torch/fx/experimental/symbolic_shapes.py @laithsakka
