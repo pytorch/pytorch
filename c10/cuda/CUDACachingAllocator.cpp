@@ -1385,6 +1385,9 @@ struct PrivatePool {
   // cudaMalloc_count drop to zero, we can delete this PrivatePool from
   // graph_pools.
   int cudaMalloc_count{0};
+  // While set, an allocation routed here that finds no free block is served
+  // as if no pool were routed; see setNoGrow.
+  bool no_grow{false};
   // Instead of maintaining private BlockPools here, I could stuff all blocks
   // (private or no) into the top-level large_blocks and small_blocks, and
   // distinguish private blocks by adding a "pool id" check above the stream
@@ -1625,9 +1628,6 @@ class DeviceCachingAllocator {
 
   // tracks which pools should not split a segment
   ska::flat_hash_set<MempoolId_t, MempoolIdHash> no_split_pools;
-
-  // pools that never grow; see setNoGrow
-  ska::flat_hash_set<MempoolId_t, MempoolIdHash> no_grow_pools;
 
   // Map of blocks whose freeing is deferred until after CUDA graph capture.
   //   - Key: Block* to be freed.
@@ -1949,9 +1949,8 @@ class DeviceCachingAllocator {
 
     // A no-grow pool's allocation that finds no free block is served as if no
     // pool were routed.
-    if (!block_found && C10_UNLIKELY(!no_grow_pools.empty()) &&
-        pool.owner_PrivatePool &&
-        no_grow_pools.find(pool.owner_MempoolId()) != no_grow_pools.end()) {
+    if (!block_found && pool.owner_PrivatePool &&
+        pool.owner_PrivatePool->no_grow) {
       BlockPool& default_pool = size <= kSmallSize ? small_blocks : large_blocks;
       params = AllocParams(
           device_id,
@@ -3408,11 +3407,9 @@ class DeviceCachingAllocator {
 
   void setNoGrow(MempoolId_t mempool_id, bool no_grow) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
-    if (no_grow) {
-      no_grow_pools.insert(mempool_id);
-    } else {
-      no_grow_pools.erase(mempool_id);
-    }
+    auto it = graph_pools.find(mempool_id);
+    TORCH_CHECK(it != graph_pools.end(), "setNoGrow: unknown pool");
+    it->second->no_grow = no_grow;
   }
 
   void setPoolStream(MempoolId_t mempool_id, cudaStream_t stream) {
