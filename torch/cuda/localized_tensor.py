@@ -636,8 +636,11 @@ def localize(module: nn.Module) -> nn.Module:
       reify the full tensor on each forward via the slow concat path, but
       produce correct results.
     * Unregistered module types, and registered ones that are already
-      localized, are left alone.  A subclass that overrides the stock
-      ``forward`` is skipped with a warning, once per subclass.
+      localized, are left alone. A layer that overrides the registered
+      ``forward`` on its class or instance is skipped with a warning.
+      If a parameter that would be localized is shared with such a skipped
+      layer, localization raises a :class:`ValueError` before swapping any
+      parameters.
     * If a parameter's device does not support green-context localization
       (hardware without locality domains, or a driver older than CUDA 13.4),
       the parameter is left untouched and a warning is emitted once per
@@ -755,24 +758,19 @@ def localize(module: nn.Module) -> nn.Module:
     # modules is swapped once; swap_tensors mutates the shared object in place,
     # so every holder observes the result.
     targets: dict[int, torch.Tensor] = {}
+    skipped_parameter_ids: set[int] = set()
     for child in module.modules():
+        overridden_type = None
         for module_type, param_names in localizable_modules:
             if not isinstance(child, module_type):
                 continue
-            # Only localize the stock forward: a subclass overriding it may
-            # touch the parameters in ways the _LocalizedTensor swap silently
-            # breaks -- in-place mutation (dropped by the reify path),
-            # raw-pointer custom kernels (no contiguous storage), or weight
-            # reparameterization -- so skip anything not inheriting it verbatim.
-            if type(child).forward is not module_type.forward:
-                from torch._dynamo.utils import warn_once
-
-                warn_once(
-                    f"localize() is skipping {type(child).__name__}: it overrides "
-                    f"{module_type.__name__}.forward, so its parameters stay "
-                    "unlocalized.",
-                    stacklevel=2,
-                )
+            # Custom forwards can mutate parameters through views or use raw pointers.
+            forward = child.forward
+            if (
+                "forward" in vars(child)
+                or getattr(forward, "__func__", forward) is not module_type.forward
+            ):
+                overridden_type = module_type
                 continue
             for name in param_names:
                 if is_parametrized(child, name):
@@ -786,6 +784,19 @@ def localize(module: nn.Module) -> nn.Module:
                 if p is not None and p.is_cuda and not isinstance(p, _LocalizedTensor):
                     targets[id(p)] = p
             break
+        else:
+            if overridden_type is not None:
+                from torch._dynamo.utils import warn_once
+
+                skipped_parameter_ids.update(
+                    id(p) for p in child.parameters(recurse=False)
+                )
+                warn_once(
+                    f"localize() is skipping {type(child).__name__}: it overrides "
+                    f"{overridden_type.__name__}.forward, so its parameters stay "
+                    "unlocalized.",
+                    stacklevel=2,
+                )
 
     # Validate every target before swapping any, so a rejected layer leaves the
     # module untouched.
@@ -796,6 +807,12 @@ def localize(module: nn.Module) -> nn.Module:
         device = p.device.index
         if not _localization_supported_or_warn(device):
             continue
+        if id(p) in skipped_parameter_ids:
+            raise ValueError(
+                "localize() cannot localize a layer that shares a parameter with "
+                "a layer whose forward is overridden. Untie the parameter before "
+                "calling torch.cuda.localize()."
+            )
         num_domains = get_num_locality_domains(device)
         if p.shape[0] % num_domains != 0:
             raise ValueError(
