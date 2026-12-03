@@ -5,7 +5,7 @@ from collections import OrderedDict
 from functools import cached_property
 from typing import Any
 
-from torch.utils._triton import get_triton_version
+from torch.utils._triton import get_triton_version, has_fbtriton
 
 from ..utils import is_rocm
 from .triton_compat import (
@@ -571,9 +571,9 @@ class StaticallyLaunchedCudaKernel(StaticallyLaunchedTritonKernel):
         if "hsaco" in kernel.asm:
             # pyrefly: ignore [missing-attribute]
             self.cubin_raw = kernel.asm["hsaco"]
-            # AMD LDS is allocated statically since Triton 3.10:
-            # https://github.com/triton-lang/triton/pull/12715
-            self.uses_static_lds = get_triton_version() >= (3, 10)
+            # fbTriton 3.9 backports upstream Triton 3.10's static LDS.
+            min_static_lds_version = (3, 9) if has_fbtriton() else (3, 10)
+            self.uses_static_lds = get_triton_version() >= min_static_lds_version
 
         # pyrefly: ignore [missing-attribute]
         elif "cubin" in kernel.asm:
