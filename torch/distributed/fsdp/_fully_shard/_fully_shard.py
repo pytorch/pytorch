@@ -375,58 +375,56 @@ class FSDPModule:
     def reshard(self) -> None:
         """
         Reshards the module's parameters and registers the sharded parameters
-        to the module. If a grouped forward is still in progress on this
-        module, it also clears that pending forward state and resets the
-        module to idle so subsequent forwards, :meth:`unshard` calls, and
-        graph capture start clean. This method is *not* recursive. By default,
-        this frees the unsharded parameter storage; call
-        :meth:`set_keep_unsharded_storage` to preserve it.
+        to the module. This method is *not* recursive. By default, this frees
+        the unsharded parameter storage; call :meth:`set_keep_unsharded_storage`
+        to preserve it.
         """
         self._get_fsdp_state()._reshard()
 
     @contextmanager
-    def partial_backward(self, *, outer_backward_follows: bool) -> Iterator[None]:
+    def local_pass(self, *, finalize_backward: bool = True) -> Iterator[None]:
         """
-        Runs forwards and backwards through this module alone, several times
-        within one step, e.g. the output projection of a chunked loss, which
-        computes the loss chunk by chunk from the detached output of the rest
-        of the model and backpropagates each chunk through this module. Call
-        it after the root module's forward. Within the scope:
+        Runs one or more local forwards (and optionally backwards) through this
+        module alone within a step -- for example, the output projection of a
+        chunked loss that processes detached decoder hidden states chunk by
+        chunk after the root module's forward. Call it after the root module's
+        forward. Within the scope:
 
-        - The module's parameters are all-gathered once, on entry, and stay
-          unsharded.
-        - Each call of the module completes its parameter group's forward.
-        - Its gradients accumulate without being reduced.
-        - Backwards leave the other FSDP modules alone: their parameters,
-          gradients awaiting reduction and backward prefetch order stay for the
-          backward through them.
+        - The module's parameters are all-gathered once on entry and stay
+          unsharded until exit.
+        - Each call of the module completes its parameter group's forward
+          without changing the root forward state or backward prefetch order.
+        - Backwards accumulate gradients without reducing them and leave other
+          FSDP modules' parameters, pending gradients, and prefetch order
+          intact. Running another FSDP module's forward or backward inside the
+          scope raises ``RuntimeError``.
 
-        On exit, if a backward ran within the scope, the module's gradients are
-        reduced and its parameters resharded as its settings say
+        On exit, if at least one backward ran within the scope, the module's
+        gradients are reduced and its parameters resharded per its settings
         (:meth:`set_requires_gradient_sync`, :meth:`set_requires_all_reduce`,
         :meth:`set_reshard_after_backward`), except:
 
-        - With ``outer_backward_follows`` and a parameter group that the module
-          shares with others (``fully_shard([norm, output])``), the outer
-          backward does both, so that the group's gradients are reduced
-          together.
-        - With :meth:`set_manual_backward_finalization`, :meth:`finalize_backward`
-          does the reduction and leaves the residency to the caller.
+        - With ``finalize_backward=False`` and a parameter group that already
+          ran in the root forward (e.g. ``fully_shard([norm, output])``), the
+          group stays unsharded so the outer backward reduces and reshards it
+          together with its sibling modules without re-gathering.
+        - With :meth:`set_manual_backward_finalization`,
+          :meth:`finalize_backward` owns gradient reduction and residency.
 
-        Without ``outer_backward_follows``, exiting then ends the backward as the
-        end of a backward does, e.g. waiting for the reductions on the last
-        backward (:meth:`set_is_last_backward`). Exiting after a forward-only use
-        reshards the parameters. Exiting on an exception reduces nothing; call
-        :meth:`reset_iter_state` on the root module to recover. The settings
-        themselves do not change.
+        With ``finalize_backward=True`` (the default), exiting also finishes
+        backward for the FSDP tree (waiting for reductions when
+        :meth:`set_is_last_backward` is true). Exiting after forward-only calls
+        (e.g. ``torch.no_grad``) reshards the module. Exiting on an exception
+        reshards without collectives; call :meth:`reset_iter_state` on the root
+        module to recover. Existing FSDP settings are not mutated.
 
         Args:
-            outer_backward_follows (bool): Whether a backward through the rest
-                of the model, e.g. from the gradients that a chunked loss
-                accumulated for the inputs of this module, follows the scope
-                in the same step.
+            finalize_backward (bool): Whether exiting this scope finishes the
+                current backward pass for the FSDP tree (default: ``True``).
+                Pass ``False`` when an outer backward through the rest of the
+                model follows this scope in the same step.
         """
-        with self._get_fsdp_state()._partial_backward(outer_backward_follows):
+        with self._get_fsdp_state()._local_pass(finalize_backward):
             yield
 
     def set_keep_unsharded_storage(self, keep: bool, *, recurse: bool = True) -> None:

@@ -3,7 +3,7 @@
 import functools
 import logging
 import warnings
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Any, Generic, TYPE_CHECKING, TypeVar
@@ -36,9 +36,9 @@ _StateType = TypeVar("_StateType", bound="FSDPState")
 
 
 @dataclass
-class _PartialBackward:
-    """An ``FSDPModule.partial_backward`` scope: the state of its module and
-    whether a backward through that module ran in it."""
+class _LocalPass:
+    """An ``FSDPModule.local_pass`` scope: the state of its module and whether
+    a backward through that module ran in it."""
 
     state: "FSDPState"
     ran_backward: bool = False
@@ -72,8 +72,8 @@ class FSDPStateContext(Generic[_StateType]):
         # Optional user-provided event recorded after optimizer for the
         # all-gather streams to wait on in the root pre-forward
         self.post_optim_event: torch.Event | None = None
-        # The open FSDPModule.partial_backward scope, if any
-        self.partial_backward: _PartialBackward | None = None
+        # The open FSDPModule.local_pass scope, if any
+        self.local_pass: _LocalPass | None = None
 
 
 class FSDPState(_State):
@@ -144,14 +144,7 @@ class FSDPState(_State):
                 self._post_forward, prepend=False
             )
         else:
-            hook_handle = _register_group_forward_hooks(
-                modules,
-                self._pre_forward,
-                self._post_forward,
-                self._modules_to_run_forward,
-                self._cast_output_dtype,
-                lambda: self._in_partial_backward,
-            )
+            hook_handle = _register_group_forward_hooks(modules, self)
             self._pre_forward_hook_handle = hook_handle
             self._post_forward_hook_handle = hook_handle
 
@@ -329,6 +322,14 @@ class FSDPState(_State):
             raise RuntimeError(
                 "The previous gradient reduction must be waited on before forward"
             )
+        if (
+            scope := self._state_ctx.local_pass
+        ) is not None and scope.state is not self:
+            raise RuntimeError(
+                f"Forward inside {scope.state._state_name} local_pass called "
+                f"another FSDP module ({self._state_name}); only the local_pass "
+                "module may run inside the scope."
+            )
         # When composing with module-hook-based activation checkpointing, the
         # pre-backward hook is responsible for the unshard
         if self._training_state == TrainingState.PRE_BACKWARD:
@@ -349,13 +350,13 @@ class FSDPState(_State):
         with _spmd_no_typecheck():
             state_first_in_pass = self._training_state != TrainingState.FORWARD
             self._training_state = TrainingState.FORWARD
-            if state_first_in_pass:
+            if state_first_in_pass and not self._in_local_pass:
                 args, kwargs = self._root_pre_forward(module, args, kwargs)
         args, kwargs = self._cast_forward_inputs(args, kwargs)
         for fsdp_param_group in self._fsdp_param_groups:
             args, kwargs = fsdp_param_group.pre_forward(module, args, kwargs)
         with _spmd_no_typecheck():
-            if state_first_in_pass:
+            if state_first_in_pass and not self._in_local_pass:
                 for fsdp_state in self._states_to_forward_prefetch:
                     # Forward order (not reversed) to match forward execution
                     # order; contrast with reversed() in _pre_backward.
@@ -417,19 +418,27 @@ class FSDPState(_State):
         return output
 
     @property
-    def _in_partial_backward(self) -> bool:
-        scope = self._state_ctx.partial_backward
+    def _in_local_pass(self) -> bool:
+        scope = self._state_ctx.local_pass
         return scope is not None and scope.state is self
 
     @_dynamo_disable
     def _pre_backward(self, grad: torch.Tensor) -> torch.Tensor:
+        if (
+            scope := self._state_ctx.local_pass
+        ) is not None and scope.state is not self:
+            raise RuntimeError(
+                f"Backward inside {scope.state._state_name} local_pass reached "
+                f"another FSDP module ({self._state_name}); detach inputs to "
+                "the local_pass module and do not nest FSDP modules inside it."
+            )
         with _spmd_no_typecheck():
             self._training_state = TrainingState.PRE_BACKWARD
             self._register_root_post_backward_final_callback()
             default_prefetch = len(self._states_to_backward_prefetch) == 0
             for fsdp_param_group in self._fsdp_param_groups:
                 fsdp_param_group.pre_backward(default_prefetch)
-            if self._in_partial_backward:
+            if self._in_local_pass:
                 return grad
             for fsdp_state in self._states_to_backward_prefetch:
                 # Reverse so higher-indexed groups are prefetched first,
@@ -447,10 +456,10 @@ class FSDPState(_State):
                 raise AssertionError(
                     "Expected manual backward finalization mode to be set"
                 )
-            if (scope := self._state_ctx.partial_backward) is not None:
-                # A backward through the module of a partial_backward scope
-                # alone: finish its groups, whose gradients accumulate, and
-                # leave the others to the outer backward or the scope's exit
+            if (scope := self._state_ctx.local_pass) is not None:
+                # A backward through the module of a local_pass scope alone:
+                # finish its groups, whose gradients accumulate, and leave the
+                # others to the outer backward or the scope's exit.
                 for group in reversed(scope.state._fsdp_param_groups):
                     if group._training_state != TrainingState.POST_BACKWARD:
                         group.post_backward()
@@ -459,12 +468,7 @@ class FSDPState(_State):
                 scope.ran_backward = True
                 self._state_ctx.post_backward_final_callback_queued = False
                 return
-            # Reset per-iteration state. With chunked loss, each standalone
-            # per-chunk call repopulates an inner state's
-            # ``_modules_to_run_forward`` (and claims ``iter_forward_root``)
-            # but the group post-hook never empties it because not all
-            # modules run; clear both here so the next iteration starts
-            # fresh.
+            # Reset per-iteration state.
             self._state_ctx.iter_forward_root = None
             for state in self._state_ctx.all_states:
                 state._modules_to_run_forward.clear()
@@ -491,89 +495,100 @@ class FSDPState(_State):
                 self._comm_ctx.release_all_gather_state_on_current_stream()
             self._state_ctx.post_backward_final_callback_queued = False
 
+    def _active_manual_backward_finalization(self) -> bool:
+        active = self._state_ctx.manual_backward_finalization_active
+        if active is not None:
+            return active
+        return self._state_ctx.manual_backward_finalization
+
     @contextmanager
-    def _partial_backward(self, outer_backward_follows: bool) -> Iterator[None]:
-        """See ``FSDPModule.partial_backward``."""
+    def _local_pass(self, finalize_backward: bool) -> Iterator[None]:
+        """See ``FSDPModule.local_pass``."""
         state_ctx = self._state_ctx
         if self._is_root is None:
             raise RuntimeError(
-                f"{self._state_name} partial_backward needs the root forward to run first"
+                f"{self._state_name} local_pass needs the root forward to run first"
             )
-        if state_ctx.partial_backward is not None:
-            raise RuntimeError(f"{self._state_name} partial_backward cannot nest")
+        if state_ctx.local_pass is not None:
+            raise RuntimeError(f"{self._state_name} local_pass cannot nest")
         groups = self._fsdp_param_groups
-        manual_finalization = state_ctx.manual_backward_finalization
         with _spmd_no_typecheck():
             for group in groups:
-                group.lazy_init()
                 group.unshard()
             for group in groups:
                 group.wait_for_unshard()
-                group._in_partial_backward = True
-        scope = state_ctx.partial_backward = _PartialBackward(self)
+                group._in_local_pass = True
+        scope = state_ctx.local_pass = _LocalPass(self)
         try:
             yield
         except BaseException:
             # Reshard without collectives, which only some ranks might reach;
-            # reset_iter_state discards the gradients
-            self._end_partial_backward(scope)
+            # reset_iter_state discards the gradients.
+            self._end_local_pass(scope)
+            active_manual = self._active_manual_backward_finalization()
             with _spmd_no_typecheck():
                 for group in groups:
-                    if not scope.ran_backward:
-                        group.reshard()
-                    elif group.reshard_after_backward and not manual_finalization:
-                        group.reshard()
+                    if not scope.ran_backward or (
+                        group.reshard_after_backward and not active_manual
+                    ):
+                        group._to_sharded()
             raise
-        self._end_partial_backward(scope)
+        self._end_local_pass(scope)
         with _spmd_no_typecheck():
             if not scope.ran_backward:
                 for group in groups:
-                    group.reshard()
+                    group._to_sharded()
                 return
-            # The outer backward reduces a group shared with modules outside
-            # this one, which get their gradients there
-            shared = any(len(group.modules) > 1 for group in groups)
-            if not manual_finalization and not (outer_backward_follows and shared):
-                for group in groups:
+            active_manual = self._active_manual_backward_finalization()
+            # Reverse order matches autograd backward and preserves the
+            # reduce_scatter_max_input_buffers cap across multiple param groups.
+            # When an outer backward follows (finalize_backward=False), a group
+            # that ran in the root forward (non-empty _post_forward_indices)
+            # stays unsharded so the outer backward reduces and reshards it
+            # together with its sibling modules without re-gathering.
+            for group in reversed(groups):
+                outer_owns_group = (not finalize_backward) and bool(
+                    group._post_forward_indices
+                )
+                if not active_manual and not outer_owns_group:
                     group.post_backward()
-            if not outer_backward_follows:
+            if finalize_backward:
+                if state_ctx.manual_backward_finalization_active is None:
+                    state_ctx.manual_backward_finalization_active = (
+                        state_ctx.manual_backward_finalization
+                    )
                 state_ctx.post_backward_final_callback_queued = True
-                self._root_post_backward_final_callback()
+                try:
+                    self._root_post_backward_final_callback()
+                except BaseException:
+                    state_ctx.post_backward_final_callback_queued = False
+                    raise
 
-    def _end_partial_backward(self, scope: _PartialBackward) -> None:
-        if self._state_ctx.partial_backward is not scope:
-            raise AssertionError("Expected the open partial_backward scope")
-        self._state_ctx.partial_backward = None
+    def _end_local_pass(self, scope: _LocalPass) -> None:
+        if self._state_ctx.local_pass is not scope:
+            raise AssertionError("Expected the open local_pass scope")
+        self._state_ctx.local_pass = None
+        if self._training_state == TrainingState.FORWARD:
+            self._training_state = TrainingState.IDLE
         for group in self._fsdp_param_groups:
-            group._in_partial_backward = False
+            group._in_local_pass = False
+            if group._training_state == TrainingState.FORWARD:
+                group._training_state = TrainingState.IDLE
             # A post-backward hook can run without the final callback, e.g. for
             # a backward that reached this module's inputs only
-            if group._training_state == TrainingState.POST_BACKWARD:
+            elif group._training_state == TrainingState.POST_BACKWARD:
                 scope.ran_backward = True
                 group._training_state = TrainingState.IDLE
 
     def _reshard(self) -> None:
         """See ``FSDPModule.reshard``."""
+        if self._in_local_pass:
+            raise RuntimeError(
+                f"Cannot call reshard() on {self._state_name} inside local_pass"
+            )
         with _spmd_no_typecheck():
             for fsdp_param_group in self._fsdp_param_groups:
                 fsdp_param_group._to_sharded()
-            if (
-                self._modules_to_run_forward
-                or self._training_state == TrainingState.FORWARD
-                or any(
-                    group._training_state == TrainingState.FORWARD
-                    for group in self._fsdp_param_groups
-                )
-            ):
-                self._modules_to_run_forward.clear()
-                if self._training_state == TrainingState.FORWARD:
-                    self._training_state = TrainingState.IDLE
-                for fsdp_param_group in self._fsdp_param_groups:
-                    if fsdp_param_group._training_state == TrainingState.FORWARD:
-                        fsdp_param_group._training_state = TrainingState.IDLE
-                if self._state_ctx.iter_forward_root is self:
-                    self._comm_ctx.release_all_gather_state_for_comm_reuse()
-                    self._state_ctx.iter_forward_root = None
 
     def finalize_backward(self, *, wait_for_gradient_reduction: bool = True) -> None:
         if self._is_root is None:
@@ -777,6 +792,7 @@ class FSDPState(_State):
             for fsdp_param_group in state._fsdp_param_groups:
                 fsdp_param_group._reset_iter_state()
         self._state_ctx.iter_forward_root = None
+        self._state_ctx.local_pass = None
         self._state_ctx.post_backward_final_callback_queued = False
         self._state_ctx.manual_backward_finalization_active = None
         self._state_ctx.gradient_reduction_pending = False
@@ -820,53 +836,43 @@ class RegisterPreBackwardFunction(torch.autograd.Function):
 
 def _register_group_forward_hooks(
     modules: Sequence[nn.Module],
-    pre_hook: Callable,
-    post_hook: Callable,
-    modules_to_run: set[nn.Module],
-    cast_output_dtype: Callable[[Any], Any],
-    completes_each_call: Callable[[], bool],
+    state: FSDPState,
 ) -> _MultiHandle:
     """
-    Registers group forward pre and post-hooks. The pre-hook runs on every
-    module pre-forward; downstream state gating ensures one-shot work
-    (root setup, post_backward hook registration) fires once per group
-    pass. The post-hook runs on every module's post-forward: on the
-    partial path (group not yet complete) it applies only the
-    ``mp_policy.output_dtype`` cast so standalone per-module callers
-    observe the same output dtype semantics as the non-grouped case; on
-    the last module it runs the full ``post_hook`` (which reshards,
-    registers the pre-backward hook, and itself casts output_dtype). If
-    a module never runs forward, the post-hook does not fire for it and
-    ``_force_complete_incomplete_states`` finishes the group from the
-    root's post-forward. In an ``FSDPModule.partial_backward`` scope
-    (``completes_each_call``), each module's call completes the group.
+    Registers group forward pre and post-hooks. Inside a root forward, the
+    pre-hook tracks which modules in the group have yet to run; the post-hook
+    applies only ``mp_policy.output_dtype`` until the last module finishes (or
+    the root's post-forward calls ``_force_complete_incomplete_states``). When
+    a grouped module runs standalone outside a root forward (so
+    ``iter_forward_root is state``) or inside ``FSDPModule.local_pass``, each
+    call completes the group immediately instead of leaving it in ``FORWARD``.
     """
     modules_set = set(modules)
+    modules_to_run = state._modules_to_run_forward
 
     @_dynamo_disable
-    @functools.wraps(pre_hook)
+    @functools.wraps(state._pre_forward)
     def wrapped_pre_hook(*args: Any, **kwargs: Any):
-        if len(modules_to_run) == 0:
+        if (
+            state._state_ctx.iter_forward_root is not None
+            and not state._in_local_pass
+            and len(modules_to_run) == 0
+        ):
             modules_to_run.update(modules_set)
-        return pre_hook(*args, **kwargs)
+        return state._pre_forward(*args, **kwargs)
 
     def get_wrapped_post_hook(module: nn.Module):
         @_dynamo_disable
-        @functools.wraps(post_hook)
+        @functools.wraps(state._post_forward)
         def wrapped_post_hook(hook_module: nn.Module, input: Any, output: Any) -> Any:
-            # Full path fires once, when this invocation completes the
-            # group. Otherwise apply only the output_dtype cast so every
-            # module in the group (including repeat invocations such as
-            # per-chunk standalone head calls) produces output in the
-            # mp_policy's output_dtype.
-            if completes_each_call():
+            if state._state_ctx.iter_forward_root is state or state._in_local_pass:
                 modules_to_run.clear()
-                return post_hook(hook_module, input, output)
+                return state._post_forward(hook_module, input, output)
             if module in modules_to_run:
                 modules_to_run.remove(module)
                 if len(modules_to_run) == 0:
-                    return post_hook(hook_module, input, output)
-            return cast_output_dtype(output)
+                    return state._post_forward(hook_module, input, output)
+            return state._cast_output_dtype(output)
 
         return wrapped_post_hook
 
