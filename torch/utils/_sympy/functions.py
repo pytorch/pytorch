@@ -563,6 +563,8 @@ class CeilToInt(sympy.Function):
             return int_oo
         if number in (-sympy.oo, -int_oo):
             return -int_oo
+        if isinstance(number, sympy.Rational):
+            return sympy.Integer(-(-number.p // number.q))
         if isinstance(number, sympy.Number):
             return sympy.Integer(math.ceil(float(number)))
         return None
@@ -581,8 +583,8 @@ class FloorToInt(sympy.Function):
             return int_oo
         if number in (-sympy.oo, -int_oo):
             return -int_oo
-        if isinstance(number, sympy.Integer):
-            return number
+        if isinstance(number, sympy.Rational):
+            return sympy.Integer(number.p // number.q)
         if isinstance(number, sympy.Number):
             return sympy.Integer(math.floor(float(number)))
         return None

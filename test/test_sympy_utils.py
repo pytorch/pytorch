@@ -1335,6 +1335,15 @@ class TestCCodePrinting(TestCase):
         expr = CeilToInt(x)
         self.assertEqual(sympy.ccode(expr), "(int64_t)(ceil(x))")
 
+    def test_floor_ceil_to_int_large(self):
+        from torch.utils._sympy.functions import CeilToInt, FloorToInt
+
+        x = sympy.Rational(sys.maxsize - 1, 32)
+        self.assertEqual(FloorToInt(x), (sys.maxsize - 1) // 32)
+        self.assertEqual(CeilToInt(x), (sys.maxsize - 1) // 32 + 1)
+        self.assertEqual(FloorToInt(-x), -((sys.maxsize - 1) // 32) - 1)
+        self.assertEqual(CeilToInt(-x), -((sys.maxsize - 1) // 32))
+
     def test_trunc_to_int_ccode(self):
         from torch.utils._sympy.functions import TruncToInt
 
