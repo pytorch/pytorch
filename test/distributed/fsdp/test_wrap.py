@@ -34,7 +34,10 @@ from torch.distributed.fsdp.wrap import (
 from torch.nn import TransformerDecoderLayer, TransformerEncoderLayer
 from torch.nn.modules.batchnorm import _BatchNorm
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
+from torch.testing._internal.common_distributed import (
+    MultiProcContinuousTest,
+    skip_if_lt_x_gpu,
+)
 from torch.testing._internal.common_fsdp import (
     DEVICEInitMode,
     DummyProcessGroup,
@@ -161,7 +164,24 @@ class TestFSDPWrap(FSDPTestContinuous):
 
     hw_classification = HardwareClassification.ACCELERATOR
 
+    world_size = MultiProcContinuousTest.world_size
+
+    @classmethod
+    def backend_str(cls, device):
+        return torch.distributed.get_default_backend_for_device(device)
+
+    @classmethod
+    def _init_pg(cls, rank, world_size, rdvz_file):
+        os.environ["TORCH_NCCL_DESYNC_DEBUG"] = "0"
+        torch.get_device_module(cls.device_type).set_device(rank)
+        # The FSDP fixture would rebind the process-wide default accelerator.
+        super(FSDPTestContinuous, cls)._init_pg(rank, world_size, rdvz_file)
+
     def setUp(self) -> None:
+        method = getattr(self, self._testMethodName)
+        required = getattr(method, "_min_gpus_required", 1)
+        if torch.get_device_module(self.device_type).device_count() < required:
+            self.skipTest(f"requires at least {required} {self.device_type} devices")
         super().setUp()
 
     @staticmethod
