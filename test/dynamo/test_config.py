@@ -3,6 +3,7 @@
 import importlib.util
 import sys
 import tempfile
+from unittest import mock
 
 import torch
 import torch._dynamo.test_case
@@ -250,6 +251,17 @@ class ConfigTests(torch._dynamo.test_case.TestCase):
                 self.assertEqual(fn(x), (x + 1, x + 3))
             self.assertEqual(fn(x), (x + 2, x + 2))
             self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("enabled", (False, True))
+    def test_profile_guard_latency(self, enabled):
+        with (
+            mock.patch(
+                "torch._dynamo.guards.profile_guard_manager", return_value=1.0
+            ) as profile,
+            torch._dynamo.config.patch(profile_guard_latency=enabled),
+        ):
+            torch.compile(lambda x: x + 1, backend="eager")(torch.randn(4))
+        self.assertEqual(profile.called, enabled)
 
 
 if __name__ == "__main__":
