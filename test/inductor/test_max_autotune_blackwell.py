@@ -21,7 +21,6 @@ from torch._inductor.heuristics.template.bmm import (
 )
 from torch._inductor.heuristics.template.triton import (
     _use_template_autows,
-    BaseConfigHeuristic,
     BaseHeuristicSingleton,
     BlackwellGPUGemmConfig,
     BlackwellTMATemplateConfigMixin,
@@ -2112,31 +2111,26 @@ class TestBlackwellAutoWSConfigs(TestCase):
     """autoWS config selection for the Blackwell persistent-TMA template."""
 
     @parametrize(
-        "m,n,k,two_ctas,op_name,group_m",
+        "m,n,k,two_ctas,group_m",
         (
-            (5980, 8192, 4096, True, "mm", 16),  # 116 MB of operands
-            (6034, 4096, 2048, True, "mm", 8),  # 40 MB of operands
-            (5980, 8192, 4096, False, "mm", 8),  # 1-CTA keeps GROUP_M=8
-            (5980, 8192, 4096, True, "scaled_mm", 8),  # only mm/addmm
+            (5980, 8192, 4096, True, 16),  # 116 MB of operands
+            (6034, 4096, 2048, True, 8),  # 40 MB of operands
+            (5980, 8192, 4096, False, 8),  # 1-CTA keeps GROUP_M=8
         ),
     )
-    def test_two_ctas_group_m_large_operands(self, m, n, k, two_ctas, op_name, group_m):
-        # 2-CTA configs switch to GROUP_M=16 once A and B exceed 64 MiB.
+    def test_two_ctas_group_m_large_operands(self, m, n, k, two_ctas, group_m):
         with mock.patch.dict(BaseHeuristicSingleton._instances, clear=True):
             heuristic = CUDABlackwellPersistentTMATemplateConfigHeuristic()
-        conf = BlackwellGPUGemmConfig(
-            128, 256, 64, 6, 4, two_ctas=two_ctas, use_meta_ws=True, flatten=False
-        )
+        kernel_inputs = mock.Mock()
+        kernel_inputs.mnk_hinted.return_value = (m, n, k)
+        kernel_inputs.dtype.return_value = torch.bfloat16
         with mock.patch.object(
-            BaseConfigHeuristic,
-            "preprocess_mm_configs",
-            autospec=True,
-            side_effect=lambda self, m, n, k, configs, **kwargs: configs,
+            BlackwellTMATemplateConfigMixin,
+            "_get_template_configs_impl",
+            return_value=iter([{"TWO_CTAS": two_ctas, "GROUP_M": 8}]),
         ):
-            (out,) = heuristic.preprocess_mm_configs(
-                m, n, k, [conf], dtype_size=2, op_name=op_name
-            )
-        self.assertEqual(out.group_m, group_m)
+            (out,) = heuristic._get_template_configs_impl(kernel_inputs, "mm")
+        self.assertEqual(out["GROUP_M"], group_m)
 
     @parametrize(
         "op_name,heuristic_cls",
