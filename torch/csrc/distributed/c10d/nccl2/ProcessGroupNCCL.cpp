@@ -1826,9 +1826,10 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::barrierImpl(
   cudaStream_t stream = getOperationStream(async_op);
   auto work = createWork(stream, timeout);
 
-  // A synchronous barrier host-blocks the CPU thread in synchronizeInternal(),
-  // matching stock ProcessGroupNCCL; async barriers stay stream-ordered.
-  work->setHostBlocking(!async_op);
+  // Outside CUDA graph capture, wait() blocks the calling CPU thread until
+  // the barrier completes or fails, even when enqueued asynchronously.
+  // blockCurrentStream() only orders subsequent GPU work.
+  work->setHostBlocking(true);
 
   // Record start event before NCCL operation
   work->recordStart("barrier");
