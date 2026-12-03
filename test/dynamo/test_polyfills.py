@@ -1,6 +1,8 @@
 # Owner(s): ["module: dynamo"]
 
 import _string
+import re
+import string
 
 import torch
 import torch._dynamo.testing
@@ -323,6 +325,63 @@ class TestStringPolyfills(TestCase):
             return x + 1, [
                 _drain(_string.formatter_parser, 1),
                 _drain(_string.formatter_field_name_split, b"x"),
+            ]
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+
+@instantiate_parametrized_tests
+class TestRePatternPolyfills(TestCase):
+    """Tests for re.Pattern.finditer and for sub/subn with a callable repl."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("pattern", ["a", "x*", "a|(x*)", "^", r"\b", "(?=a)"])
+    @parametrize("count", [0, 1, -1])
+    def test_sub_callable_repl(self, pattern, count):
+        p = re.compile(pattern)
+
+        def fn(x):
+            def repl(m):
+                return None if m.start() == 1 else f"<{m.group()}>"
+
+            out = [p.sub(repl, "xabxa", count), p.subn(repl, "xabxa", count=count)]
+            try:
+                p.sub(lambda m: 1, "zaba")
+            except TypeError as e:
+                out.append(str(e))
+            return x + 1, out
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_sub_callable_repl_bytes(self):
+        p = re.compile(b"a")
+
+        def fn(x):
+            return x + 1, p.sub(lambda m: m.group().upper(), bytearray(b"bab"))
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_finditer(self):
+        p = re.compile(r"a|(x*)")
+
+        def fn(x):
+            return x + 1, [(m.span(), m.group(1)) for m in p.finditer("xab")]
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_string_template(self):
+        def fn(x):
+            t = string.Template("$who likes ${what} $$")
+            return x + 1, [
+                t.substitute(who="tim", what="ham"),
+                t.safe_substitute(who="tim"),
+                t.get_identifiers(),
+                t.is_valid(),
             ]
 
         x = torch.ones(1)
