@@ -4,6 +4,8 @@ import functools
 import os
 import re
 import textwrap
+import threading
+import time
 import traceback
 import unittest
 
@@ -12,8 +14,12 @@ import expecttest
 import torch
 from torch._C._profiler import _ExtraFields_PyCall, _ExtraFields_PyCCall
 from torch.testing._internal.common_utils import (
+    disable_gc,
+    HardwareClassification,
     IS_ARM64,
     IS_WINDOWS,
+    requires_cuda,
+    requires_xpu,
     run_tests,
     skipIfTorchDynamo,
     TEST_WITH_CROSSREF,
@@ -41,7 +47,30 @@ PRUNE_FUNCTIONS = {
     # These show up only on CUDA, prune them so the CUDA and CPU expected results can be the same
     "cudaGetDeviceCount": PRUNE_ALL,
     "cudaGetDeviceProperties_v2": PRUNE_ALL,
+    # PTI overhead markers on XPU; how many are emitted varies run to run.
+    "Instrumentation": PRUNE_ALL,
 }
+
+# On XPU the Level-Zero driver calls, and the UR allocations that sit on top of
+# them, depend on the driver version and on whether the SYCL kernel is already
+# JIT compiled and the block already cached by the allocator, so the first
+# profiled run sees many more of them than later ones. The `urEnqueue*` layer
+# above is stable, so that is what the XPU trees assert on.
+PRUNE_PATTERN = re.compile(r"ze[A-Z]\w*|urUSM\w*")
+
+# A memcpy eligible device to device copy dispatches to the copy engine on
+# client GPUs but to a copy kernel on PVC, so on XPU the two nodes under
+# `aten::copy_` name a different runtime API and a different SYCL kernel
+# depending on which architecture the test runs on. Neither name is unique to
+# copies, so the pair is collapsed only where it appears under a copy.
+XPU_D2D_COPY = "[xpu d2d copy]"
+XPU_D2D_COPY_TREES = (
+    ["urEnqueueUSMMemcpy", "Memcpy D2D (Device -> Device)"],
+    [
+        "urEnqueueKernelLaunchWithArgsExp",
+        "at::native::xpu::VectorizedElementwiseKernel<...>",
+    ],
+)
 
 # ROCTracer is currently not producing events that profiler can extract. We
 # should bring it up to parity with CUPTI Kineto / profiler integration, but in
@@ -82,8 +111,10 @@ class TorchDispatchTensor(torch.Tensor):
 
 
 class ProfilerTree:
+    # Not a test class: `mark` is only a decorator for the trace tests below.
+
     @staticmethod
-    def test(f):
+    def mark(f):
         """Mark unit test that will be using ProfilerTree to test traces.
 
         This decorator serves two purposes. First, it provides a method name
@@ -94,11 +125,11 @@ class ProfilerTree:
         """
 
         @functools.wraps(f)
-        def begin_unit_test_marker(self, replicates=3):
+        def begin_unit_test_marker(self, *args, replicates=3, **kwargs):
             try:
                 for i in range(replicates):
                     self.tree_replicate = i
-                    out = f(self)
+                    out = f(self, *args, **kwargs)
                     if self.tree_replicate is None:
                         break
                 return out
@@ -117,9 +148,17 @@ class ProfilerTree:
                 cls.validate_node(node)
                 name = cls.fmt_name(node.name)
                 prune_level = PRUNE_FUNCTIONS.get(name.strip(), None)
+                if prune_level is None and PRUNE_PATTERN.fullmatch(name.strip()):
+                    prune_level = PRUNE_ALL
                 if prune_level is None:
                     out.append((depth, name))
-                    flatten(node.children, depth + 1, out)
+                    children = flatten(node.children, depth + 1)
+                    if (
+                        name.strip() == "aten::copy_"
+                        and [n.strip() for _, n in children] in XPU_D2D_COPY_TREES
+                    ):
+                        children = [(depth + 1, XPU_D2D_COPY)]
+                    out.extend(children)
                 elif prune_level == IGNORE:
                     flatten(node.children, depth, out)
                 elif prune_level == KEEP_NAME_AND_ELLIPSES:
@@ -197,6 +236,24 @@ class ProfilerTree:
                 name,
             )
 
+        # XPU kernels are SYCL functors, so the template arguments spell out the
+        # whole operand type list rather than ending in an argument list.
+        name = re.sub(r"^(at::native::xpu::\w+)<.+>$", r"\1<...>", name)
+
+        # An XPU kernel ported to the SYCL free function kernel extension is
+        # enqueued through a wrapper type that takes the kernel as a template
+        # argument, so the profiled name is the wrapper rather than the kernel.
+        # Since oneAPI 2026.2 the profiled name is the kernel signature instead,
+        # with `__sycl_kernel_` prefixed to every qualified name.
+        # Name the kernel, so that porting a kernel does not rewrite the tree.
+        name = re.sub(
+            r"^(?:sycl::\w+::ext::oneapi::experimental::detail::"
+            r"NdRangeFreeFunctionKernelWrapper<&\(\w+ |void __sycl_kernel_)"
+            r"(at::native::xpu::\w+)<.+[>)]$",
+            r"\1<...>",
+            name,
+        )
+
         # HACK: this patches around the fact that PyBind11 improperly sets the
         # __qualname__ attribute on functions and methods; see
         # https://github.com/pybind/pybind11/issues/5774.  This should be removed if
@@ -231,9 +288,13 @@ class ProfilerTree:
                     raise AssertionError(f"{parent_name} vs. {caller_name}")
 
 
-@unittest.skipIf(IS_ARM64, "Not working on ARM")
-class TestProfilerTree(TestCase):
-    def assertTreesMatch(self, actual: str, expected: str, allow_failure: bool = False):
+class _TestProfilerTreeBase(TestCase):
+    def assertTreesMatch(
+        self, actual: str, expected: str, allow_failure: bool = False, skip: int = 1
+    ):
+        # `skip` is how many frames up from this call the inline expected tree is
+        # declared, which is the literal expecttest rewrites in ACCEPT mode.
+
         # Warning: Here be dragons
         #   Different platforms will have subtly different behavior for Python
         #   tracing. Observed differences include:
@@ -255,7 +316,7 @@ class TestProfilerTree(TestCase):
 
         replicate = getattr(self, "tree_replicate", None)
         self.assertIsNotNone(
-            replicate, "Please annotate test with `@ProfilerTree.test`"
+            replicate, "Please annotate test with `@ProfilerTree.mark`"
         )
 
         # The profiler should produce deterministic results and should return
@@ -266,7 +327,7 @@ class TestProfilerTree(TestCase):
             self.assertEqual(actual, expected)
         else:
             try:
-                self.assertExpectedInline(actual, expected, skip=1)
+                self.assertExpectedInline(actual, expected, skip=skip)
             except AssertionError as e:
                 if allow_failure:
                     self.tree_replicate = None
@@ -275,311 +336,57 @@ class TestProfilerTree(TestCase):
                 else:
                     raise
 
-    # TODO: Add logic for CUDA version of test
-    @ProfilerTree.test
-    @unittest.skipIf(
-        torch.cuda.is_available() or torch.xpu.is_available(),
-        "Test not working for CUDA and XPU",
-    )
-    def test_profiler_experimental_tree(self):
-        t1, t2 = torch.ones(1, requires_grad=True), torch.ones(1, requires_grad=True)
-        with torch.profiler.profile() as p:
-            z = torch.add(t1, t2)
-            y = torch.ones(1)
-            loss = (y - z) ** 2
-            loss.backward()
-
-        self.assertTreesMatch(
-            ProfilerTree.format(p.profiler, 12),
-            """\
-            aten::add
-            aten::ones
-              aten::empty
-              aten::fill_
-            aten::sub
-            aten::pow
-              aten::result_type
-              aten::to
-            aten::ones_like
-              aten::empty_like
-                aten::empty_strided
-              aten::fill_
-            autograd::engine::evaluate_function: PowBackward0
-              PowBackward0
-                aten::pow
-                  aten::result_type
-                  aten::to
-                  aten::copy_
-                aten::mul
-                  aten::mul
-                    aten::to
-                      aten::_to_copy
-                        aten::empty_strided
-                        aten::copy_
-                aten::mul
-            autograd::engine::evaluate_function: SubBackward0
-              SubBackward0
-                aten::neg
-            autograd::engine::evaluate_function: AddBackward0
-              AddBackward0
-            autograd::engine::evaluate_function: torch::autograd::AccumulateGrad
-              torch::autograd::AccumulateGrad
-                aten::new_empty_strided
-                  aten::empty_strided
-                aten::copy_
-            autograd::engine::evaluate_function: torch::autograd::AccumulateGrad
-              torch::autograd::AccumulateGrad
-                aten::detach
-                  detach""",
-        )
-
-    # TODO: Add logic for CUDA version of test
-    @ProfilerTree.test
-    @unittest.skipIf(
-        torch.cuda.is_available() or torch.xpu.is_available(),
-        "Test not working for CUDA and XPU",
-    )
-    def test_profiler_experimental_tree_with_record_function(self):
-        with torch.profiler.profile() as p:
-            with torch.autograd.profiler.record_function("Top level Annotation"):
-                with torch.autograd.profiler.record_function("First Annotation"):
-                    x = torch.ones((1,), requires_grad=True)
-
-                # Check that we correctly handle the case when a user
-                # annotation does not call `__exit__`.
-                _ = torch.autograd.profiler.record_function(
-                    "Second Annotation"
-                ).__enter__()
-
-                y = x + 1
-                with torch.autograd.profiler.record_function("Third Annotation"):
-                    y.backward()
-
-        # NB: The `aten::zeros` before the record function annotations are due to
-        # `at::cpp_custom_type_hack`. When we switch to `torch::CustomClassHolder`
-        # they will disappear.
-        self.assertTreesMatch(
-            ProfilerTree.format(p.profiler, 12),
-            """\
-            Top level Annotation
-              First Annotation
-                aten::ones
-                  aten::empty
-                  aten::fill_
-              Second Annotation
-                aten::add
-                  aten::to
-                    aten::_to_copy
-                      aten::empty_strided
-                      aten::copy_
-                Third Annotation
-                  aten::ones_like
-                    aten::empty_like
-                      aten::empty_strided
-                    aten::fill_
-                  autograd::engine::evaluate_function: AddBackward0
-                    AddBackward0
-                  autograd::engine::evaluate_function: torch::autograd::AccumulateGrad
-                    torch::autograd::AccumulateGrad
-                      aten::new_empty_strided
-                        aten::empty_strided
-                      aten::copy_""",
-        )
-
-    # TODO: Add logic for CUDA version of test
-    @ProfilerTree.test
-    @unittest.skipIf(
-        torch.cuda.is_available() or torch.xpu.is_available(),
-        "Test not working for CUDA and XPU",
-    )
-    def test_profiler_experimental_tree_with_memory(self):
-        t1, t2 = torch.ones(1, requires_grad=True), torch.ones(1, requires_grad=True)
+    # One golden per device: the runtime calls, the kernel names and even the
+    # aten ops the optimizer dispatches to differ between backends, so each
+    # device needs its own call site for EXPECTTEST_ACCEPT to work.
+    def _assert_profiler_tree(self, device: str, expected: str):
         with torch.profiler.profile(profile_memory=True) as p:
-            z = torch.add(t1, t2)
-            y = torch.ones(1)
-            loss = (y - z) ** 2
+            weight = torch.ones(1, device=device, requires_grad=True)
+            x = torch.ones(1, device=device)
+            y = torch.add(weight, x)
+            loss = torch.pow(y, 2)
             loss.backward()
+            torch.optim.SGD([weight], lr=0.01, momentum=0.9).step()
 
         self.assertTreesMatch(
             ProfilerTree.format(p.profiler, 12),
-            """\
-            aten::add
-              [memory]
-            aten::ones
-              aten::empty
-                [memory]
-              aten::fill_
-            aten::sub
-              [memory]
-            aten::pow
-              aten::result_type
-              aten::to
-              [memory]
-            aten::ones_like
-              aten::empty_like
-                aten::empty_strided
-                  [memory]
-              aten::fill_
-            autograd::engine::evaluate_function: PowBackward0
-              PowBackward0
-                aten::pow
-                  aten::result_type
-                  aten::to
-                  [memory]
-                  aten::copy_
-                aten::mul
-                  [memory]
-                  aten::mul
-                    aten::to
-                      aten::_to_copy
-                        aten::empty_strided
-                          [memory]
-                        aten::copy_
-                    [memory]
-                    [memory]
-                  [memory]
-                aten::mul
-                  [memory]
-                [memory]
-                [memory]
-              [memory]
-            autograd::engine::evaluate_function: SubBackward0
-              SubBackward0
-                aten::neg
-                  [memory]
-              [memory]
-            autograd::engine::evaluate_function: AddBackward0
-              AddBackward0
-            autograd::engine::evaluate_function: torch::autograd::AccumulateGrad
-              torch::autograd::AccumulateGrad
-                aten::new_empty_strided
-                  aten::empty_strided
-                    [memory]
-                aten::copy_
-            autograd::engine::evaluate_function: torch::autograd::AccumulateGrad
-              torch::autograd::AccumulateGrad
-                aten::detach
-                  detach
-            [memory]""",
+            expected,
+            allow_failure=device == "cuda" and ALLOW_CUDA_FAILURE,
+            skip=2,
         )
 
-    @unittest.skip("https://github.com/pytorch/pytorch/issues/83606")
-    @unittest.skipIf(
-        TEST_WITH_CROSSREF, "crossref intercepts calls and changes the callsite."
-    )
-    @ProfilerTree.test
-    def test_profiler_experimental_tree_with_memory_and_stack(self):
-        t1, t2 = torch.ones(1, requires_grad=True), torch.ones(1, requires_grad=True)
-        with torch.profiler.profile(with_stack=True, profile_memory=True) as p:
-            z = torch.add(t1, t2)
-            y = torch.ones(1)
-            loss = torch.pow(y - z, 2)
-            loss.backward()
+    def _assert_profiler_tree_with_stream(self, device: str, expected: str):
+        device_module = torch.get_device_module(device)
+        streams = [device_module.Stream() for _ in range(3)]
+        results = []
+        with torch.profiler.profile(profile_memory=True) as p:
+            x = torch.ones((4, 4), device=device)
+            for stream in streams:
+                with device_module.stream(stream):
+                    results.append(torch.tanh(x) - x)
+        del results
+        for s in streams:
+            device_module.current_stream().wait_stream(s)
 
         self.assertTreesMatch(
             ProfilerTree.format(p.profiler, 12),
-            """\
-            test_profiler_tree.py(...): test_profiler_experimental_tree_with_memory_and_stack
-              torch/profiler/profiler.py(...): __enter__
-                ...
-              <built-in method add of type object at 0xXXXXXXXXXXXX>
-                aten::add
-                  [memory]
-              <built-in method ones of type object at 0xXXXXXXXXXXXX>
-                aten::ones
-                  aten::empty
-                    [memory]
-                  aten::fill_
-              aten::sub
-                [memory]
-              <built-in method pow of type object at 0xXXXXXXXXXXXX>
-                aten::pow
-                  aten::result_type
-                  aten::to
-                  [memory]
-              torch/_tensor.py(...): backward
-                <built-in function _has_torch_function_unary>
-                torch/autograd/__init__.py(...): backward
-                  <built-in method _are_functorch_transforms_active of PyCapsule object at 0xXXXXXXXXXXXX>
-                  <built-in function isinstance>
-                  <built-in function isinstance>
-                  <built-in function len>
-                  torch/autograd/__init__.py(...): _tensor_or_tensors_to_tuple
-                  torch/autograd/__init__.py(...): _make_grads
-                    typing.py(...): inner
-                      typing.py(...): __hash__
-                        <built-in function hash>
-                    typing.py(...): cast
-                    <built-in function isinstance>
-                    <built-in function isinstance>
-                    <built-in function isinstance>
-                    <built-in function isinstance>
-                    <built-in function isinstance>
-                    <built-in function isinstance>
-                    <built-in method numel of Tensor object at 0xXXXXXXXXXXXX>
-                    <built-in function isinstance>
-                    <built-in function isinstance>
-                    <built-in method ones_like of type object at 0xXXXXXXXXXXXX>
-                      aten::ones_like
-                        aten::empty_like
-                          aten::empty_strided
-                            [memory]
-                        aten::fill_
-                    <built-in method append of list object at 0xXXXXXXXXXXXX>
-                  torch/autograd/graph.py(...): _engine_run_backward
-                    logging/__init__.py(...): getEffectiveLevel
-                    <built-in method run_backward of torch._C._EngineBase object at 0xXXXXXXXXXXXX>
-                      autograd::engine::evaluate_function: PowBackward0
-                        PowBackward0
-                          aten::pow
-                            aten::result_type
-                            aten::to
-                            [memory]
-                            aten::copy_
-                          aten::mul
-                            [memory]
-                            aten::mul
-                              aten::to
-                                aten::_to_copy
-                                  aten::empty_strided
-                                    [memory]
-                                  aten::copy_
-                              [memory]
-                              [memory]
-                            [memory]
-                          aten::mul
-                            [memory]
-                          [memory]
-                          [memory]
-                        [memory]
-                      autograd::engine::evaluate_function: SubBackward0
-                        SubBackward0
-                          aten::neg
-                            [memory]
-                        [memory]
-                      autograd::engine::evaluate_function: AddBackward0
-                        AddBackward0
-                      autograd::engine::evaluate_function: torch::autograd::AccumulateGrad
-                        torch::autograd::AccumulateGrad
-                          aten::new_empty_strided
-                            aten::empty_strided
-                              [memory]
-                          aten::copy_
-                      autograd::engine::evaluate_function: torch::autograd::AccumulateGrad
-                        torch::autograd::AccumulateGrad
-                          aten::detach
-                            detach
-                [memory]
-              torch/profiler/profiler.py(...): __exit__
-                torch/profiler/profiler.py(...): stop
-                  ...""",
+            expected,
+            allow_failure=device == "cuda" and ALLOW_CUDA_FAILURE,
+            skip=2,
         )
+
+
+@unittest.skipIf(IS_ARM64, "Not working on ARM")
+class TestProfilerTree(_TestProfilerTreeBase):
+    hw_classification = HardwareClassification.GENERIC
 
     @skipIfTorchDynamo("too slow")
     @unittest.skipIf(
         TEST_WITH_CROSSREF, "crossref intercepts calls and changes the callsite."
     )
-    @ProfilerTree.test
+    # GC can resume unrelated generators and add frames to the recorded tree.
+    @disable_gc()
+    @ProfilerTree.mark
     def test_profiler_experimental_tree_with_stack_and_modules(self):
         class MyModule(torch.nn.Module):
             def __init__(self) -> None:
@@ -706,7 +513,7 @@ class TestProfilerTree(TestCase):
     @unittest.skipIf(
         TEST_WITH_CROSSREF, "crossref intercepts calls and changes the callsite."
     )
-    @ProfilerTree.test
+    @ProfilerTree.mark
     def test_profiler_experimental_tree_with_stack_and_torch_function(self):
         x = TorchFunctionTensor(torch.ones((1,)))
         y = torch.ones((1,))
@@ -747,7 +554,7 @@ class TestProfilerTree(TestCase):
     @unittest.skipIf(
         TEST_WITH_CROSSREF, "crossref intercepts calls and changes the callsite."
     )
-    @ProfilerTree.test
+    @ProfilerTree.mark
     def test_profiler_experimental_tree_with_stack_and_torch_dispatch(self):
         x = TorchDispatchTensor(torch.ones((1,)))
         y = torch.ones((1,))
@@ -787,40 +594,169 @@ class TestProfilerTree(TestCase):
                   ...""",
         )
 
-    @unittest.skip("https://github.com/pytorch/pytorch/issues/83606")
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
-    @ProfilerTree.test
-    def test_profiler_experimental_tree_cuda(self):
-        with torch.profiler.profile(profile_memory=True) as p:
-            weight = torch.ones(1, device="cuda", requires_grad=True)
-            x = torch.ones(1, device="cuda")
-            y = torch.add(weight, x)
-            loss = torch.pow(y, 2)
+    @skipIfTorchDynamo("too slow")
+    @disable_gc()
+    def test_profiler_experimental_tree_with_idle_threads(self):
+        # Python threads that make no calls while profiling have no system TID.
+        # Their frames must still end up in a tree per thread: in one shared
+        # tree, a frame's parent is another thread's frame.
+        stop = threading.Event()
+        started = [threading.Event(), threading.Event()]
+
+        def idle(started):
+            started.set()
+            stop.wait()
+
+        threads = [threading.Thread(target=idle, args=(s,)) for s in started]
+        for t in threads:
+            t.start()
+        try:
+            for s in started:
+                s.wait()
+            # Let both threads block in stop.wait().
+            time.sleep(0.1)
+            with torch.profiler.profile(with_stack=True) as p:
+                torch.ones(1)
+            # Checks every frame's parent against its caller.
+            ProfilerTree.format(p.profiler)
+        finally:
+            stop.set()
+            for t in threads:
+                t.join()
+
+
+@unittest.skipIf(IS_ARM64, "Not working on ARM")
+class TestProfilerTreeGeneric(_TestProfilerTreeBase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @ProfilerTree.mark
+    def test_profiler_experimental_tree_cpu_profile(self):
+        t1, t2 = torch.ones(1, requires_grad=True), torch.ones(1, requires_grad=True)
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+        ) as p:
+            z = torch.add(t1, t2)
+            y = torch.ones(1)
+            loss = (y - z) ** 2
             loss.backward()
-            torch.optim.SGD([weight], lr=0.01, momentum=0.9).step()
 
         self.assertTreesMatch(
             ProfilerTree.format(p.profiler, 12),
             """\
-            aten::ones
-              aten::empty
-                [memory]
-              aten::fill_
-                cudaLaunchKernel
-                  void at::native::vectorized_elementwise_kernel<...>(...)
-            aten::ones
-              aten::empty
-                [memory]
-              aten::fill_
-                cudaLaunchKernel
-                  void at::native::vectorized_elementwise_kernel<...>(...)
             aten::add
-              cudaLaunchKernel
-                void at::native::vectorized_elementwise_kernel<...>(...)
+            aten::ones
+              aten::empty
+              aten::fill_
+            aten::sub
+            aten::pow
+              aten::result_type
+              aten::to
+            aten::ones_like
+              aten::empty_like
+                aten::empty_strided
+              aten::fill_
+            autograd::engine::evaluate_function: PowBackward0
+              PowBackward0
+                aten::pow
+                  aten::result_type
+                  aten::to
+                  aten::copy_
+                aten::mul
+                  aten::mul
+                    aten::to
+                      aten::_to_copy
+                        aten::empty_strided
+                        aten::copy_
+                aten::mul
+            autograd::engine::evaluate_function: SubBackward0
+              SubBackward0
+                aten::neg
+            autograd::engine::evaluate_function: AddBackward0
+              AddBackward0
+            autograd::engine::evaluate_function: torch::autograd::AccumulateGrad
+              torch::autograd::AccumulateGrad
+                aten::new_empty_strided
+                  aten::empty_strided
+                aten::copy_
+            autograd::engine::evaluate_function: torch::autograd::AccumulateGrad
+              torch::autograd::AccumulateGrad
+                aten::detach
+                  detach""",
+        )
+
+    @ProfilerTree.mark
+    def test_profiler_experimental_tree_with_record_function(self):
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+        ) as p:
+            with torch.autograd.profiler.record_function("Top level Annotation"):
+                with torch.autograd.profiler.record_function("First Annotation"):
+                    x = torch.ones((1,), requires_grad=True)
+
+                # Check that we correctly handle the case when a user
+                # annotation does not call `__exit__`.
+                _ = torch.autograd.profiler.record_function(
+                    "Second Annotation"
+                ).__enter__()
+
+                y = x + 1
+                with torch.autograd.profiler.record_function("Third Annotation"):
+                    y.backward()
+
+        # NB: The `aten::zeros` before the record function annotations are due to
+        # `at::cpp_custom_type_hack`. When we switch to `torch::CustomClassHolder`
+        # they will disappear.
+        self.assertTreesMatch(
+            ProfilerTree.format(p.profiler, 12),
+            """\
+            Top level Annotation
+              First Annotation
+                aten::ones
+                  aten::empty
+                  aten::fill_
+              Second Annotation
+                aten::add
+                  aten::to
+                    aten::_to_copy
+                      aten::empty_strided
+                      aten::copy_
+                Third Annotation
+                  aten::ones_like
+                    aten::empty_like
+                      aten::empty_strided
+                    aten::fill_
+                  autograd::engine::evaluate_function: AddBackward0
+                    AddBackward0
+                  autograd::engine::evaluate_function: torch::autograd::AccumulateGrad
+                    torch::autograd::AccumulateGrad
+                      aten::new_empty_strided
+                        aten::empty_strided
+                      aten::copy_""",
+        )
+
+    @ProfilerTree.mark
+    def test_profiler_experimental_tree_with_memory(self):
+        t1, t2 = torch.ones(1, requires_grad=True), torch.ones(1, requires_grad=True)
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU], profile_memory=True
+        ) as p:
+            z = torch.add(t1, t2)
+            y = torch.ones(1)
+            loss = (y - z) ** 2
+            loss.backward()
+
+        self.assertTreesMatch(
+            ProfilerTree.format(p.profiler, 12),
+            """\
+            aten::add
+              [memory]
+            aten::ones
+              aten::empty
+                [memory]
+              aten::fill_
+            aten::sub
               [memory]
             aten::pow
-              cudaLaunchKernel
-                void at::native::vectorized_elementwise_kernel<...>(...)
               aten::result_type
               aten::to
               [memory]
@@ -829,8 +765,6 @@ class TestProfilerTree(TestCase):
                 aten::empty_strided
                   [memory]
               aten::fill_
-                cudaLaunchKernel
-                  void at::native::vectorized_elementwise_kernel<...>(...)
             autograd::engine::evaluate_function: PowBackward0
               PowBackward0
                 aten::pow
@@ -838,116 +772,165 @@ class TestProfilerTree(TestCase):
                   aten::to
                   [memory]
                   aten::copy_
-                    cudaMemcpyAsync
-                      Memcpy DtoD (Device -> Device)
                 aten::mul
                   [memory]
                   aten::mul
-                    cudaLaunchKernel
-                      void at::native::vectorized_elementwise_kernel<...>(...)
+                    aten::to
+                      aten::_to_copy
+                        aten::empty_strided
+                          [memory]
+                        aten::copy_
+                    [memory]
                     [memory]
                   [memory]
                 aten::mul
-                  cudaLaunchKernel
-                    void at::native::vectorized_elementwise_kernel<...>(...)
                   [memory]
                 [memory]
                 [memory]
+              [memory]
+            autograd::engine::evaluate_function: SubBackward0
+              SubBackward0
+                aten::neg
+                  [memory]
+              [memory]
             autograd::engine::evaluate_function: AddBackward0
               AddBackward0
             autograd::engine::evaluate_function: torch::autograd::AccumulateGrad
               torch::autograd::AccumulateGrad
+                aten::new_empty_strided
+                  aten::empty_strided
+                    [memory]
+                aten::copy_
+            autograd::engine::evaluate_function: torch::autograd::AccumulateGrad
+              torch::autograd::AccumulateGrad
                 aten::detach
                   detach
-            [memory]
-            aten::zeros
-              aten::zeros
-                aten::empty
-                  [memory]
-                aten::zero_
-            Optimizer.step#SGD.step
-              aten::empty
-                [memory]
-              [memory]
-              [memory]
-              aten::clone
-                aten::empty_strided
-                  [memory]
-                aten::copy_
-                  cudaMemcpyAsync
-                    Memcpy DtoD (Device -> Device)
-              aten::detach
-                detach
-              aten::add_
-                cudaLaunchKernel
-                  void at::native::vectorized_elementwise_kernel<...>(...)
             [memory]""",
-            allow_failure=ALLOW_CUDA_FAILURE,
-        )
-
-    @unittest.skip("https://github.com/pytorch/pytorch/issues/83606")
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
-    @ProfilerTree.test
-    def test_profiler_experimental_tree_cuda_with_stream(self):
-        streams = [torch.cuda.Stream() for _ in range(3)]
-        results = []
-        with torch.profiler.profile(profile_memory=True) as p:
-            x = torch.ones((4, 4), device="cuda")
-            for stream in streams:
-                with torch.cuda.stream(stream):
-                    results.append(torch.tanh(x) - x)
-        del results
-        for s in streams:
-            torch.cuda.current_stream().wait_stream(s)
-
-        self.assertTreesMatch(
-            ProfilerTree.format(p.profiler, 12),
-            """\
-            aten::ones
-              aten::empty
-                [memory]
-              aten::fill_
-                cudaLaunchKernel
-                  void at::native::vectorized_elementwise_kernel<...>(...)
-            aten::tanh
-              cudaMalloc
-              cudaLaunchKernel
-                void at::native::vectorized_elementwise_kernel<...>(...)
-              [memory]
-            aten::sub
-              cudaLaunchKernel
-                void at::native::vectorized_elementwise_kernel<...>(...)
-              [memory]
-            [memory]
-            aten::tanh
-              cudaMalloc
-              cudaLaunchKernel
-                void at::native::vectorized_elementwise_kernel<...>(...)
-              [memory]
-            aten::sub
-              cudaLaunchKernel
-                void at::native::vectorized_elementwise_kernel<...>(...)
-              [memory]
-            [memory]
-            aten::tanh
-              cudaMalloc
-              cudaLaunchKernel
-                void at::native::vectorized_elementwise_kernel<...>(...)
-              [memory]
-            aten::sub
-              cudaLaunchKernel
-                void at::native::vectorized_elementwise_kernel<...>(...)
-              [memory]
-            [memory]""",
-            allow_failure=ALLOW_CUDA_FAILURE,
         )
 
     @unittest.skip("https://github.com/pytorch/pytorch/issues/83606")
     @unittest.skipIf(
         TEST_WITH_CROSSREF, "crossref intercepts calls and changes the callsite."
     )
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
-    @ProfilerTree.test
+    @ProfilerTree.mark
+    def test_profiler_experimental_tree_with_memory_and_stack(self):
+        t1, t2 = torch.ones(1, requires_grad=True), torch.ones(1, requires_grad=True)
+        with torch.profiler.profile(with_stack=True, profile_memory=True) as p:
+            z = torch.add(t1, t2)
+            y = torch.ones(1)
+            loss = torch.pow(y - z, 2)
+            loss.backward()
+
+        self.assertTreesMatch(
+            ProfilerTree.format(p.profiler, 12),
+            """\
+            test_profiler_tree.py(...): test_profiler_experimental_tree_with_memory_and_stack
+              torch/profiler/profiler.py(...): __enter__
+                ...
+              <built-in method add of type object at 0xXXXXXXXXXXXX>
+                aten::add
+                  [memory]
+              <built-in method ones of type object at 0xXXXXXXXXXXXX>
+                aten::ones
+                  aten::empty
+                    [memory]
+                  aten::fill_
+              aten::sub
+                [memory]
+              <built-in method pow of type object at 0xXXXXXXXXXXXX>
+                aten::pow
+                  aten::result_type
+                  aten::to
+                  [memory]
+              torch/_tensor.py(...): backward
+                <built-in function _has_torch_function_unary>
+                torch/autograd/__init__.py(...): backward
+                  <built-in method _are_functorch_transforms_active of PyCapsule object at 0xXXXXXXXXXXXX>
+                  <built-in function isinstance>
+                  <built-in function isinstance>
+                  <built-in function len>
+                  torch/autograd/__init__.py(...): _tensor_or_tensors_to_tuple
+                  torch/autograd/__init__.py(...): _make_grads
+                    typing.py(...): inner
+                      typing.py(...): __hash__
+                        <built-in function hash>
+                    typing.py(...): cast
+                    <built-in function isinstance>
+                    <built-in function isinstance>
+                    <built-in function isinstance>
+                    <built-in function isinstance>
+                    <built-in function isinstance>
+                    <built-in function isinstance>
+                    <built-in method numel of Tensor object at 0xXXXXXXXXXXXX>
+                    <built-in function isinstance>
+                    <built-in function isinstance>
+                    <built-in method ones_like of type object at 0xXXXXXXXXXXXX>
+                      aten::ones_like
+                        aten::empty_like
+                          aten::empty_strided
+                            [memory]
+                        aten::fill_
+                    <built-in method append of list object at 0xXXXXXXXXXXXX>
+                  torch/autograd/graph.py(...): _engine_run_backward
+                    logging/__init__.py(...): getEffectiveLevel
+                    <built-in method run_backward of torch._C._EngineBase object at 0xXXXXXXXXXXXX>
+                      autograd::engine::evaluate_function: PowBackward0
+                        PowBackward0
+                          aten::pow
+                            aten::result_type
+                            aten::to
+                            [memory]
+                            aten::copy_
+                          aten::mul
+                            [memory]
+                            aten::mul
+                              aten::to
+                                aten::_to_copy
+                                  aten::empty_strided
+                                    [memory]
+                                  aten::copy_
+                              [memory]
+                              [memory]
+                            [memory]
+                          aten::mul
+                            [memory]
+                          [memory]
+                          [memory]
+                        [memory]
+                      autograd::engine::evaluate_function: SubBackward0
+                        SubBackward0
+                          aten::neg
+                            [memory]
+                        [memory]
+                      autograd::engine::evaluate_function: AddBackward0
+                        AddBackward0
+                      autograd::engine::evaluate_function: torch::autograd::AccumulateGrad
+                        torch::autograd::AccumulateGrad
+                          aten::new_empty_strided
+                            aten::empty_strided
+                              [memory]
+                          aten::copy_
+                      autograd::engine::evaluate_function: torch::autograd::AccumulateGrad
+                        torch::autograd::AccumulateGrad
+                          aten::detach
+                            detach
+                [memory]
+              torch/profiler/profiler.py(...): __exit__
+                torch/profiler/profiler.py(...): stop
+                  ...""",
+        )
+
+
+@unittest.skipIf(IS_ARM64, "Not working on ARM")
+@requires_cuda
+class TestProfilerTreeCUDA(_TestProfilerTreeBase):
+    hw_classification = HardwareClassification.CUDA
+
+    @unittest.skip("https://github.com/pytorch/pytorch/issues/83606")
+    @unittest.skipIf(
+        TEST_WITH_CROSSREF, "crossref intercepts calls and changes the callsite."
+    )
+    @ProfilerTree.mark
     def test_profiler_experimental_tree_cuda_detailed(self):
         # Do lazy imports ahead of time to avoid it showing up in the tree
         import torch.nested._internal.nested_tensor
@@ -1152,6 +1135,335 @@ class TestProfilerTree(TestCase):
                         <built-in function hash>
                     ...""",
             allow_failure=ALLOW_CUDA_FAILURE,
+        )
+
+    @unittest.skip("https://github.com/pytorch/pytorch/issues/83606")
+    @ProfilerTree.mark
+    def test_profiler_experimental_tree(self):
+        self._assert_profiler_tree(
+            "cuda",
+            """\
+            aten::ones
+              aten::empty
+                [memory]
+              aten::fill_
+                cudaLaunchKernel
+                  void at::native::vectorized_elementwise_kernel<...>(...)
+            aten::ones
+              aten::empty
+                [memory]
+              aten::fill_
+                cudaLaunchKernel
+                  void at::native::vectorized_elementwise_kernel<...>(...)
+            aten::add
+              cudaLaunchKernel
+                void at::native::vectorized_elementwise_kernel<...>(...)
+              [memory]
+            aten::pow
+              cudaLaunchKernel
+                void at::native::vectorized_elementwise_kernel<...>(...)
+              aten::result_type
+              aten::to
+              [memory]
+            aten::ones_like
+              aten::empty_like
+                aten::empty_strided
+                  [memory]
+              aten::fill_
+                cudaLaunchKernel
+                  void at::native::vectorized_elementwise_kernel<...>(...)
+            autograd::engine::evaluate_function: PowBackward0
+              PowBackward0
+                aten::pow
+                  aten::result_type
+                  aten::to
+                  [memory]
+                  aten::copy_
+                    cudaMemcpyAsync
+                      Memcpy DtoD (Device -> Device)
+                aten::mul
+                  [memory]
+                  aten::mul
+                    cudaLaunchKernel
+                      void at::native::vectorized_elementwise_kernel<...>(...)
+                    [memory]
+                  [memory]
+                aten::mul
+                  cudaLaunchKernel
+                    void at::native::vectorized_elementwise_kernel<...>(...)
+                  [memory]
+                [memory]
+                [memory]
+            autograd::engine::evaluate_function: AddBackward0
+              AddBackward0
+            autograd::engine::evaluate_function: torch::autograd::AccumulateGrad
+              torch::autograd::AccumulateGrad
+                aten::detach
+                  detach
+            [memory]
+            aten::zeros
+              aten::zeros
+                aten::empty
+                  [memory]
+                aten::zero_
+            Optimizer.step#SGD.step
+              aten::empty
+                [memory]
+              [memory]
+              [memory]
+              aten::clone
+                aten::empty_strided
+                  [memory]
+                aten::copy_
+                  cudaMemcpyAsync
+                    Memcpy DtoD (Device -> Device)
+              aten::detach
+                detach
+              aten::add_
+                cudaLaunchKernel
+                  void at::native::vectorized_elementwise_kernel<...>(...)
+            [memory]""",
+        )
+
+    @unittest.skip("https://github.com/pytorch/pytorch/issues/83606")
+    @ProfilerTree.mark
+    def test_profiler_experimental_tree_with_stream(self):
+        self._assert_profiler_tree_with_stream(
+            "cuda",
+            """\
+            aten::ones
+              aten::empty
+                [memory]
+              aten::fill_
+                cudaLaunchKernel
+                  void at::native::vectorized_elementwise_kernel<...>(...)
+            aten::tanh
+              cudaMalloc
+              cudaLaunchKernel
+                void at::native::vectorized_elementwise_kernel<...>(...)
+              [memory]
+            aten::sub
+              cudaLaunchKernel
+                void at::native::vectorized_elementwise_kernel<...>(...)
+              [memory]
+            [memory]
+            aten::tanh
+              cudaMalloc
+              cudaLaunchKernel
+                void at::native::vectorized_elementwise_kernel<...>(...)
+              [memory]
+            aten::sub
+              cudaLaunchKernel
+                void at::native::vectorized_elementwise_kernel<...>(...)
+              [memory]
+            [memory]
+            aten::tanh
+              cudaMalloc
+              cudaLaunchKernel
+                void at::native::vectorized_elementwise_kernel<...>(...)
+              [memory]
+            aten::sub
+              cudaLaunchKernel
+                void at::native::vectorized_elementwise_kernel<...>(...)
+              [memory]
+            [memory]""",
+        )
+
+
+@unittest.skipIf(IS_ARM64, "Not working on ARM")
+class TestProfilerTreeCPU(_TestProfilerTreeBase):
+    hw_classification = HardwareClassification.CPU
+
+    @ProfilerTree.mark
+    def test_profiler_experimental_tree(self):
+        self._assert_profiler_tree(
+            "cpu",
+            """\
+            aten::ones
+              aten::empty
+                [memory]
+              aten::fill_
+            aten::ones
+              aten::empty
+                [memory]
+              aten::fill_
+            aten::add
+              [memory]
+            aten::pow
+              aten::result_type
+              aten::to
+              [memory]
+            aten::ones_like
+              aten::empty_like
+                aten::empty_strided
+                  [memory]
+              aten::fill_
+            autograd::engine::evaluate_function: PowBackward0
+              PowBackward0
+                aten::pow
+                  aten::result_type
+                  aten::to
+                  [memory]
+                  aten::copy_
+                aten::mul
+                  [memory]
+                  aten::mul
+                    aten::to
+                      aten::_to_copy
+                        aten::empty_strided
+                          [memory]
+                        aten::copy_
+                    [memory]
+                    [memory]
+                  [memory]
+                aten::mul
+                  [memory]
+                [memory]
+                [memory]
+            autograd::engine::evaluate_function: AddBackward0
+              AddBackward0
+            autograd::engine::evaluate_function: torch::autograd::AccumulateGrad
+              torch::autograd::AccumulateGrad
+                aten::detach
+                  detach
+            [memory]
+            Optimizer.step#SGD.step
+              aten::detach
+                detach
+              aten::clone
+                aten::empty_strided
+                  [memory]
+                aten::copy_
+              aten::add_
+            [memory]""",
+        )
+
+
+@unittest.skipIf(IS_ARM64, "Not working on ARM")
+@requires_xpu
+class TestProfilerTreeXPU(_TestProfilerTreeBase):
+    hw_classification = HardwareClassification.XPU
+
+    @ProfilerTree.mark
+    def test_profiler_experimental_tree(self):
+        self._assert_profiler_tree(
+            "xpu",
+            """\
+            aten::ones
+              aten::empty
+                [memory]
+              aten::fill_
+                urEnqueueKernelLaunchWithArgsExp
+                  at::native::xpu::VectorizedElementwiseKernel<...>
+            aten::ones
+              aten::empty
+                [memory]
+              aten::fill_
+                urEnqueueKernelLaunchWithArgsExp
+                  at::native::xpu::VectorizedElementwiseKernel<...>
+            aten::add
+              urEnqueueKernelLaunchWithArgsExp
+                at::native::xpu::VectorizedElementwiseKernel<...>
+              [memory]
+            aten::pow
+              urEnqueueKernelLaunchWithArgsExp
+                at::native::xpu::VectorizedElementwiseKernel<...>
+              aten::result_type
+              aten::to
+              [memory]
+            aten::ones_like
+              aten::empty_like
+                aten::empty_strided
+                  [memory]
+              aten::fill_
+                urEnqueueKernelLaunchWithArgsExp
+                  at::native::xpu::VectorizedElementwiseKernel<...>
+            autograd::engine::evaluate_function: PowBackward0
+              PowBackward0
+                aten::pow
+                  aten::result_type
+                  aten::to
+                  [memory]
+                  aten::copy_
+                    [xpu d2d copy]
+                aten::mul
+                  [memory]
+                  aten::mul
+                    urEnqueueKernelLaunchWithArgsExp
+                      at::native::xpu::VectorizedElementwiseKernel<...>
+                    [memory]
+                  [memory]
+                aten::mul
+                  urEnqueueKernelLaunchWithArgsExp
+                    at::native::xpu::VectorizedElementwiseKernel<...>
+                  [memory]
+                [memory]
+                [memory]
+            autograd::engine::evaluate_function: AddBackward0
+              AddBackward0
+            autograd::engine::evaluate_function: torch::autograd::AccumulateGrad
+              torch::autograd::AccumulateGrad
+                aten::detach
+                  detach
+            Optimizer.step#SGD.step
+              Optimizer.step#SGD.step
+              aten::detach
+                detach
+              aten::clone
+                aten::empty_strided
+                  [memory]
+                aten::copy_
+                  [xpu d2d copy]
+              aten::_foreach_add_
+                urEnqueueUSMMemcpy
+                  Memcpy H2D (Host (Driver Allocated) -> Device)
+                urEnqueueUSMMemcpy
+                  Memcpy H2D (Host (Driver Allocated) -> Device)
+                urEnqueueKernelLaunchWithArgsExp
+                  at::native::xpu::multi_tensor_apply_kernel<...>
+                aten::empty
+                  [memory]
+                aten::empty
+                  [memory]
+                [memory]
+                [memory]""",
+        )
+
+    @ProfilerTree.mark
+    def test_profiler_experimental_tree_with_stream(self):
+        self._assert_profiler_tree_with_stream(
+            "xpu",
+            """\
+            aten::ones
+              aten::empty
+                [memory]
+              aten::fill_
+                urEnqueueKernelLaunchWithArgsExp
+                  at::native::xpu::VectorizedElementwiseKernel<...>
+            aten::tanh
+              urEnqueueKernelLaunchWithArgsExp
+                at::native::xpu::VectorizedElementwiseKernel<...>
+              [memory]
+            aten::sub
+              urEnqueueKernelLaunchWithArgsExp
+                at::native::xpu::VectorizedElementwiseKernel<...>
+              [memory]
+            aten::tanh
+              urEnqueueKernelLaunchWithArgsExp
+                at::native::xpu::VectorizedElementwiseKernel<...>
+              [memory]
+            aten::sub
+              urEnqueueKernelLaunchWithArgsExp
+                at::native::xpu::VectorizedElementwiseKernel<...>
+              [memory]
+            aten::tanh
+              urEnqueueKernelLaunchWithArgsExp
+                at::native::xpu::VectorizedElementwiseKernel<...>
+              [memory]
+            aten::sub
+              urEnqueueKernelLaunchWithArgsExp
+                at::native::xpu::VectorizedElementwiseKernel<...>
+              [memory]""",
         )
 
 

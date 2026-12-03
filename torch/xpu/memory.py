@@ -55,7 +55,8 @@ def reset_accumulated_memory_stats(device: Device = None) -> None:
     r"""Reset the "accumulated" (historical) stats tracked by the XPU memory allocator.
 
     See :func:`~torch.xpu.memory_stats` for details. Accumulated stats correspond to
-    the `"allocated"` and `"freed"` keys in each individual stat dict.
+    the `"allocated"` and `"freed"` keys in each individual stat dict, as well as
+    `"num_ooms"`.
 
     Args:
         device (torch.device or int or str, optional): selected device. Returns
@@ -118,6 +119,10 @@ def memory_stats(device: Device = None) -> dict[str, Any]:
     - ``peak``: maximum value of this metric.
     - ``allocated``: historical total increase in this metric.
     - ``freed``: historical total decrease in this metric.
+
+    Event counters:
+
+    - ``"num_ooms"``: number of out-of-memory errors thrown.
 
     Args:
         device (torch.device or int or str, optional): selected device. Returns
@@ -640,13 +645,7 @@ def list_gpu_processes(device: "Device" = None) -> str:
     """
     from ctypes import byref, c_uint32
 
-    from . import (
-        _cached_zes_device_infos,
-        _get_pyzes_version,
-        _import_pyzes,
-        _zes_check,
-        _zes_ensure_device_infos,
-    )
+    from . import _get_pyzes_version, _get_zes_device_info, _import_pyzes, _zes_check
 
     pyzes = _import_pyzes()
     version = _get_pyzes_version()
@@ -655,9 +654,7 @@ def list_gpu_processes(device: "Device" = None) -> str:
             f"list_gpu_processes requires pyzes version >= 0.1.2, but found {'.'.join(map(str, version))}"
         )
     device = _get_device_index(device, optional=True)
-    _zes_ensure_device_infos(device)
-
-    info = _cached_zes_device_infos[device]
+    info = _get_zes_device_info(device)
     device_handle = info.device_handle
     proc_count = c_uint32(0)
     _zes_check(

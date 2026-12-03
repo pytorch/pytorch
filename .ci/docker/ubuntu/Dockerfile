@@ -69,8 +69,14 @@ ENV DESIRED_CUDA=${CUDA_VERSION}
 ENV PATH=/usr/local/nvidia/bin:/usr/local/cuda/bin:$PATH
 
 # Install MAGMA into the CUDA toolkit dir (was previously pulled in via conda)
+ARG TARGETARCH
 COPY ./common/install_magma.sh install_magma.sh
-RUN if [ -n "${CUDA_VERSION}" ]; then bash ./install_magma.sh $(echo ${CUDA_VERSION} | cut -f1-2 -d'.'); fi
+RUN if [ -n "${CUDA_VERSION}" ]; then \
+      case "${TARGETARCH:-$(uname -m)}" in \
+        arm64|aarch64) ;; \
+        *) bash ./install_magma.sh $(echo ${CUDA_VERSION} | cut -f1-2 -d'.') ;; \
+      esac; \
+    fi
 RUN rm -f install_magma.sh
 ENV MAGMA_HOME=/usr/local/cuda/magma
 # No effect if cuda not installed
@@ -154,6 +160,17 @@ ARG ONNX
 COPY ./common/install_onnx.sh ./common/common_utils.sh ./
 RUN if [ -n "${ONNX}" ]; then bash ./install_onnx.sh; fi
 RUN rm install_onnx.sh common_utils.sh
+
+ARG CUPTI_PYTHON
+COPY ./common/install_cupti_python.sh ./common/common_utils.sh ./
+RUN if [ -n "${CUPTI_PYTHON}" ]; then bash ./install_cupti_python.sh; fi
+RUN rm install_cupti_python.sh common_utils.sh
+
+ARG CUDA_COMPAT
+ARG TARGETARCH
+COPY ./common/install_cuda_compat.sh ./
+RUN if [ -n "${CUDA_COMPAT}" ]; then bash ./install_cuda_compat.sh; fi
+RUN rm install_cuda_compat.sh
 
 ARG TVM
 # Install apache-tvm for the dynamo tvm backend tests

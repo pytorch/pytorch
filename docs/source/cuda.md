@@ -97,7 +97,31 @@
     Stream
     ExternalStream
     Event
+    execute_on_streams
 ```
+
+### Fork/join execution
+
+`torch.cuda.execute_on_streams(streams, fn, *inputs)` calls `fn` with corresponding
+items from each input sequence on each supplied stream, and returns a list of
+results in stream order. Each input sequence must have one item per stream.
+Ordinary streams, green-context streams, and mixtures are supported.
+Callbacks run sequentially on the host, but their CUDA work can run concurrently.
+Each stream waits for work already queued on the caller's current stream;
+subsequent caller-stream work waits for all work queued by the callbacks.
+This also applies to a single stream and to work queued before a callback raises.
+
+On the caller's device, the helper switches directly between streams and restores
+the caller once. Cross-device execution uses `torch.cuda.stream` to restore
+per-device stream state. Neither path synchronizes the host. After an exception,
+remaining callbacks are not invoked. Callbacks must enqueue work on the supplied
+stream or explicitly join other streams they use. The caller stream is the
+fork/join point, not every device's current stream.
+
+Keep tensors and any owning green contexts alive until their work completes;
+the usual cross-stream tensor lifetime rules still apply.
+Callbacks can enter `torch.cuda.use_mem_pool` themselves to choose the allocator
+used for their results.
 
 ## Graphs (beta)
 
@@ -157,7 +181,19 @@ is not supported on ROCm. Use
 
 The end-to-end workflow: annotate during capture, profile the replay,
 then merge the annotations into the exported trace and view it in
-[Perfetto](https://ui.perfetto.dev). During capture:
+[Perfetto](https://ui.perfetto.dev).
+
+```{note}
+Keep the graphs alive until all profiles using their annotations have been
+exported. For asynchronous Cuspy exports, also call
+`prof.wait_for_exports()` before resetting or destroying the graphs.
+Stopping the profiler or synchronizing CUDA alone does not guarantee that
+buffered profiling records have been processed. Resetting or destroying a
+graph removes its annotations, so pending profiles can lose that metadata.
+Save any Python launch stacks before graph cleanup as well.
+```
+
+During capture:
 
 ```python
 import torch
@@ -212,6 +248,50 @@ Because annotations live in a process-global registry keyed by ids that
 match the profiler's, the pickle of ``dict(get_kernel_annotations())``
 can equally be saved next to a trace and joined offline.
 
+To capture Python launch stacks as well, set
+``annotation_config={"record_py_stacks": True}`` with ``enable_annotations=True``.
+Recording uses Cuspy's CUPTI node-creation callbacks, even when no profiler
+session is running. It requires `cupti-python`, a CUDA >= 13.5 build, CUPTI >= 13.5,
+and a CUPTI subscription not already held by Kineto, Nsight Systems, or another profiler.
+Use Cuspy for subsequent GPU profiling in the same process. Disable autograd
+multithreading during both warmup and capture.
+
+Stacks contain user Python frames on the launching thread for kernel, memcpy,
+memset, batch-memory, event, and host nodes. Framework and generated Inductor
+frames are omitted by default; C++ autograd nodes do not recover their forward Python
+stacks. Conditional and child-graph body stacks require ``key_by="source"``
+(CUPTI and driver >= 13.4); they are omitted with ``key_by="exec"``.
+
+```python
+from torch.cuda.graph_annotations import dump_kernel_py_stacks
+
+g = torch.cuda.CUDAGraph()
+with (
+    torch.autograd.grad_mode.set_multithreading_enabled(False),
+    torch.cuda.graph(
+        g, enable_annotations=True, annotation_config={"record_py_stacks": True}
+    ),
+):
+    y = x @ x.t()
+dump_kernel_py_stacks("graph_stacks.json.gz")
+```
+
+Use ``annotation_config["py_stack_filter_paths"]`` to customize filtering:
+``None`` keeps the defaults, a list or tuple of directory paths replaces them,
+and ``[]`` disables frame filtering. For example, ``{"record_py_stacks": True, "py_stack_filter_paths":
+["/my_project/wrappers"]}`` excludes only frames in that directory. Paths match
+on directory boundaries, and relative paths are resolved when capture begins.
+
+Read stacks with {func}`~torch.cuda.graph_annotations.get_kernel_py_stacks`
+or save them beside the trace with
+{func}`~torch.cuda.graph_annotations.dump_kernel_py_stacks`. The gzip-compressed
+JSON maps decimal node-id strings to newline-separated ``filename:line:function``
+frames, innermost first. With the default ``key_by="exec"``, look up a Cuspy
+Chrome trace event using ``str((args["graph id"] << 32) | args["graph node id"])``.
+For consumers reading CUPTI's ``sourceGraphNodeId``, use ``key_by="source"``
+and look up that ID directly.
+Save after instantiation and before resetting or destroying the graph.
+
 ```{eval-rst}
 .. currentmodule:: torch.cuda.graph_annotations
 ```
@@ -224,6 +304,8 @@ can equally be saved next to a trace and joined offline.
     is_available
     mark_kernels
     get_kernel_annotations
+    get_kernel_py_stacks
+    dump_kernel_py_stacks
     clear_kernel_annotations
 ```
 
@@ -277,6 +359,8 @@ can equally be saved next to a trace and joined offline.
      CUDAPluggableAllocator
      change_current_allocator
      MemPool
+     HostMemPool
+     LocalizedAllocator
 ```
 
 ```{eval-rst}
@@ -394,6 +478,13 @@ configuration steps, which differ from the CUDA ones, are covered in
 
 See the docs for {class}`~torch.cuda.gds.GdsFile` for an example of how to use these.
 
+{meth}`~torch.cuda.gds.GdsFile.load_storage` and {meth}`~torch.cuda.gds.GdsFile.save_storage`
+first wait for the work already enqueued on the current stream, then block the host until the
+transfer completes. {meth}`~torch.cuda.gds.GdsFile.load_storage_async`
+and {meth}`~torch.cuda.gds.GdsFile.save_storage_async` are instead enqueued on the current stream
+and return without waiting, and follow the usual {ref}`stream semantics<cuda-stream-semantics>`.
+All four raise an error during CUDA graph capture.
+
 ```{eval-rst}
 .. currentmodule:: torch.cuda.gds
 ```
@@ -412,33 +503,92 @@ See the docs for {class}`~torch.cuda.gds.GdsFile` for an example of how to use t
 
 ## Green Contexts (experimental)
 
-`torch.cuda.green_contexts` provides thin wrappers around the CUDA Green Context APIs
-to enable more general carveout of SM resources for CUDA kernels.
+{class}`~torch.cuda.green_contexts.GreenContext` supports SM partitioning,
+workqueue configuration, or both for CUDA execution. Green contexts require
+CUDA user-mode driver and `cuda.bindings` 12.8+;
+splitting and workqueue configuration require 13.1+, locality domains and
+localized allocations require 13.4+, and supplemental locality-domain SMs require
+13.5+. These are runtime requirements, not requirements to rebuild PyTorch.
+See the [cuda.bindings installation instructions](https://nvidia.github.io/cuda-python/).
+The loaded CUDA user-mode driver must also provide the required APIs; upgrading
+the bindings alone does not upgrade it. If the system's user-mode driver is too
+old, install the corresponding `cuda-compat` package for a supported GPU/kernel-driver
+combination and prepend its library directory to `LD_LIBRARY_PATH` before
+starting Python. For 13.5 functionality, use `cuda-compat-13-5` and bindings 13.5+:
 
-These APIs require the `cuda.bindings` package and can be used in PyTorch with
-CUDA versions greater than or equal to 12.8. Workqueue configuration requires
-CUDA 13.1 or newer.
-
-Install instructions for `cuda.bindings` can be found here:
-https://nvidia.github.io/cuda-python/
-
-Create streams from the green context and use them like other custom CUDA
-streams:
-
-```python
-ctx = GreenContext(...)
-stream = ctx.Stream()
-with torch.cuda.stream(stream):
-    # torch operations here are using resources from `ctx`
-    pass
+```bash
+python -m pip install 'cuda-bindings>=13.5,<14'
+LD_LIBRARY_PATH=/path/to/cuda-13.5/compat${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} python your_program.py
 ```
 
-Synchronization between green-context streams and other streams is the user's
-responsibility. Use CUDA events to order work, just as you would for any other
-custom stream.
+Replace the path with the installed or extracted compat library directory.
+No compat override is needed when the system-installed user-mode driver already
+supports the required APIs.
 
-The `GreenContext.set_context()` and `GreenContext.pop_context()` methods are
-deprecated compatibility APIs.
+### Partitioning and execution
+
+Create disjoint groups in one operation, then run work on their streams:
+
+```python
+from torch.cuda.green_contexts import GreenContext
+
+a, b = GreenContext.split(num_sms=(8, 16), coscheduled_sm_count=2, device_id=0)
+stream = a.Stream()
+with torch.cuda.stream(stream):
+    x = torch.ones(32, device="cuda:0")
+stream.synchronize()
+```
+
+Use CUDA events to order work across streams, as with other custom streams.
+Partitioning does not reserve SMs against other contexts or guarantee concurrent
+execution. Use {meth}`~torch.cuda.green_contexts.SMPartition.split` to retain the
+remainder or manage partitions directly; its API documentation describes
+subdivision, co-scheduling constraints, discovery, and backfill.
+
+### Locality domains
+
+On multi-domain GPUs, select groups by locality domain. With user-mode driver and
+bindings 13.5+, `include_supplemental_sms=True` also selects eligible domain-owned SMs
+beyond the nominal count. Per-domain group sizes can therefore be uneven:
+
+```python
+from torch.cuda.green_contexts import get_num_locality_domains
+
+contexts = GreenContext.split(
+    locality_domain_ids=tuple(range(get_num_locality_domains(0))),
+    coscheduled_sm_count=2,
+    include_supplemental_sms=True,
+    device_id=0,
+)
+```
+
+Use {func}`~torch.cuda.green_contexts.is_localization_supported` to check
+capability and {func}`~torch.cuda.green_contexts.get_num_sms_per_locality_domain`
+for the nominal SM count; each context's `sm_count` reports its actual allocation.
+See the API docs for per-group options, query initialization/fork behavior, and
+locality guarantees when using `backfill`.
+
+Green-context streams also work with
+{func}`~torch.cuda.execute_on_streams` for fork/join execution.
+
+### Localized allocations
+
+On multi-domain GPUs, {class}`~torch.cuda.LocalizedAllocator` selects physical
+memory from a locality domain. Pair it with a {class}`~torch.cuda.MemPool` to
+cache allocations:
+
+```python
+with torch.cuda.device(0):
+    allocator = torch.cuda.LocalizedAllocator(0, device="cuda:0")
+    pool = torch.cuda.MemPool(allocator=allocator.allocator())
+    with torch.cuda.use_mem_pool(pool, device="cuda:0"):
+        x = torch.ones(1024, device="cuda:0")
+```
+
+Allocation locality does not localize execution; use a green-context stream when
+both are needed. Use the allocator only on its owning device, and keep contexts,
+pools, and tensors alive until their GPU work completes. The allocator API docs
+cover ownership and cleanup behavior.
 
 ```{eval-rst}
 .. currentmodule:: torch.cuda.green_contexts
@@ -450,6 +600,10 @@ deprecated compatibility APIs.
     :nosignatures:
 
     GreenContext
+    SMPartition
+    get_num_locality_domains
+    get_num_sms_per_locality_domain
+    is_localization_supported
 ```
 
 
