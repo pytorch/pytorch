@@ -32,6 +32,7 @@ from torch._environment import is_fbcode
 from torch._higher_order_ops.out_dtype import out_dtype
 from torch._inductor.utils import pad_listlike, round_scalar_to_dtype
 from torch._prims_common import (
+    DimsSequenceType,
     DimsType,
     elementwise_dtypes,
     ELEMENTWISE_TYPE_PROMOTION_KIND,
@@ -266,7 +267,7 @@ def adaptive_max_pool3d(input, output_size):
 
 
 @register_decomposition(aten.flip.default)
-def flip(a: torch.Tensor, dims: DimsType) -> torch.Tensor | NotImplementedType:
+def flip(a: torch.Tensor, dims: DimsSequenceType) -> torch.Tensor | NotImplementedType:
     if a.dtype in utils._packed_shell_float_dtypes:
         return NotImplemented
     return decomp_flip(a, dims)
