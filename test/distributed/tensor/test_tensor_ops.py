@@ -17,6 +17,7 @@ from torch.distributed.tensor import (
 from torch.distributed.tensor._dtensor_spec import TensorMeta
 from torch.distributed.tensor._sharding_prop import ShardingPropagator
 from torch.distributed.tensor.debug import CommDebugMode
+from torch.distributed.tensor.placement_types import _StridedShard
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -584,6 +585,23 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
                 dt.view(new_dtype)
             out = dt.redistribute(device_mesh, [Replicate()]).view(new_dtype)
             self.assertEqual(out.full_tensor().view(dtype), x, atol=0, rtol=0)
+
+        # FSDP2 + TP layout: (_StridedShard(0, sf=tp), Shard(0)) has dp * tp
+        # pieces, so a 1-D size-4 parameter on a 2x2 mesh is even and stays
+        # sharded with no communication.
+        if ws == 4:
+            mesh_2d = init_device_mesh(self.device_type, (2, 2))
+            placements = (_StridedShard(0, split_factor=2), Shard(0))
+            x = torch.randn(4, device=self.device_type)
+            dt = distribute_tensor(x, mesh_2d, placements)
+            for new_dtype in (torch.uint8, torch.bfloat16):
+                with CommDebugMode() as comm_mode:
+                    out = dt.view(new_dtype)
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+                self.assertEqual(out.placements, placements)
+                self.assertEqual(
+                    out.full_tensor().view(torch.float32), x, atol=0, rtol=0
+                )
 
         # Other dims, and the last dim with the same element size, stay sharded.
         x = torch.randn(4, ws + 1, device=self.device_type)

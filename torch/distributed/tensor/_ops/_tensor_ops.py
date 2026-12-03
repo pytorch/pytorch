@@ -173,18 +173,27 @@ def _view_dtype_redistribute_reason(
     # A new element size rescales each rank's last dim on its own. That only
     # matches the global chunking when both the input and the output last dim
     # are evenly sharded.
+    # Same count as is_tensor_evenly_shardable_on_dim: a _StridedShard's
+    # split_factor is already covered by the shards after it (e.g.
+    # (_StridedShard(d, sf=tp), Shard(d)) has dp * tp pieces), but its
+    # split_factor groups must split evenly too. guard_or_false: an unknown
+    # (symbolic) size counts as uneven rather than adding a guard.
     num_shards = 1
+    divisors: list[int] = []
     for mesh_dim, placement in enumerate(spec.placements):
         if _is_shard_like(placement) and placement.dim == ndim - 1:
             num_shards *= spec.mesh.size(mesh_dim)
             if isinstance(placement, _StridedShard):
-                num_shards *= placement.split_factor
+                divisors.append(placement.split_factor * num_shards)
     if num_shards == 1:
         return None
+    divisors.append(num_shards)
     in_size = cast(int, meta.shape[-1])
     out_size = in_size * meta.dtype.itemsize // dtype.itemsize
-    if guard_or_false(in_size % num_shards == 0) and guard_or_false(
-        out_size % num_shards == 0
+    if all(
+        guard_or_false(size % divisor == 0)
+        for size in (in_size, out_size)
+        for divisor in divisors
     ):
         return None
     return (
