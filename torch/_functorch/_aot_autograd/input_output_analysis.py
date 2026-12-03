@@ -345,7 +345,11 @@ def create_synthetic_base_metadata(
                 requires_grad_for_backward=o.requires_grad_for_backward,
                 # view_meta_sequence is recorded against the original input, not
                 # the synthetic base, so replaying it would pick the wrong slice.
-                # Fall back to regenerating from the traced output.
+                # Without it, AliasOfInputHandler regenerates the output from the
+                # graph's runtime output via as_strided, which takes that output's
+                # offset as relative to the synthetic base. This holds because a
+                # set_() output's data mutations are mutations of the synthetic
+                # base, so the graph returns it as a view of the updated base.
                 view_meta_sequence=None
                 if o.set_onto_input and input_merged
                 else o.view_meta_sequence,
