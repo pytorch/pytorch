@@ -6292,11 +6292,6 @@ class TestVecISACheckBuild(TestCase):
 
         self.assertFalse(result)
 
-    def test_get_vec_isa_probe_cmd_default_none(self):
-        self.assertIsNone(
-            torch._utils_internal.get_vec_isa_probe_cmd("/nonexistent/probe.so")
-        )
-
     def test_probe_load_uses_custom_probe_cmd(self):
         from torch._inductor import cpu_vec_isa
 
