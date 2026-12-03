@@ -43,7 +43,9 @@ from torch.testing._internal.common_utils import dtype_name, freeze_rng_state, r
     TEST_WITH_TORCHDYNAMO, HardwareClassification, serialTest, decorateIf, skipIfCppFakeTensor, \
     skipIfXpu
 from torch.testing._internal.common_cuda import TEST_CUDA, TEST_CUDNN, \
-    SM80OrLater, SM90OrLater, has_device_side_assert
+    SM80OrLater, has_device_side_assert
+from torch._native.ops.norm.rmsnorm_impl import _SUPPORTED_ARCHES as _CUTEDSL_RMSNORM_ARCHES
+from torch._native.utils.capability import _arch_ok as _cutedsl_arch_ok
 from torch.testing._internal.common_nn import NNTestCase, NewModuleTest, CriterionTest, \
     module_tests, criterion_tests, loss_reference_fns, _create_basic_net, \
     ctcloss_reference, get_new_module_tests, single_batch_reference_fn, _test_bfloat16_ops, _test_module_empty_input
@@ -18708,9 +18710,13 @@ def _make_misaligned_rmsnorm_input(
     return x
 
 
+_CUTEDSL_RMSNORM_ARCH_OK = TEST_CUDA and _cutedsl_arch_ok(torch.cuda.current_device(), _CUTEDSL_RMSNORM_ARCHES)
+_CUTEDSL_RMSNORM_SKIP = f"cutedsl rms_norm override requires SM major in {_CUTEDSL_RMSNORM_ARCHES}"
+
+
 @unittest.skipIf(not TEST_CUDA, "CUDA not available")
 @skipIfNoCuteDSL
-@unittest.skipIf(not SM90OrLater, "cutedsl rms_norm override requires SM90+")
+@unittest.skipIf(not _CUTEDSL_RMSNORM_ARCH_OK, _CUTEDSL_RMSNORM_SKIP)
 class TestFusedRMSNormOverrideRouting(TestCase):
     """Stage 1: verify the override's cond predicates return True/False as
     expected on the exact inputs stage 2 uses.
@@ -19005,7 +19011,7 @@ class TestFusedRMSNormOverrideRouting(TestCase):
 
 @unittest.skipIf(not TEST_CUDA, "CUDA not available")
 @skipIfNoCuteDSL
-@unittest.skipIf(not SM90OrLater, "cutedsl rms_norm override requires SM90+")
+@unittest.skipIf(not _CUTEDSL_RMSNORM_ARCH_OK, _CUTEDSL_RMSNORM_SKIP)
 class TestFusedRMSNormOverrideNumerics(TestCase):
     """Stage 2: numerical equivalence between the cutedsl override and aten.
 

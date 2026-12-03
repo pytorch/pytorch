@@ -37,7 +37,7 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_CUBLASLT_MNK4, PLATFORM_SUPPORTS_FLASH_ATTENTION, PLATFORM_SUPPORTS_FP8,
     PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
-    SM53OrLater, SM80OrLater, SM90OrLater, PLATFORM_SUPPORTS_MXFP8_CAST, with_tf32_off, TEST_CUDNN,
+    SM53OrLater, SM80OrLater, PLATFORM_SUPPORTS_MXFP8_CAST, with_tf32_off, TEST_CUDNN,
     _get_torch_cuda_version,
 )
 from torch.testing._internal.common_quantized import (
@@ -4877,7 +4877,7 @@ def sample_inputs_rms_norm(opinfo, device, dtype, requires_grad, **kwargs):
 
 def sample_inputs_rms_norm_cutedsl(opinfo, device, dtype, requires_grad, **kwargs):
     # Shapes chosen to land on the quack/cutedsl override's supported path:
-    # fp16/bf16/fp32, SM 9.x/10.x, rank >= 2.
+    # fp16/bf16/fp32, a supported arch, rank >= 2.
     make_arg = partial(make_tensor, device=device, dtype=dtype, requires_grad=requires_grad)
     cases = (
         ((8, 128), (128,), {'eps': 1e-5}),
@@ -23238,6 +23238,9 @@ dsl_ops_by_dsl.setdefault('triton', []).append(
 )
 
 if "cutedsl" in dsl_ops_by_dsl:
+    from torch._native.ops.norm.rmsnorm_impl import _SUPPORTED_ARCHES as _cutedsl_arches
+    from torch._native.utils.capability import _arch_ok
+
     dsl_ops_by_dsl["cutedsl"].append(
         OpInfo(
             "nn.functional.quantize_tensor",
@@ -23300,7 +23303,8 @@ if "cutedsl" in dsl_ops_by_dsl:
             sample_inputs_func=sample_inputs_rms_norm_cutedsl,
             decorators=[
                 onlyCUDA,
-                skipCUDAIf(not SM90OrLater, "cutedsl rms_norm override requires SM90+"),
+                skipCUDAIf(not (TEST_CUDA and _arch_ok(torch.cuda.current_device(), _cutedsl_arches)),
+                           f"cutedsl rms_norm override requires SM major in {_cutedsl_arches}"),
             ],
             skips=(
                 # test_dtypes probes every dtype and expects the listed set
