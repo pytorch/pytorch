@@ -495,19 +495,25 @@ def _build_radix_select_topk_module(
             # Accumulate the current byte histogram.
             prefix = s_prefix[0]
             decided_mask = s_mask[0]
+            # Software pipeline: load tile step + 1 before consuming tile step.
+            # The last step reloads its own tile, and that value is unused.
+            cur = _load_vec(spec, copy_atom_v, input_div, tid)
             for step in range(vec_iters):
-                rvals = _load_vec(
-                    spec, copy_atom_v, input_div, step * block_threads + tid
+                next_step = (step + 1 < vec_iters).select(step + 1, step)
+                nxt = _load_vec(
+                    spec, copy_atom_v, input_div, next_step * block_threads + tid
                 )
+                fx.rocdl.sched_barrier(0)  # keep the load above the consume code
                 for vi in range_constexpr(spec.vec):
                     accumulate_radix_byte_hist(
-                        spec.to_ord(rvals[vi]),
+                        spec.to_ord(cur[vi]),
                         byte_pos,
                         prefix,
                         decided_mask,
                         shift,
                         sign_bit_xor_val,
                     )
+                cur = nxt
             for step in range(scalar_tail_iters):
                 col = vec_end + step * block_threads + tid
                 if col < n:
@@ -651,15 +657,19 @@ def _build_radix_select_topk_module(
                         vals[pos] = val
                         idxs[pos] = idx
 
+            cur = _load_vec(spec, copy_atom_v, input_div, tid)
             for step in range(vec_iters):
+                next_step = (step + 1 < vec_iters).select(step + 1, step)
+                nxt = _load_vec(
+                    spec, copy_atom_v, input_div, next_step * block_threads + tid
+                )
+                fx.rocdl.sched_barrier(0)
                 tile_base = step * tile
                 base = tile_base + tid * spec.vec
-                rvals = _load_vec(
-                    spec, copy_atom_v, input_div, step * block_threads + tid
-                )
                 for vi in range_constexpr(spec.vec):
                     idx = fx.Int32(base + vi)
-                    gather_candidate(rvals[vi], idx, s_vals, s_idxs)
+                    gather_candidate(cur[vi], idx, s_vals, s_idxs)
+                cur = nxt
             for step in range(scalar_tail_iters):
                 col = vec_end + step * block_threads + tid
                 if col < n:
