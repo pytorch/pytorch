@@ -93,6 +93,7 @@ from torch.testing._internal.common_device_type import (
     onlyOn,
     PYTORCH_CUDA_MEMCHECK,
     skipCUDAIf,
+    skipXPUIf,
 )
 from torch.testing._internal.common_methods_invocations import (
     sample_inputs_take_along_dim,
@@ -22182,6 +22183,7 @@ class MiscTestsDevice(torch._inductor.test_case.TestCase):
         capture_scalar_outputs=True, capture_dynamic_output_shape_ops=True
     )
     @torch._functorch.config.patch(fake_tensor_propagate_real_tensors=True)
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6497")
     def test_interpolate_propagate_real_tensors(self, device):
         real_tensor_refs = []
         from torch._subclasses.fake_tensor import (
