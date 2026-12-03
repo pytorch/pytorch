@@ -304,10 +304,10 @@ class FSDPParamGroup:
         # Whether to unshard in backward: can be overridden by the user if the
         # parameters in this group are not needed for backward (e.g. embedding)
         self.unshard_in_backward: bool = True
-        # Whether this group's module is in FSDPModule.set_isolated_pass(True):
+        # Whether this group's module is in FSDPModule.set_isolated_execution(True):
         # its parameters stay unsharded, its gradients accumulate, and its
         # forwards and backwards leave the backward prefetch order alone
-        self._in_isolated_pass: bool = False
+        self._in_isolated_execution: bool = False
 
         # - CUDA events for stream synchronization
         # Holds the all-gather output buffer, sync objects, and metadata
@@ -499,7 +499,7 @@ class FSDPParamGroup:
                 *self.comm_ctx.get_all_gather_streams(
                     async_op,
                     TrainingState.IDLE
-                    if self._in_isolated_pass
+                    if self._in_isolated_execution
                     else self._training_state,
                 ),
                 self.device,
@@ -589,7 +589,7 @@ class FSDPParamGroup:
         if (
             not async_op
             and self._training_state == TrainingState.FORWARD
-            and not self._in_isolated_pass
+            and not self._in_isolated_execution
             and world_size > 1
         ):
             # Defer free to allow for overlap of this copy-out with next
@@ -645,7 +645,7 @@ class FSDPParamGroup:
         self._restore_unsharded_grad_dtypes()
         self._partial_reduce_output = None
         self._post_backward_pending = False
-        self._in_isolated_pass = False
+        self._in_isolated_execution = False
         self._partial_reduce_output_layout.clear()
         self._post_forward_indices.clear()
         self._training_state = TrainingState.IDLE
@@ -685,7 +685,7 @@ class FSDPParamGroup:
             # it shouldn't change post_forward_order
             if not is_bw():
                 self.reshard()
-                if not self._in_isolated_pass:
+                if not self._in_isolated_execution:
                     self._record_post_forward()
             self._training_state = TrainingState.IDLE
             return output
@@ -709,7 +709,7 @@ class FSDPParamGroup:
             self._training_state = TrainingState.PRE_BACKWARD
             self.unshard(self.unshard_async_op)  # no-op if prefetched
             self.wait_for_unshard()
-            if default_prefetch and not self._in_isolated_pass:
+            if default_prefetch and not self._in_isolated_execution:
                 self._backward_prefetch()
 
     @_dynamo_disable
@@ -730,10 +730,10 @@ class FSDPParamGroup:
             )
             self._training_state = TrainingState.POST_BACKWARD
             with record_function(self._with_fqn("FSDP::post_backward_reshard")):
-                if not self.reduce_grads or self._in_isolated_pass:
+                if not self.reduce_grads or self._in_isolated_execution:
                     self._post_backward_pending = True
                     self._restore_unsharded_grad_dtypes()
-                    if self.reshard_after_backward and not self._in_isolated_pass:
+                    if self.reshard_after_backward and not self._in_isolated_execution:
                         self.reshard()
                     return
                 self._post_backward_pending = False
@@ -959,8 +959,8 @@ class FSDPParamGroup:
             param = getattr(fsdp_param, "_unsharded_param", None)
             if param is None or not param.requires_grad:
                 continue
-            # The backwards of an isolated pass accumulate across backwards
-            syncs = self.reduce_grads and not self._in_isolated_pass
+            # Backwards under isolated execution accumulate across backwards
+            syncs = self.reduce_grads and not self._in_isolated_execution
             defer = syncs or param.grad is not None
             param.grad_dtype = None if defer else fsdp_param.unsharded_grad_dtype
 
@@ -1236,7 +1236,9 @@ class FSDPParamGroup:
     # Properties #
     @property
     def _reshard_after_forward(self) -> bool:
-        return self.post_forward_mesh_info is not None and not self._in_isolated_pass
+        return (
+            self.post_forward_mesh_info is not None and not self._in_isolated_execution
+        )
 
     @property
     def _use_post_forward_mesh(self) -> bool:

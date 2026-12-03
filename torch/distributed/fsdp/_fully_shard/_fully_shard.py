@@ -381,15 +381,16 @@ class FSDPModule:
         """
         self._get_fsdp_state()._reshard()
 
-    def set_isolated_pass(self, isolated_pass: bool) -> None:
+    def set_isolated_execution(self, enabled: bool) -> None:
         """
-        Marks this module as running isolated forward/backward passes on its
-        own (for example, chunked loss passes through an output projection
-        after the root module's forward). This is a pure state toggle that
-        issues no collectives; calling ``set_isolated_pass(False)`` is always
-        safe in a ``finally`` block, including after exceptions.
+        Isolates forward and backward execution of this module from the rest
+        of the FSDP module hierarchy (for example, repeated chunked-loss calls
+        through an output projection after the root module's forward). This is
+        a pure state toggle that issues no collectives; calling
+        ``set_isolated_execution(False)`` is always safe in a ``finally``
+        block, including after exceptions.
 
-        While ``isolated_pass=True``:
+        While ``enabled=True``:
 
         - Parameters unshard lazily on the first forward (if sharded) and stay
           unsharded across subsequent forwards and backwards.
@@ -399,35 +400,38 @@ class FSDPModule:
         - Running another FSDP module's forward or backward, or calling
           :meth:`reshard` on this module, raises ``RuntimeError``.
 
-        After ``set_isolated_pass(False)``:
+        After ``set_isolated_execution(False)``:
 
-        - For forward-only passes (e.g. ``torch.no_grad``), call :meth:`reshard`
+        - For forward-only calls (e.g. ``torch.no_grad``), call :meth:`reshard`
           explicitly if you want to release full parameters.
         - If an outer backward through the rest of the model follows, run it
           normally; shared groups (e.g. ``fully_shard([norm, output])``) stay
           unsharded for that backward without re-gathering, and any pending
           gradients are reduced when the outer backward finishes.
         - If no outer backward follows (e.g. frozen decoder), call
-          :meth:`finish_isolated_backward` explicitly.
+          :meth:`run_post_backward` explicitly.
 
         Args:
-            isolated_pass (bool): Whether to enable or disable isolated pass
-                mode on this module.
+            enabled (bool): Whether to enable or disable isolated execution on
+                this module.
         """
-        self._get_fsdp_state().set_isolated_pass(isolated_pass)
+        self._get_fsdp_state().set_isolated_execution(enabled)
 
-    def finish_isolated_backward(self) -> None:
+    def run_post_backward(self) -> None:
         """
-        Finishes the FSDP tree's backward pass after backward(s) ran under
-        :meth:`set_isolated_pass` and no outer backward through the rest of the
-        model will follow (for example, a chunked loss with a frozen decoder).
+        Runs FSDP's root post-backward callback explicitly for the current
+        iteration (for example, after backwards ran under
+        :meth:`set_isolated_execution` and no outer backward through the rest
+        of the model will follow).
 
-        Call :meth:`set_isolated_pass(False)` first. Reduces and reshards any
-        accumulated gradients according to current FSDP settings (or marks them
-        pending when :meth:`set_manual_backward_finalization` is enabled), and
-        waits for reductions when :meth:`set_is_last_backward` is true.
+        Call :meth:`set_isolated_execution(False)` first. For all FSDP modules
+        in the hierarchy, reduces and reshards pending gradients per current
+        settings (or marks them pending when
+        :meth:`set_manual_backward_finalization` is enabled), and waits for
+        reductions when :meth:`set_is_last_backward` is true and manual
+        finalization is not active.
         """
-        self._get_fsdp_state().finish_isolated_backward()
+        self._get_fsdp_state().run_post_backward()
 
     def set_keep_unsharded_storage(self, keep: bool, *, recurse: bool = True) -> None:
         """
