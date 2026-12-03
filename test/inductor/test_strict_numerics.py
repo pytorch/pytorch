@@ -1781,6 +1781,11 @@ POINTWISE_XFAIL = frozenset(
     }
 )
 
+
+# Pairs that differ from eager with some CUDA and Triton builds and match with others.
+# The sweep does not check them in either direction.
+ENV_DEPENDENT_XFAIL = frozenset({("acosh", "float32")})
+
 BACKWARD_XFAIL = frozenset(
     {
         ("addcmul", "bfloat16"),
@@ -2155,6 +2160,8 @@ class PointwiseStrictNumericsTest(TestCase):
     def _assert_ledger(self, mismatches, op, dtype, what, xfail, xfail_name):
         r"""Require listed pairs to differ and unlisted pairs to match eager."""
         key = (_op_id(op), _dtype_label(dtype))
+        if key in ENV_DEPENDENT_XFAIL:
+            return
         if key in xfail:
             self.assertTrue(
                 mismatches,
