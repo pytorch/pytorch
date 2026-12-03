@@ -257,7 +257,9 @@ _DIV_RULES: list[list[Placement]] = [
 
 def _div_scalar_partial_rules(args_schema: ArgsType) -> list[list[Placement]]:
     # The scalar divisor is known (and in the cache key) for div.Scalar, so a
-    # zero divisor reduces the partial first instead of giving nan.
+    # zero divisor reduces the partial first instead of giving nan. Only for
+    # the out-of-place op: in-place div_.Scalar cannot change self's placement,
+    # so it keeps the static rules (the same accepted gap as div_.Tensor).
     divisor = args_schema[1]
     if isinstance(divisor, (bool, int, float, complex)) and divisor != 0:
         return _UNARY_LINEAR_RULES
@@ -287,13 +289,12 @@ scalar_linear_ops = [
 ]
 
 # div.Scalar keys the sharding cache on its scalar, so it can drop the partial
-# rules for a zero divisor. Foreach ops do not key on their scalars (optimizers
-# pass new ones every step, which would grow the cache), so they keep them.
+# rules for a zero divisor. div_.Scalar is in-place, so reducing first is not
+# possible and it keeps them, as do the foreach ops, which do not key on their
+# scalars (optimizers pass new ones every step, which would grow the cache).
 for op in scalar_linear_ops:
     rules: _PartialExtraRules = (
-        _div_scalar_partial_rules
-        if op in (aten.div.Scalar, aten.div_.Scalar)
-        else _UNARY_LINEAR_RULES
+        _div_scalar_partial_rules if op == aten.div.Scalar else _UNARY_LINEAR_RULES
     )
     _register_single_dim_pointwise(op, rules, static_argnum=1)
 
