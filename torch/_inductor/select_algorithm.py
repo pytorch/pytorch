@@ -1950,10 +1950,13 @@ class TritonTemplateKernel(TritonKernel):
     def _config_supports_reduction_epilogue(self) -> bool:
         """Whether this config may host a reduction epilogue."""
         return not (
-            # Automatic warp specialization's data partitioning and 2CTA are
-            # untested with reduction epilogues.
+            # Automatic warp specialization's data partitioning is untested
+            # with reduction epilogues.
             self.meta.get("DATA_PARTITION_FACTOR", 1) > 1
-            or self.meta.get("TWO_CTAS", False)
+            # 2CTA is supported by the bmm template (the only one that sets
+            # LOGICAL_N): the phantom row tile a cluster adds stores no result
+            # or partial. The persistent TMA mm template hangs with one.
+            or (self.meta.get("TWO_CTAS", False) and "LOGICAL_N" not in self.meta)
             # The bmm template's rank-2 output path; untested.
             or self.meta.get("FLATTEN_OUTPUT", False)
         )
@@ -3348,16 +3351,17 @@ class TritonTemplateKernel(TritonKernel):
         partials after the kernel. Nodes run over the stored value with the
         template's own indices and mask, like pointwise epilogues."""
         (slot, last), val_shape = self.batch_loops[subgraph_idx]
-        tile = self.output_tiles[subgraph_idx][1]
-        partials = batch_reduction_partials(tile, self.output_node)
+        origin, tile, _ = self.output_tiles[subgraph_idx]
+        two_ctas = bool(self.meta.get("TWO_CTAS", False))
+        partials = batch_reduction_partials(tile, self.output_node, two_ctas)
         if partials is None:
             raise AssertionError(
                 f"batch sums have no partials layout for template tile {tile}"
             )
-        if self.meta.get("NUM_SMS") != get_num_sms():
+        if self.meta.get("NUM_SMS") != get_num_sms(two_ctas=two_ctas):
             raise AssertionError(
                 f"batch sums need the template's NUM_SMS ({self.meta.get('NUM_SMS')}) "
-                f"to match the device's SM count ({get_num_sms()})"
+                f"to match the device's SM count ({get_num_sms(two_ctas=two_ctas)})"
             )
         m, n = map(int, self.output_node.get_size()[1:])
         batch, row, col = self.output_index_symbols[subgraph_idx]
@@ -3393,7 +3397,9 @@ class TritonTemplateKernel(TritonKernel):
                     )
                 )
                 indexing = self.indexing(index, block_ptr=False)
-                mask = f"({last})"
+                # The phantom row tile a 2-CTA cluster adds to an odd count
+                # shares its partner's slot; it holds none of the batch.
+                mask = f"({last}) & ({origin[1]} < {m})"
                 if indexing.mask_str != "None":
                     mask = f"{indexing.mask_str} & {mask}"
                 self.stores.writeline(
@@ -5157,6 +5163,7 @@ class TritonTemplate(KernelTemplate):
             ),
             hint_override=hint_override,
             output_tile=result.output_tile,
+            output_two_ctas=bool(result.kernel_options.get("TWO_CTAS", False)),
         )
 
 
@@ -5303,6 +5310,7 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
         store_output_fusion_allowed_inputs: OrderedSet[str] | None = None,
         hint_override: int | None = None,
         output_tile: tuple[int, int, int] | None = None,
+        output_two_ctas: bool = False,
     ) -> None:
         super().__init__(name, input_nodes, layout, description)
         self.make_kernel_render = make_kernel_render
@@ -5331,6 +5339,7 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
         )
         self.hint_override = hint_override
         self.output_tile = output_tile
+        self.output_two_ctas = output_two_ctas
 
         self.n_regs = None
 
@@ -5379,6 +5388,7 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
                 self.store_output_fusion_allowed_inputs
             ),
             output_tile=self.output_tile,
+            output_two_ctas=self.output_two_ctas,
         )
         # Pass KTC annotation to the buffer for encoding
         if "ktc" in self.annotations:

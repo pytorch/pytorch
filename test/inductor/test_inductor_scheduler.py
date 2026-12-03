@@ -1119,7 +1119,7 @@ class TestScheduler(TestCase):
             ) as supported,
             patch(
                 "torch._inductor.codegen.simd.tile_fits_reduction_epilogue",
-                side_effect=lambda tile, template, nodes: tile[1] >= 256,
+                side_effect=lambda tile, template, nodes, two_ctas: tile[1] >= 256,
             ) as fits,
         ):
             self.assertEqual(

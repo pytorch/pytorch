@@ -518,29 +518,34 @@ def batch_matrix_tiles(tile: tuple[int, int, int], template: ir.Buffer) -> int:
 
 
 def batch_reduction_partials(
-    tile: tuple[int, int, int], template: ir.Buffer
+    tile: tuple[int, int, int], template: ir.Buffer, two_ctas: bool = False
 ) -> int | sympy.Expr | None:
     """The number of partial sums a batch reduction over template output tiles
     of shape tile stores, or None if it can't. Each program of the persistent
     batched template must see the same (row, col) tile on every iteration, so
     the program count, min(SMs, B * tiles per batch), must be a multiple of the
-    tiles per batch."""
+    tiles per batch. Under 2-CTA, each batch's row tiles round up to even and
+    the SM count is the even 2-CTA worker count."""
     b, *mn = template_output_size(template)
     m, n = map(int, mn)
-    tiles_per_batch = ceildiv(m, tile[0]) * ceildiv(n, tile[1] * tile[2])
+    row_tiles = ceildiv(m, tile[0])
+    if two_ctas:
+        row_tiles = ceildiv(row_tiles, 2) * 2
+    tiles_per_batch = row_tiles * ceildiv(n, tile[1] * tile[2])
+    num_sms = get_num_sms(two_ctas=two_ctas)
     if tile[2] != 1:
         return None
     if isinstance(b, sympy.Integer):
-        programs = min(get_num_sms(), int(b) * tiles_per_batch)
+        programs = min(num_sms, int(b) * tiles_per_batch)
         if programs % tiles_per_batch:
             return None
         return programs // tiles_per_batch
     # A dynamic batch can launch either B * T programs (small B) or one per SM
     # (large B), so T must divide the SM count too, and there are
     # min(B, SMs // T) partials.
-    if get_num_sms() % tiles_per_batch:
+    if num_sms % tiles_per_batch:
         return None
-    return Min(b, get_num_sms() // tiles_per_batch)
+    return Min(b, num_sms // tiles_per_batch)
 
 
 def reduction_output_name(node: scheduler.BaseSchedulerNode) -> str:
@@ -873,6 +878,7 @@ def tile_fits_reduction_epilogue(
     tile: tuple[int, int, int] | None,
     template: ir.Buffer,
     epilogue_nodes: Sequence[scheduler.BaseSchedulerNode],
+    two_ctas: bool = False,
 ) -> bool:
     """Whether epilogue_nodes, including row or column reductions, can be
     generated over template output tiles of shape tile (rows, cols, subtiles).
@@ -890,7 +896,10 @@ def tile_fits_reduction_epilogue(
         for axis in axes
     ):
         return False
-    if BATCH_AXIS in axes and batch_reduction_partials(tile, template) is None:
+    if (
+        BATCH_AXIS in axes
+        and batch_reduction_partials(tile, template, two_ctas) is None
+    ):
         return False
     partials, after = finished_after_kernel(tile, template, epilogue_nodes)
     if any(node.is_reduction() for node in after) or not all(
@@ -5678,7 +5687,13 @@ class SIMDScheduling(BaseScheduling):
                 if isinstance(template, ir.TritonTemplateBuffer)
                 else None
             )
-            if not tile_fits_reduction_epilogue(tile, template, epilogue_nodes):
+            two_ctas = (
+                isinstance(template, ir.TritonTemplateBuffer)
+                and template.output_two_ctas
+            )
+            if not tile_fits_reduction_epilogue(
+                tile, template, epilogue_nodes, two_ctas
+            ):
                 raise AssertionError(
                     f"output tile {tile} can't hold the reduction epilogue of "
                     f"{template.get_name()} (size {template.get_size()}); the "
