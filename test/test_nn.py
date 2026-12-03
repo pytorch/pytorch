@@ -11899,6 +11899,72 @@ class TestNNDeviceType(NNTestCase):
             with torch.backends.cudnn.flags(enabled=False):
                 self._test_batchnorm_grad(device)
 
+    def _test_norm_second_order_forward_ad(self, fn, device, dtype):
+        # A norm jvp formula that consumes the kernel's saved mean/invstd is right to first
+        # order but silently drops the d(mean) and d(invstd) terms once differentiated again.
+        # gradgradcheck only covers fwd-over-rev, which stays correct either way, so the two
+        # compositions below are the only ones that expose it.
+        for t_val in (-6.0, -0.5, 0.0, 0.3, 2.5):
+            t = torch.tensor(t_val, dtype=dtype, device=device)
+            ones = torch.ones_like(t)
+
+            leaf = t.clone().requires_grad_()
+            (first,) = torch.autograd.grad(fn(leaf), leaf, create_graph=True)
+            expected = torch.autograd.grad(first, leaf)[0]
+
+            # Forward over forward: both levels go through the jvp formula.
+            nested_jvp = torch.func.jvp(lambda t: torch.func.jvp(fn, (t,), (ones,))[1], (t,), (ones,))[1]
+            self.assertEqual(nested_jvp, expected, msg=f"fwd-over-fwd at t={t_val}")
+
+            # Reverse over forward: backpropagates through the jvp formula's own graph.
+            leaf = t.clone().requires_grad_()
+            with fwAD.dual_level():
+                tangent = fwAD.unpack_dual(fn(fwAD.make_dual(leaf, ones))).tangent
+            rev_over_fwd = torch.autograd.grad(tangent, leaf)[0]
+            self.assertEqual(rev_over_fwd, expected, msg=f"rev-over-fwd at t={t_val}")
+
+    @onlyNativeDeviceTypes
+    @dtypes(torch.double)
+    @parametrize_test("normalized_shape", [(5,), (3, 5)])
+    @parametrize_test("affine", [True, False])
+    def test_layernorm_second_order_forward_ad(self, device, dtype, normalized_shape, affine):
+        make = partial(torch.randn, dtype=dtype, device=device)
+        base, coef = make(4, 3, 5), make(4, 3, 5)
+        weight = make(normalized_shape) if affine else None
+        bias = make(normalized_shape) if affine else None
+
+        def fn(t):
+            x = base + t * coef + t * t * coef.flip(0)
+            y = F.layer_norm(x, normalized_shape, weight=weight, bias=bias, eps=0.25)
+            return (y * coef).sum()
+
+        self._test_norm_second_order_forward_ad(fn, device, dtype)
+
+    def _test_norm_low_precision_forward_ad(self, fn, device, dtype):
+        # The jvp recomputes the statistics, which must be done in the op math dtype
+        # as the kernels do: compare against the same computation done in float32.
+        x = torch.randn(4, 3, 5, dtype=dtype, device=device)
+        v = torch.randn(4, 3, 5, dtype=dtype, device=device)
+
+        def tangent(x, v):
+            with fwAD.dual_level():
+                return fwAD.unpack_dual(fn(fwAD.make_dual(x, v))).tangent
+
+        actual = tangent(x, v)
+        self.assertEqual(actual.dtype, dtype)
+        self.assertEqual(actual.float(), tangent(x.float(), v.float()), atol=5e-2, rtol=5e-2)
+
+    @skipIfTorchDynamo("fwAD.make_dual reaches the native kernel under FakeTensor tracing")
+    @onlyNativeDeviceTypes
+    @dtypes(torch.bfloat16, torch.half)
+    def test_layernorm_forward_ad_low_precision(self, device, dtype):
+        def fn(x):
+            weight = torch.linspace(0.5, 1.5, 5, dtype=x.dtype, device=x.device)
+            bias = torch.linspace(-1, 1, 5, dtype=x.dtype, device=x.device)
+            return F.layer_norm(x, (5,), weight, bias, eps=1e-5)
+
+        self._test_norm_low_precision_forward_ad(fn, device, dtype)
+
     @onlyAccelerator
     def test_layernorm_half_precision(self, device):
         width = 128
