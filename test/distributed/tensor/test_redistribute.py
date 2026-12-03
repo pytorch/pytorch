@@ -39,6 +39,7 @@ from torch.distributed.tensor._redistribute import (
     _redistribute_cost_sort_key,
     _TransformInfo,
     disable_redistribute_transform_optimization,
+    DTensorRedistributePlanner,
     redistribute_local_tensor,
     use_min_cost_redistribution_plan,
 )
@@ -1031,6 +1032,42 @@ class RedistributeTest(DTensorContinuousTestBase):
             distribute_tensor(full, device_mesh, [Partial("sum")])
         )
 
+    def test_replicate_partial_sum_bool_round_trip(self):
+        # Bool sum reduces as logical OR, so Replicate -> Partial("sum") keeps
+        # the value on mesh coordinate 0 and False elsewhere, and reducing back
+        # to Replicate restores it exactly, as bool.
+        device_mesh = self.build_device_mesh()
+        full = torch.tensor(
+            [[True, False, True], [False, False, True]], device=self.device_type
+        )
+
+        def check_split(partial):
+            self.assertEqual(partial.placements, (Partial("sum"),))
+            local = partial.to_local()
+            if self.is_local_tensor_enabled:
+                local_by_rank = dict(local._local_tensors)
+            else:
+                local_by_rank = {self.rank: local}
+            for rank, t in local_by_rank.items():
+                expected = full if rank == 0 else torch.zeros_like(full)
+                self.assertEqual(t, expected, exact_dtype=True)
+
+        # Explicit distribute, and the implicit partition add(R, P(sum)) does.
+        partial = distribute_tensor(full, device_mesh, [Partial("sum")])
+        check_split(partial)
+        replica = distribute_tensor(full, device_mesh, [Replicate()])
+        no_op = distribute_tensor(torch.zeros_like(full), device_mesh, [Partial("sum")])
+        with CommDebugMode() as comm_mode:
+            added = torch.add(replica, no_op)
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+        check_split(added)
+
+        for p in (partial, added):
+            back = p.redistribute(device_mesh, [Replicate()])
+            self.assertEqual(back.placements, (Replicate(),))
+            self.assertEqual(back.to_local(), full, exact_dtype=True)
+            self.assertEqual(p.full_tensor(), full, exact_dtype=True)
+
     def test_add_replicate_partial_sum_integer(self):
         # add(R, P(sum)) partitions the Replicate operand instead of reducing
         # the partial one; the result must stay int64 and exact.
@@ -1933,6 +1970,17 @@ class DistributeWithStridedShardTest(DTensorContinuousTestBase):
                 debug_mode.debug_string()
             )
             self.assertEqual(trace, expected_trace)
+
+        # Only sources/targets that are not shard orders get the raw trace; a
+        # plan that does not match its source (a planner bug) still raises.
+        bad_plan = [_TransformInfo(0, (Shard(0), Replicate()), [16, 4])]
+        with self.assertRaisesRegex(ValueError, "Invalid shard_order update"):
+            DTensorRedistributePlanner.stringify_transform_infos(
+                mesh,
+                bad_plan,
+                (Replicate(), Replicate()),
+                use_strided_shard_as_shard_order=True,
+            )
 
     def test_strided_shard_redistribution(self):
         torch.manual_seed(21)

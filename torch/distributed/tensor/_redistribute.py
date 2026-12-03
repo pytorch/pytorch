@@ -769,9 +769,11 @@ class DTensorRedistributePlanner:
         Generate a string representation of the sequence of state transitions
         (placements and shard orders) as described by the given transform_info.
 
-        If the source cannot be normalized into a shard order, or the plan does
-        not follow it (greedy-planner plans are built from the raw placements),
-        the plan is stringified on the raw placements instead of raising.
+        If use_strided_shard_as_shard_order is set and the source or the
+        target cannot be normalized into a shard order (the planner then falls
+        back to a greedy plan built from the raw placements), the plan is
+        stringified on the raw placements instead of raising. Other errors
+        (e.g. a plan that does not match its source) still raise.
 
         Args:
             mesh: The DeviceMesh used for the redistribution.
@@ -792,25 +794,56 @@ class DTensorRedistributePlanner:
             raise AssertionError(
                 f"dimensions mismatch {len(src_placement)} vs {mesh.ndim}"
             )
-        try:
-            placement, shard_order = src_placement, src_shard_order
-            if use_strided_shard_as_shard_order:
+        placement, shard_order = src_placement, src_shard_order
+        literal = False
+        if use_strided_shard_as_shard_order:
+            try:
                 placement, shard_order = (
                     DTensorSpec._normalize_placements_into_shard_order(
                         src_placement, mesh, use_strided_shard_as_shard_order=True
                     )
                 )
-            return DTensorRedistributePlanner._stringify_transform_infos_impl(
-                transform_infos, placement, shard_order
-            )
-        except (_StridedShardNotDecodableError, ValueError):
-            # The source is not a shard order, or the plan undoes mesh dims in
-            # a different order than the shard order (the greedy planner works
-            # on the raw placements). This is only a debug trace, so show the
-            # raw placements step by step instead of raising.
+                # A target that is not a shard order makes the planner fall
+                # back to a greedy plan on the raw placements, which need not
+                # undo mesh dims in shard order.
+                DTensorSpec._normalize_placements_into_shard_order(
+                    DTensorRedistributePlanner._final_placements(
+                        transform_infos, src_placement
+                    ),
+                    mesh,
+                    use_strided_shard_as_shard_order=True,
+                )
+            except _StridedShardNotDecodableError:
+                literal = True
+        if literal:
+            # The source or target is not a shard order. This is only a debug
+            # trace, so show the raw placements step by step instead of raising.
             return DTensorRedistributePlanner._stringify_transform_infos_impl(
                 transform_infos, src_placement, None, literal=True
             )
+        return DTensorRedistributePlanner._stringify_transform_infos_impl(
+            transform_infos, placement, shard_order
+        )
+
+    @staticmethod
+    def _final_placements(
+        transform_infos: Sequence[_TransformInfo],
+        src_placement: tuple[Placement, ...],
+    ) -> tuple[Placement, ...]:
+        """The placements after applying transform_infos to src_placement."""
+        placements = list(src_placement)
+        for transform_info in transform_infos:
+            for mesh_dim in DTensorRedistributePlanner._transform_mesh_dims(
+                transform_info
+            ):
+                placements[mesh_dim] = transform_info.src_dst_placements[1]
+        return tuple(placements)
+
+    @staticmethod
+    def _transform_mesh_dims(transform_info: _TransformInfo) -> tuple[int, ...]:
+        if isinstance(transform_info, _FlattenedTransformInfo):
+            return transform_info.original_mesh_dims
+        return (transform_info.mesh_dim,)
 
     @staticmethod
     def _stringify_transform_infos_impl(
@@ -844,12 +877,9 @@ class DTensorRedistributePlanner:
             is_flattened = isinstance(transform_info, _FlattenedTransformInfo)
 
             if literal:
-                mesh_dims = (
-                    transform_info.original_mesh_dims
-                    if isinstance(transform_info, _FlattenedTransformInfo)
-                    else (transform_info.mesh_dim,)
-                )
-                for mesh_dim in mesh_dims:
+                for mesh_dim in DTensorRedistributePlanner._transform_mesh_dims(
+                    transform_info
+                ):
                     cur_placement[mesh_dim] = transform_info.src_dst_placements[1]
                 new_shard_order = DTensorSpec.compute_default_shard_order(
                     tuple(cur_placement)

@@ -3133,7 +3133,7 @@ class TestIntegerPartialStrategyGates(TestCase):
         # Integer avg_pool (and its backward) truncates and integer
         # interpolation rounds, so Partial must not pass through them. Nearest
         # backward sums grads, and an integer average truncates per rank, so
-        # integer grads keep only Partial("sum").
+        # integer grads keep only Partial("sum") (complex grads keep both).
         from torch.distributed.tensor._dtensor_spec import TensorMeta
         from torch.distributed.tensor._ops._math_ops import (
             interp_pool_1out_2in_strategy,
@@ -3158,6 +3158,9 @@ class TestIntegerPartialStrategyGates(TestCase):
         for op, dtype, expected in (
             (aten.upsample_nearest2d_backward.default, torch.uint8, ["sum"]),
             (aten.upsample_nearest2d_backward.default, torch.float32, ["sum", "avg"]),
+            # complex grads do not truncate, so Partial("avg") is kept
+            (aten.upsample_nearest2d_backward.default, torch.complex64, ["sum", "avg"]),
+            (aten.upsample_nearest2d.default, torch.complex64, ["sum", "avg"]),
             (aten.upsample_nearest2d.default, torch.uint8, ["sum", "avg"]),
             (aten.upsample_bilinear2d.default, torch.uint8, []),
             (aten.upsample_bilinear2d.default, torch.float32, ["sum", "avg"]),
