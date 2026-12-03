@@ -117,7 +117,7 @@ b2b_gemm_left_template = TritonTemplate(
             b_mask = (offs_n[:, None] < N) & (offs_o[None, :] < O)
             b_ptrs = B + (offs_n[:, None] * stride_bn + offs_o[None, :] * stride_bo)
             b = tl.load(b_ptrs, mask=b_mask, other=0.0).to(INNER_DOT_DTYPE)  # BLOCK_SIZE_N * BLOCK_SIZE_O
-            acc_ab += tl.dot(a, b, out_dtype=tl.float32, allow_tf32=ALLOW_TF32_INNER)
+            acc_ab += tl.dot(a, b, out_dtype=tl.float32, input_precision=None if ALLOW_TF32_INNER else "ieee")
             offs_n += BLOCK_SIZE_N
         # apply the subgraph
         {{ modification(
@@ -125,7 +125,7 @@ b2b_gemm_left_template = TritonTemplate(
             output_name="post_subgraph_acc_ab",
             inner_mm="acc_ab"
         ) | indent_except_first(2) }}
-        acc += tl.dot(post_subgraph_acc_ab.to(OUTER_DOT_DTYPE), c, out_dtype=tl.float32, allow_tf32=ALLOW_TF32_OUTER)
+        acc += tl.dot(post_subgraph_acc_ab.to(OUTER_DOT_DTYPE), c, out_dtype=tl.float32, input_precision=None if ALLOW_TF32_OUTER else "ieee")
         offs_o += BLOCK_SIZE_O
 
     # store preparation
@@ -196,7 +196,7 @@ b2b_gemm_right_template = TritonTemplate(
             c_mask = (offs_o[:, None] < O) & (offs_p[None, :] < P)
             c_ptrs = C + (offs_o[:, None] * stride_co + offs_p[None, :] * stride_cp)
             c = tl.load(c_ptrs, mask=c_mask, other=0.0).to(INNER_DOT_DTYPE)  # BLOCK_SIZE_O * BLOCK_SIZE_P
-            acc_bc += tl.dot(b, c, out_dtype=tl.float32, allow_tf32=ALLOW_TF32_INNER)
+            acc_bc += tl.dot(b, c, out_dtype=tl.float32, input_precision=None if ALLOW_TF32_INNER else "ieee")
             offs_o += BLOCK_SIZE_O
         # apply the subgraph
         {{ modification(
@@ -204,7 +204,7 @@ b2b_gemm_right_template = TritonTemplate(
             output_name="post_subgraph_acc_bc",
             inner_mm="acc_bc"
         ) | indent_except_first(2) }}
-        acc += tl.dot(a, post_subgraph_acc_bc.to(OUTER_DOT_DTYPE), out_dtype=tl.float32, allow_tf32=ALLOW_TF32_OUTER)
+        acc += tl.dot(a, post_subgraph_acc_bc.to(OUTER_DOT_DTYPE), out_dtype=tl.float32, input_precision=None if ALLOW_TF32_OUTER else "ieee")
         offs_n += BLOCK_SIZE_N
 
     # store preparation
@@ -368,6 +368,9 @@ b2b_gemm_configs = [
 ]
 
 
+_B2B_GEMM_DTYPES = OrderedSet([torch.float16, torch.bfloat16, torch.float32])
+
+
 def is_b2b_gemm_good_on(
     is_left_assoc: bool,
     A_node: torch.fx.Node,
@@ -388,6 +391,9 @@ def is_b2b_gemm_good_on(
 
     A, B, C = fake_tensors
     if any(is_bf16x9_matmul(t.device.type, t.dtype) for t in fake_tensors):
+        return False
+    # The templates load operands as fp32 and accumulate in fp32.
+    if any(t.dtype not in _B2B_GEMM_DTYPES for t in fake_tensors):
         return False
 
     # Same device/backend gate as use_triton_template's GPU branch
@@ -616,9 +622,25 @@ def tuned_b2b_gemm(
     M, N = A.get_size()
     O, P = C.get_size()
     device_type = A.get_device_or_error().type
+    # Follow the mm templates' TF32 policy, including CUDA's shape threshold, so
+    # each tuple is that GEMM's (m, n, k). A disallowed GEMM requests
+    # input_precision="ieee" explicitly, which TRITON_F32_DEFAULT cannot
+    # override; an allowed one keeps Triton's default. The allow_tf32 field of
+    # the autotune log reads ALLOW_TF32 and does not cover these kwargs.
     inner_m, inner_n, inner_k = (M, O, N) if is_left_assoc else (N, P, O)
-    allow_tf32_inner = mm_allow_tf32(inner_m, inner_n, inner_k, device_type)
-    allow_tf32_outer = mm_allow_tf32(M, P, O if is_left_assoc else N, device_type)
+    allow_tf32_inner = inner_dtype != torch.float32 or mm_allow_tf32(
+        inner_m, inner_n, inner_k, device_type
+    )
+    allow_tf32_outer = outer_dtype != torch.float32 or mm_allow_tf32(
+        M, P, O if is_left_assoc else N, device_type
+    )
+    # Same Triton workaround as TritonTemplate.generate applies to ALLOW_TF32.
+    if (
+        device_type == "cuda"
+        and torch.cuda.is_available()
+        and not torch.cuda.is_tf32_supported()
+    ):
+        allow_tf32_inner = allow_tf32_outer = False
     is_16bit = inner_dtype in (torch.float16, torch.bfloat16) and outer_dtype in (
         torch.float16,
         torch.bfloat16,
@@ -638,7 +660,6 @@ def tuned_b2b_gemm(
         "INNER_DOT_DTYPE": triton_type(inner_dot_dtype),
         "OUTER_DOT_DTYPE": triton_type(outer_dot_dtype),
     }
-
     for config in b2b_gemm_configs:
         if is_left_assoc:
             b2b_gemm_left_template.maybe_append_choice(
@@ -646,8 +667,8 @@ def tuned_b2b_gemm(
                 input_nodes=(A, B, C),
                 layout=layout,
                 subgraphs=[subgraph_buffer],
-                ALLOW_TF32_INNER=inner_dtype != torch.float32 or allow_tf32_inner,
-                ALLOW_TF32_OUTER=outer_dtype != torch.float32 or allow_tf32_outer,
+                ALLOW_TF32_INNER=allow_tf32_inner,
+                ALLOW_TF32_OUTER=allow_tf32_outer,
                 **dot_dtypes,
                 **config,
             )
@@ -657,8 +678,8 @@ def tuned_b2b_gemm(
                 input_nodes=(A, B, C),
                 layout=layout,
                 subgraphs=[subgraph_buffer],
-                ALLOW_TF32_INNER=inner_dtype != torch.float32 or allow_tf32_inner,
-                ALLOW_TF32_OUTER=outer_dtype != torch.float32 or allow_tf32_outer,
+                ALLOW_TF32_INNER=allow_tf32_inner,
+                ALLOW_TF32_OUTER=allow_tf32_outer,
                 **dot_dtypes,
                 **config,
             )

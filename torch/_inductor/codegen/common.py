@@ -527,6 +527,9 @@ def register_backend_for_device(
     custom_backend_codegen_configs[device] = device_custom_config
 
 
+DEFAULT_MAX_INLINE_CONSTANT_NUMEL = 8
+
+
 class BackendFeature(Enum):
     FOREACH = auto()
     BUCKETIZE = auto()
@@ -539,6 +542,11 @@ class BackendFeature(Enum):
     TRITON_TEMPLATES = auto()
     REDUCE_TO_SINGLE_ELEMENT = auto()
     INDIRECT_INDEXING = auto()
+    # Opted-in ops cast Python scalars directly to the arithmetic compute dtype.
+    OPMATH_SCALAR_CASTING = auto()
+    # The backend wants load/store indices affine in the loop variables, so
+    # Inductor avoids ModularIndexing/FloorDiv (InductorChoices.use_modular_indexing).
+    PREFER_AFFINE_INDEXING = auto()
 
 
 def get_backend_features(
@@ -558,7 +566,10 @@ def get_backend_features(
     if not scheduling_ctor:
         raise AssertionError(f"no scheduling registered for device {device_type}")
     scheduling = scheduling_ctor(None)
-    return scheduling.get_backend_features(device)
+    features = OrderedSet(scheduling.get_backend_features(device))
+    if device_type == "cuda":
+        features.add(BackendFeature.OPMATH_SCALAR_CASTING)
+    return features
 
 
 def has_backend_feature(
@@ -568,6 +579,15 @@ def has_backend_feature(
     if not isinstance(feature, BackendFeature):
         raise AssertionError(f"expected BackendFeature, got {type(feature)}")
     return feature in get_backend_features(device)
+
+
+def get_max_inline_constant_numel(device: torch.device) -> int:
+    """Size limit for lowering a 1-D constant on ``device`` to literals."""
+    init_backend_registration()
+    scheduling_ctor = get_scheduling_for_device(device.type)
+    if scheduling_ctor is None:
+        return DEFAULT_MAX_INLINE_CONSTANT_NUMEL
+    return scheduling_ctor(None).max_inline_constant_numel(device)
 
 
 def get_scheduling_for_device(device: str) -> SchedulingConstructor | None:
@@ -670,7 +690,7 @@ def _init_builtin_backend_registration() -> None:
     from .mps import MetalScheduling
     from .pallas import PallasScheduling
     from .python_wrapper_mtia import PythonWrapperMtia
-    from .triton import TritonScheduling
+    from .triton import MTIATritonScheduling, TritonScheduling
     from .wrapper import PythonWrapperCodegen
     from .wrapper_fxir import WrapperFxCodegen
     from .xpu.xpu_combined_scheduling import XPUCombinedScheduling
@@ -746,10 +766,12 @@ def _init_builtin_backend_registration() -> None:
             WrapperFxCodegen,
         )
 
+    # a stack that registers its own MTIA scheduling first declares
+    # PREFER_AFFINE_INDEXING itself
     if get_scheduling_for_device("mtia") is None:
         register_backend_for_device(
             "mtia",
-            TritonScheduling,
+            MTIATritonScheduling,
             PythonWrapperMtia,
             CppWrapperGpu,
             WrapperFxCodegen,

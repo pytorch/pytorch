@@ -6,6 +6,10 @@
 #include <memory>
 #include <optional>
 
+namespace at {
+struct HostMemPoolAllocator;
+} // namespace at
+
 namespace at::cuda {
 
 // Keep BC only
@@ -53,8 +57,13 @@ struct TORCH_CUDA_CPP_API MemPool {
 // at::HostAllocator::begin_allocate_current_thread_to_pool. Once the pool is
 // destroyed, no graph holds it and no thread is routed to it, its cached
 // memory is freed; what remains is freed by a later host empty_cache().
+//
+// An allocator can be passed to define how the pool's memory is allocated and
+// freed. It must return pinned host memory, for example from cudaHostAlloc, or
+// from a CUDA memory pool on a host NUMA node.
 struct TORCH_CUDA_CPP_API HostMemPool {
-  HostMemPool();
+  explicit HostMemPool(
+      std::shared_ptr<HostMemPoolAllocator> allocator = nullptr);
   HostMemPool(const HostMemPool&) = delete;
   HostMemPool(HostMemPool&&) = delete;
   HostMemPool& operator=(const HostMemPool&) = delete;
