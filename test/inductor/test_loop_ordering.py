@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from torch._dynamo.testing import rand_strided
-from torch._dynamo.utils import same
+from torch._dynamo.utils import counters, same
 from torch._inductor import config as inductor_config, ir, metrics
 from torch._inductor.codegen.simd import MemoryCoalescing, SIMDScheduling
 from torch._inductor.codegen.triton import TritonScheduling
@@ -1617,6 +1617,13 @@ class MemoryCoalescingTest(MockSchedulerTest):
         super().setUp()
         metrics.reset()
 
+    def tearDown(self):
+        # Analysis failures fall back to default tiling silently; surface them here.
+        try:
+            self.assertEqual(counters["inductor"]["coalesce_analysis_failed"], 0)
+        finally:
+            super().tearDown()
+
     def _check_memory_metrics(self, node, expected_tiling):
         analysis = node.get_coalesce_analysis()
         self.assertIsNotNone(analysis)
@@ -2174,6 +2181,13 @@ layouts = ("cont", "NHWC", "T")
 )
 @instantiate_parametrized_tests
 class TestTiling(TestCase):
+    def tearDown(self):
+        # Analysis failures fall back to default tiling silently; surface them here.
+        try:
+            self.assertEqual(counters["inductor"]["coalesce_analysis_failed"], 0)
+        finally:
+            super().tearDown()
+
     def T(self, layout: str):
         SIZE_A = 128
         SIZE_B = 256
@@ -2441,6 +2455,19 @@ class TestTiling(TestCase):
         # so this tests per-expression filtering within a single variable.
         FileCheck().check("ynumel").run(code[0])
         self.assertEqual(out, f(x, y, z))
+
+    def test_analysis_failure_falls_back(self):
+        def foo(x, y):
+            return x + y
+
+        x, y = self.T("cont"), self.T("T")
+        with mock.patch(
+            "torch._inductor.tiling_utils._analyze_memory_coalescing_impl",
+            side_effect=RuntimeError("injected"),
+        ):
+            res = torch.compile(foo)(x, y)
+        self.assertEqual(res, foo(x, y))
+        self.assertGreater(counters["inductor"].pop("coalesce_analysis_failed"), 0)
 
 
 class TestSplitIterationRanges(MockSchedulerTest):

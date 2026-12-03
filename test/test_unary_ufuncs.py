@@ -17,6 +17,7 @@ from torch.testing._internal.common_device_type import (
     dtypesIfCUDA,
     dtypesIfXPU,
     dtypesIfMPS,
+    expectedFailureCUDA,
     expectedFailureMPS,
     expectedFailureMPSComplex,
     instantiate_device_type_tests,
@@ -1093,6 +1094,18 @@ class TestUnaryUfuncs(TestCase):
         out = torch.nn.functional.hardsigmoid(inputTensor)
         out.backward(torch.ones_like(inputTensor))
         self.assertEqual(inputTensor.grad, expetedTensor)
+
+    # The CUDA kernel computes in scalar_t, rounding after every operation
+    @expectedFailureCUDA
+    @dtypes(torch.half, torch.bfloat16)
+    def test_sigmoid_backward_reduced_precision(self, device, dtype):
+        # Should be computed in float and rounded once. 1027 elements cover
+        # the vectorized loop and the scalar tail.
+        grad = torch.randn(1027, device=device).to(dtype)
+        out = torch.rand(1027, device=device).to(dtype)
+        expected = (grad.float() * (1 - out.float()) * out.float()).to(dtype)
+        actual = torch.ops.aten.sigmoid_backward(grad, out)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
 
     @skipIfNoSciPy
     @dtypes(torch.float, torch.double)
