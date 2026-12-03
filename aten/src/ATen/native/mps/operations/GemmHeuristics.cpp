@@ -148,11 +148,15 @@ GemvTunings load_tuning() {
 
 } // namespace
 
-// mps_tuning.json repeats one profile for every GPU generation: sweep-fitted
-// on M5 Pro and biased toward oversubscription, since on unmeasured hardware
-// extra simdgroups only add reduction overhead while missing ones leave memory
-// latency exposed. fp32 moves twice the bytes per element, so it saturates the
-// bus with far fewer waves and rewards backing off the K-split on wide outputs.
+// mps_tuning.json defaults were sweep-fitted on M5 Pro (apple10) and biased
+// toward oversubscription, since on unmeasured hardware extra simdgroups only
+// add reduction overhead while missing ones leave memory latency exposed.
+// apple7 overrides narrow fp16/bf16 gemv_nt to 4-byte loads (nt_vec=2) to keep
+// occupancy up on its static register file and disables long-K fp32 scalar
+// columns with a wider t2d cutoff; apple7 and apple9 use nt_nsimd_lo=4 for
+// fp32 to avoid starving narrow outputs. fp32 moves twice the bytes per
+// element, so it saturates the bus with far fewer waves and rewards backing
+// off the K-split on wide outputs.
 const GemvTuning& gemv_tuning(c10::ScalarType dt) {
   static const GemvTunings tunings = load_tuning();
   return tunings[dt == at::kFloat ? 0 : dt == at::kHalf ? 1 : 2];
