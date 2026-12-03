@@ -803,10 +803,11 @@ def _has_saved_lowp_output_use(node: torch.fx.Node | None) -> bool:
 
 
 def _has_lowp_pointwise_barrier(node: torch.fx.Node | None) -> bool:
-    if node is None or node.meta is None:
-        return False
-    key = "low_precision_pointwise_barrier"
-    return node.meta.get(key, False) or node.meta.get("custom", {}).get(key, False)
+    return (
+        node is not None
+        and node.meta is not None
+        and node.meta.get("low_precision_pointwise_barrier", False)
+    )
 
 
 def emulate_lowp_output_cast(x: TensorBox) -> TensorBox:
