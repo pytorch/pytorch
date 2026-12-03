@@ -581,6 +581,24 @@ def _sympy_handlers() -> dict[type[sympy.Expr], Callable[..., Any]]:
         elif v == "pow_by_natural":
             handlers[k] = operator.pow
 
+    # int / int and the rounding functions (e.g. math.ceil(s0 / 32), as in
+    # the efficient-attention meta's padded logsumexp) have no operator.*
+    # equivalent in interp's handlers, so map them to the Python callables
+    # SymNode traces them as.
+    from torch.utils._sympy.functions import (
+        CeilToInt,
+        FloorToInt,
+        IntTrueDiv,
+        RoundToInt,
+        TruncToInt,
+    )
+
+    handlers[IntTrueDiv] = operator.truediv
+    handlers[CeilToInt] = math.ceil
+    handlers[FloorToInt] = math.floor
+    handlers[TruncToInt] = math.trunc
+    handlers[RoundToInt] = round
+
     # sympy.Add is n-ary (e.g. Add(a, b, c)) but operator.add is binary.
     # torch.sym_sum handles n-ary integer addition and accepts both
     # sym_sum([a, b, c]) and sym_sum(a, b, c).

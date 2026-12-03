@@ -1063,6 +1063,45 @@ class RedistributeTest(DTensorContinuousTestBase):
                     partial_tensor.to_local(),
                 )
 
+    def test_planner_search_does_not_depend_on_earlier_searches(self):
+        # The planner is cached per (mesh, tensor meta). Its search must only
+        # use the _StridedShard targets and Partial reduce ops of the current
+        # (src, dst), not ones collected by earlier searches.
+        from torch.distributed.tensor._redistribute import (
+            _gen_transform_infos_non_cached,
+            clear_redistribute_planner_cache,
+        )
+
+        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size).reshape(2, 2))
+        x = torch.empty(6, 4, 6)
+        meta = TensorMeta(x.shape, x.stride(), x.dtype)
+
+        def plan(src, dst):
+            infos = _gen_transform_infos_non_cached(
+                DTensorSpec(mesh, src, meta, use_strided_shard_as_shard_order=False),
+                DTensorSpec(mesh, dst, meta, use_strided_shard_as_shard_order=False),
+                use_graph_based_transform=True,
+            )
+            return [(t.mesh_dim, t.src_dst_placements) for t in infos]
+
+        src, dst = (Replicate(), Shard(0)), (Replicate(), Shard(2))
+        clear_redistribute_planner_cache()
+        cold = plan(src, dst)
+        self.assertEqual(
+            cold,
+            [
+                (1, (Shard(0), Replicate())),
+                (1, (Replicate(), Shard(2))),
+            ],
+        )
+        clear_redistribute_planner_cache()
+        # Searches whose targets hold a _StridedShard or a Partial("max").
+        plan(
+            (Replicate(), Replicate()), (Replicate(), _StridedShard(2, split_factor=3))
+        )
+        plan((Replicate(), Replicate()), (Partial("max"), Replicate()))
+        self.assertEqual(plan(src, dst), cold)
+
     def test_replicate_to_partial_planner_reduce_op_collection(self):
         """
         Test that the redistribution planner correctly collects reduce ops from
