@@ -4,7 +4,6 @@ import copy
 import functools
 import gc
 import sys
-import tempfile
 from collections.abc import Callable
 from itertools import chain, product
 from unittest import mock
@@ -1196,36 +1195,41 @@ class TestInitOptimState(TestCase):
 class TestFlattenOptimizerZeroParamGroup(TestCase):
     def test_set_optimizer_state_dict_zero_param_group(self) -> None:
         # a zero-parameter param group has no flattened representation; the
-        # unflatten path must skip it instead of indexing the empty fqn list
-        store = dist.FileStore(tempfile.mktemp(suffix="store"), 1)
-        dist.init_process_group(backend="gloo", store=store, rank=0, world_size=1)
-        try:
-            model = nn.Linear(2, 2)
-            optimizer = torch.optim.SGD(
-                [
-                    {"params": list(model.parameters())},
-                    {"params": [], "lr": 0.01},
-                ],
-                lr=0.1,
-            )
-            model(torch.randn(4, 2)).sum().backward()
-            optimizer.step()
+        # unflatten path must skip it instead of indexing the empty fqn list,
+        # and the load must keep the group's current hyperparameters
+        model = nn.Linear(2, 2)
+        optimizer = torch.optim.SGD(
+            [
+                {"params": list(model.parameters()), "lr": 0.1, "momentum": 0.9},
+                {"params": [], "lr": 0.01, "momentum": 0.0},
+            ],
+            lr=0.1,
+        )
+        model(torch.randn(4, 2)).sum().backward()
+        optimizer.step()
 
-            osd = get_optimizer_state_dict(
-                model,
-                optimizer,
-                options=StateDictOptions(flatten_optimizer_state_dict=True),
-            )
-            set_optimizer_state_dict(
-                model,
-                optimizer,
-                optim_state_dict=osd,
-                options=StateDictOptions(flatten_optimizer_state_dict=True),
-            )
-            self.assertEqual(optimizer.param_groups[0]["lr"], 0.1)
-            self.assertEqual(optimizer.param_groups[1]["lr"], 0.01)
-        finally:
-            dist.destroy_process_group()
+        osd = get_optimizer_state_dict(
+            model,
+            optimizer,
+            options=StateDictOptions(flatten_optimizer_state_dict=True),
+        )
+        # change the live values so the assertions can tell a restore from a
+        # keep
+        optimizer.param_groups[0]["lr"] = 0.9
+        optimizer.param_groups[1]["lr"] = 0.7
+        optimizer.param_groups[1]["momentum"] = 0.5
+        set_optimizer_state_dict(
+            model,
+            optimizer,
+            optim_state_dict=osd,
+            options=StateDictOptions(flatten_optimizer_state_dict=True),
+        )
+        # the non-empty group restores its saved hyperparameters
+        self.assertEqual(optimizer.param_groups[0]["lr"], 0.1)
+        self.assertEqual(optimizer.param_groups[0]["momentum"], 0.9)
+        # the empty group keeps its current hyperparameters
+        self.assertEqual(optimizer.param_groups[1]["lr"], 0.7)
+        self.assertEqual(optimizer.param_groups[1]["momentum"], 0.5)
 
 
 if __name__ == "__main__":
