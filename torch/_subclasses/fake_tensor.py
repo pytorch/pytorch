@@ -2135,20 +2135,20 @@ class FakeTensor(Tensor):
                 "'device' (or 'fake_device')"
             )
 
-        # `_make_subclass` detaches `elem` after tagging it with the backend
-        # keys of `device`.  For a Python PrivateUse1 backend that detach can
-        # dispatch into the backend's own aten::detach kernel, which returns a
-        # tensor already bound to a plain python object and breaks subclass
-        # construction.  Exclude the backend key while the keys are transferred
-        # so the detach stays in the C++ fallback (the backend keys set on the
-        # result are metadata, not dispatch).
+        # `_make_subclass` detaches `elem` first (python_variable.cpp:655) and
+        # applies `device`'s backend keys afterwards (:679).  A backend that
+        # registers an aten::detach kernel has it called by that detach for
+        # its own tensors; the kernel returns a tensor already bound to a
+        # plain python object, which breaks subclass construction.  Including
+        # Meta in the thread-local dispatch keys (the idiom used by the
+        # in-kernel-invocation manager above) keeps the detach off that
+        # kernel; the backend keys are still applied to the result by the
+        # tagging step, so Note [Fake Tensor Dispatch Keys] continues to
+        # hold.  _PreserveDispatchKeyGuard restores the thread-local state
+        # exactly on exit.
         # https://github.com/pytorch/pytorch/issues/196309
-        detach_guard = (
-            torch._C._SetExcludeDispatchKeyGuard(torch._C.DispatchKey.PrivateUse1, True)
-            if device.type == torch._C._get_privateuse1_backend_name()
-            else contextlib.nullcontext()
-        )
-        with detach_guard:
+        with torch._C._PreserveDispatchKeyGuard():
+            torch._C._set_meta_in_tls_dispatch_include(True)
             self = Tensor._make_subclass(
                 cls,
                 elem,

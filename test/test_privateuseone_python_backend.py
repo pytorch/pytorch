@@ -59,8 +59,12 @@ def mul(t1, t2):
     return wrap(out, out.shape, torch.float32)
 
 
+DETACH_CALLS = [0]
+
+
 @torch.library.impl("aten::detach", "privateuseone")
 def detach(self):
+    DETACH_CALLS[0] += 1
     out = unwrap(self)
     return wrap(out, out.shape, torch.float32)
 
@@ -159,17 +163,27 @@ class PrivateUse1BackendTest(TestCase):
 
     def test_fake_tensor_construction_does_not_dispatch_detach(self):
         # https://github.com/pytorch/pytorch/issues/196309
-        # FakeTensor construction detaches the element internally; with a
-        # backend-registered aten::detach kernel that detach must not reach
-        # the Python kernel, or subclass creation raises
-        # "raw Tensor object is already associated to a python object".
+        # FakeTensor construction detaches the element internally, and the
+        # view step rebuilds a FakeTensor from a backend-typed element, so
+        # that detach must not reach this fixture's aten::detach kernel.
+        # Entering it fails here in unwrap() (AttributeError); the issue
+        # quotes the subclass-creation RuntimeError, same root cause.
         a_cpu = torch.randn((2, 2))
         x = wrap(a_cpu, (2, 2), torch.float32)
+        exclude_before = torch._C._dispatch_tls_local_exclude_set().raw_repr()
+        detach_calls = DETACH_CALLS[0]
         with torch._subclasses.fake_tensor.FakeTensorMode() as mode:
             fx = mode.from_tensor(x)
             fv = fx.view(-1)
         self.assertEqual(tuple(fv.shape), (4,))
         self.assertEqual(fv.device.type, "npy")
+        # Pin the mechanism rather than inferring it from where a failure
+        # lands: the backend detach kernel must not be entered, and the
+        # thread-local dispatch state must be left exactly as it was found.
+        # Compare raw bits, since toString cannot show a lone backend bit.
+        self.assertEqual(DETACH_CALLS[0], detach_calls)
+        exclude_after = torch._C._dispatch_tls_local_exclude_set().raw_repr()
+        self.assertEqual(exclude_after, exclude_before)
 
     def test_ldexp(self):
         a_cpu = torch.tensor([1.0, 2.0], dtype=torch.float32)
