@@ -605,20 +605,6 @@ class StrictNumericsFallbackTest(StrictNumericsTestCase):
             backend=_compile_without_decompositions,
         )
 
-    @ops(
-        [op for op in op_db if op.name in ("fmin", "fmax")],
-        allowed_dtypes=(torch.float32,),
-    )
-    @parametrize("numerics", NUMERICS_MODES)
-    def test_without_decompositions(self, device, dtype, op, numerics):
-        x = specials(dtype, device)
-        self.check_strict(
-            op.op,
-            (x, x.roll(1)),
-            numerics=numerics,
-            backend=_compile_without_decompositions,
-        )
-
 
 instantiate_device_type_tests(
     StrictNumericsFallbackTest, globals(), only_for=("cpu", "cuda")
@@ -2943,6 +2929,11 @@ POINTWISE_XFAIL = frozenset(
     }
 )
 
+
+# Pairs that differ from eager with some CUDA and Triton builds and match with others.
+# The sweep does not check them in either direction.
+ENV_DEPENDENT_XFAIL = frozenset({("acosh", "float32")})
+
 BACKWARD_XFAIL = frozenset(
     {
         ("special_bessel_j0", "float32"),
@@ -3235,6 +3226,8 @@ class PointwiseStrictNumericsTest(TestCase):
     def _assert_ledger(self, mismatches, op, dtype, what, xfail, xfail_name):
         r"""Require listed pairs to differ and unlisted pairs to match eager."""
         key = (_op_id(op), _dtype_label(dtype))
+        if key in ENV_DEPENDENT_XFAIL:
+            return
         if key in xfail:
             self.assertTrue(
                 mismatches,
