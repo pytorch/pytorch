@@ -1700,6 +1700,24 @@ class CPUReproTests(TestCase):
                 self.assertEqual("simd_vec_reduce_all" in code, enabled)
 
     @requires_vectorization
+    def test_two_step_variance_for_single_row(self):
+        # LayerNorm over a single row: the statistics reduction has one output.
+        def fn(x, w, b):
+            return torch.nn.functional.layer_norm(x, (62,), w, b)
+
+        x = torch.randn(1, 62)
+        w = torch.randn(62)
+        b = torch.randn(62)
+        for enabled in (False, True):
+            with config.patch({"cpp.use_two_step_variance_for_single_row": enabled}):
+                torch._dynamo.reset()
+                actual, code = run_and_get_cpp_code(
+                    torch.compile(fn, dynamic=False), x, w, b
+                )
+            self.assertEqual(actual, fn(x, w, b), atol=1e-5, rtol=1e-5)
+            self.assertEqual("welford" in code.lower(), not enabled)
+
+    @requires_vectorization
     def test_vec_exp_u20(self):
         def fn(x):
             return torch.softmax(x, -1)

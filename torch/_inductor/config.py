@@ -2301,6 +2301,14 @@ class cpp:
     # threshold between two step reduction algorithm and welford reduction algorithm
     use_two_step_variance_threshold = 1024
 
+    # Let CPU reductions with a single output row (e.g. LayerNorm at batch 1) use the
+    # two step algorithm within use_two_step_variance_threshold, instead of Welford.
+    # Static shapes only: with a dynamic batch dim the row count is not known to be 1.
+    use_two_step_variance_for_single_row = (
+        os.environ.get("TORCHINDUCTOR_CPP_USE_TWO_STEP_VARIANCE_FOR_SINGLE_ROW", "0")
+        == "1"
+    )
+
 
 def tlx_mode_default() -> Literal["allow", "force"] | None:
     """Resolve torchTLX engagement, highest precedence first.
