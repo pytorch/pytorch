@@ -37,7 +37,7 @@ from torch.distributed.tensor.placement_types import (
     Replicate,
     Shard,
 )
-from torch.fx.experimental.symbolic_shapes import statically_known_true
+from torch.fx.experimental.symbolic_shapes import guard_or_false, statically_known_true
 
 
 aten = torch.ops.aten
@@ -80,6 +80,7 @@ def propagate_single_input_single_dim_strategy(
 
 @register_single_dim_strategy(
     aten.fill_.Scalar,
+    schema_info=RuntimeSchemaInfo(1),
     allow_unbacked_sharding=True,
     allow_uneven_sharding=True,
 )
@@ -93,15 +94,20 @@ def fill_single_dim_strategy(
       P(avg)  -> P(avg)
       P(min)  -> P(min)
       P(max)  -> P(max)
+      P(sum)  -> P(sum)   only if the fill value is 0
 
-    P(sum) is excluded: it would reduce to world_size * value.
+    P(sum) with a nonzero value would reduce to world_size * value. The value
+    is part of the sharding cache key (``RuntimeSchemaInfo(1)``).
     """
     input_meta = cast(TensorMeta, args_schema[0])
     strategies: list[list[Placement | _ShardingPlaceholder]] = [
         [_ShardingPlaceholder(dim), _ShardingPlaceholder(dim)]
         for dim in range(len(input_meta.shape))
     ]
-    for reduce_op in ("avg", "min", "max"):
+    reduce_ops = ["avg", "min", "max"]
+    if guard_or_false(args_schema[1] == 0):
+        reduce_ops.append("sum")
+    for reduce_op in reduce_ops:
         strategies.append([Partial(reduce_op), Partial(reduce_op)])
     return strategies
 
@@ -118,15 +124,25 @@ def view_dtype_single_dim_strategy(
     """Reinterpreting bits does not commute with any reduction.
 
     Valid single-dim strategies (input -> output):
-      S(d) -> S(d)        for every dim d
+      S(d) -> S(d)        for every dim d, except the last dim when the
+                          element size changes
       P(x) -> P(x)        for x in sum/avg/min/max, only if dtype is unchanged
+
+    A different element size rescales the last dim, so each rank's local
+    size would be rescaled independently: uneven shards no longer match the
+    global chunking, and a shard can be too small (or not a multiple of the
+    ratio) to view as a larger dtype.
     """
     input_meta = cast(TensorMeta, args_schema[0])
+    dtype = cast(torch.dtype, args_schema[1])
+    ndim = len(input_meta.shape)
+    sharded_dims = range(ndim)
+    if dtype.itemsize != input_meta.dtype.itemsize:
+        sharded_dims = range(ndim - 1)
     strategies: list[list[Placement | _ShardingPlaceholder]] = [
-        [_ShardingPlaceholder(dim), _ShardingPlaceholder(dim)]
-        for dim in range(len(input_meta.shape))
+        [_ShardingPlaceholder(dim), _ShardingPlaceholder(dim)] for dim in sharded_dims
     ]
-    if args_schema[1] == input_meta.dtype:
+    if dtype == input_meta.dtype:
         for reduce_op in _PARTIAL_PASS_THROUGH_REDUCE_OPS:
             strategies.append([Partial(reduce_op), Partial(reduce_op)])
     return strategies
