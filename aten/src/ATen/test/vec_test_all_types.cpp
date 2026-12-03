@@ -89,19 +89,22 @@ namespace {
         constexpr int bits = sizeof(VT) * 8;
         const int counts[] = {-1, 0, 1, bits - 1, bits, bits + 1};
         CACHE_ALIGN VT input[vec::size()];
+        CACHE_ALIGN VT operands[vec::size()];
         CACHE_ALIGN VT shifts[vec::size()];
         CACHE_ALIGN VT actual[vec::size()];
         for (const auto i : c10::irange(vec::size())) {
             input[i] = VT(std::is_signed_v<VT> ? -i - 3 : i + 3);
+            operands[i] = VT(i % 3 + 1);
         }
         const auto a = vec::loadu(input);
-        (a * vec(VT(3))).store(actual);
+        const auto operand = vec::loadu(operands);
+        (a * operand).store(actual);
         for (const auto i : c10::irange(vec::size())) {
-            EXPECT_EQ(actual[i], VT(input[i] * 3));
+            EXPECT_EQ(actual[i], VT(input[i] * operands[i]));
         }
-        (a / vec(VT(2))).store(actual);
+        (a / operand).store(actual);
         for (const auto i : c10::irange(vec::size())) {
-            EXPECT_EQ(actual[i], VT(input[i] / 2));
+            EXPECT_EQ(actual[i], VT(input[i] / operands[i]));
         }
         (~a).store(actual);
         for (const auto i : c10::irange(vec::size())) {
@@ -122,6 +125,17 @@ namespace {
                     ? VT(0) : VT(UVT(input[i]) << count);
                 EXPECT_EQ(actual[i], expected) << "count=" << count;
             }
+        }
+    }
+    TEST(NeonInt64, MultiplyWrapping) {
+        const int64_t input[] = {
+            std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::min()};
+        const int64_t operands[] = {2, -1};
+        const int64_t expected[] = {-2, std::numeric_limits<int64_t>::min()};
+        int64_t actual[vlong::size()];
+        (vlong::loadu(input) * vlong::loadu(operands)).store(actual);
+        for (const auto i : c10::irange(vlong::size())) {
+            EXPECT_EQ(actual[i], expected[i]);
         }
     }
     TEST(NeonUint8, RightShiftBoundaries) {

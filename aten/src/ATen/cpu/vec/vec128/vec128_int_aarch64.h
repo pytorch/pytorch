@@ -1,7 +1,6 @@
 #pragma once
 
 #include <ATen/cpu/vec/intrinsics.h>
-#include <ATen/cpu/vec/vec128/vec128_int_common.h>
 #include <ATen/cpu/vec/vec_base.h>
 #include <c10/macros/Macros.h>
 #include <c10/util/irange.h>
@@ -180,6 +179,38 @@ VEC_INT_NEON_TEMPLATE(2, 64)
 VEC_INT_NEON_TEMPLATE(4, 32)
 VEC_INT_NEON_TEMPLATE(8, 16)
 VEC_INT_NEON_TEMPLATE(16, 8)
+
+#if defined(_M_ARM64) && !defined(__clang__)
+template <typename Op>
+inline Vectorized<int64_t> emulate_binary_128(
+    const Vectorized<int64_t>& a,
+    const Vectorized<int64_t>& b,
+    const Op& op) {
+  const int64x2_t x = a;
+  const int64x2_t y = b;
+  const int64_t c0 = op(vgetq_lane_s64(x, 0), vgetq_lane_s64(y, 0));
+  const int64_t c1 = op(vgetq_lane_s64(x, 1), vgetq_lane_s64(y, 1));
+  int64x2_t result = vdupq_n_s64(c0);
+  return vsetq_lane_s64(c1, result, 1);
+}
+
+template <typename Op>
+inline Vectorized<int32_t> emulate_binary_128(
+    const Vectorized<int32_t>& a,
+    const Vectorized<int32_t>& b,
+    const Op& op) {
+  const int32x4_t x = a;
+  const int32x4_t y = b;
+  const int32_t c0 = op(vgetq_lane_s32(x, 0), vgetq_lane_s32(y, 0));
+  const int32_t c1 = op(vgetq_lane_s32(x, 1), vgetq_lane_s32(y, 1));
+  const int32_t c2 = op(vgetq_lane_s32(x, 2), vgetq_lane_s32(y, 2));
+  const int32_t c3 = op(vgetq_lane_s32(x, 3), vgetq_lane_s32(y, 3));
+  int32x4_t result = vdupq_n_s32(c0);
+  result = vsetq_lane_s32(c1, result, 1);
+  result = vsetq_lane_s32(c2, result, 2);
+  return vsetq_lane_s32(c3, result, 3);
+}
+#endif
 
 inline int32_t Vectorized<int32_t>::reduce_max() const {
   return vmaxvq_s32(values);
@@ -452,7 +483,7 @@ Vectorized<int64_t> inline operator*(
     const Vectorized<int64_t>& a,
     const Vectorized<int64_t>& b) {
 #if defined(_M_ARM64) && !defined(__clang__)
-  return int_elementwise_binary_128(a, b, [](int64_t x, int64_t y) {
+  return emulate_binary_128(a, b, [](int64_t x, int64_t y) {
     return static_cast<int64_t>(
         static_cast<uint64_t>(x) * static_cast<uint64_t>(y));
   });
@@ -468,7 +499,7 @@ Vectorized<int64_t> inline operator/(
     const Vectorized<int64_t>& a,
     const Vectorized<int64_t>& b) {
 #if defined(_M_ARM64) && !defined(__clang__)
-  return int_elementwise_binary_128(a, b, std::divides<int64_t>());
+  return emulate_binary_128(a, b, std::divides<int64_t>());
 #else
   int64x2_t x = a;
   int64x2_t y = b;
@@ -481,7 +512,7 @@ Vectorized<int32_t> inline operator/(
     const Vectorized<int32_t>& a,
     const Vectorized<int32_t>& b) {
 #if defined(_M_ARM64) && !defined(__clang__)
-  return int_elementwise_binary_128(a, b, std::divides<int32_t>());
+  return emulate_binary_128(a, b, std::divides<int32_t>());
 #else
   int32x4_t x = a;
   int32x4_t y = b;

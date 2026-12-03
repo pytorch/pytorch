@@ -1,10 +1,10 @@
 #pragma once
 
 #include <ATen/cpu/vec/intrinsics.h>
-#include <ATen/cpu/vec/vec128/vec128_int_common.h>
 #include <ATen/cpu/vec/vec_base.h>
 #include <c10/macros/Macros.h>
 #include <c10/util/irange.h>
+#include <utility>
 
 namespace at::vec {
 // Note [CPU_CAPABILITY namespace]
@@ -184,6 +184,32 @@ inline namespace CPU_CAPABILITY {
   }
 
 VEC_UINT_NEON_TEMPLATE(16, 8)
+
+#if defined(_M_ARM64) && !defined(__clang__)
+template <typename Op, size_t... lanes>
+inline Vectorized<uint8_t> emulate_binary_128(
+    const Vectorized<uint8_t>& a,
+    const Vectorized<uint8_t>& b,
+    const Op& op,
+    std::index_sequence<lanes...>) {
+  const uint8x16_t x = a;
+  const uint8x16_t y = b;
+  uint8x16_t result = vdupq_n_u8(0);
+  ((result = vsetq_lane_u8(
+        op(vgetq_lane_u8(x, lanes), vgetq_lane_u8(y, lanes)), result, lanes)),
+   ...);
+  return result;
+}
+
+template <typename Op>
+inline Vectorized<uint8_t> emulate_binary_128(
+    const Vectorized<uint8_t>& a,
+    const Vectorized<uint8_t>& b,
+    const Op& op) {
+  return emulate_binary_128(
+      a, b, op, std::make_index_sequence<Vectorized<uint8_t>::size()>{});
+}
+#endif
 
 inline uint8_t Vectorized<uint8_t>::reduce_max() const {
   return vmaxvq_u8(values);
@@ -373,7 +399,7 @@ Vectorized<uint8_t> inline operator/(
     const Vectorized<uint8_t>& a,
     const Vectorized<uint8_t>& b) {
 #if defined(_M_ARM64) && !defined(__clang__)
-  return int_elementwise_binary_128(a, b, std::divides<uint8_t>());
+  return emulate_binary_128(a, b, std::divides<uint8_t>());
 #else
   uint8x16_t x = a;
   uint8x16_t y = b;
