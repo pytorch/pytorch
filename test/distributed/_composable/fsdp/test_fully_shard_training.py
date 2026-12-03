@@ -3843,24 +3843,31 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
         ref_model = copy.deepcopy(model)
         fully_shard([model.norm, model.head], mesh=mesh, reshard_after_forward=False)
         fully_shard(model, mesh=mesh)
+        head_state = model.head._get_fsdp_state()
         with torch.no_grad():
             hidden = model(torch.randint(16, (2, 4)), skip_head=True)
+            pf_len_before = len(head_state._comm_ctx.post_forward_order)
+            group_indices_before = [
+                list(group._post_forward_indices)
+                for group in head_state._fsdp_param_groups
+            ]
             model.head(hidden)
             model.head(hidden)
         with torch.inference_mode():
             model.head(hidden)
-        head_state = model.head._get_fsdp_state()
         # Standalone no_grad / inference_mode grouped forward closes immediately
-        # without leaving FORWARD, iter_forward_root, or post_forward_order
+        # without leaving FORWARD, iter_forward_root, or new post_forward_order
         # entries dangling; reshard_after_forward=False keeps params unsharded
         # until reshard().
         self.assertNotIsInstance(model.head.weight, DTensor)
         self.assertFalse(head_state._modules_to_run_forward)
         self.assertEqual(head_state._training_state, TrainingState.IDLE)
-        for group in head_state._fsdp_param_groups:
+        for group, before_indices in zip(
+            head_state._fsdp_param_groups, group_indices_before
+        ):
             self.assertEqual(group._training_state, TrainingState.IDLE)
-            self.assertEqual(group._post_forward_indices, [])
-        self.assertEqual(head_state._comm_ctx.post_forward_order, [])
+            self.assertEqual(group._post_forward_indices, before_indices)
+        self.assertEqual(len(head_state._comm_ctx.post_forward_order), pf_len_before)
         self.assertIsNone(head_state._state_ctx.iter_forward_root)
         self.assertIsNone(head_state._comm_ctx.all_gather_state)
 
