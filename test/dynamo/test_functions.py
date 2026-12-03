@@ -27,6 +27,7 @@ import typing
 import unittest
 import weakref
 from collections import deque, OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 from typing_extensions import NamedTuple
@@ -309,10 +310,11 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
             lambda d, _: dict.popitem(d),
         ],
     )
-    @parametrize("filtered", [False, True])
-    def test_prebound_dict_write_ordered_fallback(self, write, filtered):
+    @parametrize("context", [nullcontext, type("UserContext", (nullcontext,), {})])
+    def test_prebound_dict_write_ordered_fallback(self, write, context):
         def fn(x, mapping, setter):
-            result = x + 1 + (write(mapping, setter) is mapping)
+            with context():
+                result = x + 1 + (write(mapping, setter) is mapping)
             return result, list(dict.items(mapping)), list(mapping) if mapping else []
 
         def run(run_fn, cls):
@@ -321,8 +323,8 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
 
         backend, failures = torch._dynamo.testing.CompileCounter(), []
         hooks = {"guard_fail_fn": failures.append}
-        if filtered:
-            hooks["guard_filter_fn"] = lambda guards: [False] * len(guards)
+        if context is not nullcontext:
+            hooks["guard_filter_fn"] = torch.compiler.skip_all_guards_unsafe
         fallback = torch._dynamo.optimize(backend, **hooks)(fn)
         code = fallback._torchdynamo_orig_callable.__code__
         names = set(fn.__globals__)
@@ -368,8 +370,10 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
             *itertools.product(
                 ("plain", "getattr", "getattribute"), ("instance", "class", "base")
             ),
-            *((k, "instance") for k in ("slot", "slot_getattr", "module", "metadata")),
-            ("module", "registry"),
+            *((k, "instance") for k in ("slot", "slot_getattr", "metadata")),
+            *itertools.product(
+                ("module", "specialized_module"), ("instance", "registry")
+            ),
             ("dict_property", "class"),
             ("property", "class"),
             ("bases", "base"),
@@ -408,7 +412,11 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
                     raise AttributeError("__dict__")
 
         fn = lambda x, obj: (x + getattr(obj, "scale", 9), obj.reads)
-        obj = torch.nn.Identity() if kind == "module" else Input()
+        if kind in ("module", "specialized_module"):
+            obj = torch.nn.Identity()
+            obj.torchdynamo_force_dynamic = kind == "module"
+        else:
+            obj = Input()
         reads = int(kind in ("getattr", "slot_getattr", "property"))
         counter = torch._dynamo.testing.CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
@@ -541,6 +549,11 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
 
         obj, x = Holder(), torch.ones(1)
         Holder.field.__set__(obj, x + 3)
+        strict = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertRaisesRegex(
+            Unsupported, "Write to unmodeled getset/member attribute", strict, x, obj
+        )
+        torch._dynamo.reset()
         self.assertEqual(torch.compile(fn, backend="eager")(x, obj), 2 * x + 3)
         self.assertRaises(AttributeError, Holder.field.__get__, obj)
 
@@ -8168,7 +8181,7 @@ class GraphModule(torch.nn.Module):
             methods.append([].count)
         self._check_method_bindings(fn, methods, capture, (1, 1, 2, 2, 3))
         if capture in ("aot", "cache"):
-            self._refuses_capture(fn, [1].count, capture, "nonportable method")
+            self._refuses_capture(fn, [1].count, capture, "Pass the receiver and bind")
 
     def test_export_calls_instance_bound_builtin(self):
         class Model(torch.nn.Module):
