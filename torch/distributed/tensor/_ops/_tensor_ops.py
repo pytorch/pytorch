@@ -7,7 +7,6 @@ import torch
 from torch._ops import OpOverload
 from torch._prims_common import IntLike
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.tensor._api import DTensor as _DTensor
 from torch.distributed.tensor._dtensor_spec import DTensorSpec
 from torch.distributed.tensor._op_schema import (
     ArgsType,
@@ -20,7 +19,6 @@ from torch.distributed.tensor._op_schema import (
     TensorMeta,
     TupleStrategy,
 )
-from torch.distributed.tensor._ops._math_ops import _is_spec_evenly_sharded_on_dim
 from torch.distributed.tensor._ops.single_dim_strategy import (
     _ShardingPlaceholder,
     register_single_dim_strategy,
@@ -39,7 +37,7 @@ from torch.distributed.tensor.placement_types import (
     Replicate,
     Shard,
 )
-from torch.fx.experimental.symbolic_shapes import guard_or_false, statically_known_true
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 
 aten = torch.ops.aten
@@ -55,6 +53,8 @@ _PARTIAL_PASS_THROUGH_REDUCE_OPS = ("sum", "avg", "min", "max")
         aten.detach.default,
         aten.detach_.default,
         aten.alias.default,
+        aten.fill_.Scalar,
+        aten.view.dtype,
         aten.zero_.default,
         prims.view_of.default,
     ],
@@ -77,137 +77,6 @@ def propagate_single_input_single_dim_strategy(
     ]
     for reduce_op in _PARTIAL_PASS_THROUGH_REDUCE_OPS:
         strategies.append([Partial(reduce_op), Partial(reduce_op)])
-    return strategies
-
-
-@register_single_dim_strategy(
-    aten.fill_.Scalar,
-    allow_unbacked_sharding=True,
-    allow_uneven_sharding=True,
-)
-def fill_single_dim_strategy(
-    op: OpOverload, args_schema: ArgsType, kwargs_schema: KwargsType
-) -> list[list[Placement | _ShardingPlaceholder]]:
-    """Every rank writes the same value, so only idempotent reductions pass through.
-
-    Valid single-dim strategies (input -> output):
-      S(d)    -> S(d)     for every dim d
-      P(avg)  -> P(avg)
-      P(min)  -> P(min)
-      P(max)  -> P(max)
-
-    P(sum) would reduce to the value times the size of the Partial mesh dims.
-    A zero fill of a P(sum) input (or any fill when those mesh dims have size
-    1) is still exact; _fill_partial_sum_handler handles it before
-    propagation, so the strategy (and the sharding cache key) does not depend
-    on the value.
-    """
-    input_meta = cast(TensorMeta, args_schema[0])
-    strategies: list[list[Placement | _ShardingPlaceholder]] = [
-        [_ShardingPlaceholder(dim), _ShardingPlaceholder(dim)]
-        for dim in range(len(input_meta.shape))
-    ]
-    for reduce_op in ("avg", "min", "max"):
-        strategies.append([Partial(reduce_op), Partial(reduce_op)])
-    return strategies
-
-
-def _fill_partial_sum_handler(
-    op_call: OpOverload, args: tuple[object, ...], kwargs: dict[str, object]
-) -> object:
-    """fill_ of a DTensor with a pending Partial("sum") reduction.
-
-    Filling with zero keeps the pending sum exact (sum of zeros), so it fills
-    the local tensors in place, like zero_. So does any fill when the
-    Partial("sum") mesh dims all have size 1. Otherwise a nonzero value cannot
-    be written in place: every rank would write it, so the sum would give the
-    value times the size of the Partial mesh dims. Other inputs dispatch as
-    usual.
-    """
-    # Runs before the sharding cache lookup on every DTensor fill_, so keep the
-    # common (no Partial("sum")) path cheap.
-    self = cast(_DTensor, args[0])
-    spec = self._spec
-    partial_sum_ranks: int | None = None
-    for mesh_dim, placement in enumerate(spec.placements):
-        if isinstance(placement, Partial) and placement.reduce_op == "sum":
-            partial_sum_ranks = (partial_sum_ranks or 1) * spec.mesh.size(mesh_dim)
-    if partial_sum_ranks is None:
-        return NotImplemented
-    value = cast(
-        int | float | bool | complex, args[1] if len(args) > 1 else kwargs["value"]
-    )
-    if partial_sum_ranks != 1 and not guard_or_false(value == 0):
-        raise RuntimeError(
-            f"{op_call}: cannot fill a DTensor with placements {spec.placements} "
-            "in place with a nonzero value. Every rank would write the value, so "
-            "the pending Partial reduction would combine them (the value times "
-            "the size of the Partial mesh dims for sum). Use "
-            "`t = torch.full_like(t, value)` instead (no communication needed), "
-            "or reduce the pending sum first by redistributing to Replicate() "
-            "and fill the result."
-        )
-    self._local_tensor.fill_(value)
-    return self
-
-
-def _view_dtype_full_mesh_strategy_filter(
-    mesh: DeviceMesh,
-    op_schema: OpSchema,
-    input_specs: list[DTensorSpec],
-    output_specs: DTensorSpec | tuple[DTensorSpec | None, ...],
-) -> bool:
-    """Keep a last-dim shard across an element-size change only if it is even.
-
-    A new element size rescales each rank's last dim on its own. That matches
-    the global chunking only when both the input and the output last dim are
-    evenly sharded; otherwise the local sizes no longer line up (or a shard is
-    too small to view as a larger dtype).
-    """
-    input_spec = input_specs[0]
-    dtype = cast(torch.dtype, op_schema.args_schema[1])
-    if input_spec.tensor_meta is None or (
-        dtype.itemsize == input_spec.tensor_meta.dtype.itemsize
-    ):
-        return True
-    outputs = output_specs if isinstance(output_specs, tuple) else (output_specs,)
-    specs: list[DTensorSpec | None] = [input_spec, *outputs]
-    return all(
-        spec is None
-        or spec.tensor_meta is None
-        or len(spec.shape) == 0
-        or _is_spec_evenly_sharded_on_dim(spec, -1)
-        for spec in specs
-    )
-
-
-@register_single_dim_strategy(
-    aten.view.dtype,
-    schema_info=RuntimeSchemaInfo(1),
-    allow_unbacked_sharding=True,
-    allow_uneven_sharding=True,
-    full_mesh_strategy_filter=_view_dtype_full_mesh_strategy_filter,
-)
-def view_dtype_single_dim_strategy(
-    op: OpOverload, args_schema: ArgsType, kwargs_schema: KwargsType
-) -> list[list[Placement | _ShardingPlaceholder]]:
-    """Reinterpreting bits does not commute with any reduction.
-
-    Valid single-dim strategies (input -> output):
-      S(d) -> S(d)        for every dim d (when the element size changes, the
-                          last dim only if evenly sharded; see
-                          _view_dtype_full_mesh_strategy_filter)
-      P(x) -> P(x)        for x in sum/avg/min/max, only if dtype is unchanged
-    """
-    input_meta = cast(TensorMeta, args_schema[0])
-    dtype = cast(torch.dtype, args_schema[1])
-    strategies: list[list[Placement | _ShardingPlaceholder]] = [
-        [_ShardingPlaceholder(dim), _ShardingPlaceholder(dim)]
-        for dim in range(len(input_meta.shape))
-    ]
-    if dtype == input_meta.dtype:
-        for reduce_op in _PARTIAL_PASS_THROUGH_REDUCE_OPS:
-            strategies.append([Partial(reduce_op), Partial(reduce_op)])
     return strategies
 
 
@@ -1522,8 +1391,3 @@ def fft_single_dim_strategy(
     raw_dims = cast(list[int], args_schema[1])
     active_dims = {normalize_dim(d, ndim) for d in raw_dims}
     return _shard_inactive_dims(ndim, active_dims) + _pass_through_partials()
-
-
-_DTensor._op_dispatcher._custom_op_handlers[aten.fill_.Scalar] = (
-    _fill_partial_sum_handler
-)

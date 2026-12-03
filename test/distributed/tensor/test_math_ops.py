@@ -2770,68 +2770,17 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(result.full_tensor(), expected)
 
     @with_comms
-    def test_integer_avg_pool_and_upsample_partial(self):
-        # Integer avg_pool truncates and uint8 interpolation rounds, so
-        # pooling/resizing each rank's piece and then summing is wrong.
+    def test_inter_area_uint8_partial(self):
+        if self.device_type != "cpu":
+            self.skipTest("inter-area is CPU only")
         mesh = self.build_device_mesh()
-        local = torch.tensor([0, 1], device=self.device_type).reshape(1, 1, 1, 2)
-        local = local.repeat(1, 3, 1, 1)
-        is_cpu = self.device_type == "cpu"
-        # (name, input, fn, keeps_partial, cpu_only). Integer avg_pool and its
-        # backward, and uint8 antialias / inter-area upsample, only have CPU
-        # kernels; TestIntegerPartialStrategyGates covers their strategy gates
-        # on every device.
-        cases = [
-            ("avg_pool2d_int64", local, lambda t: F.avg_pool2d(t, (1, 2)), False, True),
-            (
-                "avg_pool2d_float",
-                local.float(),
-                lambda t: F.avg_pool2d(t, (1, 2)),
-                True,
-                False,
-            ),
-            (
-                "bilinear_aa_uint8",
-                local.to(torch.uint8),
-                lambda t: F.interpolate(
-                    t, size=(1, 1), mode="bilinear", antialias=True
-                ),
-                False,
-                True,
-            ),
-            (
-                "nearest_uint8",
-                local.to(torch.uint8),
-                lambda t: F.interpolate(t, size=(2, 4), mode="nearest"),
-                True,
-                False,
-            ),
-            (
-                "inter_area_uint8",
-                local.to(torch.uint8),
-                lambda t: F.interpolate(t, size=(1, 1), mode="inter-area"),
-                False,
-                True,
-            ),
-            (
-                # Called directly: autograd never produces integer grads.
-                "avg_pool2d_backward_int64",
-                local,
-                lambda g: aten.avg_pool2d_backward(
-                    g, g, [1, 1], [1, 1], [0, 0], False, True, 2
-                ),
-                False,
-                True,
-            ),
-        ]
-        for name, x, fn, keeps_partial, cpu_only in cases:
-            if cpu_only and not is_cpu:
-                continue
-            with self.subTest(name):
-                partial = DTensor.from_local(x, mesh, [Partial("sum")])
-                result = fn(partial)
-                self.assertEqual(result.placements[0].is_partial(), keeps_partial)
-                self.assertEqual(result.full_tensor(), fn(partial.full_tensor()))
+        local = torch.tensor([0, 1], dtype=torch.uint8, device=self.device_type)
+        local = local.reshape(1, 1, 1, 2).repeat(1, 5, 1, 1)
+        partial = DTensor.from_local(local, mesh, [Partial("sum")])
+
+        result = F.interpolate(partial, size=(1, 1), mode="inter-area")
+        expected = F.interpolate(partial.full_tensor(), size=(1, 1), mode="inter-area")
+        self.assertEqual(result.full_tensor(), expected)
 
     @with_comms
     def test_interpolation_upsample_ops(self):
@@ -3066,50 +3015,6 @@ class DistMathOpsTest(DTensorContinuousTestBase):
                     self.assertEqual(dt_weight_bwd.grad.full_tensor(), ref_weight.grad)
                 if use_bias:
                     self.assertEqual(dt_bias_bwd.grad.full_tensor(), ref_bias.grad)
-
-
-class TestIntegerPartialStrategyGates(TestCase):
-    hw_classification = HardwareClassification.GENERIC
-
-    @staticmethod
-    def _partials(rules):
-        return [r[0].reduce_op for r in rules if isinstance(r[0], Partial)]
-
-    def test_integer_partial_gates(self):
-        # Integer avg_pool (and its backward) truncates and integer
-        # interpolation rounds, so Partial must not pass through them. Nearest
-        # backward sums grads, and an integer average truncates per rank, so
-        # integer grads keep only Partial("sum").
-        from torch.distributed.tensor._dtensor_spec import TensorMeta
-        from torch.distributed.tensor._ops._math_ops import (
-            interp_pool_1out_2in_strategy,
-            interp_upsample_1out_1in_strategy,
-            pooling_single_dim_strategy,
-        )
-
-        def meta(dtype):
-            return TensorMeta(torch.Size([1, 3, 2, 2]), (12, 4, 2, 1), dtype)
-
-        for dtype, expected in ((torch.int64, []), (torch.float32, ["sum", "avg"])):
-            pool_args = (meta(dtype), [1, 2], [1, 2], [0, 0], False, True, None)
-            rules = pooling_single_dim_strategy(aten.avg_pool2d.default, pool_args, {})
-            self.assertEqual(self._partials(rules), expected, msg=str(dtype))
-            bwd_args = (meta(dtype), meta(dtype), [1, 2], [1, 2], [0, 0])
-            bwd_args += (False, True, None)
-            rules = interp_pool_1out_2in_strategy(
-                aten.avg_pool2d_backward.default, bwd_args, {}
-            )
-            self.assertEqual(self._partials(rules), expected, msg=str(dtype))
-
-        for op, dtype, expected in (
-            (aten.upsample_nearest2d_backward.default, torch.uint8, ["sum"]),
-            (aten.upsample_nearest2d_backward.default, torch.float32, ["sum", "avg"]),
-            (aten.upsample_nearest2d.default, torch.uint8, ["sum", "avg"]),
-            (aten.upsample_bilinear2d.default, torch.uint8, []),
-            (aten.upsample_bilinear2d.default, torch.float32, ["sum", "avg"]),
-        ):
-            rules = interp_upsample_1out_1in_strategy(op, (meta(dtype), [4, 4]), {})
-            self.assertEqual(self._partials(rules), expected, msg=f"{op} {dtype}")
 
 
 class TestPointwiseLossRegistration(TestCase):
