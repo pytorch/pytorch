@@ -2716,26 +2716,20 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             },
             self._test_gradient_accumulation,
         )
-        # Run representative reshard_after_forward=2 configs (1D FSDP and 2D
-        # HSDP) instead of crossing it with every mode/reduce_scatter_only
-        # combo, avoiding excessive post-forward NCCL communicator creation.
-        self._test_gradient_accumulation(
-            mesh=meshes[0],
-            reshard_after_forward=2,
-            mode="all",
-            reshard_after_backward=True,
-            offload_policy=OffloadPolicy(),
-            reduce_scatter_only=False,
+        # On the (2, 2) HSDP mesh, shard_mesh_size == 2 so reshard_after_forward=2
+        # is equivalent to True (already covered above). Run the integer path on
+        # the 1D mesh across all modes.
+        self.run_subtests(
+            {
+                "mesh": [meshes[0]],
+                "reshard_after_forward": [2],
+                "mode": ["all", "root_only", "some_mlps"],
+                "reshard_after_backward": [True],
+                "offload_policy": [OffloadPolicy()],
+                "reduce_scatter_only": [False],
+            },
+            self._test_gradient_accumulation,
         )
-        if len(meshes) > 1:
-            self._test_gradient_accumulation(
-                mesh=meshes[1],
-                reshard_after_forward=2,
-                mode="all",
-                reshard_after_backward=True,
-                offload_policy=OffloadPolicy(),
-                reduce_scatter_only=True,
-            )
 
     def _test_gradient_accumulation(
         self,
