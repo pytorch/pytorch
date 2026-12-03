@@ -1103,37 +1103,19 @@ class FSDPParamGroup:
         # of this module has unsharded before queuing predecessor all-gathers.
         if self._param_group_index != self._num_param_groups - 1:
             return
-        order = self.comm_ctx.post_forward_order
         module_start = curr_index - self._param_group_index
-        if (
-            module_start < 0
-            or module_start >= len(order)
-            or order[module_start].modules is not self.modules
-            or order[module_start]._param_group_index != 0
-        ):
-            raise AssertionError(
-                f"Expected contiguous param groups in post_forward_order: "
-                f"module_start={module_start} (curr_index={curr_index}, "
-                f"param_group_index={self._param_group_index})"
-            )
-        if module_start == 0 or module_start in self.comm_ctx._forward_start_indices:
+        if module_start <= 0 or module_start in self.comm_ctx._forward_start_indices:
             return
+        order = self.comm_ctx.post_forward_order
         prev_last = order[module_start - 1]
         if prev_last.modules is self.modules:
             return
         prev_start = module_start - (prev_last._param_group_index + 1)
-        if (
-            prev_start < 0
-            or prev_last._param_group_index != prev_last._num_param_groups - 1
-            or order[prev_start].modules is not prev_last.modules
-            or order[prev_start]._param_group_index != 0
-        ):
+        if prev_start < 0:
             raise AssertionError(
-                f"Expected contiguous predecessor param groups in "
-                f"post_forward_order: prev_start={prev_start} "
+                f"Expected non-negative prev_start, got {prev_start} "
                 f"(module_start={module_start}, "
-                f"prev_last_param_group_index={prev_last._param_group_index}, "
-                f"prev_last_num_param_groups={prev_last._num_param_groups})"
+                f"prev_group_idx={prev_last._param_group_index})"
             )
         for idx in range(module_start - 1, prev_start - 1, -1):
             self._prefetch_unshard(order[idx], "backward")

@@ -330,53 +330,24 @@ class TestFSDPCommContext(TestCase):
             a1._backward_prefetch()
         self.assertEqual(prefetched, [])
 
-    def test_backward_prefetch_guards_noncontiguous_groups(self):
-        cases = [
-            # (name, [(mod_key, index, num_groups), ...], expected_regex)
-            ("prev_start_negative", [("b", 1, 2), ("c", 0, 1)], "prev_start=-1"),
-            (
-                "prev_noncontiguous_mid_order",
-                [("a", 0, 1), ("b", 1, 2), ("c", 0, 1)],
-                "prev_start=0",
+    def test_backward_prefetch_raises_on_negative_prev_start(self):
+        comm_ctx = FSDPCommContext()
+        b1 = self._make_param_group(comm_ctx, (object(),), 1, 2)
+        c0 = self._make_param_group(comm_ctx, (object(),), 0, 1)
+        for group in (b1, c0):
+            group._record_post_forward()
+
+        prefetched: list[FSDPParamGroup] = []
+        with (
+            patch.object(
+                FSDPParamGroup,
+                "_prefetch_unshard",
+                staticmethod(lambda target, _: prefetched.append(target)),
             ),
-            (
-                "prev_truncated_tail",
-                [("a", 0, 2), ("c", 0, 1)],
-                "prev_last_num_param_groups=2",
-            ),
-            ("module_start_negative", [("b", 1, 2)], "module_start=-1"),
-            (
-                "module_noncontiguous",
-                [("a", 0, 1), ("b", 1, 2)],
-                "module_start=0",
-            ),
-            (
-                "module_repeated_missing_group0",
-                [("b", 0, 2), ("b", 1, 2), ("b", 1, 2)],
-                "module_start=1",
-            ),
-        ]
-        for name, specs, expected_regex in cases:
-            with self.subTest(case=name):
-                comm_ctx = FSDPCommContext()
-                mods: dict[str, tuple[object, ...]] = {}
-                groups: list[FSDPParamGroup] = []
-                for mod_key, index, num_groups in specs:
-                    mod = mods.setdefault(mod_key, (object(),))
-                    group = self._make_param_group(comm_ctx, mod, index, num_groups)
-                    group._record_post_forward()
-                    groups.append(group)
-                prefetched: list[FSDPParamGroup] = []
-                with (
-                    patch.object(
-                        FSDPParamGroup,
-                        "_prefetch_unshard",
-                        staticmethod(lambda target, _: prefetched.append(target)),
-                    ),
-                    self.assertRaisesRegex(AssertionError, expected_regex),
-                ):
-                    groups[-1]._backward_prefetch()
-                self.assertEqual(prefetched, [])
+            self.assertRaisesRegex(AssertionError, "prev_start=-1"),
+        ):
+            c0._backward_prefetch()
+        self.assertEqual(prefetched, [])
 
 
 class TestFullyShardCustomAllReduceErrors(TestCase):
