@@ -35,11 +35,15 @@ export BUILD_DEPS_PREFIX
 # the start; it lives outside build/, which spin clean deletes in the first
 # iteration. ninja's own log is no measure: it has one line per output, and the
 # codegen steps rerun their thousands of outputs for every Python.
+#
+# /usr/bin/find, since the job's PATH puts C:\Windows\System32 first, whose
+# find.exe is a text search. A failed count must not fail a finished build, so
+# it reads as 0 (no objects, so no check) rather than stopping the script.
 BUILD_DIR="$(cd "${SCRIPTPATH}/../../.." && pwd)/build"
-ITER_MARKER="${RUNNER_TEMP:-/tmp}/pytorch-build-iteration-start"
+ITER_MARKER="$(cygpath -u "${RUNNER_TEMP:-/tmp}")/pytorch-build-iteration-start"
 objects_compiled() {
     if [[ -d "${BUILD_DIR}" ]]; then
-        find "${BUILD_DIR}" -type f -name '*.obj' -newer "${ITER_MARKER}" | wc -l
+        { /usr/bin/find "${BUILD_DIR}" -type f -name '*.obj' -newer "${ITER_MARKER}" || true; } | wc -l
     else
         echo 0
     fi
