@@ -11126,6 +11126,7 @@ class TestNNDeviceType(NNTestCase):
 
     @onlyAccelerator
     @dtypes(torch.half)
+    @dtypesIfCUDA(torch.half, torch.bfloat16)
     def test_softmax_half_to_float_matches_half(self, device, dtype):
         input = torch.randn((4, 1025), generator=torch.Generator().manual_seed(10), dtype=torch.float32)
         input = (input * 4).to(device=device, dtype=dtype)

@@ -2212,6 +2212,14 @@ class TestNestedTensorDeviceType(NestedTensorTestCase):
             torch.nn.functional.softmax(nt_noncontiguous, -1),
         )
 
+    @onlyCUDA
+    @dtypes(torch.half, torch.bfloat16)
+    def test_softmax_dtype_float(self, device, dtype):
+        nt = random_nt(device, dtype, 4, (4, 4))
+        y = torch.nn.functional.softmax(nt, -1, dtype=torch.float)
+        self.assertEqual(y.dtype, torch.float)
+        self.assertEqual(y, torch.nn.functional.softmax(nt.to(torch.float), -1))
+
     def _test_bmm(self, device, dtype):
         # error case: not 3D tensors
         nt0 = torch.nested.nested_tensor([], device=device, dtype=dtype)
