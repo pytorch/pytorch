@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
     from torch._inductor.codegen.wrapper import EnterCudaStreamContextLine
 
-    from .codegen.multi_kernel import MultiKernel
+    from .codegen.multi_kernel import MultiKernelBase
     from .codegen.simd import MemoryCoalescing
     from .codegen.wrapper import PythonWrapperCodegen
     from .memory import FreeableInputBuffer
@@ -52,11 +52,17 @@ from torch._inductor.stream_utils import get_stream_name
 from torch.fx.experimental.symbolic_shapes import free_symbols
 from torch.utils._sympy.functions import FloorDiv, Identity
 from torch.utils._sympy.symbol import free_symbol_is_type, symbol_is_type, SymT
+from torch.utils._sympy.value_ranges import bound_sympy
 from torch.utils._triton import has_triton
 
 from . import comms, config, config_comms, dependencies, ir, metrics
 from .analyze_preserves_zero_mask import can_codegen_without_upcasts
-from .codegen.common import BackendFeature, get_scheduling_for_device, Kernel
+from .codegen.common import (
+    BackendFeature,
+    DEFAULT_MAX_INLINE_CONSTANT_NUMEL,
+    get_scheduling_for_device,
+    Kernel,
+)
 from .comm_analysis import (
     estimate_nccl_collective_runtime,
     estimate_nccl_collective_runtime_nccl_estimator,
@@ -106,6 +112,22 @@ from .virtualized import V
 
 
 log = logging.getLogger(__name__)
+
+
+def grid_split_factors(nodes: Iterable[BaseSchedulerNode]) -> OrderedSet[int | None]:
+    """Split-as-grid factors of the reductions in `nodes`; None marks a reduction
+    without one. See ir.Reduction.create_multilayer_split_as_grid."""
+    return OrderedSet(
+        n.node._grid_split_factor if isinstance(n.node, ir.ComputedBuffer) else None
+        for n in nodes
+        if n.is_reduction()
+    )
+
+
+def _has_grid_split(node: BaseSchedulerNode) -> bool:
+    return config.triton.split_reductions_as_grid and any(
+        split is not None for split in grid_split_factors(node.get_nodes())
+    )
 
 
 def _real_dep_names(deps: OrderedSet[Dep]) -> OrderedSet[str]:
@@ -471,12 +493,19 @@ class MixOrderReduction:
         """
         if not config.triton.mix_order_reduction:
             return False
+        if _has_grid_split(node1) or _has_grid_split(node2):
+            return False
 
         # TODO: Mix order reduction is not supported with cpp_wrapper yet
         if V.graph.cpp_wrapper:
             return False
 
-        if not _is_gpu_triton_backend(node1, node2):
+        if not node1.is_gpu() or not node2.is_gpu():
+            return False
+        device = torch.device(node1.get_device().type)  # type: ignore[union-attr]
+        if device.type not in ("cuda", "xpu"):
+            return False
+        if not V.graph.has_feature(device, BackendFeature.MIX_ORDER_REDUCTION):
             return False
         if not node1.is_reduction() or not node2.is_reduction():
             return False
@@ -559,7 +588,11 @@ class MixOrderReduction:
         if MixOrderReduction.is_split_reduction(contiguous_node):
             return False
 
-        return cls.supports_noncontiguous_reductions(other_node)
+        if not cls.supports_noncontiguous_reductions(other_node):
+            return False
+
+        backend = node1.scheduler.get_backend(node1.get_device())
+        return backend.can_fuse_mix_order(node1, node2)
 
     @classmethod
     def are_mix_order_reductions(
@@ -2487,6 +2520,8 @@ class NestedReduction:
 
     @classmethod
     def can_fuse(cls, node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
+        if _has_grid_split(node1) or _has_grid_split(node2):
+            return False
         return cls.plan(node1, node2) is not None
 
     @classmethod
@@ -3281,6 +3316,33 @@ class BaseSchedulerNode:
 
             return True
 
+        def feeds_indirect_index_in_fused_node(
+            input_name: str, output_name: str
+        ) -> bool:
+            # A GPU kernel can run more threads than it has elements, e.g. a
+            # Triton layout with num_warps * warp_size > XBLOCK replicates each
+            # element across warps. Only one replica stores, so the others may
+            # load an in-place buffer after it was overwritten. That is benign
+            # unless the loaded value becomes an address: the late replica then
+            # dereferences the new value. So never inplace a buffer whose values,
+            # or values computed from it in the same kernel, feed indirect indexing.
+            fused_node = self.scheduler.get_fused_node(self)
+            nodes = [n for n in fused_node.get_nodes() if isinstance(n, SchedulerNode)]
+            tainted = OrderedSet([input_name, output_name])
+            changed = True
+            while changed:
+                changed = False
+                for node in nodes:
+                    if not any(dep.name in tainted for dep in node.read_writes.reads):
+                        continue
+                    if node._get_indirect_index_source_buffers() & tainted:
+                        return True
+                    for out_name in node.get_buffer_names():
+                        if out_name not in tainted:
+                            tainted.add(out_name)
+                            changed = True
+            return False
+
         for buf in self.get_outputs():
             buf_node = buf.node
             if buf_node is None:
@@ -3335,6 +3397,7 @@ class BaseSchedulerNode:
                                 ir.NoneLayout,
                                 ir.MultiOutputLayout,
                                 ir.MutationLayoutSHOULDREMOVE,
+                                ir.NonOwningLayout,
                                 ir.CommBufferLayout,
                             ),
                         )
@@ -3348,6 +3411,9 @@ class BaseSchedulerNode:
                         )
                         and can_match_buffer_size(input_buf.node, buf.node)
                         and single_index_in_fused_node(input_buf)
+                        and not feeds_indirect_index_in_fused_node(
+                            input_buf.get_name(), buf.get_name()
+                        )
                     ):
                         # if there isn't a triton kernel, then we don't need to call triton-specific things.
                         # but TODO this might be a convenient place to signal to the Collective kernels to inplace
@@ -4558,6 +4624,34 @@ class SchedulerNode(BaseSchedulerNode):
         return buffers_store_as_atomic_add
 
     @cache_on_self
+    def _get_indirect_index_source_buffers(self) -> OrderedSet[str]:
+        """Buffers whose loaded values flow into an indirect index."""
+        sources: OrderedSet[str] = OrderedSet()
+        if not isinstance(self._body, LoopBody):
+            return sources
+        body = self._body
+        for node in body.get_nodes():
+            if node.op != "call_module" or not str(node.target).startswith(
+                "set_indirect"
+            ):
+                continue
+            pending = list(node.all_input_nodes)
+            seen: OrderedSet[torch.fx.Node] = OrderedSet()
+            while pending:
+                n = pending.pop()
+                if n in seen:
+                    continue
+                seen.add(n)
+                if n.op == "call_method" and n.target == "load":
+                    name = n.kwargs.get("name", n.args[1] if len(n.args) >= 2 else None)
+                    if isinstance(name, str):
+                        sources.add(name)
+                elif n.op == "call_module" and n.target in body.subblocks:
+                    pending.extend(body.subblocks[str(n.target)].graph.nodes)
+                pending.extend(n.all_input_nodes)
+        return sources
+
+    @cache_on_self
     def has_side_effects(self) -> bool:
         # self._body is None sometimes that's why this check was added
         if self._body is not None and self._body.has_op("device_assert_async"):
@@ -5484,6 +5578,7 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
                     FusedStagedReduction,
                 ),
             )
+            and V.graph.has_feature(x.get_device(), BackendFeature.FOREACH)
         ]
 
         foreach_nodes = [
@@ -6321,6 +6416,10 @@ class Scheduler:
         # Failed correctness check of memory timeline modeling disables fusion memory checks
         # for later fusion rounds.
         self._fusion_memory_guard_disabled = False
+        # Whether fusion rounds hold back template reduction epilogues, and
+        # whether the latest round held any back. See fuse_nodes.
+        self._template_reduction_deferral_on = False
+        self._template_reductions_deferred_this_round = False
         super().__init__()
         V.graph.scheduler = self
         self.backends: dict[torch.device, BaseScheduling] = {}
@@ -6337,6 +6436,9 @@ class Scheduler:
             ]
         )
         self.nodes = [self.create_scheduler_node(n) for n in nodes]
+        # During codegen, the nodes on the current stream whose kernels may
+        # still be running under PDL, maintained in _codegen; None means they
+        # are unknown, so the next kernel waits before its first access.
         self.previous_nodes: list[BaseSchedulerNode] | None = None
         self.current_node: BaseSchedulerNode | None = None
         self.update_zero_dim_cpu_tensor()
@@ -6493,18 +6595,17 @@ class Scheduler:
                     self.nodes, self.name_to_buf
                 )
 
+            runtime_estimations_aligned = True
             if config_comms.runtime_estimations_align_across_all_distributed_ranks:
-                has_collectives = False
-                for node in self.nodes:
-                    if is_collective(node.node):
-                        has_collectives = True
-                        break
+                has_collectives = any(
+                    comms.contains_collective(node) for node in self.nodes
+                )
                 if has_collectives:
-                    from .comms import (
-                        align_runtime_estimations_across_all_distributed_ranks,
+                    runtime_estimations_aligned = (
+                        comms.align_runtime_estimations_across_all_distributed_ranks(
+                            self.nodes
+                        )
                     )
-
-                    align_runtime_estimations_across_all_distributed_ranks(self.nodes)
 
             # pyrefly: ignore [unbound-name]
             if config_comms.reorder_sink_verbose_logging:
@@ -6525,7 +6626,8 @@ class Scheduler:
                         ]
                     ),
                 )
-            self.nodes = comms.reorder_compute_and_comm_for_overlap(self.nodes)
+            if runtime_estimations_aligned:
+                self.nodes = comms.reorder_compute_and_comm_for_overlap(self.nodes)
 
         if config.aten_distributed_optimizations.enable_simple_overlap:
             if (
@@ -6609,10 +6711,20 @@ class Scheduler:
         Reads the stream_idx field set on IR nodes during lowering to determine
         which stream each scheduler node should run on. This field is propagated
         from 'custom.stream' FX node metadata via IRNode.current_stream_idx().
+        Group nodes that already exist here (e.g. foreach, possibly nested in a
+        GroupedSchedulerNode) have no IR node of their own; they take the
+        stream of their members.
         """
         from .stream_constants import DEFAULT_STREAM_IDX
 
-        for node in self.nodes:
+        def leaf_nodes(node: BaseSchedulerNode) -> Iterator[BaseSchedulerNode]:
+            subnodes = [n for n in node.get_nodes() if n is not node]
+            if not subnodes:
+                yield node
+            for subnode in subnodes:
+                yield from leaf_nodes(subnode)
+
+        for node in itertools.chain.from_iterable(leaf_nodes(n) for n in self.nodes):
             stream_idx = DEFAULT_STREAM_IDX
 
             if node.node is not None:
@@ -6628,6 +6740,11 @@ class Scheduler:
             # Mutation renames are resolved at lookup time via get_buf_stream.
             for buf in node.get_buffer_names():
                 self.buff_to_stream[buf] = stream_idx
+
+        # GroupedSchedulerNodes may mix streams; they are unpacked before codegen.
+        for node in self.nodes:
+            if not isinstance(node, GroupedSchedulerNode):
+                self.get_node_stream(node)
 
         # Propagate a device to device-less nodes (e.g. record_event,
         # wait_event) so they naturally enter the device guard in the
@@ -7486,6 +7603,11 @@ class Scheduler:
             "Scheduler.fused_nodes", log_pt2_compile_event=True, log_waitcounter=True
         ):
             self._fusion_memory_state = None
+            # A template reduction epilogue is benchmarked against the template
+            # plus the reduction's own kernel, so hold it back until no other
+            # fusion is left. Otherwise the reduction is timed before it fuses
+            # with its consumers, which are then timed as separate kernels.
+            self._template_reduction_deferral_on = True
             for i in range(10):
                 old_len = len(nodes)
                 fusion_log.debug(
@@ -7501,11 +7623,23 @@ class Scheduler:
                     old_len,
                     new_len,
                 )
+                if new_len == old_len and self._template_reductions_deferred_this_round:
+                    self._template_reduction_deferral_on = False
+                    continue
                 if new_len == old_len or new_len == 1:
                     fusion_log.debug(
                         "===== fusion complete (%d iterations) =====", i + 1
                     )
                     break
+            if (
+                self._template_reduction_deferral_on
+                and self._template_reductions_deferred_this_round
+            ):
+                # The rounds ran out while template reductions were held back,
+                # so try them once.
+                self._template_reduction_deferral_on = False
+                nodes = self.fuse_nodes_once(nodes, is_reorder_round=False)
+            self._template_reduction_deferral_on = False
 
             if (
                 config.loop_ordering_after_fusion
@@ -7651,7 +7785,10 @@ class Scheduler:
                         raise AssertionError("No extern kernel detected for fallback")
                     if len(extern_choices) > 1:
                         timings = multi_node.choice_timings()
-                        min_node_unfused = min(extern_choices, key=lambda c: timings[c])
+                        # choice_timings() keeps only the fastest extern choice, so the others have no timing.
+                        min_node_unfused = min(
+                            extern_choices, key=lambda c: timings.get(c, float("inf"))
+                        )
                     else:
                         min_node_unfused = extern_choices[0]
 
@@ -7832,6 +7969,14 @@ class Scheduler:
         )
         return bool(standalone.triton_.inductor_meta.get("asserts_need_real_inputs"))
 
+    def _reduction_epilogue_asserts_need_real_inputs(
+        self, nodes: Sequence[BaseSchedulerNode]
+    ) -> bool:
+        """_asserts_need_real_inputs for the nodes of a template reduction
+        epilogue. Unfused, they can be several kernels, e.g. both reductions of
+        a mix-order pair, so each node is checked as a kernel of its own."""
+        return any(self._asserts_need_real_inputs([node]) for node in nodes)
+
     def _multi_template_fusion_decision(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> FusionResult | None:
@@ -7903,6 +8048,13 @@ class Scheduler:
         if self._has_layout_conflict_for_template(multi_node):
             why("template would conflict with a buffer layout constraint")
             return FusionResult.fuse(False)
+        if self._is_template_reduction_epilogue(
+            node1, node2
+        ) and not choice.supports_reduction_epilogue(
+            ir.ReductionEpilogue(node1, node2)
+        ):
+            why("template choice can't host the reduction epilogue")
+            return FusionResult.fuse(False)
         if not self._compile_fused_template(
             multi_node, choice, node_list_fused, consumer_fusion=epilogue
         ):
@@ -7912,11 +8064,30 @@ class Scheduler:
         if (
             config.benchmark_template_fusion
             and template_name not in self.templates_with_unsafe_asserts
-            and self._asserts_need_real_inputs(other.get_nodes())
+            and (
+                self._reduction_epilogue_asserts_need_real_inputs(other.get_nodes())
+                if self._is_template_reduction_epilogue(node1, node2)
+                else self._asserts_need_real_inputs(other.get_nodes())
+            )
         ):
             self.templates_with_unsafe_asserts.add(template_name)
         multi_node.finalize_as_triton_caller(choice)
         return FusionResult.fuse(True)
+
+    def _is_template_reduction_epilogue(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        """Whether fusing node2 into Triton template node1 puts a reduction in
+        the template's epilogue. Reduction epilogues the backend fuses natively
+        (NVGEMM) keep their own path."""
+        return (
+            config.triton.template_reduction_epilogue
+            and isinstance(node1.get_template_node(), ir.TritonTemplateBuffer)
+            and any(n.is_reduction() for n in node2.get_nodes())
+            and not self.get_backend(node1.get_device()).can_fuse_reduction_epilogue(
+                node1, node2
+            )
+        )
 
     def speedup_by_fusion(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
@@ -7935,6 +8106,17 @@ class Scheduler:
             node1.get_template_node(), ir.TritonTemplateBuffer
         ) and _is_atomic_add_mutation_epilogue(node2, check_config=False)
         if atomic_add_template_epilogue and not config.epilogue_fusion_with_atomic_add:
+            return FusionResult.fuse(False)
+
+        # A reduction in a Triton template's epilogue is kept only when the
+        # epilogue benchmark shows it beats the template plus a separate
+        # reduction kernel.
+        template = node1.get_template_node()
+        template_reduction = self._is_template_reduction_epilogue(node1, node2)
+        if template_reduction and not (
+            isinstance(template, ir.MultiTemplateBuffer)
+            and config.benchmark_template_fusion
+        ):
             return FusionResult.fuse(False)
 
         if is_multi_template:
@@ -7964,7 +8146,8 @@ class Scheduler:
                 and self.get_backend(device).has_sub_parent_epilogue(fused_nodes)
             )
         ):
-            return FusionResult.fuse(True)
+            # The tile reduction epilogue can't express a two-level reduction.
+            return FusionResult.fuse(not template_reduction)
 
         if (
             node1.is_template()
@@ -8001,7 +8184,9 @@ class Scheduler:
         if device is None:
             raise AssertionError("expected device to be set")
 
-        def log_fusion(ms_fused: float, ms1: float, ms2: float) -> None:
+        def log_fusion(
+            ms_fused: float, ms1: float, ms2: float, pref: float = 1.0
+        ) -> None:
             if fusion_log.isEnabledFor(logging.DEBUG):
                 if ms_fused == 0.0:
                     fusion_log.debug(
@@ -8009,12 +8194,21 @@ class Scheduler:
                         node1.get_buffer_names(),
                         node2.get_buffer_names(),
                     )
-                elif ms_fused < ms1 + ms2:
+                elif ms_fused * pref < ms1 + ms2:
                     fusion_log.debug(
                         "can fuse (benchmark): fusing %s with %s cause %sx speedup",
                         node1.get_buffer_names(),
                         node2.get_buffer_names(),
                         green_text(f"{(ms1 + ms2) / ms_fused:.3f}"),
+                    )
+                elif ms_fused < ms1 + ms2:
+                    fusion_log.debug(
+                        "cannot fuse (benchmark): fusing %s with %s cause %sx speedup, "
+                        "below the %.2fx extern preference",
+                        node1.get_buffer_names(),
+                        node2.get_buffer_names(),
+                        red_text(f"{(ms1 + ms2) / ms_fused:.3f}"),
+                        pref,
                     )
                 else:
                     fusion_log.debug(
@@ -8042,10 +8236,21 @@ class Scheduler:
                 multi_node, node_list_fused
             )
 
+            # Reject choices that can't host a reduction epilogue up front. Each
+            # choice is judged by its own backend, e.g. by a Triton choice's
+            # output tile.
+            epilogue = ir.ReductionEpilogue(node1, node2)
+            reduction_epilogue = any(n.is_reduction() for n in epilogue.nodes)
+
+            def choice_fits_reduction_epilogue(choice: ir.ChoiceCaller) -> bool:
+                return not reduction_epilogue or choice.supports_reduction_epilogue(
+                    epilogue
+                )
+
             def choice_supports_fusion(choice: ir.ChoiceCaller) -> bool:
                 return _choice_supports_fusion(
                     template_scheduler_node, choice, required_producer_inputs
-                )
+                ) and choice_fits_reduction_epilogue(choice)
 
             # Check for layout conflicts before committing to Triton template
             if self._has_layout_conflict_for_template(multi_node):
@@ -8063,8 +8268,11 @@ class Scheduler:
             if not (needs_real_inputs or has_atomic_add) and (
                 config.benchmark_template_fusion or config.multi_kernel_hints
             ):
-                needs_real_inputs = self._asserts_need_real_inputs(
-                    node_list_2 if consumer_fusion else node_list_1
+                side = node_list_2 if consumer_fusion else node_list_1
+                needs_real_inputs = (
+                    self._reduction_epilogue_asserts_need_real_inputs(side)
+                    if template_reduction
+                    else self._asserts_need_real_inputs(side)
                 )
             if needs_real_inputs and config.multi_kernel_hints and not has_atomic_add:
                 return FusionResult.fuse(False)
@@ -8150,9 +8358,14 @@ class Scheduler:
 
             ms1, ms2 = float("inf"), float("inf")
             min_choice: ir.ChoiceCaller | None = None
+            # Fused template timings are scaled by this before comparing with ms1.
+            pref = 1.0
             if not get_choice_timings_async:
                 choice_timings = multi_node.choice_timings()
                 min_choice, ms1 = multi_node.get_min_choice()
+                pref = torch._inductor.select_algorithm.extern_preference_factor(
+                    min_choice, choice_timings
+                )
 
                 choice_timings_iter = sorted(
                     choice_timings.items(), key=operator.itemgetter(1)
@@ -8163,7 +8376,9 @@ class Scheduler:
                 choice_timings_iter = [(c, 0) for c in multi_node.choices]
 
             if has_atomic_add:
-                if not consumer_fusion:
+                # This path fuses without benchmarking, and reduction epilogues
+                # are only kept when benchmarked faster.
+                if not consumer_fusion or template_reduction:
                     return FusionResult.fuse(False)
 
                 for hint_override in [*config.multi_kernel_hints, None]:
@@ -8222,6 +8437,9 @@ class Scheduler:
                 if not is_triton and not is_nvgemm:
                     continue
 
+                if not choice_fits_reduction_epilogue(choice):
+                    continue
+
                 # pyrefly: ignore [missing-attribute]
                 if is_nvgemm and not choice.supports_epilogue_fusion:
                     continue
@@ -8235,7 +8453,7 @@ class Scheduler:
                 if is_triton and not choice_supports_fusion(choice):
                     continue
 
-                if benchmark_template_fusion and unfused_time >= ms1 + ms2:
+                if benchmark_template_fusion and unfused_time * pref >= ms1 + ms2:
                     break
 
                 if template_choices >= config.max_template_fusion_benchmarked_choices:
@@ -8271,6 +8489,7 @@ class Scheduler:
 
             def benchmark_when_ready() -> bool:
                 nonlocal choice_timings, future_choices, ms1, min_choice, multi_node
+                nonlocal pref
                 min_ms_fused = float("inf")
                 ms_fused_choice = None
                 new_timings = {}
@@ -8284,6 +8503,9 @@ class Scheduler:
                         )
                     choice_timings = multi_node.choice_timings()
                     min_choice, ms1 = multi_node.get_min_choice()
+                    pref = torch._inductor.select_algorithm.extern_preference_factor(
+                        min_choice, choice_timings
+                    )
 
                     # Some choices can fail to benchmark, inf timing
                     future_choices = [
@@ -8343,7 +8565,7 @@ class Scheduler:
                     else:
                         fusible_choice = (
                             min_choice == choice
-                            or ms2 + ms1 > choice_timings[choice] + ms2_fused
+                            or ms2 + ms1 > (choice_timings[choice] + ms2_fused) * pref
                         )
 
                         is_nvgemm_choice = isinstance(choice, NVUniversalGemmCaller)
@@ -8379,10 +8601,10 @@ class Scheduler:
                                 break
 
                 if benchmark_template_fusion:
-                    log_fusion(min_ms_fused, ms1, ms2)
+                    log_fusion(min_ms_fused, ms1, ms2, pref)
 
                 if (
-                    not benchmark_template_fusion or min_ms_fused < (ms1 + ms2)
+                    not benchmark_template_fusion or min_ms_fused * pref < ms1 + ms2
                 ) and ms_fused_choice is not None:
                     is_nvgemm = isinstance(ms_fused_choice, NVUniversalGemmCaller)
                     if is_nvgemm:
@@ -8586,6 +8808,21 @@ class Scheduler:
 
         return False
 
+    def _is_stale_pending_fusion(self, pending_fusion: PendingFusion) -> bool:
+        """Whether either node of a pending fusion has fused with a reduction
+        since its speedup was benchmarked, with template reduction epilogues
+        enabled. The benchmark (and the template choice it would finalize) only
+        covers the nodes it saw, so it may pick a tile that can't hold the
+        reduction. Such fusions are skipped, and the next fusion round
+        benchmarks the new nodes. Other pending fusions are evaluated on the
+        nodes' current fused nodes."""
+        nodes = pending_fusion.get_fusion_nodes()
+        fused = [self.get_fused_node(node) for node in nodes]
+        return config.triton.template_reduction_epilogue and any(
+            f is not n and any(s.is_reduction() for s in f.get_nodes())
+            for f, n in zip(fused, nodes)
+        )
+
     def _evaluate_pending_template_fusions(
         self,
         template_fusion_candidates: dict[BaseSchedulerNode, list[PendingFusion]],
@@ -8652,6 +8889,8 @@ class Scheduler:
                     )
                 else:
                     # Non AsyncCompile path, perform fusion
+                    if self._is_stale_pending_fusion(pending_fusion):
+                        continue
                     if self._fusion_memory_state is not None:
                         node1 = self.get_fused_node(node1)
                         node2 = self.get_fused_node(node2)
@@ -8663,6 +8902,8 @@ class Scheduler:
             # Evaluate fusion candidates as async_compile completes
             for f in as_completed(template_futures):
                 for pending_fusion, cand in future_to_pending_fusions[f]:
+                    if self._is_stale_pending_fusion(pending_fusion):
+                        continue
                     if self.fuse_if_speedup(
                         self.get_fused_node(pending_fusion.node1),
                         self.get_fused_node(pending_fusion.node2),
@@ -9519,12 +9760,34 @@ class Scheduler:
             for node_grouping in group_grouping.values():
                 check_all_pairs(node_grouping)
 
+        # Defer before filtering by priority: a backend may rank the deferred
+        # template reductions highest (NVGEMM does), which would filter out
+        # every other fusion and leave nothing to fuse this round.
+        possible_fusions = self._defer_benchmarked_template_reductions(possible_fusions)
         possible_fusions = self.get_possible_fusions_with_highest_priority(
             possible_fusions
         )
         possible_fusions.sort(key=self.score_fusion_key, reverse=True)
         fusion_log.debug("found %d possible fusions", len(possible_fusions))
         return possible_fusions
+
+    def _defer_benchmarked_template_reductions(
+        self, possible_fusions: list[tuple[BaseSchedulerNode, BaseSchedulerNode]]
+    ) -> list[tuple[BaseSchedulerNode, BaseSchedulerNode]]:
+        """Drop the template reduction epilogues that would be benchmarked
+        while fuse_nodes defers them, and record whether any were dropped."""
+        deferred = OrderedSet(
+            (node1, node2)
+            for node1, node2 in possible_fusions
+            if self._template_reduction_deferral_on
+            and config.benchmark_template_fusion
+            and isinstance(node1.get_template_node(), ir.MultiTemplateBuffer)
+            and self._is_template_reduction_epilogue(node1, node2)
+        )
+        self._template_reductions_deferred_this_round = bool(deferred)
+        for node1, node2 in deferred:
+            WhyNoFuse(node1, node2)("template reduction epilogue deferred")
+        return [pair for pair in possible_fusions if pair not in deferred]
 
     def will_fusion_create_cycle(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
@@ -10691,6 +10954,7 @@ class Scheduler:
             not template_buf.is_multi_outputs_template()
             and low_prec_fp(template_buf.dtype)
             and not prologue_node.can_codegen_in_low_precision()
+            and not config.prologue_fusion_allow_upcast
         ):
             why(
                 "prologue fusion that must be upcast to fp32 not profitable for low precision templates"
@@ -11255,10 +11519,19 @@ class Scheduler:
                 or (
                     node2.is_reduction()
                     and not backend.can_fuse_reduction_epilogue(node1, node2)
+                    and not backend.can_fuse_template_reduction_epilogue(node1, node2)
                 )
                 or not _is_epilogue_fusion_enabled(node1)
             ):
                 why("template epilogue not satisfied")
+                return False
+            if node2.is_reduction() and not (
+                node1.get_operation_names() & node2.ancestors
+            ):
+                # Reductions in a template's epilogue run over its output tiles; one
+                # that doesn't depend on the template (e.g. over a shared input)
+                # isn't an epilogue.
+                why("template reduction epilogue doesn't read the template")
                 return False
             template_buf = node1.get_template_node()
             if template_buf is None:
@@ -11599,7 +11872,13 @@ class Scheduler:
         # Non-injective scatter: range vars absent from write index mean
         # multiple iterations hit the same location. Can't fuse the reader
         # in or it will see partially-written state between iterations.
-        if not OrderedSet(write.var_names) <= write.index.free_symbols:
+        # Compare against the writer's ranges, since trailing unused vars are
+        # dropped from write.var_names
+        writer = self.name_to_buf[weak_dep.mutating_buf].defining_op
+        if not isinstance(writer, SchedulerNode):
+            return False
+        iter_numel = sympy_product(writer.get_ranges()[0])
+        if not V.graph.sizevars.statically_known_equals(write.get_numel(), iter_numel):
             return False
 
         real_name = self.mutation_real_name[weak_dep.mutating_buf]
@@ -13241,6 +13520,45 @@ class Scheduler:
         previous_nodes_by_stream: dict[
             tuple[torch.device | None, int], list[BaseSchedulerNode]
         ] = {}
+        # Launchers skip a kernel whose grid is empty at runtime, so a node
+        # whose size may be zero, like one that emits no launch, cannot clear
+        # the kernels that may still run.
+        sizevars = V.graph.sizevars
+        var_to_range = sizevars.shape_env.var_to_range
+
+        @functools.cache
+        def is_known_nonzero(size: sympy.Expr) -> bool:
+            symbols = free_symbols(size)
+            if not symbols:
+                return sizevars.statically_known_gt(size, 0)
+            if not all(s in var_to_range for s in symbols):
+                return False
+            # Backed size symbols are sympy-positive even when their range
+            # includes 0 (backed_size_oblivious), so guard-based reasoning is
+            # trusted only when every sympy-positive symbol is at least 1.
+            # Unbacked symbols assume no positivity, so their checks hold as is.
+            return bound_sympy(size, var_to_range).lower >= 1 or (
+                all(var_to_range[s].lower >= 1 for s in symbols if s.is_positive)
+                and (
+                    sizevars.statically_known_gt(size, 0)
+                    or sizevars.statically_known_true(sympy.Ne(size, 0))
+                    # a derived size often carries only a guard that it is >= 2
+                    or sizevars.statically_known_geq(size, 2)
+                )
+            )
+
+        def is_known_nonempty(node: BaseSchedulerNode) -> bool:
+            for n in node.get_nodes():
+                if not isinstance(n, SchedulerNode):
+                    return False
+                # A zero reduction size empties neither the grid nor the waits,
+                # which are hoisted out of the reduction loop. A split scan
+                # takes its grid from the scan length, but its workspace drops
+                # the list below anyway.
+                sizes, _ = n.get_ranges()
+                if not all(map(is_known_nonzero, sizes)):
+                    return False
+            return True
 
         # pyrefly: ignore [unbound-name]
         if self.default_device_context and config.triton.autotune_at_compile_time:
@@ -13259,7 +13577,7 @@ class Scheduler:
             if pending:
                 input_streams: dict[str, OrderedSet[int]] = {}
                 for n in nodes:
-                    s = self.node_to_stream.get(n, 0)
+                    s = self.get_node_stream(n)
                     for name in _real_dep_names(n.read_writes.reads):
                         if name in pending:
                             input_streams.setdefault(name, OrderedSet()).add(s)
@@ -13382,6 +13700,7 @@ class Scheduler:
             self.buffer_names_to_free.update(node.last_usage)
 
             kernel = None
+            launched = True
             if node.is_template():
                 prologue, template_node, epilogue = node.get_prologue_template_epilogue(
                     list(node.get_nodes())
@@ -13426,6 +13745,10 @@ class Scheduler:
             elif isinstance(node, (FusedSchedulerNode, SchedulerNode)):
                 # pyrefly: ignore [unbound-name]
                 kernel = self.get_backend(device).codegen_node(node)
+                # SIMD backends return None only when every op was folded into
+                # another kernel (CppScheduling always does, but PDL is
+                # CUDA-only)
+                launched = kernel is not None
             else:
                 if not isinstance(node, NopKernelSchedulerNode):
                     raise AssertionError("expected node to be a NopKernelSchedulerNode")
@@ -13461,9 +13784,19 @@ class Scheduler:
                 from .codegen.triton import TritonKernel
 
                 waited = isinstance(kernel, TritonKernel) and kernel._pdl_has_wait
-                if self.previous_nodes is None or waited:
+                # A node starts a new list only if it launches a non-empty grid
+                # and has waited for the kernels that may still run (or none
+                # are recorded). Otherwise it joins the current list or, when
+                # there is none, is left out, so the next kernel still sees
+                # None and waits before its first access.
+                if (
+                    launched
+                    and (self.previous_nodes is None or waited)
+                    and is_known_nonempty(node)
+                ):
                     previous_nodes_by_stream[stream_key] = []
-                previous_nodes_by_stream[stream_key].append(node)
+                if stream_key in previous_nodes_by_stream:
+                    previous_nodes_by_stream[stream_key].append(node)
                 if isinstance(kernel, MultiKernel):
                     kernel = kernel.kernels[0]
                 if isinstance(kernel, TritonKernel) and kernel.args.workspace_args:
@@ -13686,6 +14019,14 @@ class BaseScheduling:  # noqa: docstring_linter
         """Return a set of .codegen.common.BackendFeature()"""
         return OrderedSet()
 
+    def max_inline_constant_numel(self, device: torch.device) -> int:
+        """Largest 1-D constant lowered to literals; larger ones stay tensor constants.
+
+        Literals become a select over the index for each element, so backends where
+        that costs more than a load can lower the limit. 0-d scalars always inline.
+        """
+        return DEFAULT_MAX_INLINE_CONSTANT_NUMEL
+
     def has_sub_parent_epilogue(self, nodes: Sequence[BaseSchedulerNode]) -> bool:
         """Whether ``nodes`` codegen through the sub-parent staged emitter.
 
@@ -13718,9 +14059,30 @@ class BaseScheduling:  # noqa: docstring_linter
     ) -> bool:
         return False
 
+    def can_fuse_template_reduction_epilogue(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        """Whether reductions in node2 may join template node1's epilogue,
+        subject to the ordinary vertical fusion checks (unlike
+        can_fuse_reduction_epilogue, which bypasses them)."""
+        return False
+
     def can_fuse_reduction_pair(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> bool:
+        return True
+
+    def can_fuse_mix_order(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        """
+        Whether this backend's kernels take a pair of reductions with mixed loop
+        orders, given in the caller's order; either may be a fused node or already
+        part of a FusedMixOrderReductions. MixOrderReduction.can_fuse asks it last,
+        after its own checks pass, possibly several times for one pair, so it must
+        answer the same way each time and not mutate state. Nodes fused into the
+        pair later are vetted by FusedMixOrderReductions.can_fuse_with.
+        """
         return True
 
     def can_fuse_multi_outputs_template(
@@ -13827,9 +14189,13 @@ class BaseScheduling:  # noqa: docstring_linter
 
     def codegen_node(
         self, node: FusedSchedulerNode | SchedulerNode
-    ) -> Kernel[Any] | MultiKernel | None:
+    ) -> Kernel[Any] | MultiKernelBase | None:
         """
         Generate a kernel given a list of pre-fused nodes.
+
+        Backends that can use PDL (the SIMD ones) return the kernel they
+        launched, or a MultiKernel, and None only when they launch nothing:
+        the PDL running list in _codegen treats None as no launch.
         """
         raise NotImplementedError
 

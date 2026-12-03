@@ -19,6 +19,12 @@ MPSDevice::~MPSDevice() {
 }
 
 MPSDevice::MPSDevice() : _mtl_device(nil) {
+  // MPS backend requires macOS 15.0+, leave device nil on older OSes so that MPS is reported
+  // as unavailable and empty_mps raises MPS_ERROR_RUNTIME_TOO_LOW instead of crashing later.
+  // Use the member function, as is_macos_at_least() would recurse into getInstance()
+  if (!isMacOS13Plus(MacOSVersion::MACOS_15_0)) {
+    return;
+  }
   NSArray* devices = [MTLCopyAllDevices() autorelease];
   if ([devices count] > 0) {
     _mtl_device = [devices[0] retain];

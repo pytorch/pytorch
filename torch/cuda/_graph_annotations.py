@@ -61,11 +61,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 import torch
-from torch.cuda._utils import (
-    _check_cuda_bindings,
-    _check_cuda_bindings_driver,
-    _HAS_CUDA_BINDINGS,
-)
+from torch.cuda._utils import _check_cuda_bindings, _HAS_CUDA_BINDINGS
 
 
 try:
@@ -438,7 +434,7 @@ def _get_node_type(node: Any) -> Any:
     for valid nodes whose driver type is ``CU_GRAPH_NODE_TYPE_BATCH_MEM_OP``.
     Query via the driver API instead.
     """
-    return _check_cuda_bindings_driver(
+    return _check_cuda_bindings(
         _cuda_driver.cuGraphNodeGetType(node)  # pyrefly: ignore[missing-attribute]
     )
 
