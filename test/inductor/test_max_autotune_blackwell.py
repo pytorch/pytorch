@@ -2111,6 +2111,28 @@ class TestBlackwellAutoWSConfigs(TestCase):
     """autoWS config selection for the Blackwell persistent-TMA template."""
 
     @parametrize(
+        "m,n,k,two_ctas,group_m",
+        (
+            (5980, 8192, 4096, True, 16),  # 116 MB of operands
+            (6034, 4096, 2048, True, 8),  # 40 MB of operands
+            (5980, 8192, 4096, False, 8),  # 1-CTA keeps GROUP_M=8
+        ),
+    )
+    def test_two_ctas_group_m_large_operands(self, m, n, k, two_ctas, group_m):
+        with mock.patch.dict(BaseHeuristicSingleton._instances, clear=True):
+            heuristic = CUDABlackwellPersistentTMATemplateConfigHeuristic()
+        kernel_inputs = mock.Mock()
+        kernel_inputs.mnk_hinted.return_value = (m, n, k)
+        kernel_inputs.dtype.return_value = torch.bfloat16
+        with mock.patch.object(
+            BlackwellTMATemplateConfigMixin,
+            "_get_template_configs_impl",
+            return_value=iter([{"TWO_CTAS": two_ctas, "GROUP_M": 8}]),
+        ):
+            (out,) = heuristic._get_template_configs_impl(kernel_inputs, "mm")
+        self.assertEqual(out["GROUP_M"], group_m)
+
+    @parametrize(
         "op_name,heuristic_cls",
         (
             ("mm", CUDABlackwellPersistentTMATemplateConfigHeuristic),
