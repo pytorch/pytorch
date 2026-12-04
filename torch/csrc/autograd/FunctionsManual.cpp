@@ -1129,18 +1129,28 @@ Tensor logsumexp_backward(
     grad = unsqueeze_multiple(grad, dim, self.dim());
     result = unsqueeze_multiple(result, dim, self.dim());
   }
-  // exp(self - result) is softmax(self) only if result is exact. Rounding
-  // result scales every entry of a slice by the same factor, which is far from
-  // 1 when |result| is large. Normalizing cancels that factor. The sum is 0 or
-  // NaN when result is non-finite (including a forward that overflowed) or the
-  // exponentials underflow. Every entry of the slice is then 0 or NaN, so
-  // dividing by 1 instead keeps the unnormalized value. The sum can be well
-  // below 1, so normalize before multiplying by grad, or grad / sums can
-  // overflow in float16.
+  // The gradient is grad * softmax(self). exp(self - result) is softmax(self)
+  // only if result is exact; rounding result scales every entry of a slice by
+  // the same factor, which is far from 1 when |result| is large. A slice whose
+  // result is not finite gets 0 if every input is finite (the forward
+  // overflowed) and NaN otherwise.
+  //
+  // softmax is fused over the last dim. Its backward has no legacy vmap
+  // batching rule, so when this gradient will itself be differentiated,
+  // normalize exp(self - result) by its sum instead.
+  if (!at::GradMode::is_enabled() && self.dim() > 0 && dim.size() == 1 &&
+      at::maybe_wrap_dim(dim[0], self.dim()) == self.dim() - 1 &&
+      !self.is_complex() && !at::isTensorSubclassLike(self)) {
+    return at::_softmax(self, self.dim() - 1, /*half_to_float=*/false) *
+        (grad * result.isfinite());
+  }
+  // The sum is 0 when the forward overflowed or every exponential underflowed,
+  // and adding 1 keeps those gradients 0. It is NaN for the other non-finite
+  // results. The sum can be well below 1, so normalize before multiplying by
+  // grad, or grad / sums can overflow in float16.
   auto exps = (self - result).exp();
   auto sums = exps.sum(dim, /*keepdim=*/true);
-  sums = sums.nan_to_num(1) + (sums == 0);
-  return grad * (exps / sums).conj();
+  return grad * (exps / (sums + (sums == 0))).conj();
 }
 
 Tensor logcumsumexp_backward(
