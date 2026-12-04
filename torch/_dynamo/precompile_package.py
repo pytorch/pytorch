@@ -776,39 +776,19 @@ def _is_library_module(module_name: str | None) -> bool:
     return True
 
 
-def _defined_where_read(
-    value: object, global_name: str, user_stack: traceback.StackSummary | None
-) -> bool:
-    """
-    Whether ``global_name`` is a def or class statement of that name living in
-    the file that read it.
+def _compiled_as(fn: types.FunctionType, qualname: str) -> bool:
+    # functools.wraps copies __qualname__ but not the code object's own
+    # co_qualname.
+    return fn.__code__.co_qualname == qualname
 
-    ``global_name`` is the read's ``GlobalSource.global_name``; the
-    ``GuardFilterEntry.name`` spelling keeps its ``G[...]`` wrapper and is not
-    it. The reading file is the OUTERMOST frame of the guard's ``user_stack``:
-    a bare GlobalSource denotes the root frame's globals (an inlined frame with
-    other globals reads through an ``__import_`` alias or an
-    ``___unnamed_scope`` dict entry instead), while the stack is stamped at
-    first use, so its innermost frame can be a helper inlined from another
-    file. A def bound under its own name in the reading file is the one binding
-    the inlined-source checksum of that file covers. ``from impl_a import op``
-    takes only a conditional import in the reader, which no checksum sees, and
-    ``act = _impl_a if cfg.fast else _impl_b`` is a slot however close to home
-    the def is; so are ``op = Ops.op`` and a def returned by a factory, which is
-    why the name compared is ``__qualname__``, backed by the code object's own
-    name: functools.wraps copies ``__qualname__`` onto a wrapper but cannot
-    forge its ``co_qualname``, so a same-file ``wraps`` decorator a flag turns
-    on is a slot in both arms. Only a plain function or a class is judged; a
-    bound method or any other proxy that
-    forwards ``__qualname__`` and ``__code__`` is refused before an attribute
-    is read, which also keeps a proxy that answers reads by raising, such as
-    ``torch.classes.<ns>``, out of the value slot. The file is read off the
-    code object, not off ``__module__``: functools.wraps copies ``__module__``
-    along with ``__name__`` and ``__qualname__``, so ``op = torch.compile(op)``
-    behind a flag claims the reader's module while its code lives in
-    eval_frame.py. The object does not tell that shape from an unconditional
-    cross-file decorator, so ``@torch.no_grad()`` on a same-file def is not
-    waived either.
+
+def _class_statement_files(cls: type, name: str) -> list[str]:
+    """
+    The files of ``cls``'s own methods whose ``__qualname__`` and
+    ``co_qualname`` are both ``name.<key>``, i.e. methods a class statement
+    named ``name`` compiled, for ``_defined_where_read`` to compare with the
+    file that read ``name``.
+
     A class has no code object, and its ``__module__`` is no better: namedtuple
     and ``type()`` stamp it from the calling frame (make_dataclass does from
     3.12) under a BARE ``__qualname__`` (a def or class statement inside the
@@ -842,9 +822,60 @@ def _defined_where_read(
     under key ``__annotate_func__`` with ``__qualname__`` ``Cls.__annotate__``,
     so the key rule refuses it and the verdict is the same on every version;
     both annotate keys are skipped outright as well, against a version that
-    stores it under its own name. Nothing else without a code object is
-    waived, because a C-implemented wrapper such as functools.lru_cache claims
-    the reader's module the same way. A ``co_filename`` is not always a path:
+    stores it under its own name.
+    """
+    skip = ("__annotate__", "__annotate_func__")
+    files: list[str] = []
+    for key, attr in vars(cls).items():
+        if isinstance(attr, (staticmethod, classmethod)):
+            attr = attr.__func__
+        elif isinstance(attr, property):
+            attr = attr.fget
+        if not isinstance(attr, types.FunctionType) or key in skip:
+            continue
+        qualname = f"{name}.{key}"
+        if attr.__qualname__ == qualname and _compiled_as(attr, qualname):
+            files.append(attr.__code__.co_filename)
+    return files
+
+
+def _defined_where_read(
+    value: object, global_name: str, user_stack: traceback.StackSummary | None
+) -> bool:
+    """
+    Whether ``global_name`` is a def or class statement of that name living in
+    the file that read it.
+
+    ``global_name`` is the read's ``GlobalSource.global_name``; the
+    ``GuardFilterEntry.name`` spelling keeps its ``G[...]`` wrapper and is not
+    it. The reading file is the OUTERMOST frame of the guard's ``user_stack``:
+    a bare GlobalSource denotes the root frame's globals (an inlined frame with
+    other globals reads through an ``__import_`` alias or an
+    ``___unnamed_scope`` dict entry instead), while the stack is stamped at
+    first use, so its innermost frame can be a helper inlined from another
+    file. A def bound under its own name in the reading file is the one binding
+    the inlined-source checksum of that file covers. ``from impl_a import op``
+    takes only a conditional import in the reader, which no checksum sees, and
+    ``act = _impl_a if cfg.fast else _impl_b`` is a slot however close to home
+    the def is; so are ``op = Ops.op`` and a def returned by a factory, which is
+    why the name compared is ``__qualname__``, backed by the code object's own
+    name: functools.wraps copies ``__qualname__`` onto a wrapper but cannot
+    forge its ``co_qualname``, so a same-file ``wraps`` decorator a flag turns
+    on is a slot in both arms. Only a plain function or a class is judged; a
+    bound method or any other proxy that
+    forwards ``__qualname__`` and ``__code__`` is refused before an attribute
+    is read, which also keeps a proxy that answers reads by raising, such as
+    ``torch.classes.<ns>``, out of the value slot. The file is read off the
+    code object, not off ``__module__``: functools.wraps copies ``__module__``
+    along with ``__name__`` and ``__qualname__``, so ``op = torch.compile(op)``
+    behind a flag claims the reader's module while its code lives in
+    eval_frame.py. The object does not tell that shape from an unconditional
+    cross-file decorator, so ``@torch.no_grad()`` on a same-file def is not
+    waived either.
+    A class is judged by its methods instead, see ``_class_statement_files``.
+    Nothing else without a code object is waived, because a C-implemented
+    wrapper such as functools.lru_cache claims the reader's module the same
+    way. A ``co_filename`` is not always a path:
     an exec records ``<string>``, a REPL ``<stdin>``, and ``_norm`` would
     resolve either against the cwd, so a def exec'd under ``<string>`` and read
     from an exec-generated frame would collide with it and be waived. Only
@@ -860,29 +891,11 @@ def _defined_where_read(
     if value.__qualname__ != global_name:
         return False
 
-    # functools.wraps copies __qualname__ but not the code object's own
-    # co_qualname.
-    def compiled_as(fn: types.FunctionType, qualname: str) -> bool:
-        return fn.__code__.co_qualname == qualname
-
+    files: list[str] = []
     if isinstance(value, type):
-        # 3.14 stores the PEP 649 annotate function under __annotate_func__
-        # with qualname Cls.__annotate__, which the key rule refuses; the skip
-        # covers a version that stores it under its own name.
-        skip = ("__annotate__", "__annotate_func__")
-        files: list[str] = []
-        for key, attr in vars(value).items():
-            if isinstance(attr, (staticmethod, classmethod)):
-                attr = attr.__func__
-            elif isinstance(attr, property):
-                attr = attr.fget
-            if not isinstance(attr, types.FunctionType) or key in skip:
-                continue
-            qualname = f"{global_name}.{key}"
-            if attr.__qualname__ == qualname and compiled_as(attr, qualname):
-                files.append(attr.__code__.co_filename)
-    else:
-        files = [value.__code__.co_filename] if compiled_as(value, global_name) else []
+        files = _class_statement_files(value, global_name)
+    elif _compiled_as(value, global_name):
+        files = [value.__code__.co_filename]
     read = user_stack[0].filename
     if not os.path.isabs(read):
         return False
@@ -912,20 +925,47 @@ def _dynamo_alias_module(global_name: str) -> types.ModuleType | None:
     return sys.modules.get(tail.replace("_dot_", "."))
 
 
+def _guarded_modules(
+    entries: Sequence[GuardFilterEntry],
+) -> dict[str, tuple[Source, types.ModuleType]]:
+    """
+    Every module a compile's guards reach from a global, keyed by the source
+    name holding it. Dynamo guards every module it walks through, so the path
+    down to ``F.gelu`` is guarded module by module, which is what lets an
+    attribute read be recognised as coming off a namespace rather than off an
+    object a config could have swapped.
+    """
+    modules = {
+        e.orig_guard.originating_source.name: (e.orig_guard.originating_source, e.value)
+        for e in entries
+        if isinstance(e.value, types.ModuleType)
+        and isinstance(_source_root(e.orig_guard.originating_source), GlobalSource)
+    }
+    # Dynamo guards the attributes it reads off an import alias but never the
+    # bare alias, so a real model produces G['__import_torch'].Tensor with no
+    # module-valued entry for G['__import_torch'] to anchor it. The alias name
+    # encodes its module, so recover it rather than treating torch.Tensor as a
+    # config-swappable slot.
+    for e in entries:
+        root = _source_root(e.orig_guard.originating_source)
+        if isinstance(root, GlobalSource) and root.name not in modules:
+            aliased = _dynamo_alias_module(root.global_name)
+            if aliased is not None:
+                modules[root.name] = (root, aliased)
+    return modules
+
+
 def _module_namespaces(
     entries: Sequence[GuardFilterEntry],
 ) -> dict[str, types.ModuleType]:
     """
     Sources holding a module whose binding config cannot repoint, mapped to the
-    module itself. Dynamo guards every module it walks through, so the path
-    down to ``F.gelu`` is guarded module by module, which is what lets an
-    attribute read be recognised as coming off a namespace rather than off an
-    object a config could have swapped. The module comes back with the name
-    because whether a read off a namespace is safe depends on which module it
-    is -- see ``_is_risky_drop``.
+    module itself, out of those ``_guarded_modules`` finds. The module comes
+    back with the name because whether a read off a namespace is safe depends
+    on which module it is -- see ``_is_risky_drop``.
 
-    TRUSTED is the load-bearing half and is deliberately narrow. A module is
-    that if torch or the stdlib owns it, if it is bound under its own name --
+    TRUSTED is deliberately narrow. A module is that if torch or the stdlib
+    owns it, if it is bound under its own name --
     ``import mypkg``, and the ``__import_x`` alias Dynamo installs to reach an
     inlined function's own globals -- or if it is an attribute of a trusted
     module under a name that module already owns: its own ``__name__`` (a plain
@@ -946,23 +986,7 @@ def _module_namespaces(
     ``__import_x`` alias included). Keys are source names, and the consumer
     looks a read's ``source.base.name`` up exactly, never by prefix.
     """
-    modules = {
-        e.orig_guard.originating_source.name: (e.orig_guard.originating_source, e.value)
-        for e in entries
-        if isinstance(e.value, types.ModuleType)
-        and isinstance(_source_root(e.orig_guard.originating_source), GlobalSource)
-    }
-    # Dynamo guards the attributes it reads off an import alias but never the
-    # bare alias, so a real model produces G['__import_torch'].Tensor with no
-    # module-valued entry for G['__import_torch'] to anchor it. The alias name
-    # encodes its module, so recover it rather than treating torch.Tensor as a
-    # config-swappable slot.
-    for e in entries:
-        root = _source_root(e.orig_guard.originating_source)
-        if isinstance(root, GlobalSource) and root.name not in modules:
-            aliased = _dynamo_alias_module(root.global_name)
-            if aliased is not None:
-                modules[root.name] = (root, aliased)
+    modules = _guarded_modules(entries)
     trusted: dict[str, bool] = {}
 
     def is_trusted(name: str) -> bool:
@@ -1812,6 +1836,42 @@ class _CapturePackage(CompilePackage):
         self.note_compute()
         super().add_resume_function(python_code, python_module, function_name)
 
+    def op_devices(
+        self, backends: dict[str, BackendCacheArtifact[Any]]
+    ) -> dict[tuple[str, str], set[str]]:
+        """Each op the captured frames run, with the device types it runs on.
+
+        A graph-break op runs eagerly on its inputs' devices, or on those of any
+        compiled frame, and a graph's ops on the graph's devices.
+        """
+        from torch._functorch._aot_autograd.aot_autograd_result import (
+            BundledAOTAutogradCacheArtifact,
+        )
+        from torch._inductor.output_code import CompiledFxGraph
+        from torch._precompile import _called_op_names
+
+        op_devices: dict[tuple[str, str], set[str]] = {
+            n: set(self._device_types) for n in self.graph_break_op_names
+        }
+        for n, t in self.graph_break_op_devices:
+            op_devices.setdefault(n, set()).add(t)
+        for backend_id, artifact in backends.items():
+            # Unlike a make_fx capture, the graph's ops stay even if Inductor
+            # decomposed them, since the frame's guards can name them.
+            names = set(self.op_names.get(backend_id, ()))
+            if isinstance(artifact, BundledAOTAutogradCacheArtifact):
+                # Inductor's code also calls the ops a post-grad pass inserted,
+                # and those of the backward.
+                compiled = (artifact.content.compiled_fw, artifact.content.compiled_bw)
+                for result in (c.result for c in compiled if c is not None):
+                    if isinstance(result, CompiledFxGraph):
+                        names |= _called_op_names(result.source_code)
+            for n in names:
+                op_devices.setdefault(n, set()).update(
+                    self.device_types.get(backend_id, ())
+                )
+        return op_devices
+
 
 def _is_variantless_entry_fallback(entry: _DynamoCacheEntry) -> bool:
     # The artifact build refuses an entry frame that fell back on its first
@@ -2114,6 +2174,76 @@ class _GuardLedger:
         )
 
 
+@dataclasses.dataclass(frozen=True)
+class _CustomOpSections:
+    """The custom op sections of a multigraph artifact."""
+
+    # The modules the driver imports before it checks the ops.
+    modules: tuple[str, ...]
+    # The custom ops the captured frames run.
+    ops: tuple[tuple[str, str], ...]
+    # The kernel keys checked for each op in ``ops``.
+    keys: dict[tuple[str, str], tuple[str, ...]]
+
+
+class _CapturedBackends:
+    """The backend artifacts a capture's calls compiled, by backend id."""
+
+    def __init__(self, package: _CapturePackage, backend_name: str) -> None:
+        self._package = package
+        self._backend_name = backend_name
+        self._artifacts: dict[_BackendId, BackendCacheArtifact[Any]] = {}
+
+    def take(self) -> None:
+        """Move this capture's backend artifacts out of the process-global list.
+
+        The AOTAutograd cache records a bundled entry under each graph's backend
+        id as the graph compiles; taking them after every call keeps another
+        capture's ``PrecompileContext.clear()`` between calls from losing them.
+        """
+        from torch._dynamo.precompile_context import PrecompileContext
+
+        for backend_id in self._package.cache_entry().backend_ids:
+            if backend_id not in self._artifacts:
+                artifact = PrecompileContext.take_artifact(backend_id)
+                if artifact is not None:
+                    self._artifacts[backend_id] = artifact
+
+    def collect(self) -> dict[str, BackendCacheArtifact[Any]]:
+        """The compiled subgraphs this capture produced, keyed by backend id."""
+        from torch._dynamo.output_graph import noop_graph_call
+        from torch._dynamo.precompile_context import EagerCacheArtifact
+
+        self.take()
+        entry = self._package.cache_entry()
+        collected: dict[str, BackendCacheArtifact[Any]] = {}
+        missing: list[_BackendId] = []
+        for backend_id in sorted(entry.backend_ids):
+            artifact = self._artifacts.get(backend_id)
+            backend = self._package.cached_backends.get(backend_id)
+            if artifact is None and backend is not None:
+                # An eager "backend" is an fx graph with no compiled artifact of
+                # its own, and output_graph short-circuits an empty graph to
+                # noop_graph_call without filing anything under its id, which
+                # the bytecode still names; both are carried as-is.
+                if self._backend_name == "eager" or backend is noop_graph_call:
+                    artifact = EagerCacheArtifact(key=backend_id, content=backend)
+            if artifact is None:
+                missing.append(backend_id)
+            else:
+                collected[str(backend_id)] = artifact
+        if missing:
+            raise PackageError(
+                f"precompile captured {len(entry.backend_ids)} backend graph(s) but "
+                f"{len(missing)} of them recorded no serializable artifact: "
+                f"{missing}. The {self._backend_name!r} backend reaches the artifact "
+                f"through the AOTAutograd cache (bundled_autograd_cache); a graph "
+                f"that cache bypassed cannot be served. Check TORCH_LOGS=+aot for "
+                f"the bypass reason."
+            )
+        return collected
+
+
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
@@ -2158,8 +2288,8 @@ class PrecompileSession(Generic[_P, _R]):
         self._custom_guard_filter = guard_filter_fn is not None
         self._guards = _GuardLedger()
         self._capture_errors: list[str] = []
-        self._backend_artifacts: dict[_BackendId, BackendCacheArtifact[Any]] = {}
         self._package = _CapturePackage(fn)
+        self._backends = _CapturedBackends(self._package, self._backend_name)
         self._guard_filter_fn = self._recording_filter(
             default_guard_filter_fn if guard_filter_fn is None else guard_filter_fn
         )
@@ -2239,60 +2369,11 @@ class PrecompileSession(Generic[_P, _R]):
                 self._capture_errors.append(message)
             raise
         finally:
-            self._take_backend_artifacts()
+            self._backends.take()
 
     def __exit__(self, *exc: object) -> None:
         self._finished = True
         self._compiled = None
-
-    def _take_backend_artifacts(self) -> None:
-        """Move this capture's backend artifacts out of the process-global list.
-
-        The AOTAutograd cache records a bundled entry under each graph's backend
-        id as the graph compiles; taking them after every call keeps another
-        capture's ``PrecompileContext.clear()`` between calls from losing them.
-        """
-        from torch._dynamo.precompile_context import PrecompileContext
-
-        for backend_id in self._package.cache_entry().backend_ids:
-            if backend_id not in self._backend_artifacts:
-                artifact = PrecompileContext.take_artifact(backend_id)
-                if artifact is not None:
-                    self._backend_artifacts[backend_id] = artifact
-
-    def _collect_backends(self) -> dict[str, BackendCacheArtifact[Any]]:
-        """The compiled subgraphs this capture produced, keyed by backend id."""
-        from torch._dynamo.output_graph import noop_graph_call
-        from torch._dynamo.precompile_context import EagerCacheArtifact
-
-        self._take_backend_artifacts()
-        entry = self._package.cache_entry()
-        collected: dict[str, BackendCacheArtifact[Any]] = {}
-        missing: list[_BackendId] = []
-        for backend_id in sorted(entry.backend_ids):
-            artifact = self._backend_artifacts.get(backend_id)
-            backend = self._package.cached_backends.get(backend_id)
-            if artifact is None and backend is not None:
-                # An eager "backend" is an fx graph with no compiled artifact of
-                # its own, and output_graph short-circuits an empty graph to
-                # noop_graph_call without filing anything under its id, which
-                # the bytecode still names; both are carried as-is.
-                if self._backend_name == "eager" or backend is noop_graph_call:
-                    artifact = EagerCacheArtifact(key=backend_id, content=backend)
-            if artifact is None:
-                missing.append(backend_id)
-            else:
-                collected[str(backend_id)] = artifact
-        if missing:
-            raise PackageError(
-                f"precompile captured {len(entry.backend_ids)} backend graph(s) but "
-                f"{len(missing)} of them recorded no serializable artifact: "
-                f"{missing}. The {self._backend_name!r} backend reaches the artifact "
-                f"through the AOTAutograd cache (bundled_autograd_cache); a graph "
-                f"that cache bypassed cannot be served. Check TORCH_LOGS=+aot for "
-                f"the bypass reason."
-            )
-        return collected
 
     def _served_entry(
         self,
@@ -2387,10 +2468,10 @@ class PrecompileSession(Generic[_P, _R]):
             require_complete=require_complete,
             require_no_risky_drops=require_no_risky_drops,
         )
-        backends = self._collect_backends()
-        op_devices = self._op_devices(backends)
+        backends = self._backends.collect()
+        op_devices = self._package.op_devices(backends)
         entry = self._served_entry()[0]
-        modules, ops, keys = self._custom_op_sections(entry, op_devices)
+        sections = self._custom_op_sections(entry, op_devices)
         options = None if isinstance(self._backend, str) else self._backend.config
         return _build_multigraph_artifact(
             entry,
@@ -2398,60 +2479,18 @@ class PrecompileSession(Generic[_P, _R]):
             summary,
             self._backend_name,
             self._fn,
-            custom_op_modules=modules,
-            custom_ops=ops,
-            custom_op_keys=keys,
+            custom_op_modules=sections.modules,
+            custom_ops=sections.ops,
+            custom_op_keys=sections.keys,
             inductor_options=options,
         )
-
-    def _op_devices(
-        self, backends: dict[str, BackendCacheArtifact[Any]]
-    ) -> dict[tuple[str, str], set[str]]:
-        """Each op the captured frames run, with the device types it runs on.
-
-        A graph-break op runs eagerly on its inputs' devices, or on those of any
-        compiled frame, and a graph's ops on the graph's devices.
-        """
-        from torch._functorch._aot_autograd.aot_autograd_result import (
-            BundledAOTAutogradCacheArtifact,
-        )
-        from torch._inductor.output_code import CompiledFxGraph
-        from torch._precompile import _called_op_names
-
-        package = self._package
-        op_devices: dict[tuple[str, str], set[str]] = {
-            n: set(package._device_types) for n in package.graph_break_op_names
-        }
-        for n, t in package.graph_break_op_devices:
-            op_devices.setdefault(n, set()).add(t)
-        for backend_id, artifact in backends.items():
-            # Unlike a make_fx capture, the graph's ops stay even if Inductor
-            # decomposed them, since the frame's guards can name them.
-            names = set(package.op_names.get(backend_id, ()))
-            if isinstance(artifact, BundledAOTAutogradCacheArtifact):
-                # Inductor's code also calls the ops a post-grad pass inserted,
-                # and those of the backward.
-                compiled = (artifact.content.compiled_fw, artifact.content.compiled_bw)
-                for result in (c.result for c in compiled if c is not None):
-                    if isinstance(result, CompiledFxGraph):
-                        names |= _called_op_names(result.source_code)
-            for n in names:
-                op_devices.setdefault(n, set()).update(
-                    package.device_types.get(backend_id, ())
-                )
-        return op_devices
 
     def _custom_op_sections(
         self,
         entry: _DynamoCacheEntry,
         op_devices: dict[tuple[str, str], set[str]],
-    ) -> tuple[
-        tuple[str, ...],
-        tuple[tuple[str, str], ...],
-        dict[tuple[str, str], tuple[str, ...]],
-    ]:
-        """The artifact's custom op sections: the modules to import, the custom
-        ops among ``op_devices`` and the kernel keys checked for each.
+    ) -> _CustomOpSections:
+        """The artifact's custom op sections for the ops in ``op_devices``.
 
         Warns about unregistered ops, but only those no earlier snapshot of this
         session warned about.
@@ -2488,7 +2527,7 @@ class PrecompileSession(Generic[_P, _R]):
         if not warned <= self._warned_ops:
             self._warned_ops |= warned
             _warn_unregistered_ops(found, tuple(sorted(served - set(found.modules))))
-        return modules, ops, keys
+        return _CustomOpSections(modules, ops, keys)
 
 
 def precompile_capture(
