@@ -24,11 +24,11 @@ import torch._inductor.test_case
 import torch.onnx.operators
 import torch.utils.cpp_extension
 from torch._C._dynamo.eval_frame import _debug_get_precompile_entries
+from torch._dynamo._code_source import _lookup_code
 from torch._dynamo.exc import PackageError, SkipFrame, Unsupported, UserError
 from torch._dynamo.guards import CheckFunctionManager
 from torch._dynamo.package import (
     _collapse_device_types,
-    _lookup_code,
     CompilePackage,
     DiskDynamoStore,
     DynamoCache,
@@ -430,12 +430,12 @@ def f():
 import sys
 from unittest import mock
 
-import torch._dynamo.package as package
+import torch._dynamo._code_source as code_source
 import bbmod
 
 code = bbmod.f().g.__code__
-with mock.patch.object(package.sys, "version_info", (3, 10, 0)):
-    name, path = package._get_code_source(code)
+with mock.patch.object(code_source.sys, "version_info", (3, 10, 0)):
+    name, path = code_source._get_code_source(code)
 print(eval(f"bbmod.{name}.{path}") is code)
 """
         with tempfile.TemporaryDirectory() as d:
