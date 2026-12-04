@@ -259,6 +259,8 @@ Register a given implementation to a library.
 * `impl`: implementation callable; its signature matches the aten op.
 * `unconditional_override`: apply `impl` to every call, bypassing the cond check.
 
+`cutedsl_utils.register_op_override` also takes an optional keyword-only `try_initialize_runtime`, run on eager calls after `cond` matches; returning `False` skips this override for the call (the next matching one, or ATen, serves it), e.g. when the runtime fails to import. Passing it with `unconditional_override=True` raises `ValueError` when the runtime is available. Other DSLs' wrappers do not take it (Triton's supplies its own driver check to every conditional override).
+
 For full argument details see the docstring for `register_op_override` in [registry.py](registry.py).
 
 `deregister_op_overrides() -> None` : De-register all operators that are currently registered by this DSL. Note that `torch._native.registry` has a `deregister_op_overrides` method to enable this in a centralized fashion.
@@ -274,7 +276,7 @@ An example of an implementation of this spec can be found in [cutedsl_utils.py](
 
 ## Registration Orders and You
 
-Currently the registration order (both in general and per-op) is set by the order of imports in `torch/_native/ops/__init__.py`, noting that registration acts as a stack, in that **the last registered override for an op is the first that will be called**. If you wish to exercise control of the override ordering, please utilize one of the methods below.
+Currently the registration order (both in general and per-op) is set by the order of imports in `torch/_native/ops/__init__.py`, noting that overrides for an op are tried in registration order, so **the first registered override whose condition matches is the one called**. If you wish to exercise control of the override ordering, please utilize one of the methods below.
 
 ### User-Ordering Functions
 
