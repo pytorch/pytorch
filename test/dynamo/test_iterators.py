@@ -247,8 +247,9 @@ class TestIterators(torch._dynamo.test_case.TestCase):
                 self.assertRaisesRegex(RuntimeError, "changed size", next, keys)
                 report = torch._dynamo.explain(fn)(x, obj, target)
                 names = {t for g in report.out_guards for t in g.guard_types or ()}
-                guarded = "NOT_DUPLICATE_INPUT" in names
-                self.assertEqual(guarded, type(target) is NamespaceOwner)
+                self.assertEqual(
+                    "NOT_DUPLICATE_INPUT" in names, type(target) is NamespaceOwner
+                )
             torch._dynamo.reset()
             reason = "cannot guard against an alias"
             with torch._dynamo.config.patch(caching_precompile=True):
@@ -316,11 +317,8 @@ class TestIterators(torch._dynamo.test_case.TestCase):
         if namespace:
             owner = NamespaceOwner()
             owner.first = 1
-            backing, key, reason = (
-                vars(owner),
-                "second",
-                r"possible alias of modified mapping L\['target'\]",
-            )
+            backing, key = vars(owner), "second"
+            reason = r"possible alias of modified mapping L\['target'\]"
         else:
             backing = owner = kind({1: 1, 2: 2})
             key, reason = 3, r"pending mutation of L\['target'\]"
@@ -333,31 +331,28 @@ class TestIterators(torch._dynamo.test_case.TestCase):
             self.assertIn(key, target)
             self.assertEqual(key in backing, alias)
 
-    def test_escape_iterator_aliasing_optimizer_state(self):
+    @parametrize("alias", [False, True])
+    @parametrize("strict", [False, True])
+    def test_escape_iterator_aliasing_optimizer_state(self, alias, strict):
         def fn(x, mapping, optimizer):
             optimizer.state["b"] = 1
             return x + 1, iter(mapping)
 
         x = torch.ones(1)
         optimizer = torch.optim.SGD([x], lr=0.1)
-        for strict in (True, False):
-            torch._dynamo.reset()
-            counter = torch._dynamo.testing.CompileCounter()
-            run = torch.compile(fn, backend=counter, fullgraph=strict)
-            for alias in (False, True):
-                optimizer.state = {"a": 1}
-                mapping = optimizer.state if alias else optimizer.state.copy()
-                if strict:
-                    reason = (
-                        "pending mutation" if alias else "cannot guard against an alias"
-                    )
-                    reason += r" of L\['optimizer'\]\.state"
-                    with self.assertRaisesRegex(Unsupported, reason):
-                        run(x, mapping, optimizer)
-                else:
-                    result, keys = run(x, mapping, optimizer)
-                    self.assertEqual((result, list(keys)), (x + 1, list(mapping)))
-                    self.assertEqual(counter.frame_count, 0)
+        optimizer.state = {"a": 1}
+        mapping = optimizer.state if alias else optimizer.state.copy()
+        counter = torch._dynamo.testing.CompileCounter()
+        run = torch.compile(fn, backend=counter, fullgraph=strict)
+        if strict:
+            reason = "pending mutation" if alias else "cannot guard against an alias"
+            message = reason + r" of L\['optimizer'\]\.state"
+            with self.assertRaisesRegex(Unsupported, message):
+                run(x, mapping, optimizer)
+        else:
+            result, keys = run(x, mapping, optimizer)
+            self.assertEqual((result, list(keys)), (x + 1, list(mapping)))
+            self.assertEqual(counter.frame_count, 0)
 
     @make_dynamo_test
     def test_list_iteration(self):
