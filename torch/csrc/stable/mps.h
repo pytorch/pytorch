@@ -37,7 +37,13 @@ class MPSStream {
 // so the native MPS type stays behind the ABI. The pool owns the native stream.
 inline MPSStream getStreamFromPool() {
   StreamHandle handle = nullptr;
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_get_mps_stream_from_pool(&handle));
+  // MPSGuardImpl::getNewStream ignores both the device and the priority.
+  // Pass its default priority of 0.
+  STABLE_TORCH_ERROR_CODE_CHECK(torch_get_new_stream(
+      aoti_torch_device_type_mps(),
+      /*device_index=*/-1,
+      /*priority=*/0,
+      &handle));
   return MPSStream(accelerator::Stream(handle));
 }
 

@@ -61,8 +61,8 @@ inline CUDAStream getStreamFromPool(
     bool is_high_priority = false,
     accelerator::DeviceIndex device_index = -1) {
   StreamHandle handle = nullptr;
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_get_cuda_stream_handle_from_pool(
-      is_high_priority, device_index, &handle));
+  STABLE_TORCH_ERROR_CODE_CHECK(torch_get_stream_from_global_pool(
+      aoti_torch_device_type_cuda(), device_index, is_high_priority, &handle));
   return CUDAStream(CUDAStream::UNCHECKED, accelerator::Stream(handle));
 }
 
@@ -70,9 +70,8 @@ inline CUDAStream getStreamFromPool(
     int priority,
     accelerator::DeviceIndex device_index = -1) {
   StreamHandle handle = nullptr;
-  STABLE_TORCH_ERROR_CODE_CHECK(
-      torch_get_cuda_stream_handle_from_pool_with_priority(
-          priority, device_index, &handle));
+  STABLE_TORCH_ERROR_CODE_CHECK(torch_get_new_stream(
+      aoti_torch_device_type_cuda(), device_index, priority, &handle));
   return CUDAStream(CUDAStream::UNCHECKED, accelerator::Stream(handle));
 }
 

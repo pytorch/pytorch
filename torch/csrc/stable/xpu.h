@@ -65,8 +65,8 @@ inline XPUStream getStreamFromPool(
     bool is_high_priority = false,
     accelerator::DeviceIndex device_index = -1) {
   StreamHandle handle = nullptr;
-  STABLE_TORCH_ERROR_CODE_CHECK(
-      torch_get_xpu_stream_from_pool(is_high_priority, device_index, &handle));
+  STABLE_TORCH_ERROR_CODE_CHECK(torch_get_stream_from_global_pool(
+      aoti_torch_device_type_xpu(), device_index, is_high_priority, &handle));
   return XPUStream(XPUStream::UNCHECKED, accelerator::Stream(handle));
 }
 
@@ -74,8 +74,8 @@ inline XPUStream getStreamFromPool(
     int priority,
     accelerator::DeviceIndex device_index = -1) {
   StreamHandle handle = nullptr;
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_get_xpu_stream_from_pool_with_priority(
-      priority, device_index, &handle));
+  STABLE_TORCH_ERROR_CODE_CHECK(torch_get_new_stream(
+      aoti_torch_device_type_xpu(), device_index, priority, &handle));
   return XPUStream(XPUStream::UNCHECKED, accelerator::Stream(handle));
 }
 

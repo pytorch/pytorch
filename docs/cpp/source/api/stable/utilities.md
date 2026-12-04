@@ -89,6 +89,37 @@ my_kernel<<<blocks, threads, 0, stream>>>(args...);
 When using C shim APIs, the `TORCH_ERROR_CODE_CHECK` macro is required to properly check error codes and throw appropriate exceptions. `nativeHandle()`, along with all our highlevel C++ utility APIs, does this check for you.
 ```
 
+### Getting a Stream from a Pool
+
+`getStreamFromPool()` returns a backend-specific stream from a pool managed by
+PyTorch. Acquiring a stream leaves the current stream unchanged. These APIs
+require PyTorch 2.17 or newer headers, target version, and runtime.
+
+| Function | Header | Compile definition |
+| --- | --- | --- |
+| `torch::stable::cuda::getStreamFromPool` | `<torch/csrc/stable/cuda.h>` | `USE_CUDA` |
+| `torch::stable::xpu::getStreamFromPool` | `<torch/csrc/stable/xpu.h>` | `USE_XPU` |
+| `torch::stable::mps::getStreamFromPool` | `<torch/csrc/stable/mps.h>` | `USE_MPS` |
+
+On CUDA and XPU, calling the function with no arguments selects the
+default-priority pool on the current device. Pass `true` for the highest-priority
+pool or an integer for a numeric priority. The optional second argument is the
+device index. MPS takes no arguments.
+
+For example, to get a borrowed native CUDA stream from the highest-priority pool
+on a specific device:
+
+```cpp
+#include <torch/csrc/stable/cuda.h>
+
+cudaStream_t high_priority_stream(int device_index) {
+    auto pooled = torch::stable::cuda::getStreamFromPool(true, device_index);
+    return pooled.stream();
+}
+```
+
+The native stream remains owned by the pool after `pooled` goes out of scope.
+
 ## CUDA BLAS Handle
 
 ```{cpp:function} void* torch::stable::accelerator::getCurrentCUDABlasHandle(bool setup = true)

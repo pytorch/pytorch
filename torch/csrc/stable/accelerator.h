@@ -77,17 +77,39 @@ class DeviceGuard {
   std::unique_ptr<DeviceGuardOpaque, DeleterFnPtr> guard_;
 };
 
+/**
+ * @brief A stable ABI version of c10::Stream.
+ *
+ * Copies share an opaque handle to the same stream. Destroying the last
+ * copy releases the handle. The native stream has a separate lifetime.
+ *
+ * Minimum compatible runtime: PyTorch 2.9.
+ * Build time minimum version: PyTorch 2.9.
+ */
 class Stream {
  public:
+  /// \private
   explicit Stream() = delete;
 
-  // Construct a stable::Stream from a StreamHandle
-  // Steals ownership from the StreamHandle
+  /**
+   * @brief Takes ownership of an existing stream handle.
+   *
+   * @param stream An owning handle transferred by the caller.
+   *
+   * Minimum compatible runtime: PyTorch 2.9.
+   * Build time minimum version: PyTorch 2.9.
+   */
   explicit Stream(StreamHandle stream)
       : stream_(stream, [](StreamHandle stream) {
           STABLE_TORCH_ERROR_CODE_CHECK(aoti_torch_delete_stream(stream));
         }) {}
 
+  /**
+   * @brief Returns the stream's ID on its device.
+   *
+   * Minimum compatible runtime: PyTorch 2.9.
+   * Build time minimum version: PyTorch 2.9.
+   */
   StreamId id() const {
     StreamId stream_id;
     STABLE_TORCH_ERROR_CODE_CHECK(
@@ -96,6 +118,12 @@ class Stream {
   }
 
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
+  /**
+   * @brief Returns a borrowed native stream handle from the backend.
+   *
+   * Minimum compatible runtime: PyTorch 2.13.
+   * Build time minimum version: PyTorch 2.13.
+   */
   void* nativeHandle() const {
     void* native_handle = nullptr;
     STABLE_TORCH_ERROR_CODE_CHECK(
@@ -105,6 +133,15 @@ class Stream {
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
 
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
+  /**
+   * @brief Returns the type of device associated with this stream.
+   *
+   * c10::Stream::device_type() is noexcept. This accessor can throw if the
+   * shim fails or the extension cannot map the runtime's device type.
+   *
+   * Minimum compatible runtime: PyTorch 2.17.
+   * Build time minimum version: PyTorch 2.17.
+   */
   torch::headeronly::DeviceType device_type() const {
     int32_t device_type = 0;
     STABLE_TORCH_ERROR_CODE_CHECK(

@@ -3,7 +3,9 @@
 #include <c10/core/Device.h>
 #include <c10/core/InferenceMode.h>
 #include <c10/core/Stream.h>
+#include <c10/core/impl/VirtualGuardImpl.h>
 #include <c10/util/Exception.h>
+#include <c10/util/safe_conv.h>
 #include <torch/csrc/inductor/aoti_runtime/utils.h>
 #include <torch/csrc/inductor/aoti_torch/c/shim.h>
 #include <torch/csrc/inductor/aoti_torch/utils.h>
@@ -1267,6 +1269,42 @@ AOTITorchError torch_stream_device_type(
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     const auto* stream_ptr = reinterpret_cast<const c10::Stream*>(stream);
     *ret_device_type = static_cast<int32_t>(stream_ptr->device_type());
+  });
+}
+
+static c10::Device get_device(int32_t device_type, int32_t device_index) {
+  TORCH_CHECK(
+      device_type >= 0 && device_type < c10::COMPILE_TIME_MAX_DEVICE_TYPES,
+      "Invalid device type: ",
+      device_type);
+  return c10::Device(
+      static_cast<c10::DeviceType>(device_type),
+      c10::safe_conv<c10::DeviceIndex>(device_index, "DeviceIndex"));
+}
+
+AOTITorchError torch_get_stream_from_global_pool(
+    int32_t device_type,
+    int32_t device_index,
+    bool is_high_priority,
+    StreamHandle* ret_stream) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    const auto device = get_device(device_type, device_index);
+    const c10::impl::VirtualGuardImpl guard(device.type());
+    *ret_stream = reinterpret_cast<StreamHandle>(new c10::Stream(
+        guard.getStreamFromGlobalPool(device, is_high_priority)));
+  });
+}
+
+AOTITorchError torch_get_new_stream(
+    int32_t device_type,
+    int32_t device_index,
+    int32_t priority,
+    StreamHandle* ret_stream) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    const auto device = get_device(device_type, device_index);
+    const c10::impl::VirtualGuardImpl guard(device.type());
+    *ret_stream = reinterpret_cast<StreamHandle>(
+        new c10::Stream(guard.getNewStream(device, priority)));
   });
 }
 

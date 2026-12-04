@@ -628,43 +628,31 @@ AOTI_TORCH_EXPORT bool torch_is_inference_mode_enabled();
 
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 
+/**
+ * The beginning of all shims added in 2.17.0 onwards.
+ */
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
 
 // Borrows stream. The result uses the aoti_torch_device_type_*() encoding.
 AOTI_TORCH_EXPORT AOTITorchError
 torch_stream_device_type(StreamHandle stream, int32_t* ret_device_type);
 
-// Each pool shim below returns an owned StreamHandle on success. Release it
-// with aoti_torch_delete_stream or transfer it to
-// torch::stable::accelerator::Stream. The backend retains ownership of the
-// pooled stream.
-AOTI_TORCH_EXPORT AOTITorchError torch_get_cuda_stream_handle_from_pool(
+// Both shims dispatch to the guard for device_type
+// (aoti_torch_device_type_*()). On success, release the returned handle with
+// aoti_torch_delete_stream or transfer it to
+// torch::stable::accelerator::Stream. The backend manages the native stream's
+// lifetime.
+AOTI_TORCH_EXPORT AOTITorchError torch_get_stream_from_global_pool(
+    int32_t device_type,
+    int32_t device_index,
     bool is_high_priority,
-    int32_t device_index,
     StreamHandle* ret_stream);
 
-AOTI_TORCH_EXPORT AOTITorchError
-torch_get_cuda_stream_handle_from_pool_with_priority(
+AOTI_TORCH_EXPORT AOTITorchError torch_get_new_stream(
+    int32_t device_type,
+    int32_t device_index,
     int32_t priority,
-    int32_t device_index,
     StreamHandle* ret_stream);
-
-#ifdef USE_MPS
-AOTI_TORCH_EXPORT AOTITorchError
-torch_get_mps_stream_from_pool(StreamHandle* ret_stream);
-#endif // USE_MPS
-
-#ifdef USE_XPU
-AOTI_TORCH_EXPORT AOTITorchError torch_get_xpu_stream_from_pool(
-    bool is_high_priority,
-    int32_t device_index,
-    StreamHandle* ret_stream);
-
-AOTI_TORCH_EXPORT AOTITorchError torch_get_xpu_stream_from_pool_with_priority(
-    int32_t priority,
-    int32_t device_index,
-    StreamHandle* ret_stream);
-#endif // USE_XPU
 
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
 
