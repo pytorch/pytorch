@@ -28,6 +28,7 @@ from torch.distributed.tensor._utils import assert_no_mixed_partial_types
 from torch.distributed.tensor.device_mesh import DeviceMesh
 from torch.distributed.tensor.placement_types import (
     _is_shard_like,
+    _MaskPartial,
     _StridedShard,
     Partial,
     Placement,
@@ -325,8 +326,6 @@ def _get_flattened_mesh_by_layout(
         # support Optional opaque return types), so guard here first.
         if _get_flattened_mesh_by_layout_impl(mesh, mesh_dims) is None:
             return None
-        from torch.distributed._ops import device_mesh as _  # noqa: F401
-
         return torch.ops.device_mesh._get_flattened_submesh(mesh, list(mesh_dims))
 
     return _get_flattened_mesh_by_layout_impl(mesh, mesh_dims)
@@ -459,6 +458,9 @@ def _optimize_transform_infos(
 
         # Both sources must be partial
         if not (src1.is_partial() and src2.is_partial()):
+            return False
+
+        if isinstance(src1, _MaskPartial) or isinstance(src2, _MaskPartial):
             return False
 
         # Only sum and avg can be merged (both use sum reduction, avg just scales)
