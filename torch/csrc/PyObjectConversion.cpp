@@ -77,6 +77,33 @@ struct NoopPyObjectConversion final : PyObjectConversionInterface {
   PyObject* string_to_pyobject(std::string_view /*str*/) const override {
     TORCH_CHECK(false, kNoImplMsg);
   }
+  bool is_none_pyobject(PyObject* /*obj*/) const override {
+    TORCH_CHECK(false, kNoImplMsg);
+  }
+  PyObject* new_none_pyobject() const override {
+    TORCH_CHECK(false, kNoImplMsg);
+  }
+  void decref_pyobject(PyObject* /*obj*/) const override {
+    TORCH_CHECK(false, kNoImplMsg);
+  }
+  size_t sequence_size_pyobject(PyObject* /*obj*/) const override {
+    TORCH_CHECK(false, kNoImplMsg);
+  }
+  PyObject* sequence_get_item_pyobject(PyObject* /*obj*/, size_t /*index*/)
+      const override {
+    TORCH_CHECK(false, kNoImplMsg);
+  }
+  PyObject* new_list_pyobject(PyObject* const* /*items*/, size_t /*length*/)
+      const override {
+    TORCH_CHECK(false, kNoImplMsg);
+  }
+  at::Generator generator_from_pyobject(PyObject* /*obj*/) const override {
+    TORCH_CHECK(false, kNoImplMsg);
+  }
+  PyObject* generator_to_pyobject(
+      const at::Generator& /*generator*/) const override {
+    TORCH_CHECK(false, kNoImplMsg);
+  }
 };
 
 const NoopPyObjectConversion noop_impl;
