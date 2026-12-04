@@ -25,6 +25,7 @@ from torch.testing._internal.common_dtype import (
     integral_types,
 )
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     parametrize,
     run_tests,
     skipIfTorchDynamo,
@@ -50,6 +51,8 @@ class TestSortAndSelect(TestCase):
 
 
 class TestSortAndSelectDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def test_sort_complex_unsupported(self, device):
         x = torch.tensor([1.0 + 1j, 2.0 + 0j], device=device)
         with self.assertRaisesRegex(TypeError, "Sort does not support complex dtypes"):
@@ -1426,52 +1429,6 @@ class TestSortAndSelectDevice(TestCase):
         finally:
             torch.set_num_threads(prev_num_threads)
 
-
-class TestSortAndSelectCUDA(TestCase):
-    def test_topk_noncontiguous_gpu(self, device):
-        # test different topk paths on cuda
-        single_block_t = torch.randn(20, device=device)[::2]
-        multi_block_t = torch.randn(20000, device=device)[::2]
-        sort_t = torch.randn(200000, device=device)[::2]
-        for t in (single_block_t, multi_block_t, sort_t):
-            for k in (5, 2000, 10000):
-                if k >= t.shape[0]:
-                    continue
-                top1, idx1 = t.topk(k)
-                top2, idx2 = t.contiguous().topk(k)
-                self.assertEqual(top1, top2)
-                self.assertEqual(idx1, idx2)
-
-    @dtypes(torch.bfloat16, torch.float16, torch.float32)
-    def test_topk_deterministic_ties(self, device, dtype):
-        # Single-block topk on ROCm once ordered tied values by warp arrival (#196177).
-        # Slices longer than the block take the multi-round gather; few values force many ties.
-        for (rows, cols), high in product(
-            ((256, 257), (256, 1024), (8, 3000), (8, 4097)), (4, 1000)
-        ):
-            x = torch.randint(0, high, (rows, cols), device=device).to(dtype)
-            x_cpu = x.cpu()
-            for k, largest, sorted_ in product((8, 300), (True, False), (True, False)):
-                if k > cols:
-                    continue
-                msg = f"{rows=} {cols=} {high=} {k=} {largest=} {sorted_=}"
-                _, idx = torch.topk(x, k, largest=largest, sorted=sorted_)
-                for _ in range(10):
-                    rerun = torch.topk(x, k, largest=largest, sorted=sorted_)[1]
-                    self.assertEqual(rerun, idx, msg=msg)
-                # Same slices with a non-unit stride within the slice.
-                xt = x.t().contiguous()
-                idx_t = torch.topk(xt, k, dim=0, largest=largest, sorted=sorted_)[1]
-                self.assertEqual(idx_t.t(), idx, msg=msg)
-                if not sorted_:
-                    # Unsorted output is in gather order: indices strictly past the k-th value in
-                    # ascending order, then the lowest indices equal to it.
-                    kth = x_cpu.topk(k, largest=largest).values[:, -1:]
-                    past = x_cpu > kth if largest else x_cpu < kth
-                    rank = torch.where(past, 0, torch.where(x_cpu == kth, 1, 2))
-                    expected = rank.sort(stable=True).indices[:, :k]
-                    self.assertEqual(idx.cpu(), expected, msg=msg)
-
     @dtypes(
         torch.uint8,
         torch.int8,
@@ -1624,6 +1581,52 @@ class TestSortAndSelectCUDA(TestCase):
                 atol=0,
                 rtol=0,
             )
+
+
+class TestSortAndSelectCUDA(TestCase):
+    def test_topk_noncontiguous_gpu(self, device):
+        # test different topk paths on cuda
+        single_block_t = torch.randn(20, device=device)[::2]
+        multi_block_t = torch.randn(20000, device=device)[::2]
+        sort_t = torch.randn(200000, device=device)[::2]
+        for t in (single_block_t, multi_block_t, sort_t):
+            for k in (5, 2000, 10000):
+                if k >= t.shape[0]:
+                    continue
+                top1, idx1 = t.topk(k)
+                top2, idx2 = t.contiguous().topk(k)
+                self.assertEqual(top1, top2)
+                self.assertEqual(idx1, idx2)
+
+    @dtypes(torch.bfloat16, torch.float16, torch.float32)
+    def test_topk_deterministic_ties(self, device, dtype):
+        # Single-block topk on ROCm once ordered tied values by warp arrival (#196177).
+        # Slices longer than the block take the multi-round gather; few values force many ties.
+        for (rows, cols), high in product(
+            ((256, 257), (256, 1024), (8, 3000), (8, 4097)), (4, 1000)
+        ):
+            x = torch.randint(0, high, (rows, cols), device=device).to(dtype)
+            x_cpu = x.cpu()
+            for k, largest, sorted_ in product((8, 300), (True, False), (True, False)):
+                if k > cols:
+                    continue
+                msg = f"{rows=} {cols=} {high=} {k=} {largest=} {sorted_=}"
+                _, idx = torch.topk(x, k, largest=largest, sorted=sorted_)
+                for _ in range(10):
+                    rerun = torch.topk(x, k, largest=largest, sorted=sorted_)[1]
+                    self.assertEqual(rerun, idx, msg=msg)
+                # Same slices with a non-unit stride within the slice.
+                xt = x.t().contiguous()
+                idx_t = torch.topk(xt, k, dim=0, largest=largest, sorted=sorted_)[1]
+                self.assertEqual(idx_t.t(), idx, msg=msg)
+                if not sorted_:
+                    # Unsorted output is in gather order: indices strictly past the k-th value in
+                    # ascending order, then the lowest indices equal to it.
+                    kth = x_cpu.topk(k, largest=largest).values[:, -1:]
+                    past = x_cpu > kth if largest else x_cpu < kth
+                    rank = torch.where(past, 0, torch.where(x_cpu == kth, 1, 2))
+                    expected = rank.sort(stable=True).indices[:, :k]
+                    self.assertEqual(idx.cpu(), expected, msg=msg)
 
     @dtypes(torch.float16, torch.bfloat16, torch.float32)
     @slowTest
