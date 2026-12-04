@@ -15,9 +15,11 @@ from torch.distributed.checkpoint.state_dict_loader import _load_state_dict_from
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import distribute_tensor, DTensor, Replicate, Shard, zeros
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import MultiProcContinuousTest
+from torch.testing._internal.common_distributed import (
+    MultiProcContinuousTest,
+    skip_if_lt_x_gpu,
+)
 from torch.testing._internal.common_utils import (
-    decorateIf,
     HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
@@ -454,19 +456,6 @@ class TestSingleRankSaveLoad(TestCase):
             )
 
 
-def _requires_devices(count):
-    def decorate(test):
-        # Preserve the multi-GPU CI shard marker on every generated variant.
-        test._min_gpus_required = count
-        return decorateIf(
-            unittest.skip(f"requires at least {count} devices"),
-            lambda params: torch.get_device_module(params["device"]).device_count()
-            < count,
-        )(test)
-
-    return decorate
-
-
 class _DistributedCheckpointTest(MultiProcContinuousTest):
     # DTensorContinuousTestBase binds the process-wide accelerator. Here the
     # CPU/Gloo variant must also run on hosts with four visible accelerators.
@@ -541,7 +530,7 @@ class TestDistributedHFSafetensorsConsolidation(_DistributedCheckpointTest):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @with_temp_dir
-    @_requires_devices(2)
+    @skip_if_lt_x_gpu(2)
     def test_consolidate_to_one_file(self, device) -> None:
         if importlib.util.find_spec("safetensors") is None:
             print("safetensors not installed")
@@ -621,7 +610,7 @@ class TestDTensorReshardPlacementChange(_DistributedCheckpointTest):
 
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @_requires_devices(2)
+    @skip_if_lt_x_gpu(2)
     @with_temp_dir
     def test_1d_to_1d_reshard_placement_change(self, device) -> None:
         if importlib.util.find_spec("safetensors") is None:
@@ -678,7 +667,7 @@ class TestDTensorReshardPlacementChange(_DistributedCheckpointTest):
                 state_dict_to_load["dtensor"].to_local(),
             )
 
-    @_requires_devices(4)
+    @skip_if_lt_x_gpu(4)
     @with_temp_dir
     def test_2d_to_2d_reshard_placement_change(self, device) -> None:
         if importlib.util.find_spec("safetensors") is None:
@@ -739,7 +728,7 @@ class TestDTensorReshardMeshChange(_DistributedCheckpointTest):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @with_temp_dir
-    @_requires_devices(2)
+    @skip_if_lt_x_gpu(2)
     def test_1d_to_2d_reshard_mesh_change(self, device) -> None:
         if importlib.util.find_spec("safetensors") is None:
             print("safetensors not installed")
@@ -789,7 +778,7 @@ class TestDTensorReshardMeshChange(_DistributedCheckpointTest):
                 )
 
     @with_temp_dir
-    @_requires_devices(4)
+    @skip_if_lt_x_gpu(4)
     def test_2d_to_1d_reshard_mesh_change(self, device) -> None:
         if importlib.util.find_spec("safetensors") is None:
             print("safetensors not installed")
@@ -840,7 +829,7 @@ class TestDTensorReshardMeshChange(_DistributedCheckpointTest):
                 )
 
     @with_temp_dir
-    @_requires_devices(2)
+    @skip_if_lt_x_gpu(2)
     def test_dtensor_checkpoint_resharding_with_empty_shard(self, device):
         """
         Test dtensor checkpoint resharding with dtensor containing empty shards.
