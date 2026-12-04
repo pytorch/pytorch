@@ -7157,6 +7157,8 @@ class CheckFunctionManager:
                     and FunctionPicklerBase._is_literal(value)
                     or guard.create_fn is GuardBuilder.ID_MATCH
                     and isinstance(value, enum.Enum)
+                    or guard.create_fn is GuardBuilder.BUILTIN_MATCH
+                    and isinstance(value, types.MethodDescriptorType)
                 ):
                     mro_guard_values[source] = value
             if isinstance(guard.originating_source, ShapeEnvSource):
