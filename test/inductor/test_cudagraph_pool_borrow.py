@@ -359,6 +359,19 @@ class AllocatorBorrowScopeTest(TestCase):
         self.assertNotIn(pool, cudagraph_trees._pool_phantoms)
         self.assertNotIn(pool, cudagraph_trees._pool_finalizers)
 
+    def test_scope_end_orders_the_tree_stream_after_the_scope(self) -> None:
+        # The pool goes back to the tree's stream, so that stream waits for the
+        # scope's work on borrowed memory.
+        self.tree.run_a()
+        manager = _manager()
+        torch.cuda.synchronize()
+        with _borrow(0) as borrowed:
+            self.assertTrue(borrowed)
+            torch.cuda._sleep(200_000_000)
+        self.assertFalse(manager.stream.query())
+        torch.cuda.synchronize()
+        self.assertTrue(manager.stream.query())
+
     def test_scope_on_another_pool_does_not_block_this_tree(self) -> None:
         # Trees are per thread: another thread's scope borrows another pool.
         y = self.tree.run_a()
