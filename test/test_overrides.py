@@ -2151,4 +2151,3 @@ instantiate_device_type_tests(TestTorchFunctionRedispatchOpsDevice, globals(), a
 
 if __name__ == '__main__':
     run_tests()
-
