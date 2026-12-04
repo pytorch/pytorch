@@ -50,7 +50,7 @@ from torch.fx.passes.runtime_assert import _get_sym_val
 from torch.utils._ordered_set import OrderedSet
 
 from .. import config, inductor_prims, ir, pattern_matcher  # noqa: F401
-from ..codegen.common import custom_backend_passes
+from ..codegen.common import BackendFeature, custom_backend_passes, has_backend_feature
 from ..fx_utils import (
     FakeTensorUpdater,
     get_fake_args_kwargs,
@@ -764,14 +764,13 @@ def prepare_softmax_replacement(x, dim):
 
 
 def prepare_softmax_extra_check(match):
-    """
-    We only have triton online softmax kernels currently.
-    """
-    device_type = match.kwargs["x"].meta["val"].device.type
+    x = match.kwargs["x"].meta["val"]
+    # The lowering of prepare_softmax_online reduces in x's dtype, not a float one
     return (
         config.online_softmax
-        and device_type in ["cuda", "xpu"]
-        and getattr(config, f"{device_type}_backend") == "triton"
+        and x.dtype.is_floating_point
+        and x.device.type in ["cuda", "xpu"]
+        and has_backend_feature(x.device, BackendFeature.ONLINE_SOFTMAX)
     )
 
 
