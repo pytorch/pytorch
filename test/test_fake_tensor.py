@@ -3052,6 +3052,28 @@ class TestFakeTensorDevice(_TestFakeTensorHelpers, TestCase):
     @parametrize(
         "op_name",
         [
+            "upsample_nearest1d",
+            "_upsample_nearest_exact1d",
+            "upsample_nearest2d",
+            "_upsample_nearest_exact2d",
+            "upsample_nearest3d",
+            "_upsample_nearest_exact3d",
+        ],
+    )
+    def test_upsample_nearest_empty_batch(self, device, op_name):
+        op = getattr(torch.ops.aten, op_name).default
+        spatial_rank = int(op_name[-2])
+        out = []
+        mode = FakeTensorMode()
+        for context in [contextlib.nullcontext, lambda: mode]:
+            with context():
+                x = torch.empty((0, 4) + (8,) * spatial_rank, device=device)
+                out.append(op(x, [4] * spatial_rank))
+        self.checkMetaProps(out[0], out[1])
+
+    @parametrize(
+        "op_name",
+        [
             "upsample_bilinear2d",
             "upsample_bicubic2d",
             "_upsample_bilinear2d_aa",
