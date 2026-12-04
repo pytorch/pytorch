@@ -65,7 +65,7 @@ from .codegen.common import (
 )
 from .codegen.simd import DerivedIterationRangesRoot
 from .codegen.simd_kernel_features import SIMDKernelFeatures
-from .codegen.subgraph import SubgraphChoiceCaller
+from .codegen.subgraph import SubgraphChoiceCaller, SubgraphCompileError
 from .codegen.triton import (
     texpr,
     TMACompatibilityChecker,
@@ -80,6 +80,7 @@ from .codegen.triton_utils import (
     triton_meta_device_props,
 )
 from .codegen.wrapper import pexpr
+from .compile_worker.subproc_pool import SubprocException
 from .exc import CUDACompileError
 from .fx_utils import count_flops_fx
 from .ir import ChoiceCaller, PrimitiveInfoType
@@ -4229,6 +4230,45 @@ class ExternKernelCaller(ChoiceCaller):
         return f"extern_{self.choice.name}"
 
 
+def prefer_extern_choice(
+    best_choice: ChoiceCaller, timings: dict[ChoiceCaller, float]
+) -> ChoiceCaller:
+    """Keeps the fastest extern choice unless ``best_choice`` beats it by
+    ``V.choices.extern_choice_preference``. Timings stay raw."""
+    if isinstance(best_choice, ExternKernelCaller):
+        return best_choice
+    pref = V.choices.extern_choice_preference(timings)
+    if not pref > 1.0:
+        return best_choice
+    externs = [
+        c
+        for c, t in timings.items()
+        if isinstance(c, ExternKernelCaller) and not math.isinf(t)
+    ]
+    if not externs:
+        return best_choice
+    extern = min(externs, key=timings.__getitem__)
+    if timings[extern] < timings[best_choice] * pref:
+        log.debug(
+            "Extern %s within %.2fx of template %s, keeping the extern",
+            extern.name,
+            pref,
+            best_choice.name,
+        )
+        return extern
+    return best_choice
+
+
+def extern_preference_factor(
+    winner: ChoiceCaller, timings: dict[ChoiceCaller, float]
+) -> float:
+    """Factor a fused template's timing is scaled by before it is compared with the
+    unfused ``winner``: templates must beat an extern winner by the preference."""
+    if not isinstance(winner, ExternKernelCaller):
+        return 1.0
+    return max(1.0, V.choices.extern_choice_preference(timings))
+
+
 @functools.cache
 def get_mm_log_filename() -> str | None:
     mm_file_name = os.environ.get("TORCHINDUCTOR_MM_LOGGING_FILE", None)
@@ -4602,6 +4642,24 @@ def _classify_kernel_operation(
     return "other"
 
 
+def _worker_exception(choice: ChoiceCaller, e: SubprocException) -> Exception:
+    """The exception a compile-pool job raised (its ``__cause__``), or ``e`` itself
+    if the pool broke and no job exception came back."""
+    orig: BaseException | None = e
+    while isinstance(orig, SubprocException):
+        orig = orig.__cause__
+    if not isinstance(orig, Exception):
+        log.error(
+            "Autotune compile pool broke while compiling %s; this is a pool failure, "
+            "not a kernel compile error",
+            choice,
+            exc_info=e,
+        )
+        return e
+    log.warning("Autotune choice %s failed in a compile worker", choice, exc_info=e)
+    return orig
+
+
 class AlgorithmSelectorCache(PersistentCache):
     """
     A persistent cache for algorithm selection results used in autotuning of GEMMs
@@ -4728,7 +4786,7 @@ class AlgorithmSelectorCache(PersistentCache):
                 node = choices[0].output_node()
                 return node, choices[0]
 
-        if config.deterministic:
+        if config.deterministic_mode_enabled():
             choice = self.pick_deterministic_choice(choices)
             node = choice.output_node()
             return node, choice
@@ -4963,6 +5021,7 @@ class AlgorithmSelectorCache(PersistentCache):
                     )
                     best_choice = min(fallback_choices, key=lambda c: timings[c])
 
+        best_choice = prefer_extern_choice(best_choice, timings)
         best_choice = V.choices.override_best_choice(best_choice, timings)
 
         # Test-only: force choosing decomposition (non-fallback) if available
@@ -6014,11 +6073,19 @@ class AlgorithmSelectorCache(PersistentCache):
                 )
         timings = {}
         for choice in choices:
+            pool_exc = None
+            timing = float("inf")
             try:
-                if is_collective:
-                    timing = cls.benchmark_collective_choice(choice, autotune_args)
-                else:
-                    timing = cls.benchmark_choice(choice, autotune_args)
+                try:
+                    if is_collective:
+                        timing = cls.benchmark_collective_choice(choice, autotune_args)
+                    else:
+                        timing = cls.benchmark_choice(choice, autotune_args)
+                except SubprocException as e:
+                    pool_exc = e
+                if pool_exc is not None:
+                    # Handle a compile-pool job's own exception like the in-process one.
+                    raise _worker_exception(choice, pool_exc)
             except CUDACompileError:
                 if not isinstance(choice, CUTLASSTemplateCaller):
                     log.exception(
@@ -6027,6 +6094,13 @@ class AlgorithmSelectorCache(PersistentCache):
                 timing = float("inf")
             except NotImplementedError:
                 log.warning("Not yet implemented", exc_info=True)
+                timing = float("inf")
+            except SubgraphCompileError:
+                log.exception(
+                    "Subgraph benchmark compile failed during autotuning for %s. "
+                    "Ignoring this choice.",
+                    choice,
+                )
                 timing = float("inf")
             except RuntimeError as e:
                 msg = str(e)
@@ -6062,9 +6136,9 @@ class AlgorithmSelectorCache(PersistentCache):
                         log.warning(e)
                         timing = float("inf")
                     else:
-                        raise e
+                        raise pool_exc or e
                 except ImportError:
-                    raise e from None
+                    raise pool_exc or e from None
 
             timings[choice] = timing
 
