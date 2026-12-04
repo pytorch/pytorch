@@ -15,6 +15,7 @@ from torch.distributed.tensor._op_schema import (
     OutputSpecType,
 )
 from torch.distributed.tensor._redistribute import redistribute_local_tensor
+from torch.distributed.tensor._sharding_prop import _SQUEEZE_COPY_OPS
 from torch.distributed.tensor.parallel.style import ColwiseParallel, ParallelStyle
 from torch.distributed.tensor.placement_types import Placement, Replicate, Shard
 from torch.export import ExportedProgram
@@ -225,12 +226,19 @@ def _mark_sharding(
 
                 # get DTensor specs for inputs and outputs
                 sharding_propagator = DTensor._op_dispatcher.sharding_propagator
+                # DTensor dispatch rewrites squeeze_copy's local call to squeeze only
+                # global singletons wherever its schema info allows, and this pass runs
+                # each node with its original args, so such calls take the replicated
+                # path of ops without a rule.
+                can_rewrite = sharding_propagator._squeeze_copy_can_rewrite_local_call
+                squeeze_copy = op_schema.op in _SQUEEZE_COPY_OPS
+                replicate = squeeze_copy and can_rewrite(op_schema.op)
                 if (
                     op_schema.op not in sharding_propagator.op_strategy_funcs
                     and op_schema.op not in sharding_propagator.op_to_rules
                     and op_schema.op
                     not in sharding_propagator.op_single_dim_strategy_funcs
-                ):
+                ) or replicate:
                     # Mark all as replicated
                     output_sharding = _generate_default_output_sharding(
                         node,

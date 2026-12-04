@@ -52,6 +52,51 @@ class DummyModel(torch.nn.Module):
         return torch.searchsorted(self.boundaries, self.fc(x))
 
 
+class SqueezeCopyOfShardedWeightModel(torch.nn.Module):
+    def __init__(self, out_features: int) -> None:
+        super().__init__()
+        self.fc = torch.nn.Linear(3, out_features, bias=False)
+        self.fc_empty = torch.nn.Linear(4, 0, bias=False)
+
+    def forward(self, x):
+        aten = torch.ops.aten
+        w = self.fc.weight
+        return (
+            aten.squeeze_copy.dim(w + x, 0).view(-1),
+            aten.squeeze_copy.dim(w, 0) + x,
+            aten.squeeze_copy.default(self.fc_empty.weight) + x,
+        )
+
+
+class DynamicSqueezeCopyModel(torch.nn.Module):
+    def forward(self, x):
+        aten = torch.ops.aten
+        return aten.squeeze_copy.dim(x, 1), aten.squeeze_copy.default(x)
+
+
+class DynamicHighRankSqueezeModel(torch.nn.Module):
+    def forward(self, x):
+        aten = torch.ops.aten
+        return aten.squeeze_copy.default(x), aten.squeeze_copy.dim(x, 0).flatten()
+
+
+class HighRankSqueezeModel(torch.nn.Module):
+    def __init__(self, out_features: int) -> None:
+        super().__init__()
+        self.fc = torch.nn.Linear(3, out_features, bias=False)
+
+    def forward(self, x):
+        aten = torch.ops.aten
+        y = self.fc.weight + x
+        for _ in range(63):
+            y = aten.unsqueeze.default(y, -1)
+        return (
+            aten.squeeze_copy.default(y),
+            aten.squeeze_copy.dim(y, 0).flatten(),
+            aten.squeeze_copy.dim(y, -1).flatten(),
+        )
+
+
 class TensorParallelTest(DTensorContinuousTestBase):
     world_size = NUM_DEVICES
 
@@ -164,6 +209,77 @@ class TensorParallelTest(DTensorContinuousTestBase):
                 "_c10d_functional.wait_tensor.default": 1,
             },
         )
+
+    @with_comms
+    def test_tp_transform_squeeze_copy_of_sharded_weight(self):
+        # squeeze_copy keeps the replicated fallback of ops without a sharding
+        # strategy: this pass does not apply the local args DTensor dispatch
+        # rewrites, which a shard with local size 1 (or none) would need.
+        for out_features in (3, 2):
+            model = SqueezeCopyOfShardedWeightModel(out_features).to(self.device_type)
+            inputs = (torch.tensor(1.0, device=self.device_type),)
+            with torch.no_grad():
+                res = model(*inputs)
+                exported_program = torch.export.export(model, inputs, strict=True)
+            tp_exported_program = tensor_parallel_transformation(
+                exported_program,
+                self.rank,
+                self.world_size,
+                self.device_type,
+                {"fc": ColwiseParallel, "fc_empty": RowwiseParallel},
+            )
+            with torch.no_grad():
+                tp_res = tp_exported_program.module()(*inputs)
+            self.assertEqual(res, tp_res)
+
+        model = DynamicSqueezeCopyModel()
+        inputs = (torch.ones(4, 1, 3, device=self.device_type),)
+        dynamic_shapes = ({0: torch.export.Dim("batch", min=2, max=8)},)
+        with torch.no_grad():
+            res = model(*inputs)
+            exported_program = torch.export.export(
+                model, inputs, strict=True, dynamic_shapes=dynamic_shapes
+            )
+        tp_exported_program = tensor_parallel_transformation(
+            exported_program, self.rank, self.world_size, self.device_type, {}
+        )
+        with torch.no_grad():
+            tp_res = tp_exported_program.module()(*inputs)
+        self.assertEqual(res, tp_res)
+
+    @with_comms
+    def test_tp_transform_high_rank_squeeze(self):
+        # 65-dim squeeze_copy inputs, replicated (also dynamic) or colwise
+        # sharded with or without a size-1 local dim (out_features equal to
+        # world_size), exceed what squeeze_copy's .dims overload supports.
+        for out_features in (2 * self.world_size, self.world_size):
+            model = HighRankSqueezeModel(out_features).to(self.device_type)
+            inputs = (torch.tensor(1.0, device=self.device_type),)
+            with torch.no_grad():
+                res = model(*inputs)
+                exported_program = torch.export.export(model, inputs, strict=True)
+            for plan in ({}, {"fc": ColwiseParallel}):
+                tp_exported_program = tensor_parallel_transformation(
+                    exported_program, self.rank, self.world_size, self.device_type, plan
+                )
+                with torch.no_grad():
+                    tp_res = tp_exported_program.module()(*inputs)
+                self.assertEqual(res, tp_res)
+
+        model = DynamicHighRankSqueezeModel()
+        inputs = (torch.ones(4, *(1,) * 64, device=self.device_type),)
+        dynamic_shapes = ({0: torch.export.Dim("batch", min=2, max=8)},)
+        with torch.no_grad():
+            exported_program = torch.export.export(
+                model, inputs, strict=True, dynamic_shapes=dynamic_shapes
+            )
+        tp_exported_program = tensor_parallel_transformation(
+            exported_program, self.rank, self.world_size, self.device_type, {}
+        )
+        for batch in (4, 3):
+            x = torch.randn(batch, *(1,) * 64, device=self.device_type)
+            with torch.no_grad():
+                self.assertEqual(model(x), tp_exported_program.module()(x))
 
 
 if __name__ == "__main__":

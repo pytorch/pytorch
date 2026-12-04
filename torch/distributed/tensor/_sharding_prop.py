@@ -36,11 +36,19 @@ from torch.distributed.tensor._utils import (
     compute_local_stride,
     try_find_mesh_from_args,
 )
-from torch.distributed.tensor.placement_types import _StridedShard, Shard
+from torch.distributed.tensor.placement_types import _MaskPartial, _StridedShard, Shard
 from torch.utils._pytree import tree_map
 
 
 aten = torch.ops.aten
+
+# Besides squeeze's rewrite of the local call to squeeze only global singletons,
+# squeeze_copy takes its decomposition's strategy for _MaskPartial inputs, keeps
+# its local call above 64 dims, and stays on the export TP pass's replicated path,
+# all only where the rewrite can apply (see _squeeze_copy_can_rewrite_local_call).
+_SQUEEZE_COPY_OPS = frozenset(
+    (aten.squeeze_copy.default, aten.squeeze_copy.dim, aten.squeeze_copy.dims)
+)
 
 log = logging.getLogger(__name__)
 
@@ -434,6 +442,9 @@ class ShardingPropagator:
             aten.squeeze_.default: aten.squeeze_.dims,
             aten.squeeze_.dim: aten.squeeze_.dims,
             aten.squeeze_.dims: aten.squeeze_.dims,
+            aten.squeeze_copy.default: aten.squeeze_copy.dims,
+            aten.squeeze_copy.dim: aten.squeeze_copy.dims,
+            aten.squeeze_copy.dims: aten.squeeze_copy.dims,
         }
 
     def register_sharding_prop_rule(
@@ -756,6 +767,20 @@ class ShardingPropagator:
 
         single_dim_strategy_info = self.op_single_dim_strategy_funcs.get(op_schema.op)
         op_strategy_func = self.op_strategy_funcs.get(op_schema.op)
+        # A _MaskPartial's mask has the input's local shape, so the plan that
+        # reduces it depends on the whole input layout: wherever its local call can
+        # be rewritten, squeeze_copy plans such inputs with its decomposition, which
+        # reduces the mask first, whatever rule is registered.
+        if (
+            op_schema.op in _SQUEEZE_COPY_OPS
+            and self._squeeze_copy_can_rewrite_local_call(op_schema.op)
+            and any(
+                isinstance(p, _MaskPartial)
+                for spec in op_schema.args_spec
+                for p in spec.placements
+            )
+        ):
+            single_dim_strategy_info = op_strategy_func = None
         decomp_exception = None
         if single_dim_strategy_info is not None or op_strategy_func is not None:
             # Validate that tensor_meta count matches expected outputs from op schema.
@@ -1081,11 +1106,31 @@ class ShardingPropagator:
 
         return OpSchema(schema.op, tuple(expected_input_schema), schema.kwargs_schema)
 
+    def _squeeze_copy_can_rewrite_local_call(self, op: OpOverload) -> bool:
+        """Whether squeeze_copy's local call can be rewritten under the op's schema info,
+        read as the dispatcher does: from ``op_to_schema_info``, else from the single-dim
+        strategy's. The args must not be flattened, since the local args are paired with
+        the rewritten schema's, and for ``.dim`` and ``.dims`` the sharding cache key must
+        hash the dims, since the rewritten args are cached with the plan.
+        """
+        info = self.op_to_schema_info.get(op)
+        if info is None:
+            info = self.op_to_schema_info_for_single_dim_strategy.get(op)
+        if info is not None and info.needs_pytree:
+            return False
+        if op is aten.squeeze_copy.default:
+            return True
+        return info is not None and info.static_argnum <= 1
+
     def _adjust_squeeze_to_global_singletons(self, schema: OpSchema) -> OpSchema | None:
         """
-        Rewrite squeeze ops to squeeze.dims with only globally-singleton dims.
-        Fixes bug where sharded dims with local size 1 get incorrectly squeezed.
-        Returns None if no rewrite is needed (already squeeze.dims with correct args).
+        Rewrite squeeze, squeeze_ and squeeze_copy ops to their .dims overload with
+        only globally-singleton dims. Fixes bug where sharded dims with local size 1
+        get incorrectly squeezed. Returns None for a .dims call whose dims are
+        already the target tuple, for a squeeze_copy whose local call cannot be
+        rewritten under its schema info, and for a squeeze_copy of more than 64
+        dims, which .dims cannot take; there squeeze_copy's dim map replicates the
+        shards of every dim the call names and keeps.
         """
         from torch.fx.experimental.symbolic_shapes import guard_or_false
 
@@ -1095,6 +1140,10 @@ class ShardingPropagator:
             raise RuntimeError("squeeze requires tensor metadata")
         global_shape = tensor_meta.shape
         ndim = len(global_shape)
+        if schema.op in _SQUEEZE_COPY_OPS and (
+            ndim > 64 or not self._squeeze_copy_can_rewrite_local_call(schema.op)
+        ):
+            return None
 
         def normalize(d: int) -> int:
             return d if d >= 0 else d + ndim
@@ -1104,11 +1153,15 @@ class ShardingPropagator:
             return 0 <= nd < ndim and guard_or_false(global_shape[nd] == 1)
 
         # guard_or_false: conservatively keep dims when size is symbolic/unknown
-        if schema.op in (aten.squeeze.default, aten.squeeze_.default):
+        if schema.op in (
+            aten.squeeze.default,
+            aten.squeeze_.default,
+            aten.squeeze_copy.default,
+        ):
             target_dims = tuple(
                 i for i, s in enumerate(global_shape) if guard_or_false(s == 1)
             )
-        elif schema.op in (aten.squeeze.dim, aten.squeeze_.dim):
+        elif schema.op in (aten.squeeze.dim, aten.squeeze_.dim, aten.squeeze_copy.dim):
             dim = normalize(schema.args_schema[1])  # type: ignore[arg-type]
             target_dims = (dim,) if is_singleton(dim) else ()
         else:
