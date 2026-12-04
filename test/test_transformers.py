@@ -5,6 +5,7 @@ from functools import cache, partial
 from collections import namedtuple
 import os
 import pickle
+import subprocess
 import sys
 import torch
 import torch.nn as nn
@@ -5041,6 +5042,17 @@ class TestSDPAAccelerator(NNTestCase):
             with sdpa_kernel([SDPBackend.MATH]):
                 ref = F.scaled_dot_product_attention(q.float(), k.float(), v.float())
             self.assertEqual(out, ref.to(torch.bfloat16), atol=2e-2, rtol=2e-2)
+
+            # TORCH_CUDNN_SDPA_AVOID_RECOMPILE is cached in a C++ static bool.
+            script = f"""
+import torch, torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
+q, k, v = (torch.randn(4, 8, 1, 64, device={str(device)!r}, dtype=torch.bfloat16) for _ in range(3))
+with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
+    torch.testing.assert_close(F.scaled_dot_product_attention(q, k, v), v, atol=2e-2, rtol=2e-2)
+"""
+            env = {**os.environ, "TORCH_CUDNN_SDPA_AVOID_RECOMPILE": "1"}
+            subprocess.run([sys.executable, "-c", script], env=env, check=True)
         else:
             fwd_params = SDPAParams(q, k, v, None, 0.0, False, False)
             self.assertFalse(torch.backends.cuda.can_use_cudnn_attention(fwd_params))
