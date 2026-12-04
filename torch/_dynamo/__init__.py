@@ -204,6 +204,10 @@ def reset() -> None:
 
         FakeTensorMode.cache_clear()
 
+        cudagraph_runtime = sys.modules.get("torch._inductor.cudagraph_runtime")
+        if cudagraph_runtime is not None:
+            cudagraph_runtime.reset_cudagraph_runtime()
+
         cudagraph_trees = sys.modules.get("torch._inductor.cudagraph_trees")
         if cudagraph_trees is not None:
             cudagraph_trees.reset_cudagraph_trees()
