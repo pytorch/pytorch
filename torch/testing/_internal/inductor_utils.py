@@ -84,10 +84,13 @@ HAS_HELION = has_helion()
 
 def missing_triton_backend(device_type: str) -> str | None:
     iface = get_interface_for_device(device_type)
-    if not (iface.is_available() and iface.is_triton_capable()):
+    if not iface.is_available():
         return None
     if not has_triton_package():
         return "triton is not installed"
+    # Same order as has_triton(): no device probe when detection is disabled.
+    if config.triton_disable_device_detection or not iface.is_triton_capable():
+        return None
     try:
         iface.raise_if_triton_unavailable()
     except TritonUnavailableError as e:
@@ -95,21 +98,11 @@ def missing_triton_backend(device_type: str) -> str | None:
     return None
 
 
-def _has_device_and_triton(device_type: str) -> bool:
-    iface = get_interface_for_device(device_type)
-    return (
-        HAS_TRITON
-        and iface.is_available()
-        and iface.is_triton_capable()
-        and missing_triton_backend(device_type) is None
-    )
+HAS_CUDA_AND_TRITON = has_triton_for_device("cuda")
 
+HAS_MTIA_AND_TRITON = has_triton_for_device("mtia")
 
-HAS_CUDA_AND_TRITON = _has_device_and_triton("cuda")
-
-HAS_MTIA_AND_TRITON = _has_device_and_triton("mtia")
-
-HAS_XPU_AND_TRITON = _has_device_and_triton("xpu")
+HAS_XPU_AND_TRITON = has_triton_for_device("xpu")
 
 HAS_MPS = torch.mps.is_available()
 
