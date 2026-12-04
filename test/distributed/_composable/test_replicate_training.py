@@ -122,7 +122,10 @@ class TestReplicateForwardInputs(
 
 
 instantiate_device_type_tests(
-    TestReplicateForwardInputs, globals(), except_for="cpu", allow_xpu=True
+    TestReplicateForwardInputs,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 
 
@@ -234,7 +237,10 @@ class TestReplicateRegisteredParams(
 
 
 instantiate_device_type_tests(
-    TestReplicateRegisteredParams, globals(), except_for="cpu", allow_xpu=True
+    TestReplicateRegisteredParams,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 
 
@@ -300,7 +306,10 @@ class TestReplicateCastAfterInitPrecision(
 
 
 instantiate_device_type_tests(
-    TestReplicateCastAfterInitPrecision, globals(), except_for="cpu", allow_xpu=True
+    TestReplicateCastAfterInitPrecision,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 
 
@@ -511,7 +520,10 @@ class TestReplicate1DTrainingCore(_SkipIfAcceleratorBackendMismatch, FSDPTest):
 
 
 instantiate_device_type_tests(
-    TestReplicate1DTrainingCore, globals(), except_for="cpu", allow_xpu=True
+    TestReplicate1DTrainingCore,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 
 
@@ -872,7 +884,10 @@ class TestReplicateTrainingCompose(_SkipIfAcceleratorBackendMismatch, FSDPTest):
 
 
 instantiate_device_type_tests(
-    TestReplicateTrainingCompose, globals(), except_for="cpu", allow_xpu=True
+    TestReplicateTrainingCompose,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 
 
@@ -935,7 +950,10 @@ class TestReplicateSharedParams(_SkipIfAcceleratorBackendMismatch, FSDPTest):
 
 
 instantiate_device_type_tests(
-    TestReplicateSharedParams, globals(), except_for="cpu", allow_xpu=True
+    TestReplicateSharedParams,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 
 
@@ -1185,7 +1203,10 @@ class TestReplicateGradientAccumulation(_SkipIfAcceleratorBackendMismatch, FSDPT
 
 
 instantiate_device_type_tests(
-    TestReplicateGradientAccumulation, globals(), except_for="cpu", allow_xpu=True
+    TestReplicateGradientAccumulation,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 
 
@@ -1242,7 +1263,10 @@ class TestReplicateCustomForwardMethod(_SkipIfAcceleratorBackendMismatch, FSDPTe
 
 
 instantiate_device_type_tests(
-    TestReplicateCustomForwardMethod, globals(), except_for="cpu", allow_xpu=True
+    TestReplicateCustomForwardMethod,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 
 
@@ -1347,7 +1371,10 @@ class TestReplicateTPTraining(_SkipIfAcceleratorBackendMismatch, FSDPTest):
 
 
 instantiate_device_type_tests(
-    TestReplicateTPTraining, globals(), except_for="cpu", allow_xpu=True
+    TestReplicateTPTraining,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 
 
