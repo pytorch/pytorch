@@ -90,8 +90,8 @@ from torch._C._functorch import (
     is_batchedtensor,
     is_functorch_wrapped_tensor,
 )
+from torch._dynamo._code_source import _globals_module
 from torch._dynamo.package import (
-    _globals_module,
     _Missing,
     _PRUNED_VALUE_PID,
     FunctionPicklerBase,
