@@ -1,13 +1,22 @@
 # Owner(s): ["oncall: profiler"]
 name: CI for Cuspy tests on B200
 
-# The Cuspy tests need a CUDA >= 13.5 build and libcupti >= 13.5 (TEST_CUPTI_V13_5); the
-# HES and sm_100 kernel-launch tests also need Blackwell. Runs on PRs that touch Cuspy.
+# The Cuspy tests need a CUDA >= 13.5 build and libcupti >= 13.5 (TEST_CUPTI_V13_5);
+# green-context locality tests also need the Blackwell GPU and 13.5 driver/bindings.
+# Reuse this job for both rather than adding another B200 job.
 on:
   pull_request:
     paths:
       - .github/workflows/b200-cuspy.yml
+      - .ci/docker/build.sh
+      - .ci/docker/ubuntu/Dockerfile
+      - .ci/docker/common/install_cuda_compat.sh
       - .ci/docker/common/install_cupti_python.sh
+      - .ci/pytorch/test.sh
+      - torch/cuda/green_contexts.py
+      - torch/cuda/_utils.py
+      - torch/testing/_internal/common_cuda.py
+      - test/test_cuda.py
       - test/profiler/test_cupti*.py
       - test/profiler/test_cuspy*.py
       - tools/gen_cupti_stubs.py

@@ -4,6 +4,7 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
+import torch.fx.traceback as fx_traceback
 from torch._higher_order_ops.utils import (
     _maybe_run_with_interpreter,
     create_bw_fn,
@@ -369,8 +370,11 @@ def create_hop_joint_graph(
     example_grads = tuple(torch.zeros_like(val) for val in fw_gm_output_vals)
 
     # Interpret graph modules so re-traced nodes keep their meta (e.g. recompute
-    # tags). A plain fw_fn sets its meta again when re-run. fw_gm can't replace
-    # fw_fn: it dropped the body's no_grad regions.
+    # tags). A plain function sets its meta again when re-run. Invariant for
+    # callers: a wrapper passed as fw_fn that holds a graph module must
+    # interpret that graph itself, as _VmapCombineFnWrapper does; this helper
+    # does not look inside it. fw_gm can't replace fw_fn: it dropped the body's
+    # no_grad regions.
     joint_fn = create_bw_fn(
         _maybe_run_with_interpreter(fw_fn), fw_args, return_fw_outputs=True
     )
@@ -416,10 +420,16 @@ class HopGraphMinCutPartitioner:
         Returns a HopPartitionedGraph
         """
         from torch._functorch.partitioners import min_cut_rematerialization_partition
+        from torch.utils.checkpoint import _tag_recompute_for_partitioner
 
-        joint_graph: HopJointGraph = create_hop_joint_graph(
-            fw_fn, fw_args, functionalize=True
-        )
+        # SAC's eager path traces the recompute into the joint graph, and
+        # min-cut's CSE merges it back into the forward. Make checkpoint write
+        # recompute tags instead, so min-cut follows the policy. The tags only
+        # survive the functionalize re-trace with node meta preserved.
+        with _tag_recompute_for_partitioner(), fx_traceback.preserve_node_meta():
+            joint_graph: HopJointGraph = create_hop_joint_graph(
+                fw_fn, fw_args, functionalize=True
+            )
         return joint_graph.partition(
             min_cut_rematerialization_partition, always_recompute_complex_exprs
         )
