@@ -13,7 +13,7 @@ from torch.distributed.fsdp._flat_param import (
     HandleShardingStrategy,
 )
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import requires_world_size, TEST_SKIPS
+from torch.testing._internal.common_distributed import skip_if_lt_x_gpu, TEST_SKIPS
 from torch.testing._internal.common_fsdp import FSDPTestContinuous
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -68,6 +68,9 @@ class FlattenParamsTestBase(FSDPTestContinuous):
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file):
         os.environ["TORCH_NCCL_DESYNC_DEBUG"] = "0"
+        if cls._resolved_device_type() == "cpu":
+            super(FSDPTestContinuous, cls)._init_pg(rank, world_size, rdvz_file)
+            return
         device_module = torch.get_device_module(cls._resolved_device_type())
         if device_module.device_count() < world_size:
             sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
@@ -87,9 +90,9 @@ class TestFlattenParams(FlattenParamsTestBase):
 
     hw_classification = HardwareClassification.ACCELERATOR
 
-    def _get_default_config(self, device):
+    def _get_default_config(self):
         return {
-            "device": torch.device(device),
+            "device": torch.device(self.device_type),
             "sharding_strategy": HandleShardingStrategy.FULL_SHARD,
             "offload_params": False,
             "mp_param_dtype": None,
@@ -128,7 +131,7 @@ class TestFlattenParams(FlattenParamsTestBase):
             dec_layer.linear2.weight = enc_layer.linear2.weight
         return module
 
-    @requires_world_size(1)
+    @skip_if_lt_x_gpu(1)
     def test_partial_flattening(self, device):
         """Tests flattening some submodules but not others."""
         self.run_subtests(
@@ -190,7 +193,6 @@ class TestFlattenParams(FlattenParamsTestBase):
             all(p.dtype == new_dtype for p in module.encoder.layers[0].parameters())
         )
 
-    @requires_world_size(1)
     def test_flatten_nothing(self, device):
         """
         Tests that constructing a ``FlatParamHandle`` with no parameters
@@ -213,10 +215,10 @@ class TestFlattenParams(FlattenParamsTestBase):
             FlatParamHandle(
                 [],
                 module,
-                **self._get_default_config(device),
+                **self._get_default_config(),
             )
 
-    @requires_world_size(1)
+    @skip_if_lt_x_gpu(1)
     def test_empty_module(self, device):
         """
         Tests flattening an empty module (i.e. one without any parameters).
@@ -244,7 +246,6 @@ class TestFlattenParams(FlattenParamsTestBase):
 
         return EmptyModule()
 
-    @requires_world_size(1)
     def test_numel_without_shared_params(self, device):
         """
         Tests that numel is preserved after flattening when there are no shared
@@ -262,7 +263,6 @@ class TestFlattenParams(FlattenParamsTestBase):
             module = module.half()
         self._test_numel(module, device)
 
-    @requires_world_size(1)
     def test_numel_with_shared_params(self, device):
         """
         Tests that numel is preserved after flattening when there are shared
@@ -286,11 +286,11 @@ class TestFlattenParams(FlattenParamsTestBase):
         flat_param_handle = FlatParamHandle(
             params_to_flatten,
             module,
-            **self._get_default_config(device),
+            **self._get_default_config(),
         )
         self.assertEqual(ref_numel, flat_param_handle.flat_param.numel())
 
-    @requires_world_size(1)
+    @skip_if_lt_x_gpu(1)
     def test_output_without_shared_params(self, device):
         """
         Tests a forward pass after flattening when there are no shared
@@ -308,7 +308,7 @@ class TestFlattenParams(FlattenParamsTestBase):
             module = module.half()
         self._test_output(module, device)
 
-    @requires_world_size(1)
+    @skip_if_lt_x_gpu(1)
     def test_output_with_shared_params(self, device):
         """
         Tests a forward pass after flattening when there are shared parameters
@@ -339,7 +339,7 @@ class TestFlattenParams(FlattenParamsTestBase):
         input = module.get_input(device, dtype)
         return module(*input)
 
-    @requires_world_size(1)
+    @skip_if_lt_x_gpu(1)
     def test_pnorm_after_step_with_shared_params(self, device):
         """
         Tests for parameter Frobenius norm parity after an optimizer step when
@@ -373,7 +373,6 @@ class TestFlattenParams(FlattenParamsTestBase):
         optim.step()
         return torch.norm(torch.stack([p.detach().norm() for p in module.parameters()]))
 
-    @requires_world_size(1)
     def test_flat_param_shard_metadata_unaligned(self, device):
         """
         Tests that ``FlatParameter`` shard metadata are computed as expected
@@ -391,7 +390,7 @@ class TestFlattenParams(FlattenParamsTestBase):
         handle = FlatParamHandle(
             params_to_flatten,
             module,
-            **self._get_default_config(device),
+            **self._get_default_config(),
         )
 
         self._test_flat_param_shard_metadata(
@@ -525,7 +524,6 @@ class TestFlattenParams(FlattenParamsTestBase):
             ),
         )
 
-    @requires_world_size(1)
     def test_flat_param_shard_metadata_aligned_full_precision(self, device):
         """
         Tests that ``FlatParameter`` shard metadata are computed as expected
@@ -537,7 +535,7 @@ class TestFlattenParams(FlattenParamsTestBase):
             torch.nn.Linear(5, 5, bias=False),  # 2.weight
         )
         params_to_flatten = list(module.parameters())
-        handle_kwargs = self._get_default_config(device)
+        handle_kwargs = self._get_default_config()
         handle_kwargs["use_orig_params"] = True
         handle = FlatParamHandle(params_to_flatten, module, **handle_kwargs)
         # For 32-bit full precision, FSDP pads up to 3 numel after each
@@ -579,7 +577,6 @@ class TestFlattenParams(FlattenParamsTestBase):
             ),
         )
 
-    @requires_world_size(1)
     def test_flat_param_shard_metadata_aligned_mixed_precision(self, device):
         """
         Tests that ``FlatParameter`` shard metadata are computed as expected
@@ -591,7 +588,7 @@ class TestFlattenParams(FlattenParamsTestBase):
             torch.nn.Linear(5, 3, bias=False),  # 2.weight
         )
         params_to_flatten = list(module.parameters())
-        handle_kwargs = self._get_default_config(device)
+        handle_kwargs = self._get_default_config()
         handle_kwargs["use_orig_params"] = True
         handle_kwargs["mp_param_dtype"] = torch.float16
         handle = FlatParamHandle(params_to_flatten, module, **handle_kwargs)
@@ -661,7 +658,6 @@ class TestFlattenParams(FlattenParamsTestBase):
             msg=lambda msg: f"{msg}\n{handle.shard_metadata()}, {expected}",
         )
 
-    @requires_world_size(1)
     @parametrize("memory_format", [torch.contiguous_format, torch.channels_last])
     def test_flat_param_shard_metadata_with_memory_format(self, device, memory_format):
         """
@@ -674,7 +670,7 @@ class TestFlattenParams(FlattenParamsTestBase):
             torch.nn.Conv2d(10, 10, 1, bias=False),  # 2.weight, 100 params
         ).to(memory_format=memory_format)
         params_to_flatten = list(module.parameters())
-        handle_kwargs = self._get_default_config(device)
+        handle_kwargs = self._get_default_config()
         handle_kwargs["use_orig_params"] = True
         handle = FlatParamHandle(params_to_flatten, module, **handle_kwargs)
         contiguous_tensors = memory_format == torch.contiguous_format
@@ -711,7 +707,7 @@ class TestFlattenParams(FlattenParamsTestBase):
             ),
         )
 
-    @requires_world_size(1)
+    @skip_if_lt_x_gpu(1)
     def test_writeback_orig_params_no_shard(self, device):
         class EmbeddingModel(nn.Module):
             def __init__(self) -> None:
@@ -742,12 +738,7 @@ class TestFlattenParams(FlattenParamsTestBase):
         self.assertEqual(out.shape, torch.Size([]))
 
 
-instantiate_device_type_tests(
-    TestFlattenParams,
-    globals(),
-    except_for="cpu",
-    allow_xpu=True,
-)
+instantiate_device_type_tests(TestFlattenParams, globals(), allow_xpu=True)
 
 if __name__ == "__main__":
     run_tests()
