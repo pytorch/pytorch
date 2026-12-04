@@ -11816,10 +11816,17 @@ class Scheduler:
             relevant_reads = [
                 read
                 for read in reading_node.read_writes.reads
-                if self.mutation_real_name.get(read.name, read.name) == real_name
+                if self.get_buffer_alias_root(read.name)
+                == self.get_buffer_alias_root(real_name)
             ]
             if not relevant_reads:
                 continue
+            # Distinct view pointers can use equal indices for different storage locations.
+            if any(
+                self.mutation_real_name.get(read.name, read.name) != real_name
+                for read in relevant_reads
+            ):
+                return False
             device = node2.get_device()
             if device is not None and (
                 (device.type == "cpu" and config.cpu_backend == "halide")

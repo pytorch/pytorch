@@ -5116,6 +5116,86 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             for tensor in actual[:2]:
                 self.assertTrue(torch._C._is_alias_of(tensor, x))
 
+    @dtypes(torch.float32)
+    @parametrize("numerics", ("default", "strict_pointwise", "strict"))
+    def test_dead_local_mutation(self, device, dtype, numerics):
+        from torch._inductor.compile_fx import compile_fx_inner
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        def fn(x):
+            y = x @ x
+            y.add_(1)
+            return (x * 2,)
+
+        x = torch.randn(8, 8, device=device, dtype=dtype)
+        gm = make_fx(fn)(x)
+        with config.patch(numerics=numerics):
+            compiled, codes = run_and_get_code(compile_fx_inner, gm, [x])
+        assert_strict_equal(compiled([x]), fn(x))
+        self.assertNotIn("extern_kernels.mm(", "\n".join(codes))
+
+    @dtypes(torch.float64)
+    @parametrize("numerics", STRICT_MODES)
+    @parametrize(
+        "hop", ("cond", "nested_cond", "invoke", "while_loop", "aliased_clone")
+    )
+    @parametrize("partition", (False, True))
+    def test_subgraph_input_alignment(self, device, dtype, numerics, hop, partition):
+        values = specials(dtype, device)
+        skips_before = counters["inductor"]["cudagraph_skips"]
+
+        @torch.compiler.nested_compile_region
+        def region(a, b):
+            return a * b
+
+        def run_loop(a, b):
+            _, result, _ = torch.while_loop(
+                lambda i, a, b: i < 1,
+                lambda i, a, b: (i + 1, a * b, b + 0),
+                (torch.zeros((), device=a.device, dtype=torch.int64), a, b),
+            )
+            return result
+
+        def fn(p, a, b):
+            if hop == "invoke":
+                return region(a, b), region(b, a)
+            if hop == "aliased_clone":
+                computed = a + 0
+                return (
+                    run_loop(a.clone()[:1025], a.clone()[1025:]),
+                    run_loop(computed.clone()[:1025], computed.clone()[1025:]),
+                )
+            if hop == "while_loop":
+                return run_loop(a, b)
+            if hop == "nested_cond":
+
+                def true_fn(a, b):
+                    return torch.cond(
+                        p, lambda a, b: a * b, lambda a, b: a * b + 2, (a, b)
+                    )
+            else:
+
+                def true_fn(a, b):
+                    return a * b
+
+            return torch.cond(p, true_fn, lambda a, b: a * b + 1, (a, b))
+
+        p = torch.tensor(True, device=device)
+        calls = []
+        for offset in (0, 1, 0):
+            a = values[4:5].repeat(1025 + offset)[offset:]
+            b = values[1:2].repeat(1025)
+            calls.append((p, torch.cat((a, b)) if hop == "aliased_clone" else a, b))
+        self.check_strict(
+            fn,
+            *calls,
+            numerics=numerics,
+            options={"triton.cudagraphs": True, "graph_partition": partition},
+            frames=1,
+        )
+        if hop in ("while_loop", "aliased_clone") and not partition:
+            self.assertGreater(counters["inductor"]["cudagraph_skips"], skips_before)
+
     @dtypes(torch.float64)
     @parametrize("numerics", STRICT_MODES)
     def test_mul_fresh_and_mutated(self, device, dtype, numerics):
