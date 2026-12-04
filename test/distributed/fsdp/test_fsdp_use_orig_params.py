@@ -1512,10 +1512,8 @@ class TestMultiTensorApplyOnCPU(TestCase):
     # Keep this CPU _foreach_ regression test available on CPU-only hosts.
     hw_classification = HardwareClassification.CPU
 
-    def test_multi_tensor_apply_size0_tensors_cpu(self, device):
-        size0_tensors = [
-            torch.empty(0, device=device) for _ in range(NUM_SIZE0_TENSORS)
-        ]
+    def test_multi_tensor_apply_size0_tensors_cpu(self):
+        size0_tensors = [torch.empty(0, device="cpu") for _ in range(NUM_SIZE0_TENSORS)]
         # Check that this does not segfault
         torch._foreach_mul_(size0_tensors, 0.1)
 
@@ -1547,7 +1545,6 @@ instantiate_device_type_tests(
 instantiate_device_type_tests(
     TestMultiTensorApply, globals(), except_for="cpu", allow_xpu=True
 )
-instantiate_device_type_tests(TestMultiTensorApplyOnCPU, globals(), only_for="cpu")
 
 if __name__ == "__main__":
     run_tests()
