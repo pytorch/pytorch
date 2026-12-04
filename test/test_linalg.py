@@ -13368,6 +13368,14 @@ class TestGroupedMM(TestCase):
         offs = torch.tensor([1, 2], device=device, dtype=torch.int32)
         self.grouped_mm_helper(a, b, offs, backward=False)
 
+    def test__int8_mm_large_m(self, device):
+        a = torch.randint(-8, 8, (2048, 2048), dtype=torch.float32, device=device)
+        b_int8pack = torch.randint(-128, 128, (2048, 2048), dtype=torch.int8, device=device)
+        b_scales = torch.randint(1, 4, (2048,), dtype=torch.float32, device=device)
+        ref = torch.mm(a.cpu(), b_int8pack.cpu().float().t()) * b_scales.cpu()
+        for _ in range(20):
+            self.assertEqual(torch._weight_int8pack_mm(a, b_int8pack, b_scales), ref)
+
 instantiate_device_type_tests(TestLinalgDevice, globals())
 instantiate_device_type_tests(TestLinalgSVD, globals(), allow_mps=True)
 instantiate_device_type_tests(TestLinalgCudaOnly, globals(), only_for=("cuda",))
