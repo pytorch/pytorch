@@ -741,10 +741,16 @@ class TestReplicateMixedPrecisionCasts(FSDPTestMultiThread):
 
 
 instantiate_device_type_tests(
-    TestReplicateMixedPrecisionTraining, globals(), except_for="cpu", allow_xpu=True
+    TestReplicateMixedPrecisionTraining,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 instantiate_device_type_tests(
-    TestReplicateMixedPrecisionCasts, globals(), except_for="cpu", allow_xpu=True
+    TestReplicateMixedPrecisionCasts,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 
 if __name__ == "__main__":
