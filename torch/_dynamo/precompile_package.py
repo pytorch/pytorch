@@ -166,6 +166,15 @@ def _inductor_setting(options: Mapping[str, object], key: str) -> object:
     return options.get(key, getattr(inductor_config, key))
 
 
+def _graph_capture_available() -> bool:
+    # Whether this process has an accelerator Inductor can capture graphs on
+    # (CUDA, or one with a registered Graph Trees backend): without one, no
+    # graph compiled here runs as a CUDA graph.
+    from torch._inductor.graph_tree_backend import is_graph_tree_backend_available
+
+    return torch.accelerator.is_available() and is_graph_tree_backend_available()
+
+
 @contextlib.contextmanager
 def _capture_config(
     *, lowers_kernels: bool, inductor_pins: Mapping[str, bool] | None = None
@@ -2166,11 +2175,11 @@ class PrecompileSession(Generic[_P, _R]):
             # graph, but it keeps an unpartitioned graph out of CUDA graphs, so
             # only an unpartitioned CUDA graph capture is traced under the flag
             # (mode and options reach Inductor alone, as under torch.compile),
-            # and stays unpartitioned. Without an accelerator no graph runs as a
-            # CUDA graph, so the floats stay dynamic.
+            # and stays unpartitioned. A process that can run no CUDA graph has
+            # nothing to specialize the floats for.
             cudagraphs = _inductor_setting(options, "triton.cudagraphs")
             unpartitioned = not _inductor_setting(options, "graph_partition")
-            if cudagraphs and unpartitioned and torch.accelerator.is_available():
+            if cudagraphs and unpartitioned and _graph_capture_available():
                 self._inductor_pins["triton.cudagraphs"] = True
                 self._inductor_pins["graph_partition"] = False
             elif "triton.cudagraphs" not in options:
