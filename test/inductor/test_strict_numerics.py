@@ -1753,7 +1753,7 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
         [op for op in op_db if op.name == "_native_batch_norm_legit"],
         allowed_dtypes=FLOAT_DTYPES,
     )
-    @parametrize("view", ("slice", "expand"))
+    @parametrize("view", ("slice", "expand", "convolution"))
     def test_batch_norm_computed_view(self, device, dtype, op, view):
         for sample in op.sample_inputs(device, dtype, requires_grad=False):
             if sample.input.ndim < 3 or (
@@ -2703,8 +2703,9 @@ _NO_CACHES = {"force_disable_caches": True}
 @unittest.skipUnless(
     HAS_CUDA_AND_TRITON
     and torch.version.hip is None
-    and has_triton_reduction_ordering(),
-    "requires CUDA and tl.ReductionOrdering",
+    and has_triton_reduction_ordering()
+    and torch.ops.aten.sum.dim_IntList in native_decomp_table(overrides_only=True),
+    "requires CUDA, tl.ReductionOrdering, and the eager inner-tree implementation",
 )
 class StrictNumericsTest(StrictNumericsTestCase):
     def _assert_eager_equal(self, actual, expected):
