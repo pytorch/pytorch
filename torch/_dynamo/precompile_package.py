@@ -2166,12 +2166,18 @@ class PrecompileSession(Generic[_P, _R]):
             # graph, but it keeps an unpartitioned graph out of CUDA graphs, so
             # only an unpartitioned CUDA graph capture is traced under the flag
             # (mode and options reach Inductor alone, as under torch.compile),
-            # and stays unpartitioned.
+            # and stays unpartitioned. Without an accelerator no graph runs as a
+            # CUDA graph, so the floats stay dynamic.
             cudagraphs = _inductor_setting(options, "triton.cudagraphs")
-            if cudagraphs and not _inductor_setting(options, "graph_partition"):
+            unpartitioned = not _inductor_setting(options, "graph_partition")
+            if cudagraphs and unpartitioned and torch.accelerator.is_available():
                 self._inductor_pins["triton.cudagraphs"] = True
                 self._inductor_pins["graph_partition"] = False
-            # A serve-time compile is lowered as this capture's graphs are.
+            elif "triton.cudagraphs" not in options:
+                # Read from the ambient config, so held like cudagraph_trees (an
+                # option reaches every compile by itself): the captured calls
+                # compile with the setting the artifact records.
+                self._inductor_pins["triton.cudagraphs"] = bool(cudagraphs)
             self._cudagraph_options = {
                 "triton.cudagraphs": bool(cudagraphs),
                 "triton.cudagraph_trees": bool(trees),
