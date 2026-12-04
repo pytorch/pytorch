@@ -200,6 +200,7 @@ def _test_pg_transport_with_sharded_tensor(self, device) -> None:
 class PgTransportCPU(MultiProcContinuousTest):
     hw_classification = HardwareClassification.CPU
 
+    device_type = "cpu"
     world_size = 8
     timeout: timedelta = timedelta(seconds=20)
 
@@ -207,14 +208,14 @@ class PgTransportCPU(MultiProcContinuousTest):
     def backend_str(cls, device) -> str:
         return "gloo"
 
-    def test_pg_transport(self, device) -> None:
-        _test_pg_transport(self, device)
+    def test_pg_transport(self) -> None:
+        _test_pg_transport(self, self.device_type)
 
-    def test_pg_transport_with_mixed_content(self, device) -> None:
-        _test_pg_transport_with_mixed_content(self, torch.device(device))
+    def test_pg_transport_with_mixed_content(self) -> None:
+        _test_pg_transport_with_mixed_content(self, torch.device(self.device_type))
 
-    def test_pg_transport_with_sharded_tensor(self, device) -> None:
-        _test_pg_transport_with_sharded_tensor(self, torch.device(device))
+    def test_pg_transport_with_sharded_tensor(self) -> None:
+        _test_pg_transport_with_sharded_tensor(self, torch.device(self.device_type))
 
 
 @skip_but_pass_in_sandcastle_if(
@@ -623,7 +624,6 @@ class TestPGTransportEdgeCases(TestCase):
         self.assertGreaterEqual(self.mock_work.wait.call_count, 4)
 
 
-instantiate_device_type_tests(PgTransportCPU, globals(), only_for="cpu")
 instantiate_device_type_tests(
     PgTransportGPU, globals(), except_for="cpu", allow_xpu=True
 )
