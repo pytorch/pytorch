@@ -3,6 +3,7 @@
 
 import collections
 import contextlib
+import gc
 import io
 import itertools
 import os
@@ -3194,6 +3195,26 @@ class TestCustomOpAPI(TestCase):
 
         self.assertIn(torch.Tag.pt2_compliant_tag, f._opoverload.tags)
         self.assertIn(torch.Tag.pointwise, f._opoverload.tags)
+
+    def test_collecting_a_redefined_ops_old_library_keeps_torch_ops(self):
+        def define():
+            @torch.library.custom_op("_test_destroy_gc::foo", mutates_args=())
+            def foo(x: torch.Tensor) -> torch.Tensor:
+                return x.clone()
+
+            return foo
+
+        gc.disable()
+        try:
+            old = define()
+            new = define()  # noqa: F841
+            op = torch.ops._test_destroy_gc.foo.default
+            del old
+            gc.collect()
+            self.assertIs(torch.ops._test_destroy_gc.foo.default, op)
+            self.assertIn("_test_destroy_gc::foo", torch.library._defs)
+        finally:
+            gc.enable()
 
     def test_custom_op_tags_dedup_pt2_compliant(self):
         @torch.library.custom_op(
