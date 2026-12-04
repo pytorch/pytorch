@@ -149,6 +149,14 @@ def remove_no_ops(
             return isinstance(arg, (int, float))
 
         def replace_no_op(node, replace_input_index):
+            value = node.meta.get("val")
+            if (
+                config.strict_pointwise
+                and isinstance(value, torch.Tensor)
+                and value.is_complex()
+            ):
+                # Complex x * 1 turns an infinite component's partner into NaN.
+                return
             replacement = node.args[replace_input_index]
 
             # https://github.com/pytorch/pytorch/issues/86128 causes
