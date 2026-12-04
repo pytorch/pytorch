@@ -45,6 +45,7 @@ bool MPSDevice::isMacOS13Plus(MacOSVersion version) const {
   static bool _macos_15_2_plus = is_os_version_at_least(15, 2);
   static bool _macos_26_0_plus = is_os_version_at_least(26, 0);
   static bool _macos_26_2_plus = is_os_version_at_least(26, 2);
+  static bool _macos_26_3_plus = is_os_version_at_least(26, 3);
   static bool _macos_26_4_plus = is_os_version_at_least(26, 4);
   static bool _macos_27_0_plus = is_os_version_at_least(27, 0);
   static bool _macos_27_0_1_plus = is_os_version_at_least(27, 0, 1);
@@ -60,6 +61,8 @@ bool MPSDevice::isMacOS13Plus(MacOSVersion version) const {
       return _macos_26_0_plus;
     case MacOSVersion::MACOS_26_2:
       return _macos_26_2_plus;
+    case MacOSVersion::MACOS_26_3:
+      return _macos_26_3_plus;
     case MacOSVersion::MACOS_26_4:
       return _macos_26_4_plus;
     case MacOSVersion::MACOS_27_0:
