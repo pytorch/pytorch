@@ -8,7 +8,6 @@ from torch._prims_common import corresponding_real_dtype
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 
 from .. import ir, lowering as L
-from ..runtime.cuda_native_mv import _native_options
 from ..select_algorithm import SymbolicGridFn, TritonTemplate
 from ..virtualized import V
 from .cuda_native_sum import _generate
@@ -75,6 +74,9 @@ def _copy_complex(x, preserve_format):
 
 def cuda_native_mv(x, vector):
     r"""Generate GEMV kernels using native CUDA launch geometry and arithmetic."""
+    # The runtime module imports Triton, which builds without CUDA lack.
+    from ..runtime.cuda_native_mv import _native_options
+
     node = V.graph.current_node
     if node is not None:
         for index, buffer in enumerate((x, vector)):
