@@ -1161,6 +1161,31 @@ def wrap(v):
 
     return Wrapper(v) if isinstance(v, torch.Tensor) else v
 
+    # Regression test for gh-205006
+    def test_l1_loss_forwards_weight(self):
+        recorded = []
+
+        class A(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                kwargs = {} if kwargs is None else kwargs
+                if func is torch.nn.functional.l1_loss:
+                    recorded.append(dict(kwargs))
+                with torch._C.DisableTorchFunctionSubclass():
+                    return func(*args, **kwargs)
+
+        inp = torch.rand(4, 4)
+        tgt = torch.rand(4, 4)
+        w = torch.rand(4, 4).as_subclass(A)
+        out = torch.nn.functional.l1_loss(inp, tgt, weight=w, reduction="mean")
+
+        self.assertTrue(recorded, "F.l1_loss did not dispatch through __torch_function__")
+        for kwargs in recorded:
+            self.assertIn("weight", kwargs, "handle_torch_function dropped the weight kwarg")
+        with torch._C.DisableTorchFunctionSubclass():
+            expected = torch.sum(torch.abs(inp - tgt) * w) / torch.sum(w)
+        self.assertEqual(out, expected)
+
 class TestEinsumOverride(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -2126,3 +2151,4 @@ instantiate_device_type_tests(TestTorchFunctionRedispatchOpsDevice, globals(), a
 
 if __name__ == '__main__':
     run_tests()
+
