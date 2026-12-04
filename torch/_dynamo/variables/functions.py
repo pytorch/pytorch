@@ -738,7 +738,7 @@ class UserFunctionVariable(BaseUserFunctionVariable):
         BUILTIN_INLINE_WHEN_CALLED = trace_rules.BUILTIN_INLINE_WHEN_CALLED
         is_ngb_suppressed_module = trace_rules.is_ngb_suppressed_module
 
-        filename = self.get_filename()
+        filename = trace_rules._as_posix_path(self.get_filename())
         if any(filename.startswith(d) for d in BUILTIN_INLINE_WHEN_CALLED):
             return False
         if is_ngb_suppressed_module(filename):
