@@ -43,6 +43,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     largeTensorTest,
     ops,
+    skipCUDAIf,
     skipCUDAIfNoCudnn,
 )
 from torch.testing._internal.common_methods_invocations import (
@@ -273,6 +274,21 @@ def clear_sign_bit_operands(op_name, inp, args):
             t = operands[i]
             operands[i] = cleared.setdefault(id(t), clear_zero_nan_signs(t))
     return operands[0], tuple(operands[1:])
+
+
+# Output geometries over two unbacked sizes m, n: label -> (m, n) -> (shape, stride).
+UNBACKED_LAYOUTS = {
+    "rank3_holes": lambda m, n: ((m, n, 2), (n + 1, m + 1, 2)),
+    "rank3_stride_order": lambda m, n: ((m, n, 2), (2 * n + 1, 2 * m + 1, 3)),
+    "rank4_holes": lambda m, n: ((2, m, 2, n), (11, 3, n + 1, m + 1)),
+    "transpose": lambda m, n: ((m, n), (1, m)),
+    "prefix": lambda m, n: ((2, 2, m, n), (2 * m * n, m * n, 1, m)),
+    "single_prefix": lambda m, n: ((2, m, n), (m * n, 1, m)),
+    "channels_last": lambda m, n: ((2, m, 2, n), (2 * m * n, 1, m * n, m)),
+    "channels_singleton": lambda m, n: ((2, m, 1, n), (m * n, 1, 9 * m * n, m)),
+    "holes": lambda m, n: ((m, n), (2, 3 * m + 1)),
+    "dynamic_order": lambda m, n: ((m, n), (n + 1, m + 1)),
+}
 
 
 # Compile-and-compare harness.
@@ -534,6 +550,464 @@ def _effective_numerics():
         "eager_numerics.disable_ftz": config.eager_numerics.disable_ftz,
         "emulate_precision_casts": config.emulate_precision_casts,
     }
+
+
+def _unbacked_fake_mode(cpp_fake, count):
+    from torch._subclasses.fake_tensor import CppFakeTensorMode, FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+    shape_env = ShapeEnv()
+    symbols = [shape_env.create_unbacked_symint() for _ in range(count)]
+    mode = (CppFakeTensorMode if cpp_fake else FakeTensorMode)(shape_env=shape_env)
+    return mode, symbols
+
+
+class ElementwiseSymbolicLayoutTest(TestCase):
+    def _check_unbacked_strides(
+        self, cpp_fake, make_args, op, points, *, check_dtype=False, uncached=False
+    ):
+        """Compare op's fake output strides over unbacked sizes with real strides.
+
+        make_args(*sizes) builds the arguments for unbacked SymInts or for each concrete
+        size tuple in `points`; real tensor arguments are filled with ones.
+        """
+        mode, symbols = _unbacked_fake_mode(cpp_fake, len(points[0]))
+        if uncached:
+            mode.cache_enabled = False
+        with mode:
+            output = op(*make_args(*symbols))
+        for point in points:
+            replacements = {s.node.expr: v for s, v in zip(symbols, point, strict=True)}
+
+            @functools.lru_cache(None)
+            def evaluate(expr, replacements=replacements):
+                if expr in replacements:
+                    return replacements[expr]
+                args = tuple(evaluate(arg) for arg in expr.args)
+                return expr if args == expr.args else expr.func(*args)
+
+            args = tree_map_only(torch.Tensor, lambda t: t.fill_(1), make_args(*point))
+            expected = op(*args)
+            actual = tuple(
+                int(evaluate(s.node.expr)) if isinstance(s, torch.SymInt) else s
+                for s in output.stride()
+            )
+            with self.subTest(sizes=point):
+                self.assertEqual(actual, expected.stride())
+                if check_dtype:
+                    self.assertEqual(output.dtype, expected.dtype)
+
+    @dtypes(torch.int32, torch.int64)
+    @parametrize("cpp_fake", (False, True))
+    @parametrize("scalar", (False, True))
+    @parametrize("op", ("add", "mul", "div", "le", "eq", "ne", "bitwise_and"))
+    def test_contiguous_broadcast_unbacked_strides(
+        self, device, dtype, cpp_fake, scalar, op
+    ):
+        def make_args(n):
+            x = torch.empty_strided((n, 1), (1, 8), device=device, dtype=dtype)
+            if scalar:
+                return x, 1
+            return x, torch.empty_strided(
+                (1, 1), (2, 1), device=device, dtype=torch.int64
+            )
+
+        self._check_unbacked_strides(
+            cpp_fake,
+            make_args,
+            getattr(torch, op),
+            [(n,) for n in range(4)],
+            check_dtype=True,
+            uncached=not cpp_fake,
+        )
+
+    @dtypes(
+        torch.int32,
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+        torch.complex64,
+        torch.complex128,
+    )
+    @parametrize("cpp_fake", (False, True))
+    @parametrize("arguments", ("scalar_base", "scalar_exponent", "tensors"))
+    @parametrize("scalar", (1.0, 2.0, 3.0))
+    def test_pow_unbacked_strides(self, device, dtype, cpp_fake, arguments, scalar):
+        def make_args(n):
+            x = torch.empty_strided((n, 2), (1, n), device=device, dtype=dtype)
+            y = torch.empty_strided((n, 2), (2, 1), device=device, dtype=dtype)
+            if arguments == "scalar_base":
+                return scalar, x
+            return x, scalar if arguments == "scalar_exponent" else y
+
+        self._check_unbacked_strides(
+            cpp_fake, make_args, torch.pow, [(n,) for n in range(4)]
+        )
+
+    @parametrize("cpp_fake", (False, True))
+    def test_unbacked_strides_contiguous_device_policy(self, device, cpp_fake):
+        mode, (u,) = _unbacked_fake_mode(cpp_fake, 1)
+        # Devices without noncontiguous support (HPU) make refs outputs contiguous.
+        with mode:
+            output = torch._refs.neg(torch.empty_strided((u, 2), (1, u), device=device))
+            self.assertEqual(output.contiguous().stride(), (2, 1))
+
+    @parametrize("cpp_fake", (False, True))
+    @parametrize(
+        "dtype_pair",
+        (
+            ("float16", "float16"),
+            ("int32", "float32"),
+            ("float16", "float32"),
+            ("float32", "float64"),
+        ),
+    )
+    @parametrize("pred_stride", ((0, 0, 0), (0, 3, 1), (1, 3, 0)))
+    @parametrize("pred_dtype", (torch.bool, torch.uint8))
+    def test_where_unbacked_strides(
+        self, device, cpp_fake, dtype_pair, pred_stride, pred_dtype
+    ):
+        left_dtype, right_dtype = (getattr(torch, name) for name in dtype_pair)
+
+        def make_args(n):
+            return (
+                torch.empty_strided(
+                    (n, 2, 2), pred_stride, device=device, dtype=pred_dtype
+                ),
+                torch.empty_strided(
+                    (n, 2, 2), (0, 3, 1), device=device, dtype=left_dtype
+                ),
+                torch.empty_strided(
+                    (n, 2, 2), (1, 3, 0), device=device, dtype=right_dtype
+                ),
+            )
+
+        self._check_unbacked_strides(
+            cpp_fake, make_args, torch.where, [(n,) for n in range(3)]
+        )
+
+    @dtypes(torch.int32, torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    @parametrize("cpp_fake", (False, True))
+    @parametrize("op", ("eq", "ne", "lt", "le", "gt", "ge"))
+    def test_scalar_unbacked_strides(self, device, dtype, cpp_fake, op):
+        def make_args(n):
+            x = torch.empty_strided((n, 2, 2), (0, 3, 1), device=device, dtype=dtype)
+            return x, 1.5
+
+        self._check_unbacked_strides(
+            cpp_fake, make_args, getattr(torch, op), [(n,) for n in range(3)]
+        )
+
+    @dtypes(torch.bool, torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
+    @parametrize("cpp_fake", (False, True))
+    @parametrize("op", ("bitwise_and", "bitwise_or", "bitwise_xor"))
+    def test_bitwise_unbacked_strides(self, device, dtype, cpp_fake, op):
+        def make_args(n):
+            return (
+                torch.empty_strided((n, 2, 2), (0, 3, 1), device=device, dtype=dtype),
+                torch.empty_strided(
+                    (n, 2, 2), (1, 3, 0), device=device, dtype=torch.int64
+                ),
+            )
+
+        self._check_unbacked_strides(
+            cpp_fake, make_args, getattr(torch, op), [(n,) for n in range(3)]
+        )
+
+    @parametrize("cpp_fake", (False, True))
+    @parametrize(
+        "dtype_pair",
+        (
+            ("int32", "float32"),
+            ("float16", "float32"),
+            ("bfloat16", "float16"),
+            ("float32", "float64"),
+        ),
+    )
+    @parametrize("op", ("add", "mul", "div", "eq", "ne", "lt", "le", "gt", "ge"))
+    def test_mixed_dtype_unbacked_strides(self, device, cpp_fake, dtype_pair, op):
+        left_dtype, right_dtype = (getattr(torch, name) for name in dtype_pair)
+        layouts = (
+            lambda n: ((0, 3, 1), (1, 3, 0)),
+            lambda n: ((1, 2 * n, n), (4, 1, 2)),
+            lambda n: ((n + 1, 3, 1), (1, n + 2, 3)),
+        )
+        for index, layout in enumerate(layouts):
+
+            def make_args(n, layout=layout):
+                left, right = layout(n)
+                return (
+                    torch.empty_strided(
+                        (n, 2, 2), left, device=device, dtype=left_dtype
+                    ),
+                    torch.empty_strided(
+                        (n, 2, 2), right, device=device, dtype=right_dtype
+                    ),
+                )
+
+            with self.subTest(layout=index):
+                self._check_unbacked_strides(
+                    cpp_fake, make_args, getattr(torch, op), [(n,) for n in range(3)]
+                )
+
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    @parametrize("cpp_fake", (False, True))
+    def test_unbacked_output_strides(self, device, dtype, cpp_fake):
+        operations = {
+            "add": lambda x: torch.add(x, x),
+            "mul": lambda x: torch.mul(x, x),
+            "neg": torch.neg,
+            "add_scalar": lambda x: torch.add(x, 1),
+            "mul_scalar": lambda x: torch.mul(x, 2),
+            "sub_scalar": lambda x: torch.sub(x, 1),
+            "div_scalar": lambda x: torch.div(x, 2),
+            "pow_scalar": lambda x: torch.pow(x, 2),
+            "clamp": lambda x: torch.clamp(x, 0, 1),
+            "round": torch.round,
+            "exp": torch.exp,
+            "sqrt": torch.sqrt,
+            "max": lambda x: torch.maximum(x, x),
+            "eq": lambda x: torch.eq(x, x),
+            "addcmul": lambda x: torch.addcmul(x, x, x),
+            "addcdiv": lambda x: torch.addcdiv(x, x, x),
+            "where": lambda x: torch.where(
+                torch.empty_strided(
+                    x.shape, x.stride(), device=x.device, dtype=torch.bool
+                ),
+                x,
+                x,
+            ),
+            "lerp": lambda x: torch.lerp(x, x, 0.5),
+        }
+        points = list(itertools.product((0, 1, 2), repeat=2))
+        for layout, geometry in UNBACKED_LAYOUTS.items():
+
+            def make_args(m, n, geometry=geometry):
+                shape, stride = geometry(m, n)
+                return (torch.empty_strided(shape, stride, device=device, dtype=dtype),)
+
+            for name, op in operations.items():
+                with self.subTest(layout=layout, op=name):
+                    self._check_unbacked_strides(cpp_fake, make_args, op, points)
+
+
+instantiate_device_type_tests(ElementwiseSymbolicLayoutTest, globals())
+
+
+class ElementwiseStrideCodegenTest(TestCase):
+    @skipCUDAIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @parametrize("rank", (1, 2, 3, 4, 5))
+    @parametrize("mode", ("unary", "binary", "scalar", "cast"))
+    def test_native_strides(self, device, rank, mode):
+        import ctypes
+
+        import sympy
+
+        from torch._inductor.codecache import CppCodeCache
+        from torch.utils._sympy.functions import ElementwiseOutputStride
+        from torch.utils._sympy.printers import CppPrinter
+
+        inputs = 2 if mode == "binary" else 1
+        allow_fast = mode != "scalar"
+        preserve_dense = mode == "cast"
+        cases = []
+        for m, n in itertools.product((0, 1, 2), repeat=2):
+            if rank == 1:
+                cases.append(((m,), (n + 1,), (n + 2,)))
+            else:
+                shape = (*(2,) * (rank - 2), m, n)
+                prefix = tuple(m * n * 2**i for i in reversed(range(rank - 2)))
+                cases.append((shape, (*prefix, n + 1, m + 1), (*prefix, n + 2, m + 2)))
+                cases.append((shape, (*prefix, 1, m), (*prefix, n, 1)))
+        if rank == 4:
+            for m, n in itertools.product((0, 1, 2), repeat=2):
+                shape = (2, m, 2, n)
+                step = (2 * m * n, 1, m * n, m)
+                cases.append((shape, step, step))
+        shape = (1,) * rank
+        step = (1 << 35, *(1,) * (rank - 1))
+        cases.append((shape, step, step))
+        if rank > 1:
+            shape = (0, *(1,) * (rank - 2), 1 << 35)
+            step = tuple(torch.empty(shape, device=device).stride())
+            cases.append((shape, step, step))
+        rows = []
+        expected = []
+        for shape, step, other_step in cases:
+            x = torch.empty_strided(shape, step, device=device, dtype=torch.float32)
+            if mode == "binary":
+                y = torch.empty_strided(
+                    shape, other_step, device=device, dtype=torch.float32
+                )
+                result = torch.add(x, y)
+            elif mode == "scalar":
+                result = torch.add(x, 1)
+            elif mode == "cast":
+                result = x.to(torch.float64)
+            else:
+                result = torch.neg(x)
+            rows.append(
+                [*shape, *step, *other_step, int(allow_fast), int(preserve_dense)]
+                if inputs == 2
+                else [*shape, *step, int(allow_fast), int(preserve_dense)]
+            )
+            expected.append(result.stride())
+        data = torch.tensor(rows, device=device, dtype=torch.int64)
+        output = torch.empty((len(rows), rank), device=device, dtype=torch.int64)
+        if device.startswith("cuda"):
+            import triton
+            import triton.language as tl
+
+            from torch._inductor.runtime.triton_helpers import elementwise_output_stride
+
+            @triton.jit
+            def stride_kernel(data, output, RANK: tl.constexpr, INPUTS: tl.constexpr):
+                row = tl.program_id(0)
+                sizes = ()
+                for i in tl.static_range(RANK):
+                    sizes += (tl.load(data + row * (RANK * (INPUTS + 1) + 2) + i),)
+                strides = ()
+                for t in tl.static_range(INPUTS):
+                    entry = ()
+                    for i in tl.static_range(RANK):
+                        entry += (
+                            tl.load(
+                                data
+                                + row * (RANK * (INPUTS + 1) + 2)
+                                + RANK * (t + 1)
+                                + i
+                            ),
+                        )
+                    strides += (entry,)
+                allow_fast = tl.load(
+                    data + row * (RANK * (INPUTS + 1) + 2) + RANK * (INPUTS + 1)
+                )
+                preserve_dense = tl.load(
+                    data + row * (RANK * (INPUTS + 1) + 2) + RANK * (INPUTS + 1) + 1
+                )
+                for i in tl.static_range(RANK):
+                    value = elementwise_output_stride(
+                        sizes, strides, i, allow_fast, preserve_dense
+                    )
+                    tl.store(output + row * RANK + i, value)
+
+            stride_kernel[(len(rows),)](data, output, rank, inputs)
+        else:
+            width = rank * (inputs + 1) + 2
+            args = tuple(
+                sympy.Symbol(f"data[row * {width} + {i}]", integer=True)
+                for i in range(width)
+            )
+            statements = []
+            for dim in range(rank):
+                expr = ElementwiseOutputStride(
+                    dim, rank, args[-2], args[-1], *args[:-2]
+                )
+                statements.append(
+                    f"output[row * {rank} + {dim}] = {CppPrinter().doprint(expr)};"
+                )
+            code = (
+                '#include <cstdint>\nextern "C" void evaluate(const int64_t* data, int64_t* output, int64_t rows) { for (int64_t row=0; row<rows; ++row) {'
+                + "\n".join(statements)
+                + "}}"
+            )
+            lib = CppCodeCache.load(code)
+            lib.evaluate.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64]
+            lib.evaluate(data.data_ptr(), output.data_ptr(), len(rows))
+        self.assertEqual(
+            output, torch.tensor(expected, device=device, dtype=torch.int64)
+        )
+
+
+instantiate_device_type_tests(
+    ElementwiseStrideCodegenTest, globals(), only_for=("cpu", "cuda")
+)
+
+COMPILED_LAYOUT_DTYPES = (*FLOAT_DTYPES, *COMPLEX_DTYPES)
+
+
+def check_unbacked_outputs(test, fn, device, counts, numerics):
+    """Compile fn(mask1, mask2) -> (out, out + 1, out.stride()) once, with unbacked sizes
+    m, n taken from the mask counts, and compare every (m, n) in `counts` with eager,
+    including tensor strides. Requires one frame, a generated kernel and out.stride()
+    matching the reported strides. Needs capture_dynamic_output_shape_ops=True.
+    """
+    arange = torch.arange(4, device=device)
+    results = test.check_strict(
+        fn,
+        *[(arange < m, arange < n) for m, n in counts],
+        numerics=numerics,
+        options={"triton.cudagraphs": False},
+        dynamic=True,
+        strides=True,
+        kernel=True,
+        frames=1,
+    )
+    for actual, _ in results:
+        test.assertEqual(actual[2], actual[0].stride())
+
+
+@REQUIRES_NVIDIA_TRITON
+class CompiledSymbolicLayoutTest(StrictNumericsTestCase):
+    @dtypes(*COMPILED_LAYOUT_DTYPES)
+    @parametrize("views", ("repeated", "distinct", "base", "input"))
+    @parametrize("numerics", STRICT_MODES)
+    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
+    def test_output_aliases(self, device, dtype, views, numerics):
+        def fn(x, mask):
+            n = torch.nonzero(mask).shape[0]
+            y = x[:n].transpose(0, 1)
+            if views != "input":
+                y = torch.neg(y)
+            if views == "base":
+                return y, y.transpose(0, 1)
+            if views == "distinct":
+                return y.transpose(0, 1), y[:, :1]
+            return y.transpose(0, 1), y.transpose(0, 1)
+
+        def inputs(n):
+            x = torch.ones((4, 2), device=device, dtype=dtype)
+            return x, torch.arange(4, device=device) < n
+
+        counter = CompileCounterWithBackend("inductor")
+        results = self.check_strict(
+            fn,
+            *(functools.partial(inputs, n) for n in range(4)),
+            numerics=numerics,
+            options={"force_disable_caches": True, "triton.cudagraphs": False},
+            backend=counter,
+            dynamic=True,
+            strides=True,
+        )
+        for actual, expected in results:
+            self.assertTrue(torch._C._is_alias_of(*actual))
+            expected[0].fill_(7)
+            actual[0].fill_(7)
+            assert_strict_equal(actual[1], expected[1])
+        self.assertGreater(counter.frame_count, 0)
+
+    @dtypes(*COMPILED_LAYOUT_DTYPES)
+    @parametrize("op", ("add", "mul", "neg"))
+    @parametrize("numerics", STRICT_MODES)
+    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
+    def test_layouts(self, device, dtype, op, numerics):
+        for layout, geometry in UNBACKED_LAYOUTS.items():
+
+            def fn(mask1, mask2, geometry=geometry):
+                m = torch.nonzero(mask1).shape[0]
+                n = torch.nonzero(mask2).shape[0]
+                x = torch.empty_strided(*geometry(m, n), device=device, dtype=dtype)
+                x.fill_(0.5)
+                out = torch.neg(x) if op == "neg" else getattr(torch, op)(x, x)
+                return out, out + 1, out.stride()
+
+            with self.subTest(layout=layout):
+                counts = itertools.product(range(3), repeat=2)
+                check_unbacked_outputs(self, fn, device, counts, numerics)
+
+
+instantiate_device_type_tests(CompiledSymbolicLayoutTest, globals(), only_for="cuda")
 
 
 @instantiate_parametrized_tests
@@ -1424,6 +1898,11 @@ def _negative_view_sum_inputs(p):
     return (x[::2, :, ::2] if p.strided else x,)
 
 
+def _unbacked_transposed_neg(p, x, mask):
+    n = torch.nonzero(mask).shape[0]
+    return torch.neg(x[:n].transpose(0, 1))
+
+
 STRICT_CASES += [
     Case(
         "generated_batch_norm_inference",
@@ -1448,6 +1927,27 @@ STRICT_CASES += [
             "case": ("train_no_stats", "train_stats", "eval_stats"),
         },
         check=_NO_FALLBACK,
+    ),
+    Case(
+        "pointwise_unbacked_output_strides_backward",
+        _unbacked_transposed_neg,
+        lambda p: [
+            (
+                torch.randn(4, 2, device=p.device, dtype=p.dtype, requires_grad=True),
+                torch.arange(4, device=p.device) < n,
+            )
+            for n in (0, 1, 2)
+        ],
+        dtypes=FLOAT_DTYPES + COMPLEX_DTYPES,
+        grid={"numerics": STRICT_MODES},
+        check={
+            "options": {"triton.cudagraphs": False},
+            "dynamo": {"capture_dynamic_output_shape_ops": True},
+            "dynamic": True,
+            "grad_outputs": torch.ones_like,
+            "strides": True,
+            "frames": 1,
+        },
     ),
     Case(
         "generated_cudnn_batch_norm_backward",
@@ -2649,10 +3149,15 @@ STRICT_CASES += [
         grid={
             "numerics": STRICT_MODES,
             "op_name": (
+                "erfcx",
                 "i0",
                 "i1",
                 "modified_bessel_i0",
                 "modified_bessel_i1",
+                "bessel_j0",
+                "bessel_j1",
+                "bessel_y0",
+                "bessel_y1",
             ),
         },
     ),
@@ -2665,6 +3170,20 @@ STRICT_CASES += [
             "numerics": STRICT_MODES,
             "lambd": (-0.5, 0.0, 0.3, float("inf"), float("nan")),
         },
+    ),
+    Case(
+        "generated_bessel_denominator_order",
+        _special_op,
+        lambda p: (
+            torch.tensor(
+                [-100, -20, -10, -6, -5, -4, -2, -1, 0, 1, 2, 4, 5, 6, 10, 20, 100],
+                device=p.device,
+                dtype=p.dtype,
+            ),
+        ),
+        dtypes=(torch.float32, torch.float64, torch.int16),
+        grid={"op_name": ("bessel_j0", "bessel_j1", "bessel_y0", "bessel_y1")},
+        check={"no_fallback": True},
     ),
     Case(
         "bessel_opmath",
@@ -4307,6 +4826,24 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
 
     @dtypes(torch.float32)
     @parametrize("numerics", STRICT_MODES)
+    @parametrize("two_dimensions", (False, True))
+    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
+    def test_addr_unbacked_strides(self, device, dtype, numerics, two_dimensions):
+        def fn(mask1, mask2):
+            m = torch.nonzero(mask1).shape[0]
+            n = torch.nonzero(mask2).shape[0] if two_dimensions else 3
+            x = torch.empty_strided((m, n), (1, m), device=device, dtype=dtype)
+            x.fill_(0.5)
+            a = torch.ones(m, device=device, dtype=dtype)
+            b = torch.ones(n, device=device, dtype=dtype)
+            out = torch.addr(x, a, b, beta=0, alpha=2.3)
+            return out, out + 1, out.stride()
+
+        counts = itertools.product((0, 1, 2), (0, 1, 2) if two_dimensions else (3,))
+        check_unbacked_outputs(self, fn, device, counts, numerics)
+
+    @dtypes(torch.float32)
+    @parametrize("numerics", STRICT_MODES)
     def test_preserve_symbolic_strides_input_mutation(self, device, dtype, numerics):
         # Input producers must read the incoming geometry before mutations.
         for symbolic_shape, (mutation, args) in itertools.product(
@@ -4868,7 +5405,7 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             with self.assertRaisesRegex(ValueError, "var has negative entry/entries"):
                 compiled_grad(bad_var)
 
-    @dtypes(torch.float16)
+    @dtypes(*HALF_DTYPES)
     @parametrize("numerics", STRICT_MODES)
     def test_cuda_scalar_opmath(self, device, dtype, numerics):
         x = _scalar_opmath_inputs(dtype, device)
@@ -6692,25 +7229,9 @@ NONFLOAT_INPUT_OPS = [
 BACKWARD_OPS = [op for op in POINTWISE_OPS if op.supports_autograd]
 
 # (op_id, dtype_label) pairs that must still differ from eager.
-POINTWISE_XFAIL = frozenset(
-    {
-        ("special_bessel_j0", "float32"),
-        ("special_bessel_j1", "float32"),
-        ("special_bessel_y0", "float32"),
-        ("special_bessel_y1", "float32"),
-        ("special_erfcx", "float32"),
-    }
-)
+POINTWISE_XFAIL = frozenset()
 
-BACKWARD_XFAIL = frozenset(
-    {
-        ("special_bessel_j0", "float32"),
-        ("special_bessel_j1", "float32"),
-        ("special_bessel_y0", "float32"),
-        ("special_bessel_y1", "float32"),
-        ("special_erfcx", "float32"),
-    }
-)
+BACKWARD_XFAIL = frozenset()
 
 NONFLOAT_XFAIL = frozenset()
 
