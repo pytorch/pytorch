@@ -5,6 +5,7 @@
 #include <ATen/TensorUtils.h>
 #include <ATen/ceil_div.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/EmptyTensor.h>
 #include <c10/util/Exception.h>
 #include <c10/macros/Macros.h>
 
@@ -318,11 +319,14 @@ Tensor embedding_dense_backward_cuda(const Tensor & grad_, const Tensor & indice
     return grad_weight;
   }
 
-  auto sorted_indices = at::empty_like(indices, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
-  auto orig_indices = at::empty_like(indices, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
+  // In deterministic mode at::empty fills every new tensor; these are fully
+  // written before they are read.
+  Tensor sorted_indices = at::detail::empty_cuda(indices.sizes(), indices.options());
+  Tensor orig_indices = at::detail::empty_cuda(indices.sizes(), indices.options());
   Tensor count;
   AT_DISPATCH_INDEX_TYPES(indices.scalar_type(), "embedding_dense_backward_cuda", [&] () {
-    auto range = at::arange(num_indices, indices.options());
+    Tensor range = at::detail::empty_cuda({num_indices}, indices.options());
+    at::arange_out(range, num_indices);
     int64_t nbits = padding_idx >= 0
       ? cuda::cub::get_num_bits(num_weights)
       : cuda::cub::get_num_bits(num_weights - 1 - padding_idx);
@@ -333,7 +337,7 @@ Tensor embedding_dense_backward_cuda(const Tensor & grad_, const Tensor & indice
   });
 
   if (scale_grad_by_freq) {
-    count = at::empty_like(indices, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
+    count = at::detail::empty_cuda(indices.sizes(), indices.options());
     AT_DISPATCH_INDEX_TYPES(indices.scalar_type(), "embedding_dense_backward_cuda", [&] () {
       // Compute an increasing sequence per unique item in sortedIndices:
       // sorted: 2 5 5 5 7 7 8 9 9

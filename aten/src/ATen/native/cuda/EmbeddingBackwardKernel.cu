@@ -2,6 +2,7 @@
 #include <ATen/native/cuda/EmbeddingBackwardKernel.cuh>
 #include <ATen/cuda/Atomic.cuh>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/EmptyTensor.h>
 #include <ATen/cuda/cub.cuh>
 #include <ATen/AccumulateType.h>
 #include <ATen/OpMathType.h>
@@ -583,15 +584,21 @@ Tensor embedding_backward_cuda_kernel(
   auto stream = at::cuda::getCurrentCUDAStream();
   const ptrdiff_t numel = sorted_indices.numel();
 
-  auto grad_weight = at::zeros({num_weights, grad.size(-1)}, grad.options());
+  // In deterministic mode at::empty fills every new tensor, which is a full
+  // extra write. The buffers allocated with at::detail::empty_cuda below are
+  // only read where they have been written.
+  Tensor grad_weight =
+      at::detail::empty_cuda({num_weights, grad.size(-1)}, grad.options());
+  grad_weight.zero_();
   const int64_t stride = grad_weight.stride(0);
 
   // Compute the number of segments and their start position so that we do not have to
   // spawn a warp per index. In this context, a segment is a number of rows that should
   // be summarized.
   // Unit: index in `sorted_indices` and `orig_indices`
-  auto segment_offsets = at::empty({numel}, orig_indices.options());
-  auto num_of_segments_tensor = at::empty({}, grad.options().dtype(kLong));
+  Tensor segment_offsets = at::detail::empty_cuda({numel}, orig_indices.options());
+  Tensor num_of_segments_tensor =
+      at::detail::empty_cuda({}, grad.options().dtype(kLong));
   int64_t *num_of_segments_ptr = num_of_segments_tensor.mutable_data_ptr<int64_t>();
   AT_DISPATCH_INDEX_TYPES(orig_indices.scalar_type(), "embedding_backward_cuda_kernel", [&] () {
     cuda::cub::unique_by_key(
@@ -606,7 +613,8 @@ Tensor embedding_backward_cuda_kernel(
     // We split the segments up into sizes of `NROWS_PER_THREAD`
     // Compute the number partial-segments per segment (some partial-segments
     // may not be the full `NROWS_PER_THREAD` number of rows)
-    auto partials_per_segment = at::empty({max_segments}, orig_indices.options());
+    Tensor partials_per_segment =
+        at::detail::empty_cuda({max_segments}, orig_indices.options());
     {
       krn_partials_per_segment<<<ceil_div(max_segments, 32), 32, 0, stream>>> (
               partials_per_segment.mutable_data_ptr<index_t>(),
@@ -620,14 +628,16 @@ Tensor embedding_backward_cuda_kernel(
     // of each partial-segment in `sorted_indices`, we need to compute the
     // start position of each _segment_ in `partial_segment_offset`.
     // Unit: index in `partial_segment_offset`
-    auto partials_per_segment_offset = at::empty({max_segments}, orig_indices.options());
+    Tensor partials_per_segment_offset =
+        at::detail::empty_cuda({max_segments}, orig_indices.options());
     cuda::cub::exclusive_sum(
         partials_per_segment.const_data_ptr<index_t>(),
         partials_per_segment_offset.mutable_data_ptr<index_t>(),
         max_segments);
 
     // The total number of partial-segments is the sum of `partials_per_segment_offset`
-    auto num_of_partial_segments_tensor = at::empty({}, grad.options().dtype(kLong));
+    Tensor num_of_partial_segments_tensor =
+        at::detail::empty_cuda({}, grad.options().dtype(kLong));
     int64_t *num_of_partial_segments_ptr = num_of_partial_segments_tensor.mutable_data_ptr<int64_t>();
     compute_num_of_partial_segments<index_t><<<1, 1, 0, c10::cuda::getCurrentCUDAStream()>>>(
       partials_per_segment.const_data_ptr<index_t>(),
@@ -639,7 +649,8 @@ Tensor embedding_backward_cuda_kernel(
 
     // Now we can compute the start position of each partial-segment
     // Unit: index in `sorted_indices` and `orig_indices`
-    auto partial_segment_offset = at::empty({max_partial_segment}, orig_indices.options());
+    Tensor partial_segment_offset =
+        at::detail::empty_cuda({max_partial_segment}, orig_indices.options());
     {
       krn_partial_segment_offset<<<ceil_div(max_segments, 32), 32, 0, stream>>> (
               partial_segment_offset.mutable_data_ptr<index_t>(),
@@ -743,8 +754,7 @@ Tensor embedding_backward_cuda_kernel(
           const int64_t max_medium_segments = buffer_rows / 2 + 1;
           const int64_t max_large_segments =
               buffer_rows / (DET_MAX_SERIAL_PARTIALS + 1) + 1;
-          // Deterministic mode fills every new tensor, so allocate these together.
-          auto index_scratch = at::empty(
+          Tensor index_scratch = at::detail::empty_cuda(
               {2 * max_partial_segment + max_medium_segments + max_large_segments},
               orig_indices.options());
           index_t *whole_segment = index_scratch.mutable_data_ptr<index_t>();
@@ -762,7 +772,7 @@ Tensor embedding_backward_cuda_kernel(
           C10_CUDA_KERNEL_LAUNCH_CHECK();
           cuda::cub::exclusive_sum(whole_segment, whole_segments_before, max_partial_segment);
 
-          auto partials = at::empty(
+          Tensor partials = at::detail::empty_cuda(
               {buffer_rows, stride * static_cast<int64_t>(sizeof(acc_t) / sizeof(float))},
               grad.options().dtype(kFloat));
           acc_t *partials_ptr = reinterpret_cast<acc_t *>(partials.mutable_data_ptr<float>());
@@ -784,7 +794,8 @@ Tensor embedding_backward_cuda_kernel(
               partials_ptr);
           C10_CUDA_KERNEL_LAUNCH_CHECK();
 
-          auto list_sizes = at::zeros({2}, grad.options().dtype(kInt));
+          Tensor list_sizes = at::detail::empty_cuda({2}, grad.options().dtype(kInt));
+          list_sizes.zero_();
           krn_list_split_segments<<<ceil_div(max_segments, 128), 128, 0, stream>>>(
               partials_per_segment.const_data_ptr<index_t>(),
               num_of_segments_ptr,
@@ -834,7 +845,7 @@ Tensor embedding_backward_cuda_kernel(
         } else {
 
           // Two-pass path: compute_grad_weight + sum_and_scatter
-          auto grad_weight_per_segment = at::empty(
+          Tensor grad_weight_per_segment = at::detail::empty_cuda(
               {max_partial_segment, stride},
               grad.options().dtype(toOpMathType(grad.scalar_type())));
           // Compute the sum of each partial-segment and handle bags
