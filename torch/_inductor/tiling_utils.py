@@ -756,8 +756,8 @@ def _symbolic_divisor_split(
         return None
     var = next(reversed(index_vars))
     var_range = norm_read_writes.var_ranges[var]
-    # A constant range cannot be proven a multiple of a symbolic divisor.
-    if not var_range.free_symbols:
+    # A constant range (possibly a plain int) cannot be proven a multiple of a symbolic divisor.
+    if not isinstance(var_range, sympy.Expr) or not var_range.free_symbols:
         return None
 
     divisor_scores: Counter[sympy.Expr] = Counter()
