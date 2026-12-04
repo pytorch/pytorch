@@ -1,4 +1,10 @@
 #pragma once
+
+// Include <ATen/cpu/vec/vec.h> to use these APIs. Including this header
+// directly can instantiate the generic Vectorized template before the ISA
+// specializations are visible. Mixing those instantiations with ISA
+// specializations for the same CPU_CAPABILITY can violate the ODR.
+
 #if defined(__GNUC__) && __GNUC__ == 10 && __GNUC_MINOR__ <= 2 && \
     defined(__ARM_FEATURE_SVE)
 // Workaround for https: //gcc.gnu.org/bugzilla/show_bug.cgi?id=117161
