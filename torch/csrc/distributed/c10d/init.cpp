@@ -4986,6 +4986,7 @@ such as `dist.all_reduce(tensor, async_op=True)`.
 )")
           .def(py::init<>())
           .def("is_completed", &::c10d::Work::isCompleted)
+          .def("_is_pending_coalesced", &::c10d::Work::isPendingCoalesced)
           .def(
               "is_success",
               [](::c10d::Work& work) -> bool {
@@ -5114,12 +5115,13 @@ such as `dist.all_reduce(tensor, async_op=True)`.
                 // The coalesced frontends return a future while the issuing
                 // thread still owns the window that will complete it.
                 if (auto pending =
-                        ::c10d::nccl2::WorkNCCL::getPendingCoalescedFuture(work)) {
+                        ::c10d::nccl2::WorkNCCL::getPendingCoalescedFuture(
+                            work)) {
                   auto future =
                       std::make_shared<jit::PythonFutureWrapper>(pending);
-                  future->wait_dependencies.push_back({
-                      c10::weak_intrusive_ptr<c10::ivalue::Future>(pending),
-                      "End the NCCL coalescing window before waiting on this future"});
+                  future->wait_dependencies.push_back(
+                      {c10::weak_intrusive_ptr<c10::ivalue::Future>(pending),
+                       "End the NCCL coalescing window before waiting on this future"});
                   return future;
                 }
 #endif

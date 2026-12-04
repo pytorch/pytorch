@@ -3414,7 +3414,7 @@ def send(
     group_dst = _canonicalize_group_rank(group, dst, group_dst)
     _check_not_self_rank(group, group_dst, "destination")
     work = isend(tensor, group=group, tag=tag, group_dst=group_dst)
-    if work is not None:
+    if work is not None and not work._is_pending_coalesced():
         work.wait()
 
 
@@ -3461,7 +3461,8 @@ def recv(
     work = irecv(tensor, src=src, group=group, tag=tag, group_src=group_src)
     if work is None:
         return -1
-    work.wait()
+    if not work._is_pending_coalesced():
+        work.wait()
     if src is None:
         if group_src is None:
             group_src = work._source_rank()

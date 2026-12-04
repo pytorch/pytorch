@@ -512,7 +512,9 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
         work = pg._end_coalescing(self.device)
         self.assertEqual(work.result(), tensors)
         expected = [torch.full_like(t, self.world_size) for t in tensors]
-        self.assertEqual(torch.futures.wait_all([future, chained]), [expected, expected])
+        self.assertEqual(
+            torch.futures.wait_all([future, chained]), [expected, expected]
+        )
         work.wait()
 
     @requires_nccl()
@@ -573,6 +575,9 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
             ]
             # Native calls are grouped until the window closes.
             pending = [not work.get_future_result().done() for work in works]
+            for work in works:
+                with self.assertRaisesRegex(RuntimeError, "before waiting"):
+                    work.wait()
         finally:
             window = pg._end_coalescing(self.device)
         # Taken once: Work.get_future_result() polls the work.
@@ -900,21 +905,17 @@ class ProcessGroupNCCL2CoalescingTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_coalesced_future_preserves_pending_p2p(self, device) -> None:
         device = torch.device(torch.device(device).type, self.rank)
-        pg = dist.distributed_c10d._get_default_group()
         tensor = torch.full((4,), self.rank + 1, device=device)
         reduced = torch.ones_like(tensor)
         received = torch.empty_like(tensor)
-        peer = 1 - self.rank
-        pg._start_coalescing(device)
-        try:
-            pg.send([tensor], peer, 0)
-            pg.recv([received], peer, 0)
-            work = pg.allreduce_coalesced([reduced], AllreduceCoalescedOptions())
+        src = (self.rank - 1) % self.world_size
+        with dist._coalescing_manager(device=device):
+            dist.send(tensor, dst=(self.rank + 1) % self.world_size)
+            self.assertEqual(dist.recv(received, src=src), src)
+            work = self.pg.allreduce_coalesced([reduced])
             with self.assertRaisesRegex(RuntimeError, "End the NCCL coalescing window"):
                 work.get_future().wait()
-        finally:
-            pg._end_coalescing(device).wait()
-        self.assertEqual(received, torch.full_like(received, peer + 1))
+        self.assertEqual(received, torch.full_like(received, src + 1))
         self.assertEqual(reduced, torch.full_like(reduced, self.world_size))
 
     @requires_nccl()
@@ -1128,7 +1129,9 @@ class ProcessGroupNCCL2WorkLifetimeTest(MultiProcessTestCase):
     @skip_if_lt_x_gpu(2)
     @parametrize("nonblocking", [False, True])
     @parametrize("reconfigurable", [False, True])
-    def test_abort_preserves_coalescing_scope(self, nonblocking, reconfigurable) -> None:
+    def test_abort_preserves_coalescing_scope(
+        self, nonblocking, reconfigurable
+    ) -> None:
         device = torch.device("cuda", self.rank)
         torch.cuda.set_device(device)
         options = dist.ProcessGroupNCCL2.Options()

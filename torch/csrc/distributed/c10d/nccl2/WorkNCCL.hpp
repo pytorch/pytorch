@@ -81,6 +81,7 @@ class WorkNCCL : public c10d::Work {
 
   // c10d::Work overrides.
   bool isCompleted() override;
+  bool isPendingCoalesced() override;
   bool isSuccess() const override;
   std::exception_ptr exception() const override;
   bool wait(std::chrono::milliseconds timeout = kNoTimeout) override;

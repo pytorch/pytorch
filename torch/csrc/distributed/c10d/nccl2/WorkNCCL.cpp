@@ -453,6 +453,11 @@ bool WorkNCCL::isCompleted() {
       current == WorkStatus::TIMEDOUT;
 }
 
+bool WorkNCCL::isPendingCoalesced() {
+  return acceptedInGroup_ && !state_->endEventRecorded.load() && isSuccess() &&
+      state_->comm->getError() == ErrorType::SUCCESS;
+}
+
 bool WorkNCCL::isSuccess() const {
   WorkStatus s = status();
   return s != WorkStatus::ERROR && s != WorkStatus::TIMEDOUT;

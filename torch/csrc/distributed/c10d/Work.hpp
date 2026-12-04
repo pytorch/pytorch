@@ -150,6 +150,11 @@ class TORCH_API Work : public torch::CustomClassHolder {
 
   virtual std::chrono::milliseconds getTimeout() const;
 
+  // A device coalescing window will submit this work and own its implicit wait.
+  virtual bool isPendingCoalesced() {
+    return false;
+  }
+
   OpType retrieveOpType() const;
 
   static c10::intrusive_ptr<Work> create_from_future(

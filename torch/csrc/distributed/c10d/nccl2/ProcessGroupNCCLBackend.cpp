@@ -88,6 +88,33 @@ std::vector<uint64_t> normalizeSplitSizes(
   return out;
 }
 
+class CompletedWork : public ::c10d::Work {
+ public:
+  bool isCompleted() override {
+    return true;
+  }
+  bool isSuccess() const override {
+    return true;
+  }
+  bool wait(std::chrono::milliseconds /*timeout*/ = kNoTimeout) override {
+    return true;
+  }
+  void synchronize() override {}
+  std::vector<at::Tensor> result() override {
+    return {};
+  }
+  bool hasFutureResult() const override {
+    return true;
+  }
+  c10::intrusive_ptr<c10::ivalue::Future> getFutureResult() override {
+    auto result =
+        c10::make_intrusive<c10::ivalue::Future>(c10::AnyEnumType::get());
+    result->markCompleted(
+        c10::IValue(static_cast<uint8_t>(::c10d::WorkResult::SUCCESS)));
+    return result;
+  }
+};
+
 // NCCL's encryption key is process-global and reread for every new socket,
 // including those of live communicators and NCCL's RAS thread. Set it at most
 // once, before the first nccl2 group is constructed. Groups constructed with a
@@ -962,6 +989,59 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::recv(
   auto work = recvImpl(
       tensors.at(0), srcRank, /*async_op=*/true, options_c10d_->timeout);
   work->setOutputs(tensors);
+  return work;
+}
+
+void ProcessGroupNCCL::startCoalescing() {
+  TORCH_CHECK(
+      !coalescing_active_,
+      "startCoalescing called while a batch is already active");
+  TORCH_CHECK(!time_estimate_active_, "Cannot coalesce during time estimation");
+  coalescing_active_ = true;
+}
+
+c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::endCoalescing() {
+  TORCH_CHECK(
+      coalescing_active_,
+      "endCoalescing called without a matching startCoalescing");
+  auto works = pending_works_;
+  endCoalescedGroup();
+  if (works.empty()) {
+    return c10::make_intrusive<CompletedWork>();
+  }
+  if (works.size() == 1 || works.back()->coalescedSize_ == works.size()) {
+    return works.back();
+  }
+
+  // A fresh work rather than one of the ops' own, whose duration and
+  // completion must stay per op. It runs on internal_stream_ if any op ran
+  // off the current stream (async or on a side stream), so the current stream
+  // is not made to wait, and waits for every op issued on another stream, so
+  // it completes after every op in the window. It is enqueued so the watchdog
+  // completes its result future.
+  c10::cuda::CUDAGuard device_guard(device_);
+  cudaStream_t current = at::cuda::getCurrentCUDAStream(device_.index());
+  bool off_current =
+      std::any_of(works.begin(), works.end(), [&](const auto& w) {
+        return internal_stream_ && w->state_->stream.stream() != current;
+      });
+  cudaStream_t stream = getOperationStream(off_current);
+  auto timeout = works.front()->getTimeout();
+  for (const auto& w : works) {
+    timeout = std::max(timeout, w->getTimeout());
+  }
+  auto work = c10::make_intrusive<WorkNCCL>(
+      this, stream, timeout, std::vector<at::Tensor>{});
+  work->setSequenceNumber(works.back()->getSequencenumber());
+  work->setDurationStart(*works.front());
+  // Under graph capture nothing else may hold the inputs once the caller drops
+  // the ops' works.
+  work->retainInputs(works);
+  work->recordStart("coalesced");
+  work->waitFor(works);
+  work->recordEnd();
+  work->finishProfiling();
+  enqueueWork(work, stream);
   return work;
 }
 
