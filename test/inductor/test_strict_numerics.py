@@ -66,6 +66,7 @@ from torch.utils._triton import has_triton_reduction_ordering
 
 FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 HALF_DTYPES = (torch.float16, torch.bfloat16)
+COMPLEX_DTYPES = (torch.complex64, torch.complex128)
 STRICT_MODES = ("strict_pointwise", "strict")
 NUMERICS_MODES = ("default", "strict_pointwise", "strict_reduction", "strict")
 INNER_TREE_CALL = "reduction_ordering=tl.constexpr(tl.ReductionOrdering.INNER_TREE)"
@@ -162,6 +163,18 @@ def bit_patterns(dtype, device):
     if dtype == torch.float32:
         return sampled_fp32(NUM_BITPATTERN_SAMPLES, device)
     raise ValueError(f"no bit-pattern generator for {dtype}")
+
+
+def complex_specials(dtype, device, *, cartesian=False):
+    """Complex values built from `specials` of the real dtype.
+
+    cartesian=False pairs each special with the reversed sequence; cartesian=True
+    returns every (real, imag) pair, flattened in row-major order.
+    """
+    values = specials(dtype.to_real(), device)
+    if cartesian:
+        return torch.view_as_complex(torch.cartesian_prod(values, values))
+    return torch.view_as_complex(torch.stack((values, values.flip(0)), dim=-1))
 
 
 # Operand positions (0 = input, i = i-th positional arg) whose sign bit alone determines
@@ -500,6 +513,56 @@ def _sliced_integral_values(p):
     return [(x,), (x[1:],)]
 
 
+def _complex_transcendental_inputs(p):
+    real_dtype = p.dtype.to_real()
+    values = specials(real_dtype, p.device)
+    n = values.numel()
+    x = complex_specials(p.dtype, p.device, cartesian=True).reshape(n, n)
+    storage = torch.empty(
+        (x.shape[0], 2 * x.shape[1] + 1), dtype=p.dtype, device=p.device
+    )
+    strided = storage[:, 1::2]
+    strided.copy_(x)
+    return x, x.t(), strided, strided.t(), strided.conj(), strided._neg_view()
+
+
+def _complex_transcendental(p, *tensors):
+    return tuple(torch.sinc(t) for t in tensors)
+
+
+STRICT_CASES += [
+    Case(
+        "complex_transcendental_edges",
+        _complex_transcendental,
+        _complex_transcendental_inputs,
+        dtypes=COMPLEX_DTYPES,
+        grid={"numerics": STRICT_MODES, "op": ("sinc",)},
+        check={"code": ("@triton.jit",)},
+    ),
+]
+
+
+def _tanh_backward_scalar_cast_inputs(p):
+    scalar = torch.tensor(
+        1 + torch.finfo(p.dtype).eps / 2 + 2**-45, device=p.device, dtype=torch.float64
+    )
+    fill = 0 if p.scalar_grad else 1
+    vector = torch.full((17,), fill, device=p.device, dtype=p.dtype)
+    return (scalar, vector) if p.scalar_grad else (vector, scalar)
+
+
+def _activation_backward_mixed_dtype(p, grad, x):
+    kwargs = {"approximate": "tanh"} if p.opname == "gelu" else {}
+    return getattr(torch.ops.aten, f"{p.opname}_backward").default(grad, x, **kwargs)
+
+
+def _activation_backward_mixed_dtype_inputs(p):
+    values = [-3.703125, -3.671875, -1.5390625, 0.0, 0.5, 1.5]
+    x = torch.tensor(values, device=p.device, dtype=p.dtype)
+    grad = torch.tensor(-2.7281209403305, device=p.device, dtype=torch.float64)
+    return (grad.expand_as(x).clone() if p.opname == "mish" else grad), x
+
+
 def _clamp_mixed_tensor_dtypes(p, x, lo, hi):
     if p.op == "clamp":
         return torch.clamp(x, lo, hi)
@@ -594,6 +657,22 @@ def _eager_division_inputs(p):
 
 
 STRICT_CASES += [
+    Case(
+        "tanh_backward_scalar_cast",
+        lambda p, grad, output: torch.ops.aten.tanh_backward.default(grad, output),
+        _tanh_backward_scalar_cast_inputs,
+        dtypes=HALF_DTYPES,
+        grid={"upcast": (False, True), "scalar_grad": (False, True)},
+        check={"numerics": "strict_pointwise"},
+    ),
+    Case(
+        "activation_backward_mixed_dtype",
+        _activation_backward_mixed_dtype,
+        _activation_backward_mixed_dtype_inputs,
+        dtypes=HALF_DTYPES,
+        grid={"upcast": (False, True), "opname": ("gelu", "hardswish", "mish", "silu")},
+        check={"numerics": "strict_pointwise"},
+    ),
     Case(
         "clamp_mixed_tensor_dtypes",
         _clamp_mixed_tensor_dtypes,
@@ -911,6 +990,64 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             code=("libdevice.exp", "libdevice.rcp_rn"),
             not_code=("tl.sigmoid",),
         )
+
+    @ops(
+        [
+            op
+            for op in op_db
+            if op.name
+            in (
+                "nn.functional.gelu",
+                "nn.functional.mish",
+                "nn.functional.silu",
+                "nn.functional.softplus",
+                "nn.functional.tanhshrink",
+                "sigmoid",
+                "tanh",
+            )
+            and not op.variant_test_name
+        ],
+        allowed_dtypes=FLOAT_DTYPES,
+    )
+    @parametrize("numerics", STRICT_MODES)
+    @parametrize("upcast", (False, True))
+    def test_activation_backward(self, device, dtype, op, numerics, upcast):
+        bounds = (-3.0, -0.5, -0.0, 0.0, 0.2, 0.5, 3.0, 20.0, 104.0)
+        x = torch.cat(
+            (
+                neighbors(bounds, dtype).to(device),
+                torch.linspace(-20, 20, 257, device=device, dtype=dtype),
+            )
+        ).requires_grad_()
+        grad = torch.linspace(-1.3, 1.7, x.numel(), device=device, dtype=dtype)
+        grad[:2] = torch.tensor([0.0, -0.0], device=device, dtype=dtype)
+        kwargs = {}
+        if op.name == "nn.functional.gelu":
+            kwargs = {"approximate": "tanh"}
+        elif op.name == "nn.functional.softplus":
+            kwargs = {"beta": 3, "threshold": 0.2}
+
+        def fn(x):
+            # Share opmath without unused-output tangents changing signed zeros.
+            result = (op.op(x, **kwargs), (x.float() * x.float()).detach())
+            if op.name == "nn.functional.softplus":
+                return (*result, op.op(x, beta=-1).detach())
+            return result
+
+        self.check_strict(
+            fn,
+            (x,),
+            numerics=numerics,
+            upcast=upcast,
+            grad_outputs=lambda _: grad,
+            graph_code=("@triton.jit",),
+        )
+        if dtype == torch.float64 and op.name == "nn.functional.gelu":
+            values = specials(dtype, device)
+            x = values.repeat((1536 + values.numel() - 1) // values.numel())[:1536]
+            self.check_strict(
+                op.op, (x.reshape(2, 768).t(),), numerics=numerics, upcast=upcast
+            )
 
     @ops(
         [
@@ -1849,8 +1986,6 @@ POINTWISE_XFAIL = frozenset(
         ("mvlgamma_mvlgamma_p_5", "bfloat16"),
         ("mvlgamma_mvlgamma_p_5", "float16"),
         ("mvlgamma_mvlgamma_p_5", "float32"),
-        ("nn_functional_gelu", "float32"),
-        ("nn_functional_softplus", "float32"),
         ("remainder", "bfloat16"),
         ("remainder", "float16"),
         ("remainder", "float32"),
@@ -1944,25 +2079,8 @@ BACKWARD_XFAIL = frozenset(
         ("mvlgamma_mvlgamma_p_1", "float32"),
         ("mvlgamma_mvlgamma_p_3", "float32"),
         ("mvlgamma_mvlgamma_p_5", "float32"),
-        ("nn_functional_gelu", "bfloat16"),
-        ("nn_functional_gelu", "float16"),
-        ("nn_functional_gelu", "float32"),
-        ("nn_functional_hardswish", "bfloat16"),
-        ("nn_functional_hardswish", "float16"),
-        ("nn_functional_hardswish", "float32"),
-        ("nn_functional_mish", "bfloat16"),
-        ("nn_functional_mish", "float16"),
-        ("nn_functional_mish", "float32"),
-        ("nn_functional_silu", "float16"),
-        ("nn_functional_silu", "float32"),
-        ("nn_functional_tanhshrink", "bfloat16"),
-        ("nn_functional_tanhshrink", "float16"),
-        ("nn_functional_tanhshrink", "float32"),
         ("rsqrt", "bfloat16"),
         ("rsqrt", "float16"),
-        ("sigmoid", "bfloat16"),
-        ("sigmoid", "float16"),
-        ("sigmoid", "float32"),
         ("special_bessel_j0", "float32"),
         ("special_bessel_j1", "float32"),
         ("special_bessel_y0", "float32"),
@@ -1974,9 +2092,6 @@ BACKWARD_XFAIL = frozenset(
         ("special_log_ndtr", "float32"),
         ("special_modified_bessel_i0", "float32"),
         ("special_modified_bessel_i1", "float32"),
-        ("tanh", "bfloat16"),
-        ("tanh", "float16"),
-        ("tanh", "float32"),
     }
 )
 
