@@ -97,8 +97,11 @@ if(WIN32 AND BUILD_PYTHON)
     endif()
   endif()
 
-  # CUDA runtime DLLs - only for CUDA builds.
-  if(USE_CUDA AND CUDA_TOOLKIT_ROOT_DIR AND NOT "$ENV{PYTORCH_EXTRA_INSTALL_REQUIREMENTS}" MATCHES "cuda-toolkit")
+  # CUDA runtime DLLs - only for CUDA builds. The CD wheels turn this off
+  # (cmake/presets/common.json): they depend on the NVIDIA PyPI packages instead,
+  # see the rt-cu* dependency groups in pyproject.toml.
+  option(TORCH_BUNDLE_CUDA_DLLS "Copy the CUDA runtime DLLs into torch/lib (Windows)" ON)
+  if(USE_CUDA AND CUDA_TOOLKIT_ROOT_DIR AND TORCH_BUNDLE_CUDA_DLLS)
     # CUDA 13+ moves DLLs to bin/x64.
     if(IS_DIRECTORY "${CUDA_TOOLKIT_ROOT_DIR}/bin/x64")
       set(_cuda_bin "${CUDA_TOOLKIT_ROOT_DIR}/bin/x64")

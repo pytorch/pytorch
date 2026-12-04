@@ -50,7 +50,25 @@ import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.normpath(os.path.join(HERE, "..", ".."))
-BUILD_DIR = os.path.join(REPO, "build")
+
+
+def resolve_build_dir(environ=os.environ):
+    """The build directory pyproject.toml gives this environment.
+
+    Mirrors [tool.scikit-build]: SKBUILD_BUILD_DIR, else build/<PYTORCH_VARIANT>,
+    else build. A variant passed only as -C torch.variant=... does not reach this
+    script; tools/test/test_build_config_settings.py compares the two.
+    """
+    explicit = environ.get("SKBUILD_BUILD_DIR")
+    if explicit:
+        return os.path.normpath(os.path.join(REPO, explicit))
+    variant = environ.get("PYTORCH_VARIANT")
+    return (
+        os.path.join(REPO, "build", variant) if variant else os.path.join(REPO, "build")
+    )
+
+
+BUILD_DIR = resolve_build_dir()
 # Where the configure records the arch list it resolved, relative to the build
 # directory: a contract with cmake/Codegen.cmake, so the path is spelled once.
 # Joined onto BUILD_DIR at call time, like _cmake_cache_value, so a test can move it.

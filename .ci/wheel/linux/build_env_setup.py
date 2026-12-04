@@ -37,6 +37,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # .ci/wheel
 from _common import write_env_exports
 
 
+# The CMake switches of a CD build (static or dynamic linking, what is bundled,
+# the BLAS, test binaries) are not set here: .ci/pytorch/binary_populate_env.sh
+# exports PYTORCH_VARIANT, PYTORCH_BUILD_PROFILE=cd and PYTORCH_TARGET_PLATFORM,
+# and CMakePresets.json takes them from cmake/presets/ for that position. What
+# stays here is what the image or repair_wheel.py needs, and computed values.
+#
 # CUDA build flags that don't depend on CUDA version or host arch.
 # Values mirror the original build_cuda.sh; static linking is OFF (the
 # nvidia/* pypi packages provide the shared libs, and static linking causes
@@ -50,22 +56,10 @@ CUDA_BUILD_ENV_STATIC: dict[str, str] = {
     "NCCL_ROOT": "/usr/local/cuda",
     "CUDNN_ROOT": "/usr/local/cuda",
     "INSTALL_TEST": "0",
-    "USE_STATIC_CUDNN": "0",
-    "USE_STATIC_NCCL": "0",
     "ATEN_STATIC_CUDA": "0",
-    "USE_CUDA_STATIC_LINK": "0",
-    "USE_CUPTI_SO": "1",
-    "USE_SYSTEM_NCCL": "1",
     "NCCL_INCLUDE_DIR": "/usr/local/cuda/include/",
     "NCCL_LIB_DIR": "/usr/local/cuda/lib64/",
 }
-
-# Defaulted-to-1 like the original `${VAR:-1}` -- callers can override.
-CUDA_BUILD_ENV_DEFAULTS: dict[str, str] = {
-    "USE_CUSPARSELT": "1",
-    "USE_CUFILE": "1",
-}
-
 
 # Compute capabilities each (cuda_version, host arch) wheel is built for, as
 # the same {cc_int} representation used by torch/cuda/__init__.py:
@@ -146,16 +140,10 @@ def cuda_build_env(cuda_version: str, arch: str) -> dict[str, str]:
     if cuda_version.startswith("13."):
         nvcc_flags += " -compress-mode=size"
     env = {
-        # Defaulted vars first so STATIC values still take precedence,
-        # but caller-provided values for the defaults still win below.
-        **{k: v for k, v in CUDA_BUILD_ENV_DEFAULTS.items() if not os.environ.get(k)},
         **CUDA_BUILD_ENV_STATIC,
         "TORCH_NVCC_FLAGS": nvcc_flags,
         "TORCH_CUDA_ARCH_LIST": torch_cuda_arch_list(cuda_version, arch),
     }
-    if arch == "aarch64":
-        # Pre-built MAGMA tarballs are x86-only.
-        env["USE_MAGMA"] = "0"
     return env
 
 
@@ -166,21 +154,13 @@ CPU_BUILD_ENV: dict[str, str] = {
 # XPU builds source the oneAPI environment and enable SYCL/MKL/XCCL.
 XPU_BUILD_ENV: dict[str, str] = {
     "USE_CUDA": "0",
-    "USE_STATIC_MKL": "1",
-    "USE_ONEMKL": "1",
-    "USE_XCCL": "1",
-    "USE_MPI": "0",
     "INSTALL_TEST": "0",
 }
 
 # ROCm builds use static linking and skip debug info; mirror the original
 # build_rocm.sh. ROCM_HOME is also read by repair_wheel.py to configure RPATHs.
 ROCM_BUILD_ENV_STATIC: dict[str, str] = {
-    "BUILD_DEBUG_INFO": "0",
-    "USE_STATIC_CUDNN": "1",
-    "USE_STATIC_NCCL": "1",
     "ATEN_STATIC_CUDA": "1",
-    "USE_CUDA_STATIC_LINK": "1",
     "INSTALL_TEST": "0",
     "FORCE_RPATH": "--force-rpath",
 }

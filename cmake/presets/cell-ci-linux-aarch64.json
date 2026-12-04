@@ -1,0 +1,40 @@
+{
+  "version": 7,
+  "include": [
+    "common.json"
+  ],
+  "configurePresets": [
+    {
+      "name": "cell-cpu",
+      "hidden": true,
+      "inherits": [
+        "ci-cpu",
+        "linux-aarch64"
+      ]
+    },
+    {
+      "name": "cell-cuda",
+      "hidden": true,
+      "inherits": [
+        "ci-cuda",
+        "linux-aarch64"
+      ]
+    },
+    {
+      "name": "cell-rocm",
+      "hidden": true,
+      "condition": {
+        "type": "const",
+        "value": false
+      }
+    },
+    {
+      "name": "cell-xpu",
+      "hidden": true,
+      "condition": {
+        "type": "const",
+        "value": false
+      }
+    }
+  ]
+}

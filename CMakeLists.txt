@@ -138,6 +138,16 @@ endif()
 # unconditionally.
 include(cmake/EnvVarForwarding.cmake)
 
+# PYTORCH_VARIANT is what the build asked for (pyproject.toml defines it next to
+# --preset=<variant>); PYTORCH_VARIANT_PRESET is what the variant preset says it
+# is. They differ when something replaced the preset, e.g. an explicit cmake.args.
+if(DEFINED PYTORCH_VARIANT AND NOT "${PYTORCH_VARIANT}" STREQUAL "${PYTORCH_VARIANT_PRESET}")
+  message(FATAL_ERROR
+    "PYTORCH_VARIANT is '${PYTORCH_VARIANT}', but the configure preset in effect is "
+    "'${PYTORCH_VARIANT_PRESET}'. The variant selects --preset=${PYTORCH_VARIANT}; an explicit "
+    "cmake.args or SKBUILD_CMAKE_ARGS replaces it. Pass other settings as cmake.define.")
+endif()
+
 # Pre-build steps: submodule init, NCCL checkout.
 # When built via setup.py, these are handled by build_deps() in setup.py;
 # the module checks for existing state, so it is safe to include
