@@ -12,10 +12,12 @@ from unittest import mock
 
 import torch
 from torch.testing._internal.common_cuda import SM90OrLater, TEST_CUDA
+from torch.testing._internal.common_device_type import largeTensorTest
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    serialTest,
     TEST_CUTEDSL,
     TestCase,
 )
@@ -316,6 +318,16 @@ class TestInnerTreeOrder(TestCase):
                 )
                 self.assertTrue(any(key in k for k in rt._CACHE))
                 self.assertFalse(any(key in k for k in kg._COMPILE_CACHE))
+
+    @serialTest()
+    @largeTensorTest("9GB", device="cuda")
+    def test_wide_load_bound_does_not_wrap_at_int32_max(self):
+        # The last padded vector starts at N, where base + vec reaches 2**31; ending the
+        # row at its allocation's end makes an over-wide load fault.
+        n = 2**31 - 4
+        x = torch.ones(2**31, device="cuda")[4:]
+        got = self._run(T.SumOps, x.view(1, n))
+        self.assertEqual(got.double().item(), float(n), atol=0, rtol=1e-6)
 
     @parametrize(
         "name",
