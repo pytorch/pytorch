@@ -1163,7 +1163,10 @@ def power_draw(device: Device = None) -> float:
 
     counter_start = pyzes.zes_power_energy_counter_t()
     rc = pyzes.zesPowerGetEnergyCounter(power_handle, byref(counter_start))
-    if rc == pyzes.ZE_RESULT_ERROR_NOT_AVAILABLE:
+    if (
+        rc == pyzes.ZE_RESULT_ERROR_NOT_AVAILABLE
+        or rc == pyzes.ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS
+    ):
         raise RuntimeError(
             "GPU power draw querying is not available. Try running with elevated privileges (e.g. sudo)."
         )
@@ -1449,6 +1452,8 @@ def device_memory_used(device: Device = None) -> int:
 
 # import here to avoid circular import
 from .memory import (
+    caching_allocator_alloc,
+    caching_allocator_delete,
     change_current_allocator,
     empty_cache,
     get_per_process_memory_fraction,
@@ -1488,6 +1493,8 @@ __all__ = [
     "StreamContext",
     "XPUPluggableAllocator",
     "XPUGraph",
+    "caching_allocator_alloc",
+    "caching_allocator_delete",
     "can_device_access_peer",
     "change_current_allocator",
     "clock_rate",

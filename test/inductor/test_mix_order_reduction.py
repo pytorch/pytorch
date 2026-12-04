@@ -12,10 +12,11 @@ from torch._dynamo.utils import same
 from torch._inductor import metrics, utils
 from torch._inductor.choices import InductorChoices
 from torch._inductor.codecache import PyCodeCache
-from torch._inductor.codegen.triton import FixedTritonConfig
+from torch._inductor.codegen.common import BackendFeature
+from torch._inductor.codegen.triton import FixedTritonConfig, TritonScheduling
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.runtime.triton_heuristics import persistent_reduction
-from torch._inductor.scheduler import MixOrderReduction
+from torch._inductor.scheduler import BaseScheduling, MixOrderReduction
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.virtualized import V
 from torch.testing import FileCheck
@@ -31,6 +32,7 @@ from torch.testing._internal.common_utils import (
     skipIfXpu,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
+from torch.utils._ordered_set import OrderedSet
 from torch.utils._triton import (
     has_triton_cuda_tma_device,
     has_triton_stable_tma_api,
@@ -1191,6 +1193,7 @@ class MixOrderReductionTest(TestBase):
 
         mock_node_1.read_writes = mock.Mock()
         mock_node_1.read_writes.reads = []
+        mock_node_1.scheduler = mock.Mock(get_backend=lambda d: BaseScheduling(None))
 
         # Create a dummy graph
         from torch._inductor.graph import GraphLowering
@@ -1775,6 +1778,31 @@ class OverFusionTest(TestBase):
 
 
 class MixOrderReductionNumericTest(TestBase):
+    @parametrize("case", ("feature", "no_feature", "declines"))
+    @inductor_config.patch(
+        {
+            "triton.cooperative_reductions": False,
+            "triton.force_cooperative_reductions": False,
+            "triton.mix_order_reduction": True,
+            "force_disable_caches": True,
+        }
+    )
+    def test_backend_feature_and_veto(self, device, case):
+        def f(x):
+            return x.sum(dim=1), x.sum(dim=0)
+
+        features = OrderedSet(TritonScheduling.backend_features)
+        if case == "no_feature":
+            features.discard(BackendFeature.MIX_ORDER_REDUCTION)
+        allowed = case != "declines"
+        x = torch.randn(4096, 8192, device=device, dtype=torch.bfloat16)
+        with (
+            patch.object(TritonScheduling, "backend_features", features),
+            patch.object(BaseScheduling, "can_fuse_mix_order", return_value=allowed),
+        ):
+            self.assertEqual(torch.compile(f)(x), f(x), atol=1e-2, rtol=1e-2)
+        self.assertEqual(metrics.codegen_mix_order_reduction, int(case == "feature"))
+
     @parametrize("use_tensor_descriptor", (False, True))
     @inductor_config.patch(
         {

@@ -5179,7 +5179,7 @@ def is_contiguous_strides_for_shape(
 
 
 def get_align_for_dtype(dtype: torch.dtype) -> int:
-    return config.padding_alignment_bytes // dtype.itemsize
+    return max(1, config.padding_alignment_bytes // dtype.itemsize)
 
 
 class OutputSpec:
