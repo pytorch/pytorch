@@ -715,7 +715,7 @@ class TestPointwiseKernel(TestCase):
             else torch.tensor(2.0, dtype=torch.float32)
         )
         y = torch.tensor(3.0, dtype=torch.float32)
-        target = torch.empty((), device=device, dtype=torch.float32)
+        target = torch.full((), 7.0, device=device, dtype=torch.float32)
         result = self._run_kernel(
             ops.get_fn("_mul"),
             cutlass.Float32,
@@ -776,7 +776,7 @@ class TestPointwiseKernel(TestCase):
 
         with torch.backends.python_native.cutedsl.disabled():
             bits = torch.arange(65536, device=device, dtype=torch.int32).to(torch.int16)
-            x, y = bits.view(dtype), (bits ^ -32768).view(dtype)
+            x, y = bits.view(dtype), bits.roll(16384).view(dtype)
             expected = torch.copysign(x, y)
         sig = Functor("_copysign").signature(((dtype, False),) * 2)
         (actual,) = self._run_kernel(
