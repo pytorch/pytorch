@@ -9573,6 +9573,39 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
         with self.assertRaisesRegex(Unsupported, "obj = BadClass()"):
             fn()
 
+    @parametrize(
+        "args,kwargs",
+        [
+            ((1,), {}),  # missing positional
+            ((), {}),  # missing several positional
+            ((1, 2, 3, 4, 5), {}),  # too many positional
+            ((1, 2, 3, 4), {"k": 1}),  # too many, with keyword-only given
+            ((1, 2), {"a": 3, "k": 0}),  # multiple values, also with **kwargs
+            ((1, 2), {"kk": 1}),  # unexpected keyword (with suggestion)
+            ((), {"p": 1, "a": 2, "k": 0}),  # positional-only passed as keyword
+            ((1, 2), {}),  # missing keyword-only
+        ],
+    )
+    def test_bind_args_error_messages(self, args, kwargs):
+        class A:
+            def f(self, p, /, a, b=0, *, k):
+                return p
+
+            def g(self, p, /, a, b=0, *, k, **rest):
+                return p
+
+        def fn(x):
+            out = []
+            for meth in (A().f, A().g):
+                try:
+                    meth(*args, **kwargs)
+                except TypeError as e:
+                    out.append(str(e))
+            return x + 1, out
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_inspect_method_source(self):
         class Mod(torch.nn.Module):
             def __init__(self):
