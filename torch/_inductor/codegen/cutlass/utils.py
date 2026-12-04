@@ -184,16 +184,10 @@ def try_import_cutlass() -> bool:
 
 
 def is_cutlass_arch_supported(device_type: str) -> bool:
-    if device_type != "cuda":
-        if device_type != "xpu":
-            return False
-        # SYCL-TLA can only target an arch that get_xpu_arch_for_sycl_tla()
-        # maps. Say no for any other XPU so that use_cutlass_template falls back
-        # to the default templates instead of picking CUTLASS and failing later
-        # in _normalize_xpu_arch, as the CUDA branch below does.
-        if not torch.xpu.is_available():
-            return False
+    if device_type == "xpu":
         return get_xpu_arch_for_sycl_tla() is not None
+    if device_type != "cuda":
+        return False
 
     from ..cuda.compile_utils import _cuda_arch_number
 
@@ -210,21 +204,12 @@ def is_cutlass_arch_supported(device_type: str) -> bool:
 
 
 def _normalize_xpu_arch(arch: str | None) -> str:
-    # get_xpu_arch_for_sycl_tla() returns None for a codename that is not in its
-    # name2arch table, so report that instead of failing on None.startswith.
-    if arch is None:
-        raise NotImplementedError(
-            "SYCL-TLA has no architecture mapping for this xpu device; add the "
-            "codename to name2arch in get_xpu_arch_for_sycl_tla() and the arch "
-            "to arc_option_map in _sycl_arch_as_compile_option(), both under "
-            "torch/_inductor/codegen/xpu/"
-        )
-    if arch.startswith("Xe"):
-        return arch[2:]
-    if 12 <= int(arch) and int(arch) <= 50:
-        return arch
-    else:
-        raise NotImplementedError(f"Unsupported xpu arch: {arch}")
+    if arch is not None:
+        if arch.startswith("Xe"):
+            return arch[2:]
+        if 12 <= int(arch) <= 50:
+            return arch
+    raise NotImplementedError(f"Unsupported xpu arch: {arch}")
 
 
 def _normalize_cuda_arch(arch: str) -> str:

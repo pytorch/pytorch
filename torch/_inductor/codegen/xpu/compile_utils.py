@@ -77,12 +77,8 @@ def _sycl_lib_options() -> list[str]:
 
 def _sycl_arch_as_compile_option() -> str:
     arc_option_map = {"Xe12": "pvc", "Xe20": "bmg-g21,bmg-g31"}
-    # This is part of the plain SYCL compile options, used by XPUCodeCache for
-    # every kernel, not only for CUTLASS/SYCL-TLA. Keep the historical fallback
-    # instead of raising: an unmapped device would otherwise turn an ordinary
-    # SYCL compile into an error here. Whether SYCL-TLA can target the device at
-    # all is decided earlier by is_cutlass_arch_supported().
-    return arc_option_map.get(get_xpu_arch_for_sycl_tla(), "pvc")
+    arch = get_xpu_arch_for_sycl_tla()
+    return arc_option_map.get(arch, "pvc")
 
 
 def _sycl_compiler_options() -> list[str]:
