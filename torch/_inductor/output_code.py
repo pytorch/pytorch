@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import json
 import logging
 import os
 from functools import partial
@@ -71,7 +72,7 @@ from .runtime.autotune_cache import AutotuneCacheBundler
 
 if TYPE_CHECKING:
     from collections import Counter
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from torch._inductor import metrics
     from torch._inductor.graph import GraphLowering
@@ -100,6 +101,53 @@ if TYPE_CHECKING:
 
 
 log = logging.getLogger(__name__)
+
+_FX_GRAPH_RUNNABLE_IDENTITY_PREFIX = "# torch._inductor.fx_graph_runnable: "
+
+
+def _fx_graph_runnable_identity(fx_kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    if fx_kwargs.get("is_backward", False):
+        graph_role = "backward"
+    elif fx_kwargs.get("is_inference", False):
+        graph_role = "inference"
+    else:
+        graph_role = "forward"
+    return {
+        "graph_id": fx_kwargs.get("graph_id"),
+        "graph_role": graph_role,
+    }
+
+
+def fx_graph_runnable_metadata(fx_kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    identity = _fx_graph_runnable_identity(fx_kwargs)
+    return {
+        "name": "fx_graph_runnable",
+        "encoding": "string",
+        **identity,
+    }
+
+
+def annotate_fx_graph_runnable(source: str, fx_kwargs: Mapping[str, Any]) -> str:
+    """Put the graph identity in the runnable payload for offline consumers."""
+    if not source:
+        return source
+    if source.startswith(_FX_GRAPH_RUNNABLE_IDENTITY_PREFIX):
+        _, separator, source = source.partition("\n")
+        if not separator:
+            return ""
+    identity = _fx_graph_runnable_identity(fx_kwargs)
+    compile_id = CompileContext.current_compile_id()
+    identity.update(
+        compiled_autograd_id=(
+            compile_id.compiled_autograd_id if compile_id is not None else None
+        ),
+        frame_id=compile_id.frame_id if compile_id is not None else None,
+        frame_compile_id=(
+            compile_id.frame_compile_id if compile_id is not None else None
+        ),
+    )
+    identity = json.dumps(identity, sort_keys=True)
+    return f"{_FX_GRAPH_RUNNABLE_IDENTITY_PREFIX}{identity}\n{source}"
 
 
 @dataclasses.dataclass
@@ -971,6 +1019,24 @@ class CompiledFxGraph(OutputCode):
                 else:
                     counters["inductor"]["cudagraph_skips"] += 1
                 BoxedBool.disable(cudagraphs)
+            elif self.cudagraph_info is None:
+                # The graph compiled without CUDA graphs, so it has nothing to be
+                # wrapped with. A bundled AOTAutograd entry gets here when it is
+                # post-compiled under another triton.cudagraphs than it compiled
+                # under (deserialize_bundled_cache_entry reads the ambient flag),
+                # or holds a backward that an override_cudagraphs kept out beside
+                # its CUDA graphed forward: the two share its box.
+                reason = (
+                    "the graph having been compiled without them (triton.cudagraphs "
+                    "was off, or an override_cudagraphs kept it out)"
+                )
+                if any(is_gpu(device) for device in self.device_types):
+                    log_cudagraph_skip_and_bump_counter(
+                        format_default_skip_message(reason)
+                    )
+                else:
+                    counters["inductor"]["cudagraph_skips"] += 1
+                BoxedBool.disable(cudagraphs)
             else:
                 if is_backward:
                     if "boxed_forward_device_index" not in graph_kwargs:
@@ -1019,7 +1085,7 @@ class CompiledFxGraph(OutputCode):
         )
 
         if self._original_gm is None and self._serialized_original_gm is not None:
-            from torch._subclasses import FakeTensorMode
+            from torch._subclasses.fake_tensor import FakeTensorMode
             from torch.fx._graph_pickler import GraphPickler
             from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
@@ -1378,9 +1444,9 @@ class RegionalOutputCode(OutputCode):
         if self._serialized_graph_module is None:
             raise AssertionError("self._serialized_graph_module must not be None")
         # Get fake mode from example inputs
-        from torch._guards import detect_fake_mode, require_python_fake_mode
+        from torch._guards import detect_fake_mode
 
-        fake_mode = require_python_fake_mode(detect_fake_mode(example_inputs))
+        fake_mode = detect_fake_mode(example_inputs)
         if fake_mode is None:
             raise RuntimeError(
                 "Could not detect fake mode from example inputs. "
