@@ -42,7 +42,7 @@ def select_blockscaled_tma_plan(
     quant_block_size: tuple[int, int],
 ) -> BlockscaledTmaPlan:
     """Select the existing B200-tuned tile, cluster, masking, and grid policy."""
-    if quant_block_size != (1, 32):
+    if quant_block_size not in ((1, 32), (1, 16)):
         raise AssertionError(f"unsupported quantization block size: {quant_block_size}")
     if quant_orientation_id not in (
         _QUANT_ORIENTATION_DIM_K,
@@ -61,7 +61,22 @@ def select_blockscaled_tma_plan(
     padded_K = _ceil_div(K, 128) * 128
     needs_boundary_masking = M != padded_M or K != padded_K
 
-    if do_dim_k and not do_dim_m:
+    if scale_group_size == 16:
+        if do_dim_k and not do_dim_m:
+            ncb_k = _ceil_div(K // 16, 4)
+            tile_m_size, tile_k_size = (
+                (32, 128)
+                if M * K <= 2048 * 2048 and ncb_k % 2 == 0
+                else (128, 128 if M * K >= 4096 * 4096 and ncb_k % 2 == 0 else 64)
+            )
+        else:
+            tile_m_size, tile_k_size = (
+                _DIM_M_KM_SMALL_TILE_32_128
+                if M * K <= 2048 * 2048
+                else _DIM_KM_LARGE_TILE_64_128
+            )
+        cluster_k = 1
+    elif do_dim_k and not do_dim_m:
         s_num_col_blk_k = _ceil_div(K // scale_group_size, 4)
         # First choose the original adaptive K width. For small problems that would use K=64,
         # rotate the same-size 128x64 tile to 32x128: it keeps 128 one-group threads but gives TMA
@@ -125,7 +140,11 @@ def select_blockscaled_tma_plan(
         cluster_k = 1
 
     grid_k = _ceil_div(K, tile_k_size)
-    grid_m = _ceil_div(M, 128) * (128 // tile_m_size)
+    grid_m = (
+        _ceil_div(M, 64) * (64 // tile_m_size)
+        if scale_group_size == 16 and do_dim_m and not do_dim_k
+        else _ceil_div(M, 128) * (128 // tile_m_size)
+    )
 
     return BlockscaledTmaPlan(
         tile_m_size,
