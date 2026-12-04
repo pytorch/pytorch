@@ -603,6 +603,43 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(partial.nansum().full_tensor(), partial.full_tensor().nansum())
 
     @with_comms
+    def test_integer_partial_sum_promotion(self):
+        # Integer pieces wrap in their dtype, so promoting ops must reduce first.
+        device_mesh = self.build_device_mesh()
+        ws = self.world_size
+        rows = torch.zeros(ws, 2, dtype=torch.int8, device=self.device_type)
+        rows[0] = torch.tensor([100, 1])
+        rows[1] = torch.tensor([100, 2])
+        sharded = distribute_tensor(rows, device_mesh, [Shard(0)])
+        partial = torch.sum(sharded, 0, dtype=torch.int8)
+        self.assertEqual(partial.placements, (Partial("sum"),))
+        full = partial.full_tensor()
+
+        # Same dtype wraps alike, so these keep the Partial.
+        out = torch.sum(partial, dtype=torch.int8)
+        self.assertEqual(out.placements, (Partial("sum"),))
+        self.assertEqual(out.full_tensor(), torch.sum(full, dtype=torch.int8))
+        out = partial.to(torch.uint8)
+        self.assertEqual(out.placements, (Partial("sum"),))
+        self.assertEqual(out.full_tensor(), full.to(torch.uint8))
+
+        for fn in (
+            torch.sum,
+            lambda t: t.cumsum(0),
+            lambda t: t.to(torch.int32),
+            lambda t: t.to(torch.float32),
+        ):
+            self.assertEqual(fn(partial).full_tensor(), fn(full))
+
+        # Narrowing wraps alike too.
+        rows32 = torch.full((ws, 2), 300, dtype=torch.int32, device=self.device_type)
+        sharded32 = distribute_tensor(rows32, device_mesh, [Shard(0)])
+        partial32 = torch.sum(sharded32, 0, dtype=torch.int32)
+        out = partial32.to(torch.int8)
+        self.assertEqual(out.placements, (Partial("sum"),))
+        self.assertEqual(out.full_tensor(), partial32.full_tensor().to(torch.int8))
+
+    @with_comms
     @parametrize(
         "op_str",
         [
@@ -1832,6 +1869,26 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             self.assertEqual(so.full_tensor(), o)
 
     @with_comms
+    @parametrize("p", [1, 2, 3])
+    def test_powsum_of_pending_partial(self, p):
+        # |x|^p is not additive, pending Partial("sum") must be reduced first.
+        device_mesh = self.build_device_mesh()
+        rows = torch.zeros(self.world_size, 4, device=self.device_type)
+        rows[0] = torch.tensor([1.0, -2.0, 3.0, 0.5])
+        rows[1] = torch.tensor([-1.0, 4.0, -3.0, 2.0])
+        # Local value on rank r is rows[r]
+        partial = distribute_tensor(rows, device_mesh, [Shard(0)]).sum(0)
+        self.assertEqual(partial.placements, (Partial("sum"),))
+        full = partial.full_tensor()
+
+        got = torch.ops.aten.linalg__powsum(partial, p)
+        want = torch.ops.aten.linalg__powsum(full, p)
+        self.assertEqual(got.full_tensor(), want)
+        got = torch.ops.aten._foreach_powsum([partial], p)[0]
+        want = torch.ops.aten._foreach_powsum([full], p)[0]
+        self.assertEqual(got.full_tensor(), want)
+
+    @with_comms
     def test_foreach_norm_different_mesh(self):
         mesh_shape = (2, self.world_size // 2)
         mesh_2d = init_device_mesh(
@@ -2736,6 +2793,34 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertTrue(result1.placements[0].is_shard(1))
 
     @with_comms
+    def test_linalg_cross_broadcast(self):
+        # A size-1 dim is broadcast, so it must stay whole instead of being sharded.
+        device_mesh = self.build_device_mesh()
+        torch.manual_seed(0)
+        ws, dev = self.world_size, self.device_type
+        a = torch.randn(ws, 1, 3, device=dev)
+        b = torch.randn(1, ws, 3, device=dev)
+        expected = torch.linalg.cross(a, b)
+        placements = [Replicate(), Shard(0), Shard(1), Shard(2)]
+        for pa, pb in itertools.product(placements, repeat=2):
+            dt_a = distribute_tensor(a, device_mesh, [pa])
+            dt_b = distribute_tensor(b, device_mesh, [pb])
+            self.assertEqual(torch.linalg.cross(dt_a, dt_b).full_tensor(), expected)
+
+    @with_comms
+    def test_linalg_cross_dim_kwarg(self):
+        # dim is part of the sharding cache key: same inputs, different cross dim.
+        device_mesh = self.build_device_mesh()
+        torch.manual_seed(0)
+        a = torch.randn(3, 3, device=self.device_type)
+        b = torch.randn(3, 3, device=self.device_type)
+        dt_a = distribute_tensor(a, device_mesh, [Shard(1)])
+        dt_b = distribute_tensor(b, device_mesh, [Shard(1)])
+        for dim in (0, 1):
+            result = torch.linalg.cross(dt_a, dt_b, dim=dim)
+            self.assertEqual(result.full_tensor(), torch.linalg.cross(a, b, dim=dim))
+
+    @with_comms
     @skip_unless_torch_gpu
     def test_linalg_solve_partial(self):
         device_mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
@@ -2748,6 +2833,97 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         expected = torch.linalg.solve(A, B)
         result = torch.linalg.solve(dt_A, dt_B)
         self.assertEqual(result.full_tensor(), expected)
+
+    @with_comms
+    @skip_unless_torch_gpu
+    @parametrize(
+        "op_name",
+        [
+            "solve_triangular",
+            "cholesky_solve",
+            "triangular_solve",
+            "ldl_solve",
+            "lu_solve",
+            "solve",
+        ],
+    )
+    @parametrize(
+        "batch_case", ["same", "rhs_unbatched", "factor_unbatched", "size_one"]
+    )
+    def test_linalg_solve_broadcast_batch_dims(self, op_name, batch_case):
+        # Batch dims broadcast, so Shard(0) on all inputs hits matrix dims and size-1 dims.
+        if op_name == "ldl_solve" and batch_case == "size_one":
+            self.skipTest("eager ldl_solve mishandles 2-D batch broadcasting")
+        device_mesh = self.build_device_mesh()
+        torch.manual_seed(0)
+        ws, n, k = self.world_size, 3, 2
+        batch_a, batch_b = {
+            "same": ((ws,), (ws,)),
+            "rhs_unbatched": ((ws,), ()),
+            "factor_unbatched": ((), (ws,)),
+            "size_one": ((ws, 1), (1, ws)),
+        }[batch_case]
+        eye = torch.eye(n, device=self.device_type)
+        a = torch.randn(*batch_a, n, n, device=self.device_type)
+        rhs = torch.randn(*batch_b, n, k, device=self.device_type)
+        if op_name == "solve_triangular":
+            fn = functools.partial(torch.linalg.solve_triangular, upper=True)
+            inputs = (a.triu() + 4 * eye, rhs)
+        elif op_name == "cholesky_solve":
+            spd = a @ a.mT + n * eye
+            fn, inputs = torch.cholesky_solve, (rhs, torch.linalg.cholesky(spd))
+        elif op_name == "triangular_solve":
+            fn, inputs = torch.triangular_solve, (rhs, a.triu() + 4 * eye)
+        elif op_name == "ldl_solve":
+            LD, pivots, _ = torch.linalg.ldl_factor_ex(a + a.mT + 2 * n * eye)
+            fn, inputs = torch.linalg.ldl_solve, (LD, pivots, rhs)
+        elif op_name == "solve":
+            # (result, LU, pivots, info): LU, pivots and info only carry A's batch dims
+            fn, inputs = torch.ops.aten._linalg_solve_ex, (a + 4 * eye, rhs)
+        else:
+            LU, pivots = torch.linalg.lu_factor(a + a.mT + 2 * n * eye)
+            fn, inputs = torch.linalg.lu_solve, (LU, pivots, rhs)
+
+        results = fn(*(distribute_tensor(t, device_mesh, [Shard(0)]) for t in inputs))
+        expected = fn(*inputs)
+        if isinstance(expected, torch.Tensor):
+            results, expected = (results,), (expected,)
+        for result, expect in zip(results, expected):
+            self.assertEqual(result.full_tensor(), expect)
+        if batch_case != "size_one":
+            self.assertEqual(results[0].placements, (Shard(0),))
+
+    @with_comms
+    @skip_unless_torch_gpu
+    def test_solve_triangular_replicated_batched_a(self):
+        # Each rank solves its B shard against the matching slice of A, not all of A.
+        device_mesh = self.build_device_mesh()
+        torch.manual_seed(0)
+        ws, dev = self.world_size, self.device_type
+        A = torch.randn(ws, 3, 3, device=dev).triu() + 4 * torch.eye(3, device=dev)
+        B = torch.randn(ws, 3, 2, device=dev)
+        dt_A = distribute_tensor(A, device_mesh, [Replicate()])
+        dt_B = distribute_tensor(B, device_mesh, [Shard(0)])
+        result = torch.linalg.solve_triangular(dt_A, dt_B, upper=True)
+        expected = torch.linalg.solve_triangular(A, B, upper=True)
+        self.assertEqual(result.full_tensor(), expected)
+        self.assertEqual(result.placements, (Shard(0),))
+
+    @with_comms
+    @skip_unless_torch_gpu
+    def test_linalg_solve_vector_rhs(self):
+        # B is a batch of vectors if it is 1-D or has A's shape without the last dim.
+        device_mesh = self.build_device_mesh()
+        torch.manual_seed(0)
+        ws, dev = self.world_size, self.device_type
+        A = torch.randn(ws, 3, 3, device=dev) + 4 * torch.eye(3, device=dev)
+        dt_A = distribute_tensor(A, device_mesh, [Shard(0)])
+        for b in (torch.randn(ws, 3, device=dev), torch.randn(3, device=dev)):
+            result = torch.linalg.solve(
+                dt_A, distribute_tensor(b, device_mesh, [Shard(0)])
+            )
+            self.assertEqual(result.full_tensor(), torch.linalg.solve(A, b))
+            self.assertEqual(result.placements, (Shard(0),))
 
     @with_comms
     def test_inter_area_uint8_partial(self):
