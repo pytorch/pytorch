@@ -1527,6 +1527,15 @@ class TritonOverrides(OpOverrides):
             return f"tl.where({non_finite}, {x} * 0.0, 0.0)"
         return f"{x} - {y}"
 
+    @staticmethod
+    def mul(x, y):
+        if utils.is_strict_cuda_triton() and (
+            dtype := get_dtype_handler().mul(x, y)
+        ) in (torch.float32, torch.float64):
+            x = TritonOverrides._cast_libdevice_arg(x, dtype)
+            y = TritonOverrides._cast_libdevice_arg(y, dtype)
+        return f"{x} * {y}"
+
     @classmethod
     def _cast_libdevice_arg(cls, arg, dtype: torch.dtype) -> str:
         if isinstance(arg, torch._prims_common.Number):

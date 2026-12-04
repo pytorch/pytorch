@@ -20,6 +20,7 @@ os.environ["PYTORCH_SUM_INNER_TREE"] = "1"
 import torch
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._dynamo.utils import counters
+from torch._higher_order_ops import foreach_map
 from torch._inductor import config, metrics
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import run_and_get_code
@@ -803,6 +804,16 @@ def _arithmetic_opmath(p, x, y):
 
 STRICT_CASES += [
     Case(
+        "softshrink_backward_threshold",
+        lambda p, grad, x: torch.ops.aten.softshrink_backward.default(grad, x, p.lambd),
+        lambda p: _flipped(specials(p.dtype, p.device)),
+        dtypes=(torch.float16, torch.bfloat16, torch.float32),
+        grid={
+            "numerics": STRICT_MODES,
+            "lambd": (-0.5, 0.0, 0.3, float("inf"), float("nan")),
+        },
+    ),
+    Case(
         "bessel_opmath",
         _special_op,
         lambda p: (exhaustive_16bit(p.dtype, p.device),),
@@ -883,6 +894,14 @@ STRICT_CASES += [
         check={"code": ("@triton.jit",)},
     ),
 ]
+
+
+def _mul_cpu_scalar(p, x, scalar):
+    if p.foreach:
+        if p.scalar_left:
+            return foreach_map(torch.mul, scalar, [x])[0]
+        return foreach_map(torch.mul, [x], scalar)[0]
+    return scalar * x if p.scalar_left else x * scalar
 
 
 def _tanh_backward_scalar_cast_inputs(p):
@@ -1000,6 +1019,21 @@ def _eager_division_inputs(p):
 
 
 STRICT_CASES += [
+    Case(
+        "mul_cpu_scalar_specials",
+        _mul_cpu_scalar,
+        lambda p: [
+            (specials(p.dtype, p.device), scalar)
+            for scalar in specials(p.scalar_dtype, "cpu")[:7]
+        ],
+        dtypes=(torch.float64,),
+        grid={
+            "numerics": STRICT_MODES,
+            "scalar_left": (False, True),
+            "scalar_dtype": (torch.float32, torch.float64),
+            "foreach": (False, True),
+        },
+    ),
     Case(
         "tanh_backward_scalar_cast",
         lambda p, grad, output: torch.ops.aten.tanh_backward.default(grad, output),
@@ -1337,6 +1371,22 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
                     if not inner_tree:
                         reenable_op_overrides(enable_op_symbols="sum.dim_IntList")
                     torch._dynamo.reset()
+
+    @dtypes(torch.float16, torch.bfloat16, torch.float32)
+    def test_softshrink_backward_overflow(self, device, dtype):
+        x = torch.ones(4, device=device, dtype=dtype)
+        lambd = torch.finfo(dtype).max * 2
+
+        def fn(x):
+            return torch.ops.aten.softshrink_backward.default(x, x, lambd)
+
+        with self.assertRaisesRegex(RuntimeError, "overflow"):
+            fn(x)
+        compiled = torch.compile(
+            fn, fullgraph=True, options={"numerics": "strict_pointwise"}
+        )
+        with self.assertRaisesRegex(Exception, "overflow"):
+            compiled(x)
 
     @ops(
         [op for op in op_db if op.name in ("abs", "neg", "angle", "frexp", "signbit")],
