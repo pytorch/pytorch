@@ -67,6 +67,7 @@ class DTensorInplaceViewTest(DTensorContinuousTestBase):
             subtest((aten.squeeze_.dim, (4, 1), (1,), Shard(0)), name="squeeze_dim"),
             subtest((aten.squeeze_.dims, (4, 1), ((1,),), Shard(0)), name="dims"),
             subtest((aten.squeeze_.dim, (0, 1), (1,), Shard(0)), name="empty"),
+            subtest((aten.squeeze_.default, (0, 1, 4), (), Shard(0)), name="zero_size"),
             subtest((aten.squeeze_.dim, (4, 2), (1,), Shard(0)), name="noop"),
             subtest((aten.t_.default, (3, 3), (), Replicate()), name="square_t"),
             subtest((aten.t_.default, (2, 3), (), Replicate()), name="rectangular_t"),
