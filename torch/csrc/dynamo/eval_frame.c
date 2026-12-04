@@ -21,6 +21,8 @@ PyObject* guard_complete_hook = NULL;
 
 typedef struct {
   int active_dynamo_threads;
+  // Mirrors eval_frame.py's _disabled_region_run_only.
+  int disabled_region_run_only;
 } ModuleState;
 
 static Py_tss_t eval_frame_callback_key = Py_tss_NEEDS_INIT;
@@ -599,39 +601,7 @@ void clear_old_frame_if_python_312_plus(
 
 #endif // !IS_PYTHON_3_13_PLUS
 
-static PyObject* increment_working_threads(
-    PyThreadState* tstate,
-    PyObject* module) {
-  ModuleState* state = PyModule_GetState(module);
-
-  if (state != NULL) {
-    state->active_dynamo_threads = state->active_dynamo_threads + 1;
-    if (state->active_dynamo_threads > 0) {
-      enable_eval_frame_shim(tstate);
-    }
-  }
-
-  Py_RETURN_NONE;
-}
-
-static PyObject* decrement_working_threads(
-    PyThreadState* tstate,
-    PyObject* module) {
-  ModuleState* state = PyModule_GetState(module);
-
-  if (state != NULL) {
-    if (state->active_dynamo_threads > 0) {
-      state->active_dynamo_threads = state->active_dynamo_threads - 1;
-      if (state->active_dynamo_threads == 0) {
-        enable_eval_frame_default(tstate);
-      }
-    }
-  }
-
-  Py_RETURN_NONE;
-}
-
-PyObject* dynamo_set_eval_frame(PyObject* new_callback, PyObject* module) {
+static PyObject* set_eval_frame(PyObject* new_callback, ModuleState* state) {
   // Change the eval frame callback and return the old one
   //  - None: disables TorchDynamo
   //  - False: run-only mode (reuse existing compiles)
@@ -644,9 +614,14 @@ PyObject* dynamo_set_eval_frame(PyObject* new_callback, PyObject* module) {
   // reference counts.
   if (old_callback != new_callback) {
     if (Py_IsNone(new_callback)) {
-      decrement_working_threads(PyThreadState_GET(), module);
+      if (state->active_dynamo_threads) {
+        if (!(--state->active_dynamo_threads)) {
+          enable_eval_frame_default(PyThreadState_GET());
+        }
+      }
     } else {
-      increment_working_threads(PyThreadState_GET(), module);
+      ++state->active_dynamo_threads;
+      enable_eval_frame_shim(PyThreadState_GET());
     }
 
     Py_INCREF(new_callback);
@@ -667,6 +642,10 @@ PyObject* dynamo_set_eval_frame(PyObject* new_callback, PyObject* module) {
   return old_callback;
 }
 
+PyObject* dynamo_set_eval_frame(PyObject* callback, PyObject* module) {
+  return set_eval_frame(callback, PyModule_GetState(module));
+}
+
 static PyObject* set_eval_frame_py(PyObject* module, PyObject* callback) {
   if (!Py_IsNone(callback) && !Py_IsFalse(callback) &&
       !PyCallable_Check(callback)) {
@@ -679,6 +658,49 @@ static PyObject* set_eval_frame_py(PyObject* module, PyObject* callback) {
       !Py_IsNone(callback),
       Py_IsFalse(callback));
   return dynamo_set_eval_frame(callback, module);
+}
+
+static PyObject* set_disabled_region_run_only_py(
+    PyObject* module,
+    PyObject* run_only) {
+  if (!PyBool_Check(run_only)) {
+    PyErr_SetString(PyExc_TypeError, "expected bool");
+    return NULL;
+  }
+  ((ModuleState*)PyModule_GetState(module))->disabled_region_run_only =
+      Py_IsTrue(run_only);
+  Py_RETURN_NONE;
+}
+
+// Calls args[0] with the remaining arguments the way torch._dynamo.disable's
+// wrapper would. _disable_compiled_graph binds a compiled graph to it with
+// functools.partial.
+static PyObject* call_disabled_py(
+    PyObject* module,
+    PyObject* const* args,
+    Py_ssize_t nargs,
+    PyObject* kwnames) {
+  if (nargs < 1) {
+    PyErr_SetString(PyExc_TypeError, "expected a callable");
+    return NULL;
+  }
+  // Same transitions as the Python wrapper. Run-only mode goes through None
+  // to keep set_eval_frame's working-thread count balanced. Unlike the Python
+  // wrapper, this bypasses the enable_compiler_set_eval_frame killswitch, which
+  // only matters if it is turned off while a compiled region is running.
+  ModuleState* state = PyModule_GetState(module);
+  PyObject* prior = set_eval_frame(Py_None, state);
+  bool run_only = state->disabled_region_run_only;
+  if (run_only) {
+    Py_DECREF(set_eval_frame(Py_False, state));
+  }
+  PyObject* result = PyObject_Vectorcall(args[0], args + 1, nargs - 1, kwnames);
+  if (run_only) {
+    Py_DECREF(set_eval_frame(Py_None, state));
+  }
+  Py_DECREF(set_eval_frame(prior, state));
+  Py_DECREF(prior);
+  return result;
 }
 
 static PyObject* set_skip_guard_eval_unsafe(
@@ -818,6 +840,14 @@ static PyObject* set_fullgraph_error_on_nested_compile_py(
 static PyMethodDef _methods[] = {
     {"set_eval_frame", set_eval_frame_py, METH_O, NULL},
     {"set_skip_guard_eval_unsafe", set_skip_guard_eval_unsafe, METH_O, NULL},
+    {"_set_disabled_region_run_only",
+     set_disabled_region_run_only_py,
+     METH_O,
+     NULL},
+    {"_call_disabled",
+     (PyCFunction)(void (*)(void))call_disabled_py,
+     METH_FASTCALL | METH_KEYWORDS,
+     NULL},
     {"get_eval_frame_callback", get_eval_frame_callback_py, METH_NOARGS, NULL},
     {"reset_code", reset_code, METH_O, NULL},
     {"unsupported", unsupported, METH_VARARGS, NULL},
