@@ -360,7 +360,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
                 else:
                     getattr(builtins.frozendict, name)(*args)
             except TypeError as error:
-                return x + 1, str(error) if name == "__len__" else None
+                return x + 1, str(error)
             return x - 1, None
 
         x = torch.randn(3)
