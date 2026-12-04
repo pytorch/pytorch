@@ -47,7 +47,6 @@ import unittest
 import weakref
 from collections import defaultdict, deque
 from typing import Any, cast, NoReturn, TYPE_CHECKING, TypeAlias, TypeVar
-from typing_extensions import TypeIs
 
 import torch
 import torch._logging
@@ -124,12 +123,7 @@ from .output_graph import (
     OutputGraph,
     StackLocalsMetadata,
 )
-from .polyfills import (
-    impl_IS_MAPPING,
-    impl_MATCH_CLASS,
-    impl_MATCH_KEYS,
-    impl_MATCH_SEQUENCE,
-)
+from .polyfills import impl_MATCH_CLASS, impl_MATCH_KEYS
 from .replay_record import ExecutionRecorder
 from .resume_execution import (
     ContinueExecutionCache,
@@ -168,6 +162,7 @@ from .utils import (
 )
 from .variables.base import (
     AttributeMutationNew,
+    maybe_get_python_type,
     SourceLocation,
     typestr,
     ValueMutationNew,
@@ -226,6 +221,10 @@ from .variables.object_protocol import (
     generic_setitem,
     mro_attr_source,
     mro_lookup,
+    Py_TPFLAGS_MAPPING,
+    Py_TPFLAGS_SEQUENCE,
+    pyexception_class_check,
+    pyexception_instance_check,
     pyiter_send,
     pysequence_contains,
     type_is_immutable,
@@ -254,7 +253,7 @@ from .variables.user_defined import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
-    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch._subclasses.fake_tensor import CppFakeTensorMode, FakeTensorMode
 
     from .package import CompilePackage
 
@@ -1353,28 +1352,12 @@ class BytecodeDispatchTableMeta(type):
         cls.dispatch_table = [dispatch_table.get(i) for i in range(2**8)]
 
 
-def pyexception_class_check(val: VariableTracker) -> TypeIs[ExceptionTypes]:
-    # Mirror's CPython PyExceptionClass_Check
-    # https://github.com/python/cpython/blob/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Include/pyerrors.h#L60-L62
-    if isinstance(val, variables.BuiltinVariable):
-        return issubclass(val.fn, BaseException)
-    return isinstance(val, UserDefinedExceptionClassVariable)
-
-
-def pyexception_instance_check(val: VariableTracker) -> TypeIs[ExceptionVals]:
-    # Mirror's CPython PyExceptionInstance_Check
-    # https://github.com/python/cpython/blob/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Include/pyerrors.h#L64-L65
-    return isinstance(
-        val, (variables.ExceptionVariable, UserDefinedExceptionObjectVariable)
-    )
-
-
 def pyerr_given_exception_match(err: VariableTracker, exc: type[BaseException]) -> bool:
     # Mirror's PyErr_GivenExceptionMatch
     if pyexception_class_check(err):
-        return issubclass(err.fn, exc)
+        return issubclass(err.as_python_constant(), exc)
     if pyexception_instance_check(err):
-        return issubclass(err.exc_type, exc)
+        return issubclass(err.python_type(), exc)
     return False
 
 
@@ -2683,9 +2666,9 @@ class InstructionTranslatorBase(
         # module-__dict__ accesses to the name graph-break instead of
         # racing the replayed delete. The entry keeps the dict alive so its
         # id() key cannot be reused.
-        entry = self.output.deleted_globals_by_dict.get(id(self.f_globals))
+        entry = side_effects.deleted_globals_by_dict.get(id(self.f_globals))
         if entry is None:
-            self.output.deleted_globals_by_dict[id(self.f_globals)] = (
+            side_effects.deleted_globals_by_dict[id(self.f_globals)] = (
                 self.f_globals,
                 {name},
             )
@@ -2979,7 +2962,7 @@ class InstructionTranslatorBase(
         if (
             value
             and pyexception_instance_check(value)
-            and issubclass(value.exc_type, exception.fn)
+            and issubclass(value.python_type(), exception.as_python_constant())
         ):
             instance = value
         else:
@@ -3151,9 +3134,7 @@ class InstructionTranslatorBase(
         val = self.stack[-1]
         if not pyexception_instance_check(val):
             raise AssertionError("expected _exception_instance_check(val) to be true")
-        typ = SourcelessBuilder.create_internal_builtin(
-            val.exc_type  # type: ignore[attr-defined, union-attr]
-        )
+        typ = SourcelessBuilder.create_internal_builtin(val.python_type())
         tb = val.tp_getattro_impl(
             # pyrefly: ignore[bad-argument-type]
             self,
@@ -3360,7 +3341,7 @@ class InstructionTranslatorBase(
                     "catching classes that do not inherit from BaseException is not allowed",
                 )
             if pyexception_instance_check(exc_instance) and issubclass(
-                exc_instance.exc_type,  # type: ignore[union-attr]
+                exc_instance.python_type(),
                 expected_type.fn,  # type: ignore[attr-defined]
             ):
                 return True
@@ -3505,8 +3486,9 @@ class InstructionTranslatorBase(
 
     def _load_attr(self, attr: Any) -> None:
         obj = self.pop().realize()
+        deleted_globals = self.output.side_effects.deleted_globals_by_dict
         if (
-            self.output.deleted_globals_by_dict
+            deleted_globals
             and isinstance(obj, variables.PythonModuleVariable)
             and attr == "__dict__"
         ):
@@ -3515,7 +3497,7 @@ class InstructionTranslatorBase(
             # view derived from the dict model is stale after a delete.
             self.output.check_deleted_global_access(obj.value.__dict__, None)
         elif (
-            self.output.deleted_globals_by_dict
+            deleted_globals
             and isinstance(obj, variables.PythonModuleVariable)
             and not self.output.side_effects.has_pending_mutation_of_attr(obj, attr)
         ):
@@ -3526,6 +3508,9 @@ class InstructionTranslatorBase(
                 self.push(result)
                 return
         except Unsupported:
+            # A constant partial is a fresh object, so its dict read loses the effect.
+            if isinstance(obj, FunctoolsPartialVariable) and attr == "__dict__":
+                raise
             if not obj.is_python_constant():
                 raise
             if isinstance(
@@ -4176,7 +4161,7 @@ class InstructionTranslatorBase(
         ):
             return False
         return (
-            all(b.can_restore() for b in self.block_stack)
+            (not self.block_stack or all(b.can_restore() for b in self.block_stack))
             and not self.one_graph
             # Only the leaf tracer's error_on_graph_break should be used
             and (self.is_child_tracer_active or not self.error_on_graph_break)
@@ -4619,7 +4604,7 @@ class InstructionTranslatorBase(
             raise AssertionError(
                 f"expected _exception_instance_check(val) to be true, got {val}"
             )
-        if val.exc_type is StopIteration:  # type: ignore[union-attr]
+        if val.python_type() is StopIteration:
             new_val = VariableTracker.build(self, RuntimeError).call_function(
                 self,  # type: ignore[arg-type]
                 [VariableTracker.build(self, "generator raised StopIteration")],
@@ -4748,29 +4733,15 @@ class InstructionTranslatorBase(
         else:
             self.push(tos.call_method(self, "__len__", [], {}))
 
+    # CPython tests these tp_flags bits, not isinstance. A type inherits only
+    # one of them, from the first base in its MRO that has one.
     def MATCH_MAPPING(self, inst: Instruction) -> None:
-        """
-        If STACK[-1] is an instance of collections.abc.Mapping, push True.
-        Otherwise, push False
-        """
-        tos = self.stack[-1]
-        self.push(
-            self.inline_user_function_return(
-                VariableTracker.build(self, impl_IS_MAPPING),
-                [tos],
-                {},
-            )
-        )
+        flags = maybe_get_python_type(self.stack[-1]).__flags__
+        self.push(VariableTracker.build(self, bool(flags & Py_TPFLAGS_MAPPING)))
 
     def MATCH_SEQUENCE(self, inst: Instruction) -> None:
-        tos = self.stack[-1]
-        self.push(
-            self.inline_user_function_return(
-                VariableTracker.build(self, impl_MATCH_SEQUENCE),
-                [tos],
-                {},
-            )
-        )
+        flags = maybe_get_python_type(self.stack[-1]).__flags__
+        self.push(VariableTracker.build(self, bool(flags & Py_TPFLAGS_SEQUENCE)))
 
     def MATCH_CLASS(self, inst: Instruction) -> None:
         subject, cls, names = self.popn(3)
@@ -5003,8 +4974,13 @@ class InstructionTranslatorBase(
 
         return ctx.enter(self)  # type: ignore[arg-type]
 
-    @staticmethod
-    def unsupported_ctx_graph_break(ctx: VariableTracker) -> NoReturn:
+    def unsupported_ctx_graph_break(self, ctx: VariableTracker) -> NoReturn:
+        if isinstance(ctx, UserDefinedObjectVariable):
+            cls = ctx.python_type()
+            for name in ("__enter__", "__exit__"):
+                if not hasattr(cls, name):
+                    msg = f"'{cls.__name__}' object does not support the context manager protocol (missed {name} method)"
+                    raise_observed_exception(TypeError, self, args=[msg])
         unimplemented(
             gb_type="Unsupported context manager",
             context=f"Attempted SETUP_WITH/BEFORE_WITH/LOAD_SPECIAL on {ctx}",
@@ -5392,7 +5368,7 @@ class InstructionTranslatorBase(
         return global_name
 
     @property
-    def fake_mode(self) -> FakeTensorMode | None:
+    def fake_mode(self) -> FakeTensorMode | CppFakeTensorMode | None:
         return self.output.tracing_context.fake_mode
 
     @contextlib.contextmanager
@@ -6556,7 +6532,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         self._parent_frame_summary: traceback.FrameSummary | None = None
 
     @property
-    def fake_mode(self) -> FakeTensorMode | None:
+    def fake_mode(self) -> FakeTensorMode | CppFakeTensorMode | None:
         return self.parent.fake_mode
 
     def run_ctx_mgr(self) -> Any:
@@ -6668,13 +6644,12 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
 
     def _load_global(self, inst: Instruction) -> None:
         name = inst.argval
-        if name not in self.f_globals:
-            return self.load_builtin(inst)
-
         if self.output.global_scope is self.f_globals:
             # If the global scope matches that of the root frame, use handler in
             # root frame instruction translator, to enforce consistency.
             super()._load_global(inst)
+        elif name not in self.f_globals:
+            self.load_builtin(inst)
         else:
             _, fglobals_vt, global_source = self.get_globals_source_and_value(name)
             if self._global_deleted_in_trace(fglobals_vt, name):

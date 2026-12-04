@@ -8,6 +8,8 @@ ciflow_push_tags:
 - ciflow/binaries
 - ciflow/binaries_libtorch
 - ciflow/binaries_wheel
+- ciflow/cpp-faketensor
+- ciflow/distributed-rdma
 - ciflow/docker
 - ciflow/dtensor
 - ciflow/gb300
