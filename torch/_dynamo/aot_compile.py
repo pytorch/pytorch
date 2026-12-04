@@ -924,7 +924,7 @@ class AOTCompiledFunction:
                     )
         for name in output_graph.constant_result_names:
             guard_scope.setdefault(name, output_graph.global_scope[name])
-        # No disown for an alias: import_source and CompilePackage._install_global
+        # No disown for an alias: import_source and _Installation.bind
         # bind one by plain dict assignment, and only install_global_unsafe
         # creates a CleanupHook, never for an alias.
         for alias, module_name in self._artifacts.runtime_env.import_sources.items():
