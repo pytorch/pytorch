@@ -598,7 +598,10 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 gb_type="dict storage mutation on OrderedDict",
                 context=f"dict.{name}",
                 explanation="Base dict writes bypass OrderedDict's linked storage.",
-                hints=["Use OrderedDict methods to preserve its linked storage."],
+                hints=[
+                    "Use OrderedDict methods to preserve its linked storage.",
+                    *graph_break_hints.SUPPORTABLE,
+                ],
                 cache_eager=True,
             )
 
