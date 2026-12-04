@@ -4683,7 +4683,11 @@ def tensor(data, *, dtype=None, device=None, layout=None, pin_memory=False):
         def inner_fn(index):
             return ops.constant(data, dtype)
 
-    elif len(data) == 0 or isinstance(data[0], (float, int)) and len(data) <= 8:
+    elif (
+        len(data) == 0
+        or isinstance(data[0], (float, int))
+        and len(data) <= get_max_inline_constant_numel(decode_device(device))
+    ):
         # inline small tensors
         ranges.append(sympy.Integer(len(data)))
 
@@ -6209,6 +6213,7 @@ def _pool_argmax_inner_fn(x, kernel_size, inner_fn):
         is_triton(x)
         or ir.get_device_type(x) == "mps"
         or (ir.get_device_type(x) == "cpu" and config.cpu_backend == "cpp")
+        or V.graph.has_feature(x, BackendFeature.LOGICAL_INDEX_ARGREDUCE)
     )
     if len(kernel_size) == 1 or not supports_logical_index_argreduce:
         return inner_fn
@@ -7827,6 +7832,7 @@ def _make_reduction_inner(
         is_triton(x)
         or ir.get_device_type(x) == "mps"
         or (ir.get_device_type(x) == "cpu" and config.cpu_backend == "cpp")
+        or V.graph.has_feature(x, BackendFeature.LOGICAL_INDEX_ARGREDUCE)
     )
     should_compute_logical_index = (
         reduction_type
@@ -9389,7 +9395,11 @@ register_lowering(
 register_lowering(prims.nextafter, broadcast=True, type_promotion_kind=None)(nextafter)
 
 
-from .codegen.common import BackendFeature, pointwise_overrides_data
+from .codegen.common import (
+    BackendFeature,
+    get_max_inline_constant_numel,
+    pointwise_overrides_data,
+)
 
 
 def _get_pointwise_overrides(ns, name):
