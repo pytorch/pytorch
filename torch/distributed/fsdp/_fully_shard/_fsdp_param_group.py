@@ -1146,13 +1146,14 @@ class FSDPParamGroup:
             self._sharded_state = ShardedState.SHARDED
 
     def _to_sharded_post_forward(self):
-        if not self.is_sharded_post_forward:
-            # Check every parameter before resharding any
-            for fsdp_param in self.fsdp_params:
-                fsdp_param.check_post_forward_reshard()
-            for fsdp_param in self.fsdp_params:
-                fsdp_param.to_sharded_post_forward()
-            self._sharded_state = ShardedState.SHARDED_POST_FORWARD
+        if self.is_sharded or self.is_sharded_post_forward:
+            return
+        # Check every parameter before resharding any
+        for fsdp_param in self.fsdp_params:
+            fsdp_param.check_post_forward_reshard()
+        for fsdp_param in self.fsdp_params:
+            fsdp_param.to_sharded_post_forward()
+        self._sharded_state = ShardedState.SHARDED_POST_FORWARD
 
     def _to_unsharded(self):
         if not self.is_unsharded:
