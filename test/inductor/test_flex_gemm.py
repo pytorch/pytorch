@@ -45,7 +45,7 @@ from torch.testing._internal.common_cuda import (
 )
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_quantized import (
-    _bfloat16_to_float4_e2m1fn_x2,
+    _float32_to_float4_e2m1fn_x2,
     data_to_nvfp4_scale,
     from_blocked,
     to_blocked as to_blocked_reference,
@@ -1560,20 +1560,18 @@ class FlexGemmTestCase(TestCase):
         """Return quantized tensors, scales, public options, and a native GEMM reference."""
 
         global_a, global_b = (None, None) if global_scales is None else global_scales
-        a = torch.randn(m, k, device=device, dtype=torch.bfloat16)
-        b = torch.randn(n, k, device=device, dtype=torch.bfloat16) / math.sqrt(k)
+        a = torch.randn(m, k, device=device, dtype=torch.float32)
+        b = torch.randn(n, k, device=device, dtype=torch.float32) / math.sqrt(k)
         operands, scales = [], []
         for value, global_scale in zip((a, b), (global_a, global_b)):
             if global_scale is not None:
-                value = value.float() / global_scale
+                value = value / global_scale
             if format_name == "mxfp8_e4m3":
                 scale, quantized = to_mxfp(value)
             else:
                 scale = data_to_nvfp4_scale(value)
                 normalized = value.unflatten(-1, (-1, 16)) / scale.float().unsqueeze(-1)
-                quantized = _bfloat16_to_float4_e2m1fn_x2(
-                    normalized.flatten(-2).bfloat16()
-                )
+                quantized = _float32_to_float4_e2m1fn_x2(normalized.flatten(-2))
             operands.append(quantized)
             scales.append([to_blocked_reference(scale)])
             if global_scale is not None:
@@ -8650,11 +8648,11 @@ class TestFlexGemmScaledMmDevice(FlexGemmTestCase):
     def test_nvfp4_scaled_mm_global_scale_product_avoids_overflow(self, device):
         m = n = 128
         k = 256
-        a = _bfloat16_to_float4_e2m1fn_x2(
-            torch.ones(m, k, device=device, dtype=torch.bfloat16)
+        a = _float32_to_float4_e2m1fn_x2(
+            torch.ones(m, k, device=device, dtype=torch.float32)
         )
-        b = _bfloat16_to_float4_e2m1fn_x2(
-            torch.ones(n, k, device=device, dtype=torch.bfloat16)
+        b = _float32_to_float4_e2m1fn_x2(
+            torch.ones(n, k, device=device, dtype=torch.float32)
         ).t()
         block_a = to_blocked_reference(
             torch.ones(m, k // 16, device=device, dtype=torch.float8_e4m3fn)
