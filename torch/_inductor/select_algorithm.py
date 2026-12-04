@@ -4718,6 +4718,11 @@ class AlgorithmSelectorCache(PersistentCache):
         self.add_preprocessing_fn(filter_choices_by_name_regex)
         self.add_preprocessing_fn(filter_choices_by_desc_regex)
 
+    def has_user_preprocessing_fns(self) -> bool:
+        """Whether add_preprocessing_fn registered functions beyond the defaults."""
+        defaults = (filter_choices_by_name_regex, filter_choices_by_desc_regex)
+        return any(fn not in defaults for fn in self.preprocessing_fns)
+
     def cache_clear(self) -> None:
         self.precompile_cache.clear()
         self.prescreening_cache.clear()

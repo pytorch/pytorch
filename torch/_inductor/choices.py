@@ -53,7 +53,7 @@ if TYPE_CHECKING:
     from .codegen.common import BackendFeature, KernelTemplate
     from .codegen.simd_kernel_features import SIMDKernelFeatures
     from .codegen.triton import TritonKernel
-    from .ir import ChoiceCaller
+    from .ir import ChoiceCaller, Layout
     from .kernel_template_choice import KernelTemplateChoice
 
     from torch.utils._ordered_set import OrderedSet  # isort: skip
@@ -705,6 +705,24 @@ class InductorChoices:
             hint = _numel_hint(numel)
             return hint is None or hint < config.realize_modular_view_min_numel
         return True
+
+    def bmm_small_template_config(
+        self, kernel_inputs: MMKernelInputs, layout: Layout
+    ) -> dict[str, Any] | None:
+        """
+        Decide whether a large-batch bmm whose matrices are smaller than one
+        GEMM tile uses the Triton bmm template. Consulted by tuned_bmm outside
+        max-autotune, deterministic and batch-invariant modes, and when no
+        add_preprocessing_fn filter is registered. Returns the complete keyword
+        arguments of the bmm template (BLOCK_M, BLOCK_N, BLOCK_K, GROUP_M,
+        EVEN_K, ACC_TYPE, ALLOW_TF32, USE_FAST_ACCUM, num_stages, num_warps), in
+        which case that single template choice replaces the normal choices (and
+        get_template_configs) without benchmarking, or None to keep the normal
+        choices.
+        """
+        from .kernel.bmm import _small_bmm_template_config
+
+        return _small_bmm_template_config(kernel_inputs, layout)
 
     @staticmethod
     def should_use_cooperative_reduction(

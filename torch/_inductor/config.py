@@ -784,6 +784,13 @@ bmm_shared_a: bool = Config(
     env_name_force="TORCHINDUCTOR_BMM_SHARED_A_TEMPLATE_ENABLED",
 )
 
+# Opt in to the shape-based Triton template for large-batch, small-matrix CUDA
+# bmm on datacenter Blackwell GPUs outside max-autotune.
+bmm_small_template: bool = Config(
+    default=False,
+    env_name_force="TORCHINDUCTOR_BMM_SMALL_TEMPLATE",
+)
+
 
 # Configures the maximum number of NVIDIA Universal GEMM (NVGEMM)
 # heuristic-ranked configs to profile per kernel family in max_autotune.

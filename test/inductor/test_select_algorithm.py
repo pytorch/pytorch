@@ -10,7 +10,10 @@ import torch._dynamo.config as dynamo_config
 import torch._inductor.config as inductor_config
 import torch._inductor.select_algorithm as select_algorithm
 import torch.nn.functional as F
-from torch._dynamo.testing import expectedFailureDynamicWrapper
+from torch._dynamo.testing import (
+    CompileCounterWithBackend,
+    expectedFailureDynamicWrapper,
+)
 from torch._dynamo.utils import counters
 from torch._inductor import config
 from torch._inductor.autotune_process import (
@@ -40,8 +43,10 @@ from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
 from torch.profiler import kineto_available
 from torch.testing import FileCheck
 from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
     IS_LINUX,
     MI300_ARCH,
+    parametrize,
     skipIfRocmArch,
     TEST_XPU,
     xfailIf,
@@ -2178,6 +2183,232 @@ class TestTemplateRender(TestCase):
         self.assertEqual(actual, expected, atol=1e-4, rtol=1e-4)
         self.assertIn("tl.atomic_add", code)
         self.assertFalse(self._template_kernel_has_atomic_add(code))
+
+
+@requires_triton()
+@unittest.skipIf(
+    not torch.cuda.is_available() or torch.version.hip,
+    "default-mode small bmm routing is CUDA-only",
+)
+class TestSmallBmmTemplate(TestCase):
+    """Default-mode routing of large-batch, tile-sized bmm to the Triton template."""
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(inductor_config.patch(bmm_small_template=True))
+        counters.clear()
+        # The rule is enabled only on datacenter Blackwell; exercise it on any
+        # CUDA GPU.
+        patcher = patch(
+            "torch._inductor.kernel.bmm.is_datacenter_blackwell_arch",
+            return_value=True,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _compile(self, fn, *args):
+        out, code = run_and_get_code(torch.compile(fn), *args)
+        self.assertEqual(out, fn(*args))
+        return "\n".join(code)
+
+    def _operand(self, b, rows, cols, dtype=torch.bfloat16, transposed=False):
+        if transposed:
+            return torch.randn(b, cols, rows, device=GPU_TYPE, dtype=dtype).mT
+        return torch.randn(b, rows, cols, device=GPU_TYPE, dtype=dtype)
+
+    @parametrize("dtype", (torch.float16, torch.bfloat16))
+    @parametrize("layout", ("NN", "TN", "NT"))
+    @parametrize("mnk", ((16, 128, 8), (128, 16, 32), (32, 128, 48)))
+    def test_routes_to_template(self, dtype, layout, mnk):
+        m, n, k = mnk
+        a = self._operand(4096, m, k, dtype, layout[0] == "T")
+        b = self._operand(4096, k, n, dtype, layout[1] == "T")
+        code = self._compile(torch.bmm, a, b)
+        self.assertEqual(counters["inductor"]["bmm_small_template"], 1)
+        self.assertNotIn("extern_kernels.bmm", code)
+
+    @parametrize(
+        "mnk",
+        (
+            (32, 128, 64),  # K and min(M, N) at their bounds
+            (8, 256, 32),  # max(M, N) at its bound
+            (128, 32, 32),  # tall: K and M * N at their bounds
+        ),
+    )
+    def test_routes_at_bounds(self, mnk):
+        m, n, k = mnk
+        a, b = self._operand(4096, m, k), self._operand(4096, k, n)
+        self._compile(torch.bmm, a, b)
+        self.assertEqual(counters["inductor"]["bmm_small_template"], 1)
+
+    def test_strided_operands_and_large_batch(self):
+        # A storage offset with padded rows, and a batch above the 65535 grid
+        # limit of one launch dimension.
+        a = self._operand(70000, 18, 16)[:, 1:17]
+        b = self._operand(70000, 16, 16)
+        self._compile(torch.bmm, a, b)
+        self.assertEqual(counters["inductor"]["bmm_small_template"], 1)
+
+    def test_prologue_with_partial_k_block(self):
+        # K=8 is masked inside a 16-wide K block; the masked lanes of a
+        # non-zero-preserving prologue must not contribute.
+        def fn(a, b):
+            return torch.bmm(a + 1, b + 1)
+
+        a, b = self._operand(4096, 16, 8), self._operand(4096, 8, 128)
+        self._compile(fn, a, b)
+        self.assertEqual(counters["inductor"]["bmm_small_template"], 1)
+
+    def test_fused_producer_and_consumer(self):
+        # M=24 is not a multiple of the block, the operand is a computed buffer,
+        # and the pointwise consumer fuses into the template.
+        def fn(a, b):
+            return torch.bmm(a.relu(), b) * 2
+
+        a, b = self._operand(4096, 24, 16), self._operand(4096, 16, 128)
+        code = self._compile(fn, a, b)
+        self.assertEqual(counters["inductor"]["bmm_small_template"], 1)
+        self.assertNotIn("extern_kernels.bmm", code)
+        self.assertIn("triton_tem_fused_bmm_mul", code)
+
+    @parametrize(
+        "case",
+        (
+            dict(m=16, n=16, k=128),  # large K
+            dict(m=64, n=64, k=16),  # neither matrix dimension small
+            dict(m=8, n=512, k=8),  # large matrix dimension
+            dict(m=128, n=16, k=48),  # tall output with more than one K step
+            dict(m=256, n=32, k=16),  # large tall output
+            dict(m=32, n=256, k=64),  # large matrices per batch entry
+            dict(m=16, n=128, k=8, batch=64),  # too little data
+            dict(m=16, n=128, k=8, dtype=torch.float32),
+        ),
+    )
+    def test_keeps_cublas(self, case):
+        batch, dtype = case.get("batch", 4096), case.get("dtype", torch.bfloat16)
+        a = self._operand(batch, case["m"], case["k"], dtype)
+        b = self._operand(batch, case["k"], case["n"], dtype)
+        code = self._compile(torch.bmm, a, b)
+        self.assertEqual(counters["inductor"]["bmm_small_template"], 0)
+        self.assertIn("extern_kernels.bmm", code)
+
+    @parametrize(
+        "config_patch",
+        (
+            dict(bmm_small_template=False),
+            dict(deterministic=True),
+            dict(batch_invariant=True),
+            dict(max_autotune=True),
+        ),
+    )
+    def test_disabled_by_config(self, config_patch):
+        a, b = self._operand(4096, 16, 8), self._operand(4096, 8, 128)
+        with config.patch(config_patch):
+            code = self._compile(torch.bmm, a, b)
+        self.assertEqual(counters["inductor"]["bmm_small_template"], 0)
+        if "max_autotune" not in config_patch:
+            self.assertIn("extern_kernels.bmm", code)
+
+    def test_requires_datacenter_blackwell(self):
+        a, b = self._operand(4096, 16, 8), self._operand(4096, 8, 128)
+        with patch(
+            "torch._inductor.kernel.bmm.is_datacenter_blackwell_arch",
+            return_value=False,
+        ):
+            code = self._compile(torch.bmm, a, b)
+        self.assertEqual(counters["inductor"]["bmm_small_template"], 0)
+        self.assertIn("extern_kernels.bmm", code)
+
+    def test_broadcast_operand_keeps_cublas(self):
+        a = self._operand(4096, 16, 8)
+        b = self._operand(1, 8, 128).expand(4096, 8, 128)
+        code = self._compile(torch.bmm, a, b)
+        self.assertEqual(counters["inductor"]["bmm_small_template"], 0)
+        self.assertIn("extern_kernels.bmm", code)
+
+    def test_out_dtype_keeps_cublas(self):
+        def fn(a, b):
+            return torch.bmm(a, b, out_dtype=torch.float32)
+
+        a, b = self._operand(4096, 16, 8), self._operand(4096, 8, 128)
+        self._compile(fn, a, b)
+        self.assertEqual(counters["inductor"]["bmm_small_template"], 0)
+
+    def test_choices_hook_can_disable(self):
+        class NoSmallBmm(InductorChoices):
+            def bmm_small_template_config(self, kernel_inputs, layout):
+                return None
+
+        a, b = self._operand(4096, 16, 8), self._operand(4096, 8, 128)
+        with V.set_choices_handler(NoSmallBmm()):
+            code = self._compile(torch.bmm, a, b)
+        self.assertIn("extern_kernels.bmm", code)
+
+    def test_choice_filter_sees_normal_choices_once(self):
+        # A user filter selects from the normal choices, called once per bmm.
+        calls = []
+
+        def keep_externs(choices):
+            calls.append(len(choices))
+            return [
+                c for c in choices if isinstance(c, select_algorithm.ExternKernelCaller)
+            ]
+
+        select_algorithm.add_preprocessing_fn(keep_externs)
+        self.addCleanup(select_algorithm.clear_preprocessing_fns)
+        a, b = self._operand(4096, 16, 8), self._operand(4096, 8, 128)
+        code = self._compile(torch.bmm, a, b)
+        self.assertEqual(counters["inductor"]["bmm_small_template"], 0)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("extern_kernels.bmm", code)
+
+    @config.patch({"test_configs.autotune_choice_name_regex": "^bmm$"})
+    def test_dropped_template_falls_back(self):
+        # A default filter that drops the template leaves the normal choices.
+        a, b = self._operand(4096, 16, 8), self._operand(4096, 8, 128)
+        code = self._compile(torch.bmm, a, b)
+        self.assertEqual(counters["inductor"]["bmm_small_template"], 0)
+        self.assertIn("extern_kernels.bmm", code)
+
+    def test_dynamic_batch(self):
+        # The batch hint only decides profitability; the kernel is correct at
+        # any batch size without recompiling.
+        cnt = CompileCounterWithBackend("inductor")
+        fn = torch.compile(torch.bmm, backend=cnt)
+        for batch in (4096, 3, 8192):
+            a, b = self._operand(batch, 16, 8), self._operand(batch, 8, 128)
+            torch._dynamo.mark_dynamic(a, 0)
+            torch._dynamo.mark_dynamic(b, 0)
+            self.assertEqual(fn(a, b), torch.bmm(a, b))
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertEqual(counters["inductor"]["bmm_small_template"], 1)
+
+    def test_unbacked_batch(self):
+        # Without a size hint the batch cannot show enough data to move.
+        a, b = self._operand(4096, 16, 8), self._operand(4096, 8, 128)
+        torch._dynamo.decorators.mark_unbacked(a, 0)
+        torch._dynamo.decorators.mark_unbacked(b, 0)
+        self._compile(torch.bmm, a, b)
+        self.assertEqual(counters["inductor"]["bmm_small_template"], 0)
+
+    @parametrize("dim", ("m", "n", "k"))
+    def test_dynamic_matrix_dim_keeps_cublas(self, dim):
+        # Even a range-bounded M, N or K could later take a size at which the
+        # compile-time tile loses to cuBLAS.
+        a, b = self._operand(4096, 16, 16), self._operand(4096, 16, 128)
+        if dim == "m":
+            torch._dynamo.mark_dynamic(a, 1, min=2, max=32)
+        elif dim == "n":
+            a, b = self._operand(4096, 32, 64), self._operand(4096, 64, 32)
+            torch._dynamo.mark_dynamic(b, 2, min=32, max=256)
+        else:
+            torch._dynamo.mark_dynamic(a, 2, min=2, max=64)
+            torch._dynamo.mark_dynamic(b, 1, min=2, max=64)
+        self._compile(torch.bmm, a, b)
+        self.assertEqual(counters["inductor"]["bmm_small_template"], 0)
+
+
+instantiate_parametrized_tests(TestSmallBmmTemplate)
 
 
 if __name__ == "__main__":

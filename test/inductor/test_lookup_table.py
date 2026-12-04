@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import torch
 import torch.nn as nn
+from torch._dynamo.utils import counters
 from torch._inductor import config as inductor_config
 from torch._inductor.choices import InductorChoices
 from torch._inductor.kernel_inputs import MMKernelInputs
@@ -18,7 +19,12 @@ from torch._inductor.select_algorithm import (
     TritonTemplateCaller,
 )
 from torch._inductor.test_case import run_tests, TestCase
-from torch._inductor.utils import fresh_cache, get_num_sms, TMA_DESCRIPTOR_SIZE
+from torch._inductor.utils import (
+    fresh_cache,
+    get_num_sms,
+    run_and_get_code,
+    TMA_DESCRIPTOR_SIZE,
+)
 from torch._inductor.virtualized import V
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -1007,6 +1013,31 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
             tensors,
             {"triton.num_decompose_k_splits": 10},
         )
+
+    @unittest.skipIf(
+        not torch.cuda.is_available() or torch.version.hip,
+        "default-mode small bmm routing is CUDA-only",
+    )
+    @patch("torch._inductor.kernel.bmm.is_datacenter_blackwell_arch", return_value=True)
+    @fresh_cache()
+    def test_bmm_entry_overrides_small_bmm_template(self, _):
+        """A table entry keeps an eligible bmm off the default-mode template route"""
+        tensors = self.create_tensors("bmm", b=4096, m=16, n=128, k=8)
+        aten_entry = {"template_id": torch._inductor.kernel.bmm.aten_bmm.uid}
+        self.setup_lookup_table("bmm", tensors, [aten_entry])
+        counters.clear()
+        _, code = run_and_get_code(
+            self.run_model,
+            "bmm",
+            tensors,
+            {
+                "bmm_small_template": True,
+                "max_autotune": False,
+                "max_autotune_gemm": False,
+            },
+        )
+        self.assertEqual(counters["inductor"]["bmm_small_template"], 0)
+        self.assertIn("extern_kernels.bmm", code[0])
 
     @fresh_cache()
     def test_bias_addmm_lookup_table_entry(self):

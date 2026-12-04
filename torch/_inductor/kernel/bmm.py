@@ -2,7 +2,7 @@
 import dataclasses
 import itertools
 import logging
-from typing import TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 import torch
 from torch._dynamo.utils import counters
@@ -10,12 +10,16 @@ from torch._inductor.codegen.rocm.ck_universal_gemm_template import CKGemmTempla
 from torch._inductor.kernel.mm_common import load_kernel_template
 
 from .. import config as inductor_config, ir, lowering as L
+from ..codegen.cuda.cuda_env import is_datacenter_blackwell_arch
+from ..codegen.wrapper import PythonWrapperCodegen
 from ..kernel_inputs import MMKernelInputs
 from ..lowering import lowerings, make_pointwise, make_reduction, transform_args
-from ..runtime.runtime_utils import get_max_y_grid
+from ..runtime.runtime_utils import get_max_y_grid, next_power_of_2
 from ..select_algorithm import (
     autotune_select_algorithm,
     ExternKernelChoice,
+    get_algorithm_selector_cache,
+    NoValidChoicesError,
     SymbolicGridFn,
     TritonTemplate,
 )
@@ -134,6 +138,108 @@ def _bmm_shared_a_configs(dtype):
             "num_stages": stages,
             "num_warps": warps,
         }
+
+
+# Large-batch bmm whose matrices are each smaller than one GEMM tile, such as
+# per-head products like [B, 128, 16] @ [B, 16, 8]. cuBLAS runs at least one
+# large-tile CTA per batch entry and reaches a fraction of memory bandwidth; the
+# Triton bmm template with a tile sized to the matrices runs several programs
+# per SM. Outside max-autotune such bmms use the template without benchmarking;
+# shapes outside the bounds, where cuBLAS is competitive, keep cuBLAS.
+_SMALL_BMM_MAX_K = 64
+# Tall outputs (M > N) are split into 32-row tiles that each re-read B; they
+# lose to cuBLAS once K needs more than one 32-wide step or the output exceeds
+# 128x32.
+_SMALL_BMM_MAX_K_TALL = 32
+_SMALL_BMM_MAX_TALL_OUTPUT = 128 * 32
+_SMALL_BMM_MAX_MIN_MN = 32
+_SMALL_BMM_MAX_MAX_MN = 256
+# cuBLAS is already close to memory bandwidth above this many bytes per entry.
+_SMALL_BMM_MAX_ENTRY_BYTES = 32 * 1024
+_SMALL_BMM_MIN_BYTES = 16 * 1024 * 1024
+
+
+def _use_small_bmm_template(layout: ir.Layout, out_dtype: torch.dtype | None) -> bool:
+    """Modes in which tuned_bmm may consult InductorChoices.bmm_small_template_config."""
+    return (
+        out_dtype is None
+        and inductor_config.bmm_small_template
+        # Autotuning compares the template against cuBLAS itself.
+        and not (inductor_config.max_autotune or inductor_config.max_autotune_gemm)
+        # Batch-invariant results cannot depend on a batch-size threshold, and
+        # deterministic mode keeps today's kernel choices.
+        and not (inductor_config.deterministic or inductor_config.batch_invariant)
+        # Choice filters registered with add_preprocessing_fn select from the
+        # normal choices, once per bmm, as without this path.
+        and not get_algorithm_selector_cache().has_user_preprocessing_fns()
+        and use_triton_template(layout, check_max_autotune=False)
+    )
+
+
+def _small_bmm_template_config(
+    kernel_inputs: MMKernelInputs, layout: ir.Layout
+) -> dict[str, Any] | None:
+    """Template config for a memory-bound small-matrix bmm outside max-autotune.
+
+    Returns None when the bmm should keep its normal choices. M, N and K must be
+    static: the tile and the bounds are fixed at compile time, and a dynamic
+    dimension could later take sizes where the template loses to cuBLAS. The
+    batch only steers profitability, so its size hint suffices. Called through
+    InductorChoices.bmm_small_template_config.
+    """
+    mat1, mat2 = kernel_inputs.mat1mat2()
+    dtype = mat1.get_dtype()
+    if (
+        layout.device.type != "cuda"
+        # Measured on B200 (SM 10.0); the helper also admits the unmeasured
+        # SM 10.3 and 11.x parts. Other architectures need their own data.
+        or not is_datacenter_blackwell_arch()
+        or dtype not in (torch.float16, torch.bfloat16)
+    ):
+        return None
+    batch, m, k = mat1.get_size()
+    mnk = PythonWrapperCodegen.statically_known_list_of_ints_or_none(
+        (m, mat2.get_size()[2], k)
+    )
+    if mnk is None:
+        return None
+    m, n, k = mnk
+    tall = m > n
+    if (
+        k > (_SMALL_BMM_MAX_K_TALL if tall else _SMALL_BMM_MAX_K)
+        or min(m, n) > _SMALL_BMM_MAX_MIN_MN
+        or max(m, n) > _SMALL_BMM_MAX_MAX_MN
+        or (tall and m * n > _SMALL_BMM_MAX_TALL_OUTPUT)
+    ):
+        return None
+    sizevars = V.graph.sizevars
+    # Broadcast operands move less data than the per-entry estimate below.
+    if any(
+        sizevars.statically_known_equals(x.get_stride()[0], 0) for x in (mat1, mat2)
+    ):
+        return None
+    entry_bytes = (m * k + k * n + m * n) * dtype.itemsize
+    batch = sizevars.optimization_hint(batch, fallback=1)
+    if (
+        entry_bytes > _SMALL_BMM_MAX_ENTRY_BYTES
+        or batch * entry_bytes < _SMALL_BMM_MIN_BYTES
+    ):
+        return None
+    block_m = min(max(next_power_of_2(m), 16), 32)
+    block_n = min(max(next_power_of_2(n), 16), 128)
+    block_k = min(max(next_power_of_2(k), 16), 64)
+    return {
+        "BLOCK_M": block_m,
+        "BLOCK_N": block_n,
+        "BLOCK_K": block_k,
+        "GROUP_M": 8,
+        "EVEN_K": k % block_k == 0,
+        "ACC_TYPE": acc_type(dtype),
+        "ALLOW_TF32": False,
+        "USE_FAST_ACCUM": False,
+        "num_stages": 2,
+        "num_warps": 2 if block_m * block_n <= 512 else 4,
+    }
 
 
 @SymbolicGridFn
@@ -382,6 +488,25 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
             name, choices, kernel_inputs.nodes(), layout
         )
         return node
+
+    if _use_small_bmm_template(layout, out_dtype) and (
+        small_config := V.choices.bmm_small_template_config(kernel_inputs, layout)
+    ):
+        small_choices: list[ChoiceCaller] = []
+        bmm_template.maybe_append_choice(
+            small_choices, input_nodes=(mat1, mat2), layout=layout, **small_config
+        )
+        try:
+            node, _ = autotune_select_algorithm(
+                name, small_choices, kernel_inputs.nodes(), layout
+            )
+        except NoValidChoicesError:
+            # The template could not be generated, or a test_configs choice
+            # filter dropped it: use the normal choices.
+            pass
+        else:
+            counters["inductor"]["bmm_small_template"] += 1
+            return node
 
     # Collect all templates for unified call
     templates_to_use: list[ExternKernelChoice | KernelTemplate] = []
