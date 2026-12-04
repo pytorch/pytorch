@@ -22,7 +22,7 @@ from typing import (
     TypeAlias,
     TypeVar,
 )
-from typing_extensions import ParamSpec, Self
+from typing_extensions import deprecated, ParamSpec, Self
 
 import numpy
 
@@ -2782,6 +2782,12 @@ class _XpuDeviceProperties:
     is_integrated_gpu: _bool
     total_memory: _int
     xe_core_count: _int
+    @property
+    @deprecated(
+        "gpu_subslice_count is deprecated, use xe_core_count instead.",
+        category=None,
+    )
+    def gpu_subslice_count(self) -> _int: ...
     architecture: _int
     type: str
     uuid: Any
