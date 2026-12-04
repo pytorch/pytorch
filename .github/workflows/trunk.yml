@@ -429,6 +429,7 @@ jobs:
       rocm-arch-list: gfx950
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
       hip-offload-jobs: "4"
+      build-generates-artifacts: false
       python-version: "3.11"
     secrets: inherit
 

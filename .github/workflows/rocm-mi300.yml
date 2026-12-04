@@ -74,6 +74,7 @@ jobs:
       docker-image-name: ci-image:pytorch-linux-noble-rocm-n-py3.11
       rocm-arch-list: gfx942
       hip-offload-jobs: "4"
+      build-generates-artifacts: false
     secrets: inherit
 
   linux-noble-rocm-py3_11-test:
