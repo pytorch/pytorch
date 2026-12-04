@@ -716,6 +716,15 @@ if HAS_GPU_AND_TRITON:
             self.assertTrue(decline.calls)
             self.assertTrue(all(call.epilogue for call in decline.calls))
 
+        # Fixed fused and standalone epilogue timings, so the benchmark path
+        # always fuses: real ones flip with noise at this size, and on ROCm the
+        # fused kernel of some autotune winners spills and is timed as inf.
+        @unittest.mock.patch.object(
+            Scheduler, "benchmark_fused_nodes", lambda *_: (1.0, "")
+        )
+        @unittest.mock.patch.object(
+            Scheduler, "benchmark_codegened_module", lambda *_: (1.0, "")
+        )
         @fresh_cache()
         def test_a_hook_returning_none_keeps_the_default_decision(self):
             args = (self._fp16(256, 256), self._fp16(256, 256))
