@@ -5,6 +5,7 @@ import copy
 import enum
 import functools
 import operator
+import types
 import unittest
 from collections import defaultdict, OrderedDict, UserDict
 from unittest.mock import patch
@@ -200,6 +201,11 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
             hooks[1] = hook_arity
             return module(x) + 1, hooks[1] is hook_arity
 
+        if mutation == "content":
+            # Registry mutation replay shares the compiled frame's globals.
+            fn = types.FunctionType(
+                fn.__code__, {**fn.__globals__, "type": None}, closure=fn.__closure__
+            )
         compiled, counter = self.compile_counted(fn)
 
         def run(call, marker):
