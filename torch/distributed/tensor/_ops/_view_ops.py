@@ -26,6 +26,12 @@ from torch.distributed.tensor._ops.utils import (
     normalize_dims,
     prod,
     register_op_strategy,
+    register_out_strategy_from_decomposition,
+)
+from torch.distributed.tensor._utils import (
+    _flat_layouts_match,
+    _shard_chains,
+    compute_local_shape_and_global_offset,
 )
 from torch.distributed.tensor.placement_types import (
     _defer_symbolic_equality_assert,
@@ -1496,6 +1502,54 @@ register_op_strategy_map(
 )
 register_op_strategy_map(
     aten.transpose.int, torch.transpose, schema_info=RuntimeSchemaInfo(1)
+)
+
+
+def _view_copy_plan_status(
+    schema: OpSchema, input_layout: DTensorSpec, out_layout: DTensorSpec
+) -> bool | None:
+    """Whether every rank's local input holds the flat indices of its local out, in the
+    same order, so that viewing it as out's local shape gives out's local tensor; None
+    if out's shape is not the size, a layout is not one chunk per dim, or the layouts
+    split a dim unevenly in mesh dim orders that conflict."""
+    size = list(cast(Sequence[int], schema.args_schema[1]))
+    numel = math.prod(input_layout.shape)
+    if list(out_layout.shape) != list(torch._prims_common.infer_size(size, numel)):
+        return None
+    in_chains = _shard_chains(input_layout)
+    out_chains = _shard_chains(out_layout, default_order=True)
+    if in_chains is None or out_chains is None:
+        return None
+    return _flat_layouts_match(
+        input_layout.shape,
+        in_chains,
+        out_layout.shape,
+        out_chains,
+        input_layout.mesh.shape,
+    )
+
+
+def _local_out_size_args(
+    schema: OpSchema, input_layout: DTensorSpec, out_layout: DTensorSpec
+) -> OpSchema:
+    """Give a local view_copy.out out's local shape as its size, unless every dim that
+    out shards has size -1, which resolves to it locally."""
+    size = cast(Sequence[int], schema.args_schema[1])
+    if all(
+        size[cast(Shard, p).dim] == -1
+        for mesh_size, p in zip(out_layout.mesh.shape, out_layout.placements)
+        if mesh_size > 1 and isinstance(p, Shard | _StridedShard)
+    ):
+        return schema
+    local_shape, _ = compute_local_shape_and_global_offset(
+        out_layout.shape, out_layout.mesh, out_layout.placements, skip_offset=True
+    )
+    args = (schema.args_schema[0], list(local_shape), *schema.args_schema[2:])
+    return OpSchema(schema.op, args, schema.kwargs_schema)
+
+
+register_out_strategy_from_decomposition(
+    aten.view_copy.out, _view_copy_plan_status, _local_out_size_args
 )
 
 

@@ -107,6 +107,134 @@ def register_op_strategy(
     )
 
 
+_PlanStatus = Callable[[OpSchema, DTensorSpec, DTensorSpec], bool | None]
+_LocalArgs = Callable[[OpSchema, DTensorSpec, DTensorSpec], OpSchema]
+
+
+def _is_symbolic(value: object) -> bool:
+    if isinstance(value, (list, tuple)):
+        return any(_is_symbolic(v) for v in value)
+    return isinstance(value, torch.SymInt | torch.SymFloat | torch.SymBool)
+
+
+def _out_plan_status(
+    plan_status: _PlanStatus,
+    schema: OpSchema,
+    input_layout: DTensorSpec,
+    out_layout: DTensorSpec,
+) -> bool | None:
+    """``plan_status`` of a plan whose local input and out have ``input_layout`` and
+    ``out_layout``; None for symbolic args, for meshes that differ, and where a mesh
+    dim is a Partial on one side and another placement on the other."""
+    if _is_symbolic(schema.args_schema[1:]) or input_layout.mesh != out_layout.mesh:
+        return None
+    for size, p_in, p_out in zip(
+        input_layout.mesh.shape, input_layout.placements, out_layout.placements
+    ):
+        partial = isinstance(p_in, Partial) or isinstance(p_out, Partial)
+        if size > 1 and p_in != p_out and partial:
+            return None
+    return plan_status(schema, input_layout, out_layout)
+
+
+def register_out_strategy_from_decomposition(
+    out_op: torch._ops.OpOverload, plan_status: _PlanStatus, local_args: _LocalArgs
+) -> None:
+    """Give the out= overload ``out_op`` a strategy made of its decomposition's plans, with
+    ``out`` in the sharding cache key, and local args for the plans it proves.
+
+    ``out_op`` takes its tensor input first, then non-tensor args, and its out tensor as
+    ``out``. ``plan_status(schema, input_layout, out_layout)`` says whether the local
+    call, with the args ``local_args(schema, input_layout, out_layout)`` gives it, writes
+    exactly each rank's part of out: True if proven, False if not, None if undecided.
+    The layouts are those of the local input and of out after the call, which has out's
+    placements in the default shard order, as the plan's output spec. Disproven plans
+    are dropped and undecided ones keep their global args, as without the strategy. Both
+    callables must be pure and give the same result on every rank, and ``local_args``
+    returns its schema itself when the global args already work locally. A rule
+    registered over the strategy gets local args too, for the plans ``plan_status``
+    proves, if its sharding cache key holds the args and ``out`` unflattened, as the
+    strategy's does; the key ``register_sharding`` derives does not.
+    """
+    propagator = DTensor._op_dispatcher.sharding_propagator
+    schema_info = RuntimeSchemaInfo(1, static_kwargkey=["out"])
+
+    @register_op_strategy(out_op, schema_info=schema_info)
+    def out_strategy(op_schema: OpSchema) -> StrategyType:
+        input_spec = cast(OpStrategy, op_schema.args_schema[0]).strategies[0]
+        out_spec = cast(OpStrategy, op_schema.kwargs_schema["out"]).strategies[0]
+        input_spec, out_spec = input_spec.output_spec, out_spec.output_spec
+        spec_schema = OpSchema(
+            out_op,
+            (input_spec, *op_schema.args_schema[1:]),
+            {"out": out_spec},
+            schema_info=op_schema.schema_info,
+        )
+        # As without this strategy, a failed decomposition raises NotImplementedError,
+        # which torch.compile turns into a graph break, so that the op runs eagerly,
+        # where the decomposition traces again.
+        no_strategy = f"Operator {out_op} does not have a sharding strategy registered."
+        try:
+            decomp_strategy = propagator.decomp_strategy.propagate_strategy(
+                spec_schema, propagator._propagate_tensor_meta(spec_schema)
+            )
+        except Exception as e:
+            raise NotImplementedError(no_strategy) from e
+        if decomp_strategy is None:
+            raise NotImplementedError(no_strategy)
+        out_layout = DTensorSpec(
+            out_spec.mesh, out_spec.placements, tensor_meta=out_spec.tensor_meta
+        )
+        kept = []
+        for op_spec in decomp_strategy.strategies:
+            target = op_spec.input_spec(0)
+            input_layout = (
+                input_spec
+                if target.placements == input_spec.placements
+                else target.shallow_copy_with_tensor_meta(input_spec.tensor_meta)
+            )
+            status = _out_plan_status(
+                plan_status, spec_schema, input_layout, out_layout
+            )
+            if status is not False:
+                kept.append(op_spec)
+        if not kept:
+            raise RuntimeError(
+                f"{out_op}: no plan of its decomposition writes exactly each rank's part "
+                f"of the out= tensor, {out_spec}, in the default shard order; redistribute "
+                "the input or out, e.g. to Replicate(), or call the op without out=."
+            )
+        return OpStrategy(kept)
+
+    def adjust(input_specs: list[DTensorSpec], schema: OpSchema) -> OpSchema:
+        # The local args are cached with the plan, so they are given only where the
+        # cache key holds the args and out, unflattened: under the strategy's own key,
+        # but not under the key register_sharding derives, which leaves them out.
+        info = propagator.op_to_schema_info.get(out_op)
+        if (
+            info is None
+            or info.needs_pytree
+            or info.static_argnum > 1
+            or "out" not in (info.static_kwargkey or ())
+        ):
+            return schema
+        # The input spec of ``schema`` is the layout of the local input: the
+        # redistribution target, or the input's own spec if the plan keeps its
+        # placements, as redistribution compares placements only.
+        input_layout = cast(DTensorSpec, schema.args_schema[0])
+        out_spec = cast(DTensorSpec, schema.kwargs_schema["out"])
+        out_layout = DTensorSpec(
+            out_spec.mesh, out_spec.placements, tensor_meta=out_spec.tensor_meta
+        )
+        if not out_spec.mesh._is_current_rank_part_of_mesh() or not _out_plan_status(
+            plan_status, schema, input_layout, out_layout
+        ):
+            return schema
+        return local_args(schema, input_layout, out_layout)
+
+    propagator.op_to_scalar_shape_adjuster[out_op] = adjust
+
+
 def replicate_op_strategy(op_schema: OpSchema) -> StrategyType:
     """
     Fallback strategy all use Replication()
