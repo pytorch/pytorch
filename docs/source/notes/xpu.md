@@ -37,7 +37,7 @@ python train.py
 
 ### Device synchronization
 
-Starting with PyTorch 2.14, {func}`torch.xpu.synchronize` performs device-wide synchronization. It waits for all work submitted to the specified XPU device to complete, including work enqueued on streams created outside of PyTorch.
+Starting with PyTorch 2.14, {func}`torch.xpu.synchronize` performs device-wide synchronization—waiting for all work submitted to the specified XPU device, including work enqueued on external SYCL queues—on Intel® Arc™ B-Series GPUs or newer (Xe2 architecture or later) with a supported driver. Otherwise, it falls back to synchronizing only the streams in PyTorch's internal stream pools, leaving external SYCL queues unsynchronized.
 
 ### Device telemetry
 
@@ -49,9 +49,9 @@ The {mod}`torch.xpu` module provides telemetry APIs to query real-time hardware 
 - {func}`torch.xpu.utilization`: Engine utilization
 - {func}`torch.xpu.memory_usage`: Memory bandwidth utilization
 - {func}`torch.xpu.device_memory_used`: Global memory usage
-- {func}`torch.xpu.list_gpu_processes`: Memory usage per process
+- {func}`torch.xpu.memory.list_gpu_processes`: Memory usage per process
 
-For full telemetry support, Intel® Arc™ B-Series GPUs or newer (Xe2 architecture or later) are recommended.
+These telemetry APIs require the `pyzes` package. For full telemetry support, Intel® Arc™ B-Series GPUs or newer (Xe2 architecture or later) are recommended.
 
 ## Stream
 
@@ -137,11 +137,11 @@ with s2:
     z = y + 1
 ```
 
-Starting with PyTorch 2.16, {class}`torch.xpu.Event` supports inter-process communication (IPC).
+Starting with PyTorch 2.16, {class}`torch.xpu.Event` supports inter-process communication (IPC) on Linux with Intel® Arc™ B-Series GPUs or newer (Xe2 architecture or later).
 
 ## Memory management
 
-By default, PyTorch XPU uses a caching memory allocator to speed up memory allocations. This reduces runtime allocation and deallocation overhead as well as memory fragmentation. However, unused memory cached by the allocator remains reserved rather than being immediately returned to the GPU driver. You can use {func}`~torch.xpu.memory_allocated` and {func}`~torch.xpu.max_memory_allocated` to monitor memory occupied by tensors, {func}`~torch.xpu.memory_reserved` and {func}`~torch.xpu.max_memory_reserved` to monitor the total amount of memory managed by the caching allocator, and {func}`~torch.xpu.mem_get_info` to query the free and total GPU memory. Calling {func}`~torch.xpu.empty_cache` releases all **unused** cached memory from PyTorch so that it can be used by other GPU applications. However, memory currently occupied by tensors is not freed, so this does not increase the amount of GPU memory available to PyTorch.
+By default, PyTorch XPU uses a caching memory allocator to speed up memory allocations. This reduces runtime allocation and deallocation overhead as well as memory fragmentation. However, unused memory cached by the allocator remains reserved rather than being immediately returned to the GPU driver. You can use {func}`~torch.xpu.memory.memory_allocated` and {func}`~torch.xpu.memory.max_memory_allocated` to monitor memory occupied by tensors, {func}`~torch.xpu.memory.memory_reserved` and {func}`~torch.xpu.memory.max_memory_reserved` to monitor the total amount of memory managed by the caching allocator, and {func}`~torch.xpu.memory.mem_get_info` to query the free and total GPU memory. Calling {func}`~torch.xpu.memory.empty_cache` releases all **unused** cached memory from PyTorch so that it can be used by other GPU applications. However, memory currently occupied by tensors is not freed, so this does not increase the amount of GPU memory available to PyTorch.
 
 Host pinned memory (e.g., tensors created with `pin_memory=True`) is also managed by a caching allocator to reuse pinned host allocations and reduce driver overhead.
 
@@ -153,14 +153,14 @@ The behavior of the XPU caching allocator can be controlled via the `PYTORCH_ALL
 
 Available options:
 
-* `large_segment_size_mb`: The caching allocator uses small and large blocks to manage allocated memory. This setting configures the size of large blocks (in MB). Default: `20`.
-* `expandable_segments` (experimental, default: `False`): When set to `True`, instructs the allocator to create expandable XPU memory segments instead of fixed-size segments per large (>2 MB) allocation. This reduces unusable free slivers in workloads with frequently changing allocation sizes (such as dynamic batch sizes in inference) by allowing a segment to grow in place as more memory is needed.
+* `large_segment_size_mb`: Configures the default segment size (in MiB) for the large pool (used for medium-sized allocations and as the segment granularity when `expandable_segments` is enabled). Default: `20`.
+* `expandable_segments` (experimental, default: `False`): When set to `True`, instructs the allocator to create expandable XPU memory segments (for both the small and large pools) instead of fixed-size segments. This reduces unusable free slivers in workloads with frequently changing allocation sizes (such as dynamic batch sizes in inference) by allowing segments to grow in place as more memory is needed.
 * `pinned_max_round_threshold_mb`: Sets the maximum pinned memory allocation size (in MB) that will be rounded up to the nearest power of 2. Allocations larger than this threshold use their exact requested size to reduce memory waste (e.g., with `128`, a 129 MB request allocates 129 MB instead of 256 MB). Default: disabled. Allocations exceeding `pinned_max_cached_size_mb` are never rounded up regardless of this setting.
 * `pinned_max_cached_size_mb`: Sets the maximum pinned memory block size (in MB) that will be cached in the free list for reuse. Larger blocks are not rounded up to a power of 2 and are freed immediately when no longer in use, helping reduce peak host memory usage for infrequent large pinned allocations. Default: disabled (all blocks are cached).
 
 ### Understanding memory usage
 
-To debug XPU memory usage, PyTorch lets you generate memory snapshots that record the state of allocated XPU memory at any point in time, along with an optional history of allocation events leading up to the snapshot. Use {func}`~torch.xpu.memory._record_memory_history` to start recording allocation history and {func}`~torch.xpu.memory._dump_snapshot` to save the snapshot to a pickle file:
+To debug XPU memory usage, PyTorch lets you generate memory snapshots that record the state of allocated XPU memory at any point in time, along with an optional history of allocation events leading up to the snapshot. Use `torch.xpu.memory._record_memory_history` to start recording allocation history and `torch.xpu.memory._dump_snapshot` to save the snapshot to a pickle file:
 
 ```python
 import torch
@@ -182,7 +182,7 @@ You can drag and drop the generated `.pickle` file onto the interactive viewer a
 
 Currently, the memory profiler only tracks XPU device memory allocated and managed through the PyTorch allocator. Memory allocated directly via non-PyTorch allocation APIs is not visible to the profiler.
 
-For more detailed analysis, use {func}`~torch.xpu.memory_stats` for memory allocator statistics and {func}`~torch.xpu.memory_snapshot` to capture a complete snapshot of the allocator state and inspect your code's allocation patterns.
+For more detailed analysis, use {func}`~torch.xpu.memory.memory_stats` for memory allocator statistics and {func}`~torch.xpu.memory.memory_snapshot` to capture a complete snapshot of the allocator state and inspect your code's allocation patterns.
 
 ### Using custom memory allocators
 
@@ -224,19 +224,19 @@ alloc_lib = load_inline(
 new_alloc = torch.xpu.memory.XPUPluggableAllocator(
     alloc_lib, "my_malloc", "my_free"
 )
-# Swap the current allocator (must be called before any XPU allocation)
+# Swap the current allocator (must be called before XPU is initialized)
 torch.xpu.memory.change_current_allocator(new_alloc)
 
 # Allocate memory on XPU using the custom allocator
 b = torch.zeros(10, device="xpu")
 ```
 
-Note that {func}`torch.xpu.memory.change_current_allocator` must be called before any XPU memory is allocated; otherwise it raises an error:
+Note that {func}`torch.xpu.memory.change_current_allocator` must be called before XPU is initialized (any operation that triggers XPU lazy initialization—such as allocating a tensor, calling {func}`~torch.xpu.current_stream`, or calling {func}`~torch.xpu.synchronize`—initializes the default allocator); otherwise it raises an error:
 
 ```python
 import torch
 
-# Perform an initial XPU allocation
+# Triggers XPU initialization and initializes the default allocator
 b = torch.zeros(10, device="xpu")
 
 # Load the custom allocator (using `alloc_lib` built as shown above)
@@ -250,9 +250,9 @@ torch.xpu.memory.change_current_allocator(new_alloc)
 
 ### Memory pool usage
 
-Depending on your use case, {func}`~torch.xpu.change_current_allocator` may not be ideal because it replaces the XPU allocator for the entire program. For example, if the replacement allocator does not implement caching, you lose the benefits of PyTorch's `XPUCachingAllocator`. Instead, you can use {class}`torch.xpu.MemPool` together with {func}`torch.xpu.use_mem_pool` to route allocations within a specific region of code to a separate memory pool or a custom {class}`torch.xpu.memory.XPUPluggableAllocator`, while keeping the caching allocator for the rest of the program.
+Depending on your use case, {func}`~torch.xpu.memory.change_current_allocator` may not be ideal because it replaces the XPU allocator for the entire program. For example, if the replacement allocator does not implement caching, you lose the benefits of PyTorch's `XPUCachingAllocator`. Instead, you can use {class}`torch.xpu.memory.MemPool` together with {class}`torch.xpu.use_mem_pool` to route allocations within a specific region of code to a separate memory pool or a custom {class}`torch.xpu.memory.XPUPluggableAllocator`, while keeping the caching allocator for the rest of the program.
 
-You can define a new memory pool by passing an allocator to {class}`torch.xpu.MemPool`:
+You can define a new memory pool by passing an allocator to {class}`torch.xpu.memory.MemPool`:
 
 ```python
 import torch
@@ -265,20 +265,20 @@ allocator = torch.xpu.memory.XPUPluggableAllocator(
 pool = torch.xpu.MemPool(allocator)
 ```
 
-Use the {func}`torch.xpu.use_mem_pool` context manager to allocate tensors from that pool:
+Use the {class}`torch.xpu.use_mem_pool` context manager to allocate tensors from that pool:
 
 ```python
 with torch.xpu.use_mem_pool(pool):
     tensor = torch.arange(1024 * 1024 * 2, device="xpu")
 ```
 
-To reclaim memory, ensure that nothing still references the pool. Once no tensors hold a reference to the pool, deleting the pool internally triggers {func}`~torch.xpu.empty_cache` for that pool and returns its memory to the system:
+To reclaim memory, ensure that nothing still references the pool. Once no tensors hold a reference to the pool, deleting the pool internally triggers {func}`~torch.xpu.memory.empty_cache` for that pool and returns its memory to the system:
 
 ```python
 del tensor, pool
 ```
 
-You can optionally pass `use_on_oom=True` (default: `False`) when creating a {class}`torch.xpu.MemPool`. When enabled, `XPUCachingAllocator` can reuse unused memory from this pool as a last resort before raising an out-of-memory error:
+You can optionally pass `use_on_oom=True` (default: `False`) when creating a {class}`torch.xpu.memory.MemPool`. When enabled, `XPUCachingAllocator` can reuse unused memory from this pool as a last resort before raising an out-of-memory error:
 
 ```python
 pool = torch.xpu.MemPool(allocator, use_on_oom=True)
@@ -290,7 +290,7 @@ del a
 b = torch.empty(40 * 1024 * 1024, dtype=torch.uint8, device="xpu")
 ```
 
-You can optionally pass `no_split=True` (default: `False`) when creating a {class}`torch.xpu.MemPool`. When enabled, cached segments in this pool are never split to serve smaller allocations, helping avoid fragmentation when reusing large buffers:
+You can optionally pass `no_split=True` (default: `False`) when creating a {class}`torch.xpu.memory.MemPool`. When enabled, cached segments in this pool are never split to serve smaller allocations, helping avoid fragmentation when reusing large buffers:
 
 ```python
 pool = torch.xpu.MemPool(allocator, no_split=True)
@@ -302,16 +302,16 @@ with torch.xpu.use_mem_pool(pool):
 ```
 
 ```{note}
-{class}`torch.xpu.MemPool` holds a reference to the underlying pool. Entering {func}`torch.xpu.use_mem_pool` acquires an additional reference and releases it on exit. After exiting the context manager, once all tensors allocated from the pool are freed, the pool's reference count drops to `1` (held only by the {class}`torch.xpu.MemPool` object). Only then will deleting the pool (`del pool`) release its memory back to the system.
+{class}`torch.xpu.memory.MemPool` holds a reference to the underlying pool. Entering {class}`torch.xpu.use_mem_pool` acquires an additional reference and releases it on exit. After exiting the context manager, once all tensors allocated from the pool are freed, the pool's reference count drops to `1` (held only by the {class}`torch.xpu.memory.MemPool` object). Only then will deleting the pool (`del pool`) release its memory back to the system.
 ```
 
 ## XPU graphs
 
 An XPU graph ({class}`torch.xpu.XPUGraph`) records a sequence of GPU operations (kernels and their arguments) submitted to an XPU stream and its dependent streams, conceptually similar to CUDA graphs. During capture, submitted operations are recorded rather than executed; each subsequent `replay()` submits the entire graph at once, **greatly reducing CPU overhead** by skipping Python, C++, and driver dispatch.
 
-Because each replay runs the same kernels with the same arguments and memory addresses, copy new input data into the captured input tensors before calling `replay()`, then read results from the captured output tensors. XPU graphs work best for CPU-bound workloads with static shapes and static control flow. For portable graph capture across accelerator backends, XPU also supports the device-agnostic {class}`torch.accelerator.Graph` interface. Note that {meth}`torch.xpu.XPUGraph.capture_begin` does not currently accept a `capture_mode` parameter.
+Because each replay runs the same kernels with the same arguments and memory addresses, copy new input data into the captured input tensors before calling `replay()`, then read results from the captured output tensors. XPU graphs work best for CPU-bound workloads with static shapes and static control flow. For portable graph capture across accelerator backends, XPU also supports the device-agnostic {class}`torch.accelerator.Graph` interface. Note that {meth}`torch.xpu.XPUGraph.capture_begin` does not currently accept a `capture_error_mode ` parameter.
 
-### Graph Capture
+### Graph capture
 
 PyTorch exposes XPU graphs through {class}`torch.xpu.XPUGraph` and two convenience wrappers: {class}`torch.xpu.graph` and {func}`torch.xpu.make_graphed_callables`. {class}`torch.xpu.graph` is a context manager that captures XPU work on a side stream. Before capture, warm up the workload on a side stream so lazy initializations and allocations are completed beforehand. Maintain references to the static input and output tensors used during capture:
 
@@ -354,7 +354,6 @@ Operations inside a graph capture must satisfy:
 * **No host-device sync**: Avoid ops that synchronize CPU and GPU (e.g., `.item()`, `.cpu()`).
 * **Static shapes & control flow**: Tensor shapes, layouts, and execution paths must remain fixed across replays.
 * **No CPU work**: CPU-side logic is not captured and will not run on replay.
-* **Single capture per process**: Only one capture may run at a time, with no concurrent non-captured XPU work.
 * **RNG state**: Use {meth}`~torch.Generator.graphsafe_get_state` / {meth}`~torch.Generator.graphsafe_set_state` for {class}`torch.Generator` states.
 * **Multiple streams**: Any side stream used during capture must fork from and rejoin the capturing stream before capture ends.
 
