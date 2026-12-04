@@ -88,9 +88,7 @@ PR_REVIEW_SKILL = REPO / ".agents" / "skills" / "pr-review" / "SKILL.md"
 # to edit; the install step, the Read grants, the prompt hash and those links
 # are each checked against it.
 INSTALLED_SKILLS = ("pr-review", "cuda-streams")
-REVIEW_GUIDE_FIND = (
-    "find . -path './.git' -prune -o -name 'REVIEW.md' -type f -print0"
-)
+REVIEW_GUIDE_FIND = "find . -path './.git' -prune -o -name 'REVIEW.md' -type f -print0"
 REVIEW_GUIDE_CHECK = (
     "find . -path './.git' -prune -o -name 'REVIEW.md' ! -type f -print"
 )
