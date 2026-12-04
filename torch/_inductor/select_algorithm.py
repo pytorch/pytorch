@@ -65,7 +65,7 @@ from .codegen.common import (
 )
 from .codegen.simd import DerivedIterationRangesRoot
 from .codegen.simd_kernel_features import SIMDKernelFeatures
-from .codegen.subgraph import SubgraphChoiceCaller
+from .codegen.subgraph import SubgraphChoiceCaller, SubgraphCompileError
 from .codegen.triton import (
     texpr,
     TMACompatibilityChecker,
@@ -6094,6 +6094,13 @@ class AlgorithmSelectorCache(PersistentCache):
                 timing = float("inf")
             except NotImplementedError:
                 log.warning("Not yet implemented", exc_info=True)
+                timing = float("inf")
+            except SubgraphCompileError:
+                log.exception(
+                    "Subgraph benchmark compile failed during autotuning for %s. "
+                    "Ignoring this choice.",
+                    choice,
+                )
                 timing = float("inf")
             except RuntimeError as e:
                 msg = str(e)
