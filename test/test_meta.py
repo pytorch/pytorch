@@ -2947,11 +2947,11 @@ class TestMetaKernelRegistrations(TestCase):
         x = torch.randn(shape).to(memory_format=memory_format)
         padding = [1] * (2 * dim)
         out = pad(x, padding)
-        grad_in = pad_backward(out, x, padding)
+        grad_in = pad_backward(out.contiguous(), x, padding)
         with FakeTensorMode() as fake_mode:
             fake_x = fake_mode.from_tensor(x)
             fake_out = pad(fake_x, padding)
-            fake_grad_in = pad_backward(fake_out, fake_x, padding)
+            fake_grad_in = pad_backward(fake_out.contiguous(), fake_x, padding)
         self.assertEqual(fake_out.stride(), out.stride())
         self.assertEqual(fake_grad_in.stride(), grad_in.stride())
 

@@ -2340,10 +2340,13 @@ def meta_replication_pad1d_backward(grad_output, input, padding):
 
 
 def _pad_preserve_channels_last(input, output):
-    # CPU kernels preserve channels_last via suggest_memory_format(), but
-    # the CUDA, MPS and XPU kernels always produce contiguous output.
+    # CPU kernels preserve channels_last via suggest_memory_format(), but the
+    # CUDA, MPS and XPU kernels always produce contiguous output. Keep in sync
+    # with _reflection_or_replication_pad in torch/_decomp/decompositions.py.
+    if device_hint(input) in ("cuda", "mps", "xpu"):
+        return output
     memory_format = utils.suggest_memory_format(input)
-    if device_hint(input) == "cpu" and memory_format != torch.contiguous_format:
+    if memory_format != torch.contiguous_format:
         return output.to(memory_format=memory_format)
     return output
 
