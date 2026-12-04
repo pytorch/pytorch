@@ -1457,6 +1457,7 @@
 # /test/test_triton_utils.py
 # /torch/_inductor/
 # /torch/_precompile.py
+# /torch/_precompile_custom_ops.py
 # /torch/_precompile_driver.py
 # /torch/csrc/inductor/
 # /torch/utils/_indented_buffer.py
