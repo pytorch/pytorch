@@ -464,6 +464,22 @@ op_db: list[OpInfo] = [
         backward_dtypesIfMPS=floating_types_and(torch.float16, torch.bfloat16),
         supports_forward_ad=True,
         supports_fwgrad_bwgrad=True,
+        skips=(
+            DecorateInfo(
+                unittest.skip("https://github.com/intel/torch-xpu-ops/issues/6324"),
+                "TestUnaryUfuncs",
+                "test_reference_numerics_extremal",
+                device_type="xpu",
+                dtypes=[torch.float64],
+            ),
+            DecorateInfo(
+                unittest.skip("https://github.com/intel/torch-xpu-ops/issues/6324"),
+                "TestUnaryUfuncs",
+                "test_reference_numerics_normal",
+                device_type="xpu",
+                dtypes=[torch.float64],
+            ),
+        ),
     ),
     UnaryUfuncInfo(
         "special.bessel_y0",
@@ -526,6 +542,22 @@ op_db: list[OpInfo] = [
         domain=(0, None),
         supports_forward_ad=True,
         supports_fwgrad_bwgrad=True,
+        skips=(
+            DecorateInfo(
+                unittest.skip("https://github.com/intel/torch-xpu-ops/issues/6324"),
+                "TestUnaryUfuncs",
+                "test_reference_numerics_extremal",
+                device_type="xpu",
+                dtypes=[torch.float64],
+            ),
+            DecorateInfo(
+                unittest.skip("https://github.com/intel/torch-xpu-ops/issues/6324"),
+                "TestUnaryUfuncs",
+                "test_reference_numerics_normal",
+                device_type="xpu",
+                dtypes=[torch.float64],
+            ),
+        ),
     ),
     BinaryUfuncInfo(
         "special.chebyshev_polynomial_t",

@@ -2,17 +2,18 @@
 
 from pathlib import Path
 
-import triton.language as tl
-
 import torch
 
 from .. import ir
-from ..runtime.cuda_native_mv import _copy_kernel, gemv, gemv_mma, zero
 from ..virtualized import V
 
 
 def codegen_cuda_native_mv(kernel, wrapper):
     """Package generated GEMV kernels and dispatch from runtime C++ geometry."""
+    import triton.language as tl
+
+    from ..runtime.cuda_native_mv import _copy_kernel, gemv, gemv_mma, zero
+
     if not wrapper._cuda_native_mv_helpers_written:
         for header in (
             "ATen/cuda/CUDABlas.h",
