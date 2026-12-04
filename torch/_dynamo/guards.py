@@ -909,7 +909,10 @@ class GuardManagerWrapper:
                 node.mark_tag_safe_root()
 
     def populate_diff_guard_manager(self) -> None:
-        self.diff_guard_root = self.clone_with_chosen_sources(self.diff_guard_sources)
+        if self.diff_guard_root is not self.root:
+            self.diff_guard_root = self.clone_with_chosen_sources(
+                self.diff_guard_sources
+            )
 
         # Ensure that C++ side points to the updated diff guard manager.  A new
         # GuardManagerWrapper is not cached yet, so this does nothing and the
@@ -3139,6 +3142,21 @@ class GuardBuilder(GuardBuilderBase):
 
         self.get_guard_manager(guard).add_none_match_guard(
             get_verbose_code_parts(code, guard), guard.user_stack
+        )
+
+    @unsupported_guard_check_spec
+    def DEEPCOPY_MEMO_CONTAINS_ID(
+        self, guard: Guard, tokens: tuple[int, ...], present: bool
+    ) -> None:
+        # Memo tokens may come from arbitrary input computations.
+        self.guard_manager.diff_guard_root = self.guard_manager.root
+        excluded = frozenset(tokens)
+        code = [f"(id({self.arg_ref(guard)}) in {tokens!r}) == {present}"]
+        self._set_guard_export_info(guard, code)
+        self.get_guard_manager(guard).add_lambda_guard(
+            lambda value: (id(value) in excluded) == present,
+            get_verbose_code_parts(code, guard),
+            guard.user_stack,
         )
 
     @register_guard_check_spec(
@@ -7168,7 +7186,9 @@ class CheckFunctionManager:
             ):
                 continue
             elif (
-                guard_type in CheckFunctionManager.UNSUPPORTED_SERIALIZATION_GUARD_TYPES
+                guard_type == "DEEPCOPY_MEMO_CONTAINS_ID"
+                or guard_type
+                in CheckFunctionManager.UNSUPPORTED_SERIALIZATION_GUARD_TYPES
             ):
                 raise torch._dynamo.exc.PackageError(
                     f"{guard_type} guard cannot be serialized."
