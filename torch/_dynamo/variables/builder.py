@@ -2694,6 +2694,13 @@ class VariableBuilder:
                 tx=self.tx,
             )
         elif issubclass(type(value), dict):
+            if issubclass(type(value), collections.OrderedDict) and is_constant_source(
+                self.source
+            ):
+                # The mutable instance namespace and class MRO both need guardable sources.
+                self.source = self.source.clone(
+                    OrderedDictVariable._namespace_guard_source
+                )
             self.install_guards(GuardBuilder.TYPE_MATCH)
             self.install_guards(GuardBuilder.SEQUENCE_LENGTH)
 
