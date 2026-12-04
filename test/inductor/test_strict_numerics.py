@@ -690,6 +690,10 @@ STRICT_CASES += [
 ]
 
 
+def _flipped(x):
+    return x.flip(0), x
+
+
 def _quotient_inputs(p):
     values = specials(p.dtype, p.device)
     other = 0.7 if p.scalar else values.repeat(values.numel())
@@ -712,6 +716,42 @@ def _arithmetic_opmath(p, x, y):
 
 
 STRICT_CASES += [
+    Case(
+        "logit_backward_bounds",
+        lambda p, grad, x: torch.ops.aten.logit_backward.default(grad, x, p.eps),
+        lambda p: _flipped(
+            torch.tensor(
+                [
+                    -float("inf"),
+                    -1.0,
+                    -0.0,
+                    0.0,
+                    0.1,
+                    0.5,
+                    0.7,
+                    1.0,
+                    float("inf"),
+                    float("nan"),
+                ],
+                device=p.device,
+                dtype=p.dtype,
+            )
+        ),
+        grid={
+            "numerics": STRICT_MODES,
+            "eps": (
+                None,
+                -1.0,
+                -1e-100,
+                -(2.0**-149),
+                -(2.0**-150),
+                2.0**-150,
+                0.0,
+                0.1,
+                0.7,
+            ),
+        },
+    ),
     Case(
         "xlogy_scalar_log",
         lambda p, x: torch.xlogy(x, 2.7296853065490723),
@@ -2353,9 +2393,6 @@ BACKWARD_XFAIL = frozenset(
         ("i0", "bfloat16"),
         ("i0", "float16"),
         ("i0", "float32"),
-        ("logit", "bfloat16"),
-        ("logit", "float16"),
-        ("logit", "float32"),
         ("mvlgamma_mvlgamma_p_1", "float32"),
         ("mvlgamma_mvlgamma_p_3", "float32"),
         ("mvlgamma_mvlgamma_p_5", "float32"),
