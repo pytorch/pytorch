@@ -58,7 +58,6 @@ class _Registration:
     device_id: int
     memory_type: str
     active: bool = True
-    prepared_refs: int = 0
 
     def ensure_active(self) -> None:
         if not self.active:

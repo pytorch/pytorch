@@ -16,10 +16,10 @@ from torch.distributed._transport import (
     _api,
     _registry,
     available_transports,
+    Batch,
     MemoryView,
     MutableMemoryView,
     new_transport,
-    PreparedBatch,
     register_transport,
     Transport,
     wait_all,
@@ -594,13 +594,22 @@ class TestTransportBatch(TestCase):
             asyncio.run(run())
 
     def test_prepared_batch_unsupported_by_default(self):
+        class _DummyBatch(Batch):
+            pass
+
         transport = _ScriptedTransport()
         with self.assertRaisesRegex(NotImplementedError, "prepared batches"):
             transport.prepare_write_batch([_PAIR])
         with self.assertRaisesRegex(NotImplementedError, "prepared batches"):
             transport.prepare_read_batch([_PAIR])
-        with self.assertRaisesRegex(TypeError, "abstract"):
-            PreparedBatch()  # type: ignore[abstract]
+        with self.assertRaisesRegex(TypeError, "does not belong"):
+            transport.write_batch(_DummyBatch())
+        with self.assertRaisesRegex(TypeError, "does not belong"):
+            transport.read_batch(_DummyBatch())
+        with self.assertRaisesRegex(TypeError, "cannot be instantiated"):
+            Batch()
+        for attr in ("close", "__enter__", "__exit__"):
+            self.assertFalse(hasattr(Batch, attr))
 
 
 if __name__ == "__main__":

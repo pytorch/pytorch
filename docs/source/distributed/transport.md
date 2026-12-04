@@ -34,12 +34,16 @@ thread. No transfer starts once the deadline has passed; the batch fails with
 `TimeoutError` after any started transfers settle.
 
 Backends that support reusable request handles (such as NIXL) implement
-`prepare_write_batch` and `prepare_read_batch`, returning a `PreparedBatch`
+`prepare_write_batch` and `prepare_read_batch`, returning a `Batch`
 handle that can be passed repeatedly to `write_batch`/`write_batch_async` or
 `read_batch`/`read_batch_async`; other backends raise `NotImplementedError`.
-At most one submission may be in flight per prepared batch, and referenced local
-registrations cannot be unregistered until `batch.close()` or
-`transport.close()`.
+At most one submission may be in flight per `Batch`, and a failed submission
+invalidates the batch (prepare a new batch after failure). Wait for any
+in-flight submission before unregistering a referenced local registration;
+unregistering while a submission is in flight raises `RuntimeError`. Backend
+resources are released automatically when the batch is garbage collected, when
+a referenced local registration is unregistered while idle (invalidating the
+batch), or when the transport closes.
 
 Ordinary reads and writes are not ordered on CUDA streams. The API does not
 provide tracing. Views and remote buffers support `slice(offset, length)`
@@ -64,7 +68,7 @@ types are rejected. Tensor contents and native handles are never serialized.
 .. autoclass:: torch.distributed._transport.MutableMemoryView
 .. autoclass:: torch.distributed._transport.RemoteBuffer
    :members:
-.. autoclass:: torch.distributed._transport.PreparedBatch
+.. autoclass:: torch.distributed._transport.Batch
    :members:
 .. autofunction:: torch.distributed._transport.wait_all
 .. autofunction:: torch.distributed._transport.available_transports
@@ -131,7 +135,8 @@ each client an `agent_name` and checking that the request's
 `unregister_memory(memory)` deregisters a local allocation without closing the
 transport. Wait for local transfers first and coordinate with peers to stop remote
 access; the backend cannot detect incoming DMA. All handles sharing a registration,
-including previously created views, exported descriptors, and their slices, become invalid.
+including previously created views, exported descriptors, their slices, and
+prepared batches referencing it, become invalid.
 Register again and exchange fresh descriptors before resuming transfers.
 
 NIXL transfers return Work objects that retain their request handles until
