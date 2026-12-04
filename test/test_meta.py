@@ -3053,6 +3053,17 @@ class TestMetaKernelRegistrations(TestCase):
                     values, boundaries, out=bad_tensor_out
                 )
 
+            # Reusing a zero-element buffer: out_wrapper resizes it to the
+            # result shape before validating the dtype (see _maybe_resize_out
+            # in torch/_prims_common/wrappers.py), copies into it, and returns
+            # that same buffer.
+            reused = torch.empty(0, dtype=torch.int64)
+            result_reused = torch.ops.aten.bucketize.Scalar_out(
+                0.5, boundaries, out=reused
+            )
+            self.assertIs(result_reused, reused)
+            self.assertEqual(result_reused.shape, torch.Size([]))
+
 
 instantiate_device_type_tests(TestMeta, globals())
 instantiate_device_type_tests(TestMetaCudaRef, globals(), only_for="cuda")
