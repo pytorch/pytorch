@@ -6,6 +6,7 @@ import os
 import pathlib
 from typing import Any
 
+from torch._dynamo.utils import counters
 from torch._inductor.ir import MultiTemplateBuffer
 from torch._inductor.metrics import get_metric_table, is_metric_table_enabled
 from torch.utils._ordered_set import OrderedSet
@@ -336,11 +337,14 @@ class MultiKernelCall:
     This class is called at run time to actually run the kernel
     """
 
+    _bound_run: Any = None
+
     def __init__(self, multi_kernel_name, kernels, arg_index):
         if len(kernels) < 1:
             raise AssertionError(f"expected at least 1 kernel, got {len(kernels)}")
         self._kernels = kernels
         self.multi_kernel_name = multi_kernel_name
+        self._bound_run = None
 
         self.disable_cache = os.environ.get(
             "TORCHINDUCTOR_DISABLE_MULTI_KERNEL_CACHE"
@@ -367,7 +371,9 @@ class MultiKernelCall:
         key = code_hash(
             ",".join(
                 [
+                    # Coordinate descent changes the tuned sub-kernel without changing its Triton source.
                     f"{k.fn.cache_key}{k.size_hints!r}{k.triton_meta!r}"
+                    f"{':cd' if k.inductor_meta.get('coordinate_descent_tuning') else ''}"
                     for k in self.kernels
                 ]
             )
@@ -416,6 +422,16 @@ class MultiKernelCall:
         for i, kernel in enumerate(self._kernels):
             if isinstance(kernel, CodeCacheFuture):
                 self._kernels[i] = kernel.result()
+        # An optional sub-kernel that failed to compile comes back as its exception.
+        failed = [k for k in self._kernels if isinstance(k, Exception)]
+        if failed:
+            log.debug("Dropping sub-kernels of %s: %s", self.multi_kernel_name, failed)
+            counters["inductor"]["multi_kernel_sub_kernel_dropped"] += len(failed)
+            kept = [
+                i for i, k in enumerate(self._kernels) if not isinstance(k, Exception)
+            ]
+            self._kernels = [self._kernels[i] for i in kept]
+            self.arg_index = {new: self.arg_index[old] for new, old in enumerate(kept)}
 
         return self._kernels
 
@@ -509,9 +525,18 @@ class MultiKernelCall:
         return V.graph.multi_kernel_to_choice[multi_kernel_name]
 
     def run(self, *args, **kwargs):
+        if self._bound_run is not None:
+            return self._bound_run(*args, **kwargs)
+        if self.picked_kernel is None and len(self.kernels) == 1:
+            self.picked_kernel = 0
         if self.picked_kernel is None:
             timings = self.benchmark_sub_kernels(*args, **kwargs)
             self.picked_kernel = timings.index(min(timings))
+            # Avoid noisy TMA picks on short baselines (< 20 us).
+            if timings[0] < 0.02 and self.kernels[self.picked_kernel].inductor_meta.get(
+                "tma_variant"
+            ):
+                self.picked_kernel = 0
             k0 = self.kernels[0]
             log.debug(
                 "pick %dth sub-kernel in %s. Size hints %s. Reduction hint %s. Timings %s",
@@ -537,9 +562,11 @@ class MultiKernelCall:
                 raise AssertionError("expected picked_kernel_name to not be None")
             self.record_choice(self.multi_kernel_name, picked_kernel_name)
 
-        run = self.kernels[self.picked_kernel].run  # type: ignore[method-assign]
+        run = self.kernels[self.picked_kernel].run
         filtered_args = self._get_filtered_args(args, self.picked_kernel)
         run(*filtered_args, **kwargs)
+        if self.arg_index[self.picked_kernel] == [slice(0, len(args))]:
+            self._bound_run = run
 
     def use_first_config(self, stream):
         """Choose a sub-kernel without benchmarking, and keep its first config.
