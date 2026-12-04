@@ -4214,11 +4214,6 @@ class TestVmapBatchedGradientDevice(Namespace.TestVmapBase):
                 randomness=randomness,
             )(query, key, value)
 
-            if device_type == "xpu" and backend == SDPBackend.FLASH_ATTENTION:
-                # can_use_flash_attention rejects any non-zero dropout on XPU, so the
-                # call below would fail on the missing kernel, not on vmap randomness.
-                self.skipTest("XPU flash attention does not support dropout")
-
             fail_with_randomness = randomness == "error"
             if backend != SDPBackend.MATH:
                 fail_with_randomness |= randomness == "same"
@@ -4603,6 +4598,9 @@ class TestVmapOperatorsOpInfoDevice(TestCase):
         xfail("nn.functional.one_hot"),
         # RuntimeError: aten::_flash_attention_forward hit the vmap fallback which is currently disabled
         xfail("torch.ops.aten._flash_attention_forward"),
+        # No batching rule, and the fallback does not support Tensor[] returns.
+        xfail("nn.functional.quantize_tensor", "cutedsl", device_type="cuda"),
+        xfail("nn.functional.quantize_tensor_dual", "cutedsl", device_type="cuda"),
     }
 
     @with_tf32_off  # https://github.com/pytorch/pytorch/issues/86798
