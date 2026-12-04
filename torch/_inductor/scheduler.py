@@ -13251,6 +13251,9 @@ class Scheduler:
             V.graph.wrapper_code.write_prefix()
 
             partition_code, _ = V.graph.wrapper_code.generate(V.graph.is_inference)
+            signature = V.graph.wrapper_code.partition_signatures
+            if signature is None:
+                raise AssertionError("expected graph partition signature")
 
         V.graph.wrapper_code.define_subgraph_launcher_fn(graph_name, partition_code)
 
