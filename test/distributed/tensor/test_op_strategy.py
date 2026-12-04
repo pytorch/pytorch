@@ -547,7 +547,7 @@ class TestEmptyChannelShardStrategy(TestCase):
             self.assertTrue(out.needs_redistribute)
 
     def _propagate_batch_norm(
-        self, device_type, op, channels, stats, *scalars, x_placement=Shard(1)
+        self, device_type, op, channels, stats, *scalars, x_placement=Shard(1), out=None
     ):
         # Propagates a batch_norm op on a mesh of 3 ranks and returns the
         # placements of its first output. stats=None leaves out the optional
@@ -573,6 +573,7 @@ class TestEmptyChannelShardStrategy(TestCase):
         args = {
             aten._native_batch_norm_legit.no_stats: (x, weight, bias, *scalars),
             aten.native_batch_norm_backward.default: (*backward, *scalars),
+            aten.native_batch_norm_backward.out: (*backward, *scalars),
             aten.batch_norm_backward.default: (
                 *backward,
                 *scalars,
@@ -592,7 +593,13 @@ class TestEmptyChannelShardStrategy(TestCase):
                 spec((0,), Replicate(), torch.uint8),
             ),
         }.get(op, (x, weight, bias, *running, *scalars))
-        schema = OpSchema(op, args, {})
+        kwargs = {}
+        if out is not None:
+            save = Shard(0) if out.is_shard() else Replicate()
+            first, *rest = (arg.name for arg in op._schema.arguments if arg.is_out)
+            kwargs[first] = spec(activation, out)
+            kwargs.update((name, spec((channels,), save)) for name in rest)
+        schema = OpSchema(op, args, kwargs)
         propagator = DTensor._op_dispatcher.sharding_propagator
         output_spec = propagator.propagate_op_sharding_non_cached(schema).output_spec
         return output_spec[0].placements
@@ -706,6 +713,51 @@ class TestEmptyChannelShardStrategy(TestCase):
         )
         with self.assertRaisesRegex(RuntimeError, msg):
             self._propagate_batch_norm("cpu", op, 4, stats, True, 0.1, 1e-5)
+
+    def test_batch_norm_out_overload(self):
+        # out= overloads have the strategies of their default overloads, kept to
+        # the placements of the out tensors, and are checked the same way: in
+        # training and in eval, channel-sharded out tensors leave no strategy
+        # that gives every rank channels, so propagation raises. The error
+        # names only the sharded tensors that must stay where they are, so
+        # replicated running stats are not named.
+        cases = [
+            (aten.native_batch_norm.out, (0.1, 1e-5), "out, save_mean and save_invstd"),
+            (aten._native_batch_norm_legit.out, (0.1, 1e-5), "out, save_mean and"),
+            (aten.native_batch_norm_backward.out, (1e-5, [True] * 3), "out0, out1 and"),
+        ]
+        for op, scalars, tensors in cases:
+            for training in (True, False):
+                msg = rf"\(3,\) without moving {tensors}"
+                with self.assertRaisesRegex(RuntimeError, msg):
+                    self._propagate_batch_norm(
+                        "cpu", op, 4, Replicate(), training, *scalars, out=Shard(1)
+                    )
+        op = aten._native_batch_norm_legit_no_training.out
+        msg = (
+            r"\(3,\) without moving out0, out1 and out2, which this call writes in "
+            r"place\. Replicate out0, out1 and out2, or give every rank at least one "
+            r"channel\.$"
+        )
+        with self.assertRaisesRegex(RuntimeError, msg):
+            self._propagate_batch_norm(
+                "cpu", op, 4, Replicate(), 0.1, 1e-5, out=Shard(1)
+            )
+        # In training, channel-sharded running stats stay with the out tensors,
+        # which the channel strategy keeps, so more channels would help. With
+        # replicated running stats it would move them, so the error does not
+        # suggest more channels.
+        op = aten.native_batch_norm.out
+        msg = r"writes in place\. Replicate running_mean, .*, or give every rank"
+        with self.assertRaisesRegex(RuntimeError, msg):
+            self._propagate_batch_norm(
+                "cpu", op, 4, Shard(0), True, 0.1, 1e-5, out=Shard(1)
+            )
+        msg = r"writes in place\. Replicate out, save_mean and save_invstd\.$"
+        with self.assertRaisesRegex(RuntimeError, msg):
+            self._propagate_batch_norm(
+                "cpu", op, 4, Replicate(), True, 0.1, 1e-5, out=Shard(1)
+            )
 
     def test_batch_norm_every_device_and_mode(self):
         # The check does not depend on the device: the 4 channels of 3 ranks are
