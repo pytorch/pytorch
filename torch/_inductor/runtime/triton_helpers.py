@@ -2018,6 +2018,14 @@ def cuda_native_mv_value(
 
 
 @triton.jit
+def round_to_odd_float32(x):
+    truncated = libdevice.double2float_rz(x)
+    inexact = truncated.to(tl.float64) != x
+    bits = truncated.to(tl.uint32, bitcast=True) | inexact.to(tl.uint32)
+    return bits.to(tl.float32, bitcast=True)
+
+
+@triton.jit
 def cuda_native_complex_mv_value(
     X,
     VECTOR,

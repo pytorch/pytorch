@@ -1439,6 +1439,14 @@ class TritonOverrides(OpOverrides):
             out_dtype = triton_compute_type(dtype)
         else:
             out_dtype = triton_store_type(dtype)
+
+        if (
+            src_dtype == torch.float64
+            and dtype in (torch.float16, torch.bfloat16, *TRITON_FLOAT8_DTYPES)
+            and utils.is_strict_cuda_triton()
+        ):
+            return f"triton_helpers.round_to_odd_float32({x}).to({out_dtype})"
+
         if (
             dtype == torch.bfloat16
             and src_dtype is not None
@@ -1513,6 +1521,16 @@ class TritonOverrides(OpOverrides):
         return cls._shaped_constant(value, dtype, shape=[])
 
     @staticmethod
+    def add(x, y):
+        if (
+            utils.is_strict_cuda_triton()
+            and cast(Any, get_dtype_handler()).add(x, y) == torch.float64
+        ):
+            x = TritonOverrides._cast_libdevice_arg(x, torch.float64)
+            y = TritonOverrides._cast_libdevice_arg(y, torch.float64)
+        return f"{x} + {y}"
+
+    @staticmethod
     def sub(x, y):
         if (
             isinstance(x, CSEVariable)
@@ -1525,6 +1543,12 @@ class TritonOverrides(OpOverrides):
             # inputs; nan/inf inputs should still produce nan like x - x.
             non_finite = f"({TritonOverrides.isnan(x)} | {TritonOverrides.isinf(x)})"
             return f"tl.where({non_finite}, {x} * 0.0, 0.0)"
+        if (
+            utils.is_strict_cuda_triton()
+            and cast(Any, get_dtype_handler()).sub(x, y) == torch.float64
+        ):
+            x = TritonOverrides._cast_libdevice_arg(x, torch.float64)
+            y = TritonOverrides._cast_libdevice_arg(y, torch.float64)
         return f"{x} - {y}"
 
     @staticmethod
@@ -2754,6 +2778,9 @@ class TritonKernelOverrides(TritonOverrides):
                     # so the masked-load `other` would be silently dropped;
                     # fall back to an explicit tl.where.
                     or arg.args[1] in V.kernel.cse.store_cache
+                    # Negative inputs transform the load, so apply the logical
+                    # fill value after that transformation.
+                    or V.graph.is_negative_buffer(arg.args[1])
                 ):
                     need_where = True
                     break
@@ -4801,6 +4828,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 )
             else:
                 mask_vars = OrderedSet()
+            if override_mask:
+                mask_vars = OrderedSet([override_mask])
             if self._load_mask:
                 mask_vars.add(self._load_mask)
             return IndexingOptions(
@@ -5191,6 +5220,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     def _mask_shape(self, mask: str | TritonCSEVariable) -> BlockShapeType:
         if isinstance(mask, TritonCSEVariable):
             return mask.shape
+        if mask in ("True", "False"):
+            return ()
         return self._range_tree_mask_shape(mask)
 
     def _broadcast_shape_with_masks(
@@ -5810,6 +5841,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self._handle_pdl_after_load(load_buffer, result_var)
         if result_var.use_count > 1:
             load_counts[name] -= 1  # don't double count cache hit
+        if V.graph.is_negative_buffer(name):
+            result_var = self.cse.generate(
+                load_buffer, TritonOverrides.neg(result_var), dtype=dtype, shape=shape
+            )
         if not isinstance(result_var, TritonCSEVariable):
             raise AssertionError(f"expected TritonCSEVariable, got {type(result_var)}")
         result_var.mask_vars = indexing.mask_vars  # type: ignore[assignment]
@@ -5879,6 +5914,15 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         store the 'value' to the memory location 'name', offset by some indexing expression 'index'.
         """
 
+        if V.graph.is_negative_buffer(name):
+            if mode not in (None, "atomic_add"):
+                raise NotImplementedError("negative tensor input atomic store")
+            value = self.cse.generate(
+                self.compute,
+                TritonOverrides.neg(value),
+                dtype=value.dtype,
+                shape=value.shape,
+            )
         var = self.args.output(name)
         original_index = index
         dtype = V.graph.get_dtype(name)
@@ -8239,6 +8283,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             ),
             "launch_pdl": cls._enable_pdl_codegen(),
             "disable_ftz": config.eager_numerics.disable_ftz,
+            "strict_pointwise": config.strict_pointwise,
         }
 
     @classmethod
