@@ -18,7 +18,7 @@ from torch.testing._internal.common_quantized import (
     from_blocked_3d,
     from_blocked_format,
     mxfp8_32x32_swizzle_f,
-    to_mxfp as to_mxfp8_reference,
+    to_mxfp as to_mxfp_reference,
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -55,7 +55,7 @@ def _quantize_mxfp8_reference_inner(
     if is_square_scaling:
         qdata, scales = mxfp8_32x32_swizzle_f(source)
     else:
-        scales, qdata = to_mxfp8_reference(source, format="mxfp8", swizzle_type=swizzle)
+        scales, qdata = to_mxfp_reference(source, format="mxfp8", swizzle_type=swizzle)
     if dim == 0:
         qdata = qdata.t()
         # For packed scales, the singleton axis makes this a metadata-only transpose.
@@ -1398,6 +1398,29 @@ class TestMXFP8ReferenceNumerics(TestCase):
         for result, reference in zip(actual, expected, strict=True):
             self.assertEqual(result, reference)
             self.assertEqual(result.stride(), reference.stride())
+
+
+@instantiate_parametrized_tests
+class TestQuantizeTensorReference(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    def test_mxfp4_reference_rounding(self, dtype):
+        # The block scale is one. BF16 rounds 1.251 to the FP4 midpoint
+        # 1.25, while FP16 and FP32 retain values above that midpoint.
+        input = torch.zeros(1, 32, dtype=dtype)
+        input[0, 0] = 1.251
+        input[0, -1] = 6
+        scales, qdata = to_mxfp_reference(input, format="mxfp4")
+
+        expected = torch.zeros(1, 16, dtype=torch.uint8)
+        expected[0, 0] = 2 if dtype == torch.bfloat16 else 3
+        expected[0, -1] = 7 << 4
+        self.assertEqual(qdata.dtype, torch.float4_e2m1fn_x2)
+        self.assertEqual(qdata.view(torch.uint8), expected)
+        self.assertEqual(
+            scales.view(torch.uint8), torch.tensor([[127]], dtype=torch.uint8)
+        )
 
 
 @instantiate_parametrized_tests
