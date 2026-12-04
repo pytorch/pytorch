@@ -816,7 +816,8 @@ def load(
                 if _off(base, i) < hi:
                     frag[i, l] = rowv[_off(base, i)]
         else:
-            if _off(base, tm.vec) <= hi:
+            # base + vec would wrap Int32 for the last padded vector of N near 2**31.
+            if base <= hi - tm.vec:
                 _wide(rowv, base, tm.vec, frag[None, l])
             else:
                 for i in cutlass.range_constexpr(tm.vec):
