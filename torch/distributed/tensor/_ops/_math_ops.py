@@ -2446,6 +2446,111 @@ def batch_norm_backward_strategy(
     return [rule]
 
 
+# The batch_norm ops whose selected strategy is checked: the ones with a
+# single-dim strategy, their functional variants, and the ones DTensor propagates
+# through their decompositions (cudnn, miopen and batch_norm_backward).
+_BATCH_NORM_SINGLE_DIM_OPS = [
+    *BATCH_NORM_3OUT_OPS,
+    *BATCH_NORM_4OUT_OPS,
+    aten.native_batch_norm_backward.default,
+]
+_BATCH_NORM_OPS = [
+    *_BATCH_NORM_SINGLE_DIM_OPS,
+    aten._native_batch_norm_legit_functional.default,
+    aten._batch_norm_with_update_functional.default,
+    aten.cudnn_batch_norm.default,
+    aten.miopen_batch_norm.default,
+    aten.batch_norm_backward.default,
+    aten.cudnn_batch_norm_backward.default,
+    aten.miopen_batch_norm_backward.default,
+]
+_BATCH_NORM_UPDATING_STATS_IN_PLACE = {
+    aten.native_batch_norm,
+    aten._native_batch_norm_legit,
+    aten._batch_norm_with_update,
+    aten.cudnn_batch_norm,
+    aten.miopen_batch_norm,
+}
+
+
+def _batch_norm_selected_strategy_check(
+    op_schema: OpSchema, candidates: OpStrategy, selected: OpSpec
+) -> OpSpec:
+    """Replace a selected strategy that leaves some rank 0 channels of the input.
+
+    Channel shards follow torch.chunk, so 4 channels on 3 ranks are split 2, 2,
+    0, and most batch_norm kernels reject 0 channels. Such a selection is
+    replaced by the cheapest candidate that gives every rank channels and, for
+    ops that update running_mean and running_var in place in training, keeps
+    them where they are: their update would be lost on a redistributed copy.
+    Raises if there is none. has_empty_shard does not see the empty shards of a
+    _StridedShard channel dim or of a symbolic channel count, so those
+    selections are kept, as are those of a rule whose sharding cache key leaves
+    out ``training``, like the key ``register_sharding`` derives: the result for
+    one value of it would be reused for the other.
+    """
+    from torch.distributed.tensor._sharding_prop import _select_min_cost_strategy
+
+    op, input_spec = op_schema.op, op_schema.args_spec[0]
+    selected_specs = selected.input_specs
+    if selected_specs is None or not has_empty_shard(selected_specs[0], [1]):
+        return selected
+
+    names = [arg.name for arg in op._schema.arguments]
+    in_place = op.overloadpacket in _BATCH_NORM_UPDATING_STATS_IN_PLACE
+    if in_place and "training" in names:
+        propagator = DTensor._op_dispatcher.sharding_propagator
+        info = propagator.op_to_schema_info.get(op)
+        info = info or propagator.op_to_schema_info_for_single_dim_strategy.get(op)
+        if info is None or info.static_argnum > names.index("training"):
+            return selected
+    args = dict(zip(names, op_schema.args_schema))
+    args.update(op_schema.kwargs_schema)
+    # The candidates' input_specs hold one spec per tensor arg in argument
+    # order, so the running stats are found by their position among the args
+    # that are DTensorSpecs (absent optional tensors have no spec).
+    spec_names = [name for name in names if isinstance(args.get(name), DTensorSpec)]
+    # Only in training do these ops update running_mean and running_var in
+    # place; _batch_norm_with_update, the one without a training argument,
+    # always trains.
+    kept: dict[str, DTensorSpec] = {}
+    if in_place and args.get("training", True):
+        kept = {
+            name: cast(DTensorSpec, args[name])
+            for name in ("running_mean", "running_var")
+            if name in spec_names
+        }
+    kept_at = {spec_names.index(n): spec.placements for n, spec in kept.items()}
+    keeping = [
+        c
+        for c in candidates.strategies
+        if c.input_specs is not None
+        and all(c.input_specs[i].placements == p for i, p in kept_at.items())
+    ]
+    eligible = [c for c in keeping if not has_empty_shard(c.input_specs[0], [1])]
+    if not eligible:
+        # A rule without an all-Replicate candidate may leave nothing to name:
+        # its selection is kept, as without the check. More channels help only
+        # if some candidate keeps the running stats where they are.
+        stuck = [n for n, spec in kept.items() if not spec.is_replicated()]
+        if not stuck:
+            return selected
+        more_channels_help = bool(keeping)
+        *rest, last = stuck
+        tensors = f"{', '.join(rest)} and {last}" if rest else last
+        where = "where they are" if rest else "where it is"
+        hint = f"Replicate {tensors}"
+        if more_channels_help and any(p.is_shard(1) for p in input_spec.placements):
+            hint += ", or give every rank at least one channel"
+        raise RuntimeError(
+            f"{op}: every strategy that keeps {tensors} {where} leaves some rank "
+            f"none of the input's {input_spec.shape[1]} channels on mesh "
+            f"{tuple(input_spec.mesh.shape)}, and running stats that training "
+            f"updates in place cannot move. {hint}."
+        )
+    return _select_min_cost_strategy(OpStrategy(eligible), op_schema)
+
+
 @register_single_dim_strategy(
     [aten.native_group_norm.default],
     schema_info=RuntimeSchemaInfo(1),
@@ -2505,4 +2610,8 @@ DTensor._op_dispatcher.sharding_propagator.op_to_scalar_shape_adjuster[
 ] = _adjust_group_norm_scalars
 DTensor._op_dispatcher._custom_op_handlers.update(
     dict.fromkeys(_POINTWISE_LOSS_BACKWARD_OPS, _pointwise_loss_backward_handler)
+)
+
+DTensor._op_dispatcher.sharding_propagator._op_to_selected_strategy_check.update(
+    dict.fromkeys(_BATCH_NORM_OPS, _batch_norm_selected_strategy_check)
 )
