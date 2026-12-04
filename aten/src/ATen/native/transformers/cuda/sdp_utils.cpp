@@ -1,5 +1,6 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/Context.h>
+#include <ATen/HipDNNConfig.h>
 #include <ATen/NestedTensorImpl.h>
 #include <ATen/TensorSubclassLikeUtils.h>
 #include <ATen/TensorUtils.h>
@@ -23,6 +24,8 @@
 #if defined(__has_include) && __has_include(<cudnn_frontend_version.h>)
 #include <cudnn_frontend_version.h>
 #endif
+#elif AT_HIPDNN_ENABLED()
+#include <ATen/hipdnn/GraphSupport.h>
 #endif
 
 #include <c10/core/SymBool.h>
@@ -89,6 +92,17 @@ bool priority_order_init_ = false;
 // TODO(eqy): more benchmarking to determine whether this should include sm86/89
 // Needs to be kept in-sync with test_fused_chocie in test_transformers.py
 bool check_prefer_cudnn_attention() {
+#if defined(USE_ROCM)
+#if AT_HIPDNN_ENABLED()
+  // hipDNN serves CUDNN_ATTENTION on ROCm. gfx942 is left out: hipDNN serves
+  // many forward graphs there but few backward ones.
+  static const bool prefer_cudnn = c10::utils::check_env("TORCH_CUDNN_SDPA_DEPRIORITIZED") != true;
+  // "gfx11" matches every gfx11 device, the members of the gfx11-generic target.
+  return prefer_cudnn && at::detail::getCUDAHooks().isGPUArch({"gfx950", "gfx11"});
+#else
+  return false;
+#endif
+#else
   static const bool prefer_cudnn = c10::utils::check_env("TORCH_CUDNN_SDPA_DEPRIORITIZED") != true;
   if (!prefer_cudnn) {
     return false;
@@ -115,6 +129,7 @@ bool check_prefer_cudnn_attention() {
 #else
   return false;
 #endif
+#endif // defined(USE_ROCM)
 }
 
 // flash_attention V2 is universally faster than efficient_attention and Math
@@ -737,6 +752,40 @@ bool check_cudnn_tensor_shapes(sdp_params const& params, bool debug) {
   const auto s_k = params.key.sym_size(2);
   const auto d_qk = params.query.sym_size(3);
   const auto d_v = params.value.sym_size(3);
+#if defined(USE_ROCM)
+  // MHA.cpp requires 16-byte-aligned rows (checkSDPAAlignment).
+  if (!(TORCH_GUARD_OR_FALSE((d_qk % 8).sym_eq(0)) &&
+        TORCH_GUARD_OR_FALSE((d_v % 8).sym_eq(0)))) {
+    if (debug) {
+      TORCH_WARN("head_dim should be a multiple of 8");
+    }
+    return false;
+  }
+  (void)s_q;
+  (void)s_k;
+#if AT_HIPDNN_ENABLED()
+  // Ask hipDNN whether an engine on this device serves the graphs, so that
+  // configurations it declines fall through to another backend.
+  std::string reason;
+  if (!at::native::hipdnn::check_support_mha(
+          params.query,
+          params.key,
+          params.value,
+          params.attn_mask,
+          params.dropout,
+          params.is_causal,
+          input_requires_grad(params),
+          debug ? &reason : nullptr)) {
+    if (debug) {
+      TORCH_WARN(
+          "hipDNN has no engine for this attention graph on the current device: ",
+          reason);
+    }
+    return false;
+  }
+#endif // AT_HIPDNN_ENABLED()
+  return true;
+#else
   long cudnn_version = at::detail::getCUDAHooks().versionRuntimeCuDNN();
   if (cudnn_version < 8903) {
     if (debug) {
@@ -845,6 +894,7 @@ bool check_cudnn_tensor_shapes(sdp_params const& params, bool debug) {
     return false;
   }
   return true;
+#endif // defined(USE_ROCM)
 }
 
 bool check_cudnn_query_seq_len_nested(sdp_params const& params, bool debug) {
@@ -883,6 +933,9 @@ bool check_cudnn_d256_bprop_head_dim(
   if (!input_requires_grad(params)) {
     return true;
   }
+#if defined(USE_ROCM)
+  return true;
+#else
 
   long cudnn_version = at::detail::getCUDAHooks().versionRuntimeCuDNN();
   auto dprops = at::cuda::getCurrentDeviceProperties();
@@ -916,6 +969,7 @@ bool check_cudnn_d256_bprop_head_dim(
     }
   }
   return true;
+#endif // defined(USE_ROCM)
 }
 
 bool check_cudnn_layout(sdp_params const& params, bool debug) {
@@ -986,6 +1040,12 @@ bool check_cudnn_layout(sdp_params const& params, bool debug) {
 }
 
 bool check_cudnn_hardware_support(sdp_params const& params, bool debug) {
+#if defined(USE_ROCM)
+  // hipDNN decides per device, in check_cudnn_tensor_shapes.
+  (void)params;
+  (void)debug;
+  return true;
+#else
   using sm80 = SMVersion<8, 0>;
   using sm121 = SMVersion<12, 1>;
   if (!at::cuda::is_available()) {
@@ -1014,9 +1074,19 @@ bool check_cudnn_hardware_support(sdp_params const& params, bool debug) {
     return false;
   }
   return true;
+#endif // defined(USE_ROCM)
 }
 
 bool check_for_nested_inputs(sdp_params const& params, bool debug) {
+#if defined(USE_ROCM)
+  if (has_for_nested_inputs(params)) {
+    if (debug) {
+      TORCH_WARN("hipDNN SDPA does not support nested/ragged inputs.");
+    }
+    return false;
+  }
+  return true;
+#else
   static const bool enable_cudnn_nested = c10::utils::check_env("TORCH_CUDNN_SDPA_NESTED_TENSOR_ENABLED") == true;
   if (has_for_nested_inputs(params) && !enable_cudnn_nested) {
     if (debug) {
@@ -1033,6 +1103,7 @@ bool check_for_nested_inputs(sdp_params const& params, bool debug) {
     return false;
   }
   return true;
+#endif // defined(USE_ROCM)
 }
 
 bool check_dtypes_low_precision(sdp_params const& params, bool debug) {
@@ -1110,19 +1181,23 @@ bool is_cudnn_attention_decode_disabled() {
 }
 
 bool can_use_cudnn_attention(const sdp_params& params, bool debug) {
-#if defined(USE_ROCM) || !AT_CUDNN_ENABLED() || !defined(CUDNN_VERSION)
+#if !AT_CUDNN_ENABLED() && !AT_HIPDNN_ENABLED()
   if (debug) {
     TORCH_WARN("Torch was not compiled with cuDNN attention.");
   }
   return false;
 #endif
-#if defined(CUDNN_VERSION) && CUDNN_VERSION < 90000
+#if !defined(CUDNN_VERSION)
+  if (debug) {
+    TORCH_WARN("Torch was not compiled with cuDNN attention.");
+  }
+  return false;
+#elif CUDNN_VERSION < 90000
   if (debug) {
     TORCH_WARN(CUDNN_VERSION, " cuDNN version too old to use cuDNN Attention (< v9.0.0)");
   }
   return false;
-#endif
-#if defined(CUDNN_VERSION)
+#elif !defined(USE_ROCM)
   static auto cudnn_version = at::detail::getCUDAHooks().versionRuntimeCuDNN();
   if (params.dropout > 0.0 && cudnn_version > 91100 && cudnn_version < 91400) {
     if (debug) {

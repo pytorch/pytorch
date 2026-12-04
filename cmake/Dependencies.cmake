@@ -1144,6 +1144,19 @@ if(USE_ROCM)
       caffe2_update_option(USE_HIPSPARSELT OFF)
     endif()
 
+    set(CAFFE2_USE_HIPDNN OFF)
+    if(USE_HIPDNN AND hipdnn_frontend_FOUND)
+      list(APPEND Caffe2_PUBLIC_HIP_DEPENDENCY_LIBS hipdnn_frontend)
+      set(CAFFE2_USE_HIPDNN ON)
+    elseif(USE_HIPDNN)
+      caffe2_update_option(USE_HIPDNN OFF)
+    endif()
+    # The C++ gate (ATen/HipDNNConfig.h) turns hipDNN on from ROCM_VERSION and
+    # the presence of its headers; tell it when this build does not link hipDNN.
+    if(NOT CAFFE2_USE_HIPDNN)
+      add_compile_definitions(AT_HIPDNN_DISABLED)
+    endif()
+
     # hipfile only ships with ROCm 7.14 and above, disable the option if not found
     if(USE_CUFILE AND NOT hipfile_FOUND)
       caffe2_update_option(USE_CUFILE OFF)

@@ -65,6 +65,10 @@ if(WIN32)
   endif()
 endif()
 
+if(DEFINED ENV{HIPDNN_PATH})
+  set(hipdnn_frontend_DIR $ENV{HIPDNN_PATH}/lib/cmake/hipdnn_frontend)
+endif()
+
 torch_hip_get_arch_list(PYTORCH_ROCM_ARCH)
 if(PYTORCH_ROCM_ARCH STREQUAL "")
   message(FATAL_ERROR "No GPU arch specified for ROCm build. Please use PYTORCH_ROCM_ARCH environment variable to specify GPU archs to build for.")
@@ -382,6 +386,27 @@ if(PYTORCH_FOUND_HIP)
   # ROCm 8.0 and later requires libhipcxx! This should be marked as
   # 'REQUIRED' once minimal ROCm version is bumped to 8.0 or later.
   find_package_and_print_version(libhipcxx)
+
+  if(USE_HIPDNN AND ROCM_VERSION_DEV VERSION_LESS "10.3.0")
+    message(STATUS
+      "USE_HIPDNN off: hipDNN-backed SDPA requires ROCm 10.3 or later "
+      "(found ${ROCM_VERSION_DEV}).")
+    caffe2_update_option(USE_HIPDNN OFF)
+  elseif(USE_HIPDNN)
+    find_package_and_print_version(hipdnn_frontend CONFIG COMPONENTS cudnn_compatibility)
+    if(NOT hipdnn_frontend_FOUND)
+      message(WARNING
+        "USE_HIPDNN is ON but hipdnn_frontend (with the cudnn_compatibility "
+        "component) was not found under ${ROCM_PATH}. Disabling USE_HIPDNN; "
+        "SDPBackend::CUDNN_ATTENTION will be unavailable on ROCm.")
+      caffe2_update_option(USE_HIPDNN OFF)
+    elseif(NOT HIPDNN_ENABLE_SDPA)
+      message(WARNING
+        "hipdnn_frontend was found but was built with HIPDNN_ENABLE_SDPA=OFF, "
+        "so it exposes no SDPA nodes. Disabling USE_HIPDNN.")
+      caffe2_update_option(USE_HIPDNN OFF)
+    endif()
+  endif()
 
   list(REMOVE_DUPLICATES ROCM_INCLUDE_DIRS)
 

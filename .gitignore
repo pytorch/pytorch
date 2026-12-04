@@ -107,6 +107,7 @@ torch/lib/*.pdb
 torch/lib/*.so*
 torch/lib/protobuf*.pc
 torch/lib/build
+torch/lib/aotriton.images/
 torch/lib/caffe2/
 torch/lib/cmake
 torch/lib/include

@@ -4,6 +4,7 @@
 #include <ATen/Context.h>
 #include <ATen/DynamicLibrary.h>
 #include <ATen/cuda/CUDAConfig.h>
+#include <ATen/HipDNNConfig.h>
 #include <ATen/cuda/CUDADevice.h>
 #include <ATen/cuda/Exceptions.h>
 #include <ATen/cuda/PeerToPeerAccess.h>
@@ -178,6 +179,14 @@ bool CUDAHooks::hasCKSDPA() const {
 #if !defined(USE_ROCM)
     return false;
 #elif defined(USE_ROCM) && defined(USE_ROCM_CK_SDPA)
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool CUDAHooks::hasHipDNNSDPA() const {
+#if AT_HIPDNN_ENABLED()
     return true;
 #else
     return false;

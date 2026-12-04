@@ -161,6 +161,11 @@ These backends include:
 ```
 
 ```{eval-rst}
+.. autofunction:: torch.backends.cuda.is_hipdnn_sdpa_available
+```
+
+
+```{eval-rst}
 .. autofunction:: torch.backends.cuda.preferred_linalg_library
 ```
 
@@ -223,6 +228,18 @@ These backends include:
 ```{eval-rst}
 .. autofunction:: torch.backends.cuda.can_use_cudnn_attention
 ```
+
+On ROCm, :attr:`~torch.nn.attention.SDPBackend.CUDNN_ATTENTION` is served by
+hipDNN's cuDNN-compatibility layer when PyTorch is built against ROCm 10.3 or
+later with hipDNN available. Before selecting it, PyTorch asks hipDNN whether an
+engine on the current device serves the configuration (forward, and backward
+when gradients are required), and remembers the answer for each input layout;
+a configuration hipDNN declines falls back to flash or memory-efficient
+attention. On gfx950 and gfx11 it is first in the default backend priority
+order. Set ``TORCH_CUDNN_SDPA_DEPRIORITIZED=1`` to keep it out of the default
+order; it can still be requested explicitly with
+:func:`torch.nn.attention.sdpa_kernel`.
+
 
 ```{eval-rst}
 .. autofunction:: torch.backends.cuda.sdp_kernel
