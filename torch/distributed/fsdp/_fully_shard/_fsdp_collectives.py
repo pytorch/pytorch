@@ -912,7 +912,6 @@ def foreach_reduce(
                 # past backward end and RS cannot reuse a current-stream block.
                 if preallocated_reduce_output is None:
                     all_reduce_input = reduce_output
-                    all_reduce_event = all_reduce_stream.record_event()
     # -- END: ops in reduce_scatter stream
 
     if all_reduce_hook is not None:
@@ -927,7 +926,6 @@ def foreach_reduce(
             # stream; hold it the same way as the HSDP AR buffer.
             if preallocated_reduce_output is None:
                 all_reduce_input = reduce_output
-                all_reduce_event = all_reduce_stream.record_event()
     # -- END: ops post reduce_scatter
 
     with device_handle.stream(post_reduce_stream):
@@ -994,6 +992,10 @@ def foreach_reduce(
                 allocated_on_current_stream=grad_on_current_stream,
             )
         post_reduce_event = post_reduce_stream.record_event()
+    # all_reduce_input is read through post-reduce div/cast/accumulate, so its
+    # safe-to-free event is post_reduce_event rather than an earlier AR event.
+    if all_reduce_input is not None:
+        all_reduce_event = post_reduce_event
     if reduce_output is reduce_scatter_input and all_reduce_input is None:
         # A reused input is allocated in the current stream and read by the
         # post-reduce ops above, so keep it alive until they finish.

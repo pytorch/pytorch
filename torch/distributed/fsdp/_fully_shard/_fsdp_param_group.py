@@ -112,10 +112,12 @@ class FSDPCommContext:
         # since collectives use different network resources and can overlap
         # in the typical intra-node sharding / inter-node replication case
         self.all_reduce_stream = self.device_handle.Stream()
-        # All-gather/reduce-scatter states keep references to collective
-        # tensors produced in one stream and used in another and accompanying
-        # CUDA events for synchronization
-        self.reduce_scatter_states: list[ReduceScatterState] = []
+        # Cross-stream deferred frees keep references to collective tensors
+        # allocated on one stream and consumed on another until their
+        # allocation stream waits on the accompanying event.
+        self.reduce_scatter_states: list[_DeferredFree] = []
+        self.reduce_scatter_output_states: list[_DeferredFree] = []
+        self.post_reduce_grad_states: list[_DeferredFree] = []
         # Effective cap on retained reduce_scatter_states, resolved from the
         # per-group reduce_scatter_max_input_buffers in
         # FSDPState._init_shared_state. It lives here, not per group, because
@@ -123,6 +125,54 @@ class FSDPCommContext:
         self.reduce_scatter_max_input_buffers: int = 1
         # Post-forward order for explicit backward prefetching
         self.post_forward_order: list[FSDPParamGroup] = []  # will cause ref cycles
+
+    @staticmethod
+    def _release_deferred_free(
+        entry: _DeferredFree, wait_stream: torch.Stream | None = None
+    ) -> None:
+        if entry.event is not None:
+            entry.allocation_stream.wait_event(entry.event)
+            if wait_stream is not None and wait_stream != entry.allocation_stream:
+                wait_stream.wait_event(entry.event)
+
+    def release_reduce_scatter_states_for_cap(
+        self, max_buffers: int, current_stream: torch.Stream
+    ) -> None:
+        while len(self.reduce_scatter_states) >= max_buffers:
+            oldest = self.reduce_scatter_states.pop(0)
+            self._release_deferred_free(oldest, wait_stream=current_stream)
+            del oldest
+
+    def release_post_reduce_states_for_group(self, param_group: FSDPParamGroup) -> None:
+        for attr in ("reduce_scatter_output_states", "post_reduce_grad_states"):
+            remaining: list[_DeferredFree] = []
+            for entry in getattr(self, attr):
+                if entry.param_group is param_group:
+                    self._release_deferred_free(entry)
+                else:
+                    remaining.append(entry)
+            setattr(self, attr, remaining)
+
+    def release_all_deferred_frees(self) -> None:
+        for states in (
+            self.reduce_scatter_states,
+            self.reduce_scatter_output_states,
+            self.post_reduce_grad_states,
+        ):
+            for entry in states:
+                self._release_deferred_free(entry)
+            states.clear()
+
+    def has_foreign_deferred_frees(self, param_group_set: set[FSDPParamGroup]) -> bool:
+        return any(
+            entry.param_group not in param_group_set
+            for states in (
+                self.reduce_scatter_states,
+                self.reduce_scatter_output_states,
+                self.post_reduce_grad_states,
+            )
+            for entry in states
+        )
 
     def get_all_gather_streams(
         self, async_op: bool, training_state: TrainingState
@@ -179,28 +229,25 @@ class AllGatherState(NamedTuple):
     event: torch.Event | None  # all-gather copy-out
 
 
-class ReduceScatterState(NamedTuple):
-    # For a single-rank group, the reduce-dtype copies of the gradients
-    reduce_scatter_input: torch.Tensor | list[torch.Tensor]
-    event: torch.Event | None  # last use of the input (see foreach_reduce)
-    allocation_stream: torch.Stream  # Owns the input allocation
+class _DeferredFree(NamedTuple):
+    """Tensors allocated on one stream whose last use is on another stream.
+
+    ``allocation_stream`` must wait on ``event`` before dropping ``tensors`` so
+    the caching allocator does not reuse their blocks while the consumer stream
+    is still reading or writing them. Holds both reduce-scatter inputs
+    (allocated on the current stream) and RS-stream-allocated HSDP /
+    all-reduce-hook outputs (see PR #140044, PR #180900).
+    """
+
+    tensors: tuple[torch.Tensor, ...]
+    event: torch.Event | None
+    allocation_stream: torch.Stream
     param_group: FSDPParamGroup  # Identifies the owning FSDP root
 
 
 @dataclass
 class _GradientReductionState:
     owner: object
-
-
-class AllReduceState(NamedTuple):
-    # Holding all_reduce_input (the reduce-dtype AR buffer, or the RS output
-    # passed to the all-reduce hook) keeps the caching allocator from reusing
-    # the block across layers. This is a structural invariant, not
-    # bookkeeping: without it, the next layer's RS can reuse the same
-    # physical block before this layer's AR or hook finishes under slow AR,
-    # causing gradient aliasing. See PR #140044, PR #180900.
-    all_reduce_input: torch.Tensor
-    event: torch.Event | None  # all-reduce event
 
 
 class FSDPParamGroup:
@@ -324,20 +371,6 @@ class FSDPParamGroup:
         # Parameter order and (offset, padded numel) persist after all-reduce so the
         # next accumulation can reuse the layout without retaining gradient storage.
         self._partial_reduce_output_layout: dict[FSDPParam, tuple[int, int]] = {}
-        # Holds the reduce-dtype AR buffer + completion event across
-        # layers in HSDP+AR or with an all-reduce hook, with reduce_dtype !=
-        # orig_dtype (e.g., bf16 reduce + fp32 params). Structural invariant:
-        # the live Python ref keeps the buffer off the caching allocator's
-        # free list, preventing the next layer's RS from reusing the same
-        # physical block while this layer's AR or hook is still in flight. See
-        # AllReduceState docstring and regression test PR #180900.
-        self._all_reduce_state: AllReduceState | None = None
-        # Keeps current-stream-allocated grad buffers written by
-        # post_reduce_stream alive until allocation_stream waits on
-        # post_reduce_event (zero extra memory while .grad stays alive).
-        self._post_reduce_keepalive: (
-            tuple[list[torch.Tensor], torch.Event | None, torch.Stream] | None
-        ) = None
 
     # Initialization #
     def _init_mp_dtypes(self) -> None:
@@ -623,13 +656,7 @@ class FSDPParamGroup:
         if self._post_reduce_event is not None:
             current_stream.wait_event(self._post_reduce_event)
             self._post_reduce_event = None
-        if (
-            self._all_reduce_state is not None
-            and self._all_reduce_state.event is not None
-        ):
-            current_stream.wait_event(self._all_reduce_state.event)
-        self._all_reduce_state = None
-        self._release_post_reduce_keepalive()
+        self.comm_ctx.release_post_reduce_states_for_group(self)
         if self._reshard_after_forward_event is not None:
             self.comm_ctx.wait_all_gather_streams_on_event(
                 self._reshard_after_forward_event
@@ -751,26 +778,16 @@ class FSDPParamGroup:
             # (Assumes backward fires groups N-1 first; if not, overlap degrades but
             # correctness is preserved.)
             max_input_buffers = self.comm_ctx.reduce_scatter_max_input_buffers
-            states = self.comm_ctx.reduce_scatter_states
             if (
                 self._param_group_index == self._num_param_groups - 1
-                and len(states) >= max_input_buffers
+                and len(self.comm_ctx.reduce_scatter_states) >= max_input_buffers
             ):
                 with record_function(
                     f"FSDP::post_backward_rs_wait ({self._module_fqn})"
                 ):
-                    while len(states) >= max_input_buffers:
-                        oldest = states.pop(0)
-                        if oldest.event is not None:
-                            # The allocation stream waits before the input storage
-                            # is released. The current stream also waits, when
-                            # different, so the next allocation cannot exceed the
-                            # global buffer cap.
-                            oldest.allocation_stream.wait_event(oldest.event)
-                            current_stream = self.device_handle.current_stream()
-                            if current_stream != oldest.allocation_stream:
-                                current_stream.wait_event(oldest.event)
-                        del oldest
+                    self.comm_ctx.release_reduce_scatter_states_for_cap(
+                        max_input_buffers, self.device_handle.current_stream()
+                    )
             if not unsharded_grads:
                 return
             self._wait_for_post_backward()
@@ -853,17 +870,25 @@ class FSDPParamGroup:
                         all_reduce_comm=self._all_reduce_comm,
                     )
                 if post_reduce_keepalive:
-                    self._post_reduce_keepalive = (
-                        post_reduce_keepalive,
-                        self._post_reduce_event,
-                        alloc_stream,
+                    self.comm_ctx.post_reduce_grad_states.append(
+                        _DeferredFree(
+                            tuple(post_reduce_keepalive),
+                            self._post_reduce_event,
+                            alloc_stream,
+                            self,
+                        )
                     )
                 self.comm_ctx._last_post_reduce_events[post_reduce_stream] = (
                     self._post_reduce_event
                 )
+                rsi_tensors = (
+                    tuple(reduce_scatter_input)
+                    if isinstance(reduce_scatter_input, list)
+                    else (reduce_scatter_input,)
+                )
                 self.comm_ctx.reduce_scatter_states.append(
-                    ReduceScatterState(
-                        reduce_scatter_input,
+                    _DeferredFree(
+                        rsi_tensors,
                         reduce_scatter_event,
                         self.device_handle.current_stream(),
                         self,
@@ -905,19 +930,21 @@ class FSDPParamGroup:
                         self._post_reduce_event
                     )
                 if all_reduce_input is not None:
-                    if self.device.type != "cpu":
-                        if all_reduce_event is None:
-                            raise AssertionError(
-                                "Expected all_reduce_event to be set for non-CPU device"
-                            )
-                    self._all_reduce_state = AllReduceState(
-                        all_reduce_input, all_reduce_event
+                    if self.device.type != "cpu" and all_reduce_event is None:
+                        raise AssertionError(
+                            "Expected all_reduce_event to be set for non-CPU device"
+                        )
+                    self.comm_ctx.reduce_scatter_output_states.append(
+                        _DeferredFree(
+                            (all_reduce_input,),
+                            all_reduce_event,
+                            self.comm_ctx.reduce_scatter_stream,
+                            self,
+                        )
                     )
 
     def finalize_backward(self):
         self._post_reduce_event = None
-        self._all_reduce_state = None
-        self._release_post_reduce_keepalive()
         for fsdp_param in self.fsdp_params:
             if fsdp_param.grad_offload_event is not None:
                 fsdp_param.grad_offload_event.synchronize()
@@ -1079,25 +1106,11 @@ class FSDPParamGroup:
         self._partial_reduce_output = repacked_output
         return repacked_output
 
-    def _release_post_reduce_keepalive(self) -> None:
-        if self._post_reduce_keepalive is not None:
-            tensors, event, alloc_stream = self._post_reduce_keepalive
-            if event is not None:
-                alloc_stream.wait_event(event)
-            tensors.clear()
-            self._post_reduce_keepalive = None
-
     def _wait_for_post_backward(self):
         if self._post_reduce_event is not None:
             self.device_handle.current_stream().wait_event(self._post_reduce_event)
             self._post_reduce_event = None
-        if (
-            self._all_reduce_state is not None
-            and self._all_reduce_state.event is not None
-        ):
-            self.device_handle.current_stream().wait_event(self._all_reduce_state.event)
-        self._all_reduce_state = None
-        self._release_post_reduce_keepalive()
+        self.comm_ctx.release_post_reduce_states_for_group(self)
 
     def _backward_prefetch(self) -> None:
         if self._training_state == TrainingState.PRE_BACKWARD:
