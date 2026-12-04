@@ -138,6 +138,13 @@ class CUDAAllocator : public DeviceAllocator {
   virtual bool isEnabled() const = 0;
   virtual void cacheInfo(c10::DeviceIndex device, size_t* largestBlock) = 0;
   virtual void* getBaseAllocation(void* ptr, size_t* size) = 0;
+  // Whether `ptr` is a live allocation whose memory this allocator mapped
+  // itself (cudaMalloc or an expandable segment). Memory from a MemPool's
+  // custom allocator is mapped by that allocator, so callers must not assume
+  // anything about it, e.g. host access on ROCm large-BAR devices.
+  virtual bool ownsMapping(const void* /*ptr*/) {
+    return false;
+  }
   // Keep for BC only
   virtual void recordStream(const DataPtr& ptr, CUDAStream stream) = 0;
   void recordStream(const DataPtr& ptr, c10::Stream stream) override {

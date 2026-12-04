@@ -112,6 +112,10 @@ public:
     return allocator_->getBaseAllocation(ptr, size);
   }
 
+  bool ownsMapping(const void* ptr) override {
+    return allocator_->ownsMapping(ptr);
+  }
+
   void recordStream(const DataPtr& ptr, HIPStream stream) override {
     allocator_->recordStream(ptr, stream);
   }

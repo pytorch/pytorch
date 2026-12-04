@@ -25,7 +25,11 @@ bool is_cuda_caching_allocator_tensor(const Tensor& self) {
   // SymmMem/NVSHMEM/rocSHMEM tensors are typically backed by custom
   // from_blob-style deleters, so this check filters them out and keeps
   // the direct dereference path limited to allocator-managed CUDA memory.
-  return self.storage().data_ptr().get_deleter() == cuda_allocator->raw_deleter();
+  // MemPool custom allocators (e.g. ncclMemAlloc with cuMem) share the
+  // deleter but may map memory without host access.
+  const auto& data_ptr = self.storage().data_ptr();
+  return data_ptr.get_deleter() == cuda_allocator->raw_deleter() &&
+      cuda_allocator->ownsMapping(data_ptr.get());
 }
 #endif
 

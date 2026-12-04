@@ -5434,6 +5434,13 @@ class NativeCachingAllocator : public CUDAAllocator {
     return device_allocator[block->device]->getBaseAllocation(block, outSize);
   }
 
+  bool ownsMapping(const void* ptr) override {
+    Block* block = get_allocated_block(ptr);
+    return block != nullptr &&
+        !(block->pool->owner_PrivatePool &&
+          block->pool->owner_PrivatePool->allocator());
+  }
+
   ShareableHandle shareIpcHandle(void* ptr) override {
     Block* block = get_allocated_block(ptr);
     if (!block) {
