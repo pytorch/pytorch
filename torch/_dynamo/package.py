@@ -1010,36 +1010,44 @@ class SystemInfo:
                 f"Compile package was created with a different PyTorch version: {self.torch_version}"
             )
         if device_type in self.CHECK_GPUS:
-            if not getattr(torch, device_type).is_available():
-                raise RuntimeError(f"{device_type} is not available")
+            self._check_accelerator(current, device_type)
 
-            if self.toolkit_version != current.toolkit_version:
-                raise RuntimeError(
-                    f"Compile package was created with a different toolkit version: {self.toolkit_version}"
-                )
+    def _check_accelerator(self, current: "SystemInfo", device_type: str) -> None:
+        """
+        The part of check_compatibility for a package recorded on one of
+        CHECK_GPUS: the device must be available, and the toolkit, Triton and
+        GPU must match.
+        """
+        if not getattr(torch, device_type).is_available():
+            raise RuntimeError(f"{device_type} is not available")
 
-            if (
-                self.triton_version != (0, 0)
-                and self.triton_version != current.triton_version
-            ):
-                raise RuntimeError(
-                    f"Compile package was created with a different Triton version: {self.triton_version}"
-                )
+        if self.toolkit_version != current.toolkit_version:
+            raise RuntimeError(
+                f"Compile package was created with a different toolkit version: {self.toolkit_version}"
+            )
 
-            if self.gpu_arch is not None and current.gpu_arch is not None:
-                saved = (self.gpu_arch, self.gpu_sm_count)
-                if saved != (current.gpu_arch, current.gpu_sm_count):
-                    raise RuntimeError(
-                        f"Compile package was created for a different GPU: "
-                        f"cached={self.gpu_name} (arch {self.gpu_arch}, "
-                        f"{self.gpu_sm_count} SMs), current={current.gpu_name} "
-                        f"(arch {current.gpu_arch}, {current.gpu_sm_count} SMs)"
-                    )
-            elif self.gpu_name is not None and self.gpu_name != current.gpu_name:
+        if (
+            self.triton_version != (0, 0)
+            and self.triton_version != current.triton_version
+        ):
+            raise RuntimeError(
+                f"Compile package was created with a different Triton version: {self.triton_version}"
+            )
+
+        if self.gpu_arch is not None and current.gpu_arch is not None:
+            saved = (self.gpu_arch, self.gpu_sm_count)
+            if saved != (current.gpu_arch, current.gpu_sm_count):
                 raise RuntimeError(
-                    f"Compile package was created with different GPU: "
-                    f"cached={self.gpu_name}, current={current.gpu_name}"
+                    f"Compile package was created for a different GPU: "
+                    f"cached={self.gpu_name} (arch {self.gpu_arch}, "
+                    f"{self.gpu_sm_count} SMs), current={current.gpu_name} "
+                    f"(arch {current.gpu_arch}, {current.gpu_sm_count} SMs)"
                 )
+        elif self.gpu_name is not None and self.gpu_name != current.gpu_name:
+            raise RuntimeError(
+                f"Compile package was created with different GPU: "
+                f"cached={self.gpu_name}, current={current.gpu_name}"
+            )
 
 
 def _bytecode_version(python_version: str) -> str:
@@ -1240,6 +1248,145 @@ def _seed_builtins_dict(global_scope: dict[str, Any], name: str) -> None:
         global_scope[name] = builtins_dict
 
 
+class _Installation:
+    """
+    What CompilePackage.install() put in place, so uninstall() takes exactly
+    that back out: the globals it bound in each module and the skips it holds
+    in _SKIP_HOLDS.
+    """
+
+    def __init__(self) -> None:
+        self.globals: dict[types.ModuleType, list[str]] = {}
+        # (code, whether its callees are skipped too)
+        self.skipped_codes: list[tuple[types.CodeType, bool]] = []
+
+    def bind(
+        self,
+        module: types.ModuleType,
+        name: str,
+        value: object,
+        *,
+        record_only_if_new: bool = False,
+    ) -> None:
+        # A pre-reset compile in this process may still own `name` via a
+        # CleanupHook that hasn't fired yet. We're taking over the binding now,
+        # so that hook must not delete it once its code object is collected.
+        owned = CleanupHook.disown(module.__dict__, name)
+        record = owned or not (record_only_if_new and name in module.__dict__)
+        module.__dict__[name] = value
+        if record:
+            self.globals.setdefault(module, []).append(name)
+
+    def bind_import_sources(
+        self, module: types.ModuleType, import_sources: dict[str, str]
+    ) -> None:
+        # An __import_* alias someone else bound first may be held BY REFERENCE
+        # by a loaded artifact's guards -- AOTCompiledFunction._seed_guard_scope
+        # seeds those aliases into a live module scope and nothing re-seeds them
+        # -- so uninstall() must leave a binding this package did not create
+        # alone. The aliases and the ___unnamed_scope keys bind_unnamed_scopes
+        # binds are the only names install() records that are ever seeded that
+        # way.
+        for alias, module_name in import_sources.items():
+            module_obj = importlib.import_module(module_name)
+            self.bind(module, alias, module_obj, record_only_if_new=True)
+
+    def bind_resume_functions(
+        self,
+        module: types.ModuleType,
+        code: types.CodeType,
+        function_names: list[_FunctionId],
+    ) -> None:
+        for function_name in function_names:
+            if code.co_freevars:
+                # Resume functions with freevars need a factory that takes a
+                # closure tuple, matching install_resume_function_global in
+                # output_graph.py.
+                def _make_fn(
+                    closure: tuple[types.CellType, ...],
+                    _code: types.CodeType = code,
+                    _globals: dict[str, Any] = module.__dict__,
+                    _name: str = function_name,
+                ) -> types.FunctionType:
+                    return types.FunctionType(_code, _globals, _name, None, closure)
+
+                self.bind(module, function_name, _make_fn)
+            else:
+                fn = types.FunctionType(code, module.__dict__, function_name)
+                self.bind(module, function_name, fn)
+
+    def bind_backends(
+        self,
+        module: types.ModuleType,
+        backend_ids: list[_BackendId],
+        backends: dict[_BackendId, Any],
+    ) -> None:
+        import torch._inductor.config as inductor_config
+
+        for backend_id in backend_ids:
+            if backend_id not in backends:
+                raise RuntimeError(
+                    f"Backend {backend_id} is not found in the given backends"
+                )
+            # AutotuneCacheBundler keeps one bundle per compile context, left
+            # open on a remote-cache miss until the first compiled call. A
+            # backend with a backward post-compiles both in one
+            # after_deserialization(), and a frame can have several backends, so
+            # a second bundle would fail to open. With the flag off these
+            # kernels' first-call autotune results are not uploaded as a bundle;
+            # the per-kernel autotune caches still apply.
+            with (
+                dynamo_timed("after_deserialization", phase_name="backend_compile"),
+                inductor_config.patch(bundled_autotune_remote_cache=False),
+            ):
+                backend = backends[backend_id].after_deserialization()
+                self.bind(module, backend_id, torch._dynamo.disable(backend))
+
+    def bind_unnamed_scopes(
+        self,
+        module: types.ModuleType,
+        global_scope: dict[str, Any],
+        sources: dict[str, "Source"],
+    ) -> None:
+        # The ___unnamed_scope_<id>_c<n> key embeds id() of a dict in the
+        # tracing process, so a fresh process has no binding for it. Bind it to
+        # the live namespace, found again through the inlined function's
+        # source, so the guards and the bytecode see what they saw while
+        # tracing; the artifact's copy of the dict is frozen and has its tensors
+        # faked. A key whose source does not resolve here (one rooted at a frame
+        # local, or a chain through user objects that raises against this
+        # process's state) stays unbound and misses as before. A binding already
+        # here is kept; a live compile's is taken over from its CleanupHook, so
+        # uninstall() drops it, and anyone else's is left alone.
+        closure_vars = torch._dynamo.guards._get_closure_vars()
+        for name, source in sources.items():
+            try:
+                namespace = source.get_value({"G": global_scope}, closure_vars, {})
+            except Exception as e:
+                logger.debug("leaving %s unbound, %s raised: %r", name, source.name, e)
+                continue
+            if isinstance(namespace, dict):
+                self.bind(
+                    module,
+                    name,
+                    global_scope.get(name, namespace),
+                    record_only_if_new=True,
+                )
+
+    def hold_skip(self, code: types.CodeType, recursive: bool) -> None:
+        _update_skip_hold(code, recursive, hold=True)
+        self.skipped_codes.append((code, recursive))
+
+    def release(self) -> None:
+        for module, names in self.globals.items():
+            for name in names:
+                module.__dict__.pop(name, None)
+        self.globals = {}
+        for code, recursive in self.skipped_codes:
+            _update_skip_hold(code, recursive, hold=False)
+        self.skipped_codes = []
+
+
 class CompilePackage:
     """
     CompilePackage is considered a low level component and should not be directly exposed to
@@ -1269,10 +1416,7 @@ class CompilePackage:
         # to the entry, so a bypass drops exactly those and never a backend an
         # earlier, installed variant of the same code object still needs.
         self._current_backend_ids: list[_BackendId] = []
-        self._installed_globals: dict[types.ModuleType, list[str]] = {}
-        # The skips install() holds in _SKIP_HOLDS, which uninstall() releases:
-        # (code, whether its callees are skipped too).
-        self._skipped_codes: list[tuple[types.CodeType, bool]] = []
+        self._installation = _Installation()
         # Every device type the graphs compiled into this package named.
         self._device_types: frozenset[str] = frozenset()
 
@@ -1304,38 +1448,51 @@ class CompilePackage:
         if self._innermost_fn is None:
             raise AssertionError("innermost_fn returned None")
         if dynamo is not None:
-            if not isinstance(dynamo, _DynamoCacheEntry):
-                raise AssertionError(f"Expected _DynamoCacheEntry, got {type(dynamo)}")
-            dynamo.check_versions()
-            if not ignore_inlined_sources:
-                dynamo.source_info.check_unchanged()
-                self._source_info = dynamo.source_info
-
-            main, *codes = dynamo.codes
-            self._codes = {self._innermost_fn.__code__: main}
-            for code in codes:
-                self._codes[SerializedCode.to_code_object(code.python_code)] = code
-            for key, code in self._codes.items():
-                if code.bypassed:
-                    # install() installs nothing from a bypassed entry beyond its
-                    # import sources and resume functions, so its guarded codes
-                    # and backend ids are dead; the fresh compile's record
-                    # replaces them and the next save writes an installable
-                    # entry. A copy, not a clear: the caller's entry may be a
-                    # store's own object (InMemoryDynamoStore hands out what it
-                    # holds).
-                    self._codes[key] = code.without_compiled_code()
-            # The codes come back, so the device they recorded must too, or one
-            # recompile after a reload re-saves the entry as what that frame
-            # alone named. The collapse is a maximum under one order, so
-            # re-collapsing its string with later frames gives what the full
-            # set would: the re-saved string is never below the loaded one.
-            self._device_types = frozenset((dynamo.device_type,))
+            self._restore(self._innermost_fn.__code__, dynamo, ignore_inlined_sources)
         else:
             self._add_function(
                 self._innermost_fn.__code__, self._innermost_fn.__module__
             )
         self._initialized = True
+
+    def _restore(
+        self,
+        main_code: types.CodeType,
+        dynamo: _DynamoCacheEntry,
+        ignore_inlined_sources: bool,
+    ) -> None:
+        """
+        Load a saved entry's codes, keyed by their code objects with the first
+        one under main_code, after checking that it was written by a compatible
+        system and, unless ignore_inlined_sources, that the sources it inlined
+        are unchanged.
+        """
+        if not isinstance(dynamo, _DynamoCacheEntry):
+            raise AssertionError(f"Expected _DynamoCacheEntry, got {type(dynamo)}")
+        dynamo.check_versions()
+        if not ignore_inlined_sources:
+            dynamo.source_info.check_unchanged()
+            self._source_info = dynamo.source_info
+
+        main, *codes = dynamo.codes
+        self._codes = {main_code: main}
+        for code in codes:
+            self._codes[SerializedCode.to_code_object(code.python_code)] = code
+        for key, code in self._codes.items():
+            if code.bypassed:
+                # install() installs nothing from a bypassed entry beyond its
+                # import sources and resume functions, so its guarded codes and
+                # backend ids are dead; the fresh compile's record replaces them
+                # and the next save writes an installable entry. A copy, not a
+                # clear: the caller's entry may be a store's own object
+                # (InMemoryDynamoStore hands out what it holds).
+                self._codes[key] = code.without_compiled_code()
+        # The codes come back, so the device they recorded must too, or one
+        # recompile after a reload re-saves the entry as what that frame alone
+        # named. The collapse is a maximum under one order, so re-collapsing its
+        # string with later frames gives what the full set would: the re-saved
+        # string is never below the loaded one.
+        self._device_types = frozenset((dynamo.device_type,))
 
     def _add_function(
         self,
@@ -1577,119 +1734,6 @@ class CompilePackage:
                 "First code entry does not match _innermost_fn.__code__"
             )
 
-    def _install_global(
-        self,
-        module: types.ModuleType,
-        name: str,
-        value: object,
-        *,
-        record_only_if_new: bool = False,
-    ) -> None:
-        # A pre-reset compile in this process may still own `name` via a
-        # CleanupHook that hasn't fired yet. We're taking over the binding now,
-        # so that hook must not delete it once its code object is collected.
-        owned = CleanupHook.disown(module.__dict__, name)
-        record = owned or not (record_only_if_new and name in module.__dict__)
-        module.__dict__[name] = value
-        if record:
-            self._installed_globals.setdefault(module, []).append(name)
-
-    def _install_import_sources(
-        self, module: types.ModuleType, import_sources: dict[str, str]
-    ) -> None:
-        # An __import_* alias someone else bound first may be held BY REFERENCE
-        # by a loaded artifact's guards -- AOTCompiledFunction._seed_guard_scope
-        # seeds those aliases into a live module scope and nothing re-seeds them
-        # -- so uninstall() must leave a binding this package did not create
-        # alone. The aliases and the ___unnamed_scope keys _bind_unnamed_scopes
-        # binds are the only names install() records that are ever seeded that
-        # way.
-        for alias, module_name in import_sources.items():
-            module_obj = importlib.import_module(module_name)
-            self._install_global(module, alias, module_obj, record_only_if_new=True)
-
-    def _install_resume_functions(
-        self,
-        module: types.ModuleType,
-        code: types.CodeType,
-        function_names: list[_FunctionId],
-    ) -> None:
-        for function_name in function_names:
-            if code.co_freevars:
-                # Resume functions with freevars need a factory that takes a
-                # closure tuple, matching install_resume_function_global in
-                # output_graph.py.
-                def _make_fn(
-                    closure: tuple[types.CellType, ...],
-                    _code: types.CodeType = code,
-                    _globals: dict[str, Any] = module.__dict__,
-                    _name: str = function_name,
-                ) -> types.FunctionType:
-                    return types.FunctionType(_code, _globals, _name, None, closure)
-
-                self._install_global(module, function_name, _make_fn)
-            else:
-                fn = types.FunctionType(code, module.__dict__, function_name)
-                self._install_global(module, function_name, fn)
-
-    def _install_backends(
-        self,
-        module: types.ModuleType,
-        backend_ids: list[_BackendId],
-        backends: dict[_BackendId, Any],
-    ) -> None:
-        import torch._inductor.config as inductor_config
-
-        for backend_id in backend_ids:
-            if backend_id not in backends:
-                raise RuntimeError(
-                    f"Backend {backend_id} is not found in the given backends"
-                )
-            # AutotuneCacheBundler keeps one bundle per compile context, left
-            # open on a remote-cache miss until the first compiled call. A
-            # backend with a backward post-compiles both in one
-            # after_deserialization(), and a frame can have several backends, so
-            # a second bundle would fail to open. With the flag off these
-            # kernels' first-call autotune results are not uploaded as a bundle;
-            # the per-kernel autotune caches still apply.
-            with (
-                dynamo_timed("after_deserialization", phase_name="backend_compile"),
-                inductor_config.patch(bundled_autotune_remote_cache=False),
-            ):
-                backend = backends[backend_id].after_deserialization()
-                self._install_global(module, backend_id, torch._dynamo.disable(backend))
-
-    def _bind_unnamed_scopes(
-        self,
-        module: types.ModuleType,
-        global_scope: dict[str, Any],
-        sources: dict[str, "Source"],
-    ) -> None:
-        # The ___unnamed_scope_<id>_c<n> key embeds id() of a dict in the
-        # tracing process, so a fresh process has no binding for it. Bind it to
-        # the live namespace, found again through the inlined function's
-        # source, so the guards and the bytecode see what they saw while
-        # tracing; the artifact's copy of the dict is frozen and has its tensors
-        # faked. A key whose source does not resolve here (one rooted at a frame
-        # local, or a chain through user objects that raises against this
-        # process's state) stays unbound and misses as before. A binding already
-        # here is kept; a live compile's is taken over from its CleanupHook, so
-        # uninstall() drops it, and anyone else's is left alone.
-        closure_vars = torch._dynamo.guards._get_closure_vars()
-        for name, source in sources.items():
-            try:
-                namespace = source.get_value({"G": global_scope}, closure_vars, {})
-            except Exception as e:
-                logger.debug("leaving %s unbound, %s raised: %r", name, source.name, e)
-                continue
-            if isinstance(namespace, dict):
-                self._install_global(
-                    module,
-                    name,
-                    global_scope.get(name, namespace),
-                    record_only_if_new=True,
-                )
-
     def _install_guarded_code(
         self,
         module: types.ModuleType,
@@ -1706,7 +1750,7 @@ class CompilePackage:
         if builtin_dict_name := output_graph.name_of_builtins_dict_key_in_fglobals:
             _seed_builtins_dict(runtime_global_scope, builtin_dict_name)
         # After the builtins dict above, which a recorded source can be rooted at.
-        self._bind_unnamed_scopes(
+        self._installation.bind_unnamed_scopes(
             module, runtime_global_scope, output_graph.unnamed_scope_sources
         )
         if not isinstance(guards_state, torch._dynamo.guards.GuardsState):
@@ -1726,15 +1770,7 @@ class CompilePackage:
 
         if self._innermost_fn is None:
             raise AssertionError("_innermost_fn is not set in uninstall")
-        for module, names in self._installed_globals.items():
-            for name in names:
-                module.__dict__.pop(name, None)
-
-        self._installed_globals = {}
-        for code, recursive in self._skipped_codes:
-            _update_skip_hold(code, recursive, hold=False)
-        self._skipped_codes = []
-
+        self._installation.release()
         _reset_precompile_entries(self._innermost_fn.__code__)
 
     def install(self, backends: dict[_BackendId, Any]) -> None:
@@ -1768,22 +1804,23 @@ class CompilePackage:
         )
         with context:
             module = sys.modules[entry.python_module]
-            self._install_import_sources(module, entry.import_sources)
+            self._installation.bind_import_sources(module, entry.import_sources)
             if entry.install_to_global:
-                self._install_resume_functions(module, code, entry.function_names)
+                self._installation.bind_resume_functions(
+                    module, code, entry.function_names
+                )
             target_code = _lookup_code(entry) if entry.code_source else code
 
             if entry.bypassed:
                 return
 
             input_codes.add(target_code)
-            self._install_backends(module, entry.backend_ids, backends)
+            self._installation.bind_backends(module, entry.backend_ids, backends)
 
             # Dynamo generates empty graph for trivial functions, should just skip them
             # in these cases.
             if entry.skip_recursive or not entry.guarded_codes:
-                _update_skip_hold(target_code, entry.skip_recursive, hold=True)
-                self._skipped_codes.append((target_code, entry.skip_recursive))
+                self._installation.hold_skip(target_code, entry.skip_recursive)
 
             for guarded_code in entry.guarded_codes:
                 self._install_guarded_code(
