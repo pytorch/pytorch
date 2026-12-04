@@ -27,11 +27,13 @@ from torch._higher_order_ops.utils import (
     register_fake,
     save_values_for_backward,
     saved_values,
+    validate_subgraph_args_types,
 )
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class
 from torch._ops import HigherOrderOperator
 from torch._subclasses.functional_tensor import disable_functional_mode
+from torch.amp.autocast_mode import _autocast_state
 from torch.fx.experimental.proxy_tensor import (
     disable_proxy_modes_tracing,
     ProxyTorchDispatchMode,
@@ -68,6 +70,10 @@ _SUPPORTED_NESTED_REGION_INDUCTOR_CONFIG_KEYS = frozenset(
         # is first autotuned, runtime/benchmarking.py reads the global value to
         # choose CUDA-graph timing (only with autotune_cudagraph_benchmarking).
         "max_autotune",
+        # Read only during lowering, post-grad passes and scheduling for GEMM
+        # autotuning choices; never baked into inductor_meta or read at runtime.
+        # Unlike max_autotune, it does not affect pointwise/reduction tuning.
+        "max_autotune_gemm",
         # Baked into the region's kernels' inductor_meta at codegen. The runtime
         # heuristics read max_autotune or this key to widen the configs tried
         # for pointwise, reduction, persistent and split reduction, and
@@ -75,6 +81,9 @@ _SUPPORTED_NESTED_REGION_INDUCTOR_CONFIG_KEYS = frozenset(
         # them. False cannot turn off tuning that max_autotune enables, or
         # pointwise multi-config tuning that triton.autotune_pointwise enables.
         "max_autotune_pointwise",
+        # Same, for the reduction families only; None follows
+        # max_autotune_pointwise.
+        "max_autotune_reduction",
     }
 )
 
@@ -365,27 +374,12 @@ class InvokeSubgraphHOP(HigherOrderOperator):
                 f"identifier must be None or a string, got {type(identifier)}"
             )
 
-        # Proxy: symbolic re-tracing replays calls with proxies, e.g. when a
-        # cached GraphModule is unpickled (_deserialize_graph_module).
-        if not all(
-            isinstance(
-                o,
-                (
-                    torch.Tensor,
-                    int,
-                    torch.SymInt,
-                    torch.Generator,
-                    FakeScriptObject,
-                    torch.fx.Proxy,
-                ),
-            )
-            or is_custom_class(type(o))
-            for o in operands
-            if o is not None
-        ):
-            raise AssertionError(
-                f"invoke_subgraph operands must be a list of tensors/ints/SymInts/Generator, got {operands}"
-            )
+        validate_subgraph_args_types(
+            operands,
+            extra_allowed_types=(torch.Generator, FakeScriptObject, type(None)),
+            is_allowed=lambda o: is_custom_class(type(o)),
+            hop_name="invoke_subgraph",
+        )
 
         # pyrefly: ignore [missing-attribute]
         return super().__call__(subgraph, identifier, *operands)
@@ -558,8 +552,9 @@ def mark_compile_region(
             Warning: this is an experimental feature under development and
             not ready for use yet.
         max_reuse_entries: Maximum number of reuse cache entries per function
-            before raising an error. If this limit is hit, guards keep failing
-            across invocations and hierarchical compilation is not effective.
+            and autocast state before raising an error. If this limit is hit,
+            guards keep failing across invocations and hierarchical compilation
+            is not effective.
     """
 
     def wrap(func):
@@ -847,12 +842,26 @@ def trace_joint_graph_as_bwd(
         # simplifies partitioning work later on.
         return pytree.tree_map(maybe_clone, tuple(grads + list(fw_outs)))
 
+    # The key sets below restore the autocast on and off flags of the forward,
+    # which the forward part of the joint needs. Its backward part needs the
+    # current autocast.
+    backward_pass_autocast = [
+        {"device_type": device, "dtype": torch.get_autocast_dtype(device)}
+        for device in torch._C._autocast_supported_devices()
+        if torch.is_autocast_enabled(device)
+    ]
+
     with suspend_functionalization(), disable_functional_mode():
         with disable_proxy_modes_tracing():
             joint_operands = [_from_fun(arg) for arg in joint_operands]
             with contextlib.ExitStack() as stack:
                 stack.enter_context(
                     torch._C._ForceDispatchKeyGuard(include_key_set, exclude_key_set),
+                )
+                stack.enter_context(
+                    torch._functorch.config.patch(
+                        backward_pass_autocast=backward_pass_autocast
+                    )
                 )
                 subgraph_decomp_table = _extract_nested_region_config(subgraph)
                 with torch.enable_grad():
@@ -1086,7 +1095,9 @@ class InvokeSubgraphAutogradOp(torch.autograd.Function):
                 identifier, suffix, bw_graph, len(primals), filtered_grad_outs
             )
 
-        with _set_invoke_subgraph_call_id(ctx._call_id):
+        # Like the example output run in the proxy mode below, bw_graph already
+        # holds its casts, so the outer autocast must not apply to it again.
+        with _set_invoke_subgraph_call_id(ctx._call_id), torch._C._DisableAutocast():
             grads = invoke_subgraph(
                 bw_graph, f"bw_{identifier}_{suffix}", *primals_and_tangents
             )[: -output_metadata.num_fw_outs]
@@ -1334,11 +1345,17 @@ def _(subgraph, identifier, *operands):
 
 @invoke_subgraph.py_impl(ProxyTorchDispatchMode)
 def _(proxy_mode: ProxyTorchDispatchMode, subgraph, identifier, *operands):
-    # Check if we have already traced the subgraph.
+    # Check if we have already traced the subgraph. Below pre-dispatch, the
+    # traced graph holds the casts of the active autocast, so it is only reused
+    # under the same autocast state. Non-strict export can give calls under
+    # different states one identifier, since it traces each call on its own.
+    autocast_state = None if proxy_mode.pre_dispatch else _autocast_state()
     graph = None
     invoke_subgraph_cache = get_invoke_subgraph_cache()
     if invoke_subgraph_cache:
-        graph = invoke_subgraph_cache.get_proxy_dispatch_entry(identifier)
+        graph = invoke_subgraph_cache.get_proxy_dispatch_entry(
+            identifier, autocast_state
+        )
 
     if graph is None:
         from torch._dynamo.utils import dynamo_timed
@@ -1383,7 +1400,9 @@ def _(proxy_mode: ProxyTorchDispatchMode, subgraph, identifier, *operands):
                 f"expected proxy_mode.tracer to be torch.fx.Tracer, got {type(proxy_mode.tracer)}"
             )
         if invoke_subgraph_cache:
-            invoke_subgraph_cache.add_proxy_dispatch_entry(identifier, graph)
+            invoke_subgraph_cache.add_proxy_dispatch_entry(
+                identifier, autocast_state, graph
+            )
 
     node_args = (graph, identifier, *operands)
 
@@ -1451,7 +1470,11 @@ def _(proxy_mode: ProxyTorchDispatchMode, subgraph, identifier, *operands):
         if call_id is not None:
             node.meta["custom"]["call_id"] = call_id
 
-    example_out = invoke_subgraph(graph, identifier, *operands)
+    # Unlike a pre-dispatch graph, a graph traced below autocast already holds
+    # its casts, but not the autocast blocks inside the region that chose them.
+    # Running it under the outer autocast would cast ops those blocks excluded.
+    with nullcontext() if proxy_mode.pre_dispatch else torch._C._DisableAutocast():
+        example_out = invoke_subgraph(graph, identifier, *operands)
     return track_tensor_tree(
         example_out, out_proxy, constant=None, tracer=proxy_mode.tracer
     )
