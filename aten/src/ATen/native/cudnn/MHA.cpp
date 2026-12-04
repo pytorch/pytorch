@@ -502,6 +502,17 @@ void setMHAParams(
     params.q_dim[2] = roundup_power2(params.q_dim[2]);
     params.k_dim[2] = roundup_power2(params.k_dim[2]);
     params.v_dim[2] = roundup_power2(params.v_dim[2]);
+    // O, dO and the softmax stats are ragged in the same graph: bucket their
+    // sequence extent and ignore their batch stride, as for Q, K and V.
+    auto bucket = [](auto& dim, auto& stride) {
+      if (dim[0] != 0) { // the tensor is present
+        dim[2] = roundup_power2(dim[2]);
+        stride[0] = INT_MAX;
+      }
+    };
+    bucket(params.o_dim, params.o_stride);
+    bucket(params.do_dim, params.do_stride);
+    bucket(params.softmaxstats_dim, params.softmaxstats_stride);
   }
   if (params.is_paged) {
     const auto& table = page_table.value();
