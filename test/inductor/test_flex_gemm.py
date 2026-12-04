@@ -1571,9 +1571,7 @@ class FlexGemmTestCase(TestCase):
             else:
                 scale = data_to_nvfp4_scale(value)
                 normalized = value.unflatten(-1, (-1, 16)) / scale.float().unsqueeze(-1)
-                quantized = _float32_to_float4_e2m1fn_x2(
-                    normalized.flatten(-2)
-                )
+                quantized = _float32_to_float4_e2m1fn_x2(normalized.flatten(-2))
             operands.append(quantized)
             scales.append([to_blocked_reference(scale)])
             if global_scale is not None:
