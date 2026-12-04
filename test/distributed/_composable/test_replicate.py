@@ -286,18 +286,18 @@ class ReplicateFullyShardInit(ReplicateTest):
 instantiate_device_type_tests(
     ReplicateTest,
     globals(),
-    except_for="cpu",
+    except_for=["cpu"],
     allow_xpu=True,
 )
 instantiate_device_type_tests(
     ReplicateTestNoXPU,
     globals(),
-    except_for="cpu",
+    except_for=["cpu"],
 )
 instantiate_device_type_tests(
     ReplicateFullyShardInit,
     globals(),
-    except_for="cpu",
+    except_for=["cpu"],
 )
 
 if __name__ == "__main__":
