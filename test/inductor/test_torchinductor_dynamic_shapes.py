@@ -124,6 +124,10 @@ test_failures = {
     # PDL tests are CUDA SM90+ only, skip on CPU
     "test_pdl_mutation_dynamic_shapes": TestFailure(("cpu",), is_skip=True),
     "test_pdl_template_and_delay_dynamic_shapes": TestFailure(("cpu",), is_skip=True),
+    # dynamic shapes do not fold the final reduction into a mix order reduction
+    "test_pdl_kernel_after_folded_reduction_waits_dynamic_shapes": TestFailure(
+        ("cuda",)
+    ),
     # With tensorify enabled, SymInt div no longer graph-breaks; the full
     # model compiles but Inductor hangs on the complex dynamic-shape graph.
     "test_AllenaiLongformerBase_repro_dynamic_shapes": TestFailure(
@@ -1420,6 +1424,27 @@ class TestInductorDynamic(DynamicShapesTestCase):
         from torch._dynamo.convert_frame import FRAME_COMPILE_COUNTER
 
         self.assertEqual(FRAME_COMPILE_COUNTER[0], 1)
+
+    @parametrize("ndim", [1, 2, 3])
+    def test_conv_backward_no_recompile(self, device, ndim):
+        conv = getattr(torch.nn.functional, f"conv{ndim}d")
+        weight = torch.randn(16, 1, *[3] * ndim, device=device, requires_grad=True)
+
+        def fn(x):
+            return conv(x, weight, padding=2, groups=16)
+
+        cnt = CompileCounterWithBackend("inductor")
+        cfn = torch.compile(fn, backend=cnt, dynamic=True)
+        for b, s in [(2, 6), (3, 7), (4, 9)]:
+            x = torch.randn(b, 16, *[s] * ndim, device=device, requires_grad=True)
+            x_ref = x.detach().clone().requires_grad_()
+
+            cfn(x).sum().backward()
+            fn(x_ref).sum().backward()
+
+            self.assertEqual(x.grad, x_ref.grad)
+
+        self.assertEqual(cnt.frame_count, 1)
 
     @parametrize(
         "op",
