@@ -2337,10 +2337,12 @@ def forward(self, x_1):
                 )
                 self.assertEqual(out.shape, (s_pair_a, 3))
 
-            self.assertEqual(shape_env.replacements.get(s_one_left.node.expr), 1)
-            self.assertEqual(shape_env.replacements.get(s_one_right.node.expr), 1)
-            self.assertEqual(shape_env.replacements.get(s_one_b.node.expr), 1)
+            self.assertTrue(statically_known_true(s_one_left == 1))
+            self.assertTrue(statically_known_true(s_one_right == 1))
+            self.assertTrue(statically_known_true(s_one_b == 1))
             # s_pair_a and s_pair_b were unified cleanly rather than pinned to 1.
+            self.assertFalse(statically_known_true(s_pair_a == 1))
+            self.assertFalse(statically_known_true(s_pair_b == 1))
             self.assertEqual(s_pair_a.node.expr, s_pair_b.node.expr)
             self.assertIn(s_pair_b.node.expr, shape_env.replacements.values())
 
