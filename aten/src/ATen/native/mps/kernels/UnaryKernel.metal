@@ -779,11 +779,15 @@ struct bitwise_not_functor {
 
 struct round_decimals_functor {
   template <typename T>
-  inline T operator()(const T x, const RoundDecimalsParams params) {
-    const auto ten_pow = params.ten_pow_decimals;
-    return static_cast<T>(
-        params.neg_flag ? rint(float(x) / ten_pow) * ten_pow
-                        : rint(float(x) * ten_pow) / ten_pow);
+  inline T operator()(const T x, const float ten_pow) {
+    return static_cast<T>(rint(float(x) * ten_pow) / ten_pow);
+  }
+};
+
+struct round_decimals_neg_functor {
+  template <typename T>
+  inline T operator()(const T x, const float ten_pow) {
+    return static_cast<T>(rint(float(x) / ten_pow) * ten_pow);
   }
 };
 
@@ -996,9 +1000,12 @@ INSTANTIATE_UNARY_KERNELS2(float, long);
 INSTANTIATE_UNARY_KERNELS_VEC2(half);
 INSTANTIATE_UNARY_KERNELS_VEC2(float);
 
-REGISTER_UNARY_ALPHA_OP(round_decimals, float, RoundDecimalsParams, float);
-REGISTER_UNARY_ALPHA_OP(round_decimals, half, RoundDecimalsParams, half);
-REGISTER_UNARY_ALPHA_OP(round_decimals, bfloat, RoundDecimalsParams, bfloat);
+REGISTER_UNARY_ALPHA_OP(round_decimals, float, float, float);
+REGISTER_UNARY_ALPHA_OP(round_decimals, half, float, half);
+REGISTER_UNARY_ALPHA_OP(round_decimals, bfloat, float, bfloat);
+REGISTER_UNARY_ALPHA_OP(round_decimals_neg, float, float, float);
+REGISTER_UNARY_ALPHA_OP(round_decimals_neg, half, float, half);
+REGISTER_UNARY_ALPHA_OP(round_decimals_neg, bfloat, float, bfloat);
 
 REGISTER_UNARY_ALPHA_OP(pow_scalar, float2, float2, float2);
 REGISTER_UNARY_ALPHA_OP(pow_scalar, half2, float2, half2);
