@@ -1,0 +1,20 @@
+{% if FINAL and KIND in (2, 3) %}
+{{def_kernel("X", "VECTOR", "PARTIAL")}}
+{% else %}
+{{def_kernel("X", "VECTOR")}}
+{% endif %}
+    row = tl.program_id(0).to(tl.int64)
+    cta = tl.program_id(1)
+    real, imag = triton_helpers.cuda_native_complex_mv_value(
+        X, VECTOR, {% if FINAL and KIND in (2, 3) %}PARTIAL{% else %}X{% endif %}, row, cta, K, S0, S1, VS, CTAS, THREADS,
+        ACTIVE_THREADS, INNER_CHUNK, INNER_STRIDE, {{KIND}}, ACC_TYPE, {{FINAL and KIND in (2, 3)}}, CTAS, SWAP, PRODUCT, PRE_SCALE)
+    {% if FINAL and KIND not in (2, 3) and not PRE_SCALE %}
+    real, imag = tl.fma(real, 1., -imag * 0.), tl.fma(imag, 1., real * 0.)
+    {% endif %}
+    component = tl.arange(0, 2)
+    value = tl.where(component == 0, real, imag)
+    {% if FINAL %}
+    {{store_output(("row", "component"), "value", "row < M", val_shape=("2",))}}
+    {% else %}
+    {{store_output(("row", "cta", "component"), "value", "row < M", val_shape=("2",))}}
+    {% endif %}

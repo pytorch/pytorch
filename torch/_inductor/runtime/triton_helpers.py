@@ -1649,3 +1649,250 @@ def cuda_native_sum(
             value = cuda_native_sum_y_reduce(value, lane, BW, BH, FAST, LANES)
     value = tl.gather(value, tl.full((1,), 0, tl.int32), 0).reshape(())
     return value
+
+
+@triton.jit
+def cuda_native_mv_final(
+    PARTIAL, STRIDE, CTAS, THREADS: tl.constexpr, ACC_TYPE: tl.constexpr
+):
+    r"""Fold one row of GEMV partials in CUDA's final-pass reduction order."""
+    lane = tl.arange(0, THREADS)
+    total = tl.full((THREADS,), 0, ACC_TYPE)
+    for chunk in range(tl.cdiv(CTAS, THREADS)):
+        index = lane + chunk * THREADS
+        total += tl.load(PARTIAL + STRIDE * index, index < CTAS, 0)
+    for shift in tl.static_range(THREADS // 2, 16, -32):
+        partner = tl.gather(total, (lane + shift) % THREADS, 0)
+        total = tl.where(lane < shift, total + partner, total)
+    group = tl.arange(0, 4)
+    sums = tl.full((4,), 0, ACC_TYPE)
+    for index in tl.static_range(8):
+        sums += tl.gather(total, group + index * 4, 0)
+    value = tl.full((1,), 0, ACC_TYPE)
+    for index in tl.static_range(4):
+        value += tl.gather(sums, tl.full((1,), index, tl.int32), 0)
+    return value
+
+
+@triton.jit
+def cuda_native_mv_value(
+    X,
+    VECTOR,
+    PARTIAL,
+    row,
+    cta,
+    K,
+    S0,
+    S1,
+    VS,
+    CTAS,
+    THREADS: tl.constexpr,
+    ACTIVE_THREADS,
+    INNER_CHUNK,
+    INNER_STRIDE,
+    KIND: tl.constexpr,
+    ACC_TYPE: tl.constexpr,
+    FINAL: tl.constexpr,
+    PARTIAL_CTAS,
+):
+    r"""Compute a real GEMV partial or final value in native reduction order."""
+    if FINAL and KIND != 2 and KIND != 3:
+        value = tl.load(PARTIAL + row * PARTIAL_CTAS)
+    else:
+        if FINAL and KIND == 3:
+            value = tl.full((1,), 0, ACC_TYPE)
+            for index in range(CTAS):
+                value += tl.load(PARTIAL + row * PARTIAL_CTAS + index)
+        elif FINAL and KIND == 2:
+            value = cuda_native_mv_final(
+                PARTIAL + row * PARTIAL_CTAS, 1, CTAS, THREADS, ACC_TYPE
+            )
+        else:
+            lane = tl.arange(0, THREADS)
+            total = tl.full((THREADS,), 0, ACC_TYPE)
+            if KIND == 2:
+                pair = S1 == 1 and VS == 1 and ACC_TYPE != tl.float64
+                second = tl.full((THREADS,), 0, ACC_TYPE)
+                for chunk in range(tl.cdiv(K, THREADS * CTAS * (tl.where(pair, 2, 1)))):
+                    index = (lane + THREADS * (cta + CTAS * chunk)) * (
+                        tl.where(pair, 2, 1)
+                    )
+                    valid = index < K
+                    x = tl.load(X + row * S0 + index * S1, valid, 0).to(ACC_TYPE)
+                    vector = tl.load(VECTOR + index * VS, valid, 0).to(ACC_TYPE)
+                    total = tl.where(valid, tl.fma(x, vector, total), total)
+                    if pair:
+                        valid = index + 1 < K
+                        x = tl.load(X + row * S0 + (index + 1) * S1, valid, 0).to(
+                            ACC_TYPE
+                        )
+                        vector = tl.load(VECTOR + (index + 1) * VS, valid, 0).to(
+                            ACC_TYPE
+                        )
+                        second = tl.where(valid, tl.fma(x, vector, second), second)
+                if pair:
+                    total = (tl.full((THREADS,), 0, ACC_TYPE) + total) + second
+            else:
+                # Split-K (KIND 3) CTAs each reduce one CHUNK; unsplit plans have CTAS == 1.
+                CHUNK = tl.cdiv(K, CTAS)
+                STEP = INNER_CHUNK * (
+                    tl.where(INNER_STRIDE == 1, ACTIVE_THREADS, INNER_STRIDE)
+                )
+                for chunk in range(tl.cdiv(CHUNK, STEP)):
+                    for step in range(INNER_CHUNK):
+                        offset = (
+                            lane * (tl.where(INNER_STRIDE == 1, INNER_CHUNK, 1))
+                            + chunk * STEP
+                            + step * INNER_STRIDE
+                        )
+                        index = cta * CHUNK + offset
+                        valid = (index < K) & (offset < CHUNK) & (lane < ACTIVE_THREADS)
+                        x = tl.load(X + row * S0 + index * S1, valid, 0).to(ACC_TYPE)
+                        vector = tl.load(VECTOR + index * VS, valid, 0).to(ACC_TYPE)
+                        total = tl.where(valid, tl.fma(x, vector, total), total)
+            total = cuda_native_sum_x_reduce(total, lane, THREADS, THREADS, True)
+            value = tl.gather(total, tl.full((1,), 0, tl.int32), 0)
+    return value
+
+
+@triton.jit
+def cuda_native_complex_mv_value(
+    X,
+    VECTOR,
+    PARTIAL,
+    row,
+    cta,
+    K,
+    S0,
+    S1,
+    VS,
+    CTAS,
+    THREADS: tl.constexpr,
+    ACTIVE_THREADS,
+    INNER_CHUNK,
+    INNER_STRIDE,
+    KIND: tl.constexpr,
+    ACC_TYPE: tl.constexpr,
+    FINAL: tl.constexpr,
+    PARTIAL_CTAS,
+    SWAP,
+    PRODUCT,
+    PRE_SCALE,
+):
+    r"""Compute a complex GEMV partial or final value in native reduction order."""
+    if FINAL and KIND != 2 and KIND != 3:
+        real = tl.load(PARTIAL + 2 * row * PARTIAL_CTAS)
+        imag = tl.load(PARTIAL + 2 * row * PARTIAL_CTAS + 1)
+    else:
+        if FINAL and KIND == 3:
+            real = tl.full((1,), 0, ACC_TYPE)
+            imag = tl.full((1,), 0, ACC_TYPE)
+            for index in range(CTAS):
+                real += tl.load(PARTIAL + 2 * (row * PARTIAL_CTAS + index))
+                imag += tl.load(PARTIAL + 2 * (row * PARTIAL_CTAS + index) + 1)
+        elif FINAL and KIND == 2:
+            base = PARTIAL + 2 * row * PARTIAL_CTAS
+            real = cuda_native_mv_final(base, 2, CTAS, THREADS, ACC_TYPE)
+            imag = cuda_native_mv_final(base + 1, 2, CTAS, THREADS, ACC_TYPE)
+        else:
+            lane = tl.arange(0, THREADS)
+            total_real = tl.full((THREADS,), 0, ACC_TYPE)
+            total_imag = tl.full((THREADS,), 0, ACC_TYPE)
+            if KIND == 2:
+                CHUNK = K
+                STEP = THREADS * CTAS
+                INNER = 1
+            elif KIND == 3:
+                CHUNK = tl.cdiv(K, CTAS)
+                STEP = INNER_CHUNK * (
+                    tl.where(INNER_STRIDE == 1, ACTIVE_THREADS, INNER_STRIDE)
+                )
+                INNER = INNER_CHUNK
+            else:
+                CHUNK = K
+                STEP = INNER_CHUNK * (
+                    tl.where(INNER_STRIDE == 1, THREADS, INNER_STRIDE)
+                )
+                INNER = INNER_CHUNK
+            for chunk in range(tl.cdiv(CHUNK, STEP)):
+                for step in range(INNER):
+                    if KIND == 2:
+                        index = lane + THREADS * cta + chunk * STEP
+                    elif KIND == 3:
+                        index = (
+                            cta * CHUNK
+                            + lane * (tl.where(INNER_STRIDE == 1, INNER_CHUNK, 1))
+                            + chunk * STEP
+                            + step * INNER_STRIDE
+                        )
+                    else:
+                        index = (
+                            lane * (tl.where(INNER_STRIDE == 1, INNER_CHUNK, 1))
+                            + chunk * STEP
+                            + step * INNER_STRIDE
+                        )
+                    valid = index < K
+                    if KIND == 3:
+                        valid = valid & (index - cta * CHUNK < CHUNK)
+                    xr = tl.load(X + 2 * (row * S0 + index * S1), valid, 0)
+                    xi = tl.load(X + 2 * (row * S0 + index * S1) + 1, valid, 0)
+                    vr = tl.load(VECTOR + 2 * index * VS, valid, 0)
+                    vi = tl.load(VECTOR + 2 * index * VS + 1, valid, 0)
+                    if PRE_SCALE:
+                        vr, vi = tl.fma(vr, 1.0, -vi * 0.0), tl.fma(vi, 1.0, vr * 0.0)
+                    if PRODUCT:
+                        next_real = total_real + tl.fma(xr, vr, -xi * vi)
+                        next_imag = total_imag + tl.fma(xr, vi, xi * vr)
+                    else:
+                        next_real = tl.fma(-xi, vi, tl.fma(xr, vr, total_real))
+                        if SWAP:
+                            next_imag = tl.fma(xr, vi, tl.fma(xi, vr, total_imag))
+                        else:
+                            next_imag = tl.fma(xi, vr, tl.fma(xr, vi, total_imag))
+                    total_real = tl.where(valid, next_real, total_real)
+                    total_imag = tl.where(valid, next_imag, total_imag)
+            total_real = cuda_native_sum_x_reduce(
+                total_real, lane, THREADS, THREADS, True
+            )
+            total_imag = cuda_native_sum_x_reduce(
+                total_imag, lane, THREADS, THREADS, True
+            )
+            real = tl.gather(total_real, tl.full((1,), 0, tl.int32), 0)
+            imag = tl.gather(total_imag, tl.full((1,), 0, tl.int32), 0)
+    if FINAL and PRE_SCALE == 0:
+        real, imag = tl.fma(real, 1.0, -imag * 0.0), tl.fma(imag, 1.0, real * 0.0)
+    return real, imag
+
+
+@triton.jit
+def cuda_native_mv_mma_value(
+    X,
+    VECTOR,
+    cta,
+    M,
+    K,
+    S0,
+    S1,
+    VS,
+    K_SLICE,
+):
+    row = tl.program_id(0) * 16 + tl.arange(0, 16)
+    column = tl.arange(0, 16)
+    inner = tl.arange(0, 64)
+    total = tl.full((16, 16), 0, tl.float32)
+    for chunk in range(tl.cdiv(K_SLICE, 64)):
+        index = cta * K_SLICE + chunk * 64 + inner
+        valid = (index < K) & (chunk * 64 + inner < K_SLICE)
+        matrix = tl.load(
+            X + row[:, None].to(tl.int64) * S0 + index[None, :].to(tl.int64) * S1,
+            (row[:, None] < M) & valid[None, :],
+            0,
+        )
+        vector = tl.load(
+            VECTOR + index[:, None].to(tl.int64) * VS + tl.zeros((1, 16), tl.int64),
+            valid[:, None],
+            0,
+        )
+        total = tl.dot(matrix, vector, total)
+    value = tl.sum(tl.where(column[None, :] == 0, total, 0), 1)
+    return value
