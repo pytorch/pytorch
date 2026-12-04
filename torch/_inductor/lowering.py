@@ -8948,6 +8948,18 @@ def sum_(x, axis=None, keepdims=False, *, dtype=None):
         and (x.get_dtype().is_floating_point or x.get_dtype().is_complex)
         and (dtype is None or dtype.is_floating_point or dtype.is_complex)
     ):
+        if (
+            dtype is None
+            or dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        ) and x.get_dtype() in (
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+        ):
+            from .kernel.cuda_native_sum import cuda_native_sum
+
+            return cuda_native_sum(x, axis, keepdims, dtype)
         node = V.graph.current_node
         if (
             node is not None
@@ -9200,6 +9212,17 @@ add = register_pointwise(
     round_scalars_to_tensor_dtype=True,
     preserve_scalar_precision=True,
 )
+
+
+def complex_components(x):
+    x.realize()
+    conjugate = V.graph.is_conjugate_buffer(x.get_name())
+    if conjugate:
+        x = TensorBox.create(ir.ComplexView.create(aten._conj.default, x))
+    components = TensorBox.create(ir.ComplexView.create(aten.view_as_real.default, x))
+    real, imag = select(components, -1, 0), select(components, -1, 1)
+    return real, neg(imag) if conjugate else imag
+
 
 pointwise_add = add
 

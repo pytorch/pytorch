@@ -1277,3 +1277,375 @@ def inline_asm_unpack(x, orig, pack: tl.constexpr):
     for _ in tl.static_range(n_pad):
         result, _ = tl.split(tl.reshape(result, (result.shape[0] // 2, 2)))
     return tl.reshape(result, orig.shape)
+
+
+@triton.jit
+def cuda_masked_sum_combine(a, b):
+    return a + b
+
+
+@triton.jit
+def cuda_native_sum_runtime_metadata(
+    SHAPE, STRIDES, ORDER: tl.constexpr, RDIMS: tl.constexpr
+):
+    r"""Sort reduction dimensions by runtime stride."""
+    RANK: tl.constexpr = len(SHAPE)
+    WIDTH: tl.constexpr = triton.next_power_of_2(RANK)
+    lane = tl.arange(0, WIDTH)
+    shape = tl.full((WIDTH,), 1, tl.int64)
+    stride = tl.full((WIDTH,), 0, tl.int64)
+    permutation = tl.full((WIDTH,), 0, tl.int32)
+    for d in tl.static_range(RANK):
+        shape = tl.where(lane == d, SHAPE[d], shape)
+        stride = tl.where(lane == d, STRIDES[d], stride)
+        permutation = tl.where(lane == d, ORDER[d], permutation)
+    for i in tl.static_range(1, RDIMS):
+        right_position = tl.full((), i, tl.int32)
+        active = tl.full((), True, tl.int1)
+        for j in tl.static_range(i - 1, -1, -1):
+            left = tl.gather(permutation, tl.full((1,), j, tl.int32), 0).reshape(())
+            right = tl.gather(permutation, right_position[None], 0).reshape(())
+            a = tl.gather(stride, left[None], 0).reshape(())
+            b = tl.gather(stride, right[None], 0).reshape(())
+            sa = tl.gather(shape, left[None], 0).reshape(())
+            sb = tl.gather(shape, right[None], 0).reshape(())
+            comparable = (a != 0) & (b != 0)
+            swap = active & comparable & ((a > b) | ((a == b) & (sa > sb)))
+            permutation = tl.where(
+                swap & (lane == j),
+                right,
+                tl.where(swap & (lane == right_position), left, permutation),
+            )
+            right_position = tl.where(swap, j, right_position)
+            active = active & ~(comparable & (a < b))
+    return permutation
+
+
+@triton.jit
+def cuda_native_sum_vector_get(values, index):
+    slots = tl.arange(0, values.shape[0])
+    return tl.sum(tl.where(slots == index, values, 0), 0)
+
+
+@triton.jit
+def cuda_native_sum_coalesced_metadata(
+    SHAPE, ISTRIDES, ORDER: tl.constexpr, RDIMS: tl.constexpr
+):
+    permutation = cuda_native_sum_runtime_metadata(SHAPE, ISTRIDES, ORDER, RDIMS)
+    slots = tl.arange(0, permutation.shape[0])
+    source_shape = tl.full((permutation.shape[0],), 1, tl.int64)
+    source_input = tl.full((permutation.shape[0],), 0, tl.int64)
+    source_output = tl.full((permutation.shape[0],), 0, tl.int64)
+    output_stride = tl.full((), 1, tl.int64)
+    for d in tl.static_range(len(SHAPE) - 1, -1, -1):
+        source_shape = tl.where(slots == d, SHAPE[d], source_shape)
+        source_input = tl.where(slots == d, ISTRIDES[d], source_input)
+        is_reduced = False
+        for r in tl.static_range(RDIMS):
+            is_reduced = is_reduced or d == ORDER[r]
+        if not is_reduced:
+            source_output = tl.where(slots == d, output_stride, source_output)
+            output_stride *= SHAPE[d]
+    shape = tl.full((permutation.shape[0],), 1, tl.int64)
+    inputs = tl.full((permutation.shape[0],), 0, tl.int64)
+    outputs = tl.full((permutation.shape[0],), 0, tl.int64)
+    ndim = tl.full((), 0, tl.int32)
+    for d in tl.static_range(len(SHAPE)):
+        original = cuda_native_sum_vector_get(permutation, d)
+        size = cuda_native_sum_vector_get(source_shape, original)
+        istride = cuda_native_sum_vector_get(source_input, original)
+        ostride = cuda_native_sum_vector_get(source_output, original)
+        previous = tl.maximum(ndim - 1, 0)
+        last_size = cuda_native_sum_vector_get(shape, previous)
+        last_input = cuda_native_sum_vector_get(inputs, previous)
+        last_output = cuda_native_sum_vector_get(outputs, previous)
+        combine = ndim > 0 and (
+            last_size == 1
+            or size == 1
+            or (
+                last_size * last_input == istride and last_size * last_output == ostride
+            )
+        )
+        slot = tl.where(combine, ndim - 1, ndim)
+        shape = tl.where(
+            slots == slot, tl.where(combine, last_size * size, size), shape
+        )
+        inputs = tl.where(
+            slots == slot,
+            tl.where(combine and last_size != 1, last_input, istride),
+            inputs,
+        )
+        outputs = tl.where(
+            slots == slot,
+            tl.where(combine and last_size != 1, last_output, ostride),
+            outputs,
+        )
+        ndim += tl.where(combine, 0, 1)
+    reduced = tl.sum(((slots < ndim) & (outputs == 0)).to(tl.int32), 0)
+    return shape, inputs, outputs, ndim, reduced
+
+
+@triton.jit
+def cuda_native_sum_split_leaf(
+    SHAPE,
+    ISTRIDES,
+    OSTRIDES,
+    NDIM,
+    INPUT_BYTES: tl.constexpr,
+    OUTPUT_BYTES: tl.constexpr,
+    target,
+):
+    slots = tl.arange(0, SHAPE.shape[0])
+    # A signed 64-bit element count needs at most 126 nested odd-sized halvings.
+    rows = tl.arange(0, 128)
+    stack_shape = tl.full((128, SHAPE.shape[0]), 1, tl.int64)
+    stack_start = tl.full((128, SHAPE.shape[0]), 0, tl.int64)
+    stack_accumulate = tl.full((128,), False, tl.int1)
+    size = SHAPE
+    starts = tl.full((SHAPE.shape[0],), 0, tl.int64)
+    accumulate = False
+    depth = tl.full((), 0, tl.int32)
+    leaf = tl.full((), 0, tl.int64)
+    found = False
+    available = True
+    while available and not found:
+        fits = (
+            prod(size, 0) <= 2147483647
+            and 1 + tl.sum((size - 1) * ISTRIDES * INPUT_BYTES, 0) <= 2147483647
+            and 1 + tl.sum((size - 1) * OSTRIDES * OUTPUT_BYTES, 0) <= 2147483647
+        )
+        if fits:
+            found = leaf == target
+            if not found:
+                leaf += 1
+                if depth > 0:
+                    depth -= 1
+                    size = tl.sum(tl.where(rows[:, None] == depth, stack_shape, 0), 0)
+                    starts = tl.sum(tl.where(rows[:, None] == depth, stack_start, 0), 0)
+                    accumulate = (
+                        tl.sum(
+                            tl.where(rows == depth, stack_accumulate.to(tl.int32), 0), 0
+                        )
+                        != 0
+                    )
+                else:
+                    available = False
+        else:
+            extents = (size - 1) * tl.maximum(
+                tl.abs(ISTRIDES) * INPUT_BYTES, tl.abs(OSTRIDES) * OUTPUT_BYTES
+            )
+            maximum = tl.max(tl.where(slots < NDIM, extents, -1), 0)
+            dim = tl.max(tl.where((slots < NDIM) & (extents == maximum), slots, -1), 0)
+            count = cuda_native_sum_vector_get(size, dim)
+            first = count // 2
+            right_size = tl.where(slots == dim, count - first, size)
+            right_start = starts + tl.where(slots == dim, first, 0)
+            reduced = cuda_native_sum_vector_get(OSTRIDES, dim) == 0
+            stack_shape = tl.where(
+                rows[:, None] == depth, right_size[None, :], stack_shape
+            )
+            stack_start = tl.where(
+                rows[:, None] == depth, right_start[None, :], stack_start
+            )
+            stack_accumulate = tl.where(
+                rows == depth, accumulate or reduced, stack_accumulate
+            )
+            depth += 1
+            size = tl.where(slots == dim, first, size)
+    return size, starts, accumulate, found
+
+
+@triton.jit
+def cuda_native_sum_offset(
+    index,
+    SHAPE,
+    STRIDES,
+    BEGIN,
+    END,
+    PACKED: tl.constexpr = False,
+):
+    if PACKED:
+        result = index.to(tl.int64) * 0
+        remainder = index.to(tl.int64)
+        for d in tl.static_range(SHAPE.shape[0]):
+            if d >= BEGIN and d < END:
+                size = cuda_native_sum_vector_get(SHAPE, d)
+                stride = cuda_native_sum_vector_get(STRIDES, d)
+                result += remainder % size * stride
+                remainder //= size
+        return result
+    else:
+        if END - BEGIN == 1:
+            return index.to(tl.int64) * STRIDES[BEGIN]
+        result = index.to(tl.int64) * 0
+        remainder = index.to(tl.int64)
+        for d in tl.static_range(BEGIN, END):
+            result += remainder % SHAPE[d] * STRIDES[d]
+            remainder //= SHAPE[d]
+        return result
+
+
+@triton.jit
+def cuda_native_sum_x_reduce(
+    value, lane, BW: tl.constexpr, LANES: tl.constexpr, DESCENDING: tl.constexpr
+):
+    for power in tl.static_range(0, 9):
+        shift = BW >> (power + 1)
+        if shift > 0 and (DESCENDING or shift >= 32):
+            partner = tl.gather(value, (lane + shift) % LANES, 0)
+            value = tl.where(lane % BW < shift, value + partner, value)
+    if not DESCENDING:
+        for power in tl.static_range(0, 5):
+            shift = 1 << power
+            if shift < BW:
+                partner = tl.gather(value, (lane + shift) % LANES, 0)
+                value = tl.where(
+                    lane % 32 + shift < tl.minimum(BW, 32), value + partner, value
+                )
+    return value
+
+
+@triton.jit
+def cuda_native_sum_y_reduce(
+    value,
+    lane,
+    BW: tl.constexpr,
+    BH: tl.constexpr,
+    FAST: tl.constexpr,
+    LANES: tl.constexpr,
+):
+    for power in tl.static_range(0, 9):
+        shift = BH >> (power + 1)
+        if shift > 0:
+            stride = BW if FAST else 1
+            partner = tl.gather(value, (lane + shift * stride) % LANES, 0)
+            value = tl.where(lane // stride < shift, value + partner, value)
+    return value
+
+
+@triton.jit
+def cuda_native_sum(
+    X,
+    PARTIAL,
+    output,
+    cta,
+    SHAPE,
+    ISTRIDES,
+    RDIMS,
+    N,
+    BW: tl.constexpr,
+    BH: tl.constexpr,
+    VI: tl.constexpr,
+    IV: tl.constexpr,
+    FAST: tl.constexpr,
+    SY: tl.constexpr,
+    CTAS,
+    PARTIAL_STRIDE,
+    FINAL: tl.constexpr,
+    LANES: tl.constexpr,
+    ALIGNMENT: tl.constexpr = -1,
+    PACKED: tl.constexpr = False,
+):
+    r"""Reduce a CUDA TensorIterator tile in native accumulation order."""
+    lane = tl.arange(0, LANES)
+    BASE_STEP: tl.constexpr = BW * (BH if SY else 1) if FAST else (BH if SY else 1)
+    STEP = BASE_STEP * CTAS
+    DTYPE: tl.constexpr = tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    if PACKED:
+        RANK: tl.constexpr = SHAPE.shape[0]
+    else:
+        RANK: tl.constexpr = len(SHAPE)
+    row = cuda_native_sum_offset(output, SHAPE, ISTRIDES, RDIMS, RANK, PACKED)
+    if FINAL:
+        # CUDA's final pass accumulates one partial per thread per iteration.
+        value = tl.full((LANES,), 0, DTYPE)
+        for k in range(tl.cdiv(CTAS, BASE_STEP)):
+            idx = lane + k * BASE_STEP
+            valid = idx < CTAS
+            incoming = tl.load(PARTIAL + output * PARTIAL_STRIDE + idx, valid, 0)
+            value = tl.where(valid, value + incoming, value)
+        if SY:
+            value = cuda_native_sum_y_reduce(value, lane, BW, BH, FAST, LANES)
+        if FAST:
+            value = cuda_native_sum_x_reduce(value, lane, BW, LANES, True)
+    else:
+        VT: tl.constexpr = IV if VI else 4
+        slot = tl.arange(0, VT)[:, None]
+        index = lane[None, :] + cta * BASE_STEP
+        value_list = tl.full((VT, LANES), 0, DTYPE)
+        if VI:
+            if ALIGNMENT >= 0:
+                alignment = ALIGNMENT
+            else:
+                alignment = (
+                    (X + row).to(tl.uint64)
+                    // (X.dtype.element_ty.primitive_bitwidth // 8)
+                    % IV
+                )
+            prefix = tl.where(alignment > 0, IV - alignment, 0)
+            tx = lane % BW if FAST else lane * 0
+            ty = lane // BW if FAST else lane
+            tail_owner = (ty == 0) & (cta == 0) if SY else cta == 0
+            head = (alignment > 0) & (tx >= alignment) & (tx < IV) & tail_owner
+            head_index = tx - alignment
+            head_value = tl.load(
+                X
+                + row
+                + cuda_native_sum_offset(head_index, SHAPE, ISTRIDES, 0, RDIMS, PACKED),
+                head,
+                0,
+            ).to(DTYPE)
+            value_list = tl.where(slot == 0, head_value[None, :], value_list)
+            for k in range(tl.cdiv(N, STEP * IV)):
+                vector_index = index + k * STEP
+                ridx = prefix + vector_index * IV + slot
+                valid = prefix + vector_index * IV + IV <= N
+                incoming = tl.load(
+                    X
+                    + row
+                    + cuda_native_sum_offset(ridx, SHAPE, ISTRIDES, 0, RDIMS, PACKED),
+                    valid,
+                    0,
+                ).to(DTYPE)
+                value_list = tl.where(valid, value_list + incoming, value_list)
+            tail_start = N - (N - prefix) % IV
+            tail_index = tail_start + tx
+            tail = (tail_index < N) & tail_owner
+            tail_value = tl.load(
+                X
+                + row
+                + cuda_native_sum_offset(tail_index, SHAPE, ISTRIDES, 0, RDIMS, PACKED),
+                tail,
+                0,
+            ).to(DTYPE)
+            value_list = tl.where(
+                (slot == 0) & tail[None, :],
+                value_list + tail_value[None, :],
+                value_list,
+            )
+        else:
+            for k in range(tl.cdiv(N, STEP * 4)):
+                ridx = index + k * STEP * 4 + slot * STEP
+                valid = ridx < N
+                incoming = tl.load(
+                    X
+                    + row
+                    + cuda_native_sum_offset(ridx, SHAPE, ISTRIDES, 0, RDIMS, PACKED),
+                    valid,
+                    0,
+                ).to(DTYPE)
+                value_list = tl.where(valid, value_list + incoming, value_list)
+        value = tl.gather(value_list, tl.full((1, LANES), 0, tl.int32), 0).reshape(
+            (LANES,)
+        )
+        for s in tl.static_range(1, VT):
+            other = tl.gather(value_list, tl.full((1, LANES), s, tl.int32), 0).reshape(
+                (LANES,)
+            )
+            value = value + other
+        if FAST:
+            value = cuda_native_sum_x_reduce(value, lane, BW, LANES, True)
+        if SY:
+            value = cuda_native_sum_y_reduce(value, lane, BW, BH, FAST, LANES)
+    value = tl.gather(value, tl.full((1,), 0, tl.int32), 0).reshape(())
+    return value
