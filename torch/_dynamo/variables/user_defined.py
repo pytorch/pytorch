@@ -5698,9 +5698,9 @@ class DefaultDictVariable(ConstDictVariable):
         # time, not on assignment, so anything is accepted here.
         if value is None:
             value = variables.ConstantVariable.create(None)
-        if (
-            type(self) is DefaultDictVariable
-            and value.unwrap() is self.default_factory.unwrap()
+        if type(self) is DefaultDictVariable and (
+            value.unwrap() is self.default_factory.unwrap()
+            or (value.is_constant_none() and self.default_factory.is_constant_none())
         ):
             return variables.ConstantVariable.create(None)
         for snapshot in tx.output.tree_map_factories:
@@ -5815,11 +5815,8 @@ class DefaultDictVariable(ConstDictVariable):
         )
         if not isinstance(new_dd, DefaultDictVariable):
             raise AssertionError(f"Expected DefaultDictVariable, got {type(new_dd)}")
-        new_dd.default_factory = self.default_factory
+        new_dd._set_default_factory(tx, self.default_factory)
         new_dd.items.update(self.items)
-        tx.output.side_effects.store_attr(
-            new_dd, "default_factory", new_dd.default_factory
-        )
         return new_dd
 
     tp_methods = {
