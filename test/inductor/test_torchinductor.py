@@ -6750,37 +6750,59 @@ for dtype in (torch.int32, torch.int64):
 
     @skip_if_cpu
     @with_tf32_off
-    @config.patch(
-        {
-            "cpp_wrapper": True,
-            "max_autotune": True,
-            "max_autotune_conv_bwd_weight_backends": "ATEN",
-            "max_autotune_conv_bwd_input_backends": "ATEN,TRITON",
-        }
+    @parametrize("dtype", (torch.float32, torch.bfloat16))
+    @parametrize(
+        "weight_backends",
+        (
+            # ATen is the only weight candidate, so cpp_wrapper must use the
+            # aten.convolution_backward shim rather than call_aten_dw.
+            subtest("ATEN", name="weight_aten"),
+            # Both directions list ATEN and TRITON. The Python ATen choice is
+            # dropped; Triton is used where those kernels are enabled.
+            subtest("ATEN,TRITON", name="weight_aten_triton"),
+        ),
     )
-    def test_conv2d_backward_mixed_aten_cpp_wrapper(self):
-        # Same mixed backends as test_conv2d_backward_mixed_aten_autotune.
-        # The ATen wrappers have no C++ kernel name, so cpp_wrapper must not
-        # codegen them. An ATen-only direction falls back to
-        # aten.convolution_backward, which has a C shim.
+    def test_conv2d_backward_mixed_aten_cpp_wrapper(self, dtype, weight_backends):
+        # 64->128 3x3 training backward, the shape that failed cpp_wrapper
+        # codegen on ROCm. Input backends stay ATEN,TRITON.
         if torch._inductor.compile_fx.fx_compile_mode == FxCompileMode.SUBPROCESS:
             self.skipTest("Expected failure under subprocess compile mode")
 
         def fn(x, weight, bias):
             return torch.nn.functional.conv2d(x, weight, bias, padding=1)
 
-        torch.manual_seed(0)
-        x = torch.randn(2, 3, 8, 8, device=self.device)
-        weight = torch.randn(4, 3, 3, 3, device=self.device)
-        bias = torch.randn(4, device=self.device)
-        expected = _collect_conv2d_grads(fn, x, weight, bias)
-        actual, code = run_and_get_cpp_code(
-            lambda: _collect_conv2d_grads(torch.compile(fn), x, weight, bias)
-        )
-        self.assertEqual(actual, expected)
+        with config.patch(
+            {
+                "cpp_wrapper": True,
+                "max_autotune": True,
+                "max_autotune_conv_bwd_weight_backends": weight_backends,
+                "max_autotune_conv_bwd_input_backends": "ATEN,TRITON",
+            }
+        ):
+            torch.manual_seed(0)
+            x = torch.randn(2, 64, 8, 8, device=self.device, dtype=dtype)
+            weight = torch.randn(128, 64, 3, 3, device=self.device, dtype=dtype)
+            bias = torch.randn(128, device=self.device, dtype=dtype)
+            expected = _collect_conv2d_grads(fn, x, weight, bias)
+            actual, code = run_and_get_cpp_code(
+                lambda: _collect_conv2d_grads(torch.compile(fn), x, weight, bias)
+            )
+        self.assertEqual(actual, expected, atol=1e-2, rtol=1e-2)
         self.assertIn("CppWrapperCodeCache", code)
         self.assertNotIn("call_aten_dw", code)
         self.assertNotIn("call_aten_dx", code)
+        # CUDA disables Triton conv backward, and an ATen-only weight direction
+        # has no C++ kernel, so those configs call the aten shim. On ROCm,
+        # ATEN,TRITON for both directions keeps the Triton templates.
+        aten_shim = (
+            re.search(r"aoti_torch_\w+_convolution_backward\b", code) is not None
+        )
+        aten_only_weight = weight_backends == "ATEN"
+        if aten_only_weight or torch.version.hip is None:
+            self.assertTrue(aten_shim)
+        else:
+            self.assertFalse(aten_shim)
+            self.assertIn("triton_tem_fused_convolution_backward", code)
 
     @skip_if_cpu
     @config.patch(
