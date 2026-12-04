@@ -57,12 +57,16 @@ class TestStateDictUtils(DTensorTestBase):
         return min(4, torch.get_device_module(self.device_type).device_count())
 
     def setUp(self):
+        device = self.device_type
         minimum = getattr(self, self._testMethodName)._min_gpus_required
         if self.world_size < minimum:
-            self.skipTest(f"requires at least {minimum} {self.device_type} devices")
-        backend = dist.Backend.default_device_backend_map.get(self.device_type)
-        if backend is None or not dist.is_backend_available(backend):
-            self.skipTest(f"No distributed backend available for {self.device_type}")
+            self.skipTest(f"requires at least {minimum} {device} devices")
+        try:
+            backend = dist.get_default_backend_for_device(device)
+        except ValueError as error:
+            self.skipTest(str(error))
+        if not dist.is_backend_available(backend):
+            self.skipTest(f"No distributed backend available for {device}")
         super().setUp()
 
     def init_pg(self, eager_init, backend=None):
