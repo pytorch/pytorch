@@ -385,6 +385,10 @@ from .user_defined import (
     UserDefinedSetVariable,
     UserDefinedTupleVariable,
 )
+from .user_defined_property import (
+    UserDefinedPropertyContextManagerVariable,
+    UserDefinedPropertyVariable,
+)
 
 
 try:
@@ -2416,11 +2420,11 @@ class VariableBuilder:
                 cv_obj=value,
                 source=self.source,
             )
-        elif isinstance(value, types.ClassMethodDescriptorType):
+        elif type(value) is types.ClassMethodDescriptorType:
             source = normalize_descriptor_source(self.tx, self.get_source(), value)
             install_guard(source.make_guard(GuardBuilder.BUILTIN_MATCH))
             return ClassMethodDescriptorVariable(value, source=source)
-        elif isinstance(value, types.GetSetDescriptorType):
+        elif type(value) is types.GetSetDescriptorType:
             # GetSet descriptors are C functions attached to an attribute lookup
             # using PyGetSetDef. Python, on attribute lookup, can decide to
             # create a new object on the fly, and therefore the `id` of the
@@ -2428,9 +2432,11 @@ class VariableBuilder:
             # accesses. Since these are unlikely to change during the program
             # execution, we can skip guarding on them.
             return GetSetDescriptorVariable(value)
-        elif isinstance(value, types.MemberDescriptorType):
+        elif type(value) is types.MemberDescriptorType:
             return MemberDescriptorVariable(value)
-        elif type(value) is property:
+        elif issubclass(type(value), property):
+            if type(value) is not property:
+                return self.wrap_user_defined(value)
             self.install_guards(GuardBuilder.TYPE_MATCH)
             result = PropertyVariable(value, source=self.source)
             return self.tx.output.side_effects.track_object_existing(value, result)
@@ -2883,6 +2889,13 @@ class VariableBuilder:
         ):
             self.install_guards(GuardBuilder.CONSTANT_SUBCLASS_MATCH)
             vt_cls = UserDefinedConstantVariable.cls_for(type(value))
+            result = vt_cls(value, source=self.source)
+        elif issubclass(type(value), property):
+            vt_cls = (
+                UserDefinedPropertyContextManagerVariable
+                if is_generic_ctx_manager_cls(type(value))
+                else UserDefinedPropertyVariable
+            )
             result = vt_cls(value, source=self.source)
         elif is_generic_ctx_manager_cls(type(value)):
             # A generic context manager built inside the compiled region (via
@@ -6070,6 +6083,12 @@ class SourcelessBuilder:
             # source-backed reconstruction; model them as ordinary user objects so
             # raw __dict__ descriptor reads can follow their Python attributes.
             return UserDefinedObjectVariable(value)
+        elif type(value) is property:
+            return PropertyVariable(value)
+        elif issubclass(type(value), property):
+            # Keep sourceless properties out of the context-manager path, which
+            # needs mutation tracking to replay __enter__/__exit__ side effects.
+            return UserDefinedPropertyVariable(value)
         elif isinstance(value, torch._dynamo.variables.lazy.LazySymNodeFormatString):
             try:
                 return ConstantVariable.create(str(value))

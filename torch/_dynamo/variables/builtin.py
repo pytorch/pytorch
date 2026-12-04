@@ -98,6 +98,7 @@ from .base import (
     VariableTracker,
 )
 from .constant import ConstantVariable
+from .descriptors import PropertyVariable
 from .dicts import (
     ConstDictVariable,
     DictItemsVariable,
@@ -4013,6 +4014,29 @@ class BytesBuiltinVariable(TypeVariable):
         if not args and not kwargs:
             return ConstantVariable.create(b"")
         return constant_fold(self._fn, tx, args, kwargs)
+
+
+class PropertyBuiltinVariable(TypeVariable):
+    _fn = property
+
+    def tp_new_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        # pyrefly: ignore[bad-argument-type]
+        return PropertyVariable.tp_new_impl(self, tx, args, kwargs)
+
+    def call_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        result = self.tp_new_impl(tx, [self, *args], kwargs)
+        result.tp_init_impl(tx, args, kwargs)
+        return result
 
 
 class TupleBuiltinVariable(TypeVariable):

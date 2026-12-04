@@ -630,6 +630,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
             frozenset.__new__,
             tuple.__new__,
             list.__new__,
+            property.__new__,
             int.__new__,
             float.__new__,
             complex.__new__,
@@ -1377,6 +1378,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
         set,
         frozenset,
         list,
+        property,
         object,
     }
 
@@ -2930,6 +2932,18 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         else:
             return self._vectorcall_method(tx, "__setitem__", [key, value], {})
 
+    def tp_descr_get_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        obj: VariableTracker | None,
+        owner: VariableTracker,
+    ) -> VariableTracker:
+        if self.inherits_base_slot("__get__"):
+            return super().tp_descr_get_impl(tx, obj, owner)
+        if obj is None:
+            obj = variables.ConstantVariable.create(None)
+        return self._vectorcall_method(tx, "__get__", [obj, owner], {})
+
     def tp_descr_set_impl(
         self,
         tx: "InstructionTranslatorBase",
@@ -2937,6 +2951,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         value: VariableTracker | None,
     ) -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/typeobject.c#L9455-L9477
+        if self.inherits_base_slot("__delete__" if value is None else "__set__"):
+            return super().tp_descr_set_impl(tx, obj, value)
         if value is None:
             return self._vectorcall_method(tx, "__delete__", [obj], {})
         else:
@@ -4223,7 +4239,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             # descriptor protocol and skip past the property wrapper.
             if self.cls_source is not None:
                 source = self.get_source_by_walking_mro(tx, name)
-            prop_vt = variables.PropertyVariable.create(type_attr, source)
+            prop_vt = VariableTracker.build(tx, type_attr, source)
             return prop_vt.tp_descr_get_impl(
                 tx, self, self.tp_getattro_impl(tx, "__class__")
             )

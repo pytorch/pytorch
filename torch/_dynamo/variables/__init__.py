@@ -31,6 +31,7 @@ from .builtin import (
     IntBuiltinVariable,
     IterBuiltinVariable,
     ListBuiltinVariable,
+    PropertyBuiltinVariable,
     SetAttrBuiltinVariable,
     SetBuiltinVariable,
     StrBuiltinVariable,
@@ -236,6 +237,10 @@ from .user_defined import (
     UserDefinedTupleVariable,
     UserDefinedVariable,
 )
+from .user_defined_property import (
+    UserDefinedPropertyContextManagerVariable,
+    UserDefinedPropertyVariable,
+)
 
 
 __all__ = [
@@ -255,6 +260,7 @@ __all__ = [
     "TupleBuiltinVariable",
     "SetBuiltinVariable",
     "FrozenSetBuiltinVariable",
+    "PropertyBuiltinVariable",
     "BuiltinVariable",
     "ByteArrayBuiltinVariable",
     "ByteArrayIteratorVariable",

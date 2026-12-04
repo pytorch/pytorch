@@ -2142,6 +2142,36 @@
       ]
     }
   ],
+  "GB5178": [
+    {
+      "Gb_type": "Reinitializing an existing property",
+      "Context": "property.__init__ on an existing property",
+      "Explanation": "Dynamo cannot replay reinitialization of an existing property.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB5617": [
+    {
+      "Gb_type": "property getter with a pending docstring mutation",
+      "Context": "property getter with a pending docstring mutation",
+      "Explanation": "Dynamo cannot preserve docstring mutation ordering when reconstructing this property.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB1455": [
+    {
+      "Gb_type": "property getter with unsupported docstring lookup",
+      "Context": "property getter {fget}",
+      "Explanation": "Dynamo cannot copy a property docstring from an arbitrary callable object.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB0123": [
     {
       "Gb_type": "Unsupported Tensor.backward() call",
@@ -2280,6 +2310,26 @@
       "Context": "call_method {self} sparse_resize_and_clear_ {args} {kwargs}",
       "Explanation": "Dynamo currently does not support tracing `Tensor.sparse_resize_and_clear_()`.",
       "Hints": []
+    }
+  ],
+  "GB7153": [
+    {
+      "Gb_type": "property.__new__ with non-constant class argument",
+      "Context": "property.__new__({cls})",
+      "Explanation": "property.__new__ requires a constant class argument to determine the property subclass to construct",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB3143": [
+    {
+      "Gb_type": "Copying an existing property",
+      "Context": "property.{name} on an existing property",
+      "Explanation": "Dynamo cannot determine whether an existing property's docstring was copied from its getter.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
     }
   ],
   "GB0131": [
@@ -2906,6 +2956,16 @@
       "Context": "call_method {self} {name} {args} {kwargs}",
       "Explanation": "`ndarray.{name}()` is not modelled in `torch._numpy`.",
       "Hints": []
+    }
+  ],
+  "GB4406": [
+    {
+      "Gb_type": "property subclass with custom __setattr__",
+      "Context": "property.__init__ on {self.python_type()}",
+      "Explanation": "Dynamo cannot initialize a property subclass with a custom __setattr__ while preserving its side effects during reconstruction.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
     }
   ],
   "GB0159": [
