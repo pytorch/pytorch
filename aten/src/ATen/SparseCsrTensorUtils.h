@@ -367,7 +367,8 @@ inline bool only_sparse_compressed_binary_op_trivial_cases(
     Tensor& out,
     const binary_op_t& binary_op,
     const binary_op_out_t& binary_op_out) {
-  // Only sparse compressed! Matching layouts imply other/out match self's format.
+  // Only sparse compressed! Matching layouts imply other/out match self's
+  // format.
   TORCH_CHECK_VALUE(
       at::sparse_csr::is_sparse_compressed(self) &&
           self.layout() == other.layout() && out.layout() == self.layout(),
