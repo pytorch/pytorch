@@ -1323,6 +1323,7 @@ strict_pointwise: bool = Config(
             "eager_numerics.disable_ftz": True,
             "eager_numerics.division_rounding": True,
             "emulate_precision_casts": True,
+            "_use_fp64_for_unbacked_floats": True,
         }
     },
 )
