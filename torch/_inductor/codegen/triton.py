@@ -64,6 +64,7 @@ from ..runtime.hints import (
     AutotuneHint,
     DeviceProperties,
     get_warp_size,
+    mix_order_reduction_xblock,
     native_matmul_persistent_rblock,
     ReductionHint,
     TRITON_MAX_BLOCK,
@@ -185,6 +186,10 @@ fusion_log = torch._logging.getArtifactLogger(__name__, "fusion")
 async_compile = AsyncCompile()
 
 TRITON_MAX_TENSOR_DESCRIPTOR_DIMS = 5
+# Bounds on loading row-invariant values once before a mix-order row-group loop;
+# see TritonKernel._mix_order_hoists_row_invariants and _mix_order_hoisted_indexing.
+_MIX_ORDER_HOIST_MAX_TILE = 8192
+_MIX_ORDER_HOIST_MIN_ROWS = 16
 
 
 def get_triton_reduction_function(reduction_type):
@@ -5122,6 +5127,99 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         buffer = self.get_load_buffer(indexing)
         self.cse.generate(buffer, line, assignment=False, dtype=torch.int32)
 
+    def _mix_order_row_loop_xblock(self) -> int:
+        """XBLOCK of a mix-order kernel: the heuristic's, or the fixed config's."""
+        if self.fixed_config:
+            return self.fixed_config["XBLOCK"]
+        rblock = self._get_persistent_reduction_block(self.numels["r0_"])
+        return mix_order_reduction_xblock(self.rsplit_size, rblock)
+
+    @cache_on_self
+    def _mix_order_hoists_row_invariants(self) -> bool:
+        """Whether this kernel computes and loads row-invariant values once, before
+        its row loop: only row-group kernels (without row groups it slowed some
+        LayerNorm backward shapes) whose loop tile, XBLOCK x R0_BLOCK, has at most
+        ``_MIX_ORDER_HOIST_MAX_TILE`` elements (wider tiles spill more)."""
+        if self.mix_order_row_groups == 1:
+            return False
+        rblock = self._get_persistent_reduction_block(self.numels["r0_"])
+        return self._mix_order_row_loop_xblock() * rblock <= _MIX_ORDER_HOIST_MAX_TILE
+
+    def _is_mix_order_row_invariant(self, entry: IterationRangesEntry) -> bool:
+        """Whether a mix-order x variable is the same on every lane and every row.
+
+        With G row groups, a program's lanes are G rows apart and each row-loop
+        iteration advances ``xindex`` by a multiple of G, so
+        ``ModularIndexing(xindex, d, l)`` with ``d * l`` dividing G keeps the
+        value it has at the program's first row, ``(xoffset // d) % l`` (in
+        ``[0, l)``), on all of the program's rows, including lanes past the
+        last row.
+        """
+        expr = entry.expr
+        return (
+            isinstance(expr, ModularIndexing)
+            and expr.args[0] == entry.root.index_sym()
+            and V.graph.sizevars.statically_known_multiple_of(
+                self.mix_order_row_groups, expr.args[1] * expr.args[2]
+            )
+        )
+
+    def _mix_order_hoisted_indexing(
+        self, indexing: IndexingOptions, run_load: ReductionRunLoad | None
+    ) -> IndexingOptions | None:
+        """Return the indexing that loads a value once before the row loop, or None.
+
+        A row-group loop advances only the row index, so a direct load whose x
+        variables are all row-invariant (e.g. the group's weight row) reads the same
+        values in every iteration, never ones the loop writes (a fused kernel reads
+        a buffer it writes only at the written index), and Triton's LICM moves no
+        load out of a loop that stores. The hoisted load drops the row mask, which
+        reductions, stores and partials keep, and must be read at least
+        ``_MIX_ORDER_HOIST_MIN_ROWS`` times per program.
+        """
+        if (
+            not self._mix_order_hoists_row_invariants()
+            or indexing.has_indirect()
+            or indexing.has_tmpmask()
+        ):
+            return None
+        row_group = False
+        for sym in indexing.index.free_symbols:
+            entry = self.range_tree_nodes.get(sym)
+            if entry is None:
+                if symbol_is_type(sym, TritonSymbols.block_types):
+                    return None
+            elif not entry.root.is_reduction:
+                if not self._is_mix_order_row_invariant(entry):
+                    return None
+                row_group = True
+        # reads per program: a row group's value once per row, others once per
+        # iteration
+        rows = (
+            self.rsplit_size
+            if row_group
+            else self.rsplit_size // self._mix_order_row_loop_xblock()
+        )
+        if rows < _MIX_ORDER_HOIST_MIN_ROWS:
+            return None
+        xmask = self.range_trees[0].mask_name()
+        mask_vars = OrderedSet(m for m in indexing.mask_vars if m != xmask)
+        if row_group or not indexing.has_rindex() or run_load is not None:
+            # already in the loop's shape, or (a run load) its own
+            return dataclasses.replace(indexing, mask_vars=mask_vars)
+        # Load with a tile-shaped pointer: a [1, R0_BLOCK] value held across
+        # the loop needs a layout conversion where the loop combines it with
+        # [XBLOCK, R0_BLOCK] tiles.
+        shape = self.dense_size_list()
+        shape_str = f"[{', '.join(map(str, shape))}]"
+        return dataclasses.replace(
+            indexing,
+            index_str=f"tl.broadcast_to({indexing.index_str}, {shape_str})",
+            mask_vars=mask_vars,
+            expand_str=shape_str,
+            expand_shape=tuple(shape),
+        )
+
     def get_load_buffer(self, indexing):
         if indexing.has_indirect() or indexing.has_tmpmask():
             # Masked loads must come after the mask is computed
@@ -5710,12 +5808,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         )
 
         run_load = None
+        hoisted = None
         if isinstance(indexing, IndexingOptions):
             # See Note [Reduction run loads]
             run_load = self._reduction_run_index(indexing, dtype=dtype)
             self._record_negative_offset(name, indexing.index)
             if self._has_stride1_on_rdim(indexing.index):
                 self.has_load_with_contiguous_rdim = True
+            hoisted = self._mix_order_hoisted_indexing(indexing, run_load)
+        # A load before the row loop keeps the in-loop masks on its result, which
+        # consumers use for the masks of indirect loads and to infer block shapes.
+        result_mask_vars = indexing.mask_vars
+        if hoisted is not None:
+            indexing = hoisted
 
         has_rindex = indexing.has_rindex()
         has_tmpmask = indexing.has_tmpmask()
@@ -5850,7 +5955,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 line += ".to(tl.int1)"
                 dtype = torch.bool
 
-        load_buffer = self.get_load_buffer(indexing)
+        load_buffer = (
+            self.body if hoisted is not None else self.get_load_buffer(indexing)
+        )
         # Read-after-write companion to the #1615 guard in store(). If we read
         # back a buffer we stored in a reduction loop, coalescing can put the
         # store and load on different warps, so a warp may read before another
@@ -5869,7 +5976,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             load_counts[name] -= 1  # don't double count cache hit
         if not isinstance(result_var, TritonCSEVariable):
             raise AssertionError(f"expected TritonCSEVariable, got {type(result_var)}")
-        result_var.mask_vars = indexing.mask_vars  # type: ignore[assignment]
+        result_var.mask_vars = result_mask_vars  # type: ignore[assignment]
 
         if run_load is not None:
             result_var = self.cse.generate(
@@ -5878,7 +5985,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 dtype=dtype,
                 shape=run_load.shape,
             )
-            result_var.mask_vars = indexing.mask_vars  # type: ignore[assignment]
+            result_var.mask_vars = result_mask_vars  # type: ignore[assignment]
 
         if append_broadcast:
             bcast_operand = result_var
@@ -9033,6 +9140,23 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         return TritonCSEVariable(*args, **kwargs)
 
     def codegen_iteration_ranges_entry(self, entry: IterationRangesEntry):
+        if (
+            self._mix_order_hoists_row_invariants()
+            and entry.prefix == "x"
+            and self._is_mix_order_row_invariant(entry)
+        ):
+            # Once before the row loop, from the program's first row, so that
+            # Triton also sees it is the same on every lane.
+            root = entry.root
+            expr = entry.expr.subs(
+                root.index_sym(), TritonSymbols.get_block_offset(root)
+            )
+            shape = TritonSymbols.get_block_shape(entry.symbol())
+            self.body.writeline(
+                f"{entry.name} = tl.broadcast_to("
+                f"{self.kexpr(self.rename_indexing(expr))}, [{', '.join(map(str, shape))}])"
+            )
+            return
         line = f"{entry.name} = {self.kexpr(self.rename_indexing(entry.expr))}"
 
         # mix order reduction introduces an extra loop across the x
