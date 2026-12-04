@@ -2515,7 +2515,7 @@ NATIVE_BATCH_NORM_OPS = tuple(
 )
 
 
-def _strict_native_batch_norm(decomp_fn, op):
+def _strict_native_batch_norm(decomp_fn, op, *, force_cudnn=False):
     @functools.wraps(decomp_fn)
     def decomposition(*args, **kwargs):
         if config.strict_reduction and any(
@@ -2537,8 +2537,8 @@ def _strict_native_batch_norm(decomp_fn, op):
                 return NotImplemented
             if input.is_neg():
                 input = input.clone()
-            cudnn = False
-            if op._schema.name in (
+            cudnn = force_cudnn
+            if not force_cudnn and op._schema.name in (
                 "aten::_batch_norm_with_update",
                 "aten::_batch_norm_with_update_functional",
                 "aten::_batch_norm_no_update",
@@ -2757,6 +2757,25 @@ for _batch_norm_op in NATIVE_BATCH_NORM_OPS:
     decompositions[_batch_norm_op] = _strict_native_batch_norm(
         decompositions[_batch_norm_op], _batch_norm_op
     )
+
+
+@register_decomposition(inductor_prims.cudnn_batch_norm)
+def cudnn_batch_norm(
+    input, weight, bias, running_mean, running_var, training, momentum, eps
+):
+    bias = torch.zeros_like(weight) if bias is None else bias
+    mean = torch.zeros_like(weight) if running_mean is None else running_mean
+    var = torch.ones_like(weight) if running_var is None else running_var
+    op = (
+        aten._batch_norm_with_update_functional.default
+        if training
+        else aten._batch_norm_no_update.default
+    )
+    forward = _strict_native_batch_norm(
+        get_decompositions([op])[op], op, force_cudnn=True
+    )
+    result = forward(input, weight, bias, mean, var, momentum, eps)
+    return result if training else (*result, mean.clone(), var.clone())
 
 
 @functools.cache

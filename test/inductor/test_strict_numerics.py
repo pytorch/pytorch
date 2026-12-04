@@ -1206,6 +1206,7 @@ _BN_CL_SHAPES = (
     (16385, 3, 1, 33),
     (16385, 64, 1, 33),
 )
+_CUDNN_BN_DTYPES = (torch.float16, torch.float32, torch.float64)
 
 
 def _bn_stat_dtype(dtype):
@@ -1289,6 +1290,15 @@ def _bn_layout_combination_inputs(p):
 def _bn_input(shape, channels_last, device, dtype):
     x = torch.randn(shape, device=device, dtype=dtype)
     return _channels_last(x) if channels_last else x
+
+
+def _cudnn_bn_backward_inputs(p):
+    x = _bn_input(p.shape, p.channels_last, p.device, p.dtype)
+    weight, bias, mean, var = _bn_parameters(x, var_offset=0.5)
+    output, save_mean, invstd, reserve = torch.ops.aten.cudnn_batch_norm.default(
+        x, weight, bias, mean, var, True, 0.1, 1e-5
+    )
+    return torch.randn_like(output), x, weight, mean, var, save_mean, invstd, reserve
 
 
 def _bn_inference_inputs(p):
@@ -1438,6 +1448,32 @@ STRICT_CASES += [
             "case": ("train_no_stats", "train_stats", "eval_stats"),
         },
         check=_NO_FALLBACK,
+    ),
+    Case(
+        "generated_cudnn_batch_norm_backward",
+        lambda p, *args: _bn_backward(*args, training=True),
+        _cudnn_bn_backward_inputs,
+        dtypes=_CUDNN_BN_DTYPES,
+        grid={
+            "shape": (
+                (2, 3, 4, 4),
+                (3, 17, 8, 9),
+                (2, 3, 33, 17),
+                (2, 3, 128, 129),
+                (16, 32, 64, 64),
+                (2, 3, 4, 4, 5),
+                (2, 3, 1024, 1),
+                (8, 17, 128, 129),
+                (16, 4, 64, 65),
+            ),
+            "channels_last": (False, True),
+        },
+        check={
+            "no_fallback": True,
+            "code": ("triton_helpers.cuda_cudnn_bn_",),
+            "not_code": ("aten.cudnn_batch_norm_backward",),
+        },
+        decorators=(skipCUDAIfNoCudnn,),
     ),
     Case(
         "generated_batch_norm_statistics",
@@ -3444,6 +3480,127 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             actual = torch.compile(fn, fullgraph=True)(x, mask)
         assert_strict_equal(actual, expected)
         self.assertLess(torch.cuda.max_memory_allocated(device) - baseline, 1 << 29)
+
+    def _cudnn_bn_leaves(self, device, dtype, shape, channels_last):
+        x = _bn_input(shape, channels_last, device, dtype)
+        weight, bias, mean, var = _bn_parameters(x, var_offset=0.5)
+        leaves = (x, weight, bias)
+        return *(t.requires_grad_() for t in leaves), mean, var
+
+    @skipCUDAIfNoCudnn
+    @dtypes(*_CUDNN_BN_DTYPES)
+    @parametrize(
+        "shape",
+        (
+            (2, 3, 4, 4),
+            (3, 17, 8, 9),
+            (2, 3, 128, 129),
+            (16, 32, 64, 64),
+            (2, 3, 4, 4, 5),
+            (2, 3, 1024, 1),
+        ),
+    )
+    @parametrize("channels_last", (False, True))
+    @parametrize("momentum", (0.1, 1.0))
+    @parametrize("track_running_stats", (False, True))
+    def test_generated_cudnn_batch_norm_statistics(
+        self, device, dtype, shape, channels_last, momentum, track_running_stats
+    ):
+        from torch._inductor.inductor_prims import cudnn_batch_norm_statistics
+
+        x = _bn_input(shape, channels_last, device, dtype)
+        _, _, mean, var = _bn_parameters(x, var_offset=0.5, running=track_running_stats)
+        original = (None, None) if mean is None else (mean.clone(), var.clone())
+
+        def fn(x, mean, var):
+            return cudnn_batch_norm_statistics(x, mean, var, momentum, 1e-5)
+
+        [(actual, _)] = self.check_strict(
+            fn,
+            (x, mean, var),
+            kernel=True,
+            no_fallback=True,
+            code=("triton_helpers.cuda_cudnn_bn_",),
+            not_code=("aten.cudnn_batch_norm",),
+        )
+        assert_strict_equal((mean, var), original)
+        for first, second in itertools.combinations(actual, 2):
+            self.assertFalse(torch._C._is_alias_of(first, second))
+
+    @skipCUDAIfNoCudnn
+    @dtypes(*_CUDNN_BN_DTYPES)
+    @parametrize(
+        "shape", ((2, 3, 4, 4), (3, 17, 8, 9), (2, 3, 128, 129), (16, 32, 64, 64))
+    )
+    @parametrize("channels_last", (False, True))
+    def test_generated_cudnn_batch_norm_pair(self, device, dtype, shape, channels_last):
+        def fn(x, weight, bias, mean, var):
+            mean, var = mean.clone(), var.clone()
+            output, save_mean, invstd, _ = (
+                torch.ops.aten._batch_norm_with_update.default(
+                    x, weight, bias, mean, var, 0.1, 1e-5
+                )
+            )
+            return output, save_mean, invstd, mean, var
+
+        self.check_strict(
+            fn,
+            self._cudnn_bn_leaves(device, dtype, shape, channels_last),
+            grad_outputs=torch.randn_like,
+            no_fallback=True,
+            graph_code=("triton_helpers.cuda_cudnn_bn_",),
+            not_code=("aten.cudnn_batch_norm_backward",),
+        )
+
+    @skipCUDAIfNoCudnn
+    @dtypes(*_CUDNN_BN_DTYPES)
+    @parametrize(
+        "shape", ((2, 3, 4, 4), (3, 17, 8, 9), (2, 3, 128, 129), (16, 32, 64, 64))
+    )
+    @parametrize("channels_last", (False, True))
+    @parametrize("training", (False, True))
+    def test_generated_cudnn_functional_batch_norm_pair(
+        self, device, dtype, shape, channels_last, training
+    ):
+        def fn(x, weight, bias, mean, var):
+            mean, var = mean.clone(), var.clone()
+            output = torch.nn.functional.batch_norm(
+                x, mean, var, weight, bias, training, 0.1, 1e-5
+            )
+            return output, mean, var
+
+        self.check_strict(
+            fn,
+            self._cudnn_bn_leaves(device, dtype, shape, channels_last),
+            grad_outputs=torch.randn_like,
+            no_fallback=True,
+            code=("triton_helpers.cuda_cudnn_bn_",) if training else (),
+            not_code=("aten.cudnn_batch_norm",),
+        )
+
+    @skipCUDAIfNoCudnn
+    @parametrize("training", (False, True))
+    @parametrize("stat", ("running_mean", "running_var"))
+    def test_generated_cudnn_batch_norm_running_stats_not_differentiable(
+        self, device, training, stat
+    ):
+        x = torch.randn(2, 3, 4, 4, device=device, requires_grad=True)
+        weight = torch.ones(3, device=device, requires_grad=True)
+        bias = torch.zeros_like(weight, requires_grad=True)
+        mean = torch.zeros_like(weight, requires_grad=stat == "running_mean")
+        var = torch.ones_like(weight, requires_grad=stat == "running_var")
+
+        def fn(x, weight, bias, mean, var):
+            return torch.nn.functional.batch_norm(
+                x, mean, var, weight, bias, training, 0.1, 1e-5
+            )
+
+        error = f"not differentiable with respect to argument '{stat}'"
+        with self.assertRaisesRegex(RuntimeError, error):
+            fn(x, weight, bias, mean, var)
+        with config.patch(numerics="strict"):
+            with self.assertRaisesRegex(RuntimeError, error):
+                torch.compile(fn, fullgraph=True)(x, weight, bias, mean, var)
 
     @skipCUDAIfNoCudnn
     @dtypes(torch.float16, torch.float32)
