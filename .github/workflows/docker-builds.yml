@@ -233,6 +233,42 @@ jobs:
           # so we don't need a local pull/push round-trip.
           docker buildx imagetools create "${tags[@]}" "${ECR_DOCKER_IMAGE}"
 
+      # Experimental: the Hugging Face registry is Xet-backed, and uncompressed
+      # layers let it deduplicate what an image shares with its previous builds.
+      - name: Push image to Hugging Face (experimental)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        env:
+          ECR_DOCKER_IMAGE: ${{ steps.tag.outputs.docker-image }}
+          DOCKER_TAG: ${{ steps.tag.outputs.docker-tag }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        shell: bash
+        run: |
+          set -eo pipefail
+
+          REPO="cr.hf.co/pytorch/ci-image"
+          DST="${REPO}:${{ matrix.docker-image-name }}-${DOCKER_TAG}"
+
+          echo "${HF_TOKEN}" | docker login cr.hf.co -u pytorch --password-stdin
+
+          # Pushes don't create the repo, so we create it manually (fails harmlessly).
+          curl -sf -X POST "https://huggingface.co/api/containers/pytorch/ci-image" \
+            -H "Authorization: Bearer ${HF_TOKEN}" -H "Content-Type: application/json" \
+            -d '{"private": false}' >/dev/null || true
+
+          # Push the image built above (from ECR) with uncompressed layers, unless this tag is already there
+          if ! docker buildx imagetools inspect "${DST}" >/dev/null 2>&1; then
+            mkdir -p hf-mirror
+            echo "FROM ${ECR_DOCKER_IMAGE}" > hf-mirror/Dockerfile
+            docker buildx build hf-mirror \
+              --builder remote-buildkit \
+              --provenance=false \
+              --output "type=image,name=${DST},push=true,compression=uncompressed,force-compression=true"
+          fi
+
+          # Move the floating tag, as on GHCR
+          docker buildx imagetools create -t "${REPO}:${{ matrix.docker-image-name }}" "${DST}"
+
       - name: Generate output
         if: contains(matrix.docker-image-name, 'rocm')
         run: |
