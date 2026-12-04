@@ -1160,6 +1160,17 @@ STRICT_CASES += [
         check={"code": ("div_rn",)},
     ),
     Case(
+        "sum_fallback_preserves_eager_input_layout",
+        lambda p, a, b: (a + b).sum(p.axis),
+        lambda p: (
+            torch.randn(301, 64, device=p.device, dtype=p.dtype).t(),
+            torch.randn(64, 301, device=p.device, dtype=p.dtype),
+        ),
+        dtypes=(torch.float32, torch.float64),
+        grid={"axis": (None, 1)},
+        check={"code": ("@triton.jit",)},
+    ),
+    Case(
         "empty_reshape_preserves_dtype_view_strides",
         lambda p, x: (x + 1)
         .reshape(0, 10, 6)
