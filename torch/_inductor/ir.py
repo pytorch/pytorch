@@ -10863,6 +10863,8 @@ class FallbackKernel(ExternKernelAlloc):
         else:
             wrapper.generate_fallback_kernel(self)
 
+        if not isinstance(self, ComplexView):
+            metrics.generated_fallback_kernel_count += 1
         self.codegen_unbacked_symbol_defs(wrapper)
         # After the unbacked symbol defs, which may read an unused output's size.
         wrapper.codegen_free_unused_outputs(self)
