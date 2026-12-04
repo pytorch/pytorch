@@ -20,7 +20,6 @@ from ..lowering import (
 from ..select_algorithm import (
     autotune_select_algorithm,
     ExternKernelChoice,
-    NoValidChoicesError,
     SymbolicGridFn,
     TritonTemplate,
 )
@@ -1035,6 +1034,30 @@ conv2d_bwd_input_template = TritonTemplate(
 aten_convolution_backward_fallback = fallback_handler(aten.convolution_backward.default)
 
 
+def _nvidia_cuda_disables_triton_conv_bwd(device_type: str) -> bool:
+    # Triton conv2d backward hits a ptxas miscompile on NVIDIA sm100 and shows
+    # no perf win on CUDA, so it stays on ROCm only. See
+    # https://github.com/pytorch/pytorch/issues/187081.
+    return device_type == "cuda" and torch.version.hip is None
+
+
+def _conv_bwd_uses_triton_templates(
+    device: torch.device | str,
+    dtype: torch.dtype = torch.float32,
+) -> bool:
+    """Whether conv2d backward may append Triton template choices.
+
+    NVIDIA CUDA is force-disabled. Other devices go through use_triton_template,
+    which requires BackendFeature.TRITON_TEMPLATES, a supported dtype, and
+    is_big_gpu on GPUs. MPS has no TRITON_TEMPLATES, so this is false there.
+    """
+    device_type = device.type if isinstance(device, torch.device) else device
+    if _nvidia_cuda_disables_triton_conv_bwd(device_type):
+        return False
+    layout = ir.FixedLayout(torch.device(device_type), dtype, [], [])
+    return use_triton_template(layout)
+
+
 @register_lowering(aten.convolution_backward.default)
 def convolution_backward_lowering(
     grad_out: TensorBox,
@@ -1095,13 +1118,7 @@ def convolution_backward_lowering(
 
     device_type = ir.get_device_type(input)
 
-    # The Triton conv2d backward kernels hit a ptxas miscompile (illegal memory
-    # access) on NVIDIA sm100 and show no perf win on CUDA, so keep them on ROCm
-    # only and fall back to ATEN. See
-    # https://github.com/pytorch/pytorch/issues/187081.
-    disable_triton_conv_bwd = device_type == "cuda" and not torch.version.hip
-
-    if disable_triton_conv_bwd and not (V.graph.layout_opt and ndim == 2):
+    def fallback():
         return aten_convolution_backward_fallback(
             grad_out,
             input,
@@ -1115,6 +1132,11 @@ def convolution_backward_lowering(
             groups,
             output_mask,
         )
+
+    if _nvidia_cuda_disables_triton_conv_bwd(device_type) and not (
+        V.graph.layout_opt and ndim == 2
+    ):
+        return fallback()
 
     conv_configs = V.choices.get_conv_configs(device_type)
     dtype_size = input.get_dtype().itemsize
@@ -1140,9 +1162,8 @@ def convolution_backward_lowering(
         args_w = [input, grad_out]
 
         if (
-            not disable_triton_conv_bwd
+            _conv_bwd_uses_triton_templates(device_type, input.get_dtype())
             and torch._inductor.utils._use_conv_bwd_weight_autotune_backend("TRITON")
-            and use_triton_template(layout_dw)
             and not transposed
             and is_zeros(output_padding)
         ):
@@ -1195,9 +1216,8 @@ def convolution_backward_lowering(
         args_x = [grad_out, weight]
 
         if (
-            not disable_triton_conv_bwd
+            _conv_bwd_uses_triton_templates(device_type, input.get_dtype())
             and torch._inductor.utils._use_conv_bwd_input_autotune_backend("TRITON")
-            and use_triton_template(layout_dx)
             and not transposed
             and is_zeros(output_padding)
         ):
@@ -1249,19 +1269,7 @@ def convolution_backward_lowering(
     if (
         not has_triton_dx_choices and not has_triton_dw_choices
     ) or dw_needs_fallback or dx_needs_fallback:
-        return aten_convolution_backward_fallback(
-            grad_out,
-            input,
-            weight,
-            bias_sizes,
-            stride,
-            padding,
-            dilation,
-            transposed,
-            output_padding,
-            groups,
-            output_mask,
-        )
+        return fallback()
 
     if output_mask[1]:
         if aten_extern_choice_ok and (
@@ -1293,24 +1301,9 @@ def convolution_backward_lowering(
 
         # TODO: use_ck_conv_template for bwd conv
 
-        try:
-            dw, _ = autotune_select_algorithm(
-                "convolution_bwd_weight", choices_dw, args_w, layout_dw
-            )
-        except NoValidChoicesError:
-            return aten_convolution_backward_fallback(
-                grad_out,
-                input,
-                weight,
-                bias_sizes,
-                stride,
-                padding,
-                dilation,
-                transposed,
-                output_padding,
-                groups,
-                output_mask,
-            )
+        dw, _ = autotune_select_algorithm(
+            "convolution_bwd_weight", choices_dw, args_w, layout_dw
+        )
 
     if output_mask[0]:
         if aten_extern_choice_ok and (
@@ -1342,24 +1335,9 @@ def convolution_backward_lowering(
 
         # TODO: use_ck_conv_template for bwd conv
 
-        try:
-            dx, _ = autotune_select_algorithm(
-                "convolution_bwd_input", choices_dx, args_x, layout_dx
-            )
-        except NoValidChoicesError:
-            return aten_convolution_backward_fallback(
-                grad_out,
-                input,
-                weight,
-                bias_sizes,
-                stride,
-                padding,
-                dilation,
-                transposed,
-                output_padding,
-                groups,
-                output_mask,
-            )
+        dx, _ = autotune_select_algorithm(
+            "convolution_bwd_input", choices_dx, args_x, layout_dx
+        )
 
     db = None
     if output_mask[2] and bias_sizes is not None:

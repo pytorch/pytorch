@@ -505,10 +505,14 @@ def compute_grads(args, kwrags, results, grads):
     )
 
 
-def _nvidia_cuda_disables_triton_conv_bwd(device: str) -> bool:
-    # Same condition as convolution_backward_lowering: Triton conv backward
-    # stays off for NVIDIA CUDA only. ROCm (HIP) and XPU still use it.
-    return device == "cuda" and torch.version.hip is None
+def _conv_bwd_uses_triton_templates(
+    device: str, dtype: torch.dtype = torch.float32
+) -> bool:
+    # The lowering owns this predicate (NVIDIA CUDA disable, TRITON_TEMPLATES,
+    # is_big_gpu). Look it up on each call so the tests cannot drift.
+    from torch._inductor.kernel import conv as conv_kernel
+
+    return conv_kernel._conv_bwd_uses_triton_templates(device, dtype)
 
 
 def _collect_conv2d_grads(fn, x, weight, bias):
@@ -6738,11 +6742,10 @@ for dtype in (torch.int32, torch.int64):
         }
     )
     def test_conv2d_backward_mixed_aten_autotune(self):
-        # Weight backends are ATEN only. Where Triton conv backward is enabled
-        # (ROCm, XPU), dW's only choice is call_aten_dw, so it is not
-        # benchmarked and the wrapper runs at runtime. NVIDIA CUDA disables
-        # those Triton kernels and lowers the whole op through
-        # aten.convolution_backward, so the wrapper is not invoked there.
+        # Weight backends are ATEN only. dW is call_aten_dw only when the
+        # input side actually gets Triton templates (ROCm or a big XPU).
+        # NVIDIA CUDA, MPS, and other devices without those templates lower
+        # the whole op through aten.convolution_backward.
         if torch._inductor.compile_fx.fx_compile_mode == FxCompileMode.SUBPROCESS:
             self.skipTest("Expected failure under subprocess compile mode")
 
@@ -6754,17 +6757,17 @@ for dtype in (torch.int32, torch.int64):
         weight = torch.randn(4, 3, 3, 3, device=self.device)
         bias = torch.randn(4, device=self.device)
         compiled = torch.compile(fn)
-        if _nvidia_cuda_disables_triton_conv_bwd(self.device):
-            self.assertEqual(
-                _collect_conv2d_grads(compiled, x, weight, bias),
-                _collect_conv2d_grads(fn, x, weight, bias),
-            )
-        else:
+        if _conv_bwd_uses_triton_templates(self.device, x.dtype):
             actual, codes = run_and_get_code(
                 lambda: _collect_conv2d_grads(compiled, x, weight, bias)
             )
             self.assertEqual(actual, _collect_conv2d_grads(fn, x, weight, bias))
             self.assertIn("call_aten_dw", "\n".join(codes))
+        else:
+            self.assertEqual(
+                _collect_conv2d_grads(compiled, x, weight, bias),
+                _collect_conv2d_grads(fn, x, weight, bias),
+            )
 
     @skip_if_cpu
     @with_tf32_off
@@ -6805,6 +6808,8 @@ for dtype in (torch.int32, torch.int64):
             actual, code = run_and_get_cpp_code(
                 lambda: _collect_conv2d_grads(torch.compile(fn), x, weight, bias)
             )
+            # Same predicate the lowering uses, read while max_autotune is on.
+            uses_triton = _conv_bwd_uses_triton_templates(self.device, dtype)
         if dtype == torch.bfloat16:
             tol = {"atol": 1e-2, "rtol": 1e-2}
         else:
@@ -6813,19 +6818,18 @@ for dtype in (torch.int32, torch.int64):
         self.assertIn("CppWrapperCodeCache", code)
         self.assertNotIn("call_aten_dw", code)
         self.assertNotIn("call_aten_dx", code)
-        # An ATen-only weight direction has no C++ kernel. NVIDIA CUDA also
-        # disables Triton conv backward, so both of those use the aten shim.
-        # ROCm and XPU keep the Triton templates when weight backends include
-        # TRITON. This matches disable_triton_conv_bwd in the lowering.
+        # cpp_wrapper drops the Python ATen choices. Templates are emitted only
+        # when both directions can use them. An ATen-only weight direction, or
+        # a device without Triton templates, uses the aten shim instead.
         aten_shim = (
             re.search(r"aoti_torch_\w+_convolution_backward\b", code) is not None
         )
-        aten_only_weight = weight_backends == "ATEN"
-        if aten_only_weight or _nvidia_cuda_disables_triton_conv_bwd(self.device):
-            self.assertTrue(aten_shim)
-        else:
+        weight_has_triton = "TRITON" in weight_backends.split(",")
+        if uses_triton and weight_has_triton:
             self.assertFalse(aten_shim)
             self.assertIn("triton_tem_fused_convolution_backward", code)
+        else:
+            self.assertTrue(aten_shim)
 
     @skip_if_cpu
     @config.patch(
