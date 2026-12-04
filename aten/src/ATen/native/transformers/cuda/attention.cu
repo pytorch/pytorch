@@ -1343,9 +1343,8 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> _scaled_dot_product_efficient_attenti
   // Used for tracking usage statistics
   C10_LOG_API_USAGE_ONCE("torch.sdpa.mem_efficient_attention");
 #ifdef USE_ROCM
-  // On gfx12+ CK cannot launch batch (grid.z) above kGfx12MaxGridYZ; AOTriton
-  // chunks its launch grid itself.
-  const int64_t MAX_BATCH_SIZE = sdp::rocm_max_grid_yz();
+  // Only CK still relies on this; AOTriton chunks its own launch grid.
+  constexpr int64_t MAX_BATCH_SIZE = (1LL << 16) - 1;
   int64_t batch_size = query.size(0);
   const bool chunk_batch = batch_size > MAX_BATCH_SIZE &&
       at::globalContext().getROCmFAPreferredBackend() == at::ROCmFABackend::Ck;
@@ -1914,32 +1913,26 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt> _efficient_
     // Only the launch grid is chunked; outputs are written in place through views.
     sdp::aotriton_adapter::for_each_grid_chunk(
         B, num_heads, num_heads_kv, max_grid, max_grid,
-        [&](int64_t b0, int64_t b1, int64_t h0, int64_t h1) {
-          if (b0 == 0 && h0 == 0 && b1 == B && h1 == num_heads) {
+        [&](const sdp::aotriton_adapter::GridChunk& c) {
+          if (c.full) {
             AT_CUDA_CHECK(aotriton::v3::flash::attn_fwd(
                 params, aotriton::v3::flash::attn_fwd_params::kVersion, stream));
             return;
           }
-          const int64_t group = num_heads / num_heads_kv;
-          const int64_t kv0 = h0 / group, kv1 = (h1 - 1) / group + 1;
-          auto chunk = [&](const at::Tensor& t, int64_t h_begin, int64_t h_end) {
-            auto b_sliced = t.size(0) == 1 ? t : t.slice(0, b0, b1);
-            return b_sliced.size(1) == 1 ? b_sliced : b_sliced.slice(1, h_begin, h_end);
-          };
-          params.Q = mk_input_aotensor(chunk(q_t, h0, h1), "q");
-          params.K = mk_input_aotensor(chunk(k_t, kv0, kv1), "k");
-          params.V = mk_input_aotensor(chunk(v_t, kv0, kv1), "v");
-          params.Out = mk_output_aotensor(chunk(output_t, h0, h1), "Out");
+          params.Q = mk_input_aotensor(c.query_heads(q_t), "q");
+          params.K = mk_input_aotensor(c.kv_heads(k_t), "k");
+          params.V = mk_input_aotensor(c.kv_heads(v_t), "v");
+          params.Out = mk_output_aotensor(c.query_heads(output_t), "Out");
           if (compute_logsumexp) {
-            params.L = mk_output_aotensor<2>(chunk(logsumexp, h0, h1).view({-1, max_seqlen_q}), "M");
+            params.L = mk_output_aotensor<2>(c.query_heads(logsumexp).view({-1, max_seqlen_q}), "M");
           }
           if (bias.has_value()) {
-            params.B = mk_input_aotensor(chunk(bias.value(), h0, h1), "bias");
+            params.B = mk_input_aotensor(c.query_heads(bias.value()), "bias");
           }
           params.philox_offset2 = offset2 +
-              sdp::aotriton_adapter::philox_chunk_offset(b0, h0, num_heads, max_seqlen_q, max_seqlen_k);
+              sdp::aotriton_adapter::philox_chunk_offset(c.b0, c.h0, num_heads, max_seqlen_q, max_seqlen_k);
           // Only the first chunk reports the RNG state, which is the unshifted one.
-          if (b0 != 0 || h0 != 0) {
+          if (c.b0 != 0 || c.h0 != 0) {
             params.philox_seed_output = mk_philoxtensor(nullptr);
             params.philox_offset_output = mk_philoxtensor(nullptr);
             if (is_causal) {
@@ -2264,13 +2257,13 @@ at::Tensor& _fill_mem_eff_dropout_mask_(
   const int64_t max_grid = sdp::rocm_max_grid_yz();
   sdp::aotriton_adapter::for_each_grid_chunk(
       batch_sz, n_heads, n_heads, max_grid, max_grid,
-      [&](int64_t b0, int64_t b1, int64_t h0, int64_t h1) {
+      [&](const sdp::aotriton_adapter::GridChunk& c) {
         AT_CUDA_CHECK(debug_simulate_encoded_softmax(
-            mk_output_aotensor(self.slice(0, b0, b1).slice(1, h0, h1), "r"),
+            mk_output_aotensor(self.slice(0, c.b0, c.b1).slice(1, c.h0, c.h1), "r"),
             dropout_p,
             mk_aoscalartensor(seed_t),
             mk_aoscalartensor(offset_t),
-            sdp::aotriton_adapter::philox_chunk_offset(b0, h0, n_heads, n_queries, n_keys),
+            sdp::aotriton_adapter::philox_chunk_offset(c.b0, c.h0, n_heads, n_queries, n_keys),
             stream));
       });
 #else

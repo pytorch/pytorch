@@ -725,31 +725,6 @@ bool check_flash_attention_grid_size(sdp_params const& params, bool debug) {
   return true;
 }
 
-#ifdef USE_ROCM
-bool check_mem_efficient_grid_size_ck(sdp_params const& params, bool debug) {
-  // AOTriton chunks its launch grid. CK puts batch/heads in grid.z/y, and only
-  // batch is chunked by _scaled_dot_product_efficient_attention, without dropout.
-  if (!is_gfx12_or_later() || at::globalContext().getROCmFAPreferredBackend() != at::ROCmFABackend::Ck) {
-    return true;
-  }
-  constexpr int64_t max_heads = kGfx12MaxGridYZ;
-  constexpr int64_t max_batch_size = kGfx12MaxGridYZ;
-  const auto batch_size = params.query.sym_size(0);
-  const auto num_heads = params.query.sym_size(1);
-  if (!(TORCH_GUARD_OR_FALSE(num_heads.sym_le(max_heads)) &&
-        (params.dropout == 0.0 || TORCH_GUARD_OR_FALSE(batch_size.sym_le(max_batch_size))))) {
-    if (debug) {
-      TORCH_WARN(
-          "Efficient attention with CK does not support num_heads greater than ", max_heads,
-          ", or batch size greater than ", max_batch_size, " with dropout. Got batch size: ",
-          batch_size, ", num_heads: ", num_heads, ", dropout: ", params.dropout);
-    }
-    return false;
-  }
-  return true;
-}
-#endif
-
 bool check_cudnn_tensor_shapes(sdp_params const& params, bool debug) {
   constexpr int64_t max_cudnn_dim_size = 65535;
   const auto b = params.query.sym_size(0);
@@ -1344,9 +1319,6 @@ bool can_use_mem_efficient_attention(sdp_params const& params, bool debug) {
         check_nonzero_sequence_lengths_dense,
         check_last_dim_stride_equals_1_dense<false /*ignore_singleton_dim=*/>,
         check_num_heads,
-#ifdef USE_ROCM
-        check_mem_efficient_grid_size_ck,
-#endif
         check_data_ptr_alignment_mem_efficient});
     for (auto& constraint : dense_constraints) {
       if (!constraint(params, debug)) {

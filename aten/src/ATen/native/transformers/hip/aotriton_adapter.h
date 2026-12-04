@@ -284,28 +284,48 @@ void mem_eff_apply_window(Params& params,
 #endif
 }
 
+// One launch's share of an attention problem: batches [b0, b1), query heads
+// [h0, h1), and the KV heads [kv0, kv1) those query heads read.
+struct GridChunk {
+  int64_t b0, b1, h0, h1, kv0, kv1;
+  // Covers the whole problem, so the caller can launch with unsliced tensors.
+  bool full;
+
+  // Size-1 (broadcast) batch/head dims are kept whole.
+  at::Tensor slice(const at::Tensor& t, int64_t begin, int64_t end) const {
+    auto by_batch = t.size(0) == 1 ? t : t.slice(0, b0, b1);
+    return by_batch.size(1) == 1 ? by_batch : by_batch.slice(1, begin, end);
+  }
+  at::Tensor query_heads(const at::Tensor& t) const { return slice(t, h0, h1); }
+  at::Tensor kv_heads(const at::Tensor& t) const { return slice(t, kv0, kv1); }
+};
+
 // AOTriton launches batch on grid.z and query heads on grid.y (or grid.x).
-// Calls fn(b0, b1, h0, h1) for chunks of at most max_batch x max_heads (which
-// may be std::numeric_limits<int64_t>::max() for no limit). A chunk
-// spans either all heads or a single batch, so the chunk's dropout RNG equals
-// the full launch's shifted by philox_chunk_offset. Query-head chunks keep GQA
+// Calls fn(const GridChunk&) for chunks of at most max_batch x max_heads (which
+// may be std::numeric_limits<int64_t>::max() for no limit). A chunk spans
+// either all heads or a single batch, so the chunk's dropout RNG equals the
+// full launch's shifted by philox_chunk_offset. Query-head chunks keep GQA
 // groups whole unless a single group exceeds max_heads.
 template <typename F>
 void for_each_grid_chunk(int64_t batch, int64_t num_heads, int64_t num_heads_kv,
                          int64_t max_batch, int64_t max_heads, F&& fn) {
+  const int64_t group = num_heads_kv > 0 ? num_heads / num_heads_kv : 1;
+  auto call = [&](int64_t b0, int64_t b1, int64_t h0, int64_t h1) {
+    const bool full = b0 == 0 && b1 == batch && h0 == 0 && h1 == num_heads;
+    fn(GridChunk{b0, b1, h0, h1, h0 / group, (h1 - 1) / group + 1, full});
+  };
   if (num_heads <= max_heads) {
     for (int64_t b0 = 0, b1 = 0; b0 < batch; b0 = b1) {
       b1 = b0 + std::min(max_batch, batch - b0);
-      fn(b0, b1, int64_t(0), num_heads);
+      call(b0, b1, 0, num_heads);
     }
     return;
   }
-  const int64_t group = num_heads / num_heads_kv;
   const int64_t step = group <= max_heads ? max_heads / group * group : max_heads;
   for (int64_t b = 0; b < batch; b++) {
     for (int64_t h0 = 0, h1 = 0; h0 < num_heads; h0 = h1) {
       h1 = std::min(h0 + step, group <= max_heads ? num_heads : (h0 / group + 1) * group);
-      fn(b, b + 1, h0, h1);
+      call(b, b + 1, h0, h1);
     }
   }
 }
