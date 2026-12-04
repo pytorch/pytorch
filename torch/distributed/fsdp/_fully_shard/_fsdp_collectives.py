@@ -1,5 +1,7 @@
+import contextlib
+import contextvars
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from itertools import chain, groupby
 from typing import Any, cast, Literal, NamedTuple
 
@@ -770,56 +772,65 @@ def foreach_reduce(
     del copy_in
     unsharded_grads.clear()
 
-    # Allocate persistent sharded-gradient buffers on the current stream before
-    # the reduce-scatter stream waits on it, so zero_grad(set_to_none=True)
-    # returns their blocks to the current stream's caching-allocator pool.
+    # Under expandable_segments, allocate persistent sharded-gradient buffers
+    # on the current stream before reduce_scatter_stream waits on it, so
+    # zero_grad(set_to_none=True) returns their pages to the current stream's
+    # pool without trapping fixed-size segments next to lazy optimizer states.
     # Runs with post-accumulate-grad hooks stay on the post-reduce stream so
-    # optimizer-in-backward can drop .grad immediately without a keepalive.
+    # optimizer-in-backward can drop .grad immediately without keeping storage
+    # alive past the hook. All current-stream grad buffers written by
+    # post_reduce_stream are recorded into current_stream_grad_keepalive so an
+    # early cross-group or late-registered hook drop cannot free them before
+    # post_reduce_event (zero extra memory while .grad remains alive).
     runs: list[tuple[torch.dtype | None, list[tuple[FSDPParam, int]]]] | None = None
     copy_uncast = False
     preallocated_outputs: list[torch.Tensor | None] | None = None
     preallocated_reduce_output: torch.Tensor | None = None
-    hooked_existing_grads: list[torch.Tensor] = []
-    if (all_reduce_group is None or all_reduce_grads) and not any(
-        fsdp_param.offload_to_cpu for fsdp_param in fsdp_params
+    current_stream_grad_keepalive = _CURRENT_STREAM_GRAD_KEEPALIVE.get()
+    if (
+        current_stream_grad_keepalive is not None
+        and (all_reduce_group is None or all_reduce_grads)
+        and not any(fsdp_param.offload_to_cpu for fsdp_param in fsdp_params)
     ):
-        runs, copy_uncast = _sharded_grad_runs(
-            fsdp_params, padded_sharded_numels, reduce_dtype
-        )
-        preallocated_outputs = _allocate_sharded_grad_outputs(
-            runs, copy_uncast, reduce_dtype, device
-        )
-        allocate_reduce_output_on_current_stream = (
-            not (skip_reduce_scatter and all_reduce_group is None)
-            and not copy_uncast
-            and not any(_has_post_accumulate_grad_hooks(p) for p in fsdp_params)
-            and any(
-                (grad_dtype is None or grad_dtype == reduce_dtype)
-                and any(
-                    p.sharded_param.grad is None and not p.needs_nonzero_dim_padding
-                    for p, _ in param_group
-                )
-                for grad_dtype, param_group in runs
+        if _uses_expandable_segments(device):
+            runs, copy_uncast = _sharded_grad_runs(
+                fsdp_params, padded_sharded_numels, reduce_dtype
             )
-        )
-        if allocate_reduce_output_on_current_stream:
-            if skip_reduce_scatter:
-                preallocated_reduce_output = torch.empty(
-                    reduce_scatter_output_numel, dtype=reduce_dtype, device=device
+            preallocated_outputs = _allocate_sharded_grad_outputs(
+                runs, copy_uncast, reduce_dtype, device
+            )
+            allocate_reduce_output_on_current_stream = (
+                not (skip_reduce_scatter and all_reduce_group is None)
+                and not copy_uncast
+                and not any(_has_post_accumulate_grad_hooks(p) for p in fsdp_params)
+                and any(
+                    (grad_dtype is None or grad_dtype == reduce_dtype)
+                    and any(
+                        p.sharded_param.grad is None and not p.needs_nonzero_dim_padding
+                        for p, _ in param_group
+                    )
+                    for grad_dtype, param_group in runs
                 )
-            else:
-                preallocated_reduce_output = reduce_scatter_comm.allocate(
-                    (reduce_scatter_output_numel,),
-                    dtype=reduce_dtype,
-                    device=device,
-                )
+            )
+            if allocate_reduce_output_on_current_stream:
+                if skip_reduce_scatter:
+                    preallocated_reduce_output = torch.empty(
+                        reduce_scatter_output_numel, dtype=reduce_dtype, device=device
+                    )
+                else:
+                    preallocated_reduce_output = reduce_scatter_comm.allocate(
+                        (reduce_scatter_output_numel,),
+                        dtype=reduce_dtype,
+                        device=device,
+                    )
+                current_stream_grad_keepalive.append(preallocated_reduce_output)
+            for out in preallocated_outputs:
+                if out is not None:
+                    current_stream_grad_keepalive.append(out)
         # If an earlier step without hooks left a current-stream .grad (e.g.
         # set_to_none=False) and a hook was registered before this accumulating
         # step, keep the local tensor alive until post_reduce_event so a hook
         # dropping .grad cannot return the block while post_reduce_stream writes.
-        # Normal hooked accumulation allocates .grad on post_reduce_stream, so
-        # _sharded_grad_on_current_stream is False and reduce_scatter_event is
-        # unaffected.
         for fsdp_param in fsdp_params:
             grad = fsdp_param.sharded_param.grad
             if (
@@ -827,7 +838,7 @@ def foreach_reduce(
                 and fsdp_param._sharded_grad_on_current_stream
                 and _has_post_accumulate_grad_hooks(fsdp_param)
             ):
-                hooked_existing_grads.append(grad._local_tensor)
+                current_stream_grad_keepalive.append(grad._local_tensor)
 
     reduce_scatter_stream.wait_stream(current_stream)
     all_reduce_input = None
@@ -901,6 +912,7 @@ def foreach_reduce(
                 # past backward end and RS cannot reuse a current-stream block.
                 if preallocated_reduce_output is None:
                     all_reduce_input = reduce_output
+                    all_reduce_event = all_reduce_stream.record_event()
     # -- END: ops in reduce_scatter stream
 
     if all_reduce_hook is not None:
@@ -915,6 +927,7 @@ def foreach_reduce(
             # stream; hold it the same way as the HSDP AR buffer.
             if preallocated_reduce_output is None:
                 all_reduce_input = reduce_output
+                all_reduce_event = all_reduce_stream.record_event()
     # -- END: ops post reduce_scatter
 
     with device_handle.stream(post_reduce_stream):
@@ -981,22 +994,12 @@ def foreach_reduce(
                 allocated_on_current_stream=grad_on_current_stream,
             )
         post_reduce_event = post_reduce_stream.record_event()
-    # all_reduce_input is read through post-reduce div/cast/accumulate, so its
-    # safe-to-free event is post_reduce_event rather than the earlier AR event.
-    if all_reduce_input is not None:
-        all_reduce_event = post_reduce_event
-    reduce_scatter_input_keepalive: torch.Tensor | list[torch.Tensor] = (
-        reduce_scatter_input
-    )
-    if hooked_existing_grads:
-        reduce_scatter_input_keepalive = [reduce_scatter_input, *hooked_existing_grads]
-        reduce_scatter_event = post_reduce_event
-    elif reduce_output is reduce_scatter_input and all_reduce_input is None:
+    if reduce_output is reduce_scatter_input and all_reduce_input is None:
         # A reused input is allocated in the current stream and read by the
         # post-reduce ops above, so keep it alive until they finish.
         reduce_scatter_event = post_reduce_event
     return (
-        reduce_scatter_input_keepalive,
+        reduce_scatter_input,
         reduce_scatter_event,
         post_reduce_stream,
         post_reduce_event,
@@ -1093,6 +1096,29 @@ def _accumulate_sharded_grad(
         hook(sharded_param)
     if sharded_param.grad is None:
         fsdp_param._sharded_grad_on_current_stream = False
+
+
+_CURRENT_STREAM_GRAD_KEEPALIVE: contextvars.ContextVar[list[torch.Tensor] | None] = (
+    contextvars.ContextVar("_CURRENT_STREAM_GRAD_KEEPALIVE", default=None)
+)
+
+
+@contextlib.contextmanager
+def _collect_current_stream_grad_keepalive(
+    keepalive: list[torch.Tensor],
+) -> Iterator[None]:
+    token = _CURRENT_STREAM_GRAD_KEEPALIVE.set(keepalive)
+    try:
+        yield
+    finally:
+        _CURRENT_STREAM_GRAD_KEEPALIVE.reset(token)
+
+
+def _uses_expandable_segments(device: torch.device) -> bool:
+    return (
+        device.type != "cpu"
+        and "expandable_segments:True" in torch._C._accelerator_getAllocatorSettings()
+    )
 
 
 def _has_post_accumulate_grad_hooks(fsdp_param: FSDPParam) -> bool:

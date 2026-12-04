@@ -1,5 +1,6 @@
 # Owner(s): ["oncall: distributed"]
 
+import contextlib
 import copy
 import dataclasses
 import functools
@@ -1797,6 +1798,20 @@ class TestFullyShardGradStream(FSDPTestContinuous):
         return min(4, torch.get_device_module(device_type).device_count())
 
     @staticmethod
+    @contextlib.contextmanager
+    def _expandable_segments(enabled: bool = True):
+        prev = torch._C._accelerator_getAllocatorSettings()
+        setting = "expandable_segments:True" if enabled else "expandable_segments:False"
+        torch._C._accelerator_setAllocatorSettings(setting)
+        torch.cuda.empty_cache()
+        try:
+            yield
+        finally:
+            restore = prev if prev else "expandable_segments:False"
+            torch._C._accelerator_setAllocatorSettings(restore)
+            torch.cuda.empty_cache()
+
+    @staticmethod
     def _grad_block_streams(
         params: list[nn.Parameter],
     ) -> tuple[dict[str, int], int]:
@@ -1826,14 +1841,38 @@ class TestFullyShardGradStream(FSDPTestContinuous):
     @unittest.skipIf(not TEST_CUDA, "CUDA caching-allocator stream test is CUDA-only")
     def test_persistent_sharded_grads_on_current_stream(self):
         mesh_kinds = ["fsdp", "hsdp"] if self.world_size >= 4 else ["fsdp"]
-        self.run_subtests(
-            {
-                "mesh_kind": mesh_kinds,
-                "mode": ["cast", "no_cast", "mixed_copy_uncast"],
-                "reshard_after_forward": [True, False],
-            },
-            self._test_persistent_sharded_grads_on_current_stream,
-        )
+        with self._expandable_segments(True):
+            self.run_subtests(
+                {
+                    "mesh_kind": mesh_kinds,
+                    "mode": ["cast", "no_cast", "mixed_copy_uncast"],
+                    "reshard_after_forward": [True, False],
+                },
+                self._test_persistent_sharded_grads_on_current_stream,
+            )
+
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(not TEST_CUDA, "CUDA caching-allocator stream test is CUDA-only")
+    def test_default_allocator_skips_current_stream_preallocation(self):
+        with self._expandable_segments(False):
+            torch.manual_seed(0)
+            mesh = init_device_mesh(device_type.type, (self.world_size,))
+            mp_policy = MixedPrecisionPolicy(
+                param_dtype=torch.bfloat16, reduce_dtype=torch.bfloat16
+            )
+            model = nn.Sequential(MLP(64), MLP(64)).to(
+                device=device_type, dtype=torch.float32
+            )
+            for mlp in model:
+                fully_shard(mlp, mesh=mesh, mp_policy=mp_policy)
+            fully_shard(model, mesh=mesh, mp_policy=mp_policy)
+            inp = torch.randn(4, 64, device=device_type, dtype=torch.float32)
+            model(inp).sum().backward()
+            comm_ctx = model._get_fsdp_state()._comm_ctx
+            rs_stream_id = comm_ctx.reduce_scatter_stream.cuda_stream
+            found, total = self._grad_block_streams(list(model.parameters()))
+            self.assertEqual(len(found), total)
+            self.assertEqual(set(found.values()), {rs_stream_id})
 
     def _test_persistent_sharded_grads_on_current_stream(
         self, mesh_kind: str, mode: str, reshard_after_forward: bool
@@ -1931,6 +1970,10 @@ class TestFullyShardGradStream(FSDPTestContinuous):
     @skip_if_lt_x_gpu(2)
     @unittest.skipIf(not TEST_CUDA, "CUDA caching-allocator stream test is CUDA-only")
     def test_hooked_params_stay_on_post_reduce_stream(self):
+        with self._expandable_segments(True):
+            self._test_hooked_params_stay_on_post_reduce_stream()
+
+    def _test_hooked_params_stay_on_post_reduce_stream(self):
         torch.manual_seed(0)
         mesh = init_device_mesh(device_type.type, (self.world_size,))
         mp_policy = MixedPrecisionPolicy(
@@ -2074,18 +2117,167 @@ class TestFullyShardGradStream(FSDPTestContinuous):
         ):
             late_model(inp1).sum().backward()
         late_ref(inp1).sum().backward()
-        # model[1] (no hooks) keeps early rs_event; model[0] (late hook on CS
-        # grad) extends rs_event to post_reduce_event.
-        self.assertEqual(late_rs_event_matches_post, [False, True])
+        # Neither model[1] nor model[0] delays reduce_scatter_event to
+        # post_reduce_event: late-hook CS grads use the separate post-reduce
+        # keepalive rather than extending reduce_scatter_states.
+        self.assertEqual(late_rs_event_matches_post, [False, False])
         self.assertEqual(hooks_fired[0], len(list(late_model[0].parameters())))
         for p in late_model[0].parameters():
             self.assertIsNone(p.grad)
         for p, ref_p in zip(late_model.parameters(), late_ref.parameters()):
             self.assertEqual(p.to_local(), ref_p.to_local(), atol=0, rtol=0)
 
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(not TEST_CUDA, "CUDA caching-allocator stream test is CUDA-only")
+    def test_cross_group_hook_grad_drop_safe(self):
+        # Regression test: a later group's post-accumulate-grad hook drops an
+        # earlier (unhooked) group's CS-allocated .grad while its HSDP AR is
+        # still in flight, followed by a CS allocation of the same size.
+        # The per-group post-reduce keepalive must prevent CS from reusing the
+        # block before AR finishes.
+        with self._expandable_segments(True):
+            torch.manual_seed(0)
+            mesh = init_device_mesh(
+                device_type.type,
+                (self.world_size, 1),
+                mesh_dim_names=("dp_replicate", "dp_shard"),
+            )
+            dim = 1024
+            model = nn.Sequential(*[nn.Linear(dim, dim) for _ in range(4)]).to(
+                device=device_type, dtype=torch.float32
+            )
+            for layer in model:
+                fully_shard(layer, mesh=mesh)
+            fully_shard(model, mesh=mesh)
+
+            victim = list(model[2].parameters())
+            probe: dict[str, Any] = {}
+
+            def hook(p):
+                if "done" in probe or "armed" not in probe:
+                    return
+                probe["done"] = True
+                local = victim[0].grad.to_local()
+                st = local.untyped_storage()
+                probe["victim_ptr"] = st.data_ptr()
+                nbytes = st.nbytes()
+                del local, st
+                for q in victim:
+                    q.grad = None
+                with torch.cuda.stream(torch.cuda.default_stream()):
+                    xs = [
+                        torch.full((nbytes // 4,), 7.0 + self.rank, device=device_type)
+                        for _ in range(4)
+                    ]
+                hit = [x for x in xs if x.data_ptr() == probe["victim_ptr"]]
+                probe["xs"] = xs
+                probe["x"] = hit[0] if hit else xs[0]
+                probe["reused"] = bool(hit)
+
+            model[1].weight.register_post_accumulate_grad_hook(hook)
+            inp = torch.randn(32, dim, device=device_type)
+            model(inp).sum().backward()
+            for q in model.parameters():
+                q.grad = None
+            torch.cuda.synchronize()
+
+            orig_ar = dist.all_reduce
+
+            def slow_ar(*args, **kwargs):
+                torch.cuda._sleep(int(200 * get_cycles_per_ms()))
+                return orig_ar(*args, **kwargs)
+
+            probe["armed"] = True
+            with patch.object(dist, "all_reduce", slow_ar):
+                model(inp).sum().backward()
+            torch.cuda.synchronize()
+            self.assertFalse(probe["reused"])
+            self.assertEqual(
+                int((probe["x"] != 7.0 + self.rank).sum().item()),
+                0,
+            )
+
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(not TEST_CUDA, "CUDA caching-allocator stream test is CUDA-only")
+    def test_late_registered_hook_grad_drop_safe(self):
+        # Regression test: step 0 creates a CS-allocated .grad without hooks;
+        # step 1 registers a hook on model[1] that drops .grad during
+        # accumulation under slow HSDP AR, followed immediately by a CS
+        # allocation in model[0]'s backward pre-hook. Without the post-reduce
+        # keepalive, the AR stream's += clobbers the newly allocated CS tensor.
+        with self._expandable_segments(True):
+            torch.manual_seed(0)
+            mesh = init_device_mesh(
+                device_type.type,
+                (self.world_size, 1),
+                mesh_dim_names=("dp_replicate", "dp_shard"),
+            )
+            dim = 1024
+            model = nn.Sequential(*[nn.Linear(dim, dim) for _ in range(3)]).to(
+                device=device_type, dtype=torch.float32
+            )
+            for layer in model:
+                fully_shard(layer, mesh=mesh)
+            fully_shard(model, mesh=mesh)
+            inp = torch.randn(32, dim, device=device_type)
+            model(inp).sum().backward()
+            torch.cuda.synchronize()
+
+            probe: dict[str, Any] = {}
+            target = model[1].weight
+
+            def hook(p):
+                if p is not target or "done" in probe:
+                    p.grad = None
+                    return
+                probe["done"] = True
+                st = p.grad.to_local().untyped_storage()
+                probe["ptr"] = st.data_ptr()
+                probe["nbytes"] = st.nbytes()
+                del st
+                p.grad = None
+
+            def alloc_on_cs(module, grad_output):
+                if "done" in probe and "x" not in probe:
+                    xs = [
+                        torch.full(
+                            (probe["nbytes"] // 4,),
+                            7.0 + self.rank,
+                            device=device_type,
+                        )
+                        for _ in range(4)
+                    ]
+                    hit = [x for x in xs if x.data_ptr() == probe["ptr"]]
+                    probe["xs"] = xs
+                    probe["x"] = hit[0] if hit else xs[0]
+                    probe["reused"] = bool(hit)
+
+            model[0].register_full_backward_pre_hook(alloc_on_cs)
+            for p in model[1].parameters():
+                p.register_post_accumulate_grad_hook(hook)
+
+            orig_ar = dist.all_reduce
+
+            def slow_ar(*args, **kwargs):
+                torch.cuda._sleep(int(200 * get_cycles_per_ms()))
+                return orig_ar(*args, **kwargs)
+
+            with patch.object(dist, "all_reduce", slow_ar):
+                model(inp).sum().backward()
+            torch.cuda.synchronize()
+            self.assertFalse(probe["reused"])
+            self.assertEqual(
+                int((probe["x"] != 7.0 + self.rank).sum().item()),
+                0,
+            )
+
     @skip_if_lt_x_gpu(4)
     @unittest.skipIf(not TEST_CUDA, "CUDA caching-allocator stream test is CUDA-only")
     def test_hsdp_no_all_reduce_microbatch_skips_preallocation(self):
+        with self._expandable_segments(True):
+            self._test_hsdp_no_all_reduce_microbatch_skips_preallocation()
+
+    def _test_hsdp_no_all_reduce_microbatch_skips_preallocation(self):
         torch.manual_seed(0)
         mesh = init_device_mesh(
             device_type.type,

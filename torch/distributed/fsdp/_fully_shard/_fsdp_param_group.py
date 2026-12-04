@@ -23,6 +23,7 @@ from torch.utils.hooks import RemovableHandle
 
 from ._fsdp_api import CPUOffloadPolicy, MixedPrecisionPolicy, OffloadPolicy
 from ._fsdp_collectives import (
+    _collect_current_stream_grad_keepalive,
     _default_all_gather_output_fn,
     _default_reduce_scatter_input_fn,
     _wait_all_gather,
@@ -331,6 +332,12 @@ class FSDPParamGroup:
         # physical block while this layer's AR or hook is still in flight. See
         # AllReduceState docstring and regression test PR #180900.
         self._all_reduce_state: AllReduceState | None = None
+        # Keeps current-stream-allocated grad buffers written by
+        # post_reduce_stream alive until allocation_stream waits on
+        # post_reduce_event (zero extra memory while .grad stays alive).
+        self._post_reduce_keepalive: (
+            tuple[list[torch.Tensor], torch.Event | None, torch.Stream] | None
+        ) = None
 
     # Initialization #
     def _init_mp_dtypes(self) -> None:
@@ -622,6 +629,7 @@ class FSDPParamGroup:
         ):
             current_stream.wait_event(self._all_reduce_state.event)
         self._all_reduce_state = None
+        self._release_post_reduce_keepalive()
         if self._reshard_after_forward_event is not None:
             self.comm_ctx.wait_all_gather_streams_on_event(
                 self._reshard_after_forward_event
@@ -806,41 +814,50 @@ class FSDPParamGroup:
                         partial_input = self._prepare_partial_reduce_output(
                             fsdp_params_with_grad, partial_sizes, reduce_dtype
                         )
-                (
-                    reduce_scatter_input,
-                    reduce_scatter_event,
-                    post_reduce_stream,
-                    self._post_reduce_event,
-                    all_reduce_input,
-                    all_reduce_event,
-                    self._partial_reduce_output,
-                ) = foreach_reduce(
-                    fsdp_params_with_grad,
-                    unsharded_grads,
+                post_reduce_keepalive: list[torch.Tensor] = []
+                alloc_stream = self.device_handle.current_stream()
+                with _collect_current_stream_grad_keepalive(post_reduce_keepalive):
                     (
-                        # pyrefly: ignore [bad-argument-type]
-                        self._reduce_scatter_process_group
-                        if isinstance(self.mesh_info, FSDPMeshInfo)
-                        else None  # pyre-fixme[6]
-                    ),
-                    self.comm_ctx.reduce_scatter_stream,
-                    self._reduce_scatter_comm,
-                    reduce_dtype,
-                    self.device,
-                    self.gradient_divide_factor,
-                    (
-                        self._all_reduce_process_group
-                        if isinstance(self.mesh_info, DDPMeshInfo)
-                        else None
-                    ),
-                    all_reduce_stream,
-                    self.all_reduce_grads,
-                    partial_input,
-                    self._all_reduce_hook,
-                    self.force_sum_reduction_for_comms,
-                    prepare_reduce_scatter_inputs=self._prepare_reduce_scatter_inputs,
-                    all_reduce_comm=self._all_reduce_comm,
-                )
+                        reduce_scatter_input,
+                        reduce_scatter_event,
+                        post_reduce_stream,
+                        self._post_reduce_event,
+                        all_reduce_input,
+                        all_reduce_event,
+                        self._partial_reduce_output,
+                    ) = foreach_reduce(
+                        fsdp_params_with_grad,
+                        unsharded_grads,
+                        (
+                            # pyrefly: ignore [bad-argument-type]
+                            self._reduce_scatter_process_group
+                            if isinstance(self.mesh_info, FSDPMeshInfo)
+                            else None  # pyre-fixme[6]
+                        ),
+                        self.comm_ctx.reduce_scatter_stream,
+                        self._reduce_scatter_comm,
+                        reduce_dtype,
+                        self.device,
+                        self.gradient_divide_factor,
+                        (
+                            self._all_reduce_process_group
+                            if isinstance(self.mesh_info, DDPMeshInfo)
+                            else None
+                        ),
+                        all_reduce_stream,
+                        self.all_reduce_grads,
+                        partial_input,
+                        self._all_reduce_hook,
+                        self.force_sum_reduction_for_comms,
+                        prepare_reduce_scatter_inputs=self._prepare_reduce_scatter_inputs,
+                        all_reduce_comm=self._all_reduce_comm,
+                    )
+                if post_reduce_keepalive:
+                    self._post_reduce_keepalive = (
+                        post_reduce_keepalive,
+                        self._post_reduce_event,
+                        alloc_stream,
+                    )
                 self.comm_ctx._last_post_reduce_events[post_reduce_stream] = (
                     self._post_reduce_event
                 )
@@ -900,6 +917,7 @@ class FSDPParamGroup:
     def finalize_backward(self):
         self._post_reduce_event = None
         self._all_reduce_state = None
+        self._release_post_reduce_keepalive()
         for fsdp_param in self.fsdp_params:
             if fsdp_param.grad_offload_event is not None:
                 fsdp_param.grad_offload_event.synchronize()
@@ -1061,6 +1079,14 @@ class FSDPParamGroup:
         self._partial_reduce_output = repacked_output
         return repacked_output
 
+    def _release_post_reduce_keepalive(self) -> None:
+        if self._post_reduce_keepalive is not None:
+            tensors, event, alloc_stream = self._post_reduce_keepalive
+            if event is not None:
+                alloc_stream.wait_event(event)
+            tensors.clear()
+            self._post_reduce_keepalive = None
+
     def _wait_for_post_backward(self):
         if self._post_reduce_event is not None:
             self.device_handle.current_stream().wait_event(self._post_reduce_event)
@@ -1071,6 +1097,7 @@ class FSDPParamGroup:
         ):
             self.device_handle.current_stream().wait_event(self._all_reduce_state.event)
         self._all_reduce_state = None
+        self._release_post_reduce_keepalive()
 
     def _backward_prefetch(self) -> None:
         if self._training_state == TrainingState.PRE_BACKWARD:
