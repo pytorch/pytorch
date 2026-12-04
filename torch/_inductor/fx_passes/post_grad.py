@@ -1933,7 +1933,7 @@ def _aliased_by_writing_op(node: torch.fx.Node, srcs: Sequence[torch.fx.Node]) -
     return False
 
 
-def remove_noop_ops(graph: torch.fx.Graph):
+def remove_noop_ops(graph: torch.fx.Graph, *, preserve_input_copies: bool = False):
     """
     Removes both operations that are essentially aten.clone and operations that are essentially aten.alias from the graph.
     """
@@ -2015,6 +2015,12 @@ def remove_noop_ops(graph: torch.fx.Graph):
             node_storage = resolve(get_node_storage(node))
             src_storage = resolve(get_node_storage(src))
             node_is_view = node_storage == src_storage
+            if (
+                preserve_input_copies
+                and not node_is_view
+                and src_storage in input_storages
+            ):
+                continue
             if (
                 not node_is_view
                 and node_storage in output_storages
