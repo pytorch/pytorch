@@ -105,7 +105,9 @@ def setup_stacktrace_preservation_hooks(roots: list[torch.autograd.graph.Node]) 
 
         return callback
 
-    def get_prehook(stack_: list[str], seq_nr: int) -> Callable[[Any], None]:
+    def get_prehook(
+        stack_: list[str], seq_nr: int, grad_fn_name: str | None
+    ) -> Callable[[Any], None]:
         def prehook(grad_output: Any) -> None:
             global callback_set
 
@@ -116,7 +118,7 @@ def setup_stacktrace_preservation_hooks(roots: list[torch.autograd.graph.Node]) 
                 callback_set = True
 
             fx_traceback.set_stack_trace(stack_)
-            fx_traceback.set_grad_fn_seq_nr(seq_nr)
+            fx_traceback.set_grad_fn_seq_nr(seq_nr, grad_fn_name)
             fx_traceback._mark_autograd_backward()
 
         return prehook
@@ -134,7 +136,16 @@ def setup_stacktrace_preservation_hooks(roots: list[torch.autograd.graph.Node]) 
     for node in iter_graph(roots):
         # pyrefly: ignore[missing-attribute]
         forward_node_stack = node.metadata.get("traceback_", [])
-        node.register_prehook(get_prehook(forward_node_stack, node._sequence_nr()))
+        node_type = type(node)
+        # Python backward names can imitate a native name; retain native identity.
+        grad_fn_name = (
+            node_type.__name__
+            if getattr(torch._C._functions, node_type.__name__, None) is node_type
+            else None
+        )
+        node.register_prehook(
+            get_prehook(forward_node_stack, node._sequence_nr(), grad_fn_name)
+        )
 
         special_stack = forward_node_stack.copy()
         special_stack.append(fx_traceback.GRADIENT_ACC_SPECIAL_STACK)

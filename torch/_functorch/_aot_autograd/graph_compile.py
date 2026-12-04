@@ -2790,6 +2790,18 @@ def _aot_stage2c_make_autograd_function(
         fw_metadata=fw_metadata,
         try_save_cache_entry=try_save_cache_entry,
         backward_input_signature=backward_input_signature,
+        original_view_input_indices=tuple(
+            idx
+            for wrapper in wrappers
+            if isinstance(wrapper, AOTSyntheticBaseWrapper)
+            for idx in wrapper.original_view_input_indices
+        ),
+        original_view_output_info={
+            idx: info
+            for wrapper in wrappers
+            if isinstance(wrapper, AOTSyntheticBaseWrapper)
+            for idx, info in wrapper.original_view_output_info.items()
+        },
     )
     compiled_fn = AOTDispatchAutograd.post_compile(compile_spec)
 

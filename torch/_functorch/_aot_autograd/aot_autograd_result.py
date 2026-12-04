@@ -42,6 +42,7 @@ from .runtime_wrappers import (
     AOTDispatchAutograd,
     AOTDispatchAutogradCompileSpec,
     AOTDispatchSubclassWrapper,
+    AOTSyntheticBaseWrapper,
     CachedAutogradLazyBackwardCompileInfo,
     CompilerWrapper,
     FunctionalizedRngRuntimeWrapper,
@@ -635,6 +636,18 @@ class GenericAOTAutogradResult(Generic[TForward, TBackward]):
                 fw_metadata=self.runtime_metadata,
                 try_save_cache_entry=None,
                 backward_input_signature=self.backward_input_signature,
+                original_view_input_indices=tuple(
+                    idx
+                    for wrapper in self.dispatch_wrappers
+                    if isinstance(wrapper, AOTSyntheticBaseWrapper)
+                    for idx in wrapper.original_view_input_indices
+                ),
+                original_view_output_info={
+                    idx: info
+                    for wrapper in self.dispatch_wrappers
+                    if isinstance(wrapper, AOTSyntheticBaseWrapper)
+                    for idx, info in wrapper.original_view_output_info.items()
+                },
             )
             compiled_function = AOTDispatchAutograd.post_compile(compile_spec)
 
