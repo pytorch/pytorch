@@ -873,8 +873,17 @@ class CustomOpDef:
         Switch on the device argument to select the correct backend to dispatch to.
         """
 
+        device_arg = self._opoverload._schema.arguments[device_arg_index]
+
         def backend_select(keyset, *args, **kwargs):
-            device = args[device_arg_index].type
+            if device_arg_index < len(args):
+                device = args[device_arg_index].type
+            elif device_arg.name in kwargs:
+                device = kwargs[device_arg.name].type
+            else:
+                # The dispatcher drops trailing arguments equal to their
+                # default, so an omitted or default device is not passed.
+                device = device_arg.default_value.type
             if device not in self._backend_fns:
                 raise RuntimeError(
                     f"{self._name} does not have a kernel registered for {device}. "
