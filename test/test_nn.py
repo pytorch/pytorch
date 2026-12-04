@@ -12764,6 +12764,61 @@ class TestNNDeviceType(NNTestCase):
                                                      padding_mode=padding_mode, align_corners=False)
             self.assertEqual(sample, torch.zeros([1, 1, 1, 2], device=device, dtype=dtype))
 
+    @onlyCUDA
+    @skipCUDAIfNotRocm
+    def test_bfloat16_ops_with_packed_constants(self, device):
+        # On gfx1250, a packed BF16 instruction can read an inline 1.0 as zero
+        # if LLVM selects the low half of its FP32 encoding (llvm/llvm-project#209861).
+        # Compare against FP32 on the same BF16-rounded inputs.
+        gen = torch.Generator().manual_seed(0)
+        n = 4096
+
+        def rand(*shape, low=0.0, high=1.0):
+            return (torch.rand(*shape, generator=gen) * (high - low) + low).to(torch.bfloat16)
+
+        grad = torch.randn(n, generator=gen).to(torch.bfloat16)
+        y = rand(n, low=-0.9, high=0.9)
+        p = rand(n, low=0.01, high=0.99)
+        t = rand(n)
+
+        def check(fn, *args):
+            actual = fn(*(a.to(device) for a in args)).cpu()
+            expected = fn(*(a.float() for a in args))
+            self.assertTrue(bool(actual.isfinite().all()))
+            self.assertEqual(actual.float(), expected, atol=2e-2, rtol=2e-2)
+
+        check(torch.ops.aten.tanh_backward, grad, y)
+        # On gfx1250 the one-element case could fail even when the bulk case passed.
+        # See llvm/llvm-project#227479 for a related scalar BF16 lowering fix.
+        with self.subTest(op="tanh_backward", numel=1):
+            check(torch.ops.aten.tanh_backward, grad.new_tensor([1.0]), y.new_tensor([0.5]))
+        check(torch.ops.aten.sigmoid_backward, grad, p)
+        check(lambda a, b: F.binary_cross_entropy(a, b, reduction="none"), p, t)
+        check(lambda g, a, b: torch.ops.aten.binary_cross_entropy_backward(g, a, b, None, 0),
+              grad, p, t)
+
+        # Bicubic grid_sampler_2d_backward computes the coefficients in the input
+        # dtype (BF16 here). The original reproducer returned a zero grid gradient.
+        inp = rand(1, 1, 6, 7, low=-1.0, high=1.0)
+        grid = rand(1, 3, 4, 2, low=-0.9, high=0.9)
+        grad_output = rand(1, 1, 3, 4, low=-1.0, high=1.0)
+
+        def bicubic(grad_output, inp, grid):
+            out = torch.grid_sampler_2d(inp, grid, 2, 0, False)
+            grads = torch.ops.aten.grid_sampler_2d_backward(
+                grad_output, inp, grid, 2, 0, False, [True, True])
+            return out, *grads
+
+        actual = bicubic(*(a.to(device) for a in (grad_output, inp, grid)))
+        expected = bicubic(*(a.float() for a in (grad_output, inp, grid)))
+        for name, a, e in zip(("out", "grad_input", "grad_grid"), actual, expected):
+            with self.subTest(output=name):
+                a = a.cpu().float()
+                self.assertTrue(bool(a.isfinite().all()), msg=name)
+                # Relative to the largest reference value: a BF16 sum over the 16
+                # taps rounds each product.
+                self.assertLessEqual((a - e).abs().max().item(), 0.05 * e.abs().max().item(), msg=name)
+
     def test_CTCLoss_empty_target(self, device):
         dtype = torch.float if torch.device(device).type == 'mps' else torch.double
 
@@ -14748,6 +14803,23 @@ class TestNNDeviceType(NNTestCase):
         y.backward(grad)
         y_cpu.backward(grad_cpu)
         self.assertEqual(x.grad, x_cpu.grad)
+
+    @serialTest()
+    @largeTensorTest("5GB")
+    @largeMPSBufferTest(2**32 + 64)
+    def test_pixel_shuffle_unshuffle_large_offset(self, device):
+        # Views whose max element offset is 2**32 need 64-bit indexing
+        base = torch.zeros(2**32 + 64, dtype=torch.uint8, device=device)
+        x = torch.arange(1, 25, dtype=torch.uint8).view(1, 4, 3, 2)
+        S = 2**31 - 4
+        for h, w in itertools.product(range(3), range(2)):
+            base[h * S + 5 * w:h * S + 5 * w + 4] = x[0, :, h, w]
+        self.assertEqual(F.pixel_shuffle(base.as_strided(x.shape, (1, 1, S, 5)), 2).cpu(), F.pixel_shuffle(x, 2))
+        y = torch.arange(1, 9, dtype=torch.uint8).view(1, 1, 4, 2)
+        S = (2**32 - 1) // 3
+        for h in range(4):
+            base[h * S:h * S + 2] = y[0, 0, h]
+        self.assertEqual(F.pixel_unshuffle(base.as_strided(y.shape, (1, 1, S, 1)), 2).cpu(), F.pixel_unshuffle(y, 2))
 
     @skipMeta
     @expectedFailureMPS  # NotImplementedError: aten::channel_shuffle https://github.com/pytorch/pytorch/issues/77764
@@ -18392,6 +18464,69 @@ class TestNNCUDA(NNTestCase):
             opts._adjust(128, 4096, 50000, torch.float16, torch.device(device)).acc_dtype,
             torch.float32 if major >= 7 else torch.float16,
         )
+
+    @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
+    def test_softmax_forward_vectorized_rows(self, device, dtype):
+        # Row widths around the gfx1250 vectorized register path: rows that take
+        # 8-byte vectors (row bytes a multiple of 8 but not 16) or none, and the
+        # largest rows it holds for softmax (2048 vectors) and log_softmax (4096
+        # vectors) with 8- and 16-byte vectors, and one vector past them, on
+        # 16-byte aligned, 8-byte aligned and misaligned base pointers (for
+        # float64 the last two are the same layout, and only 16-byte vectors
+        # apply). The reference is computed on the CPU in float64. log_softmax
+        # takes the path with more than 2 rows per CU.
+        rows = 2 * torch.cuda.get_device_properties(device).multi_processor_count + 1
+        offset_8b = 8 // torch.empty(0, dtype=dtype).element_size()
+        for cols in (3000, 3002, 3004, 4096, 4098, 8188, 8192, 8194, 8196, 8200, 16380, 16384, 16388, 16392, 32768, 32776):
+            x = torch.randn(rows * cols + offset_8b, device=device, dtype=dtype)
+            for name, inp in (
+                ("aligned", x[: rows * cols].view(rows, cols)),
+                ("misaligned", x[1 : 1 + rows * cols].view(rows, cols)),
+                ("8-byte aligned", x[offset_8b : offset_8b + rows * cols].view(rows, cols)),
+            ):
+                for fn in (torch.softmax, torch.log_softmax):
+                    expected = fn(inp.cpu().double(), -1).to(dtype)
+                    self.assertEqual(fn(inp, -1).cpu(), expected, msg=f"{fn.__name__} {name} {cols}")
+
+    @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
+    def test_softmax_forward_vectorized_rows_sum(self, device, dtype):
+        # Each row of softmax, and the exponentials of each row of log_softmax,
+        # sums to 1. A vector of k elements left out of a row's sum-exp scales
+        # the row by about 1 + k / cols, which the elementwise check cannot
+        # resolve in fp16 and bf16, so the row sums are compared with those of
+        # the float64 reference rounded to dtype (1 up to the rounding of each
+        # element), averaged over the rows: within half the mean element. In
+        # fp16 and bf16 the rounding of a whole row can tip one way, so a single
+        # row can be off by a few mean elements; the average over the rows is
+        # not. Inputs uniform in [0, 1) give every element at least 0.58 of the
+        # mean and every vector at least 2 (fp32, fp64) or 4 (fp16, bf16)
+        # elements. Widths: just past the persistent softmax limits
+        # (2048 elements, 8192 bytes), and the vector and size edges of the
+        # path, with more than 2 rows per CU (log_softmax). Rows 0-4: all -inf,
+        # one NaN, one +inf, first half -inf, all -inf but the last element.
+        rows = 2 * torch.cuda.get_device_properties(device).multi_processor_count + 1
+        elem_size = torch.empty(0, dtype=dtype).element_size()
+        for cols in (1025, 1026, 1028, 2049, 2050, 2052, 2056, 3000, 3004, 4098, 8192, 8194, 16388, 32768):
+            x = torch.rand(rows, cols).to(dtype)
+            x[0] = -math.inf
+            x[1, -1] = math.nan
+            x[2, 0] = math.inf
+            x[3, : cols // 2] = -math.inf
+            x[4, :-1] = -math.inf
+            for offset in sorted({0, 1, 8 // elem_size}):
+                inp = torch.empty(rows * cols + offset, device=device, dtype=dtype)[offset:].view(rows, cols)
+                inp.copy_(x)
+                for fn in (torch.softmax, torch.log_softmax):
+                    msg = f"{fn.__name__} offset {offset} {cols}"
+                    out = fn(inp, -1).cpu()
+                    expected = fn(x.double(), -1).to(dtype)
+                    self.assertEqual(out, expected, msg=msg)
+                    out, expected = out.double(), expected.double()
+                    if fn is torch.log_softmax:
+                        out, expected = out.exp(), expected.exp()
+                    finite = expected.sum(-1).isfinite()
+                    err = (out.sum(-1) - expected.sum(-1))[finite].mean().item() * cols
+                    self.assertLessEqual(abs(err), 0.5, msg=msg)
 
     def test_batch_norm_gather_stats_invalid_shapes(self, device):
         # Regression test for https://github.com/pytorch/pytorch/issues/189828.
