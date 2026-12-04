@@ -30,9 +30,12 @@ from torch.distributed.tensor._ops.utils import (
     normalize_dim,
     partial_needs_reduce_for_dtype_cast,
     register_op_strategy,
+    register_out_strategy_from_decomposition,
     shift_shard_dims_after_insert,
 )
 from torch.distributed.tensor._utils import (
+    _flat_layouts_match,
+    _may_be_empty,
     _shard_chains,
     compute_local_shape_and_global_offset,
 )
@@ -451,6 +454,50 @@ DTensor._op_dispatcher.sharding_propagator.op_to_scalar_shape_adjuster[
 DTensor._op_dispatcher.sharding_propagator.op_to_schema_info[
     aten.narrow_copy.default
 ] = RuntimeSchemaInfo(1)
+
+
+def _narrow_copy_plan_status(
+    schema: OpSchema, input_layout: DTensorSpec, out_layout: DTensorSpec
+) -> bool | None:
+    """Whether every rank's local narrow gives its local out: the other dims are split
+    alike on both sides, and ``dim`` is whole on every rank of both, or split alike if
+    the narrow keeps all of it. None if a layout is not one chunk per dim, out's shape
+    is not the narrowed shape, the narrow keeps part of a split ``dim`` or all of it in
+    a layout whose local shapes do not give its local length (see
+    :func:`_whole_dim_narrow`), a dim's splits cannot be compared (see
+    :func:`_flat_layouts_match`), or a mismatch may sit on ranks with an empty out.
+    """
+    in_shape, out_shape = list(input_layout.shape), list(out_layout.shape)
+    dim, start, length = schema.args_schema[1:4]
+    dim = normalize_dim(cast(int, dim), len(in_shape))
+    in_chains = _shard_chains(input_layout)
+    out_chains = _shard_chains(out_layout, default_order=True)
+    narrowed = [*in_shape[:dim], length, *in_shape[dim + 1 :]]
+    if in_chains is None or out_chains is None or out_shape != narrowed:
+        return None
+    if in_chains[dim] and _whole_dim_narrow(input_layout, dim, start, length) is None:
+        return None
+    mesh_shape = input_layout.mesh.shape
+    matches = [
+        not out_chains[d]
+        if d == dim and not in_chains[d]
+        else _flat_layouts_match(
+            (size,), [in_chains[d]], (size,), [out_chains[d]], mesh_shape
+        )
+        for d, size in enumerate(in_shape)
+    ]
+    if all(match is True for match in matches):
+        return True
+    if False in matches and not _may_be_empty(out_shape, out_chains, mesh_shape):
+        return False
+    return None
+
+
+register_out_strategy_from_decomposition(
+    aten.narrow_copy.out,
+    _narrow_copy_plan_status,
+    lambda schema, input_layout, _: _local_narrow_copy_args(schema, input_layout),
+)
 
 
 @register_single_dim_strategy(

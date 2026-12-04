@@ -20,7 +20,12 @@ from torch.distributed.tensor._dtensor_spec import (
     ShardOrderEntry,
     TensorMeta,
 )
-from torch.distributed.tensor._op_schema import OpSpec, OpStrategy, RuntimeSchemaInfo
+from torch.distributed.tensor._op_schema import (
+    OpSchema,
+    OpSpec,
+    OpStrategy,
+    RuntimeSchemaInfo,
+)
 from torch.distributed.tensor._ops.single_dim_strategy import (
     register_single_dim_strategy,
 )
@@ -1619,6 +1624,91 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
                 self.assertGreater(check_whole_dim_narrow(), 0)
         finally:
             _clear_sharding_prop_cache()
+
+    def test_narrow_copy_out_plan_status(self):
+        """A narrow_copy.out plan is undecided for a partial narrow of a split dim or an
+        out of another shape, and disproven where out splits the narrowed dim that the
+        input holds whole, unless some rank's out is empty."""
+        from torch.distributed.tensor._ops._tensor_ops import _narrow_copy_plan_status
+
+        aten = torch.ops.aten
+        n = self.world_size
+        mesh = self.build_device_mesh()
+
+        def spec(shape, placement):
+            stride = torch.empty(shape).stride()
+            meta = TensorMeta(torch.Size(shape), stride, torch.float32)
+            return DTensorSpec(mesh, (placement,), meta)
+
+        def status(input_layout, args, out_layout):
+            kwargs = {"out": out_layout}
+            schema = OpSchema(aten.narrow_copy.out, (input_layout, *args), kwargs)
+            return _narrow_copy_plan_status(schema, input_layout, out_layout)
+
+        rows, out_rows = spec((2 * n, 3), Shard(0)), spec((n, 3), Shard(0))
+        self.assertIs(True, status(rows, (0, 0, 2 * n), spec((2 * n, 3), Shard(0))))
+        self.assertIsNone(status(rows, (0, 2, n), out_rows))
+        self.assertIsNone(status(rows, (1, 0, 2), spec((2 * n, 3), Shard(0))))
+        replicated = spec((2 * n, 3), Replicate())
+        self.assertIs(False, status(replicated, (0, 2, n), out_rows))
+        uneven = spec((n + 1, 3), Shard(0))
+        self.assertIsNone(status(spec((n + 1, 3), Replicate()), (0, 0, n + 1), uneven))
+
+    def test_narrow_copy_out_writes_each_ranks_part(self):
+        """narrow_copy.out writes each rank's part of out, keyed on out: a narrow over a
+        whole sharded dim gets each rank's local length, other narrows keep their args,
+        and a call whose every plan writes other rows than out's raises."""
+        if self.device_type != "cpu":
+            self.skipTest("narrow_copy.out has a CPU kernel only")
+        aten = torch.ops.aten
+        mesh = self.build_device_mesh()
+        mesh_2d = init_device_mesh(self.device_type, (2, self.world_size // 2))
+        x, x6 = torch.randn(5, 3), torch.randn(6, 4)
+        s0, s1, r = Shard(0), Shard(1), Replicate()
+        cases = [
+            (mesh, x, [s0], (0, 0, 5), [s0], 0),
+            (mesh, x, [s0], (0, -5, 5), [s0], 0),
+            (mesh, x, [s0], (0, 0, 5), [r], 1),
+            (mesh, x, [s0], (1, 1, 2), [s0], 0),
+            (mesh, x, [s0], (1, 1, 2), [r], 1),
+            (mesh, x, [s0], (0, 1, 2), [r], 1),
+            (mesh_2d, x6, [s0, s0], (0, 0, 6), [s0, s0], 0),
+            (mesh_2d, x6, [s1, s0], (1, 0, 4), [s1, s0], 0),
+        ]
+        for case_mesh, t, placements, args, out_placements, comms in cases:
+            with self.subTest(placements=placements, args=args, out=out_placements):
+                expected = t.narrow(*args)
+                dt = distribute_tensor(t, case_mesh, placements)
+                zeros = torch.zeros_like(expected)
+                out = distribute_tensor(zeros, case_mesh, out_placements)
+                with CommDebugMode() as comm_mode:
+                    self.assertIs(aten.narrow_copy.out(dt, *args, out=out), out)
+                self.assertEqual(comm_mode.get_total_counts(), comms)
+                self.assertEqual(out.placements, tuple(out_placements))
+                self.assertEqual(out.full_tensor(), expected)
+
+        with self.subTest("out rows split over mesh dim 1, then mesh dim 0"):
+            meta = TensorMeta(x6.shape, x6.stride(), x6.dtype)
+            replicated = DTensorSpec(mesh_2d, (r, r), tensor_meta=meta)
+            order = (ShardOrderEntry(tensor_dim=0, mesh_dims=(1, 0)),)
+            spec = DTensorSpec(mesh_2d, (s0, s0), tensor_meta=meta, shard_order=order)
+            local = redistribute_local_tensor(torch.zeros(6, 4), replicated, spec)
+            out = DTensor(local, spec, requires_grad=False)
+            dt = distribute_tensor(x6, mesh_2d, [s0, s0])
+            self.assertIs(aten.narrow_copy.out(dt, 0, 0, 6, out=out), out)
+            self.assertTrue(DTensorSpec.is_default_device_order(out._spec.shard_order))
+            self.assertEqual(out.full_tensor(), x6)
+
+        with self.subTest("input rows split over mesh dim 1, then mesh dim 0"):
+            x8 = torch.randn(8, 4)
+            meta = TensorMeta(x8.shape, x8.stride(), x8.dtype)
+            replicated = DTensorSpec(mesh_2d, (r, r), tensor_meta=meta)
+            spec = DTensorSpec(mesh_2d, (s0, s0), tensor_meta=meta, shard_order=order)
+            local = redistribute_local_tensor(x8, replicated, spec)
+            dt = DTensor(local, spec, requires_grad=False)
+            out = distribute_tensor(torch.zeros(8, 2), mesh_2d, [s0, s0])
+            with self.assertRaisesRegex(RuntimeError, "no plan of its decomp"):
+                aten.narrow_copy.out(dt, 1, 1, 2, out=out)
 
     def test_split_on_partial(self):
         self.run_subtests(
