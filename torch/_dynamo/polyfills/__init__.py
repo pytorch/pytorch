@@ -11,10 +11,9 @@ from __future__ import annotations
 import importlib
 import sys as py_sys
 import types
-from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from itertools import repeat as _repeat
-from operator import eq, ge, gt, le, lt, ne
+from operator import eq, ge, gt, index as _operator_index, le, lt, ne
 from typing import Any, TYPE_CHECKING, TypeGuard, TypeVar
 from typing_extensions import TypeIs
 
@@ -82,17 +81,37 @@ def _fn_with_ctx(ctx: Any, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T
 
 
 def index(
-    iterator: Iterator[T],
+    seq: Sequence[T],
     item: T,
-    start: int = 0,
-    end: int | None = None,
+    *bounds: object,
     not_found_msg: str = "{!r} is not in list",
 ) -> int:
-    from itertools import islice
-
-    for i, elem in islice(enumerate(iterator), start, end):
-        if elem is item or elem == item:
-            return i
+    if not bounds:
+        for i, elem in enumerate(seq):
+            if elem is item or elem == item:
+                return i
+    else:
+        if len(bounds) > 2:
+            raise TypeError(
+                f"index expected at most 3 arguments, got {len(bounds) + 1}"
+            )
+        start, stop = (*bounds, py_sys.maxsize)[:2]
+        try:
+            start, stop = _operator_index(start), _operator_index(stop)  # type: ignore[call-overload]
+        except TypeError:
+            raise TypeError(
+                "slice indices must be integers or have an __index__ method"
+            ) from None
+        if start < 0:
+            start = max(start + len(seq), 0)
+        if stop < 0:
+            stop = max(stop + len(seq), 0)
+        i = start
+        while i < stop and i < len(seq):
+            elem = seq[i]
+            if elem is item or elem == item:
+                return i
+            i += 1
     # Callers pass the message their sequence type raises in CPython, which is
     # not uniform: list/deque repr the value, tuple ignores it.
     raise ValueError(not_found_msg.format(item))
@@ -274,14 +293,15 @@ def impl_CONTAINS_OP_fallback(a: T, b: Iterable[T]) -> bool:
     # PyObject_GetIter itself falls back to PySequence_GetItem when tp_iter is NULL.
     if hasattr(b, "__iter__"):
         for x in b:
-            if x == a:
+            if x is a or x == a:
                 return True
         return False
     if hasattr(b, "__getitem__"):
         i = 0
         while True:
             try:
-                if b.__getitem__(i) == a:
+                item = b.__getitem__(i)
+                if item is a or item == a:
                     return True
                 i += 1
             except IndexError:
@@ -368,9 +388,6 @@ def dict___eq__(d: dict[T, U], other: dict[T, U]) -> bool:
     # https://github.com/python/cpython/blob/e76aa128fe/Objects/dictobject.c#L4125-L4185
     if (dict.__len__(d) != dict.__len__(other)) or (dict.keys(d) != dict.keys(other)):
         return False
-
-    if all(isinstance(a, OrderedDict) for a in (d, other)):
-        return list(dict.items(d)) == list(dict.items(other))
 
     # CPython's dict_equal uses PyObject_RichCompareBool for value
     # comparison, which has an identity shortcut (if v is w, eq is True).

@@ -11,7 +11,10 @@ import cutlass.cute as cute
 from cutlass import const_expr
 
 import torch
-from torch._prims_common import get_computation_dtype
+from torch._prims_common import (
+    ELEMENTWISE_TYPE_PROMOTION_KIND as PromotionKind,
+    get_computation_dtype,
+)
 
 from ...cutedsl import hw_caps as _hw, launch as _L
 from ...cutedsl.config import POINTWISE_HOST_CACHE_LIMIT
@@ -23,7 +26,7 @@ from ...utils.device import check_current
 from ...utils.tensor import can_use_32bit_indexing, const_data_ptr
 from ._types import CacheKey, DTypes, Path, Shape
 from .layout import iteration_layout, IterationLayout
-from .signature import Functor, inspect_functor, resolve_type
+from .signature import _native_dtypes, inspect_functor, resolve_type
 
 
 if TYPE_CHECKING:
@@ -302,6 +305,7 @@ def _build_plan(
     out_types = [torch2cute[torch.int8 if d is torch.bool else d] for d in out_dtypes]
     result_types = tuple(torch2cute[d] for d in (result_dtypes or out_dtypes))
     dev = ref.device
+    device_index = ref.get_device()
     seed_outs = (
         list(out_refs)
         if out_refs is not None
@@ -313,7 +317,7 @@ def _build_plan(
     iteration = iteration_layout(list(inputs), seed_outs, with_index=with_index)
     in_dtypes = tuple(t.dtype for t in inputs)
     common = (
-        ref.get_device(),
+        device_index,
         hw.cc,
         fn,
         nin,
@@ -329,11 +333,11 @@ def _build_plan(
     compute_dtype = cute2torch[compute]
     common_dtype = compute_dtype
     if inputs and input_casts is None:
-        common_dtype = (
-            Functor("_identity")
-            .signature(tuple((t.dtype, t.dim() == 0) for t in inputs))
-            .storage
-        )
+        common_dtype = _native_dtypes(
+            tuple((t.dtype, t.dim() == 0) for t in inputs),
+            PromotionKind.DEFAULT,
+            torch.get_default_dtype(),
+        )[0]
         if not common_dtype.is_floating_point and compute_dtype.is_floating_point:
             common_dtype = compute_dtype
     host_scalars = tuple(t.device.type == "cpu" and t.dim() == 0 for t in inputs)
@@ -380,7 +384,7 @@ def _build_plan(
     compiled = cached_plan(
         _KERNELS,
         kkey,
-        lambda: _L.compile_kernel(op, *args, _L.stream()),
+        lambda: _L.compile_kernel(op, *args, _L.stream(device_index)),
         op=op_name,
     )
     return _Plan(path, shape, tuple(out_dtypes), compiled, iteration)
@@ -402,8 +406,8 @@ def run(
     input_casts: DTypes | None = None,
     result_dtypes: DTypes | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    r"""Run on current CUDA with CPU scalars and exact broadcast-shaped outputs.
-    Loads round through common dtype unless casts are explicit; callers check aliases."""
+    r"""Run broadcast outputs; callers validate aliases.
+    Default casts use common dtype; CPU scalars and promoted integers use compute dtype."""
     ref, shape = _validate_operands(
         nin, nout, inputs, out_dtypes, out, input_casts, result_dtypes
     )
@@ -486,6 +490,6 @@ def run(
         cout,
         list(consts) or None,
         cutlass.Int32(len(plan.iteration.shape)),
-        _L.stream(),
+        _L.stream(device),
     )
     return tuple(outs)

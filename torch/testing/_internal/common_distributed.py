@@ -34,7 +34,6 @@ import torch.nn as nn
 from torch._C._autograd import DeviceType
 from torch._C._distributed_c10d import _SymmetricMemory
 from torch._logging._internal import trace_log
-from torch.distributed.distributed_c10d import _torchcomms_handles_backend
 from torch.testing._internal import common_utils
 from torch.testing._internal.common_utils import (
     FILE_SCHEMA,
@@ -57,74 +56,6 @@ from torch.testing._internal.distributed.multi_threaded_pg import (
     _uninstall_threaded_pg,
     ProcessLocalGroup,
 )
-
-
-def setup_torchcomms_pg(
-    backend: str,
-    rank: int,
-    world_size: int,
-    device: torch.device,
-    store_path: str,
-    group_name: str,
-) -> c10d.ProcessGroup:
-    """Build a bare ProcessGroup whose backend is a torchcomms _BackendWrapper.
-
-    Creates a torchcomms comm of the requested ``backend`` (e.g. ``nccl``,
-    ``ncclx``) and wraps it in ``_BackendWrapper``, then registers it as the
-    NCCL backend on a fresh ``ProcessGroup`` and publishes the group into
-    ``c10d._world`` so name-based lookups (e.g. ``symm_mem.rendezvous(...,
-    group=group_name)``) resolve to it.
-
-    Callers are responsible for choosing a ``group_name`` (and matching
-    ``store_path``) that is unique within the process — duplicates trip
-    ``_register_pg_in_world`` and the underlying FileStore.
-    """
-    import torchcomms
-
-    from torch.distributed.distributed_c10d import (
-        _BackendWrapper,
-        _register_pg_in_world,
-    )
-
-    file_store = c10d.FileStore(store_path, world_size)
-
-    os.environ["TORCHCOMM_RANK"] = str(rank)
-    os.environ["TORCHCOMM_SIZE"] = str(world_size)
-
-    tc_comm = torchcomms.new_comm(
-        backend,
-        device,
-        name=f"{group_name}_comm",
-        store=c10d.PrefixStore(f"{group_name}_tc/", file_store),
-        hints={"persistent_store": "true"},
-    )
-
-    pg = c10d.ProcessGroup(
-        c10d.PrefixStore(f"{group_name}_pg/", file_store),
-        tc_comm.get_rank(),
-        tc_comm.get_size(),
-    )
-    pg._register_backend(
-        tc_comm.get_device(),
-        c10d.ProcessGroup.BackendType.NCCL,
-        _BackendWrapper(tc_comm),
-    )
-    # _register_backend only updates the per-device map; backendType_ stays
-    # UNDEFINED. getDefaultBackend()-dependent setters (including
-    # use_pg_for_symm_mem_rendezvous) fail without this.
-    pg._set_default_backend(c10d.ProcessGroup.BackendType.NCCL)
-
-    pg._set_group_name(group_name)
-    _register_pg_in_world(
-        pg,
-        backend_name=backend,
-        store=file_store,
-        group_name=group_name,
-        backend_config=backend,
-        rank_mapping={r: r for r in range(world_size)},
-    )
-
-    return pg
 
 
 logger = logging.getLogger(__name__)
@@ -578,11 +509,14 @@ def requires_multicast_support():
 def evaluate_platform_supports_symm_mem():
     if TEST_CUDA:
         if TEST_WITH_ROCM:
-            arch_list = ["gfx942", "gfx950", "gfx1250"]
-            for arch in arch_list:
-                if arch in torch.cuda.get_device_properties(0).gcnArchName:
-                    return True
-            return False
+            # gfx1250-strict is its own offload target. The rocSHMEM build
+            # includes it only for ROCm >= 10.3. See ROCSHMEM_SUPPORTED_ARCH
+            # in caffe2/CMakeLists.txt.
+            gcn_name = torch.cuda.get_device_properties(0).gcnArchName
+            archs = ("gfx942", "gfx950", "gfx1250")
+            if _rocm_version_tuple() >= (10, 3):
+                archs = archs + ("gfx1250-strict",)
+            return gcn_name.split(":", 1)[0] in archs
         else:
             return True
     elif TEST_XPU:
@@ -2191,8 +2125,11 @@ class MultiProcContinuousTest(TestCase):
         # I am the dispatcher
         self.rank = self.MAIN_PROCESS_RANK
 
-        # If this test class hits an exception in one test, skip the rest of tests
-        if self.__class__.poison_pill:
+        # If this test class hits an exception in one test, skip the rest of tests.
+        # Check the class's own dict: a subclass must not inherit the pill from a
+        # base test class that already ran, else one failure in the base class
+        # skips every test in the subclass (see _ensure_processes_spawned).
+        if self.__class__.__dict__.get("poison_pill", False):
             raise unittest.SkipTest(f"Previous test failed, skipping {self.id()}")
 
         # Enqueue "current test" to all workers
@@ -2269,64 +2206,3 @@ class MultiProcContinuousTest(TestCase):
                 raise ValueError(
                     f"no such test method in {self.__class__}: {methodName}"
                 ) from e
-
-
-class C10dTorchCommsTestBase(MultiProcContinuousTest):
-    world_size: int = DEFAULT_WORLD_SIZE
-
-    @staticmethod
-    def backend(device) -> str:
-        if "cuda" in device:
-            return "nccl"
-        elif "hpu" in device:
-            return "hccl"
-        elif "xpu" in device:
-            return "xccl"
-        else:
-            return "gloo"
-
-    @classmethod
-    def backend_str(cls, device) -> str:
-        return cls.backend(device)
-
-    def _skip_if_backend_unavailable(self, device: str) -> None:
-        backend_name = self.backend(device)
-        if TEST_WITH_ROCM and backend_name == "nccl":
-            backend_name = "rccl"
-        if not _torchcomms_handles_backend(backend_name):
-            self.skipTest(f"torchcomms {backend_name} backend is not available")
-
-    @classmethod
-    def _init_pg(cls, rank, world_size, rdvz_file):
-        torch.distributed.config.use_torchcomms = True
-        os.environ["MASTER_ADDR"] = "localhost"
-        os.environ["MASTER_PORT"] = str(find_free_port())
-        os.environ["TORCHCOMM_RANK"] = str(rank)
-        os.environ["TORCHCOMM_SIZE"] = str(world_size)
-        os.environ["TORCHCOMM_STORE_PATH"] = rdvz_file
-        super()._init_pg(rank, world_size, rdvz_file)
-        # Set up accelerator device if using nccl/xccl backend
-        device = cls.device_type
-        if isinstance(device, property):
-            device = device.fget(cls)
-        backend = cls.backend_str(device)
-        if "nccl" in backend or "xccl" in backend:
-            accelerator = torch.accelerator.current_accelerator()
-            if accelerator:
-                device = torch.device(f"{accelerator.type}:{rank}")
-                torch.set_default_device(device)
-                torch.accelerator.set_device_index(device)
-            else:
-                raise RuntimeError(
-                    f"Expected to find an accelerator when initializing process group with {backend} backend, but got None"
-                )
-
-    def setUp(self) -> None:
-        device_type = self.device_type
-        logger.debug("Setting up test: %s on device type: %s", self.id(), device_type)
-        self._skip_if_backend_unavailable(device_type)
-        super().setUp()
-
-    def rank_to_device(self, device):
-        num_visible_devices = torch.get_device_module(device).device_count()
-        return {i: [i % num_visible_devices] for i in range(self.world_size)}
