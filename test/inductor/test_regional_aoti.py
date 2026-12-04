@@ -6,6 +6,7 @@ import dataclasses
 import enum
 import pickle
 import unittest
+from collections import OrderedDict
 from dataclasses import dataclass
 from unittest import mock
 
@@ -1353,6 +1354,1114 @@ class RegionCaptureTest(TestCase):
         self.assertEqual(len(second.captured_calls), 1)
 
 
+class RegionContractTest(TestCase):
+    """All captured calls of a region must be able to share one artifact."""
+
+    # --- Contract rules ----------------------------------------------------
+    def _capture_two_calls(self, left_inputs, right_inputs, config=None):
+        """Capture one shared region called with two input tuples."""
+
+        class Block(nn.Module):
+            def forward(self, *inputs):
+                return torch.zeros(())
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = Block()
+                self.left = shared
+                self.right = shared
+                regional_aoti.mark_region(shared, config=config)
+
+            def forward(self):
+                self.left(*left_inputs)
+                return self.right(*right_inputs)
+
+        model = Model()
+        (region,) = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(model, [region], ())
+        return region
+
+    def _assert_falls_back(self, region, pattern):
+        self.assertEqual(region.status, regional_aoti.RegionStatus.FALLBACK)
+        self.assertEqual(region.failure_stage, regional_aoti.RegionFailureStage.CAPTURE)
+        self.assertIsInstance(region.error, regional_aoti.AOTIRegionCaptureError)
+        self.assertRegex(str(region.error), pattern)
+
+    def test_matching_calls_share_one_contract(self):
+        x, y = torch.ones(2, 3), torch.zeros(2, 3)
+        region = self._capture_two_calls((x, 3, {"k": x}), (y, 3, {"k": y}))
+        self.assertIsNone(region.status)
+        self.assertIsNone(region.failure_stage)
+        self.assertIsNone(region.error)
+        self.assertEqual(len(region.captured_calls), 2)
+
+    def test_fallback_keeps_captured_calls_and_is_reset_by_recapture(self):
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.block = nn.Identity()
+                regional_aoti.mark_region(self.block)
+
+            def forward(self, x, y):
+                self.block(x)
+                return self.block(y)
+
+        model = Model()
+        (region,) = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(
+            model, [region], (torch.ones(2), torch.ones(3))
+        )
+        self._assert_falls_back(region, "dimension 0 is 3")
+        self.assertEqual(len(region.captured_calls), 2)
+
+        regional_aoti.capture_region_inputs(
+            model, [region], (torch.ones(2), torch.ones(2))
+        )
+        self.assertIsNone(region.status)
+        self.assertIsNone(region.failure_stage)
+        self.assertIsNone(region.error)
+
+    def test_error_names_the_call_and_input_path(self):
+        region = self._capture_two_calls(
+            ({"x": torch.ones(2)},), ({"x": torch.ones(2, dtype=torch.float64)},)
+        )
+        self._assert_falls_back(
+            region, r"call 2 input args\[0\]\['x'\]: dtype is torch.float64"
+        )
+
+    @parametrize(
+        "left,right",
+        [
+            (3, 4),
+            (1, 1.0),
+            (1, True),
+            ("a", "b"),
+            (None, 0),
+            (torch.float32, torch.int32),
+        ],
+    )
+    def test_non_tensor_value_or_type_change_is_rejected(self, left, right):
+        region = self._capture_two_calls((left,), (right,))
+        self._assert_falls_back(region, "specialized as constants")
+
+    def test_torch_size_value_change_is_rejected(self):
+        region = self._capture_two_calls((torch.Size([2, 3]),), (torch.Size([3, 2]),))
+        self._assert_falls_back(region, "specialized as constants")
+
+    def test_nan_constant_matches_itself(self):
+        region = self._capture_two_calls((float("nan"),), (float("nan"),))
+        self.assertIsNone(region.error)
+
+    @parametrize(
+        "left,right",
+        [
+            ([torch.ones(1)], [torch.ones(1), torch.ones(1)]),
+            ((torch.ones(1),), [torch.ones(1)]),
+            ({"a": torch.ones(1)}, {"b": torch.ones(1)}),
+        ],
+    )
+    def test_pytree_structure_change_is_rejected(self, left, right):
+        region = self._capture_two_calls((left,), (right,))
+        self._assert_falls_back(region, "argument pytree")
+
+    def test_tensor_to_non_tensor_change_is_rejected(self):
+        region = self._capture_two_calls((torch.ones(1),), (None,))
+        self._assert_falls_back(region, "changes between tensor and non-tensor")
+
+    def test_rank_change_is_rejected(self):
+        region = self._capture_two_calls((torch.ones(2),), (torch.ones(2, 1),))
+        self._assert_falls_back(region, "rank is 2; call 1 has 1")
+
+    def test_repeated_tensor_in_every_call_is_accepted(self):
+        x, y = torch.ones(2), torch.zeros(2)
+        region = self._capture_two_calls((x, x), (y, y))
+        self.assertIsNone(region.error)
+        first, second = region.captured_calls
+        self.assertIs(first[0][0], first[0][1])
+        self.assertIs(second[0][0], second[0][1])
+
+    def test_disjoint_views_and_separate_tensors_share_a_contract(self):
+        x = torch.arange(8.0)
+        region = self._capture_two_calls(
+            (x[:4], x[4:]), (torch.zeros(4), torch.ones(4))
+        )
+        self.assertIsNone(region.error)
+
+    def test_dynamic_dimension_accepts_different_sizes(self):
+        batch = torch.export.Dim("batch", min=1, max=8)
+        region = self._capture_two_calls(
+            (torch.ones(2, 3),),
+            (torch.ones(5, 3),),
+            config=RegionConfig(dynamic_shapes={"inputs": ({0: batch},)}),
+        )
+        self.assertIsNone(region.error)
+
+    # --- Dynamic shapes, tensors and constants ------------------------------
+    def test_requires_grad_change_is_rejected(self):
+        class Block(nn.Module):
+            def forward(self, x):
+                return x + 1
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = Block()
+                self.left = shared
+                self.right = shared
+                regional_aoti.mark_region(shared)
+
+            def forward(self, x):
+                return self.left(x) + self.right(x.detach())
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(
+            model, regions, (torch.randn(2, 8, requires_grad=True),)
+        )
+
+        (region,) = regions
+        self.assertEqual(
+            (region.status, region.failure_stage),
+            (
+                regional_aoti.RegionStatus.FALLBACK,
+                regional_aoti.RegionFailureStage.CAPTURE,
+            ),
+        )
+        self.assertRegex(str(region.error), "requires_grad")
+
+    def test_specialized_float_preserves_signed_zero(self):
+        class ScaleRegion(nn.Module):
+            def forward(self, x, scale):
+                return x * scale
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = ScaleRegion()
+                self.left = shared
+                self.right = shared
+                regional_aoti.mark_region(shared)
+
+            def forward(self, x):
+                return self.left(x, 0.0) + self.right(x, -0.0)
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(model, regions, (torch.ones(1),))
+
+        self.assertIsInstance(regions[0].error, regional_aoti.AOTIRegionCaptureError)
+        self.assertRegex(str(regions[0].error), "call 1 has 0.0")
+
+    def test_contract_validation_exception_is_isolated_per_region(self):
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.first = nn.Identity()
+                self.second = nn.Identity()
+                regional_aoti.mark_region(self.first)
+                regional_aoti.mark_region(self.second)
+
+            def forward(self, x):
+                self.first(x)
+                self.first(x[:1])
+                return self.second(x)
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(model, regions, (torch.ones(2),))
+
+        self.assertIsInstance(regions[0].error, regional_aoti.AOTIRegionCaptureError)
+        self.assertRegex(str(regions[0].error), "dimension 0")
+        self.assertIsNone(regions[1].error)
+
+    def test_real_positional_parameter_named_self_keeps_its_dynamic_spec(self):
+        class Block(nn.Module):
+            @staticmethod
+            def forward(self, x):
+                return self.sum() + x.sum()
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = Block()
+                self.left = shared
+                self.right = shared
+                batch = torch.export.Dim("batch", min=1, max=8)
+                regional_aoti.mark_region(
+                    shared,
+                    config=regional_aoti.RegionConfig(
+                        dynamic_shapes={"self": {0: batch}}
+                    ),
+                )
+
+            def forward(self, x, y):
+                return self.left(x, y) + self.right(x[:1], y)
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(
+            model, regions, (torch.randn(3, 8), torch.randn(3, 8))
+        )
+
+        self.assertIsNone(regions[0].status)
+        self.assertIsNone(regions[0].error)
+
+    def test_dict_key_order_is_part_of_contract(self):
+        class Block(nn.Module):
+            def forward(self, values):
+                return torch.tensor(next(iter(values.values())))
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = Block()
+                self.left = shared
+                self.right = shared
+                regional_aoti.mark_region(shared)
+
+            def forward(self):
+                return self.left({"first": 1, "second": 2}) + self.right(
+                    {"second": 2, "first": 1}
+                )
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(model, regions, ())
+
+        self.assertEqual(
+            (regions[0].status, regions[0].failure_stage),
+            (
+                regional_aoti.RegionStatus.FALLBACK,
+                regional_aoti.RegionFailureStage.CAPTURE,
+            ),
+        )
+        self.assertRegex(str(regions[0].error), "argument pytree")
+
+    def test_variadic_dynamic_shape_contract(self):
+        class VariadicBlock(nn.Module):
+            def forward(self, *xs):
+                return sum(x.sum() for x in xs)
+
+        class AliasedVariadicModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = VariadicBlock()
+                self.left = shared
+                self.right = shared
+                batch = torch.export.Dim("batch", min=1, max=8)
+                regional_aoti.mark_region(
+                    shared,
+                    config=regional_aoti.RegionConfig(
+                        dynamic_shapes={"xs": ({0: batch}, None)}
+                    ),
+                )
+
+            def forward(self, x, y):
+                return self.left(x, y) + self.right(x[:1], y)
+
+        model = AliasedVariadicModel()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(
+            model, regions, (torch.randn(3, 8), torch.randn(3, 8))
+        )
+        self.assertEqual(len(regions[0].captured_calls), 2)
+        self.assertIsNone(regions[0].error)
+
+    @parametrize("flat_spec", [False, True])
+    def test_variadic_keyword_dynamic_shape_contract(self, flat_spec):
+        class VariadicKeywordBlock(nn.Module):
+            def forward(self, **inputs):
+                return inputs["x"].sum()
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = VariadicKeywordBlock()
+                self.left = shared
+                self.right = shared
+                batch = torch.export.Dim("batch", min=1, max=8)
+                dynamic_shapes = (
+                    {"x": {0: batch}} if flat_spec else {"inputs": {"x": {0: batch}}}
+                )
+                regional_aoti.mark_region(
+                    shared,
+                    config=regional_aoti.RegionConfig(dynamic_shapes=dynamic_shapes),
+                )
+
+            def forward(self, x):
+                return self.left(x=x) + self.right(x=x[:1])
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(model, regions, (torch.randn(3, 8),))
+        self.assertEqual(len(regions[0].captured_calls), 2)
+        self.assertIsNone(regions[0].error)
+
+    def test_variadic_keyword_spec_wins_over_positional_name_collision(self):
+        class Block(nn.Module):
+            def forward(self, value, /, **rest):
+                return value + rest["value"].sum()
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = Block()
+                self.left = shared
+                self.right = shared
+                batch = torch.export.Dim("batch", min=1, max=8)
+                regional_aoti.mark_region(
+                    shared,
+                    config=regional_aoti.RegionConfig(
+                        dynamic_shapes={
+                            "value": None,
+                            "rest": {"value": {0: batch}},
+                        }
+                    ),
+                )
+
+            def forward(self, x):
+                return self.left(1, value=x) + self.right(1, value=x[:1])
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(model, regions, (torch.randn(3, 8),))
+
+        self.assertIsNone(regions[0].status)
+        self.assertEqual(len(regions[0].captured_calls), 2)
+
+    def test_variadic_keyword_named_for_group_uses_flat_spec(self):
+        class Block(nn.Module):
+            def forward(self, **inputs):
+                return inputs["inputs"].sum()
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = Block()
+                self.left = shared
+                self.right = shared
+                batch = torch.export.Dim("batch", min=1, max=8)
+                regional_aoti.mark_region(
+                    shared,
+                    config=regional_aoti.RegionConfig(
+                        dynamic_shapes={"inputs": {0: batch}}
+                    ),
+                )
+
+            def forward(self, x):
+                return self.left(inputs=x) + self.right(inputs=x[:1])
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(model, regions, (torch.randn(3, 8),))
+
+        self.assertIsNone(regions[0].status)
+        self.assertEqual(len(regions[0].captured_calls), 2)
+
+    def test_custom_pytree_dynamic_shape_contract(self):
+        @dataclass
+        class Pair:
+            dynamic: torch.Tensor
+            static: torch.Tensor
+
+        pytree.register_dataclass(Pair)
+
+        class PairRegion(nn.Module):
+            def forward(self, pair):
+                return pair.dynamic.sum() + pair.static.sum()
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = PairRegion()
+                self.left = shared
+                self.right = shared
+                batch = torch.export.Dim("batch", min=1, max=8)
+                regional_aoti.mark_region(
+                    shared,
+                    config=regional_aoti.RegionConfig(
+                        dynamic_shapes={"pair": [{0: batch}, None]}
+                    ),
+                )
+
+            def forward(self, x, y):
+                return self.left(Pair(x, y)) + self.right(Pair(x[:1], y))
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(
+            model, regions, (torch.randn(3, 8), torch.randn(3, 8))
+        )
+        self.assertEqual(len(regions[0].captured_calls), 2)
+        self.assertIsNone(regions[0].error)
+
+    def test_ordered_dict_dynamic_specs_align_by_key(self):
+        class Block(nn.Module):
+            def forward(self, values):
+                return values["dynamic"].sum() + values["static"].sum()
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = Block()
+                self.left = shared
+                self.right = shared
+                batch = torch.export.Dim("batch", min=1, max=8)
+                regional_aoti.mark_region(
+                    shared,
+                    config=regional_aoti.RegionConfig(
+                        dynamic_shapes={
+                            "values": OrderedDict(
+                                [("static", None), ("dynamic", {0: batch})]
+                            )
+                        }
+                    ),
+                )
+
+            def forward(self, dynamic, static):
+                values = OrderedDict(dynamic=dynamic, static=static)
+                resized = OrderedDict(dynamic=dynamic[:1], static=static)
+                return self.left(values) + self.right(resized)
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(
+            model, regions, (torch.randn(3, 8), torch.randn(3, 8))
+        )
+
+        self.assertEqual(len(regions[0].captured_calls), 2)
+        self.assertIsNone(regions[0].error)
+
+    def test_custom_pytree_all_static_spec(self):
+        @dataclass
+        class Pair:
+            left: torch.Tensor
+            right: torch.Tensor
+
+        pytree.register_dataclass(Pair)
+
+        class PairRegion(nn.Module):
+            def forward(self, pair):
+                return pair.left + pair.right
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = PairRegion()
+                self.left = shared
+                self.right = shared
+                regional_aoti.mark_region(
+                    shared,
+                    config=regional_aoti.RegionConfig(
+                        dynamic_shapes={"pair": [None, None]}
+                    ),
+                )
+
+            def forward(self, x, y):
+                return self.left(Pair(x, y)) + self.right(Pair(x, y))
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(
+            model, regions, (torch.randn(3, 8), torch.randn(3, 8))
+        )
+
+        self.assertEqual(len(regions[0].captured_calls), 2)
+        self.assertIsNone(regions[0].error)
+
+    def test_nested_custom_pytree_all_static_spec(self):
+        @dataclass
+        class Nested:
+            values: list[torch.Tensor]
+            extra: torch.Tensor
+
+        pytree.register_dataclass(Nested)
+
+        class NestedRegion(nn.Module):
+            def forward(self, value):
+                return value.values[0] + value.values[1] + value.extra
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = NestedRegion()
+                self.left = shared
+                self.right = shared
+                regional_aoti.mark_region(
+                    shared,
+                    config=regional_aoti.RegionConfig(
+                        dynamic_shapes={"value": [[None, None], None]}
+                    ),
+                )
+
+            def forward(self, x, y, z):
+                value = Nested([x, y], z)
+                return self.left(value) + self.right(value)
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(
+            model,
+            regions,
+            (torch.randn(3, 8), torch.randn(3, 8), torch.randn(3, 8)),
+        )
+
+        self.assertEqual(len(regions[0].captured_calls), 2)
+        self.assertIsNone(regions[0].error)
+
+    def test_explicit_integer_dimension_is_enforced_on_first_call(self):
+        class Block(nn.Module):
+            def forward(self, x):
+                return x.sum()
+
+        block = Block()
+        regional_aoti.mark_region(
+            block,
+            config=regional_aoti.RegionConfig(dynamic_shapes={"x": {0: 5}}),
+        )
+        (region,) = regional_aoti._find_marked_regions(block)
+        regional_aoti.capture_region_inputs(block, [region], (torch.randn(4, 8),))
+        self.assertIsInstance(region.error, regional_aoti.AOTIRegionCaptureError)
+        self.assertRegex(str(region.error), "expected configured size 5")
+
+    def test_first_call_dynamic_bound_is_validated(self):
+        class Block(nn.Module):
+            def forward(self, x):
+                return x.sum()
+
+        block = Block()
+        batch = torch.export.Dim("batch", min=1, max=4)
+        regional_aoti.mark_region(
+            block,
+            config=regional_aoti.RegionConfig(dynamic_shapes={"x": {0: batch}}),
+        )
+        (region,) = regional_aoti._find_marked_regions(block)
+        regional_aoti.capture_region_inputs(block, [region], (torch.randn(5, 8),))
+        self.assertIsInstance(region.error, regional_aoti.AOTIRegionCaptureError)
+        self.assertRegex(str(region.error), "maximum is 4")
+
+    def test_bounded_auto_hint_accepts_varying_sizes(self):
+        class Block(nn.Module):
+            def forward(self, x):
+                return x.sum()
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = Block()
+                self.left = shared
+                self.right = shared
+                bounded_auto = copy.copy(torch.export.Dim.AUTO)
+                bounded_auto.min = 2
+                bounded_auto.max = 8
+                regional_aoti.mark_region(
+                    shared,
+                    config=regional_aoti.RegionConfig(
+                        dynamic_shapes={"x": {0: bounded_auto}}
+                    ),
+                )
+
+            def forward(self, x):
+                return self.left(x) + self.right(x[:2])
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(model, regions, (torch.randn(4, 8),))
+
+        self.assertEqual(len(regions[0].captured_calls), 2)
+        self.assertIsNone(regions[0].error)
+
+    def test_bounded_dynamic_hint_accepts_varying_sizes(self):
+        class Block(nn.Module):
+            def forward(self, x):
+                return x.sum()
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = Block()
+                self.left = shared
+                self.right = shared
+                bounded_dynamic = copy.copy(torch.export.Dim.DYNAMIC)
+                bounded_dynamic.min = 2
+                bounded_dynamic.max = 8
+                regional_aoti.mark_region(
+                    shared,
+                    config=regional_aoti.RegionConfig(
+                        dynamic_shapes={"x": {0: bounded_dynamic}}
+                    ),
+                )
+
+            def forward(self, x):
+                return self.left(x) + self.right(x[:2])
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(model, regions, (torch.randn(4, 8),))
+
+        self.assertEqual(len(regions[0].captured_calls), 2)
+        self.assertIsNone(regions[0].error)
+
+    def test_static_hint_rejects_varying_sizes(self):
+        class Block(nn.Module):
+            def forward(self, x):
+                return x.sum()
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = Block()
+                self.left = shared
+                self.right = shared
+                regional_aoti.mark_region(
+                    shared,
+                    config=regional_aoti.RegionConfig(
+                        dynamic_shapes={"x": {0: torch.export.Dim.STATIC}}
+                    ),
+                )
+
+            def forward(self, x):
+                return self.left(x) + self.right(x[:2])
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(model, regions, (torch.randn(4, 8),))
+
+        self.assertIsInstance(regions[0].error, regional_aoti.AOTIRegionCaptureError)
+        self.assertRegex(str(regions[0].error), "expected static size 4")
+
+    def test_stride_mismatch_is_rejected(self):
+        class Block(nn.Module):
+            def forward(self, x):
+                return x.sum()
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = Block()
+                self.left = shared
+                self.right = shared
+                regional_aoti.mark_region(shared)
+
+            def forward(self, x):
+                return self.left(x) + self.right(x.t())
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(model, regions, (torch.randn(4, 4),))
+        self.assertIsInstance(regions[0].error, regional_aoti.AOTIRegionCaptureError)
+        self.assertRegex(str(regions[0].error), "stride")
+
+    @parametrize("shape", [(1, 4), (0, 4)])
+    def test_ambiguous_contiguous_stride_is_rejected(self, shape):
+        class Block(nn.Module):
+            def forward(self, x):
+                return x + x.stride(0)
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = Block()
+                self.left = shared
+                self.right = shared
+                regional_aoti.mark_region(shared)
+
+            def forward(self, x, y):
+                return self.left(x) + self.right(y)
+
+        x = torch.empty_strided(shape, (4, 1))
+        y = torch.empty_strided(shape, (17, 1))
+        self.assertTrue(x.is_contiguous())
+        self.assertTrue(y.is_contiguous())
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+
+        regional_aoti.capture_region_inputs(model, regions, (x, y))
+
+        (region,) = regions
+        self.assertEqual(
+            (region.status, region.failure_stage),
+            (
+                regional_aoti.RegionStatus.FALLBACK,
+                regional_aoti.RegionFailureStage.CAPTURE,
+            ),
+        )
+        self.assertRegex(str(region.error), "stride")
+
+    def test_contiguous_stride_changes_with_dynamic_inner_dimension(self):
+        class Block(nn.Module):
+            def forward(self, x):
+                return x.sum()
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = Block()
+                self.left = shared
+                self.right = shared
+                width = torch.export.Dim("width", min=2, max=8)
+                regional_aoti.mark_region(
+                    shared,
+                    config=regional_aoti.RegionConfig(dynamic_shapes={"x": {1: width}}),
+                )
+
+            def forward(self, x, y):
+                return self.left(x) + self.right(y)
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(
+            model, regions, (torch.randn(2, 3), torch.randn(2, 5))
+        )
+        self.assertEqual(len(regions[0].captured_calls), 2)
+        self.assertIsNone(regions[0].error)
+
+    def test_shared_dynamic_dimension_relation_is_validated(self):
+        class Block(nn.Module):
+            def forward(self, x, y):
+                return x.sum() + y.sum()
+
+        block = Block()
+        batch = torch.export.Dim("batch", min=1, max=8)
+        regional_aoti.mark_region(
+            block,
+            config=regional_aoti.RegionConfig(
+                dynamic_shapes={"x": {0: batch}, "y": {0: batch}}
+            ),
+        )
+        (region,) = regional_aoti._find_marked_regions(block)
+        regional_aoti.capture_region_inputs(
+            block, [region], (torch.randn(3, 8), torch.randn(4, 8))
+        )
+        self.assertIsInstance(region.error, regional_aoti.AOTIRegionCaptureError)
+        self.assertRegex(str(region.error), "shared dynamic dimension")
+
+    def test_distinct_dim_objects_with_same_name_share_one_symbol(self):
+        class Block(nn.Module):
+            def forward(self, x, y):
+                return x.sum() + y.sum()
+
+        block = Block()
+        x_batch = torch.export.Dim("batch", min=1, max=8)
+        y_batch = torch.export.Dim("batch", min=1, max=8)
+        regional_aoti.mark_region(
+            block,
+            config=regional_aoti.RegionConfig(
+                dynamic_shapes={"x": {0: x_batch}, "y": {0: y_batch}}
+            ),
+        )
+        (region,) = regional_aoti._find_marked_regions(block)
+        regional_aoti.capture_region_inputs(
+            block, [region], (torch.randn(3, 8), torch.randn(4, 8))
+        )
+        self.assertIsInstance(region.error, regional_aoti.AOTIRegionCaptureError)
+        self.assertRegex(str(region.error), "shared dynamic dimension")
+
+    def test_derived_dynamic_dimension_relation_is_validated(self):
+        class Block(nn.Module):
+            def forward(self, x, y):
+                return x.sum() + y.sum()
+
+        block = Block()
+        batch = torch.export.Dim("batch", min=1, max=8)
+        regional_aoti.mark_region(
+            block,
+            config=regional_aoti.RegionConfig(
+                dynamic_shapes={"x": {0: batch}, "y": {0: 2 * batch}}
+            ),
+        )
+        (region,) = regional_aoti._find_marked_regions(block)
+        regional_aoti.capture_region_inputs(
+            block, [region], (torch.randn(3, 8), torch.randn(5, 8))
+        )
+        self.assertIsInstance(region.error, regional_aoti.AOTIRegionCaptureError)
+        self.assertRegex(str(region.error), "derived dynamic dimension")
+
+    def test_implicit_derived_root_relation_is_validated(self):
+        class Block(nn.Module):
+            def forward(self, x, y):
+                return x.sum() + y.sum()
+
+        block = Block()
+        batch = torch.export.Dim("batch", min=1, max=8)
+        regional_aoti.mark_region(
+            block,
+            config=regional_aoti.RegionConfig(
+                dynamic_shapes={"x": {0: 2 * batch}, "y": {0: batch + 1}}
+            ),
+        )
+        (region,) = regional_aoti._find_marked_regions(block)
+        regional_aoti.capture_region_inputs(
+            block, [region], (torch.randn(6, 8), torch.randn(5, 8))
+        )
+        self.assertIsInstance(region.error, regional_aoti.AOTIRegionCaptureError)
+        self.assertRegex(str(region.error), "shared dynamic dimension")
+
+    def test_nonintegral_derived_root_is_rejected(self):
+        class Block(nn.Module):
+            def forward(self, x):
+                return x.sum()
+
+        block = Block()
+        batch = torch.export.Dim("batch", min=1, max=8)
+        regional_aoti.mark_region(
+            block,
+            config=regional_aoti.RegionConfig(dynamic_shapes={"x": {0: 2 * batch}}),
+        )
+        (region,) = regional_aoti._find_marked_regions(block)
+        regional_aoti.capture_region_inputs(block, [region], (torch.randn(5, 8),))
+        self.assertIsInstance(region.error, regional_aoti.AOTIRegionCaptureError)
+        self.assertRegex(str(region.error), "cannot satisfy derived")
+
+    def test_non_affine_derived_dimension_is_rejected_explicitly(self):
+        class Block(nn.Module):
+            def forward(self, x):
+                return x.sum()
+
+        batch = torch.export.Dim("batch", min=1, max=8)
+
+        class SquaredBatch:
+            __name__ = "batch_squared"
+            min = 1
+            max = 64
+            root = batch
+
+            @staticmethod
+            def fn(value):
+                return value * value
+
+        block = Block()
+        regional_aoti.mark_region(
+            block,
+            config=regional_aoti.RegionConfig(dynamic_shapes={"x": {0: SquaredBatch}}),
+        )
+        (region,) = regional_aoti._find_marked_regions(block)
+        regional_aoti.capture_region_inputs(block, [region], (torch.randn(4, 8),))
+
+        self.assertIsInstance(region.error, regional_aoti.AOTIRegionCaptureError)
+        self.assertRegex(str(region.error), "unsupported non-affine")
+
+    def test_tensor_alias_pattern_must_match_across_calls(self):
+        class Block(nn.Module):
+            def forward(self, x, y):
+                return x + y if x is y else x - y
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = Block()
+                self.left = shared
+                self.right = shared
+                regional_aoti.mark_region(shared)
+
+            def forward(self, x):
+                return self.left(x, x) + self.right(x, x.clone())
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(model, regions, (torch.randn(3, 8),))
+        self.assertIsInstance(regions[0].error, regional_aoti.AOTIRegionCaptureError)
+        self.assertRegex(str(regions[0].error), "identity relationships")
+
+    def test_kwargs_insertion_order_does_not_change_dynamic_spec_mapping(self):
+        class Block(nn.Module):
+            def forward(self, *, x, y):
+                return x.sum() + y.sum()
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = Block()
+                self.left = shared
+                self.right = shared
+                batch = torch.export.Dim("batch", min=1, max=8)
+                regional_aoti.mark_region(
+                    shared,
+                    config=regional_aoti.RegionConfig(
+                        dynamic_shapes={"x": {0: batch}, "y": None}
+                    ),
+                )
+
+            def forward(self, x, y):
+                return self.left(x=x, y=y) + self.right(y=y, x=x[:1])
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(
+            model, regions, (torch.randn(3, 8), torch.randn(3, 8))
+        )
+        self.assertEqual(len(regions[0].captured_calls), 2)
+        self.assertIsNone(regions[0].error)
+
+    def test_variadic_kwargs_insertion_order_is_part_of_contract(self):
+        class Block(nn.Module):
+            def forward(self, **inputs):
+                return next(iter(inputs.values())).sum()
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = Block()
+                self.left = shared
+                self.right = shared
+                regional_aoti.mark_region(shared)
+
+            def forward(self, x, y):
+                return self.left(x=x, y=y) + self.right(y=y, x=x)
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(
+            model, regions, (torch.randn(3, 8), torch.randn(3, 8))
+        )
+
+        self.assertIsInstance(regions[0].error, regional_aoti.AOTIRegionCaptureError)
+        self.assertRegex(str(regions[0].error), "argument pytree")
+
+    def test_positional_only_name_remains_variadic_keyword(self):
+        class Block(nn.Module):
+            def forward(self, value, /, **rest):
+                return value + next(iter(rest.values()))
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = Block()
+                self.left = shared
+                self.right = shared
+                regional_aoti.mark_region(shared)
+
+            def forward(self, value, x, y):
+                return self.left(value, x=x, y=y) + self.right(value, y=y, x=x)
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(
+            model,
+            regions,
+            (torch.ones(1), torch.ones(1), torch.ones(1)),
+        )
+
+        self.assertIsInstance(regions[0].error, regional_aoti.AOTIRegionCaptureError)
+        self.assertRegex(str(regions[0].error), "argument pytree")
+
+    def test_dict_input_preserves_dynamic_spec_key_alignment(self):
+        class Block(nn.Module):
+            def forward(self, values):
+                return values["z"].sum() + values["a"].sum()
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = Block()
+                self.left = shared
+                self.right = shared
+                batch = torch.export.Dim("batch", min=1, max=8)
+                regional_aoti.mark_region(
+                    shared,
+                    config=regional_aoti.RegionConfig(
+                        dynamic_shapes={"values": {"z": {0: batch}, "a": None}}
+                    ),
+                )
+
+            def forward(self, x, y):
+                values = {"z": x, "a": y}
+                return self.left(values) + self.right({"z": x[:1], "a": y})
+
+        model = Model()
+        regions = regional_aoti._find_marked_regions(model)
+        regional_aoti.capture_region_inputs(
+            model, regions, (torch.randn(3, 8), torch.randn(3, 8))
+        )
+
+        self.assertEqual(len(regions[0].captured_calls), 2)
+        self.assertIsNone(regions[0].error)
+
+    def test_registered_mapping_uses_pytree_flatten_order_for_specs(self):
+        class ReverseDict(dict):
+            pass
+
+        def flatten(values):
+            keys = list(reversed(values))
+            return [values[key] for key in keys], keys
+
+        def flatten_with_keys(values):
+            keys = list(reversed(values))
+            return [(pytree.MappingKey(key), values[key]) for key in keys], keys
+
+        pytree.register_pytree_node(
+            ReverseDict,
+            flatten,
+            lambda values, keys: ReverseDict(zip(keys, values)),
+            flatten_with_keys_fn=flatten_with_keys,
+        )
+
+        class Block(nn.Module):
+            def forward(self, values):
+                return values["z"].sum() + values["a"].sum()
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                shared = Block()
+                self.left = shared
+                self.right = shared
+                batch = torch.export.Dim("batch", min=1, max=8)
+                regional_aoti.mark_region(
+                    shared,
+                    config=regional_aoti.RegionConfig(
+                        dynamic_shapes={"values": {"z": {0: batch}, "a": None}}
+                    ),
+                )
+
+            def forward(self, x, y):
+                return self.left(ReverseDict(z=x, a=y)) + self.right(
+                    ReverseDict(z=x[:1], a=y)
+                )
+
+        try:
+            model = Model()
+            regions = regional_aoti._find_marked_regions(model)
+            regional_aoti.capture_region_inputs(
+                model, regions, (torch.randn(3, 8), torch.randn(3, 8))
+            )
+        finally:
+            pytree._deregister_pytree_node(ReverseDict)
+
+        self.assertEqual(len(regions[0].captured_calls), 2)
+        self.assertIsNone(regions[0].error)
+
+    def test_static_registered_mapping_does_not_require_keyed_flattening(self):
+        class PlainRegisteredDict(dict):
+            pass
+
+        pytree.register_pytree_node(
+            PlainRegisteredDict,
+            lambda value: (list(value.values()), list(value)),
+            lambda values, keys: PlainRegisteredDict(zip(keys, values)),
+        )
+
+        class Block(nn.Module):
+            def forward(self, values):
+                return values["x"].sum()
+
+        block = Block()
+        regional_aoti.mark_region(block)
+        (region,) = regional_aoti._find_marked_regions(block)
+        try:
+            regional_aoti.capture_region_inputs(
+                block,
+                [region],
+                (PlainRegisteredDict(x=torch.ones(1)),),
+            )
+        finally:
+            pytree._deregister_pytree_node(PlainRegisteredDict)
+
+        self.assertIsNone(region.status)
+        self.assertIsNone(region.error)
+
+
 class RegionCaptureCUDATest(TestCase):
     hw_classification = HardwareClassification.CUDA
 
@@ -1387,8 +2496,37 @@ class RegionCaptureCUDATest(TestCase):
 
         self.assertEqual(len(regions[0].captured_calls), 2)
 
+    def _capture_aligned_then(self, device, second_start):
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.block = nn.Identity()
+                regional_aoti.mark_region(self.block)
+
+            def forward(self, first, second):
+                self.block(first)
+                return self.block(second)
+
+        model = Model()
+        (region,) = regional_aoti._find_marked_regions(model)
+        buffer = torch.zeros(16, device=device)
+        regional_aoti.capture_region_inputs(
+            model, [region], (buffer[:8], buffer[second_start : second_start + 8])
+        )
+        return region
+
+    def test_misaligned_call_after_aligned_call_is_rejected(self, device):
+        region = self._capture_aligned_then(device, second_start=1)
+        self.assertEqual(region.status, regional_aoti.RegionStatus.FALLBACK)
+        self.assertRegex(str(region.error), "call 2 input args.0.: is not 16-byte")
+
+    def test_aligned_call_with_different_offset_is_accepted(self, device):
+        region = self._capture_aligned_then(device, second_start=4)
+        self.assertIsNone(region.error)
+
 
 instantiate_parametrized_tests(RegionCaptureTest)
+instantiate_parametrized_tests(RegionContractTest)
 instantiate_device_type_tests(RegionCaptureCUDATest, globals(), only_for="cuda")
 
 
