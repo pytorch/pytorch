@@ -844,13 +844,17 @@ def keep_portable_guards_unsafe(guard_entries):
     >>     options={"guard_filter_fn": torch.compiler.keep_global_context_and_tensor_guards_unsafe},
     >> )
     """
-    return [
+    return list(_portable_guard_flags(guard_entries))
+
+
+def _portable_guard_flags(guard_entries):
+    return (
         (
             g.guard_type in ("GLOBAL_STATE", "SHAPE_ENV")
             or (g.guard_type == "TENSOR_MATCH" and not g.is_global)
         )
         for g in guard_entries
-    ]
+    )
 
 
 def skip_guard_on_inbuilt_nn_modules_unsafe(guard_entries):
