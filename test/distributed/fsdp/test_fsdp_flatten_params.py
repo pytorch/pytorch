@@ -36,28 +36,12 @@ if TEST_WITH_DEV_DBG_ASAN:
 
 
 class FlattenParamsTestBase(FSDPTestContinuous):
-    """Device-agnostic base.
-
-    FSDPTestContinuous inherits the module-level ``DEVICE_TYPE`` /
-    ``DEVICE_COUNT`` / ``DISTRIBUTED_BACKEND`` globals from ``common_fsdp``,
-    which only recognize cuda/hpu/xpu. Override the device-resolution hooks so
-    the test runs on any accelerator (incl. out-of-tree PrivateUse1 backends)
-    once instantiated via ``instantiate_device_type_tests``. Mirrors the
-    ``DTensorPPTestBase`` pattern in PR #192051: the intermediate base holds
-    ``backend_str`` so the device-specific generated class inherits it rather
-    than ports it (a ported classmethod cannot see the variant's device_type).
+    """Bind backend and ranks to the device type selected by each variant.
 
     World size is clamped to 1 since these unit tests either exercise only
     the flattening logic or check sharding subroutines directly without
     requiring multiple ranks.
     """
-
-    @classmethod
-    def _resolved_device_type(cls) -> str:
-        dt = cls.device_type
-        if dt == "privateuse1":
-            dt = torch._C._get_privateuse1_backend_name()
-        return dt
 
     @classmethod
     def backend_str(cls, device=None) -> str:
