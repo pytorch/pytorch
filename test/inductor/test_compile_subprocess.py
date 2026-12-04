@@ -18,7 +18,9 @@ import torch.library
 from torch._inductor.compile_fx import _InProcessFxCompile, FxCompile, FxCompileMode
 from torch._inductor.graph import GraphLowering
 from torch._inductor.test_case import TestCase
+from torch.testing._internal.common_device_type import onlyAccelerator
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     IS_CI,
     IS_WINDOWS,
     isRocmArchAnyOf,
@@ -29,7 +31,6 @@ from torch.testing._internal.common_utils import (
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
     IS_BIG_GPU,
-    requires_gpu,
     requires_triton,
     RUN_CPU,
     RUN_GPU,
@@ -134,7 +135,7 @@ class TestSubprocess(TestCase):
         TestCase.tearDown(self)
         torch._dynamo.reset()
 
-    @requires_gpu()
+    @onlyAccelerator
     @requires_triton()
     @unittest.skipIf(
         not IS_BIG_GPU, "Skipping triton backend only since not big GPU (not enough SM)"
@@ -275,6 +276,7 @@ class TestSubprocess(TestCase):
 if RUN_CPU:
 
     class CpuTests(TestSubprocess):
+        hw_classification = HardwareClassification.CPU
         common = check_model
         device = "cpu"
 
@@ -285,6 +287,7 @@ if RUN_CPU:
 if RUN_GPU and not TEST_WITH_ASAN:
 
     class GPUTests(TestSubprocess):
+        hw_classification = HardwareClassification.ACCELERATOR
         common = check_model_gpu
         device = GPU_TYPE
 
