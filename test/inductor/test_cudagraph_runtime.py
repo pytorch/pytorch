@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import torch
+from torch._custom_class_base import CustomClassBase
 from torch._dynamo.utils import counters
 from torch._inductor import config
 from torch._inductor.cudagraph_runtime import (
@@ -53,9 +54,104 @@ from torch.testing._internal.common_utils import (
 from torch.utils._triton import has_triton_package
 
 
+class _RuntimeLayerName(CustomClassBase):
+    def __init__(self, value):
+        self.value = value
+
+    def __eq__(self, other):
+        return isinstance(other, _RuntimeLayerName) and self.value == other.value
+
+    def __hash__(self):
+        return 0
+
+    def __fx_repr__(self):
+        return (
+            f"_RuntimeLayerName({self.value!r})",
+            {"_RuntimeLayerName": _RuntimeLayerName},
+        )
+
+
 @instantiate_parametrized_tests
 class TestCapturePlanning(TestCase):
     hw_classification = HardwareClassification.CPU
+
+    @parametrize("hoist", [False, True])
+    @parametrize("hash_collision", [False, True])
+    def test_input_key_constant_opaque_value(self, hoist, hash_collision):
+        from torch._custom_class_base import CustomClassBase
+        from torch._library.opaque_object import (
+            register_custom_class,
+            unregister_custom_class,
+        )
+
+        class LayerName(CustomClassBase):
+            def __init__(self, value):
+                self.value = value
+
+            def __eq__(self, other):
+                return isinstance(other, LayerName) and self.value == other.value
+
+            def __hash__(self):
+                return 0 if hash_collision else hash(self.value)
+
+            def __fx_repr__(self):
+                return (f"LayerName({self.value!r})", {"LayerName": LayerName})
+
+        register_custom_class(LayerName, typ="constant", hoist=hoist)
+        self.addCleanup(unregister_custom_class, LayerName)
+        first = LayerName("layer.0")
+        first_key = _key([1, first, None])
+        second_key = _key([1, LayerName("layer.1"), None])
+        self.assertEqual(first_key, _key([1, LayerName("layer.0"), None]))
+        self.assertNotEqual(first_key, second_key)
+        lookup = {first_key: "first", second_key: "second"}
+        self.assertEqual(lookup[_key([1, LayerName("layer.0"), None])], "first")
+        self.assertEqual(lookup[_key([1, LayerName("layer.1"), None])], "second")
+        self.assertIs(_placeholder_inputs([first])[0], first)
+
+    @parametrize("registered", [False, True])
+    def test_input_key_rejects_stateful_opaque_value(self, registered):
+        from torch._custom_class_base import CustomClassBase
+        from torch._library.opaque_object import (
+            register_custom_class,
+            unregister_custom_class,
+        )
+
+        class Stateful(CustomClassBase):
+            pass
+
+        if registered:
+            register_custom_class(Stateful, typ="symbolic")
+            self.addCleanup(unregister_custom_class, Stateful)
+        with self.assertRaisesRegex(CaptureDeclined, "unsupported input type"):
+            _key([Stateful()])
+
+    @parametrize("base", [torch.Tensor, torch.nn.Parameter])
+    def test_input_key_rejects_opaque_tensor_subclass(self, base):
+        from torch._library.opaque_object import (
+            register_custom_class,
+            unregister_custom_class,
+        )
+
+        class OpaqueTensor(base):
+            @property
+            def dtype(self):
+                raise AssertionError("Unsupported tensor metadata must not execute")
+
+            def __eq__(self, other):
+                return self is other
+
+            def __hash__(self):
+                return id(self)
+
+            def __fx_repr__(self):
+                return ("OpaqueTensor()", {"OpaqueTensor": OpaqueTensor})
+
+        register_custom_class(OpaqueTensor, typ="constant", hoist=True)
+        self.addCleanup(unregister_custom_class, OpaqueTensor)
+        value = torch.Tensor._make_subclass(OpaqueTensor, torch.tensor(1.25), False)
+        with self.assertRaisesRegex(CaptureDeclined, "unsupported input type"):
+            _key([value])
 
     @parametrize("requires_grad", [False, True])
     def test_input_key_parameter_subclass(self, requires_grad):
@@ -1391,6 +1487,63 @@ class TestRuntimeGraph(TestCase):
         tensor = torch.empty(4, device=device).as_subclass(TensorSubclass)
         with self.assertRaisesRegex(CaptureDeclined, "unsupported input type"):
             _key([tensor])
+
+    def test_constant_opaque_input_capture_and_replay(self, device):
+        from torch._library.opaque_object import (
+            register_custom_class,
+            unregister_custom_class,
+        )
+
+        register_custom_class(_RuntimeLayerName, typ="constant", hoist=True)
+        self.addCleanup(unregister_custom_class, _RuntimeLayerName)
+
+        @torch.library.custom_op("runtime_test::constant_opaque_input", mutates_args=())
+        def opaque_op(x: torch.Tensor, name: _RuntimeLayerName) -> torch.Tensor:
+            return x * 2 if name.value == "double" else x.square()
+
+        @opaque_op.register_fake
+        def _(x, name):
+            return torch.empty_like(x)
+
+        def fn(x, label):
+            return opaque_op(x, _RuntimeLayerName(label))
+
+        compiled = torch.compile(
+            fn,
+            fullgraph=True,
+            options={
+                "triton.cudagraphs": True,
+                "triton.cudagraph_runtime": True,
+                "triton.cudagraph_runtime_strict": True,
+            },
+        )
+        retained = []
+        graphs_before = counters["stats"]["unique_graphs"]
+        for step, value in enumerate(["double", "square"] * 4):
+            x = torch.randn(128, device=device)
+            expected = x * 2 if value == "double" else x.square()
+            before = counters["inductor"].copy()
+            actual = compiled(x, value)
+            self.assertEqual(actual, expected)
+            if step >= 2:
+                self.assertGreater(
+                    counters["inductor"]["cudagraph_runtime_replays"],
+                    before["cudagraph_runtime_replays"],
+                )
+                self.assertEqual(
+                    counters["inductor"]["cudagraph_runtime_direct_calls"],
+                    before["cudagraph_runtime_direct_calls"],
+                )
+            if step >= 4:
+                self.assertEqual(
+                    counters["inductor"]["cudagraph_runtime_captures"],
+                    before["cudagraph_runtime_captures"],
+                )
+            retained.append((actual, expected))
+        for actual, expected in retained:
+            self.assertEqual(actual, expected)
+        self.assertEqual(counters["stats"]["unique_graphs"] - graphs_before, 1)
+        self.assertEqual(counters["inductor"]["cudagraph_runtime_declines"], 0)
 
     @parametrize("subclass,requires_grad", [(True, False), (True, True), (False, True)])
     def test_parameter_subclass_capture_and_replay(
