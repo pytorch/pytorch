@@ -17,7 +17,7 @@ import threading
 import traceback
 import weakref
 from collections import defaultdict, deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from itertools import pairwise
 from types import SimpleNamespace
 from typing import Any, TYPE_CHECKING
@@ -68,6 +68,7 @@ class _Capture:
     host_ranges: tuple[_Range, ...]
     events: tuple[tuple[int, int], ...]
     empty_inputs: tuple[torch.Tensor, ...]
+    host_copies: tuple[Any, ...] = ()
 
     def close(self, *, keep_graph=False):
         self.outputs = ()
@@ -131,7 +132,9 @@ def _placeholder_inputs(inputs) -> list[Any]:
     return result
 
 
-def _capture(model, inputs, graph, allocator, stream) -> _Capture:
+def _capture(
+    model, inputs, graph, allocator, stream, *, indirect_pointers=False
+) -> _Capture:
     torch._C._cuda_graph_clear_workspaces(stream.cuda_stream)
     pool = torch.cuda.MemPool(allocator)
     device = stream.device_index
@@ -165,13 +168,19 @@ def _capture(model, inputs, graph, allocator, stream) -> _Capture:
             for i in host_values
             if (item := info[i]) is not None
         )
-        with torch.cuda.graph(
-            graph, pool=pool, stream=stream, capture_error_mode="thread_local"
-        ):
-            outputs = model(args)
-            if isinstance(outputs, (tuple, list)):
-                outputs = tuple(outputs)
-            args.clear()
+        observer: Any = nullcontext()
+        if indirect_pointers:
+            from torch._inductor.runtime.cudagraph_indirect import HostCopyRecorder
+
+            observer = HostCopyRecorder(stream.cuda_stream)
+        with observer as copies:
+            with torch.cuda.graph(
+                graph, pool=pool, stream=stream, capture_error_mode="thread_local"
+            ):
+                outputs = model(args)
+                if isinstance(outputs, (tuple, list)):
+                    outputs = tuple(outputs)
+                args.clear()
         if any(_scalar_bytes(t) != value for t, value in host_values.values()):
             raise CaptureDeclined("capture mutated a CPU scalar input")
         torch._C._cuda_graph_clear_workspaces(stream.cuda_stream)
@@ -180,14 +189,22 @@ def _capture(model, inputs, graph, allocator, stream) -> _Capture:
             raise CaptureDeclined("compiled callable must return a tuple or list")
         ranges = tuple(_Range(a, n, arguments.get(a)) for a, n in allocated if n)
         try:
-            nodes = torch._C._cuda_graph_runtime_nodes(graph)
+            nodes = (
+                torch._C._cuda_graph_runtime_nodes(graph, True)
+                if indirect_pointers
+                else torch._C._cuda_graph_runtime_nodes(graph)
+            )
         except RuntimeError as error:
             if "requires completion dependencies" not in str(error):
                 raise
             from torch._inductor.runtime.cudagraph_nodes import complete_dependencies
 
             complete_dependencies(graph)
-            nodes = torch._C._cuda_graph_runtime_nodes(graph)
+            nodes = (
+                torch._C._cuda_graph_runtime_nodes(graph, True)
+                if indirect_pointers
+                else torch._C._cuda_graph_runtime_nodes(graph)
+            )
         return _Capture(
             graph,
             pool,
@@ -199,6 +216,7 @@ def _capture(model, inputs, graph, allocator, stream) -> _Capture:
             host_ranges,
             tuple(allocated),
             empty_inputs,
+            () if copies is None else copies.records,
         )
     except BaseException as error:
         torch._C._cuda_hostTracePoolLog(device, pool.id, False)
@@ -402,6 +420,12 @@ def _build_variant(
         if a[2] != b[2]:
             raise CaptureDeclined("RNG consumption changed between captures")
         rng.extend(zip(a[:2], b[:2]))
+    indirect = []
+    if first.host_copies or second.host_copies:
+        from torch._inductor.runtime.cudagraph_indirect import indirect_copies
+
+        indirect = indirect_copies(first, second, range_index, rng, host_index)
+    host_updates = {copy.node: copy for copy in indirect if copy.node is not None}
     rows = _Rows()
     zero = rows.constant(0)
     valid = rows.constant(1)
@@ -431,14 +455,29 @@ def _build_variant(
             index, offset = found
             relocations.append([(0, 0, index, offset)])
         elif a["kind"] == "memcpy":
-            if a["bytes"] != b["bytes"]:
+            if a["bytes"] != b["bytes"] or a.get("copy_kind", 3) != b.get(
+                "copy_kind", 3
+            ):
                 raise CaptureDeclined("memcpy extent changed")
             fields = []
-            for name in ("dst", "src"):
+            host_copy = a.get("copy_kind", 3) == 1
+            if host_copy and j not in host_updates:
+                raise CaptureDeclined("host copy requires indirect-pointer discovery")
+            for name in ("dst",) if host_copy else ("dst", "src"):
                 found = range_index.find(a[name])
+                if (
+                    host_copy
+                    and found is None
+                    and _RangeIndex(second.ranges).find(b[name]) is None
+                    and a[name] == b[name]
+                ):
+                    fields.append((0, 0, -1, a[name]))
+                    continue
                 if found is None or b[name] != a[name] + _SHIFT:
                     raise CaptureDeclined("unclassified memcpy operand")
                 index, offset = found
+                if host_copy and offset + a["bytes"] > first.ranges[index].size:
+                    raise CaptureDeclined("host copy exceeds captured allocation")
                 fields.append((0, 0, index, offset))
             relocations.append(fields)
         else:
@@ -514,6 +553,8 @@ def _build_variant(
             argument_rows[r.argument] = rows.pointer(r.argument)
 
     def source(index, displacement):
+        if index == -1:
+            return rows.constant(displacement), -1, 0
         r = first.ranges[index]
         if r.argument is not None:
             t = first.inputs[r.argument]
@@ -526,7 +567,8 @@ def _build_variant(
         return zero, base, offset + displacement
 
     launches: list[tuple[Any, ...]] = []
-    for node, fields in zip(first.nodes, relocations):
+    indirect_specs = []
+    for node_index, (node, fields) in enumerate(zip(first.nodes, relocations)):
         if node["kind"] == "kernel":
             images = tuple(node["images"])
             launches.append(
@@ -559,9 +601,46 @@ def _build_variant(
             )
 
         elif node["kind"] == "memcpy":
-            dst, src = (source(index, offset) for _, _, index, offset in fields)
-            launches.append(
-                (2, node["node"], dst, src, rows.constant(node["bytes"]), 3, -1)
+            if node.get("copy_kind", 3) == 1:
+                from torch._inductor.runtime.cudagraph_indirect import host_source
+
+                copy = host_updates[node_index]
+                owner = host_source(node, copy.image)
+                _, _, index, offset = fields[0]
+                dst = (
+                    source(index, offset)
+                    if index >= 0
+                    else (rows.constant(offset), -1, 0)
+                )
+                src = rows.constant(owner.data_ptr()), -1, 0
+                indirect_specs.append(
+                    (
+                        len(launches),
+                        0,
+                        copy.image,
+                        tuple((at, source(i, delta)) for at, i, delta in copy.fields),
+                        owner,
+                    )
+                )
+                launches.append(
+                    (2, node["node"], dst, src, rows.constant(node["bytes"]), 1, -1)
+                )
+            else:
+                dst, src = (source(index, offset) for _, _, index, offset in fields)
+                launches.append(
+                    (2, node["node"], dst, src, rows.constant(node["bytes"]), 3, -1)
+                )
+
+    for copy in indirect:
+        if copy.node is None:
+            indirect_specs.append(
+                (
+                    -1,
+                    copy.destination,
+                    copy.image,
+                    tuple((at, source(i, delta)) for at, i, delta in copy.fields),
+                    None,
+                )
             )
 
     views = []
@@ -629,6 +708,7 @@ def _build_variant(
         disagreement=RuntimeError,
         replay_hooks=(hooks._global_replay_start_hooks, hooks._global_replay_end_hooks),
         argument_pairs=(),
+        indirects=tuple(indirect_specs),
     )
     flags = tuple((t.is_conj(), t.is_neg()) for t in tensor_outputs)
     if not any(conj or neg for conj, neg in flags) and not any(
@@ -639,8 +719,19 @@ def _build_variant(
     functions = OrderedSet(
         node["function"] for node in first.nodes if node["kind"] == "kernel"
     )
+    native = torch._C._HostTraceVariant(spec)
+    if indirect:
+        counters["inductor"]["cudagraph_runtime_indirect_host_copies"] += len(
+            host_updates
+        )
+        counters["inductor"]["cudagraph_runtime_indirect_device_updates"] += sum(
+            copy.node is None for copy in indirect
+        )
+        counters["inductor"]["cudagraph_runtime_indirect_pointer_fields"] += sum(
+            len(copy.fields) for copy in indirect
+        )
     return _ConcreteVariant(
-        torch._C._HostTraceVariant(spec),
+        native,
         tuple(output_layout),
         flags,
         tuple(kernel for kernel in kernels if kernel.function in functions),
@@ -681,15 +772,18 @@ class _ConcreteVariant:
 class RuntimeGraphPolicy(CUDAGraphPolicy):
     """Opt-in concrete-capture frontend for the native parameterized runtime."""
 
-    def __init__(self, *, strict: bool = False):
+    def __init__(self, *, strict: bool = False, indirect_pointers: bool = False):
         self.strict = strict
+        self.indirect_pointers = indirect_pointers
 
     def cudagraphify(
         self, model, example_inputs, static_input_idxs, *, device_index, **kwargs
     ):
         if kwargs.get("kernel_free_cudagraph", False):
             return model
-        return _Installation(model, device_index, self.strict)
+        return _Installation(
+            model, device_index, self.strict, indirect_pointers=self.indirect_pointers
+        )
 
 
 class _VariantCache:
@@ -738,10 +832,11 @@ def _preserve_triton_modules():
 
 
 class _Installation:
-    def __init__(self, model, device, strict):
+    def __init__(self, model, device, strict, *, indirect_pointers=False):
         self.model = model
         self.device = device
         self.strict = strict
+        self.indirect_pointers = indirect_pointers
         self.lock = threading.RLock()
         self.local = _ThreadState(self.lock)
         self.stream = None
@@ -807,10 +902,20 @@ class _Installation:
                 first = second = None
                 try:
                     first = _capture(
-                        self.model, inputs, first_graph, first_allocator, stream
+                        self.model,
+                        inputs,
+                        first_graph,
+                        first_allocator,
+                        stream,
+                        indirect_pointers=self.indirect_pointers,
                     )
                     second = _capture(
-                        self.model, inputs, second_graph, second_allocator, stream
+                        self.model,
+                        inputs,
+                        second_graph,
+                        second_allocator,
+                        stream,
+                        indirect_pointers=self.indirect_pointers,
                     )
                     if any(
                         node["kind"] == "memcpy" for node in first.nodes + second.nodes

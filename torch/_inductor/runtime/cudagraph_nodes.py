@@ -74,6 +74,8 @@ def replace_device_copies(capture: _Capture, stream: torch.cuda.Stream) -> None:
     for index, node in enumerate(capture.nodes):
         if node["kind"] != "memcpy":
             continue
+        if node.get("copy_kind", 3) != 3:
+            continue
         if node.get("height", 1) <= 1:
             params = _check_cuda_bindings(
                 runtime.cudaGraphMemcpyNodeGetParams(node["node"])

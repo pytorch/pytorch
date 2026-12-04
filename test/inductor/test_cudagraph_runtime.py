@@ -14,6 +14,7 @@ import unittest
 import weakref
 from copy import deepcopy
 from itertools import pairwise
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
@@ -162,6 +163,581 @@ class TestCapturePlanning(TestCase):
         gc.collect()
         self.assertIsNone(reference())
         self.assertEqual(len(key[0]), 1)
+
+    @parametrize("value,expected", [(None, False), ("0", False), ("1", True)])
+    def test_indirect_pointer_environment(self, value, expected):
+        env = os.environ.copy()
+        env.pop("TORCHINDUCTOR_CUDAGRAPH_RUNTIME_INDIRECT_POINTERS", None)
+        if value is not None:
+            env["TORCHINDUCTOR_CUDAGRAPH_RUNTIME_INDIRECT_POINTERS"] = value
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from torch._inductor import config; print(int(config.triton.cudagraph_runtime_indirect_pointers))",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(result.stdout.strip(), str(int(expected)))
+
+    def test_indirect_policy_survives_config_scope(self):
+        from torch._inductor.output_code import _active_cudagraph_policy
+
+        with config.patch(
+            {
+                "triton.cudagraph_runtime": True,
+                "triton.cudagraph_runtime_indirect_pointers": True,
+            }
+        ):
+            policy = _active_cudagraph_policy()
+        runner = policy.cudagraphify(lambda args: (), (), (), device_index=0)
+        self.assertTrue(runner.indirect_pointers)
+        ordinary = RuntimeGraphPolicy().cudagraphify(
+            lambda args: (), (), (), device_index=0
+        )
+        self.assertFalse(ordinary.indirect_pointers)
+
+    def test_indirect_dependency_is_optional(self):
+        from torch._inductor.runtime.cudagraph_indirect import HostCopyRecorder
+
+        with mock.patch.dict(sys.modules, {"cupti": None}):
+            RuntimeGraphPolicy().cudagraphify(lambda args: (), (), (), device_index=0)
+            with self.assertRaisesRegex(CaptureDeclined, "optional cupti-python"):
+                with HostCopyRecorder(1):
+                    pass
+
+    def indirect_capture_pair(self, captured, offset=0):
+        from torch._inductor.runtime.cudagraph_indirect import HostCopy
+
+        result = []
+        for shift in (0, 256):
+            image = bytes(offset) + struct.pack("<QQ", 0x10004 + shift, 17)
+            copy = HostCopy(0x70000 + shift * 3, 0x90000, len(image), image, 7, True)
+            nodes = []
+            if captured:
+                nodes = [
+                    {
+                        "kind": "memcpy",
+                        "copy_kind": 1,
+                        "dependencies": [],
+                        "src": copy.source,
+                        "dst": copy.destination,
+                        "bytes": copy.size,
+                    }
+                ]
+            result.append(
+                SimpleNamespace(
+                    ranges=(_Range(0x10000 + shift, 512),),
+                    nodes=nodes,
+                    host_copies=(copy,),
+                )
+            )
+        return result
+
+    @parametrize("captured", [False, True])
+    @parametrize("offset", [0, 4])
+    def test_indirect_pointer_discovery(self, captured, offset):
+        from torch._inductor.runtime.cudagraph_indirect import indirect_copies
+
+        first, second = self.indirect_capture_pair(captured, offset)
+        (copy,) = indirect_copies(first, second, _RangeIndex(first.ranges))
+        self.assertEqual(copy.node, 0 if captured else None)
+        self.assertEqual(copy.fields, ((offset, 0, 4),))
+        self.assertEqual(copy.image, first.host_copies[0].image)
+
+    def test_indirect_captured_sources_follow_dependencies(self):
+        from torch._inductor.runtime.cudagraph_indirect import indirect_copies
+
+        first, second = self.indirect_capture_pair(True)
+        for capture in (first, second):
+            copy = capture.host_copies[0]
+            last = dataclasses.replace(copy, image=bytes(8) + copy.image[:8])
+            capture.host_copies = copy, last
+            node = capture.nodes[0]
+            capture.nodes = [dict(node, dependencies=[1]), dict(node, dependencies=[])]
+        updates = indirect_copies(first, second, _RangeIndex(first.ranges))
+        self.assertEqual(
+            [(x.node, x.fields) for x in updates],
+            [(1, ((0, 0, 4),)), (0, ((8, 0, 4),))],
+        )
+
+    def test_indirect_captured_staging_source(self):
+        from torch._inductor.runtime.cudagraph_indirect import indirect_copies
+
+        first, second = self.indirect_capture_pair(True)
+        for capture in (first, second):
+            capture.nodes[0]["src"] = 0xA0000
+        (copy,) = indirect_copies(first, second, _RangeIndex(first.ranges))
+        self.assertEqual(copy.fields, ((0, 0, 4),))
+
+    @parametrize("captured", [False, True])
+    def test_indirect_pointer_table_multiple_allocations(self, captured):
+        from torch._inductor.runtime.cudagraph_indirect import indirect_copies
+
+        first, second = self.indirect_capture_pair(captured)
+        for capture, shift in ((first, 0), (second, 256)):
+            capture.ranges += (_Range(0x20000 + shift, 512),)
+            image = struct.pack(
+                "<QQQQQ", 0x10004 + shift, 0x20018 + shift, 0x10004 + shift, 17, 0
+            )
+            capture.host_copies = (
+                dataclasses.replace(
+                    capture.host_copies[0], size=len(image), image=image
+                ),
+            )
+            if captured:
+                capture.nodes[0]["bytes"] = len(image)
+        (copy,) = indirect_copies(first, second, _RangeIndex(first.ranges))
+        self.assertEqual(copy.fields, ((0, 0, 4), (8, 1, 24), (16, 0, 4)))
+        self.assertEqual(copy.image, first.host_copies[0].image)
+
+    @parametrize("captured", [False, True])
+    def test_indirect_pointer_allocation_change_declines(self, captured):
+        from torch._inductor.runtime.cudagraph_indirect import indirect_copies
+
+        first, second = self.indirect_capture_pair(captured)
+        first.ranges += (_Range(0x20000, 512),)
+        second.ranges += (_Range(0x20100, 512),)
+        second.host_copies = (
+            dataclasses.replace(
+                second.host_copies[0], image=struct.pack("<QQ", 0x20104, 17)
+            ),
+        )
+        with self.assertRaisesRegex(CaptureDeclined, "pointer|allocation|offset"):
+            indirect_copies(first, second, _RangeIndex(first.ranges))
+
+    @parametrize("captured", [False, True])
+    def test_indirect_pointer_offset_change_declines(self, captured):
+        from torch._inductor.runtime.cudagraph_indirect import indirect_copies
+
+        first, second = self.indirect_capture_pair(captured)
+        second.host_copies = (
+            dataclasses.replace(
+                second.host_copies[0], image=struct.pack("<QQ", 0x10108, 17)
+            ),
+        )
+        with self.assertRaisesRegex(CaptureDeclined, "interior offset changed"):
+            indirect_copies(first, second, _RangeIndex(first.ranges))
+
+    @parametrize("before_start", [False, True])
+    def test_eager_indirect_placeholder_destination_declines(self, before_start):
+        from torch._inductor.runtime.cudagraph_indirect import indirect_copies
+
+        first, second = self.indirect_capture_pair(False)
+        for capture in (first, second):
+            destination = (
+                capture.ranges[0].address - 8
+                if before_start
+                else capture.ranges[0].address
+            )
+            capture.host_copies = (
+                dataclasses.replace(capture.host_copies[0], destination=destination),
+            )
+        with self.assertRaisesRegex(CaptureDeclined, "aliased placeholder"):
+            indirect_copies(first, second, _RangeIndex(first.ranges))
+
+    def test_eager_indirect_requires_ordering(self):
+        from torch._inductor.runtime.cudagraph_indirect import indirect_copies
+
+        first, second = self.indirect_capture_pair(False)
+        second.host_copies = (
+            dataclasses.replace(second.host_copies[0], ordered=False),
+        )
+        with self.assertRaisesRegex(CaptureDeclined, "not ordered"):
+            indirect_copies(first, second, _RangeIndex(first.ranges))
+
+    def test_indirect_captured_copy_cannot_be_misclassified_as_eager(self):
+        from torch._inductor.runtime.cudagraph_indirect import indirect_copies
+
+        first, second = self.indirect_capture_pair(False)
+        first.host_copies = (dataclasses.replace(first.host_copies[0], captured=True),)
+        with self.assertRaisesRegex(CaptureDeclined, "missing its memcpy node"):
+            indirect_copies(first, second, _RangeIndex(first.ranges))
+
+    def test_indirect_ignores_unrelated_eager_initialization(self):
+        from torch._inductor.runtime.cudagraph_indirect import HostCopy, indirect_copies
+
+        first, second = self.indirect_capture_pair(False)
+        first.host_copies = (
+            HostCopy(1, 0x80000, 16, bytes(16), 7, True),
+        ) + first.host_copies
+        (copy,) = indirect_copies(first, second, _RangeIndex(first.ranges))
+        self.assertEqual(copy.fields, ((0, 0, 4),))
+
+    @parametrize("offset", [0, 4, 8])
+    def test_indirect_later_eager_write(self, offset):
+        from torch._inductor.runtime.cudagraph_indirect import HostCopy, indirect_copies
+
+        first, second = self.indirect_capture_pair(False)
+        for capture in (first, second):
+            original = capture.host_copies[0]
+            overwrite = HostCopy(
+                0x80000, original.destination + offset, 4, bytes(4), 7, True, False
+            )
+            capture.host_copies += (overwrite,)
+        if offset < 8:
+            with self.assertRaisesRegex(CaptureDeclined, "overwritten"):
+                indirect_copies(first, second, _RangeIndex(first.ranges))
+        else:
+            (copy,) = indirect_copies(first, second, _RangeIndex(first.ranges))
+            self.assertEqual(copy.fields, ((0, 0, 4),))
+
+    @parametrize("captured", [False, True])
+    @parametrize("rng_only", [False, True])
+    def test_indirect_rng_addresses(self, captured, rng_only):
+        from torch._inductor.runtime.cudagraph_indirect import indirect_copies
+
+        first, second = self.indirect_capture_pair(captured)
+        rng = ((0xA0000, 0xB0000),)
+        for capture, pointer in ((first, rng[0][0]), (second, rng[0][1])):
+            copy = capture.host_copies[0]
+            image = (b"" if rng_only else copy.image) + struct.pack("<Q", pointer)
+            capture.host_copies = (
+                dataclasses.replace(copy, size=len(image), image=image),
+            )
+            if captured:
+                capture.nodes[0]["bytes"] = len(image)
+        (copy,) = indirect_copies(first, second, _RangeIndex(first.ranges), rng)
+        expected = (
+            ((0, -1, rng[0][0]),) if rng_only else ((0, 0, 4), (16, -1, rng[0][0]))
+        )
+        self.assertEqual(copy.fields, expected)
+
+    @parametrize("driver", [False, True])
+    def test_indirect_snapshot_survives_host_reuse(self, driver):
+        from torch._inductor.runtime.cudagraph_indirect import (
+            _DriverCopy,
+            _RuntimeCopy,
+            HostCopyRecorder,
+        )
+
+        storage = ctypes.create_string_buffer(struct.pack("<QQ", 0x10004, 17))
+        if driver:
+            params = _DriverCopy(0x90000, ctypes.addressof(storage), 16, 7)
+        else:
+            params = _RuntimeCopy(0x90000, ctypes.addressof(storage), 16, 1, 7)
+        recorder = HostCopyRecorder(7)
+        operation = "driver_async" if driver else "runtime_async"
+        copy = recorder._snapshot(operation, ctypes.addressof(params))
+        ctypes.memmove(storage, struct.pack("<QQ", 0x10104, 18), 16)
+        self.assertEqual(copy.image, struct.pack("<QQ", 0x10004, 17))
+
+    @parametrize("captured", [False, True])
+    @parametrize("status", [0, 1])
+    def test_indirect_nested_memcpy_callbacks(self, captured, status):
+        from cuda.bindings import runtime
+
+        from torch._inductor.runtime.cudagraph_indirect import (
+            _DriverCopy,
+            _RuntimeCopy,
+            HostCopyRecorder,
+        )
+
+        image = struct.pack("<QQ", 0x10004, 17)
+        storage = ctypes.create_string_buffer(image)
+        source = ctypes.addressof(storage)
+        outer = _RuntimeCopy(0x90000, source, len(image), 1, 7)
+        nested = _DriverCopy(0x90000, source, len(image), 7)
+        later = _DriverCopy(0xA0000, source, len(image), 7)
+        recorder = HostCopyRecorder(7)
+        recorder._operations = {(1, 2): "runtime_async", (3, 4): "driver_async"}
+        success, result = ctypes.c_int(0), ctypes.c_int(status)
+        cuda_success = runtime.cudaError_t.cudaSuccess
+
+        def callback(domain, cbid, params, correlation, site, result):
+            recorder._callback(
+                None,
+                domain,
+                cbid,
+                SimpleNamespace(
+                    callback_site=site,
+                    correlation_id=correlation,
+                    function_params=ctypes.addressof(params),
+                    function_return_value=ctypes.addressof(result),
+                ),
+            )
+
+        with (
+            mock.patch.object(
+                runtime,
+                "cudaStreamIsCapturing",
+                return_value=(cuda_success, int(captured)),
+            ),
+            mock.patch.object(
+                runtime,
+                "cudaEventCreateWithFlags",
+                side_effect=[
+                    (cuda_success, 17),
+                    (cuda_success, 19),
+                    (cuda_success, 23),
+                ],
+            ),
+            mock.patch.object(runtime, "cudaEventRecord", return_value=(cuda_success,)),
+            mock.patch.object(
+                runtime, "cudaEventSynchronize", return_value=(cuda_success,)
+            ),
+            mock.patch.object(
+                runtime, "cudaEventDestroy", return_value=(cuda_success,)
+            ),
+        ):
+            callback(1, 2, outer, 11, 0, result)
+            callback(3, 4, nested, 13, 0, result)
+            callback(3, 4, nested, 13, 1, result)
+            callback(1, 2, outer, 11, 1, result)
+            callback(3, 4, later, 15, 0, success)
+            callback(3, 4, later, 15, 1, success)
+            recorder.__exit__(None, None, None)
+
+        self.assertIsNone(recorder._error)
+        self.assertEqual(
+            [copy.destination for copy in recorder.records],
+            ([0x90000] if status == 0 else []) + [0xA0000],
+        )
+        for copy in recorder.records:
+            self.assertEqual((copy.source, copy.size, copy.image), (source, 16, image))
+            self.assertEqual(copy.captured, captured)
+            self.assertTrue(copy.ordered)
+
+    @parametrize("ordering", ["stream_sync", "event_sync", "stream_wait"])
+    def test_indirect_side_stream_ordering(self, ordering):
+        from cuda.bindings import runtime
+
+        from torch._inductor.runtime.cudagraph_indirect import (
+            HostCopy,
+            HostCopyRecorder,
+        )
+
+        recorder = HostCopyRecorder(7)
+        recorder._complete(
+            "runtime_async",
+            HostCopy(1, 2, 8, bytes(8), 9, captured=False, completion=13),
+        )
+        if ordering == "stream_sync":
+            recorder._complete(ordering, (9,))
+        else:
+            recorder._complete("event_record", (11, 9))
+            recorder._complete(ordering, (11,) if ordering == "event_sync" else (7, 11))
+        with mock.patch.object(
+            runtime,
+            "cudaEventSynchronize",
+            return_value=(runtime.cudaError_t.cudaSuccess,),
+        ) as complete:
+            recorder.__exit__(None, None, None)
+        self.assertEqual(complete.call_count, int(ordering == "stream_wait"))
+        self.assertTrue(recorder.records[0].ordered)
+
+    @parametrize(
+        "ordering", ["device_sync", "stream_sync", "event_sync", "stream_wait"]
+    )
+    def test_indirect_upload_requires_matching_stream_order(self, ordering):
+        from torch._inductor.runtime.cudagraph_indirect import (
+            HostCopyRecorder,
+            indirect_copies,
+        )
+
+        first, second = self.indirect_capture_pair(False)
+        for capture in (first, second):
+            recorder = HostCopyRecorder(7)
+            copy = dataclasses.replace(
+                capture.host_copies[0], stream=9, ordered=False, captured=False
+            )
+            recorder._complete("runtime_async", copy)
+            if ordering == "device_sync":
+                recorder._complete(ordering, ())
+            elif ordering == "stream_sync":
+                recorder._complete(ordering, (11,))
+            elif ordering == "event_sync":
+                recorder._complete("event_record", (13, 11))
+                recorder._complete(ordering, (13,))
+            else:
+                recorder._complete("event_record", (13, 9))
+                recorder._complete(ordering, (11, 13))
+            recorder.__exit__(None, None, None)
+            capture.host_copies = recorder.records
+            self.assertEqual(recorder.records[0].ordered, ordering == "device_sync")
+
+        if ordering == "device_sync":
+            (copy,) = indirect_copies(first, second, _RangeIndex(first.ranges))
+            self.assertEqual(copy.fields, ((0, 0, 4),))
+        else:
+            with self.assertRaisesRegex(CaptureDeclined, "not ordered"):
+                indirect_copies(first, second, _RangeIndex(first.ranges))
+
+    @parametrize("ordering", ["event_sync", "stream_wait"])
+    def test_indirect_event_does_not_order_later_upload(self, ordering):
+        from cuda.bindings import runtime
+
+        from torch._inductor.runtime.cudagraph_indirect import (
+            HostCopyRecorder,
+            indirect_copies,
+        )
+
+        first, second = self.indirect_capture_pair(False)
+        for capture in (first, second):
+            recorder = HostCopyRecorder(7)
+            copy = dataclasses.replace(
+                capture.host_copies[0],
+                stream=9,
+                ordered=False,
+                captured=False,
+                completion=17,
+            )
+            recorder._complete("runtime_async", copy)
+            recorder._complete("event_record", (13, 9))
+            recorder._complete(
+                "runtime_async", dataclasses.replace(copy, destination=0xB0000)
+            )
+            recorder._complete(ordering, (13,) if ordering == "event_sync" else (7, 13))
+            with mock.patch.object(
+                runtime,
+                "cudaEventSynchronize",
+                return_value=(runtime.cudaError_t.cudaSuccess,),
+            ) as complete:
+                recorder.__exit__(None, None, None)
+            self.assertEqual(complete.call_count, int(ordering == "stream_wait"))
+            self.assertEqual([copy.ordered for copy in recorder.records], [True, False])
+            capture.host_copies = recorder.records
+
+        with self.assertRaisesRegex(CaptureDeclined, "not ordered"):
+            indirect_copies(first, second, _RangeIndex(first.ranges))
+
+    @parametrize("wait_before_rerecord", [False, True])
+    def test_indirect_event_rerecording(self, wait_before_rerecord):
+        from cuda.bindings import runtime
+
+        from torch._inductor.runtime.cudagraph_indirect import (
+            HostCopy,
+            HostCopyRecorder,
+        )
+
+        recorder = HostCopyRecorder(7)
+        copy = HostCopy(1, 2, 8, bytes(8), 9, captured=False, completion=17)
+        recorder._complete("runtime_async", copy)
+        recorder._complete("event_record", (13, 9))
+        if wait_before_rerecord:
+            recorder._complete("stream_wait", (7, 13))
+        recorder._complete(
+            "runtime_async", dataclasses.replace(copy, destination=3, completion=19)
+        )
+        recorder._complete("event_record", (13, 9))
+        if not wait_before_rerecord:
+            recorder._complete("stream_wait", (7, 13))
+        with mock.patch.object(
+            runtime,
+            "cudaEventSynchronize",
+            return_value=(runtime.cudaError_t.cudaSuccess,),
+        ) as complete:
+            recorder.__exit__(None, None, None)
+        self.assertEqual(
+            [call.args for call in complete.call_args_list],
+            [(17,)] if wait_before_rerecord else [(17,), (19,)],
+        )
+        self.assertEqual(
+            [copy.ordered for copy in recorder.records],
+            [True, not wait_before_rerecord],
+        )
+
+    @parametrize("join_later_upload", [False, True])
+    def test_indirect_transitive_stream_ordering(self, join_later_upload):
+        from cuda.bindings import runtime
+
+        from torch._inductor.runtime.cudagraph_indirect import (
+            HostCopy,
+            HostCopyRecorder,
+        )
+
+        recorder = HostCopyRecorder(7)
+        copy = HostCopy(1, 2, 8, bytes(8), 9, captured=False, completion=17)
+        recorder._complete("runtime_async", copy)
+        recorder._complete("event_record", (13, 9))
+        recorder._complete("stream_wait", (11, 13))
+        recorder._complete(
+            "runtime_async", dataclasses.replace(copy, destination=3, completion=19)
+        )
+        recorder._complete("event_record", (13, 9))
+        if join_later_upload:
+            recorder._complete("stream_wait", (11, 13))
+        recorder._complete("event_record", (15, 11))
+        recorder._complete("stream_wait", (7, 15))
+        with mock.patch.object(
+            runtime,
+            "cudaEventSynchronize",
+            return_value=(runtime.cudaError_t.cudaSuccess,),
+        ) as complete:
+            recorder.__exit__(None, None, None)
+        self.assertEqual(
+            [call.args for call in complete.call_args_list],
+            [(17,), (19,)] if join_later_upload else [(17,)],
+        )
+        self.assertEqual(
+            [copy.ordered for copy in recorder.records], [True, join_later_upload]
+        )
+
+    @parametrize("capture_failed", [False, True])
+    def test_indirect_capture_exit_releases_completion_events(self, capture_failed):
+        from cuda.bindings import runtime
+
+        from torch._inductor.runtime.cudagraph_indirect import (
+            HostCopy,
+            HostCopyRecorder,
+        )
+
+        recorder = HostCopyRecorder(7)
+        recorder._complete(
+            "runtime_async",
+            HostCopy(1, 2, 8, bytes(8), 7, captured=False, completion=17),
+        )
+        recorder._fences.append(17)
+        calls = mock.Mock()
+        calls.wait.return_value = calls.destroy.return_value = (
+            runtime.cudaError_t.cudaSuccess,
+        )
+        with (
+            mock.patch.object(runtime, "cudaEventSynchronize", calls.wait),
+            mock.patch.object(runtime, "cudaEventDestroy", calls.destroy),
+        ):
+            error = RuntimeError("capture failed") if capture_failed else None
+            recorder.__exit__(type(error) if capture_failed else None, error, None)
+        self.assertEqual(
+            [(call[0], call.args) for call in calls.mock_calls],
+            [("destroy", (17,))]
+            if capture_failed
+            else [("wait", (17,)), ("destroy", (17,))],
+        )
+        self.assertEqual(recorder._fences, [])
+
+    @parametrize("operation", ["stream_sync", "event_sync"])
+    @parametrize("status", [0, 600])
+    def test_indirect_completion_query_result(self, operation, status):
+        from torch._inductor.runtime.cudagraph_indirect import (
+            _Handles,
+            HostCopy,
+            HostCopyRecorder,
+        )
+
+        recorder = HostCopyRecorder(7)
+        recorder._complete(
+            "runtime_async", HostCopy(1, 2, 8, bytes(8), 9, captured=False)
+        )
+        recorder._complete("event_record", (13, 9))
+        recorder._operations[1, 2] = operation
+        params = _Handles(9 if operation == "stream_sync" else 13, 0)
+        result = ctypes.c_int(status)
+        data = SimpleNamespace(
+            callback_site=0,
+            correlation_id=11,
+            function_params=ctypes.addressof(params),
+            function_return_value=ctypes.addressof(result),
+        )
+        recorder._callback(None, 1, 2, data)
+        data.callback_site = 1
+        recorder._callback(None, 1, 2, data)
+        recorder.__exit__(None, None, None)
+        self.assertIsNone(recorder._error)
+        self.assertEqual(recorder.records[0].ordered, status == 0)
 
     @parametrize("value,expected", [(None, False), ("0", False), ("1", True)])
     def test_runtime_strict_environment(self, value, expected):
@@ -1231,6 +1807,7 @@ class TestRuntimeGraph(TestCase):
             "triton.cudagraphs": True,
             "triton.cudagraph_runtime": True,
             "triton.cudagraph_runtime_strict": True,
+            "triton.cudagraph_runtime_indirect_pointers": False,
         }
         retained = []
         with torch.backends.cudnn.flags(
@@ -2265,6 +2842,244 @@ class TestRuntimeGraph(TestCase):
         self.assertEqual(counters["inductor"]["cudagraph_runtime_direct_calls"], 1)
         self.assertEqual(counters["inductor"]["cudagraph_runtime_captures"], 2)
         self.assertEqual(counters["inductor"]["cudagraph_runtime_replays"], 3)
+
+    @parametrize("upload", ["captured", "eager_sync", "eager_event"])
+    @parametrize("api", ["runtime", "driver", "driver_default"])
+    def test_host_workspace_indirection(self, device, upload, api):
+        try:
+            import cupti  # noqa: F401
+        except ImportError:
+            self.skipTest("requires optional cupti-python")
+
+        import triton
+        import triton.language as tl
+
+        from cuda.bindings import driver, runtime
+
+        from torch.cuda._utils import _check_cuda_bindings, _check_cuda_bindings_driver
+
+        @triton.jit
+        def read_workspace(workspace, output, N: tl.constexpr):
+            table = workspace.to(tl.pointer_type(tl.uint64))
+            source = tl.load(table).to(tl.pointer_type(tl.float32))
+            bias = tl.load(table + 1).to(tl.float32)
+            offsets = tl.arange(0, 256)
+            value = tl.load(source + offsets, offsets < N, 0)
+            tl.store(output + offsets, value + bias, offsets < N)
+
+        eager = upload != "captured"
+        host = torch.empty(64, dtype=torch.uint8, pin_memory=True)
+        canary = torch.empty(8, dtype=torch.uint8, pin_memory=True)
+        side = torch.cuda.Stream(device=device)
+        ready = torch.cuda.Event(external=True)
+        ready.record(side)
+        external = int(_check_cuda_bindings(runtime.cudaMalloc(64))) if eager else None
+
+        def boxed(args):
+            (x,) = args
+            args.clear()
+            workspace = (
+                external if eager else torch.empty(64, dtype=torch.uint8, device=device)
+            )
+            address = workspace if eager else workspace.data_ptr()
+            image = struct.pack("<QQ", x.data_ptr(), 17) + bytes(48)
+            ctypes.memmove(host.data_ptr(), image, len(image))
+            stream = side if eager else torch.cuda.current_stream(device)
+            previous = None
+            if eager:
+                previous = _check_cuda_bindings(
+                    runtime.cudaThreadExchangeStreamCaptureMode(
+                        runtime.cudaStreamCaptureMode.cudaStreamCaptureModeRelaxed
+                    )
+                )
+            try:
+                if api == "driver_default":
+                    _check_cuda_bindings_driver(
+                        driver.cuMemcpyAsync(
+                            address, host.data_ptr(), 64, stream.cuda_stream
+                        )
+                    )
+                elif api == "driver":
+                    _check_cuda_bindings_driver(
+                        driver.cuMemcpyHtoDAsync(
+                            address, host.data_ptr(), 64, stream.cuda_stream
+                        )
+                    )
+                else:
+                    _check_cuda_bindings(
+                        runtime.cudaMemcpyAsync(
+                            address,
+                            host.data_ptr(),
+                            64,
+                            runtime.cudaMemcpyKind.cudaMemcpyHostToDevice,
+                            stream.cuda_stream,
+                        )
+                    )
+                if upload == "eager_event":
+                    _check_cuda_bindings(
+                        runtime.cudaEventRecord(ready.cuda_event, side.cuda_stream)
+                    )
+                    torch.cuda.current_stream(device).wait_event(ready)
+                elif eager:
+                    side.synchronize()
+            finally:
+                if previous is not None:
+                    _check_cuda_bindings(
+                        runtime.cudaThreadExchangeStreamCaptureMode(previous)
+                    )
+            output = torch.empty_like(x)
+            read_workspace[(1,)](workspace, output, x.numel())
+            return (output,)
+
+        runner = _Installation(
+            boxed, torch.device(device).index, strict=True, indirect_pointers=True
+        )
+        try:
+            (warmup,) = runner([torch.ones(267, device=device)[11:]])
+            self.assertEqual(warmup, torch.full_like(warmup, 18))
+            inputs, outputs = [], []
+            for value in range(16):
+                x = torch.full((267,), value, device=device, dtype=torch.float32)[11:]
+                inputs.append(x)
+                outputs.append(runner([x])[0])
+                if value == 0:
+                    ctypes.memset(host.data_ptr(), 0xA5, 64)
+                    if eager:
+                        _check_cuda_bindings(
+                            runtime.cudaMemsetAsync(
+                                external + 16,
+                                0x5A,
+                                8,
+                                torch.cuda.current_stream(device).cuda_stream,
+                            )
+                        )
+            if eager:
+                _check_cuda_bindings(
+                    runtime.cudaMemcpyAsync(
+                        canary.data_ptr(),
+                        external + 16,
+                        8,
+                        runtime.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                        torch.cuda.current_stream(device).cuda_stream,
+                    )
+                )
+            torch.cuda.synchronize(device)
+            for value, output in enumerate(outputs):
+                self.assertEqual(output, torch.full_like(output, value + 17))
+            if eager:
+                self.assertEqual(canary, torch.full_like(canary, 0x5A))
+            self.assertEqual(len({x.data_ptr() for x in inputs}), 16)
+            self.assertEqual(counters["inductor"]["cudagraph_runtime_captures"], 2)
+            self.assertEqual(counters["inductor"]["cudagraph_runtime_replays"], 16)
+        finally:
+            torch.cuda.synchronize(device)
+            runner = None
+            reset_cudagraph_runtime()
+            if external is not None:
+                _check_cuda_bindings(runtime.cudaFree(external))
+
+    @parametrize("captured", [False, True])
+    @parametrize("queued", [False, True])
+    def test_host_workspace_output_indirection(self, device, captured, queued):
+        try:
+            import cupti  # noqa: F401
+        except ImportError:
+            self.skipTest("requires optional cupti-python")
+
+        import triton
+        import triton.language as tl
+
+        from cuda.bindings import runtime
+
+        from torch.cuda._utils import _check_cuda_bindings
+
+        @triton.jit
+        def copy_indirect(workspace, N: tl.constexpr):
+            table = workspace.to(tl.pointer_type(tl.uint64))
+            source = tl.load(table).to(tl.pointer_type(tl.float32))
+            target = tl.load(table + 1).to(tl.pointer_type(tl.float32))
+            offsets = tl.arange(0, 256)
+            values = tl.load(source + offsets, offsets < N, 0)
+            tl.store(target + offsets, values * 2 + 3, offsets < N)
+
+        host = torch.empty(16, dtype=torch.uint8, pin_memory=True)
+        side = torch.cuda.Stream(device=device)
+        external = (
+            None if captured else int(_check_cuda_bindings(runtime.cudaMalloc(16)))
+        )
+
+        def boxed(args):
+            (x,) = args
+            args.clear()
+            output = torch.empty(x.numel() + 32, device=device)[16:-16]
+            workspace = (
+                torch.empty(16, dtype=torch.uint8, device=device)
+                if captured
+                else external
+            )
+            image = struct.pack("<QQ", x.data_ptr(), output.data_ptr())
+            ctypes.memmove(host.data_ptr(), image, len(image))
+            stream = torch.cuda.current_stream(device) if captured else side
+            previous = None
+            if not captured:
+                previous = _check_cuda_bindings(
+                    runtime.cudaThreadExchangeStreamCaptureMode(
+                        runtime.cudaStreamCaptureMode.cudaStreamCaptureModeRelaxed
+                    )
+                )
+            try:
+                _check_cuda_bindings(
+                    runtime.cudaMemcpyAsync(
+                        workspace.data_ptr() if captured else workspace,
+                        host.data_ptr(),
+                        16,
+                        runtime.cudaMemcpyKind.cudaMemcpyHostToDevice,
+                        stream.cuda_stream,
+                    )
+                )
+                if not captured:
+                    side.synchronize()
+            finally:
+                if previous is not None:
+                    _check_cuda_bindings(
+                        runtime.cudaThreadExchangeStreamCaptureMode(previous)
+                    )
+            copy_indirect[(1,)](workspace, x.numel())
+            return (output,)
+
+        runner = _Installation(
+            boxed, torch.device(device).index, strict=True, indirect_pointers=True
+        )
+        retained = []
+        pending = None
+        try:
+            for value in range(6):
+                if queued and value == 2:
+                    torch.cuda._sleep(1_000_000_000)
+                    pending = torch.cuda.Event()
+                    pending.record()
+                x = torch.full((267,), value, device=device, dtype=torch.float32)[11:]
+                (output,) = runner([x])
+                if not queued or value < 2:
+                    self.assertEqual(output, torch.full_like(output, value * 2 + 3))
+                self.assertEqual(output.storage_offset(), 16)
+                retained.append((x, output))
+                ctypes.memset(host.data_ptr(), 0xA5, 16)
+            if pending is not None:
+                self.assertFalse(pending.query())
+                pending.synchronize()
+            self.assertEqual(len({x.data_ptr() for x, _ in retained}), 6)
+            for value, (_, output) in enumerate(retained):
+                self.assertEqual(output, torch.full_like(output, value * 2 + 3))
+            self.assertEqual(counters["inductor"]["cudagraph_runtime_direct_calls"], 1)
+            self.assertEqual(counters["inductor"]["cudagraph_runtime_captures"], 2)
+            self.assertEqual(counters["inductor"]["cudagraph_runtime_replays"], 5)
+        finally:
+            torch.cuda.synchronize(device)
+            runner = None
+            reset_cudagraph_runtime()
+            if external is not None:
+                _check_cuda_bindings(runtime.cudaFree(external))
 
     def test_indirect_input_lifetime(self, device):
         import triton

@@ -49,7 +49,56 @@ A standalone application does not need this variable.
 
 `CUDA_VISIBLE_DEVICES` is optional device selection; retain the launcher's assigned
 GPU binding in distributed jobs. No symbolic-tracing environment variables or
-CUPTI workspace instrumentation are required to enable this frontend.
+CUPTI workspace instrumentation are required for the default frontend.
+
+## Optional indirect pointers in workspaces
+
+To discover pointers inside host-initialized library workspaces, install the
+optional `cupti-python` dependency in the execution environment and enable:
+
+```bash
+export TORCHINDUCTOR_CUDAGRAPH_RUNTIME_INDIRECT_POINTERS=1
+```
+
+The equivalent compiler option is
+`triton.cudagraph_runtime_indirect_pointers=True`. It defaults to false. Disabling
+it avoids importing `cupti-python` or subscribing to CUPTI. Enabling it requires
+`cupti-python>=13.2`; the regression environment uses version 13.4.0. Keep strict
+mode enabled to surface missing dependencies or unsupported captures.
+
+During both captures, CUPTI snapshots host buffers at memcpy API entry. The
+frontend compares their contents for the same observed 256-byte device-pointer
+shift used for kernel arguments. Host allocations themselves do not shift.
+
+* For a captured linear H2D memcpy node, graph traversal associates the snapshot
+  with that node. Replay patches an owned pinned host image and leaves the device
+  copy at its original position in the graph, with its original dependencies.
+* For an eager H2D copy during capture, replay updates only the discovered
+  pointer fields in the external device workspace before graph launch. The copy
+  must have stream/event ordering evidence. Non-pointer workspace bytes are not
+  restored. The external allocation must have real physical backing and remain
+  alive while the graph can replay. Raw `cudaMalloc` allocations, or suitable
+  separate allocators, meet the backing requirement; placeholder-pool
+  destinations are rejected. The eager memory planner is unchanged.
+
+Observed NCCL workspace uploads can use the same mechanism.
+Keep `NCCL_GRAPH_REGISTER=0` in every rank and validate the actual library version
+and collective. Pinned replay images are separately owned per invocation so
+queued replays cannot overwrite each other's host buffers.
+
+The NCCL regression uses one CTA and `NCCL_WORK_ARGS_BYTES=64` to force workspace
+uploads with a small nonzero argument budget. The tested NCCL 2.31.2 rejects zero
+bytes on its symmetric path and hangs on the legacy path before graph capture.
+This frontend does not alter NCCL's settings or fix that library limitation.
+
+This mechanism is experimental, unsound, and incomplete. It does not discover
+pointer tables populated by arbitrary CUDA kernels, recursively chase unknown
+pointers, interpret mutable non-pointer fields, or prove that pointer-shaped
+bytes are addresses. Changing pointer offsets and unmatched captured copies
+decline rather than relaxing guards. Only linear H2D copies are supported, with
+snapshots limited to 64 MiB each. External workspaces must not be concurrently
+repurposed. CUPTI subscriber conflicts can prevent capture; start optional
+profiling after graph setup when possible. No SASS analysis is used.
 
 ## Compile and verify replay
 
@@ -167,10 +216,9 @@ CUDA graph trees' rerecord limits do not bound this frontend's variant cache.
 Keep the original distributed topology and GPU binding, with
 `NCCL_GRAPH_REGISTER=0` in every rank. Two-capture discovery does not recursively
 relocate arbitrary pointers stored inside opaque workspaces. Captured kernels
-that rebuild pointer tables can work; externally populated pointer tables need
-separate support. The working CUPTI workspace mechanism from `param_graph_launch`
-is not included here. Distributed correctness must be checked for the actual
-workload rather than inferred from successful capture.
+that rebuild pointer tables can work; host-initialized pointer tables need the
+optional indirect-pointer configuration above. Distributed correctness must be
+checked for the actual workload rather than inferred from successful capture.
 
 ## Compiled baseline without graphs
 

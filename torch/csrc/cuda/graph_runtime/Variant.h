@@ -45,6 +45,7 @@ struct Frame {
   // per base (allocation k, eager output n_alloc + j) while held
   c10::SmallVector<at::Tensor, 16> tensors;
   c10::SmallVector<int64_t, 16> bases;
+  std::vector<c10::DataPtr> indirect_hosts;
   // the arguments' tuple when only the call holds it (call_boxed): an
   // argument is dropped after the step of its last use
   PyObject* owned = nullptr;
@@ -134,6 +135,14 @@ class HostTraceVariant {
     int64_t bytes_row;
     cudaMemcpyKind kind;
     int64_t host_arg;
+    int64_t indirect;
+  };
+  struct IndirectCopy {
+    int64_t record;
+    uintptr_t destination;
+    std::string image;
+    std::vector<Field> fields;
+    at::Tensor capture_source;
   };
   enum class Kind : uint8_t { Kernel, Memset, Memcpy };
   struct Record {
@@ -288,6 +297,7 @@ class HostTraceVariant {
   std::vector<HeldParams> held_;
   std::vector<size_t> host_copies_;
   std::vector<Record> records_;
+  std::vector<IndirectCopy> indirects_;
   std::vector<Field> fields_;
   std::vector<uint8_t> storage_; // the images a patch passes the driver
   std::vector<Allocation> allocations_;
