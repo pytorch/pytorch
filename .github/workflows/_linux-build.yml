@@ -41,6 +41,12 @@ on:
         default: ""
         description: |
           List of ROCm architectures CI build should target.
+      hip-offload-jobs:
+        required: false
+        type: string
+        default: "1"
+        description: |
+          TORCH_HIP_OFFLOAD_JOBS for HIP device compiles (--offload-jobs). "1" keeps the compiler default.
       runner_prefix:
         required: false
         default: ""
@@ -235,6 +241,7 @@ jobs:
           PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
           TORCH_CUDA_ARCH_LIST: ${{ inputs.cuda-arch-list }}
           PYTORCH_ROCM_ARCH: ${{ inputs.rocm-arch-list }}
+          TORCH_HIP_OFFLOAD_JOBS: ${{ inputs.hip-offload-jobs }}
           FLASH_ATTENTION_LARGE_MEMORY_BUILD: ${{ inputs.flash-attention-large-memory-build }}
           OUR_GITHUB_JOB_ID: ${{ steps.setup-linux.outputs.job-id }}
           HUGGING_FACE_HUB_TOKEN: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
