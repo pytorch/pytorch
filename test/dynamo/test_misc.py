@@ -5467,16 +5467,17 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(cnts.op_count, 4)
 
     def test_deepcopy_ordered_dict(self):
-        def minimal(x):
+        def minimal(x, escape=False):
             od = collections.OrderedDict(a=1)
             copy.deepcopy(od)
             od.__dict__["tag"] = x + 1
-            return od.tag
+            return od if escape else od.tag
 
         x = torch.randn(4)
-        self.assertEqual(
-            torch.compile(minimal, fullgraph=True, backend="eager")(x), minimal(x)
-        )
+        compiled = torch.compile(minimal, fullgraph=True, backend="eager")
+        self.assertEqual(compiled(x), minimal(x))
+        with self.assertRaisesRegex(Unsupported, "Return the entries and attributes"):
+            compiled(x, True)
 
     @parametrize("mode", ["ordinary", "nested", "export"])
     def test_deepcopy_ordered_dict_memo(self, mode):
