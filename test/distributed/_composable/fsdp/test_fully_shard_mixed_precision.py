@@ -1934,20 +1934,21 @@ class TestFullyShardGradStream(FSDPTestContinuous):
         current_stream_id = torch.cuda.current_stream().cuda_stream
         params = list(model.parameters())
 
-        orig_alloc = _fsdp_collectives._allocate_sharded_grad_outputs
+        orig_plan = _fsdp_collectives._plan_sharded_grads
         copy_uncast_preallocs = 0
 
-        def counting_alloc(runs, copy_uncast, reduce_dtype, device):
+        def counting_plan(*args, **kwargs):
             nonlocal copy_uncast_preallocs
-            out = orig_alloc(runs, copy_uncast, reduce_dtype, device)
+            plan = orig_plan(*args, **kwargs)
+            reduce_dtype = args[2]
             copy_uncast_preallocs += sum(
-                o is not None and o.dtype == reduce_dtype for o in out
+                run.preallocated_output is not None
+                and run.preallocated_output.dtype == reduce_dtype
+                for run in plan.runs
             )
-            return out
+            return plan
 
-        with patch.object(
-            _fsdp_collectives, "_allocate_sharded_grad_outputs", counting_alloc
-        ):
+        with patch.object(_fsdp_collectives, "_plan_sharded_grads", counting_plan):
             for step in range(4):
                 set_to_none = step % 2 == 0
                 optim.zero_grad(set_to_none=set_to_none)
@@ -2243,19 +2244,17 @@ class TestFullyShardGradStream(FSDPTestContinuous):
             fully_shard(mlp, mesh=mesh, mp_policy=mp_policy)
         fully_shard(model, mesh=mesh, mp_policy=mp_policy)
 
-        orig_alloc = _fsdp_collectives._allocate_sharded_grad_outputs
+        orig_plan = _fsdp_collectives._plan_sharded_grads
         calls = 0
 
-        def counting_alloc(*args, **kwargs):
+        def counting_plan(*args, **kwargs):
             nonlocal calls
             calls += 1
-            return orig_alloc(*args, **kwargs)
+            return orig_plan(*args, **kwargs)
 
         inp0 = torch.randn(4, 64, device=device_type, dtype=torch.float32)
         inp1 = torch.randn(4, 64, device=device_type, dtype=torch.float32)
-        with patch.object(
-            _fsdp_collectives, "_allocate_sharded_grad_outputs", counting_alloc
-        ):
+        with patch.object(_fsdp_collectives, "_plan_sharded_grads", counting_plan):
             model.set_requires_all_reduce(False)
             model(inp0).sum().backward()
             self.assertEqual(calls, 0)
