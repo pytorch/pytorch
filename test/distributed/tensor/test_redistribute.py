@@ -39,6 +39,7 @@ from torch.distributed.tensor._redistribute import (
     _TransformInfo,
     clear_transform_infos_cache,
     disable_redistribute_transform_optimization,
+    DTensorRedistributePlanner,
     redistribute_local_tensor,
     use_min_cost_redistribution_plan,
 )
@@ -992,7 +993,6 @@ class RedistributeTest(DTensorContinuousTestBase):
         to include all possible reduce op types.
         """
         from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
-        from torch.distributed.tensor._redistribute import get_redistribute_planner
 
         device_mesh = self.build_device_mesh()
         local_tensor = torch.randn(12, 3, device=self.device_type)
@@ -1014,9 +1014,7 @@ class RedistributeTest(DTensorContinuousTestBase):
             tensor_meta=tensor_meta,
         )
 
-        planner = get_redistribute_planner(device_mesh, tensor_meta)
-        # Clear any cached state from previous tests
-        planner.partial_reduce_ops_in_target.clear()
+        planner = DTensorRedistributePlanner(device_mesh, tensor_meta)
         planner.generate_graph_based_transform_infos(
             src_spec, dst_spec, tuple(local_tensor.size())
         )
@@ -1040,8 +1038,7 @@ class RedistributeTest(DTensorContinuousTestBase):
             tensor_meta=tensor_meta,
         )
 
-        planner2 = get_redistribute_planner(device_mesh, tensor_meta)
-        planner2.partial_reduce_ops_in_target.clear()
+        planner2 = DTensorRedistributePlanner(device_mesh, tensor_meta)
         planner2.generate_graph_based_transform_infos(
             src_spec2, dst_spec2, tuple(local_tensor.size())
         )
@@ -1074,8 +1071,7 @@ class RedistributeTest(DTensorContinuousTestBase):
             tensor_meta=tensor_meta_2d,
         )
 
-        planner3 = get_redistribute_planner(mesh_2d, tensor_meta_2d)
-        planner3.partial_reduce_ops_in_target.clear()
+        planner3 = DTensorRedistributePlanner(mesh_2d, tensor_meta_2d)
         planner3.generate_graph_based_transform_infos(
             src_spec3, dst_spec3, tuple(local_tensor.size())
         )
@@ -1085,6 +1081,26 @@ class RedistributeTest(DTensorContinuousTestBase):
             {"sum", "avg"},
             "Planner should collect all reduce ops from both src and dst",
         )
+
+    def test_planner_binds_to_caller_device_mesh(self):
+        """A planner must use the exact mesh object it was given, never a value-equal one."""
+        mesh_2d = init_device_mesh(
+            self.device_type, (2, 2), mesh_dim_names=("dp", "tp")
+        )
+        mesh_a = mesh_2d["dp"]
+        mesh_b = mesh_2d["dp"]
+        local_tensor = torch.randn(12, 3, device=self.device_type)
+        meta = TensorMeta(
+            shape=local_tensor.size(),
+            stride=local_tensor.stride(),
+            dtype=local_tensor.dtype,
+        )
+        planner_a = DTensorRedistributePlanner(mesh_a, meta)
+        planner_b = DTensorRedistributePlanner(mesh_b, meta)
+        self.assertIsNot(mesh_a, mesh_b)
+        self.assertEqual(mesh_a, mesh_b)
+        self.assertIs(planner_a.device_mesh, mesh_a)
+        self.assertIs(planner_b.device_mesh, mesh_b)
 
     def test_redistribute_zero_size_shards(self):
         # Adding this test to ensure sharding works when tensor size < mesh size.

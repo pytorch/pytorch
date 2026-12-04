@@ -5,7 +5,6 @@ import dataclasses
 import itertools
 import logging
 import math
-import weakref
 from collections import defaultdict
 from collections.abc import Sequence
 from typing import Any, cast, TypedDict
@@ -636,54 +635,12 @@ def _optimize_transform_infos(
     return result
 
 
-# Global cache for DTensorRedistributePlanner instances
-_planner_cache: dict[
-    tuple[weakref.ReferenceType[DeviceMesh], TensorMeta],
-    "DTensorRedistributePlanner",
-] = {}
-
-
-def get_redistribute_planner(
-    device_mesh: DeviceMesh,
-    dtensor_meta: TensorMeta,
-) -> "DTensorRedistributePlanner":
-    """
-    Factory function to get or create a DTensorRedistributePlanner instance.
-    This function provides transparent caching of planner instances based on
-    device mesh and dtensor meta. Multiple calls with the same parameters
-    will return the same cached instance for better performance.
-    Args:
-        device_mesh: The device mesh for the planner
-        dtensor_meta: TensorMeta of the DTensor to redistribute
-    Returns:
-        A DTensorRedistributePlanner instance (potentially cached)
-    """
-    if _are_we_tracing():
-        return DTensorRedistributePlanner(device_mesh, dtensor_meta)
-
-    cache_key = (weakref.ref(device_mesh), dtensor_meta)
-    cached = _planner_cache.get(cache_key)
-    if cached is None:
-        cached = DTensorRedistributePlanner(device_mesh, dtensor_meta)
-        _planner_cache[cache_key] = cached
-        # A dead weakref key can never match again so drop the entry with the mesh.
-        weakref.finalize(device_mesh, lambda: _planner_cache.pop(cache_key, None))
-    return cached
-
-
-def clear_redistribute_planner_cache() -> None:
-    """Clear the cache of DTensorRedistributePlanner instances."""
-    _planner_cache.clear()
-
-
 class DTensorRedistributePlanner:
     """
     This class is used to plan the collective calls to transform the local shard
     of the DTensor from its current spec to the target spec.
     Suppose there are N tensor dimensions and M mesh dimensions, the total
     possible state size will be (N+2)*M*M!.
-    Note: Use get_redistribute_planner() factory function instead of direct
-    instantiation for automatic caching.
     """
 
     @dataclasses.dataclass(frozen=True, slots=True)
@@ -844,9 +801,7 @@ class DTensorRedistributePlanner:
             device_mesh: The device mesh for this planner
             dtensor_meta: TensorMeta of the DTensor to redistribute
         """
-        self._device_mesh_ref: weakref.ReferenceType[DeviceMesh] = weakref.ref(
-            device_mesh
-        )
+        self.device_mesh = device_mesh
         if not device_mesh._is_current_rank_part_of_mesh():
             raise AssertionError
         if dtensor_meta is None:
@@ -856,16 +811,6 @@ class DTensorRedistributePlanner:
         self.strided_shard_placements_in_target: set[_StridedShard] = set()
         self.partial_reduce_ops_in_target: set[str] = set()
         self.setup_cost_callbacks()
-
-    @property
-    def device_mesh(self) -> DeviceMesh:
-        mesh = self._device_mesh_ref()
-        if mesh is None:
-            raise RuntimeError(
-                "DTensorRedistributePlanner outlived its DeviceMesh. The planner "
-                "cache should have rebuilt this entry against the live mesh."
-            )
-        return mesh
 
     def setup_cost_callbacks(
         self,
@@ -1555,10 +1500,7 @@ def _gen_transform_infos_non_cached(
         use_graph_based_transform = False
     if src_spec.tensor_meta is None:
         raise AssertionError
-    drp = get_redistribute_planner(
-        device_mesh,
-        src_spec.tensor_meta,
-    )
+    drp = DTensorRedistributePlanner(device_mesh, src_spec.tensor_meta)
     if use_graph_based_transform:
         # TODO(zpcore): Temporary workaround for the case where _StridedShard
         # cannot be decoded into shard order. This happens when
