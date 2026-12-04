@@ -608,6 +608,150 @@ class TestFullyShardHSDPSyncCorrectness(FSDPTestContinuous):
                 actual = param.grad.full_tensor()
                 self.assertEqual(actual, torch.full_like(actual, value))
 
+    @skip_if_lt_x_gpu(4)
+    @unittest.skipIf(not TEST_CUDA, "HSDP RSO window test is CUDA-only")
+    def test_hsdp_rso_buffer_bounded_across_layers_and_microbatches(self):
+        torch.manual_seed(0)
+        mesh = init_device_mesh(
+            device_type.type,
+            (2, self.world_size // 2),
+            mesh_dim_names=("dp_replicate", "dp_shard"),
+        )
+        mp_policy = MixedPrecisionPolicy(
+            param_dtype=torch.bfloat16, reduce_dtype=torch.bfloat16
+        )
+        num_layers = 6
+        dim = 256
+        model = nn.Sequential(
+            *[nn.Linear(dim, dim, bias=False) for _ in range(num_layers)]
+        ).to(device_type, dtype=torch.float32)
+        for layer in model:
+            fully_shard(layer, mesh=mesh, mp_policy=mp_policy)
+        fully_shard(model, mesh=mesh, mp_policy=mp_policy)
+
+        comm_ctx = model._get_fsdp_state()._comm_ctx
+        max_retained = 0
+        orig_post_backward = torch.distributed.fsdp._fully_shard._fsdp_param_group.FSDPParamGroup.post_backward
+
+        def tracking_post_backward(pg, *args, **kwargs):
+            nonlocal max_retained
+            res = orig_post_backward(pg, *args, **kwargs)
+            max_retained = max(max_retained, len(comm_ctx.reduce_scatter_output_states))
+            return res
+
+        inputs = [
+            torch.randn(4, dim, device=device_type, dtype=torch.float32)
+            for _ in range(3)
+        ]
+
+        def run_microbatches(slow_ar: bool):
+            nonlocal max_retained
+            max_retained = 0
+            for p in model.parameters():
+                p.grad = None
+            orig_ar = dist.all_reduce
+
+            def slow_all_reduce(*args, **kwargs):
+                torch.cuda._sleep(int(30 * get_cycles_per_ms()))
+                return orig_ar(*args, **kwargs)
+
+            ar_ctx = (
+                mock.patch.object(dist, "all_reduce", slow_all_reduce)
+                if slow_ar
+                else contextlib.nullcontext()
+            )
+            with (
+                ar_ctx,
+                mock.patch.object(
+                    torch.distributed.fsdp._fully_shard._fsdp_param_group.FSDPParamGroup,
+                    "post_backward",
+                    tracking_post_backward,
+                ),
+            ):
+                for idx, inp in enumerate(inputs):
+                    is_last = idx == len(inputs) - 1
+                    model.set_is_last_backward(is_last)
+                    model(inp).sum().backward()
+                    if not is_last:
+                        self.assertEqual(len(comm_ctx.reduce_scatter_output_states), 2)
+            self.assertEqual(len(comm_ctx.reduce_scatter_output_states), 0)
+            self.assertEqual(max_retained, 2)
+            return [p.grad.to_local().clone() for p in model.parameters()]
+
+        ref_grads = run_microbatches(slow_ar=False)
+        slow_grads = run_microbatches(slow_ar=True)
+        for ref_g, slow_g in zip(ref_grads, slow_grads):
+            self.assertEqual(slow_g, ref_g, atol=0, rtol=0)
+
+    @skip_if_lt_x_gpu(4)
+    @unittest.skipIf(not TEST_CUDA, "HSDP optimizer-in-backward test is CUDA-only")
+    def test_hsdp_optimizer_in_backward_rso_bounded(self):
+        self.run_subtests(
+            {"mixed_precision": [False, True]},
+            self._test_hsdp_optimizer_in_backward_rso_bounded,
+        )
+
+    def _test_hsdp_optimizer_in_backward_rso_bounded(self, mixed_precision: bool):
+        torch.manual_seed(0)
+        mesh = init_device_mesh(
+            device_type.type,
+            (2, self.world_size // 2),
+            mesh_dim_names=("dp_replicate", "dp_shard"),
+        )
+        mp_policy = (
+            MixedPrecisionPolicy(
+                param_dtype=torch.bfloat16, reduce_dtype=torch.bfloat16
+            )
+            if mixed_precision
+            else MixedPrecisionPolicy()
+        )
+        num_layers = 6
+        dim = 128
+        model = nn.Sequential(
+            *[nn.Linear(dim, dim, bias=False) for _ in range(num_layers)]
+        ).to(device_type, dtype=torch.float32)
+        for layer in model:
+            fully_shard(layer, mesh=mesh, mp_policy=mp_policy)
+        fully_shard(model, mesh=mesh, mp_policy=mp_policy)
+
+        hooks_fired = 0
+        optims = {
+            p: torch.optim.Adam([p], lr=1e-2, foreach=False) for p in model.parameters()
+        }
+
+        def hook(p):
+            nonlocal hooks_fired
+            optims[p].step()
+            p.grad = None
+            hooks_fired += 1
+
+        for p in model.parameters():
+            p.register_post_accumulate_grad_hook(hook)
+
+        comm_ctx = model._get_fsdp_state()._comm_ctx
+        max_retained = 0
+        orig_post_backward = torch.distributed.fsdp._fully_shard._fsdp_param_group.FSDPParamGroup.post_backward
+
+        def tracking_post_backward(pg, *args, **kwargs):
+            nonlocal max_retained
+            res = orig_post_backward(pg, *args, **kwargs)
+            max_retained = max(max_retained, len(comm_ctx.reduce_scatter_output_states))
+            return res
+
+        inp = torch.randn(4, dim, device=device_type, dtype=torch.float32)
+        with mock.patch.object(
+            torch.distributed.fsdp._fully_shard._fsdp_param_group.FSDPParamGroup,
+            "post_backward",
+            tracking_post_backward,
+        ):
+            model(inp).sum().backward()
+
+        self.assertEqual(hooks_fired, num_layers)
+        self.assertEqual(max_retained, 2)
+        self.assertEqual(len(comm_ctx.reduce_scatter_output_states), 0)
+        for p in model.parameters():
+            self.assertIsNone(p.grad)
+
 
 class TestFullyShardAllReduceHookSyncCorrectness(FSDPTestContinuous):
     @property
