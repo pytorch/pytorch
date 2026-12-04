@@ -1,16 +1,14 @@
-from __future__ import annotations
-
-from ...cutedsl import config
-
-
 r"""Host layout classification for pointwise kernels."""
 
+from __future__ import annotations
 
 from functools import lru_cache
 from typing import NamedTuple, TYPE_CHECKING
 
 import torch
 from torch._tensor_iterator import TensorIterator
+
+from ...cutedsl import config
 
 
 if TYPE_CHECKING:
