@@ -1723,6 +1723,197 @@ def cuda_bn_statistics(
 
 
 @triton.jit
+def cuda_welford_update(mean, m2, count, value, valid):
+    next_count = count + 1
+    delta = value - mean
+    next_mean = mean + cuda_bn_divide(delta, next_count.to(mean.dtype))
+    next_m2 = tl.fma(delta, value - next_mean, m2)
+    return (
+        tl.where(valid, next_mean, mean),
+        tl.where(valid, next_m2, m2),
+        tl.where(valid, next_count, count),
+    )
+
+
+@triton.jit
+def cuda_welford_combine(am, av, ac, bm, bv, bc):
+    delta = bm - am
+    count = ac + bc
+    ratio = cuda_bn_divide(bc, count)
+    mean = tl.fma(delta, ratio, am)
+    m2 = tl.fma(delta * delta * ac, ratio, av + bv)
+    mean = tl.where(ac == 0, bm, tl.where(bc == 0, am, mean))
+    m2 = tl.where(ac == 0, bv, tl.where(bc == 0, av, m2))
+    return mean, m2, count
+
+
+@triton.jit
+def cuda_welford_tree(
+    mean,
+    m2,
+    count,
+    lane,
+    BW: tl.constexpr,
+    BH: tl.constexpr,
+    FAST: tl.constexpr,
+    LANES: tl.constexpr,
+    Y: tl.constexpr,
+):
+    WIDTH: tl.constexpr = BH if Y else BW
+    STRIDE: tl.constexpr = (BW if FAST else 1) if Y else 1
+    for power in tl.static_range(0, 9):
+        shift = WIDTH >> (power + 1)
+        if shift > 0:
+            other = (lane + shift * STRIDE) % LANES
+            bm = tl.gather(mean, other, 0)
+            bv = tl.gather(m2, other, 0)
+            bc = tl.gather(count, other, 0)
+            nm, nv, nc = cuda_welford_combine(mean, m2, count, bm, bv, bc)
+            active = lane // STRIDE < shift if Y else lane % BW < shift
+            mean = tl.where(active, nm, mean)
+            m2 = tl.where(active, nv, m2)
+            count = tl.where(active, nc, count)
+    return mean, m2, count
+
+
+@triton.jit
+def cuda_native_welford(
+    X,
+    P,
+    row,
+    cta,
+    SHAPE: tl.constexpr,
+    INS: tl.constexpr,
+    RDIMS: tl.constexpr,
+    N: tl.constexpr,
+    M: tl.constexpr,
+    BW: tl.constexpr,
+    BH: tl.constexpr,
+    FAST: tl.constexpr,
+    SY: tl.constexpr,
+    CTAS: tl.constexpr,
+    LANES: tl.constexpr,
+    FINAL: tl.constexpr,
+    VI: tl.constexpr,
+    PARTIAL_STRIDE,
+):
+    r"""Combine CUDA variance and mean accumulators in native Welford order."""
+    lane = tl.arange(0, LANES)
+    BASE: tl.constexpr = BW * (BH if SY else 1) if FAST else (BH if SY else 1)
+    STEP: tl.constexpr = BASE * CTAS
+    DTYPE: tl.constexpr = tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    if FINAL:
+        mean = tl.full((LANES,), 0, DTYPE)
+        m2 = tl.full((LANES,), 0, DTYPE)
+        count = tl.full((LANES,), 0, DTYPE)
+        for k in range(triton.cdiv(CTAS, BASE)):
+            idx = lane + k * BASE
+            valid = idx < CTAS
+            bm = tl.load(P + row * PARTIAL_STRIDE + idx, valid, 0)
+            bv = tl.load(P + (M + row) * PARTIAL_STRIDE + idx, valid, 0)
+            bc = tl.load(P + (2 * M + row) * PARTIAL_STRIDE + idx, valid, 0)
+            mean, m2, count = cuda_welford_combine(mean, m2, count, bm, bv, bc)
+        if SY:
+            mean, m2, count = cuda_welford_tree(
+                mean, m2, count, lane, BW, BH, FAST, LANES, True
+            )
+        if FAST:
+            mean, m2, count = cuda_welford_tree(
+                mean, m2, count, lane, BW, BH, FAST, LANES, False
+            )
+    else:
+        slots = tl.arange(0, 2)[:, None]
+        mean_list = tl.full((2, LANES), 0, DTYPE)
+        m2_list = tl.full((2, LANES), 0, DTYPE)
+        count_list = tl.full((2, LANES), 0, tl.int32)
+        base = cuda_native_sum_offset(row, SHAPE, INS, RDIMS, len(SHAPE))
+        if VI:
+            alignment = (
+                (X + base).to(tl.uint64)
+                // (X.dtype.element_ty.primitive_bitwidth // 8)
+                % 2
+            )
+            prefix = tl.where(alignment > 0, 2 - alignment, 0)
+            tx = lane % BW
+            ty = lane // BW
+            owner = ((ty == 0) & (cta == 0)) if SY else cta == 0
+            head = (alignment > 0) & (tx >= alignment) & (tx < 2) & owner
+            head_idx = tx - alignment
+            head_value = tl.load(
+                X + base + cuda_native_sum_offset(head_idx, SHAPE, INS, 0, RDIMS),
+                head,
+                0,
+            ).to(DTYPE)
+            mean_list, m2_list, count_list = cuda_welford_update(
+                mean_list,
+                m2_list,
+                count_list,
+                head_value[None, :],
+                (slots == 0) & head[None, :],
+            )
+            for k in range(triton.cdiv(N, STEP * 2)):
+                vector = lane[None, :] + cta * BASE + k * STEP
+                idx = prefix + vector * 2 + slots
+                valid = prefix + vector * 2 + 2 <= N
+                value = tl.load(
+                    X + base + cuda_native_sum_offset(idx, SHAPE, INS, 0, RDIMS),
+                    valid,
+                    0,
+                ).to(DTYPE)
+                mean_list, m2_list, count_list = cuda_welford_update(
+                    mean_list, m2_list, count_list, value, valid
+                )
+            tail_idx = N - (N - prefix) % 2 + tx
+            tail = (tail_idx < N) & owner
+            tail_value = tl.load(
+                X + base + cuda_native_sum_offset(tail_idx, SHAPE, INS, 0, RDIMS),
+                tail,
+                0,
+            ).to(DTYPE)
+            mean_list, m2_list, count_list = cuda_welford_update(
+                mean_list,
+                m2_list,
+                count_list,
+                tail_value[None, :],
+                (slots == 0) & tail[None, :],
+            )
+        else:
+            for k in range(triton.cdiv(N, STEP * 2)):
+                idx = lane[None, :] + cta * BASE + k * STEP * 2 + slots * STEP
+                valid = idx < N
+                value = tl.load(
+                    X + base + cuda_native_sum_offset(idx, SHAPE, INS, 0, RDIMS),
+                    valid,
+                    0,
+                ).to(DTYPE)
+                mean_list, m2_list, count_list = cuda_welford_update(
+                    mean_list, m2_list, count_list, value, valid
+                )
+        zero = tl.full((1, LANES), 0, tl.int32)
+        one = tl.full((1, LANES), 1, tl.int32)
+        mean = tl.gather(mean_list, zero, 0).reshape((LANES,))
+        m2 = tl.gather(m2_list, zero, 0).reshape((LANES,))
+        count = tl.gather(count_list, zero, 0).reshape((LANES,)).to(DTYPE)
+        bm = tl.gather(mean_list, one, 0).reshape((LANES,))
+        bv = tl.gather(m2_list, one, 0).reshape((LANES,))
+        bc = tl.gather(count_list, one, 0).reshape((LANES,)).to(DTYPE)
+        mean, m2, count = cuda_welford_combine(mean, m2, count, bm, bv, bc)
+        if FAST:
+            mean, m2, count = cuda_welford_tree(
+                mean, m2, count, lane, BW, BH, FAST, LANES, False
+            )
+        if SY:
+            mean, m2, count = cuda_welford_tree(
+                mean, m2, count, lane, BW, BH, FAST, LANES, True
+            )
+    zero = tl.full((1,), 0, tl.int32)
+    mean = tl.gather(mean, zero, 0).reshape(())
+    m2 = tl.gather(m2, zero, 0).reshape(())
+    count = tl.gather(count, zero, 0).reshape(())
+    return mean, m2, count
+
+
+@triton.jit
 def cuda_bn_channels_last_merge(am, av, ac, bm, bv, bc, LINEAR: tl.constexpr):
     dtype: tl.constexpr = am.dtype
     factor = cuda_bn_divide(tl.full((), 1, dtype), tl.maximum(1, ac + bc).to(dtype))
