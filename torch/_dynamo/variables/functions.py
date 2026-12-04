@@ -64,6 +64,7 @@ from ..exc import (
     raise_value_error,
     StepUnsupported,
     unimplemented,
+    unimplemented_identity,
     Unsupported,
 )
 from ..guards import _method_identity_guards_filtered, GuardBuilder, install_guard
@@ -74,7 +75,6 @@ from ..source import (
     ConstantSource,
     ConstDictKeySource,
     DefaultsSource,
-    get_item_source_base,
     GetItemSource,
     ImportSource,
     is_constant_source,
@@ -979,37 +979,32 @@ class UserFunctionVariable(BaseUserFunctionVariable):
             and ConstantVariable.is_constant_vt(item := args[0].realize())
             and type(memo := args[1].realize()) is variables.ConstDictVariable
         ):
-            from .builder import SourcelessBuilder
-
-            atomic = polyfills.copy.is_deepcopy_atomic
-            check = SourcelessBuilder.create_internal_user_function(atomic)
-            item_type, owner = type(item.value), get_item_source_base(source.base)
-            keys: list[VariableTracker] = []
-            for key in memo.items:
-                typ, scope = tx.output.deepcopy_id_types.get(key.vt, (item_type, None))
-                if typ is item_type or scope not in (None, owner):
-                    keys.append(key.vt)
-            if keys and (
+            if memo.items and (
                 not tx.output.is_root_tracer()
                 or _method_identity_guards_filtered(tx)
                 or is_from_skip_guard_source(source)
             ):
-                unimplemented(
-                    gb_type="Legacy deepcopy memo requires identity guards",
-                    context="copy.deepcopy",
-                    explanation="The deepcopy memo may already contain a replacement for this mapping key. Checking this requires a guard on the key's identity.",
-                    hints=["Copy the mapping outside the captured region."],
+                unimplemented_identity(
+                    "Legacy deepcopy memo lookup needs the identity of the input key."
                 )
-            tokens = tuple(k.value for k in keys if ConstantVariable.is_constant_vt(k))
-            if len(tokens) == len(keys) and all(type(t) is int for t in tokens):
-                memo.install_dict_keys_match_guard()
-                hit = id(item.value) in tokens
-                if tokens:
-                    builder = GuardBuilder.DEEPCOPY_MEMO_CONTAINS_ID
-                    guard = functools.partial(builder, tokens=tokens, present=hit)
-                    install_guard(source.make_guard(guard))
-                if not hit and check.call_function(tx, [item], {}).as_python_constant():
-                    return item
+            # The reducer enters the source mapping in its memo before copying the keys.
+            if len(memo.items) == 1:
+                token = next(iter(memo.items)).vt
+                owner = tx.output.resolve_source_value(source.base)
+                if (
+                    ConstantVariable.is_constant_vt(token)
+                    and type(token.value) is int
+                    and token.guard_as_python_constant() == id(owner)
+                    and not is_constant_source(source.base)
+                ):
+                    from .builder import SourcelessBuilder
+
+                    install_guard(source.base.make_guard(GuardBuilder.ID_MATCH))
+                    check = SourcelessBuilder.create_internal_user_function(
+                        polyfills.copy.is_deepcopy_atomic
+                    )
+                    if check.call_function(tx, [item], {}).as_python_constant():
+                        return item
 
         # Handle patch_dynamo_config call
         if self.fn is torch._dynamo.patch_dynamo_config:

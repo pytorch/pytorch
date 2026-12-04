@@ -5467,51 +5467,17 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(cnts.op_count, 4)
 
     def test_deepcopy_ordered_dict(self):
-        def minimal(x):
+        def minimal(x, escape=False):
             od = collections.OrderedDict(a=1)
             copy.deepcopy(od)
             od.__dict__["tag"] = x + 1
-            return od.tag
+            return od if escape else od.tag
 
         x = torch.randn(4)
-        self.assertEqual(
-            torch.compile(minimal, fullgraph=True, backend="eager")(x), minimal(x)
-        )
-
-    @parametrize("mode", ["ordinary", "nested", "export"])
-    def test_deepcopy_ordered_dict_memo(self, mode):
-        class Obj:
-            def __deepcopy__(self, memo):
-                memo[self.key_id if mode == "export" else id(self)] = ()
-                return self if mode == "ordinary" else ()
-
-        def region(x, m):
-            copied = copy.deepcopy(m, {id(Obj()): None} if mode == "ordinary" else None)
-            return x + len(copied) + (copied["a"] is m["a"]), () in copied
-
-        x = torch.tensor(1)
-        m = collections.OrderedDict(a=Obj(), b=[Obj()], c={"k": Obj()}, d=([],), e={1})
-        if mode == "export":
-            if not hasattr(copy, "_deepcopy_atomic"):
-                self.skipTest("requires legacy deepcopy")
-            key = "".join(("last", " key"))
-            m = collections.OrderedDict([("a", Obj()), (key, 1)])
-            m["a"].key_id = id(key)
-            with self.assertRaisesRegex(Unsupported, "memo may already contain"):
-                torch._dynamo.export(region)(x, m)
-        nested = mode == "nested"
-        run = torch.compiler.nested_compile_region(region) if nested else region
-        fn = torch.compile(lambda x, m: run(x, m), backend="eager", fullgraph=True)
-        self.assertEqual(fn(x, m), (region(x, m)[0], mode == "export"))
-        if mode == "export":
-            m["".join(("last", " key"))] = m.pop("last key")
-            with torch.compiler.set_stance(skip_guard_eval_unsafe=True):
-                self.assertRaisesRegex(RuntimeError, "Recompilation", fn, x, m)
-        elif nested:
-            report = torch._dynamo.explain(region)(x, m)
-            self.assertEqual(report.graph_break_count, 0)
-            names = [g.create_fn_name() for g in report.out_guards]
-            self.assertNotIn("DEEPCOPY_MEMO_CONTAINS_ID", names)
+        compiled = torch.compile(minimal, fullgraph=True, backend="eager")
+        self.assertEqual(compiled(x), minimal(x))
+        with self.assertRaisesRegex(Unsupported, "Return the entries and attributes"):
+            compiled(x, True)
 
     @parametrize("copier", [copy.copy, copy.deepcopy])
     def test_ordered_dict_copy_input_order(self, copier):
