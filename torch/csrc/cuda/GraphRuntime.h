@@ -388,6 +388,8 @@ inline py::tuple input_key(const py::sequence& inputs) {
   std::unordered_map<c10::StorageImpl*, size_t> owners;
   std::vector<std::pair<uintptr_t, uintptr_t>> spans;
   graph_runtime::TensorInputGuard input_types;
+  py::object constant_type_check;
+  std::unordered_map<PyTypeObject*, bool> constant_types;
   owners.reserve(count);
   spans.reserve(count);
   auto dimensions = [](c10::IntArrayRef shape) {
@@ -467,9 +469,27 @@ inline py::tuple input_key(const py::sequence& inputs) {
         value.is_none()) {
       values[i] = py::make_tuple(py::type::of(value), value);
     } else {
-      invalid_input_key(
-          "unsupported input type " +
-          py::str(py::type::of(value)).cast<std::string>());
+      bool constant = false;
+      if (!THPVariable_Check(value.ptr())) {
+        auto [type, inserted] =
+            constant_types.try_emplace(Py_TYPE(value.ptr()), false);
+        if (inserted) {
+          if (!constant_type_check) {
+            constant_type_check =
+                py::module_::import("torch._library.opaque_object")
+                    .attr("is_opaque_constant_type");
+          }
+          type->second = constant_type_check(py::type::of(value)).cast<bool>();
+        }
+        constant = type->second;
+      }
+      if (!constant) {
+        invalid_input_key(
+            "unsupported input type " +
+            py::str(py::type::of(value)).cast<std::string>());
+      }
+      // Registered constants supply the same equality/hash contract as Dynamo.
+      values[i] = py::make_tuple(py::type::of(value), value);
     }
   }
   std::sort(spans.begin(), spans.end());
