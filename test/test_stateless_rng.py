@@ -47,7 +47,9 @@ fold_in_data_dtypes = [
     torch.uint64,
     subtest(
         torch.int64,
-        decorators=[skipXPUIf(True, "Philox fold_in tensor data requires uint64 on XPU")],
+        decorators=[
+            skipXPUIf(True, "Philox fold_in tensor data requires uint64 on XPU")
+        ],
     ),
 ]
 xpu_tensor_bounds_skip_reason = "Philox tensor bounds are not implemented on XPU"
