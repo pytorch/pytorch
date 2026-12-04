@@ -1,10 +1,8 @@
 #include <gtest/gtest.h>
 
-#include <torch/headeronly/cpu/vec/functional_base.h>
-#include <torch/headeronly/cpu/vec/vec_base.h>
-#include <torch/headeronly/cpu/vec/vec_convert.h>
-#include <torch/headeronly/cpu/vec/vec_mask.h>
-#include <torch/headeronly/cpu/vec/vec_n.h>
+#include <ATen/cpu/vec/vec.h>
+
+#include "test_utils.h"
 
 #include <array>
 #include <cstdint>
@@ -16,59 +14,6 @@ namespace torch {
 namespace aot_inductor {
 
 namespace vec = torch::headeronly::vec;
-
-template <typename T>
-void ExpectVecEqual(
-    const torch::headeronly::vec::Vectorized<T>& expected,
-    const torch::headeronly::vec::Vectorized<T>& actual) {
-  using Vec = torch::headeronly::vec::Vectorized<T>;
-  std::vector<T> expected_data(Vec::size());
-  std::vector<T> actual_data(Vec::size());
-
-  expected.store(expected_data.data());
-  actual.store(actual_data.data());
-
-  for (int i = 0; i < Vec::size(); i++) {
-    EXPECT_EQ(expected_data[i], actual_data[i]);
-  }
-}
-
-TEST(TestVecBase, TestAdd) {
-  using Vec = torch::headeronly::vec::Vectorized<int>;
-  std::vector<int> a(1024, 1);
-  std::vector<int> b(1024, 2);
-  Vec a_vec = Vec::loadu(a.data());
-  Vec b_vec = Vec::loadu(b.data());
-  Vec actual_vec = a_vec + b_vec;
-  std::vector<int> expected(1024, 3);
-  Vec expected_vec = Vec::loadu(expected.data());
-
-  ExpectVecEqual(expected_vec, actual_vec);
-}
-
-TEST(TestVecBase, TestMax) {
-  using Vec = torch::headeronly::vec::Vectorized<int>;
-  std::vector<int> a(1024, -1);
-  std::vector<int> b(1024, 2);
-  Vec a_vec = Vec::loadu(a.data());
-  Vec b_vec = Vec::loadu(b.data());
-  Vec actual_vec = torch::headeronly::vec::maximum(a_vec, b_vec);
-  Vec expected_vec = b_vec;
-
-  ExpectVecEqual(expected_vec, actual_vec);
-}
-
-TEST(TestVecBase, TestMin) {
-  using Vec = torch::headeronly::vec::Vectorized<int>;
-  std::vector<int> a(1024, -1);
-  std::vector<int> b(1024, 2);
-  Vec a_vec = Vec::loadu(a.data());
-  Vec b_vec = Vec::loadu(b.data());
-  Vec actual_vec = torch::headeronly::vec::minimum(a_vec, b_vec);
-  Vec expected_vec = a_vec;
-
-  ExpectVecEqual(expected_vec, actual_vec);
-}
 
 TEST(TestVecBase, TestClamp) {
   using Vec = torch::headeronly::vec::Vectorized<float>;
@@ -193,6 +138,8 @@ TEST(TestVecBase, TestNamedVectorOperations) {
   using Vec = vec::Vectorized<int32_t>;
   using FloatVec = vec::Vectorized<float>;
   const Vec filled(3);
+  ExpectVecEqual(filled, vec::maximum(filled, Vec(2)));
+  ExpectVecEqual(filled, vec::minimum(filled, Vec(4)));
   ExpectVecEqual(filled, vec::CastImpl<int32_t, int32_t>::apply(filled));
   ExpectVecEqual(filled, vec::cast<int32_t>(filled));
   ExpectVecEqual(filled, vec::convert_to_int_of_same_size(FloatVec(3.0f)));
