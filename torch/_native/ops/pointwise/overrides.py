@@ -216,13 +216,15 @@ def _has_partial_overlap(out: torch.Tensor, inp: torch.Tensor) -> bool:
 def _make_dtype_cond(
     row: PointwiseDef, variant: PointwiseVariant
 ) -> Callable[[Sequence[torch.Tensor], torch.dtype, torch.Tensor | None], bool]:
-    """Bind output conversion policy without hardware or storage admission."""
+    """Bind input dtype preconditions and output casts without hardware/layout checks."""
     out_name = variant_aten_name(row.aten, variant) if variant == "out" else None
     out_op = _resolve_overload("aten", out_name) if out_name is not None else None
     generated_out = out_op is not None and torch.Tag.generated in out_op.tags
 
     def cond(
-        inputs: Sequence[torch.Tensor], result: torch.dtype, target: torch.Tensor | None
+        inputs: Sequence[torch.Tensor],
+        result_dtype: torch.dtype,
+        target: torch.Tensor | None,
     ) -> bool:
         if row.precondition is not None and not row.precondition(inputs, target):
             return False
@@ -230,9 +232,11 @@ def _make_dtype_cond(
             return True
         return (
             target.dtype in _CONV_STORAGE_DTYPES
-            and torch.can_cast(result, target.dtype)
-            and not ((row.exact_out_dtype or generated_out) and target.dtype != result)
-            and not _needs_native_narrowing(result, target.dtype)
+            and torch.can_cast(result_dtype, target.dtype)
+            and not (
+                (row.exact_out_dtype or generated_out) and target.dtype != result_dtype
+            )
+            and not _needs_native_narrowing(result_dtype, target.dtype)
         )
 
     return cond
