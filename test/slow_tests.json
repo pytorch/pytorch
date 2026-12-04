@@ -169,7 +169,7 @@
   "test_low_memory_max_pool_dilation_2_dim_3_use_block_ptr_False_cpu_halide (__main__.HalideCpuTests)": 516.3889973958334,
   "test_lstm (__main__.TestMkldnn)": 68.73433176676433,
   "test_many_overlapping_inputs_does_not_explode_guards_dynamic_shapes (__main__.DynamicShapesReproTests)": 108.97577582465277,
-  "test_max_autotune_remote_caching_dynamic_True_cuda (__main__.TestMaxAutotuneRemoteCacheCUDA)": 61.8836669921875,
+  "test_max_autotune_remote_caching_dynamic_True (__main__.TestMaxAutotuneRemoteCache)": 61.8836669921875,
   "test_memory_format_operators_cuda (__main__.TestTorchDeviceTypeCUDA)": 125.83300018310547,
   "test_ops_composition_names_cpu (__main__.TestTestParametrizationDeviceTypeCPU)": 157.14929997324944,
   "test_ops_decorator_applies_op_and_param_specific_decorators_cpu (__main__.TestTestParametrizationDeviceTypeCPU)": 189.11739701827366,
