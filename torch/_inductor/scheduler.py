@@ -12886,6 +12886,15 @@ class Scheduler:
                 unmet_output_names - returned_output_names
             )
 
+        if config.triton.cudagraph_skip_symbolic_parents and any(
+            signature.symbol_inputs for signature in signatures
+        ):
+            # A new symbolic parent specialization reinstalls its static partitions too.
+            signatures = [
+                dataclasses.replace(signature, skip_cudagraph=True)
+                for signature in signatures
+            ]
+
         return signatures[::-1]
 
     def clean_removed_buffer_from_partition_signatures(
@@ -13242,6 +13251,9 @@ class Scheduler:
             V.graph.wrapper_code.write_prefix()
 
             partition_code, _ = V.graph.wrapper_code.generate(V.graph.is_inference)
+            signature = V.graph.wrapper_code.partition_signatures
+            if signature is None:
+                raise AssertionError("expected graph partition signature")
 
         V.graph.wrapper_code.define_subgraph_launcher_fn(graph_name, partition_code)
 

@@ -2150,6 +2150,7 @@ def native_batch_norm_helper(
     computation_dtype = utils.get_computation_dtype(input.dtype)
     new_running_mean = running_mean
     new_running_var = running_var
+    cuda_eval = not training and input.device.type == "cuda"
     if training:
         computation_dtype = utils.get_computation_dtype(input.dtype)
         input_acc = input.to(dtype=computation_dtype)
@@ -2186,17 +2187,19 @@ def native_batch_norm_helper(
         running_var = running_var.to(dtype=computation_dtype, copy=True)
         new_running_var = running_var
         mean = running_mean
-        invstd = torch.rsqrt(running_var + eps)
+        rstd = torch.rsqrt(running_var + eps)
         # Very annoying inconsistency where CPU and CUDA give different shapes
         if input.device.type != "cpu":
             save_mean = running_mean
-            save_rstd = invstd
+            save_rstd = rstd
         else:
             save_mean = input.new_zeros((0,))
             save_rstd = input.new_zeros((0,))
         mean = _unsqueeze_to_dim(mean, input.dim() - 1)
-        invstd = _unsqueeze_to_dim(invstd, input.dim() - 1)
-        output = (input - mean) * invstd
+        rstd = _unsqueeze_to_dim(rstd, input.dim() - 1)
+        output = input - mean
+        if not cuda_eval:
+            output = output * rstd
 
     if weight is not None:
         weight = weight.flatten()
@@ -2206,6 +2209,11 @@ def native_batch_norm_helper(
     if bias is not None:
         bias = bias.flatten()
         bias = _unsqueeze_to_dim(bias, input.dim() - 1)
+
+    if cuda_eval:
+        # Match CUDA's multiplication order and fused final multiply-add.
+        output = output * rstd if bias is None else torch.addcmul(bias, output, rstd)
+    elif bias is not None:
         output = output + bias
 
     if input.device.type == "cpu":
