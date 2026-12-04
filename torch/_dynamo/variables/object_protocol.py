@@ -20,17 +20,20 @@ import types
 import typing
 from collections.abc import Callable, Generator
 from functools import lru_cache, partial
-from typing import NoReturn, TYPE_CHECKING
+from typing import cast, NoReturn, TYPE_CHECKING
 
 import torch
 from torch._C._dynamo import (
     get_type_slots,
+    get_type_tp_name,
     has_slot,
+    is_generic_getattr,
     PyMappingSlots,
     PyNumberSlots,
     PySequenceSlots,
     PyTypeSlots,
 )
+from torch._library.fake_class_registry import FakeScriptObject
 
 from .. import config, graph_break_hints, polyfills, variables
 from ..current_scope_id import current_scope_id
@@ -45,12 +48,13 @@ from ..exc import (
     unimplemented,
     unimplemented_identity,
 )
-from ..guards import GuardBuilder, install_guard
+from ..guards import _method_identity_guards_filtered, GuardBuilder, install_guard
 from ..source import (
     AttrSource,
     CallFunctionNoArgsSource,
     ConstantSource,
     DictGetItemSource,
+    GenericAttrSource,
     GetItemSource,
     GlobalSource,
     is_constant_source,
@@ -265,6 +269,7 @@ def type_implements_mp_slot(obj_type: type, slot: int) -> bool:
 Py_TPFLAGS_DISALLOW_INSTANTIATION = 1 << 7
 Py_TPFLAGS_IMMUTABLETYPE = 1 << 8
 Py_TPFLAGS_HEAPTYPE = 1 << 9
+Py_TPFLAGS_BASETYPE = 1 << 10
 
 
 def type_is_immutable(obj_type: type, /) -> bool:
@@ -2164,9 +2169,10 @@ def generic_hash(
     if isinstance(obj, variables.WeakRefVariable):
         # Hashing a live weakref mutates its cache. A direct return can emit the
         # call on the original ref after the graph, without predicting its value.
-        source, referent = obj.source, obj.referent_vt
+        source = WeakRefCallSource(obj.source) if obj.source is not None else None
+        referent = obj.referent_vt
         if (
-            type(source) is WeakRefCallSource
+            source is not None
             and isinstance(referent, variables.UserDefinedObjectVariable)
             and mro_lookup(klass := type(referent.value), "__hash__") is object.__hash__
             and _can_guard_mro(tx, source)
@@ -2542,7 +2548,7 @@ def _resolve_descriptor_set(  # noqa: RVT001
         return gs_vt.tp_descr_set_impl(tx, obj, value)
     if isinstance(descriptor, types.MemberDescriptorType):
         md_vt = variables.MemberDescriptorVariable(descriptor, source=source)
-        return md_vt.tp_descr_set_impl(tx, obj, value)
+        return md_vt.tp_descr_set_impl(tx, obj, value, from_attribute=True)
     _tuplegetter = collections._tuplegetter  # pyrefly: ignore[missing-attribute]
     if isinstance(descriptor, _tuplegetter):
         tg_vt = variables.TupleGetterVariable(descriptor, source=source)
@@ -2555,6 +2561,57 @@ def _resolve_descriptor_set(  # noqa: RVT001
             descr_vt = VariableTracker.build(tx, descriptor, source)
         return descr_vt.tp_descr_set_impl(tx, obj, value)
     return None
+
+
+def _can_guard_lookup_hooks(cls: type) -> bool:
+    return type(cls) is type or (
+        not has_custom_metaclass_accessor(cls, "__mro__")
+        and all(
+            not has_custom_metaclass_accessor(base, "__dict__")
+            for base in get_type_mro_no_user_code(cls)
+        )
+    )
+
+
+def guard_slot_bindings(
+    tx: "InstructionTranslatorBase", cls: type, cls_source: Source | None, *names: str
+) -> None:
+    # Export can capture a class binding. Persisted compile caches need portable guards.
+    if (
+        not cls_source
+        or not _can_guard_mro(tx, cls_source)
+        or _method_identity_guards_filtered(tx, binding_only=True)
+    ):
+        unimplemented_identity("member descriptor bindings for pending slot writes")
+    for name in dict.fromkeys(names):
+        source = mro_attr_source(tx, cls, cls_source, name, raw_metadata=True)
+        if source:
+            install_guard(source.make_guard(GuardBuilder.ID_MATCH))
+
+
+def _guard_getattribute(
+    tx: "InstructionTranslatorBase", cls: type, source: Source
+) -> None:
+    hook = mro_attr_source(tx, cls, source, "__getattribute__", raw_metadata=True)
+    if hook is not None:
+        owner = next(
+            base for base, ns in iter_mro_static_dicts(cls) if "__getattribute__" in ns
+        )
+        if not type_is_immutable(owner):
+            install_guard(hook.make_guard(GuardBuilder.ID_MATCH))
+
+
+def _modeled_class_source(
+    tx: "InstructionTranslatorBase", obj: VariableTracker, cls: type
+) -> Source:
+    if obj.source:
+        return TypeSource(obj.source)
+    module = sys.modules.get(cls.__module__)
+    if module is None or vars(module).get(cls.__name__) is not cls:
+        raise _UnhandledDescriptorError(f"No source for mutable type {cls}")
+    source = AttrSource(tx.import_source(module.__name__), cls.__name__)
+    install_guard(source.make_guard(GuardBuilder.CLASS_MATCH))
+    return source
 
 
 def _is_skipped_constant_property(
@@ -2619,7 +2676,7 @@ def _resolve_descriptor_get(
         return prop_vt.tp_descr_get_impl(tx, obj, class_vt)
     if isinstance(type_attr, _types.MemberDescriptorType):
         md_vt = variables.MemberDescriptorVariable.create(type_attr, source)
-        return md_vt.tp_descr_get_impl(tx, obj, class_vt)
+        return md_vt.tp_descr_get_impl(tx, obj, class_vt, from_attribute=True)
     if isinstance(type_attr, _types.GetSetDescriptorType):
         gs_vt = variables.GetSetDescriptorVariable.create(type_attr, source)
         return gs_vt.tp_descr_get_impl(tx, obj, class_vt)
@@ -2709,12 +2766,12 @@ def object_generic_getattr(
       4. Non-data descriptor -> invoke tp_descr_get
       5. Plain class variable -> wrap in VT
       6. __getattr__ fallback -> obj.call_getattr_fallback(tx, name)
-      7. AttributeError
+      7. AttributeError for a known runtime type, or defer to tracker-specific lookup.
     """
     from .user_defined import is_data_descriptor
 
     py_type = obj.python_type()
-    source = obj.source and AttrSource(obj.source, name)
+    source: Source | None = obj.source and AttrSource(obj.source, name)
 
     # Step 1: MRO walk.
     type_attr = mro_lookup(py_type, name)
@@ -2759,6 +2816,14 @@ def object_generic_getattr(
 
     # Step 5: Plain class variable (no __get__).
     if type_attr is not NO_SUCH_SUBOBJ:
+        if (
+            source is None
+            and obj._cpython_type is py_type
+            and not type_is_immutable(py_type)
+        ):
+            source = mro_attr_source(
+                tx, py_type, _modeled_class_source(tx, obj, py_type), name
+            )
         return VariableTracker.build(tx, type_attr, source)
 
     # Step 6: __getattr__ fallback.
@@ -2779,17 +2844,39 @@ def object_generic_getattr(
     # Step 7: Attribute not found. With generic tp_getattro, no instance
     # __dict__ and no __getattr__, the MRO walk was the whole lookup, so this
     # is CPython's AttributeError; otherwise signal the caller to fall back.
-    from .user_defined import _safe_c_slots
-
     if (
-        py_type.__dictoffset__ == 0
-        and py_type.__getattribute__ in _safe_c_slots()
+        not type.__dict__["__dictoffset__"].__get__(py_type)
+        and is_generic_getattr(py_type)
         and mro_lookup(py_type, "__getattr__") is NO_SUCH_SUBOBJ
     ):
-        raise_attribute_error(
-            tx,
-            f"'{py_type.__name__}' object has no attribute '{name}'",
+        modeled = obj._cpython_type
+        flags = type.__dict__["__flags__"].__get__(py_type)
+        exact_type = not (flags & Py_TPFLAGS_BASETYPE) or (
+            any(py_type is t for t in modeled)
+            if isinstance(modeled, tuple)
+            else py_type is modeled
         )
+        if (
+            obj.source
+            and (actual_type := tx.output.source_types.get(obj.source)) is not None
+        ):
+            exact_type = actual_type is py_type
+        if exact_type:
+            if not type_is_immutable(py_type):
+                cls_source = _modeled_class_source(tx, obj, py_type)
+                mro_attr_source(tx, py_type, cls_source, name)
+                mro_attr_source(tx, py_type, cls_source, "__getattr__")
+                _guard_getattribute(tx, py_type, cls_source)
+            raise_observed_exception(
+                AttributeError,
+                tx,
+                args=[
+                    f"'{get_type_tp_name(py_type)}' object has no attribute '{name}'"
+                ],
+                kwargs={"name": ConstantVariable.create(name), "obj": obj},
+            )
+
+    # Attribute absence was not proven -- signal to the caller to fall back.
     raise _UnhandledDescriptorError(
         f"object_generic_getattr: '{py_type.__name__}' has no attribute '{name}'"
     )
@@ -2812,6 +2899,18 @@ def generic_getattr(
     # NOTE [Tensor "grad" and "_grad" attr]
     if obj.is_tensor() and name == "_grad":
         name = "grad"
+
+    # Opaque fake wrappers have a different class from the runtime source.
+    user_obj = (
+        obj
+        if default is not _NO_DEFAULT
+        and isinstance(obj, variables.UserDefinedObjectVariable)
+        and type(obj.value) is not FakeScriptObject
+        else None
+    )
+    if user_obj and user_obj.cls_source:
+        if not user_obj.source or _can_guard_lookup_hooks(user_obj.python_type()):
+            _guard_getattribute(tx, user_obj.python_type(), user_obj.cls_source)
 
     # Side effects: check for pending attribute mutations.
     if tx.output.side_effects.has_pending_mutation_of_attr(obj, name):
@@ -2841,10 +2940,49 @@ def generic_getattr(
             ):
                 return value
 
+    # A user descriptor must run once; hasattr followed by getattr runs it twice.
+    namespace = user_obj.lookup_class_mro_attr("__dict__") if user_obj else None
+    if (
+        namespace is NO_SUCH_SUBOBJ
+        or isinstance(namespace, types.GetSetDescriptorType)
+        or (default is not _NO_DEFAULT and isinstance(obj, variables.NNModuleVariable))
+    ):
+        try:
+            result = generic_getattr(tx, obj, name)
+        except ObservedAttributeError:
+            handle_observed_exception(tx)
+            if user_obj and (
+                user_obj.lookup_class_mro_attr(name) is not NO_SUCH_SUBOBJ
+                or user_obj._check_for_getattr() is not None
+            ):
+                # A descriptor or __getattr__ can raise before the ordinary miss installs guards.
+                user_obj.guard_attribute_absence(tx, name)
+            return cast(VariableTracker, default)
+        if not user_obj or result.is_realized():
+            return result
+        if (
+            user_obj.source
+            and result.source == AttrSource(user_obj.source, name)
+            and isinstance(namespace, types.GetSetDescriptorType)
+            and name in object.__getattribute__(user_obj.value, "__dict__")
+        ):
+            # A lazy return reads the attribute at runtime; deletion must select the default.
+            storage = GenericAttrSource(user_obj.source, "__dict__")
+            install_guard(
+                storage.make_guard(partial(GuardBuilder.DICT_CONTAINS, key=name))
+            )
+        elif (
+            isinstance(result.source, DictGetItemSource)
+            and isinstance(result.source.base, TypeDictSource)
+            and result.source.index == name
+        ):
+            install_guard(result.source.make_guard(GuardBuilder.TYPE_MATCH))
+        return result
+
     # Handle default for getattr(obj, name, default).
     if default is not _NO_DEFAULT:
         if not generic_hasattr_str(tx, obj, name):
-            return default  # type: ignore[return-value]
+            return cast(VariableTracker, default)
 
     # tp_getset/tp_members are data descriptors: resolve ahead of the VT's
     # tp_getattro so a tp_getattro_impl override need not repeat the consult.
@@ -3022,6 +3160,10 @@ def object_generic_setattr_str(
                 return result
 
     # Heap types can have data descriptors that override instance dict
+    if tx.output.side_effects.store_attr_mutations and isinstance(
+        obj, variables.UserDefinedObjectVariable
+    ):
+        tx.output.side_effects.check_slot_mutations(py_type, {name}, write=True)
     attr = mro_lookup(py_type, name)
 
     if attr is not NO_SUCH_SUBOBJ:
@@ -3053,6 +3195,11 @@ def object_generic_setattr_str(
             mro_attr_source(tx, py_type, cls_source, name) if cls_source else None
         )
 
+        if type(attr) is types.MemberDescriptorType and name != attr.__name__:
+            # The descriptor writes its declared slot; replay uses that spelling.
+            guard_slot_bindings(tx, py_type, cls_source, name, attr.__name__)
+            if mro_lookup(py_type, attr.__name__) is not attr:
+                unimplemented_identity("shadowed member descriptor during slot replay")
         result = _resolve_descriptor_set(tx, attr, obj, value, descr_source)
         if result is not None:
             return result
