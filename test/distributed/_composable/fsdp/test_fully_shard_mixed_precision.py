@@ -31,7 +31,6 @@ from torch.testing._internal.common_distributed import (
 from torch.testing._internal.common_fsdp import (
     check_sharded_parity,
     DISTRIBUTED_BACKEND,
-    FSDPTest,
     FSDPTestContinuous,
     FSDPTestMultiThread,
     get_devtype,
@@ -1414,12 +1413,6 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
             # fp32 tolerances, so only check full param/grad parity for fp32.
             if param_dtype is None:
                 check_sharded_parity(self, ref_model, model)
-
-
-class TestFullyShardMixedPrecisionJVP(FSDPTest):
-    @property
-    def world_size(self) -> int:
-        return 2
 
     @skip_if_lt_x_gpu(2)
     @requires_nccl_version((2, 10), "Need NCCL 2.10+ for bf16 collectives")
