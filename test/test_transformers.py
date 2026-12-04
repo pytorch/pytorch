@@ -5050,12 +5050,15 @@ class TestSDPAAccelerator(NNTestCase):
             script = f"""
 import torch, torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
-q, k, v = (torch.randn(4, 8, 1, 64, device={str(device)!r}, dtype=torch.bfloat16) for _ in range(3))
+q = torch.randn(4, 16, 8, 64, device={str(device)!r}, dtype=torch.bfloat16).transpose(1, 2)
+k = torch.randn(4, 8, 1, 64, device={str(device)!r}, dtype=torch.bfloat16)
+v = torch.randn(4, 8, 1, 64, device={str(device)!r}, dtype=torch.bfloat16)
 with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
-    torch.testing.assert_close(F.scaled_dot_product_attention(q, k, v), v, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(F.scaled_dot_product_attention(q, k, v), v.expand_as(q), atol=2e-2, rtol=2e-2)
 """
             env = {**os.environ, "TORCH_CUDNN_SDPA_AVOID_RECOMPILE": "1"}
-            subprocess.run([sys.executable, "-c", script], env=env, check=True)
+            proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
         else:
             fwd_params = SDPAParams(q, k, v, None, 0.0, False, False)
             self.assertFalse(torch.backends.cuda.can_use_cudnn_attention(fwd_params))
