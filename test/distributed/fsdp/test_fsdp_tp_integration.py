@@ -88,19 +88,7 @@ def distribute_rmsnorm(module, device_mesh):
 
 
 class TPFSDPIntegrationTestBase(FSDPTestContinuous):
-    """Device-agnostic base class for TP + FSDP integration tests.
-
-    The intermediate class holds ``backend_str`` so device-specific generated
-    classes inherit the method instance rather than port it (a ported classmethod
-    cannot see the variant's ``device_type``).
-    """
-
-    @classmethod
-    def _resolved_device_type(cls) -> str:
-        dt = cls.device_type
-        if dt == "privateuse1":
-            dt = torch._C._get_privateuse1_backend_name()
-        return dt
+    """Bind backend, ranks, and world size to the instantiated device type."""
 
     @classmethod
     def backend_str(cls, device=None) -> str:
