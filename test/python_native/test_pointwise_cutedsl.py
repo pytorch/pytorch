@@ -174,7 +174,8 @@ class TestCuTeDSLTranspose(TestCase):
             transpose_copy.run(
                 src, target, (outer, b, middle, a, inner, dtype.itemsize)
             )
-            self.assertEqual(target, expected, atol=0, rtol=0)
+            with _disabled():
+                self.assertEqual(target, expected, atol=0, rtol=0)
             if cached is None:
                 cached = len(transpose_copy._PLANS)
             self.assertEqual(len(transpose_copy._PLANS), cached)
@@ -213,18 +214,21 @@ class TestCuTeDSLPointwise(TestCase):
             x = pattern.repeat((size + 7) // 8)[:size]
             args = (x, torch.roll(x, 1)) if name in ("gt", "eq") else (x,)
             expected = operator(*args)
+            expected_bytes = expected.to(torch.uint8)
         actual = operator(*args)
-        self.assertEqual(actual, expected, atol=0, rtol=0)
         self.assertEqual(actual.dtype, torch.bool)
-        self.assertEqual(actual.view(torch.uint8), expected.to(torch.uint8))
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+        self.assertEqual(actual.view(torch.uint8), expected_bytes)
         if name in ("gt", "eq", "logical_not"):
-            raw = torch.full((size + 32,), 255, device=device, dtype=torch.uint8)
+            with _disabled():
+                raw = torch.full((size + 32,), 255, device=device, dtype=torch.uint8)
+                guard = raw[:16].clone()
             target = raw[16 : 16 + size].view(torch.bool)
             self.assertIs(operator(*args, out=target), target)
             self.assertEqual(target, expected, atol=0, rtol=0)
-            self.assertEqual(raw[16 : 16 + size], expected.to(torch.uint8))
-            self.assertEqual(raw[:16], torch.full_like(raw[:16], 255))
-            self.assertEqual(raw[16 + size :], torch.full_like(raw[16 + size :], 255))
+            self.assertEqual(raw[16 : 16 + size], expected_bytes)
+            self.assertEqual(raw[:16], guard)
+            self.assertEqual(raw[16 + size :], guard)
 
     @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
     @parametrize("name", ("pow", "hypot"))
@@ -252,13 +256,13 @@ class TestCuTeDSLPointwise(TestCase):
             x, y = x.flatten().repeat(16), y.flatten().repeat(16)
             expected = getattr(torch, name)(x, y)
         actual = getattr(torch, name)(x, y)
-        self.assertEqual(
-            actual,
-            expected,
-            atol=0,
-            rtol=min(default_tolerances(actual, expected)[0], 1e-5),
-        )
         with _disabled():
+            self.assertEqual(
+                actual,
+                expected,
+                atol=0,
+                rtol=min(default_tolerances(actual, expected)[0], 1e-5),
+            )
             zeros = expected == 0
             self.assertEqual(
                 torch.signbit(actual[zeros]), torch.signbit(expected[zeros])
@@ -291,7 +295,8 @@ class TestCuTeDSLPointwise(TestCase):
         else:
             actual = x.clone()
             self.assertIs(getattr(actual, name + "_")(y), actual)
-        self.assertEqual(actual, expected, atol=0, rtol=0)
+        with _disabled():
+            self.assertEqual(actual, expected, atol=0, rtol=0)
 
     def test_boolean_graph_replays(self, device: str) -> None:
         x = torch.ones(4096, device=device)
@@ -355,21 +360,22 @@ class TestCuTeDSLPointwise(TestCase):
         self.assertEqual(got.dtype, src.dtype)
         self.assertEqual(got.device, src.device)
         self.assertTrue(got.is_contiguous())
-        if src.is_quantized:
-            self.assertEqual(got.qscheme(), src.qscheme())
-            self.assertEqual(got.q_scale(), src.q_scale())
-            self.assertEqual(got.q_zero_point(), src.q_zero_point())
-            actual = _quantized_storage_bytes(got)
-            if src.dtype in (torch.quint4x2, torch.quint2x4):
-                pack = 2 if src.dtype is torch.quint4x2 else 4
-                if src.numel() % pack:
-                    mask = (1 << (src.numel() % pack * (8 // pack))) - 1
-                    actual, expected = actual.clone(), expected.clone()
-                    actual[-1] &= mask
-                    expected[-1] &= mask
-            self.assertEqual(actual, expected)
-        else:
-            self.assertEqual(_storage_bytes(got), expected)
+        with _disabled():
+            if src.is_quantized:
+                self.assertEqual(got.qscheme(), src.qscheme())
+                self.assertEqual(got.q_scale(), src.q_scale())
+                self.assertEqual(got.q_zero_point(), src.q_zero_point())
+                actual = _quantized_storage_bytes(got)
+                if src.dtype in (torch.quint4x2, torch.quint2x4):
+                    pack = 2 if src.dtype is torch.quint4x2 else 4
+                    if src.numel() % pack:
+                        mask = (1 << (src.numel() % pack * (8 // pack))) - 1
+                        actual, expected = actual.clone(), expected.clone()
+                        actual[-1] &= mask
+                        expected[-1] &= mask
+                self.assertEqual(actual, expected)
+            else:
+                self.assertEqual(_storage_bytes(got), expected)
 
     @parametrize(
         "dtype,shape,dims,offset",
@@ -412,7 +418,8 @@ class TestCuTeDSLPointwise(TestCase):
             target = torch.empty_like(src)
         self.assertIs(src.copy_(src), src)
         self.assertIs(target.copy_(wider), target)
-        self.assertEqual(target, src)
+        with _disabled():
+            self.assertEqual(target, src)
 
     def test_quantized_clone_with_nan_scale(self, device: str) -> None:
         src = torch._empty_affine_quantized(
@@ -451,7 +458,8 @@ class TestCuTeDSLPointwise(TestCase):
             (src if external_source else target).storage_offset() % 4, 0
         )
         self.assertIs(target.copy_(src), target)
-        self.assertEqual(target, expected)
+        with _disabled():
+            self.assertEqual(target, expected)
 
     def test_transpose_metadata_cache_is_bounded(self, device: str) -> None:
         from torch._native.cutedsl.config import POINTWISE_HOST_CACHE_LIMIT
@@ -478,7 +486,8 @@ class TestCuTeDSLPointwise(TestCase):
                     elif i == limit:
                         self.assertNotIn(first, cache)
                     self.assertIs(target.copy_(src), target)
-                    self.assertEqual(target, expected)
+                    with _disabled():
+                        self.assertEqual(target, expected)
                 self.assertIn(first, cache)
             finally:
                 cache.clear()
@@ -491,7 +500,8 @@ class TestCuTeDSLPointwise(TestCase):
         with _disabled():
             expected = torch.empty_like(target).copy_(src)
         self.assertIs(target.copy_(src), target)
-        self.assertEqual(target, expected)
+        with _disabled():
+            self.assertEqual(target, expected)
 
     def test_transpose_copy_zero_tensor_output_rejected(self, device: str) -> None:
         source = (
@@ -502,7 +512,8 @@ class TestCuTeDSLPointwise(TestCase):
         )
         self._assert_native_error(lambda: target.copy_(source))
         self.assertTrue(target._is_zerotensor())
-        self.assertEqual(target, torch.zeros_like(source))
+        with _disabled():
+            self.assertEqual(target, torch.zeros_like(source))
 
     @parametrize("memory_format", (torch.preserve_format, torch.contiguous_format))
     def test_conversion_preserves_singleton_strides(
@@ -514,7 +525,8 @@ class TestCuTeDSLPointwise(TestCase):
             expected = src.to(torch.float64, **kwargs)
         actual = src.to(torch.float64, **kwargs)
         self.assertEqual(actual.stride(), expected.stride())
-        self.assertEqual(actual, expected)
+        with _disabled():
+            self.assertEqual(actual, expected)
 
     @parametrize(
         "dtype,bits,pack",
@@ -550,7 +562,8 @@ class TestCuTeDSLPointwise(TestCase):
                 transpose_copy.run(base.t(), target, (1, shape[1], 1, shape[0], 1, 1)),
                 target,
             )
-            self.assertEqual(_unpack_quantized(backing, bits, pack), expected)
+            with _disabled():
+                self.assertEqual(_unpack_quantized(backing, bits, pack), expected)
             if cached is None:
                 cached = len(transpose_copy._PLANS)
             self.assertEqual(len(transpose_copy._PLANS), cached)
@@ -584,7 +597,7 @@ class TestCuTeDSLPointwise(TestCase):
                 .contiguous()
                 .view(-1)
             )
-        self.assertEqual(_storage_bytes(dst), expected)
+            self.assertEqual(_storage_bytes(dst), expected)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             fn(source, target, launch.stream())
@@ -600,7 +613,7 @@ class TestCuTeDSLPointwise(TestCase):
                     .contiguous()
                     .view(-1)
                 )
-            self.assertEqual(_storage_bytes(dst), expected)
+                self.assertEqual(_storage_bytes(dst), expected)
 
     @parametrize("api", ("copy", "contiguous"))
     def test_transpose_copy_quantized_bitwise(
@@ -652,12 +665,12 @@ class TestCuTeDSLPointwise(TestCase):
             value = torch.tensor(values, device=device, dtype=torch.float64).to(dtype)
             expected = fn(value)
         got = fn(value)
-        if op.name == "round":
-            self.assertEqual(got, expected, atol=0, rtol=0)
-        else:
-            rtol, _ = default_tolerances(got, expected)
-            self.assertEqual(got, expected, atol=0, rtol=min(rtol, 1e-5))
         with _disabled():
+            if op.name == "round":
+                self.assertEqual(got, expected, atol=0, rtol=0)
+            else:
+                rtol, _ = default_tolerances(got, expected)
+                self.assertEqual(got, expected, atol=0, rtol=min(rtol, 1e-5))
             zeros = expected == 0
             self.assertEqual(torch.signbit(got[zeros]), torch.signbit(expected[zeros]))
 
@@ -682,8 +695,9 @@ class TestCuTeDSLPointwise(TestCase):
             )
             expected = torch.frexp(values)
         got = torch.frexp(values)
-        self.assertEqual(got.mantissa, expected.mantissa, atol=0, rtol=0)
-        self.assertEqual(got.exponent, expected.exponent)
+        with _disabled():
+            self.assertEqual(got.mantissa, expected.mantissa, atol=0, rtol=0)
+            self.assertEqual(got.exponent, expected.exponent)
 
     @parametrize("dtype", (torch.float16, torch.bfloat16, torch.float32, torch.float64))
     @parametrize(
@@ -706,8 +720,8 @@ class TestCuTeDSLPointwise(TestCase):
         with _disabled():
             expected = fn(values, **kwargs)
         actual = fn(values, **kwargs)
-        self.assertEqual(actual, expected, atol=0, rtol=0)
         with _disabled():
+            self.assertEqual(actual, expected, atol=0, rtol=0)
             zero = expected == 0
             self.assertEqual(torch.signbit(actual[zero]), torch.signbit(expected[zero]))
 
@@ -749,7 +763,8 @@ class TestCuTeDSLPointwise(TestCase):
             return value + -99999999.0
 
         got = fn()
-        self.assertEqual(got, expected, atol=0, rtol=0)
+        with _disabled():
+            self.assertEqual(got, expected, atol=0, rtol=0)
         if variant != "functional":
             self.assertIs(got, value if variant == "inplace" else out)
 
@@ -813,7 +828,8 @@ class TestCuTeDSLPointwise(TestCase):
         with _disabled():
             expected = torch.empty_like(out).copy_(source)
         self.assertIs(out.copy_(source), out)
-        self.assertEqual(out, expected)
+        with _disabled():
+            self.assertEqual(out, expected)
 
     @parametrize(
         "layout",
@@ -834,7 +850,8 @@ class TestCuTeDSLPointwise(TestCase):
             expected = torch.empty_like(out).fill_(value)
         self.assertIs(out.fill_(value), out)
         self.assertEqual(out.stride(), strides)
-        self.assertEqual(out, expected, atol=0, rtol=0)
+        with _disabled():
+            self.assertEqual(out, expected, atol=0, rtol=0)
 
     @parametrize("eps", (0.0, 1e-3))
     def test_logit_zero_eps_and_nan(self, device: str, eps: float) -> None:
@@ -879,7 +896,8 @@ class TestCuTeDSLPointwise(TestCase):
         y = torch.ones(2, device=device, dtype=torch.float32)
         with self.assertRaisesRegex(RuntimeError, "expected dtype.*end"):
             x.lerp_(y, 0.5) if inplace else torch.lerp(x, y, 0.5)
-        self.assertEqual(x, torch.ones_like(x))
+        with _disabled():
+            self.assertEqual(x, torch.ones_like(x))
 
     @parametrize("op", ("add", "leaky_relu"))
     def test_finite_scalar_overflow(self, device: str, op: str) -> None:
@@ -988,7 +1006,8 @@ class TestCuTeDSLPointwise(TestCase):
             native.call_boxed(keys, x, 0.5, out=expected)
         kernel = torch.library.get_kernel("aten::add.out", "CUDA")
         self.assertIs(kernel.call_boxed(keys, x, 0.5, out=out), out)
-        self.assertEqual(out, expected, atol=0, rtol=0)
+        with _disabled():
+            self.assertEqual(out, expected, atol=0, rtol=0)
 
     @parametrize(
         "dtype,value",
@@ -1006,7 +1025,8 @@ class TestCuTeDSLPointwise(TestCase):
         out = torch.full((64,), 7, device=device, dtype=dtype)
         before = out.clone()
         self._assert_native_error(lambda: out.fill_(value))
-        self.assertEqual(out, before)
+        with _disabled():
+            self.assertEqual(out, before)
 
     def _assert_native_result(self, call: Callable[[], Any], **kwargs: Any) -> None:
         with _disabled():

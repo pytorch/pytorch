@@ -11,8 +11,9 @@ Eligible SM10.x calls use them by default; floating-point results may differ fro
 DSL, operation and dispatch-key controls affect JIT overrides only. Operation
 symbols match exact entries from ``get_dsl_operations``, including overload names.
 ``disabled()`` also masks all optional native AOT kernels while active.
-Set ``TORCH_DISABLE_NATIVE_JIT=1`` or ``TORCH_DISABLE_NATIVE_AOT=1`` before import
-to disable the corresponding layer.
+Use numeric 0/1 for environment flags. Before import,
+``TORCH_DISABLE_NATIVE_JIT=1`` skips DSL JIT registration; native Python overrides
+are unaffected. ``TORCH_DISABLE_NATIVE_AOT=1`` disables optional native AOT.
 
 Example usage::
 
@@ -285,8 +286,8 @@ class PythonNativeModule(PropModule):
 
         Example::
 
-            # Disable CUDA JIT overrides
-            torch.backends.python_native.disable_dispatch_keys("CUDA")
+            # Disable dense and quantized CUDA JIT overrides
+            torch.backends.python_native.disable_dispatch_keys("CUDA", "QuantizedCUDA")
         """
         deregister_op_overrides = _get_registry_functions()[0]
         deregister_op_overrides(disable_dispatch_keys=list(dispatch_keys))
@@ -299,8 +300,8 @@ class PythonNativeModule(PropModule):
 
         Example::
 
-            # Re-enable CUDA JIT overrides
-            torch.backends.python_native.enable_dispatch_keys("CUDA")
+            # Re-enable dense and quantized CUDA JIT overrides
+            torch.backends.python_native.enable_dispatch_keys("CUDA", "QuantizedCUDA")
         """
         reenable_op_overrides = _get_registry_functions()[1]
         reenable_op_overrides(enable_dispatch_keys=list(dispatch_keys))

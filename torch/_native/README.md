@@ -14,24 +14,21 @@ Each override is described by **two callables**: a predicate (`cond`) and an imp
 
 For overrides that always apply (no predicate), pass `unconditional_override=True` and omit `cond` (or pass `None`).
 
-## A Note on Imports
+## Default overrides and controls
 
-All registrations will happen at the end of `import torch`. It is expected at that point that **no DSL runtime library is loaded by registration code** - this means that the runtime(s) must only be imported lazily. We can still check the presence of a module, and get its version without importing, but special care must be taken when writing op kernels to not import DSLs too early. An illustrative example is below, using `triton`:
-
-CuTeDSL pointwise, conversion/factory, transpose and RNG JIT overrides register at
-import when their dependencies and versions are supported. Eligible SM10.x calls
-use them by default; floating-point results may differ from ATen within operator
-tolerances. `TORCH_DISABLE_NATIVE_JIT=1` skips JIT registration.
+CuTeDSL pointwise arithmetic, copy, factory and RNG JIT overrides serve eligible SM10.x calls by default when supported dependencies are installed.
 
 When embedded pointwise AOT kernels are present, eligible SM10.x arithmetic,
 transpose and RNG calls also use them by default, without requiring the CuTeDSL
 runtime. They use the same scalar math as the JIT kernels.
+Eligible `quint4x2`/`quint2x4` transpose copies also work with JIT disabled or
+CuTeDSL absent; stock ATen does not support these copies.
 
-Runtime DSL, operator and dispatch-key filters affect JIT overrides only. Operator
-symbols match exactly: use `add.Tensor`, `add_.Tensor` and `add.out` to disable all
-three variants, or query `torch.backends.python_native.get_dsl_operations`.
-`cutedsl.disabled()` also masks all optional native AOT kernels while active;
-`TORCH_DISABLE_NATIVE_AOT=1` disables those kernels at import.
+Floating-point results may differ from ATen. See [the public backend controls](../../docs/source/backends.md) for numeric flags, JIT/AOT control scope and exact overload matching.
+
+## A Note on Imports
+
+All registrations will happen at the end of `import torch`. It is expected at that point that **no DSL runtime library is loaded by registration code** - this means that the runtime(s) must only be imported lazily. We can still check the presence of a module, and get its version without importing, but special care must be taken when writing op kernels to not import DSLs too early.
 
 Registration code must also avoid CUDA-initializing APIs (e.g. `torch.cuda.is_available()`, `get_device_capability()`, `device_count()` without NVML mode). These call `cuInit` which poisons `fork()` for any process importing torch. Use `torch.backends.cuda.is_built()` for build-time checks. Verify with:
 
@@ -40,7 +37,7 @@ Registration code must also avoid CUDA-initializing APIs (e.g. `torch.cuda.is_av
 CUDA_VISIBLE_DEVICES=0 pytest test/test_cuda.py::TestCuda::test_lazy_init -v
 ```
 
-First, we're going to write the registration function, and a top-level call, being very careful to not pull in the `triton` package early:
+An illustrative example of lazy registration, using `triton`:
 
 ```
 # torch/_native/ops/test_op/triton_impl.py

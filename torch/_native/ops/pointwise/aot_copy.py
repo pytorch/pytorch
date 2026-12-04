@@ -18,6 +18,7 @@ class Copy(NativeCoverage):
     STRUCTURED = False
     ARCHS = _CFG.pointwise_aot_archs()
     LAYOUTS = ("matrix", "vector", "tma", "payload", "packed")
+    LAYOUT_IDS: dict[str, int] = {name: i + 1 for i, name in enumerate(LAYOUTS)}
 
     def kernel_precompile_grid(self) -> list[dict[str, Any]]:
         common = dict(
@@ -55,6 +56,7 @@ class Copy(NativeCoverage):
     def cpp_helpers(self) -> str:
         vector = _CFG.TRANSPOSE_VECTOR_MIN_BYTES
         tma = _CFG.TRANSPOSE_TMA_MIN_ELEMS
+        layouts = self.LAYOUT_IDS
         return f"""
 struct TransposeAotMatch {{
   int layout=0, word=1, lanes=1, pack=1;
@@ -102,8 +104,8 @@ inline TransposeAotMatch transpose_aot_match(const at::Tensor& out, const at::Te
     for (int d = first + 1; d < second; ++d) p.middle *= shape[d];
     for (int d = second + 1; d < iter.ndim(); ++d) p.outer *= shape[d];
   }}
-  if (p.pack > 1) {{ p.layout = 5; return p; }}
-  if (p.inner != 1) {{ p.layout = 4; return p; }}
+  if (p.pack > 1) {{ p.layout = {layouts["packed"]}; return p; }}
+  if (p.inner != 1) {{ p.layout = {layouts["payload"]}; return p; }}
   const auto tile = p.word >= 8 ? 32 : 64;
   if (p.outer * p.middle > 65535 || (p.a + tile - 1) / tile > 65535 || (p.b + tile - 1) / tile > 65535) return p;
   const bool aligned = reinterpret_cast<uintptr_t>(out.const_data_ptr()) % 16 == 0 &&
@@ -118,7 +120,7 @@ inline TransposeAotMatch transpose_aot_match(const at::Tensor& out, const at::Te
   const int pack = vec ? 4 / p.word : p.lanes;
   const int actual_tile = vec && p.word < 4 ? 32 : tile;
   p.full = aligned && p.a % (actual_tile * pack) == 0 && p.b % (actual_tile * pack) == 0;
-  p.layout = use_tma ? 3 : vec ? 2 : 1;
+  p.layout = use_tma ? {layouts["tma"]} : vec ? {layouts["vector"]} : {layouts["matrix"]};
   if (use_tma) p.full = true;
   return p;
 }}
@@ -137,7 +139,7 @@ inline at::Tensor transpose_aot_words(const at::Tensor& t, int word, int pack = 
         return "const auto p = transpose_aot_match(self, src, _naot_props);\nif (!p.layout) return false;"
 
     def cpp_dispatch(self, spec: dict[str, Any]) -> str:
-        mode = self.LAYOUTS.index(spec["layout"]) + 1
+        mode = self.LAYOUT_IDS[spec["layout"]]
         return f"p.layout == {mode} && p.word == {spec['word']} && p.lanes == {spec['lanes']} && p.normalize == {str(spec['normalize']).lower()} && p.full == {str(spec['full']).lower()} && p.pack == {spec['pack']}"
 
     def cpp_launch(self, spec: dict[str, Any], launch_fn: str) -> str:
