@@ -95,18 +95,6 @@ def current_xpu_stream_queue(device_index: int) -> tuple[int, int]:
     return torch.ops.libtorch_agn_2_17.current_xpu_stream_queue.default(device_index)
 
 
-def get_mps_stream_from_pool() -> int:
-    return torch.ops.libtorch_agn_2_17.get_mps_stream_from_pool.default()
-
-
-def mps_stream_device_type() -> torch.device:
-    return torch.ops.libtorch_agn_2_17.mps_stream_device_type.default()
-
-
-def mps_stream_native_handle() -> int:
-    return torch.ops.libtorch_agn_2_17.mps_stream_native_handle.default()
-
-
 def __getattr__(name):
     """Proxy for inherited ops from previous versions."""
     if name.startswith("_"):

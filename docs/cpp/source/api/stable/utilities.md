@@ -99,12 +99,11 @@ require PyTorch 2.17 or newer headers, target version, and runtime.
 | --- | --- | --- |
 | `torch::stable::cuda::getStreamFromPool` | `<torch/csrc/stable/cuda.h>` | `USE_CUDA` |
 | `torch::stable::xpu::getStreamFromPool` | `<torch/csrc/stable/xpu.h>` | `USE_XPU` |
-| `torch::stable::mps::getStreamFromPool` | `<torch/csrc/stable/mps.h>` | `USE_MPS` |
 
 On CUDA and XPU, calling the function with no arguments selects the
 default-priority pool on the current device. Pass `true` for the highest-priority
 pool or an integer for a numeric priority. The optional second argument is the
-device index. MPS takes no arguments.
+device index.
 
 For example, to get a borrowed native CUDA stream from the highest-priority pool
 on a specific device:

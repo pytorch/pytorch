@@ -3670,48 +3670,6 @@ class TestLibtorchAgnosticMetal(TestCase):
                 extension_root=base_dir / "libtorch_agn_2_14_extension"
             )
 
-        if not _torchVersionLessThan(2, 17):
-            try:
-                importlib.import_module("libtorch_agn_2_17")
-            except ImportError:
-                install_cpp_extension(
-                    extension_root=base_dir / "libtorch_agn_2_17_extension"
-                )
-                importlib.import_module("libtorch_agn_2_17")
-
-    @skipIfTorchVersionLessThan(2, 17)
-    def test_get_mps_stream_from_pool(self, device):
-        import libtorch_agn_2_17 as libtorch_agnostic
-
-        previous = torch.mps.current_stream()
-        first = libtorch_agnostic.ops.get_mps_stream_from_pool()
-        second = libtorch_agnostic.ops.get_mps_stream_from_pool()
-        self.assertNotEqual(first, second)
-        self.assertEqual(torch.mps.current_stream(), previous)
-
-    @skipIfTorchVersionLessThan(2, 17)
-    def test_mps_stream_id(self, device):
-        from libtorch_agn_2_17 import ops
-
-        stream_id = ops.get_mps_stream_from_pool()
-        self.assertNotEqual(stream_id, torch.mps.default_stream().stream_id)
-        self.assertEqual(torch.mps.Stream(stream_id=stream_id).stream_id, stream_id)
-
-    @skipIfTorchVersionLessThan(2, 17)
-    def test_mps_stream_device_type(self, device):
-        from libtorch_agn_2_17 import ops
-
-        self.assertEqual(ops.mps_stream_device_type(), torch.device("mps"))
-
-    @skipIfTorchVersionLessThan(2, 17)
-    def test_mps_stream_native_handle(self, device):
-        from libtorch_agn_2_17 import ops
-
-        with self.assertRaisesRegex(
-            RuntimeError, "Backend doesn't support getting stream native handle"
-        ):
-            ops.mps_stream_native_handle()
-
     @parametrize("scale,negate", [(0.5, False), (2.0, True)])
     def test_mps_set_arg_bytes(self, device, scale, negate):
         import libtorch_agn_2_14 as libtorch_agnostic
