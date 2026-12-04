@@ -5035,6 +5035,7 @@ class TestSDPAAccelerator(NNTestCase):
         q = torch.randn(2, 8, 16, 64, device=device, dtype=torch.bfloat16)
         k = torch.randn(2, 8, 1, 64, device=device, dtype=torch.bfloat16)
         v = torch.randn(2, 8, 1, 64, device=device, dtype=torch.bfloat16)
+        bwd_params = SDPAParams(q.clone().requires_grad_(True), k, v, None, 0.0, False, False)
 
         if (torch.backends.cudnn.version() or 0) >= 91400:
             with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
@@ -5042,6 +5043,8 @@ class TestSDPAAccelerator(NNTestCase):
             with sdpa_kernel([SDPBackend.MATH]):
                 ref = F.scaled_dot_product_attention(q.float(), k.float(), v.float())
             self.assertEqual(out, ref.to(torch.bfloat16), atol=2e-2, rtol=2e-2)
+            with torch.no_grad():
+                self.assertTrue(torch.backends.cuda.can_use_cudnn_attention(bwd_params))
 
             # TORCH_CUDNN_SDPA_AVOID_RECOMPILE is cached in a C++ static bool.
             script = f"""
@@ -5057,7 +5060,6 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
             fwd_params = SDPAParams(q, k, v, None, 0.0, False, False)
             self.assertFalse(torch.backends.cuda.can_use_cudnn_attention(fwd_params))
 
-        bwd_params = SDPAParams(q.clone().requires_grad_(True), k, v, None, 0.0, False, False)
         self.assertFalse(torch.backends.cuda.can_use_cudnn_attention(bwd_params))
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cudnn Attention is not supported on this system")
