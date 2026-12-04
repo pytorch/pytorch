@@ -869,6 +869,7 @@ namespace {
                 // Just above a large negative integer, UCRT's reflection formula
                 // takes the sine of an angle near -pi. Reduce around the nearest
                 // integer instead to keep the angle near zero.
+                // https://developercommunity.visualstudio.com/t/UCRT-lgammadouble-loses-accuracy-one-U/11190697
                 if (x < -1 && x != std::trunc(x)) {
                     constexpr double pi = c10::pi<double>;
                     const double r = std::remainder(static_cast<double>(x), 1.0);
