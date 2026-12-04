@@ -10811,7 +10811,7 @@ class TestPrecompileCustomOpRecording(TestCase):
         return op, f"{ns}::{name}"
 
     def test_op_names_include_ops_passed_to_higher_order_ops(self):
-        from torch._precompile import _op_names
+        from torch._precompile_custom_ops import _op_names
 
         called, called_name = self._op("called")
         passed, passed_name = self._op("passed")
@@ -10827,7 +10827,7 @@ class TestPrecompileCustomOpRecording(TestCase):
         self.assertEqual(_op_names(gm), expected)
 
     def test_op_names_walk_subgraphs_and_expand_packets(self):
-        from torch._precompile import _op_names
+        from torch._precompile_custom_ops import _op_names
 
         inner_op, inner_name = self._op("inner")
         packet_op, packet_name = self._op("packet")
@@ -10842,11 +10842,11 @@ class TestPrecompileCustomOpRecording(TestCase):
 
     def test_load_checks_ops_not_modules(self):
         from torch._functorch._aot_autograd.codegen import PySourceBuilder
-        from torch._precompile import (
+        from torch._precompile import _parse_artifact_metadata
+        from torch._precompile_custom_ops import (
             _custom_op_modules,
             _custom_ops,
             _KERNEL_KEYS,
-            _parse_artifact_metadata,
             _write_custom_op_imports,
         )
         from torch.library import _scoped_library
@@ -10903,7 +10903,8 @@ class TestPrecompileCustomOpRecording(TestCase):
         self.assertIsInstance(raised.exception.__cause__, RuntimeError)
 
     def test_torch_cpp_op_is_decided_by_namespace_and_source_root(self):
-        from torch._precompile import (
+        import torch._precompile_custom_ops as ops_mod
+        from torch._precompile_custom_ops import (
             _custom_op_modules,
             _CustomOpModules,
             _torch_cpp_op,
@@ -10914,8 +10915,8 @@ class TestPrecompileCustomOpRecording(TestCase):
         self.assertEqual(
             _custom_op_modules({op: ("CPU",)}), _CustomOpModules((), (), ())
         )
-        root = mock.patch("torch._precompile._torch_source_root", return_value="/pt")
-        path = mock.patch("torch._precompile._registration_path", return_value="/x.cpp")
+        root = mock.patch.object(ops_mod, "_torch_source_root", return_value="/pt")
+        path = mock.patch.object(ops_mod, "_registration_path", return_value="/x.cpp")
         with root, path:
             # As an extension built elsewhere would record its TORCH_LIBRARY_FRAGMENT.
             self.assertEqual(
@@ -10929,8 +10930,8 @@ class TestPrecompileCustomOpRecording(TestCase):
             (None, "/x.cpp"),
         ):
             with (
-                mock.patch("torch._precompile._torch_source_root", return_value=root),
-                mock.patch("torch._precompile._registration_path", return_value=path),
+                mock.patch.object(ops_mod, "_torch_source_root", return_value=root),
+                mock.patch.object(ops_mod, "_registration_path", return_value=path),
             ):
                 self.assertFalse(_torch_cpp_op("precompile_ext::op", ""))
                 self.assertTrue(_torch_cpp_op("inductor::op", ""))
@@ -10938,14 +10939,16 @@ class TestPrecompileCustomOpRecording(TestCase):
         lstm = "/pt/aten/src/ATen/native/RNN.cpp"
         for add in ("", "/tmp/build/aten/src/ATen/RegisterSchema.cpp"):
             paths = {"aten::add": add, "aten::quantized_lstm": lstm}
-            with mock.patch(
-                "torch._precompile._registration_path",
-                side_effect=lambda o, _: paths[o],
+            with mock.patch.object(
+                ops_mod, "_registration_path", side_effect=lambda o, _: paths[o]
             ):
                 self.assertIsNone(_torch_source_root.__wrapped__())
 
     def test_kernels_recorded_only_for_the_graph_devices(self):
-        from torch._precompile import _COMPOSITE_KERNEL_KEYS, _graph_kernel_keys
+        from torch._precompile_custom_ops import (
+            _COMPOSITE_KERNEL_KEYS,
+            _graph_kernel_keys,
+        )
         from torch.library import _scoped_library
 
         ns = f"precompile_devices_{uuid.uuid4().hex}"
@@ -11052,7 +11055,7 @@ class TestPrecompileCustomOpRecording(TestCase):
         self.assertEqual(read_kernels(), cuda)
 
     def test_torch_op_namespaces_cover_torchs_cpp_registrations(self):
-        from torch._precompile import _torch_source_root
+        from torch._precompile_custom_ops import _torch_source_root
 
         if _torch_source_root() is None:
             self.skipTest("this build recorded no source root for torch's C++ ops")
@@ -11060,8 +11063,8 @@ class TestPrecompileCustomOpRecording(TestCase):
         code = textwrap.dedent(
             """
             import os, torch
-            from torch._precompile import _registration_path, _torch_source_root
-            from torch._precompile import _TORCH_OP_NAMESPACES
+            from torch._precompile_custom_ops import _registration_path, _torch_source_root
+            from torch._precompile_custom_ops import _TORCH_OP_NAMESPACES
             prefix = os.path.normcase(os.path.join(_torch_source_root(), ""))
             tests = os.path.join(prefix, "test", "")  # Windows loads their DLLs too
             namespaces = set()
@@ -11079,7 +11082,7 @@ class TestPrecompileCustomOpRecording(TestCase):
         self.assertEqual(out.strip(), "[]", msg)
 
     def test_pystub_module_is_recorded(self):
-        from torch._precompile import _custom_op_module
+        from torch._precompile_custom_ops import _custom_op_module
 
         # As a C++ op that names its module with m.set_python_module.
         name = f"precompile_pystub_{uuid.uuid4().hex}::op"
@@ -11090,7 +11093,8 @@ class TestPrecompileCustomOpRecording(TestCase):
             self.assertIsNone(_custom_op_module(name, ""))
 
     def test_a_cpp_extension_ops_cpp_kernels_are_not_reported(self):
-        from torch._precompile import _custom_op_modules
+        import torch._precompile_custom_ops as ops_mod
+        from torch._precompile_custom_ops import _custom_op_modules
 
         # As an op of a module, defined by a C++ extension or in Python, with a kernel
         # from a C++ extension the module loads, or from a script run as __main__.
@@ -11107,7 +11111,7 @@ class TestPrecompileCustomOpRecording(TestCase):
             with (
                 mock.patch.object(torch._C, "_dispatch_pystub", return_value=pystub),
                 mock.patch.object(torch._C, "_dispatch_dump", side_effect=cpp),
-                mock.patch("torch._precompile._registration_path", return_value=schema),
+                mock.patch.object(ops_mod, "_registration_path", return_value=schema),
             ):
                 found = _custom_op_modules({(op, ""): ("CPU",)})
             self.assertEqual(found.modules, pystub[:1])
@@ -11156,7 +11160,8 @@ class TestPrecompileCustomOpRecording(TestCase):
     def test_the_module_calling_register_kernel_or_impl_registers_the_kernel(
         self, helper
     ):
-        from torch._precompile import _custom_op_modules, _warn_unregistered_ops
+        from torch._precompile import _warn_unregistered_ops
+        from torch._precompile_custom_ops import _custom_op_modules
 
         op, qualname = self._op("overridden")
         module, other = (
@@ -11210,7 +11215,7 @@ class TestPrecompileCustomOpRecording(TestCase):
 
     @parametrize("helper", ("register_kernel", "impl"))
     def test_a_kernel_registered_outside_an_import_is_untracked(self, helper):
-        from torch._precompile import _custom_op_modules
+        from torch._precompile_custom_ops import _custom_op_modules
 
         op, qualname = self._op("overridden")
         names = [f"precompile_{n}_{uuid.uuid4().hex}" for n in ("ops", "utils", "user")]
@@ -11250,7 +11255,7 @@ class TestPrecompileCustomOpRecording(TestCase):
     @parametrize("replace", ("scoped_library", "thread"))
     def test_a_replaced_register_kernel_kernel_is_not_its_callers(self, replace):
         from torch._library.custom_ops import OPDEFS
-        from torch._precompile import _custom_op_modules
+        from torch._precompile_custom_ops import _custom_op_modules
 
         ns = f"precompile_recording_{uuid.uuid4().hex}"
         module = types.ModuleType(f"precompile_ops_{uuid.uuid4().hex}")
@@ -11288,7 +11293,10 @@ class TestPrecompileCustomOpRecording(TestCase):
 
     def test_register_kernel_on_a_torch_custom_op_imports_the_calling_module(self):
         from torch._functorch._aot_autograd.codegen import PySourceBuilder
-        from torch._precompile import _custom_op_modules, _write_custom_op_imports
+        from torch._precompile_custom_ops import (
+            _custom_op_modules,
+            _write_custom_op_imports,
+        )
 
         op, qualname = self._op("torch_owned")
         # As a custom_op a torch module defines.
@@ -11314,7 +11322,7 @@ class TestPrecompileCustomOpRecording(TestCase):
         namespace["_import_custom_op_modules"]()
 
     def test_torch_library_define_records_the_module_whose_body_calls_it(self):
-        from torch._precompile import _custom_op_modules
+        from torch._precompile_custom_ops import _custom_op_modules
 
         ns = f"precompile_define_{uuid.uuid4().hex}"
         module = types.ModuleType(f"precompile_defining_{uuid.uuid4().hex}")
@@ -11331,7 +11339,8 @@ class TestPrecompileCustomOpRecording(TestCase):
 
     def test_an_overloaded_custom_op_records_its_module_and_kernel_callers(self):
         from torch._library.custom_ops import OPDEFS
-        from torch._precompile import _custom_op_modules, _warn_unregistered_ops
+        from torch._precompile import _warn_unregistered_ops
+        from torch._precompile_custom_ops import _custom_op_modules
 
         ns = f"precompile_recording_{uuid.uuid4().hex}"
 
@@ -11359,7 +11368,8 @@ class TestPrecompileCustomOpRecording(TestCase):
 
     def test_custom_op_modules_reports_the_ops_no_module_registers(self):
         from torch._native import registry as native_registry
-        from torch._precompile import _custom_op_modules, _warn_unregistered_ops
+        from torch._precompile import _warn_unregistered_ops
+        from torch._precompile_custom_ops import _custom_op_modules
 
         op, qualname = self._op("in_main")
         op._init_fn.__module__ = "__main__"
@@ -11413,7 +11423,7 @@ class TestPrecompileCustomOpRecording(TestCase):
 
     @unittest.skipIf(not torch.distributed.is_available(), "requires distributed")
     def test_an_op_a_torch_submodule_registers_records_that_module(self):
-        from torch._precompile import _custom_op_modules, _CustomOpModules
+        from torch._precompile_custom_ops import _custom_op_modules, _CustomOpModules
 
         module = "torch.distributed._ops.device_mesh"
         importlib.import_module(module)
@@ -11425,7 +11435,8 @@ class TestPrecompileCustomOpRecording(TestCase):
         self.assertEqual(found, _CustomOpModules((module,), (), ()))
 
     def test_an_op_torch_defines_at_cuda_init_is_reported_with_its_setup(self):
-        from torch._precompile import _custom_op_modules, _warn_unregistered_ops
+        from torch._precompile import _warn_unregistered_ops
+        from torch._precompile_custom_ops import _custom_op_modules
 
         # torch/cuda/__init__.py defines torch's triton ops this way at CUDA init.
         key = f"precompile_{uuid.uuid4().hex}"
@@ -11447,7 +11458,7 @@ class TestPrecompileCustomOpRecording(TestCase):
 
     def test_a_user_op_in_a_lazy_torch_namespace_records_its_module(self):
         from torch._library.custom_ops import OPDEFS
-        from torch._precompile import _custom_op_modules, _CustomOpModules
+        from torch._precompile_custom_ops import _custom_op_modules, _CustomOpModules
 
         name = f"triton::precompile_{uuid.uuid4().hex}"
 
@@ -11465,7 +11476,7 @@ class TestPrecompileCustomOpRecording(TestCase):
         self.assertEqual(found, _CustomOpModules((module.__name__,), (), ()))
 
     def test_a_user_op_in_a_torch_helper_namespace_is_unrecorded(self):
-        from torch._precompile import _custom_op_modules, _CustomOpModules
+        from torch._precompile_custom_ops import _custom_op_modules, _CustomOpModules
 
         name = f"precompile_{uuid.uuid4().hex}"
         lib = self.enterContext(torch.library._scoped_library("onnx", "FRAGMENT"))
@@ -11475,7 +11486,10 @@ class TestPrecompileCustomOpRecording(TestCase):
         self.assertEqual(found, _CustomOpModules((), (op,), ()))
 
     def test_the_lazy_op_setups_name_existing_functions(self):
-        from torch._precompile import _TORCH_LAZY_OP_NAMESPACES, _TORCH_LAZY_OPS
+        from torch._precompile_custom_ops import (
+            _TORCH_LAZY_OP_NAMESPACES,
+            _TORCH_LAZY_OPS,
+        )
 
         setups = [*_TORCH_LAZY_OP_NAMESPACES.values(), *_TORCH_LAZY_OPS.values()]
         names = {n for s in setups for n in re.findall(r"(torch(?:\.\w+)+)\(\)", s)}
@@ -11489,7 +11503,8 @@ class TestPrecompileCustomOpRecording(TestCase):
             )
 
     def test_an_op_a_torch_function_defines_is_reported_with_its_setup(self):
-        from torch._precompile import _custom_op_modules, _warn_unregistered_ops
+        from torch._precompile import _warn_unregistered_ops
+        from torch._precompile_custom_ops import _custom_op_modules
 
         ops = [
             ("semi_structured::cusparselt_mm", ""),
@@ -11511,7 +11526,7 @@ class TestPrecompileCustomOpRecording(TestCase):
 
     def test_a_prim_a_lazy_module_defines_is_imported_and_checked(self):
         from torch._functorch._aot_autograd.codegen import PySourceBuilder
-        from torch._precompile import (
+        from torch._precompile_custom_ops import (
             _custom_op_modules,
             _custom_ops,
             _write_custom_op_imports,
@@ -11529,7 +11544,7 @@ class TestPrecompileCustomOpRecording(TestCase):
         self.assertIn("prims::_unsafe_set_version_counter", buf.getvalue())
 
     def test_a_prim_records_the_module_defining_it(self):
-        from torch._precompile import _custom_op_modules, _CustomOpModules
+        from torch._precompile_custom_ops import _custom_op_modules, _CustomOpModules
 
         importlib.import_module("torch._inductor.inductor_prims")
         importlib.import_module("torch._dynamo.tensor_version_op")
@@ -11545,7 +11560,7 @@ class TestPrecompileCustomOpRecording(TestCase):
 
     def test_a_prim_another_module_defines_records_that_module(self):
         from torch._library.custom_ops import OPDEFS
-        from torch._precompile import _custom_op_modules
+        from torch._precompile_custom_ops import _custom_op_modules
 
         name = f"precompile_{uuid.uuid4().hex}"
         source = textwrap.dedent(
@@ -11595,7 +11610,7 @@ class TestPrecompileCustomOpRecording(TestCase):
             import torch.onnx.ops
             import torch._dynamo.tensor_version_op
             import torch._inductor.inductor_prims
-            from torch._precompile import _file_modules, _op_registration
+            from torch._precompile_custom_ops import _file_modules, _op_registration
             if torch.distributed.is_available():
                 import torch.distributed.fsdp
                 import torch.distributed.pipelining
