@@ -6631,8 +6631,8 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         if not self.f_code.co_varnames:
             return None
         cls_var = self.symbolic_locals.get(self.f_code.co_varnames[0])
-        if isinstance(cls_var, LazyVariableTracker) and not cls_var.is_realized():
-            if not issubclass(cls_var.peek_type(), type):
+        if isinstance(cls_var, LazyVariableTracker):
+            if not cls_var.is_realized():
                 return None
             cls_var = cls_var.realize()
         if not isinstance(cls_var, UserDefinedClassVariable):
