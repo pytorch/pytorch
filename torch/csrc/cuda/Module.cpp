@@ -12,6 +12,7 @@
 #include <c10/util/Logging.h>
 #include <c10/util/UniqueVoidPtr.h>
 #include <pybind11/pytypes.h>
+#include <torch/csrc/Dtype.h>
 #include <torch/csrc/utils/python_arg_parser.h>
 #include <unordered_set>
 
@@ -20,6 +21,7 @@
 #endif
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 #include <ATen/cuda/CachingHostAllocator.h>
+#include <ATen/cuda/EmptyTensor.h>
 #include <ATen/cuda/Sleep.h>
 #include <ATen/cuda/detail/CUDAHooks.h>
 #include <ATen/cuda/jiterator.h>
@@ -225,6 +227,77 @@ PyObject* THCPModule_getDefaultStream_wrap(
       THPUtils_packInt64(static_cast<int64_t>(stream.device_type())));
   return output_tuple;
   END_HANDLE_TH_ERRORS
+}
+
+namespace {
+// This thread's borrow scope (torch._inductor.cudagraph_trees._begin_borrow):
+// while active, this thread's allocations on the scope's stream made while
+// borrowing is on (borrow_depth > 0) are routed to the tree's pool, which
+// lends them its free blocks. Everything else allocates normally.
+struct BorrowScope {
+  bool active = false;
+  c10::DeviceIndex device = 0;
+  at::cuda::MempoolId_t pool{0, 0};
+  cudaStream_t stream = nullptr;
+  cudaStream_t tree_stream = nullptr;
+  // The pool's free bytes when the scope began.
+  size_t free_bytes = 0;
+};
+thread_local BorrowScope borrow_scope;
+thread_local int borrow_depth = 0;
+
+struct BorrowOn {
+  BorrowOn() {
+    ++borrow_depth;
+  }
+  ~BorrowOn() {
+    --borrow_depth;
+  }
+};
+
+c10::SmallVector<int64_t, 8> unwrap_int_tuple(PyObject* obj) {
+  TORCH_CHECK(PyTuple_CheckExact(obj), "expected a tuple");
+  const auto len = PyTuple_GET_SIZE(obj);
+  c10::SmallVector<int64_t, 8> ret;
+  ret.reserve(len);
+  for (Py_ssize_t i = 0; i < len; ++i) {
+    const auto value = PyLong_AsLongLong(PyTuple_GET_ITEM(obj, i));
+    TORCH_CHECK(value != -1 || !PyErr_Occurred(), "expected ints");
+    ret.push_back(value);
+  }
+  return ret;
+}
+} // namespace
+
+// empty_strided_cuda(size, stride, dtype) for an intermediate buffer of an
+// Inductor graph that borrows.
+PyObject* THCPModule_borrowEmptyStrided(
+    PyObject* self,
+    PyObject* const* args,
+    Py_ssize_t nargs) {
+  HANDLE_TH_ERRORS
+  TORCH_CHECK(nargs == 3, "expected (size, stride, dtype)");
+  const auto size = unwrap_int_tuple(args[0]);
+  const auto stride = unwrap_int_tuple(args[1]);
+  TORCH_CHECK(THPDtype_Check(args[2]), "expected a dtype");
+  const auto dtype = reinterpret_cast<THPDtype*>(args[2])->scalar_type;
+  const BorrowOn on;
+  return THPVariable_Wrap(at::Tensor(at::detail::empty_strided_cuda(
+      size, stride, dtype, c10::DeviceType::CUDA)));
+  END_HANDLE_TH_ERRORS
+}
+
+// __enter__ and __exit__ of the context manager Inductor-generated code enters
+// around an op call whose outputs are intermediates, so everything the op
+// allocates borrows. They take and ignore any arguments.
+PyObject* THCPModule_borrowEnter(PyObject* self, PyObject* args) {
+  ++borrow_depth;
+  Py_RETURN_NONE;
+}
+
+PyObject* THCPModule_borrowExit(PyObject* self, PyObject* args) {
+  --borrow_depth;
+  Py_RETURN_NONE;
 }
 
 PyObject* THCPModule_setStream_wrap(
@@ -1820,6 +1893,192 @@ static void registerCudaPluggableAllocator(PyObject* module) {
 
         addStorageDeleterFns(storages_to_add_deleters_to, delta);
       });
+
+  // Batched liveness for torch._inductor.cudagraph_trees._sync_pool_view.
+  // `entries` is a list of (outputs_weakrefs, index, data_ptr, cached_outputs,
+  // liveness_check_state) tuples. Applies StorageWeakRefWrapper.expired(),
+  // including the cached-output check_refcount and its stale-grad_fn detach,
+  // to each outputs_weakrefs[index]. A detach can free outputs checked earlier
+  // in the pass, so like the tree's own sweeps this rescans while one happened.
+  // Returns (dead, slow): indices of dead entries, and of entries in an
+  // unexpected state, which the caller checks in Python.
+  m.def("_cuda_cudagraphDeadOutputs", [](const py::list& entries) {
+    static PyObject* extra_ref_check_s =
+        PyUnicode_InternFromString("extra_ref_check");
+    static PyObject* ref_s = PyUnicode_InternFromString("ref");
+    static PyObject* cdata_s = PyUnicode_InternFromString("cdata");
+    static PyObject* detached_s = PyUnicode_InternFromString("detached");
+    const Py_ssize_t n = PyList_GET_SIZE(entries.ptr());
+    std::vector<char> verdict(n, 0); // 0 live, 1 dead, 2 slow
+    for (Py_ssize_t pass = 0; pass <= n; ++pass) {
+      bool detached = false;
+      for (Py_ssize_t k = 0; k < n; ++k) {
+        if (verdict[k] != 0) {
+          continue; // dead stays dead; slow is decided by the caller
+        }
+        PyObject* entry = PyList_GET_ITEM(entries.ptr(), k);
+        PyObject* weakrefs = PyTuple_GET_ITEM(entry, 0);
+        const Py_ssize_t i = PyLong_AsSsize_t(PyTuple_GET_ITEM(entry, 1));
+        if (i < 0 || i >= PyList_GET_SIZE(weakrefs)) {
+          verdict[k] = 2;
+          continue;
+        }
+        PyObject* wrapper = PyList_GET_ITEM(weakrefs, i);
+        if (wrapper == Py_None) {
+          verdict[k] = 1;
+          continue;
+        }
+        auto extra = py::reinterpret_steal<py::object>(
+            PyObject_GetAttr(wrapper, extra_ref_check_s));
+        auto ref =
+            py::reinterpret_steal<py::object>(PyObject_GetAttr(wrapper, ref_s));
+        if (!extra || !ref) {
+          throw py::error_already_set();
+        }
+        auto cdata = py::reinterpret_steal<py::object>(
+            PyObject_GetAttr(ref.ptr(), cdata_s));
+        if (!cdata) {
+          throw py::error_already_set();
+        }
+        auto* storage =
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            static_cast<c10::StorageImpl*>(PyLong_AsVoidPtr(cdata.ptr()));
+        if (extra.ptr() == Py_None) {
+          if (c10::raw::intrusive_ptr::use_count(storage) == 0) {
+            verdict[k] = 1;
+          }
+          continue;
+        }
+        PyObject* cached_outputs = PyTuple_GET_ITEM(entry, 3);
+        if (i >= PyList_GET_SIZE(cached_outputs)) {
+          verdict[k] = 2;
+          continue;
+        }
+        PyObject* cached = PyList_GET_ITEM(cached_outputs, i);
+        if (!THPVariable_Check(cached)) {
+          verdict[k] = 2;
+          continue;
+        }
+        const at::Tensor& tensor = THPVariable_Unpack(cached);
+        // Held only by cached_outputs: sys.getrefcount() == 2 in
+        // check_refcount.
+        const bool cache_only = Py_REFCNT(cached) == 1;
+        if (cache_only && tensor.use_count() == 1 && tensor.grad_fn()) {
+          // check_refcount: no one else holds the tensor, so drop the stale
+          // grad_fn, which may pin other outputs through its SavedVariables.
+          tensor.detach_();
+          PyObject* state = PyTuple_GET_ITEM(entry, 4);
+          if (PyObject_SetAttr(state, detached_s, Py_True) != 0) {
+            throw py::error_already_set();
+          }
+          detached = true;
+        }
+        if (tensor.use_count() > 1 || !cache_only) {
+          continue; // live
+        }
+        const size_t storage_uses = c10::raw::intrusive_ptr::use_count(storage);
+        if (storage_uses < 2) {
+          verdict[k] = 2;
+        } else if (storage_uses == 2) {
+          verdict[k] = 1;
+        }
+      }
+      if (!detached) {
+        break;
+      }
+    }
+    py::list dead;
+    py::list slow;
+    for (Py_ssize_t k = 0; k < n; ++k) {
+      if (verdict[k] == 1) {
+        dead.append(k);
+      } else if (verdict[k] == 2) {
+        slow.append(k);
+      }
+    }
+    return py::make_tuple(dead, slow);
+  });
+
+  m.def(
+      "_cuda_cudaCachingAllocator_rawDeleteMany",
+      [](const std::vector<size_t>& ptrs) {
+        pybind11::gil_scoped_release no_gil;
+        for (size_t ptr : ptrs) {
+          // NOLINTNEXTLINE(performance-no-int-to-ptr)
+          c10::cuda::CUDACachingAllocator::raw_delete(
+              reinterpret_cast<void*>(ptr));
+        }
+      });
+
+  // Starts this thread's borrow scope: while borrowing is on, its allocations
+  // on the current stream are routed to the tree's pool. The pool's segments
+  // move from the tree's stream to the current one (setPoolStream), so those
+  // allocations take its free blocks, and it doesn't grow (setNoGrow). The
+  // caller orders the two streams. Returns false, doing nothing, if a scope is
+  // already active.
+  m.def(
+      "_cuda_borrowBegin",
+      [](c10::DeviceIndex device,
+         at::cuda::MempoolId_t pool,
+         uintptr_t tree_stream_ptr) {
+        auto& s = borrow_scope;
+        if (s.active) {
+          return false;
+        }
+        const cudaStream_t stream =
+            at::cuda::getCurrentCUDAStream(device).stream();
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        const auto tree_stream =
+            reinterpret_cast<cudaStream_t>(tree_stream_ptr);
+        const auto tid = std::this_thread::get_id();
+        c10::cuda::CUDACachingAllocator::beginAllocateToPool(
+            device, pool, [tid, stream](cudaStream_t alloc_stream) {
+              return borrow_depth > 0 && alloc_stream == stream &&
+                  std::this_thread::get_id() == tid;
+            });
+        size_t free_bytes = 0;
+        try {
+          c10::cuda::CUDACachingAllocator::setNoGrow(device, pool, true);
+          // Waits for the pool's blocks still used on other streams.
+          pybind11::gil_scoped_release no_gil;
+          free_bytes = c10::cuda::CUDACachingAllocator::setPoolStream(
+              device, pool, stream);
+        } catch (...) {
+          c10::cuda::CUDACachingAllocator::setNoGrow(device, pool, false);
+          c10::cuda::CUDACachingAllocator::endAllocateToPool(device, pool);
+          c10::cuda::CUDACachingAllocator::releasePool(device, pool);
+          throw;
+        }
+        s = BorrowScope{true, device, pool, stream, tree_stream, free_bytes};
+        return true;
+      });
+
+  // Ends this thread's borrow scope. Returns whether nothing allocated inside
+  // outlived it: during a scope only its allocations change the pool (the
+  // caller doesn't borrow while storages own blocks of the pool), so the pool's
+  // free bytes are back to what they were exactly when all were freed.
+  m.def("_cuda_borrowEnd", []() {
+    auto& s = borrow_scope;
+    TORCH_CHECK(s.active, "no borrow scope is active on this thread");
+    s.active = false;
+    c10::cuda::CUDACachingAllocator::endAllocateToPool(s.device, s.pool);
+    c10::cuda::CUDACachingAllocator::releasePool(s.device, s.pool);
+    c10::cuda::CUDACachingAllocator::setNoGrow(s.device, s.pool, false);
+    // Back to the tree's stream, which its warmups and recordings allocate
+    // on. Waits for borrowed blocks still used on another stream
+    // (recordStream), which the next replay would overwrite.
+    const auto retag = [&s]() {
+      pybind11::gil_scoped_release no_gil;
+      return c10::cuda::CUDACachingAllocator::setPoolStream(
+          s.device, s.pool, s.tree_stream);
+    };
+    if (retag() == s.free_bytes) {
+      return true;
+    }
+    // A cuBLAS workspace an op first cached inside the scope is borrowed.
+    at::cuda::clearCublasWorkspacesForStream(s.stream);
+    return retag() == s.free_bytes;
+  });
 }
 
 static void bindGetDeviceProperties(PyObject* module) {
@@ -2659,6 +2918,12 @@ static struct PyMethodDef _THCPModule_methods[] = {
      castPyCFunctionWithKeywords(THCPModule_setStream_wrap),
      METH_VARARGS | METH_KEYWORDS,
      nullptr},
+    {"_cuda_borrowEmptyStrided",
+     castPyCFunctionFast(THCPModule_borrowEmptyStrided),
+     METH_FASTCALL,
+     nullptr},
+    {"_cuda_borrowEnter", THCPModule_borrowEnter, METH_VARARGS, nullptr},
+    {"_cuda_borrowExit", THCPModule_borrowExit, METH_VARARGS, nullptr},
     {"_cuda_getCompiledVersion",
      THCPModule_getCompiledVersion,
      METH_NOARGS,
