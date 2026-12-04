@@ -65,12 +65,21 @@ class TestDummyModelUneven(torch.nn.Module):
 
 class FSDPDTensorStateDictTestBase(DTensorContinuousTestBase):
     @classmethod
-    def backend_str(cls, device) -> str:
-        return dist.get_default_backend_for_device(device)
+    def _resolved_device_type(cls) -> str:
+        dt = cls.device_type
+        if dt == "privateuse1":
+            dt = torch._C._get_privateuse1_backend_name()
+        return dt
+
+    @classmethod
+    def backend_str(cls, device=None) -> str:
+        return dist.get_default_backend_for_device(
+            device or cls._resolved_device_type()
+        )
 
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file):
-        device_module = torch.get_device_module(cls.device_type)
+        device_module = torch.get_device_module(cls._resolved_device_type())
         if device_module.device_count() < world_size:
             sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
         device_module.set_device(rank)
