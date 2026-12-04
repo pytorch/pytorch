@@ -5029,6 +5029,26 @@ class TestSDPAAccelerator(NNTestCase):
             out.backward(grad)
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cudnn Attention is not supported on this system")
+    @onlyCUDA
+    def test_cudnn_attention_seqlen_kv_1(self, device):
+        q = torch.randn(2, 8, 16, 64, device=device, dtype=torch.bfloat16)
+        k = torch.randn(2, 8, 1, 64, device=device, dtype=torch.bfloat16)
+        v = torch.randn(2, 8, 1, 64, device=device, dtype=torch.bfloat16)
+
+        if (torch.backends.cudnn.version() or 0) >= 91400:
+            with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
+                out = F.scaled_dot_product_attention(q, k, v)
+            with sdpa_kernel([SDPBackend.MATH]):
+                ref = F.scaled_dot_product_attention(q.float(), k.float(), v.float())
+            self.assertEqual(out, ref.to(torch.bfloat16), atol=2e-2, rtol=2e-2)
+        else:
+            fwd_params = SDPAParams(q, k, v, None, 0.0, False, False)
+            self.assertFalse(torch.backends.cuda.can_use_cudnn_attention(fwd_params))
+
+        bwd_params = SDPAParams(q.clone().requires_grad_(True), k, v, None, 0.0, False, False)
+        self.assertFalse(torch.backends.cuda.can_use_cudnn_attention(bwd_params))
+
+    @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cudnn Attention is not supported on this system")
     def test_cudnn_attention_low_dropout(self):
         q = torch.randn(2, 8, 128, 128, dtype=torch.half, device='cuda')
         dropout_p = 0.00000000001

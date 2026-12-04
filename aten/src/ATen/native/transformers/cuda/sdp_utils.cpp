@@ -832,9 +832,12 @@ bool check_cudnn_tensor_shapes(sdp_params const& params, bool debug) {
       return false;
     }
   }
-  if (!TORCH_GUARD_OR_FALSE(s_k.sym_ne(1))) {
+  if ((input_requires_grad(params) || cudnn_version < 91400) &&
+      !TORCH_GUARD_OR_FALSE(s_k.sym_ne(1))) {
     if (debug) {
-      TORCH_WARN_ONCE("cudnn SDPA does not support key/value sequence length 1.");
+      TORCH_WARN_ONCE(
+          "cudnn SDPA does not support key/value sequence length 1 with "
+          "gradients enabled or cuDNN < 9.14.0.");
     }
     return false;
   }
