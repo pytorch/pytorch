@@ -18,10 +18,17 @@ from typing import Literal, TYPE_CHECKING
 from torch.utils._config_module import Config, install_config_module
 
 
+if TYPE_CHECKING:
+    from torch._functorch._aot_autograd.utils import CompiledGraphWrapper
+else:
+    CompiledGraphWrapper = Callable
+
+
 # [@compile_ignored: debug]
 _save_config_ignore = [
     # callable not serializable
     "joint_custom_pass",
+    "compiled_graph_wrapper",
     # callable configs with uuid() for caching, or raw callables
     "activation_memory_budget_runtime_estimator",
     "activation_memory_budget_solver",
@@ -200,6 +207,11 @@ remat_using_tags_for_fwd_loss_bwd_graph = True
 # the activation memory budget.
 # NOTE: This *cannot* be treated as
 activation_memory_budget = 1.0
+
+# By default, a regional activation memory budget must cover every forward
+# operation in its compiled graph. Disable this check to allow an annotation on
+# part of a graph to select the budget for the whole graph.
+activation_memory_budget_require_full_coverage = True
 
 # This controls how we estimate the runtime when deciding what the cheapest
 # operators to recompute are. The 3 options are
@@ -421,7 +433,25 @@ guess_tangent_strides_as_outputs = not is_fbcode()
 
 # This is a temporary config to ensure all ranks take the same decision in the partitioner
 # it will ultimately be removed once we share size_hints across ranks through compiler collectives
+# Only the ranks that actually compile reach the partitioner, so with AOTAutogradCache on
+# this needs _sync_cache_decision_cross_ranks below to keep hits unanimous. Without it a
+# partial cache hit hangs the ranks that missed, as it did before that config existed.
 _sync_decision_cross_ranks = False
+
+# Compilation itself issues collectives, for example, when _sync_decision_cross_ranks is
+# set, those collectives only run on the ranks that actually compile, so a cache hit on
+# one rank and a miss on another desyncs the process group and hangs. This config makes
+# the outcome uniform: after every rank has consulted AOTAutogradCache, the hits are discarded
+# unless *all* ranks hit.
+# Synchronizing the outcome rather than the cache key is deliberate. A key only covers
+# whether an entry exists; a rank can find its entry and still miss because the entry's
+# dynamic shape guards do not hold for that rank's hints (`guard_miss`).
+# Precondition: every rank has to reach AOTAutogradCache.try_load for the same compiles,
+# since that is where the collective is issued. try_load runs only for a
+# SerializableAOTDispatchCompiler backend with local or remote caching on, so a rank that
+# differs on enable_autograd_cache, force_disable_caches, or the remote cache JustKnob
+# never joins the all_reduce and hangs the ranks that did.
+_sync_cache_decision_cross_ranks = False
 
 # By default apply inlined saved_tensors_hooks only for "donated" buffers.
 # "donated" buffers are invisible to the user, they are intermediates of the forward graph.
@@ -455,6 +485,25 @@ selective_decompose: bool = False
 # then converting back to a regular tensor.
 enable_complex_wrapper: bool = False
 
+
+# Optional hook called after each AOT graph compiles:
+# `hook(compiled, graph_name, graph_role=...)`, where graph_name is e.g.
+# "model__0_backward_3" and graph_role is "forward", "backward" or "inference".
+# Its result replaces `compiled` only if it is callable, keeps `_boxed_call`,
+# reaches `compiled` through `__wrapped__`, and keeps every instance attribute
+# of `compiled` by identity; otherwise a warning is logged and `compiled` is
+# used. functools.wraps covers all but `_boxed_call`, which must be copied
+# explicitly. Exceptions raised by the hook propagate.
+#
+# If None, torch._utils_internal.get_compiled_graph_wrapper() supplies the hook.
+#
+# While a hook is active, AOTAutogradCache lookup is skipped (a hit would bypass
+# the hook); saving and the FX graph cache still apply. Like other config, it is
+# per-thread, and a lazily compiled backward uses the hook active when it runs.
+# Not wrapped: backwards already restored from the cache (so enable the hook
+# before the forward compiles), artifacts loaded without compiling, and backward
+# graphs inlined by compiled autograd.
+compiled_graph_wrapper: CompiledGraphWrapper | None = None
 
 if TYPE_CHECKING:
     from torch.utils._config_typing import *  # noqa: F403
