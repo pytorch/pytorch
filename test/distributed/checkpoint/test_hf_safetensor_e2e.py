@@ -477,11 +477,21 @@ class _DistributedCheckpointTest(DTensorContinuousTestBase):
 
 class TestCompressedTensorsMXFP4ShardedLoad(DTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
+    # 160 columns also split mid-group with three ranks.
+    _world_sizes = (4, 3, 2)
+
+    @classmethod
+    def setUpClass(cls):
+        # Check resources before MultiProcessTestCase creates the rendezvous file.
+        _checkpoint_world_size(cls.device_type, cls._world_sizes)
+        backend = dist.get_default_backend_for_device(cls.device_type)
+        if not dist.is_backend_available(backend):
+            raise unittest.SkipTest(f"Backend '{backend}' is not available")
+        super().setUpClass()
 
     @property
     def world_size(self):
-        # 160 columns also split mid-group with three ranks.
-        return _checkpoint_world_size(self.device_type, (4, 3, 2))
+        return _checkpoint_world_size(self.device_type, self._world_sizes)
 
     @with_comms
     @with_temp_dir
