@@ -202,6 +202,15 @@ class AllReduceState(NamedTuple):
     event: torch.Event | None  # all-reduce event
 
 
+class _PostReduceKeepalive(NamedTuple):
+    # Keeps current-stream-allocated grad buffers written by post_reduce_stream
+    # alive until allocation_stream waits on event (zero extra memory while
+    # .grad stays alive).
+    tensors: list[torch.Tensor]
+    event: torch.Event | None
+    allocation_stream: torch.Stream
+
+
 class FSDPParamGroup:
     """This class represents a parameter group to communicate together."""
 
@@ -331,6 +340,7 @@ class FSDPParamGroup:
         # physical block while this layer's AR or hook is still in flight. See
         # AllReduceState docstring and regression test PR #180900.
         self._all_reduce_state: AllReduceState | None = None
+        self._post_reduce_keepalive: _PostReduceKeepalive | None = None
 
     # Initialization #
     def _init_mp_dtypes(self) -> None:
@@ -622,6 +632,7 @@ class FSDPParamGroup:
         ):
             current_stream.wait_event(self._all_reduce_state.event)
         self._all_reduce_state = None
+        self._release_post_reduce_keepalive()
         if self._reshard_after_forward_event is not None:
             self.comm_ctx.wait_all_gather_streams_on_event(
                 self._reshard_after_forward_event
@@ -806,6 +817,8 @@ class FSDPParamGroup:
                         partial_input = self._prepare_partial_reduce_output(
                             fsdp_params_with_grad, partial_sizes, reduce_dtype
                         )
+                post_reduce_keepalive: list[torch.Tensor] = []
+                alloc_stream = self.device_handle.current_stream()
                 (
                     reduce_scatter_input,
                     reduce_scatter_event,
@@ -840,7 +853,14 @@ class FSDPParamGroup:
                     self.force_sum_reduction_for_comms,
                     prepare_reduce_scatter_inputs=self._prepare_reduce_scatter_inputs,
                     all_reduce_comm=self._all_reduce_comm,
+                    current_stream_grad_keepalive=post_reduce_keepalive,
                 )
+                if post_reduce_keepalive:
+                    self._post_reduce_keepalive = _PostReduceKeepalive(
+                        post_reduce_keepalive,
+                        self._post_reduce_event,
+                        alloc_stream,
+                    )
                 self.comm_ctx._last_post_reduce_events[post_reduce_stream] = (
                     self._post_reduce_event
                 )
@@ -900,6 +920,7 @@ class FSDPParamGroup:
     def finalize_backward(self):
         self._post_reduce_event = None
         self._all_reduce_state = None
+        self._release_post_reduce_keepalive()
         for fsdp_param in self.fsdp_params:
             if fsdp_param.grad_offload_event is not None:
                 fsdp_param.grad_offload_event.synchronize()
@@ -1061,6 +1082,14 @@ class FSDPParamGroup:
         self._partial_reduce_output = repacked_output
         return repacked_output
 
+    def _release_post_reduce_keepalive(self) -> None:
+        if self._post_reduce_keepalive is not None:
+            tensors, event, alloc_stream = self._post_reduce_keepalive
+            if event is not None:
+                alloc_stream.wait_event(event)
+            tensors.clear()
+            self._post_reduce_keepalive = None
+
     def _wait_for_post_backward(self):
         if self._post_reduce_event is not None:
             self.device_handle.current_stream().wait_event(self._post_reduce_event)
@@ -1071,6 +1100,7 @@ class FSDPParamGroup:
         ):
             self.device_handle.current_stream().wait_event(self._all_reduce_state.event)
         self._all_reduce_state = None
+        self._release_post_reduce_keepalive()
 
     def _backward_prefetch(self) -> None:
         if self._training_state == TrainingState.PRE_BACKWARD:
