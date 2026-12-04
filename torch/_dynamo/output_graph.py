@@ -787,9 +787,6 @@ class OutputGraph(OutputGraphCommon):
         # Map from graph input's `Source` to its `VariableTracker` to
         # de-duplicate graph inputs by source and reuse the tracker
         self.input_source_to_var: dict[Source, VariableTracker] = {}
-        # Different exact types rule out memo hits for objects held by one owner. IDs taken in copy
-        # or on dict/list coexist with the input key (owner=None). Unknown IDs need a memo check.
-        self.deepcopy_id_types: dict[VariableTracker, tuple[type, Source | None]] = {}
         self.ordered_dict_namespaces: dict[Source, tuple[object, VariableTracker]] = {}
         self.dict_alias_sources: dict[VariableTracker, set[Source]] = {}
         self.builtin_method_keys = BuiltinMethodKeyTracker()
@@ -4014,7 +4011,6 @@ class OutputGraph(OutputGraphCommon):
         self.dynamo_flat_name_to_original_fqn.clear()
         self.tracing_context.clear()
         self.input_source_to_var.clear()
-        self.deepcopy_id_types.clear()
         self.ordered_dict_namespaces.clear()
         self.dict_alias_sources.clear()
         self.builtin_method_keys.clear()
