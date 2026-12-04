@@ -480,13 +480,19 @@ def _effective_numerics():
 @instantiate_parametrized_tests
 class StrictNumericsConfigTest(TestCase):
     @parametrize("numerics", NUMERICS_MODES)
+    @config.patch({"triton.enable_pdl": False})
     def test_config_patch_enables_eager_numerics(self, numerics):
+        from torch._inductor.codegen.triton import TritonKernel
+
         enabled = numerics in ("strict_pointwise", "strict")
         reduction_enabled = numerics in ("strict_reduction", "strict")
         with config.patch(_numerics_options("strict", False)):
             with config.patch(numerics=numerics):
                 self.assertEqual(config.strict_pointwise, enabled)
                 self.assertEqual(config.strict_reduction, reduction_enabled)
+                self.assertEqual(
+                    TritonKernel.triton_meta_common()["strict_pointwise"], enabled
+                )
                 self.assertEqual(
                     _effective_numerics(), dict.fromkeys(EFFECTIVE_NUMERICS, enabled)
                 )
@@ -1373,7 +1379,7 @@ STRICT_CASES += [
         _clamp_mixed_tensor_dtypes,
         _clamp_mixed_tensor_dtypes_calls,
         dtypes=HALF_DTYPES,
-        grid={"zero_dim": (False, True), "op": ("clamp",)},
+        grid={"zero_dim": (False, True), "op": ("clamp", "clamp_min", "clamp_max")},
         check={"numerics": "strict_pointwise"},
     ),
     Case(
