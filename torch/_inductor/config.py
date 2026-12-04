@@ -2375,9 +2375,19 @@ class triton:
     # Use cudagraph trees for memory pooling if `cudagraphs` is True
     cudagraph_trees = True
 
+    # Concrete two-capture frontend for the native parameterized graph runtime.
+    cudagraph_runtime = os.environ.get("TORCHINDUCTOR_CUDAGRAPH_RUNTIME") == "1"
+    cudagraph_runtime_strict = (
+        os.environ.get("TORCHINDUCTOR_CUDAGRAPH_RUNTIME_STRICT") == "1"
+    )
+
     # Should we skip cudagraphing graphs with dynamic shape inputs
     # If False, we will re-record a graph for each unique set of shape inputs
     cudagraph_skip_dynamic_graphs = False
+
+    # With graph partitioning, leave a whole FX/AOT parent uncaptured if any
+    # partition needs symbolic inputs. Other static parents can still replay.
+    cudagraph_skip_symbolic_parents = False
 
     # Specify dynamic shapes to capture cudagraphs and skip cudagraph for other shapes.
     # Default to None, which means we capture cudagraphs for all shapes.
@@ -3641,6 +3651,8 @@ _cache_config_ignore_prefix: list[str] = [
     "_pre_fusion_custom_pass",
     # CUDAGraphPolicy only affects post_compile, not compiled output
     "cudagraph_policy",
+    "triton.cudagraph_runtime",
+    "triton.cudagraph_runtime_strict",
     # tests assume that changes here don't invalidate cache
     "force_disable_cudagraph_TESTING_ONLY",
     # timing affects cache structure, not cache content
