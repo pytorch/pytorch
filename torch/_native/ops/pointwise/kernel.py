@@ -12,6 +12,7 @@ from cutlass import const_expr
 
 import torch
 from torch._prims_common import (
+    ELEMENTWISE_TYPE_PROMOTION_KIND as PromotionKind,
     get_computation_dtype,
     is_non_overlapping_and_dense_or_false,
     make_contiguous_strides_for,
@@ -41,7 +42,7 @@ from .layout import (
     TMA_TILE,
     TmaLayout,
 )
-from .signature import Functor, inspect_functor, resolve_type
+from .signature import _native_dtypes, inspect_functor, resolve_type
 
 
 if TYPE_CHECKING:
@@ -60,9 +61,6 @@ class _PointwiseConfig(NamedTuple):
     vec_bits: int = 128
 
 
-# Storage width and operand count determine work per thread.
-
-
 def _choose_config(
     numel: int,
     compute_bits: int,
@@ -75,6 +73,7 @@ def _choose_config(
     dtype: str = "",
     rowgap: bool = False,
 ) -> "_PointwiseConfig":
+    """Select an operator/dtype preset using device-scaled size thresholds."""
     fill = 1.0
     if hw is not None:
         fill = hw.sm_count * hw.max_threads_per_sm / _B200_DEVICE_LANES
@@ -677,6 +676,7 @@ def _build_plan(
     result_types = tuple(torch2cute[d] for d in (result_dtypes or out_dtypes))
     V = _vec_width(vector_storage_bits, vec_bits)
     dev = ref.device
+    device_index = ref.get_device()
     seed_outs = (
         list(out_refs)
         if out_refs is not None
@@ -690,7 +690,7 @@ def _build_plan(
     geometry = iteration_layout(list(inputs), seed_outs, with_index=with_index)
     in_dtypes = tuple(t.dtype for t in inputs)
     common = (
-        ref.get_device(),
+        device_index,
         hw.cc,
         fn,
         nin,
@@ -706,11 +706,11 @@ def _build_plan(
     compute_dtype = cute2torch[compute]
     common_dtype = compute_dtype
     if inputs and input_casts is None:
-        common_dtype = (
-            Functor("_identity")
-            .signature(tuple((t.dtype, t.dim() == 0) for t in inputs))
-            .storage
-        )
+        common_dtype = _native_dtypes(
+            tuple((t.dtype, t.dim() == 0) for t in inputs),
+            PromotionKind.DEFAULT,
+            torch.get_default_dtype(),
+        )[0]
         if not common_dtype.is_floating_point and compute_dtype.is_floating_point:
             common_dtype = compute_dtype
     scalar_inputs = tuple(t.numel() == 1 for t in inputs)
@@ -807,7 +807,6 @@ def _build_plan(
             ]
             cout = [_fake_vec(torch2cute[o.dtype], V) for o in storage_outs]
         else:
-            rows, run, row_step = rg
             cin = [_fake_rowvec(torch2cute[t.dtype], V) for t in inputs]
             cout = [_fake_rowvec(torch2cute[o.dtype], V) for o in storage_outs]
             rowgap = rg
@@ -879,7 +878,7 @@ def _build_plan(
     compiled = cached_plan(
         _KERNELS,
         kkey,
-        lambda: _L.compile_kernel(op, *args, _L.stream()),
+        lambda: _L.compile_kernel(op, *args, _L.stream(device_index)),
         op=op_name,
     )
     return _Plan(path, shape, V, tuple(out_dtypes), compiled, rowgap, tma, iteration)
@@ -904,7 +903,9 @@ def run(
     *,
     load: Load | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    r"""Run with broadcast outputs and default common-dtype casts; callers check aliases.
+    r"""Run broadcast outputs; callers validate aliases.
+    Default casts use common dtype; CPU scalars and promoted integers use compute dtype.
+    work_per_thread counts vectors or strided elements; vec_bits sets logical vector bits.
     load=None is automatic, 'direct' disables TMA, and 'tma' requests it with fallback."""
     if load not in (None, "direct", "tma"):
         raise ValueError(f"invalid pointwise load mode: {load!r}")
@@ -1004,7 +1005,7 @@ def run(
             cout,
             list(consts) or None,
             cutlass.Int32(len(plan.iteration.shape)),
-            _L.stream(),
+            _L.stream(device),
         )
         return tuple(outs)
     if plan.tma is not None:
@@ -1027,5 +1028,5 @@ def run(
         ]
         cout = [_view_vec(o, plan.V) for o in storage_outs]
     # Scalar values are runtime arguments; changing them does not recompile kernels.
-    plan.fn(cin or None, cout, list(consts) or None, _L.stream())
+    plan.fn(cin or None, cout, list(consts) or None, _L.stream(device))
     return tuple(outs)
