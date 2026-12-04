@@ -562,7 +562,7 @@ class NNModuleVariable(VariableTracker):
                 ).call_function(tx, [variables.ConstantVariable.create(name)], {})
             except ObservedAttributeError:
                 handle_observed_exception(tx)
-            except Unsupported:
+            except Unsupported as exc:
                 unimplemented(
                     gb_type="Custom __getattribute__ in nn.Module attribute access",
                     context=f"tp_getattro_impl {self} {name}",
@@ -573,6 +573,7 @@ class NNModuleVariable(VariableTracker):
                         "or replace it with a targeted `@property`.",
                         *graph_break_hints.SUPPORTABLE,
                     ],
+                    from_exc=exc,
                 )
 
         getattr_fn = get_custom_getattr(base, ignore_nn_module_getattr=True)
@@ -655,7 +656,7 @@ class NNModuleVariable(VariableTracker):
             if attr_source is not None:
                 install_guard(attr_source.make_guard(GuardBuilder.TYPE_MATCH))
         if subobj is NO_SUCH_SUBOBJ:
-            if name not in base_dict:
+            if class_attr is NO_SUCH_SUBOBJ:
                 # Guard the instance lookup even if the registries and __getattr__ miss.
                 install_not_in_instance_dict_guard(self.source, name)
             for field in ("_parameters", "_buffers", "_modules"):

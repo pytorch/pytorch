@@ -1887,7 +1887,6 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
         weight, offset = torch.nn.Parameter(torch.tensor(5.0)), torch.tensor(3.0)
         model._parameters = Registry(weight=weight)
         model._buffers = Registry(offset=offset)
-        model.__dict__["weight"] = 17
         x = torch.ones(1)
         exported = torch._dynamo.export(model)(x).graph_module
         self.assertEqual(len(exported.graph.find_nodes(op="placeholder")), 1)
@@ -1896,7 +1895,15 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
             weight.add_(1)
             offset.add_(2)
         self.assertEqual(exported(x), model(x))
-        compiled = torch.compile(model, backend="eager", fullgraph=True)
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(model, backend=counter, fullgraph=True)
+        self.assertEqual(compiled(x), model(x))
+        model.__dict__["weight"] = 17  # The data descriptor still wins.
+        self.assertEqual(compiled(x), model(x))
+        self.assertEqual(counter.frame_count, 1)
+        del model._parameters["weight"]
+        self.assertEqual(compiled(x), x + 10 + model.offset)
+        model._parameters["weight"] = weight
         model._buffers["weight"] = offset
         for registry in (Registry, HiddenWeight, Registry):
             model._parameters = registry(model._parameters)

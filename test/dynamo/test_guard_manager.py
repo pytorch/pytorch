@@ -1011,6 +1011,28 @@ class RelationalAliasGuardTests(torch._dynamo.test_case.TestCase):
             )
         )
 
+    def test_ordered_dict_namespace_diff_and_tag_guards(self):
+        module = torch.nn.Module()
+        module.owner = owner = OrderedDict()
+        wrapper = torch._dynamo.guards.GuardManagerWrapper()
+        root = wrapper.root
+        mod = root.dict_getitem_manager("m", "m", module, default_mgr_enum)
+        attrs = mod.get_generic_dict_manager(
+            "m.__dict__", vars(module), default_mgr_enum
+        )
+        mapping = attrs.dict_getitem_manager("owner", "owner", owner, dict_mgr_enum)
+        ns = mapping.getattr_manager(
+            "__dict__", "namespace", vars(owner), default_mgr_enum
+        )
+        write = root.dict_getitem_manager("write", "write", {}, default_mgr_enum)
+        guards.install_object_alias_pattern_guard([ns, write], [0, 1], [], None)
+        wrapper.diff_guard_sources.add("write")
+        wrapper.find_tag_safe_roots()
+        wrapper.prepare_diff_guard_manager()
+        for manager in (root, wrapper.diff_guard_root):
+            self.assertTrue(manager.check({"m": module, "write": {}}))
+            self.assertFalse(manager.check({"m": module, "write": vars(owner)}))
+
     def test_object_alias_pattern_reentrant_clone(self):
         root = RootGuardManager()
         first, second = [], []

@@ -3250,7 +3250,9 @@ def object_generic_setattr_str(
                 obj.mutation_type, ValueMutationNew
             ):
                 obj.unsupported_instance_state(
-                    "attribute mutation on an input OrderedDict"
+                    "attribute mutation",
+                    f"cannot replay a change to input attribute {name!r}",
+                    hint="Set or delete the attribute outside the compiled region.",
                 )
             if obj.is_tensor() or isinstance(obj, variables.PythonModuleVariable):
                 # handle_traced_output leaves aliased Tensor outputs untracked

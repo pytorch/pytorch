@@ -3382,6 +3382,15 @@
       "Context": "context",
       "Explanation": "Dynamo cannot preserve the object identity required by this operation.",
       "Hints": [
+        "Pass the computed result as an input to the compiled function.",
+        "Pass the receiver and bind the method inside the compiled function."
+      ]
+    },
+    {
+      "Gb_type": "Operation requires stable Python identity",
+      "Context": "context",
+      "Explanation": "Dynamo cannot preserve the object identity required by this operation.",
+      "Hints": [
         "Pass the computed result as an input to the compiled function."
       ]
     }
@@ -4216,7 +4225,8 @@
       "Context": "dict.{name}",
       "Explanation": "Base dict writes bypass OrderedDict's linked storage.",
       "Hints": [
-        "Use OrderedDict methods to preserve its linked storage."
+        "Use OrderedDict methods to preserve its linked storage.",
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }
   ],
@@ -5556,12 +5566,11 @@
   ],
   "GB1943": [
     {
-      "Gb_type": "Unsupported OrderedDict instance state",
-      "Context": "context",
-      "Explanation": "Dynamo cannot guard or reconstruct the instance namespace for {context}.",
+      "Gb_type": "Copying an OrderedDict with instance attributes",
+      "Context": "OrderedDict.__reduce_ex__",
+      "Explanation": "The OrderedDict has instance attributes, or a pending write could affect them. Dynamo cannot preserve those attributes during reduction.",
       "Hints": [
-        "For the builtin view, call OrderedDict.{operation}(mapping) directly.",
-        "Run the operation outside compiled code.",
+        "Reduce or copy the OrderedDict outside the compiled region.",
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     },
@@ -7630,7 +7639,8 @@
       "Context": "{value.python_type_name()}, {detail}",
       "Explanation": "Dynamo cannot safely specialize this object's formatting behavior.",
       "Hints": [
-        "Format this value outside the compiled region."
+        "Format this value outside the compiled region.",
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }
   ],
@@ -7641,16 +7651,6 @@
       "Explanation": "Dynamo would reconstruct the string using the tensor's mutated value.",
       "Hints": [
         "Move tensor formatting outside the compiled region."
-      ]
-    }
-  ],
-  "GB4655": [
-    {
-      "Gb_type": "Legacy deepcopy memo requires identity guards",
-      "Context": "copy.deepcopy",
-      "Explanation": "The deepcopy memo may already contain a replacement for this mapping key. Checking this requires a guard on the key's identity.",
-      "Hints": [
-        "Copy the mapping outside the captured region."
       ]
     }
   ],
@@ -7702,6 +7702,18 @@
       "Context": "factory type: {cls}",
       "Explanation": "Dynamo cannot guard this factory's mutable call slot.",
       "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB9366": [
+    {
+      "Gb_type": "Unsupported OrderedDict instance state",
+      "Context": "operation",
+      "Explanation": "Dynamo cannot preserve the instance namespace for {operation} ({detail}).",
+      "Hints": [
+        "Run the attribute lookup outside the compiled region.",
+        "For builtin behavior, call `OrderedDict.{operation}(mapping)`.",
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }
