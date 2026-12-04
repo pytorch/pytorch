@@ -10,6 +10,7 @@
 
 #if defined(USE_ROCM)
 #include <ATen/cuda/DeviceUtils.cuh>
+#include <ATen/cuda/detail/ROCmArch.h>
 #include <ATen/detail/CUDAHooksInterface.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAFunctions.h>
@@ -1853,14 +1854,7 @@ __global__ void scan_chunks(T* tgt, const T* src, const T* __restrict__ partials
 // gfx1250 moves tiles with the Tensor Data Mover; gfx950 uses ordinary loads and stores
 // (copy_in / copy_out).
 inline bool has_tdm() {
-  static const std::vector<bool> per_device = [] {
-    std::vector<bool> v(c10::cuda::device_count());
-    for (c10::DeviceIndex d = 0; d < static_cast<c10::DeviceIndex>(v.size()); ++d) {
-      v[d] = at::detail::getCUDAHooks().isGPUArch({"gfx1250", "gfx1250-strict"}, d);
-    }
-    return v;
-  }();
-  return per_device[c10::cuda::current_device()];
+  return at::cuda::detail::is_gfx1250(c10::cuda::current_device());
 }
 
 template <typename T>

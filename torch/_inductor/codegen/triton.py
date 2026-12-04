@@ -113,7 +113,6 @@ from ..utils import (
     sympy_subs,
     TMA_ALIGNMENT,
     TRITON_FLOAT8_DTYPES,
-    triton_fp_fusion_enabled,
     triton_type,
     triton_version_uses_attrs_dict,
     upcast_compute_type,
@@ -3942,7 +3941,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # to filter triton configs. Return false immediately to avoid
         # increasing compilation time when the mode is off.
         if not (
-            config.deterministic or config.test_configs.force_filter_reduction_configs
+            config.deterministic_mode_enabled()
+            or config.test_configs.force_filter_reduction_configs
         ):
             return False
         support_vars = index.free_symbols
@@ -8136,7 +8136,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     @classmethod
     def triton_meta_common(cls) -> TritonMeta:
         return {
-            "enable_fp_fusion": triton_fp_fusion_enabled(),
+            "enable_fp_fusion": (
+                config.triton.enable_fp_fusion and not config.emulate_precision_casts
+            ),
             "launch_pdl": cls._enable_pdl_codegen(),
             "disable_ftz": config.eager_numerics.disable_ftz,
         }
@@ -8158,7 +8160,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             "min_split_scan_rblock": config.triton.min_split_scan_rblock,
             "spill_threshold": config.triton.spill_threshold,
             "store_cubin": config.triton.store_cubin,
-            "deterministic": config.deterministic or config.batch_invariant,
+            "deterministic": config.deterministic_mode_enabled()
+            or config.batch_invariant,
             "batch_invariant": config.batch_invariant,
             "force_filter_reduction_configs": config.test_configs.force_filter_reduction_configs,
             "mix_order_reduction_allow_multi_stages": config.triton.mix_order_reduction_allow_multi_stages,
@@ -8225,7 +8228,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             device = V.graph.get_current_device_or_throw()
             if triton_meta_device_props(device).cc == 100:
                 out["sm100_outer_reduction_r0_block_8"] = True
-        if config.deterministic or config.test_configs.force_filter_reduction_configs:
+        if (
+            config.deterministic_mode_enabled()
+            or config.test_configs.force_filter_reduction_configs
+        ):
             out["has_loadstore_with_contiguous_rdim"] = (
                 self.has_load_with_contiguous_rdim
                 or self.has_store_with_contiguous_rdim
@@ -9369,6 +9375,8 @@ class TritonScheduling(SIMDScheduling):
             BackendFeature.INDIRECT_INDEXING,
             BackendFeature.INPLACE_BUFFERS,
             BackendFeature.MASKED_SCATTER_WITH_INDEX,
+            BackendFeature.MIX_ORDER_REDUCTION,
+            BackendFeature.ONLINE_SOFTMAX,
             BackendFeature.SCAN,
             BackendFeature.SORT,
             BackendFeature.TRITON_TEMPLATES,
@@ -9783,8 +9791,7 @@ class TritonScheduling(SIMDScheduling):
                 or device_props.major < 9
                 or not config.assume_aligned_inputs
             )
-            or config.deterministic
-            or torch.are_deterministic_algorithms_enabled()
+            or config.deterministic_mode_enabled()
             or config.batch_invariant
             or config.triton.multi_kernel > 1
             or config.cpp_wrapper
