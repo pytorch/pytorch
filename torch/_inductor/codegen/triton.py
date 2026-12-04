@@ -8098,13 +8098,15 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         register pressure more than it helps.
         """
         factor = config.triton.reduction_loop_unroll_factor
-        # Cooperative reductions are excluded for correctness, not speed: their
-        # loop runs from rsplit_start to rsplit_end, which can be empty with
-        # rsplit_start > rsplit_end, and Triton's unrolled tl.range then still
-        # runs iterations. Triton < 3.3 rejects loop_unroll_factor=None.
+        # Cooperative and split-as-grid reductions are excluded for correctness,
+        # not speed: their loop runs from rsplit_start to rsplit_end, which can
+        # be empty with rsplit_start > rsplit_end, and Triton's unrolled
+        # tl.range then still runs iterations. Triton < 3.3 rejects
+        # loop_unroll_factor=None.
         if (
             factor <= 1
             or self.cooperative_reduction
+            or self.split_as_grid_reduction is not None
             or torch.version.hip
             or V.graph.get_current_device_or_throw().type != "cuda"
             or get_triton_version() < (3, 3)

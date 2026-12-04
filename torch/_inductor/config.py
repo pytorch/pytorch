@@ -2618,10 +2618,13 @@ class triton:
     # Unroll factor for the innermost loop of non-persistent CUDA reductions
     # whose static size is not a multiple of that loop's block size, applied to
     # configs with at most 1024 elements per loop iteration and at least
-    # `factor` full blocks. Not used on HIP, for cooperative reductions, for
-    # loops above reduction_loop_unroll_max_loads, or with Triton < 3.3.
-    # Values <= 1 disable it. Unrelated to unroll_reductions_threshold, which
-    # expands small reductions into pointwise code.
+    # `factor` full blocks. Not used on HIP, for cooperative and split-as-grid
+    # reductions, for power-of-two or dynamic sizes, for loops other than the
+    # innermost one or above reduction_loop_unroll_max_loads, or with
+    # Triton < 3.3; loops that update welford accumulators use at most
+    # reduction_loop_unroll_welford_factor. Values <= 1 disable it. Unrelated
+    # to unroll_reductions_threshold, which expands small reductions into
+    # pointwise code.
     reduction_loop_unroll_factor: int = int(
         os.environ.get("TORCHINDUCTOR_REDUCTION_LOOP_UNROLL_FACTOR", "8")
     )

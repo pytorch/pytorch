@@ -578,7 +578,11 @@ class TestCodegenTriton(InductorTestCase):
         "requires CUDA and Triton",
     )
     @inductor_config.patch(
-        {"split_reductions": False, "triton.reduction_loop_unroll_factor": 8}
+        {
+            "split_reductions": False,
+            "triton.reduction_loop_unroll_factor": 8,
+            "triton.reduction_loop_unroll_max_loads": 3,
+        }
     )
     def test_reduction_loop_unroll_welford_factor(self):
         def fn(x):
@@ -610,7 +614,13 @@ class TestCodegenTriton(InductorTestCase):
         HAS_GPU_AND_TRITON and GPU_TYPE == "cuda" and not torch.version.hip,
         "requires CUDA and Triton",
     )
-    @inductor_config.patch({"split_reductions": False})
+    @inductor_config.patch(
+        {
+            "split_reductions": False,
+            "triton.reduction_loop_unroll_max_loads": 3,
+            "triton.reduction_loop_unroll_welford_factor": 4,
+        }
+    )
     def test_reduction_loop_unroll_welford_factor_per_loop(self):
         # layer_norm's first loop updates welford accumulators and its second
         # loop normalizes, so only the first is capped; the cap is a min, so a
@@ -691,6 +701,33 @@ class TestCodegenTriton(InductorTestCase):
         code = "\n".join(codes)
         self.assertIn("tl.range(rsplit_start, rsplit_end", code)
         self.assertNotIn("loop_unroll_factor", code)
+
+    @unittest.skipUnless(
+        HAS_GPU_AND_TRITON and GPU_TYPE == "cuda" and not torch.version.hip,
+        "requires CUDA and Triton",
+    )
+    @inductor_config.patch(
+        {
+            "triton.reduction_loop_unroll_factor": 8,
+            "triton.cooperative_reductions": False,
+            "split_reductions": True,
+            "triton.split_reductions_as_grid": True,
+        }
+    )
+    def test_reduction_loop_unroll_factor_skips_split_as_grid(self):
+        def fn(x):
+            return x.sum()
+
+        # The first stage of a split-as-grid reduction loops from rsplit_start
+        # to rsplit_end, like a cooperative reduction.
+        x = torch.randn(1_049_576, device=GPU_TYPE)
+        actual, codes = run_and_get_code(torch.compile(fn), x)
+        self.assertEqual(actual, fn(x), atol=1e-2, rtol=1e-4)
+        headers = re.findall(r"for r0_offset in tl\.range\(.*\):", "\n".join(codes))
+        partitioned = [h for h in headers if "rsplit_start" in h]
+        self.assertTrue(partitioned)
+        for header in partitioned:
+            self.assertNotIn("loop_unroll_factor", header)
 
     @unittest.skipUnless(
         HAS_GPU_AND_TRITON and GPU_TYPE == "cuda" and not torch.version.hip,
