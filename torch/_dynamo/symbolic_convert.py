@@ -6627,6 +6627,41 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         self.instruction_pointer = None
         raise ReturnValueOp
 
+    def _unnamed_scope_source_from_new_cls(self) -> Source | None:
+        if not self.f_code.co_varnames:
+            return None
+        cls_var = self.symbolic_locals.get(self.f_code.co_varnames[0])
+        if isinstance(cls_var, LazyVariableTracker) and not cls_var.is_realized():
+            if not issubclass(cls_var.peek_type(), type):
+                return None
+            cls_var = cls_var.realize()
+        if not isinstance(cls_var, UserDefinedClassVariable):
+            return None
+        cls = cls_var.value
+        mod_name = getattr(cls, "__module__", None)
+        qualname = getattr(cls, "__qualname__", None)
+        if (
+            not isinstance(mod_name, str)
+            or not isinstance(qualname, str)
+            or "<locals>" in qualname
+            or mod_name not in sys.modules
+        ):
+            return None
+        obj: Any = sys.modules[mod_name]
+        try:
+            for attr in qualname.split("."):
+                obj = getattr(obj, attr)
+        except AttributeError:
+            return None
+        if obj is not cls:
+            return None
+        if getattr(getattr(cls, "__new__", None), "__globals__", None) is not self.f_globals:
+            return None
+        src: Source = self.import_source(mod_name)
+        for attr in qualname.split("."):
+            src = AttrSource(src, attr)
+        return AttrSource(AttrSource(src, "__new__"), "__globals__")
+
     def get_globals_source_and_value(
         self, name: str
     ) -> tuple[Any, VariableTracker, Source]:
@@ -6658,6 +6693,8 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
                 self.output.unnamed_scope_sources.setdefault(
                     globals_name, AttrSource(source, "__globals__")
                 )
+            elif (fallback := self._unnamed_scope_source_from_new_cls()) is not None:
+                self.output.unnamed_scope_sources.setdefault(globals_name, fallback)
             globals_source = GlobalSource(globals_name)
             fglobals_value = self.f_globals  # type: ignore[assignment]
             # Don't use lazy vt because we will do a setattr afterwards

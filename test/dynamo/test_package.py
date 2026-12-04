@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import types
+import typing
 import unittest
 from unittest.mock import patch
 
@@ -278,6 +279,16 @@ torch._dynamo.mark_dynamic(PKG_DYN_ROWS, 0)
 
 # namedtuple builds __new__ with exec into a namespace no module owns.
 PkgRecord = collections.namedtuple("PkgRecord", ("value", "weight"))
+
+
+class PkgTypingRecord(typing.NamedTuple):
+    value: typing.Any
+    weight: int
+
+
+class PkgRecordHolder:
+    def __init__(self, cls):
+        self.cls = cls
 
 PKG_LOG_SCOPE = {"log": []}
 exec("def scale(self, x):\n    log.append(1)\n    return x * 3\n", PKG_LOG_SCOPE)
@@ -1493,6 +1504,57 @@ print(eval(f"bbmod.{name}.{path}") is code)
             with self.assertRaisesRegex(RuntimeError, "fail_on_recompile"):
                 compiled_fn(PKG_SCALER, x)
         self.assertEqual(compiled_fn(PKG_SCALER, x), x.sin() * 3)
+
+    def test_install_seeds_unnamed_scope_for_non_global_namedtuple(self):
+        def make_closure_fn(cls):
+            def closure_fn(x):
+                record = cls(x.sin(), 2)
+                return record.value * record.weight
+
+            return closure_fn
+
+        def local_arg_fn(cls, x):
+            record = cls(x.sin(), 2)
+            return record.value * record.weight
+
+        def attr_fn(holder, x):
+            record = holder.cls(x.sin(), 2)
+            return record.value * record.weight
+
+        cases = [
+            ("local_arg_namedtuple", local_arg_fn, PkgRecord, (PkgRecord,)),
+            ("attr_namedtuple", attr_fn, PkgRecord, (PkgRecordHolder(PkgRecord),)),
+            ("closure_namedtuple", make_closure_fn(PkgRecord), PkgRecord, ()),
+            (
+                "local_arg_typing_namedtuple",
+                local_arg_fn,
+                PkgTypingRecord,
+                (PkgTypingRecord,),
+            ),
+        ]
+        for label, fn, record_cls, extra_args in cases:
+            with self.subTest(case=label):
+                ctx = DiskDynamoStore()
+                x = torch.randn(4)
+                fn, names = self._save_unnamed_scope_package(
+                    ctx, fn, *extra_args, x
+                )
+                package, _, compiled_fn = self._install_unnamed_scope_package(
+                    ctx, fn, names
+                )
+                sources = self._recorded_unnamed_scope_sources(package)
+                self.assertEqual(sources.keys(), names)
+                for name in names:
+                    self.assertIs(
+                        fn.__globals__[name], record_cls.__new__.__globals__
+                    )
+                x2 = torch.randn(4)
+                with torch.compiler.set_stance("fail_on_recompile"):
+                    self.assertEqual(
+                        compiled_fn(*extra_args, x2), fn(*extra_args, x2)
+                    )
+                package.uninstall()
+                self.assertFalse(names & fn.__globals__.keys())
 
     def test_install_records_no_source_rooted_at_an_unnamed_scope_key(self):
         # scale is reached through the frame's argument and helper through
