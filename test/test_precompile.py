@@ -6276,22 +6276,23 @@ class TestPrecompileDynamoCapture(TestCase):
         records = meta["CUDAGRAPH_CONFIG"].values()
         self.assertEqual([r[key] for r in records], [False])
 
-    @parametrize("partition,accel", [(True, True), (False, True), (False, False)])
+    @parametrize("partition,capturable", [(True, True), (False, True), (False, False)])
     def test_a_float_argument_stays_dynamic_unless_graph_partition_is_off(
-        self, partition, accel
+        self, partition, capturable
     ):
         traced = self._compiles_see("triton.cudagraphs")
         options = {"triton.cudagraphs": True, "graph_partition": partition}
-        # capture() asks once whether this process has an accelerator.
-        with mock.patch("torch.accelerator.is_available", return_value=accel):
+        # capture() asks once whether this process can run CUDA graphs at all.
+        available = "torch._dynamo.precompile_package._graph_capture_available"
+        with mock.patch(available, return_value=capturable):
             session = self._capture(self.mod.scaled, options=options)
         with session as cap:
             for scale in (1.0, 2.0, 3.0):
                 cap(self.model, self.x2, scale)
         # Dynamo traces under the ambient config (CUDA graphs off), as under
-        # torch.compile, unless the graphs are unpartitioned and an accelerator
-        # could run them as CUDA graphs.
-        specialized = accel and not partition
+        # torch.compile, unless the graphs are unpartitioned and could run as
+        # CUDA graphs here.
+        specialized = capturable and not partition
         self.assertEqual(set(traced), {specialized})
         # The second value recompiles with scale as a dynamic input, which covers
         # the third; specialized, each value is its own variant.
