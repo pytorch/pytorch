@@ -292,13 +292,22 @@ bool has_foldable_cudnn_sdpa_layout(
     const Tensor& k,
     const Tensor& v,
     const Tensor& o,
+    const std::optional<Tensor>& attn_bias,
     double dropout_probability) {
-  return dropout_probability == 0.0 && q.numel() <= INT_MAX &&
-      k.numel() <= INT_MAX && v.numel() <= INT_MAX && o.numel() <= INT_MAX &&
-      q.size(2) <= kMaxRoundableSequenceLength &&
-      k.size(2) <= kMaxRoundableSequenceLength && q.size(1) > 1 &&
-      q.size(1) == k.size(1) && q.size(1) == v.size(1) && q.is_contiguous() &&
-      k.is_contiguous() && v.is_contiguous() && o.is_contiguous();
+  if (!(dropout_probability == 0.0 && q.numel() <= INT_MAX &&
+        k.numel() <= INT_MAX && v.numel() <= INT_MAX && o.numel() <= INT_MAX &&
+        q.size(2) <= kMaxRoundableSequenceLength &&
+        k.size(2) <= kMaxRoundableSequenceLength && q.size(1) > 1 &&
+        q.size(1) == k.size(1) && q.size(1) == v.size(1) && q.is_contiguous() &&
+        k.is_contiguous() && v.is_contiguous() && o.is_contiguous())) {
+    return false;
+  }
+  if (!attn_bias) {
+    return true;
+  }
+  auto bias = attn_bias->expand({q.size(0), q.size(1), q.size(2), k.size(2)});
+  return bias.size(0) == 1 || bias.size(1) == 1 ||
+      bias.stride(0) == bias.size(1) * bias.stride(1);
 }
 
 bool can_fold_cudnn_sdpa(
@@ -306,12 +315,14 @@ bool can_fold_cudnn_sdpa(
     const Tensor& k,
     const Tensor& v,
     const Tensor& o,
+    const std::optional<Tensor>& attn_bias,
     double dropout_probability) {
   static const bool enabled =
       c10::utils::check_env("TORCH_CUDNN_SDPA_AVOID_RECOMPILE") == true;
   // Folding runs before the empty-input early return; leave empty inputs alone.
   return enabled && q.numel() > 0 &&
-      has_foldable_cudnn_sdpa_layout(q, k, v, o, dropout_probability);
+      has_foldable_cudnn_sdpa_layout(
+             q, k, v, o, attn_bias, dropout_probability);
 }
 
 void fold_cudnn_sdpa_views(
@@ -342,7 +353,7 @@ std::optional<Tensor> fold_cudnn_sdpa_bias(
   if (source.stride(2) == 0) {
     source = source.narrow(2, 0, 1);
   }
-  return source.reshape({b * h, 1, source.size(2), sk});
+  return source.view({b * h, 1, source.size(2), sk});
 }
 
 int roundup_power2(int dim) {
@@ -363,13 +374,13 @@ int roundup_query_length(
     int length,
     const Tensor& q,
     const Tensor& k,
-    bool training) {
+    bool return_softmaxstats) {
   // cuDNN before 9.27 produces incorrect ragged GQA gradients for a Q bound
   // of 1. Actual lengths remain unchanged in the device metadata.
   static const auto version = at::detail::getCUDAHooks().versionRuntimeCuDNN();
   return std::max(
       roundup_power2(length),
-      training && q.size(1) != k.size(1) && version < 92700 ? 2 : 1);
+      return_softmaxstats && q.size(1) != k.size(1) && version < 92700 ? 2 : 1);
 }
 
 // Whether we will use ragged offsets in the dense (non-nested) path
@@ -389,19 +400,34 @@ bool use_ragged_in_dense(
       "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 is currently experimental. "
       "Please report any issues to https://github.com/pytorch/pytorch/issues.");
   if (dropout_probability != 0.0) {
+    TORCH_WARN_ONCE(
+        "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 does not support dropout. "
+        "Falling back to regular dense case, which may trigger excessive recompilation.");
     return false;
   }
   if (q.dim() != 4 || k.dim() != 4 || v.dim() != 4 || o.dim() != 4 ||
       q.numel() > INT_MAX || k.numel() > INT_MAX || v.numel() > INT_MAX ||
       o.numel() > INT_MAX || q.size(2) > kMaxRoundableSequenceLength ||
       k.size(2) > kMaxRoundableSequenceLength) {
+    TORCH_WARN_ONCE(
+        "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 exceeds the int32 tensor-size or "
+        "sequence-length limit. Falling back to regular dense case, "
+        "which may trigger excessive recompilation.");
     return false;
   }
   const auto qm = roundup_query_length(q.size(2), q, k, true);
   const auto km = roundup_power2(k.size(2));
-  return (is_bshd_contiguous(q) || has_cudnn_sdpa_capacity(q, qm)) &&
+  const bool supported =
+      (is_bshd_contiguous(q) || has_cudnn_sdpa_capacity(q, qm)) &&
       (is_bshd_contiguous(k) || has_cudnn_sdpa_capacity(k, km)) &&
       (is_bshd_contiguous(v) || has_cudnn_sdpa_capacity(v, km));
+  if (!supported) {
+    TORCH_WARN_ONCE(
+        "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 cannot bucket this tensor layout "
+        "or storage capacity. Falling back to regular dense case, "
+        "which may trigger excessive recompilation.");
+  }
+  return supported;
 }
 
 struct CudnnSDPABiasLayout {
@@ -459,7 +485,10 @@ struct CudnnSDPABiasLayout {
   }
 };
 
-struct CudnnSDPAUnsupported : std::exception {};
+struct CudnnSDPAUnsupported : std::exception {
+  explicit CudnnSDPAUnsupported(bool cacheable = true) : cacheable(cacheable) {}
+  bool cacheable;
+};
 
 void check_cudnn_sdpa_graph(fe::error_t error, bool bucketed) {
   if (error.is_good()) {
@@ -468,11 +497,11 @@ void check_cudnn_sdpa_graph(fe::error_t error, bool bucketed) {
   const auto code = error.get_code();
   if (bucketed &&
       (code == fe::error_code_t::GRAPH_NOT_SUPPORTED ||
-       (code == fe::error_code_t::HEURISTIC_QUERY_FAILED &&
-        error.get_message().find("No valid engine configs") !=
-            std::string::npos))) {
+       code == fe::error_code_t::HEURISTIC_QUERY_FAILED ||
+       code == fe::error_code_t::GRAPH_EXECUTION_PLAN_CREATION_FAILED)) {
+    // Aggregate plan failures discard backend status and may be transient.
     // @allow-raw-throw: Internal graph-build fallback sentinel.
-    throw CudnnSDPAUnsupported();
+    throw CudnnSDPAUnsupported(code == fe::error_code_t::GRAPH_NOT_SUPPORTED);
   }
   AT_CUDNN_FRONTEND_CHECK(error);
 }
@@ -788,6 +817,9 @@ struct MHAGraphCache {
   using iterator = typename MapType::iterator;
   using const_iterator = typename MapType::const_iterator;
 
+  explicit MHAGraphCache(const char* direction) : direction(direction) {}
+
+  const char* direction;
   MapType engine_cache;
   uint64_t hits = 0;
   uint64_t misses = 0;
@@ -814,7 +846,24 @@ struct MHAGraphCache {
           " hits=",
           hits,
           " misses=",
-          misses);
+          misses,
+          " direction=",
+          direction,
+          " mode=",
+          key.pod.is_nested        ? "nested"
+              : key.pod.use_ragged ? "ragged"
+                                   : "dense");
+    }
+    return it;
+  }
+
+  template <typename Builder>
+  iterator get_or_build(const KeyType& key, Builder&& builder) {
+    auto it = find(key);
+    if (it == end()) {
+      // A failed build must not leave a null cache entry behind.
+      auto graph = builder();
+      it = engine_cache.try_emplace(key, std::move(graph)).first;
     }
     return it;
   }
@@ -835,12 +884,12 @@ struct MHAGraphCache {
 // We also leak the caches to workaround potential teardown race issues.
 
 MHAGraphCache& getMHAGraphCache_() {
-  thread_local MHAGraphCache* instance{new MHAGraphCache()};
+  thread_local MHAGraphCache* instance{new MHAGraphCache("forward")};
   return *instance;
 }
 
 MHAGraphCache& getMHAGraphBackwardCache_() {
-  thread_local MHAGraphCache* instance{new MHAGraphCache()};
+  thread_local MHAGraphCache* instance{new MHAGraphCache("backward")};
   return *instance;
 }
 
@@ -1833,7 +1882,8 @@ void run_cudnn_SDP_fprop(
   }
   // Preserve the returned layout if ragged execution needs a BSHD buffer.
   Tensor o = o_out;
-  const bool folded = can_fold_cudnn_sdpa(q, k, v, o, dropout_probability);
+  const bool folded =
+      can_fold_cudnn_sdpa(q, k, v, o, attn_bias_input, dropout_probability);
   if (folded) {
     attn_bias_input = fold_cudnn_sdpa_bias(attn_bias_input, b, h, s_q, s_kv);
     fold_cudnn_sdpa_views(q, k, v, o, b, h);
@@ -1861,10 +1911,9 @@ void run_cudnn_SDP_fprop(
     }
   }
   if (return_softmaxstats && !softmaxstats.defined()) {
-    // Dense softmaxstats stay BHSD: before cuDNN 9.26, the backward pass read
-    // non-BHSD dense stats incorrectly, and BHSD also matches the (B, H, S)
-    // logsumexp that callers get back. The ragged path uses BSH because its
-    // ragged offsets advance per token.
+    // Dense stats use BHS for the public logsumexp and cuDNN < 9.26 backward.
+    // Ragged execution uses internal BSH for per-token offsets, converted to
+    // public BHS after forward and restored before backward.
     if (!use_ragged) {
       softmaxstats = at::empty({b, h, s_q, 1}, q.options().dtype(kFloat));
     } else {
@@ -1937,8 +1986,10 @@ void run_cudnn_SDP_fprop(
             handle,
             key.pod);
         it = cache.try_emplace(key, std::move(graph)).first;
-      } catch (const CudnnSDPAUnsupported&) {
-        cache.unsupported.insert(key);
+      } catch (const CudnnSDPAUnsupported& error) {
+        if (error.cacheable) {
+          cache.unsupported.insert(key);
+        }
         throw;
       }
     }
@@ -1949,6 +2000,7 @@ void run_cudnn_SDP_fprop(
     graph = get_graph();
   } catch (const CudnnSDPAUnsupported&) {
     use_ragged = false;
+    o = folded ? o_out.view({b, h, s_q, d_v}) : o_out;
     attn_bias = attn_bias_input;
     if (attn_bias) {
       attn_bias = attn_bias->expand({b, attn_bias->size(1), s_q, s_kv});
@@ -2000,6 +2052,7 @@ void run_cudnn_SDP_fprop(
     o_out.copy_(o);
   }
   if (return_softmaxstats && use_ragged) {
+    // Match the public BHS logsumexp layout expected by meta kernels.
     softmaxstats = softmaxstats.contiguous().view({b, h, s_q, 1});
   }
   if (return_softmaxstats && folded) {
@@ -2115,9 +2168,8 @@ void run_cudnn_SDP_fprop_nestedtensor(
       sequence_length_mode);
 
   MHAGraphCache& cache = getMHAGraphCache_();
-  auto cache_it = cache.find(key);
-  if (cache_it == cache.end()) {
-    auto graph = build_graph_nestedtensor(
+  auto cache_it = cache.get_or_build(key, [&] {
+    return build_graph_nestedtensor(
         b,
         h_q,
         h_k,
@@ -2143,8 +2195,7 @@ void run_cudnn_SDP_fprop_nestedtensor(
         dropoutseed,
         dropoutoffset,
         handle);
-    cache_it = cache.try_emplace(key, std::move(graph)).first;
-  }
+  });
   const fe::graph::Graph& mha_graph = *cache_it->second;
 
   check_ragged_offset_capacity(q, "query");
@@ -2238,7 +2289,7 @@ void run_cudnn_SDP_bprop(
     const std::optional<Tensor>& attn_bias_original,
     const Tensor& o_input,
     const Tensor& dO_input,
-    const Tensor& softmaxstats_original,
+    const Tensor& softmaxstats,
     Tensor& dQ_out,
     Tensor& dK_out,
     Tensor& dV_out,
@@ -2248,8 +2299,9 @@ void run_cudnn_SDP_bprop(
   auto attn_bias_input = attn_bias_original;
   Tensor o = o_input, dO = dO_input;
   Tensor dQ = dQ_out, dK = dK_out, dV = dV_out;
-  Tensor softmaxstats_input = softmaxstats_original;
-  const bool folded = can_fold_cudnn_sdpa(q, k, v, o, dropout_probability);
+  Tensor softmaxstats_input = softmaxstats;
+  const bool folded =
+      can_fold_cudnn_sdpa(q, k, v, o, attn_bias_input, dropout_probability);
   if (folded) {
     attn_bias_input = fold_cudnn_sdpa_bias(attn_bias_input, b, h, s_q, s_kv);
     fold_cudnn_sdpa_views(q, k, v, o, b, h);
@@ -2261,10 +2313,10 @@ void run_cudnn_SDP_bprop(
   }
 
   auto attn_bias = attn_bias_input;
-  Tensor softmaxstats = softmaxstats_input;
+  Tensor softmaxstats_ = softmaxstats_input;
   // do nothing if we got 0-element tensors
   if (!q.numel() || !k.numel() || !v.numel() || !o.numel() || !dO.numel() ||
-      !softmaxstats.numel()) {
+      !softmaxstats_.numel()) {
     return;
   }
   check_cudnn_sdpa_decode(s_q);
@@ -2296,32 +2348,36 @@ void run_cudnn_SDP_bprop(
     dK = cudnn_sdpa_gradient_buffer(k, dK);
     dV = cudnn_sdpa_gradient_buffer(v, dV);
   }
-  Tensor dO_ = dO;
+  Tensor dO_;
+  auto prepare_grad_output = [&]() {
+    dO_ = dO;
 // cuDNN < 9.5.1 assumes gradOutput has same strides as Output
 #if defined(CUDNN_VERSION) && CUDNN_VERSION < 90501
-  if (!same_strides(o, dO)) {
-    TORCH_WARN_ONCE(
-        "cuDNN SDPA backward got grad_output.strides() != output.strides(), "
-        "attempting to materialize a grad_output with matching strides."
-        "Consider upgrading cuDNN v9.5.1+ to avoid this warning.");
-    permute_to_matching_layout(o, dO_);
-  }
-  TORCH_INTERNAL_ASSERT(
-      same_strides(o, dO_),
-      "cuDNN SDPA expected grad_output.strides() == output.strides(), "
-      "the previous step probably failed to materialize a grad_output "
-      "with matching strides...");
+    if (!same_strides(o, dO)) {
+      TORCH_WARN_ONCE(
+          "cuDNN SDPA backward got grad_output.strides() != output.strides(), "
+          "attempting to materialize a grad_output with matching strides."
+          "Consider upgrading cuDNN v9.5.1+ to avoid this warning.");
+      permute_to_matching_layout(o, dO_);
+    }
+    TORCH_INTERNAL_ASSERT(
+        same_strides(o, dO_),
+        "cuDNN SDPA expected grad_output.strides() == output.strides(), "
+        "the previous step probably failed to materialize a grad_output "
+        "with matching strides...");
 #else
-  const auto innermost_dO_stride = dO.strides()[dO.strides().size() - 1];
-  if (innermost_dO_stride != 1 || use_ragged) {
-    permute_to_matching_layout(o, dO_);
-  }
+    const auto innermost_dO_stride = dO.strides()[dO.strides().size() - 1];
+    if (innermost_dO_stride != 1 || use_ragged) {
+      permute_to_matching_layout(o, dO_);
+    }
 #endif
-  // Autograd may pass a misaligned grad_output view (e.g. from cat backward).
-  if (!has_aligned_layout(dO_, /*allow_broadcast=*/true)) {
-    dO_ = at::empty_like(o);
-    dO_.copy_(dO);
-  }
+    // Autograd may pass a misaligned grad_output view (e.g. from cat backward).
+    if (!has_aligned_layout(dO_, /*allow_broadcast=*/true)) {
+      dO_ = at::empty_like(o);
+      dO_.copy_(dO);
+    }
+  };
+  prepare_grad_output();
 
   cudnnHandle_t handle = getCudnnHandle();
   auto& cache = getMHAGraphBackwardCache_();
@@ -2339,7 +2395,7 @@ void run_cudnn_SDP_bprop(
         attn_bias,
         o,
         dO_,
-        softmaxstats,
+        softmaxstats_,
         dropout_probability,
         is_causal ? CausalMask::TOP_LEFT : CausalMask::NONE,
         true,
@@ -2368,7 +2424,7 @@ void run_cudnn_SDP_bprop(
             attn_bias,
             o,
             dO_,
-            softmaxstats,
+            softmaxstats_,
             dQ,
             dK,
             dV,
@@ -2377,8 +2433,10 @@ void run_cudnn_SDP_bprop(
             handle,
             key.pod);
         it = cache.try_emplace(key, std::move(graph)).first;
-      } catch (const CudnnSDPAUnsupported&) {
-        cache.unsupported.insert(key);
+      } catch (const CudnnSDPAUnsupported& error) {
+        if (error.cacheable) {
+          cache.unsupported.insert(key);
+        }
         throw;
       }
     }
@@ -2389,16 +2447,22 @@ void run_cudnn_SDP_bprop(
     graph = get_graph();
   } catch (const CudnnSDPAUnsupported&) {
     use_ragged = false;
+    o = folded ? o_input.view({b, h, s_q, d_v}) : o_input;
+    dQ = folded ? dQ_out.view(q.sizes()) : dQ_out;
+    dK = folded ? dK_out.view(k.sizes()) : dK_out;
+    dV = folded ? dV_out.view(v.sizes()) : dV_out;
+    prepare_grad_output();
     attn_bias = attn_bias_input;
     if (attn_bias) {
       attn_bias = attn_bias->expand({b, attn_bias->size(1), s_q, s_kv});
     }
-    softmaxstats = softmaxstats_input;
+    softmaxstats_ = softmaxstats_input;
     graph = get_graph();
   }
   if (use_ragged) {
     attn_bias = bias_layout->materialize();
-    softmaxstats =
+    // Restore the internal BSH statistics consumed by ragged backward.
+    softmaxstats_ =
         softmaxstats_input.transpose(1, 2).contiguous().transpose(1, 2);
     metadata = make_cudnn_sdpa_metadata(
         q,
@@ -2420,7 +2484,7 @@ void run_cudnn_SDP_bprop(
       {V, v.mutable_data_ptr()},
       {O, o.mutable_data_ptr()},
       {DO, dO_.mutable_data_ptr()},
-      {LSE, softmaxstats.mutable_data_ptr()},
+      {LSE, softmaxstats_.mutable_data_ptr()},
       // outputs
       {DQ, dQ.mutable_data_ptr()},
       {DK, dK.mutable_data_ptr()},
@@ -2574,9 +2638,8 @@ void run_cudnn_SDP_bprop_nestedtensor(
       true);
 
   MHAGraphCache& cache = getMHAGraphBackwardCache_();
-  auto cache_it = cache.find(key);
-  if (cache_it == cache.end()) {
-    auto graph = build_graph_backward_nestedtensor(
+  auto cache_it = cache.get_or_build(key, [&] {
+    return build_graph_backward_nestedtensor(
         b,
         h_q,
         h_k,
@@ -2603,8 +2666,7 @@ void run_cudnn_SDP_bprop_nestedtensor(
         dropoutseed,
         dropoutoffset,
         handle);
-    cache_it = cache.try_emplace(key, std::move(graph)).first;
-  }
+  });
   const fe::graph::Graph& mha_graph = *cache_it->second;
   std::unordered_map<int64_t, void*> variant_pack = {
       // inputs
