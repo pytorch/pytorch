@@ -264,7 +264,7 @@ F32_EXP_BIAS = _n_ones(EBITS_F32 - 1)
 # copy-pasted from
 # https://github.com/pytorch/ao/blob/bc4f51da86956275da7db0da6e420c506df97820/torchao/prototype/custom_fp_utils.py#L27C1-L142C29
 def _f32_to_floatx_unpacked(x: Tensor, ebits: int, mbits: int) -> Tensor:
-    """Convert FP32 numbers to sub-byte floating point numbers with the given
+    r"""Convert FP32 numbers to sub-byte floating point numbers with the given
     number of exponent and mantissa bits.
 
     Input: torch.Tensor of dtype torch.float
@@ -273,9 +273,10 @@ def _f32_to_floatx_unpacked(x: Tensor, ebits: int, mbits: int) -> Tensor:
       fp4: bits 0-3 empty and bits 4-7 in fp4_e2m1 encoding
       fp6: bits 0-1 empty and bits 2-7 in fp6_e2m3 or fp6_e3m2 encoding
 
-    Note: there are no special values (NaN, inf) support in this code. Values
-    outside the representable range of Floatx after rounding are clamped to the
-    maximum Floatx magnitude (sign is preserved).
+    Values outside the representable range of Floatx after rounding, including
+    infinities, are clamped to the maximum Floatx magnitude (sign is preserved).
+    For FP4 E2M1, NaNs map to positive maximum finite (+6). NaNs are unsupported
+    for other formats.
 
     Code below is an adaptation of https://fburl.com/code/ciwofcg4
 
@@ -286,6 +287,8 @@ def _f32_to_floatx_unpacked(x: Tensor, ebits: int, mbits: int) -> Tensor:
         raise AssertionError(f"Expected x.dtype to be torch.float, got {x.dtype}")
     if 1 + ebits + mbits > 8:
         raise AssertionError(f"Expected 1 + ebits + mbits <= 8, got {1 + ebits + mbits}")
+
+    nan_mask = torch.isnan(x) if (ebits, mbits) == (2, 1) else None
 
     # calculate constants
     exp_bias = _n_ones(ebits - 1)
@@ -379,6 +382,11 @@ def _f32_to_floatx_unpacked(x: Tensor, ebits: int, mbits: int) -> Tensor:
     # f4 sign bit
     sign_lp = sign_lp & sign_mask
     x = x | sign_lp
+
+    if nan_mask is not None:
+        # FP4 E2M1 has no NaN encoding, so map NaNs to positive maximum finite (+6).
+        # This also matches Blackwell's cvt.rn.satfinite.e2m1x2.f32 instruction.
+        x = torch.where(nan_mask, max_int, x)
 
     return x.to(torch.uint8)
 
@@ -524,15 +532,30 @@ def from_blocked(input, input_scales, blocksize) -> torch.Tensor:
     return output_scales
 
 def from_blocked_format(
-    x_mxfp8,
+    qdata,
     scales_unswizzled,
     blocksize=32,
     swizzle_type: SwizzleType = SwizzleType.NO_SWIZZLE,
 ):
+    # Decode packed values before deswizzling so scales use the logical width.
+    if qdata.dtype == torch.float4_e2m1fn_x2:
+        packed_bytes = qdata.view(torch.uint8)
+        unpacked_codes = torch.stack(
+            (packed_bytes & 0xF, packed_bytes >> 4), dim=-1
+        ).flatten(-2)
+        x_f32 = _floatx_unpacked_to_f32(unpacked_codes, FP4_EBITS, FP4_MBITS)
+    else:
+        if qdata.dtype != torch.float8_e4m3fn:
+            raise ValueError(f"unsupported qdata dtype: {qdata.dtype}")
+        x_f32 = qdata.to(torch.float)
+
     if swizzle_type == SwizzleType.SWIZZLE_32_4_4:
-        scales_unswizzled = from_blocked(
-            x_mxfp8, scales_unswizzled.flatten(), blocksize
-        )
+        if x_f32.ndim == 3:
+            scales_unswizzled = from_blocked_3d(x_f32, scales_unswizzled, blocksize)
+        else:
+            scales_unswizzled = from_blocked(
+                x_f32, scales_unswizzled.flatten(), blocksize
+            )
     elif swizzle_type != SwizzleType.NO_SWIZZLE:
         raise ValueError(f"unsupported MXFP swizzle type: {swizzle_type}")
 
@@ -540,7 +563,7 @@ def from_blocked_format(
     scales = torch.repeat_interleave(scales_unswizzled, blocksize, dim=-1)
 
     # de-scale and convert
-    x_f32 = x_mxfp8.to(torch.float) * scales.to(torch.float)
+    x_f32 = x_f32 * scales.to(torch.float)
     return x_f32.to(torch.bfloat16)
 
 def from_blocked_3d(input, input_scales, blocksize) -> torch.Tensor:
@@ -637,10 +660,10 @@ def pack_uint4(uint8_data) -> torch.Tensor:
 FP4_EBITS, FP4_MBITS = 2, 1
 
 
-def _bfloat16_to_float4_e2m1fn_x2(x):
-    if x.dtype != torch.bfloat16:
-        raise AssertionError(f"Expected x.dtype to be torch.bfloat16, got {x.dtype}")
-    x = _f32_to_floatx_unpacked(x.float(), FP4_EBITS, FP4_MBITS)
+def _float32_to_float4_e2m1fn_x2(x):
+    if x.dtype != torch.float32:
+        raise AssertionError(f"Expected x.dtype to be torch.float32, got {x.dtype}")
+    x = _f32_to_floatx_unpacked(x, FP4_EBITS, FP4_MBITS)
     x = pack_uint4(x)
     x = x.view(torch.float4_e2m1fn_x2)
     return x
@@ -752,7 +775,7 @@ def to_mxfp(
         # need to reshape at the end to help inductor fuse things
         data_lp = data_lp.reshape(orig_shape)
     elif format == "mxfp4":
-        data_lp = _bfloat16_to_float4_e2m1fn_x2(data_lp.to(torch.bfloat16))
+        data_lp = _float32_to_float4_e2m1fn_x2(data_lp)
         final_shape = list(orig_shape)
         final_shape[-1] //= 2
         data_lp = data_lp.reshape(final_shape)
