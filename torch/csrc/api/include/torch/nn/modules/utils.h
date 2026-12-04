@@ -3,6 +3,7 @@
 #include <c10/util/ArrayRef.h>
 #include <c10/util/irange.h>
 #include <optional>
+#include <ranges>
 
 #include <vector>
 
@@ -19,9 +20,9 @@ inline std::vector<int64_t> _reverse_repeat_vector(
   TORCH_INTERNAL_ASSERT(n >= 0);
   std::vector<int64_t> ret;
   ret.reserve(t.size() * n);
-  for (auto rit = t.rbegin(); rit != t.rend(); ++rit) {
+  for (const auto value : std::views::reverse(t)) {
     for ([[maybe_unused]] const auto i : c10::irange(n)) {
-      ret.emplace_back(*rit);
+      ret.emplace_back(value);
     }
   }
   return ret;
