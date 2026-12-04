@@ -568,6 +568,124 @@ def _shard_chains(
     return chains
 
 
+def _merged_mesh_dim_order(chains: Sequence[Sequence[int]]) -> list[int] | None:
+    """The mesh dims of ``chains`` in an order that keeps the order of every chain; None
+    if the chains order some mesh dims both ways."""
+    later: dict[int, set[int]] = {m: set() for chain in chains for m in chain}
+    for chain in chains:
+        for a, b in itertools.pairwise(chain):
+            later[a].add(b)
+    earlier = dict.fromkeys(later, 0)
+    for followers in later.values():
+        for b in followers:
+            earlier[b] += 1
+    ready = sorted(m for m, count in earlier.items() if count == 0)
+    order: list[int] = []
+    while ready:
+        m = ready.pop(0)
+        order.append(m)
+        for b in later[m]:
+            earlier[b] -= 1
+            if earlier[b] == 0:
+                ready = sorted([*ready, b])
+    return order if len(order) == len(later) else None
+
+
+def _chunk_size(size: int, num_chunks: int, index: int) -> int:
+    """The size of chunk ``index`` when ``torch.chunk`` splits ``size`` into ``num_chunks``."""
+    chunk = -(-size // num_chunks)
+    return max(0, min(chunk, size - index * chunk))
+
+
+def _box_levels(lengths: Sequence[int], shape: Sequence[int]) -> list[tuple[int, int]]:
+    """The row-major flat indices of a box of ``lengths`` in a tensor of ``shape``, minus
+    the first, as merged ``(count, stride)`` levels: equal levels give equal indices."""
+    levels: list[tuple[int, int]] = []
+    for d, length in enumerate(lengths):
+        stride = math.prod(shape[d + 1 :])
+        if length == 1:
+            continue
+        if levels and levels[-1][1] == length * stride:
+            levels[-1] = (levels[-1][0] * length, stride)
+        else:
+            levels.append((length, stride))
+    return levels
+
+
+def _flat_layouts_match(
+    in_shape: Sequence[int],
+    in_chains: Sequence[Sequence[int]],
+    out_shape: Sequence[int],
+    out_chains: Sequence[Sequence[int]],
+    mesh_shape: Sequence[int],
+) -> bool | None:
+    """Whether at every mesh coordinate the local tensors of two layouts, global shapes
+    with the chains of :func:`_shard_chains`, hold the same row-major flat indices of
+    their global tensors in the same order, as viewing one as the other needs. None if
+    the chains order some mesh dims both ways and a split is uneven or a size is zero.
+
+    The mesh dims are walked in order, keeping only the distinct pairs of local shapes:
+    chunking gives full chunks, at most one remainder and empty chunks, so the pairs
+    change only at a few positions along a mesh dim. A rank's first flat index grows by
+    its position times its chunk size times the stride of the chunked dim, so the ranks
+    past the first that are not empty on either side need equal steps on both sides.
+    That step shrinks along a chain, so chains that order two mesh dims both ways have
+    unequal steps, which disproves layouts that split evenly into non-empty chunks.
+    """
+    order = _merged_mesh_dim_order([*in_chains, *out_chains])
+    if order is None:
+        layouts = ((in_shape, in_chains), (out_shape, out_chains))
+        even = all(
+            size % math.prod(mesh_shape[m] for m in chain) == 0
+            for shape, chains in layouts
+            for size, chain in zip(shape, chains)
+        )
+        return False if even and 0 not in (*in_shape, *out_shape) else None
+    shapes = (tuple(in_shape), tuple(out_shape))
+    dims = (
+        {m: d for d, chain in enumerate(in_chains) for m in chain},
+        {m: d for d, chain in enumerate(out_chains) for m in chain},
+    )
+    pairs = {shapes}
+    for m in order:
+        num_chunks = mesh_shape[m]
+        next_pairs = set()
+        for pair in pairs:
+            steps, counts, positions = [], [], {0}
+            for side, local_shape in enumerate(pair):
+                d = dims[side].get(m)
+                if 0 in local_shape or d is None:
+                    steps.append(0)
+                    counts.append(0 if 0 in local_shape else num_chunks)
+                    continue
+                size = local_shape[d]
+                chunk = -(-size // num_chunks)
+                steps.append(chunk * math.prod(shapes[side][d + 1 :]))
+                counts.append(-(-size // chunk))
+                positions.update(p for p in (size // chunk, size // chunk + 1))
+            if steps[0] != steps[1] and min(counts) >= 2:
+                return False
+            for position in positions:
+                if position >= num_chunks:
+                    continue
+                children = []
+                for side, local_shape in enumerate(pair):
+                    d = dims[side].get(m)
+                    child = list(local_shape)
+                    if d is not None and 0 not in local_shape:
+                        child[d] = _chunk_size(child[d], num_chunks, position)
+                    children.append(tuple(child))
+                next_pairs.add(tuple(children))
+        pairs = next_pairs
+    for in_local, out_local in pairs:
+        if 0 in in_local or 0 in out_local:
+            if (0 in in_local) != (0 in out_local):
+                return False
+        elif _box_levels(in_local, in_shape) != _box_levels(out_local, out_shape):
+            return False
+    return True
+
+
 compute_global_tensor_info = torch._C._DTensor_compute_global_tensor_info
 
 

@@ -35,6 +35,7 @@ from torch.distributed.tensor._redistribute import redistribute_local_tensor
 from torch.distributed.tensor._utils import (
     _compute_local_shape_and_chunks,
     _compute_local_shape_and_global_offset,
+    _flat_layouts_match,
     _shard_chains,
     compute_global_tensor_info,
     compute_global_tensor_shape,
@@ -2363,6 +2364,75 @@ class TestIsTensorShardable(LocalTensorTestBase):
                 for dt in (direct, replicated.redistribute(placements=placements)):
                     for fn in (torch.max, torch.amax):
                         self.assertEqual(fn(dt).full_tensor(), fn(x))
+
+
+def _random_chains(rng, ndim, mesh_shape):
+    """Random chains like _shard_chains gives for ``ndim`` tensor dims: each mesh dim of
+    size > 1 shards at most one of them."""
+    chains = [[] for _ in range(ndim)]
+    for mesh_dim, mesh_size in enumerate(mesh_shape):
+        if ndim and mesh_size > 1 and rng.random() < 0.8:
+            chains[rng.randrange(ndim)].append(mesh_dim)
+    for chain in chains:
+        rng.shuffle(chain)
+    return chains
+
+
+def _random_shape(rng, numel):
+    """A random shape of 1 to 3 dims with ``numel`` elements."""
+    if numel == 0:
+        shape = [rng.choice([0, 1, 2, 3]) for _ in range(rng.randint(1, 3))]
+        shape[rng.randrange(len(shape))] = 0
+        return shape
+    shape, rest = [], numel
+    for _ in range(rng.randint(0, 2)):
+        size = rng.choice([d for d in range(1, rest + 1) if rest % d == 0])
+        shape.append(size)
+        rest //= size
+    shape.insert(rng.randint(0, len(shape)), rest)
+    return shape
+
+
+def _local_tensors(shape, chains, mesh_shape):
+    """Every rank's local tensor of ``torch.arange`` over ``shape``, sharding each dim
+    over its chain of mesh dims in order, by mesh coordinate."""
+    full = torch.arange(math.prod(shape)).reshape(shape)
+    out = {}
+    for coordinate in itertools.product(*(range(n) for n in mesh_shape)):
+        local = full
+        for d, chain in enumerate(chains):
+            for m in chain:
+                shards, _ = S(d)._split_tensor(local, mesh_shape[m], with_padding=False)
+                local = shards[coordinate[m]]
+        out[coordinate] = local
+    return out
+
+
+class TestFlatLayoutsMatch(TestCase):
+    def test_flat_layouts_match_every_rank(self):
+        """_flat_layouts_match, which visits a few ranks per mesh dim, agrees with every
+        rank's local tensors on seeded random layouts wherever it decides."""
+        rng = random.Random(0)
+        decided = 0
+        for _ in range(1000):
+            mesh_shape = [rng.choice([1, 2, 2, 3, 4]) for _ in range(rng.randint(1, 3))]
+            numel = rng.choice([0, 1, 2, 3, 4, 5, 6, 8, 12, 16, 24])
+            in_shape, out_shape = _random_shape(rng, numel), _random_shape(rng, numel)
+            in_chains = _random_chains(rng, len(in_shape), mesh_shape)
+            out_chains = _random_chains(rng, len(out_shape), mesh_shape)
+            args = (in_shape, in_chains, out_shape, out_chains, mesh_shape)
+            got = _flat_layouts_match(*args)
+            if got is None:
+                continue
+            decided += 1
+            in_locals = _local_tensors(in_shape, in_chains, mesh_shape)
+            out_locals = _local_tensors(out_shape, out_chains, mesh_shape)
+            expected = all(
+                torch.equal(in_locals[c].flatten(), out_locals[c].flatten())
+                for c in in_locals
+            )
+            self.assertEqual(got, expected, msg=str(args))
+        self.assertGreater(decided, 800)
 
 
 class TestShardChains(LocalTensorTestBase):

@@ -5,6 +5,7 @@ import contextlib
 import itertools
 import math
 from typing import cast
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -18,7 +19,17 @@ from torch.distributed.tensor import (
     Replicate,
     Shard,
 )
-from torch.distributed.tensor._dtensor_spec import DTensorSpec, ShardOrderEntry
+from torch.distributed.tensor._dtensor_spec import (
+    DTensorSpec,
+    ShardOrderEntry,
+    TensorMeta,
+)
+from torch.distributed.tensor._op_schema import (
+    OpSchema,
+    OpSpec,
+    OpStrategy,
+    RuntimeSchemaInfo,
+)
 from torch.distributed.tensor._ops._view_ops import (
     _ViewShardingPropagator,
     Broadcast,
@@ -31,7 +42,12 @@ from torch.distributed.tensor._ops._view_ops import (
     Split,
     view_groups,
 )
-from torch.distributed.tensor.debug import CommDebugMode
+from torch.distributed.tensor._ops.single_dim_strategy import (
+    register_single_dim_strategy,
+)
+from torch.distributed.tensor._redistribute import redistribute_local_tensor
+from torch.distributed.tensor.debug import _clear_sharding_prop_cache, CommDebugMode
+from torch.distributed.tensor.experimental import register_sharding
 from torch.distributed.tensor.placement_types import _StridedShard, Placement
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
@@ -43,6 +59,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorContinuousTestBase,
     LocalDTensorContinuousTestBase,
     make_full_tensor,
+    op_strategy_context,
     patched_distribute_tensor,
 )
 from torch.utils import _pytree as pytree
@@ -796,6 +813,229 @@ class TestViewOps(DTensorContinuousTestBase):
         result_pmax = torch.view_as_complex(inp_dt_pmax)
         # P(max) should NOT propagate - output should be Replicate
         self.assertIsInstance(result_pmax.placements[0], Replicate)
+
+    def _out_test_layout(self, t, mesh, placements, shard_order=None):
+        t = t.to(mesh.device_type)
+        meta = TensorMeta(t.shape, t.stride(), t.dtype)
+        replicated = DTensorSpec(mesh, (Replicate(),) * mesh.ndim, tensor_meta=meta)
+        spec = DTensorSpec(mesh, tuple(placements), meta, shard_order=shard_order)
+        local = redistribute_local_tensor(t, replicated, spec)
+        return DTensor(local, spec, requires_grad=False)
+
+    def test_view_copy_out_writes_each_ranks_part(self):
+        """view_copy.out writes each rank's part of out on local args, keyed on out.
+
+        Plans whose local call would write other elements are dropped, plans the check
+        cannot decide keep the decomposition's args, and out ends in the default shard
+        order, as for other out= ops.
+        """
+        aten = torch.ops.aten
+        n = self.world_size
+        mesh = init_device_mesh(self.device_type, (n,))
+        mesh_2d = init_device_mesh(self.device_type, (n // 2, 2))
+        x = torch.arange(8.0 * n).reshape(2 * n, 4)
+        rows = torch.arange(4.0 * n - 2).reshape(2 * n - 1, 2)
+        cases = [
+            (mesh, x, [Shard(0)], [8 * n], [Shard(0)], 0),
+            (mesh, x, [Shard(0)], [n, 8], [Shard(0)], 0),
+            (mesh, x, [Shard(1)], [8 * n], [Replicate()], 1),
+            (mesh, rows, [Shard(0)], [4 * n - 2], [Shard(0)], 0),
+            (mesh_2d, x, [Shard(0)] * 2, [8 * n], [Shard(0)] * 2, 0),
+        ]
+        for case_mesh, t, placements, size, out_placements, comms in cases:
+            with self.subTest(shape=t.shape, placements=placements, size=size):
+                dt = distribute_tensor(t, case_mesh, placements)
+                zeros = torch.zeros(t.numel()).view(size)
+                out = distribute_tensor(zeros, case_mesh, out_placements)
+                with CommDebugMode() as comm_mode:
+                    self.assertIs(aten.view_copy.out(dt, size, out=out), out)
+                self.assertEqual(comm_mode.get_total_counts(), comms)
+                self.assertEqual(out.placements, tuple(out_placements))
+                self.assertEqual(out.full_tensor(), t.view(size))
+
+        with self.subTest("out's placements are part of the cache key"):
+            dt = distribute_tensor(x, mesh, [Shard(0)])
+            for out_placements in ([Replicate()], [Shard(0)], [Replicate()]):
+                out = distribute_tensor(torch.zeros(8 * n), mesh, out_placements)
+                aten.view_copy.out(dt, [-1], out=out)
+                self.assertEqual(out.placements, tuple(out_placements))
+                self.assertEqual(out.full_tensor(), x.view(-1))
+        order = (ShardOrderEntry(tensor_dim=0, mesh_dims=(1, 0)),)
+        s00 = [Shard(0)] * 2
+        for size in ([-1], [8 * n]):
+            with self.subTest("out rows split over mesh dim 1, then 0", size=size):
+                dt = distribute_tensor(x, mesh_2d, s00)
+                out = self._out_test_layout(torch.zeros(8 * n), mesh_2d, s00, order)
+                self.assertIs(aten.view_copy.out(dt, size, out=out), out)
+                shard_order = out._spec.shard_order
+                self.assertTrue(DTensorSpec.is_default_device_order(shard_order))
+                self.assertEqual(out.full_tensor(), x.view(-1))
+        with self.subTest("out on a mesh that differs only in its dim names"):
+            named = init_device_mesh(self.device_type, (n,), mesh_dim_names=("tp",))
+            dt = distribute_tensor(x, mesh, [Shard(0)])
+            out = distribute_tensor(torch.zeros(8 * n), named, [Shard(0)])
+            self.assertIs(aten.view_copy.out(dt, [-1], out=out), out)
+            self.assertEqual(out.full_tensor(), x.view(-1))
+        for name, dt, out in (
+            (
+                "n + 1 rows flatten into chunks other than out's",
+                distribute_tensor(torch.randn(n + 1, 2), mesh, [Shard(0)]),
+                distribute_tensor(torch.zeros(2 * n + 2), mesh, [Shard(0)]),
+            ),
+            (
+                "input rows split over mesh dim 1, then 0",
+                self._out_test_layout(x, mesh_2d, s00, order),
+                distribute_tensor(torch.zeros(8 * n), mesh_2d, s00),
+            ),
+        ):
+            with self.subTest(name):
+                # Every plan of the decomposition writes elements other than each
+                # rank's part of out, which no placements of the input fix, so the
+                # call raises where it used to write wrong values.
+                with self.assertRaisesRegex(RuntimeError, "no plan of its decomp"):
+                    aten.view_copy.out(dt, [-1], out=out)
+        with self.subTest("an uneven _StridedShard layout keeps the global args"):
+            x73 = torch.arange(21.0).reshape(7, 3)
+            strided = (_StridedShard(0, split_factor=2), Shard(0))
+            replicated = [Replicate()] * 2
+            dt = distribute_tensor(x73, mesh_2d, replicated)
+            dt = dt.redistribute(mesh_2d, strided)
+            out = distribute_tensor(torch.zeros(7, 3), mesh_2d, replicated)
+            out = out.redistribute(mesh_2d, strided)
+            dispatcher = DTensor._op_dispatcher
+            args, kwargs = (dt, [7, 3]), {"out": out}
+            info = dispatcher.unwrap_to_op_info(aten.view_copy.out, args, kwargs)
+            propagator = dispatcher.sharding_propagator
+            sharding = propagator.propagate_op_sharding_non_cached(info.schema)
+            self.assertIsNone(sharding.redistribute_schema)
+            self.assertIs(aten.view_copy.out(dt, [-1, 3], out=out), out)
+            self.assertEqual(out.full_tensor(), x73)
+
+    def test_view_copy_out_plan_status_needs_comparable_layouts(self):
+        """A view_copy.out plan is decided only where the check reads both layouts: an
+        out on another mesh, a Partial on one side or an out shape other than the size
+        leave it undecided."""
+        from torch.distributed.tensor._ops._view_ops import _view_copy_plan_status
+        from torch.distributed.tensor._ops.utils import _out_plan_status
+
+        aten = torch.ops.aten
+        n = self.world_size
+        mesh = init_device_mesh(self.device_type, (n,))
+        named = init_device_mesh(self.device_type, (n,), mesh_dim_names=("tp",))
+
+        def spec(case_mesh, shape, placement):
+            stride = torch.empty(shape).stride()
+            meta = TensorMeta(torch.Size(shape), stride, torch.float32)
+            return DTensorSpec(case_mesh, (placement,), meta)
+
+        def status(input_layout, size, out_layout):
+            args, kwargs = (input_layout, size), {"out": out_layout}
+            schema = OpSchema(aten.view_copy.out, args, kwargs)
+            return _out_plan_status(
+                _view_copy_plan_status, schema, input_layout, out_layout
+            )
+
+        rows, flat = spec(mesh, (2 * n, 4), Shard(0)), spec(mesh, (8 * n,), Shard(0))
+        self.assertTrue(status(rows, [-1], flat))
+        self.assertIsNone(status(rows, [-1], spec(named, (8 * n,), Shard(0))))
+        self.assertIsNone(status(spec(mesh, (2 * n, 4), Partial()), [-1], flat))
+        self.assertIsNone(status(rows, [4 * n, 2], flat))
+
+    def test_view_copy_out_local_args_follow_the_selected_plan(self):
+        """view_copy.out gets local args for a proven plan, if they differ, under a rule
+        whose cache key holds the size and out.
+
+        A size of -1 on out's sharded dim works locally as is. The adjuster checks the
+        plan of the selected rule, so a rule registered over the strategy whose plan
+        keeps the shards gets the local size too, but a register_sharding rule, whose
+        derived cache key leaves out the size and out, gets the global size.
+        """
+        aten = torch.ops.aten
+        op = aten.view_copy.out
+        n = self.world_size
+        mesh = init_device_mesh(self.device_type, (n,))
+        x = torch.randn(2 * n, 4)
+        dt = distribute_tensor(x, mesh, [Shard(0)])
+        out = distribute_tensor(torch.zeros(8 * n), mesh, [Shard(0)])
+        dispatcher = DTensor._op_dispatcher
+        propagator = dispatcher.sharding_propagator
+
+        def sharding(size):
+            info = dispatcher.unwrap_to_op_info(op, (dt, size), {"out": out})
+            return propagator.propagate_op_sharding_non_cached(info.schema)
+
+        rule_calls = []
+
+        def check_local_size():
+            self.assertEqual(sharding([8 * n]).redistribute_schema.args_schema[1], [8])
+            _clear_sharding_prop_cache()
+            out.to_local().zero_()
+            num_calls = len(rule_calls)
+            self.assertIs(op(dt, [8 * n], out=out), out)
+            self.assertEqual(out.placements, (Shard(0),))
+            self.assertEqual(out.full_tensor(), x.view(-1))
+            return len(rule_calls) - num_calls
+
+        self.assertEqual(check_local_size(), 0)
+        self.assertFalse(sharding([-1]).needs_redistribute)
+
+        def keep_shard(op_schema):
+            rule_calls.append(op_schema)
+            spec = op_schema.args_schema[0].strategies[0].output_spec
+            out_spec = op_schema.kwargs_schema["out"].strategies[0].output_spec
+            output = DTensorSpec(spec.mesh, out_spec.placements)
+            op_spec = OpSpec(output, (spec, out_spec), redistribute_cost=[[0], [0]])
+            return OpStrategy([op_spec])
+
+        def shard_rows(op, args_schema, kwargs_schema):
+            rule_calls.append(op)
+            return [[Shard(0), Shard(0), Shard(0)]]
+
+        def rows_rule(x, size, *, out):
+            return [([Shard(0)], [Shard(0), None, Shard(0)])]
+
+        schema_info = RuntimeSchemaInfo(1, static_kwargkey=["out"])
+        with op_strategy_context(op, keep_shard, schema_info=schema_info):
+            self.assertGreater(check_local_size(), 0)
+        try:
+            with (
+                patch.dict(propagator.op_single_dim_strategy_funcs),
+                patch.dict(propagator.op_to_schema_info_for_single_dim_strategy),
+            ):
+                register_single_dim_strategy(op, schema_info=schema_info)(shard_rows)
+                self.assertGreater(check_local_size(), 0)
+            with (
+                patch.dict(propagator.op_strategy_funcs),
+                patch.dict(propagator.op_to_schema_info),
+            ):
+                register_sharding(op)(rows_rule)
+                self.assertFalse(sharding([8 * n]).needs_redistribute)
+        finally:
+            _clear_sharding_prop_cache()
+
+    def test_compiled_view_copy_out(self):
+        """Under torch.compile, view_copy.out graph-breaks, as its decomposition does not
+        trace under fake tensors, and runs eagerly, where an explicit size gets out's
+        local shape."""
+        aten = torch.ops.aten
+        n = self.world_size
+        mesh = init_device_mesh(self.device_type, (n,))
+        x = torch.arange(8.0 * n).reshape(2 * n, 4)
+
+        def fn(t, out, size):
+            return aten.view_copy.out(t, size, out=out)
+
+        layouts = ([Replicate()], [Shard(0)])
+        cases = itertools.product(layouts, (False, True), ([-1], [8 * n]))
+        for placements, mark_dynamic, size in cases:
+            with self.subTest(placements=placements, dynamic=mark_dynamic, size=size):
+                torch._dynamo.reset()
+                dt = distribute_tensor(x, mesh, placements)
+                out = distribute_tensor(torch.zeros(x.numel()), mesh, placements)
+                if mark_dynamic:
+                    torch._dynamo.mark_dynamic(dt, 0)
+                result = torch.compile(fn, backend="eager")(dt, out, size)
+                self.assertEqual(result.full_tensor(), x.view(-1))
 
     def test_dtensor_view_op_uneven(self):
         """
