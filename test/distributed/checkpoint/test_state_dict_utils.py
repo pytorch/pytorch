@@ -1,6 +1,7 @@
 # Owner(s): ["oncall: distributed"]
 import copy
 import io
+import unittest
 
 import torch
 import torch.distributed as dist
@@ -33,7 +34,7 @@ from torch.testing._internal.common_utils import (
     TestCase,
 )
 from torch.testing._internal.distributed._tensor.common_dtensor import (
-    DTensorTestBase,
+    DTensorContinuousTestBase,
     with_comms,
 )
 from torch.testing._internal.distributed.fake_pg import FakeStore
@@ -41,7 +42,7 @@ from torch.testing._internal.two_tensor import TwoTensor
 
 
 def _requires_devices(count):
-    # setUp checks the selected device before spawning. CI reads the same minimum.
+    # setUp and CI use this minimum. Unmarked methods require one device.
     def decorate(test):
         test._min_gpus_required = count
         return test
@@ -49,7 +50,7 @@ def _requires_devices(count):
     return decorate
 
 
-class TestStateDictUtils(DTensorTestBase):
+class TestStateDictUtils(DTensorContinuousTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @property
@@ -57,28 +58,24 @@ class TestStateDictUtils(DTensorTestBase):
         return min(4, torch.get_device_module(self.device_type).device_count())
 
     def setUp(self):
-        device = self.device_type
-        minimum = getattr(self, self._testMethodName)._min_gpus_required
+        method = getattr(self, self._testMethodName)
+        minimum = getattr(method, "_min_gpus_required", 1)
         if self.world_size < minimum:
-            self.skipTest(f"requires at least {minimum} {device} devices")
-        try:
-            backend = dist.get_default_backend_for_device(device)
-        except ValueError as error:
-            self.skipTest(str(error))
-        if not dist.is_backend_available(backend):
-            self.skipTest(f"No distributed backend available for {device}")
+            self.skipTest(f"requires at least {minimum} {self.device_type} devices")
         super().setUp()
 
-    def init_pg(self, eager_init, backend=None):
-        device = torch.device(self.device_type, self.rank)
-        torch.get_device_module(self.device_type).set_device(device)
-        dist.init_process_group(
-            backend=backend or dist.get_default_backend_for_device(self.device_type),
-            world_size=self.world_size,
-            rank=self.rank,
-            init_method=f"file://{self.file_name}",
-            device_id=device if eager_init else None,
-        )
+    @classmethod
+    def backend_str(cls):
+        try:
+            return dist.get_default_backend_for_device(cls.device_type)
+        except ValueError as error:
+            raise unittest.SkipTest(str(error)) from error
+
+    @classmethod
+    def _init_pg(cls, rank, world_size, rdvz_file):
+        torch.get_device_module(cls.device_type).set_device(rank)
+        # DTensorContinuousTestBase would rebind the process to the default accelerator.
+        super(DTensorContinuousTestBase, cls)._init_pg(rank, world_size, rdvz_file)
 
     @with_comms
     @_requires_devices(2)
