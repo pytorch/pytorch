@@ -44,6 +44,7 @@ from torch.testing._internal.common_utils import (
     MI300_ARCH,
     skipIfRocmArch,
     TEST_XPU,
+    xfailIf,
 )
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
@@ -185,6 +186,8 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
         self.assertEqual(len({eager, automatic, required, differently_unrolled}), 4)
         self.assertEqual(cpu, eager)
 
+    # cudagraph benchmarking policy is CUDA-only (autotune_process.py)
+    @xfailIf(TEST_XPU)
     def test_benchmark_request_restores_serialized_cudagraph_policy(self):
         import pickle
 
@@ -235,6 +238,8 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
 
         self.assertTrue(request.config_cudagraph_benchmarking)
 
+    # cudagraph benchmarking policy is CUDA-only (autotune_process.py)
+    @xfailIf(TEST_XPU)
     def test_benchmark_request_uses_automatic_cudagraph_policy(self):
         class FakeBenchmarkRequest(BenchmarkRequest):
             def do_bench(self, fn, *input_tensors, out=None):
@@ -1003,6 +1008,88 @@ class TestSelectAlgorithm(TestCase):
         )
         caller_str = str(caller)
         self.assertEqual(caller_str, f"TritonTemplateCaller({module_path}, extra)")
+
+
+class TestBenchmarkChoiceFailures(TestCase):
+    """A choice whose kernel fails in a compile-pool worker is handled like the
+    same failure in process; a broken pool is still re-raised."""
+
+    def _benchmark(self, exc):
+        good, bad = unittest.mock.Mock(), unittest.mock.Mock()
+
+        def benchmark_choice(choice, autotune_args):
+            if choice is bad:
+                raise exc
+            return 1.0
+
+        with patch.object(
+            select_algorithm.AlgorithmSelectorCache,
+            "benchmark_choice",
+            side_effect=benchmark_choice,
+        ):
+            timings = select_algorithm.AlgorithmSelectorCache.benchmark_choices(
+                [bad, good], None
+            )
+        return timings, bad, good
+
+    def _pool_failure(self, job):
+        # Worker-side job wrapper and parent-side future resolution, pickled.
+        from concurrent.futures import Future
+
+        from torch._inductor.compile_worker.subproc_pool import (
+            SubprocMain,
+            SubprocPickler,
+            SubprocPool,
+        )
+
+        pickler = SubprocPickler()
+        future = Future()
+        data = SubprocMain.do_job(pickler, 0, pickler.dumps(job))
+        SubprocPool._resolve_future(future, pickler.loads(data))
+        return future.exception()
+
+    def test_worker_compile_failure_drops_choice(self):
+        msg = "PassManager::run failed"
+        for job in (
+            functools.partial(_raise, RuntimeError(msg)),
+            # doesn't pickle: comes back as its builtin base, RuntimeError
+            functools.partial(_raise_unpicklable, msg),
+        ):
+            with self.subTest(job.func.__name__):
+                failure = self._pool_failure(job)
+                self.assertIs(type(failure.__cause__), RuntimeError)
+                timings, bad, good = self._benchmark(failure)
+                self.assertEqual(timings, {bad: float("inf"), good: 1.0})
+
+    def test_worker_fatal_failure_and_broken_pool_reraise(self):
+        from torch._inductor.compile_worker.subproc_pool import SubprocException
+
+        failure = self._pool_failure(functools.partial(_raise, ValueError("bad")))
+        with self.assertRaises(SubprocException) as ctx:
+            self._benchmark(failure)
+        self.assertIsInstance(ctx.exception.__cause__, ValueError)
+
+        broken = SubprocException("SubprocPool failed to deliver a result for job 0")
+        with self.assertRaisesRegex(SubprocException, "failed to deliver"):
+            self._benchmark(broken)
+
+        with self.assertRaisesRegex(AssertionError, "Incorrect result from choice"):
+            self._benchmark(
+                self._pool_failure(functools.partial(_raise, AssertionError()))
+            )
+
+
+class _UnpicklableError(RuntimeError):
+    def __reduce__(self):
+        raise TypeError("not picklable")
+
+
+def _raise(exc):
+    raise exc
+
+
+def _raise_unpicklable(msg):
+    raise _UnpicklableError(msg)
 
 
 class TestSelectAlgorithmCleanup(TestCase):
