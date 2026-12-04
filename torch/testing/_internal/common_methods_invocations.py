@@ -22340,8 +22340,7 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
         sample_inputs_func=sample_inputs_grid_sampler_2d,
         supports_forward_ad=True,
         supports_gradgrad=True,
-        # backward and double backward accumulate with atomics; float64 runs differ by up to ~2e-14 on CUDA and ROCm
-        gradcheck_nondet_tol=1e-12,
+        gradcheck_nondet_tol=GRADCHECK_NONDET_TOL,
         skips=(
             DecorateInfo(slowTest, 'TestDecomp', 'test_comprehensive', dtypes=(torch.float32, torch.float64),
                          active_if=IS_WINDOWS),
