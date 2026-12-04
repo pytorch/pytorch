@@ -196,6 +196,7 @@ from .source import (
     NNModuleSource,
     NonSerializableSetGetItemSource,
     NumpyTensorSource,
+    ObjectHashSource,
     OptimizerSource,
     ScriptObjectQualifiedNameSource,
     ShapeEnvSource,
@@ -1010,6 +1011,12 @@ def uninteresting_files() -> set[str]:
     return {inspect.getfile(m) for m in mods}
 
 
+def _owned_tensor_storage(tensor: torch.Tensor) -> bool:
+    # External buffers can wrap overlapping memory in separate non-resizable storages.
+    with torch._C.DisableTorchFunction():
+        return tensor.untyped_storage().resizable()
+
+
 def _receiver_alias_pattern(receivers: tuple[object, ...]) -> tuple[int, ...]:
     positions: dict[int, int] = {}
     return tuple(
@@ -1027,6 +1034,7 @@ def _get_closure_vars() -> dict[str, object]:
         _CLOSURE_VARS = {
             "___check_type_id": check_type_id,
             "___receiver_alias_pattern": _receiver_alias_pattern,
+            "___owned_tensor_storage": _owned_tensor_storage,
             "___check_obj_id": check_obj_id,
             "___odict_getitem": collections.OrderedDict.__getitem__,
             "___key_to_id": key_to_id,
@@ -2317,6 +2325,15 @@ class GuardBuilder(GuardBuilderBase):
                     example_value=example_value,
                     guard_manager_enum=guard_manager_enum,
                 )
+        elif istype(source, ObjectHashSource):
+            if base_guard_manager is None:
+                raise AssertionError("base_guard_manager must not be None")
+            out = base_guard_manager.lambda_manager(
+                python_lambda=object.__hash__,
+                source=source_name,
+                example_value=example_value,
+                guard_manager_enum=guard_manager_enum,
+            )
         elif istype(source, NumpyTensorSource):
             if not base_guard_manager:  # to make mypy happy
                 raise AssertionError("base_guard_manager must not be None")
@@ -3824,6 +3841,23 @@ class GuardBuilder(GuardBuilderBase):
             aliases,
             get_verbose_code_parts(code, guard),
             guard.user_stack,
+        )
+
+    @skip_guard_check_spec
+    def TENSOR_STORAGE_DISJOINT(self, guard: Guard, other: Source) -> None:
+        if self.save_guards:
+            if name := get_local_source_name(other):
+                self.check_fn_manager.additional_used_local_vars.add(name)
+            if name := get_global_source_name(other):
+                self.check_fn_manager.additional_used_global_vars.add(name)
+        a, b = self.arg_ref(guard), self.arg_ref(other.name)
+        code = [
+            f"___owned_tensor_storage({a}) and ___owned_tensor_storage({b}) "
+            f"and not torch._C._overlaps({a}, {b})"
+        ]
+        self._set_guard_export_info(guard, code)
+        self.add_python_lambda_leaf_guard_to_root(
+            code, get_verbose_code_parts(code, guard)
         )
 
     # Multi-source guard (two inputs aliasing) — not expressible as a
@@ -6259,6 +6293,15 @@ class CheckFunctionManager:
                     )
                 if not all(type(x) is bool for x in filter_results):
                     raise AssertionError("All filter_results entries must be bool")
+                if any(
+                    not keep and guard.create_fn_name() == "TENSOR_STORAGE_DISJOINT"
+                    for keep, guard in zip(filter_results, sorted_guards)
+                ):
+                    from .exc import unimplemented_identity
+
+                    unimplemented_identity(
+                        "Guard filtering removed the required guard for nonoverlapping tensor storage"
+                    )
                 sorted_guards = [
                     guard for i, guard in enumerate(sorted_guards) if filter_results[i]
                 ]
