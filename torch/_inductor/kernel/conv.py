@@ -20,6 +20,7 @@ from ..lowering import (
 from ..select_algorithm import (
     autotune_select_algorithm,
     ExternKernelChoice,
+    NoValidChoicesError,
     SymbolicGridFn,
     TritonTemplate,
 )
@@ -1236,6 +1237,7 @@ def convolution_backward_lowering(
     # direction then has no candidate, lower the whole op through
     # aten.convolution_backward, which has a C shim. Skipping the choice
     # alone is not enough when that direction's only candidate is ATen.
+    # TODO: keep these ATen choices under cpp_wrapper once they have a C++ path.
     aten_extern_choice_ok = not V.graph.cpp_wrapper
     dw_needs_fallback = (
         output_mask[1] and not choices_dw and not aten_extern_choice_ok
@@ -1291,9 +1293,24 @@ def convolution_backward_lowering(
 
         # TODO: use_ck_conv_template for bwd conv
 
-        dw, _ = autotune_select_algorithm(
-            "convolution_bwd_weight", choices_dw, args_w, layout_dw
-        )
+        try:
+            dw, _ = autotune_select_algorithm(
+                "convolution_bwd_weight", choices_dw, args_w, layout_dw
+            )
+        except NoValidChoicesError:
+            return aten_convolution_backward_fallback(
+                grad_out,
+                input,
+                weight,
+                bias_sizes,
+                stride,
+                padding,
+                dilation,
+                transposed,
+                output_padding,
+                groups,
+                output_mask,
+            )
 
     if output_mask[0]:
         if aten_extern_choice_ok and (
@@ -1325,9 +1342,24 @@ def convolution_backward_lowering(
 
         # TODO: use_ck_conv_template for bwd conv
 
-        dx, _ = autotune_select_algorithm(
-            "convolution_bwd_input", choices_dx, args_x, layout_dx
-        )
+        try:
+            dx, _ = autotune_select_algorithm(
+                "convolution_bwd_input", choices_dx, args_x, layout_dx
+            )
+        except NoValidChoicesError:
+            return aten_convolution_backward_fallback(
+                grad_out,
+                input,
+                weight,
+                bias_sizes,
+                stride,
+                padding,
+                dilation,
+                transposed,
+                output_padding,
+                groups,
+                output_mask,
+            )
 
     db = None
     if output_mask[2] and bias_sizes is not None:

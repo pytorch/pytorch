@@ -505,10 +505,18 @@ def compute_grads(args, kwrags, results, grads):
     )
 
 
+def _nvidia_cuda_disables_triton_conv_bwd(device: str) -> bool:
+    # Same condition as convolution_backward_lowering: Triton conv backward
+    # stays off for NVIDIA CUDA only. ROCm (HIP) and XPU still use it.
+    return device == "cuda" and torch.version.hip is None
+
+
 def _collect_conv2d_grads(fn, x, weight, bias):
     inputs = [t.detach().clone().requires_grad_(True) for t in (x, weight, bias)]
     out = fn(*inputs)
-    out.sum().backward()
+    # Same upstream gradient for the eager and compiled calls.
+    torch.manual_seed(0)
+    out.backward(torch.randn_like(out))
     return (out.detach(), inputs[0].grad, inputs[1].grad, inputs[2].grad)
 
 
@@ -6730,9 +6738,11 @@ for dtype in (torch.int32, torch.int64):
         }
     )
     def test_conv2d_backward_mixed_aten_autotune(self):
-        # dW has a single ATen choice, so autotune does not benchmark it and
-        # the wrapper runs when the compiled backward executes. dX may
-        # autotune ATEN and TRITON.
+        # Weight backends are ATEN only. Where Triton conv backward is enabled
+        # (ROCm, XPU), dW's only choice is call_aten_dw, so it is not
+        # benchmarked and the wrapper runs at runtime. NVIDIA CUDA disables
+        # those Triton kernels and lowers the whole op through
+        # aten.convolution_backward, so the wrapper is not invoked there.
         if torch._inductor.compile_fx.fx_compile_mode == FxCompileMode.SUBPROCESS:
             self.skipTest("Expected failure under subprocess compile mode")
 
@@ -6743,10 +6753,18 @@ for dtype in (torch.int32, torch.int64):
         x = torch.randn(2, 3, 8, 8, device=self.device)
         weight = torch.randn(4, 3, 3, 3, device=self.device)
         bias = torch.randn(4, device=self.device)
-        self.assertEqual(
-            _collect_conv2d_grads(torch.compile(fn), x, weight, bias),
-            _collect_conv2d_grads(fn, x, weight, bias),
-        )
+        compiled = torch.compile(fn)
+        if _nvidia_cuda_disables_triton_conv_bwd(self.device):
+            self.assertEqual(
+                _collect_conv2d_grads(compiled, x, weight, bias),
+                _collect_conv2d_grads(fn, x, weight, bias),
+            )
+        else:
+            actual, codes = run_and_get_code(
+                lambda: _collect_conv2d_grads(compiled, x, weight, bias)
+            )
+            self.assertEqual(actual, _collect_conv2d_grads(fn, x, weight, bias))
+            self.assertIn("call_aten_dw", "\n".join(codes))
 
     @skip_if_cpu
     @with_tf32_off
@@ -6787,18 +6805,23 @@ for dtype in (torch.int32, torch.int64):
             actual, code = run_and_get_cpp_code(
                 lambda: _collect_conv2d_grads(torch.compile(fn), x, weight, bias)
             )
-        self.assertEqual(actual, expected, atol=1e-2, rtol=1e-2)
+        if dtype == torch.bfloat16:
+            tol = {"atol": 1e-2, "rtol": 1e-2}
+        else:
+            tol = {"atol": 1e-4, "rtol": 1e-4}
+        self.assertEqual(actual, expected, **tol)
         self.assertIn("CppWrapperCodeCache", code)
         self.assertNotIn("call_aten_dw", code)
         self.assertNotIn("call_aten_dx", code)
-        # CUDA disables Triton conv backward, and an ATen-only weight direction
-        # has no C++ kernel, so those configs call the aten shim. On ROCm,
-        # ATEN,TRITON for both directions keeps the Triton templates.
+        # An ATen-only weight direction has no C++ kernel. NVIDIA CUDA also
+        # disables Triton conv backward, so both of those use the aten shim.
+        # ROCm and XPU keep the Triton templates when weight backends include
+        # TRITON. This matches disable_triton_conv_bwd in the lowering.
         aten_shim = (
             re.search(r"aoti_torch_\w+_convolution_backward\b", code) is not None
         )
         aten_only_weight = weight_backends == "ATEN"
-        if aten_only_weight or torch.version.hip is None:
+        if aten_only_weight or _nvidia_cuda_disables_triton_conv_bwd(self.device):
             self.assertTrue(aten_shim)
         else:
             self.assertFalse(aten_shim)
