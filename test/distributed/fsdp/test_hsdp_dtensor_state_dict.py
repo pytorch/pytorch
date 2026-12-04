@@ -316,7 +316,7 @@ class TestHSDPWithDeviceMeshAndDTensor(DTensorContinuousTestBase):
         model = FakeMPModel(device_mesh=mesh_2d).to(device_id)
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
 
-        batch = torch.rand(5, 8, device=self.device_type)
+        batch = torch.rand(5, 8, device=device_id)
         model(batch).sum().backward()
         optim.step()
         osd = optim.state_dict()
