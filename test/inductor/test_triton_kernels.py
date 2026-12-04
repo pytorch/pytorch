@@ -70,7 +70,7 @@ from torch.testing import FileCheck
 from torch.testing._internal import common_utils
 from torch.testing._internal.common_cuda import SM90OrLater
 from torch.testing._internal.common_device_type import largeTensorTest
-from torch.testing._internal.common_utils import parametrize, skipIfWindows
+from torch.testing._internal.common_utils import parametrize
 from torch.testing._internal.inductor_utils import (
     get_func_call,
     GPU_TYPE,
