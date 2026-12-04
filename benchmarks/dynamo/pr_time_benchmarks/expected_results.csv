@@ -30,7 +30,7 @@ basic_modules_ListOfLinears_inductor_gpu_force_shape_pad,compile_time_instructio
 
 
 
-basic_modules_ListOfLinears_inductor_gpu,compile_time_instruction_count,9828000000,0.2
+basic_modules_ListOfLinears_inductor_gpu,compile_time_instruction_count,9694000000,0.2
 
 
 
@@ -46,7 +46,7 @@ symint_sum,compile_time_instruction_count,3206000000,0.1
 
 
 
-symint_sum_loop,compile_time_instruction_count,7584000000,0.1
+symint_sum_loop,compile_time_instruction_count,7476000000,0.1
 
 
 
@@ -106,7 +106,7 @@ diffusion_dit_hierarchical_dynamic,compile_time_instruction_count,11820000000,0.
 
 
 
-float_args,compile_time_instruction_count,457100000,0.1
+float_args,compile_time_instruction_count,450500000,0.1
 
 
 
@@ -138,7 +138,7 @@ dtensor_dispatch_random,instruction_count,496300,0.1
 
 
 
-dtensor_dispatch_custom_handler,instruction_count,35170,0.1
+dtensor_dispatch_custom_handler,instruction_count,35640,0.1
 
 
 
@@ -150,7 +150,7 @@ nn_module_guard_eval_dynamic,instruction_count,91300,0.1
 
 
 
-autograd_function_apply_13_in_2_out_no_save,instruction_count,31970,0.1
+autograd_function_apply_13_in_2_out_no_save,instruction_count,31370,0.1
 
 
 
@@ -182,11 +182,11 @@ runtime_overhead_inductor_requires_grad_dynamic,instruction_count,132600,0.1
 
 
 
-runtime_overhead_inductor_requires_grad_backward_dynamic,instruction_count,108300,0.1
+runtime_overhead_inductor_requires_grad_backward_dynamic,instruction_count,107000,0.1
 
 
 
-runtime_overhead_eager_cpu,instruction_count,77850,0.1
+runtime_overhead_eager_cpu,instruction_count,76990,0.1
 
 
 

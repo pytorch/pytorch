@@ -696,6 +696,14 @@ capture_profiler_record_function: bool = False
 # If to log Dynamo compilation metrics into log files (for OSS) and Scuba tables (for fbcode).
 log_compilation_metrics = True
 
+# Measure each new guard set's cold-cache evaluation latency, reported as the
+# guard_latency_us compilation metric. Off by default because flushing the CPU caches
+# first costs about 20 ms per compiled frame.
+# [@compile_ignored: debug]
+profile_guard_latency = Config(  # type: ignore[var-annotated]
+    default=False, env_name_default="TORCH_DYNAMO_PROFILE_GUARD_LATENCY"
+)
+
 # A set of logging functions which will be reordered to the end of graph breaks,
 # allowing dynamo to construct large graph. Note that there are some
 # limitations to this, such as how it does not correctly print objects that were
