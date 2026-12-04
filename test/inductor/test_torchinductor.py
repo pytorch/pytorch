@@ -22349,6 +22349,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
     # Reductions of 3136, 1024 and 8 elements. Dynamic shapes because that is where MPS
     # reliably applied the in-place running-stat update more than once.
     @parametrize("shape", ((16, 512, 14, 14), (4, 512, 16, 16), (2, 64, 2, 2)))
+    @skip_if_halide  # Can only unroll for loops over a constant extent
     @torch._dynamo.config.patch(assume_static_by_default=False)
     def test_batch_norm_train_running_stats(self, shape):
         def fn(x, running_mean, running_var, weight, bias):
