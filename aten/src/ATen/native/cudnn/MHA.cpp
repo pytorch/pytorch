@@ -10,7 +10,7 @@
 #include <cudnn_frontend_version.h>
 #endif
 #elif AT_HIPDNN_ENABLED()
-#include <ATen/hipdnn/cudnn_compat.h>
+#include <ATen/hipdnn/GraphSupport.h>
 #endif
 
 namespace at::native {
@@ -726,7 +726,9 @@ auto fixSizeOneDimStrideSDPA(
 
 } // namespace
 
-std::unique_ptr<fe::graph::Graph> build_graph(
+// Describes the graph without touching the backend; hipDNN's support check
+// (hipdnn/GraphSupportMHA.cpp) asks about the same description.
+std::unique_ptr<fe::graph::Graph> describe_graph(
     int64_t b,
     int64_t h,
     int64_t s_q,
@@ -744,8 +746,7 @@ std::unique_ptr<fe::graph::Graph> build_graph(
     Tensor& softmaxstats,
     Tensor& o,
     Tensor& dropoutseed,
-    Tensor& dropoutoffset,
-    cudnnHandle_t& handle) {
+    Tensor& dropoutoffset) {
   auto dtype = fe::DataType_t::HALF;
   if (q.scalar_type() == kBFloat16) {
     dtype = fe::DataType_t::BFLOAT16;
@@ -920,6 +921,48 @@ std::unique_ptr<fe::graph::Graph> build_graph(
     }
   }
 
+  return mha_graph;
+}
+
+std::unique_ptr<fe::graph::Graph> build_graph(
+    int64_t b,
+    int64_t h,
+    int64_t s_q,
+    int64_t s_kv,
+    int64_t d_qk,
+    int64_t d_v,
+    float scaling_factor,
+    bool return_softmaxstats,
+    bool is_causal,
+    double dropout_probability,
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    const std::optional<Tensor>& attn_bias,
+    Tensor& softmaxstats,
+    Tensor& o,
+    Tensor& dropoutseed,
+    Tensor& dropoutoffset,
+    cudnnHandle_t& handle) {
+  auto mha_graph = describe_graph(
+      b,
+      h,
+      s_q,
+      s_kv,
+      d_qk,
+      d_v,
+      scaling_factor,
+      return_softmaxstats,
+      is_causal,
+      dropout_probability,
+      q,
+      k,
+      v,
+      attn_bias,
+      softmaxstats,
+      o,
+      dropoutseed,
+      dropoutoffset);
   AT_CUDNN_FRONTEND_CHECK(mha_graph->validate());
   AT_CUDNN_FRONTEND_CHECK(mha_graph->build_operation_graph(handle));
   AT_CUDNN_FRONTEND_CHECK(
@@ -1155,7 +1198,8 @@ std::unique_ptr<fe::graph::Graph> build_graph_nestedtensor(
   return mha_graph;
 }
 
-std::unique_ptr<fe::graph::Graph> build_graph_backward(
+// See describe_graph.
+std::unique_ptr<fe::graph::Graph> describe_graph_backward(
     int64_t b,
     int64_t h,
     int64_t s_q,
@@ -1176,8 +1220,7 @@ std::unique_ptr<fe::graph::Graph> build_graph_backward(
     Tensor& dK,
     Tensor& dV,
     const Tensor& dropoutseed,
-    const Tensor& dropoutoffset,
-    cudnnHandle_t& handle) {
+    const Tensor& dropoutoffset) {
   auto dtype = fe::DataType_t::HALF;
   if (q.scalar_type() == kBFloat16) {
     dtype = fe::DataType_t::BFLOAT16;
@@ -1359,6 +1402,54 @@ std::unique_ptr<fe::graph::Graph> build_graph_backward(
     Stats->set_dim(softmaxstats.sizes().vec());
   }
 
+  return mha_graph;
+}
+
+std::unique_ptr<fe::graph::Graph> build_graph_backward(
+    int64_t b,
+    int64_t h,
+    int64_t s_q,
+    int64_t s_kv,
+    int64_t d_qk,
+    int64_t d_v,
+    float scaling_factor,
+    bool is_causal,
+    float dropout_probability,
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    const std::optional<Tensor>& attn_bias,
+    const Tensor& o,
+    const Tensor& dO,
+    const Tensor& softmaxstats,
+    Tensor& dQ,
+    Tensor& dK,
+    Tensor& dV,
+    const Tensor& dropoutseed,
+    const Tensor& dropoutoffset,
+    cudnnHandle_t& handle) {
+  auto mha_graph = describe_graph_backward(
+      b,
+      h,
+      s_q,
+      s_kv,
+      d_qk,
+      d_v,
+      scaling_factor,
+      is_causal,
+      dropout_probability,
+      q,
+      k,
+      v,
+      attn_bias,
+      o,
+      dO,
+      softmaxstats,
+      dQ,
+      dK,
+      dV,
+      dropoutseed,
+      dropoutoffset);
   AT_CUDNN_FRONTEND_CHECK(mha_graph->validate());
   AT_CUDNN_FRONTEND_CHECK(mha_graph->build_operation_graph(handle));
   AT_CUDNN_FRONTEND_CHECK(
