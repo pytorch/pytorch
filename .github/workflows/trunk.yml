@@ -389,6 +389,7 @@ jobs:
     with:
       runner_prefix: "mt-"
       build-environment: linux-noble-rocm-py3.11-mi350
+      build-recache: true
       docker-image-name: ci-image:pytorch-linux-noble-rocm-n-py3.11
       rocm-arch-list: gfx950
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
@@ -430,6 +431,7 @@ jobs:
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
       hip-offload-jobs: "4"
       build-generates-artifacts: false
+      build-recache: true
       python-version: "3.11"
     secrets: inherit
 
