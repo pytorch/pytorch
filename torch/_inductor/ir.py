@@ -456,6 +456,11 @@ def ir_node_to_tensor(
         t = torch.empty_strided(
             size=size, stride=stride, dtype=dtype, device=device
         ).zero_()
+    name = x.maybe_get_name()
+    if name is not None and V.graph.is_negative_buffer(name):
+        t = torch._neg_view(t)
+    if name is not None and V.graph.is_conjugate_buffer(name):
+        t = t.conj()
     return t
 
 
@@ -5960,6 +5965,25 @@ class MutationLayoutSHOULDREMOVE(Layout):
                 src.realize()
                 unsafe_alias = False
 
+        destination_layout = cls(dst)
+        physical_dtype = destination_layout.get_buffer().get_dtype()
+        if (
+            dst.get_dtype() != physical_dtype
+            and src.get_dtype() == dst.get_dtype()
+            and src.get_dtype().itemsize == physical_dtype.itemsize
+        ):
+            loader = src.make_loader()
+            source_dtype = src.get_dtype()
+            src = Pointwise.create(
+                device=src.get_device(),
+                dtype=physical_dtype,
+                ranges=src.get_size(),
+                inner_fn=lambda index: ops.to_dtype_bitcast(
+                    loader(index), physical_dtype, source_dtype
+                ),
+            )
+            unsafe_alias = False
+
         if not unsafe_alias:
             node = Pointwise.create(
                 device=src.get_device(),
@@ -5977,11 +6001,11 @@ class MutationLayoutSHOULDREMOVE(Layout):
             src = node.data
 
         src.realize()
-        if not hasattr(src, "data"):
+        if not isinstance(src, StorageBox) or not isinstance(src.data, Buffer):
             raise AssertionError(src)
         if not isinstance(src.data.layout, FlexibleLayout):
             raise AssertionError(type(src.data.layout))
-        src.data.layout = MutationLayoutSHOULDREMOVE(dst)
+        src.data.layout = destination_layout
         return src.data
 
     def as_fixed(self) -> Self:  # type: ignore[override]
@@ -8713,14 +8737,30 @@ class ExternKernel(InputsKernel):
                     x.get_device_or_error(), x.get_dtype(), x.get_size()
                 ).as_stride_order(order, allow_padding=allow_padding)
 
-            src = x
-            x = torch._inductor.lowering.empty_strided(
-                x.get_size(),
-                layout.stride,
-                dtype=x.get_dtype(),
-                device=x.get_device_or_error(),
-            )
-            InplaceCopyFallback.create(x, src)
+            if torch._inductor.lowering.is_strict_cuda_triton(x.get_device()):
+                real, imag = torch._inductor.lowering.complex_components(x)
+                parts = torch._inductor.lowering.cat(
+                    (
+                        torch._inductor.lowering.unsqueeze(real, -1),
+                        torch._inductor.lowering.unsqueeze(imag, -1),
+                    ),
+                    -1,
+                )
+                parts = cls.require_exact_strides(
+                    parts, [*(2 * s for s in layout.stride), 1], allow_padding
+                )
+                x = TensorBox.create(
+                    ComplexView.create(torch.ops.aten.view_as_complex.default, parts)
+                )
+            else:
+                src = x
+                x = torch._inductor.lowering.empty_strided(
+                    x.get_size(),
+                    layout.stride,
+                    dtype=x.get_dtype(),
+                    device=x.get_device_or_error(),
+                )
+                InplaceCopyFallback.create(x, src)
         else:
             # Although this is a clone, inductor is good about fusing clones into previous
             # operations if they weren't realized and their layouts were flexible.
@@ -9469,6 +9509,8 @@ class SubgraphBuffer(ExternKernel):
                 for op in self.subgraph.operations:
                     op.set_config_patches(config_patches.copy())
 
+        V.graph.preserve_subgraph_input_alignment(self.subgraph, self.inputs)
+
     def codegen(self, wrapper: PythonWrapperCodegen) -> None:
         class CodegenGraph:
             def __init__(self, graph: GraphLowering):
@@ -9844,7 +9886,6 @@ class InplaceBernoulliFallback(ExternKernel):
         V.graph.register_operation(self)
 
 
-# Used to deal with torch.complex types
 class InplaceCopyFallback(ExternKernel):
     """
     This needs to be a custom class to handle mutation properly
@@ -11221,6 +11262,7 @@ class FallbackKernel(ExternKernelAlloc):
                 kwargs=kwargs,
                 unbacked_bindings=unbacked_bindings,
             )
+            V.graph.register_lazy_buffer(packed.get_name(), output)
             if (
                 config.assume_unaligned_fallback_output
                 or has_unaligned_input
@@ -11298,6 +11340,7 @@ class FallbackKernel(ExternKernelAlloc):
                     packed,
                     indices,
                 )
+                V.graph.register_lazy_buffer(buf.get_name(), output)
                 if (
                     config.assume_unaligned_fallback_output
                     or has_unaligned_input
@@ -12084,6 +12127,7 @@ class InvokeSubgraph(ExternKernel):
                 with V.set_graph_handler(subgraph.graph):
                     subgraph.graph.run(*fake_operands)
 
+        V.graph.preserve_subgraph_input_alignment(subgraph.graph, operands)
         outputs = subgraph.graph.graph_outputs
 
         # Find the device - operands could be integers from shapes, so we can't
@@ -12280,6 +12324,8 @@ class Switch(ExternKernel):
                         subgraph.graph.graph_outputs, fake_outputs, branch_fakes
                     )
 
+            V.graph.preserve_subgraph_input_alignment(subgraph.graph, operands)
+
         if any(branch.graph is None for branch in branches):
             raise AssertionError("Expected all branch.graph to be not None")
 
@@ -12460,7 +12506,9 @@ class WhileLoop(ExternKernel):
     # allocated for backward to use gets csed into the same buffer in function fx_graph_cse.
     # See test_scan_multiple_layers_gradient for a concrete example.
     @staticmethod
-    def _clone_aliased_inputs(carried_inputs: Sequence[IRNode]) -> Sequence[IRNode]:
+    def _clone_aliased_inputs(
+        carried_inputs: Sequence[IRNode], protected_storage_names: OrderedSet[str]
+    ) -> Sequence[IRNode]:
         if not _has_aliased_buffers(carried_inputs):
             return carried_inputs
 
@@ -12477,7 +12525,10 @@ class WhileLoop(ExternKernel):
         result: list[IRNode | TensorBox] = []
 
         for original_input, unwrapped_buffer in zip(carried_inputs, unwrapped_buffers):
-            if id(unwrapped_buffer) in seen_buffers:
+            if id(unwrapped_buffer) in seen_buffers and (
+                not protected_storage_names
+                or original_input.get_name() not in protected_storage_names
+            ):
                 result.append(ExternKernel.copy_input(original_input))
             else:
                 seen_buffers.add(id(unwrapped_buffer))
@@ -12548,13 +12599,9 @@ class WhileLoop(ExternKernel):
         fake_additional_inputs = [x.meta["val"] for x in fx_additional_inputs]  # type: ignore[union-attr]
 
         carried_inputs_ = [cls.realize_input(x) for x in carried_inputs]
-        carried_inputs_ = WhileLoop._clone_aliased_inputs(carried_inputs_)
-        carried_inputs_ = _require_exact_strides(carried_inputs_, fake_carried_inputs)
         additional_inputs_ = [cls.realize_input(x) for x in additional_inputs]
-        additional_inputs_ = _require_exact_strides(
-            additional_inputs_, fake_additional_inputs
-        )
         all_inputs = carried_inputs_ + additional_inputs_
+        protected_storage_names: OrderedSet[str] = OrderedSet()
 
         for subgraph in (cond_fn, body_fn):
             if subgraph.graph is None:
@@ -12585,6 +12632,41 @@ class WhileLoop(ExternKernel):
                             subgraph.graph.graph_outputs,
                             fake_carried_inputs,
                         )
+
+            protected_storage_names.update(
+                V.graph.preserve_subgraph_input_alignment(subgraph.graph, all_inputs)
+            )
+
+        # Handling input mutations. Inputs can be mutated by cond_fn,
+        # body_fn or both (e.g. a captured tensor mutated only in cond_fn).
+        subgraph_mutated_idxs: list[OrderedSet[int]] = []
+        for subgraph in (cond_fn, body_fn):
+            if subgraph.graph is None or not isinstance(
+                subgraph.graph.module, torch.fx.GraphModule
+            ):
+                raise AssertionError(
+                    "Expected lowered subgraph with a GraphModule, got "
+                    f"{subgraph.graph and subgraph.graph.module}"
+                )
+            mutated_idxs = check_input_alias_and_mutation(
+                subgraph.graph.module, fake_all_inputs
+            )[3]
+            subgraph_mutated_idxs.append(OrderedSet(mutated_idxs))
+        cond_mutated_idxs, body_mutated_idxs = subgraph_mutated_idxs
+        mutated_idx_set = cond_mutated_idxs | body_mutated_idxs
+
+        protected_storage_names.difference_update(
+            all_inputs[idx].get_name() for idx in mutated_idx_set
+        )
+
+        carried_inputs_ = WhileLoop._clone_aliased_inputs(
+            carried_inputs_, protected_storage_names
+        )
+        carried_inputs_ = _require_exact_strides(carried_inputs_, fake_carried_inputs)
+        additional_inputs_ = _require_exact_strides(
+            additional_inputs_, fake_additional_inputs
+        )
+        all_inputs = carried_inputs_ + additional_inputs_
 
         if not (cond_fn.graph and body_fn.graph):
             raise AssertionError("Expected cond_fn.graph and body_fn.graph")
@@ -12662,24 +12744,6 @@ class WhileLoop(ExternKernel):
             unbacked_bindings=unbacked_bindings,
             stack_output=stack_output,
         )
-
-        # Handling input mutations. Inputs can be mutated by cond_fn,
-        # body_fn or both (e.g. a captured tensor mutated only in cond_fn).
-        subgraph_mutated_idxs: list[OrderedSet[int]] = []
-        for subgraph in (cond_fn, body_fn):
-            if subgraph.graph is None or not isinstance(
-                subgraph.graph.module, torch.fx.GraphModule
-            ):
-                raise AssertionError(
-                    "Expected lowered subgraph with a GraphModule, got "
-                    f"{subgraph.graph and subgraph.graph.module}"
-                )
-            mutated_idxs = check_input_alias_and_mutation(
-                subgraph.graph.module, fake_all_inputs
-            )[3]
-            subgraph_mutated_idxs.append(OrderedSet(mutated_idxs))
-        cond_mutated_idxs, body_mutated_idxs = subgraph_mutated_idxs
-        mutated_idx_set = cond_mutated_idxs | body_mutated_idxs
 
         # Create all outputs first
         all_outputs: list[IRNode] = []
