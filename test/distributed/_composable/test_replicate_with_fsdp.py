@@ -62,16 +62,10 @@ class ReplicateTest(MultiProcContinuousTest):
         # count and bind extension devices while backend_str resolves the
         # injected device's default backend, leaving the CUDA variant on a
         # mismatched device binding.
-        device_type = cls.device_type
-        if isinstance(device_type, property):
-            device_type = device_type.fget(cls)
-        elif callable(device_type) and not isinstance(device_type, str):
-            device_type = device_type()
-        if device_type != "cpu":
-            device_mod = torch.get_device_module(device_type)
-            if device_mod.device_count() < world_size:
-                sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
-            device_mod.set_device(rank)
+        device_mod = torch.get_device_module(cls.device_type)
+        if device_mod.device_count() < world_size:
+            sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
+        device_mod.set_device(rank)
         super()._init_pg(rank, world_size, rdvz_file)
 
     def init_replicate_tp_mesh(self, device: str) -> DeviceMesh:
