@@ -1999,18 +1999,41 @@ class TestFullyShardGradStream(FSDPTestContinuous):
         self.assertEqual(set(unhooked_found.values()), {current_stream_id})
 
         # Microbatch 1: delay reduce-scatter to widen any cross-stream race window
-        # and verify hooks fire and produce bit-exact parity.
+        # and verify hooks fire, produce bit-exact parity, and do NOT push
+        # reduce_scatter_event out to post_reduce_event (since microbatch 0's
+        # hooked .grad was allocated on post_reduce_stream, not current_stream).
         step_on_hook[0] = True
         orig_rs = dist.reduce_scatter_single
+        orig_foreach_reduce = (
+            torch.distributed.fsdp._fully_shard._fsdp_param_group.foreach_reduce
+        )
+        normal_rs_event_matches_post: list[bool] = []
 
         def slow_rs(*args, **kwargs):
             torch.cuda._sleep(int(50 * get_cycles_per_ms()))
             return orig_rs(*args, **kwargs)
 
-        with patch.object(dist, "reduce_scatter_single", slow_rs):
+        def recording_foreach_reduce(out_list):
+            def wrapper(*args, **kwargs):
+                res = orig_foreach_reduce(*args, **kwargs)
+                # res = (rs_input, rs_event, post_stream, post_event, ...)
+                out_list.append(res[1] is res[3])
+                return res
+
+            return wrapper
+
+        with (
+            patch.object(dist, "reduce_scatter_single", slow_rs),
+            patch.object(
+                torch.distributed.fsdp._fully_shard._fsdp_param_group,
+                "foreach_reduce",
+                recording_foreach_reduce(normal_rs_event_matches_post),
+            ),
+        ):
             model(inp1).sum().backward()
         ref_model(inp1).sum().backward()
 
+        self.assertEqual(normal_rs_event_matches_post, [False, False])
         self.assertEqual(hooks_fired[0], len(list(model[0].parameters())))
         for p in model[0].parameters():
             self.assertIsNone(p.grad)
@@ -2022,7 +2045,8 @@ class TestFullyShardGradStream(FSDPTestContinuous):
                 )
 
         # Corner case: late-registered hook on an existing CS-allocated .grad
-        # (from step 0 with set_to_none=False) must still stay race-free.
+        # (from step 0 with set_to_none=False) must still stay race-free by
+        # extending reduce_scatter_event to post_reduce_event for that group.
         late_model = build_model()
         late_ref = build_model()
         late_model(inp0).sum().backward()
@@ -2039,9 +2063,20 @@ class TestFullyShardGradStream(FSDPTestContinuous):
         hooks_fired[0] = 0
         register_hooks(late_model, count_hooks=True)
         register_hooks(late_ref, count_hooks=False)
-        with patch.object(dist, "reduce_scatter_single", slow_rs):
+        late_rs_event_matches_post: list[bool] = []
+        with (
+            patch.object(dist, "reduce_scatter_single", slow_rs),
+            patch.object(
+                torch.distributed.fsdp._fully_shard._fsdp_param_group,
+                "foreach_reduce",
+                recording_foreach_reduce(late_rs_event_matches_post),
+            ),
+        ):
             late_model(inp1).sum().backward()
         late_ref(inp1).sum().backward()
+        # model[1] (no hooks) keeps early rs_event; model[0] (late hook on CS
+        # grad) extends rs_event to post_reduce_event.
+        self.assertEqual(late_rs_event_matches_post, [False, True])
         self.assertEqual(hooks_fired[0], len(list(late_model[0].parameters())))
         for p in late_model[0].parameters():
             self.assertIsNone(p.grad)
