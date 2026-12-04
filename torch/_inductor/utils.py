@@ -5459,6 +5459,13 @@ def _fx_node_is_input_dependent_cudagraph_unsafe(fx_node: torch.fx.Node) -> bool
     if not isinstance(target, torch._ops.OpOverload):
         return False
 
+    if target is torch.ops.prims.device_put.default:
+        source = fx_node.args[0] if fx_node.args else fx_node.kwargs.get("a")
+        if isinstance(source, torch.fx.Node):
+            value = source.meta.get("val")
+            if isinstance(value, torch.Tensor) and value.device.type == "cpu":
+                return True
+
     # index_put with boolean indices triggers .nonzero() during capture
     if target in (
         torch.ops.aten.index_put.default,
