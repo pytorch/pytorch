@@ -18835,6 +18835,11 @@ class TestNNCUDA(NNTestCase):
             reduction="sum",
         )
 
+    @unittest.skipIf(
+        TEST_WITH_ROCM and IS_WINDOWS,
+        "Windows ROCm does not report device-side asserts to the host, so the "
+        "child process hangs; see https://github.com/ROCm/TheRock/issues/5565",
+    )
     @dtypes(torch.float16, torch.float32)
     def test_cross_entropy_loss_2d_out_of_bounds_class_index(self, device, dtype):
         # Test for issue #117532
