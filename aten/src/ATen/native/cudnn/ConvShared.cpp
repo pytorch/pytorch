@@ -291,12 +291,18 @@ at::Tensor& cudnn_convolution_out(
     Tensor& output_t) {
   TensorArg input{input_t, "input", 1}, weight{weight_t, "weight", 2};
   CheckedFrom c = "cudnn_convolution";
+  TensorArg output{output_t, "result", 0};
+  checkAllSameType(c, {input, weight, output});
+  convolution_shape_check(
+      c, input, weight, output, padding, stride, dilation, groups);
+  const auto expected_size = conv_output_size(
+      input_t.sizes(), weight_t.sizes(), padding, stride, dilation);
+  checkSize(c, output, expected_size);
   if (output_t.numel() == 0) {
     return output_t;
   }
   // Respect the output's layout preference and cuDNN's dtype restrictions.
   auto memory_format = cudnn_conv_suggest_memory_format(output_t, output_t);
-  TensorArg output{output_t, "result", 0};
   cudnn_convolution_forward_out(
       output,
       c,
@@ -723,6 +729,7 @@ Tensor cudnn_convolution_relu(
     IntArrayRef padding,
     IntArrayRef dilation,
     int64_t groups) {
+  checkDimRange("cudnn_convolution_relu", TensorArg{input_t, "input", 1}, 3, 6);
   auto memory_format = cudnn_conv_suggest_memory_format(input_t, weight_t);
   const Tensor input = input_t.contiguous(memory_format);
   const Tensor weight = weight_t.contiguous(memory_format);
@@ -777,6 +784,8 @@ Tensor cudnn_convolution_add_relu(
     IntArrayRef padding,
     IntArrayRef dilation,
     int64_t groups) {
+  checkDimRange(
+      "cudnn_convolution_add_relu", TensorArg{input_t, "input", 1}, 3, 6);
   auto memory_format = cudnn_conv_suggest_memory_format(input_t, weight_t);
   const Tensor input = input_t.contiguous(memory_format);
   const Tensor weight = weight_t.contiguous(memory_format);

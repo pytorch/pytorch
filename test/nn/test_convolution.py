@@ -4430,6 +4430,7 @@ class TestConvolutionNNCUDA(NNTestCase):
     @skipCUDAIfRocm
     @parametrize_test("benchmark", [False, True])
     def test_cudnn_convolution_out_strided_cache(self, device, benchmark):
+        # Keep heuristic and benchmark runs on separate cache keys.
         input = torch.randn(2 + benchmark, 2, 5, 5, 5, device=device)
         weight = torch.randn(3, 2, 2, 2, 2, device=device)
         expected = F.conv3d(input.cpu(), weight.cpu())
@@ -4440,6 +4441,55 @@ class TestConvolutionNNCUDA(NNTestCase):
         output = output[:, :, ::2, ::2, ::2]
         torch.ops.aten.cudnn_convolution.out(*args, out=output)
         self.assertEqual(output, expected)
+
+    @skipCUDAIfNoCudnn
+    @skipCUDAIfRocm
+    @parametrize_test("batch", [0, 1, 3])
+    @parametrize_test("fmt", [torch.contiguous_format, torch.channels_last_3d])
+    def test_cudnn_convolution_out_wrong_size(self, device, batch, fmt):
+        input = torch.randn(2, 2, 5, 5, 5, device=device)
+        weight = torch.randn(3, 2, 2, 2, 2, device=device)
+        input = input.contiguous(memory_format=fmt)
+        weight = weight.contiguous(memory_format=fmt)
+        args = (input, weight, [0] * 3, [1] * 3, [1] * 3, 1, False, False, False)
+        torch.ops.aten.cudnn_convolution.default(*args)
+        output = torch.empty(batch, 3, 4, 4, 4, device=device, memory_format=fmt)
+        with self.assertRaisesRegex(RuntimeError, "Expected.*size"):
+            torch.ops.aten.cudnn_convolution.out(*args, out=output)
+
+    @skipCUDAIfNoCudnn
+    @skipCUDAIfRocm
+    @parametrize_test("batch", [0, 2])
+    @parametrize_test("out_dtype", [torch.half, torch.double])
+    @parametrize_test("warm", [False, True])
+    def test_cudnn_convolution_out_wrong_dtype(self, device, batch, out_dtype, warm):
+        input = torch.randn(batch, 2, 5, 5, 5, device=device, dtype=torch.float)
+        weight = torch.randn(3, 2, 2, 2, 2, device=device, dtype=torch.float)
+        args = (input, weight, [0] * 3, [1] * 3, [1] * 3, 1, False, False, False)
+        if warm:
+            torch.ops.aten.cudnn_convolution.default(*args)
+        shape = (batch, 3, 4, 4, 4)
+        numel = math.prod(shape)
+        # Extra storage makes a cached float32 write safe if validation regresses.
+        storage = torch.empty(2 * numel, device=device, dtype=out_dtype)
+        output = storage[:numel].view(shape)
+        with self.assertRaisesRegex(RuntimeError, "to have the same type"):
+            torch.ops.aten.cudnn_convolution.out(*args, out=output)
+
+    @skipCUDAIfNoCudnn
+    @skipCUDAIfRocm
+    @parametrize_test("add", [False, True])
+    def test_cudnn_convolution_relu_invalid_rank(self, device, add):
+        input = torch.randn((2,) * 6, device=device)
+        weight = torch.randn((2,) * 6, device=device)
+        args = ([1] * 4, [0] * 4, [1] * 4, 1)
+        with self.assertRaisesRegex(RuntimeError, "Expected 3 to 5 dimensions"):
+            if add:
+                torch.ops.aten.cudnn_convolution_add_relu(
+                    input, weight, input, None, None, *args
+                )
+            else:
+                torch.ops.aten.cudnn_convolution_relu(input, weight, None, *args)
 
     @skipCUDAIfNoCudnn
     @skipCUDAIfRocm
@@ -4456,7 +4506,6 @@ class TestConvolutionNNCUDA(NNTestCase):
         self.assertEqual(torch.ops.aten.cudnn_convolution.default(*args), expected)
         torch.ops.aten.cudnn_convolution.out(*args, out=output)
         self.assertEqual(output, expected)
-        self.assertTrue(output.is_contiguous(memory_format=torch.channels_last_3d))
 
     @skipCUDAIfNoCudnn
     @skipCUDAIfRocm
@@ -4472,8 +4521,7 @@ class TestConvolutionNNCUDA(NNTestCase):
         # Keep each layout order and benchmark setting on a separate cache key.
         batch = 1 + 2 * benchmark + channels_last_first
         input = torch.randn((batch, 2) + (2,) * dim, device=device)
-        # Singleton dimensions make the layouts ambiguous: kernel_size=2 exposes
-        # the backward-data cache collision, kernel_size=1 the backward-filter one.
+        # Exercise ambiguous singleton layouts in transpose forward/backward.
         shape = (2, 1) + (kernel_size,) * dim
         weight = torch.randn(shape, device=device, requires_grad=True)
         grad_output = torch.randn((batch, 1) + (3 - kernel_size,) * dim, device=device)

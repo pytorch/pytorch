@@ -102,6 +102,7 @@ std::ostream& operator<<(std::ostream& out, const ConvolutionArgs& args) {
 
 struct BenchmarkCacheKey {
   ConvolutionParams params;
+  // cuDNN's y is the forward output or grad_output in backward operations.
   int64_t output_strides[2 + max_dim];
 };
 
@@ -588,10 +589,17 @@ class AlgoIterator {
     bool only_use_default = args.params.deterministic && !benchmark;
     ParamsWrapper<BenchmarkCacheKey> key;
     key.pod.params = args.params;
+    const auto dim = args.output.dim();
+    TORCH_INTERNAL_ASSERT(dim >= 3 && dim <= 2 + max_dim);
     std::copy(
         args.output.strides().begin(),
         args.output.strides().end(),
         key.pod.output_strides);
+    const auto memory_format = args.params.memory_format;
+    const bool nhwc = memory_format == at::MemoryFormat::ChannelsLast ||
+        memory_format == at::MemoryFormat::ChannelsLast3d;
+    fixSizeOneDimStride<int64_t>(
+        dim, args.output.sizes().data(), key.pod.output_strides, nhwc);
 
     auto& cache = search::cache();
     perf_t algoPerf;

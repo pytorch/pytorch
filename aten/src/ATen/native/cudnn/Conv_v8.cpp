@@ -167,8 +167,8 @@ void filterEngineConfigs(
 
 struct CacheKey {
   ConvolutionParams params;
-  // out= can supply an output with arbitrary strides.
-  int64_t y_strides[2 + max_dim];
+  // cuDNN's y is the forward output or grad_output in backward operations.
+  int64_t output_strides[2 + max_dim];
   cudnnBackendDescriptorType_t operation;
   uint8_t x_alignment;
   uint8_t w_alignment;
@@ -213,7 +213,13 @@ struct CacheKeyWrapper : ParamsWrapper<CacheKey> {
         allow_tf32,
         memory_format);
     this->pod.operation = operation;
-    std::copy(y.strides().begin(), y.strides().end(), this->pod.y_strides);
+    const auto dim = y.dim();
+    TORCH_INTERNAL_ASSERT(dim >= 3 && dim <= 2 + max_dim);
+    std::copy(y.strides().begin(), y.strides().end(), this->pod.output_strides);
+    const bool nhwc = memory_format == at::MemoryFormat::ChannelsLast ||
+        memory_format == at::MemoryFormat::ChannelsLast3d;
+    fixSizeOneDimStride<int64_t>(
+        dim, y.sizes().data(), this->pod.output_strides, nhwc);
     this->pod.x_alignment = getAlignment(x);
     this->pod.y_alignment = getAlignment(y);
     this->pod.w_alignment = getAlignment(w);
