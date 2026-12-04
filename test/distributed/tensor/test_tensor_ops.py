@@ -1688,6 +1688,8 @@ class DistToCopyTest(LocalDTensorTestBase):
             ("sum", torch.float64, True),  # float→float is safe
             ("max", torch.int32, True),  # monotonic
             ("max", torch.bool, False),  # thresholding
+            ("max", torch.uint8, False),  # negatives wrap: -1.0 -> 255
+            ("min", torch.uint8, False),  # negatives wrap: -1.0 -> 255
         ]
         with LocalTensorMode(ranks=self.world_size):
             mesh = self.build_device_mesh()
@@ -1707,6 +1709,35 @@ class DistToCopyTest(LocalDTensorTestBase):
                         p.is_replicate(),
                         lambda msg: f"{msg}\n{reduce_op}→{target_dtype}: {p}",
                     )
+
+    @with_comms
+    def test_to_copy_partial_reduces_for_wrapping_integer_cast(self):
+        # (src_dtype, target_dtype, expect_partial)
+        cases = [
+            (torch.int64, torch.int8, False),  # narrowing wraps: 128 -> -128
+            (torch.int32, torch.uint8, False),  # negatives wrap: -1 -> 255
+            (torch.uint8, torch.int8, False),  # 200 -> -56
+            (torch.int32, torch.int64, True),  # the target holds every value
+            (torch.int64, torch.float64, True),  # int→float only rounds
+        ]
+        with LocalTensorMode(ranks=self.world_size):
+            mesh = self.build_device_mesh()
+            for src_dtype, target_dtype, expect_partial in cases:
+                local = torch.ones(4, 4, dtype=src_dtype, device=self.device_type)
+                for reduce_op in ("max", "min"):
+                    dt = DTensor.from_local(local, mesh, [Partial(reduce_op)])
+                    p = dt.to(target_dtype).placements[0]
+                    if expect_partial:
+                        self.assertTrue(
+                            p.is_partial(),
+                            lambda msg: f"{msg}\n{src_dtype}→{target_dtype}: {p}",
+                        )
+                        self.assertEqual(p.reduce_op, reduce_op)
+                    else:
+                        self.assertTrue(
+                            p.is_replicate(),
+                            lambda msg: f"{msg}\n{src_dtype}→{target_dtype}: {p}",
+                        )
 
 
 class DistArgMaxArgMinTest(DTensorContinuousTestBase):
