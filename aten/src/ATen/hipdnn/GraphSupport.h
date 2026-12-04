@@ -75,4 +75,54 @@ bool check_support_mha(
 
 } // namespace at::native::hipdnn
 
+namespace at::native {
+
+// The SDPA graphs run_cudnn_SDP_fprop and run_cudnn_SDP_bprop build, described
+// but not built (native/cudnn/MHA.cpp). check_support_mha asks hipDNN about
+// them.
+std::unique_ptr<cudnn_frontend::graph::Graph> describe_graph(
+    int64_t b,
+    int64_t h,
+    int64_t s_q,
+    int64_t s_kv,
+    int64_t d_qk,
+    int64_t d_v,
+    float scaling_factor,
+    bool return_softmaxstats,
+    bool is_causal,
+    double dropout_probability,
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    const std::optional<Tensor>& attn_bias,
+    Tensor& softmaxstats,
+    Tensor& o,
+    Tensor& dropoutseed,
+    Tensor& dropoutoffset);
+
+std::unique_ptr<cudnn_frontend::graph::Graph> describe_graph_backward(
+    int64_t b,
+    int64_t h,
+    int64_t s_q,
+    int64_t s_kv,
+    int64_t d_qk,
+    int64_t d_v,
+    float scaling_factor,
+    bool is_causal,
+    float dropout_probability,
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    const std::optional<Tensor>& attn_bias,
+    const Tensor& o,
+    const Tensor& dO,
+    const Tensor& softmaxstats,
+    Tensor& dQ,
+    Tensor& dK,
+    Tensor& dV,
+    const Tensor& dropoutseed,
+    const Tensor& dropoutoffset);
+
+} // namespace at::native
+
 #endif // AT_HIPDNN_ENABLED()
