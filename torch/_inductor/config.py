@@ -2633,7 +2633,8 @@ class triton:
     )
 
     # Upper bound on the unroll factor for reduction loops that update welford
-    # accumulators (var_mean, layer_norm statistics). Values <= 1 disable the
+    # accumulators, such as layer_norm statistics and var_mean. Such loops then
+    # need only this many full blocks for the hint. Values <= 1 disable the
     # hint for those loops.
     reduction_loop_unroll_welford_factor: int = int(
         os.environ.get("TORCHINDUCTOR_REDUCTION_LOOP_UNROLL_WELFORD_FACTOR", "4")

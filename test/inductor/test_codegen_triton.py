@@ -13,6 +13,7 @@ import sympy
 
 import torch
 import torch._inductor.config as inductor_config
+import torch.nn.functional as F
 from torch._inductor import ir
 from torch._inductor.choices import InductorChoices
 from torch._inductor.codegen import triton_utils
@@ -604,6 +605,37 @@ class TestCodegenTriton(InductorTestCase):
                 )
             else:
                 self.assertNotIn("loop_unroll_factor", loop_headers[0])
+
+    @unittest.skipUnless(
+        HAS_GPU_AND_TRITON and GPU_TYPE == "cuda" and not torch.version.hip,
+        "requires CUDA and Triton",
+    )
+    @inductor_config.patch({"split_reductions": False})
+    def test_reduction_loop_unroll_welford_factor_per_loop(self):
+        # layer_norm's first loop updates welford accumulators and its second
+        # loop normalizes, so only the first is capped; the cap is a min, so a
+        # smaller global factor applies to both loops.
+        def fn(x, w, b):
+            return F.layer_norm(x, x.shape[-1:], w, b)
+
+        x = torch.randn(64, 17920, device=GPU_TYPE)
+        w = torch.randn(17920, device=GPU_TYPE)
+        b = torch.randn(17920, device=GPU_TYPE)
+        for factor, expected in ((8, ["4", "8"]), (2, ["2", "2"])):
+            torch._dynamo.reset()
+            with inductor_config.patch({"triton.reduction_loop_unroll_factor": factor}):
+                actual, codes = run_and_get_code(torch.compile(fn), x, w, b)
+            self.assertEqual(actual, fn(x, w, b), atol=1e-4, rtol=1e-4)
+            loop_headers = re.findall(
+                r"for r0_offset in tl\.range\(.*\):", "\n".join(codes)
+            )
+            self.assertEqual(
+                [
+                    re.search(r"loop_unroll_factor=(\d+) if", h).group(1)
+                    for h in loop_headers
+                ],
+                expected,
+            )
 
     @unittest.skipUnless(
         HAS_GPU_AND_TRITON and GPU_TYPE == "cuda" and not torch.version.hip,

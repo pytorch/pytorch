@@ -8093,8 +8093,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         are left alone, and loops with fewer than `factor` full blocks are not
         unrolled. Loops that issue more than reduction_loop_unroll_max_loads
         loads per iteration get no hint, and loops that update welford
-        accumulators use at most reduction_loop_unroll_welford_factor, because
-        unrolling them further raises register pressure more than it helps.
+        accumulators use at most reduction_loop_unroll_welford_factor (and so
+        need only that many full blocks), because unrolling them further raises
+        register pressure more than it helps.
         """
         factor = config.triton.reduction_loop_unroll_factor
         # Cooperative reductions are excluded for correctness, not speed: their
