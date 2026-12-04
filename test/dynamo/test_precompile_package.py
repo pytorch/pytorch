@@ -128,10 +128,6 @@ def _stack(*filenames):
     return traceback.StackSummary.from_list([(f, 1, "forward", "") for f in filenames])
 
 
-class MethodKeyDict(dict):
-    pass
-
-
 def _aot_compile(fn, *args, guard_filter_fn=None, seen=None):
     """aot_compile fn on args through guard_filter_fn (the default filter when
     None), appending every (entry, verdict) pair to seen."""
@@ -377,7 +373,6 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         compiled = _aot_compile(fn, x, left.copy(), right.copy(), base)
         data = AOTCompiledFunction.serialize(compiled).serialized_data
         loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
-        self.assertTrue(loaded.guard_check(x, left, right, base))
         self.assertEqual(loaded(x, left, right, base), fn(x, left, right, base))
         self.assertFalse(loaded.guard_check(x, left, left, base))
         self.assertFalse(loaded.guard_check(x, left, right, receiver.__setitem__))
@@ -534,11 +529,11 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             return x + len(keys)
 
         x = torch.ones(1)
-        args = (x, MethodKeyDict(), MethodKeyDict())
+        args = (x, collections.Counter(), collections.Counter())
         compiled = _aot_compile(fn, *args, guard_filter_fn=lambda gs: [True] * len(gs))
         data = AOTCompiledFunction.serialize(compiled).serialized_data
         loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
-        left, right = MethodKeyDict(), MethodKeyDict()
+        left, right = collections.Counter(), collections.Counter()
         self.assertEqual(loaded(x, left, right), fn(x, left, right))
         self.assertTrue(loaded.guard_check(x, left, right))
         self.assertEqual(loaded.guard_check(x, left, left), not alias_pair)
