@@ -5955,10 +5955,6 @@ class TestSDPAAccelerator(NNTestCase):
     @unittest.skipIf(not PLATFORM_SUPPORTS_FUSED_ATTENTION, "Fused SDPA was not built for this system")
     @parametrize("fused_kernel", PLATFORM_SPECIFIC_SDPA)
     @parametrize("warn_only", [True, False])
-    @decorateIf(
-        unittest.skip('XPU determinism warning behavior differs; tracked in torch-xpu-ops'),
-        lambda p: torch.device(p['device']).type == 'xpu' and (not (p['fused_kernel'] == SDPBackend.EFFICIENT_ATTENTION and (not p['warn_only']))),
-    )
     def test_fused_backwards_throws_determinism_warning(self, device, warn_only, fused_kernel):
         if torch.device(device).type == "xpu" and not (fused_kernel == SDPBackend.EFFICIENT_ATTENTION and not warn_only):
             self.skipTest("XPU determinism warning behavior differs; tracked in torch-xpu-ops/issues/3129")

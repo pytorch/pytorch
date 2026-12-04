@@ -1560,7 +1560,6 @@ class TestTorchDeviceType(TestCase):
             torch.device(device).type == 'cuda')
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5304
     def test_no_nondeterministic_alert_interpolate_bilinear(self, device):
         input = torch.randn(1, 2, 4, 4, device=device, requires_grad=True)
 
@@ -1983,8 +1982,6 @@ class TestTorchDeviceType(TestCase):
     @dtypes(torch.float32)
     @dtypesIfCUDA(torch.float32, torch.int32)
     @dtypesIfXPU(torch.float32, torch.int32)
-    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/5304",
-             condition=lambda params: params["dtype"].is_floating_point)
     def test_nondeterministic_alert_histc(self, device, dtype):
         a = torch.tensor([], device=device, dtype=dtype)
         for op_call in [torch.histc, torch.Tensor.histc]:
