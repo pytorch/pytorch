@@ -446,7 +446,7 @@ static void capsule_destructor(PyObject* cap) {
 py::object make_xpu_dlpack(int64_t numel, int device_index) {
     auto& raw_device = c10::xpu::get_raw_device(device_index);
     auto& ctx = c10::xpu::get_device_context();
-    auto queue = c10::xpu::getCurrentXPUStream(device_index).queue();
+    auto& queue = c10::xpu::getCurrentXPUStream(device_index).queue();
 
     // Allocate USM device memory in PyTorch's SYCL context
     float* ptr = sycl::malloc_device<float>(numel, raw_device, ctx);
