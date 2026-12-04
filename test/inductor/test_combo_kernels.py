@@ -18,6 +18,7 @@ import torch._inductor
 from torch._dynamo.utils import counters
 from torch._inductor.async_compile import AsyncCompile, shutdown_compile_workers
 from torch._inductor.codecache import LambdaFuture
+from torch._inductor.codegen.common import BackendFeature, get_backend_features
 from torch._inductor.codegen.simd import NodeInfo
 from torch._inductor.codegen.triton_combo_kernel import (
     _default_custom_combo_kernel_horizontal_partition,
@@ -581,6 +582,21 @@ class ComboKernelTests(TestCase):
 
         self.assertEqual(out_eager, out_compiled)
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
+
+    @requires_gpu_and_triton
+    def test_backend_without_foreach_feature(self):
+        def fn(a, b, c):
+            return torch.relu(a), torch.sigmoid(b), torch.tanh(c)
+
+        def features(device):
+            return get_backend_features(device) - OrderedSet([BackendFeature.FOREACH])
+
+        inps = [torch.rand(size, size, device=GPU_TYPE) for size in (10, 20, 10)]
+        patcher = patch("torch._inductor.graph.get_backend_features", features)
+        # the FX graph cache key does not hold the backend's features
+        with fresh_cache(), patcher:
+            self.assertEqual(torch.compile(fn)(*inps), fn(*inps))
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 3)
 
     @requires_cuda_and_triton
     @parametrize("bias_kind", ("causal", "alibi"))
