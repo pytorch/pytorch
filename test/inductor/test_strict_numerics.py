@@ -488,7 +488,70 @@ class StrictNumericsConfigTest(TestCase):
         )
 
 
+def _compile_without_decompositions(gm, inputs):
+    from torch._inductor.compile_fx import compile_fx
+
+    return compile_fx(gm, inputs, decompositions={})
+
+
+class StrictNumericsFallbackTest(StrictNumericsTestCase):
+    @dtypes(torch.float32, torch.float64)
+    @parametrize("numerics", ("default", "strict_reduction"))
+    @parametrize("decimals", (-3, 3))
+    def test_round_decimals_without_decompositions(
+        self, device, dtype, numerics, decimals
+    ):
+        x = torch.arange(-1000, 1000, device=device, dtype=dtype) / 777
+        self.check_strict(
+            lambda x: torch.round(x, decimals=decimals),
+            (x,),
+            numerics=numerics,
+            backend=_compile_without_decompositions,
+        )
+
+
+instantiate_device_type_tests(
+    StrictNumericsFallbackTest, globals(), only_for=("cpu", "cuda")
+)
+
+
+def _floor_capture_inputs(p):
+    divisor = torch.ones((3, 11), device=p.device, dtype=p.dtype)
+    if p.transposed:
+        divisor = divisor.t()
+    return _cpu_dividend(p.dtype), divisor
+
+
+def _cpu_dividend(dtype):
+    return torch.tensor(
+        1.999 if dtype == torch.bfloat16 else 1.9999, dtype=torch.float64
+    )
+
+
 STRICT_CASES += [
+    Case(
+        "cpu_scalar_floor_capture",
+        lambda p, a, b: torch.div(a, b, rounding_mode="floor"),
+        _floor_capture_inputs,
+        grid={
+            "dynamic": (False, True),
+            "transposed": (False, True),
+            "backend": ("aot_eager", "inductor"),
+        },
+        check=lambda p: {
+            "backend": p.backend,
+            "dynamic": p.dynamic,
+            # aot_eager ignores Inductor numerics; keep the ambient setting for it.
+            "numerics": "strict_pointwise"
+            if p.backend == "inductor"
+            else config.numerics,
+            "kernel": p.backend == "inductor",
+            "no_fallback": p.backend == "inductor",
+        },
+        extra=lambda test, results, p: test.assertEqual(
+            results[0][0].device, results[0][1].device
+        ),
+    ),
     Case(
         "symbolic_scalar_mul",
         lambda p, x: x * x.shape[0],
@@ -584,6 +647,17 @@ STRICT_CASES += [
 ]
 
 
+def _quotient_inputs(p):
+    values = specials(p.dtype, p.device)
+    other = 0.7 if p.scalar else values.repeat(values.numel())
+    return values.repeat_interleave(values.numel()), other
+
+
+def _quotient(p, a, b):
+    result = getattr(torch, p.op_name)(a, b)
+    return result, result.double()
+
+
 def _arithmetic_opmath(p, x, y):
     if p.op_name in ("sub", "rsub"):
         result = getattr(torch, p.op_name)(x, y, alpha=0.7)
@@ -595,6 +669,17 @@ def _arithmetic_opmath(p, x, y):
 
 
 STRICT_CASES += [
+    Case(
+        "quotient_specials",
+        _quotient,
+        _quotient_inputs,
+        grid={
+            "op_name": ("floor_divide", "remainder", "true_divide"),
+            "numerics": STRICT_MODES,
+            "scalar": (False, True),
+            "upcast": (False, True),
+        },
+    ),
     Case(
         "arithmetic_opmath",
         _arithmetic_opmath,
@@ -858,6 +943,152 @@ STRICT_CASES += [
 
 @REQUIRES_NVIDIA_TRITON
 class StrictNumericsCompileTest(StrictNumericsTestCase):
+    @parametrize("keyword", (False, True))
+    @parametrize("tensor_std", (False, True))
+    def test_cpu_scalar_out_preflight_rng(self, device, keyword, tensor_std):
+        import torch._refs as refs
+
+        mean = torch.zeros(())
+        std = torch.ones(8, device=device) if tensor_std else 1.0
+        out = torch.empty((8,) if tensor_std else (), device=device)
+        generator = torch.Generator().manual_seed(0)
+        before = generator.get_state()
+        with self.assertRaisesRegex(RuntimeError, "cross-device copies"):
+            if keyword:
+                refs.normal(mean=mean, std=std, out=out, generator=generator)
+            else:
+                refs.normal(mean, std=std, out=out, generator=generator)
+        self.assertEqual(generator.get_state(), before)
+
+    @dtypes(*FLOAT_DTYPES)
+    @parametrize("dynamic", (False, True))
+    @parametrize("alias", (False, True))
+    @parametrize("operation", ("div_none", "div_trunc", "div_floor", "floor_divide"))
+    def test_cpu_scalar_div_out(self, device, dtype, dynamic, alias, operation):
+        def fn(a, b, out):
+            if operation == "floor_divide":
+                return torch.floor_divide(a, b, out=out)
+            rounding = (
+                None if operation == "div_none" else operation.removeprefix("div_")
+            )
+            return torch.div(a, b, rounding_mode=rounding, out=out)
+
+        outs = []
+
+        def inputs():
+            b = torch.linspace(0.5, 2.0, 32, device=device, dtype=dtype).reshape(8, 4)
+            b[:, 0] = 1
+            outs.append(b if alias else torch.empty_like(b))
+            return _cpu_dividend(dtype), b, outs[-1]
+
+        [(actual, _)] = self.check_strict(
+            fn, inputs, dynamic=dynamic, kernel=True, no_fallback=True
+        )
+        # check_strict builds the eager inputs first, then the compiled ones.
+        self.assertIs(actual, outs[1])
+
+    @dtypes(*FLOAT_DTYPES)
+    @parametrize("rounding", (None, "trunc", "floor"))
+    @parametrize("alias", (False, True))
+    @parametrize("keyword", (False, True))
+    def test_cpu_scalar_div_out_metadata(self, device, dtype, rounding, alias, keyword):
+        from torch._dispatch.python import enable_python_dispatcher
+        from torch._meta_registrations import meta_div_tensor_mode
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        with FakeTensorMode(), enable_python_dispatcher():
+            a = torch.empty((), dtype=torch.float64)
+            b = torch.empty((8, 4), device=device, dtype=dtype)
+            out = b if alias else torch.empty_like(b)
+            if keyword:
+                result = meta_div_tensor_mode(a=a, b=b, rounding_mode=rounding, out=out)
+            else:
+                result = meta_div_tensor_mode(a, b, rounding_mode=rounding, out=out)
+            self.assertIs(result, out)
+            self.assertEqual(result.shape, b.shape)
+            self.assertEqual(result.dtype, dtype)
+            self.assertEqual(result.device, b.device)
+
+    @parametrize("keyword", (False, True))
+    @parametrize(
+        "operation", ("neg", "div", "neg_vector", "take_vector", "take_scalar")
+    )
+    def test_cpu_scalar_out_wrapper_devices(self, device, keyword, operation):
+        import torch._refs as refs
+        from torch._dispatch.python import enable_python_dispatcher
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        with FakeTensorMode(), enable_python_dispatcher():
+            a = torch.empty(())
+            vector = torch.empty((8,))
+            out = torch.empty((), device=device)
+            with self.assertRaises(RuntimeError):
+                if operation == "neg":
+                    refs.neg(a=a, out=out) if keyword else refs.neg(a, out=out)
+                elif operation == "div":
+                    if keyword:
+                        refs.div(a=a, b=a, rounding_mode="floor", out=out)
+                    else:
+                        refs.div(a, a, rounding_mode="floor", out=out)
+                elif operation == "neg_vector":
+                    if keyword:
+                        refs.neg(a=vector, out=out)
+                    else:
+                        refs.neg(vector, out=out)
+                else:
+                    from torch._meta_registrations import meta_take
+
+                    index = torch.empty((8,), device=device, dtype=torch.int64)
+                    out = torch.empty((8,), device=device)
+                    if operation == "take_scalar":
+                        if keyword:
+                            meta_take(self=a, index=index, out=out)
+                        else:
+                            meta_take(a, index, out=out)
+                    elif keyword:
+                        torch.take(input=vector, index=index, out=out)
+                    else:
+                        torch.take(vector, index, out=out)
+
+    @dtypes(*FLOAT_DTYPES)
+    @parametrize("kind", ("symbolic", "cpu_float", "cpu_double", "cpu_first"))
+    @parametrize("mode", (None, "floor", "trunc"))
+    @parametrize("upcast", (False, True))
+    def test_scalar_divisor_precision(self, device, dtype, kind, mode, upcast):
+        x = torch.randn((3, 10000), device=device, dtype=dtype)
+        divisor = None
+        if kind == "cpu_first":
+            x[:, 0] = 1.0
+            divisor = _cpu_dividend(dtype)
+        elif kind != "symbolic":
+            cpu_dtype = torch.float32 if kind == "cpu_float" else torch.float64
+            divisor = torch.tensor(0.7, dtype=cpu_dtype)
+
+        def fn(x, divisor):
+            if kind == "cpu_first":
+                return torch.div(divisor, x, rounding_mode=mode)
+            return torch.div(
+                x, x.shape[0] if divisor is None else divisor, rounding_mode=mode
+            )
+
+        try:
+            fn(x, divisor)
+        except RuntimeError:
+            if kind != "cpu_first" or mode != "floor":
+                raise
+            with self.assertRaisesRegex(RuntimeError, "Expected divisor"):
+                torch.compile(fn, fullgraph=True)(x, divisor)
+            return
+        self.check_strict(
+            fn,
+            (x, divisor),
+            numerics="strict_pointwise",
+            upcast=upcast,
+            dynamic=True,
+            kernel=True,
+            no_fallback=True,
+        )
+
     @ops(
         [op for op in op_db if op.name in ("abs", "neg", "angle", "frexp", "signbit")],
         allowed_dtypes=FLOAT_DTYPES,
@@ -1069,6 +1300,7 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             if op.name
             in (
                 "nn.functional.gelu",
+                "nn.functional.hardswish",
                 "nn.functional.mish",
                 "nn.functional.silu",
                 "nn.functional.softplus",
@@ -1119,6 +1351,16 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             self.check_strict(
                 op.op, (x.reshape(2, 768).t(),), numerics=numerics, upcast=upcast
             )
+
+    def test_round_decimals_integer(self, device):
+        x = torch.arange(-5, 5, device=device, dtype=torch.int32)
+
+        def fn(t):
+            return torch.round(t, decimals=1)
+
+        for call in (fn, torch.compile(fn, options={"numerics": "strict"})):
+            with self.assertRaisesRegex(Exception, "not implemented for 'Int'"):
+                call(x)
 
     @ops(
         [
@@ -2018,21 +2260,10 @@ POINTWISE_XFAIL = frozenset(
     {
         ("acosh", "float32"),
         ("asinh", "float32"),
-        ("div_trunc_rounding", "bfloat16"),
-        ("div_trunc_rounding", "float16"),
         ("xlogy", "float32"),
-        ("addcdiv", "bfloat16"),
-        ("addcdiv", "float16"),
-        ("addcdiv", "float32"),
-        ("div_floor_rounding", "bfloat16"),
-        ("div_floor_rounding", "float16"),
-        ("div_floor_rounding", "float32"),
         ("float_power", "bfloat16"),
         ("float_power", "float16"),
         ("float_power", "float32"),
-        ("floor_divide", "bfloat16"),
-        ("floor_divide", "float16"),
-        ("floor_divide", "float32"),
         ("hypot", "float16"),
         ("hypot", "float32"),
         ("i0", "bfloat16"),
@@ -2047,18 +2278,6 @@ POINTWISE_XFAIL = frozenset(
         ("mvlgamma_mvlgamma_p_5", "bfloat16"),
         ("mvlgamma_mvlgamma_p_5", "float16"),
         ("mvlgamma_mvlgamma_p_5", "float32"),
-        ("remainder", "bfloat16"),
-        ("remainder", "float16"),
-        ("remainder", "float32"),
-        ("__rmod__", "bfloat16"),
-        ("__rmod__", "float16"),
-        ("__rmod__", "float32"),
-        ("round_decimals_3", "bfloat16"),
-        ("round_decimals_3", "float16"),
-        ("round_decimals_3", "float32"),
-        ("round_decimals_neg_3", "bfloat16"),
-        ("round_decimals_neg_3", "float16"),
-        ("round_decimals_neg_3", "float32"),
         ("special_bessel_j0", "float32"),
         ("special_bessel_j1", "float32"),
         ("special_bessel_y0", "float32"),
@@ -2080,15 +2299,6 @@ ENV_DEPENDENT_XFAIL = frozenset({("acosh", "float32")})
 
 BACKWARD_XFAIL = frozenset(
     {
-        ("remainder", "bfloat16"),
-        ("remainder", "float16"),
-        ("remainder", "float32"),
-        ("__rmod__", "bfloat16"),
-        ("__rmod__", "float16"),
-        ("__rmod__", "float32"),
-        ("addcdiv", "bfloat16"),
-        ("addcdiv", "float16"),
-        ("addcdiv", "float32"),
         ("hypot", "float16"),
         ("hypot", "float32"),
         ("i0", "bfloat16"),

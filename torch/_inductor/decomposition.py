@@ -3,6 +3,7 @@ import functools
 import logging
 import math
 import operator
+import struct
 import sys
 from collections.abc import Callable, Sequence
 from types import NotImplementedType
@@ -24,6 +25,8 @@ from torch._decomp.decompositions import (
     adaptive_max_pool3d as decomp_adaptive_max_pool3d,
     embedding_dense_backward as decomp_embedding_dense_backward,
     gelu_backward as decomp_gelu_backward,
+    hardsigmoid as decomp_hardsigmoid,
+    hardswish as decomp_hardswish,
     hardswish_backward as decomp_hardswish_backward,
     mish_backward as decomp_mish_backward,
     pw_cast_for_opmath,
@@ -154,6 +157,8 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten.threshold.default,
     aten.hardtanh.default,
     aten.hardswish_backward.default,
+    aten.hardswish.default,
+    aten.hardsigmoid.default,
     aten.mish_backward.default,
     aten.logaddexp2.default,
     aten.sigmoid_backward.default,
@@ -978,8 +983,25 @@ def convolution_backward(
     return (grad_inp, grad_weight, grad_bias)
 
 
+_CUDA_ONE_SIXTH = struct.unpack("f", struct.pack("f", 1.0 / 6.0))[0]
+
+
+@register_decomposition(aten.hardswish.default)
+@_strict_pw_cast(decomp_hardswish)
+def hardswish(self: torch.Tensor) -> torch.Tensor:
+    return self * torch.clamp(torch.clamp(self + 3, min=0), max=6) * _CUDA_ONE_SIXTH
+
+
+@register_decomposition(aten.hardsigmoid.default)
+@_strict_pw_cast(decomp_hardsigmoid)
+def hardsigmoid(self: torch.Tensor) -> torch.Tensor:
+    return torch.clamp(torch.clamp(self + 3, min=0), max=6) * _CUDA_ONE_SIXTH
+
+
 @register_decomposition([aten.round.decimals])
 def round_dec(x: torch.Tensor, decimals: int = 0) -> torch.Tensor:
+    if is_strict_cuda_triton(x.device):
+        return NotImplemented
     ten_pow_decimals = 10.0**decimals
     return aten.round(x * ten_pow_decimals) * (1.0 / ten_pow_decimals)
 

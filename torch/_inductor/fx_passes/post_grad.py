@@ -1719,7 +1719,7 @@ def device_put_noop(x, device, non_blocking=True):
     return x.device == decode_device(device)
 
 
-@register_noop_decomp([aten.ceil, aten.floor, aten.round, aten.trunc])
+@register_noop_decomp([aten.ceil, aten.floor, aten.round.default, aten.trunc])
 def int_noop(x):
     return is_integer_dtype(x.dtype)
 
@@ -2960,10 +2960,10 @@ def _is_addcdiv_fma_eligible(match: Match) -> bool:
 def _fuse_addcdiv_to_fma(match: Match, inp, t1, t2, value) -> None:
     """Re-fuse ``inp + (t1/t2)*value`` back into ``aten.addcdiv``.
 
-    torch.addcdiv is CompositeImplicitAutograd: it decomposes into
-    aten.div + aten.mul + aten.add before Inductor sees the graph, making the
-    FMA-aware lowering in lowering.py unreachable.  Re-inserting a single
-    aten.addcdiv node lets that lowering fire (tl.fma + triton.language.div_rn).
+    torch.addcdiv with a tensor ``value`` (or the spelled-out expression) reaches
+    Inductor as aten.div + aten.mul + aten.add, bypassing the FMA-aware lowering in
+    lowering.py.  Re-inserting a single aten.addcdiv node lets that lowering fire
+    (tl.fma + triton.language.div_rn).
     """
 
     def repl(
