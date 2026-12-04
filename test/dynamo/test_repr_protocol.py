@@ -697,21 +697,91 @@ class TpReprTests(TestCase):
         self.assertTrue(same)
         self.assertTrue(distinct)
 
+    def test_escaping_str_of_id_of_compile_time_object(self):
+        class Obj:
+            pass
+
+        def fn(x):
+            obj = Obj()
+            return x + 1, obj, str(id(obj))
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        first, second = compiled(x), compiled(x)
+        self.assertIsNot(first[1], second[1])
+        for _, obj, text in (first, second):
+            self.assertEqual(text, str(id(obj)))
+
+    @parametrize(
+        "consume",
+        [lambda h: range(997)[h % 997], lambda h: slice(h % 997).indices(997)[1]],
+    )
+    @parametrize("custom_hash", [False, True])
+    def test_computed_object_hash_as_index(self, consume, custom_hash):
+        class Default:
+            pass
+
+        class Custom:
+            def __hash__(self):
+                return id(self)
+
+        cls = Custom if custom_hash else Default
+
+        def fn(x):
+            obj = cls()
+            return x + 1, obj, consume(hash(obj))
+
+        x = torch.ones(1)
+        _, obj, index = torch.compile(fn, backend="eager")(x)
+        self.assertEqual(index, consume(hash(obj)))
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "compile-time-only hash value"
+        ):
+            torch.compile(fn, backend="eager", fullgraph=True)(x)
+
+    def test_sourced_default_object_hash(self):
+        class Obj:
+            pass
+
+        def fn(x, obj):
+            return x + 1, hash(obj)
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager")
+        first, second = Obj(), Obj()
+        for obj in (first, second, first):
+            self.assertEqual(compiled(x, obj), fn(x, obj))
+
+    def test_fresh_object_hash_as_internal_key(self):
+        class Obj:
+            pass
+
+        def fn(x):
+            a, b = Obj(), Obj()
+            values = {hash(a): 1, hash(b): 2}
+            return x + values[hash(b)], hash(a) in {hash(a)}
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_repr_of_hash_of_compile_time_object(self):
-        # hash() returning id(self) on a sourceless object yields a
-        # FakeIdVariable (HASH kind); repr() must route through its
-        # tp_repr_impl and mirror int.__repr__ (a decimal string).
         class Obj:
             def __hash__(self):
                 return id(self)
 
         def fn(x):
-            s = repr(hash(Obj()))
-            return x + 1, s.isdigit()
+            obj = Obj()
+            return x + 1, obj, repr(hash(obj))
 
-        compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        _, is_digit = compiled(torch.randn(4))
-        self.assertTrue(is_digit)
+        x = torch.ones(1)
+        _, obj, digits = torch.compile(fn, backend="eager")(x)
+        self.assertEqual(digits, repr(hash(obj)))
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "compile-time-only hash"
+        ):
+            torch.compile(fn, backend="eager", fullgraph=True)(x)
 
     def test_object_repr_placeholder_address(self):
         # Sourced and compile-time objects both get the placeholder address,

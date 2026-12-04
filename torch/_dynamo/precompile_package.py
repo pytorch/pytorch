@@ -1430,6 +1430,7 @@ _SHAPE_BEARING_GUARD_TYPES = frozenset(
         "SET_CONTAINS",
         "SET_NOT_CONTAINS",
         "TENSOR_MATCH",
+        "TENSOR_STORAGE_DISJOINT",
         "TUPLE_ITERATOR_LEN",
         "TYPE_MATCH",
     }
