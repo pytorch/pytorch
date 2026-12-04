@@ -1,4 +1,4 @@
-"""CuTeDSL implementations of the MXFP8 quantization operators."""
+"""CuTeDSL implementations of the MXFP quantization operators."""
 
 import torch
 from torch.utils._quantize_tensor_validation import (
@@ -29,7 +29,7 @@ def _quantize_tensor_impl(
 
     quant_format = _get_quant_format(qdata_dtype, scaling_algorithm, scaling_type)
     quant_block_size = _get_quant_block_size(scaling_type)
-    if quant_format == _TensorQuantFormat.MXFP8:
+    if quant_format in (_TensorQuantFormat.MXFP8, _TensorQuantFormat.MXFP4):
         axes = _quantize_tensor_validate_inputs(
             quant_format,
             input,
@@ -54,6 +54,7 @@ def _quantize_tensor_impl(
             scaling_type_use_square_block_size,
             is_scale_swizzled,
             quant_block_size=quant_block_size,
+            qdata_dtype=qdata_dtype,
         )
     )
 
@@ -72,7 +73,7 @@ def _quantize_tensor_dual_impl(
 
     quant_format = _get_quant_format(qdata_dtype, scaling_algorithm, scaling_type)
     quant_block_size = _get_quant_block_size(scaling_type)
-    if quant_format == _TensorQuantFormat.MXFP8:
+    if quant_format in (_TensorQuantFormat.MXFP8, _TensorQuantFormat.MXFP4):
         axes = _quantize_tensor_dual_validate_inputs(
             quant_format,
             input,
@@ -95,6 +96,7 @@ def _quantize_tensor_dual_impl(
         dim=ordered,
         is_square_scaling=scaling_type_use_square_block_size,
         quant_block_size=quant_block_size,
+        qdata_dtype=qdata_dtype,
     )
     return list((*outputs[2:], *outputs[:2]) if axes != ordered else outputs)
 
