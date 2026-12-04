@@ -97,6 +97,11 @@ if [[ "$BUILD_ENVIRONMENT" == *aarch64* ]]; then
   export ACL_ROOT_DIR=/acl
 fi
 
+if [[ "$BUILD_ENVIRONMENT" == *zendnn* ]]; then
+  export USE_MKLDNN=1
+  export USE_MKLDNN_ZENDNN=1
+fi
+
 if [[ "$BUILD_ENVIRONMENT" == *riscv64*cross* ]]; then
   if [[ -f /opt/riscv-cross-env/bin/activate ]]; then
     # shellcheck disable=SC1091
