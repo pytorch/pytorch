@@ -904,6 +904,30 @@ def joint_graph_passes(
         stable_topological_sort(graph.graph)
         graph.graph.lint()
         graph.recompile()
+
+    if config.strict_pointwise:
+        from ..fx_utils import get_node_storage, get_storage
+
+        input_storages = OrderedSet(
+            [
+                get_node_storage(node)
+                for node in graph.graph.nodes
+                if node.op == "placeholder"
+            ]
+        )
+
+        # Retain caller ownership for native in-place multiplication.
+        for node in graph.graph.nodes:
+            mutation = node.meta.get("original_aten_mutation")
+            if (
+                isinstance(mutation, tuple)
+                and node.meta.get("original_aten") == aten.mul_.Tensor
+                and get_node_storage(node) == get_storage(mutation[1])
+            ):
+                node.meta["original_aten_mutation"] = (
+                    *mutation[:2],
+                    get_storage(mutation[0]) in input_storages,
+                )
     return graph
 
 
