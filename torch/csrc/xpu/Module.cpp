@@ -345,15 +345,23 @@ static void registerXpuDeviceProperties(PyObject* module) {
   auto get_device_architecture = [](const DeviceProp& prop) {
     return static_cast<int64_t>(prop.architecture);
   };
-  // SYCL reports the PCI address as a single "domain:bus:slot.function"
+  // SYCL reports the PCI address as a single "domain:bus:device.function"
   // string, whereas torch/numa/binding.py reads the separate integer fields
-  // that cudaDeviceProp exposes. Split it here so that NUMA binding stays
+  // that XPU device properties expose. Split it here so that NUMA binding stays
   // device-generic. Returns -1 when the device reports no PCI address.
   auto get_pci_id = [](const DeviceProp& prop, size_t field) {
-    std::array<unsigned int, 3> ids{};
+    // BDF format per sycl_ext_intel_device_info: domain:bus:device.function
+    std::array<unsigned int, 4> ids{};
+    int consumed = 0;
     if (std::sscanf(
-            prop.pci_address.c_str(), "%x:%x:%x", &ids[0], &ids[1], &ids[2]) !=
-        3) {
+            prop.pci_address.c_str(),
+            "%x:%x:%x.%x%n",
+            &ids[0],
+            &ids[1],
+            &ids[2],
+            &ids[3],
+            &consumed) != 4 ||
+        static_cast<size_t>(consumed) != prop.pci_address.size()) {
       return int64_t{-1};
     }
     return static_cast<int64_t>(ids[field]);

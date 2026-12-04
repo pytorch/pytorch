@@ -216,12 +216,17 @@ class TestXpu(TestCase):
         # path, so exercise the contract through the same indirection.
         device_module = torch.get_device_module(torch.accelerator.current_accelerator())
         props = device_module.get_device_properties(0)
-        self.assertGreaterEqual(props.pci_domain_id, 0)
-        self.assertGreaterEqual(props.pci_bus_id, 0)
-        self.assertGreaterEqual(props.pci_device_id, 0)
+        pci_ids = (props.pci_domain_id, props.pci_bus_id, props.pci_device_id)
+        if all(v == -1 for v in pci_ids):
+            self.skipTest("Device does not report aspect::ext_intel_pci_address")
+        for v in pci_ids:
+            self.assertGreaterEqual(v, 0)
         if IS_LINUX:
             pci_addr = f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}.0"
-            self.assertTrue(os.path.isdir(f"/sys/bus/pci/devices/{pci_addr}"))
+            sysfs_dir = f"/sys/bus/pci/devices/{pci_addr}"
+            self.assertTrue(os.path.isdir(sysfs_dir))
+            with open(f"{sysfs_dir}/device") as f:
+                self.assertEqual(int(f.read().strip(), 16), props.device_id)
             self.assertGreaterEqual(
                 _get_numa_node_index_for_device_index(device_index=0), 0
             )
