@@ -713,6 +713,13 @@ def _arithmetic_opmath(p, x, y):
 
 STRICT_CASES += [
     Case(
+        "xlogy_scalar_log",
+        lambda p, x: torch.xlogy(x, 2.7296853065490723),
+        lambda p: (torch.linspace(-10, 10, 1024, dtype=p.dtype, device=p.device),),
+        dtypes=(torch.float32,),
+        grid={"numerics": STRICT_MODES},
+    ),
+    Case(
         "quotient_specials",
         _quotient,
         _quotient_inputs,
@@ -2303,7 +2310,6 @@ POINTWISE_XFAIL = frozenset(
     {
         ("acosh", "float32"),
         ("asinh", "float32"),
-        ("xlogy", "float32"),
         ("float_power", "bfloat16"),
         ("float_power", "float16"),
         ("float_power", "float32"),
