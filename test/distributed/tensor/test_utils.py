@@ -36,6 +36,7 @@ from torch.distributed.tensor._utils import (
     _compute_local_shape_and_chunks,
     _compute_local_shape_and_global_offset,
     _flat_layouts_match,
+    _may_be_empty,
     _shard_chains,
     compute_global_tensor_info,
     compute_global_tensor_shape,
@@ -2433,6 +2434,33 @@ class TestFlatLayoutsMatch(TestCase):
             )
             self.assertEqual(got, expected, msg=str(args))
         self.assertGreater(decided, 800)
+
+
+class TestMayBeEmpty(TestCase):
+    def test_may_be_empty_with_empty_chunks_before_the_last_mesh_dim(self):
+        """A chunk that runs empty before its chain ends makes a layout possibly empty."""
+        cases = [
+            ((0,), [[0]], (2,), True),
+            ((1,), [[0, 1]], (2, 2), True),
+            ((9,), [[0, 1]], (4, 2), True),
+            ((5,), [[0, 1]], (2, 2), False),
+        ]
+        for shape, chains, mesh_shape, expected in cases:
+            with self.subTest(shape=shape, chains=chains, mesh_shape=mesh_shape):
+                self.assertEqual(_may_be_empty(shape, chains, mesh_shape), expected)
+
+    def test_may_be_empty_matches_every_rank(self):
+        """_may_be_empty, which visits a few ranks per mesh dim, finds an empty local
+        tensor on seeded random layouts exactly when some rank has one."""
+        rng = random.Random(0)
+        for _ in range(1000):
+            mesh_shape = [rng.choice([1, 2, 2, 3, 4]) for _ in range(rng.randint(1, 3))]
+            shape = _random_shape(rng, rng.choice([0, 1, 2, 3, 4, 5, 6, 9, 12, 16]))
+            chains = _random_chains(rng, len(shape), mesh_shape)
+            locals_ = _local_tensors(shape, chains, mesh_shape).values()
+            expected = any(local.numel() == 0 for local in locals_)
+            got = _may_be_empty(shape, chains, mesh_shape)
+            self.assertEqual(got, expected, msg=str((shape, chains, mesh_shape)))
 
 
 class TestShardChains(LocalTensorTestBase):
