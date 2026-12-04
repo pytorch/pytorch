@@ -1385,6 +1385,9 @@ struct PrivatePool {
   // cudaMalloc_count drop to zero, we can delete this PrivatePool from
   // graph_pools.
   int cudaMalloc_count{0};
+  // While set, an allocation routed here that finds no free block is served
+  // as if no pool were routed; see setNoGrow.
+  bool no_grow{false};
   // Instead of maintaining private BlockPools here, I could stuff all blocks
   // (private or no) into the top-level large_blocks and small_blocks, and
   // distinguish private blocks by adding a "pool id" check above the stream
@@ -1943,6 +1946,23 @@ class DeviceCachingAllocator {
         get_free_block(params)
         // Trigger callbacks and retry search
         || (trigger_free_memory_callbacks(params) && get_free_block(params));
+
+    // A no-grow pool's allocation that finds no free block is served as if no
+    // pool were routed.
+    if (!block_found && pool.owner_PrivatePool &&
+        pool.owner_PrivatePool->no_grow) {
+      BlockPool& default_pool =
+          size <= kSmallSize ? small_blocks : large_blocks;
+      params = AllocParams(
+          device_id,
+          size,
+          block_reuse_stream,
+          &default_pool,
+          alloc_size,
+          CUDAAllocatorConfig::expandable_segments());
+      params.stat_types = get_stat_types_for_pool(default_pool);
+      block_found = get_free_block(params);
+    }
 
     // Can't reuse an existing block; try to get a new one.
     if (!block_found) {
@@ -3384,6 +3404,69 @@ class DeviceCachingAllocator {
     // Choose if this pool should not split a segment
     std::lock_guard<std::recursive_mutex> lock(mutex);
     no_split_pools.insert(mempool_id);
+  }
+
+  void setNoGrow(MempoolId_t mempool_id, bool no_grow) {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    auto it = graph_pools.find(mempool_id);
+    TORCH_CHECK(it != graph_pools.end(), "setNoGrow: unknown pool");
+    it->second->no_grow = no_grow;
+  }
+
+  size_t setPoolStream(MempoolId_t mempool_id, cudaStream_t stream) {
+    auto context = maybeGatherContext(RecordContext::STATE);
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    // A capture may be allocating from the pool under its current stream.
+    TORCH_CHECK(
+        !capture_tracker_.hasActiveCaptures(),
+        "setPoolStream: not allowed while a CUDA graph capture is underway");
+    auto it = graph_pools.find(mempool_id);
+    TORCH_CHECK(it != graph_pools.end(), "setPoolStream: unknown pool");
+    // A block freed while another stream still used it (recordStream) waits
+    // on an event, in no free list: wait for those uses, so it is free and
+    // moves with its segment.
+    if (!cuda_events.empty()) {
+      synchronize_and_free_events(context, it->second.get());
+    }
+    size_t free_bytes = 0;
+    for (BlockPool* pool :
+         {&it->second->small_blocks, &it->second->large_blocks}) {
+      free_bytes += retag_segments_with_free_blocks(*pool, stream);
+    }
+    return free_bytes;
+  }
+
+  // Moves the mapped blocks of every segment of `pool` that has a free block
+  // to `stream`. Blocks of a segment share a stream (try_merge_blocks doesn't
+  // check it), so whole segments move. Unmapped blocks and expandable
+  // segments keep theirs: they are only used to grow the pool. Returns the
+  // bytes of the free blocks.
+  size_t retag_segments_with_free_blocks(BlockPool& pool, cudaStream_t stream) {
+    const std::vector<Block*> free_blocks(
+        pool.blocks.begin(), pool.blocks.end());
+    size_t free_bytes = 0;
+    for (Block* block : free_blocks) {
+      pool.erase_from_blocks(block);
+      free_bytes += block->size;
+    }
+    for (Block* block : free_blocks) {
+      if (block->stream == stream) {
+        continue; // its segment is done
+      }
+      Block* head = block;
+      while (head->prev) {
+        head = head->prev;
+      }
+      for (Block* b = head; b; b = b->next) {
+        if (b->mapped) {
+          b->stream = stream;
+        }
+      }
+    }
+    for (Block* block : free_blocks) {
+      pool.insert_into_blocks(block);
+    }
+    return free_bytes;
   }
 
   // See Note [Interaction with CUDA graph capture]
@@ -5662,6 +5745,21 @@ class NativeCachingAllocator : public CUDAAllocator {
   void setNoSplit(c10::DeviceIndex device, MempoolId_t mempool_id) override {
     assertValidDevice(device);
     device_allocator[device]->setNoSplit(std::move(mempool_id));
+  }
+
+  void setNoGrow(c10::DeviceIndex device, MempoolId_t mempool_id, bool no_grow)
+      override {
+    assertValidDevice(device);
+    device_allocator[device]->setNoGrow(std::move(mempool_id), no_grow);
+  }
+
+  size_t setPoolStream(
+      c10::DeviceIndex device,
+      MempoolId_t mempool_id,
+      cudaStream_t stream) override {
+    assertValidDevice(device);
+    return device_allocator[device]->setPoolStream(
+        std::move(mempool_id), stream);
   }
 
   // CUDAGraph interactions
