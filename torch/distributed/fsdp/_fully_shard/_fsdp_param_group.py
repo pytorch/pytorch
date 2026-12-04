@@ -636,7 +636,7 @@ class FSDPParamGroup:
         if self._manual_reshard:
             return
         if self._training_state == TrainingState.FORWARD:
-            if self.post_forward_mesh_info is None:
+            if not self._reshard_after_forward:
                 return
             if self._use_post_forward_mesh:
                 self._to_sharded_post_forward()

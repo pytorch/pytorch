@@ -4485,20 +4485,25 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
                 mock.MagicMock(wraps=seq_g._reduce_scatter_comm),
             ) as seq_rs,
         ):
+            gen = torch.Generator()
             for idx in range(4):
-                torch.manual_seed(100 * self.rank + idx)
-                c = torch.randn(4, 16)
+                gen.manual_seed(100 * self.rank + idx)
+                c = torch.randn(4, 16, generator=gen)
                 seq_m.head(seq_m.norm(c)).sum().backward()
                 seq_ref.head(seq_ref.norm(c)).sum().backward()
         self.assertEqual(seq_ag.call_count, 8)
         self.assertEqual(seq_rs.call_count, 4)
         self.assertIsNone(seq_m.head._get_fsdp_state()._state_ctx.iter_forward_root)
-        # Standalone single-member head(c.detach()) after no_grad eval also reduces.
+        # Consecutive frozen-input standalone calls (e.g. frozen backbone + MTP)
+        # followed by separate backwards both attach pre-backward hooks & reduce.
         with torch.no_grad():
             _ = seq_m(tokens)
-        c_ev = torch.randn(4, 16)
-        seq_m.head(c_ev).sum().backward()
-        seq_ref.head(c_ev).sum().backward()
+        gen.manual_seed(200 + self.rank)
+        c0, c1 = torch.randn(4, 16, generator=gen), torch.randn(4, 16, generator=gen)
+        a, b = seq_m.head(c0), seq_m.head(c1)
+        a.sum().backward()
+        b.sum().backward()
+        (seq_ref.head(c0).sum() + seq_ref.head(c1).sum()).backward()
         for (_, p), (_, rp) in zip(
             seq_m.head.named_parameters(), seq_ref.head.named_parameters()
         ):
