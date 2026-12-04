@@ -677,7 +677,9 @@ def propagate_shape_and_sharding(
       and a _StridedShard of the first dim stays only if it lines up with the
       flattened dim
     - An output dimension that is a split of the input dimension can only be sharded
-      if the leftmost split size is divisible by the mesh dimension
+      if the leftmost split size is divisible by the mesh dimension, and only if each
+      mesh dimension's output shards then hold its input shards' elements (see
+      ``_ViewShardingPropagator._check_nested_splits``)
 
     With ``strict_view``, a shard the rule cannot keep raises, except for the replicate
     fallbacks the rule records; otherwise it is redistributed. With ``allow_copy`` (an
@@ -892,7 +894,11 @@ class _ViewShardingPropagator:
         input_tgt_placements: Sequence[Placement],
         input_to_output_tensor_dims: dict[int, list[int]],
     ) -> list[Placement]:
-        """Phase 2: consume analyze() outputs, return final output placements."""
+        """Phase 2: consume analyze() outputs, return the output placements.
+
+        Raises if the shards of a split would not hold the input's elements (see
+        ``_check_nested_splits``).
+        """
         # (input_dim, output_dim) pairs claimed by earlier mesh dims
         # (via _rewrite_strided_shard), to avoid double-assignment.
         strided_shard_claimed_dims: set[ClaimedDim] = set()
@@ -925,6 +931,7 @@ class _ViewShardingPropagator:
                 output_placements.append(placement)
             else:
                 output_placements.append(p)
+        self._check_nested_splits(input_tgt_placements, output_placements)
         return output_placements
 
     # ------------------------------------------------------------------
@@ -1104,24 +1111,26 @@ class _ViewShardingPropagator:
 
     @staticmethod
     def _chunk_layout(
-        size: int, split_factor: int, mesh_size: int, scale: int = 1
+        size: int, split_factor: int, mesh_size: int, scale: int = 1, copies: int = 1
     ) -> tuple[int, ...]:
         """Describe which rank holds each element after a ``_StridedShard`` split.
 
         ``size`` rows of ``scale`` elements are chunked into ``split_factor`` pieces
-        and every piece into ``mesh_size`` chunks. Rank 0 holds everything when the
-        mesh dim has one rank or no piece has two rows. Otherwise no two adjacent
-        chunks share a rank, so the sizes of the full pieces, the last piece and
-        their chunks, in elements, determine the rank of every element: two splits
-        of the same number of elements hold the same elements on every rank iff
-        their layouts are equal.
+        and every piece into ``mesh_size`` chunks; the result is repeated ``copies``
+        times. Rank 0 holds everything when the mesh dim has one rank or no piece
+        has two rows. Otherwise the sizes of the full pieces, the last piece and
+        their chunks, in elements, and the number of full pieces determine the rank
+        of every element: two splits of the same number of elements with equal
+        layouts hold the same elements on every rank. Without repeats, no two
+        adjacent chunks share a rank, so the converse holds too.
         """
         piece = -(-size // split_factor)
         if piece <= 1 or mesh_size == 1:
-            return (size * scale,)
-        rest = size % piece
+            return (size * scale * copies,)
+        full, rest = divmod(size, piece)
         return (
             piece * scale,
+            full * copies,
             -(-piece // mesh_size) * scale,
             rest * scale,
             -(-rest // mesh_size) * scale,
@@ -1397,6 +1406,121 @@ class _ViewShardingPropagator:
                     and flattened_shard_size % inner_size == 0
                 ):
                     return candidate_dim
+        return None
+
+    def _check_nested_splits(
+        self,
+        input_placements: Sequence[Placement],
+        output_placements: Sequence[Placement],
+    ) -> None:
+        """Raise unless every split's output shards hold the elements of its input shards.
+
+        The rewrite maps each mesh dim's shard on its own; check its result for
+        every split of sharded input dims, nested or not (see ``_split_mismatch``).
+        Empty tensors are not checked.
+        """
+        from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+        if statically_known_true(math.prod(self.global_input_shape) == 0):
+            return
+        groups: dict[tuple[int, ...], list[int]] = {}
+        for out_dim, cmd in enumerate(self.rule):
+            if isinstance(cmd, Split):
+                src = cmd.input_dim
+                dims = list(src.inputs()) if isinstance(src, Flatten) else [src]
+                if all(isinstance(d, InputDim) for d in dims):
+                    key = tuple(cast(InputDim, d).input_dim for d in dims)
+                    groups.setdefault(key, []).append(out_dim)
+        for in_dims, out_dims in groups.items():
+            out_dims.sort(key=lambda d: cast(Split, self.rule[d]).split_id)
+            m = self._split_mismatch(
+                in_dims, out_dims, input_placements, output_placements
+            )
+            if m is not None:
+                raise RuntimeError(
+                    f"Cannot unflatten unevenly sharded tensor: "
+                    f"{output_placements[m]} on mesh dimension {m} would not hold "
+                    f"the elements of {input_placements[m]} of the input. "
+                    f"Please redistribute the tensor before this operation."
+                )
+
+    def _split_mismatch(
+        self,
+        in_dims: tuple[int, ...],
+        out_dims: list[int],
+        input_placements: Sequence[Placement],
+        output_placements: Sequence[Placement],
+    ) -> int | None:
+        """The first mesh dim whose shards of the split ``in_dims`` -> ``out_dims`` differ.
+
+        Each mesh dim must chunk the local input and the local output alike (see
+        ``_chunk_layout``) for every pair of local shapes that the earlier mesh
+        dims leave: ranks with the same local input shape hold the same number of
+        elements, which fixes their local output shape. A split that widens every
+        input element into ``scale`` adjacent output elements (view_as_real) is
+        compared in output elements. Symbolic sizes are not checked.
+        """
+        group_shape = tuple(cast(Split, self.rule[out_dims[0]]).group_shape)
+        in_shape = tuple(self.global_input_shape[d] for d in in_dims)
+        pairs = list(zip(input_placements, output_placements))
+        sharded = [
+            m
+            for m, (p, q) in enumerate(pairs)
+            if (isinstance(p, Shard | _StridedShard) and p.dim in in_dims)
+            or (isinstance(q, Shard | _StridedShard) and q.dim in out_dims)
+        ]
+        split_factors = [
+            p.split_factor
+            for m in sharded
+            for p in pairs[m]
+            if isinstance(p, _StridedShard)
+        ]
+        values = [*in_shape, *group_shape, *split_factors]
+        if (
+            not sharded
+            or not all(isinstance(v, int) for v in values)
+            or math.prod(group_shape) % math.prod(in_shape)
+        ):
+            return None
+        scale = math.prod(group_shape) // math.prod(in_shape)
+        shapes = {(in_shape, group_shape)}
+        for m in sharded:
+            (p, q), mesh_size = pairs[m], self.mesh_sizes[m]
+            if not (
+                isinstance(p, Shard | _StridedShard)
+                and p.dim in in_dims
+                and isinstance(q, Shard | _StridedShard)
+                and q.dim in out_dims
+            ):
+                return m
+            i, j = in_dims.index(p.dim), out_dims.index(q.dim)
+            in_sf = cast(int, p.split_factor) if isinstance(p, _StridedShard) else 1
+            out_sf = cast(int, q.split_factor) if isinstance(q, _StridedShard) else 1
+            next_shapes = set()
+            for local_in, local_out in shapes:
+                in_outer = math.prod(local_in[:i])
+                in_inner = math.prod(local_in[i + 1 :]) * scale
+                out_outer = math.prod(local_out[:j])
+                out_inner = math.prod(local_out[j + 1 :])
+                if local_in[i] * in_outer * in_inner == 0:
+                    continue
+                in_layout = self._chunk_layout(
+                    local_in[i], in_sf, mesh_size, in_inner, in_outer
+                )
+                out_layout = self._chunk_layout(
+                    local_out[j], out_sf, mesh_size, out_inner, out_outer
+                )
+                if in_layout != out_layout:
+                    return m
+                for size in self._local_sizes(local_in[i], in_sf, mesh_size):
+                    out_size = size * in_outer * in_inner // (out_outer * out_inner)
+                    next_shapes.add(
+                        (
+                            (*local_in[:i], size, *local_in[i + 1 :]),
+                            (*local_out[:j], out_size, *local_out[j + 1 :]),
+                        )
+                    )
+            shapes = next_shapes
         return None
 
     def _rewrite_plain_shard(
