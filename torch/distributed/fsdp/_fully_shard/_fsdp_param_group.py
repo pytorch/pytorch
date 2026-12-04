@@ -23,6 +23,7 @@ from torch.utils.hooks import RemovableHandle
 
 from ._fsdp_api import CPUOffloadPolicy, MixedPrecisionPolicy, OffloadPolicy
 from ._fsdp_collectives import (
+    _collect_current_stream_grad_keepalive,
     _default_all_gather_output_fn,
     _default_reduce_scatter_input_fn,
     _wait_all_gather,
@@ -116,6 +117,7 @@ class FSDPCommContext:
         # allocation stream waits on the accompanying event.
         self.reduce_scatter_states: list[_DeferredFree] = []
         self.reduce_scatter_output_states: list[_DeferredFree] = []
+        self.post_reduce_grad_states: list[_DeferredFree] = []
         # Effective cap on retained reduce_scatter_states, resolved from the
         # per-group reduce_scatter_max_input_buffers in
         # FSDPState._init_shared_state. It lives here, not per group, because
@@ -141,32 +143,35 @@ class FSDPCommContext:
             self._release_deferred_free(oldest, wait_stream=current_stream)
             del oldest
 
-    def release_reduce_scatter_output_states_for_group(
-        self, param_group: FSDPParamGroup
-    ) -> None:
-        remaining: list[_DeferredFree] = []
-        for entry in self.reduce_scatter_output_states:
-            if entry.param_group is param_group:
-                self._release_deferred_free(entry)
-            else:
-                remaining.append(entry)
-        self.reduce_scatter_output_states = remaining
+    def release_post_reduce_states_for_group(self, param_group: FSDPParamGroup) -> None:
+        for attr in ("reduce_scatter_output_states", "post_reduce_grad_states"):
+            remaining: list[_DeferredFree] = []
+            for entry in getattr(self, attr):
+                if entry.param_group is param_group:
+                    self._release_deferred_free(entry)
+                else:
+                    remaining.append(entry)
+            setattr(self, attr, remaining)
 
     def release_all_deferred_frees(self) -> None:
-        for entry in self.reduce_scatter_states:
-            self._release_deferred_free(entry)
-        self.reduce_scatter_states.clear()
-        for entry in self.reduce_scatter_output_states:
-            self._release_deferred_free(entry)
-        self.reduce_scatter_output_states.clear()
+        for states in (
+            self.reduce_scatter_states,
+            self.reduce_scatter_output_states,
+            self.post_reduce_grad_states,
+        ):
+            for entry in states:
+                self._release_deferred_free(entry)
+            states.clear()
 
     def has_foreign_deferred_frees(self, param_group_set: set[FSDPParamGroup]) -> bool:
         return any(
             entry.param_group not in param_group_set
-            for entry in self.reduce_scatter_states
-        ) or any(
-            entry.param_group not in param_group_set
-            for entry in self.reduce_scatter_output_states
+            for states in (
+                self.reduce_scatter_states,
+                self.reduce_scatter_output_states,
+                self.post_reduce_grad_states,
+            )
+            for entry in states
         )
 
     def get_all_gather_streams(
@@ -651,7 +656,7 @@ class FSDPParamGroup:
         if self._post_reduce_event is not None:
             current_stream.wait_event(self._post_reduce_event)
             self._post_reduce_event = None
-        self.comm_ctx.release_reduce_scatter_output_states_for_group(self)
+        self.comm_ctx.release_post_reduce_states_for_group(self)
         if self._reshard_after_forward_event is not None:
             self.comm_ctx.wait_all_gather_streams_on_event(
                 self._reshard_after_forward_event
@@ -826,41 +831,53 @@ class FSDPParamGroup:
                         partial_input = self._prepare_partial_reduce_output(
                             fsdp_params_with_grad, partial_sizes, reduce_dtype
                         )
-                (
-                    reduce_scatter_input,
-                    reduce_scatter_event,
-                    post_reduce_stream,
-                    self._post_reduce_event,
-                    all_reduce_input,
-                    all_reduce_event,
-                    self._partial_reduce_output,
-                ) = foreach_reduce(
-                    fsdp_params_with_grad,
-                    unsharded_grads,
+                post_reduce_keepalive: list[torch.Tensor] = []
+                alloc_stream = self.device_handle.current_stream()
+                with _collect_current_stream_grad_keepalive(post_reduce_keepalive):
                     (
-                        # pyrefly: ignore [bad-argument-type]
-                        self._reduce_scatter_process_group
-                        if isinstance(self.mesh_info, FSDPMeshInfo)
-                        else None  # pyre-fixme[6]
-                    ),
-                    self.comm_ctx.reduce_scatter_stream,
-                    self._reduce_scatter_comm,
-                    reduce_dtype,
-                    self.device,
-                    self.gradient_divide_factor,
-                    (
-                        self._all_reduce_process_group
-                        if isinstance(self.mesh_info, DDPMeshInfo)
-                        else None
-                    ),
-                    all_reduce_stream,
-                    self.all_reduce_grads,
-                    partial_input,
-                    self._all_reduce_hook,
-                    self.force_sum_reduction_for_comms,
-                    prepare_reduce_scatter_inputs=self._prepare_reduce_scatter_inputs,
-                    all_reduce_comm=self._all_reduce_comm,
-                )
+                        reduce_scatter_input,
+                        reduce_scatter_event,
+                        post_reduce_stream,
+                        self._post_reduce_event,
+                        all_reduce_input,
+                        all_reduce_event,
+                        self._partial_reduce_output,
+                    ) = foreach_reduce(
+                        fsdp_params_with_grad,
+                        unsharded_grads,
+                        (
+                            # pyrefly: ignore [bad-argument-type]
+                            self._reduce_scatter_process_group
+                            if isinstance(self.mesh_info, FSDPMeshInfo)
+                            else None  # pyre-fixme[6]
+                        ),
+                        self.comm_ctx.reduce_scatter_stream,
+                        self._reduce_scatter_comm,
+                        reduce_dtype,
+                        self.device,
+                        self.gradient_divide_factor,
+                        (
+                            self._all_reduce_process_group
+                            if isinstance(self.mesh_info, DDPMeshInfo)
+                            else None
+                        ),
+                        all_reduce_stream,
+                        self.all_reduce_grads,
+                        partial_input,
+                        self._all_reduce_hook,
+                        self.force_sum_reduction_for_comms,
+                        prepare_reduce_scatter_inputs=self._prepare_reduce_scatter_inputs,
+                        all_reduce_comm=self._all_reduce_comm,
+                    )
+                if post_reduce_keepalive:
+                    self.comm_ctx.post_reduce_grad_states.append(
+                        _DeferredFree(
+                            tuple(post_reduce_keepalive),
+                            self._post_reduce_event,
+                            alloc_stream,
+                            self,
+                        )
+                    )
                 self.comm_ctx._last_post_reduce_events[post_reduce_stream] = (
                     self._post_reduce_event
                 )
@@ -1093,7 +1110,7 @@ class FSDPParamGroup:
         if self._post_reduce_event is not None:
             self.device_handle.current_stream().wait_event(self._post_reduce_event)
             self._post_reduce_event = None
-        self.comm_ctx.release_reduce_scatter_output_states_for_group(self)
+        self.comm_ctx.release_post_reduce_states_for_group(self)
 
     def _backward_prefetch(self) -> None:
         if self._training_state == TrainingState.PRE_BACKWARD:
