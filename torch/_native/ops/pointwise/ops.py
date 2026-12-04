@@ -134,7 +134,7 @@ def _rad2deg(x: StorageScalar) -> ComputeScalar:
 def _logaddexp(x: StorageScalar, y: StorageScalar) -> ComputeScalar:
     x, y = _opmath(x), _opmath(y)
     d = x - y if x > y else y - x
-    m = x if x > y else y  # noqa: FURB136 -- builtin max() does not lower in the DSL
+    m = x if x > y else y  # noqa: FURB136 -- preserve NaNs and ties
     inf = x.__class__(float("inf"))
     same_inf = (x == y) and ((x == inf) or (x == -inf))
     return m if same_inf else m + cute.math.log1p(cute.math.exp(-d))
@@ -255,7 +255,7 @@ def _logit(x: StorageScalar, eps: ComputeScalar) -> ComputeScalar:
     neg = eps < z
     lo = x if neg else eps
     hi = x if neg else one - eps
-    zc = lo if x < lo else (hi if x > hi else x)  # noqa: FURB136 -- min() does not lower
+    zc = lo if x < lo else (hi if x > hi else x)  # noqa: FURB136 -- retain NaNs
     return cute.math.log(zc / (one - zc))
 
 
@@ -413,7 +413,7 @@ def _remainder_int(x: StorageScalar, y: StorageScalar) -> StorageScalar:
     z = x.__class__(0)
     if const_expr(not x.__class__.signed):
         r = _fmod_int(x, y if y != z else x.__class__(1))
-        return r if y != z else x.__class__((1 << x.__class__.width) - 1)
+        return r if y != z else ~z
     r = _fmod_int(x, y)
     return r + y if (r != z) and ((r < z) != (y < z)) else r
 
@@ -525,8 +525,8 @@ def _bitwise_right_shift(x: StorageScalar, y: StorageScalar) -> StorageScalar:
 
 @cute.jit
 def _frexp(x: StorageScalar) -> tuple[ComputeScalar, Int32]:
-    x = _opmath(x)
-    return _fpbits.frexp(x)
+    mantissa, exponent = _fpbits.frexp(_opmath(x))
+    return mantissa, Int32(exponent)
 
 
 @cute.jit
@@ -557,8 +557,8 @@ def _linspace(
     start: ComputeScalar,
     end: ComputeScalar,
     step: ComputeScalar,
-    halfway: ComputeScalar,
-    last: ComputeScalar,
+    halfway: Int64,
+    last: Int64,
 ) -> ComputeScalar:
     f = ind.to(start.__class__)
     fwd = start + step * f
@@ -618,7 +618,7 @@ def _logaddexp2(x: StorageScalar, y: StorageScalar) -> ComputeScalar:
     # Use the stable base-2 form, preserving equal infinities as in _logaddexp.
     x, y = _opmath(x), _opmath(y)
     d = x - y if x > y else y - x
-    m = x if x > y else y  # noqa: FURB136 -- builtin max() does not lower in the DSL
+    m = x if x > y else y  # noqa: FURB136 -- preserve NaNs and ties
     inf = x.__class__(float("inf"))
     same_inf = (x == y) and ((x == inf) or (x == -inf))
     inv_log2 = x.__class__(1.4426950408889634)
@@ -627,10 +627,9 @@ def _logaddexp2(x: StorageScalar, y: StorageScalar) -> ComputeScalar:
 
 @cute.jit
 def _entr(x: StorageScalar) -> ComputeScalar:
-    # log(0) supplies the negative-input result without an infinity literal.
     x = _opmath(x)
     z = x.__class__(0.0)
-    neg_inf = cute.math.log(z)
+    neg_inf = x.__class__(float("-inf"))
     return (
         x
         if x != x
