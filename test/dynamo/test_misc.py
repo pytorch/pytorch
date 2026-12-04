@@ -5730,6 +5730,29 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(cfg.sizes[0], 1)
         self.assertEqual(cfg.mapping["a"], 10)
 
+    @parametrize("layout", ["contiguous", "transpose", "slice"])
+    @parametrize("dtype", [np.int64, np.float64, np.complex128])
+    def test_numpy_deepcopy(self, layout, dtype):
+        def fn(x):
+            values = copy.deepcopy([x, x])
+            values[0][...] += 2
+            return values[0], values[1], x
+
+        x = np.arange(24, dtype=dtype).reshape(4, 6)
+        if layout == "transpose":
+            x = x.T
+        elif layout == "slice":
+            x = x[::2, ::2]
+        original = x.copy()
+        counter = CompileCounter()
+        actual = torch.compile(fn, backend=counter, fullgraph=True)(x)
+        self.assertEqual(actual[0], original + 2)
+        self.assertEqual(actual[1], original + 2)
+        self.assertEqual(actual[2], original)
+        self.assertIs(actual[0], actual[1])
+        self.assertFalse(np.shares_memory(actual[0], x))
+        self.assertEqual(counter.frame_count, 1)
+
     def test_copy_namedtuple_and_user_object(self):
         # namedtuple is a tuple subclass with __slots__ = () and no __dict__; it
         # must reduce via __getnewargs__ rather than obj.__dict__. Also exercise
