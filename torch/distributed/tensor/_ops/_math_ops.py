@@ -18,6 +18,7 @@ from torch.distributed.tensor._op_schema import (
 from torch.distributed.tensor._ops._pointwise_ops import (
     _common_pointwise_single_dim_strategy,
 )
+from torch.distributed.tensor._ops.autogen import _find_out_variant_overloads
 from torch.distributed.tensor._ops.single_dim_strategy import (
     _ShardingPlaceholder,
     register_single_dim_strategy,
@@ -2464,6 +2465,14 @@ _BATCH_NORM_OPS = [
     aten.cudnn_batch_norm_backward.default,
     aten.miopen_batch_norm_backward.default,
 ]
+# auto_register_op_variants gives the out= overloads of the ops with a
+# single-dim strategy that strategy, limited to the placements of their out
+# tensors, so they are checked too.
+_BATCH_NORM_OPS += [
+    out_op
+    for op in _BATCH_NORM_SINGLE_DIM_OPS
+    for out_op, _ in _find_out_variant_overloads(op)
+]
 _BATCH_NORM_UPDATING_STATS_IN_PLACE = {
     aten.native_batch_norm,
     aten._native_batch_norm_legit,
@@ -2531,7 +2540,12 @@ def _batch_norm_selected_strategy_check(
     if not eligible:
         # A rule without an all-Replicate candidate may leave nothing to name:
         # its selection is kept, as without the check. More channels help only
-        # if some candidate keeps the running stats where they are.
+        # if some candidate keeps the running stats where they are. The
+        # candidates of an out= overload keep its out tensors where they are,
+        # so out tensors that are sharded, like running stats in training, are
+        # among the tensors to replicate.
+        outs = [n for n in spec_names if op._schema.arguments[names.index(n)].is_out]
+        kept.update((n, cast(DTensorSpec, args[n])) for n in outs)
         stuck = [n for n, spec in kept.items() if not spec.is_replicated()]
         if not stuck:
             return selected
@@ -2542,11 +2556,16 @@ def _batch_norm_selected_strategy_check(
         hint = f"Replicate {tensors}"
         if more_channels_help and any(p.is_shard(1) for p in input_spec.placements):
             hint += ", or give every rank at least one channel"
+        fixed = []
+        if any(n not in outs for n in stuck):
+            fixed.append("running stats that training updates in place")
+        if any(n in outs for n in stuck):
+            fixed.append("out= tensors")
         raise RuntimeError(
             f"{op}: every strategy that keeps {tensors} {where} leaves some rank "
             f"none of the input's {input_spec.shape[1]} channels on mesh "
-            f"{tuple(input_spec.mesh.shape)}, and running stats that training "
-            f"updates in place cannot move. {hint}."
+            f"{tuple(input_spec.mesh.shape)}, and {' and '.join(fixed)} cannot "
+            f"move. {hint}."
         )
     return _select_min_cost_strategy(OpStrategy(eligible), op_schema)
 
