@@ -3175,6 +3175,16 @@ def unsupported_output_tensor(t: torch.Tensor, node=None):
     return t.is_cpu and config.disable_cpp_codegen
 
 
+_strict_complex_lowerings: dict[Any, tuple[torch.dtype, ...]] = {
+    **dict.fromkeys(
+        [
+            aten.mv.default,
+        ],
+        (torch.complex64, torch.complex128),
+    ),
+}
+
+
 def fallback_node_due_to_unsupported_type(node: torch.fx.Node, allow_cpu_inputs=True):
     # These wrappers must be decomposed regardless of tensor type. The resulting
     # operators are checked independently for unsupported types during lowering.
@@ -3186,6 +3196,15 @@ def fallback_node_due_to_unsupported_type(node: torch.fx.Node, allow_cpu_inputs=
 
     # Custom fallback lowering
     if node.target is aten.view_as_complex.default:
+        return False
+
+    complex_dtypes = _strict_complex_lowerings.get(node.target, ())
+    value = node.meta.get("val")
+    if (
+        isinstance(value, torch.Tensor)
+        and value.dtype in complex_dtypes
+        and is_strict_cuda_triton(value.device)
+    ):
         return False
 
     if node.op == "placeholder":
@@ -3963,6 +3982,17 @@ _maybe_layout_constraints[aten.mv.default] = constrain_to_fx_exact_strides
 
 @register_lowering(aten.mv.default, type_promotion_kind=None)
 def mv(input, vector):
+    if is_strict_cuda_triton(input.get_device()) and input.get_dtype() in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+        torch.complex64,
+        torch.complex128,
+    ):
+        from .kernel.cuda_native_mv import cuda_native_mv
+
+        return cuda_native_mv(input, vector)
     return fallback_mv(input, vector)
 
 
@@ -9222,6 +9252,19 @@ def complex_components(x):
     components = TensorBox.create(ir.ComplexView.create(aten.view_as_real.default, x))
     real, imag = select(components, -1, 0), select(components, -1, 1)
     return real, neg(imag) if conjugate else imag
+
+
+def _complex_from_parts(
+    real, imag, require=ir.ExternKernel.require_contiguous_strides, constrain=False
+):
+    parts = require(cat((unsqueeze(real, -1), unsqueeze(imag, -1)), -1))
+    result = TensorBox.create(
+        ir.ComplexView.create(aten.view_as_complex.default, parts)
+    )
+    node = V.graph.current_node
+    if constrain and node is not None:
+        return constrain_to_fake_tensor(result, node.meta.get("val"))
+    return result
 
 
 pointwise_add = add
