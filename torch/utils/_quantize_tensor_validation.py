@@ -7,6 +7,7 @@ class _TensorQuantFormat(Enum):
     # A private enum to help keep quantization validation sane
     # TODO(future PR): also use this for F.scaled_mm and F.scaled_grouped_mm
     MXFP8 = "mxfp8"
+    MXFP4 = "mxfp4"
 
 
 def _get_quant_format(
@@ -15,11 +16,15 @@ def _get_quant_format(
     from torch.nn.functional import ScalingAlgorithm, ScalingType
 
     if (
-        qdata_dtype == torch.float8_e4m3fn
+        qdata_dtype in (torch.float8_e4m3fn, torch.float4_e2m1fn_x2)
         and scaling_algorithm == ScalingAlgorithm.MXFP_E8M0_RU.value
         and scaling_type == ScalingType.BlockWise1x32.value
     ):
-        return _TensorQuantFormat.MXFP8
+        return (
+            _TensorQuantFormat.MXFP4
+            if qdata_dtype == torch.float4_e2m1fn_x2
+            else _TensorQuantFormat.MXFP8
+        )
     raise ValueError(
         "unsupported quantization format for "
         f"qdata_dtype={qdata_dtype}, scaling_algorithm={scaling_algorithm}, "
@@ -27,7 +32,7 @@ def _get_quant_format(
     )
 
 
-def _validate_mxfp8_inputs(
+def _validate_mxfp_inputs(
     quant_format: _TensorQuantFormat,
     input: torch.Tensor,
     dim: list[int] | tuple[int, int],
@@ -40,14 +45,16 @@ def _validate_mxfp8_inputs(
     )
     from torch.nn.functional import SwizzleType
 
-    if quant_format != _TensorQuantFormat.MXFP8:
+    if quant_format not in (_TensorQuantFormat.MXFP8, _TensorQuantFormat.MXFP4):
         raise AssertionError(f"Unsupported {quant_format=}")
+    if quant_format == _TensorQuantFormat.MXFP4:
+        torch._check_value(not square, lambda: "MXFP4 does not support square scaling")
     axes = normalize_quantize_dim(dim, input.ndim)
     swizzled = swizzle_type == SwizzleType.SWIZZLE_32_4_4.value
     if dual:
         torch._check_value(
             swizzled,
-            lambda: "dual mxfp8 quantization currently requires SWIZZLE_32_4_4",
+            lambda: f"dual {quant_format.value} quantization currently requires SWIZZLE_32_4_4",
         )
     else:
         torch._check_value(
@@ -65,7 +72,7 @@ def _quantize_tensor_validate_inputs(
     swizzle_type: int,
     scaling_type_use_square_block_size: bool,
 ) -> tuple[int, int]:
-    return _validate_mxfp8_inputs(
+    return _validate_mxfp_inputs(
         quant_format,
         input,
         dim,
@@ -82,6 +89,6 @@ def _quantize_tensor_dual_validate_inputs(
     swizzle_type: int,
     scaling_type_use_square_block_size: bool,
 ) -> tuple[int, int]:
-    return _validate_mxfp8_inputs(
+    return _validate_mxfp_inputs(
         quant_format, input, dim, swizzle_type, scaling_type_use_square_block_size, True
     )

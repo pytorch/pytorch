@@ -47,6 +47,8 @@ def _prepare_blockscaled_tma_launch(
 ) -> _PreparedBlockscaledTmaLaunch:
     r"""Allocate output storage for a prevalidated launch plan."""
 
+    pack_factor = 2 if spec.qdata_dtype == torch.float4_e2m1fn_x2 else 1
+    storage_dtype = torch.uint8 if pack_factor == 2 else spec.qdata_dtype
     output_m = scale_m = None
     if spec.do_dim_m:
         if spec.s_num_row_blk_m is None:
@@ -58,8 +60,10 @@ def _prepare_blockscaled_tma_launch(
                 f"expected s_num_col_blk_m, got {spec.s_num_col_blk_m}"
             )
         output_m = torch.empty(
-            (spec.B_product, spec.K, spec.M) if spec.is_batched else (spec.K, spec.M),
-            dtype=torch.float8_e4m3fn,
+            (spec.B_product, spec.K, spec.M // pack_factor)
+            if spec.is_batched
+            else (spec.K, spec.M // pack_factor),
+            dtype=storage_dtype,
             device=input.device,
         )
         scale_m = torch.empty(
@@ -79,8 +83,10 @@ def _prepare_blockscaled_tma_launch(
                 f"expected s_num_col_blk_k, got {spec.s_num_col_blk_k}"
             )
         output_k = torch.empty(
-            (spec.B_product, spec.M, spec.K) if spec.is_batched else (spec.M, spec.K),
-            dtype=torch.float8_e4m3fn,
+            (spec.B_product, spec.M, spec.K // pack_factor)
+            if spec.is_batched
+            else (spec.M, spec.K // pack_factor),
+            dtype=storage_dtype,
             device=input.device,
         )
         # Every slot is written by the kernel, so zero-initialization would launch a redundant
@@ -134,7 +140,7 @@ def _format_blockscaled_tma_output(
             (spec.B_product, *scale_m_shape) if spec.is_batched else scale_m_shape
         ).view(torch.float8_e8m0fnu)
         scale_m = scale_m.transpose(-2, -1)
-        output_m = output_m.transpose(-2, -1)
+        output_m = output_m.view(spec.qdata_dtype).transpose(-2, -1)
     if spec.do_dim_k:
         if output_k is None:
             raise AssertionError("expected output_k, got None")
@@ -156,6 +162,7 @@ def _format_blockscaled_tma_output(
             (spec.B_product, *scale_k_shape) if spec.is_batched else scale_k_shape
         )
         scale_k = scale_k.view(torch.float8_e8m0fnu)
+        output_k = output_k.view(spec.qdata_dtype)
 
     if spec.do_dim_k and not spec.do_dim_m:
         if output_k is None:
@@ -188,6 +195,7 @@ def _blockscaled_tma_impl_on_current_device(
     *,
     dual: bool,
     quant_block_size: tuple[int, int],
+    qdata_dtype: torch.dtype = torch.float8_e4m3fn,
 ) -> _BlockscaledTmaOutput:
     layout = _plan_matrix_input(
         input,
@@ -203,6 +211,7 @@ def _blockscaled_tma_impl_on_current_device(
         is_square_scaling=is_square_scaling,
         is_scale_swizzled=is_scale_swizzled,
         quant_block_size=quant_block_size,
+        qdata_dtype=qdata_dtype,
     )
     plan = _plan_blockscaled_tma_launch(input, layout, spec)
     input = _canonicalize_matrix_input(input, layout)
@@ -228,19 +237,21 @@ def _blockscaled_tma_impl_on_current_device(
         spec.is_scale_swizzled,
         spec.is_batched,
         spec.quant_block_size,
+        spec.qdata_dtype,
     )
     output_k, output_m = launch.output_k, launch.output_m
     tma_input = input
+    pack_factor = 2 if spec.qdata_dtype == torch.float4_e2m1fn_x2 else 1
     if spec.is_batched:
         B0, _, B1, _ = input.shape
         tma_input = input.permute(1, 3, 2, 0)
         output_k = (
-            output_k.view(B0, B1, spec.M, spec.K).permute(2, 3, 1, 0)
+            output_k.view(B0, B1, spec.M, spec.K // pack_factor).permute(2, 3, 1, 0)
             if output_k is not None
             else None
         )
         output_m = (
-            output_m.view(B0, B1, spec.K, spec.M).permute(2, 3, 1, 0)
+            output_m.view(B0, B1, spec.K, spec.M // pack_factor).permute(2, 3, 1, 0)
             if output_m is not None
             else None
         )
@@ -266,6 +277,7 @@ def _run_blockscaled_tma(
     *,
     dual: bool,
     quant_block_size: tuple[int, int],
+    qdata_dtype: torch.dtype = torch.float8_e4m3fn,
     **kwargs: object,
 ) -> _BlockscaledTmaOutput:
     if kwargs:
@@ -292,6 +304,7 @@ def _run_blockscaled_tma(
             is_scale_swizzled=is_scale_swizzled,
             dual=dual,
             quant_block_size=quant_block_size,
+            qdata_dtype=qdata_dtype,
         )
 
     if device == torch.cuda.current_device():
@@ -307,14 +320,16 @@ def _blockscaled_tma_impl(
     is_scale_swizzled: bool,
     *,
     quant_block_size: tuple[int, int] = (1, 32),
+    qdata_dtype: torch.dtype = torch.float8_e4m3fn,
     **kwargs: object,
 ) -> _TwoTensorOutput:
-    r"""_blockscaled_tma_impl(input, dim, is_square_scaling, is_scale_swizzled, *, quant_block_size=(1, 32), **kwargs) -> tuple[Tensor, Tensor]
+    r"""_blockscaled_tma_impl(input, dim, is_square_scaling, is_scale_swizzled, *, quant_block_size=(1, 32), qdata_dtype=torch.float8_e4m3fn, **kwargs) -> tuple[Tensor, Tensor]
 
-    Quantize an N-D tensor to MXFP8 with block scaling along ``dim[-1]``.
+    Quantize an N-D tensor to MXFP8 or MXFP4 with block scaling along ``dim[-1]``.
 
-    Only ``quant_block_size=(1, 32)`` is supported. The block sizes and scale
-    shapes described below refer to this configuration.
+    Only ``quant_block_size=(1, 32)`` is supported. MXFP4 does not support
+    square scaling. The block sizes and scale shapes below refer to this
+    configuration.
 
     ``dim`` defines a logical 2D matrix plane; all other axes are batch axes.
     Layouts admitting a 2D or 4D TMA view can avoid copying. Other layouts,
@@ -345,13 +360,17 @@ def _blockscaled_tma_impl(
         quant_block_size (tuple[int, int], optional): Keyword-only base
             quantization block dimensions. Only ``(1, 32)`` is supported.
             Default: ``(1, 32)``.
+        qdata_dtype (torch.dtype, optional): Quantized data format, either
+            ``torch.float8_e4m3fn`` or ``torch.float4_e2m1fn_x2``. FP4 does not
+            support square scaling. Default: ``torch.float8_e4m3fn``.
         **kwargs: No additional keyword arguments are accepted.
 
     Returns:
-        tuple[Tensor, Tensor]: ``(qdata, scales)``. ``qdata`` has dtype
-            ``torch.float8_e4m3fn`` and the input's logical shape and axis
-            order, but need not retain its strides. For 2D input of shape
-            ``(M, K)``, qdata strides are ``(K, 1)`` for ``dim=(0, 1)`` or
+        tuple[Tensor, Tensor]: ``(qdata, scales)``. FP4 packs pairs along the
+            quantized axis, halving that axis; scales retain their layouts.
+            ``qdata`` has dtype ``qdata_dtype`` and the input's axis order, but need not
+            retain its strides. For 2D input of shape
+            ``(M, K)`` with MXFP8, qdata strides are ``(K, 1)`` for ``dim=(0, 1)`` or
             ``(1, M)`` for ``dim=(1, 0)``. ``scales`` have dtype
             ``torch.float8_e8m0fnu`` and, when swizzled, shape ``(1, N)`` or
             ``(N, 1)``, respectively, where
@@ -377,6 +396,7 @@ def _blockscaled_tma_impl(
             is_scale_swizzled,
             dual=False,
             quant_block_size=quant_block_size,
+            qdata_dtype=qdata_dtype,
             **kwargs,
         ),
     )
@@ -388,13 +408,15 @@ def _blockscaled_tma_impl_dual(
     dim: _SingleQuantDim = (-2, -1),
     is_square_scaling: bool = False,
     quant_block_size: tuple[int, int] = (1, 32),
+    qdata_dtype: torch.dtype = torch.float8_e4m3fn,
 ) -> _FourTensorOutput:
-    r"""_blockscaled_tma_impl_dual(input, *, dim=(-2, -1), is_square_scaling=False, quant_block_size=(1, 32)) -> tuple[Tensor, Tensor, Tensor, Tensor]
+    r"""_blockscaled_tma_impl_dual(input, *, dim=(-2, -1), is_square_scaling=False, quant_block_size=(1, 32), qdata_dtype=torch.float8_e4m3fn) -> tuple[Tensor, Tensor, Tensor, Tensor]
 
     Quantize both matrix axes of an N-D tensor in one kernel launch.
 
     Only ``quant_block_size=(1, 32)`` is supported, giving 1x32 or 32x32 scaling
-    blocks and swizzled scales. Square scaling preserves the scale shapes.
+    blocks and swizzled scales. Square scaling is only supported for MXFP8
+    and preserves the scale shapes.
 
     Args:
         input (Tensor): CUDA tensor with the layout and dtypes described by
@@ -408,6 +430,9 @@ def _blockscaled_tma_impl_dual(
             both output orientations. Default: ``False``.
         quant_block_size (tuple[int, int], optional): Base quantization block
             dimensions. Only ``(1, 32)`` is supported. Default: ``(1, 32)``.
+        qdata_dtype (torch.dtype, optional): Quantized data format, either
+            ``torch.float8_e4m3fn`` or ``torch.float4_e2m1fn_x2``.
+            Default: ``torch.float8_e4m3fn``.
 
     Returns:
         tuple[Tensor, Tensor, Tensor, Tensor]: ``(q_first, s_first, q_reverse,
@@ -415,7 +440,9 @@ def _blockscaled_tma_impl_dual(
             pair quantizes ``dim[0]``. Results retain the input's logical axis
             order, with batch axes in their original positions, but need not retain its
             strides. Scale shapes follow :func:`_blockscaled_tma_impl` for
-            each axis, regardless of input layout.
+            each axis, regardless of input layout. MXFP4 halves each result
+            along its quantized axis, packing pairs with the first value in the
+            low nibble.
 
     Examples::
         >>> # xdoctest: +SKIP("requires NVIDIA SM100+ and CuTeDSL")
@@ -431,5 +458,6 @@ def _blockscaled_tma_impl_dual(
             True,
             dual=True,
             quant_block_size=quant_block_size,
+            qdata_dtype=qdata_dtype,
         ),
     )
