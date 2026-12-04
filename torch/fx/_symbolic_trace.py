@@ -1277,7 +1277,7 @@ class _PatchedModuleMethod:
 class _Patcher:
     def __init__(self, outer: "_Patcher | None" = None) -> None:
         super().__init__()
-        self.patches_made: list[_PatchedFn] = []
+        self.patches_made: list[_PatchedFn | _PatchedModuleMethod] = []
         self.visited: set[int] = set()
         # wrap_aliases only: id of each function torch.fx.wrap registered => its
         # wrapper in this trace. _patch_wrapped_functions binds it to the registered
@@ -1335,7 +1335,7 @@ class _Patcher:
         self.visited.add(idx)
         return True
 
-    def revert_all_patches(self) -> list[_PatchedFn]:
+    def revert_all_patches(self) -> list[_PatchedFn | _PatchedModuleMethod]:
         """
         Remove all the stored patcheds. It doesn't modify patches_made.
         """
@@ -1343,7 +1343,7 @@ class _Patcher:
             patch.revert()
         return self.patches_made
 
-    def reapply_all_patches(self) -> list[_PatchedFn]:
+    def reapply_all_patches(self) -> list[_PatchedFn | _PatchedModuleMethod]:
         """
         Patch all the stored patcheds. It doesn't modify patches_made.
         """
