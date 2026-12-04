@@ -227,6 +227,16 @@ def get_profiling_event(event_name, profiler, dedup_gpu_user_annotation=False):
     ]
 
 
+def _default_pg_is_nccl_legacy():
+    if not dist.distributed_c10d._NCCL_LEGACY_AVAILABLE:
+        return False
+    pg = dist.distributed_c10d._get_default_group()
+    return isinstance(
+        pg._get_backend(torch.device("cuda")),
+        dist.distributed_c10d.ProcessGroupNCCL,
+    )
+
+
 def get_profiler_nccl_meta(prof):
     """Torch profiler includes nccl metadata in an inserted operator called "record_param_comms"
     We will need to test metadata obtained from profiler here"""
@@ -575,6 +585,15 @@ class TestDistBackend(MultiProcessTestCase):
         # crash a process due to TORCH_NCCL_ASYNC_ERROR_HANDLING.
         self.skip_return_code_checks = [self.test_ddp_has_finalized.__wrapped__]
 
+    @classmethod
+    def mark_statically_skipped(cls):
+        if not IS_SANDCASTLE:
+            for name in unittest.defaultTestLoader.getTestCaseNames(cls):
+                test = getattr(cls, name)
+                reason = getattr(test, "_skipped_reason", None)
+                if reason is not None and not getattr(test, "__unittest_skip__", False):
+                    setattr(cls, name, unittest.skip(reason)(test))
+
     def tearDown(self):
         cleanup_temp_dir()
         super().tearDown()
@@ -686,6 +705,7 @@ class DistributedTest:
             """Torch profiler includes nccl metadata in an inserted operator called "record_param_comms"
             We test for basic fields in this profiler event that correspond to the nccl communication
             collectives"""
+            is_legacy = _default_pg_is_nccl_legacy()
             per_coll_meta = defaultdict(list)
             for e in nccl_meta_events:
                 args = e.get("args", {})
@@ -697,12 +717,14 @@ class DistributedTest:
                 if collname == "wait":
                     continue
 
-                self.assertEqual(args["Process Group Description"], "default_pg")
                 self.assertNotEqual(args["Process Group Ranks"], "")
-
                 self.assertGreaterEqual(args.get("In msg nelems", -1), 0)
                 self.assertGreaterEqual(args.get("Out msg nelems", -1), 0)
                 self.assertGreaterEqual(args.get("Group size", -1), 0)
+                # nccl2 does not report the PG description or global ranks.
+                if not is_legacy:
+                    continue
+                self.assertEqual(args["Process Group Description"], "default_pg")
                 self.assertGreaterEqual(args.get("Global rank start", -1), 0)
                 self.assertGreaterEqual(args.get("Global rank stride", -1), 0)
 
@@ -6763,6 +6785,13 @@ class DistributedTest:
             self.assertEqual(len(indices_list), local_num_samples)
             validate_global_samples(local_num_samples)
 
+        def _nccl_object_test_device(self):
+            # Legacy also covers rank != GPU device; nccl2 rejects tensors off
+            # the group's bound device.
+            if _default_pg_is_nccl_legacy():
+                return (self.rank + 1) % int(self.world_size)
+            return self.rank
+
         def _test_allgather_object(self, subgroup=None):
             # Only set device for NCCL backend since it must use GPUs.
 
@@ -6770,9 +6799,7 @@ class DistributedTest:
 
             backend = os.environ["BACKEND"]
             if backend == "nccl":
-                # Case where rank != GPU device.
-                next_rank = (self.rank + 1) % int(self.world_size)
-                torch.cuda.set_device(next_rank)
+                torch.cuda.set_device(self._nccl_object_test_device())
 
             # If GPU test, add object with GPU tensor
             if backend == "nccl":
@@ -6815,9 +6842,7 @@ class DistributedTest:
 
             backend = os.environ["BACKEND"]
             if backend == "nccl":
-                # Case where rank != GPU device.
-                next_rank = (self.rank + 1) % int(self.world_size)
-                torch.cuda.set_device(next_rank)
+                torch.cuda.set_device(self._nccl_object_test_device())
 
             # If GPU test, add object with GPU tensor
             if backend == "nccl":
@@ -7109,16 +7134,22 @@ class DistributedTest:
             self.assertGreater(len(nccl_meta_events), 0)
 
             nccl_meta = self._sanity_check_profiler_nccl_meta(nccl_meta_events)
+            is_legacy = _default_pg_is_nccl_legacy()
 
             # additionally check the specific collectives in this test case
-            self.assertEqual(len(nccl_meta["allreduce"]), 2)
-            self.assertEqual(len(nccl_meta["wait"]), 1)
+            allreduce = nccl_meta["allreduce" if is_legacy else "all_reduce"]
+            self.assertEqual(len(allreduce), 2)
+            # nccl2 skips the wait record if the work already completed.
+            if is_legacy:
+                self.assertEqual(len(nccl_meta["wait"]), 1)
+            else:
+                self.assertLessEqual(len(nccl_meta["wait"]), 1)
 
             # check allreduce message sizes
-            a0 = nccl_meta["allreduce"][0]
+            a0 = allreduce[0]
             self.assertEqual(a0["Out msg nelems"], 100, msg=f"{a0}")
             self.assertEqual(a0["dtype"], "Float", msg=f"{a0}")
-            a1 = nccl_meta["allreduce"][1]
+            a1 = allreduce[1]
             self.assertEqual(a1["Out msg nelems"], 1, msg=f"{a1}")
             self.assertEqual(a1["dtype"], "Int", msg=f"{a1}")
 
@@ -8466,9 +8497,12 @@ class DistributedTest:
 
             # Create a valid model. The constructor initializes the logger that we use later.
             # We never actually use the rest of the model - we only need its logger.
-            net = EmbeddingNetDifferentParams(0)
+            net = EmbeddingNetDifferentParams(0).to(self.rank)
+            # Device context creation can take seconds on one rank, so line the
+            # ranks up before DDP runs its first collective on the 5s group.
+            dist.barrier(group_gloo)
             net = torch.nn.parallel.DistributedDataParallel(
-                net.to(self.rank),
+                net,
                 device_ids=[self.rank],
                 process_group=group_to_use,
             )
@@ -8516,9 +8550,12 @@ class DistributedTest:
             torch.cuda.set_device(self.rank)
 
             # Create a valid model. The constructor initializes the logger that we use later.
-            net = EmbeddingNetDifferentParams(0)
+            net = EmbeddingNetDifferentParams(0).to(self.rank)
+            # Device context creation can take seconds on one rank, so line the
+            # ranks up before DDP runs its first collective on the 5s group.
+            dist.barrier(group_gloo)
             net = torch.nn.parallel.DistributedDataParallel(
-                net.to(self.rank),
+                net,
                 device_ids=[self.rank],
                 process_group=group_to_use,
             )
@@ -8889,13 +8926,20 @@ class DistributedTest:
 
         def _test_monitored_barrier_allreduce_hang(self, wait_all_ranks):
             # tests expected behavior when nonzero rank hangs.
-            nccl_pg = dist.new_group(
-                ranks=list(range(int(self.world_size))),
-                # provide sufficient timeout so communicators
-                # can be initialized in ctor.
-                timeout=timedelta(seconds=15),
-                backend=dist.Backend.NCCL,
-            )
+            # Each nonzero rank r hangs on its own group [0, r]. In a group
+            # shared by all hanging ranks, a rank whose wait timed out aborts its
+            # communicator, which can let its ring successor's allreduce
+            # complete without error.
+            nccl_pgs = {
+                r: dist.new_group(
+                    ranks=[0, r],
+                    # provide sufficient timeout so communicators
+                    # can be initialized in ctor.
+                    timeout=timedelta(seconds=15),
+                    backend=dist.Backend.NCCL,
+                )
+                for r in range(1, int(self.world_size))
+            }
             gloo_pg = dist.new_group(
                 ranks=list(range(int(self.world_size))),
                 backend=dist.Backend.GLOO,
@@ -8904,7 +8948,9 @@ class DistributedTest:
             # Let all ranks call allreduce first to set up communicators etc.
             # Directly simulating error here will run into store issue described
             # in https://github.com/pytorch/pytorch/issues/54524.
-            nccl_pg.allreduce(tensors).wait(timedelta(seconds=5))
+            for r, pg in nccl_pgs.items():
+                if self.rank in (0, r):
+                    pg.allreduce(tensors).wait(timedelta(seconds=5))
             # All ranks besides 0 call into allreduce. This is to simulate a
             # desync across the world, where some ranks call into
             # monitored_barrier() and others are stuck in collective comm. In
@@ -8919,6 +8965,7 @@ class DistributedTest:
                     err_regex = "Timed out waiting"
                 else:
                     err_regex = "caught collective operation timeout"
+                nccl_pg = nccl_pgs[self.rank]
                 with self.assertRaisesRegex(RuntimeError, err_regex):
                     nccl_pg.allreduce(tensors).wait(timedelta(seconds=0.1))
             else:
@@ -8938,11 +8985,12 @@ class DistributedTest:
                         monitored_barrier_timeout_seconds, wait_all_ranks=wait_all_ranks
                     )
 
-            # The timed-out wait aborted nccl_pg's communicator on ranks != 0,
-            # so abort it on every rank. Finalizing it on rank 0 in
+            # The timed-out waits aborted the nccl_pgs communicators on ranks
+            # != 0, so abort them on every rank. Finalizing them on rank 0 in
             # destroy_process_group() runs an intra-node barrier with the
             # aborted peers (NCCL >= 2.31), which fails.
-            dist.distributed_c10d._abort_process_group(nccl_pg)
+            for pg in nccl_pgs.values():
+                dist.distributed_c10d._abort_process_group(pg)
             self._barrier(timeout=30)
 
         @with_nccl_blocking_wait
