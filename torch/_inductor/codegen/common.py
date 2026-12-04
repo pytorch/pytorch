@@ -2733,6 +2733,15 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         self.remove_kernel_local_buffers()
         super().__exit__(exc_type, exc_val, exc_tb)
 
+    def _fused_op_names(self) -> OrderedSet[str]:
+        """The ops this kernel computes, by the buffers it stores; needs a scheduler."""
+        name_to_buf = V.graph.scheduler.name_to_buf
+        return OrderedSet(
+            name_to_buf[buf].defining_op_name()
+            for buf in self.store_buffer_names
+            if buf in name_to_buf
+        )
+
     def remove_kernel_local_buffers(self) -> None:
         """
         Any buffers that are both created and have a last use in the
@@ -2744,11 +2753,7 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         scheduler = V.graph.scheduler
         if not scheduler:
             return
-        fused_node_names = OrderedSet(
-            scheduler.name_to_buf[buf].defining_op_name()
-            for buf in self.store_buffer_names
-            if buf in scheduler.name_to_buf
-        )
+        fused_node_names = self._fused_op_names()
         names_to_remove: OrderedSet[str] = OrderedSet()
         for name in self.store_buffer_names:
             if (

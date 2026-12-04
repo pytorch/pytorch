@@ -773,6 +773,16 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
     def index_dtype(self) -> str:
         return self.dtype_to_str(self.get_index_dtype_as_torch_dtype())
 
+    def _fused_op_names(self) -> OrderedSet[str]:
+        # Mix-order outer reductions accumulate partial results instead of
+        # storing, so a forwarded tile they read is still local to this kernel.
+        name_to_buf = V.graph.scheduler.name_to_buf
+        return super()._fused_op_names() | OrderedSet(
+            name_to_buf[p.buffer_name].defining_op_name()
+            for p in self.saved_partial_accumulate
+            if p.buffer_name in name_to_buf
+        )
+
     def mix_order_splits(self) -> sympy.Expr:
         """Splits of RSPLIT_SIZE rows per row group in a mix-order reduction."""
         rows = self.rsplit_size * self.mix_order_row_groups
@@ -3732,8 +3742,14 @@ class SIMDScheduling(BaseScheduling):
     def codegen_mix_order_reduction(self, node):
         node1, node2 = node.node1, node.node2
 
-        # Make sure there are no producer/consumer relationship
-        if not (
+        # Make sure there are no producer/consumer relationship, except that
+        # outer reductions over row groups may read tiles that node1 stores
+        if node.row_groups > 1:
+            if scheduler.MixOrderReduction.forwarded_tiles((node1,), (node2,)) is None:
+                raise AssertionError(
+                    "node2 may read node1 only through forwarded tiles"
+                )
+        elif not (
             not (node1.ancestors & node2.get_operation_names())
             and not (node2.ancestors & node1.get_operation_names())
         ):
@@ -3951,6 +3967,7 @@ class SIMDScheduling(BaseScheduling):
                 # the outer reduction visits the (B * G, F) rows of the row side
                 converted.group = (converted.group[0], (numel, rnumel))
             converted_nodes.append(converted)
+        # The row side comes first: forwarded tiles are stored before loads.
         node_schedule = self.generate_node_schedule(
             node1.get_nodes() + converted_nodes, numel, rnumel
         )

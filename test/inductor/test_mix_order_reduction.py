@@ -40,6 +40,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     recover_orig_fp32_precision,
     skipIfXpu,
+    subtest,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
 from torch.utils._ordered_set import OrderedSet
@@ -67,6 +68,27 @@ class TestBase(TestCase):
         ref = f(*args)
         act = torch.compile(f)(*args)
         self.assertTrue(same(ref, act, tol=tol))
+
+    def compile_with_outer_split(self, f, args, numel, split):
+        """Compile f and verify that mix-order sees the requested outer split."""
+        cancelled = []
+        cancel = SchedulerNode.cancel_reduction_split
+
+        def spy(node):
+            cancelled.append(MixOrderReduction.is_split_reduction(node))
+            return cancel(node)
+
+        with (
+            V.set_choices_handler(
+                _SplitOuterReductionChoices(numel, 32 if split else 1)
+            ),
+            mock.patch.object(SchedulerNode, "cancel_reduction_split", spy),
+        ):
+            act, (code,) = utils.run_and_get_code(torch.compile(f), *args)
+        self.assertEqual(1, metrics.codegen_mix_order_reduction)
+        self.assertTrue(cancelled)
+        self.assertEqual(cancelled, [split] * len(cancelled))
+        return act, code
 
 
 def _supports_tensor_descriptors(device):
@@ -1747,27 +1769,6 @@ class MixOrderReductionTest(TestBase):
         self.assertEqual(metrics.codegen_mix_order_reduction, 1)
         self.assertRegex(code, rf"xnumel = {d}\n *r0_numel = {W}\n")
 
-    def compile_with_outer_split(self, f, args, numel, split):
-        """Compile f and verify that mix-order sees the requested outer split."""
-        cancelled = []
-        cancel = SchedulerNode.cancel_reduction_split
-
-        def spy(node):
-            cancelled.append(MixOrderReduction.is_split_reduction(node))
-            return cancel(node)
-
-        with (
-            V.set_choices_handler(
-                _SplitOuterReductionChoices(numel, 32 if split else 1)
-            ),
-            mock.patch.object(SchedulerNode, "cancel_reduction_split", spy),
-        ):
-            act, (code,) = utils.run_and_get_code(torch.compile(f), *args)
-        self.assertEqual(1, metrics.codegen_mix_order_reduction)
-        self.assertTrue(cancelled)
-        self.assertEqual(cancelled, [split] * len(cancelled))
-        return act, code
-
     @parametrize("split", (False, True))
     @parametrize("permuted", (False, True))
     def test_outer_reduction_of_permuted_view(self, permuted, split):
@@ -2056,6 +2057,18 @@ def _(x):
     return None
 
 
+def _row_groups_rms_norm_bwd_of_cat(parts, x, rstd, w, tile_fn=lambda p, row: p):
+    # dy is a concat, so the row kernel computes and stores the fp32 product p,
+    # all that dw reads unless tile_fn changes that.
+    dy = torch.cat(parts, 1).float()
+    xhat = x.float() * rstd
+    p = dy * xhat
+    g = dy * (w + 0.1)
+    row = (xhat * g).sum(-1, keepdim=True)
+    dx = ((g - xhat * row / x.shape[-1]) * rstd).to(x.dtype)
+    return dx, tile_fn(p, row).sum(0), p
+
+
 def run_and_get_mix_order_kernels(fn, *args):
     """Runs fn; returns its result and the sources of its mix-order kernels."""
     result, kernels = utils.run_and_get_kernels(fn, *args)
@@ -2135,6 +2148,26 @@ class MixOrderReductionRowGroupsTest(TestBase):
     def norm_inputs(self, B, G, F, dtype=torch.float):
         x, dy = (torch.randn(B, G, F, device=GPU_TYPE, dtype=dtype) for _ in range(2))
         return x, torch.randn(G, F, device=GPU_TYPE, dtype=dtype), dy
+
+    def cat_inputs(self, B=1024, F=128, sizes=(64, 8, 64, 8)):
+        parts = [
+            torch.randn(B, n, F, device=GPU_TYPE, dtype=torch.bfloat16) for n in sizes
+        ]
+        G = sum(sizes)
+        x = torch.randn(B, G, F, device=GPU_TYPE, dtype=torch.bfloat16)
+        rstd = torch.rand(B, G, 1, device=GPU_TYPE) + 0.5
+        return parts, x, rstd, torch.randn(G, F, device=GPU_TYPE)
+
+    @staticmethod
+    def kernel_outputs(kernel):
+        (signature,) = re.findall(r"def triton_\w+\((.*)\):", kernel)
+        return re.findall(r"\bout_ptr\d+", signature)
+
+    @staticmethod
+    def reads_row_side(row_nodes, outer_nodes, *args):
+        # selects calls on pairs whose outer side depends on the row side
+        row_ops = OrderedSet().union(*(n.get_operation_names() for n in row_nodes))
+        return any(n.ancestors & row_ops for n in outer_nodes)
 
     @parametrize(
         "shape, bias",
@@ -2556,6 +2589,113 @@ class MixOrderReductionRowGroupsTest(TestBase):
         x = torch.randn(4096, 16, 128, device=GPU_TYPE)
         with self.returns("has_dependent_outer_reduction", True, both_column_sums):
             self.check_row_groups(f, (x,), 0)
+
+    @parametrize(
+        "shape, rejected_by",
+        (
+            subtest(((8192, 16, 64), None), name="16_row_groups"),
+            subtest(((4096, 8, 256), None), name="2048_outer_outputs"),
+            subtest(((8192, 8, 128), "can_forward_tiles"), name="few_groups"),
+            # rows of 32: no input is shared, so the 16-bit floor applies
+            subtest(((8192, 32, 32), "row_groups_profitable"), name="narrow_rows"),
+        ),
+    )
+    def test_row_groups_forwarded_tile(self, shape, rejected_by):
+        # The kernel stores only dx; the product stays in registers. Smaller
+        # pairs, where two kernels were faster, need lowered thresholds.
+        def f(*args):
+            return _row_groups_rms_norm_bwd_of_cat(*args)[:2]
+
+        B, G, F = shape
+        sizes = (G // 2 - 4, 4, G // 2 - 4, 4) if G >= 16 else (3, 1, 3, 1)
+        args = self.cat_inputs(B=B, F=F, sizes=sizes)
+        if rejected_by is None:
+            (kernel,) = self.check_row_groups(f, args, 1, tol=2e-2)
+        else:
+            # the pair under test reads only the tile from the row side
+            where = {
+                "can_forward_tiles": self.reads_row_side,
+                "row_groups_profitable": lambda g, ncol, common_reads: not common_reads,
+            }[rejected_by]
+            with self.returns(rejected_by, False, where):
+                self.check_row_groups(f, args, 0, tol=2e-2)
+            torch._dynamo.reset()
+            metrics.reset()
+            with mock.patch.multiple(
+                MixOrderReduction, FORWARDING_MIN_ROW_GROUPS=1, ROW_GROUPS_MIN_COLS=1
+            ):
+                (kernel,) = self.check_row_groups(f, args, 1, tol=2e-2)
+        self.assertEqual(len(self.kernel_outputs(kernel)), 1)
+
+    def test_row_groups_forwarded_tile_masked(self):
+        # B and F leave the x and r masks live; p / rstd2 is nan in masked
+        # lanes, where rstd2 loads as 0.
+        def f(parts, x, rstd, w, rstd2):
+            return _row_groups_rms_norm_bwd_of_cat(
+                parts, x, rstd, w, tile_fn=lambda p, row: p / rstd2
+            )[:2]
+
+        parts, x, rstd, w = self.cat_inputs(B=4095, F=100)
+        args = (parts, x, rstd, w, torch.rand_like(rstd) + 0.5)
+        (kernel,) = self.check_row_groups(f, args, 1, tol=2e-2)
+        self.assertIn("xmask = xindex < xnumel", kernel)
+        self.assertIn("r0_mask = r0_index < r0_numel", kernel)
+        self.assertEqual(len(self.kernel_outputs(kernel)), 1)
+
+    def test_row_groups_forwarded_tile_split_outer_reduction(self):
+        # forwarded_tiles compares the loads of the cancelled split, as codegen
+        # emits them. Sizes that Inductor splits are below the profitable ones.
+        def f(*args):
+            return _row_groups_rms_norm_bwd_of_cat(*args)[:2]
+
+        args = self.cat_inputs(B=16384, F=32, sizes=(6, 2, 6, 2))
+        ref = f(*pytree.tree_map(lambda a: a.double(), args))
+        with mock.patch.multiple(
+            MixOrderReduction, ROW_GROUPS_MIN_OUTPUTS=512, ROW_GROUPS_MIN_COLS=32
+        ):
+            out, code = self.compile_with_outer_split(f, args, 16 * 32, True)
+        self.assertEqual(out, ref, atol=2e-2, rtol=2e-2, exact_dtype=False)
+        self.assertEqual(len(self.kernel_outputs(code)), 1)
+
+    @parametrize(
+        "reason",
+        ("graph_output", "outer_epilogue", "row_statistic", "shifted", "transposed"),
+    )
+    def test_row_groups_tile_not_forwarded(self, reason):
+        # The pair stays two kernels if the product has a user outside the
+        # kernel (a graph output, or an outer-side pointwise node, which runs
+        # after it), or if the outer reduction reads a value per row (the row
+        # statistic) or the product at other elements than the row side
+        # stores in the same iteration.
+        tile_fn = {
+            "row_statistic": lambda p, row: p * row,
+            "shifted": lambda p, row: p.roll(1, 2),
+            "transposed": lambda p, row: p.view(-1, 144, 2, 64).transpose(-1, -2),
+        }.get(reason, lambda p, row: p)
+
+        def f(*args):
+            dx, dw, p = _row_groups_rms_norm_bwd_of_cat(*args, tile_fn=tile_fn)
+            if reason == "graph_output":
+                return dx, dw, p
+            return (dx, dw * p[0]) if reason == "outer_epilogue" else (dx, dw)
+
+        with self.returns("forwarded_tiles", None, self.reads_row_side):
+            self.check_row_groups(f, self.cat_inputs(), 0, tol=2e-2)
+
+    def test_row_groups_consumer_of_outer_reduction_not_on_row_side(self):
+        # dx * dw reads dx, which the row side stores, and dw, which the
+        # wrapper finishes only after the kernel, so it must not join the row
+        # side even though the two sides are independent.
+        def f(parts, x, rstd, w):
+            dy = torch.cat(parts, 1).float()
+            xhat = x.float() * rstd
+            p = dy * xhat
+            row = (p * (w + 0.1)).sum(-1, keepdim=True)
+            dx = ((dy * (w + 0.1) - xhat * row / x.shape[-1]) * rstd).to(x.dtype)
+            dw = p.sum(0)
+            return dx, dw, dx * dw
+
+        self.check_row_groups(f, self.cat_inputs(), 1, tol=2e-2)
 
     def test_row_groups_group_major_rows_not_fused(self):
         # Rows b * G + g of x and dy are at g * B + b in memory, so the outer
