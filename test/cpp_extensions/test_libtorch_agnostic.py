@@ -1339,6 +1339,22 @@ class TestLibtorchAgnostic(TestCase):
         self.assertEqual(stream.priority, expected)
         self.assertEqual(torch.cuda.current_stream(device_index), previous)
 
+    @skipIfTorchVersionLessThan(2, 17)
+    @onlyCUDA
+    @deviceCountAtLeast(2)
+    @parametrize("priority", [True, -1])
+    def test_get_cuda_stream_from_pool_other_device(self, devices, priority):
+        from libtorch_agn_2_17 import ops
+
+        with torch.cuda.device(0):
+            if isinstance(priority, bool):
+                handle = ops.get_cuda_stream_from_pool(priority, 1)
+            else:
+                handle = ops.get_cuda_stream_from_pool_with_priority(priority, 1)
+            # Recording an event bound to device 1 checks the native stream's device.
+            event = torch.cuda.current_stream(1).record_event()
+            event.record(torch.cuda.ExternalStream(handle, device=1))
+
     @skipIfTorchVersionLessThan(2, 13)
     @onlyCUDA
     def test_stream_native_handle(self, device):
@@ -3736,6 +3752,20 @@ class TestLibtorchAgnosticXPU(TestCase):
             self.assertEqual(stream.sycl_queue, handle)
             self.assertEqual(stream.priority, expected)
             self.assertEqual(torch.xpu.current_stream(device_index), previous)
+
+    @deviceCountAtLeast(2)
+    @parametrize("priority", [True, -1])
+    def test_get_xpu_stream_from_pool_other_device(self, devices, priority):
+        from libtorch_agn_2_17 import ops
+
+        with torch.xpu.device(0):
+            if isinstance(priority, bool):
+                handle = ops.get_xpu_stream_from_pool(priority, 1)
+            else:
+                handle = ops.get_xpu_stream_from_pool_with_priority(priority, 1)
+            # The external-stream constructor checks the SYCL queue's device.
+            stream = torch.xpu.get_stream_from_external(handle, 1)
+            self.assertEqual(stream.sycl_queue, handle)
 
 
 instantiate_device_type_tests(

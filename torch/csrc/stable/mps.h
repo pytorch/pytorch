@@ -24,8 +24,10 @@ class MPSStream {
   }
 
  private:
-  // Constructed only from a pool handle. The native MPSStream(Stream)
-  // constructor creates a new Metal command queue.
+  // Like CUDAStream(Stream), this constructor wraps an existing stream.
+  // Native MPSStream(Stream) has different behavior: it creates a new Metal
+  // command queue. Keep this constructor private so only getStreamFromPool()
+  // can use it to wrap a pooled stream.
   explicit MPSStream(accelerator::Stream stream) : stream_(std::move(stream)) {}
 
   friend MPSStream getStreamFromPool();
