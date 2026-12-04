@@ -1643,6 +1643,19 @@ class FSDPTestContinuous(FSDPTestMixin, MultiProcContinuousTest):
         super().tearDown()
         torch._dynamo.reset()
 
+    @classmethod
+    def _run_test_given_id(cls, test_id: str, **kwargs) -> None:
+        from torch.distributed.tensor.debug import _clear_sharding_prop_cache
+
+        torch._dynamo.reset()
+        try:
+            super()._run_test_given_id(test_id, **kwargs)
+        finally:
+            # Clear cached DTensorSpec -> DeviceMesh entries (Python + C++ fast path)
+            # so later tests creating equal meshes do not inherit a prior test's mesh.
+            _clear_sharding_prop_cache()
+            torch._dynamo.reset()
+
     @property
     def process_group(self):
         return self.__class__.pg
