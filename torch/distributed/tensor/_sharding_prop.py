@@ -420,7 +420,10 @@ class ShardingPropagator:
             aten.upsample_trilinear3d_backward.default: 2,
         }
         # ops with individual scalar shape args that need local adjustment
-        # maps op -> callable(input_specs, schema) -> adjusted schema
+        # maps op -> callable(input_specs, schema) -> adjusted schema; input_specs
+        # are the plan's input specs, without an explicit shard order, and schema
+        # holds the layouts the local op sees. An adjuster that changes no arg
+        # returns schema itself, which leaves the call on the fast path.
         # populated by op modules (e.g. _math_ops.py) at registration time
         self.op_to_scalar_shape_adjuster: dict[
             OpOverload,
@@ -878,9 +881,14 @@ class ShardingPropagator:
                     ):
                         schema = suggestion_schema or op_schema
                         adjuster = self.op_to_scalar_shape_adjuster[op_schema.op]
-                        suggestion_schema = adjuster(expected_input_specs, schema)
-                        needs_redistribute = True
-                        use_val_from_redistribute_schema = True
+                        adjusted = adjuster(expected_input_specs, schema)
+                        # An adjuster that changes no arg returns schema itself
+                        # (see op_to_scalar_shape_adjuster); the flags are then
+                        # left as they are, which keeps a call on the fast path.
+                        if adjusted is not schema:
+                            suggestion_schema = adjusted
+                            needs_redistribute = True
+                            use_val_from_redistribute_schema = True
 
                 # rewrite squeeze to use only globally-singleton dims
                 if op_schema.op in self.squeeze_op_to_dims_variant:

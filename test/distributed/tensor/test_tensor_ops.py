@@ -2,6 +2,7 @@
 # Owner(s): ["oncall: distributed"]
 
 import unittest
+from unittest.mock import patch
 
 import torch
 from torch.distributed._local_tensor import LocalTensorMode
@@ -14,9 +15,19 @@ from torch.distributed.tensor import (
     Replicate,
     Shard,
 )
-from torch.distributed.tensor._dtensor_spec import TensorMeta
+from torch.distributed.tensor._dtensor_spec import (
+    DTensorSpec,
+    ShardOrderEntry,
+    TensorMeta,
+)
+from torch.distributed.tensor._op_schema import OpSpec, OpStrategy, RuntimeSchemaInfo
+from torch.distributed.tensor._ops.single_dim_strategy import (
+    register_single_dim_strategy,
+)
+from torch.distributed.tensor._redistribute import redistribute_local_tensor
 from torch.distributed.tensor._sharding_prop import ShardingPropagator
-from torch.distributed.tensor.debug import CommDebugMode
+from torch.distributed.tensor.debug import _clear_sharding_prop_cache, CommDebugMode
+from torch.distributed.tensor.placement_types import _StridedShard
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -1451,6 +1462,163 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
 
         result5 = sharded_dtensor[:2, :]  # full slice on dim 0
         self.assertEqual(result5.full_tensor(), global_tensor[:2, :])
+
+    def test_whole_dim_narrow_needs_all_of_a_dim_in_a_readable_layout(self):
+        """_whole_dim_narrow counts the shards of a dim only for a narrow that keeps all
+        of it, in a layout whose local shapes give its local size."""
+        from torch.distributed.tensor._ops._tensor_ops import _whole_dim_narrow
+
+        mesh = init_device_mesh(self.device_type, (2, self.world_size // 2))
+        s0 = Shard(0)
+        reversed_order = (ShardOrderEntry(tensor_dim=0, mesh_dims=(1, 0)),)
+
+        def spec(rows, **kwargs):
+            meta = TensorMeta(torch.Size((rows, 3)), (3, 1), torch.float32)
+            return DTensorSpec(mesh, (s0, s0), meta, **kwargs)
+
+        n = self.world_size
+        cases = [
+            (spec(2 * n), 0, 0, 2 * n, n),
+            (spec(2 * n), 0, -2 * n, 2 * n, n),
+            (spec(2 * n, shard_order=reversed_order), 0, 0, 2 * n, n),
+            (spec(2 * n - 2), 0, 0, 2 * n - 2, n),
+            (spec(2 * n), 0, 0, n, None),
+            (spec(2 * n), 0, 1, 2 * n, None),
+            (spec(2 * n), 1, 0, 3, None),
+            (spec(2 * n - 2, shard_order=reversed_order), 0, 0, 2 * n - 2, None),
+        ]
+        for case_spec, dim, start, length, expected in cases:
+            with self.subTest(spec=case_spec, args=(dim, start, length)):
+                got = _whole_dim_narrow(case_spec, dim, start, length)
+                self.assertEqual(got, expected)
+
+    def test_narrow_copy_of_whole_sharded_dim(self):
+        """narrow_copy over a whole sharded dim copies each rank's local shard without comms.
+
+        An input in a shard order the plan does not keep is redistributed first.
+        """
+        aten = torch.ops.aten
+        mesh = self.build_device_mesh()
+        mesh_2d = init_device_mesh(self.device_type, (2, self.world_size // 2))
+        encoded = [_StridedShard(0, split_factor=self.world_size // 2), Shard(0)]
+        cases = [
+            (mesh, (8, 3), [Shard(0)], (0, 0, 8)),
+            (mesh, (5, 3), [Shard(0)], (0, -5, 5)),
+            (mesh, (3, 6), [Shard(1)], (-1, 0, 6)),
+            (mesh_2d, (6, 4), [Shard(0), Shard(0)], (0, 0, 6)),
+            (mesh_2d, (6, 4), [Shard(1), Shard(0)], (0, 0, 6)),
+            (mesh_2d, (8, 4), encoded, (0, 0, 8)),
+        ]
+        for case_mesh, shape, placements, args in cases:
+            with self.subTest(shape=shape, placements=placements, args=args):
+                x = torch.randn(shape)
+                dt = distribute_tensor(x, case_mesh, placements)
+                with CommDebugMode() as comm_mode:
+                    result = aten.narrow_copy.default(dt, *args)
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+                self.assertEqual(result.placements, dt.placements)
+                self.assertEqual(result.full_tensor(), x)
+
+        with self.subTest("a narrow of part of a sharded dim"):
+            x = torch.randn(8, 3)
+            dt = distribute_tensor(x, mesh, [Shard(0)])
+            result = aten.narrow_copy.default(dt, 0, 2, 4)
+            self.assertEqual(result.full_tensor(), x.narrow_copy(0, 2, 4))
+
+        with self.subTest("rows split over mesh dim 1, then mesh dim 0"):
+            x = torch.randn(6, 4, device=self.device_type)
+            meta = TensorMeta(x.shape, x.stride(), x.dtype)
+            replicated = DTensorSpec(mesh_2d, (Replicate(),) * 2, tensor_meta=meta)
+            order = (ShardOrderEntry(tensor_dim=0, mesh_dims=(1, 0)),)
+            spec = DTensorSpec(
+                mesh_2d, (Shard(0),) * 2, tensor_meta=meta, shard_order=order
+            )
+            local = redistribute_local_tensor(x, replicated, spec)
+            dt = DTensor(local, spec, requires_grad=False)
+            with CommDebugMode() as comm_mode:
+                result = aten.narrow_copy.default(dt, 0, 0, 6)
+            self.assertEqual(comm_mode.get_total_counts(), 1)
+            self.assertEqual(result.placements, (Shard(1), Shard(0)))
+            self.assertEqual(result.full_tensor(), x)
+
+    def test_narrow_copy_local_args_follow_the_selected_plan(self):
+        """A whole-dim narrow_copy of a kept shard gets local args under a keyed rule.
+
+        The adjuster reads the layout the selected plan gives the local input, so the
+        plans of a registered rule that keeps the shard get the local length too, and a
+        narrow of an unsharded dim needs no rewrite, so its call needs no redistribution.
+        A rule that keeps an input in an explicit shard order, which its output spec
+        drops, gets the global args, so the call raises rather than mislabel the output.
+        So does a rule whose cache key leaves out dim, start or length, registered
+        through op_strategy_context without schema_info, which removes DTensor's key,
+        or with a narrower one: the plan cached for one call would be replayed for
+        another.
+        """
+        aten = torch.ops.aten
+        op = aten.narrow_copy.default
+        mesh = self.build_device_mesh()
+        x = torch.randn(8, 3)
+        dt = distribute_tensor(x, mesh, [Shard(0)])
+        propagator = DTensor._op_dispatcher.sharding_propagator
+        rule_calls = []
+
+        def sharding(*args):
+            info = DTensor._op_dispatcher.unwrap_to_op_info(op, (dt, *args), {})
+            return propagator.propagate_op_sharding_non_cached(info.schema)
+
+        def check_whole_dim_narrow():
+            whole = sharding(0, 0, 8)
+            self.assertTrue(whole.use_val_from_redistribute_schema)
+            self.assertEqual(whole.redistribute_schema.args_schema[1:], (0, 0, 2))
+            _clear_sharding_prop_cache()
+            num_calls = len(rule_calls)
+            result = op(dt, 0, 0, 8)
+            self.assertEqual(result.placements, (Shard(0),))
+            self.assertEqual(result.full_tensor(), x)
+            return len(rule_calls) - num_calls
+
+        self.assertEqual(check_whole_dim_narrow(), 0)
+        self.assertFalse(sharding(1, 0, 2).needs_redistribute)
+
+        def keep_shard(op_schema):
+            rule_calls.append(op_schema)
+            spec = op_schema.args_schema[0].strategies[0].output_spec
+            out = DTensorSpec(spec.mesh, spec.placements)
+            return OpStrategy(
+                [OpSpec(output_specs=out, input_specs=(spec,), redistribute_cost=[[0]])]
+            )
+
+        def shard_rows(op, args_schema, kwargs_schema):
+            rule_calls.append(op)
+            return [[Shard(0), Shard(0)]]
+
+        mesh_2d = init_device_mesh(self.device_type, (2, self.world_size // 2))
+        meta = TensorMeta(x.shape, x.stride(), x.dtype)
+        replicated = DTensorSpec(mesh_2d, (Replicate(),) * 2, tensor_meta=meta)
+        order = (ShardOrderEntry(tensor_dim=0, mesh_dims=(1, 0)),)
+        rows = DTensorSpec(mesh_2d, (Shard(0),) * 2, meta, shard_order=order)
+        local = redistribute_local_tensor(x.to(self.device_type), replicated, rows)
+        reordered = DTensor(local, rows, requires_grad=False)
+        with op_strategy_context(op, keep_shard, schema_info=RuntimeSchemaInfo(1)):
+            self.assertGreater(check_whole_dim_narrow(), 0)
+            with self.assertRaisesRegex(RuntimeError, "exceeds dimension size"):
+                op(reordered, 0, 0, 8)
+        n = self.world_size
+        columns = distribute_tensor(torch.randn(8, n), mesh, [Shard(1)])
+        for schema_info in (None, RuntimeSchemaInfo(2)):
+            with op_strategy_context(op, keep_shard, schema_info=schema_info):
+                for args in ((1, 0, n), (1, 1, 2)):
+                    with self.assertRaisesRegex(RuntimeError, "exceeds dimension size"):
+                        op(columns, *args)
+        try:
+            with (
+                patch.dict(propagator.op_single_dim_strategy_funcs),
+                patch.dict(propagator.op_to_schema_info_for_single_dim_strategy),
+            ):
+                register_single_dim_strategy(op)(shard_rows)
+                self.assertGreater(check_whole_dim_narrow(), 0)
+        finally:
+            _clear_sharding_prop_cache()
 
     def test_split_on_partial(self):
         self.run_subtests(
