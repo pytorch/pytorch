@@ -1764,9 +1764,8 @@ bool gemm_and_bias(
   // Explicit FP16 accumulation (CUBLAS_COMPUTE_16F) is excluded: it keeps its
   // requested semantics, and its beta is passed as hbeta_val, which this path
   // does not update.
-  // TODO: the TunableOp cuBLASLt path (tunable/GemmCublaslt.h) can still select
-  // SplitK algorithms with the bias epilogue and is not covered by this workaround,
-  // see https://github.com/pytorch/pytorch/pull/207322.
+  // The TunableOp cuBLASLt candidates (tunable/GemmCublaslt.h) always use the
+  // bias epilogue, so they reject such algorithms instead.
   if constexpr (
       std::is_same_v<Dtype, C_Dtype> &&
       (std::is_same_v<Dtype, at::Half> || std::is_same_v<Dtype, at::BFloat16>)) {
