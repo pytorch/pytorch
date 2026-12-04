@@ -914,14 +914,12 @@ def foreach_reduce(
 
     with device_handle.stream(post_reduce_stream):
         _div_if_needed(reduce_output, postdivide_factor)
-        if preallocated_reduce_output is None:
-            # reduce_output backs the sharded gradients (via the views below):
-            # produced on the reduce-scatter / all-reduce stream but consumed on
-            # the caller's stream. The op is a no-op by default; a backend whose
-            # free is a device op that releases the memory registers an impl
-            # that records the consumer stream, so the free is ordered behind
-            # that read.
-            record_grad_output_stream(reduce_output, current_stream)
+        # reduce_output backs the sharded gradients (via the views below):
+        # produced on the reduce-scatter / all-reduce stream but consumed on
+        # the caller's stream. The op is a no-op by default; a backend whose
+        # free is a device op that releases the memory registers an impl that
+        # records the consumer stream, so the free is ordered behind that read.
+        record_grad_output_stream(reduce_output, current_stream)
         if runs is None:
             runs, copy_uncast = _sharded_grad_runs(
                 fsdp_params, padded_sharded_numels, reduce_output.dtype
@@ -1148,9 +1146,9 @@ def _cast_and_view_sharded_grads(
             new_output = _to_dtype_if_needed(group_output, grad_dtype)
             if new_output is group_output and copy_uncast:
                 new_output = group_output.clone()
-            if new_output is not group_output:
-                # These sharded gradients alias the new buffer instead
-                record_grad_output_stream(new_output, consumer_stream)
+        if new_output is not group_output:
+            # These sharded gradients alias the new buffer instead
+            record_grad_output_stream(new_output, consumer_stream)
         group_output = new_output
         group_offset = group_output.storage_offset()
         for fsdp_param, padded_sharded_numel in param_group:
