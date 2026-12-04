@@ -21,7 +21,7 @@ from torch.testing._internal.common_distributed import (
     skip_if_rocm_arch_multiprocess,
 )
 from torch.testing._internal.common_fsdp import (
-    FSDPTest,
+    FSDPTestContinuous,
     get_devtype,
     patch_all_gather,
     patch_reduce_scatter,
@@ -57,7 +57,7 @@ def _time_fn(fn: Callable):
     return start_event.elapsed_time(end_event)
 
 
-class TestFullyShardOverlap(FSDPTest):
+class TestFullyShardOverlap(FSDPTestContinuous):
     """
     NOTE: Testing stream overlap in PyTorch CI is tricky.
 
@@ -418,7 +418,7 @@ class LinearWithSleep(nn.Module):
         return nn.functional.relu(Matmul.apply(x, self.weight, self.sleep_ms))
 
 
-class TestFullyShardPerParamMeshOverlap(FSDPTest):
+class TestFullyShardPerParamMeshOverlap(FSDPTestContinuous):
     @property
     def world_size(self) -> int:
         return min(4, torch.get_device_module(device).device_count())
