@@ -245,11 +245,8 @@ class TestCodegenOutputAlias(TestCase):
             1,
             "Expected compiled_function_forward codegen artifact to be emitted",
         )
-        # The aliased output (index 1) is a TensorAlias, so only out3 is collected
-        self.assertIn(
-            "non_diff = ([raw_returns[2]] if isinstance(raw_returns[2], Tensor) else [])",
-            xform_captured[0],
-        )
+        # The aliased output (index 1) is a TensorAlias, so only out3 is marked
+        self.assertIn("ctx.mark_non_differentiable(raw_returns[2])", xform_captured[0])
 
     def test_training_path_mutation_and_alias(self):
         """
@@ -503,6 +500,23 @@ class TestCodegenOutputAlias(TestCase):
 
         self.assertEqual(len(captured), 1)
         self.assertIn("TensorAlias", captured[0])
+
+    def test_debug_assert_with_mixed_input_mutations(self):
+        with patch("torch._functorch.config.debug_assert", True):
+
+            def f(a, b):
+                b.mul_(2)
+                a.transpose_(0, 1)
+                return a.clone()
+
+            a = torch.randn(2, 3, requires_grad=True).add(0)
+            b = torch.randn(2, 3)
+            b_ref = b.clone()
+            out = aot_function(f, nop, keep_inference_input_mutations=True)(a, b)
+
+        self.assertEqual(b, b_ref * 2)
+        self.assertEqual(a.shape, (3, 2))
+        self.assertEqual(out.shape, (3, 2))
 
     def test_cross_dtype_view_alias(self):
         """

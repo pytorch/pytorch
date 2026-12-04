@@ -3,6 +3,8 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
+import sympy
+
 import torch
 from torch._dynamo.device_interface import (
     CpuInterface,
@@ -18,15 +20,18 @@ from torch._inductor.codegen.common import (
     _initialize_device_op_overrides,
     _uses_gpu_cpp_wrapper,
     BackendFeature,
+    CSEProxy,
     device_op_overrides_dict,
     DeviceOpOverrides,
     get_backend_features,
+    Kernel,
     register_device_op_overrides,
 )
 from torch._inductor.codegen.triton import TritonScheduling
 from torch._inductor.graph import GraphLowering
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.scheduler import BaseScheduling
+from torch._inductor.utils import upcast_compute_type
 from torch._inductor.virtualized import MockHandler, V
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -35,6 +40,7 @@ from torch.testing._internal.common_utils import (
     run_tests,
     TestCase,
 )
+from torch.utils._ordered_set import OrderedSet
 
 
 @instantiate_parametrized_tests
@@ -69,6 +75,65 @@ class TestScalarPrecisionBackendPolicy(TestCase):
             expr = self._expression("cuda", torch.bfloat16, lowering.add, 0.01, True)
             self.assertIn("ops.constant(0.01, torch.float32)", expr)
             self.assertNotIn("ops.to_dtype(ops.constant(", expr)
+
+    @parametrize("feature", [None, "DTYPE_SHAPE_PROPAGATION", "UPCAST_TO_FP32"])
+    def test_cuda_alternative_scheduling_dtype_features(self, feature):
+        class Scheduling(BaseScheduling):
+            def get_backend_features(self, device):
+                return OrderedSet([BackendFeature[feature]] if feature else [])
+
+        common.init_backend_registration()
+        cuda = replace(common.device_codegens["cuda"], scheduling=Scheduling)
+        graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x))
+        kernel = Kernel(increase_kernel_count=False)
+        options = {"cuda_backend": "out_of_tree", "triton.codegen_upcast_to_fp32": True}
+        with (
+            config.patch(options),
+            mock.patch.dict(common.device_codegens, {"cuda": cuda}),
+            V.set_graph_handler(graph),
+            graph.set_current_device(torch.device("cuda")),
+            V.set_kernel_handler(kernel),
+        ):
+            x = kernel.cse.generate(kernel.compute, "x", dtype=torch.half, shape=(4,))
+            proxy = CSEProxy(kernel, MockHandler())
+            out = proxy.add(x, x)
+            exponent = proxy.frexp(x)[1]
+            untyped = [proxy.masked(x, lambda: x, 0.0), proxy.dot(x, x)]
+            upcast = upcast_compute_type(torch.bfloat16)
+        propagates = feature == "DTYPE_SHAPE_PROPAGATION"
+        upcasts = feature == "UPCAST_TO_FP32"
+        self.assertEqual(out.dtype, torch.float16 if propagates else None)
+        self.assertEqual(out.shape, (4,) if propagates else None)
+        self.assertEqual(exponent.dtype, torch.int32 if propagates else None)
+        self.assertEqual([v.dtype for v in untyped], [None, None])
+        self.assertEqual(upcast, torch.float32 if upcasts else torch.bfloat16)
+
+    @parametrize("declared", [False, True])
+    def test_cpu_alternative_scheduling_logical_index_argreduce(self, declared):
+        class Scheduling(BaseScheduling):
+            def get_backend_features(self, device):
+                feature = BackendFeature.LOGICAL_INDEX_ARGREDUCE
+                return OrderedSet([feature] if declared else [])
+
+        common.init_backend_registration()
+        cpu = replace(common.device_codegens["cpu"], scheduling=Scheduling)
+        gm = torch.fx.symbolic_trace(lambda x: x)
+        graph = GraphLowering(gm)
+        with (
+            config.patch(cpu_backend="out_of_tree"),
+            mock.patch.dict(common.device_codegens, {"cpu": cpu}),
+            V.set_graph_handler(graph),
+            graph.set_current_node(next(iter(gm.graph.nodes))),
+            V.set_ops_handler(MockHandler()),
+        ):
+            layout = ir.FixedLayout(torch.device("cpu"), torch.float32, [4, 6], [6, 1])
+            x = ir.TensorBox.create(ir.InputBuffer(name="x", layout=layout))
+            argmax = lowering.lowerings[torch.ops.aten.argmax.default](x)
+            value = str(argmax.data.data.data.inner_fn([], sympy.symbols("r0 r1")))
+            inner_fn = mock.Mock()
+            pool_fn = lowering._pool_argmax_inner_fn(x, [2, 3], inner_fn)
+        self.assertEqual("ops.index_expr(r1 + 6 * r0, torch.int64)" in value, declared)
+        self.assertEqual(pool_fn is not inner_fn, declared)
 
     def _expression(self, device_type, dtype, operation, other, barrier):
         gm = torch.fx.symbolic_trace(lambda x: x + 0.01)
