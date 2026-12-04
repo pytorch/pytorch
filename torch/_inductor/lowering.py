@@ -9304,6 +9304,37 @@ maximum = register_pointwise(aten.maximum)
 minimum = register_pointwise(aten.minimum)
 register_lowering(aten.clamp_min)(maximum)
 register_lowering(aten.clamp_max)(minimum)
+
+
+def _min_max_with_nan(a, b, lowering):
+    device = a.get_device()
+    dtype = a.get_dtype()
+    if (
+        device is None
+        or not is_strict_cuda_triton(device)
+        or not is_strict_float_dtype(dtype)
+    ):
+        return lowering(a, b)
+
+    # Select in storage precision so opmath casts cannot change NaN payloads.
+    int_dtype = {2: torch.int16, 4: torch.int32, 8: torch.int64}[dtype.itemsize]
+    a_bits = to_dtype_bitcast(a, int_dtype)
+    b_bits = to_dtype_bitcast(b, int_dtype)
+    result = to_dtype_bitcast(lowering(a, b), int_dtype)
+    result = where(isnan(a), a_bits, where(isnan(b), b_bits, result))
+    return to_dtype_bitcast(result, dtype)
+
+
+@register_lowering([aten.maximum.default, aten.clamp_min.Tensor], broadcast=True)
+def _maximum(a, b):
+    return _min_max_with_nan(a, b, maximum)
+
+
+@register_lowering([aten.minimum.default, aten.clamp_max.Tensor], broadcast=True)
+def _minimum(a, b):
+    return _min_max_with_nan(a, b, minimum)
+
+
 register_op_dtype_propagation_rules(
     "fmaximum",
     type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
