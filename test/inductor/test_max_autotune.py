@@ -51,6 +51,10 @@ from torch._inductor.heuristics.registry import (
     get_registered_heuristic_class,
     override_template_heuristics,
 )
+from torch._inductor.heuristics.template.decompose_k import (
+    decompose_k_split_bounds,
+    filter_decompose_k_splits,
+)
 from torch._inductor.heuristics.template.triton import (
     BlackwellGPUGemmConfig,
     CUDAMMTemplateConfigHeuristic,
@@ -110,6 +114,7 @@ from torch.utils._triton import (
 
 
 aten = torch.ops.aten
+from torch._inductor.codegen.cuda.cuda_env import is_datacenter_blackwell_arch
 from torch._inductor.mock_cache import global_stats, PatchCaches, Stats
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import (
@@ -2399,6 +2404,106 @@ class TestMaxAutotune(TestCase):
         config.triton.native_matmul,
         "ignore decompose_k when native matmul codegen",
     )
+    @config.patch(
+        {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "ATEN,TRITON",
+            "comprehensive_padding": False,
+            "shape_padding": False,
+            "triton.num_decompose_k_splits": 10,
+        }
+    )
+    @parametrize("in_pool", [True, False])
+    def test_max_autotune_decompose_k_compile_failure(self, in_pool):
+        from triton.compiler.errors import CompilationError
+
+        from torch._inductor.codegen.subgraph import SubgraphChoiceCaller
+        from torch._inductor.compile_worker.subproc_pool import (
+            SubprocException,
+            SubprocMain,
+            SubprocPickler,
+        )
+
+        # Build the SubprocException a pool worker sends back when the job
+        # raises, by running the worker's job wrapper in process. Skip pickling
+        # so the job can be a closure.
+        class NoPickle(SubprocPickler):
+            def dumps(self, obj):
+                return obj
+
+            def loads(self, data):
+                return data
+
+        def job():
+            raise RuntimeError("injected compile failure")
+
+        info = SubprocMain.do_job(NoPickle(), 0, job)
+        # A kernel failing in a pool worker, or in process.
+        exc = (
+            SubprocException(info.details, "triton_tem_fused_0")
+            if in_pool
+            else CompilationError(None, None, "injected compile failure")
+        )
+        a, b = self._make_matrices(
+            32, 32768, 32, dtype=torch.float32, device=GPU_TYPE, requires_grad=False
+        )
+        with mock.patch.object(
+            SubgraphChoiceCaller,
+            "_compile_for_benchmarking",
+            side_effect=exc,
+        ) as compile_mock:
+            out, code = run_and_get_code(torch.compile(lambda a, b: a @ b), a, b)
+        self.assertTrue(compile_mock.called)
+        FileCheck().check_not("decompose_k").run(code[0])
+        torch.testing.assert_close(out, a @ b, atol=1e-3, rtol=1e-3)
+
+    @unittest.skipIf(
+        config.cpp_wrapper, "decompose_k not supported for cpp_wrapper yet"
+    )
+    @unittest.skipIf(
+        config.triton.native_matmul,
+        "ignore decompose_k when native matmul codegen",
+    )
+    @config.patch(
+        {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "ATEN,TRITON",
+            "comprehensive_padding": False,
+            "shape_padding": False,
+            "triton.num_decompose_k_splits": 10,
+        }
+    )
+    def test_max_autotune_decompose_k_lowering_bug_propagates(self):
+        # Only kernel compile failures drop a subgraph choice; a bug in its
+        # lowering, or a failure of the compile pool itself, still fails the
+        # compile.
+        from torch._inductor.codegen.subgraph import SubgraphChoiceCaller
+        from torch._inductor.compile_worker.subproc_pool import SubprocException
+
+        a, b = self._make_matrices(
+            32, 32768, 32, dtype=torch.float32, device=GPU_TYPE, requires_grad=False
+        )
+        for exc in (
+            KeyError("injected lowering bug"),
+            SubprocException("SubprocPool failed to deliver a result for job 0"),
+        ):
+            with self.subTest(type(exc).__name__):
+                torch._dynamo.reset()
+                with mock.patch.object(
+                    SubgraphChoiceCaller, "_compile_for_benchmarking", side_effect=exc
+                ):
+                    with self.assertRaisesRegex(
+                        Exception, "injected lowering bug|failed to deliver a result"
+                    ):
+                        torch.compile(lambda a, b: a @ b)(a, b)
+
+    @unittest.skipIf(
+        config.cpp_wrapper, "decompose_k not supported for cpp_wrapper yet"
+    )
+    @unittest.skipIf(
+        config.triton.native_matmul,
+        "ignore decompose_k when native matmul codegen",
+    )
     @parametrize("dynamic", (True, False))
     @parametrize("dtype", (torch.float16, torch.bfloat16))
     @parametrize("sizes", ((32, 32, 32768), (64, 128, 200000), (64, 64, 177147)))
@@ -2626,9 +2731,15 @@ class TestMaxAutotune(TestCase):
         torch._dynamo.maybe_mark_dynamic(a, 0)
         compiled_func = torch.compile(f)
 
-        with mock.patch(
-            "torch._inductor.kernel.mm.use_decompose_k_choice"
-        ) as decomp_mock:
+        with (
+            mock.patch(
+                "torch._inductor.kernel.mm.use_decompose_k_choice"
+            ) as decomp_mock,
+            mock.patch(
+                "torch._inductor.heuristics.template.decompose_k.filter_decompose_k_splits",
+                wraps=filter_decompose_k_splits,
+            ) as filter_mock,
+        ):
             decomp_mock.side_effect = (
                 lambda *args, **kwargs: kwargs.get("threshold_multiple", 1) == 1
             )
@@ -2645,6 +2756,8 @@ class TestMaxAutotune(TestCase):
                 atol=1e-4,
                 rtol=1e-4,
             )
+            # Symbolic shapes keep the unfiltered split list.
+            self.assertFalse(filter_mock.called)
 
     @unittest.skipIf(
         config.cpp_wrapper, "decompose_k not supported for cpp_wrapper yet"
@@ -3517,6 +3630,7 @@ class TestMaxAutotune(TestCase):
                 {
                     "triton.num_decompose_k_splits": num_decompose_k_splits,
                     "triton.decompose_k_threshold": decompose_k_threshold,
+                    "triton.decompose_k_min_output_tile_size": 0,
                 }
             ):
                 compiled_func = torch.compile(lambda a, b: a @ b)
@@ -3534,8 +3648,102 @@ class TestMaxAutotune(TestCase):
                 ):
                     self.assertEqual(decompose_count, 0)
                 else:
-                    self.assertTrue(decompose_count > 0)
-                    self.assertTrue(decompose_count <= num_decompose_k_splits)
+                    self.assertEqual(
+                        decompose_count,
+                        len(get_k_splits(M, N, K)),
+                    )
+
+    @unittest.skipIf(
+        config.cpp_wrapper, "decompose_k not supported for cpp_wrapper yet"
+    )
+    @unittest.skipIf(
+        config.triton.native_matmul,
+        "ignore decompose_k when native matmul codegen",
+    )
+    @config.patch(
+        {
+            "max_autotune": True,
+            "max_autotune_gemm_backends": "TRITON",
+            "autotune_fallback_to_aten": False,
+            "triton.num_decompose_k_splits": 10,
+            "triton.decompose_k_threshold": 8,
+        }
+    )
+    def test_decompose_k_split_filter_choices(self):
+        M, N, K = 32, 32, 32768
+        get_k_splits.cache_clear()
+        use_decompose_k_choice.cache_clear()
+        a = torch.randn(M, K, dtype=torch.float16, device=GPU_TYPE)
+        b = torch.randn(K, N, dtype=torch.float16, device=GPU_TYPE)
+
+        # One output tile needs split >= 16; a 128 KiB workspace allows split <= 32.
+        expected_splits = filter_decompose_k_splits(
+            get_k_splits(M, N, K), M, N, 64, 16, 128 * 1024
+        )
+        self.assertEqual(expected_splits, [16, 32])
+
+        compiled_func = torch.compile(lambda a, b: a @ b)
+        with mock.patch(
+            "torch._inductor.heuristics.template.decompose_k.decompose_k_split_bounds",
+            return_value=(16, 128 * 1024),
+        ):
+            _, code = run_and_get_code(compiled_func, a, b)
+        decompose_count = sum("benchmark_decompose_k_mm" in codegen for codegen in code)
+        self.assertEqual(decompose_count, len(expected_splits))
+
+    def test_filter_decompose_k_splits(self):
+        splits = [2, 4, 8, 16, 32]
+        # 16x16 is one 64x64 output tile.
+        self.assertEqual(
+            filter_decompose_k_splits(splits, 16, 16, 64, 8, 0), [8, 16, 32]
+        )
+        # 1024x1024 FP32 partials take 4 MiB per split.
+        self.assertEqual(
+            filter_decompose_k_splits(splits, 1024, 1024, 64, 0, 8 * 1024 * 1024), [2]
+        )
+        self.assertEqual(filter_decompose_k_splits(splits, 16, 16, 64, 0, 0), splits)
+        # Never filter every split away.
+        self.assertEqual(filter_decompose_k_splits(splits, 16, 16, 64, 1000, 0), [32])
+        self.assertEqual(filter_decompose_k_splits(splits, 1024, 1024, 64, 0, 1), [2])
+        self.assertEqual(filter_decompose_k_splits([], 16, 16, 64, 8, 0), [])
+
+    def test_decompose_k_split_bounds(self):
+        def bounds_for(device_type, major, num_sms, gfx_arch=""):
+            props = mock.Mock(type=device_type, major=major)
+            with (
+                mock.patch.object(DeviceProperties, "create", return_value=props),
+                mock.patch(
+                    "torch._inductor.heuristics.template.decompose_k.get_num_sms",
+                    return_value=num_sms,
+                ),
+                mock.patch(
+                    "torch._inductor.heuristics.template.decompose_k.rocm_gfx_arch",
+                    return_value=gfx_arch,
+                ),
+            ):
+                return decompose_k_split_bounds(torch.device(GPU_TYPE))
+
+        self.assertEqual(bounds_for("cuda", 10, 148), (74, 0))
+        self.assertEqual(bounds_for("cuda", 9, 132), (8, 8 * 1024 * 1024))
+        self.assertEqual(bounds_for("hip", 9, 304), (0, 0))
+        self.assertEqual(bounds_for("hip", 9, 304, "gfx942"), (0, 0))
+        self.assertEqual(bounds_for("hip", 9, 256, "gfx950"), (32, 64 * 1024 * 1024))
+        self.assertEqual(bounds_for("xpu", None, 64), (0, 0))
+
+    @unittest.skipIf(not is_datacenter_blackwell_arch(), "requires SM100")
+    def test_decompose_k_split_bounds_follow_sm_carveout(self):
+        # The wave bound counts the SMs the partial kernel gets, not the device's.
+        from torch._inductor.utils import get_max_num_sms
+
+        try:
+            bounds = []
+            for carveout in (None, 20):
+                torch._C._set_sm_carveout_experimental(carveout)
+                bounds.append(decompose_k_split_bounds(torch.device(GPU_TYPE)))
+        finally:
+            torch._C._set_sm_carveout_experimental(None)
+        self.assertEqual(bounds[0], ((get_max_num_sms() + 1) // 2, 0))
+        self.assertEqual(bounds[1], ((get_max_num_sms() - 20 + 1) // 2, 0))
 
     @unittest.skipIf(
         config.triton.native_matmul,
@@ -8542,6 +8750,7 @@ class TestMaxAutotuneAsyncPipelined(TestMaxAutotune, TestEpilogueFusionStaticAna
         "test_non_contiguous_input_mm_plus_mm": "Flaky on trunk",
         "test_autotune_device_guard": "Flaky on trunk",
         "test_template_bad_epilogue_fusion": "Benchmarking path is different",
+        "test_max_autotune_decompose_k_compile_failure": "Subgraph choices compile eagerly at lowering on this path",
         "test_persistent_tma_epilogue_fusion_store_cache": "Epilogue fusion disabled in async pipelining",
         "test_max_autotune_mm_rebased_storage_offset_input": "get_inputs is not called on the pipelined path, so the benchmark inputs this test inspects are never built here",
         "test_max_autotune_negative_offset_layout": "test-only lowering patch, drops the benchmark inputs the pipelined path needs",

@@ -562,7 +562,7 @@ class NNModuleVariable(VariableTracker):
                 ).call_function(tx, [variables.ConstantVariable.create(name)], {})
             except ObservedAttributeError:
                 handle_observed_exception(tx)
-            except Unsupported:
+            except Unsupported as exc:
                 unimplemented(
                     gb_type="Custom __getattribute__ in nn.Module attribute access",
                     context=f"tp_getattro_impl {self} {name}",
@@ -573,6 +573,7 @@ class NNModuleVariable(VariableTracker):
                         "or replace it with a targeted `@property`.",
                         *graph_break_hints.SUPPORTABLE,
                     ],
+                    from_exc=exc,
                 )
 
         getattr_fn = get_custom_getattr(base, ignore_nn_module_getattr=True)
@@ -1833,6 +1834,8 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                         or not torch._dynamo.config.skip_nnmodule_hook_guards
                     ):
                         install_guard(hooks_source.make_guard(GuardBuilder.TYPE_MATCH))
+                    # Validate even empty OrderedDicts, whose raw storage may have orphaned links.
+                    _dict_input_snapshot(hooks_dict)
                     result = _build_hooks_dict(
                         hooks_dict,
                         {},
@@ -1877,9 +1880,10 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                 value = LazyVariableTracker.create(v, source_value, tx=tx)
                 return key, value
 
-            result = dict(
-                build_key_value(i, k, v) for i, k, v in _dict_input_snapshot(hooks_dict)
-            )
+            from .builder import _build_dict_items, _dict_items_and_order
+
+            snapshot, reordered = _dict_items_and_order(hooks_dict, hooks_dict_source)
+            result = _build_dict_items(snapshot, build_key_value, reordered=reordered)
 
             result_vt = _build_hooks_dict(
                 hooks_dict,

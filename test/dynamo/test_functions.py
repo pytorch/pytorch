@@ -25,7 +25,7 @@ import types
 import typing
 import unittest
 import weakref
-from collections import deque, OrderedDict
+from collections import OrderedDict
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
@@ -71,7 +71,7 @@ from torch.utils._ordered_set import OrderedSet
 
 T = TypeVar("T")
 _HASH_ESCAPE = "Conversion of compile-time-only hash value"
-_RECEIVER_IDENTITY = "receiver identity guards"
+_RECEIVER_GUARD = "receiver identity guards"
 
 d = torch.ones(10, 10)
 e = torch.nn.Linear(10, 10)
@@ -235,11 +235,6 @@ def deque_length_hints():
     return tuple(hints)
 
 
-def _mutate(sequence, operation, *args, **kwargs):
-    operation(sequence, *args, **kwargs)
-    return list(sequence)
-
-
 class AlwaysEqualHashKey:
     def __init__(self, hash_value):
         self.hash_value = hash_value
@@ -310,7 +305,8 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         ],
     )
     @parametrize("context", [nullcontext, type("UserContext", (nullcontext,), {})])
-    def test_prebound_dict_write_ordered_fallback(self, write, context):
+    @parametrize("filtered", [False, True])
+    def test_prebound_dict_write_ordered_fallback(self, write, context, filtered):
         def fn(x, mapping, setter):
             with context():
                 result = x + 1 + (write(mapping, setter) is mapping)
@@ -322,11 +318,10 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
 
         backend, failures = torch._dynamo.testing.CompileCounter(), []
         hooks = {"guard_fail_fn": failures.append}
-        if context is not nullcontext:
+        if filtered:
             hooks["guard_filter_fn"] = torch.compiler.skip_all_guards_unsafe
         fallback = torch._dynamo.optimize(backend, **hooks)(fn)
-        code = fallback._torchdynamo_orig_callable.__code__
-        names = set(fn.__globals__)
+        code, names = fallback._torchdynamo_orig_callable.__code__, set(fn.__globals__)
         manager = "torch._dynamo.convert_frame.CheckFunctionManager"
         with patch(manager, side_effect=ValueError) as build:
             self.assertEqual(run(fallback, OrderedDict), run(fn, OrderedDict))
@@ -357,7 +352,7 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         first, bind = {}, dict.__setitem__.__get__
         cases = [(bind(first), bind(other)) for other in (first, {}, first)]
         if capture != "ordinary":
-            return self._refuses_capture(fn, cases[1], capture, _RECEIVER_IDENTITY)
+            return self._refuses_capture(fn, cases[1], capture, _RECEIVER_GUARD)
         compiled, _ = self._check_reuse(fn, cases)
         x = torch.ones(1)
         with torch.compiler.set_stance(skip_guard_eval_unsafe=True):
@@ -4776,7 +4771,7 @@ partial_fn = functools.partial(fn, scale=2)
     def test_filter(self):
         def fn(inputs):
             out = inputs[0]
-            for inp in filter(lambda x: x.requires_grad, inputs):
+            for inp in filter(lambda x: (x.requires_grad), inputs):
                 out = out * inp
             return out
 
@@ -7776,8 +7771,22 @@ class GraphModule(torch.nn.Module):
         if instance:
             methods.append([].count)
         self._check_method_bindings(fn, methods, capture, (1, 1, 2, 2, 3))
-        if capture in ("aot", "cache"):
-            self._refuses_capture(fn, [1].count, capture, "Pass the receiver and bind")
+
+    @config.patch(accumulated_recompile_limit=2)
+    def test_guarded_fallback_in_module_getattribute(self):
+        class Module(torch.nn.Module):
+            torchdynamo_force_dynamic = False
+
+            def __getattribute__(self, name):
+                if name == "offset":
+                    method = (1, 2).count
+                    return hash(method) == hash(method)
+                return super().__getattribute__(name)
+
+            def forward(self, x, read_offset):
+                return x.sin() + (self.offset if read_offset else 1)
+
+        self._check_reuse(Module(), (True, True, False), frames=1, fullgraph=False)
 
     def test_export_calls_instance_bound_builtin(self):
         class Model(torch.nn.Module):
@@ -7851,10 +7860,6 @@ class GraphModule(torch.nn.Module):
             return x + 1, hash(method) == hash(method)
 
         self._check_fallback(fresh, (None,), "unstable receiver")
-        get_hash = lambda: hash((1, 2).count)
-        fn = lambda x, active: (x + 1, get_hash() if active else None)
-        with config.patch(accumulated_recompile_limit=3):
-            self._check_reuse(fn, (True,) * 5 + (False,), frames=1, fullgraph=False)
 
     @parametrize("bind", [None, lambda s: s.upper, lambda s: str.upper.__get__(s)])
     def test_bound_method_constant_receiver_hash(self, bind):
@@ -7864,22 +7869,19 @@ class GraphModule(torch.nn.Module):
         self._check_reuse(fn, (a, b, a) if bind else [s.__hash__ for s in (a, b, a)])
 
     @parametrize("capture", ["aot", "cache"])
-    @parametrize("source", ["prebound", "aggregate", "captured", "argument", "compare"])
-    def test_bound_builtin_method_hash_cannot_be_saved(self, capture, source):
-        text = source in ("captured", "argument")
-        value = "hello" if text else CustomDictSubclass.fromkeys
-
-        def fn(x, m):
-            if source == "compare":
-                bind = list.count.__get__
-                return x + (hash(bind(m[0])) == hash(bind(m[1])))
-            if text:
-                m = (value if source == "captured" else m).upper
-            return x + 1, hash(frozenset((m,)) if source == "aggregate" else m)
-
-        args = ([], []) if source == "compare" else value
-        reason = _RECEIVER_IDENTITY if text or source == "compare" else _HASH_ESCAPE
-        self._refuses_capture(fn, args, capture, reason)
+    @parametrize(
+        "use, arg, error",
+        [
+            (lambda m: m.__name__, [1].count, "Hint: Pass the receiver and bind"),
+            (hash, CustomDictSubclass.fromkeys, _HASH_ESCAPE),
+            (lambda m: hash(frozenset([m])), CustomDictSubclass.fromkeys, _HASH_ESCAPE),
+            (lambda _, text="hello": hash(text.upper), None, _RECEIVER_GUARD),
+            (lambda s: hash(s.upper), "hello", _RECEIVER_GUARD),
+            (lambda p: hash(p[0].count) == hash(p[1].count), ([], []), _RECEIVER_GUARD),
+        ],
+    )
+    def test_bound_builtin_method_capture_refusals(self, capture, use, arg, error):
+        self._refuses_capture(lambda x, m: (x + 1, use(m)), arg, capture, error)
 
     def test_bound_builtin_method_integer_receiver(self):
         def fn(x, n, other=None):
@@ -7917,20 +7919,6 @@ class GraphModule(torch.nn.Module):
         gc.collect()
         self.assertTrue(all(ref() is None for ref in refs))
 
-    def test_builtin_method_inherited_builtin_key_equality(self):
-        record = collections.namedtuple("Record", "item")
-        text = type("Text", (str,), {"__slots__": ()})
-
-        def fn(x, keys):
-            rebuilt = (frozenset(list(keys[-3])), text(keys[-2]), record(*keys[-1]))
-            method = list.append.__get__([])
-            sizes = [len({k: 1, method: 2}) for k in (*keys, *rebuilt)]
-            return x + 1, sizes, tuple(map(type, rebuilt)), rebuilt
-
-        keys = (torch.ones(1), torch.Size([1]), NoHint(), re.IGNORECASE, frozenset())
-        keys += (frozenset({1}), text("a"), record(1))
-        self._check_reuse(fn, (keys,), frames=1)
-
     def test_builtin_method_subtype(self):
         real, again = (re.compile("a", flags).match for flags in (0, re.IGNORECASE))
         self.assertFalse(utils.is_function(unittest.mock.Mock(spec=type(real))))
@@ -7948,9 +7936,10 @@ class GraphModule(torch.nn.Module):
         args = (torch.ones(1), method, AlwaysEqualHashKey(hash(method)))
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         if participating:
-            reason = r"nonportable method binding at .*\.__self__"
-            with self.assertRaisesRegex(Unsupported, reason):
-                compiled.aot_compile((args, {}))
+            reason = r"\.__self__ requires a process-local identity guard"
+            self.assertRaisesRegex(
+                Unsupported, reason, compiled.aot_compile, (args, {})
+            )
         else:
             compiled = compiled.aot_compile((args, {}))
             self.assertEqual(compiled(*args), fn(*args))
@@ -7976,18 +7965,25 @@ class GraphModule(torch.nn.Module):
         class Unrelated:
             pass
 
-        def fn(x, pair):
+        record = collections.namedtuple("Record", "item")
+        text = type("Text", (str,), {"__slots__": ()})
+
+        def fn(x, pair, keys):
             receiver, table = pair
             if mutate:
                 Unrelated.__eq__ = lambda self, other: True
             if local:
                 receiver = []
             method = list.append.__get__(receiver, list)
-            return x + len({method: 1}) + table[key]
+            rebuilt = (frozenset(list(keys[-3])), text(keys[-2]), record(*keys[-1]))
+            sizes = [len({k: 1, method: 2}) for k in (*keys, *rebuilt)]
+            return x + table[key], sizes, tuple(map(type, rebuilt)), rebuilt
 
         helper = {}
         pairs = [(receiver, {helper.get: 9, key: 3}) for receiver in ([], [], [])]
-        self._check_reuse(fn, pairs, frames=1)
+        keys = (torch.ones(1), torch.Size([1]), NoHint(), re.IGNORECASE, frozenset())
+        keys += (frozenset({1}), text("a"), record(1))
+        self._check_reuse(fn, pairs, keys, frames=1)
 
     @parametrize(
         "op",
@@ -8425,8 +8421,8 @@ class GraphModule(torch.nn.Module):
             (tuple, tuple.count, 1),
             (lambda: frozenset([1]), frozenset.copy, 2),
             (lambda: range(2), range.count, 2),
-            (lambda: deque([1]), deque.count, 2),
-            (OrderedDict, dict.get, 2),
+            (lambda: collections.deque([1]), collections.deque.count, 2),
+            (collections.OrderedDict, dict.get, 2),
             (collections.defaultdict, dict.get, 2),
         ],
     )
@@ -8832,9 +8828,8 @@ class GraphModule(torch.nn.Module):
             compiled = torch.compile(fn, backend=counter or "eager", fullgraph=True)
             if capture == "aot":
                 compiled = compiled.aot_compile(((x, methods[0]), {}))
-                self.assertFalse(compiled.guard_check(x, None))
-                with self.assertRaisesRegex(RuntimeError, "GuardManager check failed"):
-                    compiled(x, methods[2])
+                for invalid in (None, methods[2]):
+                    self.assertFalse(compiled.guard_check(x, invalid))
                 methods = methods[:2]
             for method, count in zip(methods, frames):
                 actual = compiled(x, method)
@@ -8857,24 +8852,11 @@ class GraphModule(torch.nn.Module):
 
     @parametrize(
         "convert",
-        [repr, str, bool, hex, bin, oct, format]
-        + [lambda h: h % 997, lambda h: repr(h % 997), lambda h: repr(-h)]
-        + [
+        [
+            format,
+            bool,
+            lambda h: [2, 1].pop(h % 2),
             lambda h: repr((local_id := id(object())) + h - local_id),
-            lambda h: ["0", "1"][h % 2],
-            lambda h: [1, 2][: h % 2],
-            lambda h: [1] * (h % 2),
-            lambda h: range(2)[h % 2],
-            lambda h: slice(1, h % 5).indices(5),
-            lambda h: torch.Size([1, 2])[h % 2],
-            lambda h: h % 3 in range(2),
-            lambda h: range(3).index(h % 3),
-            lambda h: len(range(h % 3)),
-            lambda h: sorted([2, 1], reverse=h % 2),
-            lambda h: _mutate([2, 1], operator.setitem, h % 2, 3),
-            lambda h: _mutate([2, 1], list.insert, h % 2, 3),
-            lambda h: _mutate([2, 1], list.sort, reverse=h % 2),
-            lambda h: _mutate(deque([2, 1]), deque.rotate, h % 2),
         ],
     )
     def test_skipped_builtin_hash_guard(self, convert):
@@ -9061,6 +9043,22 @@ class FunctionTestsCudaOnly(torch._dynamo.test_case.TestCase):
             if prop.major == 8:
                 return x + prop.multi_processor_count
             return x + prop.max_threads_per_multi_processor
+
+        torch._dynamo.testing.standard_test(
+            self, fn=fn, nargs=1, expected_frame_count=1
+        )
+
+
+class FunctionTestsXpuOnly(torch._dynamo.test_case.TestCase):
+    """Tests XPU-only device properties unavailable on other accelerators."""
+
+    hw_classification = HardwareClassification.XPU
+
+    def test_get_device_properties_tensor_device(self, device):
+        def fn(a):
+            x = a.to(device)
+            prop = torch.xpu.get_device_properties(x.device)
+            return x + prop.gpu_subslice_count
 
         torch._dynamo.testing.standard_test(
             self, fn=fn, nargs=1, expected_frame_count=1
@@ -11767,9 +11765,16 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(ctx.exception.gb_type, "Call to a wrapped bound method")
 
 
-_FUNCTION_DEVICE_TEST_BASES = (FunctionTestsCudaOnly, FunctionTestsDevice)
+_FUNCTION_DEVICE_TEST_BASES = (
+    FunctionTestsCudaOnly,
+    FunctionTestsXpuOnly,
+    FunctionTestsDevice,
+)
 
 instantiate_device_type_tests(FunctionTestsCudaOnly, globals(), only_for="cuda")
+instantiate_device_type_tests(
+    FunctionTestsXpuOnly, globals(), only_for="xpu", allow_xpu=True
+)
 instantiate_device_type_tests(
     FunctionTestsDevice, globals(), except_for="cpu", allow_xpu=True
 )

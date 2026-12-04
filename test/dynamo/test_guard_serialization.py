@@ -6694,6 +6694,9 @@ class TestGuardSerialization(TestGuardSerializationBase):
             ref, loaded, {"self": m, "foo": MyClass().add, "x": torch.randn(3, 2)}, True
         )
 
+        with self.assertRaisesRegex(PackageError, "Pass the receiver and bind"):
+            self._test_serialization("NATIVE_METHOD_MATCH", m, [].count, torch.ones(1))
+
     def test_bound_methods_missing(self):
         class MyClass:
             def __getstate__(self):

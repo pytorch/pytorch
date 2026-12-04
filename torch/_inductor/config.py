@@ -331,6 +331,12 @@ epilogue_fusion_with_atomic_add = False
 # fuse pointwise into template prologues
 prologue_fusion = prologue_fusion_enabled()
 
+# Fuse prologues that must compute in fp32 into low-precision templates too (e.g.
+# a bit-feature expansion feeding an fp16 GEMM), skipping the check that such a
+# prologue is not profitable. Without benchmark_template_fusion nothing measures
+# whether such a fusion pays off.
+prologue_fusion_allow_upcast: bool = False
+
 # do epilogue fusions before other fusions
 epilogue_fusion_first = False
 
@@ -816,6 +822,17 @@ max_autotune_conv_bwd_weight_backends = os.environ.get(
 max_autotune_conv_bwd_input_backends = os.environ.get(
     "TORCHINDUCTOR_MAX_AUTOTUNE_BWD_INPUT_CONV_BACKENDS", _conv_default_backends
 ).upper()
+
+# When > 1.0, autotuning keeps the fastest ExternKernelCaller choice (cuBLAS,
+# hipBLASLt, ...) unless another choice beats it by this factor; values <= 1.0
+# disable it. It applies to every autotuned op with extern choices (mm, conv,
+# custom-op fallbacks) and to MultiTemplateBuffer fusion decisions, benchmarked
+# or estimated, where a fused template must beat an extern winner plus the fused
+# prologue or epilogue by the factor. This is the default of
+# V.choices.extern_choice_preference, which can set the factor per op. Isolated
+# benchmarks can overrate templates against vendor GEMMs under concurrent,
+# power-capped serving.
+max_autotune_extern_gemm_preference: float = 1.0
 
 # Specify the size of the search space for GEMM autotuning.
 # DEFAULT     - balance between compile time overhead and performance
@@ -2763,6 +2780,13 @@ class triton:
         os.environ.get("TORCHINDUCTOR_DECOMPOSE_K_MAX_K_PER_SPLIT", "16384")
     )
 
+    # Output tile size used to estimate how many tiles a decompose-K split launches,
+    # for pruning split choices that rarely win. 0 disables the pruning, which is
+    # also skipped for symbolic shapes and the EXHAUSTIVE search space.
+    decompose_k_min_output_tile_size: int = int(
+        os.environ.get("TORCHINDUCTOR_DECOMPOSE_K_MIN_OUTPUT_TILE_SIZE", "64")
+    )
+
     # Programmatic Dependent Launch improves launch latency on Nvidia Hopper+ devices
     # If set to true, will generate PDL code on devices that support it.
     # If set to false, will never generate PDL code.
@@ -3239,6 +3263,26 @@ class cuda(cutlass):
     # runtime concrete-miss lookups can reuse. False stops producing new
     # wildcard entries; existing rows in a loaded file still satisfy lookups.
     autotune_tunableop_dynamic_dims_wildcard: bool = False
+
+    # Compile-time TunableOp integration for GEMMs, on both backends TunableOp
+    # supports: hipBLASLt on ROCm and cuBLASLt on CUDA. "tune" tunes GEMMs during
+    # autotuning and records the solutions, including a range of sizes of the
+    # dynamic dim; "reuse" instead borrows the nearest recorded shape, benchmarks
+    # it against the default kernel, and records the winner. Run as separate
+    # passes: "tune" builds the results file, "reuse" consumes it.
+    # Taken as given: tunableop._mode() normalizes the value and warns on
+    # unknown values, for env and patched values alike.
+    autotune_tunableop_mode: Literal["off", "tune", "reuse"] = cast(
+        Literal["off", "tune", "reuse"],
+        os.environ.get("TORCHINDUCTOR_AUTOTUNE_TUNABLEOP_MODE", "off"),
+    )
+
+    # Seconds allowed per GEMM for compile-time TunableOp work. hipBLASLt tuning
+    # can hang, which subprocess isolation alone does not fix, so the wait is
+    # bounded.
+    autotune_tunableop_timeout: float = float(
+        os.environ.get("TORCHINDUCTOR_AUTOTUNE_TUNABLEOP_TIMEOUT", "900")
+    )
 
 
 @deprecated_alias_fields_from(cutlass)

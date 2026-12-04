@@ -165,7 +165,7 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._traceback import format_frame, report_compile_source_on_error
 from torch.utils.weak import TensorWeakRef
 
-from . import config, convert_frame, exc
+from . import config, convert_frame, exc, graph_break_hints
 from .eval_frame import set_guard_error_hook
 from .source import (
     AttrProxySource,
@@ -382,13 +382,13 @@ def _native_method_metadata(
 
 def _native_method_matches(value: object, expected: NativeMethodMetadata) -> bool:
     if expected.receiver_id is not None:
-        return (
-            type(value) is types.BuiltinMethodType
-            and value.__name__ == expected.name
-            and type(receiver := value.__self__) is expected.receiver
-            and id(receiver) == expected.receiver_id
-            and value == getattr(expected.receiver, expected.name).__get__(receiver)
-        )
+        owner, name = expected.receiver, expected.name
+        if type(value) is not types.BuiltinMethodType or value.__name__ != name:
+            return False
+        receiver = value.__self__
+        if type(receiver) is not owner or id(receiver) != expected.receiver_id:
+            return False
+        return value == getattr(owner, name).__get__(receiver, owner)
     # The type check first: == would otherwise run the new value's __eq__.
     return (
         type(value) is types.BuiltinMethodType
@@ -423,8 +423,8 @@ def install_builtin_method_guard(
         install_guard(source.make_guard(create))
     elif filtered:
         exc.unimplemented_identity(
-            f"nonportable method binding at {source.name}. "
-            "Pass the receiver and bind the method inside the compiled function."
+            f"Prebound method at {source.name} requires a process-local identity guard.",
+            prebound_method=True,
         )
     else:
         install_guard(source.make_guard(GuardBuilder.ID_MATCH))
@@ -580,15 +580,14 @@ class GuardManagerWrapper:
                     group = guard.get_group_id()
                     groups.setdefault(group, OrderedSet()).add(source)
                     source_groups.setdefault(source, []).append(group)
+            children = node.get_child_managers()
             if isinstance(node, DictGuardManager):
-                children = [
+                children.extend(
                     manager
                     for pair in node.get_key_value_managers().values()
                     for manager in pair
                     if manager is not None
-                ]
-            else:
-                children = node.get_child_managers()
+                )
             for child in children:
                 visit(child, source)
 
@@ -737,8 +736,9 @@ class GuardManagerWrapper:
                         child_has_unoptimized_relational_guard
                     )
 
-            if has_unoptimized_relational_guard:
-                return tag_safe_roots, has_unoptimized_relational_guard
+            # The mapping's tag does not cover its attributes, including its instance dictionary.
+            if has_unoptimized_relational_guard or not node.has_no_accessors():
+                return tag_safe_roots, True
 
             is_subtree_tag_safe = ordered_dict_tag_safe(node)
             for key_mgr, val_mgr in node.get_key_value_managers().values():
@@ -3739,7 +3739,7 @@ class GuardBuilder(GuardBuilderBase):
         if self.save_guards and expected.receiver_id is not None:
             raise torch._dynamo.exc.PackageError(
                 f"Instance method {expected.name!r} at {guard.name} needs receiver identity. "
-                "Bind it in the saved function."
+                f"{graph_break_hints.PREBOUND_METHOD[0]}"
             )
         last_match: weakref.ReferenceType[object] | None = None
 
@@ -7157,6 +7157,8 @@ class CheckFunctionManager:
                     and FunctionPicklerBase._is_literal(value)
                     or guard.create_fn is GuardBuilder.ID_MATCH
                     and isinstance(value, enum.Enum)
+                    or guard.create_fn is GuardBuilder.BUILTIN_MATCH
+                    and isinstance(value, types.MethodDescriptorType)
                 ):
                     mro_guard_values[source] = value
             if isinstance(guard.originating_source, ShapeEnvSource):

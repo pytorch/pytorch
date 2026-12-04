@@ -24,7 +24,7 @@ import sys
 import types
 import weakref
 from collections.abc import Callable, Iterator
-from typing import Any, cast, TYPE_CHECKING, Union
+from typing import Any, cast, TYPE_CHECKING, TypeGuard, Union
 from typing_extensions import TypeIs
 
 from torch._guards import TracingContext
@@ -218,6 +218,14 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         "original_items",
         *VariableTracker._nonvar_fields,
     }
+
+    @staticmethod
+    def is_view_descriptor(desc: object) -> TypeGuard[types.MethodDescriptorType]:
+        if not isinstance(desc, types.MethodDescriptorType):
+            return False
+        owner = desc.__objclass__
+        family = owner is dict or owner is collections.OrderedDict
+        return family and desc.__name__ in ("keys", "items", "values", "__reversed__")
 
     def __init__(
         self,
@@ -641,7 +649,10 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 gb_type="dict storage mutation on OrderedDict",
                 context=f"dict.{name}",
                 explanation="Base dict writes bypass OrderedDict's linked storage.",
-                hints=["Use OrderedDict methods to preserve its linked storage."],
+                hints=[
+                    "Use OrderedDict methods to preserve its linked storage.",
+                    *graph_break_hints.SUPPORTABLE,
+                ],
                 cache_eager=True,
             )
 
