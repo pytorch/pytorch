@@ -386,15 +386,15 @@ def _blockscaled_tma_impl_dual(
     input: torch.Tensor,
     *,
     dim: _SingleQuantDim = (-2, -1),
+    is_square_scaling: bool = False,
     quant_block_size: tuple[int, int] = (1, 32),
 ) -> _FourTensorOutput:
-    r"""_blockscaled_tma_impl_dual(input, *, dim=(-2, -1), quant_block_size=(1, 32)) -> tuple[Tensor, Tensor, Tensor, Tensor]
+    r"""_blockscaled_tma_impl_dual(input, *, dim=(-2, -1), is_square_scaling=False, quant_block_size=(1, 32)) -> tuple[Tensor, Tensor, Tensor, Tensor]
 
     Quantize both matrix axes of an N-D tensor in one kernel launch.
 
-    Only ``quant_block_size=(1, 32)`` is supported, giving 1x32 scaling blocks
-    and swizzled scales. The scale shapes described below refer to this
-    configuration.
+    Only ``quant_block_size=(1, 32)`` is supported, giving 1x32 or 32x32 scaling
+    blocks and swizzled scales. Square scaling preserves the scale shapes.
 
     Args:
         input (Tensor): CUDA tensor with the layout and dtypes described by
@@ -404,6 +404,8 @@ def _blockscaled_tma_impl_dual(
         dim (tuple[int, int], optional): Ordered matrix-axis pair. Both this
             pair and its reverse are quantized. All other axes are batch axes.
             Default: ``(-2, -1)``.
+        is_square_scaling (bool, optional): Use shared 32x32 scale blocks for
+            both output orientations. Default: ``False``.
         quant_block_size (tuple[int, int], optional): Base quantization block
             dimensions. Only ``(1, 32)`` is supported. Default: ``(1, 32)``.
 
@@ -425,7 +427,7 @@ def _blockscaled_tma_impl_dual(
         _run_blockscaled_tma(
             input,
             dim,
-            False,
+            is_square_scaling,
             True,
             dual=True,
             quant_block_size=quant_block_size,
