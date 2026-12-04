@@ -92,7 +92,6 @@ from .schemas import (
     InductorWrapper,
     InputAliasInfo,
     MemoryFormatMeta,
-    MutationType,
     OpaqueMeta,
     OutputAliasInfo,
     OutputType,
@@ -3210,18 +3209,19 @@ def _codegen_forward_finalize(
     """Codegen the autograd.Function.forward epilogue, with all indices resolved
     at compile time. Reads the caller's ctx and fw_outs locals."""
     num_mutated_runtime_inps = fw_metadata.num_mutated_inp_runtime_indices
-    num_outputs = fw_metadata.num_outputs
-    num_outputs_aliased = fw_metadata.num_outputs_aliased
-    buf.bind(TensorAlias=TensorAlias, Tensor=Tensor)
+    buf.bind(TensorAlias=TensorAlias)
 
     buf.writeline(f"raw_returns = fw_outs[:{fw_metadata.num_forward_returns}]")
-    # Positions wrapped in TensorAlias, which is not a Tensor
-    alias_indices = set()
+    # Intermediate bases always require grad, so only mutated inputs and
+    # outputs can be non-differentiable. TensorAlias-wrapped returns are not
+    # Tensors and are skipped.
+    non_diff: list[str] = []
     for i, idx in enumerate(fw_metadata.mutated_inp_runtime_indices):
         info = fw_metadata.input_info[idx]
         if info.mutates_metadata and not info.mutates_data:
-            alias_indices.add(i)
             buf.writeline(f"raw_returns[{i}] = TensorAlias(raw_returns[{i}])")
+        elif not info.requires_grad:
+            non_diff.append(f"raw_returns[{i}]")
 
     for idx in fw_metadata.unsafe_view_out_indices:
         ri = num_mutated_runtime_inps + idx
@@ -3230,52 +3230,18 @@ def _codegen_forward_finalize(
 
     for idx in fw_metadata.aliased_out_indices:
         ri = num_mutated_runtime_inps + idx
-        alias_indices.add(ri)
         buf.writeline(f"raw_returns[{ri}] = TensorAlias(raw_returns[{ri}])")
 
-    if config.debug_assert:
-        if num_mutated_runtime_inps > 0:
-            num_mut_inp_infos = sum(
-                x.mutates_data or x.mutates_metadata for x in fw_metadata.input_info
-            )
-            mutated = f"raw_returns[:{num_mutated_runtime_inps}]"
-            buf.writeline(f"if len({mutated}) != {num_mut_inp_infos}:")
-            with buf.indent():
-                buf.writeline(
-                    "raise AssertionError(f'expected len(user_mutated_inputs_raw) == "
-                    f"len(mut_inp_infos), got {{len({mutated})}} != {num_mut_inp_infos}')"
-                )
-        if num_outputs_aliased > 0:
-            intermediates = f"raw_returns[{num_mutated_runtime_inps + num_outputs}:]"
-            buf.writeline(
-                f"if any(isinstance(x, TensorAlias) for x in {intermediates}):"
-            )
-            with buf.indent():
-                buf.writeline(
-                    "raise AssertionError('expected no TensorAlias in intermediates_raw')"
-                )
-
-    # Intermediate bases always require grad, so only mutated inputs and
-    # outputs can be non-differentiable.
-    returns_meta = [
-        x
-        for x in fw_metadata.input_info
-        if x.mutation_type == MutationType.MUTATED_OUT_GRAPH
-    ] + list(fw_metadata.output_info)
-    non_diff_indices = [
-        i
-        for i, meta in enumerate(returns_meta)
-        if not meta.requires_grad and i not in alias_indices
-    ]
-    if non_diff_indices:
-        checks = " + ".join(
-            f"([raw_returns[{i}]] if isinstance(raw_returns[{i}], Tensor) else [])"
-            for i in non_diff_indices
-        )
-        buf.writeline(f"non_diff = {checks}")
-        buf.writeline("if non_diff:")
-        with buf.indent():
-            buf.writeline("ctx.mark_non_differentiable(*non_diff)")
+    aliased_outs = set(fw_metadata.aliased_out_indices)
+    non_diff.extend(
+        f"raw_returns[{num_mutated_runtime_inps + i}]"
+        for i, info in enumerate(fw_metadata.output_info)
+        if not info.requires_grad
+        and issubclass(info.raw_type, Tensor)
+        and i not in aliased_outs
+    )
+    if non_diff:
+        buf.writeline(f"ctx.mark_non_differentiable({', '.join(non_diff)})")
     buf.writeline("ctx._materialize_non_diff_grads = False")
 
     # The registry is only ever mutated in place, so binding it is safe.
