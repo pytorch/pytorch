@@ -32,7 +32,6 @@ from torch.testing._internal.common_device_type import (
     largeTensorTest,
     onlyAccelerator,
     skipMPSIf,
-    skipXPUIf,
     TEST_WITH_ROCM,
 )
 from torch.testing._internal.common_dtype import floating_types_and
@@ -1672,7 +1671,6 @@ torch.{device_type}.synchronize()
         helper(4, 8, 7, 7, 7, 3, padding=1, stride=1)
         helper(2, 16, 10, 10, 10, 3, stride=2)
 
-    @skipXPUIf(True, "For CUDA and MPS only")
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test("layout", ["contiguous", "unbatched", "channels_last"])
     @parametrize_test(
