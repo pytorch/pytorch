@@ -231,8 +231,9 @@ def from_dlpack(
                 )
 
         # ext_device is either CUDA or ROCm, we need to pass the current
-        # stream
-        if ext_device[0] in (DLDeviceType.kDLCUDA, DLDeviceType.kDLROCM):
+        # stream. Not via torch.accelerator, which returns a registered
+        # PrivateUse1 backend even on CUDA builds.
+        if ext_device[0] in (DLDeviceType.kDLCUDA, DLDeviceType.kDLROCM) and torch.cuda.is_available():
             stream = torch.cuda.current_stream(f'cuda:{ext_device[1]}')
             # cuda_stream is the pointer to the stream and it is a public
             # attribute, but it is not documented
@@ -244,6 +245,12 @@ def from_dlpack(
             # the legacy stream
             stream_ptr = 1 if is_cuda and stream.cuda_stream == 0 else stream.cuda_stream
             kwargs["stream"] = stream_ptr
+        elif ext_device[0] == DLDeviceType.kDLOneAPI:
+            # On XPU the stream is the address of the current sycl::queue,
+            # which Tensor.__dlpack__ accepts.
+            acc = torch.accelerator.current_accelerator()
+            if acc is not None and acc.type == "xpu":
+                kwargs["stream"] = torch.accelerator.current_stream(ext_device[1]).native_handle
 
         # Try different parameter combinations until one works
         dlpack = None
