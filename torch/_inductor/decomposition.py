@@ -1403,11 +1403,44 @@ def add(
     *,
     alpha: torch.types.Number | None = None,
 ) -> torch.Tensor:
+    r"""Add complex tensors through real views, matching eager CUDA in strict mode."""
     # Require both x and y to be complex tensors.
     x_is_complex_tensor = torch.is_tensor(x) and x.is_complex()
     y_is_complex_tensor = torch.is_tensor(y) and y.is_complex()
     if not x_is_complex_tensor or not y_is_complex_tensor:
         return NotImplemented
+
+    if is_strict_cuda_triton(x.device):
+        if alpha is None or alpha == 1:
+            from torch.fx.experimental.proxy_tensor import get_proxy_mode
+            from torch.fx.traceback import get_current_meta, GRADIENT_ACC_SPECIAL_STACK
+
+            proxy_mode = get_proxy_mode()
+            meta = get_current_meta()
+            if (
+                proxy_mode is not None
+                and proxy_mode.decomp_layers == 1
+                and meta.get("original_aten") == aten.add.Tensor
+                and GRADIENT_ACC_SPECIAL_STACK in meta.get("stack_trace", "")
+                and not meta.get("grad_fn_names")
+            ):
+                # Keep the native engine addition so absent cotangents can bypass
+                # it before complex arithmetic resolves lazy conjugation.
+                return NotImplemented
+        complex_type = torch.promote_types(x.dtype, y.dtype)
+        output_strides = utils.compute_elementwise_output_strides(
+            *torch.broadcast_tensors(x, y), allow_fast_path=False
+        )
+        # CUDA uses complex64 opmath for complex32 alpha arithmetic, and
+        # multiplies by complex alpha even when it is one.
+        compute_type = utils.get_computation_dtype(complex_type)
+        x = x.to(compute_type)
+        z = (1 if alpha is None else alpha) * y.to(compute_type)
+        # Resolve conjugated values before viewing their real storage.
+        real_sum = torch.view_as_real(x.clone()) + torch.view_as_real(z.clone())
+        result = torch.view_as_complex(real_sum).to(complex_type)
+        # Native consumers such as mv observe the complex addition's layout.
+        return inductor_prims.force_stride_order(result, output_strides)
 
     def _requires_fallback(tensor: torch.Tensor) -> bool:
         if tensor.ndim == 0:
