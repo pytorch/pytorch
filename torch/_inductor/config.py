@@ -3053,6 +3053,9 @@ class aot_inductor:
     # will be compiled to target different XPU architectures at runtime.
     emit_multi_arch_kernel: bool | None = None
 
+    # Target archs for emit_multi_arch_kernel, e.g. ["gfx90a", "gfx942"] for ROCm.
+    multi_arch_kernel_targets: list[str] = []
+
     # If not None, the generated files with use this name in file stem.
     # If None, we will use a hash to name files.
     #

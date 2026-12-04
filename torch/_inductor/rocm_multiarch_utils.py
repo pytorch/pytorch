@@ -91,10 +91,9 @@ def get_rocm_target_archs() -> list[str]:
     try:
         from torch._inductor import config
 
-        if hasattr(config, "rocm") and hasattr(config.rocm, "target_archs"):
-            archs = config.rocm.target_archs
-            if archs:
-                return archs
+        archs = config.aot_inductor.multi_arch_kernel_targets
+        if archs:
+            return archs
 
     except Exception:
         pass
