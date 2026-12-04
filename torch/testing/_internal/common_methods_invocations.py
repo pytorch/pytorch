@@ -793,6 +793,14 @@ def sample_inputs_pow(op, device, dtype, requires_grad, **kwargs):
     if dtype.is_complex and not requires_grad:
         yield SampleInput(torch.zeros(2, device=device, dtype=dtype), torch.tensor([1j, 2], device=device, dtype=dtype))
 
+
+def reference_inputs_rpow(op, device, dtype, requires_grad, **kwargs):
+    for sample in reference_inputs_elementwise_binary(op, device, dtype, requires_grad, **kwargs):
+        # Integer tensor exponents may be negative; Python integer exponents may not.
+        if isinstance(sample.input, int) and sample.input < 0:
+            sample.input = -sample.input
+        yield sample
+
 def sample_inputs_nextafter(op, device, dtype, requires_grad, **kwargs):
     yield from sample_inputs_elementwise_binary(op, device, dtype, requires_grad, **kwargs)
 
@@ -14144,6 +14152,7 @@ op_db: list[OpInfo] = [
                     )),
     BinaryUfuncInfo('remainder',
                     ref=np.remainder,
+                    supports_lhs_python_scalar_autograd=False,
                     dtypes=all_types_and(torch.float16, torch.bfloat16),
                     dtypesIfCUDA=all_types_and(torch.float16, torch.bfloat16),
                     dtypesIfHpu=custom_types(torch.float32, torch.bfloat16, torch.int32, torch.int8, torch.bool),
@@ -18971,6 +18980,7 @@ op_db: list[OpInfo] = [
                     autodiff_nonfusible_nodes=['aten::remainder'],),
     BinaryUfuncInfo('__rpow__',
                     op=torch.Tensor.__rpow__,
+                    reference_inputs_func=reference_inputs_rpow,
                     dtypes=all_types_and_complex_and(torch.bfloat16, torch.half),
                     dtypesIfMPS=all_types_and_complex_and(torch.bfloat16, torch.half, torch.bool),
                     # Reference: https://github.com/pytorch/pytorch/issues/54774
