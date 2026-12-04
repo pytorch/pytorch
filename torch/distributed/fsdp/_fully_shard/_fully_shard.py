@@ -184,9 +184,9 @@ def fully_shard(
       repeated calls. With-grad standalone calls whose inputs require no
       gradient attach a pre-backward hook to any grad-requiring output (or
       complete immediately if outputs also require no gradient) when inside
-      :meth:`FSDPModule.set_partial_backward` or when no outer forward is
-      awaiting backward; calls with grad-requiring inputs (or unscoped calls
-      while an outer forward is pending) keep the deferred partial-group path.
+      :meth:`FSDPModule.set_partial_backward` or when no post-forward state is
+      pending; unscoped calls while post-forward state is pending keep the
+      deferred partial-group path.
 
     .. note::
        If ``forward()`` or ``backward()`` raises, FSDP's per-iteration
@@ -404,13 +404,22 @@ class FSDPModule:
 
         Issues no collectives. Does not unshard (call :meth:`unshard`
         explicitly); explicit :meth:`reshard` still reshards immediately when
-        no backward through this module is pending. Disable before the final
-        backward of the iteration (use ``finally`` for exception cleanup);
-        finalizing backward (automatically or via :meth:`finalize_backward`)
-        while active raises ``RuntimeError``. Unlike persistent ``set_*``
-        policy setters, enabling when already enabled on any target group
-        raises ``RuntimeError`` (strict acquire to catch accidental nesting);
-        disabling is idempotent. :meth:`reset_iter_state` clears this override.
+        no backward through this module is pending. Pair with
+        :meth:`set_partial_backward`, :meth:`set_is_last_backward` (``False``),
+        or :meth:`set_manual_backward_finalization` (``True``), and disable
+        before the final backward of the iteration (use ``finally`` for
+        exception cleanup); finalizing backward (automatically or via
+        :meth:`finalize_backward`) while active raises ``RuntimeError``.
+        Disabling itself performs no reshard; subsequent post-backward or
+        :meth:`finalize_backward` applies the configured policy. Unlike
+        persistent ``set_*`` policy setters, enabling when already enabled on
+        any target group raises ``RuntimeError`` (strict acquire to catch
+        accidental nesting); disabling is idempotent. :meth:`reset_iter_state`
+        clears this override.
+
+        .. warning::
+            This API is experimental and may change without backward
+            compatibility.
 
         Args:
             enabled (bool): Whether policy-driven resharding is suppressed.
@@ -456,12 +465,21 @@ class FSDPModule:
         override does not mutate ``reduce_grads`` or ``all_reduce_grads`` and
         is automatically cleared by :meth:`reset_iter_state`.
 
-        Issues no collectives. Disable before the final backward of the
-        iteration (use ``finally`` for exception cleanup); finalizing backward
-        (automatically or via :meth:`finalize_backward`) while active raises
-        ``RuntimeError``. Unlike persistent ``set_*`` policy setters, enabling
-        when already enabled on any target group raises ``RuntimeError``;
-        disabling is idempotent.
+        Issues no collectives. Pair with :meth:`set_partial_backward`,
+        :meth:`set_is_last_backward` (``False``), or
+        :meth:`set_manual_backward_finalization` (``True``), and disable before
+        the final backward of the iteration (use ``finally`` for exception
+        cleanup); finalizing backward (automatically or via
+        :meth:`finalize_backward`) while active raises ``RuntimeError``.
+        Disabling itself does not trigger gradient reduction; the subsequent
+        post-backward or :meth:`finalize_backward` reduces the accumulated
+        gradients. Unlike persistent ``set_*`` policy setters, enabling when
+        already enabled on any target group raises ``RuntimeError``; disabling
+        is idempotent.
+
+        .. warning::
+            This API is experimental and may change without backward
+            compatibility.
 
         Args:
             enabled (bool): Whether gradient reduction is deferred.
@@ -529,6 +547,10 @@ class FSDPModule:
         ``FSDPModule`` outside the scope (for example, an un-detached input),
         ``RuntimeError`` is raised. Calling :meth:`finalize_backward` while
         active raises ``RuntimeError``.
+
+        .. warning::
+            This API is experimental and may change without backward
+            compatibility.
 
         Args:
             enabled (bool): Whether subsequent backwards are scoped to this

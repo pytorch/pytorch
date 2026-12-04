@@ -4244,6 +4244,82 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
                 frozen_check(tokens)
             frozen_check.reset_iter_state()
 
+        # P1-2: Full backward through root failing validation leaves root in
+        # PRE_BACKWARD; next root forward without reset_iter_state() must still
+        # raise (not hit the AC PRE_BACKWARD early return), then recover cleanly.
+        root_fail = _ChunkedLossModel(tie=False, frozen=False)
+        fully_shard(root_fail.body, mesh=mesh, reshard_after_forward=True)
+        fully_shard([root_fail.norm, root_fail.head], mesh=mesh)
+        fully_shard(root_fail, mesh=mesh)
+        rf_hidden = root_fail(tokens)
+        root_fail.head.set_defer_gradient_reduction(True)
+        with self.assertRaisesRegex(
+            RuntimeError, "cannot run while set_defer_gradient_reduction\\(True\\)"
+        ):
+            root_fail.head(rf_hidden).sum().backward()
+        root_fail.head.set_defer_gradient_reduction(False)
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "started a new forward after automatic backward finalization failed",
+        ):
+            root_fail(tokens)
+        root_fail.reset_iter_state()
+        root_fail.head(root_fail(tokens)).sum().backward()
+
+        # P1-1: Grouped unit [head, aux] never run during root forward (so not
+        # re-entered during outer backward) still flushes its deferred gradients
+        # during automatic backward finalization.
+        class _GroupedHeadAux(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.body = nn.Linear(16, 16)
+                self.head = nn.Linear(16, 32, bias=False)
+                self.aux = nn.Linear(16, 16, bias=False)
+
+            def forward(self, x):
+                return self.body(x)
+
+        g_mod = _GroupedHeadAux()
+        with torch.no_grad():
+            for p in g_mod.parameters():
+                dist.broadcast(p, src=0)
+        g_ref = copy.deepcopy(g_mod)
+        fully_shard(g_mod.body, mesh=mesh, reshard_after_forward=True)
+        fully_shard([g_mod.head, g_mod.aux], mesh=mesh, reshard_after_forward=True)
+        fully_shard(g_mod, mesh=mesh)
+        x_in = torch.randn(8, 16)
+        g_hidden = g_mod(x_in)
+        g_mod.head.set_manual_reshard(True)
+        g_mod.head.set_defer_gradient_reduction(True)
+        g_mod.head.set_partial_backward(True)
+        try:
+            g_mod.head.unshard()
+            c0 = g_hidden[:4].detach().requires_grad_()
+            c1 = g_hidden[4:].detach().requires_grad_()
+            g_mod.head(c0).sum().backward()
+            g_mod.head(c1).sum().backward()
+        finally:
+            g_mod.head.set_partial_backward(False)
+            g_mod.head.set_defer_gradient_reduction(False)
+            g_mod.head.set_manual_reshard(False)
+        g_hidden.backward(torch.cat([c0.grad, c1.grad]))
+        g_head_group = g_mod.head._get_fsdp_state()._fsdp_param_group
+        self.assertFalse(g_head_group._post_backward_pending)
+        self.assertIsInstance(g_mod.head.weight, DTensor)
+        self.assertIsInstance(g_mod.head.weight.grad, DTensor)
+        g_ref.head(g_ref(x_in)).sum().backward()
+        dist.all_reduce(g_ref.head.weight.grad, op=dist.ReduceOp.AVG)
+        self.assertEqual(g_mod.head.weight.grad.full_tensor(), g_ref.head.weight.grad)
+
+        # Calling a grouped submodule before the root's first forward raises
+        # RuntimeError (not AttributeError on uninitialized post_forward_order).
+        uninit_grouped = _ChunkedLossModel(tie=False, frozen=False)
+        fully_shard(uninit_grouped.body, mesh=mesh, reshard_after_forward=True)
+        fully_shard([uninit_grouped.norm, uninit_grouped.head], mesh=mesh)
+        fully_shard(uninit_grouped, mesh=mesh)
+        with self.assertRaisesRegex(RuntimeError, "requires a single root module"):
+            uninit_grouped.head(torch.randn(4, 16))
+
         # Mid-forward and mid-backward exceptions inside partial_backward recover
         # cleanly via reset_iter_state(), which clears all 3 overrides and lets
         # the next full step succeed.
@@ -4405,7 +4481,7 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
         for _ in range(2):
             with self.assertRaisesRegex(
                 RuntimeError,
-                "started a new forward after a backward under set_partial_backward",
+                "started a new forward after a forward/backward under set_partial_backward",
             ):
                 frozen_model(tokens)
         # Same guard must fire even when the next step starts with
@@ -4413,7 +4489,7 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
         frozen_model.set_is_last_backward(False)
         with self.assertRaisesRegex(
             RuntimeError,
-            "started a new forward after a backward under set_partial_backward",
+            "started a new forward after a forward/backward under set_partial_backward",
         ):
             frozen_model(tokens)
         frozen_model.set_is_last_backward(True)
@@ -4442,7 +4518,7 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
             abort_model.head.set_manual_reshard(False)
         with self.assertRaisesRegex(
             RuntimeError,
-            "started a new forward after a backward under set_partial_backward",
+            "started a new forward after a forward/backward under set_partial_backward",
         ):
             abort_model(tokens)
         abort_model.reset_iter_state()
@@ -4914,10 +4990,12 @@ class TestFullyShardPartialBackward(FSDPTestContinuous):
     def test_partial_backward_skips_regather_when_reshard_after_forward(self):
         mesh = init_device_mesh(device_type.type, (self.world_size,))
         raf_configs: list[tuple[str, bool | int]] = [
+            ("separate", True),
             ("grouped", True),
             ("tied", True),
         ]
         if self.world_size >= 4:
+            raf_configs.append(("separate", 2))
             raf_configs.append(("grouped", 2))
         for layout, raf in raf_configs:
             model, ref_model = self._init_models(
@@ -4930,10 +5008,20 @@ class TestFullyShardPartialBackward(FSDPTestContinuous):
                 tokens = torch.randint(32, (16,), device=device_type.type)
                 labels = torch.randint(32, (16,), device=device_type.type)
                 hidden = model(tokens)
-                loss, hidden_grad = _chunked_head_loss(model, hidden, labels)
+                all_gather_single = dist.all_gather_single
+                chunk_all_gathers = 0
+
+                def count_chunk_ag(*args, **kwargs):
+                    nonlocal chunk_all_gathers
+                    chunk_all_gathers += 1
+                    return all_gather_single(*args, **kwargs)
+
+                with mock.patch.object(dist, "all_gather_single", count_chunk_ag):
+                    loss, hidden_grad = _chunked_head_loss(model, hidden, labels)
+                # 1 AG to unshard head before chunk 0, 0 all-gathers across chunks 1..3.
+                self.assertEqual(chunk_all_gathers, 1)
                 self.assertNotIsInstance(model.head.weight, DTensor)
                 self.assertIs(head_group.post_forward_mesh_info, pf_mesh_before)
-                all_gather_single = dist.all_gather_single
                 bwd_all_gathers = 0
 
                 def count_all_gather(*args, **kwargs):
@@ -4943,7 +5031,7 @@ class TestFullyShardPartialBackward(FSDPTestContinuous):
 
                 with mock.patch.object(dist, "all_gather_single", count_all_gather):
                     hidden.backward(hidden_grad)
-                self.assertEqual(bwd_all_gathers, 1)
+                self.assertEqual(bwd_all_gathers, 2 if layout == "separate" else 1)
                 self.assertIsInstance(model.head.weight, DTensor)
                 ref_loss = nn.functional.cross_entropy(
                     ref_model.head(ref_model(tokens)), labels, reduction="sum"
@@ -4951,6 +5039,21 @@ class TestFullyShardPartialBackward(FSDPTestContinuous):
                 ref_loss.backward()
                 self.assertEqual(loss, ref_loss)
             self._check_grads(model, ref_model)
+            # Eval under RAF=True with set_manual_reshard also does exact AG count.
+            if layout == "separate" and raf is True:
+                eval_ags = 0
+
+                def count_eval_ag(*args, **kwargs):
+                    nonlocal eval_ags
+                    eval_ags += 1
+                    return all_gather_single(*args, **kwargs)
+
+                with torch.no_grad():
+                    ev_hidden = model(tokens)
+                    with mock.patch.object(dist, "all_gather_single", count_eval_ag):
+                        _chunked_head_loss(model, ev_hidden, labels)
+                self.assertEqual(eval_ags, 1)
+                self.assertIsInstance(model.head.weight, DTensor)
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_partial_backward_pp_manual_finalization_and_mtp(self):

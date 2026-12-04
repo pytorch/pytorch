@@ -162,29 +162,6 @@ class FSDPState(_State):
         self, module: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> tuple[tuple[Any, ...], dict[str, Any]]:
         self._lazy_init()
-        if self._is_root and self._state_ctx.failed_backward_finalization:
-            raise RuntimeError(
-                f"{self._state_name} started a new forward after automatic "
-                "backward finalization failed; call reset_iter_state() to "
-                "discard the failed iteration."
-            )
-        if (
-            self._is_root
-            and self._state_ctx.partial_backward_states is None
-            and not self._state_ctx.manual_backward_finalization
-            and (
-                self._state_ctx.partial_backward_pending
-                or self._state_ctx.unfinalized_partial_backward
-            )
-        ):
-            raise RuntimeError(
-                f"{self._state_name} started a new forward after a backward under "
-                "set_partial_backward(True) that was not followed by a full "
-                "backward. When no outer backward follows (e.g. a frozen "
-                "decoder), disable set_partial_backward / "
-                "set_defer_gradient_reduction / set_manual_reshard before the "
-                "final backward, or call reset_iter_state() to discard."
-            )
         if self._state_ctx.iter_forward_root is not None:
             return args, kwargs
         logger.debug("FSDP::root_pre_forward")
@@ -355,6 +332,30 @@ class FSDPState(_State):
             raise RuntimeError(
                 "The previous gradient reduction must be waited on before forward"
             )
+        if self._is_root and not is_bw():
+            if self._state_ctx.failed_backward_finalization:
+                raise RuntimeError(
+                    f"{self._state_name} started a new forward after automatic "
+                    "backward finalization failed; call reset_iter_state() to "
+                    "discard the failed iteration."
+                )
+            if (
+                self._state_ctx.partial_backward_states is None
+                and not self._state_ctx.manual_backward_finalization
+                and (
+                    self._state_ctx.partial_backward_pending
+                    or self._state_ctx.unfinalized_partial_backward
+                )
+            ):
+                raise RuntimeError(
+                    f"{self._state_name} started a new forward after a "
+                    "forward/backward under set_partial_backward(True) that "
+                    "was not followed by a full backward. When no outer "
+                    "backward follows (e.g. a frozen decoder), disable "
+                    "set_partial_backward / set_defer_gradient_reduction / "
+                    "set_manual_reshard before the final backward, or call "
+                    "reset_iter_state() to discard."
+                )
         # When composing with module-hook-based activation checkpointing, the
         # pre-backward hook is responsible for the unshard
         if self._training_state == TrainingState.PRE_BACKWARD:
@@ -571,6 +572,14 @@ class FSDPState(_State):
                             # Run post-backward in case forward inputs did not require
                             # gradient so the autograd backward did not run
                             fsdp_param_group.post_backward()
+                    elif (
+                        not manual_finalization
+                        and fsdp_param_group._post_backward_pending
+                        and fsdp_param_group._effective_reduce_grads
+                    ):
+                        # Flush gradients deferred during an earlier partial backward
+                        # when this group was not re-entered during the outer backward.
+                        fsdp_param_group.post_backward()
                     fsdp_param_group._training_state = TrainingState.IDLE
                 state._training_state = TrainingState.IDLE
             if scope is not None:
@@ -902,7 +911,8 @@ def _register_group_forward_hooks(
             state._state_ctx.iter_forward_root is None and not torch.is_grad_enabled()
         )
         state._standalone_frozen_input = (
-            state._state_ctx.iter_forward_root in (None, state)
+            state._is_root is not None
+            and state._state_ctx.iter_forward_root in (None, state)
             and torch.is_grad_enabled()
             and not is_bw()
             and (
