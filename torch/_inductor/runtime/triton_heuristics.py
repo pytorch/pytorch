@@ -808,12 +808,20 @@ class CachingAutotuner(KernelInterface):
 
         compile_results = []
         exc = None
+        compilation_error = None
         for c in self.configs:
             try:
                 compile_results.append(self._precompile_config(c))
             except (OutOfResources, PTXASError, IntelGPUError, CompilationError) as e:
                 exc = e
+                if isinstance(e, CompilationError):
+                    compilation_error = e
+                    log.warning("Skipping triton config that failed to compile: %s", e)
         if len(compile_results) == 0:
+            # Callers match on CompilationError (e.g. the triton#2151
+            # workaround in scheduler.py), so keep its type.
+            if compilation_error is not None:
+                raise compilation_error
             raise NoTritonConfigsError(
                 f"No valid triton configs. {type(exc).__name__}: {exc}"
             ) from exc

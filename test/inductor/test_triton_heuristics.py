@@ -413,9 +413,8 @@ class TestTritonHeuristics(TestCase):
         # https://github.com/pytorch/pytorch/issues/190002: a config whose
         # generated Triton fails to compile raised CompilationError out of
         # _precompile_worker (crashing cold AOT precompile) instead of being
-        # skipped like OutOfResources/PTXASError. With every config failing, the
-        # worker should surface the regular NoTritonConfigsError rather than the
-        # raw CompilationError.
+        # skipped like OutOfResources/PTXASError. With every config failing,
+        # callers still need to see the CompilationError itself.
         args = self._get_cos_kernel_caching_autotuner_args()
         autotuner = CachingAutotuner(**args)
         dummy_node = ast.parse("x = 1").body[0]
@@ -426,7 +425,7 @@ class TestTritonHeuristics(TestCase):
         with patch.object(
             CachingAutotuner, "_precompile_config", raise_compilation_error
         ):
-            with self.assertRaises(NoTritonConfigsError):
+            with self.assertRaisesRegex(CompilationError, "shape mismatch"):
                 autotuner._precompile_worker()
 
     @skipUnless(HAS_GPU_AND_TRITON, "requires gpu and triton")
