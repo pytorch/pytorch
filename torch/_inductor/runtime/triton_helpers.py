@@ -1640,6 +1640,59 @@ def cuda_cudnn_bn_statistics(
 
 
 @triton.jit
+def cuda_cudnn_bn_backward_reduce(value):
+    lane = tl.arange(0, 512)
+    value = cuda_native_sum_x_reduce(value, lane, 32, 512, False)
+    warp = tl.arange(0, 32)
+    value = tl.gather(value, tl.minimum(warp, 15) * 32, 0)
+    value = tl.where(warp < 16, value, 0)
+    value = cuda_native_sum_x_reduce(value, warp, 32, 32, False)
+    return tl.sum(tl.where(warp == 0, value, 0), 0)
+
+
+@triton.jit
+def cuda_cudnn_bn_backward_statistics(
+    X,
+    G,
+    M,
+    channel,
+    N,
+    C: tl.constexpr,
+    S,
+    SINGLE: tl.constexpr,
+    VEC: tl.constexpr,
+    BW: tl.constexpr,
+):
+    DTYPE: tl.constexpr = tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    lane = tl.arange(0, 512)
+    mean = tl.load(M + channel)
+    total = tl.full((512,), 0, DTYPE)
+    dot = tl.full((512,), 0, DTYPE)
+    if SINGLE:
+        for tile in range(tl.cdiv(N * S, 512 * VEC)):
+            for component in tl.static_range(VEC):
+                index = lane * VEC + tile * 512 * VEC + component
+                valid = index < N * S
+                offset = (index // S) * C * S + channel * S + index % S
+                value = tl.load(X + offset, valid, other=0).to(DTYPE)
+                grad = tl.load(G + offset, valid, other=0).to(DTYPE)
+                total = total + grad
+                dot = tl.where(valid, tl.fma(value - mean, grad, dot), dot)
+    else:
+        for batch_tile in range(tl.cdiv(N, 512 // BW)):
+            batch = lane // BW + batch_tile * (512 // BW)
+            for spatial_tile in range(tl.cdiv(S, BW)):
+                spatial = lane % BW + spatial_tile * BW
+                valid = (batch < N) & (spatial < S)
+                offset = batch * C * S + channel * S + spatial
+                value = tl.load(X + offset, valid, other=0).to(DTYPE)
+                grad = tl.load(G + offset, valid, other=0).to(DTYPE)
+                total = total + grad
+                dot = tl.where(valid, tl.fma(value - mean, grad, dot), dot)
+    return cuda_cudnn_bn_backward_reduce(total), cuda_cudnn_bn_backward_reduce(dot)
+
+
+@triton.jit
 def cuda_cudnn_bn_nhwc_reduce(value, TILE: tl.constexpr, VEC: tl.constexpr):
     WARP: tl.constexpr = 32 * VEC
     lane = tl.arange(0, 512 * VEC)
@@ -1714,6 +1767,88 @@ def cuda_cudnn_bn_nhwc_partial(
     variance = tl.fma(delta * delta, count, variance)
     total_var = cuda_cudnn_bn_nhwc_reduce(variance, TILE, VEC)
     return total, total_var, total_count
+
+
+@triton.jit
+def cuda_cudnn_bn_nhwc_backward_partial(
+    X,
+    G,
+    M,
+    cta,
+    channel_tile,
+    N,
+    C: tl.constexpr,
+    TILE: tl.constexpr,
+    VEC: tl.constexpr,
+    PARTS: tl.constexpr,
+    GROUPS: tl.constexpr,
+    EXTRA: tl.constexpr,
+    STREAMED: tl.constexpr,
+):
+    LANES: tl.constexpr = 512 * VEC
+    ROWS: tl.constexpr = LANES // TILE
+    lane = tl.arange(0, LANES)
+    channel = channel_tile * TILE + lane % TILE
+    shift = N - PARTS * (3 * GROUPS + EXTRA) * ROWS if STREAMED else 0
+    mean = tl.load(M + channel, channel < C, other=0)
+    grad_mean = tl.full((LANES,), 0, tl.float32)
+    dot_mean = tl.full((LANES,), 0, tl.float32)
+    count = tl.full((LANES,), 0, tl.float32)
+    for sample in range(3 * GROUPS + EXTRA):
+        row = (
+            tl.where(
+                sample < 3 * GROUPS,
+                cta * 3 * ROWS
+                + lane // TILE
+                + (sample % 3) * ROWS
+                + (sample // 3) * PARTS * 3 * ROWS,
+                PARTS * 3 * GROUPS * ROWS
+                + cta * EXTRA * ROWS
+                + lane // TILE
+                + (sample - 3 * GROUPS) * ROWS,
+            )
+            + shift
+        )
+        valid = (row >= 0) & (row < N) & (channel < C)
+        value = tl.load(X + row * C + channel, valid, other=0).to(tl.float32)
+        grad = tl.load(G + row * C + channel, valid, other=0).to(tl.float32)
+        new_count = count + valid.to(tl.float32)
+        reciprocal = tl.div_rn(1, tl.where(new_count > 0, new_count, 1))
+        grad_mean = tl.where(
+            valid, tl.fma(grad - grad_mean, reciprocal, grad_mean), grad_mean
+        )
+        delta = tl.fma(value - mean, grad, -dot_mean)
+        dot_mean = tl.where(valid, tl.fma(delta, reciprocal, dot_mean), dot_mean)
+        count = new_count
+    total = cuda_cudnn_bn_nhwc_reduce(grad_mean * count, TILE, VEC)
+    dot = cuda_cudnn_bn_nhwc_reduce(dot_mean * count, TILE, VEC)
+    return total, dot
+
+
+@triton.jit
+def cuda_cudnn_bn_nhwc_backward_finish(
+    P,
+    channel_tile,
+    C: tl.constexpr,
+    TILE: tl.constexpr,
+    VEC: tl.constexpr,
+    PARTS: tl.constexpr,
+):
+    LANES: tl.constexpr = 512 * VEC
+    ROWS: tl.constexpr = LANES // TILE
+    lane = tl.arange(0, LANES)
+    channel = channel_tile * TILE + lane % TILE
+    total = tl.full((LANES,), 0, tl.float32)
+    dot = tl.full((LANES,), 0, tl.float32)
+    for tile in range(tl.cdiv(PARTS, ROWS)):
+        part = lane // TILE + tile * ROWS
+        valid = (part < PARTS) & (channel < C)
+        offset = part * C + channel
+        total = total + tl.load(P + offset, valid, other=0)
+        dot = dot + tl.load(P + PARTS * C + offset, valid, other=0)
+    return cuda_cudnn_bn_nhwc_reduce(total, TILE, VEC), cuda_cudnn_bn_nhwc_reduce(
+        dot, TILE, VEC
+    )
 
 
 @triton.jit
