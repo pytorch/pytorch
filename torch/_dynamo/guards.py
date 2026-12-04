@@ -165,7 +165,7 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._traceback import format_frame, report_compile_source_on_error
 from torch.utils.weak import TensorWeakRef
 
-from . import config, convert_frame, exc
+from . import config, convert_frame, exc, graph_break_hints
 from .eval_frame import set_guard_error_hook
 from .source import (
     AttrProxySource,
@@ -382,13 +382,13 @@ def _native_method_metadata(
 
 def _native_method_matches(value: object, expected: NativeMethodMetadata) -> bool:
     if expected.receiver_id is not None:
-        return (
-            type(value) is types.BuiltinMethodType
-            and value.__name__ == expected.name
-            and type(receiver := value.__self__) is expected.receiver
-            and id(receiver) == expected.receiver_id
-            and value == getattr(expected.receiver, expected.name).__get__(receiver)
-        )
+        owner, name = expected.receiver, expected.name
+        if type(value) is not types.BuiltinMethodType or value.__name__ != name:
+            return False
+        receiver = value.__self__
+        if type(receiver) is not owner or id(receiver) != expected.receiver_id:
+            return False
+        return value == getattr(owner, name).__get__(receiver, owner)
     # The type check first: == would otherwise run the new value's __eq__.
     return (
         type(value) is types.BuiltinMethodType
@@ -423,8 +423,8 @@ def install_builtin_method_guard(
         install_guard(source.make_guard(create))
     elif filtered:
         exc.unimplemented_identity(
-            f"nonportable method binding at {source.name}. "
-            "Pass the receiver and bind the method inside the compiled function."
+            f"Prebound method at {source.name} requires a process-local identity guard.",
+            prebound_method=True,
         )
     else:
         install_guard(source.make_guard(GuardBuilder.ID_MATCH))
@@ -593,15 +593,14 @@ class GuardManagerWrapper:
                     group = guard.get_group_id()
                     groups.setdefault(group, OrderedSet()).add(source)
                     source_groups.setdefault(source, []).append(group)
+            children = node.get_child_managers()
             if isinstance(node, DictGuardManager):
-                children = [
+                children.extend(
                     manager
                     for pair in node.get_key_value_managers().values()
                     for manager in pair
                     if manager is not None
-                ]
-            else:
-                children = node.get_child_managers()
+                )
             for child in children:
                 visit(child, source)
 
@@ -750,8 +749,9 @@ class GuardManagerWrapper:
                         child_has_unoptimized_relational_guard
                     )
 
-            if has_unoptimized_relational_guard:
-                return tag_safe_roots, has_unoptimized_relational_guard
+            # The mapping's tag does not cover its attributes, including its instance dictionary.
+            if has_unoptimized_relational_guard or not node.has_no_accessors():
+                return tag_safe_roots, True
 
             is_subtree_tag_safe = ordered_dict_tag_safe(node)
             for key_mgr, val_mgr in node.get_key_value_managers().values():
@@ -1855,7 +1855,7 @@ class GuardBuilder(GuardBuilderBase):
         self._cached_guard_managers: dict[str, GuardManager] = {}
         self._cached_duplicate_input_guards: set[tuple[str, str]] = set()
         self._pinned_immutable_types: dict[Source, type] = {}
-        self._cached_distinct_inputs: set[frozenset[Source]] = set()
+        self._distinct_inputs: dict[Source, dict[Source, Guard]] = {}
         self.object_aliasing_guard_codes: list[tuple[str, str]] = []
         self.guard_nn_modules = config.guard_nn_modules and justknobs_check(
             "pytorch/compiler:guard_nn_modules"
@@ -3827,7 +3827,7 @@ class GuardBuilder(GuardBuilderBase):
         if self.save_guards and expected.receiver_id is not None:
             raise torch._dynamo.exc.PackageError(
                 f"Instance method {expected.name!r} at {guard.name} needs receiver identity. "
-                "Bind it in the saved function."
+                f"{graph_break_hints.PREBOUND_METHOD[0]}"
             )
         last_match: weakref.ReferenceType[object] | None = None
 
@@ -4013,18 +4013,20 @@ class GuardBuilder(GuardBuilderBase):
             guard_fn, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
+    def _alias_ref(self, source: Source) -> str:
+        if self.save_guards:
+            if name := get_local_source_name(source):
+                self.check_fn_manager.additional_used_local_vars.add(name)
+            if name := get_global_source_name(source):
+                self.check_fn_manager.additional_used_global_vars.add(name)
+        return self.arg_ref(source.name)
+
     @skip_guard_check_spec
     def BUILTIN_METHOD_RECEIVER_ALIAS(
         self, guard: Guard, sources: tuple[Source, ...], aliases: tuple[int, ...]
     ) -> None:
         aliases = tuple(aliases)
-        if self.save_guards:
-            for source in sources:
-                if name := get_local_source_name(source):
-                    self.check_fn_manager.additional_used_local_vars.add(name)
-                if name := get_global_source_name(source):
-                    self.check_fn_manager.additional_used_global_vars.add(name)
-        refs = ", ".join(self.arg_ref(source.name) for source in sources)
+        refs = ", ".join(map(self._alias_ref, sources))
         code = [f"___receiver_alias_pattern(({refs},)) == {aliases!r}"]
         name = guard.create_fn_name()
         self._set_guard_export_info(guard, code, provided_func_name=name)
@@ -4066,10 +4068,33 @@ class GuardBuilder(GuardBuilderBase):
             is_from_skip_guard_source(s) or is_from_optimizer_source(s) for s in pair
         ):
             return
-        key = frozenset(pair)
-        if key not in self._cached_distinct_inputs:
-            self._cached_distinct_inputs.add(key)
-            self.BUILTIN_METHOD_RECEIVER_ALIAS(guard, pair, (0, 1))
+        a, b = pair
+        if b in self._distinct_inputs.get(a, ()) or a in self._distinct_inputs.get(
+            b, ()
+        ):
+            return
+        self._distinct_inputs.setdefault(a, {})[b] = guard
+        code = [f"{self._alias_ref(a)} is not {self._alias_ref(b)}"]
+        self._set_guard_export_info(guard, code)
+
+    def install_distinct_input_guards(self) -> None:
+        # Combine only retained pairs with identical peers. Either side can alias internally.
+        groups: dict[frozenset[Source], list[Source]] = collections.defaultdict(list)
+        for source, edges in self._distinct_inputs.items():
+            groups[frozenset(edges)].append(source)
+        for sources in groups.values():
+            edges = self._distinct_inputs[sources[0]]
+            guard = next(iter(edges.values()))
+            left = ", ".join(s.name for s in sources)
+            right = ", ".join(s.name for s in edges)
+            code = [f"set(map(id, ({left},))).isdisjoint(map(id, ({right},)))"]
+            install_object_alias_pattern_guard(
+                [self.get_guard_manager_from_source(s) for s in (*sources, *edges)],
+                [0] * len(sources) + [len(sources)] * len(edges),
+                get_verbose_code_parts(code, guard),
+                guard.user_stack,
+                disjoint=True,
+            )
 
     @_identity_check_spec
     def DUPLICATE_INPUT(self, guard: Guard, source_b: Source) -> None:
@@ -7465,6 +7490,8 @@ class CheckFunctionManager:
                 continue
 
             guard.create(builder)
+        if builder._distinct_inputs:
+            builder.install_distinct_input_guards()
         return builder, guard_manager
 
     def compile_check_fn(
