@@ -91,12 +91,8 @@ from torch._C._functorch import (
     is_functorch_wrapped_tensor,
 )
 from torch._dynamo._code_source import _globals_module
-from torch._dynamo.package import (
-    _Missing,
-    _PRUNED_VALUE_PID,
-    FunctionPicklerBase,
-    SerializedCode,
-)
+from torch._dynamo._function_pickler import FunctionPicklerBase
+from torch._dynamo.package import _Missing, _PRUNED_VALUE_PID, SerializedCode
 from torch._dynamo.source import (
     get_global_source_name,
     get_local_source_name,
