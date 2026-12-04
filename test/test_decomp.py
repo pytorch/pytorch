@@ -950,6 +950,50 @@ class TestDecomp(TestCase):
         self.assertIn("rsqrt", graph_str)
         self.assertNotIn("reciprocal", graph_str)
 
+    @onlyAccelerator
+    @parametrize(
+        "dtype,param_dtype",
+        [
+            (torch.float16, torch.float16),
+            (torch.float16, torch.float32),
+            (torch.bfloat16, torch.bfloat16),
+            (torch.bfloat16, torch.float32),
+            (torch.float32, torch.float32),
+            (torch.float64, torch.float64),
+        ],
+    )
+    @parametrize("affine", [False, True])
+    @parametrize("channels_last", [False, True])
+    def test_batch_norm_eval_cuda_rounding(
+        self, device, dtype, param_dtype, affine, channels_last
+    ):
+        if torch.device(device).type != "cuda":
+            self.skipTest("CUDA evaluation ordering required")
+        input = torch.randn(4, 17, 23, 29, device=device, dtype=dtype)
+        if channels_last:
+            input = input.contiguous(memory_format=torch.channels_last)
+        weight = torch.randn(17, device=device, dtype=param_dtype) if affine else None
+        bias = torch.randn(17, device=device, dtype=param_dtype) if affine else None
+        mean = torch.randn(17, device=device, dtype=param_dtype)
+        var = torch.rand(17, device=device, dtype=param_dtype) + 1
+        args = (input, weight, bias, mean, var)
+
+        def fn(input, weight, bias, mean, var):
+            return torch.ops.aten._native_batch_norm_legit_no_training.default(
+                input, weight, bias, mean, var, 0.1, 1e-5
+            )
+
+        expected = fn(*args)
+        actual = torch._decomp.decompositions.native_batch_norm(*args, False, 0.1, 1e-5)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+        with torch._inductor.config.patch(
+            emulate_precision_casts=True,
+            layout_optimization=False,
+            **{"triton.cudagraphs": False},
+        ):
+            compiled = torch.compile(fn, fullgraph=True)(*args)
+        self.assertEqual(compiled, expected, atol=0, rtol=0)
+
     def test_arange_graph(self, device):
         from torch.fx.experimental.proxy_tensor import make_fx
 
