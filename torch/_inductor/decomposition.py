@@ -5,6 +5,7 @@ import math
 import operator
 import sys
 from collections.abc import Callable, Sequence
+from types import NotImplementedType
 from typing import Any, cast, TypeAlias, TypeVar
 from typing_extensions import ParamSpec
 
@@ -43,6 +44,10 @@ from torch._refs import (
     native_layer_norm as decomp_native_layer_norm,
     roll as decomp_roll,
 )
+from torch._refs.nn.functional import (
+    _aten_hardtanh as decomp_hardtanh,
+    threshold as decomp_threshold,
+)
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
     optimization_hint,
@@ -54,6 +59,7 @@ from . import config, inductor_prims
 from .utils import (
     is_bf16x9_matmul,
     is_gpu,
+    is_strict_cuda_triton,
     needs_fallback_due_to_atomic_add_limitations,
     use_scatter_fallback,
 )
@@ -132,6 +138,8 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten._softmax_backward_data,
     aten.clamp_max,
     aten.clamp_min,
+    aten.threshold.default,
+    aten.hardtanh.default,
     aten.embedding_dense_backward,  # we fall back on xpu
     aten.native_layer_norm,  # we fall back on mtia
     aten.index_add,  # we conditionally call this decomp
@@ -443,18 +451,162 @@ def sym_constrain_range_for_size(
     return
 
 
-@register_decomposition([aten.clamp])
+@register_decomposition(aten.threshold.default)
+def threshold(
+    a: torch.Tensor, threshold: torch.types.Number, value: torch.types.Number
+) -> torch.Tensor:
+    if (
+        not is_strict_cuda_triton(a.device)
+        or a.dtype == torch.bool
+        or a.dtype.is_complex
+        or (
+            not a.dtype.is_floating_point
+            and not torch.iinfo(a.dtype).min <= threshold <= torch.iinfo(a.dtype).max
+        )
+    ):
+        return cast(torch.Tensor, decomp_threshold(a, threshold, value))
+    # Eager compares against the threshold converted to the input dtype.
+    bound = torch.scalar_tensor(threshold, dtype=a.dtype, device=a.device)
+    return torch.where(a <= bound, torch.full_like(a, value), a)
+
+
+def _strict_integral_clamp(
+    x: torch.Tensor, lo: int | torch.SymInt | None, hi: int | torch.SymInt | None
+) -> torch.Tensor | NotImplementedType:
+    """Under strict CUDA numerics, clamp an integral tensor by integer scalars as native
+    kernels do: bounds saturate to the dtype's range. Returns NotImplemented otherwise,
+    including static bounds that leave no representable result (eager raises)."""
+    integral = (
+        *(torch.uint8, torch.uint16, torch.uint32, torch.uint64),
+        *(torch.int8, torch.int16, torch.int32, torch.int64),
+    )
+    if not is_strict_cuda_triton(x.device) or x.dtype not in integral:
+        return NotImplemented
+    if not all(v is None or type(v) in (int, torch.SymInt) for v in (lo, hi)):
+        return NotImplemented
+    limits, scalar_limits = torch.iinfo(x.dtype), torch.iinfo(torch.int64)
+    static = [v for v in (lo, hi) if type(v) is int]
+    if any(not scalar_limits.min <= v <= scalar_limits.max for v in static):
+        return NotImplemented
+    if (type(lo) is int and lo > limits.max) or (type(hi) is int and hi < limits.min):
+        return NotImplemented
+    lower = None if lo is None else torch.sym_max(lo, limits.min)
+    upper = None if hi is None else torch.sym_min(hi, limits.max)
+    return torch.clamp(
+        x,
+        *(
+            None
+            if v is None
+            else torch.scalar_tensor(v, dtype=x.dtype, device=x.device)
+            for v in (lower, upper)
+        ),
+    )
+
+
+@register_decomposition(aten.hardtanh.default)
+def hardtanh(
+    a: torch.Tensor,
+    min_val: torch.types.Number = -1,
+    max_val: torch.types.Number = 1,
+) -> torch.Tensor:
+    if (
+        not a.dtype.is_floating_point
+        and isinstance(min_val, (int, float))
+        and isinstance(max_val, (int, float))
+    ):
+        # Native hardtanh truncates scalar bounds before integral clamp.
+        result = _strict_integral_clamp(a, int(min_val), int(max_val))
+        if result is not NotImplemented:
+            return result
+    return cast(torch.Tensor, decomp_hardtanh(a, min_val=min_val, max_val=max_val))
+
+
+def _strict_pw_cast(
+    fallback: Callable[..., Any],
+    *,
+    result_dtype: Callable[..., torch.dtype] | None = None,
+    opmath: bool = True,
+) -> Callable[[Callable[..., torch.Tensor]], Callable[..., Any]]:
+    """Under strict numerics, round every tensor operand to the result dtype, as
+    TensorIterator does, then convert it to opmath (or keep scalar_t)."""
+
+    def decorator(fn: Callable[..., torch.Tensor]) -> Callable[..., Any]:
+        @functools.wraps(fn)
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            operands = [*args, *kwargs.values()]
+            tensors = [v for v in operands if isinstance(v, torch.Tensor)]
+            if result_dtype is None:
+                numbers = [v for v in operands if isinstance(v, (int, float))]
+                _, dtype = elementwise_dtypes(
+                    *tensors,
+                    *numbers,
+                    type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.NO_OPMATH,
+                )
+            else:
+                dtype = result_dtype(*args, **kwargs)
+            if dtype not in (
+                torch.float16,
+                torch.bfloat16,
+                torch.float32,
+                torch.float64,
+            ) or not any(is_strict_cuda_triton(t.device) for t in tensors):
+                return fallback(*args, **kwargs)
+            compute_dtype = utils.get_computation_dtype(dtype) if opmath else dtype
+
+            def cast(v: Any) -> Any:
+                if isinstance(v, torch.Tensor):
+                    return v.to(dtype).to(compute_dtype)
+                return v
+
+            args = tuple(cast(v) for v in args)
+            kwargs = {k: cast(v) for k, v in kwargs.items()}
+            return fn(*args, **kwargs).to(dtype)
+
+        return wrapped
+
+    return decorator
+
+
 @pw_cast_for_opmath_non_tensor_args
-def clamp(
+def _clamp_opmath(
     x: torch.Tensor,
-    min: torch.types.Number | None = None,
-    max: torch.types.Number | None = None,
+    min: torch.types.Number | torch.Tensor | None = None,
+    max: torch.types.Number | torch.Tensor | None = None,
 ) -> torch.Tensor:
     if min is not None:
         x = x.clamp_min(min)
     if max is not None:
         x = x.clamp_max(max)
     return x
+
+
+def _clamp_fallback(
+    x: torch.Tensor,
+    min: torch.types.Number | torch.Tensor | None = None,
+    max: torch.types.Number | torch.Tensor | None = None,
+) -> torch.Tensor:
+    result = _strict_integral_clamp(x, min, max)  # type: ignore[arg-type]
+    return _clamp_opmath(x, min, max) if result is NotImplemented else result
+
+
+@register_decomposition(aten.clamp_min.default)
+def clamp_min(x: torch.Tensor, min: torch.types.Number) -> torch.Tensor:
+    return _strict_integral_clamp(x, min, None)  # type: ignore[arg-type,return-value]
+
+
+@register_decomposition(aten.clamp_max.default)
+def clamp_max(x: torch.Tensor, max: torch.types.Number) -> torch.Tensor:
+    return _strict_integral_clamp(x, None, max)  # type: ignore[arg-type,return-value]
+
+
+@register_decomposition([aten.clamp])
+@_strict_pw_cast(_clamp_fallback)
+def clamp(
+    x: torch.Tensor,
+    min: torch.types.Number | torch.Tensor | None = None,
+    max: torch.types.Number | torch.Tensor | None = None,
+) -> torch.Tensor:
+    return _clamp_opmath(x, min, max)
 
 
 # Inductor-specific SiLU decomposition for exact eager matching.
