@@ -1143,6 +1143,9 @@ use_rand4x = os.environ.get("TORCHINDUCTOR_USE_RAND4X") == "1"
 # fallback embedding_bag_byte_unpack to eager
 fallback_embedding_bag_byte_unpack = False
 
+# Preserve eager reduction numerics in GroupNorm backward.
+native_group_norm_backward = False
+
 # automatically create fallbacks when encountering an unhandled op
 implicit_fallbacks = True
 assume_unaligned_fallback_output = (
