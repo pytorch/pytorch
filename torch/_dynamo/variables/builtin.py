@@ -3082,7 +3082,10 @@ class BuiltinVariable(TypeVariable):
             gb_type="Unsupported user-defined formatting",
             context=f"{value.python_type_name()}, {detail}",
             explanation="Dynamo cannot safely specialize this object's formatting behavior.",
-            hints=["Format this value outside the compiled region."],
+            hints=[
+                "Format this value outside the compiled region.",
+                *graph_break_hints.SUPPORTABLE,
+            ],
         )
 
     def _format_object(self, tx, value, spec, guarded, nonempty):

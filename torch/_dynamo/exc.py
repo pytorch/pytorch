@@ -68,7 +68,7 @@ from typing import Any, NoReturn, TYPE_CHECKING
 import torch._guards
 from torch._utils_internal import get_file_path_2
 
-from . import config
+from . import config, graph_break_hints
 from .utils import counters, format_source_range
 
 
@@ -817,14 +817,14 @@ def unimplemented(
         preserve_skip_frame_after_inline: Keep skip_frame=True if this graph break
                  is raised from an inlined function and bubbles to the parent frame.
         apply_to_code: Cache the resulting frame execution strategy on the code object.
-        cache_eager: Force skip_frame and preserve_skip_frame_after_inline, and clear apply_to_code.
-                 GuardedFrameFallback carries the cached entry. Normal guard and cache limits apply.
+        cache_eager: Run the original frame under its traced guards, subject to cache limits.
     """
 
     msg = format_graph_break_message(gb_type, context, explanation, hints)
 
     if log_warning:
         log.warning(msg)
+    cache_eager = cache_eager or isinstance(from_exc, GuardedFrameFallback)
     error = GuardedFrameFallback if cache_eager else Unsupported
     if cache_eager:
         skip_frame = preserve_skip_frame_after_inline = True
@@ -849,13 +849,17 @@ def unimplemented(
     raise error(msg, gb_type, skip_frame, **options)
 
 
-def unimplemented_identity(context: str, *, skip_frame: bool = False) -> NoReturn:
+def unimplemented_identity(
+    context: str, *, cache_eager: bool = False, prebound_method: bool = False
+) -> NoReturn:
     unimplemented(
         gb_type="Operation requires stable Python identity",
         context=context,
         explanation="Dynamo cannot preserve the object identity required by this operation.",
-        hints=["Pass the computed result as an input to the compiled function."],
-        cache_eager=skip_frame,
+        hints=[*graph_break_hints.PREBOUND_METHOD]
+        if prebound_method
+        else ["Pass the computed result as an input to the compiled function."],
+        cache_eager=cache_eager,
     )
 
 

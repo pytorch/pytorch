@@ -80,6 +80,12 @@ from torch._inductor.custom_graph_pass import CustomPartitionerFn
 from torch._inductor.output_code import CompiledFxGraph, MockFXGraphCacheOutput
 from torch._inductor.utils import fresh_cache
 from torch._subclasses.fake_tensor import DynamicOutputShapeException, FakeTensorMode
+from torch.amp.autocast_mode import (
+    _get_autocast_dtypes,
+    _get_autocast_nesting,
+    _restore_autocast_state,
+    _snapshot_autocast_state,
+)
 from torch.fx.experimental.proxy_tensor import (
     _FAKE_TENSOR_ID_TO_PROXY_MAP_FOR_EXPORT,
     _ModuleStackTracer,
@@ -5529,6 +5535,232 @@ def forward(self, tangents_1):
         self.assertNotIn((3,), _packed_shapes)
         self.assertIn((4, 3), _packed_shapes)
 
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="all")
+    def test_saved_tensors_hooks_placement(self):
+        aten = torch.ops.aten
+
+        def fn(x, w):
+            a = x.sin()
+            c = a.cos().exp()
+            d = F.linear(a * c, w)
+            return (d * a).sum()
+
+        # Both hooks inline as several nodes, and pack returns a tuple.
+        def pack(x):
+            return x * 2, x + 1
+
+        def unpack(packed):
+            return (packed[0] + packed[1] - 1) / 3
+
+        graphs = {"fw": [], "bw": []}
+
+        def capture(key):
+            def compile_fn(gm, example_inputs):
+                graphs[key].append(gm.graph)
+                return gm
+
+            return make_boxed_compiler(compile_fn)
+
+        def backend(gm, example_inputs):
+            return aot_module_simplified(
+                gm,
+                example_inputs,
+                fw_compiler=capture("fw"),
+                bw_compiler=capture("bw"),
+                partition_fn=default_partition,
+            )
+
+        ref_x = torch.randn(4, 8, requires_grad=True)
+        ref_w = torch.randn(8, 8, requires_grad=True)
+        fn(ref_x, ref_w).backward()
+
+        torch._dynamo.reset()
+        x = ref_x.detach().clone().requires_grad_()
+        w = ref_w.detach().clone().requires_grad_()
+        pack_gm, unpack_gm = saved_tensors_hooks_to_gm(
+            pack, unpack, "pack_hash", "unpack_hash"
+        )
+        with torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm):
+            out = torch.compile(fn, backend=backend, fullgraph=True)(x, w)
+            out.backward()
+        self.assertEqual(out, fn(ref_x, ref_w))
+        self.assertEqual(x.grad, ref_x.grad)
+        self.assertEqual(w.grad, ref_w.grad)
+
+        (fw_g,) = graphs["fw"]
+        (bw_g,) = graphs["bw"]
+
+        def assert_only_hooks_between(start, end, hooks):
+            n = start.next
+            while n is not end:
+                self.assertIn(n, hooks)
+                n = n.next
+
+        fw_order = {n: i for i, n in enumerate(fw_g.nodes)}
+        packs = {
+            n
+            for n in fw_g.nodes
+            if (n.target is aten.mul.Tensor and n.args[1] == 2)
+            or (n.target is aten.add.Tensor and n.args[1] == 1)
+        }
+        saved_tensors = {n.args[0] for n in packs}
+
+        def base_of(n):
+            while n.target in (aten.t.default, aten.detach.default):
+                n = n.args[0]
+            return n
+
+        moved, kept = [], []
+        for saved in saved_tensors:
+            group = sorted(
+                (n for n in packs if n.args[0] is saved), key=fw_order.__getitem__
+            )
+            self.assertEqual(len(group), 2)
+            self.assertIs(group[0].next, group[1])
+            base = base_of(saved)
+            if base.op == "placeholder":
+                # x, w and t(w) use caller-owned storage: their packs stay last.
+                assert_only_hooks_between(group[1], fw_g.output_node(), packs)
+                kept.append(saved)
+                continue
+            # The pack follows the last use of any alias of the saved tensor,
+            # e.g. of exp when detach(exp) is saved.
+            aliases = [n for n in fw_g.nodes if n not in packs and base_of(n) is base]
+            uses = [
+                u
+                for alias in aliases
+                for u in alias.users
+                if u not in packs and u.op != "output"
+            ]
+            last_use = max(aliases + uses, key=fw_order.__getitem__)
+            assert_only_hooks_between(last_use, group[0], packs)
+            moved.append(saved)
+        self.assertTrue(any(s.target is aten.t.default for s in kept))
+        # a = sin(x) has three forward uses far apart; its pack follows the last.
+        (a,) = (s for s in moved if s.target is aten.sin.default)
+        self.assertEqual(len([u for u in a.users if u not in packs]), 3)
+
+        bw_order = {n: i for i, n in enumerate(bw_g.nodes)}
+        unpack_outs = [
+            n for n in bw_g.nodes if n.target is aten.div.Tensor and n.args[1] == 3
+        ]
+        unpack_groups = [(n.args[0].args[0], n.args[0], n) for n in unpack_outs]
+        unpacks = {n for group in unpack_groups for n in group}
+        self.assertEqual(len(unpack_groups), len(saved_tensors))
+        max_users = 0
+        for add, sub, div in unpack_groups:
+            self.assertIs(add.next, sub)
+            self.assertIs(sub.next, div)
+            users = [u for u in div.users if u.op != "output"]
+            max_users = max(max_users, len(users))
+            first_use = min(users, key=bw_order.__getitem__)
+            assert_only_hooks_between(div, first_use, unpacks)
+        # Some unpacked tensor has backward users at different depths.
+        self.assertGreater(max_users, 1)
+
+    def test_saved_tensors_hooks_pack_placement_aliases_and_outputs(self):
+        from torch._functorch._aot_autograd.graph_compile import _pack_insert_points
+
+        aten = torch.ops.aten
+        g = torch.fx.Graph()
+        fake_mode = FakeTensorMode()
+
+        def placeholder(name, *shape):
+            n = g.placeholder(name)
+            with fake_mode:
+                n.meta["val"] = torch.empty(shape)
+            return n
+
+        def call(target, *args):
+            n = g.call_function(target, args)
+            vals = pytree.tree_map_only(torch.fx.Node, lambda a: a.meta["val"], args)
+            with fake_mode:
+                n.meta["val"] = target(*vals)
+            return n
+
+        x = placeholder("x", 6, 4)
+        w = placeholder("w", 4, 4)
+        # a is last used through its view a_t.
+        a = call(aten.sin.default, x)
+        a_t = call(aten.t.default, a)
+        b = call(aten.cos.default, a)
+        c = call(aten.sin.default, a_t)
+        # q and k share storage with v, which is used later.
+        qkv = call(aten.cos.default, x)
+        chunks = call(aten.split.Tensor, qkv, 2)
+        q = call(operator.getitem, chunks, 0)
+        k = call(operator.getitem, chunks, 1)
+        v = call(operator.getitem, chunks, 2)
+        s = call(aten.add.Tensor, call(aten.sin.default, q), k)
+        r = call(aten.exp.default, v)
+        # w_t is a view of an input.
+        w_t = call(aten.t.default, w)
+        mm = call(aten.mm.default, x, w_t)
+        # d has no forward use besides its pack.
+        d = call(aten.tanh.default, x)
+        # f's view f_t is a user output, and e is a user output itself.
+        f = call(aten.exp.default, x)
+        f_t = call(aten.t.default, f)
+        h = call(aten.sin.default, f)
+        e = call(aten.neg.default, x)
+        tail = call(aten.cos.default, x)
+        # u_t is saved without a hook, so u's storage outlives forward.
+        u = call(aten.sin.default, x)
+        u_t = call(aten.t.default, u)
+        saved = [a, q, k, w_t, d, f, e, x, u, u_t]
+        user_outs = [b, c, s, r, mm, f_t, h, e, tail]
+        # Forward returns the user outputs, then the saved tensors.
+        g.output((*user_outs, *saved))
+
+        points = _pack_insert_points(g, set(saved) - {u_t}, len(user_outs))
+        self.assertIs(points[a], c)
+        self.assertIs(points[q], r)
+        self.assertIs(points[k], r)
+        self.assertIs(points[d], d)
+        # The caller keeps the storage of w_t, f, e, x and u alive, so their
+        # packs go right before the output node.
+        for n in (w_t, f, e, x, u):
+            self.assertIsNone(points[n])
+
+    def test_saved_tensors_hooks_unpack_placement(self):
+        from torch._functorch._aot_autograd.graph_compile import _first_use
+
+        aten = torch.ops.aten
+        g = torch.fx.Graph()
+        p0, p1, p2, grad = (g.placeholder(name) for name in ("p0", "p1", "p2", "g"))
+        m = g.call_function(aten.mul.Tensor, (grad, grad))
+        # p0 and p1 feed one node, and p0 is used again later.
+        y = g.call_function(aten.mul.Tensor, (p0, p1))
+        z = g.call_function(aten.sin.default, (y,))
+        out = g.call_function(aten.mul.Tensor, (z, p0))
+        # p2 is used only by the output.
+        g.output((out, m, p2))
+
+        order = {n: i for i, n in enumerate(g.nodes)}
+        self.assertIs(_first_use(list(p0.users), order), y)
+        self.assertIs(_first_use(list(p1.users), order), y)
+        self.assertIsNone(_first_use(list(p2.users), order))
+
+    def test_saved_tensors_hooks_placement_detects_streams(self):
+        from torch._functorch._aot_autograd.graph_compile import _uses_streams
+
+        aten = torch.ops.aten
+
+        def graph(stream=None, sync=False):
+            g = torch.fx.Graph()
+            x = g.placeholder("x")
+            y = g.call_function(aten.sin.default, (x,))
+            if stream is not None:
+                y.meta["custom"] = {"stream": stream}
+            if sync:
+                g.call_function(torch.ops.streams.record_event.default, (0, 0))
+            g.output((y,))
+            return g
+
+        self.assertFalse(_uses_streams(graph()))
+        self.assertTrue(_uses_streams(graph(stream=1)))
+        self.assertTrue(_uses_streams(graph(sync=True)))
+
     @skipIfCppFakeTensor("no nested tensor support")
     def test_mark_activations_dynamic_with_nested(self):
         # The flattened tensors of the nested tensor aren't
@@ -6188,6 +6420,214 @@ def get_fw_bw_graph(
         dynamic=dynamic,
     )(*inps).sum().backward()
     return (fw_graph_cell[0], bw_graph_cell[0])
+
+
+class TestAOTAutocastStates(AOTTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def setUp(self):
+        super().setUp()
+        self._prior_autocast_state = _snapshot_autocast_state()
+
+    def tearDown(self):
+        try:
+            super().tearDown()
+        finally:
+            _restore_autocast_state(self._prior_autocast_state)
+
+    def _collect_metadata(self, f: Callable[..., list[torch.Tensor]]):
+        from torch._functorch._aot_autograd.collect_metadata_analysis import (
+            run_functionalized_fw_and_collect_metadata,
+        )
+        from torch._functorch._aot_autograd.descriptors import PlainAOTInput
+
+        collect = run_functionalized_fw_and_collect_metadata(
+            f,
+            flat_args_descs=[PlainAOTInput(0)],
+            keep_input_mutations=False,
+        )
+        fake_mode = FakeTensorMode()
+        x = fake_mode.from_tensor(torch.randn(2))
+        return collect, x
+
+    @parametrize("device_type", list(torch._C._autocast_supported_devices()))
+    def test_collect_metadata_detects_autocast_dtype_mutation(self, device_type: str):
+        prior_dtype = torch.get_autocast_dtype(device_type)
+        prior_nesting = _get_autocast_nesting()
+        new_dtype = torch.bfloat16 if prior_dtype != torch.bfloat16 else torch.float16
+
+        def f(x: torch.Tensor) -> list[torch.Tensor]:
+            torch.set_autocast_dtype(device_type, new_dtype)
+            return [x + 1]
+
+        collect, x = self._collect_metadata(f)
+        with self.assertRaisesRegex(RuntimeError, f"{device_type} autocast dtype"):
+            collect(x)
+        self.assertEqual(torch.get_autocast_dtype(device_type), prior_dtype)
+        self.assertEqual(_get_autocast_nesting(), prior_nesting)
+
+    def test_collect_metadata_restores_dtype_when_forward_raises(self):
+        prior_dtype = torch.get_autocast_dtype("cpu")
+        new_dtype = torch.bfloat16 if prior_dtype != torch.bfloat16 else torch.float16
+
+        def f(x: torch.Tensor) -> list[torch.Tensor]:
+            torch.set_autocast_dtype("cpu", new_dtype)
+            raise RuntimeError("forward failed after dtype mutation")
+
+        collect, x = self._collect_metadata(f)
+        with self.assertRaisesRegex(
+            RuntimeError, "forward failed after dtype mutation"
+        ):
+            collect(x)
+        self.assertEqual(torch.get_autocast_dtype("cpu"), prior_dtype)
+
+    @parametrize("device_type", list(torch._C._autocast_supported_devices()))
+    def test_collect_metadata_rejects_autocast_enabled_mutation(self, device_type: str):
+        # Enabled must balance like dtype; ExcludeDispatchKeyGuard restores TLS.
+        prior_enabled = torch.is_autocast_enabled(device_type)
+
+        def f(x: torch.Tensor) -> list[torch.Tensor]:
+            torch.set_autocast_enabled(device_type, not prior_enabled)
+            return [x + 1]
+
+        collect, x = self._collect_metadata(f)
+        with self.assertRaisesRegex(RuntimeError, f"{device_type} autocast enabled"):
+            collect(x)
+        self.assertEqual(torch.is_autocast_enabled(device_type), prior_enabled)
+
+    def test_collect_metadata_rejects_enabled_and_dtype_together(self):
+        # One raise lists every mismatch when both enabled and dtype change.
+        prior_enabled = torch.is_autocast_enabled("cpu")
+        prior_dtype = torch.get_autocast_dtype("cpu")
+        new_dtype = torch.float16 if prior_dtype != torch.float16 else torch.bfloat16
+
+        def f(x: torch.Tensor) -> list[torch.Tensor]:
+            torch.set_autocast_enabled("cpu", not prior_enabled)
+            torch.set_autocast_dtype("cpu", new_dtype)
+            return [x + 1]
+
+        collect, x = self._collect_metadata(f)
+        with self.assertRaisesRegex(RuntimeError, "autocast state changed") as ctx:
+            collect(x)
+        msg = str(ctx.exception)
+        self.assertIn("cpu autocast enabled", msg)
+        self.assertIn("cpu autocast dtype", msg)
+        self.assertEqual(torch.is_autocast_enabled("cpu"), prior_enabled)
+        self.assertEqual(torch.get_autocast_dtype("cpu"), prior_dtype)
+
+    def test_collect_metadata_restores_autocast_nesting(self):
+        prior_nesting = _get_autocast_nesting()
+
+        def f(x: torch.Tensor) -> list[torch.Tensor]:
+            torch.autocast_increment_nesting()
+            return [x + 1]
+
+        collect, x = self._collect_metadata(f)
+        collect(x)
+        self.assertEqual(_get_autocast_nesting(), prior_nesting)
+
+    def test_collect_metadata_restores_autocast_nesting_when_forward_raises(self):
+        prior_nesting = _get_autocast_nesting()
+
+        def f(x: torch.Tensor) -> list[torch.Tensor]:
+            torch.autocast_increment_nesting()
+            raise RuntimeError("forward failed after nesting bump")
+
+        collect, x = self._collect_metadata(f)
+        with self.assertRaisesRegex(RuntimeError, "forward failed after nesting bump"):
+            collect(x)
+        self.assertEqual(_get_autocast_nesting(), prior_nesting)
+
+    def test_aot_function_restores_autocast_nesting(self):
+        prior_nesting = _get_autocast_nesting()
+
+        def f(x: torch.Tensor) -> torch.Tensor:
+            torch.autocast_increment_nesting()
+            return x + 1
+
+        x = torch.randn(2)
+        compiled = aot_function(f, nop)
+        out = compiled(x)
+        self.assertEqual(out, x + 1)
+        self.assertEqual(_get_autocast_nesting(), prior_nesting)
+
+    def test_enter_exit_autocast_graph_break_aot_eager(self):
+        # Unmanaged _enter/_exit_autocast across a graph break leaves enabled
+        # unbalanced in the first AOT graph; metadata rejects it. Nesting and
+        # enabled TLS must still be restored for the caller.
+        def f(x: torch.Tensor, y: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+            m = torch.amp.autocast_mode._enter_autocast("cpu")
+            x = x @ y
+            torch._dynamo.graph_break()
+            x = x @ z
+            torch.amp.autocast_mode._exit_autocast(m)
+            return x
+
+        torch._dynamo.reset()
+        prior_nesting = _get_autocast_nesting()
+        prior_enabled = torch.is_autocast_enabled("cpu")
+        x = torch.randn(3, 3, dtype=torch.float32)
+        y = torch.randn(3, 3, dtype=torch.float32)
+        z = torch.randn(3, 3, dtype=torch.float32)
+        compiled = torch.compile(f, backend="aot_eager", fullgraph=False)
+        with self.assertRaisesRegex(RuntimeError, "autocast enabled"):
+            compiled(x, y, z)
+        self.assertEqual(torch.is_autocast_enabled("cpu"), prior_enabled)
+        self.assertEqual(_get_autocast_nesting(), prior_nesting)
+
+    def test_autocast_context_manager_graph_break_aot_eager(self):
+        # Balanced with torch.autocast must still compile across graph breaks;
+        # Dynamo closes open autocast blocks before the break.
+        def f(x: torch.Tensor, y: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+            with torch.autocast("cpu", dtype=torch.float16):
+                x = x @ y
+                torch._dynamo.graph_break()
+                x = x @ z
+            return x
+
+        torch._dynamo.reset()
+        prior_nesting = _get_autocast_nesting()
+        prior_dtypes = _get_autocast_dtypes()
+        prior_enabled = torch.is_autocast_enabled("cpu")
+        x = torch.randn(3, 3, dtype=torch.float32)
+        y = torch.randn(3, 3, dtype=torch.float32)
+        z = torch.randn(3, 3, dtype=torch.float32)
+        expected = f(x, y, z)
+        out = torch.compile(f, backend="aot_eager", fullgraph=False)(x, y, z)
+        self.assertEqual(out, expected)
+        self.assertEqual(out.dtype, expected.dtype)
+        self.assertEqual(torch.is_autocast_enabled("cpu"), prior_enabled)
+        self.assertEqual(_get_autocast_dtypes(), prior_dtypes)
+        self.assertEqual(_get_autocast_nesting(), prior_nesting)
+
+    @parametrize("cache_enabled", [True, False])
+    def test_collect_metadata_ignores_autocast_cache_enabled(self, cache_enabled: bool):
+        def f(x: torch.Tensor) -> list[torch.Tensor]:
+            torch.set_autocast_cache_enabled(not cache_enabled)
+            return [x + 1]
+
+        collect, x = self._collect_metadata(f)
+        torch.set_autocast_cache_enabled(cache_enabled)
+        collect(x)
+        self.assertEqual(torch.is_autocast_cache_enabled(), cache_enabled)
+
+    def test_aot_function_allows_balanced_cpu_autocast(self):
+        # Use a non-default dtype so a balanced region actually mutates then
+        # restores autocast dtype TLS (ambient dtype alone would be a no-op).
+        def f(x: torch.Tensor) -> torch.Tensor:
+            with torch.autocast("cpu", dtype=torch.float16):
+                return x + 1
+
+        x = torch.randn(2)
+        prior_dtypes = _get_autocast_dtypes()
+        prior_nesting = _get_autocast_nesting()
+        expected = f(x)
+        compiled = aot_function(f, nop)
+        out = compiled(x)
+        self.assertEqual(out, expected)
+        self.assertEqual(out.dtype, expected.dtype)
+        self.assertEqual(_get_autocast_dtypes(), prior_dtypes)
+        self.assertEqual(_get_autocast_nesting(), prior_nesting)
 
 
 class TestMod(torch.nn.Module):
@@ -11403,6 +11843,79 @@ class TestPartitioningDevice(AOTTestCase):
         out.sum().backward()
 
     @onlyAccelerator
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="all")
+    def test_saved_tensors_hooks_stay_at_boundary_with_streams(self, device):
+        """The stream passes run before the hooks are inlined, so in a graph that
+        uses streams the hooks stay at the graph boundary."""
+        device_mod = torch.get_device_module(torch.device(device).type)
+
+        def fn(x):
+            a = x.sin()
+            s1 = device_mod.Stream()
+            s1.wait_stream(device_mod.current_stream())
+            with device_mod.stream(s1):
+                d = a.cos() * a
+            device_mod.current_stream().wait_stream(s1)
+            return d.sum()
+
+        def pack(x):
+            return x * 2
+
+        def unpack(packed):
+            return packed / 2
+
+        graphs = {"fw": [], "bw": []}
+
+        def capture(key):
+            def compile_fn(gm, example_inputs):
+                graphs[key].append(gm.graph)
+                return gm
+
+            return make_boxed_compiler(compile_fn)
+
+        def backend(gm, example_inputs):
+            return aot_module_simplified(
+                gm,
+                example_inputs,
+                fw_compiler=capture("fw"),
+                bw_compiler=capture("bw"),
+                partition_fn=default_partition,
+            )
+
+        ref_x = torch.randn(4, 8, device=device, requires_grad=True)
+        fn(ref_x).backward()
+        torch._dynamo.reset()
+        x = ref_x.detach().clone().requires_grad_()
+        pack_gm, unpack_gm = saved_tensors_hooks_to_gm(
+            pack, unpack, "pack_hash", "unpack_hash"
+        )
+        with torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm):
+            out = torch.compile(fn, backend=backend, fullgraph=True)(x)
+            out.backward()
+        self.assertEqual(out, fn(ref_x))
+        self.assertEqual(x.grad, ref_x.grad)
+
+        (fw_g,) = graphs["fw"]
+        (bw_g,) = graphs["bw"]
+        packs = [
+            n
+            for n in fw_g.nodes
+            if n.target is torch.ops.aten.mul.Tensor and n.args[1] == 2
+        ]
+        unpacks = [
+            n
+            for n in bw_g.nodes
+            if n.target is torch.ops.aten.div.Tensor and n.args[1] == 2
+        ]
+        self.assertGreater(len(packs), 0)
+        self.assertEqual(len(packs), len(unpacks))
+        # Packs sit right before the output node, unpacks right after the
+        # placeholders.
+        self.assertEqual(set(list(fw_g.nodes)[-1 - len(packs) : -1]), set(packs))
+        first_bw = [n for n in bw_g.nodes if n.op != "placeholder"]
+        self.assertEqual(set(first_bw[: len(unpacks)]), set(unpacks))
+
+    @onlyAccelerator
     def test_min_cut_partitions_device_valued_node(self, device):
         """A device-valued node must be placeable, not just sizeable.
 
@@ -14080,11 +14593,6 @@ aot_autograd_module_failures = set(
         # of a tracing tensor with aten._local_scalar_dense.default -
         # erroring out! It's likely that this is caused by data-dependent
         # control flow or similar.
-        torch.nn.MultiLabelMarginLoss,  # AssertionError: The values for attribute 'shape' do not match:
-        # torch.Size([1]) != torch.Size([]). Outputs of the operator are different in
-        # eager-mode PyTorch vs AOTAutograd. This means the operator will have incorrect
-        # output underneath torch.compile. This could be because the operator's
-        # implementation not traceable or that there is a bug in AOTAutograd.
         torch.nn.TransformerEncoder,  # DataDependentOutputException: aten.eq compares a mask input
         # to a causal mask tensor, to see if Boolean is_causal should be set
         # for TransformerEncoder layers, MHA and sdp custom kernels
@@ -14534,6 +15042,7 @@ class TestAOTAutogradDeviceWithCache(
 
 
 instantiate_parametrized_tests(TestAOTAutograd)
+instantiate_parametrized_tests(TestAOTAutocastStates)
 instantiate_device_type_tests(
     TestAOTAutogradDevice, globals(), only_for=("cpu", "cuda", "xpu"), allow_xpu=True
 )
