@@ -50,21 +50,7 @@ class PassType(Enum):
 
 
 class FSDPCommTestBase(FSDPTestContinuous):
-    """Device-agnostic base for FSDP communication tests.
-
-    Mirrors the ``ExecOrderTestBase`` / ``FineTuneTestBase`` pattern: the
-    intermediate base holds ``backend_str`` so the device-specific generated
-    class inherits it rather than ports it (a ported classmethod cannot see
-    the variant's device_type). Shared by both ``TestCommunication`` and
-    ``TestExplicitUnshard``.
-    """
-
-    @classmethod
-    def _resolved_device_type(cls) -> str:
-        dt = cls.device_type
-        if dt == "privateuse1":
-            dt = torch._C._get_privateuse1_backend_name()
-        return dt
+    """Bind backend, ranks, and world size to the instantiated device type."""
 
     @classmethod
     def backend_str(cls, device=None) -> str:
