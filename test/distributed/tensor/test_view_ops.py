@@ -682,23 +682,31 @@ class TestViewOps(DTensorContinuousTestBase):
         self.assertEqual(list(output), [r, r])
 
     def test_strict_view_rule_strided_and_nested_shards(self):
-        """Strict view keeps a split of nested or _StridedShard shards only if they line up.
+        """Strict view keeps _StridedShard and nested Shard plans only if they line up.
 
         Each case is (input shape, output shape, mesh sizes, placements, expected
         output placements or None). None means strict view raises, while copying
         views redistribute every placement; otherwise only the placements whose
         output is Replicate are redistributed. Every mesh dim's output shard must
         hold the elements of its input shard for each local shape that earlier mesh
-        dims leave, as nested Shards of 12 rows do on 3x3 but not on 2x2. Plans
+        dims leave, as nested Shards of 12 rows do on 3x3 but not on 2x2. Flattening
+        a _StridedShard after other flattened dims multiplies its split factor by
+        their size, and a later split divides it by the dims split before it. Plans
         that line up are kept, including uneven ones and any placement on a mesh
-        dim of size 1.
+        dim of size 1. Copying views redistribute instead of dividing a split factor
+        or reusing an output dim that an earlier mesh dim of size 1 resolved to.
         """
-        r, s0 = Replicate(), Shard(0)
+        r, s0, s1 = Replicate(), Shard(0), Shard(1)
 
         def ss(dim, split_factor):
             return _StridedShard(dim, split_factor=split_factor)
 
         cases = [
+            ((2, 8), (16,), (2, 2), [ss(1, 2), Shard(1)], [ss(0, 4), ss(0, 2)]),
+            ((2, 6), (12,), (2,), [ss(1, 3)], [ss(0, 6)]),
+            ((24,), (2, 12), (2,), [ss(0, 6)], [ss(1, 3)]),
+            ((4, 3), (2, 6), (2,), [ss(0, 2)], [Shard(1)]),
+            ((2, 8), (4, 4), (4,), [ss(1, 4)], None),
             ((4, 6), (6, 4), (2,), [ss(0, 2)], None),
             ((24,), (4, 6), (2,), [ss(0, 3)], None),
             ((1, 2, 3), (1, 3, 2), (2,), [ss(1, 3)], None),
@@ -709,15 +717,24 @@ class TestViewOps(DTensorContinuousTestBase):
             ((8,), (1, 4, 2), (2, 2), [s0, ss(0, 4)], [Shard(1), ss(2, 4)]),
             ((1, 6), (2, 1, 3), (4, 2), [r, ss(1, 2)], [r, Shard(2)]),
             ((2, 0, 3), (0, 2, 3), (2, 2, 2), [Shard(2)] * 3, [Shard(1)] * 3),
+            ((2, 6), (12,), (2, 1), [r, ss(1, 3)], [r, ss(0, 3)]),
             ((24,), (4, 6), (2, 1), [r, ss(0, 3)], [r, ss(1, 3)]),
+            ((24,), (2, 12), (2, 1), [ss(0, 6), s0], [ss(1, 3), s0]),
             ((24,), (4, 6), (1, 2), [s0, ss(0, 3)], None),
             ((2, 8), (4, 4), (1, 2), [ss(1, 2), Shard(1)], [ss(0, 2), r]),
+            ((2, 2), (4,), (2, 1, 2), [s0, ss(1, 4), s0], None),
+            ((16,), (2, 2, 4), (1, 2), [ss(0, 2), ss(0, 2)], [Shard(1), Shard(1)]),
             ((12,), (2, 2, 3), (1, 2, 2), [ss(0, 2), ss(0, 2), ss(0, 3)], None),
             ((16,), (2, 4, 2), (2, 2), [ss(0, 8), ss(0, 2)], None),
             ((2, 3, 1), (3, 2), (1, 2), [s0, s0], None),
+            ((2, 1, 2), (4,), (2, 1), [ss(1, 2), Shard(2)], None),
             ((8,), (2, 4), (2, 2), [ss(0, 4), ss(0, 2)], None),
+            ((8,), (2, 4), (2, 2), [ss(0, 4), s0], [ss(1, 2), s0]),
             ((1, 6), (2, 3, 1), (2,), [ss(1, 5)], None),
             ((1, 6), (2, 3, 1), (2, 2), [ss(1, 6), ss(1, 3)], None),
+            ((1, 2, 9), (18, 1), (1, 2, 2), [Shard(1), ss(2, 4), ss(2, 2)], None),
+            ((1, 24, 5), (20, 6), (2, 4), [ss(1, 6), Shard(2)], None),
+            ((192,), (6, 4, 8), (1, 1, 2), [ss(0, 1)] + [ss(0, 6)] * 2, [s0, s1, s1]),
         ]
         for in_shape, out_shape, mesh_sizes, placements, expected in cases:
             with self.subTest(in_shape=in_shape, out_shape=out_shape, mesh=mesh_sizes):
@@ -739,6 +756,28 @@ class TestViewOps(DTensorContinuousTestBase):
                 kept = [r if o == r else p for p, o in zip(placements, expected)]
                 self.assertEqual(list(input_tgt), kept)
                 self.assertEqual(list(output), expected)
+        # The plain Shard of the second dim does not line up once flattened after
+        # the _StridedShard, so strict view raises, while view_copy redistributes
+        # only that Shard, which leaves a _StridedShard that lines up.
+        rule, placements = view_groups((2, 3), (1, 6)), [ss(0, 8), Shard(1)]
+        with self.assertRaisesRegex(RuntimeError, "Cannot flatten"):
+            propagate_shape_and_sharding(
+                placements, (2, 3), rule, (2, 3), strict_view=True
+            )
+        _, output = propagate_shape_and_sharding(
+            placements, (2, 3), rule, (2, 3), allow_copy=True
+        )
+        self.assertEqual(list(output), [ss(1, 8), r])
+        for in_shape, out_shape, mesh_sizes, placements in [
+            ((8,), (2, 4), (2, 2), [ss(0, 4), s0]),
+            ((192,), (6, 4, 8), (1, 1, 2), [ss(0, 1)] + [ss(0, 6)] * 2),
+        ]:
+            with self.subTest(in_shape=in_shape, out_shape=out_shape, mesh=mesh_sizes):
+                rule = view_groups(in_shape, out_shape)
+                _, output = propagate_shape_and_sharding(
+                    placements, in_shape, rule, mesh_sizes, allow_copy=True
+                )
+                self.assertEqual(list(output), [r] * len(placements))
 
     def test_view_ops(self):
         mesh_shape = (dist.get_world_size() // 2, 2)
@@ -1199,7 +1238,7 @@ class TestViewOps(DTensorContinuousTestBase):
                     self.assertEqual(src.reshape(target).full_tensor(), expected)
 
     def test_view_strided_and_nested_shard_inputs(self):
-        """view of nested Shard inputs is correct or raises.
+        """view of _StridedShard and nested Shard inputs is correct or raises.
 
         Each case is (mesh, input shape, placements, shape of a strict view applied
         first or None, view shape, whether view raises). Kept plans must give the
@@ -1209,8 +1248,18 @@ class TestViewOps(DTensorContinuousTestBase):
         aten = torch.ops.aten
         n = self.world_size
         mesh_2d = init_device_mesh(self.device_type, (n // 2, 2))
-        s0 = Shard(0)
+        mesh_size_1 = init_device_mesh(self.device_type, (n, 1))
+        mesh_3d = init_device_mesh(self.device_type, (n // 2, 1, 2))
+        r, s0, ss3 = Replicate(), Shard(0), _StridedShard(1, split_factor=3)
+        ss2 = _StridedShard(0, split_factor=2)
         cases = [
+            (mesh_2d, (6, 4), [r, Shard(1)], [24], [2, 12], False),
+            (mesh_2d, (2, 6), [r, ss3], None, [-1], False),
+            (mesh_size_1, (2, 6), [r, ss3], None, [-1], False),
+            (mesh_size_1, (2, 3), [r, Shard(1)], [6], [3, 2], False),
+            (mesh_3d, (2, 2, 4), [r, Shard(1), Shard(1)], None, [-1], False),
+            (mesh_2d, (2, 4, 2), [r, Shard(2)], [2, 8], [4, 4], True),
+            (mesh_2d, (4, 6), [r, ss2], None, [6, 4], True),
             (mesh_2d, (3, 4), [s0, s0], None, [6, 2], True),
         ]
         for case_mesh, shape, placements, pre_shape, target, raises in cases:
@@ -1232,6 +1281,70 @@ class TestViewOps(DTensorContinuousTestBase):
                 self.assertEqual(dt.grad.full_tensor(), grad.reshape(shape))
                 with torch.inference_mode():
                     self.assertEqual(src.reshape(target).full_tensor(), expected)
+
+    def test_view_scales_strided_shard_flattened_after_another_dim(self):
+        """Flattening a _StridedShard after another dim scales its split factor.
+
+        The input comes from a strict view of plain Shards, so its placements
+        follow DTensor's default shard order and full_tensor() checks the values.
+        """
+        mesh = init_device_mesh(self.device_type, (2, self.world_size // 2))
+        x = torch.arange(24.0).reshape(2, 3, 4)
+        dt = distribute_tensor(x, mesh, [Shard(2), Shard(1)]).view(2, 12)
+        result = dt.view(24)
+        expected = (_StridedShard(0, split_factor=6), _StridedShard(0, split_factor=2))
+        self.assertEqual(result.placements, expected)
+        self.assertEqual(result.full_tensor(), x.reshape(24))
+
+    def test_view_of_strided_shard_built_by_distribute_tensor(self):
+        """view of a _StridedShard input built by distribute_tensor is correct.
+
+        Strict view keeps the _StridedShard of the first flattened dim and turns
+        the Shard of the second dim into another _StridedShard of the flattened
+        dim, which full_tensor() then redistributes.
+        """
+        mesh = init_device_mesh(self.device_type, (2, self.world_size // 2))
+        x = torch.arange(20.0).reshape(4, 5)
+        placements = [_StridedShard(0, split_factor=2), Shard(1)]
+        dt = distribute_tensor(x, mesh, placements, src_data_rank=None)
+        result = dt.view(1, 20)
+        self.assertEqual(result.placements, (_StridedShard(1, split_factor=2),) * 2)
+        self.assertEqual(result.full_tensor(), x.reshape(1, 20))
+
+    def test_backward_of_uneven_nested_split_raises(self):
+        """A backward that splits a dim sharded on two mesh dims unevenly raises.
+
+        Each case is (mesh, input shape, placements, view shapes). The views are
+        correct, but their backward splits the flattened dim again over both mesh
+        dims, which does not line up: it raises the same clean error on every rank
+        instead of returning wrong gradients (first and last case) or failing in
+        the local view on some ranks (second case). The same split raises in a
+        forward chain too.
+        """
+        n = self.world_size
+        mesh_2d = init_device_mesh(self.device_type, (n // 2, 2))
+        mesh_2d_t = init_device_mesh(self.device_type, (2, n // 2))
+        cases = [
+            (mesh_2d, (2, 2, 4, 2), [Shard(3), Shard(2)], [[2, 8, 2], [32]]),
+            (mesh_2d_t, (6, 6), [Shard(0), _StridedShard(1, split_factor=4)], [[36]]),
+            (mesh_2d, (2, 4, 3), [Shard(2), Shard(1)], [[24], [8, 3]]),
+        ]
+        for case_mesh, shape, placements, views in cases:
+            with self.subTest(shape=shape, placements=placements, views=views):
+                x = torch.arange(math.prod(shape), dtype=torch.float).reshape(shape)
+                x.requires_grad_()
+                result = distribute_tensor(x, case_mesh, placements, src_data_rank=None)
+                for view_shape in views:
+                    result = result.view(view_shape)
+                self.assertEqual(result.full_tensor(), x.reshape(views[-1]))
+                with self.assertRaisesRegex(RuntimeError, "Cannot unflatten unevenly"):
+                    result.backward(torch.ones_like(result))
+        x = torch.arange(24.0).reshape(2, 4, 3)
+        dt = distribute_tensor(x, mesh_2d, [Shard(2), Shard(1)])
+        chain = dt.view(24).view(8, 3).view(24)
+        self.assertEqual(chain.full_tensor(), x.reshape(24))
+        with self.assertRaisesRegex(RuntimeError, "Cannot unflatten unevenly"):
+            chain.view(2, 4, 3)
 
     def test_view_as_real_of_nested_shards(self):
         """view_as_real keeps nested shards of the last dim and refuses wrong ones.
@@ -1365,10 +1478,11 @@ class TestViewOps(DTensorContinuousTestBase):
         ]
         rule = view_groups((6, 4), (4, 6))
         for kwargs in ({}, {"strict_view": True, "allow_copy": True}):
-            with self.subTest(**kwargs), self.assertRaises(KeyError):
-                propagate_shape_and_sharding(
-                    two_strided, (6, 4), rule, (2, 2), **kwargs
-                )
+            with self.subTest(**kwargs):
+                with self.assertRaisesRegex(RuntimeError, "Cannot unflatten"):
+                    propagate_shape_and_sharding(
+                        two_strided, (6, 4), rule, (2, 2), **kwargs
+                    )
 
     def test_view_copy_of_mask_partial_raises_as_before(self):
         """view_copy and reshape keep the analysis for _MaskPartial inputs, so they raise.

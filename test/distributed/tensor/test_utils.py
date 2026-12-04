@@ -6,7 +6,6 @@ import math
 from collections.abc import Sequence
 from contextlib import nullcontext
 from typing import Any
-from unittest import expectedFailure
 
 import torch
 import torch.distributed as dist
@@ -1518,10 +1517,8 @@ class Test_StridedShard_Propagation(LocalDTensorTestBase):
                 mesh, input_tensor, [SS(1, 2), R], [2, 12, 4, 2], [SS(1, 2), R]
             )
 
-    @expectedFailure
     @with_comms
-    def test_view_propagation_not_supported_yet(self):
-        # TODO: need to extend the StridedShard support for view propagation
+    def test_view_propagation_strided_shard_split_factor(self):
         with LocalTensorMode(ranks=16):
             mesh = init_device_mesh("cpu", (2, 2, 2, 2))
             input_tensor = torch.randn(4, 4, 8)
