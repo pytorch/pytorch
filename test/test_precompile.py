@@ -6268,21 +6268,26 @@ class TestPrecompileDynamoCapture(TestCase):
         records = meta["CUDAGRAPH_CONFIG"].values()
         self.assertEqual([r["triton.cudagraph_trees"] for r in records], [False])
 
-    @parametrize("partition", [True, False])
+    @parametrize("partition,accel", [(True, True), (False, True), (False, False)])
     def test_a_float_argument_stays_dynamic_unless_graph_partition_is_off(
-        self, partition
+        self, partition, accel
     ):
         traced = self._compiles_see("triton.cudagraphs")
         options = {"triton.cudagraphs": True, "graph_partition": partition}
-        with self._capture(self.mod.scaled, options=options) as cap:
+        # capture() asks once whether this process has an accelerator.
+        with mock.patch("torch.accelerator.is_available", return_value=accel):
+            session = self._capture(self.mod.scaled, options=options)
+        with session as cap:
             for scale in (1.0, 2.0, 3.0):
                 cap(self.model, self.x2, scale)
         # Dynamo traces under the ambient config (CUDA graphs off), as under
-        # torch.compile, unless the graphs are unpartitioned.
-        self.assertEqual(set(traced), {not partition})
+        # torch.compile, unless the graphs are unpartitioned and an accelerator
+        # could run them as CUDA graphs.
+        specialized = accel and not partition
+        self.assertEqual(set(traced), {specialized})
         # The second value recompiles with scale as a dynamic input, which covers
         # the third; specialized, each value is its own variant.
-        self.assertEqual(len(traced), 2 if partition else 3)
+        self.assertEqual(len(traced), 3 if specialized else 2)
 
     def test_a_graph_compiled_without_cudagraphs_loads_with_the_flag_on(self):
         # Load post-compiles the graphs under the artifact's CUDAGRAPH_CONFIG,
@@ -6926,6 +6931,28 @@ class TestPrecompileCudagraphs(TestCase):
             # A value per call: a replay must not bake in the one it recorded.
             args = [(self.x, scale) for scale in (3.0, 4.0, 5.0)]
             calls = [(a, fn(self.model, *a)) for a in args]
+        served = self._serve_in_fresh_process(calls=calls)
+        self.assertGreater(served["recorded"], 0)
+        self.assertEqual(served["skips"], 0)
+        # A new value replays the CUDA graphs: no more are recorded than for one
+        # value served three times.
+        one_value = self._serve_in_fresh_process(calls=calls[:1])
+        self.assertEqual(served["recorded"], one_value["recorded"])
+
+    def test_an_unpartitioned_capture_serves_each_float_it_saw_as_a_cudagraph(self):
+        # Traced under triton.cudagraphs, so each float is specialized into its
+        # own variant and no CPU scalar input keeps a graph out of CUDA graphs.
+        fn = self.mod.scaled
+        options = {"triton.cudagraphs": True, "graph_partition": False}
+        args = [(self.x, scale) for scale in (1.0, 2.0)]
+        with torch.no_grad():
+            with capture(
+                fn, artifact_path=self.artifact, cache_path=self.cache, options=options
+            ) as cap:
+                for a in args:
+                    cap(self.model, *a)
+            calls = [(a, fn(self.model, *a)) for a in args]
+        # The first value is served twice, which records its CUDA graph.
         served = self._serve_in_fresh_process(calls=calls)
         self.assertGreater(served["recorded"], 0)
         self.assertEqual(served["skips"], 0)

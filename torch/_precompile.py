@@ -4119,8 +4119,9 @@ def capture(
     Python float argument that changes between calls becomes one dynamic
     input, which the partitioned graph copies to the device outside its CUDA
     graph. With ``graph_partition`` off that CPU scalar would keep the graph
-    out of CUDA graphs, so such a capture's calls are traced under
-    ``triton.cudagraphs``: Dynamo then specializes every Python float
+    out of CUDA graphs, so where an accelerator is available
+    (:func:`torch.accelerator.is_available`) such a capture's calls are traced
+    under ``triton.cudagraphs``: Dynamo then specializes every Python float
     argument, and each distinct value is its own captured variant, as it is
     whenever that flag is on in ``torch._inductor.config``. To keep such a
     value one input there, pass it as a tensor on the device or turn
