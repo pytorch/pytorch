@@ -13,12 +13,8 @@ extern PyObject* THCPEventClass;
 void THCPEvent_init(PyObject* module);
 
 inline bool THCPEvent_Check(PyObject* obj) {
-  if (!THCPEventClass) {
-    return false;
-  }
-  int result = PyObject_IsInstance(obj, (PyObject*)THCPEventClass);
-  TORCH_CHECK_PYTHON(result != -1);
-  return result == 1;
+  return obj && THCPEventClass &&
+      PyObject_TypeCheck(obj, reinterpret_cast<PyTypeObject*>(THCPEventClass));
 }
 
 #endif // THCP_EVENT_INC

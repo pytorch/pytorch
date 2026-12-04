@@ -2365,8 +2365,17 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
             RuntimeError, "expected other to be a torch.Event object"
         ):
             e3.elapsed_time(e1)
-        self.assertIs(s3.record_event(e1), e1)
-        s3.wait_event(e1)
+        e4 = torch.cuda.Event()
+        s4 = torch.Stream()
+        with s3:
+            torch.cuda._sleep(int(200 * get_cycles_per_ms()))
+            self.assertIs(s3.record_event(e4), e4)
+        self.assertFalse(e4.query())
+        s4.wait_event(e4)
+        self.assertFalse(s4.query())
+        s4.synchronize()
+        self.assertTrue(e4.query())
+        self.assertTrue(s4.query())
         with self.assertRaisesRegex(
             RuntimeError, "expected event to be a torch.Event object"
         ):
