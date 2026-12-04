@@ -1950,6 +1950,39 @@ class SymNumberMemoDescriptor:
             setattr(obj, self._memo_epoch(obj), obj.fake_mode.epoch)
 
 
+# Backend keys that need the construction-time Meta include: every backend
+# bit except Meta, CPU and CUDA.  Built from the low
+# _dispatch_num_backends() bits of the raw DispatchKeySet; do not use
+# _dispatch_autogradother_backends, which also carries the Sparse, SparseCsr,
+# Quantized, MkldnnCPU, FPGA, Vulkan, Metal and CustomRNGKeyId functionality
+# bits and would make e.g. a SparseMeta element look like a real backend.
+def _without_key(key: torch._C.DispatchKey) -> int:
+    return ~torch._C.DispatchKeySet(key).raw_repr()
+
+
+_GUARDED_BACKEND_KEYS = torch._C.DispatchKeySet.from_raw_repr(
+    ((1 << torch._C._dispatch_num_backends()) - 1)
+    & _without_key(torch._C.DispatchKey.Meta)
+    & _without_key(torch._C.DispatchKey.CPU)
+    & _without_key(torch._C.DispatchKey.CUDA)
+)
+
+
+def _detach_needs_meta_include(elem: object) -> bool:
+    # True when Tensor._make_subclass's detach of elem can dispatch to a
+    # backend kernel that is not CPU or CUDA: elem carries one of the backend
+    # keys above.  A plain meta elem reaches the meta detach anyway, and a
+    # fake elem's detach goes through the fake dispatcher, never a backend
+    # kernel; forcing the include for fakes would instead trip
+    # in_kernel_invocation_manager's invariant when the construction is not
+    # itself a kernel invocation.  The key-set query is one C++ call per
+    # construction (about 1.9 us on an aarch64 CPU build); CPU, CUDA and plain
+    # meta elements return False here and never enter the guard.
+    if not isinstance(elem, Tensor) or is_fake_tensor(elem):
+        return False
+    return bool((torch._C._dispatch_keys(elem) & _GUARDED_BACKEND_KEYS).raw_repr())
+
+
 class FakeTensor(Tensor):
     """
     Meta tensors give you the ability to run PyTorch code without having to
@@ -2135,20 +2168,22 @@ class FakeTensor(Tensor):
                 "'device' (or 'fake_device')"
             )
 
-        # THPVariable_make_subclass (Tensor._make_subclass) detaches `elem`
-        # first and applies `device`'s backend keys afterwards.  When `elem`
-        # carries a backend key, that backend's own aten::detach kernel runs
-        # here: a Python one returns a tensor already bound to a plain python
-        # object, which breaks subclass construction (issue below); a C++ one
-        # merely runs needlessly.  Including Meta in the thread-local dispatch
-        # keys (the idiom of in_kernel_invocation_manager above) keeps the
-        # detach on the Meta entries instead; the backend keys are still
-        # applied to the result by the tagging step, so Note [Fake Tensor
-        # Dispatch Keys] continues to hold.  _PreserveDispatchKeyGuard
-        # restores the thread-local state exactly on exit.
+        # THPVariable_make_subclass detaches `elem` before tagging the device
+        # keys, so a backend-typed element would run that backend's detach
+        # kernel.  When that can happen (_detach_needs_meta_include), include
+        # Meta in the TLS dispatch include set for the duration so the detach
+        # stays on the Meta entries; _PreserveDispatchKeyGuard restores the
+        # state exactly on exit.
         # https://github.com/pytorch/pytorch/issues/196309
-        with torch._C._PreserveDispatchKeyGuard():
-            torch._C._set_meta_in_tls_dispatch_include(True)
+        needs_meta_include = _detach_needs_meta_include(elem)
+        guard = (
+            torch._C._PreserveDispatchKeyGuard()
+            if needs_meta_include
+            else contextlib.nullcontext()
+        )
+        with guard:
+            if needs_meta_include:
+                torch._C._set_meta_in_tls_dispatch_include(True)
             self = Tensor._make_subclass(
                 cls,
                 elem,

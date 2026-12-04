@@ -6,7 +6,12 @@ import numpy as np
 import torch
 import torch._C
 import torch._dynamo
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+    TestCase,
+)
 from torch.utils.backend_registration import _setup_privateuseone_for_python_backend
 
 
@@ -161,7 +166,10 @@ class PrivateUse1BackendTest(TestCase):
         c.backward()
         self.assertTrue(np.allclose(a.grad.raw_data, np.ones((2, 2))))
 
-    def test_fake_tensor_construction_does_not_dispatch_detach(self):
+    @parametrize("use_cpp_fake_tensor", [False, True])
+    def test_fake_tensor_construction_does_not_dispatch_detach(
+        self, use_cpp_fake_tensor
+    ):
         # https://github.com/pytorch/pytorch/issues/196309
         # FakeTensor construction detaches the element internally, and the
         # view step rebuilds a FakeTensor from a backend-typed element, so
@@ -173,9 +181,10 @@ class PrivateUse1BackendTest(TestCase):
         exclude_before = torch._C._dispatch_tls_local_exclude_set()
         include_before = torch._C._dispatch_tls_local_include_set()
         detach_calls = DETACH_CALLS[0]
-        with torch._subclasses.fake_tensor.FakeTensorMode() as mode:
-            fx = mode.from_tensor(x)
-            fv = fx.view(-1)
+        with torch._dynamo.config.patch(use_cpp_fake_tensor=use_cpp_fake_tensor):
+            with torch._subclasses.fake_tensor.FakeTensorMode() as mode:
+                fx = mode.from_tensor(x)
+                fv = fx.view(-1)
         self.assertEqual(tuple(fv.shape), (4,))
         self.assertEqual(fv.device.type, "npy")
         # The guard changes the thread-local include set during construction
@@ -197,6 +206,9 @@ class PrivateUse1BackendTest(TestCase):
         torch._dynamo.disable(self.assertTrue)(
             np.allclose(unwrap(res), np.array([2.0, 8.0]))
         )
+
+
+instantiate_parametrized_tests(PrivateUse1BackendTest)
 
 
 if __name__ == "__main__":
