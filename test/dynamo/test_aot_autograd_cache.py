@@ -4420,6 +4420,31 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
         self.assertIn("target=torch.sym_int", message)
         self.assertIn("example_value", message)
 
+    def test_check_without_message_is_cacheable(self):
+        for args, kwargs in (
+            ((True,), {}),
+            ((True, None), {}),
+            ((), {"cond": True}),
+            ((True,), {"message": None}),
+        ):
+            with self.subTest(args=args, kwargs=kwargs):
+                graph = torch.fx.Graph()
+                node = graph.call_function(torch._check, args, kwargs)
+                check_node_safe(node)
+
+    def test_check_with_custom_message_bypasses_cache(self):
+        def message():
+            return "custom check message"
+
+        for args, kwargs in (((True, message), {}), ((True,), {"message": message})):
+            with self.subTest(args=args, kwargs=kwargs):
+                graph = torch.fx.Graph()
+                node = graph.call_function(torch._check, args, kwargs)
+                with self.assertRaisesRegex(
+                    BypassAOTAutogradCache, "Unsupported call_function"
+                ):
+                    check_node_safe(node)
+
     def test_call_method_bypass_formats_bound_builtin_receiver(self):
         graph = torch.fx.Graph()
         xs = graph.placeholder("xs")
