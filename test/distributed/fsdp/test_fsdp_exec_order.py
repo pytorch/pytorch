@@ -1,17 +1,15 @@
 # Owner(s): ["oncall: distributed"]
 
-import os
 import sys
 import warnings
 from contextlib import nullcontext
 
 import torch
 from torch import distributed as dist
-from torch._utils import _get_device_module
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp.fully_sharded_data_parallel import ShardingStrategy
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import requires_world_size, TEST_SKIPS
+from torch.testing._internal.common_distributed import requires_world_size
 from torch.testing._internal.common_fsdp import FSDPTestContinuous
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -31,29 +29,6 @@ if TEST_WITH_DEV_DBG_ASAN:
         file=sys.stderr,
     )
     sys.exit(0)
-
-
-class ExecOrderTestBase(FSDPTestContinuous):
-    """Bind backend, ranks, and world size to the instantiated device type."""
-
-    @classmethod
-    def backend_str(cls, device=None) -> str:
-        return dist.get_default_backend_for_device(
-            device or cls._resolved_device_type()
-        )
-
-    @classmethod
-    def _init_pg(cls, rank, world_size, rdvz_file):
-        os.environ["TORCH_NCCL_DESYNC_DEBUG"] = "0"
-        device_module = torch.get_device_module(cls._resolved_device_type())
-        if device_module.device_count() < world_size:
-            sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
-        device_module.set_device(rank % device_module.device_count())
-        super(FSDPTestContinuous, cls)._init_pg(rank, world_size, rdvz_file)
-
-    @property
-    def world_size(self) -> int:
-        return _get_device_module(self.device_type).device_count()
 
 
 class Model(torch.nn.Module):
@@ -124,7 +99,7 @@ class Model(torch.nn.Module):
         return fsdp_model.to(device)
 
 
-class TestFSDPExecOrder(ExecOrderTestBase):
+class TestFSDPExecOrder(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @requires_world_size(2)
