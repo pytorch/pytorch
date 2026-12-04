@@ -97,6 +97,14 @@ def _adaptive_max_pool_idx(t):
     return F.adaptive_max_pool3d(t, (3, 3, 3), return_indices=True)[1]
 
 
+def _fractional_max_pool_idx(t):
+    n = t.ndim - 2
+    samples = torch.rand(*t.shape[:2], n, device=t.device)
+    pool = getattr(F, f"fractional_max_pool{n}d")
+    out_size = t.shape[-1] // 2
+    return pool(t, 3, out_size, _random_samples=samples, return_indices=True)[1]
+
+
 # name -> (spatial_rank, indices fn, backward fn, linear in grad_output).
 # Kernel 3 / stride 2 and the adaptive output sizes make the windows overlap,
 # so the indices contain duplicates.
@@ -155,6 +163,20 @@ POOL_BACKWARD_PARTIAL_FNS = {
         3,
         _adaptive_max_pool_idx,
         lambda g, x, i: aten.adaptive_max_pool3d_backward(g, x, i),
+        True,
+    ),
+    "fractional_max_pool2d_backward": (
+        2,
+        _fractional_max_pool_idx,
+        lambda g, x, i: aten.fractional_max_pool2d_backward(g, x, [3, 3], [8, 8], i),
+        True,
+    ),
+    "fractional_max_pool3d_backward": (
+        3,
+        _fractional_max_pool_idx,
+        lambda g, x, i: aten.fractional_max_pool3d_backward(
+            g, x, [3, 3, 3], [4, 4, 4], i
+        ),
         True,
     ),
     # max_unpool keeps one of the duplicates instead of adding them, so it is
@@ -2598,6 +2620,40 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             self.assertTrue(dt_x.grad.placements[0].is_shard(shard_dim))
 
     @with_comms
+    @parametrize("spatial_rank", [2, 3])
+    @parametrize("batched", [True, False])
+    @parametrize("shard_dim", [0, 1])
+    def test_fractional_max_pool(self, spatial_rank, batched, shard_dim):
+        device_mesh = self.build_device_mesh()
+        pool = getattr(F, f"fractional_max_pool{spatial_rank}d")
+        shape = (12,) * (2 if batched else 1) + (9,) * spatial_rank
+        x = torch.randn(*shape, device=self.device_type, requires_grad=True)
+        # _random_samples is (N, C, spatial_rank), or (1, C, spatial_rank) when
+        # unbatched, so the channels are dim 1 of the samples either way.
+        samples_shape = shape[:2] if batched else (1, shape[0])
+        samples = torch.rand(*samples_shape, spatial_rank, device=self.device_type)
+        samples_dim = shard_dim if batched else {0: 1}.get(shard_dim)
+        samples_placement = Replicate() if samples_dim is None else Shard(samples_dim)
+        dt_x = distribute_tensor(x.detach(), device_mesh, [Shard(shard_dim)])
+        dt_x.requires_grad_()
+        dt_samples = distribute_tensor(samples, device_mesh, [samples_placement])
+
+        out = pool(x, 2, 4, _random_samples=samples, return_indices=True)
+        out[0].sum().backward()
+        with CommDebugMode() as comm_mode:
+            dt_out = pool(dt_x, 2, 4, _random_samples=dt_samples, return_indices=True)
+            dt_out[0].sum().backward()
+
+        for o, dt_o in zip(out, dt_out, strict=True):
+            self.assertEqual(dt_o.full_tensor(), o)
+        self.assertEqual(dt_x.grad.full_tensor(), x.grad)
+        # Unbatched dim 1 is spatial, so it must be redistributed.
+        if batched or shard_dim == 0:
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+            self.assertTrue(dt_out[0].placements[0].is_shard(shard_dim))
+            self.assertTrue(dt_x.grad.placements[0].is_shard(shard_dim))
+
+    @with_comms
     @parametrize("op_name", list(POOL_BACKWARD_PARTIAL_FNS))
     @parametrize("reduce_op", ["sum", "avg"])
     def test_pooling_backward_partial(self, op_name, reduce_op):
@@ -2781,6 +2837,16 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         result = F.interpolate(partial, size=(1, 1), mode="inter-area")
         expected = F.interpolate(partial.full_tensor(), size=(1, 1), mode="inter-area")
         self.assertEqual(result.full_tensor(), expected)
+
+    @with_comms
+    @parametrize("spatial_rank", [1, 2, 3])
+    @parametrize("mode", ["nearest", "nearest-exact"])
+    def test_interpolation_nearest_empty_batch(self, spatial_rank, mode):
+        device_mesh = self.build_device_mesh()
+        x = torch.empty(0, 4, *(8,) * spatial_rank, device=self.device_type)
+        kwargs = dict(size=(4,) * spatial_rank, mode=mode)
+        dt_out = F.interpolate(distribute_tensor(x, device_mesh, [Shard(0)]), **kwargs)
+        self.assertEqual(dt_out.full_tensor(), F.interpolate(x, **kwargs))
 
     @with_comms
     def test_interpolation_upsample_ops(self):

@@ -1118,6 +1118,8 @@ POOL_SPATIAL_RANK: dict[torch._ops.OpOverload, int] = {
     aten.avg_pool3d_backward.default: 3,
     aten.adaptive_max_pool2d_backward.default: 2,
     aten.adaptive_max_pool3d_backward.default: 3,
+    aten.fractional_max_pool2d_backward.default: 2,
+    aten.fractional_max_pool3d_backward.default: 3,
     aten.max_pool2d_with_indices_backward.default: 2,
     aten.max_pool3d_with_indices_backward.default: 3,
 }
@@ -1131,12 +1133,16 @@ AVG_POOL_OPS = [
     aten._adaptive_avg_pool3d.default,
 ]
 
+FRACTIONAL_MAX_POOL_OPS = [
+    aten.fractional_max_pool2d.default,
+    aten.fractional_max_pool3d.default,
+]
+
 MAX_POOL_OPS = [
     aten.adaptive_max_pool1d.default,
     aten.adaptive_max_pool2d.default,
     aten.adaptive_max_pool3d.default,
-    aten.fractional_max_pool2d.default,
-    aten.fractional_max_pool3d.default,
+    *FRACTIONAL_MAX_POOL_OPS,
     aten.max_pool1d_with_indices.default,
     aten.max_pool2d_with_indices.default,
     aten.max_pool3d_with_indices.default,
@@ -1164,6 +1170,18 @@ def pooling_single_dim_strategy(
 
     strategies: list[list[Placement | _ShardingPlaceholder]] = []
 
+    # Batched inputs have layout (N, C, *spatial) with ndim = spatial_rank + 2.
+    spatial_rank = POOL_SPATIAL_RANK[op]
+    is_batched = ndim >= spatial_rank + 2
+    if op in FRACTIONAL_MAX_POOL_OPS and not is_batched:
+        # input is (C, *spatial)
+        # _random_samples is (1, C, spatial_rank),
+        # output is (C*, output_size)
+        # the channels are dim 0 of the input and dim 1 of the samples.
+        s0, s1 = _ShardingPlaceholder(0), _ShardingPlaceholder(1)
+        strategies.append([s0, s0, s0, s1])  # output, indices, input, samples
+        return strategies
+
     # S(0) for batch dim — always valid
     strategies.append([_ShardingPlaceholder(0)] * n)
 
@@ -1173,9 +1191,6 @@ def pooling_single_dim_strategy(
         strategies.append([Partial("avg")] * n)
 
     # S(1) is safe when dim 1 is the channel dim (pooling never touches it).
-    # Batched inputs have layout (N, C, *spatial) with ndim = spatial_rank + 2.
-    spatial_rank = POOL_SPATIAL_RANK[op]
-    is_batched = ndim >= spatial_rank + 2
     if is_batched:
         strategies.append([_ShardingPlaceholder(1)] * n)
 
@@ -2098,6 +2113,8 @@ def interp_pool_1out_2in_strategy(
         aten.max_pool3d_with_indices_backward.default,
         aten.adaptive_max_pool2d_backward.default,
         aten.adaptive_max_pool3d_backward.default,
+        aten.fractional_max_pool2d_backward.default,
+        aten.fractional_max_pool3d_backward.default,
     ],
     schema_info=RuntimeSchemaInfo(1),
 )
