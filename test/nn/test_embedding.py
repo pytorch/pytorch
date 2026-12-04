@@ -1340,7 +1340,7 @@ class TestEmbeddingNNDeviceType(NNTestCase):
         *itertools.product(
             (torch.int, torch.long),
             (torch.int, torch.long),
-            (torch.float32, torch.double, torch.half),
+            (torch.float32, torch.double, torch.half, torch.bfloat16),
         )
     )
     def test_EmbeddingBag_empty_per_sample_weights_and_offsets(self, device, dtypes):
@@ -1413,7 +1413,7 @@ class TestEmbeddingNNDeviceType(NNTestCase):
         *itertools.product(
             (torch.int, torch.long),
             (torch.int, torch.long),
-            (torch.float32, torch.double, torch.half),
+            (torch.float32, torch.double, torch.half, torch.bfloat16),
         )
     )
     def test_EmbeddingBag_per_sample_weights_and_offsets(self, device, dtypes):
@@ -1481,7 +1481,7 @@ class TestEmbeddingNNDeviceType(NNTestCase):
         *itertools.product(
             (torch.int, torch.long),
             (torch.int, torch.long),
-            (torch.float32, torch.double, torch.half),
+            (torch.float32, torch.double, torch.half, torch.bfloat16),
         )
     )
     def test_EmbeddingBag_per_sample_weights_and_new_offsets(self, device, dtypes):
@@ -1858,14 +1858,12 @@ class TestEmbeddingNNDeviceType(NNTestCase):
         *itertools.product(
             (torch.int, torch.long),
             (torch.int, torch.long),
-            (torch.float32, torch.double, torch.half),
+            (torch.float32, torch.double, torch.half, torch.bfloat16),
         )
     )
     def test_embedding_bag_device(self, device, dtypes):
         if IS_JETSON and torch.bfloat16 in dtypes and device == "cpu":
             self.skipTest("bfloat16 not supported with Jetson cpu")
-        if dtypes[2] == torch.float64 and "xpu" in device:
-            self.skipTest("https://github.com/intel/torch-xpu-ops/issues/2295")
         with set_default_dtype(torch.double):
             self._test_EmbeddingBag(
                 device,
@@ -1941,7 +1939,7 @@ class TestEmbeddingNNDeviceType(NNTestCase):
         *itertools.product(
             (torch.int, torch.long),
             (torch.int, torch.long),
-            (torch.float32, torch.double, torch.half),
+            (torch.float32, torch.double, torch.half, torch.bfloat16),
         )
     )
     def test_embedding_bag_non_contiguous_weight(self, device, dtypes):
@@ -2020,75 +2018,9 @@ class TestEmbeddingNNDeviceType(NNTestCase):
         w = torch.rand(3, 4, device=device, requires_grad=per_sample_weights_use_grad)
         bag(x, per_sample_weights=F.softmax(w, dim=-1))
 
-
-class TestEmbeddingNNCudaOnly(NNTestCase):
-    hw_classification = HardwareClassification.CUDA
-
     # https://github.com/pytorch/pytorch/issues/192445
-    @slowTest
-    @dtypes(torch.int32, torch.int64)
-    @parametrize_test("target", ("indices", "offset2bag"))
-    @parametrize_test("bound", ("negative", "upper"))
-    def test_embedding_bag_per_sample_weights_rejects_invalid_saved_indices(
-        self, device, dtype, target, bound
-    ):
-        script = f"""
-import torch
-
-weight = torch.ones((5, 2), device={device!r})
-indices = torch.zeros(1024, dtype={dtype}, device={device!r})
-indices_alias = torch.from_dlpack(indices)
-offsets = torch.tensor([0], dtype={dtype}, device={device!r})
-per_sample_weights = torch.ones(1024, device={device!r}, requires_grad=True)
-
-output, offset2bag, _, _ = torch._embedding_bag(
-    weight,
-    indices,
-    offsets,
-    False,
-    0,
-    False,
-    per_sample_weights,
-)
-if {target!r} == "indices":
-    invalid_value = -1 if {bound!r} == "negative" else weight.size(0)
-    indices_alias.fill_(invalid_value)
-else:
-    invalid_value = -1 if {bound!r} == "negative" else output.size(0)
-    torch.from_dlpack(offset2bag).fill_(invalid_value)
-
-output.sum().backward()
-torch.cuda.synchronize()
-"""
-        proc = subprocess.run(
-            [sys.executable, "-c", script],
-            capture_output=True,
-            text=True,
-            errors="replace",
-        )
-        output = proc.stdout + "\n" + proc.stderr
-        expected_assert = (
-            "embedding_idx >= 0 && embedding_idx < num_embeddings"
-            if target == "indices"
-            else "bag_idx >= 0 && bag_idx < num_bags"
-        )
-        has_cuda_assert = (
-            "device-side assert triggered" in output
-            and "EmbeddingBag.cu" in output
-            and expected_assert in output
-        )
-        has_hip_assert = (
-            "hipErrorLaunchFailure" in output
-            or "unspecified launch failure" in output
-            or "HSA_STATUS_ERROR_EXCEPTION" in output
-        )
-        self.assertTrue(
-            has_cuda_assert or has_hip_assert,
-            lambda msg: f"{msg}\nExpected device assert error in output, got: {output}",
-        )
-
-    # https://github.com/pytorch/pytorch/issues/192445
-    @largeTensorTest("5GB", device="cuda")
+    @onlyAccelerator
+    @largeTensorTest("5GB")
     def test_embedding_bag_per_sample_weights_large_index(self, device):
         large_index = 2**31
         weight = torch.empty((large_index + 1, 1), device=device, dtype=torch.float16)
@@ -2171,6 +2103,73 @@ torch.cuda.synchronize()
                 "weight has to be a 2D Tensor",
                 lambda: f(weight, indices, offsets),
             )
+
+
+class TestEmbeddingNNCudaOnly(NNTestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    # https://github.com/pytorch/pytorch/issues/192445
+    @slowTest
+    @dtypes(torch.int32, torch.int64)
+    @parametrize_test("target", ("indices", "offset2bag"))
+    @parametrize_test("bound", ("negative", "upper"))
+    def test_embedding_bag_per_sample_weights_rejects_invalid_saved_indices(
+        self, device, dtype, target, bound
+    ):
+        script = f"""
+import torch
+
+weight = torch.ones((5, 2), device={device!r})
+indices = torch.zeros(1024, dtype={dtype}, device={device!r})
+indices_alias = torch.from_dlpack(indices)
+offsets = torch.tensor([0], dtype={dtype}, device={device!r})
+per_sample_weights = torch.ones(1024, device={device!r}, requires_grad=True)
+
+output, offset2bag, _, _ = torch._embedding_bag(
+    weight,
+    indices,
+    offsets,
+    False,
+    0,
+    False,
+    per_sample_weights,
+)
+if {target!r} == "indices":
+    invalid_value = -1 if {bound!r} == "negative" else weight.size(0)
+    indices_alias.fill_(invalid_value)
+else:
+    invalid_value = -1 if {bound!r} == "negative" else output.size(0)
+    torch.from_dlpack(offset2bag).fill_(invalid_value)
+
+output.sum().backward()
+torch.cuda.synchronize()
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            errors="replace",
+        )
+        output = proc.stdout + "\n" + proc.stderr
+        expected_assert = (
+            "embedding_idx >= 0 && embedding_idx < num_embeddings"
+            if target == "indices"
+            else "bag_idx >= 0 && bag_idx < num_bags"
+        )
+        has_cuda_assert = (
+            "device-side assert triggered" in output
+            and "EmbeddingBag.cu" in output
+            and expected_assert in output
+        )
+        has_hip_assert = (
+            "hipErrorLaunchFailure" in output
+            or "unspecified launch failure" in output
+            or "HSA_STATUS_ERROR_EXCEPTION" in output
+        )
+        self.assertTrue(
+            has_cuda_assert or has_hip_assert,
+            lambda msg: f"{msg}\nExpected device assert error in output, got: {output}",
+        )
 
 
 instantiate_device_type_tests(TestEmbeddingNNDeviceType, globals(), allow_xpu=True)
