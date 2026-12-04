@@ -241,7 +241,10 @@ def _active_cudagraph_policy() -> CUDAGraphPolicy | None:
         )
     from torch._inductor.cudagraph_runtime import RuntimeGraphPolicy
 
-    return RuntimeGraphPolicy(strict=config.triton.cudagraph_runtime_strict)
+    return RuntimeGraphPolicy(
+        strict=config.triton.cudagraph_runtime_strict,
+        indirect_pointers=config.triton.cudagraph_runtime_indirect_pointers,
+    )
 
 
 def maybe_handle_backward_generation(

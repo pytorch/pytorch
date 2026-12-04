@@ -109,8 +109,9 @@ lock spans the allocation/free sequence and graph launch. Existing segment-relea
 checks and replay-hook fallbacks remain in effect: a segment released after a
 reclaimed input raises rather than launching with invalid input bytes; ordinary
 temporary-only fallback can use a run buffer. Allocation/free recording does not
-discover pointers preinitialized in opaque workspace contents outside the graph;
-the two-capture pointer-discovery limitations still apply.
+discover pointers preinitialized in opaque workspace contents outside the graph.
+Optional CUPTI observation discovers a subset of these pointers separately;
+the allocator planner does not change.
 
 Replay allocation uses raw tensor factories without initialization kernels.
 Deterministic fills already captured from the callable stay in graph order;
@@ -162,10 +163,15 @@ are unsupported. Encoded tensor-map descriptors are not relocated.
 The two-capture method is observational: matching a 256-byte change is not a
 proof of pointer identity. It does not recursively patch pointers in arbitrary
 device or host workspace contents. A pointer table rebuilt by captured kernels
-can work when its address-producing arguments are relocated; host-created
-pointer tables need a separate relocation mechanism. This frontend does not
-port the param_graph_launch branch's CUPTI/SASS workspace machinery. Use strict
-mode and correctness checks for the intended workload.
+can work when its address-producing arguments are relocated. Opt into
+`triton.cudagraph_runtime_indirect_pointers=True` to snapshot host-created pointer
+tables through optional `cupti-python`. Captured H2D nodes use owned pinned host
+images; eager uploads to real-backed external workspaces receive pointer-field
+updates before launch. Eager uploads into placeholder allocations are rejected.
+This does not include SASS analysis or recursive pointer discovery. See
+[README_digraphs3.md](README_digraphs3.md#optional-indirect-pointers-in-workspaces)
+for dependencies, ownership requirements, and limitations. Use strict mode and
+correctness checks for the intended workload.
 
 ## Changes to existing components
 

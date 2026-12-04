@@ -7,6 +7,7 @@
 #include <torch/csrc/jit/python/pybind_utils.h>
 
 #include <algorithm>
+#include <limits>
 #include <numeric>
 #include <tuple>
 #include <utility>
@@ -76,7 +77,8 @@ HostTraceVariant::HostTraceVariant(py::handle spec)
           parse_source(t[3]),
           check_row(t[4].cast<int64_t>()),
           kind,
-          t[6].cast<int64_t>()};
+          t[6].cast<int64_t>(),
+          -1};
       if (kind != cudaMemcpyDeviceToDevice) {
         host_copies_.push_back(records_.size());
       }
@@ -291,6 +293,62 @@ HostTraceVariant::HostTraceVariant(py::handle spec)
       PyDict_Check(global_replay_start_hooks_.ptr()) &&
           PyDict_Check(global_replay_end_hooks_.ptr()),
       "the global replay hooks");
+  if (py::hasattr(spec, "indirects")) {
+    for (py::handle item : spec.attr("indirects").cast<py::tuple>()) {
+      const auto t = item.cast<py::tuple>();
+      TORCH_CHECK_VALUE(t.size() == 5, "an indirect copy specification");
+      IndirectCopy copy{
+          t[0].cast<int64_t>(),
+          t[1].cast<uintptr_t>(),
+          t[2].cast<std::string>(),
+          {},
+          {}};
+      TORCH_CHECK_VALUE(!copy.image.empty(), "an empty indirect copy");
+      if (copy.record >= 0) {
+        TORCH_CHECK_VALUE(
+            static_cast<size_t>(copy.record) < records_.size(),
+            "an indirect copy's record");
+        Record& r = records_[copy.record];
+        TORCH_CHECK_VALUE(
+            r.kind == Kind::Memcpy && r.copy.kind == cudaMemcpyHostToDevice &&
+                r.copy.host_arg == -1 && r.copy.indirect == -1,
+            "an owned host-to-device copy");
+        TORCH_CHECK_TYPE(
+            THPVariable_Check(t[4].ptr()), "an indirect copy's host owner");
+        copy.capture_source = THPVariable_Unpack(t[4].ptr());
+        TORCH_CHECK_VALUE(
+            copy.capture_source.device().is_cpu() &&
+                copy.capture_source.scalar_type() == at::kByte &&
+                copy.capture_source.is_contiguous() &&
+                copy.capture_source.is_pinned() &&
+                copy.capture_source.numel() ==
+                    static_cast<int64_t>(copy.image.size()),
+            "an indirect copy's pinned source");
+        r.copy.indirect = static_cast<int64_t>(indirects_.size());
+      } else {
+        TORCH_CHECK_VALUE(
+            copy.record == -1 && copy.destination != 0 && t[4].is_none(),
+            "an eager indirect copy's destination");
+      }
+      size_t end = 0;
+      for (py::handle field : t[3].cast<py::tuple>()) {
+        const auto pair = field.cast<py::tuple>();
+        TORCH_CHECK_VALUE(pair.size() == 2, "an indirect pointer field");
+        Field f = parse_source(pair[1]);
+        const size_t offset = pair[0].cast<size_t>();
+        TORCH_CHECK_VALUE(
+            offset >= end && offset <= copy.image.size() &&
+                copy.image.size() - offset >= sizeof(int64_t) &&
+                offset <= std::numeric_limits<uint32_t>::max(),
+            "an indirect pointer outside its source image");
+        f.offset = static_cast<uint32_t>(offset);
+        end = offset + sizeof(int64_t);
+        copy.fields.push_back(f);
+      }
+      indirects_.push_back(std::move(copy));
+    }
+  }
+  c10::cuda::DriverAPI::get();
   std::vector<uint32_t> all(rows);
   std::iota(all.begin(), all.end(), 0);
   program_.partition(
