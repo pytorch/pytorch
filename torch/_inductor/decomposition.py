@@ -28,6 +28,7 @@ from torch._decomp.decompositions import (
     hardsigmoid as decomp_hardsigmoid,
     hardswish as decomp_hardswish,
     hardswish_backward as decomp_hardswish_backward,
+    logit_backward as decomp_logit_backward,
     mish_backward as decomp_mish_backward,
     pw_cast_for_opmath,
     pw_cast_for_opmath_non_tensor_args,
@@ -156,6 +157,7 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten.gelu_backward.default,
     aten.threshold.default,
     aten.hardtanh.default,
+    aten.logit_backward.default,
     aten.hardswish_backward.default,
     aten.hardswish.default,
     aten.hardsigmoid.default,
@@ -885,6 +887,25 @@ def sigmoid_backward(grad_output: torch.Tensor, output: torch.Tensor) -> torch.T
     compute_dtype = utils.get_computation_dtype(output.dtype)
     grad, out = grad_output.to(compute_dtype), output.to(compute_dtype)
     return r(grad * r(1 - out)) * out
+
+
+@register_decomposition(aten.logit_backward.default)
+@_strict_pw_cast(decomp_logit_backward)
+def logit_backward(
+    grad_output: torch.Tensor, self: torch.Tensor, eps: float | None = None
+) -> torch.Tensor:
+    # The kernel converts eps to opmath, computes 1 - eps there and zeroes
+    # x < lo || x > hi.
+    gradient = grad_output / (self * (1.0 - self))
+    if eps is not None and self.dtype == torch.float32:
+        eps = struct.unpack("f", struct.pack("f", eps))[0]
+    if eps is None or eps < 0:
+        nan = self.new_full((), float("nan"))
+        return torch.where((self >= 0.0) & (self <= 1.0), gradient, nan)
+    hi = 1.0 - eps
+    if self.dtype == torch.float32:
+        hi = struct.unpack("f", struct.pack("f", hi))[0]
+    return torch.where((self < eps) | (self > hi), 0.0, gradient)
 
 
 @register_decomposition([aten.full])
