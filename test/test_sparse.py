@@ -4152,6 +4152,48 @@ class TestSparse(TestSparseBase):
         out_double = torch.sparse.log_softmax(x_double, dim=1).to_dense()
         self.assertEqual(out, out_double.to(dtype=dtype))
 
+    @skipIfTorchDynamo(msg="https://github.com/pytorch/pytorch/issues/183435")
+    @coalescedonoff
+    @dtypes(torch.double, torch.float)
+    @dtypesIfMPS(torch.float32)
+    @unittest.skipIf(
+        TEST_WITH_CROSSREF, "generator unsupported triggers assertion error"
+    )
+    def test_softmax_negative_dim_backward(self, device, dtype, coalesced):
+        cases = [
+            (1, 3, (4,)),
+            (2, 6, (3, 4)),
+            (1, 3, (3, 4)),
+            (2, 6, (2, 3, 2, 2)),
+        ]
+        for sparse_dim, nnz, shape in cases:
+            x, _, _ = self._gen_sparse(sparse_dim, nnz, shape, dtype, device, coalesced)
+            weight = torch.randn(shape, dtype=dtype, device=device)
+            for fn in (torch.sparse.softmax, torch.sparse.log_softmax):
+                for dim in range(x.dim()):
+                    neg_dim = dim - x.dim()
+                    x_pos = x.detach().clone().requires_grad_(True)
+                    x_neg = x.detach().clone().requires_grad_(True)
+
+                    y_pos = fn(x_pos, dim)
+                    y_neg = fn(x_neg, neg_dim)
+                    self.assertEqual(y_pos, y_neg)
+
+                    (y_pos.to_dense() * weight).sum().backward()
+                    (y_neg.to_dense() * weight).sum().backward()
+                    self.assertEqual(x_pos.grad, x_neg.grad)
+
+                    if dtype == torch.double:
+                        self.assertTrue(
+                            gradcheck(
+                                lambda t, fn=fn, neg_dim=neg_dim: fn(
+                                    t, neg_dim
+                                ).to_dense(),
+                                (x.detach().clone().requires_grad_(True),),
+                                masked=True,
+                            )
+                        )
+
     # TODO: Check after why ROCm's cusparseXcsrgemm2Nnz function doesn't return the same nnz value as CUDA
     @skipIfTorchDynamo(msg="https://github.com/pytorch/pytorch/issues/182600")
     @skipIfTorchDynamo(msg="https://github.com/pytorch/pytorch/issues/184329")
