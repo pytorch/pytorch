@@ -73,6 +73,7 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
     IS_ARM64,
+    IS_FBCODE,
     IS_LINUX,
     IS_MACOS,
     IS_WINDOWS,
@@ -19135,6 +19136,7 @@ Outer.apply(x).backward()
 class TestAutogradThreadShutdown(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    @unittest.skipIf(IS_FBCODE, "Subprocess and API usage logging fail in fbcode")
     @unittest.skipIf(IS_WINDOWS, "Skipping because doesn't work for windows")
     def test_thread_shutdown(self, device):
         code = f"""import sys
