@@ -839,14 +839,14 @@ C10_HIDDEN Vectorized<T> inline operator-(const Vectorized<T>& a) {
 // https://stackoverflow.com/questions/9787593/implicit-type-conversion-with-template/9788255#9788255
 // because we have a lot of disparate specializations of
 // Vectorized). So, just explicitly make scalars work.
-#define VECTORIZED_SUPPORT_SCALARS_FOR_BINARY_FUNC(name)   \
-  template <class T>                                       \
-  Vectorized<T> inline name(const Vectorized<T>& a, T b) { \
-    return name(a, Vectorized<T>(b));                      \
-  }                                                        \
-  template <class T>                                       \
-  Vectorized<T> inline name(T a, const Vectorized<T>& b) { \
-    return name(Vectorized<T>(a), b);                      \
+#define VECTORIZED_SUPPORT_SCALARS_FOR_BINARY_FUNC(name)              \
+  template <class T>                                                  \
+  C10_HIDDEN inline Vectorized<T> name(const Vectorized<T>& a, T b) { \
+    return name(a, Vectorized<T>(b));                                 \
+  }                                                                   \
+  template <class T>                                                  \
+  C10_HIDDEN inline Vectorized<T> name(T a, const Vectorized<T>& b) { \
+    return name(Vectorized<T>(a), b);                                 \
   }
 #define VECTORIZED_SUPPORT_SCALARS_FOR_BINARY_OP(op) \
   VECTORIZED_SUPPORT_SCALARS_FOR_BINARY_FUNC(operator op)
@@ -1026,38 +1026,38 @@ C10_HIDDEN Vectorized<T> inline clamp(
   return c;
 }
 
-#define VECTORIZED_SUPPORT_SCALARS_FOR_TERNARY_FUNC(name)       \
-  template <class T>                                            \
-  Vectorized<T> inline name(                                    \
-      const Vectorized<T>& a, const Vectorized<T>& b, T c) {    \
-    return name(a, b, Vectorized<T>(c));                        \
-  }                                                             \
-                                                                \
-  template <class T>                                            \
-  Vectorized<T> inline name(                                    \
-      const Vectorized<T>& a, T b, const Vectorized<T>& c) {    \
-    return name(a, Vectorized<T>(b), c);                        \
-  }                                                             \
-                                                                \
-  template <class T>                                            \
-  Vectorized<T> inline name(const Vectorized<T>& a, T b, T c) { \
-    return name(a, Vectorized<T>(b), Vectorized<T>(c));         \
-  }                                                             \
-                                                                \
-  template <class T>                                            \
-  Vectorized<T> inline name(                                    \
-      T a, const Vectorized<T>& b, const Vectorized<T>& c) {    \
-    return name(Vectorized<T>(a), b, c);                        \
-  }                                                             \
-                                                                \
-  template <class T>                                            \
-  Vectorized<T> inline name(T a, const Vectorized<T>& b, T c) { \
-    return name(Vectorized<T>(a), b, Vectorized<T>(c));         \
-  }                                                             \
-                                                                \
-  template <class T>                                            \
-  Vectorized<T> inline name(T a, T b, const Vectorized<T>& c) { \
-    return name(Vectorized<T>(a), Vectorized<T>(b), c);         \
+#define VECTORIZED_SUPPORT_SCALARS_FOR_TERNARY_FUNC(name)                  \
+  template <class T>                                                       \
+  C10_HIDDEN inline Vectorized<T> name(                                    \
+      const Vectorized<T>& a, const Vectorized<T>& b, T c) {               \
+    return name(a, b, Vectorized<T>(c));                                   \
+  }                                                                        \
+                                                                           \
+  template <class T>                                                       \
+  C10_HIDDEN inline Vectorized<T> name(                                    \
+      const Vectorized<T>& a, T b, const Vectorized<T>& c) {               \
+    return name(a, Vectorized<T>(b), c);                                   \
+  }                                                                        \
+                                                                           \
+  template <class T>                                                       \
+  C10_HIDDEN inline Vectorized<T> name(const Vectorized<T>& a, T b, T c) { \
+    return name(a, Vectorized<T>(b), Vectorized<T>(c));                    \
+  }                                                                        \
+                                                                           \
+  template <class T>                                                       \
+  C10_HIDDEN inline Vectorized<T> name(                                    \
+      T a, const Vectorized<T>& b, const Vectorized<T>& c) {               \
+    return name(Vectorized<T>(a), b, c);                                   \
+  }                                                                        \
+                                                                           \
+  template <class T>                                                       \
+  C10_HIDDEN inline Vectorized<T> name(T a, const Vectorized<T>& b, T c) { \
+    return name(Vectorized<T>(a), b, Vectorized<T>(c));                    \
+  }                                                                        \
+                                                                           \
+  template <class T>                                                       \
+  C10_HIDDEN inline Vectorized<T> name(T a, T b, const Vectorized<T>& c) { \
+    return name(Vectorized<T>(a), Vectorized<T>(b), c);                    \
   }
 
 VECTORIZED_SUPPORT_SCALARS_FOR_TERNARY_FUNC(clamp)

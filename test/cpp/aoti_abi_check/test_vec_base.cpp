@@ -170,6 +170,15 @@ TEST(TestVecBase, TestNamedVectorOperations) {
   EXPECT_EQ(expected, transposed);
 }
 
+TEST(TestVecBase, TestBitwiseOperations) {
+  using Vec = vec::Vectorized<uint32_t>;
+  const Vec a(6);
+  const Vec b(3);
+  ExpectVecEqual(Vec(2), a & b);
+  ExpectVecEqual(Vec(7), a | b);
+  ExpectVecEqual(Vec(5), a ^ b);
+}
+
 TEST(TestVecBase, TestNamedMaskOperations) {
   using Mask = vec::VecMask<int, 2>;
   using VecN = vec::VectorizedN<int, 2>;
