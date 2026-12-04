@@ -71,6 +71,7 @@ from ..source import (
     AttrSource,
     CallFunctionNoArgsSource,
     DictGetItemSource,
+    GenericAttrSource,
     GetItemSource,
     is_constant_source,
     RandomValueSource,
@@ -3576,6 +3577,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     hints=[*graph_break_hints.FUNDAMENTAL],
                 )
 
+            if isinstance(self, ConstDictVariable) and self.is_view_descriptor(method):
+                return self.call_method_descriptor(tx, method, args, kwargs)
             overloaded = (
                 self._base_methods is not None and method not in self._base_methods
             )
@@ -3999,6 +4002,10 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         )
 
     def _get_dict(self, tx: "InstructionTranslatorBase") -> VariableTracker | None:
+        if isinstance(self, UserDefinedOrderedDictVariable):
+            self.track_instance_namespace(tx, "__dict__")
+            if self._object_has_getattribute:
+                return None
         if not self._dict_is_c_descriptor():
             return None
         # threading.local has tp_dictoffset == 0 but a per-thread dict.
@@ -4060,7 +4067,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         source: Source | None = AttrSource(self.source, name) if self.source else None
 
         if name == "__dict__" and self._dict_is_c_descriptor():
-            if not hasattr(self.value, "__dict__"):
+            if isinstance(self, UserDefinedOrderedDictVariable):
+                self.track_instance_namespace(tx, name)
+            elif not hasattr(self.value, name):
                 raise_observed_exception(AttributeError, tx)
             return self.get_dict_vt(tx)
 
@@ -4109,6 +4118,31 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             return self.resolve_data_descriptor(tx, name, type_attr, source)
 
         # Step 3: Instance __dict__ — return as-is, no descriptor invocation.
+        ordered = isinstance(self, UserDefinedOrderedDictVariable)
+        if ordered and self.lookup_tp_method(name) is not None:
+            ns = self.track_instance_namespace(tx, name)
+            if self._object_has_getattribute:
+                supported = (types.MethodDescriptorType, types.FunctionType)
+                pending = tx.output.side_effects.has_pending_mutation(self)
+                if not self.source or pending or not isinstance(type_attr, supported):
+                    self.unsupported_instance_state(name, "custom __getattribute__")
+                # Re-entering the delegated getter could hide an instance shadow.
+                attrs = GenericAttrSource(self.source, "__dict__")
+                if type(ns) is not dict or any(type(key) is not str for key in ns):
+                    self.unsupported_instance_state(name, "opaque instance keys")
+                install_guard(attrs.make_guard(GuardBuilder.TYPE_MATCH))
+                # Positional checks reject colliding keys without calling user equality.
+                tx.output.guard_on_key_order.add(attrs)
+                install_guard(attrs.make_guard(GuardBuilder.DICT_KEYS_MATCH))
+                if name in ns:
+                    shadow = DictGetItemSource(attrs, name)
+                    return VariableTracker.build(tx, ns[name], shadow)
+                cls = TypeSource(self.source)
+                if not (selected := mro_attr_source(tx, self.value_type, cls, name)):
+                    self.unsupported_instance_state(name, "unresolved owner")
+                descriptor = VariableTracker.build(tx, type_attr, selected)
+                owner = VariableTracker.build(tx, self.value_type, cls)
+                return descriptor.tp_descr_get_impl(tx, self, owner)
         result = self.lookup_instance_dict(tx, name)
         if result is not None:
             return result
@@ -4323,7 +4357,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             or getattr(type_attr, "_torchdynamo_disable", False)
         ):
             if can_use_mro_source and isinstance(
-                self, variables.NNModuleHooksDictVariable
+                self,
+                (UserDefinedOrderedDictVariable, variables.NNModuleHooksDictVariable),
             ):
                 # Pin the class attribute selected by the MRO lookup.
                 selected = self.get_source_by_walking_mro(tx, name)
@@ -5444,6 +5479,24 @@ class UserDefinedOrderedDictVariable(UserDefinedDictVariable, OrderedDictVariabl
         *UserDefinedDictVariable._nonvar_fields,
         *OrderedDictVariable._nonvar_fields,
     }
+
+    def track_instance_namespace(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> dict[Any, Any] | None:
+        namespace = self.lookup_class_mro_attr("__dict__")
+        # A mixin can supply the instance-dict getset before OrderedDict.
+        if not (
+            isinstance(namespace, types.GetSetDescriptorType)
+            and namespace.__name__ == "__dict__"
+            and type.__subclasscheck__(namespace.__objclass__, self.value_type)
+        ):
+            self.unsupported_instance_state(name, "custom __dict__")
+        if self.source is None:
+            return None
+        value = object.__getattribute__(self.value, "__dict__")
+        source = GenericAttrSource(self.source, "__dict__")
+        tx.output.ordered_dict_namespaces[source] = value, self
+        return value
 
 
 # TODO: move to dicts.py alongside ConstDictVariable.
