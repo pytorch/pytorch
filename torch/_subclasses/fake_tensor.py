@@ -1950,6 +1950,28 @@ class SymNumberMemoDescriptor:
             setattr(obj, self._memo_epoch(obj), obj.fake_mode.epoch)
 
 
+# Every backend-component key except Meta.  The DispatchKeySet for Meta also
+# carries the shared Dense bit (set by every real backend key), so masking it
+# out drops both; what remains are keys whose kernels are real backends.
+# Built from the exposed sets rather than hard-coded bit positions.
+_BACKEND_KEYS_NO_META = torch._C.DispatchKeySet.from_raw_repr(
+    torch._C._dispatch_autogradother_backends.raw_repr()
+    & ~torch._C.DispatchKeySet(torch._C.DispatchKey.Meta).raw_repr()
+)
+
+
+def _detach_needs_meta_include(elem: object) -> bool:
+    # True when Tensor._make_subclass's detach of elem can dispatch to a
+    # real backend kernel: elem carries a backend key beyond Meta.  A plain
+    # meta elem reaches the meta detach anyway, and a fake elem's detach
+    # goes through the fake dispatcher, never a backend kernel; forcing the
+    # include for fakes would instead trip in_kernel_invocation_manager's
+    # invariant when the construction is not itself a kernel invocation.
+    if not isinstance(elem, Tensor) or is_fake_tensor(elem):
+        return False
+    return bool((torch._C._dispatch_keys(elem) & _BACKEND_KEYS_NO_META).raw_repr())
+
+
 class FakeTensor(Tensor):
     """
     Meta tensors give you the ability to run PyTorch code without having to
@@ -2144,11 +2166,24 @@ class FakeTensor(Tensor):
         # keys (the idiom of in_kernel_invocation_manager above) keeps the
         # detach on the Meta entries instead; the backend keys are still
         # applied to the result by the tagging step, so Note [Fake Tensor
-        # Dispatch Keys] continues to hold.  _PreserveDispatchKeyGuard
-        # restores the thread-local state exactly on exit.
+        # Dispatch Keys] continues to hold.  Only do this when the detach
+        # could actually reach a backend kernel (_detach_needs_meta_include):
+        # set unconditionally, the Meta include is visible to the fake
+        # dispatcher during construction outside a kernel invocation and
+        # trips in_kernel_invocation_manager's invariant, e.g. for a fake
+        # elem constructed while its mode is active.
+        # _PreserveDispatchKeyGuard restores the thread-local state exactly
+        # on exit.
         # https://github.com/pytorch/pytorch/issues/196309
-        with torch._C._PreserveDispatchKeyGuard():
-            torch._C._set_meta_in_tls_dispatch_include(True)
+        needs_meta_include = _detach_needs_meta_include(elem)
+        guard = (
+            torch._C._PreserveDispatchKeyGuard()
+            if needs_meta_include
+            else contextlib.nullcontext()
+        )
+        with guard:
+            if needs_meta_include:
+                torch._C._set_meta_in_tls_dispatch_include(True)
             self = Tensor._make_subclass(
                 cls,
                 elem,
