@@ -587,6 +587,13 @@ def _floor_capture_inputs(p):
     return _cpu_dividend(p.dtype), divisor
 
 
+def _mvlgamma_inputs(p):
+    x = torch.linspace(
+        p.p / 2 + 1, p.p / 2 + 30, 257 * 3, device=p.device, dtype=p.dtype
+    ).reshape(3, 257)
+    return (x.t() if p.transposed else x,)
+
+
 def _cpu_dividend(dtype):
     return torch.tensor(
         1.999 if dtype == torch.bfloat16 else 1.9999, dtype=torch.float64
@@ -697,6 +704,13 @@ STRICT_CASES += [
             "upcast": (False, True),
         },
         check={"numerics": "strict_pointwise", "kernel": True, "no_fallback": True},
+    ),
+    Case(
+        "mvlgamma_scalar_t_rounding",
+        lambda p, x: torch.mvlgamma(x, p.p),
+        _mvlgamma_inputs,
+        dtypes=HALF_DTYPES,
+        grid={"numerics": STRICT_MODES, "p": (3, 9, 16), "transposed": (False, True)},
     ),
 ]
 
@@ -1261,6 +1275,68 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             kernel=True,
             no_fallback=True,
         )
+
+    @skipIfNoCuteDSL
+    @dtypes(torch.float16, torch.bfloat16, torch.float32)
+    @parametrize("numerics", STRICT_MODES)
+    @parametrize("p", (1, 3, 5, 9, 15, 16))
+    @parametrize("layout", ("contiguous", "transposed", "strided"))
+    def test_mvlgamma_sum_order(self, device, dtype, numerics, p, layout):
+        from torch._native.registry import (
+            deregister_op_overrides,
+            reenable_op_overrides,
+        )
+
+        if torch.ops.aten.sum.dim_IntList not in native_decomp_table(
+            overrides_only=True
+        ):
+            self.skipTest("requires active native inner-tree sum registration")
+        if layout == "transposed":
+            x = torch.linspace(10, 30, 257 * 3, device=device, dtype=dtype)
+            x = x.reshape(3, 257).t()
+        elif layout == "strided":
+            x = torch.linspace(10, 30, 257 * 2, device=device, dtype=dtype)[::2]
+        else:
+            x = torch.linspace(10, 30, 257, device=device, dtype=dtype)
+        x.requires_grad_()
+        grad = torch.linspace(-1.3, 1.7, x.numel(), device=device, dtype=dtype)
+        grad = grad.reshape(x.shape)
+
+        def fn(x):
+            return torch.mvlgamma(x, p)
+
+        with config.patch(force_disable_caches=False, fx_graph_cache=True):
+            for index, inner_tree in enumerate((True, False, True)):
+                if not inner_tree:
+                    deregister_op_overrides(disable_op_symbols="sum.dim_IntList")
+                try:
+                    expected = fn(x)
+                    expected_grad = torch.autograd.grad(expected, x, grad)[0]
+                    hits = counters["aot_autograd"]["autograd_cache_hit"]
+                    misses = counters["aot_autograd"]["autograd_cache_miss"]
+                    compiled = torch.compile(
+                        fn, fullgraph=True, options={"numerics": numerics}
+                    )
+                    result, codes = run_and_get_code(compiled, x)
+                    grads, backward_codes = run_and_get_code(
+                        torch.autograd.grad, result, x, grad
+                    )
+                    if index == 0:
+                        self.assertIn("@triton.jit", "\n".join(codes))
+                        self.assertIn("@triton.jit", "\n".join(backward_codes))
+                    assert_strict_equal((result, grads[0]), (expected, expected_grad))
+                    if index < 2:
+                        self.assertGreater(
+                            counters["aot_autograd"]["autograd_cache_miss"], misses
+                        )
+                    else:
+                        self.assertGreater(
+                            counters["aot_autograd"]["autograd_cache_hit"], hits
+                        )
+                finally:
+                    if not inner_tree:
+                        reenable_op_overrides(enable_op_symbols="sum.dim_IntList")
+                    torch._dynamo.reset()
 
     @ops(
         [op for op in op_db if op.name in ("abs", "neg", "angle", "frexp", "signbit")],
@@ -2444,15 +2520,6 @@ POINTWISE_XFAIL = frozenset(
         ("float_power", "bfloat16"),
         ("float_power", "float16"),
         ("float_power", "float32"),
-        ("mvlgamma_mvlgamma_p_1", "bfloat16"),
-        ("mvlgamma_mvlgamma_p_1", "float16"),
-        ("mvlgamma_mvlgamma_p_1", "float32"),
-        ("mvlgamma_mvlgamma_p_3", "bfloat16"),
-        ("mvlgamma_mvlgamma_p_3", "float16"),
-        ("mvlgamma_mvlgamma_p_3", "float32"),
-        ("mvlgamma_mvlgamma_p_5", "bfloat16"),
-        ("mvlgamma_mvlgamma_p_5", "float16"),
-        ("mvlgamma_mvlgamma_p_5", "float32"),
         ("special_bessel_j0", "float32"),
         ("special_bessel_j1", "float32"),
         ("special_bessel_y0", "float32"),
@@ -2468,9 +2535,6 @@ ENV_DEPENDENT_XFAIL = frozenset({("acosh", "float32")})
 
 BACKWARD_XFAIL = frozenset(
     {
-        ("mvlgamma_mvlgamma_p_1", "float32"),
-        ("mvlgamma_mvlgamma_p_3", "float32"),
-        ("mvlgamma_mvlgamma_p_5", "float32"),
         ("special_bessel_j0", "float32"),
         ("special_bessel_j1", "float32"),
         ("special_bessel_y0", "float32"),
