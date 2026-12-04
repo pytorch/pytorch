@@ -65,13 +65,12 @@ class _CheckpointTestBase(ShardedTensorTestBase):
             self.skipTest(f"requires {self.world_size} {device} devices")
         super().setUp()
 
-    def init_pg(self, backend=None):
-        if backend is None:
-            backend = self.backend(self.device_type)
-        device = None
-        if backend != dist.Backend.GLOO:
-            device = torch.device(self.device_type, self.rank)
-            torch.get_device_module(device).set_device(device)
+    def init_pg(self, backend):
+        if backend == dist.Backend.GLOO or not dist.is_backend_available(backend):
+            return super().init_pg(backend)
+        # Bind the generated device before creating the group used by barrier().
+        device = torch.device(self.device_type, self.rank)
+        torch.get_device_module(device).set_device(device)
         dist.init_process_group(
             backend=backend,
             world_size=self.world_size,
