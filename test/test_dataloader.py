@@ -3684,9 +3684,10 @@ class TestDataLoaderMultiProcessing(TestCase):
         (worker,) = it._workers
         try:
             self.assertTrue(stuck_event.wait(JOIN_TIMEOUT))
-            # Shortens the joins in `_shutdown_workers`; workers are unaffected.
+            # Shut down explicitly; the test should not depend on when the
+            # iterator's last reference is released.
             with mock.patch.object(_utils, "MP_STATUS_CHECK_INTERVAL", 1.0):
-                del it, loader
+                it._shutdown_workers()
             worker.join(JOIN_TIMEOUT)
             self.assertFalse(worker.is_alive())
             if ignore_sigterm:
