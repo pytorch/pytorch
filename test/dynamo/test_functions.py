@@ -5,8 +5,10 @@ import collections
 import collections.abc
 import contextlib
 import datetime
+import decimal
 import enum
 import functools
+import gc
 import inspect
 import io
 import itertools
@@ -16,10 +18,15 @@ import multiprocessing.reduction
 import operator
 import os
 import random
+import re
 import sys
+import time
 import types
 import typing
 import unittest
+import weakref
+from collections import OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 from typing_extensions import NamedTuple
@@ -31,9 +38,9 @@ import torch
 import torch._dynamo.test_case
 import torch._dynamo.testing
 from torch import sub
-from torch._dynamo import decorators, trace_rules
+from torch._dynamo import config, decorators, precompile_package, trace_rules, utils
 from torch._dynamo.comptime import comptime
-from torch._dynamo.exc import Unsupported
+from torch._dynamo.exc import InternalTorchDynamoError, PackageError, Unsupported
 from torch._dynamo.source import GetItemSource, SkipGuardSource, TypeMROSource
 from torch._dynamo.testing import (
     CompileCounterWithBackend,
@@ -46,6 +53,7 @@ from torch._dynamo.variables import ConstantVariable, SkipFunctionVariable
 from torch._dynamo.variables.functions import WrappedMethodDescriptorVariable
 from torch._dynamo.variables.lists import RangeVariable
 from torch._dynamo.variables.object_protocol import mro_attr_source
+from torch.fx.experimental.dynamic_spec import ObjectSpec, SeqSpec
 from torch.nn import functional as F
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
@@ -61,6 +69,8 @@ from torch.testing._internal.triton_utils import *  # noqa: F403
 
 
 T = TypeVar("T")
+_HASH_ESCAPE = "Conversion of compile-time-only hash value"
+_RECEIVER_GUARD = "receiver identity guards"
 
 d = torch.ones(10, 10)
 e = torch.nn.Linear(10, 10)
@@ -236,12 +246,95 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
 
     def _check_reuse(self, fn, inputs, *args, frames=2, **options):
         counter = torch._dynamo.testing.CompileCounter()
-        compiled = torch.compile(fn, backend=counter, fullgraph=True, **options)
+        options.setdefault("fullgraph", True)
+        compiled = torch.compile(fn, backend=counter, **options)
         x = torch.ones(1)
         for value in inputs:
             self.assertEqual(compiled(x, value, *args), fn(x, value, *args))
         self.assertEqual(counter.frame_count, frames)
         return compiled, counter
+
+    @parametrize("capture", ["ordinary", "aot", "cache"])
+    def test_prebound_slot_wrapper_metadata(self, capture):
+        fn = lambda x, method: (x + 1, method.__qualname__, method)
+        receiver = OrderedDict()
+        slots = (dict.__setitem__,) * 2 + (type(receiver).__setitem__, dict.__delitem__)
+        methods = [slot.__get__(receiver) for slot in slots]
+
+        class Spoof(types.SimpleNamespace):
+            __class__ = types.MethodWrapperType
+            __name__, __objclass__ = "__setitem__", dict
+
+        if capture == "ordinary":
+            methods.append(Spoof(__self__=receiver, __qualname__="spoof"))
+        self._check_method_bindings(fn, methods, capture, frames=(1, 1, 2, 3, 4))
+
+    @parametrize(
+        "write",
+        [
+            lambda d, setter: setter("b", 3),
+            lambda d, _: dict.__setitem__(d, "b", 3),
+            lambda d, _: dict.update(d, b=3),
+            lambda d, _: dict.setdefault(d, "b", 3),
+            lambda d, _: dict.__ior__(d, {"b": 3}),
+            lambda d, _: dict.clear(d),
+            lambda d, _: dict.pop(d, "a"),
+            lambda d, _: dict.popitem(d),
+        ],
+    )
+    @parametrize("context", [nullcontext, type("UserContext", (nullcontext,), {})])
+    @parametrize("filtered", [False, True])
+    def test_prebound_dict_write_ordered_fallback(self, write, context, filtered):
+        def fn(x, mapping, setter):
+            with context():
+                result = x + 1 + (write(mapping, setter) is mapping)
+            return result, list(dict.items(mapping)), list(mapping) if mapping else []
+
+        def run(run_fn, cls):
+            d = cls(a=1)
+            return run_fn(torch.ones(1), d, dict.__setitem__.__get__(d))
+
+        backend, failures = torch._dynamo.testing.CompileCounter(), []
+        hooks = {"guard_fail_fn": failures.append}
+        if filtered:
+            hooks["guard_filter_fn"] = torch.compiler.skip_all_guards_unsafe
+        fallback = torch._dynamo.optimize(backend, **hooks)(fn)
+        code, names = fallback._torchdynamo_orig_callable.__code__, set(fn.__globals__)
+        manager = "torch._dynamo.convert_frame.CheckFunctionManager"
+        with patch(manager, side_effect=ValueError) as build:
+            self.assertEqual(run(fallback, OrderedDict), run(fn, OrderedDict))
+            self.assertIn(code, [args[0] for args, _ in build.call_args_list])
+        self.assertEqual(set(fn.__globals__), names)  # no leaked trace globals
+        for cls in (OrderedDict, dict):
+            self.assertEqual(run(fallback, cls), run(fn, cls))
+            attempts = counters["frames"]["total"]
+            self.assertEqual(run(fallback, cls), run(fn, cls))
+            self.assertEqual(counters["frames"]["total"], attempts)
+            if cls is OrderedDict:
+                error = "storage mutation on OrderedDict"
+                with torch._dynamo.error_on_graph_break(True):
+                    unsafe = torch.compiler.set_stance(skip_guard_eval_unsafe=True)
+                    with unsafe, self.assertRaisesRegex(RuntimeError, "Recompilation"):
+                        run(fallback, cls)
+                    self.assertRaisesRegex(Unsupported, error, run, fallback, cls)
+                strict = torch.compile(fn, backend=backend, fullgraph=True)
+                self.assertRaisesRegex(Unsupported, error, run, strict, cls)
+                failures.clear()
+        self.assertEqual(backend.frame_count, 1)
+        self.assertEqual([failure.orig_code for failure in failures], [code])
+
+    @parametrize("observe", [lambda a, b: len({a: 1, b: 2}), operator.eq])
+    @parametrize("capture", ["ordinary", "aot", "cache"])
+    def test_prebound_wrapper_key_aliases(self, observe, capture):
+        fn = lambda x, p: (x + observe(*p), len({p[0]}.intersection((p[1],))))
+        first, bind = {}, dict.__setitem__.__get__
+        cases = [(bind(first), bind(other)) for other in (first, {}, first)]
+        if capture != "ordinary":
+            return self._refuses_capture(fn, cases[1], capture, _RECEIVER_GUARD)
+        compiled, _ = self._check_reuse(fn, cases)
+        x = torch.ones(1)
+        with torch.compiler.set_stance(skip_guard_eval_unsafe=True):
+            self.assertEqual([compiled(x, p) for p in cases], [fn(x, p) for p in cases])
 
     def test_shared_mro_owner_base_replacement(self):
         class Base:
@@ -7606,6 +7699,109 @@ class GraphModule(torch.nn.Module):
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(opt_fn(x, a, a), (True, x + 1))
 
+    @parametrize("skip", [False, True])
+    @parametrize("receiver_type", [list, tuple, range])
+    def test_bound_builtin_method_comparison_alias_changes(self, receiver_type, skip):
+        def skip_source(ctx):
+            value = ctx.get_local("left")
+            value = value._i_will_not_complain_if_bc_breaks_VariableTracker().realize()
+            value.source = SkipGuardSource(value.source)
+
+        def fn(x, pair):
+            left, right = pair
+            if skip:
+                comptime(skip_source)
+            bind = receiver_type.count.__get__
+            return x + (bind(left) == bind(right))
+
+        value = 2 if receiver_type is range else [1, 2]
+        left, right = receiver_type(value), receiver_type(value)
+        pairs = ((left, right), (left, left), (right, right), (right, left))
+        self._check_reuse(fn, pairs[:2] if skip else pairs)
+
+    @torch._dynamo.config.patch(debug_force_nested_calls=False)
+    def test_precompile_refuses_method_hash(self):
+        fn = lambda x, m: (x + 1, hash(m))
+        args = torch.ones(1), dict.fromkeys
+        session = precompile_package.precompile_capture(fn, backend="eager")
+        with session as call:
+            self.assertEqual(call(*args), fn(*args))
+        with self.assertRaisesRegex(PackageError, "no dispatchable graph"):
+            session.snapshot_artifact()
+        self.assertTrue(any(_HASH_ESCAPE in msg for msg in counters["unimplemented"]))
+
+    @parametrize("capture", ["ordinary", "instance", "aot", "cache", "set", "dict"])
+    def test_saved_prebound_method_binding(self, capture):
+        def fn(x, method):
+            if capture in ("set", "dict"):
+                keys = {method} if capture == "set" else {method: 17}
+                return x + len(keys), hash(method), method == dict.fromkeys, keys
+            return x + 1, method.__name__, hash(method) if instance else None, method
+
+        instance = capture == "instance"
+        receiver = [] if instance else dict
+        names = ("count", "index") if instance else ("fromkeys", "__class_getitem__")
+        methods = [getattr(receiver, names[i]) for i in (0, 0, 1, 0)]
+        if instance:
+            methods.append([].count)
+        self._check_method_bindings(fn, methods, capture, (1, 1, 2, 2, 3))
+
+    @config.patch(accumulated_recompile_limit=2)
+    def test_guarded_fallback_in_module_getattribute(self):
+        class Module(torch.nn.Module):
+            torchdynamo_force_dynamic = False
+
+            def __getattribute__(self, name):
+                if name == "offset":
+                    method = (1, 2).count
+                    return hash(method) == hash(method)
+                return super().__getattribute__(name)
+
+            def forward(self, x, read_offset):
+                return x.sin() + (self.offset if read_offset else 1)
+
+        self._check_reuse(Module(), (True, True, False), frames=1, fullgraph=False)
+
+    def test_export_calls_instance_bound_builtin(self):
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x + self.lookup("offset")
+
+        module, x = Model(), torch.ones(1)
+        module.lookup = {"offset": 4}.get
+        exported = torch.export.export(module, (x,), strict=True).module()
+        self.assertEqual(exported(x), module(x))
+
+    @parametrize(
+        "observe",
+        [operator.is_, lambda a, b: id(b), lambda a, b: object.__eq__(a, b) is True]
+        + [lambda a, b: call.__get__(a) == call.__get__(b)],
+    )
+    @parametrize("capture", ["ordinary", "instance", "saved"])
+    def test_prebound_method_wrapper_identity(self, observe, capture):
+        fn = lambda x, pair: (x + 1, observe(*pair))
+        receiver, name = ([], "count") if capture == "instance" else (dict, "fromkeys")
+        saved, fresh = (getattr(receiver, name) for _ in range(2))
+        pair = (saved, saved)
+        if capture == "saved":
+            return self._refuses_capture(fn, pair, "cache", "wrapper identity guards")
+        self._check_reuse(fn, (pair, (saved, fresh), pair))
+
+    @parametrize("inline", [False, True])
+    @parametrize("as_key", [False, True])
+    def test_literal_tuple_method_receiver(self, inline, as_key):
+        def fn(x, receiver):
+            bind = tuple.count.__get__
+            left, right = bind((1, 2) if inline else receiver), bind((1, 2))
+            return x + (len({left, right}) if as_key else left == right)
+
+        literal = next(value for value in fn.__code__.co_consts if type(value) is tuple)
+        receivers = (None,) if inline else (literal, tuple(range(1, 3)), literal)
+        if inline and not as_key:
+            self._check_reuse(fn, receivers, frames=1)
+        else:
+            self._check_fallback(fn, receivers, "unstable receiver")
+
     def test_bound_builtin_method_hash(self):
         receiver = [1, 1]
         source_backed = receiver.count
@@ -7633,10 +7829,99 @@ class GraphModule(torch.nn.Module):
             torch.compile(as_key, backend="eager", fullgraph=True)(x), as_key(x)
         )
 
+        def fresh(x, _):
+            method = list.count.__get__([1])
+            return x + 1, hash(method) == hash(method)
+
+        self._check_fallback(fresh, (None,), "unstable receiver")
+
+    @parametrize("bind", [None, lambda s: s.upper, lambda s: str.upper.__get__(s)])
+    def test_bound_method_constant_receiver_hash(self, bind):
+        fn = lambda x, s: (x + 1, hash(bind(s) if bind else s))
+        a, b = ("".join(("hello", "world")) for _ in range(2))
+        self.assertIsNot(a, b)
+        self._check_reuse(fn, (a, b, a) if bind else [s.__hash__ for s in (a, b, a)])
+
+    @parametrize("capture", ["aot", "cache"])
+    @parametrize(
+        "use, arg, error",
+        [
+            (lambda m: m.__name__, [1].count, "Hint: Pass the receiver and bind"),
+            (hash, CustomDictSubclass.fromkeys, _HASH_ESCAPE),
+            (lambda m: hash(frozenset([m])), CustomDictSubclass.fromkeys, _HASH_ESCAPE),
+            (lambda _, text="hello": hash(text.upper), None, _RECEIVER_GUARD),
+            (lambda s: hash(s.upper), "hello", _RECEIVER_GUARD),
+            (lambda p: hash(p[0].count) == hash(p[1].count), ([], []), _RECEIVER_GUARD),
+        ],
+    )
+    def test_bound_builtin_method_capture_refusals(self, capture, use, arg, error):
+        self._refuses_capture(lambda x, m: (x + 1, use(m)), arg, capture, error)
+
+    def test_bound_builtin_method_integer_receiver(self):
+        def fn(x, n, other=None):
+            bind = int.__dict__["conjugate"].__get__
+            method = bind(n, int)
+            if other is not None:
+                return x + 1, hash(method) == hash(bind(other, int))
+            bound = bind(10001, int)
+            values = x + method.__self__, x + method(), len({method: 1})
+            return values, bound == method, bound
+
+        literal, other = 10001, int("10001")
+        self.assertIsNot(literal, other)
+        self._check_reuse(fn, (other, literal), literal)
+        self._check_reuse(fn, (literal, other, 10002, literal), frames=3, dynamic=True)
+
+    def test_prebound_method_key_ignores_receiver_contents(self):
+        fn = lambda x, method: (x + len({method}), method.__name__)
+        receiver = {"payload": MyCls()}
+        refs = [weakref.ref(receiver["payload"])]
+
+        def bind(key):
+            receiver[key] = key
+            refs.append(weakref.ref(method := receiver.get))
+            return method
+
+        self._check_reuse(fn, map(bind, range(3)), frames=1)
+        receiver = None
+        gc.collect()
+        self.assertTrue(all(ref() is None for ref in refs))
+
+    def test_builtin_method_subtype(self):
+        real, again = (re.compile("a", flags).match for flags in (0, re.IGNORECASE))
+        self.assertFalse(utils.is_function(unittest.mock.Mock(spec=type(real))))
+        fn = lambda x, m: (x + isinstance(m, type(real)), m.__self__, type(m))
+        compiled, _ = self._check_reuse(fn, (real, again, real))
+        self.assertIs(compiled(torch.ones(1), again)[1], again.__self__)
+
+    @parametrize(
+        "make, desc, size",
+        [
+            (lambda: [1], list.count, 2),
+            (lambda: tuple(range(1, 2)), tuple.count, 2),
+            (tuple, tuple.count, 1),
+            (lambda: frozenset([1]), frozenset.copy, 2),
+            (lambda: range(2), range.count, 2),
+            (lambda: collections.deque([1]), collections.deque.count, 2),
+            (collections.OrderedDict, dict.get, 2),
+            (collections.defaultdict, dict.get, 2),
+        ],
+    )
+    @parametrize("sourced", [False, True])
+    def test_builtin_method_key_receiver_identity(self, make, desc, size, sourced):
+        def fn(x, receiver):
+            bind = desc.__get__
+            obj = receiver if sourced else make()
+            return x + len({bind(obj), bind(obj)}), len({bind(obj), bind(make())})
+
+        self._check_reuse(fn, (make(), make()), frames=size if sourced else 1)
+
     def test_prebound_method_descriptor_bypasses_subclass_override(self):
         class L(list):
             def count(self, value):
                 return 99
+
+            __add__ = lambda self, other: ["override"]
 
         class D(dict):
             def get(self, key, default=None):
@@ -7693,6 +7978,10 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(
             torch.compile(direct, backend="eager", fullgraph=True)(x), direct(x)
         )
+
+        fn = lambda x, method: (x + 1, method([2]))
+        method = list.__add__.__get__(obj)
+        self._check_fallback(fn, (method,), "Unsupported function call")
 
     def test_bound_builtin_method_reconstructed_after_graph_break(self):
         class L(list):
@@ -7962,6 +8251,263 @@ class GraphModule(torch.nn.Module):
         x = torch.ones(2)
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(opt_fn(x), fn(x))
+
+    @parametrize("wrap", [None, tuple, frozenset])
+    @parametrize(
+        "first, other",
+        [
+            (int, str),
+            ([].count, [].count),
+            (random.Random().random, random.Random().random),
+            (time.time, time.perf_counter),
+        ],
+    )
+    def test_constructed_container_keys_guard_lazy_elements(self, wrap, first, other):
+        def fn(x, second, first):
+            h = hash(first), hash(second)
+            if wrap is not None:
+                first, second = wrap([first]), wrap([second])
+            keys = len(dict.fromkeys(h)), len(set(h)), list(h).index(h[1])
+            return x + len({first: 1, second: 2}), len({first, second}), keys
+
+        self._check_reuse(fn, (other, first, other), first)
+
+    def test_method_key_guards_avoid_callbacks(self):
+        class Keys(tuple):
+            __slots__ = ()
+            __iter__ = unittest.mock.Mock(side_effect=AssertionError("iterated key"))
+
+        class Meta(type):
+            __hash__ = type.__hash__
+            __module__ = property(unittest.mock.Mock(side_effect=AssertionError))
+
+            def __eq__(cls, other):
+                self.assertIsNot(other, object)
+                return type.__eq__(cls, other)
+
+        def fn(x, pair, key, method):
+            receiver, data = pair
+            bound = list.count.__get__(receiver, list)
+            return x + data[key] + len({bound}), data.get((bound,), 0), method.__name__
+
+        first, other = [], []
+        key, method = Meta("Key", (), {})(), Meta("D", (dict,), {}).fromkeys
+        mapping = {key: torch.tensor([7]), Keys([first.count]): 7}
+        pairs = [(r, mapping) for r in (other, [], first, other)]
+        self._check_reuse(fn, pairs, key, method, frames=3)
+        mappings = ((first, {key: torch.tensor([v])}) for v in (7, 8))
+        self._check_reuse(fn, mappings, key, method, frames=1)
+
+    def _check_method_bindings(self, fn, methods, capture, frames):
+        x = torch.ones(1)
+        counter = None if capture == "aot" else torch._dynamo.testing.CompileCounter()
+        cache = capture == "cache"  # synthetic nested wrappers cannot be packaged
+        nested = config.debug_force_nested_calls and not cache
+        with config.patch(caching_precompile=cache, debug_force_nested_calls=nested):
+            compiled = torch.compile(fn, backend=counter or "eager", fullgraph=True)
+            if capture == "aot":
+                compiled = compiled.aot_compile(((x, methods[0]), {}))
+                for invalid in (None, methods[2]):
+                    self.assertFalse(compiled.guard_check(x, invalid))
+                methods = methods[:2]
+            for method, count in zip(methods, frames):
+                actual = compiled(x, method)
+                self.assertEqual(actual, fn(x, method))
+                wrapped = capture in ("dict", "set")
+                self.assertIs(next(iter(actual[-1])) if wrapped else actual[-1], method)
+                if counter is not None:
+                    self.assertEqual(counter.frame_count, count)
+
+    @torch._dynamo.config.patch(debug_force_nested_calls=False)
+    def _refuses_capture(self, fn, value, capture, error):
+        args = (torch.ones(1), value)
+        cache = config.patch(caching_precompile=capture == "cache")
+        with cache, self.assertRaisesRegex(Unsupported, error):
+            compiled = torch.compile(fn, backend="eager", fullgraph=True)
+            if capture == "aot":
+                compiled.aot_compile((args, {}))
+            else:
+                compiled(*args)
+
+    @parametrize(
+        "convert",
+        [
+            format,
+            bool,
+            lambda h: [2, 1].pop(h % 2),
+            lambda h: repr((local_id := id(object())) + h - local_id),
+        ],
+    )
+    def test_skipped_builtin_hash_guard(self, convert):
+        fn = lambda x, m: (x + 1, convert(hash(m)))
+        method = random.Random().random
+        self._check_fallback(fn, (method,), _HASH_ESCAPE)
+        self._refuses_capture(fn, method, "aot", _HASH_ESCAPE)
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    @parametrize("convert", [format, str, repr])
+    def test_format_created_enum_guards_base(self, convert):
+        Base = enum.IntFlag("Base", {})
+
+        def fn(x, write):
+            if write:
+                Base.__format__ = lambda self, spec: "pending"
+
+            class Child(Base):
+                one = 1
+
+            return x + 1, convert(Child.one)
+
+        def inputs():
+            yield False
+            for text in ("first", "second"):
+                setattr(Base, f"__{convert.__name__}__", lambda *args, text=text: text)
+                yield False
+
+        self._check_reuse(fn, inputs(), frames=3)
+        self._check_fallback(fn, (True,), "Child.*pending class mutation: __format__")
+
+    def test_format_enum_members_and_tensor_conversions(self):
+        class Day(datetime.date):
+            def __str__(self):
+                torch.ones(1)
+                self.calls.append("str")
+                return "text"
+
+        class Field(list):
+            def __repr__(self):
+                self.calls.append("repr")
+                return "é"
+
+            def __format__(self, spec):
+                self.calls.append("width")
+                return 3 if spec == "bad" else "3"
+
+        number = enum.IntEnum("Number", {"one": 1}).one
+
+        def fn(offset, pair):
+            x, obj, day, amount = pair
+            key, field, n = re.IGNORECASE, Field(), x.shape[0]
+            spec = "{.name[0]:>4} {!r} {!s} {} {!r} {} {!a}"
+            text = spec.format(key, x, x, type(key)(key.value), n, x.shape, [x])
+            mixed = "{:>{}} {} {o} {o!r} {o!s} {o!a}".format(key, n, obj, o=obj)
+            field.calls = day.calls = calls = []
+            rendered = "{0} {2} {1!r:{1}} {1!s:{1}} {1!a:{1}}".format(key, field, day)
+            spec = "{0:{1.shape[0]}} {1} {1.shape[0]} {2!s} {2:%Y} {3:.1f} {4}"
+            native = spec.format(number, x, day, amount, [{0: obj}, (obj,), field])
+            errors = []
+            templates = ("{1!r}", "{0!é}", "{} {0.real}", "{0:{0:{}}}", "{obj:bad}")
+            for case in (*templates, "{day.year}", obj, amount):
+                try:
+                    if isinstance(case, str):
+                        errors.append(case.format(key, obj=field, day=day))
+                    else:
+                        format(case, "Q")
+                        x.add_(7)
+                except (ValueError, IndexError, TypeError) as exc:
+                    errors.append((type(exc), exc.args))
+            clocks = str.format("{0} {1:%H:%M} {2:%H:%M %Z} {2}", key, stamp, clock)
+            output = (format(torch._C.DispatchKey.CPU), text, mixed, native, errors)
+            return x + offset, output, rendered, tuple(calls), clocks, format(day, "%Y")
+
+        class Callback:
+            __repr__ = torch.compiler.disable(Field.__repr__)
+
+            def __format__(self, spec):
+                x.add_(1)
+                return "after"
+
+        day, amount = Day(2020, 1, 1), decimal.Decimal("1.25")
+        stamp, clock = datetime.datetime.min, datetime.time(13, 45, tzinfo=datetime.UTC)
+        inputs = [(torch.arange(n), MyCls(), day, amount) for n in (2, 4)]
+        run, _ = self._check_reuse(fn, inputs, frames=1, dynamic=True)
+        pair = SeqSpec([None, None, ObjectSpec({"year": 3})])
+        shapes = {"pair": pair, "*args": [None, pair]}
+        with self.assertRaisesRegex(InternalTorchDynamoError, "as static with value 3"):
+            self._check_reuse(fn, inputs, dynamic_shapes=shapes)
+
+        class Name(str):
+            __slots__ = ()
+            replace = unittest.mock.Mock(side_effect=AssertionError)
+
+        clock = clock.replace(tzinfo=datetime.timezone(clock.utcoffset(), Name("Z")))
+        args = torch.ones(1), inputs[-1]
+        self.assertRaisesRegex(Unsupported, "tzinfo callback", run, *args)
+        clock = clock.replace(tzinfo=None)
+        day.strftime = lambda spec: "custom"
+        self.assertRaisesRegex(Unsupported, "instance overrides strftime", run, *args)
+
+        def pending_clock(x, obj):
+            time.strftime = lambda *args: "custom"
+            return x + 1, format(obj, "%Y")
+
+        with patch.object(time, "strftime", time.strftime):
+            self._check_fallback(pending_clock, (stamp,), "custom time.strftime")
+
+        def ordered(x, first, second):
+            y = x + 1
+            text = str.format("{} {} {}", re.IGNORECASE, first, second)
+            return y, text, str.format("{} {} {}", re.IGNORECASE, y.sin, y.split)
+
+        field, x = Field(), torch.ones(1)
+        for item, trace in ((Field(), True), (Callback(), False)):
+            run = torch.compile(ordered, backend="eager", fullgraph=trace)
+            for pair in (([item], field), (field, [item])):
+                field.calls = item.calls = []
+                expected = ordered(x, *pair)[1]
+                field.calls.clear()
+                y, text, method = run(x, *pair)
+                self.assertEqual(text, expected)
+                self.assertEqual(method, f"{re.IGNORECASE} {y.sin} {y.split}")
+                calls = ["width", "repr"] if pair[0] is field else ["repr", "width"]
+                self.assertEqual(field.calls, calls)
+
+        x = torch.zeros(1)
+        text = torch.compile(ordered, backend="eager")(x, [x], Callback())[1]
+        self.assertIn("[tensor([0.])] after", text)
+        self.assertEqual(x, torch.ones(1))
+
+    @parametrize(
+        "render",
+        [format, str.format, "{!r}".format, "{!s}".format]
+        + [lambda v: f"{v}", lambda v: f"{v!r}", lambda v: f"{v!s}"]
+        + [lambda v: str.format("{}", [v]), lambda v: f"{[v]}"],
+    )
+    def test_format_pending_class_mutation(self, render):
+        Label = type("Label", (), {})
+
+        class Stable(Label):
+            __str__ = __repr__ = __format__ = lambda *args: "shadowed"
+
+        def fn(x, member):
+            if render is str.format:
+                Label.__format__ = lambda self, spec: "changed" + spec
+                return x + 1, str.format("{{{v[label]:>8}}}", v={"label": member})
+            Label.__str__ = Label.__repr__ = lambda self: "changed"
+            Label.__float__ = lambda self: 42.0
+            return x + 1, render(member)
+
+        observe = format if render is str.format else repr
+        error = r"pending class mutation: __(str|repr|format)__"
+        self._check_fallback(fn, (Label(),), error)
+        delattr(Label, f"__{observe.__name__}__")
+        x = torch.ones(1)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x, Stable())
+        self.assertEqual(observe(Label()), "changed")
+        self.assertEqual(result, fn(x, Stable()))
+        self._check_reuse(fn, (re.IGNORECASE,), frames=1)
+        if render is str.format:
+            for base in (int, float, str):
+                self._check_reuse(fn, (type("Value", (base,), {})(),), frames=1)
+
+    @parametrize("value", [CustomDictSubclass(a=1), time.time, {}.__setitem__])
+    def test_bound_builtin_method_hash_cannot_escape(self, value):
+        def fn(x, arg):
+            method = arg.get if isinstance(arg, dict) else arg
+            return x + 1, hash((frozenset((method,)),))
+
+        inputs = (value, type(value)(value)) if isinstance(value, dict) else (value,)
+        self._check_fallback(fn, inputs, _HASH_ESCAPE)
 
 
 class FunctionTestsCudaOnly(torch._dynamo.test_case.TestCase):

@@ -1459,7 +1459,7 @@ from user code:
         msg = re.sub(
             r"""(?s)Traceback \(most recent call last\):.*
   File "exc.py", line N, in unimplemented
-    raise Unsupported\([^\)]+\)""",
+    raise [^\n]+""",
             "<Internal traceback>\n",
             msg,
         )

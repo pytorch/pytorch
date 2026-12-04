@@ -2887,6 +2887,14 @@ class SkipFunctionVariable(VariableTracker):
     def get_real_python_backed_value(self) -> Any:
         return self.value
 
+    def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
+        if type(self.value) is not types.BuiltinFunctionType:
+            return super().tp_hash_impl(tx)
+        receiver = self.value.__self__
+        if self.source and receiver is not None and not inspect.ismodule(receiver):
+            install_guard(self.source.make_guard(GuardBuilder.ID_MATCH))
+        return hash(self.value), True  # process-local identity
+
     def get_source(self) -> Source | None:
         return self.source
 

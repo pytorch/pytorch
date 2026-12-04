@@ -177,6 +177,7 @@ struct CacheSnapshot {
 struct CacheLookupResult {
   py::object code;
   std::string trace_annotation;
+  bool run_original{false};
 };
 
 // What the Dynamo callback is handed.  cache_entry is None or an owned copy of
