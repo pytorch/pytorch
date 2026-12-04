@@ -19,7 +19,10 @@ from unittest import mock
 # Native reductions register during import, so enable the rollout first.
 os.environ["PYTORCH_SUM_INNER_TREE"] = "1"
 
+import contextlib
 import operator
+from collections import Counter
+from dataclasses import dataclass, field
 
 import torch
 from torch._dynamo import compiled_autograd
@@ -42,6 +45,7 @@ from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
     largeTensorTest,
+    OpDTypes,
     ops,
     skipCUDAIf,
     skipCUDAIfNoCudnn,
@@ -51,7 +55,6 @@ from torch.testing._internal.common_methods_invocations import (
     op_db,
 )
 from torch.testing._internal.common_utils import (
-    decorateIf,
     dtype_name,
     instantiate_parametrized_tests,
     LazyVal,
@@ -59,6 +62,10 @@ from torch.testing._internal.common_utils import (
     run_tests,
     skipIfNoCuteDSL,
     subtest,
+)
+from torch.testing._internal.inductor_pointwise_coverage import (
+    PointwiseCoverageMixin,
+    write_manifest,
 )
 from torch.testing._internal.inductor_strict_numerics import (
     assert_strict_equal,
@@ -69,10 +76,11 @@ from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON
 from torch.testing._internal.opinfo.core import (
     BinaryUfuncInfo,
     generate_elementwise_binary_with_scalar_samples,
+    SampleInput,
     UnaryUfuncInfo,
 )
 from torch.utils._python_dispatch import TorchDispatchMode
-from torch.utils._pytree import tree_leaves, tree_map_only
+from torch.utils._pytree import tree_leaves, tree_map, tree_map_only
 from torch.utils._triton import has_triton_reduction_ordering
 
 
@@ -7055,8 +7063,107 @@ POINTWISE_EXTRA = frozenset(
         "nn.functional.hardswish",
         "nn.functional.leaky_relu",
         "native_dropout_backward",
+        "alias_copy",
+        "clone",
+        "contiguous",
+        "resolve_conj",
+        "resolve_neg",
+        "to",
+        "view_as_complex",
+        "view_as_real",
+        "addr",
+        "outer",
+        "kron",
+        "nn.functional.glu",
+        "tril",
+        "triu",
+        "zero_",
+        "unravel_index",
+        "jiterator_2inputs_2outputs",
+        "jiterator_4inputs_with_extra_args",
     }
 )
+
+POINTWISE_LOSSES = frozenset(
+    {
+        "nn.functional.binary_cross_entropy",
+        "nn.functional.binary_cross_entropy_with_logits",
+        "nn.functional.gaussian_nll_loss",
+        "nn.functional.hinge_embedding_loss",
+        "nn.functional.huber_loss",
+        "nn.functional.kl_div",
+        "nn.functional.l1_loss",
+        "nn.functional.margin_ranking_loss",
+        "nn.functional.mse_loss",
+        "nn.functional.poisson_nll_loss",
+        "nn.functional.smooth_l1_loss",
+        "nn.functional.soft_margin_loss",
+    }
+)
+POINTWISE_FIXED_STATS = frozenset(
+    {
+        "nn.functional.batch_norm",
+        "native_batch_norm",
+        "_native_batch_norm_legit",
+        "nn.functional.instance_norm",
+    }
+)
+POINTWISE_DROPOUT = frozenset(
+    {
+        "nn.functional.alpha_dropout",
+        "nn.functional.dropout",
+        "nn.functional.dropout2d",
+        "nn.functional.dropout3d",
+        "nn.functional.feature_alpha_dropout",
+    }
+)
+POINTWISE_CONDITIONAL = (
+    POINTWISE_LOSSES
+    | POINTWISE_FIXED_STATS
+    | POINTWISE_DROPOUT
+    | {"nn.functional.rrelu", "nn.functional.one_hot", "einsum", "tensordot"}
+)
+POINTWISE_REPRESENTATIONS = frozenset(
+    {
+        "alias_copy",
+        "clone",
+        "contiguous",
+        "conj",
+        "resolve_conj",
+        "resolve_neg",
+        "view_as_complex",
+        "view_as_real",
+        "to",
+    }
+)
+POINTWISE_GEOMETRY = frozenset(
+    {
+        "addr",
+        "outer",
+        "kron",
+        "nn.functional.glu",
+        "view_as_complex",
+        "view_as_real",
+        "tril",
+        "triu",
+        "unravel_index",
+        "nn.functional.prelu",
+    }
+)
+
+
+def _pointwise_op(op):
+    # Evaluation needs no seed wrapper, which Dynamo cannot trace.
+    if op.name in POINTWISE_DROPOUT | {"nn.functional.rrelu"}:
+        return getattr(torch.nn.functional, op.name.rsplit(".", 1)[1])
+    return op.op
+
+
+def _sweep_fn(op):
+    def fn(inp, args, kwargs):
+        return _pointwise_op(op)(inp, *args, **kwargs)
+
+    return fn
 
 
 def _op_id(op):
@@ -7070,7 +7177,7 @@ def _pointwise_ops():
     for op in op_db:
         if not (
             isinstance(op, (UnaryUfuncInfo, BinaryUfuncInfo))
-            or op.name in POINTWISE_EXTRA
+            or op.name in POINTWISE_EXTRA | POINTWISE_CONDITIONAL
         ):
             continue
         oid = _op_id(op)
@@ -7083,23 +7190,10 @@ def _pointwise_ops():
 
 POINTWISE_OPS = _pointwise_ops()
 POINTWISE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
-
-
-def _dtype_label(dtype):
-    return str(dtype).split(".")[-1]
-
-
-# Opt in to all floating dtypes and reference inputs, including arbitrary strides.
+# Opt in to complete OpInfo samples, reference inputs and raw-bit sweeps.
 ALL_SAMPLES = os.getenv("PYTORCH_ALL_SAMPLES", "0") == "1"
-
-
-def _exhaustive_16bit(dtype, device):
-    # Narrowing wraps the upper half into negative int16 encodings.
-    return (
-        torch.arange(0, 65536, dtype=torch.int32, device=device)
-        .to(torch.int16)
-        .view(dtype)
-    )
+# Opt-in coverage report; see torch/testing/_internal/inductor_pointwise_coverage.py.
+POINTWISE_COVERAGE_DIR = os.getenv("PYTORCH_POINTWISE_COVERAGE_DIR")
 
 
 def _substitute(t, y, n, parity=0):
@@ -7111,148 +7205,260 @@ def _substitute(t, y, n, parity=0):
         mask = torch.zeros(n, dtype=torch.bool, device=y.device)
         mask[parity::2] = True
         return mask
-    if t.is_floating_point() and t.numel() != 1:
-        return y
+    if (t.is_floating_point() or t.is_complex()) and t.numel() != 1:
+        return y.to(t.dtype)
     return t
 
 
-def _sampled_fp32(n, device, seed=0):
-    # Draw the sign separately because randint cannot span 2**32 in int32.
-    gen = torch.Generator(device=device).manual_seed(seed)
-    bits = torch.randint(
-        0, 2**31, (n,), dtype=torch.int32, device=device, generator=gen
+# Native CUDA domain endpoints and piecewise formula switches.
+POINTWISE_BOUNDARIES = {
+    "log": (0, 1),
+    "log2": (0, 1),
+    "log10": (0, 1),
+    "log1p": (-1, 0),
+    "sqrt": (0,),
+    "rsqrt": (0,),
+    "asin": (-1, 0, 1),
+    "acos": (-1, 0, 1),
+    "atanh": (-1, 0, 1),
+    "acosh": (1,),
+    "sinc": (0,),
+    "nn.functional.relu": (0,),
+    "nn.functional.relu6": (0, 6),
+    "nn.functional.hardsigmoid": (-3, 3),
+    "nn.functional.hardshrink": (-0.5, 0.5),
+    "nn.functional.leaky_relu": (0,),
+    "nn.functional.elu": (0,),
+    "nn.functional.selu": (0,),
+    "nn.functional.celu": (0,),
+    "erfinv": (-1, 1),
+    "nn.functional.hardswish": (-3, 3),
+    "nn.functional.hardtanh": (-1, 1),
+    "nn.functional.softshrink": (-0.5, 0.5),
+    "special.log_ndtr": (-1,),
+    "special.erfcx": (-26.7, -6.1, 0, 50, 5e7),
+    "special.bessel_j0": (-5, -1e-5, 0, 1e-5, 5),
+    "special.bessel_j1": (-5, 0, 5),
+    "special.bessel_y0": (0, 5),
+    "special.bessel_y1": (0, 5),
+    "special.modified_bessel_i0": (-8, 0, 8),
+    "special.modified_bessel_i1": (-8, 0, 8),
+    "special.spherical_bessel_j0": (-0.5, 0, 0.5),
+}
+POINTWISE_EDGE_DTYPES = (*POINTWISE_DTYPES, torch.float64)
+
+
+def _pointwise_grad_values(dtype, device):
+    if dtype.is_complex:
+        values = _pointwise_grad_values(dtype.to_real(), device)
+        zeros = torch.zeros_like(values)
+        return torch.cat(
+            (
+                torch.stack((values, zeros), -1).view(dtype).flatten(),
+                torch.stack((zeros, values), -1).view(dtype).flatten(),
+            )
+        )
+    return torch.cat((subnormals(dtype).to(device), specials(dtype, device)))
+
+
+# Edge-call builders yield (label, input, args, kwargs) for one op and dtype.
+
+
+def _boundary_edges(op, device, dtype, backward):
+    x = boundary_values(POINTWISE_BOUNDARIES[op.name], dtype, device)
+    yield "boundary", x, (), {}
+
+
+def _scalar_arithmetic_edges(op, device, dtype, backward):
+    if dtype not in HALF_DTYPES:
+        return
+    x = boundary_values((), dtype, device)
+    for scalar in (0.0, float("inf"), -float("inf"), float("nan")):
+        label = repr(scalar)
+        for side, inp, args in (("right", x, (scalar,)), ("left", scalar, (x,))):
+            yield f"scalar_{side}_{label}", inp, args, {}
+            if op.name != "mul":
+                yield f"scalar_{side}_{label}_alpha", inp, args, {"alpha": 0.25}
+
+
+def _lerp_edges(op, device, dtype, backward):
+    weight = boundary_values((-0.5, 0, 0.5, 1), dtype, device)
+    start = torch.tensor([1, -1, 0.0], dtype=dtype, device=device)
+    end = torch.tensor([-1, 1, -0.0], dtype=dtype, device=device)
+    yield (
+        "tensor_weight",
+        start.repeat_interleave(weight.numel()),
+        (end.repeat_interleave(weight.numel()), weight.repeat(start.numel())),
+        {},
     )
-    signs = torch.randint(0, 2, (n,), dtype=torch.int32, device=device, generator=gen)
-    return torch.cat([(bits | (signs << 31)).view(torch.float32), _SPECIALS.to(device)])
+    for value in neighbors((-0.5, 0, 0.5, 1), dtype).tolist():
+        yield f"scalar_weight_{value}", start, (end, value), {}
 
 
-def _diff_kind(a, b):
-    r"""Classify mismatches as shape, value, NaN payload, or signed zero."""
-    if isinstance(a, (tuple, list)):
-        if not isinstance(b, (tuple, list)) or len(a) != len(b):
-            return "shape"
-        kinds = set()
-        for x, y in zip(a, b):
-            if x is None or y is None:
-                if x is not y:
-                    return "shape"
-                continue
-            if not _outputs_equal(x, y):
-                kinds.add(_diff_kind(x, y))
-        return "value" if "value" in kinds or not kinds else "+".join(sorted(kinds))
-    if a.dtype != b.dtype or a.shape != b.shape:
-        return "shape"
-    if a.is_complex():
-        a, b = torch.view_as_real(a), torch.view_as_real(b)
-    int_dtype = _BIT_VIEW.get(a.dtype)
-    if int_dtype is None:
-        return "value"
-    differ = a.contiguous().view(int_dtype) != b.contiguous().view(int_dtype)
-    nan = differ & torch.isnan(a) & torch.isnan(b)
-    zero = differ & (a == 0) & (b == 0)
-    if not bool((differ == (nan | zero)).all()):
-        return "value"
-    parts = []
-    if bool(nan.any()):
-        parts.append("nan-payload")
-    if bool(zero.any()):
-        parts.append("signed-zero")
-    return "+".join(parts) or "value"
+def _logit_edges(op, device, dtype, backward):
+    acc_dtype = torch.float64 if dtype == torch.float64 else torch.float32
+    tiny = subnormals(dtype)[1].item()
+    for eps in (None, -1.0, -1e-50, 0.0, tiny, 0.2, 0.6, float("nan")):
+        boundaries = [0, 1]
+        if eps is not None:
+            lo = torch.tensor(eps, dtype=acc_dtype)
+            boundaries += [lo.item(), (1 - lo).item()]
+        yield f"eps_{eps}", boundary_values(boundaries, dtype, device), (), {"eps": eps}
 
 
-def _diff_output(out):
-    r"""Select the floating-point output, excluding frexp's integer exponent."""
-    if isinstance(out, torch.Tensor):
-        return out if out.is_floating_point() else None
-    if isinstance(out, (tuple, list)):
-        for t in out:
-            if isinstance(t, torch.Tensor) and t.is_floating_point():
-                return t
-    return None
+def _softplus_edges(op, device, dtype, backward):
+    for beta, threshold in ((1, 20), (2, 1), (-2, 1)):
+        x = boundary_values((0, threshold / beta), dtype, device)
+        kwargs = {"beta": beta, "threshold": threshold}
+        yield f"beta_{beta}_threshold_{threshold}", x, (), kwargs
 
 
-def _outputs_equal(a, b):
-    r"""Compare raw bytes, treating all NaNs as equal and -0 as +0."""
-    if isinstance(a, (tuple, list)):
-        if not isinstance(b, (tuple, list)) or len(a) != len(b):
-            return False
-        for x, y in zip(a, b):
-            if x is None or y is None:
-                if x is not y:
-                    return False
-                continue
-            if not _outputs_equal(x, y):
-                return False
-        return True
-    if a.dtype != b.dtype or a.shape != b.shape:
-        return False
-    if a.numel() == 0:
-        return True
-    if a.is_complex():
-        a, b = torch.view_as_real(a), torch.view_as_real(b)
-    if a.is_floating_point():
-        nan = float("nan")
-        a, b = (torch.where(t.isnan(), nan, t.where(t != 0, 0.0)) for t in (a, b))
-    return torch.equal(
-        a.contiguous().reshape(-1).view(torch.uint8),
-        b.contiguous().reshape(-1).view(torch.uint8),
+def _clamp_edges(op, device, dtype, backward):
+    x = boundary_values((-1, 1), dtype, device)
+    for lo, hi in ((-1.0, 1.0), (-1.0, None), (None, 1.0), (1.0, -1.0)):
+        yield f"scalar_bounds_{lo}_{hi}", x, (lo, hi), {}
+    bounds = specials(dtype, device)
+    x = x.repeat_interleave(bounds.numel())
+    lo = bounds.repeat(x.numel() // bounds.numel())
+    yield "tensor_min", x, (lo, None), {}
+    yield "tensor_max", x, (None, lo), {}
+    yield "tensor_bounds", x, (lo, lo.flip(0)), {}
+
+
+def _complex_logaddexp_edges(op, device, dtype, backward):
+    values = edge_values(dtype).to(device)
+    a = torch.cat(
+        (values, torch.tensor([-1 - 1j, -1 - 100j], device=device, dtype=dtype))
+    )
+    b = torch.cat(
+        (values.flip(0), torch.tensor([0j, 100j], device=device, dtype=dtype))
+    )
+    count = (1025 + a.numel() - 1) // a.numel()
+    a, b = a.repeat(count)[:1025], b.repeat(count)[:1025]
+    yield "complex_full_block_tail", a, (b,), {}
+    yield "complex_offset", a[1:], (b[1:],), {}
+    yield "complex_strided", a[::2], (b[::2],), {}
+    yield "complex_broadcast", a, (b[:1],), {}
+    yield "complex_flags", a.conj(), (b._neg_view(),), {}
+    if dtype == torch.complex32:
+        for other_dtype in (torch.complex64, torch.complex128):
+            scalar = torch.tensor(70000 + 1j, dtype=other_dtype, device=device)
+            yield f"complex_wider_scalar_right_{other_dtype}", a, (scalar,), {}
+            yield f"complex_wider_scalar_left_{other_dtype}", scalar, (a,), {}
+    if dtype == torch.complex64:
+        others = (b.to(torch.complex32),)
+        if not backward:
+            # Eager backward cannot return a complex gradient to a real operand.
+            others += (b.real,)
+        for other in others:
+            yield f"complex_mixed_right_{other.dtype}", a, (other,), {}
+            yield f"complex_mixed_left_{other.dtype}", other, (a,), {}
+
+
+def _complex_where_edges(op, device, dtype, backward):
+    values = edge_values(dtype).to(device)
+    count = (1025 + values.numel() - 1) // values.numel()
+    a = values.repeat(count)[:1025]
+    b = a.flip(0)
+    mask = torch.arange(a.numel(), device=device) % 3 == 0
+    yield "complex_selection_bits", a, (mask, b), {}
+    yield "complex_selection_offset", a[1:], (mask[1:], b[1:]), {}
+    for predicate in (False, True):
+        yield f"complex_cpu_predicate_{predicate}", a, (torch.tensor(predicate), b), {}
+    if dtype == torch.complex32:
+        scalar = torch.tensor([0x7F800001, -2147483648], dtype=torch.int32)
+        scalar = scalar.view(torch.float32).view(torch.complex64).reshape(())
+        yield "complex_cpu_promotion_left", scalar, (mask, a), {}
+        yield "complex_cpu_promotion_right", a, (mask, scalar), {}
+    if dtype == torch.complex64:
+        other = b.to(torch.complex32)
+        yield "complex_selection_mixed_right", a, (mask, other), {}
+        yield "complex_selection_mixed_left", other, (mask, a), {}
+
+
+# Builders for POINTWISE_EDGE_DTYPES, and for complex dtypes.
+POINTWISE_EDGE_CALLS = {
+    **dict.fromkeys(POINTWISE_BOUNDARIES, _boundary_edges),
+    "add": _scalar_arithmetic_edges,
+    "sub": _scalar_arithmetic_edges,
+    "mul": _scalar_arithmetic_edges,
+    "lerp": _lerp_edges,
+    "logit": _logit_edges,
+    "nn.functional.softplus": _softplus_edges,
+    "clamp": _clamp_edges,
+}
+COMPLEX_EDGE_CALLS = {
+    "logaddexp": _complex_logaddexp_edges,
+    "where": _complex_where_edges,
+}
+
+
+def _diff_outputs(out):
+    return [
+        t
+        for t in tree_leaves(out)
+        if isinstance(t, torch.Tensor) and (t.is_floating_point() or t.is_complex())
+    ]
+
+
+def _requires_pointwise_kernel(op, dtype):
+    return not (
+        op.name in POINTWISE_REPRESENTATIONS | POINTWISE_DROPOUT | {"positive"}
+        or op.name in {"real", "conj_physical"}
+        and not dtype.is_complex
     )
 
 
-_NONFLOAT_DTYPES = (
-    torch.int64,
-    torch.int32,
-    torch.int16,
-    torch.int8,
-    torch.uint8,
-    torch.bool,
-    torch.complex64,
-    torch.complex128,
-    torch.complex32,
-)
+def _scalar_tensor_signature(t):
+    bits = (
+        t.detach()
+        .resolve_conj()
+        .resolve_neg()
+        .cpu()
+        .reshape(-1)
+        .clone(memory_format=torch.contiguous_format)
+        .view(torch.uint8)
+        .tolist()
+    )
+    return t.dtype, t.device, bytes(bits)
 
 
-def _first_nonfloat_dtype(op):
-    for d in _NONFLOAT_DTYPES:
-        if d in op.supported_dtypes("cuda"):
-            return d
-    return None
+def _representative_samples(samples):
+    def signature(t):
+        if not isinstance(t, torch.Tensor):
+            return t
+        return (
+            t.dtype,
+            t.device,
+            t.layout,
+            tuple(min(size, 2) for size in t.shape),
+            t.is_contiguous(),
+            tuple(sorted(range(t.ndim), key=lambda dim: t.stride(dim))),
+            tuple(stride == 0 for stride in t.stride()),
+            t.is_conj(),
+            t.is_neg(),
+            t.requires_grad,
+        )
 
+    seen = set()
+    for sample in samples:
+        scalar_parameters = [
+            _scalar_tensor_signature(t)
+            for t in tree_leaves((sample.args, sample.kwargs))
+            if isinstance(t, torch.Tensor) and t.numel() == 1
+        ]
+        key = repr(
+            (
+                tree_map(signature, (sample.input, sample.args, sample.kwargs)),
+                scalar_parameters,
+            )
+        )
+        if key not in seen:
+            seen.add(key)
+            yield sample
 
-NONFLOAT_INPUT_OPS = [
-    op
-    for op in POINTWISE_OPS
-    if torch.float32 not in op.supported_dtypes("cuda")
-    and _first_nonfloat_dtype(op) is not None
-]
 
 BACKWARD_OPS = [op for op in POINTWISE_OPS if op.supports_autograd]
-
-# (op_id, dtype_label) pairs that must still differ from eager.
-POINTWISE_XFAIL = frozenset()
-
-BACKWARD_XFAIL = frozenset()
-
-NONFLOAT_XFAIL = frozenset()
-
-
-class _strict_ops(ops):
-    def __init__(self, op_list, xfails):
-        super().__init__(op_list, allowed_dtypes=POINTWISE_DTYPES)
-        self.xfails = xfails
-
-    def _parametrize_test(self, test, generic_cls, device_cls):
-        for case in super()._parametrize_test(test, generic_cls, device_cls):
-            params = case[2]
-            op, dtype = params["op"], params["dtype"]
-            supported = op.supported_dtypes(device_cls.device_type)
-            preferred = next(d for d in POINTWISE_DTYPES if d in supported)
-            if (
-                ALL_SAMPLES
-                or dtype == preferred
-                or (_op_id(op), _dtype_label(dtype)) in self.xfails
-            ):
-                yield case
 
 
 POINTWISE_STRICT_CFG = {
@@ -7260,7 +7466,7 @@ POINTWISE_STRICT_CFG = {
     "triton.autotune_pointwise": False,
 }
 
-# These pairs need expanded reference inputs to exercise existing mismatches.
+# These pairs use expanded reference inputs, which exercised past mismatches.
 REFERENCE_INPUTS = frozenset(
     {
         ("addcdiv", "bfloat16"),
@@ -7275,28 +7481,11 @@ REFERENCE_INPUTS = frozenset(
 )
 
 
-# Skip raw-bit sweeps for prohibitively slow value-dependent series.
-BITPATTERN_SLOW = frozenset(
-    {
-        "polygamma",
-        "special.polygamma",
-        "special.shifted_chebyshev_polynomial_t",
-        "special.shifted_chebyshev_polynomial_u",
-        "special.shifted_chebyshev_polynomial_v",
-        "special.shifted_chebyshev_polynomial_w",
-        "special.laguerre_polynomial_l",
-        "special.legendre_polynomial_p",
-    }
+# The native kernels of these ops loop once per degree, so degrees are bounded.
+DEGREE_LOOP_POLYNOMIALS = frozenset(
+    {"special.laguerre_polynomial_l", "special.legendre_polynomial_p"}
 )
-
-# Jiterator kernels cannot compile under fullgraph.
-COMPILE_UNSUPPORTED = frozenset(
-    {
-        "jiterator_unary",
-        "jiterator_binary",
-        "jiterator_binary_return_by_ref",
-    }
-)
+MAX_POLYNOMIAL_DEGREE = 1024
 
 
 class _RngOpDetector(TorchDispatchMode):
@@ -7310,16 +7499,119 @@ class _RngOpDetector(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
-@unittest.skipUnless(
-    HAS_CUDA_AND_TRITON and torch.version.hip is None and _LEDGER_ARCH,
-    "requires CUDA and Triton on sm_89, sm_90 or sm_100 (the ledger's measured arches)",
-)
-class PointwiseStrictNumericsTest(TestCase):
+@dataclass
+class SweepStats:
+    """Per-test sweep counters, asserted by self-tests and read by the coverage report."""
+
+    filters: Counter = field(default_factory=Counter)  # reason -> skipped calls
+    compared: Counter = field(default_factory=Counter)  # sample kind -> comparisons
+    matched: int = 0
+    mismatches: Counter = field(default_factory=Counter)  # diff kind -> count
+    kernel_required: bool = True
+    generated_kernels: int = 0
+    generated_fallbacks: int = 0
+
+
+@REQUIRES_LEDGER_ARCH
+class PointwiseStrictNumericsTest(PointwiseCoverageMixin, TestCase):
+    all_samples = ALL_SAMPLES
+    coverage_directory = POINTWISE_COVERAGE_DIR
+
     def setUp(self):
         super().setUp()
         torch.manual_seed(0)
+        self._stats = SweepStats()
         # Release large reference-input allocations between concurrent tests.
         torch.cuda.empty_cache()
+
+    @dtypes(torch.float32, torch.complex64)
+    @parametrize("other_kind", ("tensor", "scalar"))
+    def test_scalar_input_reference_samples(self, device, dtype, other_kind):
+        condition = torch.tensor([True, False], device=device)
+        value = complex(2, 1) if dtype.is_complex else 2.0
+        other = complex(3, 2) if dtype.is_complex else 3.0
+        if other_kind == "tensor":
+            other = torch.full(
+                (2,), other, dtype=dtype, device=device, requires_grad=True
+            )
+        sample = SampleInput(value, args=(condition, other))
+        calls = self._build_calls([sample])
+        self.assertEqual(len(calls), 1)
+        op = next(op for op in op_db if op.name == "where")
+        mismatches = self._sweep_backward(
+            op, POINTWISE_STRICT_CFG, calls=[("ref", *calls[0])]
+        )
+        self.assertEqual(mismatches, [])
+        self.assertGreater(sum(self._stats.compared.values()), 0)
+        self.assertEqual(self._stats.filters["no_input_gradients"], 0)
+
+    @dtypes(torch.float32)
+    @parametrize("parameter_kind", ("python", "tensor"))
+    def test_representative_samples_keep_parameters_and_layouts(
+        self, device, dtype, parameter_kind
+    ):
+        x = torch.randn((2, 3), device=device, dtype=dtype)
+        parameters = (0.0, -0.0) if parameter_kind == "tensor" else (0.1, 0.2)
+        if parameter_kind == "tensor":
+            parameters = tuple(
+                torch.tensor([p, 1.0], device=device)[::2] for p in parameters
+            )
+        samples = [
+            SampleInput(x, args=(parameters[0],)),
+            SampleInput(torch.ones((4, 5), device=device), args=(parameters[0],)),
+            SampleInput(x.t(), args=(parameters[0],)),
+            SampleInput(x[:, ::2], args=(parameters[0],)),
+            SampleInput(x.expand(2, 2, 3), args=(parameters[0],)),
+            SampleInput(x, args=(parameters[1],)),
+        ]
+        selected = list(_representative_samples(samples))
+        self.assertEqual(len(selected), 5)
+        self.assertIs(selected[0], samples[0])
+        self.assertIs(selected[-1], samples[-1])
+
+        if parameter_kind == "tensor":
+            parameters = (
+                torch.tensor(1.0, dtype=dtype),
+                torch.tensor(1.0, dtype=dtype, device=device),
+                torch.tensor(2.0, dtype=dtype, device=device),
+                torch.tensor(1.0, dtype=torch.float64, device=device),
+                *parameters,
+            )
+        op = next(op for op in POINTWISE_OPS if op.name == "mul")
+        for keyword in (False, True):
+            samples = [
+                SampleInput(x, kwargs={"other": p})
+                if keyword
+                else SampleInput(x, args=(p,))
+                for p in parameters
+            ]
+            self.assertEqual(len(list(_representative_samples(samples))), len(samples))
+            calls = self._bitpattern_call(op, dtype, device, samples=samples)
+            self.assertEqual(len(calls), len(samples))
+            for (_, args, kwargs), parameter in zip(calls, parameters, strict=True):
+                self.assertIs(kwargs["other"] if keyword else args[0], parameter)
+
+    @dtypes(torch.float32)
+    @parametrize("full", (False, True))
+    def test_combined_samples_preserve_seeded_edges(self, device, dtype, full):
+        op = next(op for op in POINTWISE_OPS if op.name == "nn.functional.relu")
+        torch.manual_seed(0)
+        expected = self._edge_calls(op, device, dtype)
+        self.all_samples = full
+        calls = self._combined_calls(device, op, dtype)
+        actual = [call for call in calls if call[0].startswith("edge_")]
+        self.assertEqual(len(actual), len(expected))
+        for result, reference in zip(actual, expected, strict=True):
+            self.assertEqual(result[0], reference[0])
+            assert_strict_equal(result[1], reference[1])
+            self.assertEqual(result[2:], reference[2:])
+
+        if not full:
+            inp = next(call[1] for call in calls if call[0] == "bits")
+            actual_bits = inp.view(torch.int32).tolist()
+            expected_bits = sampled_fp32(256, device).view(torch.int32).tolist()
+            self.assertEqual(set(actual_bits), set(expected_bits))
+            self.assertEqual(len(actual_bits), len(set(expected_bits)))
 
     @dtypes(torch.float16, torch.bfloat16)
     def test_keyword_input_grads(self, device, dtype):
@@ -7334,81 +7626,426 @@ class PointwiseStrictNumericsTest(TestCase):
         )
         self.assertEqual(grads, (weight, inp))
 
+    @dtypes(torch.complex64)
+    def test_nested_multi_output_input_grads(self, device, dtype):
+        x = torch.tensor([1 + 2j, -3 + 4j], device=device, dtype=dtype).requires_grad_()
+        y = torch.tensor(2 - 1j, device=device, dtype=dtype).requires_grad_()
+        constant = torch.tensor(3 + 2j, device=device, dtype=dtype)
+        g1, g2 = torch.ones_like(x), torch.full_like(x, 2 + 1j)
+
+        def fn(inputs, args, kwargs):
+            a, b = inputs
+            return a * b, a * kwargs["constant"]
+
+        _, grads = self._input_grads(
+            fn, (x, y), (), {"constant": constant}, (g1, g2), respect_requires_grad=True
+        )
+        expected = torch.autograd.grad(
+            (x * y, x * constant), (x, y), grad_outputs=(g1, g2)
+        )
+        assert_strict_equal(grads, expected)
+        self.assertEqual(len(grads), 2)
+        # The scalar's gradient must include the broadcast sum.
+        self.assertEqual(grads[1], (g1 * x.conj()).sum())
+
+    @dtypes(torch.float32)
+    def test_swapped_output_gradients_are_detected(self, device, dtype):
+        class Swapped(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return 2 * x, 3 * x
+
+            @staticmethod
+            def backward(ctx, g1, g2):
+                return 3 * g1 + 2 * g2
+
+        class Op:
+            name, variant_test_name = "clone", ""
+
+            @staticmethod
+            def op(x):
+                return 2 * x, 3 * x
+
+        x = torch.ones(4, device=device, dtype=dtype).requires_grad_()
+        mismatches = self._sweep_backward(
+            Op(),
+            POINTWISE_STRICT_CFG,
+            calls=[("sample", x, (), {})],
+            compile_fn=lambda fn, **kwargs: lambda inp, args, kw: Swapped.apply(inp),
+        )
+        self.assertTrue(mismatches)
+        self.assertEqual(mismatches[0][-1], "value")
+
+    @dtypes(torch.float32)
+    def test_conditional_pointwise_samples(self, device, dtype):
+        for name in POINTWISE_CONDITIONAL:
+            for op in (o for o in POINTWISE_OPS if o.name == name):
+                with self.subTest(op=_op_id(op)):
+                    sample_dtype = (
+                        torch.int64 if name == "nn.functional.one_hot" else dtype
+                    )
+                    calls = self._collect_calls(device, op, sample_dtype)
+                    self.assertTrue(calls)
+                    for *_, kwargs in calls:
+                        if name in POINTWISE_LOSSES:
+                            self.assertEqual(kwargs["reduction"], "none")
+                        elif name in POINTWISE_DROPOUT | {"nn.functional.rrelu"}:
+                            self.assertFalse(kwargs["training"])
+
+    @dtypes(torch.float32)
+    def test_coverage_filtered_samples(self, device, dtype):
+        x = torch.ones(2, device=device, dtype=dtype)
+        reduction = next(op for op in op_db if op.name == "sum")
+        with self.assertRaisesRegex(AssertionError, "no usable sample"):
+            self._sweep(
+                reduction,
+                POINTWISE_STRICT_CFG,
+                calls=[("sample", x, (), {})],
+            )
+        self.assertEqual(self._stats.filters["output_shape_not_pointwise"], 1)
+        self.assertEqual(sum(self._stats.compared.values()), 0)
+        remainder = next(op for op in POINTWISE_OPS if op.name == "__rmod__")
+        calls = self._collect_calls(device, remainder, dtype, backward=True)
+        self.assertTrue(calls)
+        self.assertTrue(
+            all(isinstance(args[0], torch.Tensor) for _, _, args, _ in calls)
+        )
+        self.assertGreater(
+            self._stats.filters["scalar_remainder_has_no_eager_backward"], 0
+        )
+        for name in ("positive", "real", "conj_physical", "neg"):
+            op = next(op for op in POINTWISE_OPS if op.name == name)
+            for sample_dtype in (torch.float32, torch.int64, torch.complex64):
+                required = name == "neg" or (
+                    name in {"real", "conj_physical"} and sample_dtype.is_complex
+                )
+                self.assertEqual(_requires_pointwise_kernel(op, sample_dtype), required)
+                metrics.reset()
+                self._require_kernel(1, "no sample")
+                self.assertFalse(self._stats.kernel_required)
+
+    @dtypes(torch.float32)
+    @parametrize("output_count", (1, 2))
+    def test_small_shapes_receive_all_upstream_edges(self, device, dtype, output_count):
+        seen = []
+
+        class Observe(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                outputs = tuple(x.clone() for _ in range(output_count))
+                return outputs[0] if output_count == 1 else outputs
+
+            @staticmethod
+            def backward(ctx, *grads):
+                seen.append(tuple(grad[0].detach().clone() for grad in grads))
+                return sum(grads)
+
+        class Op:
+            name, variant_test_name = "clone", ""
+            op = Observe.apply
+
+        x = torch.ones(5, dtype=dtype, device=device).requires_grad_()
+        mismatches = self._sweep_backward(
+            Op(),
+            POINTWISE_STRICT_CFG,
+            calls=[("edge_opinfo", x, (), {})],
+            compile_fn=lambda fn, **kwargs: lambda inp, args, kw: Observe.apply(inp),
+        )
+        self.assertFalse(mismatches)
+        values = _pointwise_grad_values(dtype, device).view(torch.int32).tolist()
+        expected = [
+            tuple(
+                values[(index + output_index) % len(values)]
+                for output_index in range(output_count)
+            )
+            for index in range(len(values))
+        ]
+        actual = [
+            tuple(grad.view(torch.int32).item() for grad in grads)
+            for grads in seen[::2]
+        ]
+        self.assertEqual(set(actual), set(expected))
+        self.assertEqual(
+            len(actual), len(expected) if self.all_samples else len(set(expected))
+        )
+
+    @dtypes(torch.float32)
+    def test_bcomplex_cast_upstream_edges(self, device, dtype):
+        output = torch.ones(5, dtype=dtype, device=device).to(torch.bcomplex32)
+        grads = list(self._upstream_grads([output], edge=True))
+        actual = torch.stack([grad[0][0] for grad in grads]).view(torch.bfloat16)
+        values = _pointwise_grad_values(torch.bfloat16, device)
+        zeros = torch.zeros_like(values)
+        expected = torch.cat(
+            (torch.stack((values, zeros), -1), torch.stack((zeros, values), -1))
+        ).flatten()
+        actual_bits = actual.view(torch.int32).tolist()
+        expected_bits = expected.view(torch.int32).tolist()
+        self.assertEqual(set(actual_bits), set(expected_bits))
+        self.assertEqual(
+            len(actual_bits),
+            len(expected_bits) if self.all_samples else len(set(expected_bits)),
+        )
+
+    @dtypes(torch.float32)
+    def test_repeated_input_grad(self, device, dtype):
+        x = torch.tensor([-2.0, -0.0, 1.0], device=device, dtype=dtype)
+
+        def fn(inp, args, kwargs):
+            return inp * args[0] + kwargs["same"]
+
+        _, grads = self._input_grads(fn, x, (x,), {"same": x}, torch.ones_like(x))
+        self.assertEqual(len(grads), 1)
+        self.assertEqual(grads[0], 2 * x + 1)
+
+    @dtypes(torch.int32, torch.uint8)
+    def test_integer_reverse_remainder_edges(self, device, dtype):
+        op = next(o for o in POINTWISE_OPS if o.name == "__rmod__")
+        calls = self._edge_calls(op, device, dtype)
+        self.assertTrue(calls)
+        for _, inp, args, kwargs in calls:
+            self.assertTrue(bool((inp != 0).all()))
+            cpu_args = tree_map(
+                lambda t: t.cpu() if isinstance(t, torch.Tensor) else t, args
+            )
+            _pointwise_op(op)(inp.cpu(), *cpu_args, **kwargs)
+
+    @dtypes(torch.float32)
+    def test_edge_samples_keep_valid_geometry(self, device, dtype):
+        for name in (
+            "outer",
+            "view_as_complex",
+            "nn.functional.binary_cross_entropy",
+            "nn.functional.batch_norm",
+        ):
+            op = next(o for o in POINTWISE_OPS if o.name == name)
+            calls = self._edge_calls(op, device, dtype, backward=True)
+            self.assertTrue(calls)
+            for _, inp, args, kwargs in calls:
+                with self.subTest(op=name):
+                    _pointwise_op(op)(inp, *args, **kwargs)
+                    if name == "nn.functional.binary_cross_entropy":
+                        self.assertTrue(bool(((inp >= 0) & (inp <= 1)).all()))
+                    elif name == "nn.functional.batch_norm":
+                        self.assertFalse(args[0].requires_grad)
+                        self.assertFalse(args[1].requires_grad)
+        values = edge_values(dtype)
+        self.assertTrue(bool((torch.abs(values) == torch.finfo(dtype).max).any()))
+        self.assertTrue(
+            bool(((values.abs() > 0) & (values.abs() < torch.finfo(dtype).tiny)).any())
+        )
+        self.assertTrue(bool(((values == 0) & torch.signbit(values)).any()))
+
+    @ops(POINTWISE_OPS)
+    def test_pointwise_bitwise(self, device, dtype, op):
+        self._check_sweep(device, op, dtype, backward=False)
+
+    @ops(BACKWARD_OPS, dtypes=OpDTypes.supported_backward)
+    def test_pointwise_backward(self, device, dtype, op):
+        self._check_sweep(device, op, dtype, backward=True)
+
+    def _check_sweep(self, device, op, dtype, *, backward):
+        with self.coverage_sweep():
+            self._stats.kernel_required = _requires_pointwise_kernel(op, dtype)
+            calls = self._combined_calls(device, op, dtype, backward=backward)
+            sweep = self._sweep_backward if backward else self._sweep
+            mismatches = sweep(op, POINTWISE_STRICT_CFG, calls=calls)
+            key = (_op_id(op), dtype_name(dtype))
+            what = "backward" if backward else "forward"
+            self.assertFalse(
+                mismatches,
+                f"{key} {what} differs from eager under strict numerics "
+                f"on (source, index, shape, kwargs, kind): {mismatches}.",
+            )
+
+    # Sample construction.
+
     def _is_tensor_output(self, out):
         return isinstance(out, torch.Tensor) or (
             isinstance(out, (tuple, list))
             and all(isinstance(t, torch.Tensor) for t in out)
         )
 
-    def _is_pointwise_output(self, inp, args, kwargs, out):
-        shapes = [inp.shape] + [a.shape for a in args if isinstance(a, torch.Tensor)]
-        shapes += [v.shape for v in kwargs.values() if isinstance(v, torch.Tensor)]
+    def _is_pointwise_output(self, inp, args, kwargs, out, op=None):
+        if (
+            op is not None
+            and op.name in POINTWISE_EXTRA | POINTWISE_CONDITIONAL | POINTWISE_GEOMETRY
+        ):
+            return True
+        shapes = [
+            t.shape
+            for t in tree_leaves((inp, args, kwargs))
+            if isinstance(t, torch.Tensor)
+        ]
         try:
             bshape = torch.broadcast_shapes(*shapes)
         except Exception:
             return False
-        outs = out if isinstance(out, (tuple, list)) else (out,)
+        outs = tree_leaves(out)
         return all(isinstance(o, torch.Tensor) and o.shape == bshape for o in outs)
 
-    def _build_calls(self, samples, dtype):
-        r"""Build calls without flattening so reference layouts exercise codegen."""
-        calls = []
-        for sample in samples:
-            if not isinstance(sample.input, torch.Tensor):
-                continue
-            tensors = [sample.input, *sample.args]
-            if any(isinstance(t, torch.Tensor) and t.dtype == dtype for t in tensors):
-                calls.append((sample.input, tuple(sample.args), dict(sample.kwargs)))
-        return calls
+    def _build_calls(self, samples):
+        r"""Preserve every sampled signature, including scalar first arguments."""
+        return [
+            (sample.input, tuple(sample.args), dict(sample.kwargs))
+            for sample in samples
+        ]
 
-    def _sample_inputs(self, op, device, dtype):
-        samples = list(op.sample_inputs(device, dtype, requires_grad=False))
+    def _sample_inputs(self, op, device, dtype, *, requires_grad=False):
+        samples = list(op.sample_inputs(device, dtype, requires_grad=requires_grad))
         if isinstance(op, BinaryUfuncInfo) and dtype.is_floating_point:
             samples.extend(
                 generate_elementwise_binary_with_scalar_samples(
-                    op, device=device, dtype=dtype
+                    op, device=device, dtype=dtype, requires_grad=requires_grad
                 )
             )
         return samples
 
-    def _bitpattern_call(self, op, dtype, device):
+    def _pointwise_call(self, op, inp, args, kwargs):
+        kwargs = dict(kwargs)
+        if op.name in POINTWISE_LOSSES:
+            kwargs.pop("size_average", None)
+            kwargs.pop("reduce", None)
+            kwargs["reduction"] = "none"
+        elif op.name in POINTWISE_DROPOUT or op.name == "nn.functional.rrelu":
+            kwargs["training"] = False
+        elif op.name == "nn.functional.instance_norm":
+            if kwargs.get("running_mean") is None or kwargs.get("running_var") is None:
+                return None
+            kwargs["use_input_stats"] = False
+        elif op.name == "nn.functional.batch_norm":
+            if len(args) < 2 or args[0] is None or args[1] is None:
+                return None
+            kwargs["training"] = False
+        elif op.name in POINTWISE_FIXED_STATS:
+            if len(args) < 7 or args[2] is None or args[3] is None:
+                return None
+            args = (*args[:4], False, *args[5:])
+        elif op.name == "tensordot":
+            kwargs["dims"] = 0
+        elif op.name in DEGREE_LOOP_POLYNOMIALS:
+            args = tuple(
+                a.clamp(max=MAX_POLYNOMIAL_DEGREE) if isinstance(a, torch.Tensor) else a
+                for a in args
+            )
+        elif op.name == "einsum":
+            equation = args[0].replace(" ", "")
+            if "->" not in equation:
+                return None
+            left, right = equation.split("->")
+            if set(left.replace(",", "")) - set(right):
+                return None
+        elif op.name == "nn.functional.one_hot":
+            classes = args[0] if args else kwargs.get("num_classes", -1)
+            if classes < 1:
+                classes = int(inp.max()) + 1 if inp.numel() else 1
+            if args:
+                args = (classes, *args[1:])
+            else:
+                kwargs["num_classes"] = classes
+        return inp, tuple(args), kwargs
+
+    def _bitpattern_call(self, op, dtype, device, samples=None):
         r"""Build valid raw-bit calls for each sampled signature and mask parity."""
-        if op.name in BITPATTERN_SLOW:
+        if op.name in POINTWISE_GEOMETRY | POINTWISE_CONDITIONAL:
+            self._filter("raw_bits_require_original_geometry")
             return []
+        key = (_op_id(op), dtype_name(dtype))
+        expanded = (
+            self.all_samples
+            or key in REFERENCE_INPUTS
+            or (
+                op.name == "float_power"
+                and dtype in (torch.bfloat16, torch.float16, torch.float32)
+            )
+        )
+        count = NUM_BITPATTERN_SAMPLES if expanded else 256
         if dtype in (torch.float16, torch.bfloat16):
-            x = _exhaustive_16bit(dtype, device)
+            if expanded:
+                x = exhaustive_16bit(dtype, device)
+            else:
+                gen = torch.Generator(device=device).manual_seed(0)
+                x = (
+                    torch.randint(0, 65536, (count,), device=device, generator=gen)
+                    .to(torch.int16)
+                    .view(dtype)
+                )
             y = x.flip(0)
         elif dtype == torch.float32:
-            x = _sampled_fp32(NUM_BITPATTERN_SAMPLES, device, seed=0)
-            y = _sampled_fp32(NUM_BITPATTERN_SAMPLES, device, seed=1)
+            x = sampled_fp32(count, device, seed=0)
+            y = sampled_fp32(count, device, seed=1)
+        elif dtype == torch.float64 or dtype.is_complex:
+            gen = torch.Generator(device=device).manual_seed(0)
+            bits = torch.randint(
+                0,
+                256,
+                (count * dtype.itemsize,),
+                dtype=torch.uint8,
+                device=device,
+                generator=gen,
+            )
+            x = bits.view(dtype)
+            y = x.flip(0)
         else:
+            self._filter("no_raw_bit_generator_for_dtype")
             return []
         # Cross special values to cover missing pairs such as (+0, -0).
         sp = _SPECIALS.to(device=device, dtype=dtype)
         x = torch.cat([x, sp.repeat_interleave(sp.numel())])
         y = torch.cat([y, sp.repeat(sp.numel())])
-        try:
-            samples = self._sample_inputs(op, device, dtype)
-        except Exception:
-            return []
+        if op.name in DEGREE_LOOP_POLYNOMIALS:
+            y = y.clamp(max=MAX_POLYNOMIAL_DEGREE)
+        if samples is None:
+            try:
+                samples = self._sample_inputs(op, device, dtype)
+            except Exception as error:
+                self._filter(f"raw_bit_input_generation_error:{type(error).__name__}")
+                return []
 
         def sig(v):
-            # Keep scalar-tensor and vector-tensor signatures distinct.
-            return tuple(v.shape) if isinstance(v, torch.Tensor) else repr(v)
+            if not isinstance(v, torch.Tensor):
+                return repr(v)
+            return (
+                v.dtype,
+                v.device,
+                tuple(v.shape),
+                v.is_conj(),
+                v.is_neg(),
+                _scalar_tensor_signature(v) if v.numel() == 1 else None,
+            )
 
         calls = []
         seen = set()
+        single_input = None
         for sample in samples:
             if not isinstance(sample.input, torch.Tensor):
+                self._filter("non_tensor_raw_bit_input")
                 continue
             operands = (*sample.args, *sample.kwargs.values())
+            inp = x
+            if not expanded and not any(
+                isinstance(t, torch.Tensor)
+                for t in tree_leaves((sample.args, sample.kwargs))
+            ):
+                # With one tensor input, special-value pairs repeat the same call.
+                if single_input is None:
+                    single_input = (
+                        torch.unique(
+                            x.view(torch.uint8).reshape(-1, x.element_size()), dim=0
+                        )
+                        .reshape(-1)
+                        .view(dtype)
+                    )
+                inp = single_input
             masked = any(
                 isinstance(t, torch.Tensor) and t.dtype == torch.bool for t in operands
             )
             for parity in (0, 1) if masked else (0,):
-                args = tuple(_substitute(a, y, x.numel(), parity) for a in sample.args)
+                args = tuple(
+                    _substitute(a, y, inp.numel(), parity) for a in sample.args
+                )
                 kwargs = {
-                    k: _substitute(v, y, x.numel(), parity)
+                    k: _substitute(v, y, inp.numel(), parity)
                     for k, v in sample.kwargs.items()
                 }
                 key = (
@@ -7417,66 +8054,304 @@ class PointwiseStrictNumericsTest(TestCase):
                     tuple(sorted((k, sig(v)) for k, v in kwargs.items())),
                 )
                 if key in seen:
+                    self._filter("duplicate_raw_bit_signature")
                     continue
                 seen.add(key)
                 try:
-                    op.op(x, *args, **kwargs)
-                except Exception:
+                    op.op(inp, *args, **kwargs)
+                except Exception as error:
+                    self._filter(f"invalid_raw_bit_call:{type(error).__name__}")
                     continue  # e.g. per-channel PReLU weights
-                calls.append((x, args, kwargs))
+                calls.append((inp, args, kwargs))
         return calls
 
-    def _collect_calls(self, device, op, dtype):
+    def _collect_calls(self, device, op, dtype, *, backward=False):
         r"""Return (source, input, args, kwargs) calls for both sweeps."""
-        if op.name in COMPILE_UNSUPPORTED:
-            self.skipTest("uncompilable op under fullgraph")
-        key = (_op_id(op), _dtype_label(dtype))
-        use_reference = ALL_SAMPLES or key in REFERENCE_INPUTS
+        key = (_op_id(op), dtype_name(dtype))
+        use_reference = self.all_samples or key in REFERENCE_INPUTS
         calls = []
         try:
             if use_reference:
-                samples = list(op.reference_inputs(device, dtype, requires_grad=False))
-                calls = [("ref", *c) for c in self._build_calls(samples, dtype)]
+                samples = list(
+                    op.reference_inputs(device, dtype, requires_grad=backward)
+                )
+                calls = [("ref", *c) for c in self._build_calls(samples)]
             calls += [("bits", *c) for c in self._bitpattern_call(op, dtype, device)]
-            # Preserve scalar/mixed-dtype signatures and float's layout conversion.
-            keep_samples = op.name in ("clamp", "float", "ldexp", "nn.functional.prelu")
-            if not use_reference and (not calls or keep_samples):
-                samples = self._sample_inputs(op, device, dtype)
-                sample_calls = self._build_calls(samples, dtype)
-                if not keep_samples:
-                    sample_calls = [c for c in sample_calls if c[0].numel() > 1][:1]
+            if not use_reference:
+                samples = self._sample_inputs(op, device, dtype, requires_grad=backward)
+                if not self.all_samples:
+                    samples = _representative_samples(samples)
+                sample_calls = self._build_calls(samples)
                 calls += [("sample", *c) for c in sample_calls]
         except Exception as e:
-            self.skipTest(f"input generation failed: {type(e).__name__}")
+            self.fail(f"{_op_id(op)} {dtype} input generation failed: {e}")
         if not calls:
             self.skipTest("no usable sample")
-        # Probe every call: RNG use can depend on the scalar signature.
-        detector = _RngOpDetector()
-        with detector:
-            for _, inp, args, kwargs in calls:
-                op.op(inp, *args, **kwargs)
-                if detector.has_rng:
-                    break
-        if detector.has_rng:
-            self.skipTest("RNG op excluded (RNG-source equivalence is separate)")
+        usable = []
+        for tag, inp, args, kwargs in calls:
+            # remainder.Scalar_Tensor has no eager derivative.
+            if (
+                backward
+                and op.name == "__rmod__"
+                and args
+                and not isinstance(args[0], torch.Tensor)
+            ):
+                self._filter("scalar_remainder_has_no_eager_backward")
+                continue
+            call = self._pointwise_call(op, inp, args, kwargs)
+            if call is None:
+                self._filter("non_pointwise_mode")
+                continue
+            inp, args, kwargs = call
+            detector = _RngOpDetector()
+            with detector:
+                _pointwise_op(op)(inp, *args, **kwargs)
+            if detector.has_rng and op.name not in POINTWISE_DROPOUT | {
+                "nn.functional.rrelu"
+            }:
+                self._filter("rng_call")
+                continue
+            usable.append((tag, inp, args, kwargs))
+        if not usable:
+            self.skipTest("no deterministic pointwise sample")
+        return usable
+
+    def _combined_calls(self, device, op, dtype, *, backward=False):
+        try:
+            calls = self._collect_calls(device, op, dtype, backward=backward)
+        except unittest.SkipTest as error:
+            self._filter(f"opinfo_samples_skipped:{error}")
+            calls = []
+        # Preserve the edge inputs previously generated in a separate seeded test.
+        torch.manual_seed(0)
+        calls += self._edge_calls(op, device, dtype, backward=backward)
+        return [
+            (tag, *clear_sign_bit_operands(op.name, inp, args), kwargs)
+            for tag, inp, args, kwargs in calls
+        ]
+
+    def _edge_calls(self, op, device, dtype, *, backward=False):
+        table = (
+            COMPLEX_EDGE_CALLS
+            if dtype.is_complex
+            else POINTWISE_EDGE_CALLS
+            if dtype in POINTWISE_EDGE_DTYPES
+            else {}
+        )
+        builder = table.get(op.name)
+        calls = [
+            (f"edge_{label}", inp, args, kwargs)
+            for label, inp, args, kwargs in (
+                builder(op, device, dtype, backward) if builder else ()
+            )
+        ]
+        samples = self._sample_inputs(op, device, dtype, requires_grad=backward)
+        candidates = []
+        for inp, args, kwargs in self._build_calls(samples):
+            if call := self._pointwise_call(op, inp, args, kwargs):
+                tensors = [
+                    t for t in tree_leaves(call[0]) if isinstance(t, torch.Tensor)
+                ]
+                size = sum(t.numel() for t in tensors)
+                if 0 < size <= 1024:
+                    candidates.append((size, call))
+        if not candidates:
+            self._filter("no_nonempty_edge_shape")
+            return calls
+        _, (inp, args, kwargs) = max(candidates, key=lambda candidate: candidate[0])
+        tensors = [t for t in tree_leaves(inp) if isinstance(t, torch.Tensor)]
+        for leaf_index, tensor in enumerate(tensors):
+            if tensor.dtype != dtype or tensor.numel() == 0:
+                continue
+            values = edge_values(dtype)
+            if op.name == "nn.functional.binary_cross_entropy":
+                values = values[torch.isfinite(values) & (values >= 0) & (values <= 1)]
+            elif op.name == "nn.functional.one_hot":
+                classes = args[0] if args else kwargs["num_classes"]
+                values = torch.tensor([0, classes - 1], dtype=dtype)
+            elif op.name == "unravel_index":
+                maximum = min(math.prod(args[0]) - 1, torch.iinfo(dtype).max)
+                values = torch.tensor([0, 1, maximum - 1, maximum], dtype=dtype)
+            elif op.name == "__rmod__" and not (
+                dtype.is_floating_point or dtype.is_complex or dtype == torch.bool
+            ):
+                values = values[values != 0]
+            # Preserve the original shapes and non-input parameters. In
+            # particular, polynomial degrees and running variances stay valid.
+            for offset in range(0, values.numel(), tensor.numel()):
+                chunk = values[offset : offset + tensor.numel()]
+                chunk = chunk.repeat(
+                    (tensor.numel() + chunk.numel() - 1) // chunk.numel()
+                )
+                replacement = chunk[: tensor.numel()].reshape(tensor.shape).to(device)
+                if tensor.is_conj():
+                    replacement = replacement.conj()
+                if tensor.is_neg():
+                    replacement = torch._neg_view(replacement)
+                replacement.requires_grad_(tensor.requires_grad)
+                edge_input = tree_map(lambda t: replacement if t is tensor else t, inp)
+                edge_args = args
+                if (
+                    not dtype.is_floating_point
+                    and not dtype.is_complex
+                    and dtype != torch.bool
+                    and op.name in {"div", "floor_divide", "remainder", "fmod"}
+                ):
+                    # MIN / -1 is undefined for signed integer division.
+                    edge_args = tuple(
+                        torch.where(a == -1, torch.ones_like(a), a)
+                        if isinstance(a, torch.Tensor)
+                        else (1 if a == -1 else a)
+                        for a in args
+                    )
+                calls.append(
+                    (
+                        f"edge_opinfo_{leaf_index}_{offset}",
+                        edge_input,
+                        edge_args,
+                        kwargs,
+                    )
+                )
+        if op.name == "to":
+            x = edge_values(dtype).to(device)
+            for target_dtype in sorted(op.supported_dtypes("cuda"), key=str):
+                calls.append(
+                    (f"edge_cast_{dtype_name(target_dtype)}", x, (target_dtype,), {})
+                )
+        if op.name == "resolve_conj" and dtype.is_complex:
+            calls += [
+                (
+                    "edge_conjugated",
+                    torch.tensor([1 + 2j, -1 - 2j], device=device, dtype=dtype).conj(),
+                    (),
+                    {},
+                )
+            ]
+        if op.name == "resolve_neg" and dtype != torch.bool:
+            calls += [
+                (
+                    "edge_negative_view",
+                    torch._neg_view(edge_values(dtype).to(device)),
+                    (),
+                    {},
+                )
+            ]
         return calls
 
+    def _upstream_grads(self, outputs, *, edge):
+        values = (
+            [_pointwise_grad_values(out.dtype, out.device) for out in outputs]
+            if edge
+            else []
+        )
+        count = max(v.numel() for v in values) if edge else 1
+        patterns = (
+            [
+                v.view(torch.uint8).reshape(v.numel(), v.element_size()).cpu().tolist()
+                for v in values
+            ]
+            if edge and not self.all_samples
+            else []
+        )
+        seen = set()
+        for index in range(count):
+            if patterns:
+                # Deduplicate whole tuples so multiple outputs keep their pairings.
+                key = tuple(
+                    bytes(rows[(index + output_index) % len(rows)])
+                    for output_index, rows in enumerate(patterns)
+                )
+                if key in seen:
+                    continue
+                seen.add(key)
+            upstream = []
+            for output_index, output in enumerate(outputs):
+                if edge:
+                    v = values[output_index]
+                    grad = v[(index + output_index) % v.numel()].expand(output.shape)
+                else:
+                    gen = torch.Generator(device=output.device).manual_seed(
+                        output_index
+                    )
+                    grad = torch.randn(
+                        output.shape,
+                        generator=gen,
+                        device=output.device,
+                        dtype=output.dtype,
+                    )
+                    flat = grad.reshape(-1)
+                    if flat.numel() >= 4:
+                        flat[0], flat[1] = 0.0, -0.0
+                upstream.append(grad)
+            yield upstream
+
+    def _input_grads(
+        self, call_fn, inp, args, kwargs, grad_output, *, respect_requires_grad=False
+    ):
+        leaves = []
+        leaf_by_id = {}
+
+        def leafify(t):
+            if (
+                isinstance(t, torch.Tensor)
+                and (t.is_floating_point() or t.is_complex())
+                and (t.requires_grad or not respect_requires_grad)
+            ):
+                if id(t) not in leaf_by_id:
+                    leaf = t.detach().requires_grad_(True)
+                    leaves.append(leaf)
+                    leaf_by_id[id(t)] = leaf
+                return leaf_by_id[id(t)]
+            return t
+
+        inp2, args2, kwargs2 = tree_map(leafify, (inp, args, kwargs))
+        out = call_fn(inp2, args2, kwargs2)
+        targets = _diff_outputs(out)
+        upstream = (
+            [grad_output] if isinstance(grad_output, torch.Tensor) else grad_output
+        )
+        if len(targets) != len(upstream):
+            raise AssertionError(
+                "every differentiable output needs an upstream gradient"
+            )
+        pairs = [
+            (t, g) for t, g in zip(targets, upstream, strict=True) if t.requires_grad
+        ]
+        if not leaves or not pairs:
+            return out, None
+        targets, upstream = zip(*pairs, strict=True)
+        grads = torch.autograd.grad(
+            targets, leaves, grad_outputs=upstream, allow_unused=True
+        )
+        return out, grads
+
+    # Sweeps. Each returns mismatching (source, index, shapes, kwargs, kind) records.
+
+    def _filter(self, reason):
+        self._stats.filters[reason] += 1
+
+    def _record(self, mismatches, tag, idx, tensors, kwargs, equal, kind):
+        stats = self._stats
+        stats.compared["edges" if tag.startswith("edge_") else "opinfo"] += 1
+        stats.matched += int(equal)
+        stats.generated_kernels = metrics.generated_kernel_count
+        stats.generated_fallbacks = metrics.generated_fallback_kernel_count
+        if not equal:
+            stats.mismatches[kind] += 1
+            shapes = [
+                tuple(t.shape)
+                for t in tree_leaves(tensors)
+                if isinstance(t, torch.Tensor)
+            ]
+            mismatches.append((tag, idx, shapes, kwargs, kind))
+
     def _require_kernel(self, tested, nothing_tested):
-        # ATen fallbacks compare eager against itself, so do not count them as coverage.
-        if tested == 0:
-            self.skipTest(nothing_tested)
+        self.assertGreater(tested, 0, nothing_tested)
         if metrics.generated_kernel_count == 0:
-            self.skipTest("no Triton kernel generated (op falls back to ATen)")
+            self._stats.kernel_required = False
 
-    def _sweep(self, device, op, dtype, cfg):
-        r"""Return mismatching (source, index, shape, kwargs, kind) records."""
-        calls = self._collect_calls(device, op, dtype)
-
-        def fn(inp, args, kwargs):
-            return op.op(inp, *args, **kwargs)
-
-        tested = 0
-        mismatches = []
+    @contextlib.contextmanager
+    def _compiled(self, fn, cfg, compile_fn=torch.compile, backend="inductor"):
         with (
             config.patch(cfg),
             torch._dynamo.config.patch(
@@ -7486,178 +8361,98 @@ class PointwiseStrictNumericsTest(TestCase):
         ):
             metrics.reset()
             torch._dynamo.reset()
-            compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+            yield compile_fn(fn, backend=backend, fullgraph=True, dynamic=False)
+
+    def _sweep(self, op, cfg, *, calls):
+        fn = _sweep_fn(op)
+        tested = 0
+        mismatches = []
+        with self._compiled(fn, cfg) as compiled:
             for idx, (tag, inp, args, kwargs) in enumerate(calls):
                 eager = fn(inp, args, kwargs)
                 if not self._is_tensor_output(eager):
+                    self._filter("non_tensor_output")
                     continue
-                if not self._is_pointwise_output(inp, args, kwargs, eager):
+                if not self._is_pointwise_output(inp, args, kwargs, eager, op):
+                    self._filter("output_shape_not_pointwise")
                     continue
                 result = compiled(inp, args, kwargs)
                 tested += 1
-                if not _outputs_equal(eager, result):
-                    kind = _diff_kind(eager, result)
-                    mismatches.append((tag, idx, tuple(inp.shape), kwargs, kind))
-
+                equal = strict_equal(eager, result)
+                kind = "" if equal else diff_kind(eager, result)
+                self._record(
+                    mismatches, tag, idx, (inp, args, kwargs), kwargs, equal, kind
+                )
         if not mismatches:
             # A mismatch must not be turned into a no-kernel skip.
             self._require_kernel(tested, "no usable sample")
         return mismatches
 
-    def _assert_ledger(self, mismatches, op, dtype, what, xfail, xfail_name):
-        r"""Require listed pairs to differ and unlisted pairs to match eager."""
-        key = (_op_id(op), _dtype_label(dtype))
-        if key in xfail:
-            self.assertTrue(
-                mismatches,
-                f"{key} {what} now matches eager under strict numerics; "
-                f"remove it from {xfail_name}.",
-            )
-        else:
-            self.assertFalse(
-                mismatches,
-                f"{key} {what} differs from eager under strict numerics "
-                f"on (source, index, shape, kwargs, kind): {mismatches}.",
-            )
-
-    @decorateIf(
-        unittest.skip("uncompilable op under fullgraph"),
-        lambda p: p["op"].name in COMPILE_UNSUPPORTED,
-    )
-    @_strict_ops(POINTWISE_OPS, POINTWISE_XFAIL)
-    def test_pointwise_bitwise(self, device, dtype, op):
-        mismatches = self._sweep(device, op, dtype, POINTWISE_STRICT_CFG)
-        self._assert_ledger(
-            mismatches, op, dtype, "forward", POINTWISE_XFAIL, "POINTWISE_XFAIL"
-        )
-
-    @decorateIf(
-        unittest.skip("uncompilable op under fullgraph"),
-        lambda p: p["op"].name in COMPILE_UNSUPPORTED,
-    )
-    @ops(NONFLOAT_INPUT_OPS, allowed_dtypes=_NONFLOAT_DTYPES)
-    def test_pointwise_nonfloat(self, device, dtype, op):
-        mismatches = self._sweep(device, op, dtype, POINTWISE_STRICT_CFG)
-        self._assert_ledger(
-            mismatches, op, dtype, "nonfloat", NONFLOAT_XFAIL, "NONFLOAT_XFAIL"
-        )
-
-    def _input_grads(self, call_fn, inp, args, kwargs, grad_output):
-        leaves = []
-
-        def leafify(t):
-            if isinstance(t, torch.Tensor) and t.is_floating_point():
-                # Preserve non-dense strides; clone expanded inputs to avoid overlap.
-                src = t.detach()
-                if src.is_contiguous() or 0 in src.stride():
-                    leaf = src.clone().requires_grad_(True)
-                else:
-                    leaf = torch.empty_strided(
-                        src.shape, src.stride(), dtype=src.dtype, device=src.device
-                    )
-                    leaf.copy_(src)
-                    leaf.requires_grad_(True)
-                leaves.append(leaf)
-                return leaf
-            return t
-
-        inp2 = leafify(inp)
-        args2 = tuple(leafify(a) for a in args)
-        kwargs2 = {k: leafify(v) for k, v in kwargs.items()}
-        out = call_fn(inp2, args2, kwargs2)
-        target = _diff_output(out)
-        if not leaves or target is None:
-            return out, None
-        if target.shape != grad_output.shape:
-            return out, None
-        grads = torch.autograd.grad(
-            target, leaves, grad_outputs=grad_output, allow_unused=True
-        )
-        return out, grads
-
-    def _sweep_backward(self, device, op, dtype, cfg):
+    def _sweep_backward(self, op, cfg, *, calls, compile_fn=torch.compile):
         r"""Compare input gradients with identical upstream gradients."""
-        calls = self._collect_calls(device, op, dtype)
-
-        def fn(inp, args, kwargs):
-            return op.op(inp, *args, **kwargs)
-
+        fn = _sweep_fn(op)
         tested = 0
         mismatches = []
-        with (
-            config.patch(cfg),
-            torch._dynamo.config.patch(
-                recompile_limit=sys.maxsize,
-                accumulated_recompile_limit=sys.maxsize,
-            ),
-        ):
-            metrics.reset()
-            torch._dynamo.reset()
-            compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+        with self._compiled(fn, cfg, compile_fn) as compiled:
             for idx, (tag, inp, args, kwargs) in enumerate(calls):
                 with torch.no_grad():
                     probe = fn(inp, args, kwargs)
-                probe_out = _diff_output(probe)
-                if probe_out is None:
+                outputs = _diff_outputs(probe)
+                if not outputs:
+                    self._filter("no_differentiable_output_dtype")
                     continue
-                if not self._is_pointwise_output(inp, args, kwargs, probe):
+                if not self._is_pointwise_output(inp, args, kwargs, probe, op):
+                    self._filter("output_shape_not_pointwise")
                     continue
-                # Exclude broadcasted inputs whose gradients require a reduction.
-                diff_ts = [
-                    t
-                    for t in (inp, *args, *kwargs.values())
-                    if isinstance(t, torch.Tensor) and t.is_floating_point()
-                ]
-                if any(t.shape != probe_out.shape for t in diff_ts):
-                    continue
-                gen = torch.Generator(device=probe_out.device).manual_seed(0)
-                grad_output = torch.randn(
-                    probe_out.shape,
-                    generator=gen,
-                    device=probe_out.device,
-                    dtype=probe_out.dtype,
-                )
-                # Seed signed zeros, which randn does not reliably generate.
-                flat = grad_output.reshape(-1)
-                if flat.numel() >= 2:
-                    flat[0] = 0.0
-                    flat[1] = -0.0
-                try:
-                    _, eager_grads = self._input_grads(
-                        fn, inp, args, kwargs, grad_output
+                respect = tag in ("ref", "sample") or tag.startswith("edge_opinfo_")
+                for upstream in self._upstream_grads(
+                    outputs, edge=tag.startswith("edge_")
+                ):
+                    eager_out, eager_grads = self._input_grads(
+                        fn, inp, args, kwargs, upstream, respect_requires_grad=respect
                     )
-                except Exception:
-                    continue
-                if eager_grads is None:
-                    continue
-                _, comp_grads = self._input_grads(
-                    compiled, inp, args, kwargs, grad_output
-                )
-                tested += 1
-                if comp_grads is None:
-                    mismatches.append((tag, idx, tuple(inp.shape), kwargs, "shape"))
-                    continue
-                if not _outputs_equal(eager_grads, comp_grads):
-                    kind = _diff_kind(eager_grads, comp_grads)
-                    mismatches.append((tag, idx, tuple(inp.shape), kwargs, kind))
-
+                    comp_out, comp_grads = self._input_grads(
+                        compiled,
+                        inp,
+                        args,
+                        kwargs,
+                        upstream,
+                        respect_requires_grad=respect,
+                    )
+                    tested += 1
+                    if eager_grads is None:
+                        equal = comp_grads is None and strict_equal(eager_out, comp_out)
+                        kind = "gradient_contract"
+                    elif comp_grads is None:
+                        equal, kind = False, "shape"
+                    else:
+                        equal = strict_equal(eager_grads, comp_grads)
+                        kind = "" if equal else diff_kind(eager_grads, comp_grads)
+                    self._record(mismatches, tag, idx, inp, kwargs, equal, kind)
         if not mismatches:
             self._require_kernel(tested, "no differentiable sample")
         return mismatches
 
-    @decorateIf(
-        unittest.skip("uncompilable op under fullgraph"),
-        lambda p: p["op"].name in COMPILE_UNSUPPORTED,
-    )
-    @_strict_ops(BACKWARD_OPS, BACKWARD_XFAIL)
-    def test_pointwise_backward(self, device, dtype, op):
-        mismatches = self._sweep_backward(device, op, dtype, POINTWISE_STRICT_CFG)
-        self._assert_ledger(
-            mismatches, op, dtype, "backward", BACKWARD_XFAIL, "BACKWARD_XFAIL"
-        )
-
 
 instantiate_device_type_tests(PointwiseStrictNumericsTest, globals(), only_for="cuda")
+
+
+if directory := POINTWISE_COVERAGE_DIR:
+    write_manifest(
+        directory,
+        globals().get("PointwiseStrictNumericsTestCUDA"),
+        {
+            "all_samples": ALL_SAMPLES,
+            "sample_mode": "full" if ALL_SAMPLES else "compact",
+            "torch_version": torch.__version__,
+            "cuda_version": torch.version.cuda,
+            "gpu_capability": torch.cuda.get_device_capability()
+            if torch.cuda.is_available()
+            else None,
+            "strict_config": POINTWISE_STRICT_CFG,
+            "selected_opinfo_ids": [_op_id(op) for op in POINTWISE_OPS],
+        },
+    )
 
 
 if __name__ == "__main__":
