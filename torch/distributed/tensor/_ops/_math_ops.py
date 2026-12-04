@@ -15,6 +15,9 @@ from torch.distributed.tensor._op_schema import (
     OpStrategy,
     RuntimeSchemaInfo,
 )
+from torch.distributed.tensor._ops._pointwise_ops import (
+    _common_pointwise_single_dim_strategy,
+)
 from torch.distributed.tensor._ops.single_dim_strategy import (
     _ShardingPlaceholder,
     register_single_dim_strategy,
@@ -22,9 +25,11 @@ from torch.distributed.tensor._ops.single_dim_strategy import (
 from torch.distributed.tensor._ops.utils import (
     as_list,
     generate_redistribute_costs,
+    infer_broadcast_dims_map,
     is_tensor_evenly_shardable_on_dim,
     normalize_dim,
     normalize_dims,
+    partial_sum_needs_reduce,
 )
 from torch.distributed.tensor._utils import (
     compute_local_shape_and_global_offset,
@@ -38,7 +43,7 @@ from torch.distributed.tensor.placement_types import (
     Replicate,
     Shard,
 )
-from torch.fx.experimental.symbolic_shapes import guard_or_false
+from torch.fx.experimental.symbolic_shapes import guard_or_false, sym_eq
 
 
 aten = torch.ops.aten
@@ -460,7 +465,7 @@ LINEAR_REDUCTION_OPS = [
 )
 @register_single_dim_strategy(
     LINEAR_REDUCTION_OPS,
-    schema_info=RuntimeSchemaInfo(1),
+    schema_info=RuntimeSchemaInfo(1, ["dtype"]),
     allow_uneven_sharding=True,
     allow_unbacked_sharding=False,
 )
@@ -497,6 +502,10 @@ def linear_reduction_single_dim_strategy(
         # [2, 3]: the input is [nan, 4] and its nansum is 4, but
         # nansum([nan, 1]) + nansum([2, 3]) = 6.
         strategies.remove([Partial("sum"), Partial("sum")])
+    elif op in (aten.sum.default, aten.sum.dim_IntList):
+        if partial_sum_needs_reduce(input_meta.dtype, kwargs_schema.get("dtype")):
+            # No P(sum) -> P(sum) if the output dtype is promoted reduce in the input dtype first.
+            strategies.remove([Partial("sum"), Partial("sum")])
     return strategies
 
 
@@ -799,7 +808,7 @@ _SOFTMAX_BWD_N_PLACEMENTS = 3
 
 @register_single_dim_strategy(
     [aten.cumsum.default, aten.cumprod.default, aten.logcumsumexp.default],
-    schema_info=RuntimeSchemaInfo(1),
+    schema_info=RuntimeSchemaInfo(1, ["dtype"]),
     allow_uneven_sharding=True,
     allow_unbacked_sharding=False,
 )
@@ -816,7 +825,10 @@ def scan_single_dim_strategy(
     )
     # cumsum is linear for sum/avg: partial sums/avgs propagate through
     if op == aten.cumsum.default:
-        strategies.append([Partial("sum"), Partial("sum")])
+        dtype = kwargs_schema.get("dtype")
+        # No P(sum) -> P(sum) when integer pieces wrap in their dtype before promotion.
+        if not partial_sum_needs_reduce(args_schema[0].dtype, dtype):
+            strategies.append([Partial("sum"), Partial("sum")])
         strategies.append([Partial("avg"), Partial("avg")])
     return strategies
 
@@ -1041,13 +1053,16 @@ def powsum_single_dim_strategy(
     dim, keepdim = _dim_keepdim_from_schema(op, args_schema)
     dims = _infer_reduction_dims(dim, ndim, op)
 
-    return _reduction_single_dim_strategy(
+    strategies = _reduction_single_dim_strategy(
         args_schema,
         reduction_dims=dims,
         keep_dim=cast(bool, keepdim),
         reduction_linear=True,
         reduction_op="sum",
     )
+    # No P(sum) -> P(sum): |x|^ord is not additive.
+    strategies.remove([Partial("sum"), Partial("sum")])
+    return strategies
 
 
 register_single_dim_strategy(
@@ -1389,6 +1404,174 @@ def nll_loss_backward_single_dim_strategy(
     return strategies
 
 
+# Overloads are listed explicitly: autogen-derived .out strategies would drop the
+# full-mesh filter below (autogen's _clone_strategy_info doesn't copy it).
+_POINTWISE_LOSS_OPS = [
+    aten.binary_cross_entropy.default,
+    aten.binary_cross_entropy.out,
+    aten.binary_cross_entropy_with_logits.default,
+    aten.binary_cross_entropy_with_logits.out,
+    aten.huber_loss.default,
+    aten.huber_loss.out,
+    aten.mse_loss.default,
+    aten.mse_loss.out,
+    aten.smooth_l1_loss.default,
+    aten.smooth_l1_loss.out,
+    aten.soft_margin_loss.default,
+    aten.soft_margin_loss.out,
+]
+_POINTWISE_LOSS_BACKWARD_OPS = [
+    aten.binary_cross_entropy_backward.default,
+    aten.binary_cross_entropy_backward.grad_input,
+    aten.huber_loss_backward.default,
+    aten.huber_loss_backward.out,
+    aten.mse_loss_backward.default,
+    aten.mse_loss_backward.grad_input,
+    aten.smooth_l1_loss_backward.default,
+    aten.smooth_l1_loss_backward.grad_input,
+    aten.soft_margin_loss_backward.default,
+    aten.soft_margin_loss_backward.grad_input,
+]
+_BINARY_CROSS_ENTROPY_OPS = {
+    aten.binary_cross_entropy.default,
+    aten.binary_cross_entropy.out,
+    aten.binary_cross_entropy_backward.default,
+    aten.binary_cross_entropy_backward.grad_input,
+}
+_elementwise_single_dim_strategy = _common_pointwise_single_dim_strategy()
+
+
+# op -> (position of its ``reduction`` argument, defaults of the positional
+# arguments up to it), read once because op._schema.arguments copies every
+# Argument on each access and the custom op handler below runs on every call of
+# these ops.
+_LOSS_REDUCTION_ARG = {
+    op: next(
+        (i, tuple(a.default_value for a in op._schema.arguments[: i + 1]))
+        for i, a in enumerate(op._schema.arguments)
+        if a.name == "reduction"
+    )
+    for op in _POINTWISE_LOSS_OPS + _POINTWISE_LOSS_BACKWARD_OPS
+}
+_MEAN_REDUCTION = Reduction.MEAN.value
+_SUM_REDUCTION = Reduction.SUM.value
+
+
+def _loss_reduction(op: torch._ops.OpOverload, args: Sequence[object]) -> object:
+    """Return the value of the loss op's ``reduction`` argument."""
+    idx, defaults = _LOSS_REDUCTION_ARG[op]
+    return args[idx] if len(args) > idx else defaults[idx]
+
+
+def _pointwise_loss_backward_handler(
+    op_call: torch._ops.OpOverload,
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+) -> object:
+    """Run a "mean" loss backward as a "sum" one with grad_output / numel.
+
+    The backward kernels divide by their input's numel for "mean", which on a
+    shard is the local numel. Their result is linear in grad_output and the
+    "mean" result is the "sum" one divided by numel, so this rewrite lets them
+    run sharded; a DTensor's numel() is the global one. Scaling grad_output
+    first rounds like autograd's backward of ``reduction="none"`` + ``.mean()``:
+    in fp16 with a unit grad_output (no loss scaling), the scaled value is
+    subnormal above 2^14 global elements and zero from about 2^25, where
+    binary_cross_entropy's fused kernel, which divides last, rounds less. Other
+    reductions, and the rewritten call itself, dispatch as usual.
+    """
+    if _loss_reduction(op_call, args) != _MEAN_REDUCTION:
+        return NotImplemented
+    reduction_idx, defaults = _LOSS_REDUCTION_ARG[op_call]
+    # When ``reduction`` is omitted, so may be the positional arguments before it
+    # (binary_cross_entropy_backward's weight); fill in their defaults so the
+    # rewritten call can pass ``reduction`` positionally.
+    args = (*args, *defaults[len(args) : reduction_idx])
+    grad_output = cast(torch.Tensor, args[0])
+    numel = cast(torch.Tensor, args[1]).numel()
+    # aten.div.Scalar keeps numel a Python scalar; `grad_output / numel` would
+    # wrap it in a tensor, which sends the division down DTensor's slower
+    # dispatch path.
+    args = (
+        aten.div.Scalar(grad_output, numel),
+        *args[1:reduction_idx],
+        _SUM_REDUCTION,
+        *args[reduction_idx + 1 :],
+    )
+    return op_call(*args, **kwargs)
+
+
+def _pointwise_loss_full_mesh_strategy_filter(
+    _mesh: DeviceMesh,
+    _op_schema: OpSchema,
+    input_specs: list[DTensorSpec],
+    output_specs: DTensorSpec | tuple[DTensorSpec | None, ...],
+) -> bool:
+    """Reject Partial("avg") outputs unless every rank holds the same number of
+    input elements: averaging per-rank means is only correct then."""
+    output_spec = output_specs[0] if isinstance(output_specs, tuple) else output_specs
+    if output_spec is None or Partial("avg") not in output_spec.placements:
+        return True
+    return all(
+        _is_spec_evenly_sharded_on_dim(spec, dim)
+        for spec in input_specs
+        for dim in range(spec.ndim)
+    )
+
+
+@register_single_dim_strategy(
+    _POINTWISE_LOSS_OPS + _POINTWISE_LOSS_BACKWARD_OPS,
+    schema_info=RuntimeSchemaInfo(2, static_kwargkey=["out", "grad_input"]),
+    allow_uneven_sharding=True,
+    allow_unbacked_sharding=True,
+    full_mesh_strategy_filter=_pointwise_loss_full_mesh_strategy_filter,
+)
+def pointwise_loss_single_dim_strategy(
+    op: torch._ops.OpOverload,
+    args_schema: tuple[Any, ...],
+    kwargs_schema: dict[str, Any],
+) -> list[list[Placement | _ShardingPlaceholder]]:
+    """Losses that compute an elementwise loss and then apply ``reduction``.
+
+    The forward kernel reduces its local shard, so "sum" and "mean" turn a
+    sharded input into Partial("sum") and Partial("avg") outputs; the full-mesh
+    filter keeps Partial("avg") to even shards. The backward kernels divide by
+    the local numel for "mean", so no sharded rule is valid for them; DTensor
+    runs them as "sum" instead (see _pointwise_loss_backward_handler).
+    Otherwise the losses are elementwise in all their tensor arguments. An
+    ``out`` or ``grad_input`` tensor takes the output's placement.
+    """
+    reduction = _loss_reduction(op, args_schema)
+    is_backward = op in _POINTWISE_LOSS_BACKWARD_OPS
+    if op in _BINARY_CROSS_ENTROPY_OPS:
+        # The BCE kernels squeeze (grad,) input and target instead of broadcasting
+        # them, so they only match the elementwise rule below when those have one
+        # shape; a 0-d grad (reduction "sum" or "mean") broadcasts either way.
+        shapes = [t.shape for t in args_schema[: 2 + is_backward] if len(t.shape)]
+        if not all(guard_or_false(sym_eq(s, shapes[0])) for s in shapes[1:]):
+            return []
+    output_partial: Partial | None
+    if is_backward:
+        # The backward kernels treat every reduction other than "mean" like "sum".
+        if reduction == Reduction.MEAN.value:
+            return []
+        output_partial = None
+    elif reduction == Reduction.NONE.value:
+        output_partial = None
+    elif reduction == Reduction.SUM.value:
+        output_partial = Partial("sum")
+    elif reduction == Reduction.MEAN.value:
+        output_partial = Partial("avg")
+    else:
+        return []
+
+    strategies = _elementwise_single_dim_strategy(op, args_schema, kwargs_schema)
+    if output_partial is not None:
+        strategies = [[output_partial, *s[1:]] for s in strategies]
+    num_out_kwargs = sum(isinstance(v, TensorMeta) for v in kwargs_schema.values())
+    return [s + [s[0]] * num_out_kwargs for s in strategies]
+
+
 @register_single_dim_strategy(
     [aten.native_layer_norm.default],
     schema_info=RuntimeSchemaInfo(1),
@@ -1691,6 +1874,64 @@ def _linalg_batch_dim_strategies(
     return strategies
 
 
+# Ops that do broadcasting of batch dims.
+# op -> number of trailing non-batch dims per tensor input.
+_LINALG_BROADCAST_TRAILING_NDIMS = {
+    aten.cholesky_solve.default: (2, 2),
+    aten.linalg_solve_triangular.default: (2, 2),
+    aten.linalg_ldl_solve.default: (2, 1, 2),
+    aten.linalg_lu_solve.default: (2, 1, 2),
+    aten.triangular_solve.default: (2, 2),
+}
+
+
+def _linalg_broadcast_batch_dim_strategies(
+    input_metas: list[TensorMeta],
+    trailing: tuple[int, ...],
+    output_from: tuple[int | None, ...],
+) -> list[list[Placement | _ShardingPlaceholder]]:
+    batch_shapes = [m.shape[: len(m.shape) - n] for m, n in zip(input_metas, trailing)]
+    common_shape = torch.broadcast_shapes(*batch_shapes)
+    dims_maps = [
+        infer_broadcast_dims_map(common_shape, torch.Size(s)) for s in batch_shapes
+    ]
+
+    def place(d: int) -> Placement | _ShardingPlaceholder:
+        # d == -1 means broadcast along this axis, so every rank needs it whole => Replicate.
+        return _ShardingPlaceholder(d) if d >= 0 else Replicate()
+
+    strategies: list[list[Placement | _ShardingPlaceholder]] = []
+    for dim in range(len(common_shape)):
+        # An output carries the broadcast batch dims, or only those of one input.
+        outs = [dim if src is None else dims_maps[src][dim] for src in output_from]
+        ins = [dims_map[dim] for dims_map in dims_maps]
+        strategies.append([place(d) for d in outs + ins])
+    return strategies
+
+
+def _solve_rhs_is_vector(a: TensorMeta, b: TensorMeta) -> bool | None:
+    """Whether linalg.solve reads B as (a batch of) vectors; None if the shapes can't tell."""
+    if len(b.shape) == 1:
+        return True
+    if len(b.shape) != len(a.shape) - 1:
+        return False
+    pairs = list(zip(b.shape, a.shape[:-1]))
+    if all(guard_or_false(x == y) for x, y in pairs):
+        return True
+    return None if not any(guard_or_false(x != y) for x, y in pairs) else False
+
+
+def _solve_ex_batch_dim_strategies(
+    a: TensorMeta, b: TensorMeta
+) -> list[list[Placement | _ShardingPlaceholder]]:
+    vector = _solve_rhs_is_vector(a, b)
+    if vector is None:
+        return []
+    trailing = (2, 1) if vector else (2, 2)
+    # Outputs are (result, LU, pivots, info); LU, pivots and info only carry A's batch dims.
+    return _linalg_broadcast_batch_dim_strategies([a, b], trailing, (None, 0, 0, 0))
+
+
 def _get_ndim(tensor_meta: Any) -> int:
     if not isinstance(tensor_meta, TensorMeta):
         raise AssertionError(f"Expected TensorMeta, got {type(tensor_meta)}")
@@ -1698,27 +1939,27 @@ def _get_ndim(tensor_meta: Any) -> int:
 
 
 @register_single_dim_strategy(
+    [*_LINALG_BROADCAST_TRAILING_NDIMS, aten._linalg_solve_ex.default],
+    schema_info=RuntimeSchemaInfo(1),
+    allow_uneven_sharding=True,
+    allow_unbacked_sharding=False,
+)
+@register_single_dim_strategy(
     [
         aten.cholesky_inverse.default,
         aten.linalg_matrix_exp.default,
-        aten.cholesky_solve.default,
         aten.linalg_householder_product.default,
-        aten.linalg_solve_triangular.default,
-        aten.linalg_ldl_solve.default,
-        aten.linalg_lu_solve.default,
         aten.ormqr.default,
         aten.geqrf.default,
         aten.linalg_cholesky_ex.default,
         aten.linalg_eig.default,
         aten.linalg_inv_ex.default,
-        aten.triangular_solve.default,
         aten._linalg_det.default,
         aten.linalg_ldl_factor_ex.default,
         aten.linalg_lu.default,
         aten.linalg_lu_factor_ex.default,
         aten.lu_unpack.default,
         aten._linalg_slogdet.default,
-        aten._linalg_solve_ex.default,
         aten._linalg_check_errors.default,
     ],
     schema_info=RuntimeSchemaInfo(1),
@@ -1734,18 +1975,22 @@ def linalg_batch_dim_strategy(
         raise AssertionError(f"Expected op in _LINALG_NUM_PLACEMENTS, got {op}")
 
     n_placements = _LINALG_NUM_PLACEMENTS[op]
-    strategies = _linalg_batch_dim_strategies(ndim, n_placements=n_placements)
+    metas = [arg for arg in args_schema if isinstance(arg, TensorMeta)]
+    if op == aten._linalg_solve_ex.default:
+        strategies = _solve_ex_batch_dim_strategies(*metas)
+    elif op in _LINALG_BROADCAST_TRAILING_NDIMS:
+        trailing = _LINALG_BROADCAST_TRAILING_NDIMS[op]
+        output_from = (None,) * (n_placements - len(trailing))
+        strategies = _linalg_broadcast_batch_dim_strategies(
+            metas, trailing, output_from
+        )
+    else:
+        strategies = _linalg_batch_dim_strategies(ndim, n_placements=n_placements)
 
     if op == aten.linalg_solve_triangular.default:
         # solve_triangular(A, B) -> result: linear in B
         strategies.append([Partial(), Replicate(), Partial()])
         strategies.append([Partial("avg"), Replicate(), Partial("avg")])
-        # A replicated, B sharded on batch dims (B may have more batch dims than A)
-        ndim_b = _get_ndim(args_schema[1])
-        for dim in range(ndim_b - 2):
-            strategies.append(
-                [_ShardingPlaceholder(dim), Replicate(), _ShardingPlaceholder(dim)]
-            )
     elif op == aten.cholesky_solve.default:
         # cholesky_solve(B, A) -> result  (B is arg0)
         strategies.append([Partial(), Partial(), Replicate()])
@@ -1801,7 +2046,7 @@ def linalg_pinv_strategy(
 # must be size 3).  Shard on any other dim.
 @register_single_dim_strategy(
     [aten.linalg_cross.default],
-    schema_info=RuntimeSchemaInfo(1),
+    schema_info=RuntimeSchemaInfo(1, ["dim"]),
     allow_uneven_sharding=True,
 )
 def linalg_cross_strategy(
@@ -1811,11 +2056,18 @@ def linalg_cross_strategy(
 ) -> list[list[Placement | _ShardingPlaceholder]]:
     ndim = _get_ndim(args_schema[0])
     cross_dim = kwargs_schema.get("dim", -1) % ndim
+    shapes = [arg.shape for arg in args_schema if isinstance(arg, TensorMeta)]
+    common_shape = torch.broadcast_shapes(*shapes)
+    dims_maps = [infer_broadcast_dims_map(common_shape, shape) for shape in shapes]
+
+    def place(d: int) -> Placement | _ShardingPlaceholder:
+        # d == -1 means broadcast along this axis, so every rank needs it whole => Replicate.
+        return _ShardingPlaceholder(d) if d >= 0 else Replicate()
+
     strategies: list[list[Placement | _ShardingPlaceholder]] = []
     for dim in range(ndim):
-        if dim == cross_dim:
-            continue
-        strategies.append([_ShardingPlaceholder(dim)] * 3)
+        if dim != cross_dim:
+            strategies.append([place(dim), *(place(m[dim]) for m in dims_maps)])
     return strategies
 
 
@@ -2158,3 +2410,6 @@ DTensor._op_dispatcher.sharding_propagator.op_to_scalar_shape_adjuster[
 DTensor._op_dispatcher.sharding_propagator.op_to_scalar_shape_adjuster[
     aten.native_group_norm_backward.default
 ] = _adjust_group_norm_scalars
+DTensor._op_dispatcher._custom_op_handlers.update(
+    dict.fromkeys(_POINTWISE_LOSS_BACKWARD_OPS, _pointwise_loss_backward_handler)
+)
