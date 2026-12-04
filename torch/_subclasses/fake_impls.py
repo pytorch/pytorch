@@ -2155,7 +2155,7 @@ def _(
     return new_kwargs["input"]
 
 
-# same with multi_device_op_default, but return the input
+# same with multi_device_op_default, but return out
 @register_op_impl(aten.copy.out)
 @register_op_impl(aten.slice_scatter.out)
 def multi_device_op_out(
@@ -2168,7 +2168,7 @@ def multi_device_op_out(
         func, args=args, kwargs=kwargs, normalize_to_only_use_kwargs=True
     )
 
-    return new_kwargs["input"]
+    return new_kwargs["out"]
 
 
 @register_op_impl(aten.index_put.default)
