@@ -65,7 +65,7 @@ from .codegen.common import (
 )
 from .codegen.simd import DerivedIterationRangesRoot
 from .codegen.simd_kernel_features import SIMDKernelFeatures
-from .codegen.subgraph import SubgraphChoiceCaller
+from .codegen.subgraph import SubgraphChoiceCaller, SubgraphCompileError
 from .codegen.triton import (
     texpr,
     TMACompatibilityChecker,
@@ -4230,6 +4230,45 @@ class ExternKernelCaller(ChoiceCaller):
         return f"extern_{self.choice.name}"
 
 
+def prefer_extern_choice(
+    best_choice: ChoiceCaller, timings: dict[ChoiceCaller, float]
+) -> ChoiceCaller:
+    """Keeps the fastest extern choice unless ``best_choice`` beats it by
+    ``V.choices.extern_choice_preference``. Timings stay raw."""
+    if isinstance(best_choice, ExternKernelCaller):
+        return best_choice
+    pref = V.choices.extern_choice_preference(timings)
+    if not pref > 1.0:
+        return best_choice
+    externs = [
+        c
+        for c, t in timings.items()
+        if isinstance(c, ExternKernelCaller) and not math.isinf(t)
+    ]
+    if not externs:
+        return best_choice
+    extern = min(externs, key=timings.__getitem__)
+    if timings[extern] < timings[best_choice] * pref:
+        log.debug(
+            "Extern %s within %.2fx of template %s, keeping the extern",
+            extern.name,
+            pref,
+            best_choice.name,
+        )
+        return extern
+    return best_choice
+
+
+def extern_preference_factor(
+    winner: ChoiceCaller, timings: dict[ChoiceCaller, float]
+) -> float:
+    """Factor a fused template's timing is scaled by before it is compared with the
+    unfused ``winner``: templates must beat an extern winner by the preference."""
+    if not isinstance(winner, ExternKernelCaller):
+        return 1.0
+    return max(1.0, V.choices.extern_choice_preference(timings))
+
+
 @functools.cache
 def get_mm_log_filename() -> str | None:
     mm_file_name = os.environ.get("TORCHINDUCTOR_MM_LOGGING_FILE", None)
@@ -4982,6 +5021,7 @@ class AlgorithmSelectorCache(PersistentCache):
                     )
                     best_choice = min(fallback_choices, key=lambda c: timings[c])
 
+        best_choice = prefer_extern_choice(best_choice, timings)
         best_choice = V.choices.override_best_choice(best_choice, timings)
 
         # Test-only: force choosing decomposition (non-fallback) if available
@@ -6054,6 +6094,13 @@ class AlgorithmSelectorCache(PersistentCache):
                 timing = float("inf")
             except NotImplementedError:
                 log.warning("Not yet implemented", exc_info=True)
+                timing = float("inf")
+            except SubgraphCompileError:
+                log.exception(
+                    "Subgraph benchmark compile failed during autotuning for %s. "
+                    "Ignoring this choice.",
+                    choice,
+                )
                 timing = float("inf")
             except RuntimeError as e:
                 msg = str(e)

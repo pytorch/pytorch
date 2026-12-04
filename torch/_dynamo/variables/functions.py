@@ -998,7 +998,10 @@ class UserFunctionVariable(BaseUserFunctionVariable):
                     gb_type="Legacy deepcopy memo requires identity guards",
                     context="copy.deepcopy",
                     explanation="The deepcopy memo may already contain a replacement for this mapping key. Checking this requires a guard on the key's identity.",
-                    hints=["Copy the mapping outside the captured region."],
+                    hints=[
+                        "Copy the mapping outside the captured region.",
+                        *graph_break_hints.SUPPORTABLE,
+                    ],
                 )
             tokens = tuple(k.value for k in keys if ConstantVariable.is_constant_vt(k))
             if len(tokens) == len(keys) and all(type(t) is int for t in tokens):
