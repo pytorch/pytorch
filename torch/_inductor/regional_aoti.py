@@ -14,6 +14,7 @@ from typing import Any, NoReturn, overload, TYPE_CHECKING, TypeVar
 import torch
 import torch.nn as nn
 import torch.utils._pytree as pytree
+from torch._inductor.utils import GPU_ALIGN_BYTES
 from torch.fx.immutable_collections import immutable_dict, immutable_list
 from torch.jit import ScriptModule
 from torch.utils._ordered_set import OrderedSet
@@ -673,7 +674,10 @@ def _check_region_inputs(
 
 
 def _clone_preserving_layout(x: torch.Tensor) -> torch.Tensor:
-    """Copy a strided tensor into its own storage, keeping its size and stride."""
+    """Copy a strided tensor into its own storage, keeping its size, stride and alignment."""
+    # Inductor decides from the example's storage offset whether it may assume
+    # an aligned input, so keep the offset modulo the alignment.
+    offset = x.storage_offset() % max(1, GPU_ALIGN_BYTES // x.element_size())
     # Strides are never negative, so this many elements covers all of x.
     span = 0
     if x.numel() != 0:
@@ -681,10 +685,10 @@ def _clone_preserving_layout(x: torch.Tensor) -> torch.Tensor:
             (size - 1) * stride
             for size, stride in zip(x.shape, x.stride(), strict=True)
         )
-    buffer = torch.empty(span, dtype=x.dtype, device=x.device)
+    buffer = torch.empty(offset + span, dtype=x.dtype, device=x.device)
     if span:
-        buffer.copy_(x.detach().as_strided((span,), (1,), x.storage_offset()))
-    return buffer.as_strided(x.size(), x.stride(), 0)
+        buffer[offset:].copy_(x.detach().as_strided((span,), (1,), x.storage_offset()))
+    return buffer.as_strided(x.size(), x.stride(), offset)
 
 
 def _snapshot_inputs(tree, clone: bool):

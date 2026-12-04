@@ -16,6 +16,7 @@ import torch.utils._pytree as pytree
 from torch._inductor import regional_aoti
 from torch._inductor.regional_aoti import RegionConfig
 from torch._inductor.test_case import run_tests, TestCase
+from torch._inductor.utils import tensor_is_aligned
 from torch.nn.utils.parametrize import register_parametrization
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
@@ -790,8 +791,25 @@ class RegionCaptureTest(TestCase):
         captured = region.captured_args[0]
         self.assertEqual(captured, x)
         self.assertEqual(captured.stride(), x.stride())
-        self.assertEqual(captured.storage_offset(), 0)
-        self.assertEqual(captured.untyped_storage().nbytes(), 10 * x.element_size())
+        # 990 % 4: only the offset within one 16-byte alignment unit is kept.
+        self.assertEqual(captured.storage_offset(), 2)
+        self.assertEqual(captured.untyped_storage().nbytes(), 12 * x.element_size())
+
+    def test_clone_inputs_preserves_alignment(self):
+        block = nn.Identity()
+        regional_aoti.mark_region(block)
+        (region,) = regional_aoti._find_marked_regions(block)
+        for dtype in (torch.int8, torch.float16, torch.float32, torch.complex128):
+            for start in range(18):
+                x = torch.ones(64, dtype=dtype)[start:]
+                regional_aoti.capture_region_inputs(block, [region], (x,))
+                captured = region.captured_args[0]
+                self.assertEqual(
+                    tensor_is_aligned(captured),
+                    tensor_is_aligned(x),
+                    msg=f"{dtype} offset {start}",
+                )
+                self.assertEqual(captured, x)
 
     def test_clone_inputs_preserves_expanded_stride(self):
         block = nn.Identity()
