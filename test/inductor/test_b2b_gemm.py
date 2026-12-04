@@ -15,7 +15,6 @@ from torch._inductor.sizevars import SizeVarAllocator
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
-from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
 from torch.testing._internal.common_cuda import BF16X9_SUPPORTED
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
@@ -553,189 +552,6 @@ class B2BGEMMTest(TestCase):
                 (flags["ALLOW_TF32_INNER"], flags["ALLOW_TF32_OUTER"]), expected
             )
 
-    def check_xpu_selection(
-        self,
-        left_assoc,
-        device_type,
-        inner_dtype,
-        outer_dtype,
-        shape,
-        sizevars,
-        autotune=None,
-    ):
-        m, n, o, p = shape
-        tensors = [
-            TensorBox.create(
-                InputBuffer(
-                    name=name,
-                    layout=FixedLayout(torch.device(device_type), dtype, dims),
-                )
-            )
-            for name, dims, dtype in (
-                ("a", [m, n], inner_dtype),
-                ("b", [n, o], inner_dtype),
-                ("c", [o, p], outer_dtype),
-            )
-        ]
-        calls = []
-        dot_kwargs = {}
-
-        def fake_append(choices, *args, **kwargs):
-            choices.append("triton")
-            dot_kwargs.update(kwargs)
-
-        def fake_autotune(name, choices, *args, **kwargs):
-            calls.append((list(choices), dict(kwargs)))
-            return None, None
-
-        template = (
-            b2b_gemm.b2b_gemm_left_template
-            if left_assoc
-            else b2b_gemm.b2b_gemm_right_template
-        )
-        with (
-            V.set_graph_handler(Mock(sizevars=sizevars)),
-            patch.object(b2b_gemm, "build_subgraph_buffer", return_value=None),
-            patch.object(
-                b2b_gemm,
-                "_make_unoptimized_b2b_gemm_choice",
-                side_effect=lambda *args, **kwargs: "unoptimized",
-            ),
-            patch.object(template, "maybe_append_choice", fake_append),
-            patch.object(
-                b2b_gemm,
-                "autotune_select_algorithm",
-                side_effect=autotune or fake_autotune,
-            ),
-        ):
-            b2b_gemm.tuned_b2b_gemm(left_assoc, None, *tensors)
-        return calls, dot_kwargs
-
-    @parametrize("left_assoc", (False, True))
-    @parametrize(
-        "device_type,inner_dtype,outer_dtype,shape,expected,dot_dtypes",
-        (
-            (
-                "xpu",
-                torch.float16,
-                torch.float16,
-                (128, 16, 128, 16),
-                "fused",
-                ("tl.float16", "tl.float16"),
-            ),
-            (
-                "xpu",
-                torch.bfloat16,
-                torch.bfloat16,
-                (128, 16, 512, 16),
-                "fused",
-                ("tl.bfloat16", "tl.float32"),
-            ),
-            (
-                "xpu",
-                torch.float32,
-                torch.float32,
-                (128, 16, 128, 16),
-                "both",
-                ("tl.float32", "tl.float32"),
-            ),
-            (
-                "cuda",
-                torch.float16,
-                torch.float16,
-                (128, 16, 128, 16),
-                "both",
-                ("tl.float32", "tl.float32"),
-            ),
-        ),
-    )
-    @torch._inductor.config.patch(
-        xpu_b2b_gemm_fused_max_n_o=8192, pipeline_max_autotune_gemm=False
-    )
-    def test_b2b_gemm_xpu_selection(
-        self,
-        left_assoc,
-        device_type,
-        inner_dtype,
-        outer_dtype,
-        shape,
-        expected,
-        dot_dtypes,
-    ):
-        calls, kwargs = self.check_xpu_selection(
-            left_assoc,
-            device_type,
-            inner_dtype,
-            outer_dtype,
-            shape,
-            SizeVarAllocator(),
-        )
-        self.assertEqual(
-            (kwargs["INNER_DOT_DTYPE"], kwargs["OUTER_DOT_DTYPE"]), dot_dtypes
-        )
-        choices, kwargs = calls[0]
-        if expected == "fused":
-            self.assertEqual(len(calls), 1)
-            self.assertEqual(choices, ["triton"] * len(b2b_gemm.b2b_gemm_configs))
-            self.assertIs(kwargs.get("return_multi_template"), False)
-        else:
-            self.assertEqual(
-                choices,
-                ["triton"] * len(b2b_gemm.b2b_gemm_configs) + ["unoptimized"],
-            )
-            self.assertNotIn("return_multi_template", kwargs)
-
-    def test_b2b_gemm_good_on_rejects_large_reduction(self):
-        if GPU_TYPE != "xpu":
-            self.skipTest("XPU-only selection policy")
-        # Fake tensors exercise the selection policy without hardware.
-        with FakeTensorMode():
-            vals = [
-                torch.empty((128, 16), device=GPU_TYPE, dtype=torch.float16),
-                torch.empty((16, 4096), device=GPU_TYPE, dtype=torch.float16),
-                torch.empty((4096, 16), device=GPU_TYPE, dtype=torch.float16),
-            ]
-        nodes = []
-        for val in vals:
-            node = Mock()
-            node.meta = {"val": val}
-            nodes.append(node)
-        with (
-            patch.object(b2b_gemm, "has_backend_feature", return_value=True),
-            torch._inductor.config.patch(xpu_b2b_gemm_fused_max_n_o=8192),
-        ):
-            self.assertFalse(b2b_gemm.is_b2b_gemm_good_on(True, *nodes))
-        with (
-            patch.object(b2b_gemm, "has_backend_feature", return_value=True),
-            torch._inductor.config.patch(xpu_b2b_gemm_fused_max_n_o=-1),
-        ):
-            self.assertTrue(b2b_gemm.is_b2b_gemm_good_on(True, *nodes))
-
-    @torch._inductor.config.patch(
-        xpu_b2b_gemm_fused_max_n_o=8192, pipeline_max_autotune_gemm=False
-    )
-    def test_b2b_gemm_xpu_fused_safety_net(self):
-        calls = []
-
-        def failing_then_fallback(name, choices, *args, **kwargs):
-            calls.append(list(choices))
-            if len(calls) == 1:
-                raise b2b_gemm.NoValidChoicesError("all fused candidates failed")
-            return None, None
-
-        self.check_xpu_selection(
-            True,
-            "xpu",
-            torch.float16,
-            torch.float16,
-            (128, 16, 128, 16),
-            SizeVarAllocator(),
-            autotune=failing_then_fallback,
-        )
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0], ["triton"] * len(b2b_gemm.b2b_gemm_configs))
-        self.assertEqual(calls[1], ["unoptimized"])
-
     @parametrize("left_assoc", (False, True))
     @parametrize(
         "device_type,cuda_tf32,xpu_tf32,shape,expected_left,expected_right",
@@ -921,6 +737,29 @@ class B2BGEMMTest(TestCase):
         for role, dtype in (("INNER", inner_dtype), ("OUTER", outer_dtype)):
             tf32 = dtype != torch.float32
             self.assertIn(f"ALLOW_TF32_{role} : tl.constexpr = {tf32}", code)
+        dot_names = {
+            torch.float16: "tl.float16",
+            torch.bfloat16: "tl.bfloat16",
+            torch.float32: "tl.float32",
+        }
+        inner_dot = dot_names[inner_dtype]
+        outer_dot = "tl.float16" if outer_dtype == torch.float16 else "tl.float32"
+        self.assertIn(f"INNER_DOT_DTYPE : tl.constexpr = {inner_dot}", code)
+        self.assertIn(f"OUTER_DOT_DTYPE : tl.constexpr = {outer_dot}", code)
+        loads = (
+            (("a", "INNER"), ("b", "INNER"), ("c", "OUTER"))
+            if left_assoc
+            else (("a", "OUTER"), ("b", "INNER"), ("c", "INNER"))
+        )
+        for name, role in loads:
+            load = f"{name} = tl.load({name}_ptrs, mask={name}_mask, other=0.0)"
+            self.assertIn(f"{load}.to({role}_DOT_DTYPE)", code)
+        outer_call = (
+            "tl.dot(post_subgraph_acc_ab.to(OUTER_DOT_DTYPE), c,"
+            if left_assoc
+            else "tl.dot(a, post_subgraph_acc_bc.to(OUTER_DOT_DTYPE),"
+        )
+        self.assertIn(outer_call, code)
         precise = outer_dtype == torch.float32
         atol, rtol = (1e-3, 1e-5) if precise else (0.2, 0.01)
         self.assertEqual(actual, expected, atol=atol, rtol=rtol, exact_dtype=True)

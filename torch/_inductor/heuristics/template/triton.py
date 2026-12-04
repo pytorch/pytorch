@@ -2852,32 +2852,6 @@ def mm_allow_tf32(m: Any, n: Any, k: Any, device_type: str | None) -> bool:
     return allow_tf32
 
 
-def mm_dot_operand_dtype(device_type: str | None, dtype: torch.dtype) -> torch.dtype:
-    """The dtype tl.dot operands should have in a Triton GEMM template.
-
-    Backends with fp32-operand matrix units (TF32, e.g. CUDA) upcast 16-bit
-    operands to fp32. Backends whose matrix units take native 16-bit operands
-    only, without an fp32 analog (e.g. XPU), keep them native so tl.dot
-    reaches the units. Other dtypes follow the fp32 rule.
-    """
-    if device_type == "xpu" and dtype in (torch.float16, torch.bfloat16):
-        return dtype
-    return torch.float32
-
-
-def b2b_gemm_fused_max_n_o(device_type: str | None) -> int:
-    """Largest serial reduction (N*O) for which the fused B2B GEMM template is
-    offered; negative disables the fused-selection policy.
-
-    When the fused kernel's serial N*O reduction grows, it falls behind normal
-    lowering, and the opaque subgraph would block scheduler fusion. The
-    threshold is a per-device policy, calibrated on Intel Arc Pro B60.
-    """
-    if device_type == "xpu":
-        return config.xpu_b2b_gemm_fused_max_n_o
-    return -1
-
-
 def blackwell_tma_mma_layout_supported(
     dtype: torch.dtype,
     allow_tf32: bool,

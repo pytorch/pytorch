@@ -1,6 +1,5 @@
 # mypy: allow-untyped-defs
 import functools
-import logging
 from collections import deque
 
 import torch
@@ -12,13 +11,8 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._pytree import tree_map
 
 from ..._dynamo.utils import counters
-from ..autotune_process import use_pipelined_autotuning
 from ..codegen.common import BackendFeature, has_backend_feature
-from ..heuristics.template.triton import (
-    b2b_gemm_fused_max_n_o,
-    mm_allow_tf32,
-    mm_dot_operand_dtype,
-)
+from ..heuristics.template.triton import mm_allow_tf32
 from ..ir import (
     ComputedBuffer,
     FixedLayout,
@@ -38,15 +32,11 @@ from ..pattern_matcher import (
 )
 from ..select_algorithm import (
     autotune_select_algorithm,
-    NoValidChoicesError,
     SymbolicGridFn,
     TritonTemplate,
     TritonTemplateCaller,
 )
 from ..utils import ceildiv, is_bf16x9_matmul, is_gpu, triton_type
-
-
-log = logging.getLogger(__name__)
 
 
 B2B_GEMM_PASS = PatternMatcherPass(
@@ -392,7 +382,7 @@ def is_b2b_gemm_good_on(
     A, B, C = fake_tensors
     if any(is_bf16x9_matmul(t.device.type, t.dtype) for t in fake_tensors):
         return False
-    # The templates load operands as fp32 and accumulate in fp32.
+    # The templates accumulate in fp32 and accept only 16-bit or fp32 inputs.
     if any(t.dtype not in _B2B_GEMM_DTYPES for t in fake_tensors):
         return False
 
@@ -423,16 +413,6 @@ def is_b2b_gemm_good_on(
     # extents from A and C. This is a belt-and-suspenders sanity check on the
     # example values above; it does not prove symbolic extent agreement.
     if 0 in (M, N, O, P) or N != B_N or B_O != O:
-        return False
-    # The fused-selection policy is per-device: it skips shapes where the
-    # fused kernel falls behind normal lowering once the serial N*O reduction
-    # grows, and the opaque subgraph would block scheduler fusion. It applies
-    # only to 16-bit inputs, where the fused kernel uses native dot operands.
-    if (
-        b2b_gemm_fused_max_n_o(fake_tensors[0].device.type) >= 0
-        and all(t.dtype in (torch.float16, torch.bfloat16) for t in fake_tensors)
-        and N * O > b2b_gemm_fused_max_n_o(fake_tensors[0].device.type)
-    ):
         return False
     ratios = []
     if is_left_assoc:
@@ -595,13 +575,7 @@ def tuned_b2b_gemm(
     *,
     layout=None,
 ) -> torch._inductor.ir.TensorBox:
-    """Choose B2B GEMM candidates and autotune the fused template.
-
-    16-bit inputs on devices without an fp32 dot path keep native operands
-    (see mm_dot_operand_dtype). When the fused-selection policy is enabled
-    (b2b_gemm_fused_max_n_o >= 0), only fused candidates are built, with the
-    unoptimized choice as a fallback; otherwise both choices are autotuned.
-    """
+    """Build fused B2B GEMM candidates and autotune against the unoptimized choice."""
     # call .realize() to get rid of Pointwise
     A.realize()
     B.realize()
@@ -641,21 +615,12 @@ def tuned_b2b_gemm(
         and not torch.cuda.is_tf32_supported()
     ):
         allow_tf32_inner = allow_tf32_outer = False
-    is_16bit = inner_dtype in (torch.float16, torch.bfloat16) and outer_dtype in (
-        torch.float16,
-        torch.bfloat16,
+    inner_dot_dtype = (
+        inner_dtype if inner_dtype in (torch.float16, torch.bfloat16) else torch.float32
     )
-    # is_b2b_gemm_good_on keeps shapes below the fused-selection threshold,
-    # where the fused kernel wins end-to-end, so build only fused candidates
-    # and skip the autotune mis-ranking. A negative threshold disables the
-    # policy.
-    fused_only = b2b_gemm_fused_max_n_o(device_type) >= 0 and is_16bit
-    inner_dot_dtype = mm_dot_operand_dtype(device_type, inner_dtype)
-    outer_dot_dtype = mm_dot_operand_dtype(device_type, outer_dtype)
-    if outer_dot_dtype == torch.bfloat16:
-        # The outer dot casts the fp32 intermediate to the operand dtype, and
-        # bf16 loses too much precision there.
-        outer_dot_dtype = torch.float32
+    # Keep bf16 outer dot in fp32: casting the fp32 intermediate to bf16 loses
+    # too much precision.
+    outer_dot_dtype = torch.float16 if outer_dtype == torch.float16 else torch.float32
     dot_dtypes = {
         "INNER_DOT_DTYPE": triton_type(inner_dot_dtype),
         "OUTER_DOT_DTYPE": triton_type(outer_dot_dtype),
@@ -683,25 +648,7 @@ def tuned_b2b_gemm(
                 **dot_dtypes,
                 **config,
             )
-    # Fall back to the two-kernel choice if every fused candidate fails. Force
-    # eager selection so the failure surfaces here rather than in a deferred
-    # MultiTemplateBuffer. Pipelined autotuning cannot select eagerly, so there
-    # keep the unoptimized choice in the candidate set instead.
-    if fused_only and not use_pipelined_autotuning():
-        try:
-            node, _ = autotune_select_algorithm(
-                "b2b_gemm",
-                choices,
-                [A, B, C],
-                layout,
-                return_multi_template=False,
-            )
-            return node
-        except NoValidChoicesError:
-            log.debug(
-                "b2b_gemm: all fused candidates failed, using the unoptimized choice"
-            )
-            choices = []
+    # add the unoptimized choice to mitigate performance degradation
     choices.append(
         _make_unoptimized_b2b_gemm_choice(is_left_assoc, subgraph, [A, B, C], layout)
     )
