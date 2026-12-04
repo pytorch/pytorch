@@ -2380,6 +2380,10 @@ class triton:
     cudagraph_runtime_strict = (
         os.environ.get("TORCHINDUCTOR_CUDAGRAPH_RUNTIME_STRICT") == "1"
     )
+    # Observe host-initialized workspace pointers using optional cupti-python.
+    cudagraph_runtime_indirect_pointers = (
+        os.environ.get("TORCHINDUCTOR_CUDAGRAPH_RUNTIME_INDIRECT_POINTERS") == "1"
+    )
 
     # Should we skip cudagraphing graphs with dynamic shape inputs
     # If False, we will re-record a graph for each unique set of shape inputs
@@ -3653,6 +3657,7 @@ _cache_config_ignore_prefix: list[str] = [
     "cudagraph_policy",
     "triton.cudagraph_runtime",
     "triton.cudagraph_runtime_strict",
+    "triton.cudagraph_runtime_indirect_pointers",
     # tests assume that changes here don't invalidate cache
     "force_disable_cudagraph_TESTING_ONLY",
     # timing affects cache structure, not cache content

@@ -51,6 +51,7 @@ class TestRuntimeNumericState(TestCase):
             "triton.cudagraphs": True,
             "triton.cudagraph_runtime": True,
             "triton.cudagraph_runtime_strict": True,
+            "triton.cudagraph_runtime_indirect_pointers": False,
         }
         retained = []
         with config.patch(options):

@@ -261,6 +261,44 @@ void HostTraceVariant::patch_and_replay(Frame& frame) {
   auto* driver = c10::cuda::DriverAPI::get();
   check_executable();
   mark_dirty(frame);
+  frame.indirect_hosts.resize(indirects_.size());
+  for (size_t i = 0; i < indirects_.size(); ++i) {
+    const IndirectCopy& copy = indirects_[i];
+    auto& host = frame.indirect_hosts[i];
+    host = at::getHostAllocator(at::kCUDA)->allocate(copy.image.size());
+    auto* image = static_cast<uint8_t*>(host.get());
+    std::copy(copy.image.begin(), copy.image.end(), image);
+    for (const Field& field : copy.fields) {
+      const int64_t value = field_value(field, v, bases);
+      TORCH_CHECK_VALUE(value >= 0, "an indirect pointer is negative");
+      std::memcpy(image + field.offset, &value, sizeof(value));
+    }
+    // A fresh block per invocation lets the CPU enqueue replays while earlier
+    // graphs still read their host sources. The allocator records on free.
+    at::getHostAllocator(at::kCUDA)->record_event(
+        host.get(),
+        host.get_context(),
+        at::cuda::getCurrentCUDAStream(device_));
+    if (copy.record >= 0) {
+      continue;
+    }
+    for (size_t field = 0; field < copy.fields.size();) {
+      const size_t begin = copy.fields[field++].offset;
+      size_t end = begin + sizeof(int64_t);
+      while (field < copy.fields.size() && copy.fields[field].offset == end) {
+        ++field;
+        end += sizeof(int64_t);
+      }
+      // External workspace counters and other non-pointer bytes stay intact.
+      C10_CUDA_CHECK(cudaMemcpyAsync(
+          // NOLINTNEXTLINE(performance-no-int-to-ptr)
+          reinterpret_cast<void*>(copy.destination + begin),
+          image + begin,
+          end - begin,
+          cudaMemcpyHostToDevice,
+          at::cuda::getCurrentCUDAStream(device_)));
+    }
+  }
   auto patch = [&](Record& r, HeldParams& h) {
     if (r.kind == Kind::Memset) {
       const MemsetRow& m = r.memset;
@@ -293,7 +331,11 @@ void HostTraceVariant::patch_and_replay(Frame& frame) {
     }
     if (r.kind == Kind::Memcpy) {
       const MemcpyRow& m = r.copy;
-      const std::array<int64_t, 3> held = memcpy_shape(m, v, bases);
+      std::array<int64_t, 3> held = memcpy_shape(m, v, bases);
+      if (m.indirect >= 0) {
+        held[1] =
+            reinterpret_cast<int64_t>(frame.indirect_hosts[m.indirect].get());
+      }
       // a device node holds its operands' addresses; a host one is set every
       // replay (index_users)
       if (h.initialized && held == h.copy &&
@@ -373,6 +415,9 @@ void HostTraceVariant::patch_and_replay(Frame& frame) {
   // before the work queued on this stream (the replay) completes
   for (size_t i : host_copies_) {
     const Record& r = records_[i];
+    if (r.copy.indirect >= 0) {
+      continue;
+    }
     const int64_t a = r.copy.host_arg;
     TORCH_CHECK(
         a >= 0 && static_cast<size_t>(a) < frame.count &&
