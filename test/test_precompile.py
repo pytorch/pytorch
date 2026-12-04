@@ -6034,8 +6034,14 @@ class TestPrecompileDynamoCapture(TestCase):
             # The artifact records the mode's expansion, not the mode's name.
             kwargs = {"mode": "max-autotune-no-cudagraphs"}
             expected = list_mode_options(kwargs["mode"])
+        # The CUDA graph settings the capture's compiles ran under are recorded
+        # beside its options. Here they come from the ambient config, and
+        # cudagraph_trees is not the loading process's default.
+        settings = {"triton.cudagraphs": False, "triton.cudagraph_trees": False}
+        expected = {**settings, **expected}
         with (
             torch.no_grad(),
+            torch._inductor.config.patch(settings),
             self._capture(self.mod.tags_compiled, **kwargs) as cap,
         ):
             cap(self.model, self.x2)
@@ -6253,20 +6259,22 @@ class TestPrecompileDynamoCapture(TestCase):
         self.addCleanup(callback.callback_handler.remove_start_callback, record)
         return seen
 
-    def test_a_capture_holds_cudagraph_trees_to_the_value_it_records(self):
-        seen = self._compiles_see("triton.cudagraph_trees")
+    @parametrize("setting", ["cudagraph_trees", "cudagraphs"])
+    def test_a_capture_holds_a_cudagraph_setting_to_the_value_it_records(self, setting):
+        key = f"triton.{setting}"
+        seen = self._compiles_see(key)
         # Read when capture() is called, here from the ambient config: nothing
         # but the session holds the captured calls to it.
-        with torch._inductor.config.patch({"triton.cudagraph_trees": False}):
+        with torch._inductor.config.patch({key: False}):
             session = self._capture(self.mod.single)
         with session as cap:
-            with torch._inductor.config.patch({"triton.cudagraph_trees": True}):
+            with torch._inductor.config.patch({key: True}):
                 cap(self.model, self.x2)
         self.assertEqual(seen, [False])
         with open(self.artifact) as artifact:
             meta = _parse_artifact_metadata(artifact.read())
         records = meta["CUDAGRAPH_CONFIG"].values()
-        self.assertEqual([r["triton.cudagraph_trees"] for r in records], [False])
+        self.assertEqual([r[key] for r in records], [False])
 
     @parametrize("partition,capturable", [(True, True), (False, True), (False, False)])
     def test_a_float_argument_stays_dynamic_unless_graph_partition_is_off(
@@ -6773,7 +6781,8 @@ def cudagraph_config():
 
 torch.cuda.CUDAGraph.capture_begin = counting_capture_begin
 ambient = cudagraph_config()
-f = torch.compiler.precompile.load(artifact, cache)
+allow = saved["serve_time"]
+f = torch.compiler.precompile.load(artifact, cache, allow_serve_time_compiles=allow)
 # load() patches the artifact's config around the post-compile, and sets nothing.
 assert cudagraph_config() == ambient
 training = saved["expected_grad"] is not None
@@ -6858,6 +6867,7 @@ class TestPrecompileCudagraphs(TestCase):
         mark_step=False,
         expected_grad=None,
         calls=None,
+        serve_time=False,
     ):
         # Calls the loaded artifact three times, on the model and self.x (or on
         # each of calls' (args, expected) in turn), in a fresh process whose
@@ -6868,11 +6878,13 @@ class TestPrecompileCudagraphs(TestCase):
         #   trees: whether it made a CUDA graph tree manager
         #   skips: its cudagraph skips
         # With expected_grad, each call also runs the backward.
+        # serve_time loads with allow_serve_time_compiles.
         state = os.path.join(self.dir, "state.pt")
         saved = {
             "calls": calls or [((self.x,), expected)],
             "expected_grad": expected_grad,
             "mark_step": mark_step,
+            "serve_time": serve_time,
         }
         torch.save({"state_dict": self.model.state_dict(), **saved}, state)
         argv = [self.dir, self.module_name, self.artifact, self.cache, state]
@@ -6885,8 +6897,8 @@ class TestPrecompileCudagraphs(TestCase):
         )
         self.assertEqual(out.returncode, 0, out.stderr)
         served = json.loads(out.stdout.splitlines()[-1])
-        # The artifact served the calls: the loading process compiled nothing.
-        self.assertEqual(served.pop("compiles"), 0)
+        # The loading process compiles only what it may.
+        self.assertEqual(served.pop("compiles") > 0, serve_time)
         return served
 
     @parametrize("serving", ["standalone", "installed"])
@@ -7043,6 +7055,30 @@ class TestPrecompileCudagraphs(TestCase):
         self.assertEqual(self._records(meta), [True])
         served = self._serve_in_fresh_process(y)
         self.assertEqual((served["captured"], served["skips"]), (0, 1))
+
+    @parametrize("cudagraphs", [False, True])
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
+    def test_a_serve_time_compile_takes_the_capture_cudagraph_settings(
+        self, cudagraphs
+    ):
+        fn = self.mod.calls_breaking_helper
+        # The capture takes both from the ambient config, not from options.
+        settings = {"triton.cudagraphs": cudagraphs, "triton.cudagraph_trees": True}
+        with torch._inductor.config.patch(settings):
+            _, meta = self._capture_step(fn)
+        self.assertEqual(meta["INDUCTOR_OPTIONS"], settings)
+        # A shape no captured variant covers, so every graph serving it is
+        # compiled in the loading process, whose own flag says the opposite.
+        miss = torch.randn(6, 8, device="cuda")
+        with torch.no_grad():
+            calls = [((miss,), fn(self.model, miss))]
+        env = {"TORCHINDUCTOR_CUDAGRAPHS": "0" if cudagraphs else "1"}
+        served = self._serve_in_fresh_process(env=env, calls=calls, serve_time=True)
+        # recorded says the miss ran as a CUDA graph: captured also counts the
+        # pool graph a tree manager captures before any graph records.
+        self.assertEqual(served["recorded"] > 0, cudagraphs)
+        self.assertEqual(served["captured"] > 0, cudagraphs)
+        self.assertEqual(served["skips"], 0)
 
 
 def _exception_chain(exc: BaseException | None) -> str:
