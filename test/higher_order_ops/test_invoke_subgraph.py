@@ -6889,9 +6889,7 @@ class TestInvokeSubgraphReuseHashFn(TestCase):
         """Hash fn that uses tensor shape to differentiate inputs."""
 
         def hash_fn(x):
-            return _shape_bucket(x.shape[0]) if lookup else x.shape[0]
-
-        lookup = False
+            return _shape_bucket(x.shape[0])
 
         @nested_compile_region(reuse_hash_fn=hash_fn)
         def gn(x):
@@ -6912,7 +6910,6 @@ class TestInvokeSubgraphReuseHashFn(TestCase):
         with self._count_speculate_calls() as count:
             res = torch.compile(fn, backend="aot_eager", fullgraph=True)(x4, x8a, x8b)
 
-        lookup = True
         session = precompile_capture(fn, backend="eager")
         with session as call, self._count_speculate_calls() as captured:
             self.assertEqual(call(x4, x8a, x8b), ref)

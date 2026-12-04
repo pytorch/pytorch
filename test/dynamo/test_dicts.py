@@ -61,6 +61,17 @@ class DummyUserDict(UserDict):
     pass
 
 
+def _copy_mapping(kind, operation, source, *args):
+    if operation == "construct":
+        return kind(*args, source)
+    dst = kind(*args)
+    if operation == "update":
+        dst.update(source)
+    else:
+        dst |= source
+    return dst
+
+
 class FakeMapping:
     def __init__(self, value: Any) -> None:
         self._value = value
@@ -1525,14 +1536,21 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
         d = ReversedDict(d)
 
-        @torch.compile(backend="eager")
         def fn(x, d):
             # Forces side effects attribute reapplication logic
             d.sample = 1
             d["baz"] = 4
             return x * d["foo"] * d["bar"]
 
-        fn(torch.randn(4), d)
+        # Replay must resolve builtin operations independently of the frame's globals.
+        frame_globals = {**fn.__globals__, "type": None, "dict": None}
+        fn = types.FunctionType(fn.__code__, frame_globals)
+        counter = torch._dynamo.testing.CompileCounter()
+        fn = torch.compile(fn, backend=counter, fullgraph=True)
+        self.assertEqual(fn(torch.ones(4), d), torch.full((4,), 2.0))
+        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(list(dict.items(d)), [("foo", 1), ("bar", 2), ("baz", 4)])
+        self.assertEqual(d.sample, 1)
         # This is intentional because the dict is mutated, so we will have a recompilation.
         fn(torch.randn(4), d)
         with unittest.mock.patch("torch._dynamo.config.error_on_recompile", True):
@@ -1557,6 +1575,24 @@ class DictTests(torch._dynamo.test_case.TestCase):
         fn(torch.randn(4), d)
         with unittest.mock.patch("torch._dynamo.config.error_on_recompile", True):
             fn(torch.randn(4), d)
+
+    @parametrize("kind", [dict, OrderedDict, defaultdict])
+    @parametrize("subclass", [False, True])
+    @parametrize("operation", ["construct", "update", "ior"])
+    def test_mapping_copies_guard_hook_keys(self, kind, subclass, operation):
+        cls = type("Mapping", (kind,), {}) if subclass else kind
+        args = (None,) if kind is defaultdict else ()
+
+        def fn(x, module):
+            hooks = module._forward_hooks
+            return x + (key in _copy_mapping(cls, operation, hooks, *args))
+
+        first, second, x = torch.nn.Identity(), torch.nn.Identity(), torch.zeros(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        key = first.register_forward_hook(lambda *args: None).id
+        second.register_forward_hook(first._forward_hooks[key])
+        self.assertEqual(compiled(x, first), x + 1)
+        self.assertEqual(compiled(x, second), x)
 
     def test_dict_guard_on_keys_order(self):
         d = {

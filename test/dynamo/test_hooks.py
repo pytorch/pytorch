@@ -5,8 +5,9 @@ import copy
 import enum
 import functools
 import operator
+import types
 import unittest
-from collections import defaultdict, OrderedDict
+from collections import defaultdict, OrderedDict, UserDict
 from unittest.mock import patch
 
 import torch
@@ -67,8 +68,8 @@ def identity_forward_hook(module, args, output):
     return output
 
 
-def add_one(module, args, output):
-    return output + 1
+def add_one(module, args, *rest):
+    return rest[-1] + 1
 
 
 def add_two(module, args, output):
@@ -122,6 +123,52 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
         opt = torch._dynamo.optimize(counter, nopython=True, guard_export_fn=record)
         return opt(fn), counter
 
+    @parametrize("subclass", [False, True])
+    @parametrize(
+        "op",
+        ["forward", "forward_kwargs", "call_values", "unpack", "empty_unpack"]
+        + ["keys", "values", "items", "len_keys"],
+    )
+    def test_hook_dict_iteration_order(self, op, subclass):
+        kind = type("HookDict", (dict,), {}) if subclass else dict
+
+        def fn(x, module):
+            if op in ("forward", "forward_kwargs"):
+                return module(x)
+            hooks = module._forward_hooks
+            if op in ("call_values", "unpack", "empty_unpack"):
+                values = hooks.values()
+                for hook in values if op == "call_values" else [*values]:
+                    x = hook(module, (x,), x)
+                return x if op == "call_values" else (x + 1, [*hooks], [*hooks.items()])
+            if op == "len_keys":
+                return x + 1, len(hooks.keys())
+            view = getattr(hooks, op)()
+            return x + len(view), type(view), list(view)
+
+        compiled, counter = self.compile_counted(fn)
+        x = torch.ones(1)
+        callbacks = () if op == "empty_unpack" else (add_one, hook_arity)
+        for _ in range(2):
+            module = torch.nn.Identity()
+            for hook in callbacks:
+                module.register_forward_hook(hook, with_kwargs=op == "forward_kwargs")
+            module._forward_hooks = kind(module._forward_hooks)
+            self.assertEqual(compiled(x, module), fn(x, module))
+            self.assertEqual(counter.frame_count, 1)
+        if op == "empty_unpack":
+            return
+        hooks = module._forward_hooks
+        module._forward_hooks = kind(reversed(hooks.items()))
+        self.assertEqual(compiled(x, module), fn(x, module))
+        # Plain keys retain storage positions, so returned IDs need no order specialization.
+        self.assertEqual(counter.frame_count, 1 if op in ("len_keys", "keys") else 2)
+        if op == "forward" and kind is dict:
+            for callback in (add_one, add_two):
+                module._forward_hooks = UserDict({1: callback})
+                self.assertEqual(compiled(x, module), module(x))
+            self.assertEqual(counter.frame_count, 4)
+
     @parametrize("mapping_type", [dict, OrderedDict])
     @parametrize("populated", [False, True])
     @parametrize("mutation", ["attr", "content"])
@@ -137,6 +184,11 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
             hooks[1] = hook_arity
             return module(x) + 1, hooks[1] is hook_arity
 
+        if mutation == "content":
+            # Registry mutation replay shares the compiled frame's globals.
+            fn = types.FunctionType(
+                fn.__code__, {**fn.__globals__, "type": None}, closure=fn.__closure__
+            )
         compiled, counter = self.compile_counted(fn)
 
         def run(call, marker):
@@ -686,6 +738,7 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
                 for result in actual[1:3]:
                     self.assertIs(type(result), mapping_type)
 
+    @parametrize("mapping_type", [dict, OrderedDict])
     @parametrize(
         "operation",
         [
@@ -702,6 +755,7 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
             subtest(lambda d: 1 in frozenset(d), name="frozenset"),
             subtest(lambda d: 1 in HookKeyFrozenSet(d), name="frozenset_subclass"),
             subtest(lambda d: 1 in dict.fromkeys(set(d)), name="fromkeys"),
+            subtest(lambda d: 1 in dict.fromkeys(d), name="fromkeys_mapping"),
             subtest(lambda d: 1 in {0}.union(d), name="union"),
             subtest(lambda d: 1 in {1}.intersection(d), name="intersection"),
             subtest(lambda d: 1 in {1}.difference(d), name="difference"),
@@ -717,10 +771,7 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
         ],
     )
     @torch._dynamo.config.patch(allow_unspec_int_on_nn_module=True)
-    def test_materialized_hook_keys(self, operation):
-        self._check_materialized_hook_keys(operation)
-
-    def _check_materialized_hook_keys(self, operation):
+    def test_materialized_hook_keys(self, operation, mapping_type):
         def check(ctx):
             hooks = ctx.get_local("hooks")
             self.assertFalse(
@@ -737,6 +788,7 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
         x = torch.ones(1)
         for keys in ((2, 3), (4, 3), (1, 3), (4, 3)):
             module = torch.nn.Identity()
+            module._forward_hooks = mapping_type()
             for key in keys:
                 module._forward_hooks[key] = identity_forward_hook
             self.assertEqual(compiled(x, module), fn(x, module))
@@ -903,7 +955,7 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
                 result = callback(module, (result,), result)
             return result + 1, keys, bool(hooks), type(hooks)
 
-        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        compiled, counter = self.compile_counted(fn)
         x = torch.ones(1)
         for _ in range(2):
             module = torch.nn.Identity()
@@ -914,6 +966,10 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
                 fn(x, module), (x + (5 if populated else 3), [7], populated, Hooks)
             )
             self.assertEqual(compiled(x, module), fn(x, module))
+        self.assertEqual(counter.frame_count, 1)
+        with patch.object(Hooks, "items", mapping_type.items):
+            self.assertEqual(compiled(x, module), fn(x, module))
+        self.assertEqual(counter.frame_count, 2)
 
 
 class HooksTests(torch._dynamo.test_case.TestCase):
