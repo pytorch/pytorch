@@ -3697,7 +3697,7 @@ class DictBuiltinVariable(TypeVariable):
             obj = args[0].realize()
             if isinstance(obj, ConstDictVariable):
                 obj.check_base_dict_mutation(name)
-            if name == "__repr__":
+            if name in (*_RICH_CMP_DUNDERS, "__repr__", "__iter__"):
                 if not isinstance(obj, ConstDictVariable):
                     unimplemented(
                         gb_type="Unsupported builtin dictionary storage operation",

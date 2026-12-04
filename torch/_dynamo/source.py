@@ -369,8 +369,11 @@ class GenericAttrSource(ChainedSource):
             )
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.load_import_from("builtins", "object")
+        codegen.load_method("__getattribute__")
         codegen(self.base)
-        codegen.extend_output(codegen.create_load_attrs(self.member))
+        codegen.append_output(codegen.create_load_const(self.member))
+        codegen.call_method(2)
 
     @functools.cached_property
     def _name_template(self) -> str:

@@ -490,6 +490,8 @@ def install_object_alias_pattern_guard(
     aliases: Sequence[int],
     verbose_code_parts: list[str],
     user_stack: traceback.StackSummary | None,
+    *,
+    disjoint: bool = False,
 ) -> None: ...
 def install_nn_module_hook_membership_guard(
     hooks: GuardManager,

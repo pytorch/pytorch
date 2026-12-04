@@ -3298,19 +3298,28 @@ class RelationalGuard : public LeafGuard {
 
 // Shared state for one ordered receiver-alias pattern.
 struct ObjectAliasPatternState {
-  explicit ObjectAliasPatternState(size_t size) : representatives(size) {
+  ObjectAliasPatternState(size_t size, bool disjoint)
+      : representatives(size), disjoint(disjoint) {
     classes.reserve(size);
   }
 
   bool check(PyObject* value, size_t alias) {
     dirty = true;
-    if (representatives[alias]) {
+    if (!disjoint && representatives[alias]) {
       return representatives[alias].ptr() == value;
     }
-    if (!classes.emplace(value, alias).second) {
-      return false;
+    auto [it, inserted] = classes.emplace(value, alias);
+    if (!inserted) {
+      return disjoint && it->second == alias;
     }
     // Accessors can return temporary objects; keep them alive until reset.
+    if (disjoint) {
+      alias = classes.size() - 1;
+      // Individual leaves can also be called directly without a root reset.
+      if (alias == representatives.size()) {
+        representatives.emplace_back();
+      }
+    }
     representatives[alias] = py::reinterpret_borrow<py::object>(value);
     return true;
   }
@@ -3328,6 +3337,8 @@ struct ObjectAliasPatternState {
 
   std::vector<py::object> representatives;
   ska::flat_hash_map<PyObject*, size_t> classes;
+  // Disjoint groups permit both repeated and distinct objects within a group.
+  const bool disjoint;
   bool dirty = false;
 };
 
@@ -6348,17 +6359,14 @@ GuardManager* clone_guard_manager(
 
 std::shared_ptr<RelationalGuard> OBJECT_ALIAS_PATTERN::clone(
     RootGuardManager* root) {
-  return std::make_shared<OBJECT_ALIAS_PATTERN>(
-      root,
-      root->clone_relational_state(
-          _state.get(),
-          [&] {
-            return std::make_shared<ObjectAliasPatternState>(
-                _state->representatives.size());
-          }),
-      _alias,
-      verbose_code_parts(),
-      get_user_stack());
+  auto state = root->clone_relational_state(_state.get(), [&] {
+    return std::make_shared<ObjectAliasPatternState>(
+        _state->representatives.size(), _state->disjoint);
+  });
+  return root->clone_relational_state(this, [&] {
+    return std::make_shared<OBJECT_ALIAS_PATTERN>(
+        root, state, _alias, verbose_code_parts(), get_user_stack());
+  });
 }
 
 std::shared_ptr<RelationalGuard> OBJECT_ALIASING::clone(
@@ -8768,7 +8776,8 @@ void install_object_alias_pattern_guard(
     const std::vector<GuardManager*>& managers,
     const std::vector<size_t>& aliases,
     py::object verbose_code_parts,
-    py::object user_stack) {
+    py::object user_stack,
+    bool disjoint) {
   TORCH_CHECK(
       !managers.empty() && managers.size() == aliases.size(),
       "Alias guard managers and labels must be nonempty and have the same length");
@@ -8782,12 +8791,17 @@ void install_object_alias_pattern_guard(
         aliases[i] <= i && aliases[aliases[i]] == aliases[i],
         "Alias guard labels must identify each class's first participant");
   }
-  auto state = std::make_shared<ObjectAliasPatternState>(managers.size());
+  auto state =
+      std::make_shared<ObjectAliasPatternState>(managers.size(), disjoint);
+  std::vector<std::shared_ptr<OBJECT_ALIAS_PATTERN>> guards(managers.size());
   for (size_t i = 0; i < managers.size(); ++i) {
-    auto guard = std::make_shared<OBJECT_ALIAS_PATTERN>(
-        root, state, aliases[i], verbose_code_parts, user_stack);
-    root->add_relational_guard_resetter(guard);
-    managers[i]->add_permitted_leaf_guard(std::move(guard));
+    auto& guard = guards[aliases[i]];
+    if (!guard) {
+      guard = std::make_shared<OBJECT_ALIAS_PATTERN>(
+          root, state, aliases[i], verbose_code_parts, user_stack);
+      root->add_relational_guard_resetter(guard);
+    }
+    managers[i]->add_permitted_leaf_guard(guard);
   }
 }
 
@@ -10605,7 +10619,14 @@ PyObject* torch_c_dynamo_guards_init() {
       RelationalGuard,
       std::shared_ptr<OBJECT_ALIAS_PATTERN>>(py_m, "OBJECT_ALIAS_PATTERN");
   py_m.def(
-      "install_object_alias_pattern_guard", install_object_alias_pattern_guard);
+      "install_object_alias_pattern_guard",
+      install_object_alias_pattern_guard,
+      py::arg("guard_managers"),
+      py::arg("aliases"),
+      py::arg("verbose_code_parts"),
+      py::arg("user_stack"),
+      py::kw_only(),
+      py::arg("disjoint") = false);
   py_m.def(
       "install_nn_module_hook_membership_guard",
       install_nn_module_hook_membership_guard);

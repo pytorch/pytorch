@@ -787,6 +787,8 @@ class OutputGraph(OutputGraphCommon):
         # Map from graph input's `Source` to its `VariableTracker` to
         # de-duplicate graph inputs by source and reuse the tracker
         self.input_source_to_var: dict[Source, VariableTracker] = {}
+        self.ordered_dict_namespaces: dict[Source, tuple[object, VariableTracker]] = {}
+        self.dict_alias_sources: dict[VariableTracker, set[Source]] = {}
         self.builtin_method_keys = BuiltinMethodKeyTracker()
         # List of TensorVariables that are leaf tensors created in-graph
         # (e.g., nn.Parameter via tracable_create_parameter). These need to be
@@ -2832,6 +2834,8 @@ class OutputGraph(OutputGraphCommon):
             self.side_effects.prune_dead_object_new(tx)
         self.raise_pending_event_record_violations_if_escaping(tx, all_stack_values)
 
+        if self.ordered_dict_namespaces:
+            variables.OrderedDictVariable.guard_namespace_mutations(tx)
         self.builtin_method_keys.install_alias_guard()
         return all_stack_locals_metas
 
@@ -4004,6 +4008,8 @@ class OutputGraph(OutputGraphCommon):
         self.dynamo_flat_name_to_original_fqn.clear()
         self.tracing_context.clear()
         self.input_source_to_var.clear()
+        self.ordered_dict_namespaces.clear()
+        self.dict_alias_sources.clear()
         self.builtin_method_keys.clear()
         self.leaf_var_creation_order.clear()
         self.unspec_variable_map.clear()

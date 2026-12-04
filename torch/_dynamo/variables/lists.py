@@ -52,7 +52,6 @@ from ..utils import (
     iter_contains,
     no_keywords,
     no_positional,
-    odict_values,
     raise_args_mismatch,
     range_iterator,
     set_example_value,
@@ -152,7 +151,6 @@ class BaseListVariable(VariableTracker):
             slice: SliceVariable,
             torch.Size: SizeVariable,
             tuple: TupleVariable,
-            odict_values: ListVariable,
             torch.nn.ParameterList: ListVariable,
             torch.nn.ModuleList: ListVariable,
             collections.deque: DequeVariable,
@@ -573,6 +571,8 @@ class BaseListVariable(VariableTracker):
                 OrderedSetVariable,
             ),
         ):
+            if isinstance(args[0], ConstDictVariable):
+                args[0].install_dict_order_guard(tx)
             items = [item.vt for item in args[0].items]
             self.items.extend(items)
         elif isinstance(args[0], ConstantVariable):
