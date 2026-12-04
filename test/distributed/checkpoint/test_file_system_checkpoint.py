@@ -548,11 +548,15 @@ class TestDistributedStateDictSaveLoadWithCaching(ShardedTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     def setUp(self) -> None:
-        backend = dist.Backend.default_device_backend_map.get(self.device_type)
-        if backend is None or not dist.is_backend_available(backend):
-            self.skipTest(f"No distributed backend available for {self.device_type}")
-        if torch.get_device_module(self.device_type).device_count() < self.world_size:
-            self.skipTest(f"requires {self.world_size} {self.device_type} devices")
+        device = self.device_type
+        try:
+            backend = dist.get_default_backend_for_device(device)
+        except ValueError as error:
+            self.skipTest(str(error))
+        if not dist.is_backend_available(backend):
+            self.skipTest(f"No distributed backend available for {device}")
+        if torch.get_device_module(device).device_count() < self.world_size:
+            self.skipTest(f"requires {self.world_size} {device} devices")
         super().setUp()
 
     @property
