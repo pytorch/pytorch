@@ -21,7 +21,7 @@ import warnings
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from ctypes import byref, c_size_t, c_void_p, CDLL
-from typing import Any, cast, IO, TYPE_CHECKING
+from typing import Any, cast, IO, ParamSpec, TYPE_CHECKING, TypeVar
 from typing_extensions import override
 
 import torch
@@ -214,9 +214,9 @@ class TuningProcess:
             # Some internal usages need a modified LD_LIBRARY_PATH.
             "LD_LIBRARY_PATH": get_ld_library_path(),
             # This will cause the subprocs to profile using the profiler.
-            "TORCHINDUCTOR_PROFILE_WITH_DO_BENCH_USING_PROFILING": "1"
-            if config.profile_bandwidth_with_do_bench_using_profiling
-            else "0",
+            "TORCHINDUCTOR_PROFILE_WITH_DO_BENCH_USING_PROFILING": (
+                "1" if config.profile_bandwidth_with_do_bench_using_profiling else "0"
+            ),
         }
         if self.device is not None:
             env[get_visible_devices_env_var()] = str(self.device)
@@ -317,6 +317,30 @@ class TuningProcess:
         self.start()
 
 
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+class _AutotuneThreadPoolExecutor(ThreadPoolExecutor):
+    @override
+    def submit(
+        self, fn: Callable[_P, _R], /, *args: _P.args, **kwargs: _P.kwargs
+    ) -> Future[_R]:
+        # Workers need the submitting thread's config settings (ContextVars) and
+        # deterministic algorithms setting (ATen thread-local state).
+        ctx = contextvars.copy_context()
+        deterministic_algorithms = (
+            torch.are_deterministic_algorithms_enabled(),
+            torch.is_deterministic_algorithms_warn_only_enabled(),
+        )
+
+        def run() -> _R:
+            with torch._deterministic_algorithms_override(deterministic_algorithms):
+                return ctx.run(fn, *args, **kwargs)
+
+        return super().submit(run)
+
+
 class TuningPoolBase:
     """
     Base class for pools that benchmark kernels in parallel across devices.
@@ -328,7 +352,9 @@ class TuningPoolBase:
     accordingly.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self, executor_cls: type[ThreadPoolExecutor] = ThreadPoolExecutor
+    ) -> None:
         self.devices = self.get_device_list()
         autotuning_log.debug(
             "%s autotune device list: %s", type(self).__name__, self.devices
@@ -336,7 +362,7 @@ class TuningPoolBase:
 
         # Threads block on an available per-device resource, so match the
         # number of threads to the number of devices.
-        self.executor = ThreadPoolExecutor(max_workers=len(self.devices))
+        self.executor = executor_cls(max_workers=len(self.devices))
 
     @staticmethod
     def get_device_list() -> Sequence[int | None]:
@@ -477,7 +503,7 @@ class TuningThreadPool(TuningPoolBase):
         """
         Initialize the thread pool with per-device locks.
         """
-        super().__init__()
+        super().__init__(_AutotuneThreadPoolExecutor)
 
         # Create locks for thread-safe device access
         self.device_locks = {device: threading.Lock() for device in self.devices}
@@ -760,6 +786,43 @@ class BenchmarkRequest:
             self.cleanup_run_fn()
 
 
+class _TestTunableOpJob:
+    """Supports unit testing. Runs a TunableOp BenchmarkJob with torch.cuda stubbed.
+
+    Defined here, not in the test file, for the same reason as
+    _TestBenchmarkRequest: the TuningProcess child has only torch on its path.
+    Stubbing matters because the job drives real TunableOp entry points --
+    set_device, the enable flags, the snapshotted setters -- and those need a
+    GPU, which the generic worker tests do not have.
+    """
+
+    def __init__(self, job: Any, record_path: str | None = None) -> None:
+        self.job = job
+        self.record_path = record_path
+
+    @property
+    def bmreq(self) -> Any:
+        # submit() reads the request to pick the device.
+        return self.job.bmreq
+
+    def __call__(self, device: int, filename: str, settings: dict[str, Any]) -> float:
+        import json
+        from unittest import mock
+
+        tunable = mock.MagicMock()
+        with (
+            mock.patch("torch.cuda.set_device"),
+            mock.patch("torch.cuda.tunable", tunable),
+            mock.patch("torch.cuda.empty_cache"),
+        ):
+            result = self.job(device, filename, settings)
+        if self.record_path is not None:
+            calls = [[n, list(a), k] for n, a, k in tunable.mock_calls]
+            with open(self.record_path, "w") as f:
+                json.dump(calls, f, default=repr)
+        return result
+
+
 class _TestBenchmarkRequest(BenchmarkRequest):
     """
     Supports unit testing. Defined in this file instead of the test file so the
@@ -797,6 +860,28 @@ class _TestBenchmarkRequest(BenchmarkRequest):
         if self.crash:
             sys.exit(1)
         return self.result
+
+
+class _TestTunableMatmulRequest(_TestBenchmarkRequest):
+    """Runs a real small matmul so the child's TunableOp manager tunes/records.
+
+    Defined here (not the test file) so the TuningProcess child can unpickle
+    it. Lets a GPU test submit a real BenchmarkJob through a real worker and
+    assert on the results file both processes share.
+    """
+
+    def benchmark(
+        self, *input_tensors: torch.Tensor, out: torch.Tensor | None = None
+    ) -> float:
+        a = torch.randn(64, 64, device="cuda")
+        b = torch.randn(64, 64, device="cuda")
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        # Result deliberately unused: the point is that the op runs, so the
+        # child's TunableOp manager tunes and records it.
+        torch.matmul(a, b)
+        torch.cuda.synchronize()
+        return (time.perf_counter() - start) * 1000.0
 
 
 class _TestEnvBenchmarkRequest:
@@ -1763,8 +1848,10 @@ class AutotuneProcessPool:
         from torch._inductor.utils import should_use_thread_workers
 
         if should_use_thread_workers():
-            pool: ProcessPoolExecutor | ThreadPoolExecutor = ThreadPoolExecutor(
-                max_workers=1,
+            pool: ProcessPoolExecutor | ThreadPoolExecutor = (
+                _AutotuneThreadPoolExecutor(
+                    max_workers=1,
+                )
             )
             autotuning_log.info("AutotuneProcessPool created (thread mode)")
         else:
@@ -1918,7 +2005,7 @@ class PrecompileThreadPool:
     _lock = threading.Lock()
 
     def __init__(self, max_workers: int = 4):
-        self._executor = ThreadPoolExecutor(max_workers=max_workers)
+        self._executor = _AutotuneThreadPoolExecutor(max_workers=max_workers)
 
     @classmethod
     def get_instance(cls) -> PrecompileThreadPool:
@@ -1931,9 +2018,6 @@ class PrecompileThreadPool:
         return cls._instance
 
     def submit(self, fn, *args, **kwargs):
-        ctx = contextvars.copy_context()
-        # Need to copy context so workers have access to the correct config settings
-        fn = functools.partial(ctx.run, fn)
         return self._executor.submit(fn, *args, **kwargs)
 
     def _shutdown(self, wait: bool = False):

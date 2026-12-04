@@ -782,7 +782,9 @@ partial_fn = functools.partial(fn, scale=2)
                 p.keywords["native"] == "before",
                 "added" in p.keywords,
             )
-            return p, projections, assumptions, x.sin()
+            # Use the merged values, so they are value-guarded instead of kept
+            # as lazy pass-through constants that never recompile.
+            return p, projections, assumptions, x.sin() + sum(assumptions)
 
         graphs, runs, escaped = [], [], []
 
@@ -830,20 +832,20 @@ partial_fn = functools.partial(fn, scale=2)
         for partial, result in escaped:
             self.assertEqual(partial(), result)
 
-    def test_functools_partial_traced_setattr_graph_breaks(self):
-        # Flattening partials created while tracing relies on setattr on them
-        # graph breaking, so their instance dict is never set.
+    def test_functools_partial_traced_setattr_not_flattened(self):
+        # setattr creates the instance dict of a partial built while tracing,
+        # so like CPython the outer partial must wrap it, not flatten it.
         def fn(x):
             inner = functools.partial(capture_args, "a")
             inner.attr = "spam"
             p = functools.partial(inner, bar=True)
-            return p.func is inner, p(x.sin())
+            return (p.func is inner, p.func.attr, p.args, p.keywords), p(x.sin())
 
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        with self.assertRaisesRegex(
-            Unsupported, r"setattr\(\) is not supported on type partial"
-        ):
-            opt_fn(torch.randn(3))
+        x = torch.randn(3)
+        ref = fn(x)
+        self.assertEqual(ref[0], (True, "spam", (), {"bar": True}))
+        self.assertEqual(opt_fn(x), ref)
 
     @make_test
     def test_itertools_product(a, b):
@@ -4001,6 +4003,21 @@ partial_fn = functools.partial(fn, scale=2)
                 return x * param
             case {"b": param}:
                 return x / param
+
+    # nn.GRU is traced as a DelayGraphBreakVariable, which has no python_type()
+    def test_match_mapping_and_sequence_graph_break(self):
+        def fn(m, x):
+            match m:
+                case {"a": _}:
+                    return x + 1
+                case [_, *_]:
+                    return x + 2
+                case _:
+                    return x - 1
+
+        gru = torch.nn.GRU(4, 4)
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager")(gru, x), fn(gru, x))
 
     @parametrize("name, expected", (("ceil", 42), ("floor", 7), ("trunc", 3)))
     def test_math_ceil_floor_trunc_custom_object(self, name, expected):
@@ -8186,6 +8203,22 @@ class FunctionTestsCudaOnly(torch._dynamo.test_case.TestCase):
         )
 
 
+class FunctionTestsXpuOnly(torch._dynamo.test_case.TestCase):
+    """Tests XPU-only device properties unavailable on other accelerators."""
+
+    hw_classification = HardwareClassification.XPU
+
+    def test_get_device_properties_tensor_device(self, device):
+        def fn(a):
+            x = a.to(device)
+            prop = torch.xpu.get_device_properties(x.device)
+            return x + prop.gpu_subslice_count
+
+        torch._dynamo.testing.standard_test(
+            self, fn=fn, nargs=1, expected_frame_count=1
+        )
+
+
 class FunctionTestsDevice(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -10893,9 +10926,16 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(ctx.exception.gb_type, "Call to a wrapped bound method")
 
 
-_FUNCTION_DEVICE_TEST_BASES = (FunctionTestsCudaOnly, FunctionTestsDevice)
+_FUNCTION_DEVICE_TEST_BASES = (
+    FunctionTestsCudaOnly,
+    FunctionTestsXpuOnly,
+    FunctionTestsDevice,
+)
 
 instantiate_device_type_tests(FunctionTestsCudaOnly, globals(), only_for="cuda")
+instantiate_device_type_tests(
+    FunctionTestsXpuOnly, globals(), only_for="xpu", allow_xpu=True
+)
 instantiate_device_type_tests(
     FunctionTestsDevice, globals(), except_for="cpu", allow_xpu=True
 )

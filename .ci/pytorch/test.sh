@@ -658,7 +658,8 @@ test_python_smoke_b200() {
   install_cutlass_operators
   (
     setup_cuda_smoke_compat
-    time env LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH" python test/run_test.py --include test_cuda -k "greencontext or LocalizedAllocator" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
+    time env LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH" python test/run_test.py --include test_cuda -k "greencontext or LocalizedAllocator or rewrite_small_memsets" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
+    time env LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH" python test/run_test.py --include test_cuda_graph_utils -k "memset" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
   )
   time python test/run_test.py \
     --include \
@@ -720,6 +721,57 @@ test_python_smoke_b200() {
   time python test/run_test.py \
     --include $(find test/python_native -name 'test_*.py' -printf '%P\n' | sed 's|\.py$||; s|^|python_native/|' | sort | tr '\n' ' ') \
     --verbose $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
+  assert_git_not_dirty
+}
+
+test_distributed_rdma() {
+  # Single-node, multi-NIC RDMA tests for torch.distributed._transport (NIXL, Mooncake).
+  # Wheels are per CUDA major; follow the built torch so a CUDA bump fails loudly.
+  local cuda_major gpu_count
+  cuda_major=$(cd test && python -c "import torch; print(torch.version.cuda.split('.')[0])")
+  gpu_count=$(cd test && python -c "import torch; print(torch.cuda.device_count())")
+  if [[ ${gpu_count} -lt 2 ]]; then
+    echo "Need at least 2 GPUs, found: ${gpu_count}"
+    exit 1
+  fi
+  # nixl-cuXX depends on torch, so install it without deps to keep the built torch.
+  pip_install --no-deps nixl==1.5.2 "nixl-cu${cuda_major}==1.5.2"
+  pip_install "mooncake-transfer-engine-cuda${cuda_major}==0.3.14"
+  # supported() swallows import errors, which would turn a broken install into skips.
+  (cd test && python -c "import nixl, mooncake.engine")
+
+  # Tests pin each endpoint to its own NIC, round robin.
+  local rdma_devices=()
+  for port in /sys/class/infiniband/*/ports/1; do
+    [[ -e "${port}" ]] || continue
+    echo "${port}: $(cat "${port}/state" "${port}/link_layer" "${port}/rate" | tr '\n' ' ')"
+    if grep -q ACTIVE "${port}/state"; then
+      rdma_devices+=("$(basename "$(dirname "$(dirname "${port}")")")")
+    fi
+  done
+  nvidia-smi topo -m || true
+  if [[ ${#rdma_devices[@]} -lt 2 ]]; then
+    echo "Need at least 2 active RDMA ports, found: ${rdma_devices[*]}"
+    exit 1
+  fi
+  TORCH_TEST_RDMA_DEVICES=$(IFS=,; echo "${rdma_devices[*]}")
+  export TORCH_TEST_RDMA_DEVICES
+
+  # CUDA jobs exclude GENERIC test classes, which include the Mooncake tests.
+  local run_test=(env PYTORCH_TEST_EXCLUDE_HW_CLASSIFICATION= python test/run_test.py)
+
+  # Default UCX picks shared memory/cuda_ipc for same-host peers; UCX_TLS=rc forces RDMA.
+  # NIXL rejects UCX_TLS without cuda_copy when GPUs are present.
+  time env TORCH_TEST_CUDA_TRANSPORT=1 TORCH_TEST_NIXL=1 UCX_TLS=rc,self,cuda_copy "${run_test[@]}" \
+    --include \
+      distributed/test_transport_cuda_stream \
+      distributed/test_transport_nixl_native \
+    --verbose --upload-artifacts-while-running
+
+  # MC_FORCE_HCA=1 fails instead of silently falling back to NVLink without an HCA.
+  time env RUN_MOONCAKE_INTEGRATION=1 MC_FORCE_HCA=1 "${run_test[@]}" \
+    --include distributed/test_transport_mooncake --verbose --upload-artifacts-while-running
+
   assert_git_not_dirty
 }
 
@@ -3048,6 +3100,8 @@ elif [[ "${TEST_CONFIG}" == smoke ]]; then
   test_python_smoke
 elif [[ "${TEST_CONFIG}" == smoke_b200 ]]; then
   test_python_smoke_b200
+elif [[ "${TEST_CONFIG}" == distributed_rdma ]]; then
+  test_distributed_rdma
 elif [[ "${TEST_CONFIG}" == smoke_xpu ]]; then
   test_python_smoke_xpu
 elif [[ "${TEST_CONFIG}" == dtensor ]]; then
