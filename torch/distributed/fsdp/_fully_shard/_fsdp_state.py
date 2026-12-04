@@ -76,6 +76,10 @@ class FSDPStateContext(Generic[_StateType]):
         # set_partial_backward(True) and cleared by any unscoped backward
         # callback, finalize_backward(), or reset_iter_state().
         self.partial_backward_pending: bool = False
+        # Set when an unscoped with-grad forward registers pre-backward hooks
+        # and cleared by any unscoped backward callback, finalize_backward(),
+        # or reset_iter_state().
+        self.has_pending_with_grad_forward: bool = False
         # Set when automatic backward finalization rejects active overrides,
         # forcing reset_iter_state() before the next root forward.
         self.failed_backward_finalization: bool = False
@@ -337,7 +341,10 @@ class FSDPState(_State):
                 )
             if (
                 torch.is_grad_enabled()
-                and self._state_ctx.partial_backward_states is None
+                and (
+                    self._state_ctx.partial_backward_states is None
+                    or self not in self._state_ctx.partial_backward_states
+                )
                 and not self._state_ctx.manual_backward_finalization
                 and self._state_ctx.partial_backward_pending
             ):
@@ -574,9 +581,20 @@ class FSDPState(_State):
                         # Flush gradients deferred during an earlier partial backward
                         # when this group was not re-entered during the outer backward.
                         fsdp_param_group.post_backward()
+                    elif (
+                        not manual_finalization
+                        and fsdp_param_group._effective_reshard_after_backward
+                    ):
+                        # Reshard groups whose post_backward ran under
+                        # set_manual_reshard(True) without deferring reduction
+                        # and were not re-entered during outer backward.
+                        with _spmd_no_typecheck():
+                            fsdp_param_group.reshard()
                     fsdp_param_group._training_state = TrainingState.IDLE
                 state._training_state = TrainingState.IDLE
             self._state_ctx.partial_backward_pending = scope is not None
+            if scope is None:
+                self._state_ctx.has_pending_with_grad_forward = False
             if is_auto_finalize:
                 self.wait_for_gradient_reduction()
             else:
@@ -637,6 +655,7 @@ class FSDPState(_State):
             if wait_for_gradient_reduction:
                 self.wait_for_gradient_reduction()
             self._state_ctx.partial_backward_pending = False
+            self._state_ctx.has_pending_with_grad_forward = False
 
     def _validate_finalize_backward(self) -> None:
         if self._is_root is None:
@@ -744,6 +763,8 @@ class FSDPState(_State):
             return output
         # In eager, register hooks directly on grad-requiring outputs.
         tensors = collect_grad_tensors(output)
+        if tensors and self._state_ctx.partial_backward_states is None:
+            self._state_ctx.has_pending_with_grad_forward = True
         for t in tensors:
             if t._base is not None:
                 cls = ", ".join(type(m).__name__ for m in self._modules) or "?"
@@ -828,6 +849,7 @@ class FSDPState(_State):
         self._state_ctx.partial_backward_states = None
         self._state_ctx.partial_backward_groups = None
         self._state_ctx.partial_backward_pending = False
+        self._state_ctx.has_pending_with_grad_forward = False
         self._state_ctx.failed_backward_finalization = False
         self._state_ctx.gradient_reduction_pending = False
         self._comm_ctx.active_gradient_reduction = None
@@ -881,10 +903,10 @@ def _register_group_forward_hooks(
     (``iter_forward_root is state`` and ``not is_grad_enabled()`` -- e.g. eval
     or RL logit computation), each call completes the group immediately instead
     of leaving it in ``FORWARD``. When it runs standalone with gradients enabled
-    on grad-free inputs while inside ``set_partial_backward`` or while
-    ``post_forward_order`` is empty, the post-hook attaches ``_pre_backward`` to
-    grad-requiring outputs (or completes immediately if outputs are also
-    grad-free).
+    on grad-free inputs while inside ``set_partial_backward`` or with no
+    with-grad outer forward awaiting backward, the post-hook attaches
+    ``_pre_backward`` to grad-requiring outputs (or completes immediately if
+    outputs are also grad-free).
     """
     modules_set = set(modules)
     modules_to_run = state._modules_to_run_forward
@@ -902,7 +924,7 @@ def _register_group_forward_hooks(
             and not is_bw()
             and (
                 state._state_ctx.partial_backward_states is not None
-                or not state._comm_ctx.post_forward_order
+                or not state._state_ctx.has_pending_with_grad_forward
             )
             and not collect_grad_tensors((args, kwargs))
         )

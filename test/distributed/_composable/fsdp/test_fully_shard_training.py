@@ -4245,34 +4245,40 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
             def forward(self, x):
                 return self.body(x)
 
-        g_mod = _GroupedHeadAux()
-        with torch.no_grad():
-            for p in g_mod.parameters():
-                dist.broadcast(p, src=0)
-        g_ref = copy.deepcopy(g_mod)
-        fully_shard(g_mod.body, mesh=mesh, reshard_after_forward=True)
-        fully_shard([g_mod.head, g_mod.aux], mesh=mesh, reshard_after_forward=True)
-        fully_shard(g_mod, mesh=mesh)
-        x_in = torch.randn(8, 16)
-        g_hidden = g_mod(x_in)
-        _set_all(g_mod.head, True)
-        try:
-            g_mod.head.unshard()
-            c0 = g_hidden[:4].detach().requires_grad_()
-            c1 = g_hidden[4:].detach().requires_grad_()
-            g_mod.head(c0).sum().backward()
-            g_mod.head(c1).sum().backward()
-        finally:
-            _set_all(g_mod.head, False)
-        g_hidden.backward(torch.cat([c0.grad, c1.grad]))
-        self.assertFalse(
-            g_mod.head._get_fsdp_state()._fsdp_param_group._post_backward_pending
-        )
-        self.assertIsInstance(g_mod.head.weight, DTensor)
-        self.assertIsInstance(g_mod.head.weight.grad, DTensor)
-        g_ref.head(g_ref(x_in)).sum().backward()
-        dist.all_reduce(g_ref.head.weight.grad, op=dist.ReduceOp.AVG)
-        self.assertEqual(g_mod.head.weight.grad.full_tensor(), g_ref.head.weight.grad)
+        for defer in (True, False):
+            g_mod = _GroupedHeadAux()
+            with torch.no_grad():
+                for p in g_mod.parameters():
+                    dist.broadcast(p, src=0)
+            g_ref = copy.deepcopy(g_mod)
+            fully_shard(g_mod.body, mesh=mesh, reshard_after_forward=True)
+            fully_shard([g_mod.head, g_mod.aux], mesh=mesh, reshard_after_forward=True)
+            fully_shard(g_mod, mesh=mesh)
+            x_in = torch.randn(8, 16)
+            g_hidden = g_mod(x_in)
+            g_mod.head.set_manual_reshard(True)
+            if defer:
+                g_mod.head.set_defer_gradient_reduction(True)
+            g_mod.head.set_partial_backward(True)
+            try:
+                g_mod.head.unshard()
+                c0 = g_hidden[:4].detach().requires_grad_()
+                c1 = g_hidden[4:].detach().requires_grad_()
+                g_mod.head(c0).sum().backward()
+                g_mod.head(c1).sum().backward()
+            finally:
+                _set_all(g_mod.head, False)
+            g_hidden.backward(torch.cat([c0.grad, c1.grad]))
+            self.assertFalse(
+                g_mod.head._get_fsdp_state()._fsdp_param_group._post_backward_pending
+            )
+            self.assertIsInstance(g_mod.head.weight, DTensor)
+            self.assertIsInstance(g_mod.head.weight.grad, DTensor)
+            g_ref.head(g_ref(x_in)).sum().backward()
+            dist.all_reduce(g_ref.head.weight.grad, op=dist.ReduceOp.AVG)
+            self.assertEqual(
+                g_mod.head.weight.grad.full_tensor(), g_ref.head.weight.grad
+            )
 
         # Calling a grouped submodule before root's first forward raises RuntimeError.
         with self.assertRaisesRegex(RuntimeError, "requires a single root module"):
@@ -4397,11 +4403,15 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
         fh = fm(tokens)
         self.assertEqual(fm.head._get_fsdp_state()._comm_ctx.post_forward_order, [])
         _set_all(fm.head, True)
-        try:
-            fm.head.unshard()
-            fm.head(fh.detach()).sum().backward()
-        finally:
-            _set_all(fm.head, False)
+        fm.head.unshard()
+        fm.head(fh.detach()).sum().backward()
+        # Leaving set_partial_backward(True) active across next root forward raises too.
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "started a new forward after a forward/backward under set_partial_backward",
+        ):
+            fm(tokens)
+        _set_all(fm.head, False)
         for is_last in (True, True, False):
             fm.set_is_last_backward(is_last)
             with self.assertRaisesRegex(
@@ -4445,15 +4455,18 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
             aux.head(c_aux).sum().backward()
         finally:
             _set_all(aux.head, False)
+        self.assertIsNone(aux.head._get_fsdp_state()._state_ctx.iter_forward_root)
         aux.head(aux_h.detach()).sum().backward()
         self.assertEqual(aux_comm.post_forward_order, aux_pf)
         aux_h.sum().backward()
 
-        # Standalone grouped sequence head(norm(c)) with detached c (post_forward_order
-        # empty) keeps 8 AG / 4 RS across 4 chunks and leaves iter_forward_root None.
+        # Standalone grouped sequence head(norm(c)) and head-only detached call
+        # after a no_grad eval forward still reduce head grads accurately.
         seq_m, seq_ref = _make(head_raf=True, sync=True)
         seq_m(tokens).sum().backward()
         seq_m.zero_grad(set_to_none=True)
+        with torch.no_grad():
+            _ = seq_m(tokens)  # populates post_forward_order without grad forward
         seq_g = seq_m.head._get_fsdp_state()._fsdp_param_group
         with (
             mock.patch.object(
@@ -4473,6 +4486,12 @@ class TestFullyShardModuleMethods(FSDPTestMultiThread):
         self.assertEqual(seq_ag.call_count, 8)
         self.assertEqual(seq_rs.call_count, 4)
         self.assertIsNone(seq_m.head._get_fsdp_state()._state_ctx.iter_forward_root)
+        # Standalone single-member head(c.detach()) after no_grad eval also reduces.
+        with torch.no_grad():
+            _ = seq_m(tokens)
+        c_ev = torch.randn(4, 16)
+        seq_m.head(c_ev).sum().backward()
+        seq_ref.head(c_ev).sum().backward()
         for (_, p), (_, rp) in zip(
             seq_m.head.named_parameters(), seq_ref.head.named_parameters()
         ):
