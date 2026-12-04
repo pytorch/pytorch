@@ -4094,6 +4094,7 @@ make_fallback(aten.exponential.default, warn=False)  # (fails accuracy on test_t
 make_fallback(aten._pdist_forward, require_contiguous)  # Has decomp. Needs benchmarks
 make_fallback(aten.soft_margin_loss_backward, warn=False)  # py_impl?
 make_fallback(aten._fused_rms_norm, warn=False)  # (MPS-only and faster than decomp)
+make_fallback(aten.native_group_norm_backward.default, override_decomp=True)
 if torch.xpu._is_compiled():
     make_fallback(
         aten.embedding_dense_backward, warn=False

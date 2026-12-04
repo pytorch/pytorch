@@ -12886,6 +12886,15 @@ class Scheduler:
                 unmet_output_names - returned_output_names
             )
 
+        if config.triton.cudagraph_skip_symbolic_parents and any(
+            signature.symbol_inputs for signature in signatures
+        ):
+            # A new symbolic parent specialization reinstalls its static partitions too.
+            signatures = [
+                dataclasses.replace(signature, skip_cudagraph=True)
+                for signature in signatures
+            ]
+
         return signatures[::-1]
 
     def clean_removed_buffer_from_partition_signatures(

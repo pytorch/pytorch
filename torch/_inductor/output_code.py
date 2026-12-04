@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
     from torch._inductor import metrics
+    from torch._inductor.cudagraph_utils import CUDAGraphPolicy
     from torch._inductor.graph import GraphLowering
     from torch._library.fake_class_registry import FakeScriptObject
     from torch.export.pt2_archive._package_weights import Weights
@@ -230,12 +231,30 @@ def copy_strided_storage_(dst: torch.Tensor, src: torch.Tensor) -> None:
     )
 
 
+def _active_cudagraph_policy() -> CUDAGraphPolicy | None:
+    policy = config.cudagraph_policy
+    if not config.triton.cudagraph_runtime:
+        return policy
+    if policy is not None:
+        raise RuntimeError(
+            "cudagraph_runtime requires exclusive ownership of the CUDA graph policy"
+        )
+    from torch._inductor.cudagraph_runtime import RuntimeGraphPolicy
+
+    return RuntimeGraphPolicy(
+        strict=config.triton.cudagraph_runtime_strict,
+        indirect_pointers=config.triton.cudagraph_runtime_indirect_pointers,
+    )
+
+
 def maybe_handle_backward_generation(
     compiled_graph: CompiledFxGraph,
     boxed_forward_device_index: BoxedDeviceIndex | None,
 ) -> None:
     if compiled_graph.current_callable is None:
         raise AssertionError("compiled_graph.current_callable must not be None")
+    if config.triton.cudagraph_runtime:
+        return
     is_backward = compiled_graph.fx_kwargs["is_backward"]
 
     # See [Backward Generation Handling]
@@ -382,7 +401,7 @@ def cudagraph_post_compile(
             user_visible_output_idxs=tuple(user_visible_output_idxs),
         )
 
-        policy = config.cudagraph_policy
+        policy = _active_cudagraph_policy()
         if policy is not None:
             compiled_graph.current_callable = policy.cudagraphify(
                 current_callable,
@@ -492,6 +511,13 @@ def cudagraph_partition_post_compile(
     )
 
     from .compile_fx import cudagraphify
+
+    if config.triton.cudagraph_runtime:
+        policy = _active_cudagraph_policy()
+        if policy is None:
+            raise AssertionError("expected a runtime CUDA graph policy")
+        # Intermediate partition inputs have no post-compile examples.
+        cudagraphify = partial(policy.cudagraphify, example_inputs=())
 
     # cudagraphify each partition function, assuming every graph partition function
     # is cudagraphable. Non-cudagraphable ops (e.g., cpu ops) are inlined into
@@ -1002,7 +1028,7 @@ class CompiledFxGraph(OutputCode):
         # outer level via policy.wrap_output), disable cudagraphs for
         # this graph so the rest of post_compile (input realignment,
         # _wrap_compiled_regions) still runs normally.
-        policy = config.cudagraph_policy
+        policy = _active_cudagraph_policy()
         if policy is not None and not policy.should_wrap(self):
             counters["inductor"]["cudagraph_skips"] += 1
             BoxedBool.disable(cudagraphs)
@@ -1053,12 +1079,11 @@ class CompiledFxGraph(OutputCode):
                         "boxed_forward_device_index", None
                     )
 
-                if self.partition_plan.cudagraphs_per_partition and policy is None:
-                    # When the partitions are for CUDA Graphs, we skip some
-                    # cudagraph checks if it's supported with partition, so we use
-                    # cudagraph_partition_post_compile.  When a CUDAGraphPolicy
-                    # is active, we use cudagraph_post_compile instead so the
-                    # policy controls wrapping via policy.cudagraphify().
+                if self.partition_plan.cudagraphs_per_partition and (
+                    policy is None or config.triton.cudagraph_runtime
+                ):
+                    # The built-in runtime wraps CUDA graph partitions individually.
+                    # Other policies control wrapping via policy.cudagraphify().
                     cudagraph_partition_post_compile(
                         example_inputs,
                         self,
