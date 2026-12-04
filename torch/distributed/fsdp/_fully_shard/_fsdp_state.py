@@ -554,15 +554,9 @@ class FSDPState(_State):
                 fsdp_param_group.finalize_backward()
         self._comm_ctx.release_all_gather_state_on_current_stream()
         self._comm_ctx.post_forward_order.clear()
-        # Wait on and release any retained reduce-scatter input buffers:
-        # the last module's (which no later module's rs_wait clears) and,
-        # when set_reduce_scatter_max_input_buffers retains more than
-        # one in flight, the rest. The compute stream (which reuses the
-        # memory) is ordered past each buffer's last use first.
-        for rs_state in self._comm_ctx.reduce_scatter_states:
-            if rs_state.event is not None:
-                rs_state.allocation_stream.wait_event(rs_state.event)
-        self._comm_ctx.reduce_scatter_states.clear()
+        # Wait on and release any retained cross-stream reduction buffers
+        # (reduce-scatter inputs and RS-stream-allocated HSDP/hook outputs).
+        self._comm_ctx.release_all_deferred_frees()
         self._state_ctx.manual_backward_finalization_active = None
 
     def wait_for_gradient_reduction(
@@ -647,10 +641,7 @@ class FSDPState(_State):
             )
         current_stream = self._device_handle.current_stream()
         self._comm_ctx.release_all_gather_state_on_current_stream()
-        for rs_state in self._comm_ctx.reduce_scatter_states:
-            if rs_state.event is not None:
-                rs_state.allocation_stream.wait_event(rs_state.event)
-        self._comm_ctx.reduce_scatter_states.clear()
+        self._comm_ctx.release_all_deferred_frees()
         for event in self._comm_ctx._last_post_reduce_events.values():
             current_stream.wait_event(event)
         self._comm_ctx._last_post_reduce_events.clear()
