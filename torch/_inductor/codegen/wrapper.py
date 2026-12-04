@@ -7093,6 +7093,55 @@ class SubgraphPythonWrapperCodegen(PythonWrapperCodegen):
     def get_wrapper_call_indent(self) -> int:
         return 1
 
+    def write_args(self, input_names: list[str]):
+        if self.partition_signatures is None or not config.triton.cudagraph_runtime:
+            return super().write_args(input_names)
+        self.prefix.writeline(
+            DelayReplaceLine(
+                "<inputs>",
+                lambda: "".join(f"{name}, " for name in self.get_graph_input_names()),
+                "(<inputs>) = args",
+            )
+        )
+        self.prefix.writeline("args.clear()")
+
+    def finalize_prefix(self):
+        signature = self.partition_signatures
+        if signature is None or not config.triton.cudagraph_runtime:
+            return
+        # Layout dependencies can outlive their last use in a previous partition.
+        # Inspect emitted launch arguments too: template IR dependencies are incomplete.
+        noops = OrderedSet(f"{symbol} = {symbol}" for symbol in signature.symbol_inputs)
+        lines = self.prefix.get_lines_ref()
+        lines[:] = [
+            line
+            for line in lines
+            if not isinstance(line, str) or line.strip() not in noops
+        ]
+        source = IndentedBuffer()
+        source.splice(self.prefix)
+        with source.indent(self.get_wrapper_call_indent()):
+            source.splice(self.wrapper_call)
+        tree = ast.parse(source.getvalue())
+        used = OrderedSet(
+            node.id
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Store)
+        )
+        for node in ast.walk(tree):
+            if isinstance(node, ast.AugAssign):
+                used.update(
+                    target.id
+                    for target in ast.walk(node.target)
+                    if isinstance(target, ast.Name)
+                )
+        self.partition_signatures = dataclasses.replace(
+            signature,
+            symbol_inputs=OrderedSet(
+                s for s in signature.symbol_inputs if str(s) in used
+            ),
+        )
+
     def get_graph_inputs(
         self,
     ) -> dict[str, ir.TensorBox | ir.TorchBindObject | sympy.Expr | None]:
