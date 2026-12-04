@@ -1119,8 +1119,6 @@ BACKWARD_XFAIL = frozenset(
         ("nn_functional_mish", "float32"),
         ("nn_functional_silu", "float16"),
         ("nn_functional_silu", "float32"),
-        ("nn_functional_tanhshrink", "bfloat16"),
-        ("nn_functional_tanhshrink", "float16"),
         ("nn_functional_tanhshrink", "float32"),
         ("rsqrt", "bfloat16"),
         ("rsqrt", "float16"),
