@@ -184,7 +184,7 @@ class _CompileGraphBreakOps:
     ) -> None:
         """Record the ops a graph break on ``op`` runs eagerly on ``device_types``
         (see CompilePackage.add_graph_break_op)."""
-        from torch._precompile import _overload_names
+        from torch._precompile_custom_ops import _overload_names
 
         names = _overload_names(op)
         has_kernel = torch._C._dispatch_has_kernel_for_dispatch_key
@@ -248,7 +248,7 @@ class _CapturePackage(CompilePackage):
         super()._add_backend_id(backend_id, backend)
 
     def add_backend_graph(self, backend_id: str, gm: torch.fx.GraphModule) -> None:
-        from torch._precompile import _op_names
+        from torch._precompile_custom_ops import _op_names
 
         self.op_names[backend_id] = _op_names(gm)
         self.device_types[backend_id] = _graph_device_types(gm.graph)
@@ -308,7 +308,7 @@ class _CapturePackage(CompilePackage):
             BundledAOTAutogradCacheArtifact,
         )
         from torch._inductor.output_code import CompiledFxGraph
-        from torch._precompile import _called_op_names
+        from torch._precompile_custom_ops import _called_op_names
 
         op_devices: dict[tuple[str, str], set[str]] = {
             n: set(self._device_types) for n in self.graph_break_op_names
@@ -650,13 +650,15 @@ class PrecompileSession(Generic[_P, _R]):
         session warned about.
         """
         from torch._precompile import (
+            _multigraph_frames,
+            _served_modules,
+            _warn_unregistered_ops,
+        )
+        from torch._precompile_custom_ops import (
             _custom_op_modules,
             _custom_ops,
             _device_kernel_keys,
             _KERNEL_KEYS,
-            _multigraph_frames,
-            _served_modules,
-            _warn_unregistered_ops,
         )
 
         ops = _custom_ops(op_devices)
