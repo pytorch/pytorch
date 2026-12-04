@@ -817,10 +817,15 @@ def foreach_reduce(
         # set_to_none=False) and a hook was registered before this accumulating
         # step, keep the local tensor alive until post_reduce_event so a hook
         # dropping .grad cannot return the block while post_reduce_stream writes.
+        # Normal hooked accumulation allocates .grad on post_reduce_stream, so
+        # _sharded_grad_on_current_stream is False and reduce_scatter_event is
+        # unaffected.
         for fsdp_param in fsdp_params:
             grad = fsdp_param.sharded_param.grad
-            if isinstance(grad, DTensor) and _has_post_accumulate_grad_hooks(
-                fsdp_param
+            if (
+                isinstance(grad, DTensor)
+                and fsdp_param._sharded_grad_on_current_stream
+                and _has_post_accumulate_grad_hooks(fsdp_param)
             ):
                 hooked_existing_grads.append(grad._local_tensor)
 
@@ -924,12 +929,23 @@ def foreach_reduce(
             runs, copy_uncast = _sharded_grad_runs(
                 fsdp_params, padded_sharded_numels, reduce_output.dtype
             )
+        reduce_output_on_current_stream = (
+            preallocated_reduce_output is not None
+            or reduce_output is reduce_scatter_input
+        )
         sharded_grads = _cast_and_view_sharded_grads(
-            reduce_output, runs, copy_uncast, current_stream, preallocated_outputs
+            reduce_output,
+            runs,
+            copy_uncast,
+            current_stream,
+            preallocated_outputs,
+            reduce_output_on_current_stream,
         )
 
         # Accumulate the reduced gradients in each parameter's sharded dtype.
-        for fsdp_param, new_sharded_grad in zip(fsdp_params, sharded_grads):
+        for fsdp_param, (new_sharded_grad, grad_on_current_stream) in zip(
+            fsdp_params, sharded_grads
+        ):
             to_accumulate_grad = fsdp_param.sharded_param.grad is not None
             if fsdp_param.offload_to_cpu:
                 # Only overlap the D2H copy (copying to pinned memory) when no
@@ -954,11 +970,16 @@ def foreach_reduce(
                 new_sharded_grad = new_sharded_grad.to(
                     torch.device("cpu"), non_blocking=non_blocking
                 )
+                grad_on_current_stream = False
                 if non_blocking:
                     # Record an event on which to block the CPU thread to
                     # ensure that the D2H copy finishes before the optimizer
                     fsdp_param.grad_offload_event = post_reduce_stream.record_event()
-            _accumulate_sharded_grad(fsdp_param, new_sharded_grad)
+            _accumulate_sharded_grad(
+                fsdp_param,
+                new_sharded_grad,
+                allocated_on_current_stream=grad_on_current_stream,
+            )
         post_reduce_event = post_reduce_stream.record_event()
     # all_reduce_input is read through post-reduce div/cast/accumulate, so its
     # safe-to-free event is post_reduce_event rather than the earlier AR event.
@@ -1029,7 +1050,11 @@ def _reduce_single_rank(
             ):
                 # Allocated in the reduce-scatter stream and used in the current one
                 record_grad_output_stream(new_sharded_grad, current_stream)
-            _accumulate_sharded_grad(fsdp_param, new_sharded_grad)
+            _accumulate_sharded_grad(
+                fsdp_param,
+                new_sharded_grad,
+                allocated_on_current_stream=new_sharded_grad is reduce_grad,
+            )
         # The copies can be the sharded gradients, which the hooks may read on
         # this stream, so keep them alive until the hooks finish
         post_reduce_event = reduce_scatter_stream.record_event()
@@ -1044,7 +1069,12 @@ def _reduce_single_rank(
     )
 
 
-def _accumulate_sharded_grad(fsdp_param: FSDPParam, grad: torch.Tensor) -> None:
+def _accumulate_sharded_grad(
+    fsdp_param: FSDPParam,
+    grad: torch.Tensor,
+    *,
+    allocated_on_current_stream: bool = False,
+) -> None:
     """Adds ``grad`` to the sharded gradient, or sets it, and then runs the
     post-accumulate-grad hooks."""
     sharded_param = fsdp_param.sharded_param
@@ -1056,10 +1086,13 @@ def _accumulate_sharded_grad(fsdp_param: FSDPParam, grad: torch.Tensor) -> None:
         sharded_param.grad._local_tensor += grad
     else:
         sharded_param.grad = fsdp_param.to_sharded_dtensor(grad)
+        fsdp_param._sharded_grad_on_current_stream = allocated_on_current_stream
     for hook in (
         getattr(sharded_param, "_post_accumulate_grad_hooks", {}) or {}
     ).values():
         hook(sharded_param)
+    if sharded_param.grad is None:
+        fsdp_param._sharded_grad_on_current_stream = False
 
 
 def _has_post_accumulate_grad_hooks(fsdp_param: FSDPParam) -> bool:
@@ -1121,7 +1154,8 @@ def _cast_and_view_sharded_grads(
     copy_uncast: bool,
     consumer_stream: torch.Stream,
     preallocated_outputs: list[torch.Tensor | None] | None = None,
-) -> list[torch.Tensor]:
+    reduce_output_on_current_stream: bool = False,
+) -> list[tuple[torch.Tensor, bool]]:
     # Inputs follow the sharded gradient dtype order cached at lazy init.
     # Each contiguous region needs at most one flat cast/allocation, made on
     # the post-reduce stream or preallocated on the current stream; parameter
@@ -1129,7 +1163,7 @@ def _cast_and_view_sharded_grads(
     # A fused heterogeneous cast kernel could combine per-dtype launches
     # and fuse accumulation to avoid temporary buffers while preserving
     # cast-before-add rounding.
-    sharded_grads: list[torch.Tensor] = []
+    sharded_grads: list[tuple[torch.Tensor, bool]] = []
     reduce_output_numel = reduce_output.numel()
     flat_grad_offset = 0  # [0, reduce_output_numel - 1]
     for run_idx, (grad_dtype, param_group) in enumerate(runs):
@@ -1149,6 +1183,9 @@ def _cast_and_view_sharded_grads(
         if new_output is not group_output:
             # These sharded gradients alias the new buffer instead
             record_grad_output_stream(new_output, consumer_stream)
+        run_on_current_stream = preallocated is not None or (
+            new_output is group_output and reduce_output_on_current_stream
+        )
         group_output = new_output
         group_offset = group_output.storage_offset()
         for fsdp_param, padded_sharded_numel in param_group:
@@ -1169,6 +1206,7 @@ def _cast_and_view_sharded_grads(
                     storage_offset=group_offset,
                 ).clone(memory_format=torch.contiguous_format)
                 record_grad_output_stream(grad, consumer_stream)
+                grad_on_current_stream = False
             else:
                 grad = torch.as_strided(
                     group_output,
@@ -1176,7 +1214,8 @@ def _cast_and_view_sharded_grads(
                     stride=fsdp_param.contiguous_sharded_stride,
                     storage_offset=group_offset,
                 )
-            sharded_grads.append(grad)
+                grad_on_current_stream = run_on_current_stream
+            sharded_grads.append((grad, grad_on_current_stream))
             group_offset += padded_sharded_numel
         flat_grad_offset += group_numel
     return sharded_grads
