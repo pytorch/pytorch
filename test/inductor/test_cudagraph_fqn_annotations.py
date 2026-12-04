@@ -40,7 +40,7 @@ from torch.testing._internal.common_utils import (
     skipIfRocm,
     TemporaryFileName,
 )
-from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON
+from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON, IS_BIG_GPU
 
 
 # --- Fixtures ---
@@ -260,6 +260,7 @@ class TestFqnAnnotationCodegen(TestCase):
         pattern = r"\.run\(|= extern_kernels\.|^\s+extern_kernels\."
         self.assertEqual(self._unannotated_calls(code, pattern), [])
 
+    @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
     def test_template_kernel_annotated(self):
         # With max-autotune, a GEMM and its pointwise epilogue can fuse into a
         # Triton template kernel, which must carry the FQN like any SIMD kernel.
