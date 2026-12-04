@@ -119,13 +119,17 @@ def _is_symbolic(value: object) -> bool:
 
 def _out_plan_status(
     plan_status: _PlanStatus,
+    local_args: _LocalArgs,
     schema: OpSchema,
     input_layout: DTensorSpec,
     out_layout: DTensorSpec,
 ) -> bool | None:
     """``plan_status`` of a plan whose local input and out have ``input_layout`` and
     ``out_layout``; None for symbolic args, for meshes that differ, and where a mesh
-    dim is a Partial on one side and another placement on the other."""
+    dim is a Partial on one side and another placement on the other. Sharding
+    propagation adjusts the args only for a sharded input, so a plan with an unsharded
+    input that needs local args is disproven.
+    """
     if _is_symbolic(schema.args_schema[1:]) or input_layout.mesh != out_layout.mesh:
         return None
     for size, p_in, p_out in zip(
@@ -134,7 +138,10 @@ def _out_plan_status(
         partial = isinstance(p_in, Partial) or isinstance(p_out, Partial)
         if size > 1 and p_in != p_out and partial:
             return None
-    return plan_status(schema, input_layout, out_layout)
+    status = plan_status(schema, input_layout, out_layout)
+    if status and not any(_is_shard_like(p) for p in input_layout.placements):
+        return local_args(schema, input_layout, out_layout) is schema
+    return status
 
 
 def register_out_strategy_from_decomposition(
@@ -154,7 +161,10 @@ def register_out_strategy_from_decomposition(
     returns its schema itself when the global args already work locally. A rule
     registered over the strategy gets local args too, for the plans ``plan_status``
     proves, if its sharding cache key holds the args and ``out`` unflattened, as the
-    strategy's does; the key ``register_sharding`` derives does not.
+    strategy's does; the key ``register_sharding`` derives does not. Sharding
+    propagation calls the adjuster only for a sharded input, so a proven plan with an
+    unsharded input that needs local args is dropped, and under a rule keeps the global
+    args.
     """
     propagator = DTensor._op_dispatcher.sharding_propagator
     schema_info = RuntimeSchemaInfo(1, static_kwargkey=["out"])
@@ -194,7 +204,7 @@ def register_out_strategy_from_decomposition(
                 else target.shallow_copy_with_tensor_meta(input_spec.tensor_meta)
             )
             status = _out_plan_status(
-                plan_status, spec_schema, input_layout, out_layout
+                plan_status, local_args, spec_schema, input_layout, out_layout
             )
             if status is not False:
                 kept.append(op_spec)
@@ -227,7 +237,7 @@ def register_out_strategy_from_decomposition(
             out_spec.mesh, out_spec.placements, tensor_meta=out_spec.tensor_meta
         )
         if not out_spec.mesh._is_current_rank_part_of_mesh() or not _out_plan_status(
-            plan_status, schema, input_layout, out_layout
+            plan_status, local_args, schema, input_layout, out_layout
         ):
             return schema
         return local_args(schema, input_layout, out_layout)

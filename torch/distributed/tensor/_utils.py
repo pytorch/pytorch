@@ -686,6 +686,27 @@ def _flat_layouts_match(
     return True
 
 
+def _may_be_empty(
+    shape: Sequence[int], chains: Sequence[Sequence[int]], mesh_shape: Sequence[int]
+) -> bool:
+    """Whether some rank's local tensor of a layout (see :func:`_flat_layouts_match`) is
+    empty."""
+    for size, chain in zip(shape, chains):
+        sizes = {size}
+        for m in chain:
+            n = mesh_shape[m]
+            sizes = {
+                _chunk_size(s, n, position)
+                for s in sizes
+                if s
+                for position in (0, s // -(-s // n), s // -(-s // n) + 1)
+                if position < n
+            } | ({0} if 0 in sizes else set())
+        if 0 in sizes:
+            return True
+    return False
+
+
 compute_global_tensor_info = torch._C._DTensor_compute_global_tensor_info
 
 

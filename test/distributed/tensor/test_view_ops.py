@@ -915,7 +915,10 @@ class TestViewOps(DTensorContinuousTestBase):
         """A view_copy.out plan is decided only where the check reads both layouts: an
         out on another mesh, a Partial on one side or an out shape other than the size
         leave it undecided."""
-        from torch.distributed.tensor._ops._view_ops import _view_copy_plan_status
+        from torch.distributed.tensor._ops._view_ops import (
+            _local_out_size_args,
+            _view_copy_plan_status,
+        )
         from torch.distributed.tensor._ops.utils import _out_plan_status
 
         aten = torch.ops.aten
@@ -931,8 +934,9 @@ class TestViewOps(DTensorContinuousTestBase):
         def status(input_layout, size, out_layout):
             args, kwargs = (input_layout, size), {"out": out_layout}
             schema = OpSchema(aten.view_copy.out, args, kwargs)
+            plan = _view_copy_plan_status
             return _out_plan_status(
-                _view_copy_plan_status, schema, input_layout, out_layout
+                plan, _local_out_size_args, schema, input_layout, out_layout
             )
 
         rows, flat = spec(mesh, (2 * n, 4), Shard(0)), spec(mesh, (8 * n,), Shard(0))
@@ -1012,6 +1016,95 @@ class TestViewOps(DTensorContinuousTestBase):
                 self.assertFalse(sharding([8 * n]).needs_redistribute)
         finally:
             _clear_sharding_prop_cache()
+
+    def test_expand_copy_out_plan_status(self):
+        """An expand_copy.out plan needs every broadcast dim whole and an out of the
+        expanded shape. A plan with a replicated input is proven only if its global args
+        work locally, since the shape adjuster runs only for a sharded input."""
+        from torch.distributed.tensor._ops._view_ops import (
+            _expand_copy_plan_status,
+            _local_out_size_args,
+        )
+        from torch.distributed.tensor._ops.utils import _out_plan_status
+
+        aten = torch.ops.aten
+        n = self.world_size
+        mesh = init_device_mesh(self.device_type, (n,))
+
+        def spec(shape, placement):
+            stride = torch.empty(shape).stride()
+            meta = TensorMeta(torch.Size(shape), stride, torch.float32)
+            return DTensorSpec(mesh, (placement,), meta)
+
+        def status(input_layout, size, out_layout):
+            args, kwargs = (input_layout, size), {"out": out_layout}
+            schema = OpSchema(aten.expand_copy.out, args, kwargs)
+            plan = _expand_copy_plan_status
+            return _out_plan_status(
+                plan, _local_out_size_args, schema, input_layout, out_layout
+            )
+
+        col, out = spec((n, 1), Shard(0)), spec((n, 4), Shard(0))
+        self.assertIs(True, status(col, [n, 4], out))
+        self.assertIsNone(status(col, [n, 4], spec((2 * n, 4), Shard(0))))
+        sharded_row, replicated_out = spec((1, 4), Shard(0)), spec((n, 4), Replicate())
+        self.assertIs(False, status(sharded_row, [n, 4], replicated_out))
+        self.assertIs(False, status(spec((1, 4), Replicate()), [n, 4], out))
+        uneven = spec((n + 1, 4), Shard(0))
+        self.assertIsNone(status(spec((n + 1, 1), Replicate()), [n + 1, 4], uneven))
+
+    def test_expand_copy_out_writes_each_ranks_part(self):
+        """expand_copy.out writes each rank's part of out on local args, pairing the
+        input's dims with out's trailing dims, as broadcasting does, and a call whose
+        every plan writes other elements than out's raises."""
+        aten = torch.ops.aten
+        n = self.world_size
+        mesh = init_device_mesh(self.device_type, (n,))
+        mesh_2d = init_device_mesh(self.device_type, (n // 2, 2))
+        col = torch.arange(float(n)).reshape(n, 1)
+        row = torch.arange(2.0 * n).reshape(1, 2 * n)
+        s0, s1, r = Shard(0), Shard(1), Replicate()
+        cases = [
+            (mesh, col, [s0], [n, 4], [s0], 0),
+            (mesh, col, [s0], [-1, 4], [s0], 0),
+            (mesh, torch.arange(7.0).reshape(7, 1), [s0], [7, 3], [s0], 0),
+            (mesh_2d, col, [s0, r], [2, n, 4], [s1, r], 0),
+            (mesh, row, [r], [n, 2 * n], [s1], 0),
+            (mesh, row, [s1], [n, 2 * n], [s1], 0),
+            (mesh, torch.arange(float(n)), [s0], [2, n], [s1], 0),
+            (mesh, col, [s0], [n, 4], [r], 1),
+        ]
+        for case_mesh, t, placements, size, out_placements, comms in cases:
+            with self.subTest(shape=t.shape, placements=placements, size=size):
+                expected = t.expand(size).contiguous()
+                dt = distribute_tensor(t, case_mesh, placements)
+                out = distribute_tensor(
+                    torch.zeros_like(expected), case_mesh, out_placements
+                )
+                with CommDebugMode() as comm_mode:
+                    self.assertIs(aten.expand_copy.out(dt, size, out=out), out)
+                self.assertEqual(comm_mode.get_total_counts(), comms)
+                self.assertEqual(out.placements, tuple(out_placements))
+                self.assertEqual(out.full_tensor(), expected)
+
+        with self.subTest("out rows split over mesh dim 1, then 0"):
+            x = torch.arange(12.0).reshape(6, 2)
+            dt = distribute_tensor(x, mesh_2d, [Shard(0)] * 2)
+            order = (ShardOrderEntry(tensor_dim=0, mesh_dims=(1, 0)),)
+            out = self._out_test_layout(
+                torch.zeros(6, 2), mesh_2d, [Shard(0)] * 2, order
+            )
+            self.assertIs(aten.expand_copy.out(dt, [6, 2], out=out), out)
+            self.assertTrue(DTensorSpec.is_default_device_order(out._spec.shard_order))
+            self.assertEqual(out.full_tensor(), x)
+
+        with self.subTest("input rows split over mesh dim 1, then 0"):
+            rows = torch.arange(2.0 * n).reshape(2 * n, 1)
+            order = (ShardOrderEntry(tensor_dim=0, mesh_dims=(1, 0)),)
+            dt = self._out_test_layout(rows, mesh_2d, [Shard(0)] * 2, order)
+            out = distribute_tensor(torch.zeros(2 * n, 4), mesh_2d, [Shard(0)] * 2)
+            with self.assertRaisesRegex(RuntimeError, "no plan of its decomp"):
+                aten.expand_copy.out(dt, [2 * n, 4], out=out)
 
     def test_compiled_view_copy_out(self):
         """Under torch.compile, view_copy.out graph-breaks, as its decomposition does not

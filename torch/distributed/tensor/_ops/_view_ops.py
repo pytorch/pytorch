@@ -30,6 +30,7 @@ from torch.distributed.tensor._ops.utils import (
 )
 from torch.distributed.tensor._utils import (
     _flat_layouts_match,
+    _may_be_empty,
     _shard_chains,
     compute_local_shape_and_global_offset,
 )
@@ -1532,8 +1533,8 @@ def _view_copy_plan_status(
 def _local_out_size_args(
     schema: OpSchema, input_layout: DTensorSpec, out_layout: DTensorSpec
 ) -> OpSchema:
-    """Give a local view_copy.out out's local shape as its size, unless every dim that
-    out shards has size -1, which resolves to it locally."""
+    """Give a local view_copy.out or expand_copy.out out's local shape as its size,
+    unless every dim that out shards has size -1, which resolves to it locally."""
     size = cast(Sequence[int], schema.args_schema[1])
     if all(
         size[cast(Shard, p).dim] == -1
@@ -1550,6 +1551,46 @@ def _local_out_size_args(
 
 register_out_strategy_from_decomposition(
     aten.view_copy.out, _view_copy_plan_status, _local_out_size_args
+)
+
+
+def _expand_copy_plan_status(
+    schema: OpSchema, input_layout: DTensorSpec, out_layout: DTensorSpec
+) -> bool | None:
+    """Whether every rank's local input, expanded to out's local shape, gives its local
+    out: each kept dim, paired with out's from the right, is split alike on both sides,
+    and every broadcast dim is whole. None if out's shape is not the expanded size, a
+    layout is not one chunk per dim, a kept dim's splits cannot be compared (see
+    :func:`_flat_layouts_match`), or a mismatch may sit on ranks with an empty out.
+    """
+    size = cast(Sequence[int], schema.args_schema[1])
+    in_chains = _shard_chains(input_layout)
+    out_chains = _shard_chains(out_layout, default_order=True)
+    in_shape, out_shape = list(input_layout.shape), list(out_layout.shape)
+    lead = len(size) - len(in_shape)
+    if in_chains is None or out_chains is None or lead < 0 or -1 in size[:lead]:
+        return None
+    expanded = [in_shape[d - lead] if s == -1 else s for d, s in enumerate(size)]
+    if out_shape != expanded:
+        return None
+    mesh_shape = input_layout.mesh.shape
+    matches = [
+        not chain
+        if in_size == 1 and out_shape[lead + d] != 1
+        else _flat_layouts_match(
+            (in_size,), [chain], (in_size,), [out_chains[lead + d]], mesh_shape
+        )
+        for d, (in_size, chain) in enumerate(zip(in_shape, in_chains))
+    ]
+    if all(match is True for match in matches):
+        return True
+    if False in matches and not _may_be_empty(out_shape, out_chains, mesh_shape):
+        return False
+    return None
+
+
+register_out_strategy_from_decomposition(
+    aten.expand_copy.out, _expand_copy_plan_status, _local_out_size_args
 )
 
 
