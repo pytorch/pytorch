@@ -9385,6 +9385,291 @@ def _cuda_replay_view_path(value, view_path):
     return value
 
 
+def _cuda_pointwise_execution(inputs, values, *, native_output, with_chunks=False):
+    from torch._tensor_iterator import TensorIterator
+    from torch.utils._python_dispatch import _disable_current_modes
+
+    chunks = None
+    geometry = []
+    for inp, value in zip(inputs, values):
+        data = inp
+        while isinstance(data, (MutableBox, BaseView)):
+            data = data.data
+        if isinstance(data, ir.Buffer) and not isinstance(data, ir.ComputedBuffer):
+            _, layout = ir.as_storage_and_layout(inp, freeze=False)
+            geometry.append((inp.get_size(), layout.stride))
+        else:
+            geometry.append((value.shape, value.stride()))
+    if with_chunks:
+        # Native's recursive split decisions require concrete byte extents.
+        # Guard backed symbolic geometry so a different shape recompiles.
+        geometry = [
+            (
+                V.graph.sizevars.guard_int_seq(
+                    [convert_symint_to_expr(s) for s in size]
+                ),
+                V.graph.sizevars.guard_int_seq(
+                    [convert_symint_to_expr(s) for s in stride]
+                ),
+            )
+            for size, stride in geometry
+        ]
+    if any(
+        isinstance(s, torch.SymInt)
+        or (isinstance(s, sympy.Expr) and bool(s.free_symbols))
+        for size, stride in geometry
+        for s in (*size, *stride)
+    ):
+        # For symbolic geometry, match TensorIterator's byte strides to the fresh
+        # dense output. Singleton dimensions do not constrain coalescing.
+        strides = tuple(convert_symint_to_expr(s) for s in native_output.stride())
+        shape = tuple(convert_symint_to_expr(s) for s in native_output.shape)
+        conditions = []
+        for size, stride in geometry:
+            pad = len(shape) - len(size)
+            in_shape = (sympy.Integer(1),) * pad + tuple(
+                convert_symint_to_expr(s) for s in size
+            )
+            in_stride = (sympy.Integer(0),) * pad + tuple(
+                convert_symint_to_expr(s) for s in stride
+            )
+            conditions.extend(
+                sympy.Or(
+                    sympy.Eq(size, 1),
+                    sympy.And(sympy.Eq(size, inp_size), sympy.Eq(stride, inp_stride)),
+                )
+                for size, inp_size, stride, inp_stride in zip(
+                    shape, in_shape, strides, in_stride
+                )
+            )
+        contiguous = sympy.And(*conditions)
+    else:
+        with _disable_current_modes():
+            meta_inputs = [
+                torch.empty_strided(
+                    tuple(int(s) for s in size),
+                    tuple(int(s) for s in stride),
+                    dtype=value.dtype,
+                    device="meta",
+                )
+                for value, (size, stride) in zip(values, geometry)
+            ]
+            output = torch.empty_strided(
+                V.graph.sizevars.guard_int_seq(
+                    [convert_symint_to_expr(s) for s in native_output.shape]
+                )
+                if with_chunks
+                else native_output.shape,
+                V.graph.sizevars.guard_int_seq(
+                    [convert_symint_to_expr(s) for s in native_output.stride()]
+                )
+                if with_chunks
+                else native_output.stride(),
+                dtype=values[0].dtype,
+                device="meta",
+            )
+            iterator = TensorIterator(
+                outputs=[output],
+                const_inputs=meta_inputs,
+                promote_inputs_to_common_dtype=True,
+                cast_common_dtype_to_outputs=True,
+                enforce_safe_casting_to_output=True,
+            )
+        if not iterator.is_contiguous and not with_chunks:
+            return None
+        strides = tuple(iterator.output().stride())
+        contiguous = sympy.true if iterator.is_contiguous else sympy.false
+        if with_chunks:
+            chunks = inductor_prims._cuda_pointwise_chunks(
+                tuple(iterator.shape),
+                [tuple(iterator.strides(i)) for i in range(iterator.ntensors)],
+            )
+    alignments: list[tuple[str | None, sympy.Expr]] = []
+    for inp, value in zip(inputs, values):
+        data = inp
+        while isinstance(data, (MutableBox, BaseView)):
+            data = data.data
+        if isinstance(data, (ir.Loops, ir.ComputedBuffer)):
+            # A fused native pointwise result has a fresh allocator-aligned base.
+            alignments.append((None, convert_symint_to_expr(value.storage_offset())))
+        elif isinstance(data, ir.Buffer):
+            # IR input pointers already include their own runtime storage offset.
+            storage, layout = ir.as_storage_and_layout(inp, freeze=False)
+            alignments.append((storage.get_name(), layout.offset))
+        else:
+            raise NotImplementedError(
+                "strict CUDA pointwise execution requires original operand pointer provenance"
+            )
+    V.graph.preserve_input_alignment(name for name, _ in alignments if name is not None)
+    if with_chunks:
+        if chunks is None:
+            raise AssertionError("native pointwise chunks require concrete geometry")
+        return strides, alignments, contiguous, chunks
+    return strides, alignments, contiguous
+
+
+def _cuda_pointwise_iteration(index, ranges, execution):
+    strides, alignments, contiguous = execution
+
+    def native_contiguous(expr):
+        if expr in (sympy.true, sympy.false):
+            return ops.constant(bool(expr), torch.bool)
+        if isinstance(expr, sympy.Equality):
+            return ops.eq(*(ops.index_expr(arg, torch.int64) for arg in expr.args))
+        operation = ops.logical_and if isinstance(expr, sympy.And) else ops.logical_or
+        result = native_contiguous(expr.args[0])
+        for arg in expr.args[1:]:
+            result = operation(result, native_contiguous(arg))
+        return result
+
+    for name, _ in alignments:
+        if name is not None:
+            # Alignment observes the backing pointer even when values come from
+            # a clone. Retain its lifetime before scheduling.
+            ops.load(name, sympy.Integer(0))
+    return (
+        ops.index_expr(sum(i * s for i, s in zip(index, strides)), torch.int64),
+        ops.index_expr(sympy_product(ranges), torch.int64),
+        tuple(
+            (name, ops.index_expr(offset, torch.int64)) for name, offset in alignments
+        ),
+        native_contiguous(contiguous),
+    )
+
+
+@register_lowering(inductor_prims.cuda_pointwise_iteration, type_promotion_kind=None)
+def cuda_pointwise_iteration(inputs, *, vectorized_tail=False, unroll_prefix=0):
+    if not all(
+        inp.get_dtype() == inputs[0].get_dtype()
+        and inp.get_dtype()
+        in (torch.float64, torch.complex32, torch.complex64, torch.complex128)
+        and is_strict_cuda_triton(inp.get_device())
+        for inp in inputs
+    ):
+        raise NotImplementedError(
+            "native CUDA pointwise geometry requires matching strict float64 or complex inputs"
+        )
+    node = V.graph.current_node
+    values = [arg.meta["val"] for arg in cast(list[torch.fx.Node], node.args[0])]
+    output = node.meta["val"][0]
+    if vectorized_tail or unroll_prefix or inputs[0].get_dtype().is_complex:
+        return _cuda_pointwise_prefix_masks(
+            inputs, values, output, vectorized_tail, unroll_prefix
+        )
+    execution = _cuda_pointwise_execution(inputs, values, native_output=output)
+    ranges = [convert_symint_to_expr(size) for size in output.shape]
+
+    def mask(vectorized):
+        def inner_fn(index):
+            if execution is None:
+                return ops.constant(False, torch.bool)
+            native_index, numel, alignments, contiguous = _cuda_pointwise_iteration(
+                index, ranges, execution
+            )
+            return ops.cuda_pointwise(
+                native_index,
+                numel,
+                contiguous,
+                vectorized=vectorized,
+                alignments=alignments,
+            )
+
+        return Pointwise.create(
+            device=inputs[0].get_device(),
+            dtype=torch.bool,
+            ranges=ranges,
+            inner_fn=inner_fn,
+        )
+
+    return mask(False), mask(True)
+
+
+def _cuda_pointwise_prefix_masks(
+    inputs, values, output, vectorized_tail, unroll_prefix
+):
+    strides, alignments, contiguous, chunks = _cuda_pointwise_execution(
+        inputs, values, native_output=output, with_chunks=True
+    )
+    itemsize = inputs[0].get_dtype().itemsize
+    # A complex pointer cannot be loaded by Triton. Bind the same storage through
+    # a supported real view while keeping geometry in original complex bytes.
+    if inputs[0].get_dtype().is_complex:
+        for i, (name, offset) in enumerate(alignments):
+            if name is not None:
+                components = TensorBox.create(
+                    ir.ComplexView.create(aten.view_as_real.default, inputs[i])
+                )
+                storage, _ = ir.as_storage_and_layout(components, freeze=False)
+                alignments[i] = (storage.get_name(), sympy.Integer(0))
+    ranges = [convert_symint_to_expr(size) for size in output.shape]
+
+    def mask(vectorized):
+        def inner_fn(index):
+            result = ops.constant(False, torch.bool)
+            physical = sum(i * s for i, s in zip(index, strides)) * itemsize
+            for chunk in chunks:
+                coordinates, remainder, local, count = (
+                    inductor_prims._cuda_pointwise_chunk_index(
+                        physical, chunk, floor_div=FloorDiv, mod=sympy.Mod
+                    )
+                )
+                active = ops.ge(
+                    ops.index_expr(physical, torch.int64),
+                    ops.constant(chunk.offsets[0], torch.int64),
+                )
+                active = ops.logical_and(
+                    active,
+                    ops.eq(
+                        ops.index_expr(remainder, torch.int64),
+                        ops.constant(0, torch.int64),
+                    ),
+                )
+                for coord, size in zip(coordinates, chunk.shape):
+                    active = ops.logical_and(
+                        active,
+                        ops.lt(
+                            ops.index_expr(coord, torch.int64),
+                            ops.constant(size, torch.int64),
+                        ),
+                    )
+                dense = (
+                    count == 1
+                    or len(chunk.shape) == 1
+                    and all(s[0] == itemsize for s in chunk.strides)
+                )
+                chunk_alignments = [
+                    (name, ops.index_expr(offset + advance // itemsize, torch.int64))
+                    for (name, offset), advance in zip(alignments, chunk.offsets[1:])
+                ]
+                chunk_alignments.append(
+                    (None, ops.constant(chunk.offsets[0] // itemsize, torch.int64))
+                )
+                for name, _ in alignments:
+                    if name is not None:
+                        ops.load(name, sympy.Integer(0))
+                selected = ops.cuda_pointwise(
+                    ops.index_expr(local, torch.int64),
+                    ops.constant(count, torch.int64),
+                    ops.constant(dense, torch.bool),
+                    vectorized=vectorized,
+                    alignments=tuple(chunk_alignments),
+                    itemsize=itemsize,
+                    vectorized_tail=vectorized_tail,
+                    unroll_prefix=unroll_prefix,
+                )
+                result = ops.logical_or(result, ops.logical_and(active, selected))
+            return result
+
+        return Pointwise.create(
+            device=inputs[0].get_device(),
+            dtype=torch.bool,
+            ranges=ranges,
+            inner_fn=inner_fn,
+        )
+
+    return mask(False), mask(True)
+
+
 def _strict_cpu_scalar_op(a, b, fn):
     """Eager CUDA mul/add/sub read a CPU 0-dim operand in opmath like a Python scalar,
     instead of first casting it to the fp16/bf16 result dtype. None if not applicable."""
