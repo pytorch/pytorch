@@ -2239,7 +2239,7 @@ def coverage_post_process(app, exception):
             "as this module's API changes."
         )
 
-    # These are all the modules that have "automodule" in an rst file
+    # These are all the modules that have "automodule" in a rst file
     # These modules are the ones for which coverage is checked
     modules = app.env.domaindata["py"]["modules"]
 

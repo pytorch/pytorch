@@ -293,13 +293,13 @@ def forward(self, x_1):
 ### Working with NN modules: make_functional and friends
 
 Sometimes you may want to perform a transform with respect to the parameters
-and/or buffers of an nn.Module. This can happen for example in:
+and/or buffers of a nn.Module. This can happen for example in:
 - model ensembling, where all of your weights and buffers have an additional
 dimension
 - per-sample-gradient computation where you want to compute per-sample-grads
 of the loss with respect to the model parameters
 
-Our solution to this right now is an API that, given an nn.Module, creates a
+Our solution to this right now is an API that, given a nn.Module, creates a
 stateless version of it that can be called like a function.
 
 - `make_functional(model)` returns a functional version of `model` and the
@@ -307,7 +307,7 @@ stateless version of it that can be called like a function.
 - `make_functional_with_buffers(model)` returns a functional version of
 `model` and the `model.parameters()` and `model.buffers()`.
 
-Here's an example where we compute per-sample-gradients using an nn.Linear
+Here's an example where we compute per-sample-gradients using a nn.Linear
 layer:
 
 ```py

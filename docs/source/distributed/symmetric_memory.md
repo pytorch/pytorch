@@ -494,7 +494,7 @@ For example, `ncclSymkDevKernel_AllReduce_AGxLLMC_R_sum_bf16`, as opposed to
 
 :::{note}
 Requires NCCL 2.31.2+, a Blackwell-class GPU (sm_100 or newer), and a driver
-reporting CUDA 13.3 or later (an r610-or-newer driver). NCCL itself must also
+reporting CUDA 13.3 or later (a r610-or-newer driver). NCCL itself must also
 be built with CUDA 13.3+.
 :::
 
