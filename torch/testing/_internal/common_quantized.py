@@ -264,7 +264,7 @@ F32_EXP_BIAS = _n_ones(EBITS_F32 - 1)
 # copy-pasted from
 # https://github.com/pytorch/ao/blob/bc4f51da86956275da7db0da6e420c506df97820/torchao/prototype/custom_fp_utils.py#L27C1-L142C29
 def _f32_to_floatx_unpacked(x: Tensor, ebits: int, mbits: int) -> Tensor:
-    """Convert FP32 numbers to sub-byte floating point numbers with the given
+    r"""Convert FP32 numbers to sub-byte floating point numbers with the given
     number of exponent and mantissa bits.
 
     Input: torch.Tensor of dtype torch.float
@@ -273,9 +273,10 @@ def _f32_to_floatx_unpacked(x: Tensor, ebits: int, mbits: int) -> Tensor:
       fp4: bits 0-3 empty and bits 4-7 in fp4_e2m1 encoding
       fp6: bits 0-1 empty and bits 2-7 in fp6_e2m3 or fp6_e3m2 encoding
 
-    Note: there are no special values (NaN, inf) support in this code. Values
-    outside the representable range of Floatx after rounding are clamped to the
-    maximum Floatx magnitude (sign is preserved).
+    Values outside the representable range of Floatx after rounding, including
+    infinities, are clamped to the maximum Floatx magnitude (sign is preserved).
+    For FP4 E2M1, NaNs map to positive maximum finite (+6). NaNs are unsupported
+    for other formats.
 
     Code below is an adaptation of https://fburl.com/code/ciwofcg4
 
@@ -286,6 +287,8 @@ def _f32_to_floatx_unpacked(x: Tensor, ebits: int, mbits: int) -> Tensor:
         raise AssertionError(f"Expected x.dtype to be torch.float, got {x.dtype}")
     if 1 + ebits + mbits > 8:
         raise AssertionError(f"Expected 1 + ebits + mbits <= 8, got {1 + ebits + mbits}")
+
+    nan_mask = torch.isnan(x) if (ebits, mbits) == (2, 1) else None
 
     # calculate constants
     exp_bias = _n_ones(ebits - 1)
@@ -379,6 +382,11 @@ def _f32_to_floatx_unpacked(x: Tensor, ebits: int, mbits: int) -> Tensor:
     # f4 sign bit
     sign_lp = sign_lp & sign_mask
     x = x | sign_lp
+
+    if nan_mask is not None:
+        # FP4 E2M1 has no NaN encoding, so map NaNs to positive maximum finite (+6).
+        # This also matches Blackwell's cvt.rn.satfinite.e2m1x2.f32 instruction.
+        x = torch.where(nan_mask, max_int, x)
 
     return x.to(torch.uint8)
 
