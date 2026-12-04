@@ -157,6 +157,7 @@ from .object_protocol import (
     type_implements_sq_inplace_concat,
 )
 from .sets import FrozensetVariable, SetVariable
+from .typeobject import TypeVariable
 
 
 try:
@@ -456,20 +457,33 @@ class UserDefinedVariable(VariableTracker):
         return None
 
 
-class UserDefinedClassVariable(UserDefinedVariable):
+class UserDefinedClassVariable(TypeVariable, UserDefinedVariable):
+    """A heap type (a class defined in Python). TypeVariable provides the
+    PyType_Type slots and getsets; this class adds what differs for a heap
+    type: a mutable tp_dict, a custom metaclass, and guards on the class."""
+
     # pyrefly: ignore[bad-override]
     value: type[object]
+
+    # type_getsets[] type_dict, but the namespace is the real __dict__ so that
+    # pending class mutations stay visible.
+    def _heaptype_get_dict(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        source = self.source and AttrSource(self.source, "__dict__")
+        return VariableTracker.build(tx, self.value.__dict__, source)
+
+    def _heaptype_get_mro(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        source = self.source and TypeMROSource(self.source)
+        return VariableTracker.build(tx, self.value.__mro__, source)
 
     tp_getset = {
         "__name__": attr_getset("__name__", lambda vt: vt.value),
         "__qualname__": attr_getset("__qualname__", lambda vt: vt.value),
         "__module__": attr_getset("__module__", lambda vt: vt.value),
         "__doc__": attr_getset("__doc__", lambda vt: vt.value),
+        "__dict__": GetSet(_heaptype_get_dict, unmodeled_setter),
+        "__mro__": GetSet(_heaptype_get_mro, unmodeled_setter),
         # missing:
-        # "__bases__": GetSet(...),
-        # "__mro__": GetSet(...),
         # "__abstractmethods__": GetSet(...),
-        # "__dict__": GetSet(...),
         # "__text_signature__": GetSet(...),
         # "__annotations__": GetSet(...),
         # "__annotate__": GetSet(...),
@@ -483,6 +497,18 @@ class UserDefinedClassVariable(UserDefinedVariable):
         # this case, we don't want to allow mutation in the class because there
         # is no way to reflect it in the created MappingProxyVariable.
         self.ban_mutation = False
+
+    # The inherited TypeVariable tables model type's own descriptors. They live
+    # in the metaclass MRO, which can shadow them.
+    def lookup_tp_getset_member(self, name: str) -> GetSet | Member | None:
+        if self.lookup_metaclass_attr(name) is not type.__dict__.get(name):
+            return None
+        return super().lookup_tp_getset_member(name)
+
+    def lookup_tp_method(self, name: str) -> Method | None:
+        if self.lookup_metaclass_attr(name) is not type.__dict__.get(name):
+            return None
+        return super().lookup_tp_method(name)
 
     @classmethod
     def create_new(cls, value: type[object]) -> "UserDefinedClassVariable":
@@ -884,29 +910,8 @@ class UserDefinedClassVariable(UserDefinedVariable):
         source: Source | None,
     ) -> VariableTracker:
         """Handle data descriptors from the metaclass MRO (type.__dict__ slots)."""
-        if name == "__dict__":
-            return VariableTracker.build(
-                tx,
-                self.value.__dict__,
-                source=self.source and AttrSource(self.source, "__dict__"),
-            )
-        if name == "__mro__":
-            if meta_attr is type.__dict__["__mro__"]:
-                attr_source = self.source and TypeMROSource(self.source)
-            else:
-                attr_source = source
-            return VariableTracker.build(tx, self.value.__mro__, attr_source)
-        if name == "__bases__":
-            bases = self.value.__bases__
-            items = [
-                VariableTracker.build(tx, b, source and GetItemSource(source, i))
-                for i, b in enumerate(bases)
-            ]
-            return variables.TupleVariable(items, source=source)
-        if name == "__base__":
-            return VariableTracker.build(tx, self.value.__base__, source)
         entry = self.lookup_tp_getset_member(name)
-        if entry is not None and meta_attr is type.__dict__.get(name):
+        if entry is not None:
             result = entry.getter(self, tx)
             if result is not None:
                 return result
@@ -1595,7 +1600,9 @@ class UserDefinedClassVariable(UserDefinedVariable):
                         ).call_function(tx, args, kwargs)
                     break
 
-        return super().call_method(tx, name, args, kwargs)
+        # Skip TypeVariable.call_method: it models unbound slot calls on builtin
+        # types (dict.__init__(obj)). A class resolves those through its MRO above.
+        return VariableTracker.call_method(self, tx, name, args, kwargs)
 
     def unpack_var_sequence(
         self, tx: "InstructionTranslatorBase"
@@ -2293,6 +2300,10 @@ class UserDefinedClassVariable(UserDefinedVariable):
         if name == "__name__":
             return self.value.__name__
         return super().const_getattr(tx, name)
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        # TypeVariable.reconstruct loads a builtin by name; a class has no such name.
+        raise NotImplementedError("Cannot reconstruct a sourceless class")
 
     def reconstruct_pycode(self, codegen) -> str:
         if self.source:
@@ -5449,7 +5460,6 @@ class DefaultDictVariable(ConstDictVariable):
                 variables.functions.BaseUserFunctionVariable,
                 variables.functions.PolyfilledFunctionVariable,
                 variables.functions._WrappedSkipFunctionMethodDescriptorCommonVariable,
-                variables.UserDefinedClassVariable,
             ),
         )
 
