@@ -125,7 +125,7 @@ from torch.utils.weak import TensorWeakRef
 from .. import config, graph_break_hints, mutation_guard, replay_record, trace_rules
 from ..device_interface import get_registered_device_interfaces
 from ..exc import InternalTorchDynamoError, raise_observed_exception, unimplemented
-from ..guards import GuardBuilder, install_guard, make_dupe_guard
+from ..guards import GuardBuilder, install_guard, make_dupe_guard, record_lexical_alias
 from ..pgo import (
     auto_dynamic,
     auto_unset,
@@ -1269,6 +1269,9 @@ class VariableBuilder:
             return None
 
         if self.source != result.source:
+            tracer = self.tx.output.current_tracer
+            if tracer.in_nested_compile_region:
+                record_lexical_alias(tracer.lexical_sources, self.source, result.source)
             dup_guard = make_dupe_guard(self.source, result.source)
             if dup_guard is not None:
                 self.install_guards(dup_guard)
