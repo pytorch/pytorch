@@ -83,6 +83,15 @@ class FSDPCommContext:
     all_gather_state: AllGatherState | None = None
     active_gradient_reduction: _GradientReductionState | None = None
 
+    def __init__(self) -> None:
+        # Post-forward order for implicit backward prefetching. Clear via
+        # clear_post_forward_order() so _forward_start_indices stays in sync.
+        self.post_forward_order: list[FSDPParamGroup] = []  # will cause ref cycles
+        # Indices in post_forward_order where each root forward began. Implicit
+        # backward prefetch stops at these boundaries so a microbatch never
+        # prefetches a prior forward's modules.
+        self._forward_start_indices: set[int] = set()
+
     def lazy_init(self, device: torch.device):
         self.device_handle = _get_device_handle(device.type)
         # Setting the all-gather/reduce-scatter streams to be higher priority
@@ -120,8 +129,18 @@ class FSDPCommContext:
         # FSDPState._init_shared_state. It lives here, not per group, because
         # reduce_scatter_states is a single shared list governed by one cap.
         self.reduce_scatter_max_input_buffers: int = 1
-        # Post-forward order for explicit backward prefetching
-        self.post_forward_order: list[FSDPParamGroup] = []  # will cause ref cycles
+        self.clear_post_forward_order()
+
+    def mark_forward_start(self) -> None:
+        """Record the start index of a root forward in ``post_forward_order``."""
+        if not self.post_forward_order:
+            self._forward_start_indices.clear()
+        self._forward_start_indices.add(len(self.post_forward_order))
+
+    def clear_post_forward_order(self) -> None:
+        """Clear ``post_forward_order`` and its recorded forward boundaries."""
+        self.post_forward_order.clear()
+        self._forward_start_indices.clear()
 
     def get_all_gather_streams(
         self, async_op: bool, training_state: TrainingState
@@ -1122,62 +1141,36 @@ class FSDPParamGroup:
         self,
         allowed_prefetch_groups: frozenset[FSDPParamGroup] | None = None,
     ) -> None:
-        if self._training_state == TrainingState.PRE_BACKWARD:
-            if not self._post_forward_indices:
-                # Can be cleared if running multiple `backward`s
-                return
-            curr_index = self._post_forward_indices[-1]
-            if self._num_param_groups > 1:
-                # Backward fires groups in reverse forward order:
-                # N-1, N-2, ..., 1, 0.  Index 1 is always the
-                # penultimate group regardless of N.  Prefetching here
-                # lets the next module's AG overlap with group 0's RS
-                # without holding unsharded params too long (as would
-                # happen if we prefetched from N-1).
-                if self._param_group_index != 1:
-                    if allowed_prefetch_groups is None:
-                        self._post_forward_indices.pop()
-                    return
-                # E.g. fully_shard(block, shard_placement_fn=...) creates two
-                # param groups per block (dense + moe), giving
-                # post_forward_order = [block0, block0.moe, block1, block1.moe].
-                # block1.moe walks back past block1 to prefetch block0.moe then block0.
-                curr_modules = self.modules
-                target_modules: tuple[nn.Module, ...] | None = None
-                targets: list[FSDPParamGroup] = []
-                for step in range(1, curr_index + 1):
-                    target = self.comm_ctx.post_forward_order[curr_index - step]
-                    if target.modules is curr_modules:
-                        continue
-                    if target_modules is None:
-                        target_modules = target.modules
-                    elif target.modules is not target_modules:
-                        break
-                    targets.append(target)
-                if allowed_prefetch_groups is not None and (
-                    not targets
-                    or not all(t in allowed_prefetch_groups for t in targets)
-                ):
-                    return
-                if allowed_prefetch_groups is None:
-                    self._post_forward_indices.pop()
-                for target in targets:
-                    # Prefetch all groups of the target module in
-                    # reverse forward order (highest index first),
-                    # matching the explicit path in _pre_backward.
-                    self._prefetch_unshard(target, "backward")
-            elif curr_index > 0:
-                target = self.comm_ctx.post_forward_order[curr_index - 1]
-                if (
-                    allowed_prefetch_groups is not None
-                    and target not in allowed_prefetch_groups
-                ):
-                    return
-                if allowed_prefetch_groups is None:
-                    self._post_forward_indices.pop()
-                self._prefetch_unshard(target, "backward")
-            elif allowed_prefetch_groups is None:
-                self._post_forward_indices.pop()
+        if self._training_state != TrainingState.PRE_BACKWARD:
+            return
+        if not self._post_forward_indices:
+            # Can be cleared if running multiple `backward`s
+            return
+        curr_index = (
+            self._post_forward_indices.pop()
+            if allowed_prefetch_groups is None
+            else self._post_forward_indices[-1]
+        )
+        # FSDPState._pre_backward invokes pre_backward() for groups 0..N-1 in
+        # forward order; trigger prefetch once on the last group so every group
+        # of this module has unsharded before queuing predecessor all-gathers.
+        if self._param_group_index != self._num_param_groups - 1:
+            return
+        module_start = curr_index - self._param_group_index
+        if module_start <= 0 or module_start in self.comm_ctx._forward_start_indices:
+            return
+        order = self.comm_ctx.post_forward_order
+        prev_last = order[module_start - 1]
+        if prev_last.modules is self.modules:
+            return
+        prev_start = max(0, module_start - (prev_last._param_group_index + 1))
+        targets = [order[idx] for idx in range(module_start - 1, prev_start - 1, -1)]
+        if allowed_prefetch_groups is not None and not all(
+            t in allowed_prefetch_groups for t in targets
+        ):
+            return
+        for target in targets:
+            self._prefetch_unshard(target, "backward")
 
     @staticmethod
     def _prefetch_unshard(

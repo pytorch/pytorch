@@ -1773,6 +1773,51 @@ class <lambda>(torch.nn.Module):
         self.assertEqual(updated_x, x_clone + y)
         self.assertEqual(out, updated_x * y)
 
+    def test_foreach_inplace_on_intermediates(self):
+        @nested_compile_region
+        def gn(x, y):
+            a = (x @ y).clone()
+            b = (x + 0.1).clone()
+            torch._foreach_mul_([a, b], 1.5)
+            torch._foreach_add_([a, b], 0.25)
+            return a + b
+
+        def fn(x, y):
+            return gn(gn(x, y), y)
+
+        x = torch.randn(16, 32)
+        y = torch.randn(32, 32)
+        with torch.no_grad():
+            res = torch.compile(fn, backend="inductor", fullgraph=True)(x, y)
+        self.assertEqual(res, fn(x, y))
+
+    @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
+    def test_foreach_input_mutation(self):
+        @nested_compile_region
+        def gn(x, y, z):
+            torch._foreach_mul_([x, y], 2.0)
+            torch._foreach_add_([x, y], [z, z], alpha=0.5)
+            return x * y
+
+        def fn(x, y, z):
+            return gn(x, y, z)
+
+        x, y, z = torch.randn(8), torch.randn(8), torch.randn(8)
+        x_clone, y_clone = x.clone(), y.clone()
+        backend = InductorAndRecordGraphs()
+        res = torch.compile(fn, backend=backend, fullgraph=True)(x, y, z)
+        self.assertEqual(res, fn(x_clone, y_clone, z))
+        self.assertEqual(x, x_clone)
+        self.assertEqual(y, y_clone)
+
+        schema = find_hop_schema(
+            backend.graphs[0], torch.ops.higher_order.invoke_subgraph
+        )
+        self.assertExpectedInline(
+            str(schema[0]),
+            """invoke_subgraph(Any subgraph, str identifier, Tensor(a2!) arg0, Tensor(a3!) arg1, Tensor arg2) -> ((Tensor))""",
+        )
+
     def test_simple_module(self):
         mod = torch.nn.Linear(8, 8)
 
@@ -5791,6 +5836,64 @@ class GraphModule(torch.nn.Module):
 
         _verify_exported_program_signature(ep)
 
+    def test_autocast_inside_region(self):
+        # Export traces the region body with Dynamo, so its autocast block is
+        # replayed, whether the body is inlined or stays an invoke_subgraph.
+        @nested_compile_region
+        def gn(x):
+            with torch.autocast("cpu", enabled=False):
+                return x.mm(x)
+
+        class M(torch.nn.Module):
+            def forward(self, x, w):
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    y = gn(x)
+                    return y, y.mm(w)
+
+        x, w = torch.randn(4, 4), torch.randn(4, 4)
+        expected = M()(x, w)
+        for inline in (True, False):
+            with (
+                self.subTest(inline=inline),
+                torch._dynamo.config.patch(inline_single_use_invoke_subgraph=inline),
+            ):
+                ep = torch.export.export(M(), (x, w), strict=self.strict)
+                has_region = any(
+                    gm.graph.find_nodes(
+                        op="call_function",
+                        target=torch.ops.higher_order.invoke_subgraph,
+                    )
+                    for gm in ep.graph_module.modules()
+                )
+                self.assertEqual(has_region, not inline)
+                self.assertEqual(
+                    [o.meta["val"].dtype for o in ep.graph.output_node().args[0]],
+                    [o.dtype for o in expected],
+                )
+                self.assertEqual(ep.module()(x, w), expected)
+
+    def test_autocast_around_one_call(self):
+        # The call outside the block must not reuse the bfloat16 subgraph of
+        # the call inside it, or scaled_dot_product_attention gets mixed dtypes.
+        @nested_compile_region
+        def gn(x):
+            return x.mm(x)
+
+        class M(torch.nn.Module):
+            def forward(self, x):
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    a = gn(x)
+                return a, torch.nn.functional.scaled_dot_product_attention(gn(x), x, x)
+
+        x = torch.randn(4, 4)
+        expected = M()(x)
+        ep = torch.export.export(M(), (x,), strict=self.strict)
+        self.assertEqual(
+            [o.meta["val"].dtype for o in ep.graph.output_node().args[0]],
+            [o.dtype for o in expected],
+        )
+        self.assertEqual(ep.module()(x), expected)
+
     def test_invoke_subgraph_placeholder_forwards_kwargs(self):
         # Under non-strict export (``torch.compiler.is_compiling()`` True but
         # not Dynamo) the placeholder goes through a small wrapper that must
@@ -5869,14 +5972,24 @@ class GraphModule(torch.nn.Module):
             def forward(self, x):
                 return torch.cond(x.sum() > 0, self.true_fn, self.false_fn, (x,))
 
-        for m in (M(inside, outside), M(outside, inside)):
-            with self.subTest(m.true_fn.__name__):
-                ep = torch.export.export(m, (torch.randn(4, 4),), strict=self.strict)
-                # 1 + 2**-9 rounds to 1 in bfloat16, so a bfloat16 matmul gives
-                # 4 and a float32 one cast to bfloat16 gives 4.03125.
-                x = torch.full((4, 4), 1 + 2**-9)
-                for inp, fn in ((x, m.true_fn), (-x, m.false_fn)):
-                    self.assertEqual(ep.module()(inp), fn(inp), atol=0, rtol=0)
+        # With inline=False, the branches keep the region, so the autocast in
+        # a branch must also apply while tracing it.
+        for inline in (True, False):
+            for m in (M(inside, outside), M(outside, inside)):
+                with (
+                    self.subTest(m.true_fn.__name__, inline=inline),
+                    torch._dynamo.config.patch(
+                        inline_single_use_invoke_subgraph=inline
+                    ),
+                ):
+                    ep = torch.export.export(
+                        m, (torch.randn(4, 4),), strict=self.strict
+                    )
+                    # 1 + 2**-9 rounds to 1 in bfloat16, so a bfloat16 matmul
+                    # gives 4 and a float32 one cast to bfloat16 gives 4.03125.
+                    x = torch.full((4, 4), 1 + 2**-9)
+                    for inp, fn in ((x, m.true_fn), (-x, m.false_fn)):
+                        self.assertEqual(ep.module()(inp), fn(inp), atol=0, rtol=0)
 
 
 class NegativeTesting(TestCase):
