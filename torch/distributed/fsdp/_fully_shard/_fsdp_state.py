@@ -76,10 +76,6 @@ class FSDPStateContext(Generic[_StateType]):
         # set_partial_backward(True) and cleared by any unscoped backward
         # callback, finalize_backward(), or reset_iter_state().
         self.partial_backward_pending: bool = False
-        # Set when a backward that should have auto-finalized ran under
-        # set_partial_backward(True); cleared only by automatic finalization,
-        # finalize_backward(), or reset_iter_state().
-        self.unfinalized_partial_backward: bool = False
         # Set when automatic backward finalization rejects active overrides,
         # forcing reset_iter_state() before the next root forward.
         self.failed_backward_finalization: bool = False
@@ -340,12 +336,10 @@ class FSDPState(_State):
                     "discard the failed iteration."
                 )
             if (
-                self._state_ctx.partial_backward_states is None
+                torch.is_grad_enabled()
+                and self._state_ctx.partial_backward_states is None
                 and not self._state_ctx.manual_backward_finalization
-                and (
-                    self._state_ctx.partial_backward_pending
-                    or self._state_ctx.unfinalized_partial_backward
-                )
+                and self._state_ctx.partial_backward_pending
             ):
                 raise RuntimeError(
                     f"{self._state_name} started a new forward after a "
@@ -582,14 +576,7 @@ class FSDPState(_State):
                         fsdp_param_group.post_backward()
                     fsdp_param_group._training_state = TrainingState.IDLE
                 state._training_state = TrainingState.IDLE
-            if scope is not None:
-                self._state_ctx.partial_backward_pending = True
-                if self._state_ctx.is_last_backward and not manual_finalization:
-                    self._state_ctx.unfinalized_partial_backward = True
-            else:
-                self._state_ctx.partial_backward_pending = False
-                if is_auto_finalize:
-                    self._state_ctx.unfinalized_partial_backward = False
+            self._state_ctx.partial_backward_pending = scope is not None
             if is_auto_finalize:
                 self.wait_for_gradient_reduction()
             else:
@@ -650,7 +637,6 @@ class FSDPState(_State):
             if wait_for_gradient_reduction:
                 self.wait_for_gradient_reduction()
             self._state_ctx.partial_backward_pending = False
-            self._state_ctx.unfinalized_partial_backward = False
 
     def _validate_finalize_backward(self) -> None:
         if self._is_root is None:
@@ -842,7 +828,6 @@ class FSDPState(_State):
         self._state_ctx.partial_backward_states = None
         self._state_ctx.partial_backward_groups = None
         self._state_ctx.partial_backward_pending = False
-        self._state_ctx.unfinalized_partial_backward = False
         self._state_ctx.failed_backward_finalization = False
         self._state_ctx.gradient_reduction_pending = False
         self._comm_ctx.active_gradient_reduction = None
@@ -896,8 +881,8 @@ def _register_group_forward_hooks(
     (``iter_forward_root is state`` and ``not is_grad_enabled()`` -- e.g. eval
     or RL logit computation), each call completes the group immediately instead
     of leaving it in ``FORWARD``. When it runs standalone with gradients enabled
-    on grad-free inputs while inside ``set_partial_backward`` or with no outer
-    forward awaiting backward, the post-hook attaches ``_pre_backward`` to
+    on grad-free inputs while inside ``set_partial_backward`` or while
+    ``post_forward_order`` is empty, the post-hook attaches ``_pre_backward`` to
     grad-requiring outputs (or completes immediately if outputs are also
     grad-free).
     """
@@ -917,7 +902,6 @@ def _register_group_forward_hooks(
             and not is_bw()
             and (
                 state._state_ctx.partial_backward_states is not None
-                or state._state_ctx.partial_backward_pending
                 or not state._comm_ctx.post_forward_order
             )
             and not collect_grad_tensors((args, kwargs))

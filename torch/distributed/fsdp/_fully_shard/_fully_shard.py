@@ -184,8 +184,8 @@ def fully_shard(
       repeated calls. With-grad standalone calls whose inputs require no
       gradient attach a pre-backward hook to any grad-requiring output (or
       complete immediately if outputs also require no gradient) when inside
-      :meth:`FSDPModule.set_partial_backward` or when no post-forward state is
-      pending; unscoped calls while post-forward state is pending keep the
+      :meth:`FSDPModule.set_partial_backward` or when ``post_forward_order`` is
+      empty; unscoped calls while ``post_forward_order`` is non-empty keep the
       deferred partial-group path.
 
     .. note::
