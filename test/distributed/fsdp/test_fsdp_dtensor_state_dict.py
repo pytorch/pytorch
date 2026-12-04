@@ -64,12 +64,7 @@ class TestDummyModelUneven(torch.nn.Module):
 
 
 class FSDPDTensorStateDictTestBase(DTensorContinuousTestBase):
-    @classmethod
-    def _resolved_device_type(cls) -> str:
-        dt = cls.device_type
-        if dt == "privateuse1":
-            dt = torch._C._get_privateuse1_backend_name()
-        return dt
+    """Bind the process group and world size to the instantiated device."""
 
     @classmethod
     def backend_str(cls, device=None) -> str:
