@@ -38,6 +38,7 @@ from torch.testing._internal.common_distributed import (
     skip_if_lt_x_gpu,
 )
 from torch.testing._internal.common_fsdp import (
+    DEVICE_TYPE as FSDP_DEVICE_TYPE,
     DEVICEInitMode,
     DummyProcessGroup,
     FSDPInitMode,
@@ -169,10 +170,12 @@ class TestFSDPWrap(FSDPTestContinuous):
 
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file):
-        os.environ["TORCH_NCCL_DESYNC_DEBUG"] = "0"
         device_type = cls.device_type
         if isinstance(device_type, property):
             device_type = device_type.fget(cls)
+        if device_type == FSDP_DEVICE_TYPE:
+            return super()._init_pg(rank, world_size, rdvz_file)
+        os.environ["TORCH_NCCL_DESYNC_DEBUG"] = "0"
         torch.get_device_module(device_type).set_device(rank)
         # The FSDP fixture would rebind the process-wide default accelerator.
         super(FSDPTestContinuous, cls)._init_pg(rank, world_size, rdvz_file)
@@ -192,6 +195,12 @@ class TestFSDPWrap(FSDPTestContinuous):
         init_device = (
             device if device_init_mode == DEVICEInitMode.DEVICE_BEFORE else "cpu"
         )
+        device_id = (
+            None
+            if device_init_mode == DEVICEInitMode.DEVICE_AFTER
+            and device.type == FSDP_DEVICE_TYPE
+            else device
+        )
         linear = functools.partial(self._get_linear, init_device)
 
         class MyModel(nn.Module):
@@ -201,12 +210,12 @@ class TestFSDPWrap(FSDPTestContinuous):
                 # and we should pick that up.
                 if nested:
                     self.lin1 = nn.Sequential(
-                        linear(), FSDP(linear(), device_id=device)
+                        linear(), FSDP(linear(), device_id=device_id)
                     )
                 else:
-                    self.lin1 = FSDP(linear(), device_id=device)
-                self.lin2 = FSDP(linear(), device_id=device)
-                self.lin3 = FSDP(linear(), device_id=device)
+                    self.lin1 = FSDP(linear(), device_id=device_id)
+                self.lin2 = FSDP(linear(), device_id=device_id)
+                self.lin3 = FSDP(linear(), device_id=device_id)
 
             def forward(self, input: torch.Tensor) -> torch.Tensor:
                 return self.lin3(self.lin2(self.lin1(input)))
@@ -353,6 +362,13 @@ class TestFSDPWrap(FSDPTestContinuous):
             return
 
         device = torch.device(torch.device(device).type, self.rank)
+        if (
+            device_init_mode == DEVICEInitMode.DEVICE_AFTER
+            and device.type != FSDP_DEVICE_TYPE
+        ):
+            self.skipTest(
+                "CPU-initialized FSDP without device_id uses the default accelerator"
+            )
         init_device = (
             device if device_init_mode == DEVICEInitMode.DEVICE_BEFORE else "cpu"
         )
@@ -384,7 +400,9 @@ class TestFSDPWrap(FSDPTestContinuous):
                 size_based_auto_wrap_policy,
                 min_num_params=0,  # wrap all modules
             ),
-            device_id=device,
+            device_id=(
+                device if device_init_mode == DEVICEInitMode.DEVICE_BEFORE else None
+            ),
             cpu_offload=cpu_offload,
             backward_prefetch=backward_prefetch,
             forward_prefetch=forward_prefetch,
