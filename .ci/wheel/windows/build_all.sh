@@ -95,13 +95,19 @@ for desired in ${DESIRED_PYTHONS}; do
 
     # A later Python should only recompile libtorch_python and _C. Fail now if
     # it recompiled most of the tree, rather than after the remaining Pythons
-    # each take a full build and the job times out.
+    # each take a full build and the job times out. It must recompile those,
+    # though: none at all means CMake turned BUILD_PYTHON off and the wheel
+    # has no torch._C.
     if [[ "${iter}" -eq 0 ]]; then
         first_objects="${iter_objects}"
         if [[ "${first_objects}" -eq 0 ]]; then
             echo "::warning::No .obj files found under ${BUILD_DIR} after the first build;" \
                 "not checking that later Pythons build incrementally."
         fi
+    elif (( first_objects > 0 && iter_objects == 0 )); then
+        echo "Python ${desired} compiled no objects: libtorch_python and _C were not" \
+            "rebuilt for it (check for 'BUILD_PYTHON : OFF' in its CMake output)." >&2
+        exit 1
     elif (( first_objects > 0 && iter_objects * 2 > first_objects )); then
         echo "Python ${desired} compiled ${iter_objects} objects, more than half of the" \
             "first build's ${first_objects}: build/ was not reused incrementally." >&2
