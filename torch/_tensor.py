@@ -92,6 +92,44 @@ def _dtype_to_typestr(dtype):
     }[dtype]
 
 
+def _cpp_fake_attr(
+    name: str,
+    getter: Callable[[Any], Any],
+    setter: Callable[[Any, Any], None] | None = None,
+) -> property:
+    # A Python FakeTensor attribute for C++ fakes, which are plain Tensors, so
+    # code written against Python FakeTensor keeps working on them. FakeTensor
+    # shadows these. Any other tensor uses its own __dict__, so for a real
+    # tensor getattr/hasattr behave as if the attribute did not exist.
+    def fget(self):
+        if torch._C._is_fake_tensor(self):
+            return getter(self)
+        try:
+            return self.__dict__[name]
+        except KeyError:
+            raise AttributeError(
+                f"{type(self).__name__!r} object has no attribute {name!r}"
+            ) from None
+
+    def fset(self, value):
+        if not torch._C._is_fake_tensor(self):
+            self.__dict__[name] = value
+        elif setter is None:
+            raise AttributeError(f"cannot set {name!r} on a C++ fake tensor")
+        else:
+            setter(self, value)
+
+    def fdel(self):
+        if torch._C._is_fake_tensor(self):
+            fset(self, None)
+        elif name in self.__dict__:
+            del self.__dict__[name]
+        else:
+            raise AttributeError(name)
+
+    return property(fget, fset, fdel)
+
+
 # NB: If you subclass Tensor, and want to share the subclassed class
 # across processes, you must also update torch/multiprocessing/reductions.py
 # to define a ForkingPickler serialization mode for the class.
@@ -104,6 +142,28 @@ class Tensor(torch._C.TensorBase):
     _fake_pytype: "type[Tensor] | None"
     # pyrefly: ignore [missing-attribute]
     __dlpack_c_exchange_api__: object = torch._C._dlpack_exchange_api()
+
+    # Legacy Python FakeTensor attributes on C++ fakes, see _cpp_fake_attr
+    fake_mode = _cpp_fake_attr("fake_mode", lambda t: torch._C._maybe_get_fake_mode(t))
+    fake_device = _cpp_fake_attr(
+        "fake_device",
+        lambda t: torch._C._fake_device(t),
+        lambda t, v: torch._C._set_fake_device(t, v),
+    )
+    constant = _cpp_fake_attr(
+        "constant",
+        lambda t: torch._C._get_fake_constant(t),
+        lambda t, v: torch._C._set_fake_constant(t, v),
+    )
+    real_tensor = _cpp_fake_attr(
+        "real_tensor",
+        lambda t: torch._C._get_real_tensor(t),
+        lambda t, v: (
+            torch._C._clear_fake_real_tensor(t)
+            if v is None
+            else torch._C._set_real_tensor(t, v)
+        ),
+    )
 
     def _clear_non_serializable_cached_data(self):
         r"""Clears any data cached in the tensor's ``__dict__`` that would prevent the tensor

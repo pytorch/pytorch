@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import abc
 import atexit
 import contextlib
 import dataclasses
@@ -1950,7 +1951,22 @@ class SymNumberMemoDescriptor:
             setattr(obj, self._memo_epoch(obj), obj.fake_mode.epoch)
 
 
-class FakeTensor(Tensor):
+class _FakeTensorMeta(torch._C._TensorMeta):
+    # Compat for code written against Python FakeTensor: a C++ fake is a plain
+    # Tensor, so an isinstance check against FakeTensor also checks for one. With
+    # the fake attributes on Tensor (torch/_tensor.py) and the CppFakeTensorMode
+    # redirect in FakeTensor.__new__, legacy code keeps working on C++ fakes.
+    def __instancecheck__(cls, obj: object) -> bool:
+        if type.__instancecheck__(cls, obj):
+            return True
+        return (
+            cls is FakeTensor
+            and isinstance(obj, Tensor)
+            and torch._C._is_fake_tensor(obj)
+        )
+
+
+class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
     """
     Meta tensors give you the ability to run PyTorch code without having to
     actually do computation through tensors allocated on a `meta` device.
@@ -1960,9 +1976,11 @@ class FakeTensor(Tensor):
     """
 
     _fake_device: torch.device
-    fake_mode: FakeTensorMode
-    constant: Tensor | None
-    real_tensor: Tensor | None
+    # Plain class attributes shadow the C++ fake compat properties on Tensor,
+    # so a Python FakeTensor reads these straight from its __dict__.
+    fake_mode: FakeTensorMode = None  # type: ignore[assignment]
+    constant: Tensor | None = None
+    real_tensor: Tensor | None = None
 
     # TODO: Generalize this as needed, e.g., into a trie of memos, if
     # you do something like x[0].item()  (x[0] is fresh each time, so
@@ -2131,6 +2149,20 @@ class FakeTensor(Tensor):
                 "FakeTensor.__new__() missing required argument: "
                 "'device' (or 'fake_device')"
             )
+
+        if isinstance(fake_mode, CppFakeTensorMode):
+            # Legacy FakeTensor(mode, ...) under a C++ mode: return a C++ fake.
+            # It is not a FakeTensor instance, so __init__ is not run.
+            out = fake_mode._make_fake_tensor(
+                elem, device, pytype=pytype, dispatch_keys=dispatch_keys
+            )
+            if requires_grad is not None:
+                out.requires_grad_(requires_grad)
+            if constant is not None:
+                torch._C._set_fake_constant(out, constant)
+            if real_tensor is not None:
+                torch._C._set_real_tensor(out, real_tensor)
+            return out  # pyrefly: ignore [bad-return]
 
         self = Tensor._make_subclass(
             cls,
@@ -2657,7 +2689,7 @@ class DispatchCacheInfo:
 # memory should not significantly increase.
 
 
-class FakeTensorMode(TorchDispatchMode):
+class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
     cache: dict[_DispatchCacheKey, _DispatchCacheEntry] = {}
     cache_hits: int = 0
     cache_misses: int = 0
@@ -4338,6 +4370,11 @@ class FakeTensorMode(TorchDispatchMode):
         dispatch_keys: torch.DispatchKeySet | None = None,
     ) -> FakeTensor:
         return FakeTensor(self, t, device, pytype=pytype, dispatch_keys=dispatch_keys)
+
+
+# FakeTensorMode(...) returns a CppFakeTensorMode when the C++ flag is on, so
+# isinstance(mode, FakeTensorMode) should hold for it too.
+FakeTensorMode.register(CppFakeTensorMode)
 
 
 _StoragePointer = object
