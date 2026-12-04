@@ -78,6 +78,12 @@ reference to avoid holding onto memory after forward.
 """
 
 
+# Cap in-flight RS-stream-allocated HSDP / all-reduce-hook output buffers across
+# layers so backward retains O(1) buffers instead of O(num_layers) while still
+# overlapping two layers of backward compute with all-reduce.
+_REDUCE_SCATTER_OUTPUT_BUFFER_WINDOW = 2
+
+
 class FSDPCommContext:
     """This has the communication state shared across FSDP states/parameter groups."""
 
@@ -141,6 +147,14 @@ class FSDPCommContext:
         while len(self.reduce_scatter_states) >= max_buffers:
             oldest = self.reduce_scatter_states.pop(0)
             self._release_deferred_free(oldest, wait_stream=current_stream)
+            del oldest
+
+    def release_reduce_scatter_output_states_for_cap(
+        self, max_buffers: int = _REDUCE_SCATTER_OUTPUT_BUFFER_WINDOW
+    ) -> None:
+        while len(self.reduce_scatter_output_states) >= max_buffers:
+            oldest = self.reduce_scatter_output_states.pop(0)
+            self._release_deferred_free(oldest)
             del oldest
 
     def release_post_reduce_states_for_group(self, param_group: FSDPParamGroup) -> None:
@@ -791,6 +805,14 @@ class FSDPParamGroup:
             if not unsharded_grads:
                 return
             self._wait_for_post_backward()
+            if (
+                len(self.comm_ctx.reduce_scatter_output_states)
+                >= _REDUCE_SCATTER_OUTPUT_BUFFER_WINDOW
+            ):
+                with record_function(
+                    f"FSDP::post_backward_rso_wait ({self._module_fqn})"
+                ):
+                    self.comm_ctx.release_reduce_scatter_output_states_for_cap()
             with record_function(self._with_fqn("FSDP::post_backward_reduce")):
                 all_reduce_pg = (
                     self._all_reduce_process_group
