@@ -425,6 +425,42 @@ if not any(e.device_type == DeviceType.CUDA for e in prof.events()):
 
     @skipIfTorchDynamo("profiler gets ignored if dynamo activated")
     @unittest.skipIf(not kineto_available(), "Kineto is required")
+    @skipIfRocm
+    @patch.dict(os.environ, {"TEARDOWN_CUPTI": "1"})
+    def test_cupti_teardown_keeps_gpu_events_in_next_trace(self):
+        # No CUDA call separates consecutive traces, so the previous trace's
+        # CUPTI teardown is still pending when the next one starts.
+        activities = [ProfilerActivity.CPU, ProfilerActivity.CUDA]
+
+        def num_gpu_events(prof):
+            return sum(e.device_type == DeviceType.CUDA for e in prof.events())
+
+        self.payload(device="cuda")
+
+        for i in range(4):
+            with profile(activities=activities) as prof:
+                self.payload(device="cuda")
+
+            self.assertGreater(num_gpu_events(prof), 0, msg=f"trace {i}")
+
+        counts = []
+
+        with profile(
+            activities=activities,
+            schedule=torch.profiler.schedule(wait=0, warmup=1, active=2, repeat=3),
+            on_trace_ready=lambda p: counts.append(num_gpu_events(p)),
+        ) as prof:
+            for _ in range(9):
+                self.payload(device="cuda")
+                prof.step()
+
+        self.assertEqual(len(counts), 3)
+
+        for i, count in enumerate(counts):
+            self.assertGreater(count, 0, msg=f"scheduled cycle {i}")
+
+    @skipIfTorchDynamo("profiler gets ignored if dynamo activated")
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
     def test_disable_external_correlation(self):
         cuda_external_id_events = {"cuda_runtime", "gpu_memcpy", "kernel"}
         activities = [ProfilerActivity.CPU, ProfilerActivity.CUDA]
