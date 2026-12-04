@@ -277,17 +277,22 @@ static Tensor mkldnn_reorder_linear_weight(
   auto in_features = self.size(1);
   auto self_ = self.contiguous();
   auto w = itensor_from_const_tensor(self_);
-  dnnl::memory::dims input_size;
   auto dtype = w.get_data_type();
-  if (batch_size_opt.has_value()) {
-    input_size = {batch_size_opt.value(), in_features};
-  }
-  auto packed_desc = mkldnn::inner_product_forward_expected_weights_desc(
-      {out_features, in_features},
-      input_size,
-      /* weight dtype */ dtype,
-      /* src dtype */ dtype,
-      dnnl::prop_kind::forward_inference);
+  // 128 is the default batch size of inner_product_forward_expected_weights_desc.
+  int64_t batch = batch_size_opt.value_or(128);
+  mkldnn::Attr op_attr;
+  set_fp16_reduced_precision_accumulation(op_attr, self.scalar_type());
+  // The packed layout follows the attributes the compute will use, so query it
+  // from a primitive descriptor created with them.
+  constexpr auto any = dnnl::memory::format_tag::any;
+  auto pd = dnnl::inner_product_forward::primitive_desc(
+      mkldnn::Engine::cpu_engine(),
+      dnnl::prop_kind::forward_inference,
+      mkldnn::MkldnnMemory::desc({batch, in_features}, dtype, any),
+      mkldnn::MkldnnMemory::desc({out_features, in_features}, dtype, any),
+      mkldnn::MkldnnMemory::desc({batch, out_features}, dtype, any),
+      op_attr);
+  mkldnn::MkldnnMemory::desc packed_desc = pd.weights_desc();
   mkldnn::MkldnnMemory result;
   result.init(packed_desc);
   result.feed_from(w);

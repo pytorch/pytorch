@@ -118,6 +118,19 @@ def flags(enabled=False, deterministic=False, allow_tf32=True, fp32_precision="n
             _set_fp32_precision_state(orig_precision)
 
 
+class _MkldnnMatmul(_FP32Precision):
+    def __getattr__(self, name):
+        if name == "allow_fp16_accumulation":
+            return torch._C._get_onednn_allow_fp16_accumulation()
+        return super().__getattr__(name)
+
+    def __setattr__(self, name, value):
+        if name == "allow_fp16_accumulation":
+            torch._C._set_onednn_allow_fp16_accumulation(value)
+        else:
+            super().__setattr__(name, value)
+
+
 class MkldnnModule(PropModule):
     def is_available(self):
         return is_available()
@@ -129,7 +142,7 @@ class MkldnnModule(PropModule):
     allow_tf32 = ContextProp(
         torch._C._get_onednn_allow_tf32, torch._C._set_onednn_allow_tf32
     )
-    matmul = _FP32Precision("mkldnn", "matmul")
+    matmul = _MkldnnMatmul("mkldnn", "matmul")
     conv = _FP32Precision("mkldnn", "conv")
     rnn = _FP32Precision("mkldnn", "rnn")
     fp32_precision = ContextProp(

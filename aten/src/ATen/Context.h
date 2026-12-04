@@ -401,6 +401,8 @@ class TORCH_API Context {
   void setAllowTF32CuDNN(bool /*b*/);
   bool allowTF32OneDNN() const;
   void setAllowTF32OneDNN(bool /*b*/);
+  bool allowFP16AccumulationOneDNN() const;
+  void setAllowFP16AccumulationOneDNN(bool /*b*/);
   bool allowTF32CuBLAS() const;
   void setAllowTF32CuBLAS(bool /*b*/);
   Float32MatmulPrecision float32MatmulPrecision() const;
@@ -543,6 +545,7 @@ class TORCH_API Context {
   std::optional<int32_t> sm_carveout = std::nullopt;
   bool enabled_mkldnn = true;
   bool allow_tf32_onednn = false;
+  bool allow_fp16_accumulation_onednn = false;
   bool enabled_nnpack = true;
   CuDNNDepthwiseKernel depthwise_kernel_cudnn = CuDNNDepthwiseKernel::AUTO;
   at::LinalgBackend linalg_preferred_backend =

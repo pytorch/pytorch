@@ -311,6 +311,14 @@ bool Context::allowTF32OneDNN() const {
   #endif
 }
 
+bool Context::allowFP16AccumulationOneDNN() const {
+  return allow_fp16_accumulation_onednn;
+}
+
+void Context::setAllowFP16AccumulationOneDNN(bool b) {
+  allow_fp16_accumulation_onednn = b;
+}
+
 #ifdef USE_ROCM
 bool Context::rocmAllowGroupGemmCk() const {
     const auto allow_group_gemm_ck = c10::utils::check_env(rocm_allow_group_gemm_ck) == true;

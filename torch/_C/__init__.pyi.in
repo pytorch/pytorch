@@ -1265,6 +1265,12 @@ def _set_cublas_allow_bf16_reduced_precision_reduction(
     arg: _bool,
     allow_splitk: _bool = ...,
 ) -> None: ...  # THPModule_setAllowBF16ReductionCuBLAS
+def _get_onednn_allow_fp16_accumulation() -> (
+    _bool
+): ...  # THPModule_allowFP16AccumulationOneDNN
+def _set_onednn_allow_fp16_accumulation(
+    arg: _bool,
+) -> None: ...  # THPModule_setAllowFP16AccumulationOneDNN
 def _get_cublas_allow_fp16_accumulation() -> (
     _bool
 ): ...  # THPModule_allowFP16AccumulationCuBLAS

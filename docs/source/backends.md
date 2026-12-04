@@ -393,6 +393,20 @@ These backends include:
 .. autoclass::  torch.backends.mkldnn.verbose
 ```
 
+```{eval-rst}
+.. currentmodule:: torch.backends.mkldnn.matmul
+```
+
+```{eval-rst}
+.. attribute::  allow_fp16_accumulation
+
+    A :class:`bool` that controls whether fp16 matrix multiplications that run
+    through oneDNN may accumulate in fp16, which is faster but less precise.
+    Defaults to ``False``. It takes effect on x86 CPUs, where oneDNN uses
+    fp16-accumulating kernels if available; on other CPUs setting it has no
+    effect.
+```
+
 ## torch.backends.nnpack
 
 ```{eval-rst}
