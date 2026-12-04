@@ -7,6 +7,8 @@ from cutlass._mlir import ir
 
 
 Scalar = cutlass.Numeric
+# Bind storage to the common dtype and compute to the computation dtype.
+# Box scalar constants with the declared dtype before calling a functor.
 StorageScalar = Annotated[Scalar, "storage"]
 ComputeScalar = Annotated[Scalar, "compute"]
 ScalarResult = Scalar | ir.Value

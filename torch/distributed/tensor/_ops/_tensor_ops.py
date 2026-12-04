@@ -26,6 +26,7 @@ from torch.distributed.tensor._ops.single_dim_strategy import (
 from torch.distributed.tensor._ops.utils import (
     generate_redistribute_costs,
     normalize_dim,
+    partial_needs_reduce_for_dtype_cast,
     register_op_strategy,
     shift_shard_dims_after_insert,
 )
@@ -80,21 +81,6 @@ def propagate_single_input_single_dim_strategy(
     return strategies
 
 
-def _partial_needs_reduce_for_dtype_cast(
-    reduce_op: str,
-    src_dtype: torch.dtype,
-    target_dtype: torch.dtype | None,
-) -> bool:
-    """Return True when reduce_op does not commute with the dtype cast."""
-    if target_dtype is None or src_dtype == target_dtype:
-        return False
-    if target_dtype == torch.bool:
-        return True
-    if reduce_op in ("max", "min"):
-        return False
-    return src_dtype.is_floating_point and not target_dtype.is_floating_point
-
-
 @register_single_dim_strategy(
     aten._to_copy.default,
     schema_info=RuntimeSchemaInfo(static_kwargkey=["dtype"]),
@@ -112,7 +98,7 @@ def _to_copy_single_dim_strategy(
     for dim in range(len(input_meta.shape)):
         strategies.append([_ShardingPlaceholder(dim), _ShardingPlaceholder(dim)])
     for reduce_op in _PARTIAL_PASS_THROUGH_REDUCE_OPS:
-        if not _partial_needs_reduce_for_dtype_cast(reduce_op, src_dtype, target_dtype):
+        if not partial_needs_reduce_for_dtype_cast(reduce_op, src_dtype, target_dtype):
             strategies.append([Partial(reduce_op), Partial(reduce_op)])
     return strategies
 
@@ -255,15 +241,17 @@ def bucketize_single_dim_strategy(
 ) -> list[list[Placement | _ShardingPlaceholder]]:
     """Bucketize returns indices into a sorted boundary tensor.
 
-    Three families of strategies:
+    Two families of strategies:
     1. Shard the input (and output) on any dim, keep boundaries replicated.
     2. Shard boundaries on dim 0, replicate input, output is Partial("sum").
        Each rank counts how many of its local boundary values each input
        element exceeds; summing across ranks gives the correct global index.
-    3. Partial("max") or Partial("min") input with replicated boundaries.
-       Bucketize is monotonically non-decreasing in its input, so reducing
-       local bucket indices with max (or min) across ranks gives the same
-       result as bucketizing the reduced input values.
+
+    Partial("max")/Partial("min") inputs are not passed through even though
+    bucketize is non-decreasing: it maps NaN to the last bucket, and whether
+    that bucket wins the reduction depends on the backend (NCCL's all_reduce
+    MAX/MIN ignores NaN), so P(min) breaks under NaN propagation and P(max)
+    breaks on NCCL.
     """
     input_meta, _boundaries_meta = args_schema
     if not isinstance(input_meta, TensorMeta):
@@ -274,8 +262,6 @@ def bucketize_single_dim_strategy(
             [_ShardingPlaceholder(dim), _ShardingPlaceholder(dim), Replicate()]
         )
     strategies.append([Partial("sum"), Replicate(), _ShardingPlaceholder(0)])
-    for reduce_op in ("max", "min"):
-        strategies.append([Partial(reduce_op), Partial(reduce_op), Replicate()])
     return strategies
 
 
