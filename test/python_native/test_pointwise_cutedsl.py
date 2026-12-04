@@ -38,19 +38,6 @@ from torch.testing._internal.common_utils import (
 )
 
 
-_MATH_EDGES: dict[str, tuple[float, ...]] = {
-    "expm1": (-1e-8, 1e-8),
-    "log1p": (-1e-8, 1e-8),
-    "erfc": (5.0, 9.0),
-    "asinh": (-1e-8, 1e-8),
-    "acosh": (1.0000001,),
-    "atanh": (-1e-8, 1e-8),
-    "sinh": (-710.0, -89.0, -1e-8, 89.0, 710.0),
-    "cosh": (-710.0, -89.0, 89.0, 710.0),
-    "round": (-4503599627370497.0, -8388609.0, 8388609.0, 4503599627370497.0),
-}
-
-
 def _disabled() -> AbstractContextManager[None]:
     return torch.backends.python_native.cutedsl.disabled()
 
@@ -175,10 +162,25 @@ class TestCuTeDSLTranspose(TestCase):
                 src, target, (outer, b, middle, a, inner, dtype.itemsize)
             )
             with _disabled():
-                self.assertEqual(target, expected, atol=0, rtol=0)
+                self.assertEqual(
+                    _storage_bytes(target), _storage_bytes(expected), atol=0, rtol=0
+                )
             if cached is None:
                 cached = len(transpose_copy._PLANS)
             self.assertEqual(len(transpose_copy._PLANS), cached)
+
+
+_MATH_EDGES: dict[str, tuple[float, ...]] = {
+    "expm1": (-1e-8, 1e-8),
+    "log1p": (-1e-8, 1e-8),
+    "erfc": (5.0, 9.0),
+    "asinh": (-1e-8, 1e-8),
+    "acosh": (1.0000001,),
+    "atanh": (-1e-8, 1e-8),
+    "sinh": (-710.0, -89.0, -1e-8, 89.0, 710.0),
+    "cosh": (-710.0, -89.0, 89.0, 710.0),
+    "round": (-4503599627370497.0, -8388609.0, 8388609.0, 4503599627370497.0),
+}
 
 
 @unittest.skipUnless(TEST_CUDA, "CUDA required")

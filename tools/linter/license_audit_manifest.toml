@@ -41,7 +41,6 @@ excluded = [
   'third_party/mslk/external/hipify_torch/LICENSE.txt',
   # docs / test / nested googletest trees
   'third_party/nlohmann/docs/mkdocs/docs/home/license.md',
-  'third_party/onnx/third_party/pybind11/LICENSE',
   'third_party/protobuf/third_party/benchmark/LICENSE',
   'third_party/protobuf/third_party/googletest/LICENSE',
   'third_party/protobuf/third_party/googletest/googlemock/LICENSE',
