@@ -17,6 +17,7 @@ from torch.distributed.tensor import distribute_tensor, DTensor, Replicate, Shar
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import MultiProcContinuousTest
 from torch.testing._internal.common_utils import (
+    decorateIf,
     HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
@@ -454,15 +455,21 @@ class TestSingleRankSaveLoad(TestCase):
 
 
 def _requires_devices(count):
-    # Also read by test/conftest.py to select multi-device CI shards.
     def decorate(test):
+        # Preserve the multi-GPU CI shard marker on every generated variant.
         test._min_gpus_required = count
-        return test
+        return decorateIf(
+            unittest.skip(f"requires at least {count} devices"),
+            lambda params: torch.get_device_module(params["device"]).device_count()
+            < count,
+        )(test)
 
     return decorate
 
 
 class _DistributedCheckpointTest(MultiProcContinuousTest):
+    # DTensorContinuousTestBase binds the process-wide accelerator. Here the
+    # CPU/Gloo variant must also run on hosts with four visible accelerators.
     # The resharding cases use rectangular meshes and the consolidation case
     # partitions four rows evenly across ranks.
     world_sizes = (4, 2)
@@ -480,12 +487,6 @@ class _DistributedCheckpointTest(MultiProcContinuousTest):
             if count >= size:
                 return size
         raise unittest.SkipTest(f"requires at least two {device_type} devices")
-
-    def setUp(self):
-        required = getattr(getattr(self, self._testMethodName), "_min_gpus_required", 0)
-        if self._get_world_size(self.device_type) < required:
-            self.skipTest(f"requires {required} {self.device_type} devices")
-        super().setUp()
 
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file):
