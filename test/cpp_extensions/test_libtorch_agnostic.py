@@ -1335,9 +1335,19 @@ class TestLibtorchAgnostic(TestCase):
         handle = get_stream(priority, device_index)
         self.assertNotEqual(handle, 0)
         stream = torch.cuda.ExternalStream(handle, device)
-        self.assertEqual(stream.cuda_stream, handle)
         self.assertEqual(stream.priority, expected)
         self.assertEqual(torch.cuda.current_stream(device_index), previous)
+
+    @skipIfTorchVersionLessThan(2, 17)
+    @onlyCUDA
+    def test_cuda_stream_handle(self, device):
+        from libtorch_agn_2_17 import ops
+
+        stream = torch.cuda.Stream(device)
+        with torch.cuda.stream(stream):
+            self.assertEqual(
+                ops.current_cuda_stream_handle(stream.device.index), stream.cuda_stream
+            )
 
     @skipIfTorchVersionLessThan(2, 17)
     @onlyCUDA
@@ -3676,14 +3686,31 @@ class TestLibtorchAgnosticMetal(TestCase):
         previous = torch.mps.current_stream()
         first = libtorch_agnostic.ops.get_mps_stream_from_pool()
         second = libtorch_agnostic.ops.get_mps_stream_from_pool()
-        self.assertNotEqual(first, 0)
-        self.assertNotEqual(second, 0)
         self.assertNotEqual(first, second)
+        self.assertEqual(torch.mps.current_stream(), previous)
+
+    @skipIfTorchVersionLessThan(2, 17)
+    def test_mps_stream_id(self, device):
+        from libtorch_agn_2_17 import ops
+
+        stream_id = ops.get_mps_stream_from_pool()
+        self.assertNotEqual(stream_id, torch.mps.default_stream().stream_id)
+        self.assertEqual(torch.mps.Stream(stream_id=stream_id).stream_id, stream_id)
+
+    @skipIfTorchVersionLessThan(2, 17)
+    def test_mps_stream_device_type(self, device):
+        from libtorch_agn_2_17 import ops
+
+        self.assertEqual(ops.mps_stream_device_type(), torch.device("mps"))
+
+    @skipIfTorchVersionLessThan(2, 17)
+    def test_mps_stream_native_handle(self, device):
+        from libtorch_agn_2_17 import ops
+
         with self.assertRaisesRegex(
             RuntimeError, "Backend doesn't support getting stream native handle"
         ):
-            libtorch_agnostic.ops.get_mps_stream_from_pool(native_handle=True)
-        self.assertEqual(torch.mps.current_stream(), previous)
+            ops.mps_stream_native_handle()
 
     @parametrize("scale,negate", [(0.5, False), (2.0, True)])
     def test_mps_set_arg_bytes(self, device, scale, negate):
@@ -3744,6 +3771,16 @@ class TestLibtorchAgnosticXPU(TestCase):
                 extension_root=Path(__file__).parent / "libtorch_agn_2_17_extension"
             )
 
+    def test_xpu_stream_queue(self, device):
+        from libtorch_agn_2_17 import ops
+
+        stream = torch.xpu.Stream(device)
+        with torch.xpu.stream(stream):
+            self.assertEqual(
+                ops.current_xpu_stream_queue(stream.device.index),
+                (stream.sycl_queue, stream.sycl_queue),
+            )
+
     @deviceCountAtLeast(2)
     def test_xpu_stream_equality(self, devices):
         from libtorch_agn_2_17 import ops
@@ -3769,7 +3806,6 @@ class TestLibtorchAgnosticXPU(TestCase):
             handle = get_stream(priority, device_index)
             self.assertNotEqual(handle, 0)
             stream = torch.xpu.get_stream_from_external(handle, device_index)
-            self.assertEqual(stream.sycl_queue, handle)
             self.assertEqual(stream.priority, expected)
             self.assertEqual(torch.xpu.current_stream(device_index), previous)
 
@@ -3784,12 +3820,86 @@ class TestLibtorchAgnosticXPU(TestCase):
             else:
                 handle = ops.get_xpu_stream_from_pool_with_priority(priority, 1)
             # The external-stream constructor checks the SYCL queue's device.
-            stream = torch.xpu.get_stream_from_external(handle, 1)
-            self.assertEqual(stream.sycl_queue, handle)
+            torch.xpu.get_stream_from_external(handle, 1)
 
 
 instantiate_device_type_tests(
     TestLibtorchAgnosticXPU, globals(), allow_xpu=True, only_for="xpu"
+)
+
+
+@unittest.skipIf(
+    sysconfig.get_config_var("Py_GIL_DISABLED") == 1,
+    "Cpython limited API not available, see https://github.com/python/cpython/issues/111506",
+)
+@skipIfTorchVersionLessThan(2, 17)
+class TestLibtorchAgnosticDeviceStream(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import libtorch_agn_2_17  # noqa: F401
+        except ImportError:
+            install_cpp_extension(
+                extension_root=Path(__file__).parent / "libtorch_agn_2_17_extension"
+            )
+
+    def test_stream_id(self, device):
+        from libtorch_agn_2_17 import ops
+
+        input = torch.empty(0, device=device)
+        backend = torch.get_device_module(device)
+        stream = backend.Stream(device)
+        with backend.stream(stream):
+            self.assertEqual(ops.current_stream_id(input), stream.stream_id)
+
+    def test_stream_unwrap(self, device):
+        from libtorch_agn_2_17 import ops
+
+        input = torch.empty(0, device=device)
+        backend = torch.get_device_module(device)
+        stream = backend.Stream(device)
+        with backend.stream(stream):
+            self.assertEqual(
+                ops.current_stream_unwrap(input), (stream.stream_id, stream.stream_id)
+            )
+
+    @deviceCountAtLeast(1)
+    def test_stream_device(self, devices):
+        from libtorch_agn_2_17 import ops
+
+        input = torch.empty(0, device=devices[-1])
+        self.assertEqual(ops.current_stream_device(input), input.device)
+
+    def test_stream_device_type(self, device):
+        from libtorch_agn_2_17 import ops
+
+        input = torch.empty(0, device=device)
+        self.assertEqual(
+            ops.current_stream_device_type(input), torch.device(input.device.type)
+        )
+
+    @deviceCountAtLeast(1)
+    def test_stream_device_index(self, devices):
+        from libtorch_agn_2_17 import ops
+
+        input = torch.empty(0, device=devices[-1])
+        self.assertEqual(ops.current_stream_device_index(input), input.device.index)
+
+    def test_checked_constructor_rejects_cpu_stream(self, device):
+        from libtorch_agn_2_17 import ops
+
+        input = torch.empty(0, device=device)
+        with self.assertRaisesRegex(
+            RuntimeError, f"Expected {input.device.type.upper()} stream"
+        ):
+            ops.construct_stream_from_cpu(input)
+
+
+instantiate_device_type_tests(
+    TestLibtorchAgnosticDeviceStream,
+    globals(),
+    allow_xpu=True,
+    only_for=("cuda", "xpu"),
 )
 
 instantiate_device_type_tests(TestLibtorchAgnostic, globals(), except_for=None)

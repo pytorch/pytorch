@@ -17,6 +17,30 @@ import torch
 _NAMESPACE = "libtorch_agn_2_17"
 
 
+def current_stream_id(input: torch.Tensor) -> int:
+    return torch.ops.libtorch_agn_2_17.current_stream_id.default(input)
+
+
+def current_stream_device(input: torch.Tensor) -> torch.device:
+    return torch.ops.libtorch_agn_2_17.current_stream_device.default(input)
+
+
+def current_stream_device_type(input: torch.Tensor) -> torch.device:
+    return torch.ops.libtorch_agn_2_17.current_stream_device_type.default(input)
+
+
+def current_stream_device_index(input: torch.Tensor) -> int:
+    return torch.ops.libtorch_agn_2_17.current_stream_device_index.default(input)
+
+
+def current_stream_unwrap(input: torch.Tensor) -> tuple[int, int]:
+    return torch.ops.libtorch_agn_2_17.current_stream_unwrap.default(input)
+
+
+def construct_stream_from_cpu(input: torch.Tensor) -> None:
+    torch.ops.libtorch_agn_2_17.construct_stream_from_cpu.default(input)
+
+
 def compare_current_cuda_streams(
     left_device: int, right_device: int
 ) -> tuple[bool, bool]:
@@ -63,13 +87,24 @@ def get_xpu_stream_from_pool_with_priority(priority: int, device_index: int) -> 
     )
 
 
-def get_mps_stream_from_pool(*, native_handle: bool = False) -> int:
-    """Acquire a pooled MPS stream and return its ID.
+def current_cuda_stream_handle(device_index: int) -> int:
+    return torch.ops.libtorch_agn_2_17.current_cuda_stream_handle.default(device_index)
 
-    Set native_handle=True to exercise the native-handle path. MPS currently
-    raises RuntimeError for that request.
-    """
-    return torch.ops.libtorch_agn_2_17.get_mps_stream_from_pool.default(native_handle)
+
+def current_xpu_stream_queue(device_index: int) -> tuple[int, int]:
+    return torch.ops.libtorch_agn_2_17.current_xpu_stream_queue.default(device_index)
+
+
+def get_mps_stream_from_pool() -> int:
+    return torch.ops.libtorch_agn_2_17.get_mps_stream_from_pool.default()
+
+
+def mps_stream_device_type() -> torch.device:
+    return torch.ops.libtorch_agn_2_17.mps_stream_device_type.default()
+
+
+def mps_stream_native_handle() -> int:
+    return torch.ops.libtorch_agn_2_17.mps_stream_native_handle.default()
 
 
 def __getattr__(name):
