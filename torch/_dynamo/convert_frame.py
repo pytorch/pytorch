@@ -84,6 +84,7 @@ from torch.utils._python_dispatch import (
     is_traceable_wrapper_subclass,
 )
 from torch.utils._traceback import CapturedTraceback, format_traceback_short
+from torch.utils._typing_utils import not_none
 
 from . import config, decorators, exc, graph_break_hints, trace_rules
 from .backends.registry import _is_registered_backend
@@ -131,7 +132,7 @@ from .exc import (
     Unsupported,
     UserError,
 )
-from .graph_bytecode_inputs import reset_user_object_tracking
+from .graph_bytecode_inputs import install_captured_registry, reset_user_object_tracking
 from .guards import (
     CheckFunctionManager,
     get_and_maybe_log_recompilation_reasons,
@@ -403,6 +404,10 @@ def preserve_global_state(fn: Callable[_P, _T]) -> Callable[_P, _T]:
                         torch.cuda.set_rng_state(cuda_rng_state)
                 torch.backends._set_fp32_precision_state(cuda_matmul_fp32_prec)
                 torch.fx.graph_module._forward_from_src = prior_fwd_from_src
+                # The trace-time objects are stale once compilation ends; leaving
+                # them makes every forward of a graph without a pre-graph store
+                # snapshot them for backward.
+                reset_user_object_tracking()
                 if not guards.check():
                     raise AssertionError(
                         f"Global {guards.reason()}state changed while dynamo tracing, please report a bug"
@@ -1582,10 +1587,14 @@ def _fullgraph_capture_frame(
 
         raise e.with_traceback(None) from e.__cause__  # User compiler error
 
-    return CaptureOutput(
-        dynamo_output.graph_capture_output(frame.argdefs, frame.kwdefaults),
-        backend_input,
+    graph_capture_output = dynamo_output.graph_capture_output(
+        frame.argdefs, frame.kwdefaults
     )
+    # Callers run the captured graph without the pre-graph bytecode that fills
+    # the user object table, which compilation has just reset.
+    output_graph = not_none(dynamo_output.tracer_output.output_graph)
+    install_captured_registry(output_graph.user_objects)
+    return CaptureOutput(graph_capture_output, backend_input)
 
 
 # Called by eval_frame_cpp.cpp in order to raise an error if Dynamo attempts to compile_frame
