@@ -4084,6 +4084,31 @@ class TestBatchP2P(TestCase):
                 p.tensor, group=p.group, tag=p.tag, group_src=p.group_peer
             )
 
+    @parametrize("op_name", ["isend", "irecv"])
+    @patch("torch.distributed.pipelining.schedules.dist.batch_isend_irecv")
+    @patch("torch.distributed.pipelining.schedules.dist.irecv")
+    @patch("torch.distributed.pipelining.schedules.dist.isend")
+    def test_same_peer_homogeneous_ops_use_batch(
+        self, mock_isend, mock_irecv, mock_batch, op_name
+    ):
+        """Coalesce several tensors to one peer into a single NCCL group.
+
+        They share one communicator stream either way; issued one by one, each
+        becomes its own NCCL kernel and, under CUDA graphs, the dependent second
+        kernel can block unrelated work queued behind it on a hardware queue.
+        """
+        mock_batch.return_value = [MagicMock()]
+        op = mock_isend if op_name == "isend" else mock_irecv
+        group = MagicMock()
+        ops = [self._make_p2p_op(op, group_peer=1, group=group) for _ in range(2)]
+
+        result = _batch_p2p(ops)
+
+        mock_batch.assert_called_once_with(ops)
+        mock_isend.assert_not_called()
+        mock_irecv.assert_not_called()
+        self.assertEqual(len(result), 1)
+
     @patch("torch.distributed.pipelining.schedules.dist.batch_isend_irecv")
     @patch("torch.distributed.pipelining.schedules.dist.irecv")
     @patch("torch.distributed.pipelining.schedules.dist.isend")
@@ -4129,6 +4154,9 @@ class TestBatchP2P(TestCase):
         mock_isend.assert_not_called()
         mock_irecv.assert_not_called()
         self.assertEqual(len(result), 4)
+
+
+instantiate_parametrized_tests(TestBatchP2P)
 
 
 if __name__ == "__main__":
