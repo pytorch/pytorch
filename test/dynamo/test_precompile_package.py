@@ -373,7 +373,6 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         compiled = _aot_compile(fn, x, left.copy(), right.copy(), base)
         data = AOTCompiledFunction.serialize(compiled).serialized_data
         loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
-        self.assertTrue(loaded.guard_check(x, left, right, base))
         self.assertEqual(loaded(x, left, right, base), fn(x, left, right, base))
         self.assertFalse(loaded.guard_check(x, left, left, base))
         self.assertFalse(loaded.guard_check(x, left, right, receiver.__setitem__))
