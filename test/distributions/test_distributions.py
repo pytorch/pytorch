@@ -131,7 +131,6 @@ from torch.testing._internal.common_utils import (
     set_default_dtype_if_supported,
     set_rng_seed,
     skipIfTorchDynamo,
-    TEST_XPU,
     TestCase,
 )
 
@@ -2037,13 +2036,17 @@ class TestDistributionsDevice(DistributionsTestCase):
         self.assertLess(dups_mult, 10)
 
     @skipMPS  # MPS limits sampling with replacement to 2^24 categories
-    @skipXPUIf(
-        TEST_XPU and not torch.xpu.get_device_properties().has_fp64,
-        "XPU needs fp64 to sample with replacement from more than 2^24 categories",
-    )
     @largeTensorTest("2GB")
     @dtypes(torch.float, torch.double)
     def test_multinomial_many_categories(self, device, dtype):
+        if (
+            torch.device(device).type == "xpu"
+            and not torch.xpu.get_device_properties(device).has_fp64
+        ):
+            self.skipTest(
+                "XPU needs fp64 to sample with replacement from more than 2^24 categories"
+            )
+
         # A float32 CDF cannot give 2^25 categories distinct buckets (#2576)
         n = 1 << 25
         probs = torch.ones(n, device=device, dtype=dtype)
