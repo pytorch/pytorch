@@ -4793,6 +4793,423 @@ torch.cuda.synchronize()
         g.instantiate()
         self.assertEqual(len(instantiated), 2)
 
+    def _memset_rewrite_hook(self, max_bytes=8192):
+        # Skip only where the hook is documented not to exist; anything else the
+        # factory raises is a failure.
+        if TEST_WITH_ROCM:
+            raise unittest.SkipTest("rewrite_small_memsets is CUDA-only")
+        if not torch.cuda._utils._HAS_CUDA_BINDINGS:
+            raise unittest.SkipTest("cuda-bindings is not installed")
+        from torch.cuda._utils import _ensure_cuda_version
+
+        try:
+            _ensure_cuda_version(13020, "")
+        except RuntimeError:
+            raise unittest.SkipTest(
+                "rewrite_small_memsets needs a CUDA 13.2+ driver and cuda-bindings 13.2+"
+            ) from None
+        hook = torch.cuda.graphs.rewrite_small_memsets(max_bytes=max_bytes)
+        # The fill-kernel cache is a module global: start from an empty one so each
+        # test exercises its own side captures, whatever ran before it.
+        patcher = patch.dict(torch.cuda.graphs._fill_kernel_cache, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return hook
+
+    def _capture_zeroing_graph(self, bufs, hook=None, add_one=False, **graph_kwargs):
+        # zero_() on a dense tensor records a cudaMemsetAsync, i.e. a memset node.
+        def body():
+            for b in bufs:
+                b.zero_()
+                if add_one:
+                    b.add_(1)
+
+        g = torch.cuda.CUDAGraph(keep_graph=graph_kwargs.pop("keep_graph", True))
+        if hook is not None:
+            g.register_capture_end_hook(hook)
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            body()
+        torch.cuda.current_stream().wait_stream(s)
+        with torch.cuda.graph(g, **graph_kwargs):
+            body()
+        return g
+
+    def _memset_node_count(self, g):
+        from cuda.bindings import driver as drv
+
+        from torch.cuda._graph_annotations import _get_graph_nodes, _get_node_type
+
+        return sum(
+            _get_node_type(nd) == drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET
+            for nd in _get_graph_nodes(g.raw_cuda_graph())
+        )
+
+    def _assert_replay_fills(self, g, bufs, expected):
+        for b in bufs:
+            b.fill_(7)
+        g.replay()
+        torch.cuda.synchronize()
+        for b in bufs:
+            self.assertEqual(b, torch.full_like(b, expected))
+
+    def _replay_event_names(self, g):
+        if not torch.profiler.kineto_available():
+            raise unittest.SkipTest("per-node GPU events need Kineto")
+        g.replay()
+        torch.cuda.synchronize()
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as prof:
+            g.replay()
+            torch.cuda.synchronize()
+        return [e.name for e in prof.events()]
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @parametrize("keep_graph", [False, True])
+    def test_graph_rewrite_small_memsets(self, keep_graph):
+        # Each buffer is zeroed and then incremented, so a replayed value of 1 shows
+        # the fill ran before the add; that the node kept its edges is checked on the
+        # graph itself in test_graph_rewrite_small_memsets_cross_stream_dependencies.
+        hook = self._memset_rewrite_hook()
+        bufs = [torch.ones(152, device="cuda") for _ in range(4)]  # 608 B each
+        # A misaligned, non-16-byte-multiple destination: a different cache key and the
+        # non-vectorized fill_ path.
+        backing = torch.ones(640, device="cuda", dtype=torch.uint8)
+        bufs.append(backing[3:608])  # 605 B at a 3-byte offset
+        large = torch.ones(1 << 16, device="cuda")  # 256 KiB, above the threshold
+
+        g = self._capture_zeroing_graph(bufs, hook, add_one=True, keep_graph=keep_graph)
+        self._assert_replay_fills(g, bufs, 1)
+        # The fill wrote exactly the slice: the bytes around it keep their value.
+        self.assertEqual(backing[:3], torch.ones_like(backing[:3]))
+        self.assertEqual(backing[608:], torch.ones_like(backing[608:]))
+        # A buffer above the threshold keeps its memset node.
+        g_large = self._capture_zeroing_graph([large], hook, add_one=True)
+        self.assertEqual(self._memset_node_count(g_large), 1)
+        self._assert_replay_fills(g_large, [large], 1)
+
+        # Opt-in: without the hook a graph is left as captured.
+        g_plain = self._capture_zeroing_graph(bufs[:4])
+        self.assertEqual(self._memset_node_count(g_plain), 4)
+        # The hook also works on an already captured graph, and is idempotent.
+        hook(g_plain)
+        hook(g_plain)
+        self.assertEqual(self._memset_node_count(g_plain), 0)
+        self._assert_replay_fills(g_plain, bufs[:4], 0)
+
+        # What replays, for both keep_graph modes (needs Kineto, so it comes last).
+        names = self._replay_event_names(g)
+        self.assertFalse(any("Memset" in n for n in names), names)
+        self.assertTrue(any("fill" in n.lower() for n in names), names)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_rewrite_small_memsets_cross_stream_dependencies(self):
+        # producer on stream A -> zero_ on stream B -> consumer on A: the rewritten
+        # node must keep both the incoming and the outgoing cross-stream edges. The
+        # replayed values cannot show a dropped edge (it only makes the result
+        # timing-dependent), so the topology is compared on the graph itself.
+        hook = self._memset_rewrite_hook()
+        from cuda.bindings import driver as drv
+
+        from torch.cuda._graph_annotations import _get_graph_nodes, _get_node_type
+        from torch.cuda._utils import _check_cuda_bindings
+
+        def neighbours(node):
+            _, _, n = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, 0))
+            deps, _, _ = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, n))
+            _, _, m = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(node, 0))
+            outs, _, _ = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(node, m))
+            return {int(d) for d in deps}, {int(o) for o in outs}
+
+        src = torch.ones(152, device="cuda")
+        buf = torch.ones(152, device="cuda")
+        out = torch.zeros(152, device="cuda")
+        g = torch.cuda.CUDAGraph(keep_graph=True)
+        s_a = torch.cuda.Stream()
+        s_b = torch.cuda.Stream()
+        s_a.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s_a):
+            with torch.cuda.graph(g, stream=s_a):
+                src.mul_(2)  # producer
+                s_b.wait_stream(s_a)
+                with torch.cuda.stream(s_b):
+                    buf.zero_()  # memset on the side stream
+                s_a.wait_stream(s_b)
+                out.copy_(src + buf)  # consumer: 2 * src + 0
+        torch.cuda.current_stream().wait_stream(s_a)
+
+        raw = g.raw_cuda_graph()
+        before = {int(nd): nd for nd in _get_graph_nodes(raw)}
+        memsets = [
+            nd
+            for nd in before.values()
+            if _get_node_type(nd) == drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET
+        ]
+        self.assertEqual(len(memsets), 1)
+        deps, outs = neighbours(memsets[0])
+        self.assertTrue(deps, "the memset node should depend on the producer")
+        self.assertTrue(outs, "the consumer should depend on the memset node")
+
+        hook(g)
+        after = {int(nd): nd for nd in _get_graph_nodes(raw)}
+        self.assertNotIn(int(memsets[0]), after)
+        added = [nd for h, nd in after.items() if h not in before]
+        self.assertEqual(len(added), 1)
+        self.assertEqual(
+            _get_node_type(added[0]), drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
+        )
+        self.assertEqual(neighbours(added[0]), (deps, outs))
+
+        src.fill_(1)
+        buf.fill_(5)
+        g.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(out, torch.full_like(out, 2))
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
+    def test_graph_rewrite_small_memsets_second_device(self):
+        # The fill-kernel cache is keyed by device: a capture on cuda:1 must not reuse the
+        # kernel captured for cuda:0, and its side capture must run on cuda:1.
+        hook = self._memset_rewrite_hook()
+
+        def capture(dev):
+            with torch.cuda.device(dev):
+                bufs = [torch.ones(152, device=dev) for _ in range(4)]
+                # torch.cuda.graph's default capture stream is a process-wide stream on the
+                # device of the first capture; capture on an explicit stream of this device.
+                g = self._capture_zeroing_graph(
+                    bufs, hook, add_one=True, stream=torch.cuda.Stream()
+                )
+                return g, bufs
+
+        g0, bufs0 = capture("cuda:0")
+        g1, bufs1 = capture("cuda:1")
+        self.assertEqual(
+            sorted({key[0] for key in torch.cuda.graphs._fill_kernel_cache}), [0, 1]
+        )
+        self.assertEqual(self._memset_node_count(g0), 0)
+        self.assertEqual(self._memset_node_count(g1), 0)
+        with torch.cuda.device("cuda:1"):
+            self._assert_replay_fills(g1, bufs1, 1)
+        self._assert_replay_fills(g0, bufs0, 1)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_rewrite_small_memsets_with_batch_mem_op_node(self):
+        # cuStreamWriteValue32 under capture records a BATCH_MEM_OP node, whose type the
+        # runtime cudaGraphNodeGetType cannot report; the hook must still run.
+        hook = self._memset_rewrite_hook()
+        from cuda.bindings import driver as drv
+
+        from torch.cuda._graph_annotations import _get_graph_nodes, _get_node_type
+
+        bufs = [torch.ones(152, device="cuda") for _ in range(4)]
+        flag = torch.zeros(1, device="cuda", dtype=torch.int32)
+        g = torch.cuda.CUDAGraph(keep_graph=True)
+        g.register_capture_end_hook(hook)
+        s = torch.cuda.Stream()
+        with torch.cuda.graph(g, stream=s):
+            for b in bufs:
+                b.zero_()
+            (err,) = drv.cuStreamWriteValue32(s.cuda_stream, flag.data_ptr(), 1, 0)
+        if err != drv.CUresult.CUDA_SUCCESS:
+            self.skipTest(f"cuStreamWriteValue32 not available: {err}")
+        types = {_get_node_type(nd) for nd in _get_graph_nodes(g.raw_cuda_graph())}
+        self.assertIn(drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_BATCH_MEM_OP, types)
+        self.assertNotIn(drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET, types)
+        flag.zero_()
+        self._assert_replay_fills(g, bufs, 0)
+        self.assertEqual(flag.item(), 1)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @parametrize("failing_step", ["fill_", "capture_begin"])
+    def test_graph_rewrite_small_memsets_side_capture_failure(self, failing_step):
+        # If the side capture fails -- the fill_ raises, or capture_begin raises after
+        # the stream has started capturing -- the error propagates, and the capture is
+        # ended first: otherwise the hook's stream stays in capture and every later
+        # side capture (and every unsafe CUDA call of this thread) fails.
+        hook = self._memset_rewrite_hook()
+        bufs = [torch.ones(152, device="cuda") for _ in range(4)]
+        real_begin = torch._C._CUDAGraph.capture_begin
+
+        def failing_fill(*args, **kwargs):
+            raise RuntimeError("injected side capture failure")
+
+        def failing_begin(graph, pool=None, capture_error_mode="global"):
+            real_begin(graph, pool, capture_error_mode)
+            if type(graph) is torch._C._CUDAGraph:  # the side graph, not a CUDAGraph
+                raise RuntimeError("injected side capture failure")
+
+        if failing_step == "fill_":
+            injection = patch.object(torch.Tensor, "fill_", failing_fill)
+        else:
+            injection = patch.object(
+                torch._C._CUDAGraph, "capture_begin", failing_begin
+            )
+        g = self._capture_zeroing_graph(bufs)
+        with injection, self.assertRaisesRegex(RuntimeError, "injected side capture"):
+            hook(g)
+        stream = torch.cuda.graphs._fill_capture_streams[bufs[0].get_device()]
+        with torch.cuda.stream(stream):
+            self.assertFalse(torch.cuda.is_current_stream_capturing())
+        self.assertEqual(self._memset_node_count(g), 4)
+        hook(g)  # nothing was left behind: the same graph is rewritten now
+        self.assertEqual(self._memset_node_count(g), 0)
+        self._assert_replay_fills(g, bufs, 0)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_rewrite_small_memsets_invisible_to_dispatch_modes(self):
+        # The side fill_ is not the user's op: an active TorchDispatchMode must not
+        # see it, and the input-liveness tracker (a dispatch mode that is still
+        # active when capture-end hooks run) must not record the temporary alias of
+        # the memset destination as a graph input, which would make replay raise
+        # "dead tensor(s)" once that alias is gone.
+        hook = self._memset_rewrite_hook()
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        seen = []
+
+        class Recorder(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                seen.append(str(func))
+                return func(*args, **(kwargs or {}))
+
+        bufs = [torch.ones(152, device="cuda") for _ in range(4)]
+        with Recorder():
+            g = self._capture_zeroing_graph(bufs, hook)
+        self.assertEqual(self._memset_node_count(g), 0)
+        self.assertTrue(any("zero_" in name for name in seen), seen)
+        self.assertFalse(any("fill" in name for name in seen), seen)
+
+        # Input liveness: use a memset whose destination dispatch never saw (the
+        # semaphore buffer a large reduction zeroes internally), so the only tensor
+        # that could be recorded for it is the side capture's temporary alias.
+        big = torch.randn(8192, 8192, device="cuda")
+
+        def capture_sum(hook):
+            g = torch.cuda.CUDAGraph(keep_graph=True)
+            if hook is not None:
+                g.register_capture_end_hook(hook)
+            with torch.cuda.graph(g, check_input_liveness=True):
+                out = torch.sum(big)
+            return g, out
+
+        g, _ = capture_sum(None)
+        internal_memsets = self._memset_node_count(g)
+        self.assertGreater(
+            internal_memsets,
+            0,
+            "expected the reduction to record a memset node; "
+            "did the reduction lowering change?",
+        )
+        torch.cuda.graphs._fill_kernel_cache.clear()
+        g, out = capture_sum(hook)
+        self.assertLess(self._memset_node_count(g), internal_memsets)
+        self.assertTrue(torch.cuda.graphs._fill_kernel_cache)
+        gc.collect()
+        g.replay()  # raises if a dead tensor was recorded as an input
+        torch.cuda.synchronize()
+        self.assertEqual(out, big.sum())
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_rewrite_small_memsets_side_capture_is_thread_local(self):
+        # The side capture must not make CUDA calls of other threads illegal: it
+        # runs in "thread_local" mode on a stream of its own, not on a pooled one,
+        # and that stream is non-blocking -- while a blocking stream captures, CUDA
+        # rejects every call against the default (legacy) stream of the context.
+        hook = self._memset_rewrite_hook()
+        from cuda.bindings import runtime as rt
+
+        from torch.cuda._utils import _check_cuda_bindings
+
+        modes = []
+        default_stream_capturing = []
+        real_begin = torch._C._CUDAGraph.capture_begin
+
+        def spy(graph, pool=None, capture_error_mode="global"):
+            real_begin(graph, pool, capture_error_mode)
+            if type(graph) is torch._C._CUDAGraph:  # the side graph, not a CUDAGraph
+                modes.append(capture_error_mode)
+                # A call against the default stream while the side capture is open:
+                # raises cudaErrorStreamCaptureImplicit if the side stream is blocking.
+                with torch.cuda.stream(torch.cuda.default_stream()):
+                    default_stream_capturing.append(
+                        torch.cuda.is_current_stream_capturing()
+                    )
+
+        bufs = [torch.ones(152, device="cuda") for _ in range(4)]
+        with patch.object(torch._C._CUDAGraph, "capture_begin", spy):
+            g = self._capture_zeroing_graph(bufs, hook)
+        self.assertEqual(modes, ["thread_local"])  # one key, one side capture
+        self.assertEqual(default_stream_capturing, [False])
+        self.assertEqual(self._memset_node_count(g), 0)
+        stream = torch.cuda.graphs._fill_capture_streams[bufs[0].get_device()]
+        self.assertIsInstance(stream, torch.cuda.ExternalStream)
+        flags = _check_cuda_bindings(rt.cudaStreamGetFlags(stream.cuda_stream))
+        self.assertEqual(flags & rt.cudaStreamNonBlocking, rt.cudaStreamNonBlocking)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_rewrite_small_memsets_raises_with_mem_alloc_node(self):
+        # A graph that holds a memory-allocation node does not allow nodes to be
+        # destroyed, so the memset node cannot be replaced: the hook raises.
+        hook = self._memset_rewrite_hook()
+        from cuda.bindings import runtime as rt
+
+        from torch.cuda._utils import _check_cuda_bindings
+
+        bufs = [torch.ones(152, device="cuda") for _ in range(2)]
+        g = self._capture_zeroing_graph(bufs)
+        params = rt.cudaMemAllocNodeParams()
+        params.poolProps.allocType = (
+            rt.cudaMemAllocationType.cudaMemAllocationTypePinned
+        )
+        params.poolProps.location.type = (
+            rt.cudaMemLocationType.cudaMemLocationTypeDevice
+        )
+        params.poolProps.location.id = bufs[0].get_device()
+        params.bytesize = 4096
+        _check_cuda_bindings(
+            rt.cudaGraphAddMemAllocNode(g.raw_cuda_graph(), [], 0, params)
+        )
+        with self.assertRaisesRegex(RuntimeError, "CUDA error"):
+            hook(g)
+        self.assertEqual(self._memset_node_count(g), 2)  # no memset node was removed
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_rewrite_small_memsets_requirements(self):
+        # Asking for the hook without cuda-bindings or with a bad threshold raises
+        # instead of returning a hook that does nothing.
+        if torch.version.hip is not None:
+            with self.assertRaisesRegex(RuntimeError, "only supported on Nvidia CUDA"):
+                torch.cuda.graphs.rewrite_small_memsets()
+            return
+        with patch.object(torch.cuda.graphs, "_cuda_runtime", None):
+            with self.assertRaisesRegex(RuntimeError, "cuda-bindings"):
+                torch.cuda.graphs.rewrite_small_memsets()
+        self._memset_rewrite_hook()  # skips where the requirements are not met
+        with self.assertRaisesRegex(ValueError, "max_bytes must be positive"):
+            torch.cuda.graphs.rewrite_small_memsets(max_bytes=0)
+
     def _capture_trivial_graph(self):
         g = torch.cuda.CUDAGraph()
         x = torch.zeros(8, device="cuda")
@@ -11309,6 +11726,111 @@ print(start <= default.data_ptr() < start + size, start <= in_pool.data_ptr() < 
         g.replay()
         self.assertEqual(x.item(), 1)
 
+    def _host_alloc_pool(self, alloc_calls, free_calls, free_errors):
+        from cuda.bindings import runtime
+
+        def alloc(size):
+            err, ptr = runtime.cudaHostAlloc(size, runtime.cudaHostAllocDefault)
+            if err != runtime.cudaError_t.cudaSuccess:
+                return None
+            alloc_calls.append((int(ptr), size))
+            return int(ptr)
+
+        # An exception in the free callback is only a warning.
+        def free(ptr, size):
+            free_calls.append((ptr, size))
+            (err,) = runtime.cudaFreeHost(ptr)
+            if err != runtime.cudaError_t.cudaSuccess:
+                free_errors.append(err)
+
+        return torch.cuda.HostMemPool.from_py_allocator(alloc, free)
+
+    @unittest.skipIf(TEST_WITH_ROCM, "requires CUDA runtime bindings")
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "memory snapshot not supported")
+    @requires_cuda_python_bindings
+    def test_allocator(self):
+        alloc_calls, free_calls, free_errors = [], [], []
+        hp = self._host_alloc_pool(alloc_calls, free_calls, free_errors)
+        self.assertEqual(alloc_calls, [])
+        with self._record_host_segments():
+            with torch.cuda.use_mem_pool(hp):
+                t = torch.empty(1000, pin_memory=True)
+                # Reuses the cached block.
+                del t
+                t = torch.empty(1000, pin_memory=True)
+            self.assertEqual(self._pool_of(t), hp.id)
+        outside = torch.empty(1000, pin_memory=True)
+        self.assertTrue(t.is_pinned())
+        self.assertEqual(len(alloc_calls), 1)
+        ptr, size = alloc_calls[0]
+        self.assertEqual(t.data_ptr(), ptr)
+        self.assertGreaterEqual(size, t.nbytes)
+        self.assertNotEqual(outside.data_ptr(), ptr)
+
+        gpu = torch.arange(1000, dtype=torch.float, device="cuda")
+        t.copy_(gpu, non_blocking=True)
+        torch.cuda.synchronize()
+        self.assertEqual(t, gpu.cpu())
+
+        del t
+        torch.cuda.synchronize()
+        self.assertEqual(free_calls, [])
+        del hp
+        self.assertEqual(free_calls, [(ptr, size)])
+        self.assertEqual(free_errors, [])
+
+    @unittest.skipIf(TEST_WITH_ROCM, "requires CUDA runtime bindings")
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @requires_cuda_python_bindings
+    def test_allocator_during_capture(self):
+        # The callbacks run in relaxed mode, so they do not break the
+        # global-mode capture of this same thread.
+        alloc_calls, free_calls, free_errors = [], [], []
+        hp = self._host_alloc_pool(alloc_calls, free_calls, free_errors)
+        x = torch.zeros(1, device="cuda")
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            x.add_(1)
+            with torch.cuda.use_mem_pool(hp):
+                t = torch.empty(1000, pin_memory=True)
+        self.assertEqual([p for p, _ in alloc_calls], [t.data_ptr()])
+        del t, hp
+        self.assertEqual(free_calls, [])  # g keeps the pool
+        g.replay()
+        self.assertEqual(x.item(), 1)
+        g.reset()
+        self.assertEqual(free_calls, alloc_calls)
+        self.assertEqual(free_errors, [])
+
+    @parametrize("device", ["cpu", "cuda"])
+    def test_allocator_must_return_pinned_memory(self, device):
+        # Pageable host memory and device memory are given back and rejected.
+        live = {}
+
+        def alloc(size):
+            buf = torch.empty(size, dtype=torch.uint8, device=device)
+            live[buf.data_ptr()] = buf
+            return buf.data_ptr()
+
+        def free(ptr, size):
+            del live[ptr]
+
+        hp = torch.cuda.HostMemPool.from_py_allocator(alloc, free)
+        with torch.cuda.use_mem_pool(hp):
+            with self.assertRaisesRegex(RuntimeError, "not pinned host memory"):
+                torch.empty(1000, pin_memory=True)
+        self.assertEqual(live, {})
+
+    def test_allocator_failure(self):
+        hp = torch.cuda.HostMemPool.from_py_allocator(
+            lambda size: None, lambda ptr, size: None
+        )
+        with torch.cuda.use_mem_pool(hp):
+            with self.assertRaisesRegex(RuntimeError, "failed to allocate"):
+                torch.empty(1000, pin_memory=True)
+
 
 @unittest.skipIf(not TEST_CUDA, "CUDA not available, skipping tests")
 class TestMemPool(TestCase):
@@ -16153,33 +16675,50 @@ class TestFXMemoryProfiler(TestCase):
                 self.assertIn("e = self.relu(d)", frame["fx_original_trace"])
 
 
+@instantiate_parametrized_tests
 class TestCudaGreenContextsPlatformCheck(TestCase):
+    @parametrize(
+        "driver_version,bindings_version", [(13040, "13.5.0"), (13050, "13.4.2")]
+    )
+    def test_supplemental_sms_version(self, driver_version, bindings_version):
+        from torch.cuda import _utils, green_contexts
+
+        source = green_contexts.SMPartition(None, 0)
+        with (
+            patch.object(_utils, "_get_driver_version", return_value=driver_version),
+            patch.object(_utils, "_cuda_bindings_version", bindings_version),
+            self.assertRaisesRegex(
+                RuntimeError, "Supplemental.*driver and cuda.bindings 13.5"
+            ),
+        ):
+            source.split(locality_domain_ids=0, include_supplemental_sms=True)
+
     # Not gated on PLATFORM_SUPPORTS_GREEN_CONTEXT: this checks that evaluating it on
     # a machine without libcuda (the nogpu CI configs) does not raise.
     def test_missing_driver_library(self):
-        from torch.cuda import green_contexts
+        from torch.cuda import _utils
         from torch.testing._internal.common_cuda import (
             evaluate_platform_supports_green_context,
         )
 
-        green_contexts._get_driver_version.cache_clear()
+        _utils._get_driver_version.cache_clear()
         try:
             with (
-                patch.object(green_contexts, "_HAS_CUDA_BINDINGS", True),
+                patch.object(_utils, "_HAS_CUDA_BINDINGS", True),
                 patch.object(
-                    green_contexts, "_get_cuda_library", side_effect=OSError("missing")
+                    _utils, "_get_cuda_library", side_effect=OSError("missing")
                 ),
             ):
                 self.assertFalse(evaluate_platform_supports_green_context())
         finally:
-            green_contexts._get_driver_version.cache_clear()
+            _utils._get_driver_version.cache_clear()
 
 
 _skip_sm_splitting_unsupported = decorateIf(
     unittest.skip("SM splitting requires CUDA driver 13.1+ and at least 32 SMs"),
     lambda p: PLATFORM_SUPPORTS_GREEN_CONTEXT
     and (
-        torch.cuda.green_contexts._get_driver_version() < 13010
+        torch.cuda._utils._get_driver_version() < 13010
         or torch.cuda.get_device_properties(p["device"]).multi_processor_count < 32
     ),
 )
@@ -16196,12 +16735,10 @@ class TestCudaGreenContexts(TestCase):
         super().tearDown()
 
     def _require_sm_splitting(self, device):
-        from torch.cuda import green_contexts
+        from torch.cuda import _utils
 
-        if green_contexts._get_driver_version() < 13010:
-            self.skipTest("SM splitting requires CUDA driver 13.1+")
         try:
-            green_contexts._ensure_cuda_bindings_version(13010, "bindings 13.1+")
+            _utils._ensure_resource_partitioning_supported()
         except RuntimeError as error:
             self.skipTest(str(error))
         if torch.cuda.get_device_properties(device).multi_processor_count < 32:
@@ -16264,23 +16801,25 @@ class TestCudaGreenContexts(TestCase):
         self.assertEqual(context.sm_count, context.sm_partition.sm_count)
 
     def test_greencontext_driver_version_error(self):
-        from torch.cuda import green_contexts
+        from torch.cuda import _utils, green_contexts
         from torch.cuda._utils import _cuda_bindings_driver as drv
 
-        green_contexts._get_driver_version.cache_clear()
+        get_error_string = _utils._get_cuda_library().cuGetErrorString
+        _utils._get_driver_version.cache_clear()
         try:
-            with patch.object(green_contexts, "_get_cuda_library") as library:
+            with patch.object(_utils, "_get_cuda_library") as library:
+                library.return_value.cuGetErrorString = get_error_string
                 library.return_value.cuDriverGetVersion.return_value = (
                     drv.CUresult.CUDA_ERROR_UNKNOWN.value
                 )
                 with self.assertRaisesRegex(RuntimeError, "unknown error"):
-                    green_contexts._get_driver_version()
+                    _utils._get_driver_version()
                 with self.assertRaisesRegex(RuntimeError, "unknown error"):
                     green_contexts.is_localization_supported()
                 with self.assertRaisesRegex(RuntimeError, "unknown error"):
                     green_contexts.get_num_locality_domains()
         finally:
-            green_contexts._get_driver_version.cache_clear()
+            _utils._get_driver_version.cache_clear()
 
     def test_greencontext_resource_without_context(self, device):
         code = """
@@ -16407,6 +16946,7 @@ print(resource.sm_count, torch.cuda.is_initialized(), int(_check_cuda_bindings(d
             {"coscheduled_sm_count": (2, 2)},
             {"coscheduled_sm_count": 2, "preferred_coscheduled_sm_count": (2, 2)},
             {"coscheduled_sm_count": 2, "backfill": (False, True)},
+            {"coscheduled_sm_count": 2, "include_supplemental_sms": (False, False)},
         ],
     )
     @_skip_sm_splitting_unsupported
@@ -16450,6 +16990,15 @@ print(resource.sm_count, torch.cuda.is_initialized(), int(_check_cuda_bindings(d
             ({"num_sms": True}, "nonnegative integers"),
             ({"num_sms": "4"}, "nonnegative integers"),
             ({"backfill": 1}, "bool"),
+            ({"include_supplemental_sms": 1}, "bool"),
+            ({"include_supplemental_sms": True}, "requires locality_domain_ids"),
+            (
+                {
+                    "include_supplemental_sms": (False, True),
+                    "locality_domain_ids": (0, None),
+                },
+                "requires locality_domain_ids",
+            ),
             (
                 {"num_sms": 0, "coscheduled_sm_count": (2, 2), "backfill": True},
                 "Split group 0.*Only the last group",
@@ -16492,6 +17041,8 @@ print(resource.sm_count, torch.cuda.is_initialized(), int(_check_cuda_bindings(d
         except RuntimeError:
             self.assertFalse(green_contexts.is_localization_supported(device_id))
             self.assertEqual(green_contexts.get_num_locality_domains(device_id), 1)
+            with self.assertRaisesRegex(RuntimeError, "Locality domains require.*13.4"):
+                green_contexts.get_num_sms_per_locality_domain(device_id)
             return
         drv_device = _check_cuda_bindings(drv.cuDeviceGet(device_id))
         count = _check_cuda_bindings(
@@ -16502,21 +17053,35 @@ print(resource.sm_count, torch.cuda.is_initialized(), int(_check_cuda_bindings(d
         )
         self.assertEqual(green_contexts.get_num_locality_domains(device_id), count)
         self.assertEqual(green_contexts.is_localization_supported(device_id), count > 1)
+        sms_per_domain = None
+        if count > 1:
+            sms_per_domain = _check_cuda_bindings(
+                drv.cuDeviceGetAttribute(
+                    drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_MULTIPROCESSOR_COUNT,
+                    drv_device,
+                )
+            )
+            self.assertEqual(
+                green_contexts.get_num_sms_per_locality_domain(device_id),
+                sms_per_domain,
+            )
         code = """
 import sys
 import torch
-from torch.cuda.green_contexts import get_num_locality_domains, is_localization_supported
+from torch.cuda.green_contexts import get_num_locality_domains, get_num_sms_per_locality_domain, is_localization_supported
 from torch.cuda._utils import _check_cuda_bindings, _cuda_bindings_driver as drv
+sms = get_num_sms_per_locality_domain(int(sys.argv[1])) if int(sys.argv[2]) else None
 count = get_num_locality_domains(int(sys.argv[1]))
 is_localization_supported()
-print(count, torch.cuda.is_initialized(), int(_check_cuda_bindings(drv.cuCtxGetCurrent())))
+print(count, sms, torch.cuda.is_initialized(), int(_check_cuda_bindings(drv.cuCtxGetCurrent())))
 """
         output = subprocess.check_output(
-            [sys.executable, "-c", code, str(device_id)], text=True
+            [sys.executable, "-c", code, str(device_id), str(int(count > 1))], text=True
         )
-        self.assertEqual(output.strip(), f"{count} False 0")
+        self.assertEqual(output.strip(), f"{count} {sms_per_domain} False 0")
         for query in (
             green_contexts.get_num_locality_domains,
+            green_contexts.get_num_sms_per_locality_domain,
             green_contexts.is_localization_supported,
         ):
             with self.assertRaises(RuntimeError):
@@ -16635,6 +17200,7 @@ finally:
         self.assertRegex(result.stderr, "Cannot determine locality-domain support")
         self.assertEqual(result.stdout.strip(), "3")
 
+    @parametrize("include_supplemental_sms", [False, True, "mixed"])
     @serialTest()
     @_skip_sm_splitting_unsupported
     @decorateIf(
@@ -16642,11 +17208,24 @@ finally:
         lambda p: PLATFORM_SUPPORTS_GREEN_CONTEXT
         and not torch.cuda.green_contexts._is_locality_software_supported(),
     )
-    def test_greencontext_locality_split(self, device):
-        from torch.cuda._utils import _check_cuda_bindings, _cuda_bindings_driver as drv
+    def test_greencontext_locality_split(self, device, include_supplemental_sms):
+        from torch.cuda import green_contexts
+        from torch.cuda._utils import _cuda_bindings_driver as drv
         from torch.cuda.green_contexts import GreenContext
 
         count = self._require_locality_domains(device)
+        if include_supplemental_sms == "mixed":
+            include_supplemental_sms = [domain % 2 == 0 for domain in range(count)]
+        supplemental = (
+            [include_supplemental_sms] * count
+            if isinstance(include_supplemental_sms, bool)
+            else include_supplemental_sms
+        )
+        if any(supplemental):
+            try:
+                green_contexts._ensure_supplemental_sms_supported()
+            except RuntimeError as error:
+                self.skipTest(str(error))
         device_id = torch.device(device).index
         with self.assertRaisesRegex(
             ValueError, f"contains {count}.*0 through {count - 1}"
@@ -16657,24 +17236,42 @@ finally:
                 locality_domain_ids=count,
                 device_id=device_id,
             )
-        sms_per_domain = _check_cuda_bindings(
-            drv.cuDeviceGetAttribute(
-                drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_MULTIPROCESSOR_COUNT,
-                device_id,
+        sms_per_domain = green_contexts.get_num_sms_per_locality_domain(device_id)
+        options = (
+            {"include_supplemental_sms": include_supplemental_sms}
+            if any(supplemental)
+            else {}
+        )
+        with patch.object(
+            drv, "cuDevSmResourceSplit", wraps=drv.cuDevSmResourceSplit
+        ) as split:
+            contexts = GreenContext.split(
+                coscheduled_sm_count=2,
+                locality_domain_ids=tuple(range(count)),
+                device_id=device_id,
+                **options,
             )
-        )
-        contexts = GreenContext.split(
-            coscheduled_sm_count=2,
-            locality_domain_ids=tuple(range(count)),
-            device_id=device_id,
-        )
         self.assertEqual(
             [context.locality_domain_id for context in contexts], list(range(count))
         )
-        self.assertEqual(
-            [context.sm_count for context in contexts], [sms_per_domain] * count
+        params = split.call_args.args[3]
+        self.assertLessEqual(
+            sum(context.sm_count for context in contexts),
+            split.call_args.args[1].sm.smCount,
         )
-        self._check_disjoint_sm_ids(contexts, device)
+        locality_flag = (
+            drv.CUdevSmResourceGroup_flags.CU_DEV_SM_RESOURCE_GROUP_LOCALITY_DOMAIN_ID
+        )
+        for param, include in zip(params, supplemental):
+            flags = locality_flag
+            if include:
+                flags |= drv.CUdevSmResourceGroup_flags.CU_DEV_SM_RESOURCE_GROUP_LOCALITY_DOMAIN_SUPPLEMENTAL_SMS
+            self.assertEqual(param.flags, flags)
+        if not any(supplemental):
+            self.assertEqual(
+                [context.sm_count for context in contexts], [sms_per_domain] * count
+            )
+            self._check_disjoint_sm_ids(contexts, device)
 
     @serialTest()
     @_skip_sm_splitting_unsupported
