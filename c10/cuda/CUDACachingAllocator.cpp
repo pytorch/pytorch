@@ -1,4 +1,5 @@
 #include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDACachingAllocatorGraph.h>
 
 #include <c10/core/RingBuffer.h>
 #include <c10/core/impl/GPUTrace.h>
@@ -95,6 +96,8 @@ namespace {
 // synchronization.
 std::atomic<size_t> g_expandable_segments_reserved_bytes{0};
 std::atomic<size_t> g_expandable_segments_count{0};
+// getSegmentReleaseCount(), bumped with DeviceStats::num_device_free
+std::atomic<size_t> g_segment_releases{0};
 } // namespace
 
 #if defined(PYTORCH_C10_DRIVER_API_SUPPORTED) || defined(USE_ROCM)
@@ -1385,6 +1388,10 @@ struct PrivatePool {
   // cudaMalloc_count drop to zero, we can delete this PrivatePool from
   // graph_pools.
   int cudaMalloc_count{0};
+  // each allocation into the pool, (address, requested bytes), while log_on
+  bool log_on{false};
+  bool exact_size{false};
+  std::vector<std::pair<void*, size_t>> log;
   // Instead of maintaining private BlockPools here, I could stuff all blocks
   // (private or no) into the top-level large_blocks and small_blocks, and
   // distinguish private blocks by adding a "pool id" check above the stream
@@ -1709,6 +1716,10 @@ class DeviceCachingAllocator {
   std::string internal_metadata_tag;
 
  public:
+  std::unique_lock<std::recursive_mutex> lock() const {
+    return std::unique_lock<std::recursive_mutex>(mutex);
+  }
+
   explicit DeviceCachingAllocator(c10::DeviceIndex id)
       : device_id(id),
         large_blocks(/*small=*/false),
@@ -1922,9 +1933,10 @@ class DeviceCachingAllocator {
 
     size_t size = round_size(orig_size);
     auto& pool = get_pool(size, stream);
-    const size_t alloc_size = get_allocation_size(size);
-    bool active_user_pool =
-        pool.owner_PrivatePool && pool.owner_PrivatePool->allocator();
+    PrivatePool* const owner = pool.owner_PrivatePool;
+    const bool exact_size = owner && owner->exact_size;
+    const size_t alloc_size = exact_size ? size : get_allocation_size(size);
+    bool active_user_pool = owner && owner->allocator();
     // The expandable segments are only active on the default pool.
     bool is_expandable_segments_active =
         CUDAAllocatorConfig::expandable_segments() && !active_user_pool;
@@ -1938,11 +1950,9 @@ class DeviceCachingAllocator {
     params.stat_types = get_stat_types_for_pool(pool);
 
     // First, try to get a block from the existing pool.
-    bool block_found =
-        // Search pool
-        get_free_block(params)
-        // Trigger callbacks and retry search
-        || (trigger_free_memory_callbacks(params) && get_free_block(params));
+    bool block_found = !exact_size &&
+        (get_free_block(params) ||
+         (trigger_free_memory_callbacks(params) && get_free_block(params)));
 
     // Can't reuse an existing block; try to get a new one.
     if (!block_found) {
@@ -2208,6 +2218,9 @@ class DeviceCachingAllocator {
     if (has_active_captures) {
       capture_tracker_.recordAllocation(block, allocation_context);
     }
+    if (C10_UNLIKELY(owner) && owner->log_on) {
+      owner->log.emplace_back(block->ptr, orig_size);
+    }
     return block;
   }
 
@@ -2245,8 +2258,8 @@ class DeviceCachingAllocator {
       return nullptr;
     }
 
-    const bool active_user_pool =
-        pool.owner_PrivatePool && pool.owner_PrivatePool->allocator();
+    PrivatePool* const owner = pool.owner_PrivatePool;
+    const bool active_user_pool = owner && owner->allocator();
     const bool is_expandable_segments_active =
         CUDAAllocatorConfig::expandable_segments() && !active_user_pool;
     const auto stat_types = get_stat_types_for_pool(pool);
@@ -2302,6 +2315,9 @@ class DeviceCachingAllocator {
     }
     if (has_active_captures) {
       capture_tracker_.recordAllocation(requested_block, allocation_context);
+    }
+    if (C10_UNLIKELY(owner) && owner->log_on) {
+      owner->log.emplace_back(requested_block->ptr, orig_size);
     }
     return requested_block;
   }
@@ -3386,6 +3402,21 @@ class DeviceCachingAllocator {
     no_split_pools.insert(mempool_id);
   }
 
+  std::vector<std::pair<void*, size_t>> takePoolLog(
+      MempoolId_t mempool_id,
+      bool log_on,
+      bool exact_size) {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    auto it = graph_pools.find(mempool_id);
+    TORCH_CHECK(it != graph_pools.end(), "takePoolLog: no such pool");
+    TORCH_CHECK(
+        !exact_size || it->second->allocator(),
+        "Exact capture allocations require a custom pool allocator");
+    it->second->log_on = log_on;
+    it->second->exact_size = log_on && exact_size;
+    return std::exchange(it->second->log, {});
+  }
+
   // See Note [Interaction with CUDA graph capture]
 
   // Routes allocations matching `filter` into the private mempool
@@ -4064,6 +4095,10 @@ class DeviceCachingAllocator {
         block->pool->owner_MempoolId(),
         context ? context : block->context_when_allocated);
 
+    PrivatePool* owner = block->pool->owner_PrivatePool;
+    if (owner && owner->log_on && owner->exact_size) {
+      owner->log.emplace_back(block->ptr, 0);
+    }
     block->context_when_allocated = nullptr;
     size_t original_block_size = block->size;
     size_t requested_size = block->requested_size;
@@ -4687,6 +4722,7 @@ class DeviceCachingAllocator {
       const std::shared_ptr<GatheredContext>& context) {
     TORCH_INTERNAL_ASSERT(!block->expandable_segment_);
     stats.num_device_free++;
+    g_segment_releases.fetch_add(1, std::memory_order_relaxed);
     record_trace(
         TraceEntry::SEGMENT_FREE,
         int64_t(block->ptr),
@@ -4807,6 +4843,7 @@ class DeviceCachingAllocator {
     }
 
     stats.num_device_free++;
+    g_segment_releases.fetch_add(1, std::memory_order_relaxed);
     record_trace(
         TraceEntry::SEGMENT_UNMAP,
         int64_t(unmapped.ptr),
@@ -5664,6 +5701,16 @@ class NativeCachingAllocator : public CUDAAllocator {
     device_allocator[device]->setNoSplit(std::move(mempool_id));
   }
 
+  std::vector<std::pair<void*, size_t>> takePoolLog(
+      c10::DeviceIndex device,
+      MempoolId_t mempool_id,
+      bool log_on,
+      bool exact_size) override {
+    assertValidDevice(device);
+    return device_allocator[device]->takePoolLog(
+        std::move(mempool_id), log_on, exact_size);
+  }
+
   // CUDAGraph interactions
   void beginAllocateToPool(
       c10::DeviceIndex device,
@@ -6108,6 +6155,24 @@ size_t getExpandableSegmentsReservedBytes() {
 
 size_t getExpandableSegmentsCount() {
   return g_expandable_segments_count.load(std::memory_order_relaxed);
+}
+
+size_t getSegmentReleaseCount() {
+  return g_segment_releases.load(std::memory_order_relaxed);
+}
+
+bool isAllocationOnStream(const DataPtr& ptr, CUDAStream stream) {
+  if (!ptr.get() || ptr.get_deleter() != Native::allocator.raw_deleter()) {
+    return false;
+  }
+  auto* block = Native::allocator.get_allocated_block(ptr.get());
+  return block && block->device == stream.device_index() &&
+      block->stream == stream.stream();
+}
+
+std::unique_lock<std::recursive_mutex> lockDeviceAllocator(
+    c10::DeviceIndex device) {
+  return Native::allocator.device_allocator[device]->lock();
 }
 } // namespace cuda::CUDACachingAllocator
 } // namespace c10
