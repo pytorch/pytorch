@@ -1652,6 +1652,268 @@ def cuda_native_sum(
 
 
 @triton.jit
+def cuda_bn_divide(a, b):
+    if a.dtype == tl.float64:
+        return a / b
+    else:
+        return tl.div_rn(a, b)
+
+
+@triton.jit
+def cuda_bn_merge(avg, var, n, lane, LANES: tl.constexpr):
+    for power in tl.static_range(0, 5):
+        other = lane ^ (1 << power)
+        oa = tl.gather(avg, other, 0)
+        ov = tl.gather(var, other, 0)
+        on = tl.gather(n, other, 0)
+        factor = cuda_bn_divide(
+            tl.full((LANES,), 1, tl.float64), tl.maximum(1, n + on).to(tl.float64)
+        ).to(avg.dtype)
+        delta = avg - oa
+        product = delta * delta * n.to(avg.dtype) * on.to(avg.dtype)
+        var = var + tl.fma(product, factor, ov)
+        avg = tl.fma(n.to(avg.dtype), avg, on.to(avg.dtype) * oa) * factor
+        n = n + on
+    return avg, var, n
+
+
+@triton.jit
+def cuda_bn_statistics(
+    X,
+    channel,
+    N: tl.constexpr,
+    C: tl.constexpr,
+    S: tl.constexpr,
+    BW: tl.constexpr,
+    BH: tl.constexpr,
+):
+    lane = tl.arange(0, 512)
+    tx, ty = lane % BW, lane // BW
+    DTYPE: tl.constexpr = tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    avg = tl.full((512,), 0, DTYPE)
+    var = tl.full((512,), 0, DTYPE)
+    count = tl.full((512,), 0, tl.int32)
+    for bi in range(triton.cdiv(N, BH)):
+        batch = ty + bi * BH
+        for si in range(triton.cdiv(S, BW)):
+            sample = tx + si * BW
+            valid = (batch < N) & (sample < S)
+            value = tl.load(X + (batch * C + channel) * S + sample, valid, 0).to(DTYPE)
+            delta = value - avg
+            next_count = count + 1
+            next_avg = avg + cuda_bn_divide(delta, next_count.to(DTYPE))
+            next_var = tl.fma(delta, value - next_avg, var)
+            avg = tl.where(valid, next_avg, avg)
+            var = tl.where(valid, next_var, var)
+            count = tl.where(valid, next_count, count)
+    avg, var, count = cuda_bn_merge(avg, var, count, lane, 512)
+    leaders = tl.arange(0, 32)
+    avg = tl.gather(avg, (leaders * 32) % 512, 0)
+    var = tl.gather(var, (leaders * 32) % 512, 0)
+    count = tl.gather(count, (leaders * 32) % 512, 0)
+    valid = leaders < 16
+    avg = tl.where(valid, avg, 0)
+    var = tl.where(valid, var, 0)
+    count = tl.where(valid, count, 0)
+    avg, var, count = cuda_bn_merge(avg, var, count, leaders, 32)
+    avg = tl.gather(avg, tl.full((1,), 0, tl.int32), 0).reshape(())
+    var = tl.gather(var, tl.full((1,), 0, tl.int32), 0).reshape(())
+    variance = cuda_bn_divide(var, tl.full((), N * S, DTYPE))
+    return avg, variance
+
+
+@triton.jit
+def cuda_bn_channels_last_merge(am, av, ac, bm, bv, bc, LINEAR: tl.constexpr):
+    dtype: tl.constexpr = am.dtype
+    factor = cuda_bn_divide(tl.full((), 1, dtype), tl.maximum(1, ac + bc).to(dtype))
+    delta = am - bm
+    if LINEAR:
+        mean = tl.fma(bm, bc.to(dtype), am * ac.to(dtype)) * factor
+    else:
+        mean = tl.fma(am, ac.to(dtype), bm * bc.to(dtype)) * factor
+    m2 = av + tl.fma(delta * delta * bc.to(dtype) * ac.to(dtype), factor, bv)
+    return mean, m2, ac + bc
+
+
+@triton.jit
+def cuda_bn_channels_last_vertical(mean, m2, count, lane, BH: tl.constexpr):
+    for power in tl.static_range(0, 9):
+        shift = BH >> (power + 1)
+        if shift > 0:
+            other = (lane + shift) % BH
+            bm = tl.gather(mean, other, 0)
+            bv = tl.gather(m2, other, 0)
+            bc = tl.gather(count, other, 0)
+            nm, nv, nc = cuda_bn_channels_last_merge(mean, m2, count, bm, bv, bc, False)
+            mean = tl.where(lane < shift, nm, mean)
+            m2 = tl.where(lane < shift, nv, m2)
+            count = tl.where(lane < shift, nc, count)
+    return mean, m2, count
+
+
+@triton.jit
+def cuda_bn_channels_last_statistics(
+    X,
+    P,
+    row,
+    cta,
+    N: tl.constexpr,
+    C: tl.constexpr,
+    BH: tl.constexpr,
+    CTAS: tl.constexpr,
+    FINAL: tl.constexpr,
+):
+    lane = tl.arange(0, BH)
+    dtype: tl.constexpr = tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    if FINAL:
+        mean = tl.full((BH,), 0, dtype)
+        m2 = tl.full((BH,), 0, dtype)
+        count = tl.full((BH,), 0, tl.int32)
+        for k in range(triton.cdiv(CTAS, BH)):
+            idx = lane + k * BH
+            valid = idx < CTAS
+            bm = tl.load(P + row * CTAS + idx, valid, 0)
+            bv = tl.load(P + (C + row) * CTAS + idx, valid, 0)
+            bc = tl.load(P + (2 * C + row) * CTAS + idx, valid, 0).to(tl.int32)
+            nm, nv, nc = cuda_bn_channels_last_merge(mean, m2, count, bm, bv, bc, False)
+            mean = tl.where(valid, nm, mean)
+            m2 = tl.where(valid, nv, m2)
+            count = tl.where(valid, nc, count)
+    else:
+        slots = tl.arange(0, 4)[:, None]
+        mean_list = tl.full((4, BH), 0, dtype)
+        m2_list = tl.full((4, BH), 0, dtype)
+        count_list = tl.full((4, BH), 0, tl.int32)
+        for k in range(triton.cdiv(N, BH * CTAS * 4)):
+            idx = cta * BH + lane[None, :] + (k * 4 + slots) * BH * CTAS
+            valid = idx < N
+            value = tl.load(X + idx * C + row, valid, 0).to(dtype)
+            count_list += valid.to(tl.int32)
+            inv = tl.where(
+                valid, cuda_bn_divide(tl.full((), 1, dtype), count_list.to(dtype)), 0
+            )
+            delta = value - mean_list
+            mean_list = tl.fma(delta, inv, mean_list)
+            m2_list = tl.fma(delta * (value - mean_list), valid.to(dtype), m2_list)
+        zero = tl.full((1, BH), 0, tl.int32)
+        mean = tl.gather(mean_list, zero, 0).reshape((BH,))
+        m2 = tl.gather(m2_list, zero, 0).reshape((BH,))
+        count = tl.gather(count_list, zero, 0).reshape((BH,))
+        for slot in tl.static_range(1, 4):
+            index = tl.full((1, BH), slot, tl.int32)
+            bm = tl.gather(mean_list, index, 0).reshape((BH,))
+            bv = tl.gather(m2_list, index, 0).reshape((BH,))
+            bc = tl.gather(count_list, index, 0).reshape((BH,))
+            mean, m2, count = cuda_bn_channels_last_merge(
+                mean, m2, count, bm, bv, bc, True
+            )
+    mean, m2, count = cuda_bn_channels_last_vertical(mean, m2, count, lane, BH)
+    zero = tl.full((1,), 0, tl.int32)
+    mean = tl.gather(mean, zero, 0).reshape(())
+    m2 = tl.gather(m2, zero, 0).reshape(())
+    count = tl.gather(count, zero, 0).reshape(())
+    return mean, m2, count
+
+
+@triton.jit
+def cuda_bn_backward_fused_statistics(
+    X,
+    G,
+    MEAN,
+    channel,
+    N: tl.constexpr,
+    C: tl.constexpr,
+    S: tl.constexpr,
+    BW: tl.constexpr,
+    BH: tl.constexpr,
+):
+    THREADS: tl.constexpr = BW * BH
+    lane = tl.arange(0, THREADS)
+    tx = lane % BW
+    ty = lane // BW
+    dtype: tl.constexpr = tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    mean = tl.load(MEAN + channel)
+    dy = tl.full((THREADS,), 0, dtype)
+    dot = tl.full((THREADS,), 0, dtype)
+    for bi in range(triton.cdiv(N, BH)):
+        batch = (ty + bi * BH).to(tl.int64)
+        for si in range(triton.cdiv(S, BW)):
+            sample = tx + si * BW
+            valid = (batch < N) & (sample < S)
+            index = (batch * C + channel) * S + sample
+            x = tl.load(X + index, valid, 0).to(dtype)
+            g = tl.load(G + index, valid, 0).to(dtype)
+            dy = tl.where(valid, dy + g, dy)
+            dot = tl.where(valid, tl.fma(g, x - mean, dot), dot)
+    dy = cuda_native_sum_x_reduce(dy, lane, 32, THREADS, True)
+    dot = cuda_native_sum_x_reduce(dot, lane, 32, THREADS, True)
+    leaders = tl.arange(0, 32)
+    dy = tl.gather(dy, (leaders * 32) % THREADS, 0)
+    dot = tl.gather(dot, (leaders * 32) % THREADS, 0)
+    dy = tl.where(leaders < THREADS // 32, dy, 0)
+    dot = tl.where(leaders < THREADS // 32, dot, 0)
+    dy = cuda_native_sum_x_reduce(dy, leaders, 32, 32, True)
+    dot = cuda_native_sum_x_reduce(dot, leaders, 32, 32, True)
+    zero = tl.full((1,), 0, tl.int32)
+    dy = tl.gather(dy, zero, 0).reshape(())
+    dot = tl.gather(dot, zero, 0).reshape(())
+    return dy, dot
+
+
+@triton.jit
+def cuda_bn_backward_channels_last_statistics(
+    X,
+    G,
+    MEAN,
+    P,
+    row,
+    cta,
+    N: tl.constexpr,
+    C: tl.constexpr,
+    BH: tl.constexpr,
+    CTAS: tl.constexpr,
+    FINAL: tl.constexpr,
+):
+    lane = tl.arange(0, BH)
+    dtype: tl.constexpr = tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    if FINAL:
+        dy = tl.full((BH,), 0, dtype)
+        dot = tl.full((BH,), 0, dtype)
+        for k in range(triton.cdiv(CTAS, BH)):
+            idx = lane + k * BH
+            valid = idx < CTAS
+            bd = tl.load(P + row * CTAS + idx, valid, 0)
+            bp = tl.load(P + (C + row) * CTAS + idx, valid, 0)
+            dy += bd
+            dot += bp
+    else:
+        mean = tl.load(MEAN + row)
+        slots = tl.arange(0, 4)[:, None]
+        dy_list = tl.full((4, BH), 0, dtype)
+        dot_list = tl.full((4, BH), 0, dtype)
+        for k in range(triton.cdiv(N, BH * CTAS * 4)):
+            idx = cta * BH + lane[None, :] + (k * 4 + slots) * BH * CTAS
+            valid = idx < N
+            value = tl.load(X + idx * C + row, valid, 0).to(dtype)
+            grad = tl.load(G + idx * C + row, valid, 0).to(dtype)
+            dy_list += grad
+            dot_list = tl.fma(grad, value - mean, dot_list)
+        zero = tl.full((1, BH), 0, tl.int32)
+        dy = tl.gather(dy_list, zero, 0).reshape((BH,))
+        dot = tl.gather(dot_list, zero, 0).reshape((BH,))
+        for slot in tl.static_range(1, 4):
+            index = tl.full((1, BH), slot, tl.int32)
+            dy += tl.gather(dy_list, index, 0).reshape((BH,))
+            dot += tl.gather(dot_list, index, 0).reshape((BH,))
+    dy = cuda_native_sum_x_reduce(dy, lane, BH, BH, True)
+    dot = cuda_native_sum_x_reduce(dot, lane, BH, BH, True)
+    zero = tl.full((1,), 0, tl.int32)
+    dy = tl.gather(dy, zero, 0).reshape(())
+    dot = tl.gather(dot, zero, 0).reshape(())
+    return dy, dot
+
+
+@triton.jit
 def cuda_native_mv_final(
     PARTIAL, STRIDE, CTAS, THREADS: tl.constexpr, ACC_TYPE: tl.constexpr
 ):
