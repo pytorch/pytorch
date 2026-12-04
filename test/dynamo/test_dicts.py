@@ -60,6 +60,20 @@ class SimpleDict(dict):
     pass
 
 
+class _CountingHashKey:
+    def __init__(self, value=7):
+        self.value = value
+        self.calls = 0
+
+    def __hash__(self):
+        self.calls += 1
+        return self.value
+
+
+class SimpleOrderedDict(OrderedDict):
+    pass
+
+
 class DummyUserDict(UserDict):
     pass
 
@@ -85,6 +99,43 @@ class FakeMapping:
 
 
 class DictTests(torch._dynamo.test_case.TestCase):
+    def _check_local_mapping(self, fn, *args):
+        x, counter = torch.ones(1), torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        expected = fn(x, *args)
+        self.assertEqual(compiled(x, *args), expected)
+        self.assertEqual(counter.frame_count, 1)
+        return expected
+
+    def _check_move_key_callbacks(
+        self, make_input, *, roundtrip=False, reordered=False, insert=None
+    ):
+        def fn(x, mapping, key, keys):
+            if insert:
+                insert(mapping, key)
+            else:
+                mapping.move_to_end(key)
+            if roundtrip:
+                mapping.move_to_end(key, last=False)
+            return x + 1, [k.calls for k in keys]
+
+        x = torch.ones(1)
+        eager, actual = make_input(), make_input()
+        expected = fn(x, *eager)
+        self.assertEqual(torch.compile(fn, backend="eager")(x, *actual), expected)
+        self.assertEqual([k.calls for k in actual[2]], expected[1])
+        self.assertEqual(list(actual[0].values()), list(eager[0].values()))
+        torch._dynamo.reset()
+        fresh = make_input()
+        message = (
+            "Reordered OrderedDict input with callback-sensitive keys"
+            if reordered
+            else "OrderedDict mutation with user-defined hash or equality"
+        )
+        with self.assertRaisesRegex(Unsupported, message):
+            torch.compile(fn, backend="eager", fullgraph=True)(x, *fresh)
+        self.assertEqual([k.calls for k in fresh[2]], [0] * len(fresh[2]))
+
     @parametrize("raises", [False, True])
     def test_display_hash_and_equality_callback_order(self, raises):
         class Key:
@@ -206,7 +257,10 @@ class DictTests(torch._dynamo.test_case.TestCase):
             return x + 1
 
         actual, expected, x = OrderedDict(a=0), OrderedDict(a=0), torch.ones(1)
-        self.assertEqual(torch.compile(fn, backend="eager")(x, actual), fn(x, expected))
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, actual),
+            fn(x, expected),
+        )
         self.assertEqual(tuple(actual), tuple(expected))
         self.assertEqual(tuple(dict.items(actual)), tuple(dict.items(expected)))
 
@@ -645,6 +699,31 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
         x = torch.ones(1)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize(
+        "mapping_type,mutate", [(dict, False), (dict, True), (OrderedDict, True)]
+    )
+    def test_dict_unpack_order_guards(self, mapping_type, mutate):
+        def fn(x, mapping):
+            if not mutate:
+                first, second, third = mapping
+                return x + 1, (first, second, third)
+            if mapping_type is OrderedDict:
+                mapping.move_to_end("a")
+            else:
+                mapping["a"] = mapping.pop("a")
+            first, *rest = mapping
+            return x + mapping[first], tuple(rest)
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        for keys in ("abc", "acb", "abc"):
+            mapping = mapping_type((key, ord(key)) for key in keys)
+            expected_mapping = mapping.copy()
+            self.assertEqual(compiled(x, mapping), fn(x, expected_mapping))
+            self.assertEqual(tuple(mapping), tuple(expected_mapping))
+        self.assertEqual(counter.frame_count, 2)
 
     @parametrize("mapping_type", [dict, OrderedDict])
     @parametrize(
@@ -4504,6 +4583,768 @@ class DictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(
             torch.compile(fn, backend="eager", fullgraph=True)(x), expected
         )
+
+    @parametrize("operation", ["popitem", "del", "pop"])
+    @parametrize("mapping_type", [dict, OrderedDict])
+    def test_dict_mutation_order_guards(self, operation, mapping_type):
+        def fn(x, mapping):
+            if operation == "del":
+                del mapping["a"]
+                result = None
+            else:
+                result = mapping.pop("a") if operation == "pop" else mapping.popitem()
+            return x + 1, result
+
+        x, counter = torch.ones(1), torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for order in ("a", "abc", "acb", "reordered"):
+            reordered = order == "reordered"
+            mapping = mapping_type((k, ord(k)) for k in ("abc" if reordered else order))
+            if reordered and mapping_type is OrderedDict:
+                mapping.move_to_end("a")
+            expected = mapping.copy()
+            self.assertEqual(compiled(x, mapping), fn(x, expected))
+            self.assertEqual(list(mapping.items()), list(expected.items()))
+            if order == "abc":
+                self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("aliased", [False, True])
+    def test_dict_popitem_on_ordered_dict(self, aliased):
+        popitem = dict.popitem
+
+        def fn(x, mapping):
+            item = popitem(mapping) if aliased else dict.popitem(mapping)
+            return x + 1, item, list(dict.items(mapping)), list(mapping)
+
+        def make_input():
+            mapping = OrderedDict(a=1, b=2)
+            mapping.move_to_end("a")
+            return mapping
+
+        x = torch.ones(1)
+        mapping, expected = make_input(), make_input()
+        self.assertEqual(
+            torch.compile(fn, backend="eager")(x, mapping), fn(x, expected)
+        )
+        self.assertEqual(list(dict.items(mapping)), list(dict.items(expected)))
+        with self.assertRaises(KeyError):
+            list(mapping.items())  # dict.popitem leaves an orphaned OrderedDict link.
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(Unsupported, "storage mutation on OrderedDict"):
+            torch.compile(fn, backend="eager", fullgraph=True)(x, make_input())
+
+    @parametrize(
+        "method, args",
+        [
+            ("clear", ()),
+            ("pop", ("a",)),
+            ("__delitem__", ("a",)),
+            ("__setitem__", ("c", 3)),
+            ("setdefault", ("c", 3)),
+            ("update", ({"c": 3},)),
+        ],
+    )
+    def test_dict_raw_write_refuses_ordered_storage(self, method, args):
+        def fn(x, mapping):
+            result = getattr(dict, method)(mapping, *args)
+            return x + 1, result, list(mapping.items())
+
+        x, mapping = torch.ones(1), OrderedDict(a=1, b=2)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, dict(mapping)),
+            fn(x, dict(mapping)),
+        )
+        with self.assertRaisesRegex(Unsupported, "storage mutation on OrderedDict"):
+            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping)
+        self.assertEqual(list(mapping.items()), [("a", 1), ("b", 2)])
+
+    @parametrize("binding", ["direct", "prebound", "move"])
+    def test_raw_dict_replaces_existing_ordered_key(self, binding):
+        def fn(x, mapping, setter):
+            if binding == "prebound":
+                setter("a", 4)
+            else:
+                dict.__setitem__(mapping, "a", 4)
+            if binding == "move":
+                mapping.move_to_end("b")
+                return x + 1, tuple(dict.items(mapping)), tuple(mapping)
+            return x + 1
+
+        x = torch.ones(1)
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+
+        def run(call, mapping):
+            return call(x, mapping, dict.__setitem__.__get__(mapping))
+
+        good = OrderedDict(b=2, a=0)
+        for old in (0, 3):
+            data = good.copy()
+            data["a"] = old
+            self.assertEqual(run(compiled, data), run(fn, good.copy()))
+            self.assertEqual(data["a"], 4)
+        if binding == "direct":
+            with patch("torch._dynamo.side_effects._manual_ordered_dict_update", None):
+                run(compiled, good)
+            self.assertEqual(good["a"], 4)
+        broken = OrderedDict(b=2)
+        dict.__setitem__(broken, "a", 0)  # same storage, missing linked key
+        with self.assertRaisesRegex(Unsupported, "storage differs from linked keys"):
+            run(compiled, broken)
+        self.assertEqual(tuple(broken), ("b",))
+        self.assertEqual(run(compiled, good.copy()), run(fn, good.copy()))
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("position", ["before", "between", "after"])
+    def test_raw_ordered_replacement_on_exception(self, position):
+        def fn(x, first, second, mapping):
+            if position == "before":
+                dict.__setitem__(mapping, "a", 4)
+            y = x.index_select(0, first)
+            if position == "between":
+                dict.__setitem__(mapping, "a", 4)
+            y = y.index_select(0, second)
+            if position == "after":
+                dict.__setitem__(mapping, "a", 4)
+            return y
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager")
+        mapping = OrderedDict(b=2, a=3)
+        mapping.move_to_end("b")
+        zero, one = torch.tensor([0]), torch.tensor([1])
+        self.assertEqual(compiled(x, zero, zero, mapping), x)
+        self.assertEqual(mapping["a"], 4)
+        for first, second, written in (
+            (one, zero, position == "before"),
+            (zero, one, position != "after"),
+        ):
+            mapping["a"] = 3
+            with self.assertRaises(IndexError):
+                compiled(x, first, second, mapping)
+            self.assertEqual(
+                list(dict.items(mapping)), [("b", 2), ("a", 4 if written else 3)]
+            )
+            self.assertEqual(list(mapping), ["a", "b"])
+
+    @torch._dynamo.config.patch(replay_side_effects=False)
+    def test_raw_ordered_replacement_without_replay(self):
+        def fn(x, mapping):
+            dict.__setitem__(mapping, "a", 1)
+            y = x + mapping["a"]
+            dict.__setitem__(mapping, "a", 2)
+            return y + mapping["a"]
+
+        mapping = OrderedDict(a=0)
+        x = torch.ones(1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping), x + 3
+        )
+        self.assertEqual(mapping["a"], 0)
+
+    @parametrize("kind", [OrderedDict, SimpleOrderedDict])
+    def test_raw_ordered_replacement_preserves_custom_key_callback(self, kind):
+        calls = []
+
+        class Key(str):
+            __slots__ = ()
+            __hash__ = str.__hash__
+
+            def __eq__(self, other):
+                calls.append(other)
+                return str.__eq__(self, other)
+
+        def fn(x, mapping):
+            if kind is OrderedDict:
+                dict.__setitem__(mapping, "a", 4)
+            else:
+                mapping["a"] = x + 1
+            return x + 1
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter)
+        x = torch.ones(1)
+        for key in ("a", Key("a"), "a"):
+            expected, actual = (kind([(key, None)]) for _ in range(2))
+            fn(x, expected)
+            expected_calls = calls.copy()
+            calls.clear()
+            self.assertEqual(compiled(x, actual), x + 1)
+            self.assertEqual(calls, expected_calls)
+            self.assertEqual(list(dict.values(actual)), list(dict.values(expected)))
+            self.assertIs(next(iter(actual)), key)
+            calls.clear()
+        self.assertEqual(counter.frame_count, 1 if kind is OrderedDict else 2)
+
+    @parametrize("replace_old", [False, True])
+    def test_raw_ordered_replacement_preserves_finalizer(self, replace_old):
+        seen = []
+
+        class Value:
+            def __del__(self):
+                seen.append(True)
+
+        def fn(x, mapping, values):
+            dict.__setitem__(mapping, "a", values.pop())
+            mapping["a"] = 0
+            return x + len(seen)
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter)
+        x = torch.ones(1)
+        for unsafe in (False, True, False):
+            mapping = OrderedDict(a=Value() if unsafe and replace_old else 0)
+            values = [Value() if unsafe and not replace_old else 1]
+            seen.clear()
+            self.assertEqual(compiled(x, mapping, values), x + int(unsafe))
+            self.assertEqual(len(seen), int(unsafe))
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("populate", [False, True])
+    def test_move_to_end_last_mutates_mapping(self, populate):
+        class Last:
+            def __init__(self, mapping):
+                self.mapping = mapping
+                self.calls = 0
+
+            def __bool__(self):
+                self.calls += 1
+                if populate:
+                    self.mapping["a"] = 1
+                else:
+                    self.mapping.clear()
+                return True
+
+        def fn(x):
+            mapping = OrderedDict() if populate else OrderedDict(a=1)
+            last = Last(mapping)
+            try:
+                mapping.move_to_end("a", last=last)
+                success = True
+            except KeyError:
+                success = False
+            return x + last.calls, tuple(mapping), success
+
+        self._check_local_mapping(fn)
+
+    @parametrize("state", ["empty", "missing", "first", "last"])
+    @parametrize("last", [False, True])
+    def test_move_to_end_key_hashes(self, state, last):
+        def fn(x):
+            key = _CountingHashKey()
+            mapping = OrderedDict()
+            if state == "first":
+                mapping[key] = 1
+            if state != "empty":
+                mapping["other"] = 2
+            if state == "last":
+                mapping[key] = 1
+            calls = key.calls
+            try:
+                mapping.move_to_end(key, last)
+                missing = False
+            except KeyError as error:
+                missing = error.args[0] is key
+            return x + len(mapping), key.calls - calls, missing, tuple(mapping.values())
+
+        _, calls, _, _ = self._check_local_mapping(fn)
+        hashes = int(state != "empty" and state != ("last" if last else "first"))
+        self.assertEqual(calls, hashes)
+
+    def test_move_to_end_safety_scan_skips_equality(self):
+        class Key:
+            armed = False
+
+            def __hash__(self):
+                return 7
+
+            def __eq__(self, other):
+                if self.armed:
+                    raise ValueError("metadata iteration compared keys")
+                return self is other
+
+        def fn(x, mapping):
+            first, second = Key(), Key()
+            mapping[first], mapping[second] = 1, 2
+            first.armed = second.armed = True
+            mapping.move_to_end("a")
+            return x + 1
+
+        x = torch.ones(1)
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported,
+            "OrderedDict mutation with user-defined hash or equality",
+        ):
+            torch.compile(fn, backend="eager", fullgraph=True)(x, OrderedDict(a=0))
+        self.assertEqual(
+            torch.compile(fn, backend="eager")(x, OrderedDict(a=0)),
+            fn(x, OrderedDict(a=0)),
+        )
+
+    @parametrize("insert_in_last", [False, True])
+    def test_move_to_end_added_key_hash_callbacks(self, insert_in_last):
+        class Last:
+            def __init__(self, mapping, key):
+                self.mapping = mapping
+                self.key = key
+
+            def __bool__(self):
+                self.mapping[self.key] = 2
+                return True
+
+        def insert(mapping, key):
+            if insert_in_last:
+                mapping.move_to_end("a", last=Last(mapping, key))
+            else:
+                mapping[key] = 2
+                mapping.move_to_end("a")
+
+        def make_input():
+            key = _CountingHashKey()
+            return OrderedDict(a=1), key, [key]
+
+        self._check_move_key_callbacks(make_input, insert=insert)
+
+    @parametrize("subclass", [False, True])
+    @parametrize("nested", [False, True])
+    @parametrize("operation", ["move", "roundtrip", "noop"])
+    def test_move_to_end_input_hash_callbacks(self, subclass, nested, operation):
+        class Mapping(OrderedDict):
+            __slots__ = ("alias",)
+
+        def make_input():
+            keys = [_CountingHashKey(i) for i in range(3)]
+            stored = [(key,) for key in keys] if nested else keys
+            mapping = (Mapping if subclass else OrderedDict)(zip(stored, range(3)))
+            mapping.move_to_end(stored[-1], last=False)
+            if subclass:
+                mapping.alias = stored[0]
+            for key in keys:
+                key.calls = 0
+            return mapping, stored[1] if operation == "noop" else stored[-1], keys
+
+        self._check_move_key_callbacks(
+            make_input, roundtrip=operation == "roundtrip", reordered=True
+        )
+
+    @parametrize("key_type", [int, tuple, frozenset])
+    @parametrize("nested", [False, True])
+    def test_move_to_end_input_equality_callbacks(self, key_type, nested):
+        class Key(key_type):
+            calls = 0
+            __hash__ = key_type.__hash__
+
+            def __eq__(self, other):
+                self.calls += 1
+                return key_type.__eq__(self, other)
+
+        def make_input():
+            keys = [Key(i if key_type is int else [i]) for i in (-1, -2)]
+            stored = [(key,) for key in keys] if nested else keys
+            mapping = OrderedDict(zip(stored, range(2)))
+            mapping["other"] = 2
+            for key in keys:
+                key.calls = 0
+            return mapping, stored[1], keys
+
+        self._check_move_key_callbacks(make_input)
+
+    @parametrize("key_type", [object, torch.Tensor, list])
+    def test_move_to_end_input_key(self, key_type):
+        def fn(x, mapping, key):
+            try:
+                mapping.move_to_end(key)
+            except TypeError as exc:
+                return x + 2, exc.args
+            return x + 1, None
+
+        key = torch.ones(1) if key_type is torch.Tensor else key_type()
+        mapping = OrderedDict([("first" if key_type is list else key, 1), ("other", 2)])
+        x = torch.ones(1)
+        expected = mapping.copy()
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, mapping, key), fn(x, expected, key))
+        self.assertIs(next(reversed(mapping)), next(reversed(expected)))
+
+    @parametrize("key_type", [tuple, frozenset])
+    def test_move_to_end_input_hash_ignores_iteration_override(self, key_type):
+        class Container(key_type):
+            def __iter__(self):
+                raise AssertionError("inherited hash must bypass iteration")
+
+        def make_input():
+            key = _CountingHashKey()
+            stored = Container([key])
+            mapping = OrderedDict([(stored, 1), ("other", 2)])
+            key.calls = 0
+            return mapping, stored, [key]
+
+        self._check_move_key_callbacks(make_input)
+
+    @parametrize("nested", [False, True])
+    @parametrize("last", [False, True])
+    def test_move_to_end_nan_endpoint_guard(self, nested, last):
+        key = (float("nan"),) if nested else float("nan")
+
+        def fn(x, mapping):
+            try:
+                mapping.move_to_end(key, last=last)
+            except KeyError:
+                return x + 2
+            return x + 1
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(2)
+        for stored in (key, (float("nan"),) if nested else float("nan")):
+            mapping = OrderedDict([(stored, 1)])
+            self.assertEqual(compiled(x, mapping), fn(x, mapping.copy()))
+
+    @parametrize("last", [False, True])
+    @parametrize("first_mutates", [False, True])
+    @parametrize("reorder_input", [False, True])
+    def test_move_to_end_input_order(self, last, first_mutates, reorder_input):
+        def fn(x, mapping):
+            mapping.move_to_end("a", last=last)
+            return x + 1
+
+        orders = ("bca", "abc") if last else ("abc", "bca")
+        if first_mutates:
+            orders = orders[::-1]
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.randn(3)
+        for keys in orders:
+            mapping = OrderedDict.fromkeys("abc" if reorder_input else keys, 1)
+            expected = mapping.copy()
+            if reorder_input:
+                for key in keys:
+                    mapping.move_to_end(key)
+                    expected.move_to_end(key)
+            self.assertEqual(compiled(x, mapping), fn(x, expected))
+            self.assertEqual(list(mapping.items()), list(expected.items()))
+            self.assertEqual(list(dict.keys(mapping)), list(dict.keys(expected)))
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("case", ["insert", "nan", "nested_nan"])
+    def test_ordered_dict_write_key_identity(self, case):
+        def fn(x, mapping, source):
+            key = next(iter(source))
+            mapping[key] = x + 1
+            return x + 2
+
+        x, counter = torch.ones(1), torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for _ in range(2):
+            key = b"layer0weight".decode() if case == "insert" else float("nan")
+            if case == "nested_nan":
+                key = (key,)
+            source = OrderedDict([(key, x), ("other", x)])
+            mapping = OrderedDict() if case == "insert" else source
+            iterator = iter(source)
+            self.assertEqual(compiled(x, mapping, source), x + 2)
+            self.assertIs(next(iterator), key)
+            self.assertIs(next(iter(mapping)), key)
+            self.assertEqual(len(mapping), 1 if case == "insert" else 2)
+            self.assertEqual(mapping[key], x + 1)
+        if case == "insert":
+            self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("operation", ["getitem", "get", "contains"])
+    def test_ordered_dict_readonly_input_order(self, operation):
+        def fn(x, mapping):
+            if operation == "getitem":
+                value = mapping["a"]
+            elif operation == "get":
+                value = mapping.get("a")
+            else:
+                value = "a" in mapping
+            return x + value
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.randn(3)
+        for keys in ("abc", "cba"):
+            mapping = OrderedDict.fromkeys(keys, 1)
+            self.assertEqual(compiled(x, mapping), fn(x, mapping))
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("last", [False, True])
+    def test_move_to_end_tensor_tuple_keys(self, last):
+        def fn(x):
+            first, second = (x,), (x + 1,)
+            mapping = OrderedDict([(first, x), (second, x + 2)])
+            mapping.move_to_end(first, last=last)
+            return tuple(mapping.values())
+
+        self._check_local_mapping(fn)
+
+    @parametrize("keyword", [False, True])
+    def test_move_to_end_dynamic_last(self, keyword):
+        def fn(x):
+            mapping = OrderedDict(a=x, b=x + 1)
+            last = x.shape[0] == 2
+            if keyword:
+                mapping.move_to_end("b", last=last)
+            else:
+                mapping.move_to_end("b", last)
+            return tuple(mapping.values())
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True, dynamic=True)
+        for size in (3, 2, 4):
+            x = torch.randn(size)
+            self.assertEqual(compiled(x), fn(x))
+
+    @parametrize(
+        "view",
+        ["mapping", "tuple_key", "keys", "values", "items", "reversed", "dict.keys"],
+    )
+    def test_ordered_iterator_key_callbacks(self, view):
+        class Key:
+            calls = 0
+
+            def __hash__(self):
+                self.calls += 1
+                if self.calls == 3 and view != "tuple_key":
+                    raise ValueError("third hash")
+                return 0
+
+        def fn(x):
+            key = Key()
+            mapping = OrderedDict.fromkeys([(key,) if view == "tuple_key" else key], x)
+            key.calls = 0
+            if view in ("mapping", "tuple_key"):
+                source = mapping
+            elif view == "dict.keys":
+                source = dict.keys(mapping)
+            elif view == "reversed":
+                source = mapping.values()
+            else:
+                source = getattr(mapping, view)()
+            it = reversed(source) if view == "reversed" else iter(source)
+            before = key.calls
+            next(it)
+            first = key.calls
+            try:
+                list(source)
+            except ValueError:
+                return x + 1, before, first, key.calls
+            return x + 2, before, first, key.calls
+
+        self._check_local_mapping(fn)
+
+    @parametrize("sourced", [False, True])
+    def test_ordered_iterator_colliding_key_callbacks(self, sourced):
+        events = []
+
+        class Key:
+            def __init__(self, name):
+                self.name = name
+
+            def __hash__(self):
+                if not sourced:
+                    events.append(self.name)
+                return 1
+
+            def __eq__(self, other):
+                events.append((self.name, other.name))
+                return self is other
+
+        def fn(x, mapping):
+            if not sourced:
+                mapping = OrderedDict([(Key("a"), x), (Key("b"), x + 1)])
+            events.clear()
+            size = len(mapping)
+            before = tuple(events)
+            if sourced:
+                result = list(mapping.values())
+            else:
+                key, value = next(reversed(mapping.items()))
+                result = key.name, value
+            return x + size, before, result, tuple(events)
+
+        mapping = OrderedDict([(Key("a"), 1), (Key("b"), 2)]) if sourced else None
+        self._check_local_mapping(fn, mapping)
+
+    @parametrize(
+        "args, kwargs",
+        [((1, 2), {}), ((1,), {"last": True}), ((), {"bad": 0}), ((), {})],
+    )
+    def test_ordered_dict_popitem_arguments(self, args, kwargs):
+        calls = []
+
+        class First:
+            def __bool__(self):
+                calls.append(1)
+                return False
+
+        def fn(x, mapping):
+            try:
+                result = (
+                    mapping.popitem(*args, **kwargs)
+                    if args or kwargs
+                    else mapping.popitem(last=First())
+                )
+            except (KeyError, TypeError) as exc:
+                result = (type(exc), exc.args)
+            return x + len(calls), result
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(1)
+        for mapping in (OrderedDict(a=1, b=2), OrderedDict()):
+            actual = mapping.copy()
+            calls.clear()
+            result = compiled(x, actual)
+            calls.clear()
+            self.assertEqual(result, fn(x, mapping))
+            self.assertEqual(actual, mapping)
+
+    @parametrize("mapping_type", [OrderedDict, SimpleOrderedDict])
+    @parametrize(
+        "operation,key,storage_order",
+        list(itertools.product(("literal", "update"), ("b",), (False, True)))
+        + [
+            ("setitem", key, False)
+            for key in ("a", "layer.0.weight", (1, 2), frozenset({1, 2}))
+        ],
+    )
+    def test_ordered_dict_value_update_preserves_iterator(
+        self, mapping_type, operation, key, storage_order
+    ):
+        def fn(x, mapping):
+            if operation == "setitem":
+                mapping[key] = x + 1
+            elif operation == "literal":
+                mapping["b"] = x + 1
+            else:
+                mapping.update(b=x + 1)
+            return mapping[key]
+
+        x, counter = torch.ones(1), torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for reorder in (False, True):
+            # Equal input strings need not share identity with the compiled constant.
+            stored = key.encode().decode() if isinstance(key, str) else key
+            keys = [b"layer.1.weight".decode(), stored, "other"]
+            mapping = mapping_type.fromkeys(
+                keys[::-1] if storage_order and reorder else keys, x
+            )
+            for k in keys[::-1] if reorder and not storage_order else keys:
+                mapping.move_to_end(k)
+            order, storage = list(mapping), list(dict.keys(mapping))
+            iterator = iter(mapping)
+            self.assertEqual(compiled(x, mapping), x + 1)
+            self.assertEqual(list(iterator), order)
+            self.assertEqual(list(dict.keys(mapping)), storage)
+            for actual, original in zip(mapping, order, strict=True):
+                self.assertIs(actual, original)
+            self.assertEqual(mapping[key], x + 1)
+        recompiles = mapping_type is SimpleOrderedDict and storage_order
+        self.assertEqual(counter.frame_count, 2 if recompiles else 1)
+
+    @parametrize("mapping_type", [OrderedDict, SimpleOrderedDict])
+    @parametrize("last", [False, True])
+    @parametrize("reorder", [False, True])
+    @parametrize("reverse", [False, True])
+    def test_move_to_end_restored_order_iterators(
+        self, mapping_type, last, reorder, reverse
+    ):
+        def fn(x, mapping, key):
+            if reorder:
+                mapping.move_to_end(key, last=last)
+            mapping.move_to_end(key, last=not last)
+            return x + 1
+
+        keys = ["layer.0.weight", "layer.1.weight", "layer.2.weight"]
+        endpoint = keys[0 if last else -1]
+        key = endpoint.encode().decode()
+        self.assertIsNot(key, endpoint)
+        x = torch.ones(1)
+        for run in (fn, torch.compile(fn, backend="eager", fullgraph=True)):
+            mapping = mapping_type.fromkeys(keys, x)
+            iterator = reversed(mapping) if reverse else iter(mapping)
+            storage_iterator = iter(dict.keys(mapping))
+            self.assertEqual(run(x, mapping, key), x + 1)
+            self.assertEqual(list(mapping), keys)
+            self.assertEqual(list(storage_iterator), keys)
+            for actual, original in zip(mapping, keys):
+                self.assertIs(actual, original)
+                self.assertIs(mapping[actual], x)
+            if reorder:
+                with self.assertRaisesRegex(
+                    RuntimeError, "OrderedDict mutated during iteration"
+                ):
+                    next(iterator)
+            else:
+                self.assertEqual(list(iterator), keys[::-1] if reverse else keys)
+
+    @parametrize("mutation", ["pop", "popitem", "delitem", "clear"])
+    @parametrize("keys", ["c", "abc"])
+    @parametrize("mapping_type", [OrderedDict, SimpleOrderedDict])
+    def test_ordered_dict_reinsert_invalidates_iterator(
+        self, mutation, keys, mapping_type
+    ):
+        def fn(x, mapping):
+            if mutation == "clear":
+                items = list(mapping.items())
+                mapping.clear()
+                mapping.update(items)
+            else:
+                value = mapping["c"]
+                if mutation == "pop":
+                    mapping.pop("c")
+                elif mutation == "popitem":
+                    mapping.popitem()
+                else:
+                    del mapping["c"]
+                mapping["c"] = value
+            return x + 1
+
+        x = torch.randn(3)
+        for run in (fn, torch.compile(fn, backend="eager", fullgraph=True)):
+            mapping = mapping_type.fromkeys(keys, 1)
+            iterator = iter(mapping)
+            self.assertEqual(run(x, mapping), x + 1)
+            self.assertEqual(list(mapping.items()), [(key, 1) for key in keys])
+            with self.assertRaisesRegex(
+                RuntimeError, "OrderedDict mutated during iteration"
+            ):
+                next(iterator)
+
+    @parametrize("subclass", [False, True])
+    @parametrize("mutation", ["insert", "delete", "reinsert"])
+    @parametrize("graph_break", [False, True])
+    def test_move_to_end_with_content_mutation(self, subclass, mutation, graph_break):
+        class Mapping(OrderedDict):
+            def clear(self):
+                raise AssertionError("replay must bypass clear")
+
+        mapping_type = Mapping if subclass else OrderedDict
+
+        def fn(x, mapping):
+            mapping.move_to_end("b")
+            if graph_break:
+                torch._dynamo.graph_break()
+            if mutation == "insert":
+                mapping["d"] = x + 1
+                mapping["e"] = x + 2
+                mapping.move_to_end("d")
+            elif mutation == "delete":
+                del mapping["a"]
+            else:
+                value = mapping.pop("a")
+                mapping["a"] = value
+            mapping.move_to_end("c", last=False)
+            return x + 1
+
+        x = torch.randn(3)
+        mapping = mapping_type.fromkeys("abc", 1)
+        expected = mapping_type.fromkeys("abc", 1)
+        mapping.move_to_end("a")
+        expected.move_to_end("a")
+        compiled = torch.compile(fn, backend="eager", fullgraph=not graph_break)
+        self.assertEqual(compiled(x, mapping), fn(x, expected))
+        self.assertEqual(list(mapping.items()), list(expected.items()))
+        self.assertEqual(list(dict.items(mapping)), list(dict.items(expected)))
 
 
 instantiate_parametrized_tests(DictTests)
