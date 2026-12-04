@@ -1422,6 +1422,26 @@ class TestQuantizeTensorReference(TestCase):
             scales.view(torch.uint8), torch.tensor([[127]], dtype=torch.uint8)
         )
 
+    @parametrize(
+        "value",
+        (
+            subtest(float("nan"), name="nan"),
+            subtest(float("inf"), name="inf"),
+            subtest(-float("inf"), name="neg_inf"),
+        ),
+    )
+    def test_mxfp4_reference_nonfinite_blocks(self, value):
+        input = torch.arange(-16, 16, dtype=torch.float32).reshape(1, 32)
+        input[0, 0] = value
+        scales, qdata = to_mxfp_reference(input, format="mxfp4")
+
+        self.assertEqual(
+            scales.view(torch.uint8), torch.tensor([[0xFF]], dtype=torch.uint8)
+        )
+        self.assertEqual(
+            qdata.view(torch.uint8), torch.full((1, 16), 0x77, dtype=torch.uint8)
+        )
+
 
 @instantiate_parametrized_tests
 class TestQuantizeTensorMeta(TestCase):
