@@ -588,6 +588,13 @@ def _floor_capture_inputs(p):
     return _cpu_dividend(p.dtype), divisor
 
 
+def _mvlgamma_inputs(p):
+    x = torch.linspace(
+        p.p / 2 + 1, p.p / 2 + 30, 257 * 3, device=p.device, dtype=p.dtype
+    ).reshape(3, 257)
+    return (x.t() if p.transposed else x,)
+
+
 def _cpu_dividend(dtype):
     return torch.tensor(
         1.999 if dtype == torch.bfloat16 else 1.9999, dtype=torch.float64
@@ -698,6 +705,13 @@ STRICT_CASES += [
             "upcast": (False, True),
         },
         check={"numerics": "strict_pointwise", "kernel": True, "no_fallback": True},
+    ),
+    Case(
+        "mvlgamma_scalar_t_rounding",
+        lambda p, x: torch.mvlgamma(x, p.p),
+        _mvlgamma_inputs,
+        dtypes=HALF_DTYPES,
+        grid={"numerics": STRICT_MODES, "p": (3, 9, 16), "transposed": (False, True)},
     ),
 ]
 

@@ -26,6 +26,7 @@ from torch.distributed.tensor._ops.single_dim_strategy import (
 from torch.distributed.tensor._ops.utils import (
     generate_redistribute_costs,
     normalize_dim,
+    partial_needs_reduce_for_dtype_cast,
     register_op_strategy,
     shift_shard_dims_after_insert,
 )
@@ -80,21 +81,6 @@ def propagate_single_input_single_dim_strategy(
     return strategies
 
 
-def _partial_needs_reduce_for_dtype_cast(
-    reduce_op: str,
-    src_dtype: torch.dtype,
-    target_dtype: torch.dtype | None,
-) -> bool:
-    """Return True when reduce_op does not commute with the dtype cast."""
-    if target_dtype is None or src_dtype == target_dtype:
-        return False
-    if target_dtype == torch.bool:
-        return True
-    if reduce_op in ("max", "min"):
-        return False
-    return src_dtype.is_floating_point and not target_dtype.is_floating_point
-
-
 @register_single_dim_strategy(
     aten._to_copy.default,
     schema_info=RuntimeSchemaInfo(static_kwargkey=["dtype"]),
@@ -112,7 +98,7 @@ def _to_copy_single_dim_strategy(
     for dim in range(len(input_meta.shape)):
         strategies.append([_ShardingPlaceholder(dim), _ShardingPlaceholder(dim)])
     for reduce_op in _PARTIAL_PASS_THROUGH_REDUCE_OPS:
-        if not _partial_needs_reduce_for_dtype_cast(reduce_op, src_dtype, target_dtype):
+        if not partial_needs_reduce_for_dtype_cast(reduce_op, src_dtype, target_dtype):
             strategies.append([Partial(reduce_op), Partial(reduce_op)])
     return strategies
 
