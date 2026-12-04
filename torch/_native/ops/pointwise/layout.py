@@ -1,8 +1,6 @@
-from __future__ import annotations
-
-
 r"""Host layout classification for pointwise kernels."""
 
+from __future__ import annotations
 
 import math
 from functools import lru_cache

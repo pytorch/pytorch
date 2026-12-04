@@ -24,6 +24,10 @@ def signbit(x: Scalar, dtype: cutlass.Constexpr = None) -> ScalarResult:
             raw = Uint32(arith.extui(T.i32(), bits))
             return raw - Uint32(0x8000) <= Uint32(0x7C00)
         return Int16(bits) < Int16(0)
+    if const_expr(dt is cutlass.Boolean):
+        return cutlass.Boolean(False)
+    if const_expr(getattr(dt, "is_integer", False)):
+        return x < dt(0)
     z = dt(0.0)
     return (x < z) or ((x == z) and (dt(1.0) / x < z))
 
