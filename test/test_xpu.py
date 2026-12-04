@@ -40,6 +40,7 @@ from torch.testing._internal.common_optimizers import (
 )
 from torch.testing._internal.common_utils import (
     find_library_location,
+    get_cycles_per_ms,
     instantiate_parametrized_tests,
     IS_LINUX,
     IS_WINDOWS,
@@ -832,10 +833,26 @@ print(torch.xpu.is_initialized())
             RuntimeError, "expected other to be a torch.Event object"
         ):
             e3.elapsed_time(e1)
+        e4 = torch.xpu.Event()
+        s4 = torch.Stream()
+        with s3:
+            torch.xpu._sleep(200 * get_cycles_per_ms("xpu"))
+            self.assertIs(s3.record_event(e4), e4)
+        self.assertFalse(e4.query())
+        s4.wait_event(e4)
+        self.assertFalse(s4.query())
+        s4.synchronize()
+        self.assertTrue(e4.query())
+        self.assertTrue(s4.query())
+
         with self.assertRaisesRegex(
             RuntimeError, "expected event to be a torch.Event object"
         ):
-            s3.record_event(e1)
+            s3.record_event(123)
+        with self.assertRaisesRegex(
+            RuntimeError, "expected event to be a torch.Event object"
+        ):
+            s3.wait_event(123)
         with self.assertRaisesRegex(
             RuntimeError,
             "expected stream to be a torch.Stream or torch.xpu.Stream object",

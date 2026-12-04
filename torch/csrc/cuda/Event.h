@@ -13,7 +13,8 @@ extern PyObject* THCPEventClass;
 void THCPEvent_init(PyObject* module);
 
 inline bool THCPEvent_Check(PyObject* obj) {
-  return THCPEventClass && PyObject_IsInstance(obj, THCPEventClass);
+  return obj && THCPEventClass &&
+      PyObject_TypeCheck(obj, reinterpret_cast<PyTypeObject*>(THCPEventClass));
 }
 
 #endif // THCP_EVENT_INC
