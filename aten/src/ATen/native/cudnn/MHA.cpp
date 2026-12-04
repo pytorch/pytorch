@@ -47,9 +47,10 @@ bool has_aligned_varlen_layout(const Tensor& tensor) {
 
 } // namespace at::native
 
-#if (!AT_CUDNN_ENABLED() && !AT_HIPDNN_ENABLED()) || !defined(CUDNN_VERSION) || \
-    (defined(CUDNN_VERSION) && CUDNN_VERSION < 8900) ||                    \
-    !defined(CUDNN_FRONTEND_VERSION) ||                                    \
+#if (!AT_CUDNN_ENABLED() && !AT_HIPDNN_ENABLED()) ||    \
+    !defined(CUDNN_VERSION) ||                          \
+    (defined(CUDNN_VERSION) && CUDNN_VERSION < 8900) || \
+    !defined(CUDNN_FRONTEND_VERSION) ||                 \
     (defined(CUDNN_FRONTEND_VERSION) && CUDNN_FRONTEND_VERSION < 10100)
 namespace at {
 namespace native {
