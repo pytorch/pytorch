@@ -113,12 +113,12 @@ on a specific device:
 #include <torch/csrc/stable/cuda.h>
 
 cudaStream_t high_priority_stream(int device_index) {
-    auto pooled = torch::stable::cuda::getStreamFromPool(true, device_index);
-    return pooled.stream();
+    return torch::stable::cuda::getStreamFromPool(true, device_index);
 }
 ```
 
-The native stream remains owned by the pool after `pooled` goes out of scope.
+The returned `CUDAStream` converts implicitly to `cudaStream_t`. The pool
+retains ownership of the native stream.
 
 ## CUDA BLAS Handle
 
