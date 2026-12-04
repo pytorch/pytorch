@@ -578,6 +578,9 @@ struct MHAGraphCache {
   using iterator = typename MapType::iterator;
   using const_iterator = typename MapType::const_iterator;
 
+  explicit MHAGraphCache(const char* direction) : direction(direction) {}
+
+  const char* direction;
   MapType engine_cache;
   uint64_t hits = 0;
   uint64_t misses = 0;
@@ -601,7 +604,24 @@ struct MHAGraphCache {
           " hits=",
           hits,
           " misses=",
-          misses);
+          misses,
+          " direction=",
+          direction,
+          " mode=",
+          key.pod.is_nested        ? "nested"
+              : key.pod.use_ragged ? "ragged"
+                                   : "dense");
+    }
+    return it;
+  }
+
+  template <typename Builder>
+  iterator get_or_build(const KeyType& key, Builder&& builder) {
+    auto it = find(key);
+    if (it == end()) {
+      // A failed build must not leave a null cache entry behind.
+      auto graph = builder();
+      it = engine_cache.try_emplace(key, std::move(graph)).first;
     }
     return it;
   }
@@ -622,12 +642,12 @@ struct MHAGraphCache {
 // We also leak the caches to workaround potential teardown race issues.
 
 MHAGraphCache& getMHAGraphCache_() {
-  thread_local MHAGraphCache* instance{new MHAGraphCache()};
+  thread_local MHAGraphCache* instance{new MHAGraphCache("forward")};
   return *instance;
 }
 
 MHAGraphCache& getMHAGraphBackwardCache_() {
-  thread_local MHAGraphCache* instance{new MHAGraphCache()};
+  thread_local MHAGraphCache* instance{new MHAGraphCache("backward")};
   return *instance;
 }
 
@@ -1686,12 +1706,9 @@ void run_cudnn_SDP_fprop(
       is_causal ? CausalMask::TOP_LEFT : CausalMask::NONE,
       return_softmaxstats,
       false);
-  // Insert only successfully built graphs; a failed build must not leave a
-  // null entry behind.
   MHAGraphCache& cache = getMHAGraphCache_();
-  auto cache_it = cache.find(key);
-  if (cache_it == cache.end()) {
-    auto graph = build_graph(
+  auto cache_it = cache.get_or_build(key, [&] {
+    return build_graph(
         b,
         h,
         s_q,
@@ -1711,8 +1728,7 @@ void run_cudnn_SDP_fprop(
         _dropoutseed,
         _dropoutoffset,
         handle);
-    cache_it = cache.try_emplace(key, std::move(graph)).first;
-  }
+  });
   const fe::graph::Graph& mha_graph = *cache_it->second;
   std::unordered_map<int64_t, void*> variant_pack = {
       {Q, q.mutable_data_ptr()},
@@ -1855,9 +1871,8 @@ void run_cudnn_SDP_fprop_nestedtensor(
       sequence_length_mode);
 
   MHAGraphCache& cache = getMHAGraphCache_();
-  auto cache_it = cache.find(key);
-  if (cache_it == cache.end()) {
-    auto graph = build_graph_nestedtensor(
+  auto cache_it = cache.get_or_build(key, [&] {
+    return build_graph_nestedtensor(
         b,
         h_q,
         h_k,
@@ -1883,8 +1898,7 @@ void run_cudnn_SDP_fprop_nestedtensor(
         dropoutseed,
         dropoutoffset,
         handle);
-    cache_it = cache.try_emplace(key, std::move(graph)).first;
-  }
+  });
   const fe::graph::Graph& mha_graph = *cache_it->second;
 
   check_ragged_offset_capacity(q, "query");
@@ -2071,9 +2085,8 @@ void run_cudnn_SDP_bprop(
       true,
       false);
   MHAGraphCache& cache = getMHAGraphBackwardCache_();
-  auto cache_it = cache.find(key);
-  if (cache_it == cache.end()) {
-    auto graph = build_graph_backward(
+  auto cache_it = cache.get_or_build(key, [&] {
+    return build_graph_backward(
         b,
         h,
         s_q,
@@ -2096,8 +2109,7 @@ void run_cudnn_SDP_bprop(
         _dropoutseed,
         _dropoutoffset,
         handle);
-    cache_it = cache.try_emplace(key, std::move(graph)).first;
-  }
+  });
   const fe::graph::Graph& mha_graph = *cache_it->second;
 
   std::unordered_map<int64_t, void*> variant_pack = {
@@ -2258,9 +2270,8 @@ void run_cudnn_SDP_bprop_nestedtensor(
       true);
 
   MHAGraphCache& cache = getMHAGraphBackwardCache_();
-  auto cache_it = cache.find(key);
-  if (cache_it == cache.end()) {
-    auto graph = build_graph_backward_nestedtensor(
+  auto cache_it = cache.get_or_build(key, [&] {
+    return build_graph_backward_nestedtensor(
         b,
         h_q,
         h_k,
@@ -2287,8 +2298,7 @@ void run_cudnn_SDP_bprop_nestedtensor(
         dropoutseed,
         dropoutoffset,
         handle);
-    cache_it = cache.try_emplace(key, std::move(graph)).first;
-  }
+  });
   const fe::graph::Graph& mha_graph = *cache_it->second;
   std::unordered_map<int64_t, void*> variant_pack = {
       // inputs

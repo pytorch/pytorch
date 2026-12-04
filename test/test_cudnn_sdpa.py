@@ -21,9 +21,10 @@ class TestCudnnSDPA(TestCase):
 
     def test_failed_build_does_not_poison_cache(self, device):
         code = textwrap.dedent("""
+            import sys
             import torch
-            q = torch.randn(2, 3, 16, 64, device='cuda', dtype=torch.float16)
-            k = torch.randn(2, 2, 32, 64, device='cuda', dtype=torch.float16)
+            q = torch.randn(2, 3, 16, 64, device=sys.argv[1], dtype=torch.float16)
+            k = torch.randn(2, 2, 32, 64, device=sys.argv[1], dtype=torch.float16)
             for _ in range(2):
                 try:
                     torch.ops.aten._scaled_dot_product_cudnn_attention(q, k, k, None, True)
@@ -37,7 +38,7 @@ class TestCudnnSDPA(TestCase):
             TORCH_CUDNN_SDPA_AVOID_RECOMPILE="0",
         )
         result = subprocess.run(
-            [sys.executable, "-c", code],
+            [sys.executable, "-c", code, device],
             env=env,
             capture_output=True,
             text=True,
