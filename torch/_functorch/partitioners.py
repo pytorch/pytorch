@@ -1616,6 +1616,100 @@ def _extract_fwd_bwd_modules(
     return fwd_module, bwd_module
 
 
+# Impure ops that the default partitioner neither saves nor rejects when it
+# applies activation checkpointing: they are safe to duplicate.
+AC_SAFE_IMPURE_OPS = (
+    torch.ops.aten._assert_scalar.default,
+    torch.ops.aten._assert_async.default,
+    torch.ops.aten._assert_async.msg,
+    # Profiler record_function ops are technically impure (they set up
+    # profiling spans), but they're safe to duplicate during AC recompute.
+    # We skip both enter and exit to keep profiling spans balanced.
+    torch.ops.profiler._record_function_enter_new.default,
+    torch.ops.profiler._record_function_enter.default,
+    torch.ops.profiler._record_function_exit.default,
+    torch.ops.profiler._record_function_exit._RecordFunction,
+)
+
+
+def is_impure_for_partition(node: fx.Node) -> bool:
+    """Whether the default partitioner treats `node` as impure."""
+    # wait tensor is an "impure" op according to DCE's definition of impure
+    # (see is_impure in torch/fx/node.py), but it survives past
+    # functionalization and can be safely dup'd and reordered under the
+    # assumption SPMD.
+    return (
+        node.is_impure(impure_random=False)
+        and node.op
+        not in (
+            "placeholder",
+            "output",
+        )
+        and (
+            not torch.distributed.is_available()
+            or node.target
+            not in (
+                torch.ops._c10d_functional.wait_tensor.default,
+                torch.ops._c10d_functional.wait_tensors.default,
+            )
+        )
+    )
+
+
+def default_partition_forward_nodes(joint_module: fx.GraphModule) -> list[fx.Node]:
+    """The nodes `default_partition` places in the forward graph: every node
+    that is not a tangent, up to the last forward, primal or forward seed node,
+    respecting the original placement of ops rather than dataflow."""
+    last_node = None
+    for node in joint_module.graph.nodes:
+        if _has_tag_is_forward(node) or _is_primal(node) or _is_fwd_seed_offset(node):
+            last_node = node
+    if last_node is None:
+        raise AssertionError("last_node must not be None")
+    forward_nodes = []
+    for node in joint_module.graph.nodes:
+        if not _is_tangent(node):
+            forward_nodes.append(node)
+        if node is last_node:
+            break
+    return forward_nodes
+
+
+def is_multi_output(node: fx.Node) -> bool:
+    return (
+        all(user.target == operator.getitem for user in node.users)
+        and len(node.users) > 0
+    )
+
+
+def _drop_optional_recompute_tags(
+    joint_module: fx.GraphModule, forward_nodes: list[fx.Node]
+) -> None:
+    """Drops the recompute tags on views that saved tensors hooks asked for
+    (see `_recompute_views_of_marked_inputs`) in a graph with an impure forward
+    op, which `default_partition` rejects once a recompute tag is set; the
+    views are then saved as before."""
+    nodes = joint_module.graph.nodes
+    tagged = [n for n in nodes if n.meta.get("saved_tensors_hooks_input_view")]
+    if not tagged:
+        return
+    for node in forward_nodes:
+        if (
+            is_impure_for_partition(node)
+            and node.target not in AC_SAFE_IMPURE_OPS
+            and not is_sym_node(node)
+            and not is_multi_output(node)
+            # MUST_SAVE nodes and effectful ops (which it tags MUST_SAVE) are saved.
+            and node.meta.get("recompute") != CheckpointPolicy.MUST_SAVE
+            and not is_with_effects(node)
+        ):
+            log.debug("saved tensors hooks: impure op %s, views not recomputed", node)
+            for n in tagged:
+                del n.meta["recompute"]
+                del n.meta["saved_tensors_hooks_input_view"]
+            return
+
+
 def default_partition(
     joint_module: fx.GraphModule,
     _joint_inputs: Any,
@@ -1647,19 +1741,8 @@ def default_partition(
     Returns:
         Returns the generated forward and backward Fx graph modules.
     """
-    # Respect the original placement of ops rather than rely on dataflow.
-    forward_nodes = []
-    last_node = None
-    for node in joint_module.graph.nodes:
-        if _has_tag_is_forward(node) or _is_primal(node) or _is_fwd_seed_offset(node):
-            last_node = node
-    if last_node is None:
-        raise AssertionError("last_node must not be None")
-    for node in joint_module.graph.nodes:
-        if not _is_tangent(node):
-            forward_nodes.append(node)
-        if node is last_node:
-            break
+    forward_nodes = default_partition_forward_nodes(joint_module)
+    _drop_optional_recompute_tags(joint_module, forward_nodes)
     forward_node_names = OrderedSet(
         node.name for node in forward_nodes if node.op != "output"
     )
@@ -1698,38 +1781,8 @@ def default_partition(
     saved_sym_nodes = []
     saved_opaque_nodes = []
 
-    distributed_enabled = torch.distributed.is_available()
-
     def is_tensor(node: fx.Node) -> bool:
         return "tensor_meta" in node.meta or is_fake_tensor(node.meta.get("val"))
-
-    def is_multi_output(node: fx.Node) -> bool:
-        return (
-            all(user.target == operator.getitem for user in node.users)
-            and len(node.users) > 0
-        )
-
-    def is_impure(node: fx.Node) -> bool:
-        # wait tensor is an "impure" op according to DCE's definition of impure
-        # (see is_impure in torch/fx/node.py), but it survives past
-        # functionalization and can be safely dup'd and reordered under the
-        # assumption SPMD.
-        return (
-            node.is_impure(impure_random=False)
-            and node.op
-            not in (
-                "placeholder",
-                "output",
-            )
-            and (
-                not distributed_enabled
-                or node.target
-                not in (
-                    torch.ops._c10d_functional.wait_tensor.default,
-                    torch.ops._c10d_functional.wait_tensors.default,
-                )
-            )
-        )
 
     for node in joint_module.graph.nodes:
         if node.name not in forward_node_names:
@@ -1738,18 +1791,7 @@ def default_partition(
             k for k, v in joint_module.named_modules()
         ):
             continue
-        if node.target in (
-            torch.ops.aten._assert_scalar.default,
-            torch.ops.aten._assert_async.default,
-            torch.ops.aten._assert_async.msg,
-            # Profiler record_function ops are technically impure (they set up
-            # profiling spans), but they're safe to duplicate during AC recompute.
-            # We skip both enter and exit to keep profiling spans balanced.
-            torch.ops.profiler._record_function_enter_new.default,
-            torch.ops.profiler._record_function_enter.default,
-            torch.ops.profiler._record_function_exit.default,
-            torch.ops.profiler._record_function_exit._RecordFunction,
-        ):
+        if node.target in AC_SAFE_IMPURE_OPS:
             continue
         if is_sym_node(node):
             # Symints must be kept separate from tensors so that PythonFunction only calls
@@ -1765,7 +1807,7 @@ def default_partition(
             else:
                 saved_values.append(node)
             continue
-        if is_impure(node):
+        if is_impure_for_partition(node):
             if graph_has_recomputable_ops:
                 raise AssertionError(
                     f"Trying to apply AC on a graph with impure op: {node}, {node.target}"
@@ -4253,8 +4295,13 @@ def min_cut_rematerialization_partition(
             backward_dependencies.add(node)
             backward_dependency_stack.extend(node.all_input_nodes)
 
-        def partition_key(node: fx.Node) -> bool:
-            return node in backward_dependencies
+        def partition_key(node: fx.Node) -> tuple[bool, bool]:
+            # A view tagged for saved tensors hooks (see
+            # `_recompute_views_of_marked_inputs`) must keep its tag.
+            return (
+                node in backward_dependencies,
+                node.meta.get("saved_tensors_hooks_input_view", False),
+            )
 
         cse_graph = fx_graph_cse(fx_g, extra_node_key=partition_key)
         joint_module.graph = cse_graph

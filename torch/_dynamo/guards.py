@@ -1117,6 +1117,16 @@ def _saved_tensors_hooks_fingerprint(hooks: Any) -> tuple[str | None, ...] | Non
             parts.append(None)
             continue
         parts.append(h.hexdigest())
+    # The keys the pack hook claims change which inputs it is handed.
+    try:
+        claimed = torch._functorch._aot_autograd.utils.saved_tensors_hooks_input_keys(
+            hooks[0]
+        )
+    except TypeError:
+        parts.append(None)
+        return tuple(parts)
+    if claimed:
+        parts.append(repr(tuple(sorted(claimed))))
     return tuple(parts)
 
 
