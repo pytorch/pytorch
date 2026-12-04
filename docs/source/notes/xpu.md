@@ -153,7 +153,7 @@ The behavior of the XPU caching allocator can be controlled via the `PYTORCH_ALL
 
 Available options:
 
-* `large_segment_size_mb`: Configures the default segment size (in MiB) for the large pool (used for medium-sized allocations and as the segment granularity when `expandable_segments` is enabled). Default: `20`.
+* `large_segment_size_mb`: Configures the default segment size (in MB) for the large pool (used for medium-sized allocations and as the segment granularity when `expandable_segments` is enabled). Default: `20`.
 * `expandable_segments` (experimental, default: `False`): When set to `True`, instructs the allocator to create expandable XPU memory segments (for both the small and large pools) instead of fixed-size segments. This reduces unusable free slivers in workloads with frequently changing allocation sizes (such as dynamic batch sizes in inference) by allowing segments to grow in place as more memory is needed.
 * `pinned_max_round_threshold_mb`: Sets the maximum pinned memory allocation size (in MB) that will be rounded up to the nearest power of 2. Allocations larger than this threshold use their exact requested size to reduce memory waste (e.g., with `128`, a 129 MB request allocates 129 MB instead of 256 MB). Default: disabled. Allocations exceeding `pinned_max_cached_size_mb` are never rounded up regardless of this setting.
 * `pinned_max_cached_size_mb`: Sets the maximum pinned memory block size (in MB) that will be cached in the free list for reuse. Larger blocks are not rounded up to a power of 2 and are freed immediately when no longer in use, helping reduce peak host memory usage for infrequent large pinned allocations. Default: disabled (all blocks are cached).
@@ -290,26 +290,26 @@ del a
 b = torch.empty(40 * 1024 * 1024, dtype=torch.uint8, device="xpu")
 ```
 
-You can optionally pass `no_split=True` (default: `False`) when creating a {class}`torch.xpu.memory.MemPool`. When enabled, cached segments in this pool are never split to serve smaller allocations, helping avoid fragmentation when reusing large buffers:
+You can optionally pass `no_split=True` (default: `False`) when creating a {class}`torch.xpu.memory.MemPool`. When enabled, cached segments in this pool are never split to serve smaller allocations, helping avoid fragmentation when reusing large buffers—at the cost of higher memory usage if a smaller allocation reuses a much larger cached block:
 
 ```python
 pool = torch.xpu.MemPool(allocator, no_split=True)
 with torch.xpu.use_mem_pool(pool):
     a = torch.empty(40 * 1024 * 1024, dtype=torch.uint8, device="xpu")
     del a
-    # The cached 40 MB segment will not be split to serve this smaller allocation
+    # Reuses the whole 40 MB cached block without splitting it
     b = torch.empty(10 * 1024 * 1024, dtype=torch.uint8, device="xpu")
 ```
 
 ```{note}
-{class}`torch.xpu.memory.MemPool` holds a reference to the underlying pool. Entering {class}`torch.xpu.use_mem_pool` acquires an additional reference and releases it on exit. After exiting the context manager, once all tensors allocated from the pool are freed, the pool's reference count drops to `1` (held only by the {class}`torch.xpu.memory.MemPool` object). Only then will deleting the pool (`del pool`) release its memory back to the system.
+{class}`torch.xpu.memory.MemPool` holds a `use_count` reference (`use_count() == 1`). Entering {class}`torch.xpu.use_mem_pool` increments `use_count` and releases it on exit, so `use_count()` returns to `1` as soon as the context manager exits—even while tensors allocated from the pool are still alive (live tensors are tracked separately by the pool's active allocation count). The pool's memory is returned to the system only once all live tensors from the pool are freed and the {class}`torch.xpu.memory.MemPool` object is deleted (`del pool`).
 ```
 
 ## XPU graphs
 
 An XPU graph ({class}`torch.xpu.XPUGraph`) records a sequence of GPU operations (kernels and their arguments) submitted to an XPU stream and its dependent streams, conceptually similar to CUDA graphs. During capture, submitted operations are recorded rather than executed; each subsequent `replay()` submits the entire graph at once, **greatly reducing CPU overhead** by skipping Python, C++, and driver dispatch.
 
-Because each replay runs the same kernels with the same arguments and memory addresses, copy new input data into the captured input tensors before calling `replay()`, then read results from the captured output tensors. XPU graphs work best for CPU-bound workloads with static shapes and static control flow. For portable graph capture across accelerator backends, XPU also supports the device-agnostic {class}`torch.accelerator.Graph` interface. Note that {meth}`torch.xpu.XPUGraph.capture_begin` does not currently accept a `capture_error_mode ` parameter.
+Because each replay runs the same kernels with the same arguments and memory addresses, copy new input data into the captured input tensors before calling `replay()`, then read results from the captured output tensors. XPU graphs work best for CPU-bound workloads with static shapes and static control flow. For portable graph capture across accelerator backends, XPU also supports the device-agnostic {class}`torch.accelerator.Graph` interface. Note that {meth}`torch.xpu.XPUGraph.capture_begin` does not currently accept a `capture_error_mode` parameter.
 
 ### Graph capture
 
@@ -354,6 +354,7 @@ Operations inside a graph capture must satisfy:
 * **No host-device sync**: Avoid ops that synchronize CPU and GPU (e.g., `.item()`, `.cpu()`).
 * **Static shapes & control flow**: Tensor shapes, layouts, and execution paths must remain fixed across replays.
 * **No CPU work**: CPU-side logic is not captured and will not run on replay.
+* **Overlapping captures**: Pass a distinct `stream=` to each {class}`~torch.xpu.graph` when running overlapping captures; omitting `stream=` shares a single internal default capture stream.
 * **RNG state**: Use {meth}`~torch.Generator.graphsafe_get_state` / {meth}`~torch.Generator.graphsafe_set_state` for {class}`torch.Generator` states.
 * **Multiple streams**: Any side stream used during capture must fork from and rejoin the capturing stream before capture ends.
 
@@ -395,6 +396,92 @@ g2.replay()
 
 ```{warning}
 Graphs that share a memory pool **must always be replayed in the exact same order they were captured and never concurrently**; otherwise, one graph's replay may silently overwrite memory still needed by another. Even when replayed sequentially, call {meth}`~torch.Tensor.clone` on any output tensor you need to preserve before replaying another graph in the same pool. The same ordering requirement applies when passing a tuple of callables to {func}`~torch.xpu.make_graphed_callables`, which shares a private pool across them automatically.
+```
+
+## DLPack (zero-copy interoperability)
+
+PyTorch XPU supports zero-copy tensor exchange with other frameworks and C++/SYCL libraries via [DLPack](https://dmlc.github.io/dlpack/latest/) using the `kDLOneAPI` device type.
+
+When producing or consuming XPU DLPack tensors, note two XPU-specific requirements:
+
+* **Device index**: The DLPack `device_id` must match the PyTorch XPU device index (e.g., `0`, `1`, `2`, `3`), which equals `ext_oneapi_index_within_platform()` on the corresponding `sycl::device` (accessible via `c10::xpu::get_raw_device(i)`).
+* **SYCL context**: The underlying USM pointer (`DLTensor::data`) must be allocated within PyTorch's XPU SYCL context (`c10::xpu::get_device_context()`, which is the SYCL platform default context `platform.khr_get_default_context()`). Pointers allocated in a separate SYCL context cannot be used by PyTorch XPU operations.
+
+The following example uses {func}`torch.utils.cpp_extension.load_inline` (with `with_sycl=True`) to allocate an XPU USM buffer in `c10::xpu::get_device_context()`, wrap it as a `kDLOneAPI` `DLManagedTensor` capsule, and import it zero-copy into PyTorch via {func}`torch.utils.dlpack.from_dlpack`:
+
+```python
+import torch
+from torch.utils.cpp_extension import load_inline
+
+dlpack_source = """
+#include <ATen/dlpack.h>
+#include <c10/xpu/XPUFunctions.h>
+#include <c10/xpu/XPUStream.h>
+#include <sycl/sycl.hpp>
+#include <torch/extension.h>
+
+namespace py = pybind11;
+
+static void dlpack_deleter(DLManagedTensor* self) {
+    if (!self) {
+        return;
+    }
+    if (self->dl_tensor.data) {
+        sycl::free(self->dl_tensor.data, c10::xpu::get_device_context());
+    }
+    delete[] self->dl_tensor.shape;
+    delete self;
+}
+
+static void capsule_destructor(PyObject* cap) {
+    if (PyCapsule_IsValid(cap, "dltensor")) {
+        auto* managed = static_cast<DLManagedTensor*>(
+            PyCapsule_GetPointer(cap, "dltensor"));
+        if (managed && managed->deleter) {
+            managed->deleter(managed);
+        }
+    }
+}
+
+py::object make_xpu_dlpack(int64_t numel, int device_index) {
+    auto& raw_device = c10::xpu::get_raw_device(device_index);
+    auto& ctx = c10::xpu::get_device_context();
+    auto queue = c10::xpu::getCurrentXPUStream(device_index).queue();
+
+    // Allocate USM device memory in PyTorch's SYCL context
+    float* ptr = sycl::malloc_device<float>(numel, raw_device, ctx);
+    std::vector<float> host(numel, 3.0f);
+    queue.memcpy(ptr, host.data(), numel * sizeof(float)).wait();
+
+    auto* managed = new DLManagedTensor{};
+    managed->dl_tensor.data = ptr;
+    managed->dl_tensor.device.device_type = kDLOneAPI;
+    managed->dl_tensor.device.device_id =
+        static_cast<int32_t>(device_index);
+    managed->dl_tensor.ndim = 1;
+    managed->dl_tensor.dtype = DLDataType{kDLFloat, 32, 1};
+    managed->dl_tensor.shape = new int64_t[1]{numel};
+    managed->dl_tensor.strides = nullptr;
+    managed->dl_tensor.byte_offset = 0;
+    managed->manager_ctx = nullptr;
+    managed->deleter = dlpack_deleter;
+
+    PyObject* cap = PyCapsule_New(managed, "dltensor", capsule_destructor);
+    return py::reinterpret_steal<py::object>(cap);
+}
+"""
+
+ext = load_inline(
+    name="xpu_dlpack_example",
+    cpp_sources=dlpack_source,
+    functions=["make_xpu_dlpack"],
+    with_sycl=True,
+)
+
+# Allocate on XPU device 0 and import zero-copy via DLPack
+capsule = ext.make_xpu_dlpack(8, 0)
+t = torch.utils.dlpack.from_dlpack(capsule)
+print(t)  # tensor([3., 3., 3., 3., 3., 3., 3., 3.], device='xpu:0')
 ```
 
 ## XPU vs CUDA: key differences
