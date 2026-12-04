@@ -11,6 +11,7 @@ import torch
 from torch import inf, nan
 
 from torch.testing import make_tensor
+from torch._decomp import decomposition_table
 from torch.testing._internal.common_device_type import (
     dtypes,
     dtypesIfCPU,
@@ -1100,10 +1101,9 @@ class TestUnaryUfuncs(TestCase):
         # the vectorized loop and the scalar tail.
         grad = torch.randn(1027, device=device).to(dtype)
         out = getattr(torch, op)(torch.randn(1027, device=device)).to(dtype)
-        g, y = grad.float(), out.float()
-        expected = g * (1 - y) * y if op == "sigmoid" else g * (1 - y * y)
-        actual = getattr(torch.ops.aten, f"{op}_backward")(grad, out)
-        self.assertEqual(actual, expected.to(dtype), atol=0, rtol=0)
+        aten_op = getattr(torch.ops.aten, f"{op}_backward").default
+        expected = decomposition_table[aten_op](grad, out)
+        self.assertEqual(aten_op(grad, out), expected, atol=0, rtol=0)
 
     @skipIfNoSciPy
     @dtypes(torch.float, torch.double)
