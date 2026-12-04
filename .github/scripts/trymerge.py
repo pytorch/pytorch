@@ -117,21 +117,32 @@ class WorkflowCheckState:
         self.jobs: JobNameToStateDict = {}
 
 
-GH_PR_REVIEWS_FRAGMENT = """
+GH_PR_REVIEW_FIELDS_FRAGMENT = """
+fragment PRReviewFields on PullRequestReview {
+  author {
+    login
+  }
+  createdAt
+  authorAssociation
+  editor {
+    login
+  }
+  databaseId
+  url
+  state
+}
+"""
+
+# No bodyText here: GitHub renders it per review, and on PRs with many long
+# bot reviews rendering 100 of them exceeds GraphQL's ~10s limit (HTTP 502/504).
+# get_comment_by_id fetches the one review it needs with GH_GET_PR_REVIEW_QUERY.
+GH_PR_REVIEWS_FRAGMENT = (
+    GH_PR_REVIEW_FIELDS_FRAGMENT
+    + """
 fragment PRReviews on PullRequestReviewConnection {
   nodes {
-    author {
-      login
-    }
-    bodyText
-    createdAt
-    authorAssociation
-    editor {
-      login
-    }
-    databaseId
-    url
-    state
+    id
+    ...PRReviewFields
   }
   pageInfo {
     startCursor
@@ -139,6 +150,21 @@ fragment PRReviews on PullRequestReviewConnection {
   }
 }
 """
+)
+
+GH_GET_PR_REVIEW_QUERY = (
+    GH_PR_REVIEW_FIELDS_FRAGMENT
+    + """
+query ($id: ID!) {
+  node(id: $id) {
+    ... on PullRequestReview {
+      ...PRReviewFields
+      bodyText
+    }
+  }
+}
+"""
+)
 
 GH_CHECKSUITES_FRAGMENT = """
 fragment PRCheckSuites on CheckSuiteConnection {
@@ -1071,6 +1097,7 @@ class GitHubPR:
         self.comments: list[GitHubComment] | None = None
         self._authors: list[tuple[str, str]] | None = None
         self._reviews: list[tuple[str, str]] | None = None
+        self._review_comments: dict[int, GitHubComment] = {}
         self.merge_base: str | None = None
         self.submodules: list[str] | None = None
 
@@ -1520,13 +1547,24 @@ class GitHubPR:
         # The comment could have actually been a review left on the PR (the message written alongside the review).
         # (This is generally done to trigger the merge right when a comment is left)
         # Check those review comments to see if one of those was the comment in question.
+        if database_id in self._review_comments:
+            return self._review_comments[database_id]
         for node in self.info["reviews"]["nodes"]:
-            # These review comments contain all the fields regular comments need
-            comment = self._comment_from_node(node)
-            if comment.database_id == database_id:
+            if node["databaseId"] == database_id:
+                comment = self._fetch_review_comment(node["id"], database_id)
+                self._review_comments[database_id] = comment
                 return comment
 
         raise RuntimeError(f"Comment with id {database_id} not found")
+
+    def _fetch_review_comment(self, node_id: str, database_id: int) -> GitHubComment:
+        rc = gh_graphql(GH_GET_PR_REVIEW_QUERY, id=node_id)
+        node = rc["data"]["node"]
+        if node is None or node.get("databaseId") != database_id:
+            raise RuntimeError(
+                f"Review {database_id} of PR #{self.pr_num} could not be fetched"
+            )
+        return self._comment_from_node(node)
 
     def get_diff_revision(self) -> str | None:
         rc = RE_DIFF_REV.search(self.get_body())
