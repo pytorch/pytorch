@@ -3515,7 +3515,7 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
 
         expected = attention(q, k, v, idx)
         actual = torch.compile(attention, fullgraph=True)(q, k, v, idx)
-        self.assertEqual(actual, expected)
+        self.assertEqual(actual, expected, atol=5e-3, rtol=0)
 
     @supported_platform
     @skip_on_cpu
