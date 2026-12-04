@@ -54,11 +54,15 @@ if TEST_WITH_DEV_DBG_ASAN:
 
 class _CheckpointTestBase(ShardedTensorTestBase):
     def setUp(self) -> None:
-        backend = dist.Backend.default_device_backend_map.get(self.device_type)
-        if backend is None or not dist.is_backend_available(backend):
-            self.skipTest(f"No distributed backend available for {self.device_type}")
-        if torch.get_device_module(self.device_type).device_count() < self.world_size:
-            self.skipTest(f"requires {self.world_size} {self.device_type} devices")
+        device = self.device_type
+        try:
+            backend = dist.get_default_backend_for_device(device)
+        except ValueError as error:
+            self.skipTest(str(error))
+        if not dist.is_backend_available(backend):
+            self.skipTest(f"No distributed backend available for {device}")
+        if torch.get_device_module(device).device_count() < self.world_size:
+            self.skipTest(f"requires {self.world_size} {device} devices")
         super().setUp()
 
     def init_pg(self, backend=None):
@@ -87,11 +91,11 @@ class TestDistributedCheckpointing(_CheckpointTestBase):
     @skip_if_lt_x_gpu(2)
     @with_comms(init_rpc=False)
     def test_tensor_metadata_with_missing_rank_spec(self, device) -> None:
-        device_type = torch.device(device).type
+        device = torch.device(device).type
         spec = ChunkShardingSpec(
             dim=0,
             placements=[
-                f"rank:1/{device_type}:1",
+                f"rank:1/{device}:1",
             ],
         )
 
@@ -104,12 +108,12 @@ class TestDistributedCheckpointing(_CheckpointTestBase):
     @skip_if_lt_x_gpu(2)
     @with_comms(init_rpc=False)
     def test_default_metadata(self, device) -> None:
-        device = torch.device(torch.device(device).type, self.rank)
+        device = torch.device(device).type
         spec = ChunkShardingSpec(
             dim=0,
             placements=[
-                f"rank:0/{device.type}:0",
-                f"rank:1/{device.type}:1",
+                f"rank:0/{device}:0",
+                f"rank:1/{device}:1",
             ],
         )
 
@@ -121,7 +125,7 @@ class TestDistributedCheckpointing(_CheckpointTestBase):
                     10,
                 ),
             ),
-            "replicated": torch.rand(4, device=device),
+            "replicated": torch.rand(4, device=torch.device(device, self.rank)),
             "bytes": [1, 2, 3, 4],
         }
 
@@ -303,12 +307,10 @@ class TestDistributedFailure(_FailureTestMixin, _CheckpointTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     def get_spec(self, device):
-        device_type = torch.device(device).type
+        device = torch.device(device).type
         return ChunkShardingSpec(
             dim=0,
-            placements=[
-                f"rank:{r}/{device_type}:{r}" for r in range(dist.get_world_size())
-            ],
+            placements=[f"rank:{r}/{device}:{r}" for r in range(dist.get_world_size())],
         )
 
     @skip_if_lt_x_gpu(2)
