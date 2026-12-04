@@ -33,7 +33,7 @@ _MIN_CTA_THREADS_128 = _MIN_CTA_WARPS_4 * 32
 
 
 class _BlockscaledTma:
-    r"""Compile-time MXFP8 TMA kernel configuration."""
+    r"""Compile-time MXFP TMA kernel configuration."""
 
     def __init__(
         self,
@@ -47,11 +47,13 @@ class _BlockscaledTma:
         is_scale_swizzled: bool,
         is_batched: bool,
         quant_block_size: tuple[int, int],
+        qdata_dtype: type[cutlass.Numeric],
     ) -> None:
         if quant_block_size != (1, 32):
             raise AssertionError(
                 f"unsupported quantization block size: {quant_block_size}"
             )
+        self.qdata_dtype = qdata_dtype
         self.input_element_type = input_element_type
         self.tile_m_size = tile_m_size
         self.tile_k_size = tile_k_size
@@ -84,7 +86,7 @@ class _BlockscaledTma:
         inner_batch_size: cutlass.Int64,
     ) -> None:
         r"""
-        Kernel for MXFP8 quantization across dim-K, dim-M, and dim-KM.
+        Kernel for MXFP quantization across dim-K, dim-M, and dim-KM.
 
         High level flow:
           0. create smem scratchpad
@@ -118,10 +120,17 @@ class _BlockscaledTma:
         is_square_scaling = cutlass.const_expr(self.is_square_scaling)
         is_scale_swizzled = cutlass.const_expr(self.is_scale_swizzled)
         scale_group_size = cutlass.const_expr(self.quant_block_size[1])
-        qdata_storage_element_type = cutlass.Float8E4M3FN
-        qdata_storage_elements_per_group = scale_group_size
+        qdata_dtype = self.qdata_dtype
+        is_packed_fp4_qdata = cutlass.const_expr(qdata_dtype == cutlass.Float4E2M1FN)
+        qdata_k_divisor = 2 if cutlass.const_expr(is_packed_fp4_qdata) else 1
+        qdata_storage_element_type = (
+            cutlass.Uint8
+            if cutlass.const_expr(is_packed_fp4_qdata)
+            else cutlass.Float8E4M3FN
+        )
+        qdata_storage_elements_per_group = scale_group_size // qdata_k_divisor
         # Dim-m stages 32 rows; the quantization block size must divide this stage.
-        qdata_storage_elements_per_32 = 32
+        qdata_storage_elements_per_32 = 32 // qdata_k_divisor
         do_dim_k = quant_orientation != _QUANT_ORIENTATION_DIM_M
         do_dim_m = quant_orientation != _QUANT_ORIENTATION_DIM_K
 
@@ -151,7 +160,7 @@ class _BlockscaledTma:
         if cutlass.const_expr(do_dim_m):
             output_m_storage = smem.allocate_array(
                 qdata_storage_element_type,
-                tile_m_size * tile_k_size,
+                tile_m_size * tile_k_size // qdata_k_divisor,
                 byte_alignment=1024,
             )
         # Put the small barrier after the 1KB-aligned tile buffers to avoid an otherwise unused 1016B
@@ -221,14 +230,14 @@ class _BlockscaledTma:
                 )
                 gOutputK = cute.local_tile(
                     output_k_tma_tensor,
-                    (tile_m_size, tile_k_size, 1, 1),
+                    (tile_m_size, tile_k_size // qdata_k_divisor, 1, 1),
                     (None, None, None, None),
                 )
             else:
                 sOutputKTma = sOutputK
                 gOutputK = cute.local_tile(
                     output_k_tma_tensor,
-                    (tile_m_size, tile_k_size),
+                    (tile_m_size, tile_k_size // qdata_k_divisor),
                     (None, None),
                 )
             tOutputsK, tOutputgK = cpasync.tma_partition(
@@ -258,14 +267,14 @@ class _BlockscaledTma:
                 )
                 gOutputM = cute.local_tile(
                     output_m_tma_tensor,
-                    (tile_k_size, tile_m_size, 1, 1),
+                    (tile_k_size, tile_m_size // qdata_k_divisor, 1, 1),
                     (None, None, None, None),
                 )
             else:
                 sOutputMTma = sOutputM
                 gOutputM = cute.local_tile(
                     output_m_tma_tensor,
-                    (tile_k_size, tile_m_size),
+                    (tile_k_size, tile_m_size // qdata_k_divisor),
                     (None, None),
                 )
             tOutputsM, tOutputgM = cpasync.tma_partition(
@@ -353,6 +362,7 @@ class _BlockscaledTma:
                         vm,
                         scale_group_size,
                         is_square_scaling,
+                        qdata_dtype,
                     )
                     rQMGroups[(None, group)].store(qdata_m)
                     rScaleM[row_block * groups_per_row_block + group] = scale_m.to(
@@ -457,6 +467,7 @@ class _BlockscaledTma:
                     vk,
                     scale_group_size,
                     is_square_scaling,
+                    qdata_dtype,
                 )
                 rQGroupsK[(None, it)].store(qdata_k)
                 rScaleK[it] = scale_k.to(rScaleK.element_type)
@@ -646,8 +657,15 @@ class _BlockscaledTma:
         is_square_scaling = cutlass.const_expr(self.is_square_scaling)
         is_scale_swizzled = cutlass.const_expr(self.is_scale_swizzled)
         scale_group_size = cutlass.const_expr(self.quant_block_size[1])
-        qdata_storage_element_type = cutlass.Float8E4M3FN
-        qdata_storage_elements_per_group = scale_group_size
+        qdata_dtype = self.qdata_dtype
+        is_packed_fp4_qdata = cutlass.const_expr(qdata_dtype == cutlass.Float4E2M1FN)
+        qdata_k_divisor = 2 if cutlass.const_expr(is_packed_fp4_qdata) else 1
+        qdata_storage_element_type = (
+            cutlass.Uint8
+            if cutlass.const_expr(is_packed_fp4_qdata)
+            else cutlass.Float8E4M3FN
+        )
+        qdata_storage_elements_per_group = scale_group_size // qdata_k_divisor
 
         do_dim_k = quant_orientation != _QUANT_ORIENTATION_DIM_M
         do_dim_m = quant_orientation != _QUANT_ORIENTATION_DIM_K
@@ -725,26 +743,35 @@ class _BlockscaledTma:
         )
 
         if cutlass.const_expr(do_dim_k):
-            if cutlass.const_expr(quant_orientation == _QUANT_ORIENTATION_DIM_K):
-                if cutlass.const_expr(tile_k_size == 32):
-                    output_k_smem_kind = tcgen05.SmemLayoutAtomKind.K_SW32
-                elif cutlass.const_expr(tile_k_size == 64):
-                    output_k_smem_kind = tcgen05.SmemLayoutAtomKind.K_SW64
+            if cutlass.const_expr(is_packed_fp4_qdata):
+                output_k_smem_layout = cute.make_composed_layout(
+                    cute.make_swizzle(0, 0, 0),
+                    0,
+                    cute.make_layout(
+                        (tile_m_size, tile_k_size // 2), stride=(tile_k_size // 2, 1)
+                    ),
+                )
+            else:
+                if cutlass.const_expr(quant_orientation == _QUANT_ORIENTATION_DIM_K):
+                    if cutlass.const_expr(tile_k_size == 32):
+                        output_k_smem_kind = tcgen05.SmemLayoutAtomKind.K_SW32
+                    elif cutlass.const_expr(tile_k_size == 64):
+                        output_k_smem_kind = tcgen05.SmemLayoutAtomKind.K_SW64
+                    else:
+                        output_k_smem_kind = tcgen05.SmemLayoutAtomKind.K_SW128
                 else:
                     output_k_smem_kind = tcgen05.SmemLayoutAtomKind.K_SW128
-            else:
-                output_k_smem_kind = tcgen05.SmemLayoutAtomKind.K_SW128
-            output_k_smem_atom = tcgen05.make_smem_layout_atom(
-                output_k_smem_kind, qdata_storage_element_type
-            )
-            output_k_smem_layout = cute.coalesce(
-                cute.tile_to_shape(
-                    output_k_smem_atom,
-                    (tile_m_size, tile_k_size),
-                    order=(0, 1),
-                ),
-                target_profile=(1, 1),
-            )
+                output_k_smem_atom = tcgen05.make_smem_layout_atom(
+                    output_k_smem_kind, qdata_storage_element_type
+                )
+                output_k_smem_layout = cute.coalesce(
+                    cute.tile_to_shape(
+                        output_k_smem_atom,
+                        (tile_m_size, tile_k_size),
+                        order=(0, 1),
+                    ),
+                    target_profile=(1, 1),
+                )
             if cutlass.const_expr(is_batched):
                 output_k_tma_smem_layout = cute.append(
                     cute.append(output_k_smem_layout, cute.make_layout(1)),
@@ -756,9 +783,9 @@ class _BlockscaledTma:
                 cpasync.CopyBulkTensorTileS2GOp(),
                 mOutputK,
                 output_k_tma_smem_layout,
-                (tile_m_size, tile_k_size, 1, 1)
+                (tile_m_size, tile_k_size // qdata_k_divisor, 1, 1)
                 if cutlass.const_expr(is_batched)
-                else (tile_m_size, tile_k_size),
+                else (tile_m_size, tile_k_size // qdata_k_divisor),
             )
 
             if cutlass.const_expr(is_scale_swizzled):
@@ -870,7 +897,16 @@ class _BlockscaledTma:
                         (tile_m_size, rows_per_stage),
                     ),
                 )
-                output_k_tv_layout = data_k_tv_layout
+                output_k_tv_layout = cute.make_layout(
+                    (
+                        (groups_per_row_k, rows_per_stage),
+                        (qdata_storage_elements_per_group, row_blocks),
+                    ),
+                    stride=(
+                        (tile_m_size * qdata_storage_elements_per_group, 1),
+                        (tile_m_size, rows_per_stage),
+                    ),
+                )
         else:
             output_k_smem_layout = None
             output_k_tma_atom = None
@@ -884,8 +920,8 @@ class _BlockscaledTma:
                 cute.make_swizzle(0, 0, 0),
                 0,
                 cute.make_layout(
-                    (tile_k_size, tile_m_size),
-                    stride=(tile_m_size, 1),
+                    (tile_k_size, tile_m_size // qdata_k_divisor),
+                    stride=(tile_m_size // qdata_k_divisor, 1),
                 ),
             )
             if cutlass.const_expr(is_batched):
@@ -899,9 +935,9 @@ class _BlockscaledTma:
                 cpasync.CopyBulkTensorTileS2GOp(),
                 mOutputM,
                 output_m_tma_smem_layout,
-                (tile_k_size, tile_m_size, 1, 1)
+                (tile_k_size, tile_m_size // qdata_k_divisor, 1, 1)
                 if cutlass.const_expr(is_batched)
-                else (tile_k_size, tile_m_size),
+                else (tile_k_size, tile_m_size // qdata_k_divisor),
             )
 
             s_num_row_blk_m = cute.ceil_div(K, 128)
@@ -1027,13 +1063,14 @@ def _blockscaled_tma_compile_log_key(
     is_scale_swizzled: bool,
     is_batched: bool,
     quant_block_size: tuple[int, int],
+    qdata_dtype: torch.dtype = torch.float8_e4m3fn,
 ) -> str:
     return (
         f"dtype={input_dtype} orientation={quant_orientation} "
         f"tile={tile_m_size}x{tile_k_size} cluster_k={cluster_k} "
         f"masking={needs_boundary_masking} rounding=RTNE "
         f"square={is_square_scaling} scale_swizzled={is_scale_swizzled} "
-        f"is_batched={is_batched} quant_block_size={quant_block_size}"
+        f"is_batched={is_batched} quant_block_size={quant_block_size} qdata_dtype={qdata_dtype}"
     )
 
 
@@ -1052,6 +1089,7 @@ def _compile_blockscaled_tma(
     is_scale_swizzled: bool,
     is_batched: bool,
     quant_block_size: tuple[int, int],
+    qdata_dtype: torch.dtype = torch.float8_e4m3fn,
 ) -> Callable[..., None]:
     input_element_type = torch2cute[input_dtype]
     do_dim_k = quant_orientation != _QUANT_ORIENTATION_DIM_M
@@ -1068,11 +1106,17 @@ def _compile_blockscaled_tma(
         is_scale_swizzled,
         is_batched,
         quant_block_size,
+        cutlass.Float4E2M1FN
+        if qdata_dtype == torch.float4_e2m1fn_x2
+        else cutlass.Float8E4M3FN,
     )
 
+    qdata_storage_element_type = (
+        cutlass.Uint8 if qdata_dtype == torch.float4_e2m1fn_x2 else cutlass.Float8E4M3FN
+    )
     mInput = _make_dynamic_matrix_fake(input_element_type, is_batched)
     mOutputK = (
-        _make_dynamic_matrix_fake(cutlass.Float8E4M3FN, is_batched)
+        _make_dynamic_matrix_fake(qdata_storage_element_type, is_batched)
         if do_dim_k
         else None
     )
@@ -1086,7 +1130,7 @@ def _compile_blockscaled_tma(
         else None
     )
     mOutputM = (
-        _make_dynamic_matrix_fake(cutlass.Float8E4M3FN, is_batched)
+        _make_dynamic_matrix_fake(qdata_storage_element_type, is_batched)
         if do_dim_m
         else None
     )
