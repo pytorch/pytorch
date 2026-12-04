@@ -994,6 +994,18 @@ endif()
 if(USE_ROCM)
   include(${CMAKE_CURRENT_LIST_DIR}/public/LoadHIP.cmake)
   if(PYTORCH_FOUND_HIP)
+    # PyTorch on Windows with ROCm uses clang-cl for CMAKE_C_COMPILER,
+    # CMAKE_CXX_COMPILER, and CMAKE_HIP_COMPILER, as CMake does not support mixing
+    # compiler frontend variants. Using clang-cl for CMAKE_HIP_COMPILER requires
+    # CMake 4.3 or newer:
+    # https://gitlab.kitware.com/cmake/cmake/-/merge_requests/11663
+    if(WIN32 AND CMAKE_VERSION VERSION_LESS 4.3)
+      message(FATAL_ERROR
+        "Building PyTorch with ROCm on Windows requires CMake 4.3 or newer for native clang-cl HIP support. "
+        "Found CMake ${CMAKE_VERSION}. "
+        "Upgrade with: pip install \"cmake>=4.3\".")
+    endif()
+
     message(INFO "Compiling with HIP for AMD.")
     caffe2_update_option(USE_ROCM ON)
 
@@ -1032,8 +1044,7 @@ if(USE_ROCM)
 
     # HIP_CXX_FLAGS: applied to targets via target_compile_options (definitions, warnings).
     # These are used for both HIP device code and C++ code that needs HIP defines.
-    # MSVC runtime library flags for HIP are handled via CMAKE_HIP_COMPILE_OPTIONS_MSVC_RUNTIME_LIBRARY_*
-    # mappings in LoadHIP.cmake (Windows) or -fPIC (Linux).
+    # CMake selects HIP's MSVC runtime flags via CMAKE_MSVC_RUNTIME_LIBRARY.
     if(NOT WIN32)
       string(APPEND CMAKE_HIP_FLAGS " -fPIC")
     endif()
@@ -1086,7 +1097,17 @@ if(USE_ROCM)
     endif()
     # CMAKE_HIP_FLAGS: flags passed to the HIP compiler for device code.
     # Architecture is handled by CMAKE_HIP_ARCHITECTURES (set in LoadHIP.cmake).
-    string(APPEND CMAKE_HIP_FLAGS " --offload-compress -std=c++20")
+    string(APPEND CMAKE_HIP_FLAGS " --offload-compress")
+    if(CMAKE_HIP_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+      # The MSVC-style frontend (clang-cl) expects -std:c++20 rather than
+      # -std=c++20. Let CMake select the appropriate standard flag.
+      set(CMAKE_HIP_STANDARD ${CMAKE_CXX_STANDARD})
+      set(CMAKE_HIP_STANDARD_REQUIRED ON)
+    else()
+      # The GNU-style frontend expects -std=c++20 for ISO C++20.
+      # HIP_STANDARD with the default HIP_EXTENSIONS=ON would select gnu++20.
+      string(APPEND CMAKE_HIP_FLAGS " -std=c++20")
+    endif()
     # Set thread/job count for device offloading tasks during HIP compilation.
     set(TORCH_HIP_OFFLOAD_JOBS "1" CACHE STRING
         "Number of device offloading threads per HIP compilation, or 'jobserver'")
@@ -1123,10 +1144,16 @@ if(USE_ROCM)
     message("TORCH_HIP_VERSION=${TORCH_HIP_VERSION} is added as a compiler defines")
 
     if(CMAKE_BUILD_TYPE MATCHES Debug)
-       list(APPEND HIP_CXX_FLAGS -g2)
-       list(APPEND HIP_CXX_FLAGS -O0)
-       string(APPEND CMAKE_HIP_FLAGS " -fdebug-info-for-profiling")
-    endif(CMAKE_BUILD_TYPE MATCHES Debug)
+      if(CMAKE_HIP_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+        # CMake supplies corresponding Debug settings (/Od and /Zi) for clang-cl,
+        # so the GNU-style -O0 and -g2 flags are unnecessary here.
+        string(APPEND CMAKE_HIP_FLAGS " /clang:-fdebug-info-for-profiling")
+      else()
+        list(APPEND HIP_CXX_FLAGS -g2)
+        list(APPEND HIP_CXX_FLAGS -O0)
+        string(APPEND CMAKE_HIP_FLAGS " -fdebug-info-for-profiling")
+      endif()
+    endif()
 
     # Get EnVar 'USE_LAYERNORM_FAST_RECIPROCAL' (or default to on).
     if(DEFINED ENV{USE_LAYERNORM_FAST_RECIPROCAL})
@@ -1140,7 +1167,12 @@ if(USE_ROCM)
     endif()
 
     # needed for compat with newer versions of hip-clang that introduced C++20 mangling rules
-    string(APPEND CMAKE_HIP_FLAGS " -fclang-abi-compat=17")
+    if(CMAKE_HIP_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+      # Enable C++ exception handling; CMake adds /EHsc to C++ defaults but not HIP.
+      string(APPEND CMAKE_HIP_FLAGS " /EHsc -Xclang -fclang-abi-compat=17")
+    else()
+      string(APPEND CMAKE_HIP_FLAGS " -fclang-abi-compat=17")
+    endif()
     # Use host linker instead of device linker (no relocatable device code by default)
     string(APPEND CMAKE_HIP_FLAGS " -fno-gpu-rdc")
 
