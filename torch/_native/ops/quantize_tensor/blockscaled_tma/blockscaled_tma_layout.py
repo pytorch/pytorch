@@ -52,6 +52,7 @@ class _BlockscaledTmaSpec(NamedTuple):
     is_square_scaling: bool
     is_scale_swizzled: bool
     quant_block_size: tuple[int, int]
+    qdata_dtype: torch.dtype
     s_num_row_blk_k: int | None
     s_num_col_blk_k: int | None
     s_num_row_blk_m: int | None
@@ -291,10 +292,10 @@ def _plan_matrix_input(
         # requested quantization dims.
         physical_input.is_contiguous()
         and physical_axes[-1] == fast_axis
-        # Unswizzled and square scales only support kernel dim-k. If this
-        # view requires dim-m, single quantization materializes dim-k.
+        # Single quantization uses kernel dim-k for unswizzled or square scales.
+        # Dual square quantization supports both physical orientations.
         and (is_scale_swizzled or physical_dim_k)
-        and (not is_square_scaling or physical_dim_k)
+        and (dual or not is_square_scaling or physical_dim_k)
         # Dim-m kernel currently requires K % 16 == 0
         and (physical_dim_k or input.shape[fast_axis] % 16 == 0)
     )
@@ -428,8 +429,14 @@ def _build_blockscaled_tma_spec(
     is_square_scaling: bool,
     is_scale_swizzled: bool,
     quant_block_size: tuple[int, int],
+    qdata_dtype: torch.dtype = torch.float8_e4m3fn,
 ) -> _BlockscaledTmaSpec:
     r"""Build a launch spec from the planned canonical 2D/4D layout."""
+
+    if qdata_dtype not in (torch.float8_e4m3fn, torch.float4_e2m1fn_x2):
+        raise ValueError(f"unsupported quantization qdata dtype: {qdata_dtype}")
+    if qdata_dtype == torch.float4_e2m1fn_x2 and is_square_scaling:
+        raise ValueError("MXFP4 does not support square scaling")
 
     is_batched = len(layout.shape) == 4
     dim_k = (1, 3) if is_batched else (-2, -1)
@@ -466,6 +473,7 @@ def _build_blockscaled_tma_spec(
         is_square_scaling=is_square_scaling,
         is_scale_swizzled=is_scale_swizzled,
         quant_block_size=quant_block_size,
+        qdata_dtype=qdata_dtype,
         s_num_row_blk_k=s_num_row_blk_k,
         s_num_col_blk_k=s_num_col_blk_k,
         s_num_row_blk_m=s_num_row_blk_m,
@@ -481,6 +489,7 @@ def infer_blockscaled_tma_outputs(
     dual: bool,
     *,
     quant_block_size: tuple[int, int],
+    qdata_dtype: torch.dtype = torch.float8_e4m3fn,
 ) -> list[torch.Tensor]:
     """Mirror kernel output allocation and layout without importing CuTeDSL."""
     ordered = (min(dim), max(dim))
@@ -499,14 +508,18 @@ def infer_blockscaled_tma_outputs(
         is_square_scaling=is_square_scaling,
         is_scale_swizzled=is_scale_swizzled,
         quant_block_size=quant_block_size,
+        qdata_dtype=qdata_dtype,
     )
+    pack_factor = 2 if qdata_dtype == torch.float4_e2m1fn_x2 else 1
     batch = (spec.B_product,) if spec.is_batched else ()
     result_k = result_m = None
     if spec.do_dim_k:
         if spec.s_num_row_blk_k is None or spec.s_num_col_blk_k is None:
             raise AssertionError("expected dim-k scale tile counts")
         qdata_k = torch.empty(
-            (*batch, spec.M, spec.K), device=input.device, dtype=torch.float8_e4m3fn
+            (*batch, spec.M, spec.K // pack_factor),
+            device=input.device,
+            dtype=qdata_dtype,
         )
         scale_shape = (
             (1, spec.s_num_row_blk_k * spec.s_num_col_blk_k * 512)
@@ -521,7 +534,9 @@ def infer_blockscaled_tma_outputs(
         if spec.s_num_row_blk_m is None or spec.s_num_col_blk_m is None:
             raise AssertionError("expected dim-m scale tile counts")
         qdata_m = torch.empty(
-            (*batch, spec.K, spec.M), device=input.device, dtype=torch.float8_e4m3fn
+            (*batch, spec.K, spec.M // pack_factor),
+            device=input.device,
+            dtype=qdata_dtype,
         ).transpose(-2, -1)
         scale_m = torch.empty(
             (*batch, 1, spec.s_num_row_blk_m * spec.s_num_col_blk_m * 512),
