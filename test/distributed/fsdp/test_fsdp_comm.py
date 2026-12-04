@@ -1,5 +1,4 @@
 # Owner(s): ["oncall: distributed"]
-import os
 import sys
 from contextlib import nullcontext
 from enum import auto, Enum
@@ -15,7 +14,7 @@ from torch.distributed.fsdp.fully_sharded_data_parallel import ShardingStrategy
 from torch.distributed.fsdp.wrap import ModuleWrapPolicy
 from torch.nn.parallel.distributed import DistributedDataParallel as DDP
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import requires_world_size, TEST_SKIPS
+from torch.testing._internal.common_distributed import requires_world_size
 from torch.testing._internal.common_fsdp import (
     DEVICEInitMode,
     FSDPInitMode,
@@ -49,30 +48,7 @@ class PassType(Enum):
     BWD = auto()
 
 
-class FSDPCommTestBase(FSDPTestContinuous):
-    """Bind backend, ranks, and world size to the instantiated device type."""
-
-    @classmethod
-    def backend_str(cls, device=None) -> str:
-        return dist.get_default_backend_for_device(
-            device or cls._resolved_device_type()
-        )
-
-    @classmethod
-    def _init_pg(cls, rank, world_size, rdvz_file):
-        os.environ["TORCH_NCCL_DESYNC_DEBUG"] = "0"
-        device_module = torch.get_device_module(cls._resolved_device_type())
-        if device_module.device_count() < world_size:
-            sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
-        device_module.set_device(rank % device_module.device_count())
-        super(FSDPTestContinuous, cls)._init_pg(rank, world_size, rdvz_file)
-
-    @property
-    def world_size(self) -> int:
-        return _get_device_module(self.device_type).device_count()
-
-
-class TestCommunication(FSDPCommTestBase):
+class TestCommunication(FSDPTestContinuous):
     """Tests ``FullyShardedDataParallel``'s collective communication usage."""
 
     hw_classification = HardwareClassification.ACCELERATOR
@@ -314,7 +290,7 @@ class TestCommunication(FSDPCommTestBase):
                 self.assertEqual(num_reduce_scatters, ref_num_reduce_scatters)
 
 
-class TestExplicitUnshard(FSDPCommTestBase):
+class TestExplicitUnshard(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @property
