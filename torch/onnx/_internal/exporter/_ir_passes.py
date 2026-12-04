@@ -6,7 +6,7 @@ import re
 from typing import TYPE_CHECKING
 
 from torch.onnx._internal._lazy_import import onnx_ir as ir
-from torch.onnx._internal.exporter import _constants
+from torch.onnx._internal.exporter import _constants, _errors
 
 
 if TYPE_CHECKING:
@@ -164,3 +164,75 @@ def add_opset_imports(model: ir.Model) -> None:
             # does not handle adding the opset imports to the model after inlining during inference.
             # This should happen after all opsets are collected for the function from its nodes.
             _maybe_set_opset_version(model.opset_imports, domain, version)
+
+
+# Reduce operators that gained the `noop_with_empty_axes` attribute in opset 18.
+# The attribute is not defined by the schemas of earlier opsets.
+_REDUCE_OPS_WITH_NOOP_WITH_EMPTY_AXES = frozenset(
+    {
+        "ReduceLogSumExp",
+        "ReduceMax",
+        "ReduceMean",
+        "ReduceMin",
+        "ReduceProd",
+        "ReduceSum",
+    }
+)
+
+_NOOP_WITH_EMPTY_AXES_OPSET = 18
+
+
+def _axes_is_non_empty_constant(node: ir.Node) -> bool:
+    """Return True if the reduction axes are a non-empty constant tensor."""
+    if len(node.inputs) < 2:
+        return False
+    axes_value = node.inputs[1]
+    if axes_value is None:
+        return False
+    axes = axes_value.const_value
+    return axes is not None and axes.size > 0
+
+
+def drop_noop_with_empty_axes_below_opset_18(model: ir.Model) -> None:
+    """Drop `noop_with_empty_axes` from Reduce nodes targeting opsets below 18.
+
+    The exporter builds the model at opset 18, where the Reduce operators define
+    `noop_with_empty_axes`, and then down-converts it to the requested opset. The
+    version converter keeps the attribute, but the schemas of opsets below 18 do
+    not define it, so the exported file fails `onnx.checker.check_model` and
+    cannot be loaded by ONNX Runtime (pytorch/pytorch#206988).
+
+    Dropping the attribute preserves semantics when it is 0: with empty axes it
+    means "reduce over all axes", which is also what opsets below 18 do with
+    empty axes. When it is 1 and the axes may be empty, dropping it would turn a
+    no-op into a full reduction, so the conversion fails loudly instead of
+    producing a model with different semantics.
+    """
+    target_version = model.opset_imports.get(_ONNX_DOMAIN)
+    if target_version is None or target_version >= _NOOP_WITH_EMPTY_AXES_OPSET:
+        return
+    for graph in [model.graph, *model.functions.values()]:
+        for node in ir.traversal.RecursiveGraphIterator(graph):
+            if (
+                node.domain != _ONNX_DOMAIN
+                or node.op_type not in _REDUCE_OPS_WITH_NOOP_WITH_EMPTY_AXES
+                or "noop_with_empty_axes" not in node.attributes
+            ):
+                continue
+            attr = node.attributes["noop_with_empty_axes"]
+            if attr.is_ref():
+                raise _errors.ConversionError(
+                    f"Cannot convert {node.op_type} node '{node.name}' to opset "
+                    f"{target_version}: its noop_with_empty_axes attribute is a "
+                    "reference, so the exporter cannot verify that dropping it "
+                    "preserves semantics. Export at opset 18 or later instead."
+                )
+            if attr.value == 0 or _axes_is_non_empty_constant(node):
+                del node.attributes["noop_with_empty_axes"]
+            else:
+                raise _errors.ConversionError(
+                    f"Cannot convert {node.op_type} node '{node.name}' to opset "
+                    f"{target_version}: it sets noop_with_empty_axes=1 with axes "
+                    "that may be empty, which cannot be represented below opset 18. "
+                    "Export at opset 18 or later instead."
+                )

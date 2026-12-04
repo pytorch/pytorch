@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
+import numpy as np
 import onnx_ir as ir
 
 import torch
-from torch.onnx._internal.exporter import _ir_passes
+from torch.onnx._internal.exporter import _errors, _ir_passes
 from torch.testing._internal import common_utils
 from torch.testing._internal.common_utils import HardwareClassification
 
@@ -92,6 +93,106 @@ class ONNXIRPassesTest(common_utils.TestCase):
                 ]
             ),
         )
+
+    @staticmethod
+    def _make_reduce_model(op_type, noop, axes_values, opset_version=13):
+        """Build a one-node model with a Reduce node carrying noop_with_empty_axes."""
+        x = ir.Value(
+            name="x",
+            type=ir.DataType.FLOAT,
+            shape=ir.Shape([3, 4]),
+        )
+        inputs = [x]
+        if axes_values is not None:
+            axes = ir.Value(
+                name="axes",
+                type=ir.DataType.INT64,
+                shape=ir.Shape([len(axes_values)]),
+            )
+            axes.const_value = np.array(axes_values, dtype=np.int64)
+            inputs.append(axes)
+        y = ir.Value(
+            name="y",
+            type=ir.DataType.FLOAT,
+            shape=ir.Shape([4]),
+        )
+        node = ir.Node(
+            "",
+            op_type,
+            inputs,
+            attributes={
+                "noop_with_empty_axes": ir.AttrInt64("noop_with_empty_axes", noop),
+                "keepdims": ir.AttrInt64("keepdims", 0),
+            },
+            outputs=[y],
+            name="reduce",
+        )
+        graph = ir.Graph(inputs=[x], outputs=[y], nodes=[node])
+        if axes_values is not None:
+            graph.register_initializer(inputs[1])
+        model = ir.Model(
+            graph,
+            ir_version=9,
+            producer_name="pytorch",
+            producer_version=torch.__version__,
+        )
+        model.opset_imports[""] = opset_version
+        return model
+
+    @common_utils.parametrize(
+        "op_type",
+        [
+            "ReduceSum",
+            "ReduceProd",
+            "ReduceLogSumExp",
+            "ReduceMean",
+            "ReduceMax",
+            "ReduceMin",
+        ],
+    )
+    def test_drop_noop_with_empty_axes_below_opset_18(self, op_type):
+        # Regression test for https://github.com/pytorch/pytorch/issues/206988
+        model = self._make_reduce_model(op_type, noop=0, axes_values=[0])
+        _ir_passes.drop_noop_with_empty_axes_below_opset_18(model)
+        node = next(iter(model.graph))
+        self.assertNotIn("noop_with_empty_axes", node.attributes)
+        self.assertIn("keepdims", node.attributes)
+
+    def test_drop_noop_with_empty_axes_without_axes_input(self):
+        model = self._make_reduce_model("ReduceMean", noop=0, axes_values=None)
+        _ir_passes.drop_noop_with_empty_axes_below_opset_18(model)
+        node = next(iter(model.graph))
+        self.assertNotIn("noop_with_empty_axes", node.attributes)
+
+    def test_drop_noop_with_empty_axes_with_empty_axes(self):
+        model = self._make_reduce_model("ReduceSum", noop=0, axes_values=[])
+        _ir_passes.drop_noop_with_empty_axes_below_opset_18(model)
+        node = next(iter(model.graph))
+        self.assertNotIn("noop_with_empty_axes", node.attributes)
+
+    def test_drop_noop_with_empty_axes_kept_at_opset_18(self):
+        model = self._make_reduce_model(
+            "ReduceSum", noop=0, axes_values=[0], opset_version=18
+        )
+        _ir_passes.drop_noop_with_empty_axes_below_opset_18(model)
+        node = next(iter(model.graph))
+        self.assertIn("noop_with_empty_axes", node.attributes)
+
+    def test_drop_noop_with_empty_axes_one_with_non_empty_axes(self):
+        model = self._make_reduce_model("ReduceSum", noop=1, axes_values=[0])
+        _ir_passes.drop_noop_with_empty_axes_below_opset_18(model)
+        node = next(iter(model.graph))
+        self.assertNotIn("noop_with_empty_axes", node.attributes)
+
+    def test_drop_noop_with_empty_axes_one_with_empty_axes_raises(self):
+        model = self._make_reduce_model("ReduceSum", noop=1, axes_values=[])
+        with self.assertRaises(_errors.ConversionError):
+            _ir_passes.drop_noop_with_empty_axes_below_opset_18(model)
+
+    def test_drop_noop_with_empty_axes_one_without_axes_raises(self):
+        model = self._make_reduce_model("ReduceMean", noop=1, axes_values=None)
+        with self.assertRaises(_errors.ConversionError):
+            _ir_passes.drop_noop_with_empty_axes_below_opset_18(model)
 
 
 if __name__ == "__main__":
