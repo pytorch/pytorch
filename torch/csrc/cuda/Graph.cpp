@@ -7,6 +7,7 @@
 #include <torch/csrc/utils/pybind.h>
 
 #include <ATen/cuda/CUDAGraph.h>
+#include <torch/csrc/cuda/GraphRuntime.h>
 
 // Cargo culted partially from csrc/distributed/c10d/init.cpp
 // and partially from csrc/cuda/Stream.cpp.
@@ -23,6 +24,8 @@ void THCPGraph_init(PyObject* module) {
   // but CI linter and some builds prefer "module".
   auto torch_C_m = py::handle(module).cast<py::module>();
 
+  torch::cuda::param_graph::init_bindings(torch_C_m);
+
   torch_C_m.def("_graph_pool_handle", &::at::cuda::graph_pool_handle);
 
   shared_ptr_class_<::at::cuda::CUDAGraph>(torch_C_m, "_CUDAGraph")
@@ -30,6 +33,12 @@ void THCPGraph_init(PyObject* module) {
           py::init<bool, int64_t>(),
           py::arg("keep_graph") = false,
           py::arg("num_rng_states") = 8)
+      .def(
+          "get_mem_allocator",
+          [](at::cuda::CUDAGraph&) {
+            return torch::cuda::param_graph::make_dynamic_cudagraph_allocator();
+          },
+          py::call_guard<py::gil_scoped_release>())
       .def(
           "capture_begin",
           [](::at::cuda::CUDAGraph& self,
@@ -70,6 +79,7 @@ void THCPGraph_init(PyObject* module) {
       .def(
           "instantiate",
           torch::wrap_pybind_function_no_gil(&at::cuda::CUDAGraph::instantiate))
+      .def("_rng_state_addresses", &at::cuda::CUDAGraph::rng_state_addresses)
       .def_property_readonly(
           "_has_graph_exec", &at::cuda::CUDAGraph::has_graph_exec)
       .def(
@@ -86,6 +96,10 @@ void THCPGraph_init(PyObject* module) {
           "_get_rng_state_buffers",
           torch::wrap_pybind_function(
               &at::cuda::CUDAGraph::get_rng_state_buffers))
+      .def(
+          "release_pool_memory",
+          torch::wrap_pybind_function_no_gil(
+              &at::cuda::CUDAGraph::release_pool_memory))
       .def(
           "reset",
           torch::wrap_pybind_function_no_gil(&at::cuda::CUDAGraph::reset))
