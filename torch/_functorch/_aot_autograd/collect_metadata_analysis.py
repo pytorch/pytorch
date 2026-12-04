@@ -30,7 +30,7 @@ from torch.amp.autocast_mode import (
     _preserve_autocast_nesting,
 )
 from torch.fx.experimental.proxy_tensor import disable_autocast_cache
-from torch.fx.experimental.symbolic_shapes import is_concrete_int
+from torch.fx.experimental.symbolic_shapes import is_concrete_int, statically_known_true
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.utils._python_dispatch import (
     is_traceable_wrapper_subclass,
@@ -299,6 +299,22 @@ def run_functionalized_fw_and_collect_metadata(
                 mutates_data = False
 
             requires_grad = isinstance(f_arg, torch.Tensor) and f_arg.requires_grad
+            # The in-graph copy_ must target the input directly. Expanded
+            # inputs need a copy through a non-overlapping view instead.
+            needs_view_writeback = (
+                keep_input_mutations
+                and mutates_data
+                and not mutates_metadata
+                and not mutation_inductor_storage_resize
+                and isinstance(arg, Tensor)
+                and arg.layout == torch.strided
+                and not arg.is_nested
+                and any(
+                    statically_known_true(stride == 0)
+                    and not statically_known_true(size <= 1)
+                    for size, stride in zip(arg.shape, arg.stride())
+                )
+            )
 
             input_info.append(
                 InputAliasInfo(
@@ -311,7 +327,8 @@ def run_functionalized_fw_and_collect_metadata(
                     mutations_under_no_grad_or_inference_mode=mutations_under_no_grad_or_inference_mode,
                     mutation_inductor_storage_resize=mutation_inductor_storage_resize,
                     requires_grad=requires_grad,
-                    keep_input_mutations=keep_input_mutations,
+                    keep_input_mutations=keep_input_mutations
+                    and not needs_view_writeback,
                 )
             )
 
