@@ -860,8 +860,8 @@ class TestRegistryRuntime(TestCase):
 
         self.assertTrue(torch.equal(out, torch.tensor([8.0, 15.0])))
 
-    def test_dynamo_preserves_cow_fallback(self):
-        """COW inputs must keep using the eager fallback path under Dynamo."""
+    def test_compiled_decline_preserves_cow_inputs(self) -> None:
+        """Compiled runtime dispatch preserves COW inputs when the override declines."""
         sentinel_called = [False]
 
         def cond(*a, **k):
