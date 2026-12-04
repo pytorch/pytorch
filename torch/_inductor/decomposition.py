@@ -47,6 +47,7 @@ from torch._prims_common import (
     type_to_dtype,
 )
 from torch._refs import (
+    logaddexp2 as decomp_logaddexp2,
     native_layer_norm as decomp_native_layer_norm,
     roll as decomp_roll,
     sinc as decomp_sinc,
@@ -154,6 +155,7 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten.hardtanh.default,
     aten.hardswish_backward.default,
     aten.mish_backward.default,
+    aten.logaddexp2.default,
     aten.sigmoid_backward.default,
     aten.silu_backward.default,
     aten.softplus.default,
@@ -668,6 +670,18 @@ def _scalar_t_rounding(dtype: torch.dtype) -> Callable[[torch.Tensor], torch.Ten
     if dtype not in (torch.float16, torch.bfloat16):
         return lambda x: x
     return lambda x: x.to(dtype).float()
+
+
+@register_decomposition(aten.logaddexp2.default)
+@_strict_pw_cast(decomp_logaddexp2)
+def logaddexp2(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    mask = a >= b
+    maximum = torch.where(mask, a, b)
+    minimum = torch.where(mask, b, a)
+    result = torch.add(
+        maximum, torch.log1p(torch.exp2(minimum - maximum)), alpha=1 / math.log(2)
+    )
+    return torch.where(torch.isinf(a) & (a == b), a, result)
 
 
 @register_decomposition(aten.gelu_backward.default)

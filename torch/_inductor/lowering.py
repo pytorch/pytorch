@@ -100,6 +100,7 @@ from .utils import (
     is_gpu,
     is_nvidia_sm100_or_later,
     is_pointwise_use,
+    is_strict_cuda_triton,
     is_triton_fp8_dtype_supported,
     is_view,
     needs_fallback_due_to_atomic_add_limitations,
@@ -425,6 +426,8 @@ def transform_args(
     broadcast: bool,
     type_promotion_kind: ELEMENTWISE_TYPE_PROMOTION_KIND | None,
     convert_input_to_bool: bool,
+    *,
+    preserve_cpu_scalar_dtype: Sequence[int] = (),
 ) -> tuple[list[Any], dict[str, Any]]:
     """
     Transforms arguments for broadcasting and type promotion
@@ -464,15 +467,22 @@ def transform_args(
             kwargs[k] = maybe_copy_cpu_scalar(kwargs[k], device)
 
         # sometimes args are an immutable list so we can't mutate them
-        def promote(arg: Any) -> Any:
+        def promote(arg: Any, preserve_cpu_scalar: bool = False) -> Any:
             if isinstance(arg, TensorBox):
+                if (
+                    preserve_cpu_scalar
+                    and device.type == "cuda"
+                    and arg.get_device() == torch.device("cpu")
+                    and not arg.get_size()
+                ):
+                    return arg
                 return to_dtype(arg, dtype)
             elif isinstance(arg, ir.Constant):
                 return ir.Constant(value=arg.value, dtype=dtype, device=device)
             else:
                 return arg
 
-        args = [promote(a) for a in args]
+        args = [promote(a, i in preserve_cpu_scalar_dtype) for i, a in enumerate(args)]
         kwargs = {k: promote(v) for k, v in kwargs.items()}
 
     if broadcast:
@@ -732,15 +742,25 @@ def _add_with_alpha_fma(a, b, alpha):
     )
     a_loader = a.make_loader()
     b_loader = b.make_loader()
+    compute_dtype = dtype
+    if dtype in (torch.float16, torch.bfloat16) and is_strict_cuda_triton(
+        a.get_device()
+    ):
+        # Eager converts alpha and both operands to opmath before the fma.
+        compute_dtype = torch.float32
 
     def inner_fn(idx):
         a_val = a_loader(idx)
         b_val = b_loader(idx)
+        if compute_dtype != dtype:
+            a_val = ops.to_dtype(a_val, compute_dtype)
+            b_val = ops.to_dtype(b_val, compute_dtype)
         if isinstance(alpha, sympy.Basic):
-            alpha_expr = ops.index_expr(alpha, dtype)
+            alpha_expr = ops.index_expr(alpha, compute_dtype)
         else:
-            alpha_expr = ops.constant(alpha, dtype)
-        return ops.fma(b_val, alpha_expr, a_val)
+            alpha_expr = ops.constant(alpha, compute_dtype)
+        result = ops.fma(b_val, alpha_expr, a_val)
+        return result if compute_dtype == dtype else ops.to_dtype(result, dtype)
 
     return Pointwise.create(
         device=a.get_device(),
@@ -1349,6 +1369,11 @@ def ldexp_lowering(x: TensorBox, n: TensorBox):
 
     x_dtype = x.get_dtype()
     n_dtype = n.get_dtype()
+
+    if is_strict_cuda_triton(x.get_device()) and n_dtype.is_floating_point:
+        # Eager computes mul(x, pow(2, n)); the base is a scalar or 0-d tensor, so
+        # pow takes n's dtype and mul promotes against x.
+        return mul(x, pow(2.0, n))
 
     x_is_float = x_dtype.is_floating_point
     n_is_int = not n_dtype.is_floating_point and n_dtype != torch.bool
@@ -8207,7 +8232,11 @@ def pow(a, b):
         if a == 1:
             return full_like(b, 1)
 
-        if a == 2 and is_float_dtype(b.get_dtype()):
+        if (
+            a == 2
+            and is_float_dtype(b.get_dtype())
+            and not is_strict_cuda_triton(b.get_device())
+        ):
             return exp2(b)
 
     if is_integer_pow:
@@ -8376,14 +8405,56 @@ def div_mode(a, b, rounding_mode=None):
     return div(a, b)
 
 
-@register_lowering([aten.mul], broadcast=True)
+def _strict_cpu_scalar_op(a, b, fn):
+    """Eager CUDA mul/add/sub read a CPU 0-dim operand in opmath like a Python scalar,
+    instead of first casting it to the fp16/bf16 result dtype. None if not applicable."""
+    tensors = [x for x in (a, b) if isinstance(x, TensorBox)]
+    if not (
+        any(x.get_device() == torch.device("cpu") and not x.get_size() for x in tensors)
+        and any(is_strict_cuda_triton(x.get_device()) for x in tensors)
+    ):
+        return None
+    promotion = ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    dtype = get_promoted_dtype(a, b, type_promotion_kind=promotion)
+    if dtype not in (torch.float16, torch.bfloat16):
+        return None
+    (a, b), _ = transform_args(
+        [a, b], {}, True, promotion, False, preserve_cpu_scalar_dtype=(0, 1)
+    )
+
+    def opmath_fn(x, y):
+        return fn(ops.to_dtype(x, torch.float32), ops.to_dtype(y, torch.float32))
+
+    return make_pointwise(opmath_fn, override_return_dtype=dtype)(a, b)
+
+
+def _strict_cpu_scalar_add(a, b, alpha):
+    def fn(x, y):
+        if alpha in (None, 1):
+            return ops.add(x, y)
+        if isinstance(alpha, sympy.Basic):
+            scale = ops.index_expr(alpha, torch.float32)
+        else:
+            scale = ops.constant(alpha, torch.float32)
+        return ops.fma(y, scale, x)
+
+    return _strict_cpu_scalar_op(a, b, fn)
+
+
+@register_lowering([aten.mul], type_promotion_kind=None)
 def mul(a, b):
-    both_bool = is_boolean_type(a) and is_boolean_type(b)
-    if both_bool:
+    if (out := _strict_cpu_scalar_op(a, b, ops.mul)) is not None:
+        return out
+    (a, b), _ = transform_args(
+        [a, b], {}, True, ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT, False
+    )
+    tensors = [x for x in (a, b) if isinstance(x, TensorBox)]
+    strict = any(is_strict_cuda_triton(x.get_device()) for x in tensors)
+    if is_boolean_type(a) and is_boolean_type(b):
         return logical_and(a, b)
-    else:
-        fn = ops_wrapper(aten.mul.__name__)
-        return make_pointwise(fn)(a, b)
+    # Like add/sub, eager CUDA mul reads Python scalars in opmath.
+    fn = ops_wrapper(aten.mul.__name__)
+    return make_pointwise(fn, preserve_scalar_precision=strict)(a, b)
 
 
 register_pointwise_op("mul")
@@ -8787,6 +8858,16 @@ add = register_pointwise(
     preserve_scalar_precision=True,
 )
 
+pointwise_add = add
+
+
+@register_lowering(aten.add.Tensor, type_promotion_kind=None)
+def add(a, b, *, alpha=1):
+    if (out := _strict_cpu_scalar_add(a, b, alpha)) is not None:
+        return out
+    return pointwise_add(a, b, alpha=alpha)
+
+
 sort_fallback = fallback_handler(aten.sort.stable, add_to_fallback_set=False)
 
 
@@ -9063,12 +9144,26 @@ relu = register_pointwise(aten.relu)
 sigmoid = register_pointwise_numeric_ldf64(aten.sigmoid)
 sqrt = register_pointwise_numeric_ldf64(aten.sqrt)
 square = register_pointwise(aten.square)
-sub = register_pointwise(
+_sub_default = register_pointwise(
     aten.sub,
     allow_alpha=True,
     round_scalars_to_tensor_dtype=True,
     preserve_scalar_precision=True,
 )
+
+
+@register_lowering(aten.sub.Tensor, type_promotion_kind=None)
+def sub(a, b, *, alpha=None):
+    negated = -1 if alpha is None else -alpha
+    if (out := _strict_cpu_scalar_add(a, b, negated)) is not None:
+        return out
+    if alpha not in (None, 1) and any(
+        isinstance(x, TensorBox) and is_strict_cuda_triton(x.get_device())
+        for x in (a, b)
+    ):
+        # Eager sub runs the add kernel with a negated alpha.
+        return pointwise_add(a, b, alpha=-alpha)
+    return _sub_default(a, b, alpha=alpha)
 
 
 def _with_positional_alpha(lowering, self, other, alpha=1):

@@ -488,6 +488,48 @@ class StrictNumericsConfigTest(TestCase):
         )
 
 
+STRICT_CASES += [
+    Case(
+        "symbolic_scalar_mul",
+        lambda p, x: x * x.shape[0],
+        lambda p: (
+            torch.full(
+                (2049 if p.dtype == torch.float16 else 257,),
+                1.5,
+                device=p.device,
+                dtype=p.dtype,
+            ),
+        ),
+        dtypes=HALF_DTYPES,
+        grid={"upcast": (False, True)},
+        check={
+            "numerics": "strict_pointwise",
+            "dynamic": True,
+            "kernel": True,
+            "no_fallback": True,
+        },
+    ),
+    Case(
+        "cpu_scalar_arithmetic",
+        lambda p, x, c: (
+            x * c,
+            c * x,
+            x + c,
+            c + x,
+            x - c,
+            torch.sub(x, c, alpha=3),
+            torch.add(c, x, alpha=0.3),
+        ),
+        lambda p: (
+            bit_patterns(p.dtype, p.device),
+            torch.tensor(1.1, dtype=getattr(torch, p.scalar_dtype)),
+        ),
+        dtypes=HALF_DTYPES,
+        grid={"numerics": STRICT_MODES, "scalar_dtype": ("float32", "float64")},
+    ),
+]
+
+
 INTEGRAL_DTYPES = (
     *(torch.uint8, torch.uint16, torch.uint32, torch.uint64),
     *(torch.int8, torch.int16, torch.int32, torch.int64),
@@ -537,6 +579,35 @@ STRICT_CASES += [
         _complex_transcendental_inputs,
         dtypes=COMPLEX_DTYPES,
         grid={"numerics": STRICT_MODES, "op": ("sinc",)},
+        check={"code": ("@triton.jit",)},
+    ),
+]
+
+
+def _arithmetic_opmath(p, x, y):
+    if p.op_name in ("sub", "rsub"):
+        result = getattr(torch, p.op_name)(x, y, alpha=0.7)
+    elif p.op_name == "mul":
+        result = x * 0.6931471805599453
+    else:
+        result = getattr(torch, p.op_name)(x, y)
+    return result, result.double()
+
+
+STRICT_CASES += [
+    Case(
+        "arithmetic_opmath",
+        _arithmetic_opmath,
+        lambda p: (
+            torch.linspace(-3, 3, 128, device=p.device, dtype=p.dtype),
+            torch.linspace(2, -2, 128, device=p.device, dtype=p.dtype),
+        ),
+        dtypes=(torch.float16, torch.bfloat16, torch.float32),
+        grid={
+            "op_name": ("sub", "rsub", "logaddexp2", "ldexp", "mul"),
+            "numerics": STRICT_MODES,
+            "upcast": (False, True),
+        },
         check={"code": ("@triton.jit",)},
     ),
 ]
@@ -1950,12 +2021,6 @@ POINTWISE_XFAIL = frozenset(
         ("div_trunc_rounding", "bfloat16"),
         ("div_trunc_rounding", "float16"),
         ("xlogy", "float32"),
-        ("div_no_rounding_mode", "bfloat16"),
-        ("div_no_rounding_mode", "float16"),
-        ("special_ndtr", "bfloat16"),
-        ("special_ndtr", "float16"),
-        ("true_divide", "bfloat16"),
-        ("true_divide", "float16"),
         ("addcdiv", "bfloat16"),
         ("addcdiv", "float16"),
         ("addcdiv", "float32"),
@@ -1973,10 +2038,6 @@ POINTWISE_XFAIL = frozenset(
         ("i0", "bfloat16"),
         ("i0", "float16"),
         ("i0", "float32"),
-        ("ldexp", "bfloat16"),
-        ("ldexp", "float16"),
-        ("logaddexp2", "bfloat16"),
-        ("logaddexp2", "float32"),
         ("mvlgamma_mvlgamma_p_1", "bfloat16"),
         ("mvlgamma_mvlgamma_p_1", "float16"),
         ("mvlgamma_mvlgamma_p_1", "float32"),
@@ -1998,9 +2059,6 @@ POINTWISE_XFAIL = frozenset(
         ("round_decimals_neg_3", "bfloat16"),
         ("round_decimals_neg_3", "float16"),
         ("round_decimals_neg_3", "float32"),
-        ("rsub", "bfloat16"),
-        ("rsub", "float16"),
-        ("rsub", "float32"),
         ("special_bessel_j0", "float32"),
         ("special_bessel_j1", "float32"),
         ("special_bessel_y0", "float32"),
@@ -2012,9 +2070,6 @@ POINTWISE_XFAIL = frozenset(
         ("special_log_ndtr", "float32"),
         ("special_modified_bessel_i0", "float32"),
         ("special_modified_bessel_i1", "float32"),
-        ("sub", "bfloat16"),
-        ("sub", "float16"),
-        ("sub", "float32"),
     }
 )
 
@@ -2025,42 +2080,12 @@ ENV_DEPENDENT_XFAIL = frozenset({("acosh", "float32")})
 
 BACKWARD_XFAIL = frozenset(
     {
-        ("addcmul", "bfloat16"),
-        ("addcmul", "float16"),
-        ("deg2rad", "bfloat16"),
-        ("deg2rad", "float16"),
-        ("div_no_rounding_mode", "bfloat16"),
-        ("div_no_rounding_mode", "float16"),
-        ("erf", "bfloat16"),
-        ("erf", "float16"),
-        ("erfc", "bfloat16"),
-        ("erfc", "float16"),
-        ("erfinv", "bfloat16"),
-        ("erfinv", "float16"),
-        ("exp2", "bfloat16"),
-        ("exp2", "float16"),
-        ("lerp", "bfloat16"),
-        ("lerp", "float16"),
-        ("log10", "bfloat16"),
-        ("log10", "float16"),
-        ("log2", "bfloat16"),
-        ("log2", "float16"),
-        ("rad2deg", "bfloat16"),
-        ("rad2deg", "float16"),
-        ("sinc", "bfloat16"),
-        ("sinc", "float16"),
-        ("special_ndtr", "bfloat16"),
-        ("special_ndtr", "float16"),
-        ("true_divide", "bfloat16"),
-        ("true_divide", "float16"),
         ("remainder", "bfloat16"),
         ("remainder", "float16"),
         ("remainder", "float32"),
         ("__rmod__", "bfloat16"),
         ("__rmod__", "float16"),
         ("__rmod__", "float32"),
-        ("__rpow__", "bfloat16"),
-        ("__rpow__", "float16"),
         ("addcdiv", "bfloat16"),
         ("addcdiv", "float16"),
         ("addcdiv", "float32"),
@@ -2069,10 +2094,6 @@ BACKWARD_XFAIL = frozenset(
         ("i0", "bfloat16"),
         ("i0", "float16"),
         ("i0", "float32"),
-        ("ldexp", "bfloat16"),
-        ("ldexp", "float16"),
-        ("ldexp", "float32"),
-        ("logaddexp2", "float32"),
         ("logit", "bfloat16"),
         ("logit", "float16"),
         ("logit", "float32"),
