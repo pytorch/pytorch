@@ -1316,7 +1316,11 @@ class TestDataParallelDeviceType(TestCase):
         self.assertEqual(out, expected_out, atol=dtype2prec_DONTUSE[dtype], rtol=0)
 
 
-instantiate_device_type_tests(TestDataParallelDeviceType, globals(), except_for="cpu")
+instantiate_device_type_tests(
+    TestDataParallelDeviceType,
+    globals(),
+    except_for=["cpu"],
+)
 instantiate_device_type_tests(TestDataParallel, globals())
 
 if __name__ == "__main__":
