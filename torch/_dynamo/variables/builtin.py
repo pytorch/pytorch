@@ -105,7 +105,7 @@ from .dicts import (
     pydict_checkexact,
 )
 from .lists import BaseListVariable, ListVariable, TupleIteratorVariable, TupleVariable
-from .misc import CellVariable, NullVariable, StringFormatVariable
+from .misc import CellVariable, NullVariable
 from .object_protocol import (
     _is_skipped_constant_property,
     _NO_DEFAULT,
@@ -890,7 +890,6 @@ class BuiltinVariable(TypeVariable):
             repr,
             round,
             str,
-            str.format,
             sum,
             type,
             operator.abs,
@@ -1552,9 +1551,7 @@ class BuiltinVariable(TypeVariable):
 
                 handlers.append(call_binop_handlers)
 
-        # str.format and the builtin format share __name__ "format".
-        handler_name = "str_format" if fn is str.format else fn.__name__
-        self_handler = getattr(obj, f"call_{handler_name}", None)
+        self_handler = getattr(obj, f"call_{fn.__name__}", None)
         if self_handler:
 
             def call_self_handler(
@@ -3049,17 +3046,6 @@ class BuiltinVariable(TypeVariable):
         except Exception as exc:
             raise_observed_exception(type(exc), tx, args=list(exc.args))
         return VariableTracker.build(tx, result)
-
-    def call_str_format(
-        self,
-        tx: "InstructionTranslatorBase",
-        _format_string: VariableTracker,
-        *args: VariableTracker,
-        **kwargs: VariableTracker,
-    ) -> VariableTracker:
-        format_string = _format_string.as_python_constant()
-        format_string = str(format_string)
-        return StringFormatVariable.create(tx, format_string, list(args), kwargs)
 
     def call_id(
         self, tx: "InstructionTranslatorBase", *args: VariableTracker
