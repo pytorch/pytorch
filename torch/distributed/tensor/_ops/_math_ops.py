@@ -695,11 +695,10 @@ def _argmax_argmin_full_mesh_strategy_filter(
     """
     Filter strategies to match the custom nonlinear-redux handler.
 
-    argminmax_handler computes from the runtime DTensor placements instead of
-    applying the normal redistribute_schema. It only materializes Partial inputs
-    and reduction-dim shards to Replicate, so sharding propagation must not pick
-    a target input spec that would require retargeting those placements to a
-    non-reduction shard.
+    The handler follows the target input layout on non-reduction dims and
+    materializes Partial inputs. On reduction dims it gathers local extrema
+    and indices into Replicate instead of gathering the full input, so those
+    mesh dims must not be retargeted to a non-reduction shard.
     """
     args_schema = op_schema.args_schema
     input_strategy = args_schema[0]
