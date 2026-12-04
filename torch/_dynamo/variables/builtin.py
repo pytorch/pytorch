@@ -154,6 +154,7 @@ from .object_protocol import (
     type_implements_mp_length,
     type_implements_sq_length,
     type_init,
+    type_is_immutable,
     vt_identity_compare,
 )
 from .sets import FrozensetVariable, pyanyset_checkexact, SetVariable
@@ -481,9 +482,23 @@ class TypeVariable(VariableTracker):
             raise_observed_exception(TypeError, tx, args=list(exc.args))
         return VariableTracker.build(tx, result)
 
+    def _type_mro(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        cls = self.as_python_constant()
+        if type(cls) is not type or not type_is_immutable(cls):
+            return None
+        # type_set_bases rejects immutable types, so __mro__ equals type.mro(cls).
+        items = self._type_get_mro(tx).items
+        return variables.ListVariable(list(items), mutation_type=ValueMutationNew())
+
     tp_methods = {
         "__instancecheck__": Method(_type_instancecheck),
         "__subclasscheck__": Method(_type_subclasscheck),
+        "mro": Method(_type_mro),
     }
 
     def tp_new_impl(
