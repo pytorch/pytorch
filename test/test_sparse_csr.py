@@ -2686,7 +2686,7 @@ class TestSparseCSRDevice(TestCase):
             dtype=dtype,
             device=device,
         ).to_sparse_csr()
-        expected = "Expected all tensors to have the same layout|Expected out to be a sparse compressed tensor"
+        expected = "Expected all tensors to have the same layout"
         for out in (
             torch.zeros(3, 3, dtype=dtype, device=device).to_sparse(),
             torch.zeros(3, 3, dtype=dtype, device=device),
