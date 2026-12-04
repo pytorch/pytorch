@@ -586,7 +586,7 @@ def dim_squeeze(shape: Shape, dim: DimsType | None = None) -> DimMap:
     return tuple(
         InputDim(i)
         for i, s in enumerate(shape)
-        if guard_or_true(s > 1) or i not in target_dims
+        if guard_or_true(s != 1) or i not in target_dims
     )
 
 
