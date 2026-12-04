@@ -15,16 +15,18 @@ from torch.distributed.checkpoint.state_dict_loader import _load_state_dict_from
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import distribute_tensor, DTensor, Replicate, Shard, zeros
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import (
-    MultiProcContinuousTest,
-    skip_if_lt_x_gpu,
-)
+from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
     TestCase,
+)
+from torch.testing._internal.distributed._tensor.common_dtensor import (
+    DTensorContinuousTestBase,
+    DTensorTestBase,
+    with_comms,
 )
 from torch.testing._internal.distributed.checkpoint_utils import (
     random_compressed_tensors_mxfp4,
@@ -456,39 +458,32 @@ class TestSingleRankSaveLoad(TestCase):
             )
 
 
-class _DistributedCheckpointTest(MultiProcContinuousTest):
-    # DTensorContinuousTestBase binds the process-wide accelerator. Here the
-    # CPU/Gloo variant must also run on hosts with four visible accelerators.
-    # The resharding cases use rectangular meshes and the consolidation case
-    # partitions four rows evenly across ranks.
-    world_sizes = (4, 2)
+def _checkpoint_world_size(device_type, world_sizes):
+    if device_type == "cpu":
+        return 4
+    count = torch.get_device_module(device_type).device_count()
+    for size in world_sizes:
+        if count >= size:
+            return size
+    raise unittest.SkipTest(f"requires at least two {device_type} devices")
 
-    @classmethod
-    def backend_str(cls, device=None):
-        return dist.get_default_backend_for_device(device or cls.device_type)
 
+class _DistributedCheckpointTest(DTensorContinuousTestBase):
     @classmethod
     def _get_world_size(cls, device_type):
-        if device_type == "cpu":
-            return 4
-        count = torch.get_device_module(device_type).device_count()
-        for size in cls.world_sizes:
-            if count >= size:
-                return size
-        raise unittest.SkipTest(f"requires at least two {device_type} devices")
-
-    @classmethod
-    def _init_pg(cls, rank, world_size, rdvz_file):
-        if cls.device_type != "cpu":
-            torch.get_device_module(cls.device_type).set_device(rank)
-        super()._init_pg(rank, world_size, rdvz_file)
+        # The meshes are rectangular and consolidation partitions four rows evenly.
+        return _checkpoint_world_size(device_type, (4, 2))
 
 
-class TestCompressedTensorsMXFP4ShardedLoad(_DistributedCheckpointTest):
+class TestCompressedTensorsMXFP4ShardedLoad(DTensorTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
-    # 160 columns also split mid-group with three ranks.
-    world_sizes = (4, 3, 2)
 
+    @property
+    def world_size(self):
+        # 160 columns also split mid-group with three ranks.
+        return _checkpoint_world_size(self.device_type, (4, 3, 2))
+
+    @with_comms
     @with_temp_dir
     def test_shard_starts_mid_group(self, device) -> None:
         """Each rank's Shard(1) slice starts partway into a 32-value group."""
