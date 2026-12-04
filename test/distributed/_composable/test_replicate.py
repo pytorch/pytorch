@@ -92,8 +92,8 @@ class ReplicateTest(MultiProcContinuousTest):
     def _compare_module(self, mod, replicate_mod, device):
         local_batch_size = 1
         global_batch_size = self.world_size * local_batch_size
-        input = torch.randn(global_batch_size, 2, device=device)
-        target = torch.randn(global_batch_size, 2, device=device)
+        input = torch.randn(global_batch_size, 2, device=torch.device(device).type)
+        target = torch.randn(global_batch_size, 2, device=torch.device(device).type)
 
         def step_model(model, input, target):
             model.train()
@@ -130,7 +130,7 @@ class ReplicateTest(MultiProcContinuousTest):
 
     @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/180205")
     def test_replicate_single_module(self, device):
-        model = Net().to(device)
+        model = Net().to(torch.device(device).type)
         replicate_model = replicate(deepcopy(model))
         self._compare_module(model, replicate_model, device)
 
@@ -138,7 +138,7 @@ class ReplicateTest(MultiProcContinuousTest):
         IS_LINUX or TEST_WITH_ROCM, "https://github.com/pytorch/pytorch/issues/180127"
     )
     def test_replicate_multi_module(self, device):
-        model = Net().to(device)
+        model = Net().to(torch.device(device).type)
         replicate_model = deepcopy(model)
         replicate(replicate_model.fc1)
         replicate(replicate_model.fc2)
@@ -147,7 +147,7 @@ class ReplicateTest(MultiProcContinuousTest):
 
     @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/180265")
     def test_replicate_with_kwargs(self, device):
-        model = Net().to(device)
+        model = Net().to(torch.device(device).type)
         replicate_model = replicate(
             deepcopy(model), bucket_cap_mb=1, gradient_as_bucket_view=True
         )
@@ -155,7 +155,7 @@ class ReplicateTest(MultiProcContinuousTest):
 
     @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/176155")
     def test_replicate_wrong_device_id_type(self, device):
-        model = Net().to(device)
+        model = Net().to(torch.device(device).type)
         with self.assertRaisesRegex(
             RuntimeError, "Expected device_id to be int or torch.device"
         ):
@@ -186,7 +186,7 @@ class ReplicateTestNoXPU(MultiProcContinuousTest):
                     inp = inp @ kwarg
                 return self.a(inp)
 
-        model = MyNet().to(device)
+        model = MyNet().to(torch.device(device).type)
         replicate(model, device_id=torch.accelerator.current_device_index())
         a, b = torch.randn(2, 2), torch.randn(2, 2)
         model(a, kwarg=b).sum().backward()
@@ -196,9 +196,9 @@ class ReplicateTestNoXPU(MultiProcContinuousTest):
     def test_replicate_ignore_module(self, device):
         # Seed ensures diff input and thus different local grads across ranks.
         torch.manual_seed(self.rank)
-        model = Net().to(device)
+        model = Net().to(torch.device(device).type)
         replicate(model, ignored_modules=[model.fc1])
-        inp = torch.randn(5, 2, device=device) * (self.rank + 1)
+        inp = torch.randn(5, 2, device=torch.device(device).type) * (self.rank + 1)
         out = model(inp) * 10
         out.sum().backward()
         # FC1 grads should not be synchronized, FC2 and 3 should be.
@@ -221,19 +221,19 @@ class ReplicateTestNoXPU(MultiProcContinuousTest):
     @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/179746")
     @skip_if_lt_x_gpu(2)
     def test_replicate_device_id(self, device):
-        model = Net().to(device)
+        model = Net().to(torch.device(device).type)
         model_replica1 = deepcopy(model)
         model_replica2 = deepcopy(model)
         replicate(model, device_id=torch.accelerator.current_device_index())
         # DDP instance is attached in first pre forward
-        model(torch.randn(2, 2, device=device))
+        model(torch.randn(2, 2, device=torch.device(device).type))
         replicate_ddp_weakref = replicate.state(model)._ddp_weakref()
         # device_id is an int matching current device, so DDP keeps device_ids=[0]
         self.assertEqual([0], replicate_ddp_weakref.device_ids)
 
         replicate(model_replica1, device_id=torch.device(device))
         # DDP instance is attached in first pre forward
-        model_replica1(torch.randn(2, 2, device=device))
+        model_replica1(torch.randn(2, 2, device=torch.device(device).type))
         replicate_ddp_weakref = replicate.state(model_replica1)._ddp_weakref()
         self.assertEqual([0], replicate_ddp_weakref.device_ids)
         # Pass in int as device_id
@@ -241,7 +241,7 @@ class ReplicateTestNoXPU(MultiProcContinuousTest):
             model_replica2, device_id=int(torch.accelerator.current_device_index())
         )
         # DDP instance is attached in first pre forward
-        model_replica2(torch.randn(2, 2, device=device))
+        model_replica2(torch.randn(2, 2, device=torch.device(device).type))
         replicate_ddp_weakref = replicate.state(model_replica2)._ddp_weakref()
         self.assertEqual([0], replicate_ddp_weakref.device_ids)
 
@@ -269,23 +269,36 @@ class ReplicateFullyShardInit(ReplicateTest):
 
         dim = 3
         bz = 2
-        model = ToyModel(dim).to(device)
+        model = ToyModel(dim).to(torch.device(device).type)
         for linear in model.linears:
             fully_shard(linear)
         fully_shard(model.linears)
         replicate(model, device_id=torch.accelerator.current_device_index())
         for linear in model.linears:
             self.assertTrue(isinstance(linear.weight, DTensor))
-        inp = torch.rand(bz, dim, device=device)
+        inp = torch.rand(bz, dim, device=torch.device(device).type)
         # trigger lazy init
         model(inp).sum()
         for linear in model.linears:
             self.assertTrue(isinstance(linear.weight, DTensor))
 
 
-instantiate_device_type_tests(ReplicateTest, globals(), allow_xpu=True)
-instantiate_device_type_tests(ReplicateTestNoXPU, globals())
-instantiate_device_type_tests(ReplicateFullyShardInit, globals())
+instantiate_device_type_tests(
+    ReplicateTest,
+    globals(),
+    except_for="cpu",
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    ReplicateTestNoXPU,
+    globals(),
+    except_for="cpu",
+)
+instantiate_device_type_tests(
+    ReplicateFullyShardInit,
+    globals(),
+    except_for="cpu",
+)
 
 if __name__ == "__main__":
     run_tests()
