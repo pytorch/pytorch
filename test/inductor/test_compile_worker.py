@@ -346,6 +346,8 @@ class TestCompileWorker(TestCase):
 
 @config.patch("quiesce_async_compile_time", 0.1)
 class TestCompileWorkerWithTimer(TestCompileWorker):
+    hw_classification = HardwareClassification.GENERIC
+
     def make_pool(self, size):
         return SubprocPool(size, quiesce=True)
 
@@ -1063,6 +1065,8 @@ class _FakeTritonKernel:
 
 
 class TestSubprocessEnv(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def assert_path_in_dir(self, path, expected_dir):
         expected_dir = os.path.abspath(expected_dir)
         self.assertEqual(
@@ -1394,6 +1398,8 @@ class TestSubprocessEnv(TestCase):
 
 
 class TestSetTritonLibdevicePath(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
     @unittest.skipIf(not torch.cuda.is_available(), "CUDA not available")
     @unittest.skipIf(CUDA_HOME is None, "CUDA_HOME not set")
     @config.patch({"compile_threads": 1, "emulate_precision_casts": True})
@@ -1520,6 +1526,8 @@ class TestSetTritonLibdevicePath(TestCase):
 
 
 class TestTritonCompileWorker(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @unittest.skipIf(not HAS_TRITON, "requires triton")
     def test_worker_compile_triton_warm_cache_skips_gpu_driver_setup(self):
         from torch._inductor.runtime import triton_helpers
