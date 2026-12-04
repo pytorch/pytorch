@@ -25,6 +25,7 @@ from torch.nn.parallel.distributed import DistributedDataParallel as DDP
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
+    DEVICE_TYPE as FSDP_DEVICE_TYPE,
     DEVICEInitMode,
     FSDPInitMode,
     FSDPTestContinuous,
@@ -66,11 +67,13 @@ class TestUnshardParamsBase(FSDPTestContinuous):
 
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file):
+        if cls.device_type == FSDP_DEVICE_TYPE:
+            return super()._init_pg(rank, world_size, rdvz_file)
         os.environ["TORCH_NCCL_DESYNC_DEBUG"] = "0"
         torch.get_device_module(cls.device_type).set_device(rank)
-        # FSDPTestContinuous would bind the default accelerator again.
         super(FSDPTestContinuous, cls)._init_pg(rank, world_size, rdvz_file)
         if dist.get_backend(cls.pg) != dist.Backend.GLOO:
+            # Route the no-argument barriers in setUp and run_subtests to this device.
             cls.pg.bound_device_id = torch.device(cls.device_type, rank)
 
     def setUp(self):
