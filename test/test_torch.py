@@ -5893,10 +5893,18 @@ class TestTorchDeviceType(TestCase):
     @onlyCPU
     def test_memory_format_to_non_strided(self, device):
         x = torch.randn(3, 4, device=device)
-        nested = torch.nested.nested_tensor([torch.randn(2, 3), torch.randn(4, 3)], device=device)
-        # Known limitation: non-contiguous nested tensors still return self, since _to_copy can't copy them
-        for t in (x.to_sparse(), x.to_sparse_csr(), nested, nested.transpose(1, 2)):
+        for t in (x.to_sparse(), x.to_sparse_csr()):
             self.assertIs(t.to(memory_format=torch.contiguous_format), t)
+
+    @onlyCPU
+    def test_memory_format_to_nested(self, device):
+        nested = torch.nested.nested_tensor([torch.randn(2, 3), torch.randn(4, 3)], device=device)
+        self.assertIs(nested.to(memory_format=torch.contiguous_format), nested)
+        nested_t = nested.transpose(1, 2)
+        out = nested_t.to(memory_format=torch.contiguous_format)
+        self.assertTrue(out.is_contiguous())
+        self.assertEqual(out, nested_t)
+        self.assertEqual(nested_t.to(torch.float64), nested_t.contiguous().to(torch.float64))
 
     def test_memory_format_clone(self, device):
         def get_generator(memory_format, shape):
