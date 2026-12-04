@@ -380,6 +380,20 @@ class MixOrderReduction:
         return origins is not None and len(origins) > 1
 
     @staticmethod
+    def has_dependent_outer_reduction(*outer_nodes: BaseSchedulerNode) -> bool:
+        """Whether an outer-side reduction depends on another node on that side.
+
+        Finished outer reductions and outer-side pointwise outputs become
+        available only after the mix-order kernel.
+        """
+        names = OrderedSet().union(*(n.get_operation_names() for n in outer_nodes))
+        return any(
+            snode.is_reduction() and bool(snode.ancestors & names)
+            for node in outer_nodes
+            for snode in node.get_nodes()
+        )
+
+    @staticmethod
     def supports_noncontiguous_reductions(node: BaseSchedulerNode) -> bool:
         return all(
             subnode.node.get_reduction_type() in {"sum", "prod"}  # type: ignore[union-attr]
@@ -536,6 +550,9 @@ class MixOrderReduction:
         elif cls.is_contiguous_node(node2):
             contiguous_node, other_node = node2, node1
         else:
+            return False
+
+        if cls.has_dependent_outer_reduction(other_node):
             return False
 
         g1 = cls.get_numel_rnumel(contiguous_node)
@@ -4920,15 +4937,22 @@ class FusedMixOrderReductions(FusedSchedulerNode):
                 metrics.rejected_mix_order_reduction_fusion += 1
                 return False
         if not isinstance(other, FusedMixOrderReductions):
-            return self.sub_node_can_fuse(
-                self.node1, other, (self.node2,)
-            ) or self.sub_node_can_fuse(self.node2, other, (self.node1,))
+            return self.sub_node_can_fuse(self.node1, other, (self.node2,)) or (
+                not MixOrderReduction.has_dependent_outer_reduction(self.node2, other)
+                and self.sub_node_can_fuse(self.node2, other, (self.node1,))
+            )
         else:
             # pass empty tuple for the second since the producer/consumer relationship has
             # already been checked in the first call
-            return self.sub_node_can_fuse(
-                self.node1, other.node1, (self.node2, other.node2)
-            ) and self.sub_node_can_fuse(self.node2, other.node2, tuple())
+            return (
+                self.sub_node_can_fuse(
+                    self.node1, other.node1, (self.node2, other.node2)
+                )
+                and not MixOrderReduction.has_dependent_outer_reduction(
+                    self.node2, other.node2
+                )
+                and self.sub_node_can_fuse(self.node2, other.node2, tuple())
+            )
 
     def fuse_with(self, other: BaseSchedulerNode):
         device = self.node1.get_device()
