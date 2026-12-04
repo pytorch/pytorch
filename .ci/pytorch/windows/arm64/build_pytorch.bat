@@ -32,7 +32,10 @@ copy %libuv_ROOT%\bin\uv.dll torch\lib\uv.dll
 
 :: create virtual environment
 if not defined DESIRED_PYTHON_EXE set DESIRED_PYTHON_EXE=python
-"%DESIRED_PYTHON_EXE%" -m venv .venv
+:: --clear: build_all.sh runs this once per Python in the same checkout, and
+:: Lib\site-packages has the same path for every Python, so packages built for
+:: the previous one (numpy) would otherwise count as installed.
+"%DESIRED_PYTHON_EXE%" -m venv --clear .venv
 if errorlevel 1 exit /b 1
 echo * > .venv\.gitignore
 call .\.venv\Scripts\activate
