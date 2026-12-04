@@ -321,9 +321,9 @@ def evaluate_platform_supports_cudnn_attention():
     return (not TEST_WITH_ROCM) and SM80OrLater and (TEST_CUDNN_VERSION >= 90000)
 
 def evaluate_platform_supports_green_context():
-    from torch.cuda.green_contexts import _ensure_supported
+    from torch.cuda._utils import _ensure_green_context_supported
     try:
-        _ensure_supported()
+        _ensure_green_context_supported()
         return True
     except RuntimeError:
         return False
@@ -373,10 +373,10 @@ PLATFORM_SUPPORTS_HALF_ATOMICS: bool = LazyVal(lambda: evaluate_platform_support
 PLATFORM_SUPPORTS_GREEN_CONTEXT: bool = LazyVal(lambda: evaluate_platform_supports_green_context())
 
 def evaluate_platform_supports_workqueue_config():
-    from torch.cuda.green_contexts import _ensure_supported, _ensure_workqueue_supported
+    from torch.cuda._utils import _ensure_green_context_supported, _ensure_resource_partitioning_supported
     try:
-        _ensure_supported()
-        _ensure_workqueue_supported()
+        _ensure_green_context_supported()
+        _ensure_resource_partitioning_supported()
         return True
     except RuntimeError:
         return False
@@ -534,23 +534,6 @@ if TEST_NUMBA:
         TEST_NUMBA = False
 else:
     TEST_NUMBA_CUDA = False
-
-# Used below in `initialize_cuda_context_rng` to ensure that CUDA context and
-# RNG have been initialized.
-__cuda_ctx_rng_initialized = False
-
-
-# after this call, CUDA context and RNG must have been initialized on each GPU
-def initialize_cuda_context_rng():
-    global __cuda_ctx_rng_initialized
-    if not TEST_CUDA:
-        raise AssertionError('CUDA must be available when calling initialize_cuda_context_rng')
-    if not __cuda_ctx_rng_initialized:
-        # initialize cuda context and rng for memory tests
-        for i in range(torch.cuda.device_count()):
-            torch.randn(1, device=f"cuda:{i}")
-        __cuda_ctx_rng_initialized = True
-
 
 _tf32_off_lock = threading.Lock()
 _tf32_off_depth = 0
