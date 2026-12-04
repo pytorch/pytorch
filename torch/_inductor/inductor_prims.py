@@ -109,6 +109,41 @@ def eager_force_stride(input_tensor: Tensor, stride) -> Tensor:
     return new_tensor
 
 
+masked_sum = _prims._make_prim(
+    schema="inductor_masked_sum(Tensor input, Tensor mask) -> Tensor",
+    return_type=_prims.RETURN_TYPE.NEW,
+    meta=lambda input, mask: _prims.TensorMeta(
+        input.new_empty(
+            (),
+            dtype=input.dtype
+            if input.is_floating_point() or input.is_complex()
+            else torch.int64,
+        )
+    ),
+    impl_aten=lambda input, mask: input.masked_select(mask).sum(),
+    doc="Sum selected values in native compacted reduction order.",
+    tags=(torch.Tag.cudagraph_unsafe,),
+)
+
+
+def _masked_sum_setup_context(ctx, inputs, output):
+    input, mask = inputs
+    ctx.input_shape = input.shape
+    ctx.save_for_backward(mask)
+
+
+def _masked_sum_backward(ctx, grad):
+    (mask,) = ctx.saved_tensors
+    return torch.where(mask, grad.expand(ctx.input_shape), 0).sum_to_size(
+        ctx.input_shape
+    ), None
+
+
+torch.library.register_autograd(
+    masked_sum, _masked_sum_backward, setup_context=_masked_sum_setup_context
+)
+
+
 def eager_prepare_softmax(x: Tensor, dim: int) -> tuple[Tensor, Tensor]:
     amax = torch.amax(x, dim, keepdim=True)
     return amax, torch.sum(torch.exp(x - amax), dim, keepdim=True)

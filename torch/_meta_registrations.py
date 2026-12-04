@@ -3018,6 +3018,25 @@ def is_channels_last(ten):
     return torch._prims_common.suggest_memory_format(ten) == torch.channels_last
 
 
+@register_meta(aten.batch_norm_update_stats.default)
+def meta_batch_norm_update_stats(input, running_mean, running_var, momentum):
+    torch._check(input.dim() >= 2)
+    torch._check(input.numel() > 0)
+    torch._check(
+        input.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    )
+    if device_hint(input) == "cpu":
+        dtype = input.dtype
+        for running in (running_mean, running_var):
+            if running is not None and running.dtype != input.dtype:
+                dtype = running.dtype
+    else:
+        torch._check((running_mean is None) == (running_var is None))
+        dtype = utils.get_computation_dtype(input.dtype)
+    shape = (input.shape[1],)
+    return input.new_empty(shape, dtype=dtype), input.new_empty(shape, dtype=dtype)
+
+
 @register_meta(aten.miopen_batch_norm.default)
 def meta_miopen_batch_norm(
     input_tensor: torch.Tensor,
