@@ -616,7 +616,7 @@ class PrecompileSession(Generic[_P, _R]):
         recorded, so run the session under ``with_fresh_cache()`` (``capture()``
         does) to keep it to this session's compiles.
         """
-        from torch._precompile import _build_multigraph_artifact
+        from torch._precompile_multigraph import _build_multigraph_artifact
 
         summary = self._gated_summary(
             require_complete=require_complete,
@@ -649,17 +649,14 @@ class PrecompileSession(Generic[_P, _R]):
         Warns about unregistered ops, but only those no earlier snapshot of this
         session warned about.
         """
-        from torch._precompile import (
-            _multigraph_frames,
-            _served_modules,
-            _warn_unregistered_ops,
-        )
+        from torch._precompile import _warn_unregistered_ops
         from torch._precompile_custom_ops import (
             _custom_op_modules,
             _custom_ops,
             _device_kernel_keys,
             _KERNEL_KEYS,
         )
+        from torch._precompile_multigraph import _multigraph_frames, _served_modules
 
         ops = _custom_ops(op_devices)
         # An op no compiled graph names a device for is checked on every key.

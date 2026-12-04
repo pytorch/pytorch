@@ -837,7 +837,8 @@ def _build_multigraph_forward():
     opened = set()
     for _frame in frames:
         module = _frame["python_module"]
-        # torch._precompile._opens_scope: the frames _make_dispatcher opens a scope for.
+        # torch._precompile_multigraph._opens_scope: the frames _make_dispatcher
+        # opens a scope for.
         if _frame["variants"] or (_frame["trivial"] and _frame["resume_names"]):
             opened.add(module)
         for _name in _frame["resume_names"] if module in opened else ():
