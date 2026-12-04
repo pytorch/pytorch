@@ -42,6 +42,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     skipIfCrossRef,
+    skipIfRocm,
     skipIfTorchDynamo,
     subtest,
     suppress_warnings,
@@ -885,6 +886,7 @@ class TestDecomp(TestCase):
         allowed_dtypes=(torch.float16, torch.bfloat16),
     )
     @onlyCUDA
+    @skipIfRocm(msg="strict numerics does not apply on ROCm")
     @torch._inductor.config.patch(numerics="strict")
     def test_batch_norm_functional_stat_dtype(self, device, dtype, op):
         for sample in op.sample_inputs(device, dtype, requires_grad=False):
