@@ -10,7 +10,9 @@
 
 #include <deque>
 #include <memory>
+#include <optional>
 #include <set>
+#include <string>
 
 #include "include/IActivityProfiler.h"
 #include "output_base.h"
@@ -51,8 +53,13 @@ class MockProfilerSession : public IActivityProfilerSession {
     return {};
   }
 
+  std::optional<std::string> getOverheadLaneName() override {
+    return overhead_lane_name;
+  }
+
   int start_count = 0;
   int stop_count = 0;
+  std::optional<std::string> overhead_lane_name;
 
  private:
   std::deque<GenericTraceActivity> test_activities_;
@@ -76,6 +83,8 @@ class MockActivityProfiler : public IActivityProfiler {
       int64_t duration_ms,
       const std::set<ActivityType>& activity_types,
       const Config& config) override;
+
+  std::optional<std::string> overhead_lane_name;
 
  private:
   std::deque<GenericTraceActivity> test_activities_;
