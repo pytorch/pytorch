@@ -158,7 +158,7 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._traceback import format_frame, report_compile_source_on_error
 from torch.utils.weak import TensorWeakRef
 
-from . import config, convert_frame, exc
+from . import config, convert_frame, exc, graph_break_hints
 from .eval_frame import set_guard_error_hook
 from .source import (
     AttrProxySource,
@@ -374,13 +374,13 @@ def _native_method_metadata(
 
 def _native_method_matches(value: object, expected: NativeMethodMetadata) -> bool:
     if expected.receiver_id is not None:
-        return (
-            type(value) is types.BuiltinMethodType
-            and value.__name__ == expected.name
-            and type(receiver := value.__self__) is expected.receiver
-            and id(receiver) == expected.receiver_id
-            and value == getattr(expected.receiver, expected.name).__get__(receiver)
-        )
+        owner, name = expected.receiver, expected.name
+        if type(value) is not types.BuiltinMethodType or value.__name__ != name:
+            return False
+        receiver = value.__self__
+        if type(receiver) is not owner or id(receiver) != expected.receiver_id:
+            return False
+        return value == getattr(owner, name).__get__(receiver, owner)
     # The type check first: == would otherwise run the new value's __eq__.
     return (
         type(value) is types.BuiltinMethodType
@@ -415,8 +415,8 @@ def install_builtin_method_guard(
         install_guard(source.make_guard(create))
     elif filtered:
         exc.unimplemented_identity(
-            f"nonportable method binding at {source.name}. "
-            "Pass the receiver and bind the method inside the compiled function."
+            f"Prebound method at {source.name} requires a process-local identity guard.",
+            prebound_method=True,
         )
     else:
         install_guard(source.make_guard(GuardBuilder.ID_MATCH))
@@ -3702,7 +3702,7 @@ class GuardBuilder(GuardBuilderBase):
         if self.save_guards and expected.receiver_id is not None:
             raise torch._dynamo.exc.PackageError(
                 f"Instance method {expected.name!r} at {guard.name} needs receiver identity. "
-                "Bind it in the saved function."
+                f"{graph_break_hints.PREBOUND_METHOD[0]}"
             )
         last_match: weakref.ReferenceType[object] | None = None
 
