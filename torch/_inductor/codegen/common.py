@@ -45,6 +45,7 @@ from ..utils import (
     get_current_backend,
     IndentedBuffer,
     ir_dataclass,
+    is_strict_cuda_triton,
     ScopedDict,
     sympy_dot,
     sympy_index_symbol,
@@ -1752,6 +1753,20 @@ def _triton_cyl_bessel_i(order: int, x: str) -> str:
     )
 
 
+def _strict_triton_special(name: str, default: Callable[[Any], str]):
+    def impl(x: Any) -> str:
+        from .triton import triton_arg_dtype
+
+        if is_strict_cuda_triton() and triton_arg_dtype(x) in (
+            torch.float32,
+            torch.float64,
+        ):
+            return f"triton_helpers.aten_{name}({x})"
+        return default(x)
+
+    return impl
+
+
 # NB: if you add a new special function, don't forget to update
 # torch._inductor.ops_handler too
 pointwise_overrides_data: dict[str, OverridesData] = dict(
@@ -1763,25 +1778,25 @@ pointwise_overrides_data: dict[str, OverridesData] = dict(
     bessel_j0=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"bessel_j0_forward({x})",
-        triton=lambda x: _triton_bessel(0, "j", x),
+        triton=_strict_triton_special("bessel_j0", lambda x: _triton_bessel(0, "j", x)),
         name="special_bessel_j0",
     ),
     bessel_j1=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"bessel_j1_forward({x})",
-        triton=lambda x: _triton_bessel(1, "j", x),
+        triton=_strict_triton_special("bessel_j1", lambda x: _triton_bessel(1, "j", x)),
         name="special_bessel_j1",
     ),
     bessel_y0=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"bessel_y0_forward({x})",
-        triton=lambda x: _triton_bessel(0, "y", x),
+        triton=_strict_triton_special("bessel_y0", lambda x: _triton_bessel(0, "y", x)),
         name="special_bessel_y0",
     ),
     bessel_y1=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"bessel_y1_forward({x})",
-        triton=lambda x: _triton_bessel(1, "y", x),
+        triton=_strict_triton_special("bessel_y1", lambda x: _triton_bessel(1, "y", x)),
         name="special_bessel_y1",
     ),
     digamma=OverridesData(
@@ -1795,7 +1810,7 @@ pointwise_overrides_data: dict[str, OverridesData] = dict(
     erfcx=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"calc_erfcx({x})",
-        triton=lambda x: f"libdevice.erfcx({x})",
+        triton=_strict_triton_special("erfcx", lambda x: f"libdevice.erfcx({x})"),
         name="special_erfcx",
     ),
     fma=OverridesData(
