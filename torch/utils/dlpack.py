@@ -120,6 +120,33 @@ The DLPack capsule shares the tensor's memory.
 """)
 
 
+def _consumer_stream(dl_device_type: int, device_index: int) -> int | None:
+    """Return the current stream to pass to a ``__dlpack__`` producer, or None.
+
+    A stream is passed only to CUDA, ROCm and OneAPI producers, the only ones
+    ``Tensor.__dlpack__`` synchronizes with. For CUDA and ROCm it is the
+    integer the array API specifies. For XPU it is the address of the current
+    ``sycl::queue`` (``torch.Stream.native_handle``), which is what
+    ``Tensor.__dlpack__`` accepts on XPU.
+    """
+    if dl_device_type in (DLDeviceType.kDLCUDA, DLDeviceType.kDLROCM):
+        # Not via torch.accelerator, which returns a registered PrivateUse1
+        # backend even on CUDA builds.
+        if not torch.cuda.is_available():
+            return None
+        handle = torch.cuda.current_stream(device_index).cuda_stream
+        # The CUDA legacy default stream has handle 0, but the array API spells it
+        # 1. PyTorch does not use per-thread default streams by default.
+        # https://data-apis.org/array-api/latest/API_specification/array_object.html?dlpack-self-stream-none#dlpack-self-stream-none
+        if dl_device_type == DLDeviceType.kDLCUDA and handle == 0:
+            return 1
+        return handle
+    acc = torch.accelerator.current_accelerator()
+    if dl_device_type != DLDeviceType.kDLOneAPI or acc is None or acc.type != "xpu":
+        return None
+    return torch.accelerator.current_stream(device_index).native_handle
+
+
 # TODO: add a typing.Protocol to be able to tell Mypy that only objects with
 # __dlpack__ and __dlpack_device__ methods are accepted.
 def from_dlpack(
@@ -138,6 +165,9 @@ def from_dlpack(
     unexpected issues (e.g., other libraries may have read-only flags or
     immutable data structures), so the user should only do this if they know
     for sure that this is fine.
+
+    On XPU, stream synchronization is best effort: a producer that raises
+    ``TypeError`` for the ``stream`` argument is called again without it.
 
     Args:
         ext_tensor (object with ``__dlpack__`` attribute, or a DLPack capsule):
@@ -230,27 +260,28 @@ def from_dlpack(
                     "without copying. Set copy=None or copy=True."
                 )
 
-        # ext_device is either CUDA or ROCm, we need to pass the current
-        # stream
-        if ext_device[0] in (DLDeviceType.kDLCUDA, DLDeviceType.kDLROCM):
-            stream = torch.cuda.current_stream(f'cuda:{ext_device[1]}')
-            # cuda_stream is the pointer to the stream and it is a public
-            # attribute, but it is not documented
-            # The array API specify that the default legacy stream must be passed
-            # with a value of 1 for CUDA
-            # https://data-apis.org/array-api/latest/API_specification/array_object.html?dlpack-self-stream-none#dlpack-self-stream-none
-            is_cuda = ext_device[0] == DLDeviceType.kDLCUDA
-            # Since pytorch is not using PTDS by default, lets directly pass
-            # the legacy stream
-            stream_ptr = 1 if is_cuda and stream.cuda_stream == 0 else stream.cuda_stream
-            kwargs["stream"] = stream_ptr
+        stream = _consumer_stream(*ext_device)
+        if stream is not None:
+            kwargs["stream"] = stream
+
+        # The array API defines integer streams only for CUDA and ROCm, so an XPU
+        # producer that raises TypeError for the stream is retried without it.
+        optional_stream = stream is not None and ext_device[0] == DLDeviceType.kDLOneAPI
+
+        def call_dlpack():
+            try:
+                return ext_tensor.__dlpack__(**kwargs)
+            except TypeError:
+                if not optional_stream:
+                    raise
+            return ext_tensor.__dlpack__(**{k: v for k, v in kwargs.items() if k != "stream"})
 
         # Try different parameter combinations until one works
         dlpack = None
 
         # Attempt 1: Try with all the parameters
         try:
-            dlpack = ext_tensor.__dlpack__(**kwargs)
+            dlpack = call_dlpack()
         except TypeError:
             pass
 
@@ -258,7 +289,7 @@ def from_dlpack(
         if dlpack is None:
             kwargs.pop("max_version", None)
             try:
-                dlpack = ext_tensor.__dlpack__(**kwargs)
+                dlpack = call_dlpack()
             except TypeError:
                 pass
 
@@ -267,14 +298,14 @@ def from_dlpack(
             kwargs.pop("copy", None)
             producer_handled_copy = False
             try:
-                dlpack = ext_tensor.__dlpack__(**kwargs)
+                dlpack = call_dlpack()
             except TypeError:
                 pass
 
         # Attempt 4: Remove dl_device
         if dlpack is None:
             kwargs.pop("dl_device", None)
-            dlpack = ext_tensor.__dlpack__(**kwargs)
+            dlpack = call_dlpack()
 
         tensor = torch._C._from_dlpack(dlpack)
 

@@ -12,6 +12,7 @@ from torch.testing._internal.common_device_type import (
     onlyAccelerator,
     onlyCUDA,
     onlyNativeDeviceTypes,
+    onlyOn,
     onlyXPU,
     skipCUDAIfNotRocm,
     skipMeta,
@@ -68,6 +69,44 @@ class TestTorchDlPack(TestCase):
         x = make_tensor((5,), dtype=torch.float32, device="cpu")
         with self.assertRaisesRegex(AssertionError, r"stream should be None on cpu."):
             x.__dlpack__(stream=0)
+
+    @parametrize(
+        "dl_device_type",
+        [
+            DLDeviceType.kDLCUDA,
+            DLDeviceType.kDLROCM,
+            DLDeviceType.kDLOneAPI,
+            DLDeviceType.kDLExtDev,
+        ],
+        name_fn=lambda t: t.name,
+    )
+    def test_from_dlpack_no_stream_for_foreign_device(self, dl_device_type):
+        cuda_types = (DLDeviceType.kDLCUDA, DLDeviceType.kDLROCM)
+        if dl_device_type in cuda_types and torch.cuda.is_available():
+            self.skipTest("CUDA and ROCm producers get the current CUDA stream")
+        acc = torch.accelerator.current_accelerator()
+        on_xpu = acc is not None and acc.type == "xpu"
+        if dl_device_type == DLDeviceType.kDLOneAPI and on_xpu:
+            self.skipTest("OneAPI producers get the current XPU stream")
+
+        class DLPackTensor:
+            def __init__(self, tensor):
+                self.tensor = tensor
+                self.kwargs = None
+
+            def __dlpack_device__(self):
+                return (dl_device_type, 0)
+
+            def __dlpack__(self, **kwargs):
+                self.kwargs = kwargs
+                return self.tensor.__dlpack__(
+                    **{k: v for k, v in kwargs.items() if k != "stream"}
+                )
+
+        x = torch.arange(5)
+        producer = DLPackTensor(x)
+        self.assertEqual(from_dlpack(producer), x)
+        self.assertNotIn("stream", producer.kwargs)
 
     # TODO: add interchange tests once NumPy 1.22 (dlpack support) is required
     def test_dlpack_export_requires_grad(self):
@@ -428,6 +467,61 @@ class TestTorchDlPackDevice(TestCase):
             x.__dlpack__(stream=default_stream_id)
         # check that the default stream has work (a pending cudaStreamWaitEvent)
         self.assertFalse(torch.cuda.default_stream().query())
+
+    @skipMeta
+    @onlyOn(["cuda", "xpu"])
+    def test_from_dlpack_passes_current_stream(self, device):
+        class DLPackTensor:
+            def __init__(self, tensor):
+                self.tensor = tensor
+                self.streams = []
+
+            def __dlpack_device__(self):
+                return self.tensor.__dlpack_device__()
+
+            def __dlpack__(self, **kwargs):
+                self.streams.append(kwargs.get("stream", "missing"))
+                return self.tensor.__dlpack__(**kwargs)
+
+        x = make_tensor((5,), dtype=torch.float32, device=device)
+        producer = DLPackTensor(x)
+        side_stream = torch.Stream(device)
+        with side_stream:
+            y = from_dlpack(producer)
+        self.assertEqual(producer.streams, [side_stream.native_handle])
+        self.assertEqual(y, x)
+
+    @onlyXPU
+    @parametrize("rejected", ["stream", "max_version", "both"])
+    def test_from_dlpack_drops_rejected_stream(self, device, rejected):
+        class DLPackTensor:
+            def __init__(self, tensor):
+                self.tensor = tensor
+                self.calls = []
+
+            def __dlpack_device__(self):
+                return self.tensor.__dlpack_device__()
+
+            def __dlpack__(self, **kwargs):
+                self.calls.append(dict(kwargs))
+                no_stream = rejected in ("stream", "both")
+                no_version = rejected in ("max_version", "both")
+                if (no_stream and kwargs.get("stream") is not None) or (
+                    no_version and "max_version" in kwargs
+                ):
+                    raise TypeError("rejected keyword")
+                return self.tensor.__dlpack__(**kwargs)
+
+        x = make_tensor((5,), dtype=torch.float32, device=device)
+        producer = DLPackTensor(x)
+        self.assertEqual(from_dlpack(producer, copy=False), x)
+        self.assertIn("stream", producer.calls[0])
+        last = producer.calls[-1]
+        self.assertEqual("stream" in last, rejected == "max_version")
+        self.assertEqual("max_version" in last, rejected == "stream")
+        self.assertIs(last.get("copy"), False)
+        if rejected == "stream":
+            self.assertEqual(len(producer.calls), 2)
 
     # MPS does not support Stream.native_handle.
     @onlyAccelerator
