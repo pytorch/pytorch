@@ -321,7 +321,7 @@ def _bound_method_receiver(
         return tx.output.resolve_source_value(obj.source)
     receiver = obj.get_real_python_backed_value()
     if receiver is NO_SUCH_SUBOBJ or receiver is not obj.get_real_python_backed_value():
-        unimplemented_identity(f"unstable receiver: {obj}", skip_frame=True)
+        unimplemented_identity(f"unstable receiver: {obj}", cache_eager=True)
     return receiver
 
 

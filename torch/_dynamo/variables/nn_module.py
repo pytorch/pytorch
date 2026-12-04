@@ -562,7 +562,7 @@ class NNModuleVariable(VariableTracker):
                 ).call_function(tx, [variables.ConstantVariable.create(name)], {})
             except ObservedAttributeError:
                 handle_observed_exception(tx)
-            except Unsupported:
+            except Unsupported as exc:
                 unimplemented(
                     gb_type="Custom __getattribute__ in nn.Module attribute access",
                     context=f"tp_getattro_impl {self} {name}",
@@ -573,6 +573,7 @@ class NNModuleVariable(VariableTracker):
                         "or replace it with a targeted `@property`.",
                         *graph_break_hints.SUPPORTABLE,
                     ],
+                    from_exc=exc,
                 )
 
         getattr_fn = get_custom_getattr(base, ignore_nn_module_getattr=True)

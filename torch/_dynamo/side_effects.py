@@ -1412,7 +1412,11 @@ class SideEffects:
                     )
                 if var.mutation_type.cls_source is None:
                     if type(var) is variables.OrderedDictVariable:
-                        var.unsupported_instance_state("OrderedDict reconstruction")
+                        var.unsupported_instance_state(
+                            "OrderedDict reconstruction",
+                            "the locally created instance has no class source",
+                            hint="Return the entries and attributes and construct the OrderedDict outside the compiled region.",
+                        )
                     unimplemented(
                         gb_type="Reconstruct user defined class without a source",
                         context=f"Class: {var.python_type().__name__}",

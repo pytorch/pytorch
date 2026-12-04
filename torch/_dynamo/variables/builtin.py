@@ -62,7 +62,6 @@ from ..exc import (
 from ..guards import _method_identity_guards_filtered, GuardBuilder, install_guard
 from ..source import (
     AttrSource,
-    get_item_source_base,
     GetItemSource,
     GlobalSource,
     is_constant_source,
@@ -3086,7 +3085,10 @@ class BuiltinVariable(TypeVariable):
             gb_type="Unsupported user-defined formatting",
             context=f"{value.python_type_name()}, {detail}",
             explanation="Dynamo cannot safely specialize this object's formatting behavior.",
-            hints=["Format this value outside the compiled region."],
+            hints=[
+                "Format this value outside the compiled region.",
+                *graph_break_hints.SUPPORTABLE,
+            ],
         )
 
     def _format_object(self, tx, value, spec, guarded, nonempty):
@@ -3326,23 +3328,11 @@ class BuiltinVariable(TypeVariable):
                 guard_type = arg.get_id_guard_type()
                 if guard_type is not None:
                     install_guard(arg.source.make_guard(guard_type))
-            result = VariableTracker.build(tx, real_id)
-        else:
-            from .builder import SourcelessBuilder
+            return VariableTracker.build(tx, real_id)
 
-            result = SourcelessBuilder.create_internal_fake_id(id(arg), obj=arg)
-        if (legacy := polyfills.copy.legacy_deepcopy) is not None:
-            if tx.f_globals is legacy.__globals__ or isinstance(
-                arg, (ConstDictVariable, ListVariable)
-            ):
-                scope = None
-            elif real_id is not None and arg.source is not None:
-                scope = get_item_source_base(arg.source)
-            else:
-                return result
-            with contextlib.suppress(NotImplementedError):
-                tx.output.deepcopy_id_types[result] = (arg.python_type(), scope)
-        return result
+        from .builder import SourcelessBuilder
+
+        return SourcelessBuilder.create_internal_fake_id(id(arg), obj=arg)
 
     def call_deepcopy(
         self, tx: "InstructionTranslatorBase", x: VariableTracker
