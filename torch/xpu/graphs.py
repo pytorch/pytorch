@@ -173,6 +173,8 @@ class graph:
         stream: torch.xpu.Stream | None = None,
     ):
         # Lazy-init of default_capture_stream helps avoid circular-import errors.
+        # Not thread safe, but graphs already have the general (explicitly documented)
+        # restriction that only one capture may be underway at a time in the process.
         if self.__class__.default_capture_stream is None:
             self.__class__.default_capture_stream = torch.xpu.Stream()
 

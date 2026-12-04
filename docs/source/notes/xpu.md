@@ -408,7 +408,7 @@ When producing or consuming XPU DLPack tensors, note these XPU-specific requirem
 * **SYCL context**: The underlying USM pointer (`DLTensor::data`) must be allocated within PyTorch's XPU SYCL context (`c10::xpu::get_device_context()`, which is the SYCL platform default context `platform.khr_get_default_context()`). Pointers allocated in a separate SYCL context cannot be used by PyTorch XPU operations.
 * **Synchronization**: PyTorch does not perform automatic stream synchronization for `kDLOneAPI` on DLPack import or export (`stream` is currently ignored for XPU). Producers must ensure writes to the buffer complete before handing off the DLPack tensor, consumers must handle synchronization explicitly, and custom deleters must synchronize before freeing device memory to avoid use-after-free.
 
-The following example uses {func}`torch.utils.cpp_extension.load_inline` (with `with_sycl=True`) to allocate an XPU USM buffer in `c10::xpu::get_device_context()`, wrap it as a `kDLOneAPI` `DLManagedTensor` capsule, and import it zero-copy into PyTorch via {func}`torch.utils.dlpack.from_dlpack`:
+The following example uses {func}`torch.utils.cpp_extension.load_inline` (with `with_sycl=True`) to allocate an XPU USM buffer in `c10::xpu::get_device_context()`, wrap it as a `kDLOneAPI` `DLManagedTensorVersioned` capsule, and import it zero-copy into PyTorch via {func}`torch.utils.dlpack.from_dlpack`:
 
 ```python
 import torch
@@ -423,7 +423,7 @@ dlpack_source = """
 
 namespace py = pybind11;
 
-static void dlpack_deleter(DLManagedTensor* self) {
+static void dlpack_deleter(DLManagedTensorVersioned* self) {
     if (!self) {
         return;
     }
@@ -437,9 +437,9 @@ static void dlpack_deleter(DLManagedTensor* self) {
 }
 
 static void capsule_destructor(PyObject* cap) {
-    if (PyCapsule_IsValid(cap, "dltensor")) {
-        auto* managed = static_cast<DLManagedTensor*>(
-            PyCapsule_GetPointer(cap, "dltensor"));
+    if (PyCapsule_IsValid(cap, "dltensor_versioned")) {
+        auto* managed = static_cast<DLManagedTensorVersioned*>(
+            PyCapsule_GetPointer(cap, "dltensor_versioned"));
         if (managed && managed->deleter) {
             managed->deleter(managed);
         }
@@ -456,7 +456,11 @@ py::object make_xpu_dlpack(int64_t numel, int device_index) {
     std::vector<float> host(numel, 3.0f);
     queue.memcpy(ptr, host.data(), numel * sizeof(float)).wait();
 
-    auto* managed = new DLManagedTensor{};
+    auto* managed = new DLManagedTensorVersioned{};
+    managed->version = DLPackVersion{DLPACK_MAJOR_VERSION, DLPACK_MINOR_VERSION};
+    managed->manager_ctx = nullptr;
+    managed->deleter = dlpack_deleter;
+    managed->flags = 0;
     managed->dl_tensor.data = ptr;
     managed->dl_tensor.device.device_type = kDLOneAPI;
     managed->dl_tensor.device.device_id =
@@ -466,10 +470,9 @@ py::object make_xpu_dlpack(int64_t numel, int device_index) {
     managed->dl_tensor.shape = new int64_t[1]{numel};
     managed->dl_tensor.strides = nullptr;
     managed->dl_tensor.byte_offset = 0;
-    managed->manager_ctx = nullptr;
-    managed->deleter = dlpack_deleter;
 
-    PyObject* cap = PyCapsule_New(managed, "dltensor", capsule_destructor);
+    PyObject* cap =
+        PyCapsule_New(managed, "dltensor_versioned", capsule_destructor);
     return py::reinterpret_steal<py::object>(cap);
 }
 """
