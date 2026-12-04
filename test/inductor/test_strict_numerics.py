@@ -1122,7 +1122,6 @@ BACKWARD_XFAIL = frozenset(
         ("nn_functional_tanhshrink", "float32"),
         ("rsqrt", "bfloat16"),
         ("rsqrt", "float16"),
-        ("sigmoid", "float32"),
         ("special_bessel_j0", "float32"),
         ("special_bessel_j1", "float32"),
         ("special_bessel_y0", "float32"),

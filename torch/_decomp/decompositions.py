@@ -134,7 +134,8 @@ def tanh_backward(out_grad: Tensor, y: Tensor):
 @out_wrapper("grad_input")
 @pw_cast_for_opmath
 def sigmoid_backward(out_grad: Tensor, y: Tensor):
-    return out_grad * (y * (1 - y)).conj_physical()
+    # Same association as the eager kernels, so they agree bitwise in reduced precision
+    return out_grad * (1 - y).conj_physical() * y.conj_physical()
 
 
 @register_decomposition(aten.softplus_backward)
