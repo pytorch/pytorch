@@ -33,6 +33,7 @@ import weakref
 from unittest import mock
 
 import torch
+import torch._precompile_multigraph
 import torch.utils._pytree as _pytree
 from torch._dynamo.decorators import mark_dynamic, mark_unbacked
 from torch._dynamo.symbolic_convert import UNNAMED_SCOPE_PREFIX
@@ -112,7 +113,7 @@ def _precompile_pair(fn, *args, **kwargs):
 def _build_multigraph_artifact(*args):
     # For a capture that calls no custom op.
     no_ops = dict.fromkeys(("custom_op_modules", "custom_ops", "custom_op_keys"), ())
-    return torch._precompile._build_multigraph_artifact(*args, **no_ops)
+    return torch._precompile_multigraph._build_multigraph_artifact(*args, **no_ops)
 
 
 def _load_pair(python_code, cache):
@@ -533,7 +534,7 @@ class TestPrecompile(TestCase):
             SerializedCode,
             SourceInfo,
         )
-        from torch._precompile import _multigraph_frames
+        from torch._precompile_multigraph import _multigraph_frames
 
         def forward(x):
             return x
@@ -588,7 +589,7 @@ class TestPrecompile(TestCase):
         self.assertEqual(frames[0]["import_sources"], {"__import_torch": "torch"})
 
     def test_served_modules_skip_dead_records(self):
-        from torch._precompile import _served_modules
+        from torch._precompile_multigraph import _served_modules
 
         def frame(module, entry=False, variants=(), trivial=False, resume=()):
             keys = ("python_module", "is_entry", "variants", "trivial", "resume_names")
@@ -612,7 +613,7 @@ class TestPrecompile(TestCase):
         # (nested code objects included), so carrying a resume name is not
         # enough: one named only by an unreachable helper is just as dead.
         from torch._dynamo.package import SerializedCode
-        from torch._precompile import _reachable_frames, _unreachable_frames
+        from torch._precompile_multigraph import _reachable_frames, _unreachable_frames
 
         ns = {}
         exec(
@@ -666,7 +667,10 @@ class TestPrecompile(TestCase):
             SerializedCode,
             SourceInfo,
         )
-        from torch._precompile import _multigraph_frames, _reject_uninstallable_entry
+        from torch._precompile_multigraph import (
+            _multigraph_frames,
+            _reject_uninstallable_entry,
+        )
 
         def fwd_loss_bwd(x):
             return x
@@ -749,7 +753,7 @@ class TestPrecompile(TestCase):
         from unittest import mock
 
         from torch import _precompile_driver as driver
-        from torch._precompile import _b64
+        from torch._precompile_multigraph import _b64
 
         module = "precompile_test_captured_module"
         alias = mock.patch.dict(sys.modules, {module: sys.modules[__name__]})
@@ -775,7 +779,7 @@ class TestPrecompile(TestCase):
         from torch._dynamo.package import CompilePackage
         from torch._dynamo.precompile_context import EagerCacheArtifact
         from torch._dynamo.precompile_package import default_guard_filter_fn
-        from torch._precompile import _multigraph_frames
+        from torch._precompile_multigraph import _multigraph_frames
 
         def step(x, scale=2.0):
             return x.sin() * scale + int(torch.compiler.is_compiling())
@@ -817,7 +821,11 @@ class TestPrecompile(TestCase):
         )
         from torch._dynamo.precompile_context import EagerCacheArtifact
         from torch._dynamo.precompile_package import default_guard_filter_fn
-        from torch._precompile import _b64, _multigraph_frames, _unreachable_frames
+        from torch._precompile_multigraph import (
+            _b64,
+            _multigraph_frames,
+            _unreachable_frames,
+        )
 
         def step(model, x, *rest, scale=2.0):
             return model(x) * scale * _MULTIGRAPH_SCALE + len(rest)
@@ -906,7 +914,11 @@ class TestPrecompile(TestCase):
         from torch._dynamo.package import CompilePackage
         from torch._dynamo.precompile_context import EagerCacheArtifact
         from torch._dynamo.precompile_package import default_guard_filter_fn
-        from torch._precompile import _b64, _multigraph_frames, _unreachable_frames
+        from torch._precompile_multigraph import (
+            _b64,
+            _multigraph_frames,
+            _unreachable_frames,
+        )
 
         def step(model, x, *rest, scale=2.0):
             y = model(x) * scale * _MULTIGRAPH_SCALE
@@ -1027,7 +1039,7 @@ class TestPrecompile(TestCase):
         self.assertNotIn("__resume_at_dead", scope)
 
     def test_entry_binding_records_defaults(self):
-        from torch._precompile import _entry_binding
+        from torch._precompile_multigraph import _entry_binding
 
         def step(model, x, scale=2.0, *, mode="sum"):
             return model(x) * scale
@@ -1043,7 +1055,8 @@ class TestPrecompile(TestCase):
     def test_emit_multigraph_driver_source_is_a_complete_section(self):
         import ast
 
-        from torch._precompile import _DRIVER_MAIN, _emit_multigraph_driver_source
+        from torch._precompile import _DRIVER_MAIN
+        from torch._precompile_multigraph import _emit_multigraph_driver_source
 
         source = _emit_multigraph_driver_source("_build_multigraph_forward")
         self.assertTrue(source.endswith(_DRIVER_MAIN))
@@ -3027,7 +3040,11 @@ class TestPrecompile(TestCase):
         from torch._dynamo.package import CompilePackage
         from torch._dynamo.precompile_context import EagerCacheArtifact
         from torch._dynamo.precompile_package import default_guard_filter_fn
-        from torch._precompile import _b64, _multigraph_frames, _unreachable_frames
+        from torch._precompile_multigraph import (
+            _b64,
+            _multigraph_frames,
+            _unreachable_frames,
+        )
 
         def no_tensor(model, x):
             (model(x) * _MULTIGRAPH_SCALE).sum().backward()
@@ -5699,8 +5716,8 @@ class TestPrecompileDynamoCapture(TestCase):
         reg.REGISTRY[key] = 3.0
         x = torch.randn(4)
         build = mock.patch(
-            "torch._precompile._build_multigraph_artifact",
-            wraps=torch._precompile._build_multigraph_artifact,
+            "torch._precompile_multigraph._build_multigraph_artifact",
+            wraps=torch._precompile_multigraph._build_multigraph_artifact,
         )
         # NGB can inline Child.forward; installed capture needs it as a separate frame.
         ngb = (
@@ -5787,8 +5804,8 @@ class TestPrecompileDynamoCapture(TestCase):
             require_no_risky_drops=False,
         )
         build = mock.patch(
-            "torch._precompile._build_multigraph_artifact",
-            wraps=torch._precompile._build_multigraph_artifact,
+            "torch._precompile_multigraph._build_multigraph_artifact",
+            wraps=torch._precompile_multigraph._build_multigraph_artifact,
         )
         rendered = {}
         for fn, args in (
@@ -5874,8 +5891,8 @@ class TestPrecompileDynamoCapture(TestCase):
         step = importlib.import_module(names[1]).step
         tracer = DynamoTracer(require_no_risky_drops=True)
         build = mock.patch(
-            "torch._precompile._build_multigraph_artifact",
-            wraps=torch._precompile._build_multigraph_artifact,
+            "torch._precompile_multigraph._build_multigraph_artifact",
+            wraps=torch._precompile_multigraph._build_multigraph_artifact,
         )
         with build as built, self._capture(step, tracer=tracer, backend="eager") as cap:
             cap(torch.randn(4))
@@ -5935,8 +5952,8 @@ class TestPrecompileDynamoCapture(TestCase):
         mod = importlib.import_module(name)
         tracer = DynamoTracer(require_no_risky_drops=False)
         build = mock.patch(
-            "torch._precompile._build_multigraph_artifact",
-            wraps=torch._precompile._build_multigraph_artifact,
+            "torch._precompile_multigraph._build_multigraph_artifact",
+            wraps=torch._precompile_multigraph._build_multigraph_artifact,
         )
         x = torch.randn(4)
         capturing = self._capture(mod.step, tracer=tracer, backend="eager")

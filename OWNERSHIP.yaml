@@ -1177,6 +1177,7 @@ ownership:
       - /torch/_precompile.py
       - /torch/_precompile_custom_ops.py
       - /torch/_precompile_driver.py
+      - /torch/_precompile_multigraph.py
       - /torch/csrc/inductor/
       - /torch/utils/_indented_buffer.py
   - name: flex_attention_inductor
