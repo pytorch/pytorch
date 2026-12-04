@@ -13429,9 +13429,7 @@ print(json.dumps({"allocs": len(alloc_calls), "frees": len(free_calls)}))
         # Returns the pool's free bytes: all of it, nothing is allocated.
         free = torch._C._cuda_setPoolStream(device, pool.id, s2.cuda_stream)
         self.assertEqual(free, reserved)
-        self.assertTrue(
-            all(seg["stream"] == s2.cuda_stream for seg in pool.snapshot())
-        )
+        self.assertTrue(all(seg["stream"] == s2.cuda_stream for seg in pool.snapshot()))
         t = alloc_on(s2)
         self.assertEqual(t.data_ptr(), ptr)
         self.assertEqual(self._pool_reserved(pool), reserved)
@@ -13440,9 +13438,7 @@ print(json.dumps({"allocs": len(alloc_calls), "frees": len(free_calls)}))
         del t
 
         torch._C._cuda_setPoolStream(device, pool.id, s1.cuda_stream)
-        self.assertTrue(
-            all(seg["stream"] == s1.cuda_stream for seg in pool.snapshot())
-        )
+        self.assertTrue(all(seg["stream"] == s1.cuda_stream for seg in pool.snapshot()))
         self.assertEqual(alloc_on(s1).data_ptr(), ptr)
         # Back on s1, an allocation on s2 can't take the block: the pool grows.
         t = alloc_on(s2)

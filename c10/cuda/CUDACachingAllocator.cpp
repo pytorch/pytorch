@@ -1951,7 +1951,8 @@ class DeviceCachingAllocator {
     // pool were routed.
     if (!block_found && pool.owner_PrivatePool &&
         pool.owner_PrivatePool->no_grow) {
-      BlockPool& default_pool = size <= kSmallSize ? small_blocks : large_blocks;
+      BlockPool& default_pool =
+          size <= kSmallSize ? small_blocks : large_blocks;
       params = AllocParams(
           device_id,
           size,
@@ -3441,7 +3442,8 @@ class DeviceCachingAllocator {
   // segments keep theirs: they are only used to grow the pool. Returns the
   // bytes of the free blocks.
   size_t retag_segments_with_free_blocks(BlockPool& pool, cudaStream_t stream) {
-    const std::vector<Block*> free_blocks(pool.blocks.begin(), pool.blocks.end());
+    const std::vector<Block*> free_blocks(
+        pool.blocks.begin(), pool.blocks.end());
     size_t free_bytes = 0;
     for (Block* block : free_blocks) {
       pool.erase_from_blocks(block);

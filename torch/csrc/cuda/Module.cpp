@@ -1719,8 +1719,7 @@ static void registerCudaPluggableAllocator(PyObject* module) {
       [](c10::DeviceIndex device,
          at::cuda::MempoolId_t mempool_id,
          bool no_grow) {
-        c10::cuda::CUDACachingAllocator::setNoGrow(
-            device, mempool_id, no_grow);
+        c10::cuda::CUDACachingAllocator::setNoGrow(device, mempool_id, no_grow);
       });
 
   m.def(
