@@ -606,10 +606,7 @@ class FSDPModule:
             for group in fsdp_state._fsdp_param_groups
         ]
         param_group_set = set(param_groups)
-        if any(
-            reduction.param_group not in param_group_set
-            for reduction in state._comm_ctx.reduce_scatter_states
-        ) or any(
+        if state._comm_ctx.has_foreign_deferred_frees(param_group_set) or any(
             group not in param_group_set for group in state._comm_ctx.post_forward_order
         ):
             raise RuntimeError(
