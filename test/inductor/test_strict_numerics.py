@@ -1,6 +1,7 @@
 # Owner(s): ["module: inductor"]
 """Tests for strict numerics mode."""
 
+import functools
 import itertools
 import math
 import os
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import unittest
 from collections.abc import Callable
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any, NamedTuple
 from unittest import mock
@@ -17,8 +19,10 @@ from unittest import mock
 # Native reductions register during import, so enable the rollout first.
 os.environ["PYTORCH_SUM_INNER_TREE"] = "1"
 
+import operator
 
 import torch
+from torch._dynamo import compiled_autograd
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._dynamo.utils import counters
 from torch._higher_order_ops import foreach_map
@@ -30,6 +34,9 @@ from torch._native.ops.reductions.inner_tree_plan import (
     vec_size,
 )
 from torch._native.registry import native_decomp_table
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
+from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 from torch.testing._internal.common_cuda import IS_SM100, IS_SM89, IS_SM90, SM90OrLater
 from torch.testing._internal.common_device_type import (
     dtypes,
@@ -373,6 +380,55 @@ class StrictNumericsTestCase(TestCase):
         if frames is not None:
             self.assertEqual(counter.frame_count, frames)
         return results
+
+    def assert_optional_output_gradients(
+        self,
+        actual,
+        expected,
+        base,
+        expected_base,
+        upstream,
+        *,
+        selected=0,
+        backward_compiler=None,
+    ):
+        """Compare outputs, then gradients of output `selected` with and without zero
+        upstream gradients for the other outputs (reusing the forward graph)."""
+        assert_strict_equal(actual, expected)
+        original_upstream = upstream.clone()
+        for supplied_zero in (False, True, False):
+            actual_outputs = actual if supplied_zero else actual[selected]
+            expected_outputs = expected if supplied_zero else expected[selected]
+            grad_outputs = (
+                tuple(
+                    upstream if i == selected else torch.zeros_like(output)
+                    for i, output in enumerate(actual)
+                )
+                if supplied_zero
+                else upstream
+            )
+            with (
+                compiled_autograd._enable(backward_compiler)
+                if backward_compiler is not None
+                else nullcontext()
+            ):
+                actual_grads = torch.autograd.grad(
+                    actual_outputs,
+                    base,
+                    grad_outputs,
+                    allow_unused=True,
+                    retain_graph=True,
+                )
+            expected_grads = torch.autograd.grad(
+                expected_outputs,
+                expected_base,
+                grad_outputs,
+                allow_unused=True,
+                retain_graph=True,
+            )
+            assert_strict_equal(actual_grads, expected_grads)
+            assert_strict_equal(base, expected_base)
+            assert_strict_equal(upstream, original_upstream)
 
 
 def _lazy_flags(t):
@@ -1620,6 +1676,16 @@ MV_SHAPES = (
     (512, 4096),
     (1, 4096),
 )
+LERP_WEIGHTS = (
+    -0.5 - 2**-10,
+    -0.5,
+    -0.5 + 2**-10,
+    0.5 - 2**-10,
+    0.5,
+    0.5 + 2**-10,
+    0.4j,
+    1 + 2j,
+)
 
 
 def with_complex_edges(x, rows=COMPLEX_EDGE_ROWS):
@@ -1758,6 +1824,15 @@ def _general_bn_statistics_input(p):
     return (x.transpose(1, 2),)
 
 
+def _complex_where_cpu_scalar_inputs(p):
+    x = torch.tensor([1 + 2j, -1 - 2j, 0j], device=p.device, dtype=p.dtype)
+    if p.scalar_kind == "complex":
+        scalar = torch.tensor(1.1 + 2.2j, dtype=p.scalar_dtype.to_complex())
+    else:
+        scalar = torch.tensor(1.1, dtype=p.scalar_dtype)
+    return torch.tensor([True, False, True], device=p.device), x, scalar
+
+
 def _bcomplex_where_inputs(p):
     components = torch.tensor(
         [[0.0, -0.0], [-0.0, 0.0], [1.0, -1.0]], dtype=torch.bfloat16, device=p.device
@@ -1767,6 +1842,27 @@ def _bcomplex_where_inputs(p):
     b = a.clone()
     b.view(torch.bfloat16).neg_()
     return torch.tensor([True, False, True], device=p.device), a, b
+
+
+def _mm_edge_inputs(p):
+    if p.dtype.is_complex:
+        components = (
+            (0.0, 0.0),
+            (1.0, -1.0),
+            (float("inf"), 0.0),
+            (0.0, float("inf")),
+            (float("nan"), 1.0),
+            (1.0, float("nan")),
+        )
+        real = torch.tensor(components, device=p.device, dtype=p.dtype.to_real())
+        values = torch.view_as_complex(real)
+        return values.reshape(-1, 1), values.reshape(1, -1)
+    smallest = torch.finfo(p.dtype).tiny * torch.finfo(p.dtype).eps
+    left = torch.tensor(
+        [-smallest, smallest, -1.0, 1.0], device=p.device, dtype=p.dtype
+    )
+    right = torch.tensor([0.125, -0.125, 1.0, -1.0], device=p.device, dtype=p.dtype)
+    return left.reshape(-1, 1), right.reshape(1, -1)
 
 
 INTEGRAL_DTYPES = (
@@ -1799,6 +1895,23 @@ def _complex_transcendental_inputs(p):
     values = specials(real_dtype, p.device)
     n = values.numel()
     x = complex_specials(p.dtype, p.device, cartesian=True).reshape(n, n)
+    if p.op == "silu":
+        # Neighbors of Thrust's two exponential scaling boundaries, with
+        # zero, finite, and nonfinite imaginary parts through the same graph.
+        bounds = (
+            (0x42B17218, 0x43400074)
+            if real_dtype == torch.float32
+            else (0x40862E4200000000, 0x4096B8E4FFFFFFFF)
+        )
+        real = torch.tensor(
+            [v + step for v in bounds for step in (-1, 0, 1)],
+            dtype=_BIT_VIEW[real_dtype],
+            device=p.device,
+        ).view(real_dtype)
+        edges = torch.complex(
+            -real[:, None].expand(-1, n), values[None, :].expand(real.numel(), -1)
+        )
+        x = torch.cat((x, edges))
     storage = torch.empty(
         (x.shape[0], 2 * x.shape[1] + 1), dtype=p.dtype, device=p.device
     )
@@ -1808,7 +1921,35 @@ def _complex_transcendental_inputs(p):
 
 
 def _complex_transcendental(p, *tensors):
-    return tuple(torch.sinc(t) for t in tensors)
+    call = torch.sinc if p.op == "sinc" else torch.nn.functional.silu
+    return tuple(call(t) for t in tensors)
+
+
+def _lerp_grid_inputs(p):
+    values = complex_specials(p.dtype, p.device)
+    return values[:, None], values[None, :]
+
+
+def _lerp_tensor_broadcast_inputs(p):
+    weights = (*LERP_WEIGHTS, complex(-0.0, 0.0), 0.5j)
+    weights = torch.tensor(weights, dtype=p.dtype, device=p.device)[None, :]
+    return (*_lerp_grid_inputs(p), weights)
+
+
+def _complex_lerp_rounding_inputs(p):
+    broadcast = p.layout == "broadcast"
+    start = _randn(p, 129, 127)
+    end = _randn(p, 129, 1 if broadcast else 127)
+    weight = _randn(p, 1 if broadcast else 129, 127)
+    if p.layout == "transposed":
+        start, end, weight = start.t(), end.t(), weight.t()
+    elif p.layout.startswith("offset"):
+        offset = int(p.layout[-1])
+        start = torch.cat((start.new_zeros(offset), start.flatten()))[offset:]
+        start = start.view(129, 127)
+    if p.weight_kind != "tensor":
+        weight = 0.1 + 0.2j if p.weight_kind == "small" else 1.1 + 2.2j
+    return start, end, weight
 
 
 def _complex_add_alpha_inputs(p):
@@ -1839,6 +1980,68 @@ def _complex_add_mixed_dtype_inputs(p):
         [complex(float("inf"), 0)], dtype=torch.complex128, device=p.device
     )
     return x, y
+
+
+def _complex_scalar_conjugate_inputs(p):
+    components = torch.tensor(
+        [[0.0, 0.0], [-0.0, 0.0], [0.0, -0.0], [-0.0, -0.0], [1.0, -1.0]],
+        dtype=p.dtype.to_real(),
+        device=p.device,
+    )
+    return (torch.view_as_complex(components),)
+
+
+def _storage_real_values(dtype, device):
+    return torch.cat((subnormals(dtype).to(device), specials(dtype, device)))
+
+
+def _complex_storage_values(dtype, device):
+    values = _storage_real_values(dtype.to_real(), device)
+    return torch.view_as_complex(torch.stack((values, values.roll(1)), dim=-1))
+
+
+_MUTATION_INPUT = (
+    (1.0, 2.0),
+    (-2.0, 1.0),
+    (-0.0, -0.0),
+    (0.0, 0.0),
+    (float("nan"), 1.0),
+    (1.0, float("nan")),
+    (-0.0, 0.0),
+    (0.0, -0.0),
+)
+_MUTATION_UPSTREAM = (
+    (0.0, 0.25),
+    (0.5, 0.75),
+    (1.0, 1.25),
+    (1.0, 1.25),
+    (0.5, 0.75),
+    (0.5, 0.75),
+    (-0.0, 1.0),
+    (-0.0, 1.0),
+)
+
+
+def _mutation_upstream(dtype, device):
+    return torch.tensor(_MUTATION_UPSTREAM, dtype=dtype.to_real(), device=device)
+
+
+def _complex_input_view(kind, dtype, device):
+    """(gradient leaf, negative input view) for the mutated-input tests."""
+    values = torch.view_as_complex(
+        torch.tensor(_MUTATION_INPUT, dtype=dtype.to_real(), device=device)
+    )
+    if kind == "offset":
+        base = torch.full((values.numel() + 2,), 7 + 8j, dtype=dtype, device=device)
+        base[1:-1].copy_(values)
+        base.requires_grad_()
+        return base, base[1:-1]._neg_view()
+    base = values.clone().requires_grad_()
+    view = base._neg_view()
+    if kind == "nonview":
+        view = view.detach().requires_grad_()
+        return view, view
+    return base, view
 
 
 STRICT_CASES += [
@@ -1947,6 +2150,17 @@ STRICT_CASES += [
         check={"no_fallback": True},
     ),
     Case(
+        "generated_complex_scalar_mul",
+        lambda p, x: x * p.scalar,
+        lambda p: (p.layout(with_complex_edges(_randn(p, 512))),),
+        dtypes=COMPLEX_DTYPES,
+        grid={
+            "scalar": (1.0, -0.0, 1.125 + 0.625j, complex(float("inf"), 1.0)),
+            "layout": COMPLEX_LAYOUTS,
+        },
+        check={"no_fallback": True},
+    ),
+    Case(
         "generated_complex_mv_lazy",
         lambda p, x, vector: torch.mv(x, vector),
         _complex_mv_lazy_inputs,
@@ -1998,6 +2212,20 @@ STRICT_CASES += [
         check={"no_fallback": True},
     ),
     Case(
+        "generated_complex_where_cpu_scalar",
+        lambda p, mask, x, scalar: torch.where(mask, scalar, x)
+        if p.scalar_first
+        else torch.where(mask, x, scalar),
+        _complex_where_cpu_scalar_inputs,
+        dtypes=ALL_COMPLEX_DTYPES,
+        grid={
+            "scalar_kind": ("real", "complex"),
+            "scalar_dtype": (torch.float32, torch.float64),
+            "scalar_first": (False, True),
+        },
+        check={"no_fallback": True},
+    ),
+    Case(
         "complex_where_unsupported_dtype",
         lambda p, mask, a, b: torch.where(mask, a, b),
         _bcomplex_where_inputs,
@@ -2006,12 +2234,59 @@ STRICT_CASES += [
         check={"code": ("torch.ops.aten.where.self",)},
     ),
     Case(
+        "mm_single_term_edges",
+        lambda p, left, right: torch.mm(left, right),
+        _mm_edge_inputs,
+        dtypes=FLOAT_DTYPES + COMPLEX_DTYPES,
+        grid={"numerics": STRICT_MODES},
+    ),
+    Case(
         "complex_transcendental_edges",
         _complex_transcendental,
         _complex_transcendental_inputs,
         dtypes=COMPLEX_DTYPES,
-        grid={"numerics": STRICT_MODES, "op": ("sinc",)},
+        grid={"numerics": STRICT_MODES, "op": ("sinc", "silu")},
         check={"code": ("@triton.jit",)},
+    ),
+    Case(
+        "complex_scalar_conjugate_mul",
+        lambda p, grad: grad * complex(0.0, 0.4).conjugate(),
+        _complex_scalar_conjugate_inputs,
+        dtypes=ALL_COMPLEX_DTYPES,
+        grid={"numerics": STRICT_MODES},
+    ),
+    Case(
+        "complex_lerp_scalar",
+        lambda p, start, end: torch.lerp(start, end, p.weight),
+        _lerp_grid_inputs,
+        dtypes=ALL_COMPLEX_DTYPES,
+        grid={"numerics": STRICT_MODES, "weight": LERP_WEIGHTS},
+        check={
+            "code": ("@triton.jit",),
+            "not_code": ("= torch.ops.aten.lerp.Scalar(",),
+        },
+    ),
+    Case(
+        "complex_lerp_tensor_broadcast",
+        lambda p, start, end, weights: torch.lerp(start, end, weights),
+        _lerp_tensor_broadcast_inputs,
+        dtypes=ALL_COMPLEX_DTYPES,
+        grid={"numerics": STRICT_MODES},
+        check={
+            "code": ("@triton.jit",),
+            "not_code": ("= torch.ops.aten.lerp.Tensor(",),
+        },
+    ),
+    Case(
+        "generated_complex_lerp_rounding",
+        lambda p, start, end, weight: torch.lerp(start, end, weight),
+        _complex_lerp_rounding_inputs,
+        dtypes=ALL_COMPLEX_DTYPES,
+        grid={
+            "weight_kind": ("tensor", "small", "large"),
+            "layout": ("contiguous", "broadcast", "transposed", "offset1", "offset2"),
+        },
+        check={"code": ("@triton.jit",), "not_code": ("= torch.ops.aten.lerp.",)},
     ),
     Case(
         "complex_add_alpha",
@@ -2024,6 +2299,13 @@ STRICT_CASES += [
             "alpha": (None, 3.14),
         },
         check={"code": ("@triton.jit",), "not_code": ("= torch.ops.aten.add.",)},
+    ),
+    Case(
+        "complex_angle_sgn_specials",
+        lambda p, x: (torch.angle(x), torch.view_as_real(torch.sgn(x))),
+        lambda p: (complex_specials(p.dtype, p.device, cartesian=True),),
+        dtypes=ALL_COMPLEX_DTYPES,
+        grid={"numerics": STRICT_MODES, "upcast": (False, True)},
     ),
     Case(
         "complex_add_mixed_dtype",
@@ -2039,6 +2321,69 @@ STRICT_CASES += [
         check={"code": ("@triton.jit",), "not_code": ("= torch.ops.aten.add.",)},
     ),
 ]
+
+
+# Symbolic-stride FX pass helpers.
+
+
+def _preserve_strides(gm, numerics):
+    from torch._inductor.fx_passes.pre_grad import _preserve_symbolic_strides
+
+    with config.patch(numerics=numerics):
+        _preserve_symbolic_strides(gm)
+    gm.graph.lint()
+    gm.recompile()
+
+
+def _square(graph, node):
+    return graph.call_function(operator.mul, (node, node))
+
+
+def _as_strided_stride_graph(stride_term, offset_term):
+    """(x, k) -> x.as_strided((3, 3), (stride_term(x.stride(0)) + offset_term(k), 1)).stride(0)."""
+    graph = torch.fx.Graph()
+    tensor, scalar = graph.placeholder("x"), graph.placeholder("k")
+    query = graph.call_method("stride", (tensor, 0))
+    summed = graph.call_function(
+        operator.add, (stride_term(graph, query), offset_term(graph, scalar))
+    )
+    view = graph.call_function(
+        torch.ops.aten.as_strided.default, (tensor, (3, 3), (summed, 1))
+    )
+    graph.output(graph.call_method("stride", (view, 0)))
+    return torch.fx.GraphModule({}, graph), tensor, scalar, view
+
+
+def _mutation_stride_graph(mutation, args, *, producer):
+    """x -> m(x).stride() or m(x.nonzero()).stride() for an in-place view mutation m."""
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    source = (
+        graph.call_function(torch.ops.aten.nonzero.default, (x,)) if producer else x
+    )
+    mutated = graph.call_method(mutation, (source, *args))
+    graph.output(graph.call_method("stride", (mutated,)))
+    return torch.fx.GraphModule({}, graph), x, source, mutated
+
+
+STRIDE_MUTATIONS = (("transpose_", (0, 1)), ("unsqueeze_", (0,)))
+COND_STRIDE_SCENARIOS = (
+    ("bare", "input"),
+    ("positive", "input"),
+    ("positive", "transpose"),
+    ("positive", "slice"),
+    ("positive", "diagonal"),
+    ("negative", "unfold"),
+    ("scaled_positive", "reshape"),
+    ("scaled_negative", "slice"),
+    ("sum", "slice"),
+    ("nonlinear", "unfold"),
+    ("two_sources", "diagonal"),
+    ("mixed_sign", "diagonal"),
+    ("shared_leading", "diagonal"),
+    ("floor_composite", "diagonal"),
+    ("negative", "select"),
+)
 
 
 # Pointwise special functions, losses and scalar arithmetic.
@@ -2063,6 +2408,62 @@ def _special_boundary_inputs(p):
         bits = centers[:, None] + torch.arange(-8, 9, dtype=torch.int32)
         values = bits.flatten().view(p.dtype)
     return (torch.cat((values.to(p.device), specials(p.dtype, p.device))),)
+
+
+def _loss_inputs(p):
+    if p.dtype in HALF_DTYPES:
+        x = exhaustive_16bit(p.dtype, p.device)
+    else:
+        if p.operation in ("binary_cross_entropy", "binary_cross_entropy_forward"):
+            values = [0.0, 1e-12, 0.1, 0.5, 1.0]
+        elif p.operation == "soft_margin":
+            values = [-104.0, -50.0, -20.0, -1.0, -0.0, 0.0, 1.0, 20.0, 50.0, 104.0]
+        else:
+            values = [-10.0, -5.0, -1.0, -0.0, 0.0, 1.0, 5.0, 10.0]
+        bounds = torch.tensor(values, device=p.device, dtype=p.dtype)
+        x = torch.cat(
+            (
+                specials(p.dtype, p.device).repeat(128),
+                bounds,
+                torch.nextafter(bounds, torch.full_like(bounds, -float("inf"))),
+                torch.nextafter(bounds, torch.full_like(bounds, float("inf"))),
+                torch.linspace(
+                    values[0], values[-1], 257, device=p.device, dtype=p.dtype
+                ),
+            )
+        )
+    if p.operation in ("binary_cross_entropy", "binary_cross_entropy_forward"):
+        x = x[(x >= 0) & (x <= 1)]
+        return x.roll(1) - 0.5, x, x.flip(0)
+    if p.operation == "soft_margin":
+        return x.roll(1), x, torch.ones_like(x)
+    if p.operation == "mse":
+        return x.roll(1), x, x.flip(0)
+    return x.roll(1), x, torch.zeros_like(x)
+
+
+def _loss_rounding(p, grad, x, target):
+    aten = torch.ops.aten
+    if p.operation == "mse":
+        results = (aten.mse_loss_backward.default(grad, x, target, 0),)
+    elif p.operation == "smooth_l1":
+        results = tuple(
+            aten.smooth_l1_loss_backward.default(grad, x, target, 0, beta)
+            for beta in (5.0, 1e100)
+        )
+    elif p.operation == "binary_cross_entropy_forward":
+        results = tuple(
+            aten.binary_cross_entropy.default(x, target, weight, 0)
+            for weight in (None, grad)
+        )
+    elif p.operation == "soft_margin":
+        results = (aten.soft_margin_loss_backward.default(grad, x, target, 0),)
+    else:
+        results = tuple(
+            aten.binary_cross_entropy_backward.default(grad, x, target, weight, 0)
+            for weight in (None, target)
+        )
+    return tuple(t for result in results for t in (result, result.double()))
 
 
 def _narrow_inputs(p):
@@ -2163,6 +2564,35 @@ def _arithmetic_opmath(p, x, y):
     return result, result.double()
 
 
+SCALAR_OPMATH_VALUES = (
+    0.9189385332046727,
+    0.0,
+    -0.0,
+    float("inf"),
+    -float("inf"),
+    float("nan"),
+)
+
+
+def _scalar_opmath(x):
+    arithmetic = tuple(
+        op(a, b, alpha=alpha)
+        for scalar in SCALAR_OPMATH_VALUES
+        for op in (torch.add, torch.sub)
+        for a, b in ((x, scalar), (scalar, x))
+        for alpha in (1.0, 0.25)
+    )
+    products = tuple(
+        a * b for scalar in SCALAR_OPMATH_VALUES for a, b in ((x, scalar), (scalar, x))
+    )
+    return *arithmetic, *products
+
+
+def _scalar_opmath_inputs(dtype, device):
+    leading = torch.tensor([1.0078125, 2.599609375, 1.458984375], dtype=dtype)
+    return torch.cat((leading.to(device), specials(dtype, device)))
+
+
 STRICT_CASES += [
     Case(
         "mv_computed_matrix_layout",
@@ -2255,6 +2685,22 @@ STRICT_CASES += [
         grid={"numerics": STRICT_MODES},
     ),
     Case(
+        "loss_intermediate_rounding",
+        _loss_rounding,
+        _loss_inputs,
+        grid={
+            "numerics": STRICT_MODES,
+            "upcast": (False, True),
+            "operation": (
+                "binary_cross_entropy",
+                "binary_cross_entropy_forward",
+                "soft_margin",
+                "smooth_l1",
+                "mse",
+            ),
+        },
+    ),
+    Case(
         "narrow_intermediate_rounding",
         _narrow_rounding,
         _narrow_inputs,
@@ -2316,6 +2762,21 @@ STRICT_CASES += [
         check={"code": ("@triton.jit",)},
     ),
 ]
+
+
+# Mutation, multiplication, unary, min/max and clamp rows.
+
+
+def _mul_input_provenance_calls(p):
+    values = specials(p.dtype, p.device)
+    shared = torch.empty(2052, device=p.device, dtype=p.dtype)
+    shared[:1026], shared[1026:] = values[4], values[1]
+    calls = [(shared[:1025], shared[1026:2051])]
+    # Read-only input aliasing and pointer alignment can change without guards.
+    for left, right in ((0, 1), (0, 0), (1, 1), (0, 0), (1, 1)):
+        a = values[4:5].repeat(1025 + left)[left:]
+        calls.append((a, values[1:2].repeat(1025 + right)[right:]))
+    return [(a.view(p.input_dtype), b.view(p.input_dtype)) for a, b in calls]
 
 
 def _mul_prior_reader(p, a, b, dst):
@@ -2512,6 +2973,22 @@ def _arange_by_8(t):
 
 
 STRICT_CASES += [
+    Case(
+        "mul_input_provenance",
+        lambda p, a, b: a.view(p.dtype) * b.view(p.dtype),
+        _mul_input_provenance_calls,
+        dtypes=(torch.float64,),
+        grid={
+            "numerics": STRICT_MODES,
+            "cudagraphs": (False, True),
+            "input_dtype": (torch.float64, torch.int64, torch.float32),
+        },
+        check=lambda p: {
+            "options": {"triton.cudagraphs": p.cudagraphs},
+            "code": ("@triton.jit",),
+            "frames": 1,
+        },
+    ),
     # A read of an operand before its in-place or out= update keeps the old value.
     Case(
         "mul_prior_reader_mutation",
@@ -3082,6 +3559,501 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
                     ):
                         target(predicate, a, b)
 
+    @dtypes(torch.float32)
+    @parametrize(
+        "case",
+        (
+            "masked_fill",
+            "value_only",
+            "where",
+            "func_grad",
+            "cudagraph",
+            "detached",
+            "subclass_input",
+            "subclass_mask",
+            "custom_autograd",
+            "subclass_extracted_mask",
+        ),
+    )
+    def test_masked_fill_backward_provenance(self, device, dtype, case):
+        from torch.testing._internal.two_tensor import TwoTensor
+
+        mask = torch.arange(528, device=device) % 3 == 0
+        wrapped_mask = TwoTensor(mask, mask.clone())
+        grad = torch.randn(528, dtype=dtype, device=device)
+        x = torch.zeros_like(grad, requires_grad=case != "value_only")
+        value = torch.ones((), dtype=dtype, device=device, requires_grad=True)
+        subclass = case in ("subclass_input", "subclass_mask")
+        if subclass:
+            if case == "subclass_input":
+                x = TwoTensor(x.detach(), x.detach().clone()).requires_grad_()
+            else:
+                mask = wrapped_mask
+            grad = TwoTensor(grad, grad.clone())
+
+        class CustomMaskedFill(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, inp, fill):
+                ctx.save_for_backward(mask)
+                return inp.masked_fill(mask, fill)
+
+            @staticmethod
+            def backward(ctx, upstream):
+                (saved_mask,) = ctx.saved_tensors
+                zero = torch.full((), 0.0, device=device, dtype=dtype)
+                return (
+                    torch.where(saved_mask, zero, upstream),
+                    torch.where(saved_mask, upstream, zero).sum(),
+                )
+
+        def fn(inp, fill):
+            if case == "subclass_extracted_mask":
+                return inp.masked_fill(wrapped_mask.clone().a, fill)
+            if case == "custom_autograd":
+                return CustomMaskedFill.apply(inp, fill)
+            if case == "detached":
+                return (
+                    torch.where(mask, fill, inp),
+                    inp.detach().masked_fill(mask, fill.detach()),
+                )
+            if case == "where":
+                return torch.where(mask, fill, inp)
+            return inp.masked_fill(mask, fill)
+
+        if case == "func_grad":
+            call = torch.func.grad(
+                lambda inp, fill: (fn(inp, fill) * grad).sum(), argnums=(0, 1)
+            )
+            expected = call(x, value)
+        else:
+            call = fn
+            inputs = (value,) if case == "value_only" else (x, value)
+            eager = fn(x, value)
+            expected = torch.autograd.grad(
+                eager[0] if case == "detached" else eager, inputs, grad
+            )
+        options = {"numerics": "strict"}
+        if case == "cudagraph":
+            options["triton.cudagraphs"] = True
+        result = torch.compile(call, fullgraph=True, options=options)(x, value)
+        actual = (
+            result
+            if case == "func_grad"
+            else torch.autograd.grad(
+                result[0] if case == "detached" else result, inputs, grad
+            )
+        )
+        if subclass:
+            actual, expected = tree_map_only(
+                TwoTensor, lambda t: (t.a, t.b), (actual, expected)
+            )
+        assert_strict_equal(actual, expected)
+
+    @ops(
+        [op for op in op_db if op.name in ("sigmoid", "tanh")],
+        allowed_dtypes=COMPLEX_DTYPES,
+    )
+    @parametrize("numerics", STRICT_MODES)
+    def test_complex_activation_backward(self, device, dtype, op, numerics):
+        values = specials(dtype.to_real(), device)
+        count = 17 * 61
+        g = torch.complex(values, values.roll(1))
+        y = torch.complex(values.roll(2), values.roll(3))
+        g, y = (t.repeat((count + t.numel() - 1) // t.numel())[:count] for t in (g, y))
+
+        def storage(t, step):
+            result = torch.empty(step * count + 1, dtype=dtype, device=device)[1::step]
+            result.copy_(t)
+            return result
+
+        offset_g, offset_y = storage(g, 1), storage(y, 1)
+        transposed_g, transposed_y = (
+            t.reshape(17, 61).t() for t in (offset_g, offset_y)
+        )
+        backward = getattr(torch.ops.aten, f"{op.name}_backward").default
+        # Prefixes, full blocks, scalar tails, native output ordering, and fresh
+        # storage after MathBits resolution all use the same small edge panel.
+        pairs = (
+            (g, y),
+            (offset_g, offset_y),
+            (transposed_g, transposed_y),
+            (storage(g, 2).reshape(17, 61).t(), storage(y, 2).reshape(17, 61).t()),
+            (transposed_g, y.reshape(61, 17)),
+            (transposed_g[:, :1], transposed_y),
+            (transposed_g.conj(), transposed_y._neg_view()),
+            (offset_g.clone(), offset_y),
+        )
+
+        def backward_panels(*tensors):
+            return tuple(
+                backward(grad, output)
+                for grad, output in zip(tensors[::2], tensors[1::2], strict=True)
+            )
+
+        args = tuple(tensor for pair in pairs for tensor in pair)
+        self.check_strict(
+            backward_panels, args, numerics=numerics, code=("@triton.jit",)
+        )
+
+        def selected_backward(grad, output, selector):
+            indices = selector.nonzero().flatten()
+            return backward(grad[indices], output[indices])
+
+        selector = torch.tensor(
+            [True, False, True, True, False, False, True, False], device=device
+        )
+        grad = torch.ones(8, dtype=dtype, device=device)
+        output = torch.full_like(grad, 0.25 + 0.5j)
+        self.check_strict(
+            selected_backward,
+            *[
+                (grad, output, m)
+                for m in (selector, ~selector, torch.zeros_like(selector))
+            ],
+            numerics=numerics,
+            dynamo={"capture_dynamic_output_shape_ops": True},
+        )
+
+    @dtypes(*ALL_COMPLEX_DTYPES)
+    @parametrize("numerics", STRICT_MODES)
+    def test_complex_storage_views(self, device, dtype, numerics):
+        def storage_views(x):
+            components = torch.view_as_real(x)
+            return (
+                x,
+                components,
+                components + 1,
+                x.real + 1,
+                x.imag + 1,
+                torch.view_as_real(torch.view_as_complex(components)) + 2,
+            )
+
+        x = _complex_storage_values(dtype, device)
+        views = (x, x._neg_view(), x[::2]._neg_view())
+        results = self.check_strict(
+            storage_views, *[(v,) for v in views], numerics=numerics, lazy_flags=True
+        )
+        for (actual, _), view in zip(results, views, strict=True):
+            self.assertTrue(torch._C._is_alias_of(actual[0], view))
+            self.assertTrue(torch._C._is_alias_of(actual[1], view))
+
+    @dtypes(*ALL_COMPLEX_DTYPES)
+    @parametrize("numerics", STRICT_MODES)
+    def test_complex_cloned_outputs_autograd_cache(self, device, dtype, numerics):
+        from torch._inductor.utils import fresh_cache
+
+        def cloned_outputs(a):
+            return a.clone(), a.clone()
+
+        x = _complex_storage_values(dtype, device)
+        with (
+            fresh_cache(),
+            config.patch(fx_graph_cache=True, force_disable_caches=False),
+            torch._functorch.config.patch(
+                enable_autograd_cache=True, enable_remote_autograd_cache=False
+            ),
+        ):
+            compiled = torch.compile(
+                cloned_outputs, fullgraph=True, options={"numerics": numerics}
+            )
+            backward_compiler = torch.compile(backend="eager", fullgraph=True)
+            for cache_hit in (False, True):
+                torch._dynamo.reset()
+                hits = counters["aot_autograd"]["autograd_cache_hit"]
+                base = x.clone().requires_grad_()
+                expected_base = base.detach().clone().requires_grad_()
+                actual = compiled(base)
+                expected = cloned_outputs(expected_base)
+                if cache_hit:
+                    self.assertGreater(
+                        counters["aot_autograd"]["autograd_cache_hit"], hits
+                    )
+                # Prime the cached backward with tensor gradients before testing None.
+                zeros = tuple(torch.zeros_like(output) for output in actual)
+                assert_strict_equal(
+                    torch.autograd.grad(actual, base, zeros, retain_graph=True),
+                    torch.autograd.grad(
+                        expected, expected_base, zeros, retain_graph=True
+                    ),
+                )
+                self.assert_optional_output_gradients(
+                    actual,
+                    expected,
+                    base,
+                    expected_base,
+                    x,
+                    backward_compiler=backward_compiler,
+                )
+
+    @dtypes(*ALL_COMPLEX_DTYPES)
+    @parametrize("numerics", STRICT_MODES)
+    def test_complex_component_mutation(self, device, dtype, numerics):
+        def mutate_components(x, operation, view):
+            components = torch.view_as_real(x)
+            original = components.clone()
+            if view == "full":
+                destination = components
+            elif view == "real":
+                destination = components[:, 0]
+            elif view == "nested":
+                destination = components[::2, 0]
+            else:
+                destination = components.diagonal()
+            if operation == "add":
+                destination.add_(1)
+            elif operation == "mul":
+                destination.mul_(2)
+                destination.mul_(0.5)
+            else:
+                destination.copy_(destination + 1)
+            return original, components, x, components + 2
+
+        x = _complex_storage_values(dtype, device)
+        compiled = torch.compile(
+            mutate_components, fullgraph=True, options={"numerics": numerics}
+        )
+        for operation, view, strided in itertools.product(
+            ("add", "mul", "copy"),
+            ("full", "real", "nested", "diagonal"),
+            (False, True),
+        ):
+            torch._dynamo.reset()
+            if strided:
+                base = torch.full(
+                    (2 * x.numel() + 1,), 7 + 8j, dtype=dtype, device=device
+                )
+                base[1::2].copy_(x)
+            else:
+                base = x.clone()
+            expected_base = base.clone()
+            actual_view = (base[1::2] if strided else base)._neg_view()
+            expected_view = (
+                expected_base[1::2] if strided else expected_base
+            )._neg_view()
+            expected = mutate_components(expected_view, operation, view)
+            actual = compiled(actual_view, operation, view)
+            assert_strict_equal(actual, expected)
+            assert_strict_equal(base, expected_base)
+            self.assertEqual(
+                [t.is_neg() for t in actual], [t.is_neg() for t in expected]
+            )
+            self.assertEqual(
+                [torch._C._is_alias_of(t, actual_view) for t in actual],
+                [torch._C._is_alias_of(t, expected_view) for t in expected],
+            )
+
+    @dtypes(*ALL_COMPLEX_DTYPES)
+    @parametrize("numerics", STRICT_MODES)
+    def test_complex_local_component_mutation(self, device, dtype, numerics):
+        def local_mutation(a, tracked, view):
+            allocation = a.clone()
+            x = allocation._neg_view()
+            components = torch.view_as_real(x)
+            old = components.clone()
+            destination = (
+                components
+                if view == "full"
+                else components[:, 0]
+                if view == "real"
+                else components.diagonal()
+            )
+            if tracked:
+                destination.add_(1)
+            else:
+                with torch.no_grad():
+                    destination.mul_(2)
+            middle = components.clone()
+            if tracked:
+                destination.add_(2)
+            else:
+                with torch.no_grad():
+                    destination.mul_(3)
+            return (
+                old * old + middle * middle + components * components,
+                components,
+                x,
+                allocation,
+            )
+
+        upstream = _mutation_upstream(dtype, device)
+        compiled = torch.compile(
+            local_mutation, fullgraph=True, options={"numerics": numerics}
+        )
+        for tracked, view in itertools.product(
+            (False, True), ("full", "real", "diagonal")
+        ):
+            torch._dynamo.reset()
+            base = (
+                torch.view_as_complex(
+                    torch.tensor(_MUTATION_INPUT, dtype=dtype.to_real(), device=device)
+                )
+                .clone()
+                .requires_grad_()
+            )
+            expected_base = base.detach().clone().requires_grad_()
+            expected = local_mutation(expected_base, tracked, view)
+            actual = compiled(base, tracked, view)
+            assert_strict_equal(actual, expected)
+            assert_strict_equal(base, expected_base)
+            self.assertEqual(
+                [torch._C._is_alias_of(t, base) for t in actual],
+                [torch._C._is_alias_of(t, expected_base) for t in expected],
+            )
+            self.assertEqual(
+                [t.is_neg() for t in actual], [t.is_neg() for t in expected]
+            )
+            for tensor in actual[1:]:
+                self.assertTrue(torch._C._is_alias_of(tensor, actual[3]))
+            assert_strict_equal(
+                torch.autograd.grad(actual[0], base, upstream)[0],
+                torch.autograd.grad(expected[0], expected_base, upstream)[0],
+            )
+            assert_strict_equal(base, expected_base)
+
+    @dtypes(*ALL_COMPLEX_DTYPES)
+    @parametrize("numerics", STRICT_MODES)
+    def test_complex_mutated_input_gradients(self, device, dtype, numerics):
+        def mutated_input(a, linear):
+            components = torch.view_as_real(a)
+            old = components.clone()
+            with torch.no_grad():
+                components.mul_(2)
+            result = (
+                old + components * 3 if linear else old * old + components * components
+            )
+            return result, components, a
+
+        upstream = _mutation_upstream(dtype, device)
+        compiled = torch.compile(
+            mutated_input, fullgraph=True, options={"numerics": numerics}
+        )
+        compile_backward = torch.compile(backend="eager", fullgraph=True)
+        for linear in (False, True):
+            torch._dynamo.reset()
+            for kind in ("nonview", "view", "offset", "cached"):
+                if kind == "cached":
+                    torch._dynamo.reset()
+                base, view = _complex_input_view(kind, dtype, device)
+                expected_base, expected_view = _complex_input_view(kind, dtype, device)
+                hits = counters["aot_autograd"]["autograd_cache_hit"]
+                expected = mutated_input(expected_view, linear)
+                actual = compiled(view, linear)
+                assert_strict_equal(actual, expected)
+                self.assertEqual(
+                    [t.is_neg() for t in actual], [t.is_neg() for t in expected]
+                )
+                self.assertTrue(torch._C._is_alias_of(actual[1], actual[2]))
+                self.assertTrue(torch._C._is_alias_of(actual[2], base))
+                with (
+                    compiled_autograd._enable(compile_backward)
+                    if kind == "cached"
+                    else nullcontext()
+                ):
+                    grad = torch.autograd.grad(actual[0], base, upstream)[0]
+                assert_strict_equal(
+                    grad, torch.autograd.grad(expected[0], expected_base, upstream)[0]
+                )
+                if kind == "cached":
+                    self.assertEqual(
+                        counters["aot_autograd"]["autograd_cache_hit"], hits + 1
+                    )
+                # A saved alias must not be donated to backward and overwrite input storage.
+                assert_strict_equal(base, expected_base)
+
+    @dtypes(*ALL_COMPLEX_DTYPES)
+    @parametrize("numerics", STRICT_MODES)
+    def test_complex_symbolic_alias_cache(self, device, dtype, numerics):
+        def symbolic_alias(a, sizes, negate_before_slice):
+            with torch.no_grad():
+                a.add_(1)
+            view = a._neg_view() if negate_before_slice else a
+            length = sizes.shape[0]
+            if negate_before_slice:
+                length = int(length * 0.5)
+            view = view.reshape(-1)[:length]
+            if not negate_before_slice:
+                view = view._neg_view()
+            return a * 2, view
+
+        grad_values = torch.view_as_complex(_mutation_upstream(dtype, device))
+        grad_storage = torch.stack((grad_values, grad_values), dim=-1)
+        for negate_before_slice in (False, True):
+            scale = 2 if negate_before_slice else 1
+            torch._dynamo.reset()
+            compiled = torch.compile(
+                symbolic_alias,
+                fullgraph=True,
+                dynamic=True,
+                options={"numerics": numerics},
+            )
+            base, view = _complex_input_view("view", dtype, device)
+            warm = compiled(
+                view, torch.empty(3 * scale, device=device), negate_before_slice
+            )
+            torch.autograd.grad(warm, base, tuple(torch.ones_like(t) for t in warm))
+            torch._dynamo.reset()
+            hits = counters["aot_autograd"]["autograd_cache_hit"]
+            for size in (3, 5):
+                base, view = _complex_input_view("view", dtype, device)
+                ref_base, ref_view = _complex_input_view("view", dtype, device)
+                sizes = torch.empty(size * scale, device=device)
+                expected = symbolic_alias(ref_view, sizes, negate_before_slice)
+                actual = compiled(view, sizes, negate_before_slice)
+                assert_strict_equal(actual, expected)
+                self.assertTrue(torch._C._is_alias_of(actual[1], view))
+                self.assertEqual(
+                    (
+                        actual[1].stride(),
+                        actual[1].storage_offset(),
+                        actual[1].is_neg(),
+                    ),
+                    (
+                        expected[1].stride(),
+                        expected[1].storage_offset(),
+                        expected[1].is_neg(),
+                    ),
+                )
+                grad = grad_storage[:size, 0]
+                saved_grad = grad.clone()
+                assert_strict_equal(
+                    torch.autograd.grad(actual[1], base, grad)[0],
+                    torch.autograd.grad(expected[1], ref_base, grad)[0],
+                )
+                assert_strict_equal(base, ref_base)
+                assert_strict_equal(grad, saved_grad)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], hits + 1)
+
+    @dtypes(*ALL_COMPLEX_DTYPES)
+    @parametrize("numerics", STRICT_MODES)
+    def test_negative_view_add_mutation(self, device, dtype, numerics):
+        def real_mutation(a, local):
+            allocation = a.clone() if local else a
+            view = allocation._neg_view() if local else a
+            old = view.clone()
+            view.add_(1)
+            return old, view, allocation
+
+        values = _storage_real_values(dtype.to_real(), device)
+        compiled = torch.compile(
+            real_mutation, fullgraph=True, options={"numerics": numerics}
+        )
+        for local, empty in itertools.product((False, True), (False, True)):
+            base = values.clone()
+            expected_base = base.clone()
+            a = base[:0] if empty else base[1::2]
+            expected_a = expected_base[:0] if empty else expected_base[1::2]
+            if not local:
+                a, expected_a = a._neg_view(), expected_a._neg_view()
+            actual = compiled(a, local)
+            expected = real_mutation(expected_a, local)
+            assert_strict_equal(actual, expected)
+            assert_strict_equal(base, expected_base)
+            self.assertEqual(
+                [t.is_neg() for t in actual], [t.is_neg() for t in expected]
+            )
+            self.assertTrue(torch._C._is_alias_of(actual[1], actual[2]))
+            self.assertEqual(torch._C._is_alias_of(actual[1], a), not local)
+
     @ops(
         [op for op in op_db if op.name == "_native_batch_norm_legit"],
         allowed_dtypes=FLOAT_DTYPES,
@@ -3144,6 +4116,378 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
                     "realize_reads_threshold": 0,
                 },
             )
+
+    @dtypes(torch.float32)
+    @parametrize("numerics", STRICT_MODES)
+    @parametrize("source", ("power", "product", "floor", "difference"))
+    def test_whole_input_stride_power(self, device, dtype, numerics, source):
+        env = ShapeEnv()
+        u, v, k = [env.create_unbacked_symint() for _ in range(3)]
+        torch._check(u >= 3)
+        torch._check(v >= 3)
+        torch._check(u > v)
+        torch._check(k >= 0)
+        stride = {
+            "power": u**2,
+            "product": u * v,
+            "floor": u // 2,
+            "difference": u - v,
+        }[source]
+        mode = FakeTensorMode(shape_env=env)
+        with mode:
+            fake = torch.empty(
+                (2 * (stride**2 + k**2) + 3,), device=device, dtype=dtype
+            ).as_strided((3, 3), (stride, 1))
+        env.pending_fresh_unbacked_symbols.clear()
+        gm, *_ = _as_strided_stride_graph(_square, _square)
+        FakeTensorProp(gm, mode=mode).propagate(fake, k)
+        _preserve_strides(gm, numerics)
+        for stride, known in ((9, 0), (10, 3)):
+            tensor = torch.empty(
+                2 * (stride**2 + known**2) + 3, device=device, dtype=dtype
+            ).as_strided((3, 3), (stride, 1))
+            self.assertEqual(gm(tensor, known), stride**2 + known**2)
+
+    @dtypes(torch.float32)
+    @parametrize("numerics", STRICT_MODES)
+    def test_preserve_symbolic_strides_input_mutation(self, device, dtype, numerics):
+        # Input producers must read the incoming geometry before mutations.
+        for symbolic_shape, (mutation, args) in itertools.product(
+            (False, True), STRIDE_MUTATIONS
+        ):
+            shape_env = ShapeEnv()
+            u = shape_env.create_unbacked_symint()
+            torch._check(u >= 3)
+            mode = FakeTensorMode(shape_env=shape_env)
+            with mode:
+                fake = torch.empty_strided(
+                    (3, u if symbolic_shape else 3), (u, 1), device=device, dtype=dtype
+                )
+            gm, x, _, mutated = _mutation_stride_graph(mutation, args, producer=False)
+            FakeTensorProp(gm, mode=mode).propagate(fake)
+            self.assertEqual(x.meta["val"].stride()[1], 1)
+            _preserve_strides(gm, numerics)
+            nodes = list(gm.graph.nodes)
+            for node in nodes:
+                if node.target in (
+                    torch.ops.aten.sym_stride.int,
+                    torch.ops.aten.sym_size.int,
+                ):
+                    self.assertLess(nodes.index(node), nodes.index(mutated))
+            for count in (3, 5):
+                tensor = torch.empty_strided(
+                    (3, count if symbolic_shape else 3),
+                    (count, 1),
+                    device=device,
+                    dtype=dtype,
+                )
+                expected = (
+                    (1, count) if mutation == "transpose_" else (3 * count, count, 1)
+                )
+                self.assertEqual(gm(tensor), expected)
+                self.assertEqual(tensor.stride(), expected)
+
+    @dtypes(torch.float32)
+    @parametrize("numerics", STRICT_MODES)
+    def test_preserve_symbolic_strides_producer_mutation(self, device, dtype, numerics):
+        for mutation, args in STRIDE_MUTATIONS:
+            mode = FakeTensorMode(shape_env=ShapeEnv())
+            with mode:
+                fake = torch.empty((3, 4), device=device, dtype=dtype)
+            gm, _, producer, mutated = _mutation_stride_graph(
+                mutation, args, producer=True
+            )
+            FakeTensorProp(gm, mode=mode).propagate(fake)
+            self.assertTrue(producer.meta["unbacked_bindings"])
+            _preserve_strides(gm, numerics)
+            nodes = list(gm.graph.nodes)
+            for node in nodes:
+                if node.target == torch.ops.aten.sym_size.int:
+                    self.assertLess(nodes.index(producer), nodes.index(node))
+                    self.assertLess(nodes.index(node), nodes.index(mutated))
+            for count in (3, 5, 9):
+                tensor = torch.zeros((3, 4), device=device, dtype=dtype)
+                tensor.view(-1)[:count] = 1
+                expected = getattr(tensor.nonzero(), mutation)(*args).stride()
+                self.assertEqual(gm(tensor), expected)
+
+    @dtypes(torch.float32)
+    @parametrize("numerics", STRICT_MODES)
+    def test_preserve_symbolic_strides_known_term(self, device, dtype, numerics):
+        # Independently known terms belong in the reconstructed remainder.
+        terms = {
+            "identity": (lambda graph, k: k, lambda k: k),
+            "square": (_square, lambda k: k * k),
+            "floor": (
+                lambda graph, k: graph.call_function(operator.floordiv, (k, 2)),
+                lambda k: k // 2,
+            ),
+        }
+        for offset_term, evaluate in terms.values():
+            shape_env = ShapeEnv()
+            u, k = [shape_env.create_unbacked_symint() for _ in range(2)]
+            torch._check(u >= 3)
+            torch._check(k >= 3)
+            mode = FakeTensorMode(shape_env=shape_env)
+            with mode:
+                fake = torch.empty(
+                    (2 * (u + k + evaluate(k)) + 3,), device=device, dtype=dtype
+                ).as_strided((3, 3), (u + k, 1))
+            # These symbols were bound before entering this nested graph.
+            shape_env.pending_fresh_unbacked_symbols.clear()
+            gm, tensor, scalar, view = _as_strided_stride_graph(
+                lambda graph, stride: stride, offset_term
+            )
+            FakeTensorProp(gm, mode=mode).propagate(fake, k)
+            _preserve_strides(gm, numerics)
+            nodes = list(gm.graph.nodes)
+            for node in nodes:
+                if node.target == torch.ops.aten.sym_stride.int:
+                    self.assertLess(nodes.index(tensor), nodes.index(node))
+                    self.assertLess(nodes.index(node), nodes.index(view))
+                elif node.target in (
+                    operator.add,
+                    operator.mul,
+                    operator.floordiv,
+                    operator.pow,
+                ):
+                    self.assertLess(nodes.index(scalar), nodes.index(node))
+            for unknown, known in ((16, 4), (7, 3), (9, 5)):
+                tensor = torch.empty(256, device=device, dtype=dtype).as_strided(
+                    (3, 3), (unknown + known, 1)
+                )
+                self.assertEqual(gm(tensor, known), unknown + known + evaluate(known))
+
+    @dtypes(torch.float32)
+    @parametrize("numerics", STRICT_MODES)
+    def test_preserve_symbolic_strides_stride_query(self, device, dtype, numerics):
+        for target, dim, keyword, result_type in (
+            ("stride", None, False, tuple),
+            ("stride", 0, False, int),
+            ("stride", 0, True, int),
+            (torch.ops.aten.sym_stride.default, None, False, list),
+            (torch.ops.aten.sym_stride.default, None, True, list),
+            (torch.ops.aten.sym_stride.int, 0, False, int),
+            (torch.ops.aten.sym_stride.int, 0, True, int),
+            (torch.ops.aten.sym_stride.int, -2, False, int),
+            (torch.ops.aten.sym_stride.int, -1, False, int),
+        ):
+            shape_env = ShapeEnv()
+            mode = FakeTensorMode(shape_env=shape_env)
+            u = shape_env.create_unbacked_symint()
+            torch._check(u >= 0)
+            with mode:
+                fake = torch.empty_strided((3, 3), (u, 1), device=device, dtype=dtype)
+            graph = torch.fx.Graph()
+            tensor = graph.placeholder("x")
+            args = (tensor,) if dim is None or keyword else (tensor, dim)
+            kwargs = {"dim": dim} if dim is not None and keyword else {}
+            if isinstance(target, str):
+                query = graph.call_method(target, args, kwargs)
+            else:
+                if keyword:
+                    args = ()
+                    kwargs["self"] = tensor
+                query = graph.call_function(target, args, kwargs)
+            graph.output(query)
+            gm = torch.fx.GraphModule({}, graph)
+            FakeTensorProp(gm, mode=mode).propagate(fake)
+            _preserve_strides(gm, numerics)
+            for count in (0, 1, 5):
+                x = torch.empty_strided((3, 3), (count, 1), device=device, dtype=dtype)
+                expected = (
+                    list(x.stride())
+                    if result_type is list
+                    else x.stride()
+                    if dim is None
+                    else x.stride(dim)
+                )
+                actual = gm(x)
+                self.assertIs(type(actual), result_type)
+                self.assertEqual(actual, expected)
+
+    @dtypes(torch.float32)
+    def test_materialize_symints(self, device, dtype):
+        csr = torch.tensor([[1.0, 0.0], [0.0, 2.0]]).to_sparse_csr()
+        for tensor in (csr, csr.to("meta"), FakeTensorMode().from_tensor(csr)):
+            shape_env = ShapeEnv()
+            symbol = shape_env.create_unbacked_symint()
+            graph = torch.fx.Graph()
+            graph.placeholder("s").meta["val"] = symbol
+            graph.placeholder("csr").meta["val"] = tensor
+            graph.output(graph.materialize_symints((symbol + 1,)))
+            graph.lint()
+            self.assertEqual(torch.fx.GraphModule({}, graph)(7, csr), [8])
+
+        combinations = [
+            ("shared", (0, 1)),
+            ("shared", (1, 0)),
+            ("floor", (0, 1)),
+            ("floor", (1, 0)),
+        ]
+        combinations += [
+            (kind, order)
+            for kind in ("overcomplete", "scaled", "symbolic")
+            for order in itertools.permutations(range(3))
+        ]
+        for kind, order in combinations:
+            shape_env = ShapeEnv()
+            mode = FakeTensorMode(shape_env=shape_env)
+            u, v, w, scale, weight = [
+                shape_env.create_unbacked_symint() for _ in range(5)
+            ]
+            for symbol in (u, v, w):
+                torch._check(symbol >= 3)
+            torch._check(u > v)
+            torch._check(scale >= 0)
+            torch._check(weight >= 0)
+            if kind in ("shared", "floor"):
+                producers = (u + v if kind == "shared" else u // 2 + v, u + w)
+            elif kind == "symbolic":
+                producers = (
+                    scale * u + v,
+                    u + scale * v,
+                    (scale + 2) * u + (scale + 3) * v,
+                )
+            else:
+                producers = (u + v, u - v, u + 2 * v)
+                if kind == "scaled":
+                    producers = tuple(scale * producer for producer in producers)
+            producers = tuple(producers[i] for i in order)
+            values = (
+                sum(producers),
+                producers[0] - producers[1],
+                scale * producers[0] + weight * sum(producers[1:]),
+            )
+            with mode:
+                fake = torch.empty_strided(
+                    (3,) * len(producers), producers, device=device, dtype=dtype
+                )
+            graph = torch.fx.Graph()
+            graph.placeholder("x").meta["val"] = fake
+            graph.placeholder("scale").meta["val"] = scale
+            graph.placeholder("weight").meta["val"] = weight
+            graph.output(tuple(graph.materialize_symints(values)))
+            graph.lint()
+            gm = torch.fx.GraphModule({}, graph)
+            self.assertTrue(
+                all(
+                    node.meta.get("val") is not None
+                    for node in graph.nodes
+                    if node.op == "call_function"
+                )
+            )
+            for concrete in ((7, 3, 4, 2, 3), (8, 4, 5, 3, 2), (9, 5, 6, 0, 1)):
+                substitutions = {
+                    symbol.node.expr: value
+                    for symbol, value in zip(
+                        (u, v, w, scale, weight), concrete, strict=True
+                    )
+                }
+                strides = tuple(
+                    int(producer.node.expr.subs(substitutions))
+                    for producer in producers
+                )
+                x = torch.empty_strided(
+                    (3,) * len(producers), strides, device=device, dtype=dtype
+                )
+                expected = tuple(
+                    int(value.node.expr.subs(substitutions)) for value in values
+                )
+                self.assertEqual(gm(x, concrete[3], concrete[4]), expected)
+
+    @dtypes(torch.float32)
+    @parametrize("numerics", STRICT_MODES)
+    @parametrize("source,view", COND_STRIDE_SCENARIOS)
+    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
+    def test_cond_branch_view_strides(self, device, dtype, numerics, source, view):
+        # Branch inputs can expose whole stride expressions without exposing the
+        # individual symbols needed by their view strides.
+        def fn(mask1, mask2, mask3, predicate):
+            u = torch.nonzero(mask1).shape[0]
+            torch._check(u >= 3)
+            stride1 = 1
+            if source in (
+                "sum",
+                "two_sources",
+                "mixed_sign",
+                "shared_leading",
+                "floor_composite",
+            ):
+                v = torch.nonzero(mask2).shape[0]
+                torch._check(v >= 3)
+                stride0 = u + v
+                if source != "sum":
+                    w = torch.nonzero(mask3).shape[0]
+                    torch._check(w >= 3)
+                    if source == "mixed_sign":
+                        torch._check(u > v)
+                        torch._check(v > w)
+                        stride0, stride1 = u - v, v - w
+                    elif source in ("shared_leading", "floor_composite"):
+                        stride1 = u + w
+                        if source == "floor_composite":
+                            stride0 = u // 2 + v
+                    else:
+                        stride1 = w + v
+            elif source == "negative":
+                stride0 = u - 1
+            elif source == "scaled_positive":
+                stride0 = 2 * u + 1
+            elif source == "scaled_negative":
+                stride0 = 3 * u - 2
+            elif source == "nonlinear":
+                stride0 = u * u + 1
+            else:
+                stride0 = u + (source == "positive")
+            x = torch.empty_strided(
+                (3, 3), (stride0, stride1), device=device, dtype=dtype
+            )
+            x.fill_(0.5)
+
+            def view_stride(t):
+                if view == "transpose":
+                    return t.t().stride(1)
+                if view == "slice":
+                    return t[::2].stride(0)
+                if view == "diagonal":
+                    return t.diagonal().stride(0)
+                if view == "select":
+                    return t.select(1, 0).stride(0)
+                if view == "unfold":
+                    return t.unfold(0, 1, 2).stride(0)
+                if view == "reshape":
+                    return t[::2, 0].reshape(2, 1).stride(0)
+                return t.stride(0)
+
+            def true_branch(t):
+                return torch.ones((view_stride(t),), device=device, dtype=dtype)
+
+            def false_branch(t):
+                return torch.ones((view_stride(t),), device=device, dtype=dtype) + 1
+
+            return torch.cond(predicate, true_branch, false_branch, (x,))
+
+        calls = []
+        for count in (3, 4, 5):
+            counts = (
+                (count + 4, count + 2, count)
+                if source == "mixed_sign"
+                else (count, 8 - count, count)
+            )
+            if source in ("shared_leading", "floor_composite"):
+                counts = (count, 8 - count, (5, 3, 4)[count - 3])
+            masks = tuple(torch.arange(10, device=device) < n for n in counts)
+            for predicate in (False, True):
+                calls.append((*masks, torch.tensor(predicate, device=device)))
+        self.check_strict(
+            fn,
+            *calls,
+            numerics=numerics,
+            options={"triton.cudagraphs": False},
+            dynamic=True,
+            frames=1,
+        )
 
     @dtypes(*FLOAT_DTYPES)
     @parametrize("numerics", STRICT_MODES)
@@ -3242,6 +4586,379 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
         with self.assertRaisesRegex(Exception, "overflow"):
             compiled(x)
 
+    @dtypes(*FLOAT_DTYPES)
+    @parametrize("op_name", ("addcmul", "addcdiv"))
+    @parametrize("numerics", STRICT_MODES)
+    @torch._dynamo.config.patch(specialize_float=False, capture_scalar_outputs=True)
+    def test_addc_options_gradients(self, device, dtype, op_name, numerics):
+        op = getattr(torch, op_name)
+
+        def fn(a, b, c, value):
+            if isinstance(value, torch.Tensor):
+                value = value.item()
+            return op(a, b, c, value=value)
+
+        inputs = [
+            torch.randn(512, device=device, dtype=dtype, requires_grad=True)
+            for _ in range(3)
+        ]
+        grad = torch.randn_like(inputs[0])
+        # Each check_strict call compiles afresh, as each run_and_get_code call did.
+        for value in (0.7, 0.6, -0.7, 1.0):
+            self.check_strict(
+                fn,
+                (*inputs, value),
+                numerics=numerics,
+                grad_outputs=lambda out: grad,
+                code=("@triton.jit",) if value == 0.7 else (),
+            )
+
+        if dtype == torch.float64:
+            values = specials(dtype, device)
+            triples = torch.cartesian_prod(values, values, values).t().contiguous()
+            # Put every triple in both full 1024-element CUDA blocks and the tail.
+            aligned = tuple(torch.cat((t.repeat(3)[:2048], t)) for t in triples)
+            misaligned = tuple(
+                torch.empty(t.numel() + 1, device=device, dtype=dtype)[1:]
+                for t in aligned
+            )
+            for out, inp in zip(misaligned, aligned, strict=True):
+                out.copy_(inp)
+            layouts = (
+                aligned,
+                tuple(t.reshape(3, -1).t() for t in aligned),
+                misaligned,
+                tuple(torch.stack((t, t), dim=1)[:, 0] for t in aligned),
+            )
+            scalars = torch.cat(
+                (
+                    torch.tensor(
+                        [1.0, 0.0, 0.25, float("inf"), -float("inf")], dtype=dtype
+                    ),
+                    values[-4:].cpu(),
+                )
+            )
+            for inputs in layouts:
+                for sample, scalar in enumerate(scalars):
+                    self.check_strict(
+                        fn,
+                        (*inputs, scalar),
+                        numerics=numerics,
+                        code=("@triton.jit",) if sample == 0 else (),
+                    )
+
+    @dtypes(*FLOAT_DTYPES)
+    def test_gaussian_nll_variance_validation(self, device, dtype):
+        x = torch.tensor([0.125, 0.25, 0.5], dtype=dtype, device=device)
+        target = torch.full_like(x, 0.25)
+        var = torch.tensor(
+            [-0.0, torch.finfo(dtype).tiny / 2, 1.0],
+            dtype=dtype,
+            device=device,
+            requires_grad=True,
+        )
+
+        def fn(x, target, var):
+            return torch.nn.functional.gaussian_nll_loss(
+                x, target, var, full=True, eps=0.125, reduction="none"
+            )
+
+        def unused_loss(x, target, var):
+            fn(x, target, var)
+            return x
+
+        original_var = var.detach().clone()
+        expected = fn(x, target, var)
+        expected_grad = torch.autograd.grad(expected, var, torch.ones_like(expected))[0]
+        bad_var = torch.full_like(var, -1, requires_grad=True)
+        for partition in (False, True):
+            options = {
+                "numerics": "strict_pointwise",
+                "triton.cudagraphs": True,
+                "graph_partition": partition,
+            }
+            compiled = torch.compile(fn, fullgraph=True, options=options)
+            actual, code = run_and_get_code(compiled, x, target, var)
+            actual_grad = torch.autograd.grad(actual, var, torch.ones_like(actual))[0]
+            assert_strict_equal(
+                (actual, actual_grad, var.detach()),
+                (expected, expected_grad, original_var),
+            )
+            with self.assertRaisesRegex(ValueError, "var has negative entry/entries"):
+                compiled(x, target, bad_var)
+            self.assertIn("@triton.jit", "\n".join(code))
+
+            compiled_unused = torch.compile(
+                unused_loss, fullgraph=True, options=options
+            )
+            assert_strict_equal(compiled_unused(x, target, var), x)
+            with self.assertRaisesRegex(ValueError, "var has negative entry/entries"):
+                compiled_unused(x, target, bad_var)
+
+        def summed_loss(var):
+            return fn(x, target, var).sum()
+
+        grad = torch.func.grad(summed_loss)
+        expected_func_grad = grad(var)
+        compositions = (
+            torch.compile(grad, backend="eager", fullgraph=True),
+            torch.func.grad(
+                torch.compile(summed_loss, backend="eager", fullgraph=True)
+            ),
+        )
+        for compiled_grad in compositions:
+            assert_strict_equal(compiled_grad(var), expected_func_grad)
+            with self.assertRaisesRegex(ValueError, "var has negative entry/entries"):
+                compiled_grad(bad_var)
+
+    @dtypes(torch.float16)
+    @parametrize("numerics", STRICT_MODES)
+    def test_cuda_scalar_opmath(self, device, dtype, numerics):
+        x = _scalar_opmath_inputs(dtype, device)
+        for upcast in (False, True):
+            self.check_strict(
+                _scalar_opmath,
+                (x,),
+                numerics=numerics,
+                upcast=upcast,
+                code=("@triton.jit",),
+            )
+
+    @dtypes(
+        *FLOAT_DTYPES, torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64
+    )
+    @parametrize("numerics", STRICT_MODES)
+    def test_negative_input_storage(self, device, dtype, numerics):
+        """Check negative storage and queries throughout kernel construction."""
+
+        def fn(x, y):
+            old = x.resolve_neg()
+            padded = tuple(
+                torch.nn.functional.pad(x, (1, 1), value=value)
+                for value in (2, 0.0, -0.0)
+            )
+            x.add_(1)
+            return old, x, x + y, x.view_as(x), *padded
+
+        values = edge_values(dtype).to(device)
+        values = torch.cat((values, values[:1]))
+        # Benchmarking allocates an L2-sized flush buffer; with a larger mutated
+        # argument, its peak cannot fund a clone of that argument.
+        l2_bytes = torch.cuda.get_device_properties(device).L2_cache_size
+        values = values.repeat(max(32, 2 * l2_bytes // values.nbytes + 1))
+        options = {"numerics": numerics, "triton.cudagraphs": True}
+        compiled = torch.compile(fn, fullgraph=True, options=options)
+        for call_index, offset in enumerate((0, 1, 0)):
+            base = torch.empty(values.numel() + offset, device=device, dtype=dtype)
+            base = base[offset:]
+            base.copy_(values)
+            expected_base = base.clone()
+            x, y = base._neg_view(), torch.full_like(base, 2)
+            expected = fn(expected_base._neg_view(), y)
+            if call_index == 0:
+                # With the peak at the current allocation, the autotuner has no memory
+                # budget and copies the mutated negative-view arguments to the CPU.
+                torch.accelerator.reset_peak_memory_stats()
+                actual, code = run_and_get_code(compiled, x, y)
+                self.assertIn("@triton.jit", "\n".join(code))
+            else:
+                actual = compiled(x, y)
+            assert_strict_equal(actual, expected)
+            assert_strict_equal(base, expected_base)
+            self.assertIs(actual[1], x)
+            self.assertTrue(torch._C._is_alias_of(actual[3], x))
+            self.assertEqual(
+                [v.is_neg() for v in actual], [v.is_neg() for v in expected]
+            )
+
+    @dtypes(*FLOAT_DTYPES)
+    @parametrize("numerics", STRICT_MODES)
+    def test_negative_view_gradients(self, device, dtype, numerics):
+        def read(x):
+            return x.clone() + x.resolve_neg() + x * 2
+
+        base = torch.randn(512, device=device, dtype=dtype, requires_grad=True)
+        self.check_strict(
+            read, (base._neg_view(),), numerics=numerics, grad_outputs=torch.randn_like
+        )
+
+        def local_mutation(a):
+            allocation = a.clone()
+            view = allocation._neg_view()
+            old = view.clone()
+            with torch.no_grad():
+                view.mul_(2)
+            return old * old + view * view, allocation
+
+        base = torch.tensor(
+            [-0.0, 0.0, 1.0, -1.0], dtype=dtype, device=device, requires_grad=True
+        )
+        expected_base = base.detach().clone().requires_grad_()
+        upstream = torch.full_like(base, 2.25)
+        actual = torch.compile(
+            local_mutation, fullgraph=True, options={"numerics": numerics}
+        )(base)
+        expected = local_mutation(expected_base)
+        self.assert_optional_output_gradients(
+            actual, expected, base, expected_base, upstream
+        )
+        allocation_grad = base.detach().clone()
+        original_grad = allocation_grad.clone()
+        assert_strict_equal(
+            torch.autograd.grad(actual[1], base, allocation_grad)[0],
+            torch.autograd.grad(expected[1], expected_base, allocation_grad)[0],
+        )
+        assert_strict_equal(base, expected_base)
+        assert_strict_equal(allocation_grad, original_grad)
+
+    @dtypes(*FLOAT_DTYPES)
+    @parametrize("numerics", STRICT_MODES)
+    def test_negative_view_autograd_cache(self, device, dtype, numerics):
+        from torch._inductor.utils import fresh_cache
+
+        def independent_outputs(a, b, unbind):
+            if unbind:
+                parts = b.unbind()
+                return (
+                    a.clone()._neg_view(),
+                    a.sigmoid() + parts[0].clone(),
+                    parts[1].clone(),
+                )
+            view = a.clone()._neg_view()
+            # GELU backward includes registered prims in the cached recipe.
+            # Repeated sin factors need distinct native owners. Power-zero
+            # derivatives may be saved forward and still need absence pruning.
+            if dtype == torch.float64:
+                return view**0, view**0, torch.nn.functional.gelu(b)
+            call = torch.sin if dtype == torch.float32 else torch.clone
+            return call(view), call(view), torch.nn.functional.gelu(b)
+
+        values = torch.tensor([-0.0, 0.0, math.nan, -1.0], device=device, dtype=dtype)
+        base = values.clone().requires_grad_()
+        expected_base = values.clone().requires_grad_()
+        upstream = torch.full_like(values, 2.25)
+        with (
+            fresh_cache(),
+            config.patch(fx_graph_cache=True, force_disable_caches=False),
+            torch._functorch.config.patch(
+                enable_autograd_cache=True, enable_remote_autograd_cache=False
+            ),
+        ):
+            backward_compiler = torch.compile(backend="eager", fullgraph=True)
+            optional_upstream = torch.stack((upstream * 0, upstream * 0), dim=-1)[
+                :, 0
+            ]._neg_view()
+            for unbind, cache_hit in itertools.product((False, True), (False, True)):
+                torch._dynamo.reset()
+                hits = counters["aot_autograd"]["autograd_cache_hit"]
+                b = values.repeat(2, 1) if unbind else values.clone()
+                b.requires_grad_()
+                expected_b = b.detach().clone().requires_grad_()
+                actual = torch.compile(
+                    independent_outputs, fullgraph=True, options={"numerics": numerics}
+                )(base, b, unbind)
+                expected = independent_outputs(expected_base, expected_b, unbind)
+                assert_strict_equal(actual, expected)
+                weights = tuple(torch.full_like(t, 2.25) for t in actual)
+                expected_inputs = (expected_base, expected_b)
+                assert_strict_equal(
+                    torch.autograd.grad(actual, (base, b), weights, retain_graph=True),
+                    torch.autograd.grad(
+                        expected, expected_inputs, weights, retain_graph=True
+                    ),
+                )
+                compiler = backward_compiler if cache_hit else None
+                # The active unbind needs a local sibling zero while the
+                # shared sigmoid and independent clone keep absent gradients.
+                self.assert_optional_output_gradients(
+                    actual,
+                    expected,
+                    (base, b),
+                    (expected_base, expected_b),
+                    optional_upstream,
+                    selected=2,
+                    backward_compiler=compiler,
+                )
+                # Selecting only the clone leaves the whole multi-output
+                # unbind group inactive, so its input gradient must be None.
+                self.assert_optional_output_gradients(
+                    actual,
+                    expected,
+                    (base, b),
+                    (expected_base, expected_b),
+                    optional_upstream,
+                    backward_compiler=compiler,
+                )
+                if cache_hit:
+                    self.assertGreater(
+                        counters["aot_autograd"]["autograd_cache_hit"], hits
+                    )
+        assert_strict_equal((base, b), (expected_base, expected_b))
+        assert_strict_equal(upstream, torch.full_like(values, 2.25))
+
+    @dtypes(torch.float16)
+    @parametrize("numerics", STRICT_MODES)
+    def test_negative_input_template(self, device, dtype, numerics):
+        # Templates query negative inputs before the scheduler is initialized.
+        a = torch.ones((128, 128), device=device, dtype=dtype)
+        self.check_strict(
+            torch.mm,
+            (a, a.clone()),
+            numerics=numerics,
+            options={"max_autotune": True, "max_autotune_gemm_backends": "TRITON"},
+            code=("tl.dot(",),
+        )
+
+    @dtypes(torch.float32)
+    @parametrize("numerics", STRICT_MODES)
+    def test_negative_fallback_storage(self, device, dtype, numerics):
+        from torch._inductor.compile_fx import compile_fx
+
+        # Fresh fallback storage must not be reused with its lazy neg flag.
+        with torch.library._scoped_library("strict_numerics_test", "FRAGMENT") as lib:
+            lib.define("fresh_neg(Tensor x) -> Tensor")
+
+            def fresh_neg(x):
+                return x.clone()._neg_view()
+
+            lib.impl("fresh_neg", fresh_neg, "CompositeExplicitAutograd")
+            torch.library.register_fake(
+                "strict_numerics_test::fresh_neg",
+                lambda x: torch.empty_like(x)._neg_view(),
+                lib=lib,
+            )
+
+            def fresh_fallback(x):
+                return -torch.ops.strict_numerics_test.fresh_neg(x)
+
+            x = torch.arange(1, 513, device=device, dtype=dtype)
+            self.check_strict(fresh_fallback, (x,), numerics=numerics, lazy_flags=True)
+
+        # fallback_by_default runs the views as fallbacks and compiles only the
+        # annotated consumers.
+        def fallback_views(x):
+            a, b = torch.ops.aten.split.Tensor(x._neg_view(), 512)
+            with torch.fx.traceback.annotate({"compile_with_inductor": 0}):
+                return a, b, a + 1, b + 2
+
+        inputs = [
+            torch.arange(1024 + offset, device=device, dtype=dtype)[offset:]
+            for offset in (0, 1, 0)
+        ]
+        results = self.check_strict(
+            fallback_views,
+            *[(x,) for x in inputs],
+            numerics=numerics,
+            options={"triton.cudagraphs": True, "fallback_by_default": True},
+            backend=functools.partial(compile_fx, decompositions={}),
+            kernel=True,
+            fallbacks=("_neg_view.default", "split.Tensor"),
+            lazy_flags=True,
+        )
+        for x, (actual, _) in zip(inputs, results, strict=True):
+            for tensor in actual[:2]:
+                self.assertTrue(torch._C._is_alias_of(tensor, x))
+
     @dtypes(torch.float64)
     @parametrize("numerics", STRICT_MODES)
     def test_mul_fresh_and_mutated(self, device, dtype, numerics):
@@ -3339,6 +5056,60 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
                     (expected, expected_grad, eager_a),
                 )
                 self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], misses + 2)
+
+    @dtypes(torch.float64)
+    @parametrize("numerics", STRICT_MODES)
+    @parametrize("producer", ("clone", "mutate_clone", "slice"))
+    def test_mul_clone_mutation_backward(self, device, dtype, numerics, producer):
+        values = torch.tensor([1.0, 2.0, 3.0], dtype=dtype, device=device)
+        grad_output = values[2:3].repeat(1025)
+
+        def fn(a, b):
+            if producer == "slice":
+                return a[1:].mul_(b[1:])
+            if producer == "mutate_clone":
+                a.add_(0)
+            return a.clone().mul_(b)
+
+        def operands(offset):
+            length = 1026 if producer == "slice" else 1025
+            return (
+                values[0:1].repeat(length + offset)[offset:],
+                values[1:2].repeat(length).requires_grad_(),
+            )
+
+        counter = CompileCounterWithBackend("inductor")
+        with config.patch({"numerics": numerics, "triton.cudagraphs": False}):
+            compiled = torch.compile(fn, fullgraph=True, backend=counter)
+            for iteration, offset in enumerate((0, 1, 0, 1)):
+                eager_args, args = operands(offset), operands(offset)
+                storage = args[0].untyped_storage()
+                eager = fn(*eager_args)
+                expected_grad = torch.autograd.grad(eager, eager_args[1], grad_output)
+
+                def run(args=args):
+                    actual = compiled(*args)
+                    before_backward = (actual.detach().clone(), args[0].clone())
+                    grads = torch.autograd.grad(actual, args[1], grad_output)
+                    return actual, before_backward, grads
+
+                if iteration == 0:
+                    # Forward and backward each generate one Triton wrapper.
+                    (actual, before_backward, grads), codes = run_and_get_code(run)
+                    self.assertEqual(len(codes), 2)
+                    self.assertTrue(all("@triton.jit" in c for c in codes))
+                else:
+                    actual, before_backward, grads = run()
+                assert_strict_equal(before_backward, (eager, eager_args[0]))
+                self.assertEqual(args[0].untyped_storage(), storage)
+                self.assertEqual(
+                    actual.untyped_storage() == storage, producer == "slice"
+                )
+                assert_strict_equal(grads, expected_grad)
+                self.assertEqual(
+                    args[0].view(torch.int64), before_backward[1].view(torch.int64)
+                )
+        self.assertEqual(counter.frame_count, 1)
 
     @dtypes(torch.float64)
     @parametrize("numerics", STRICT_MODES)

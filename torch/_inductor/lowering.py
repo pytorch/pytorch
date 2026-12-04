@@ -1496,6 +1496,56 @@ def where(cond, a, b):
     dtype = get_promoted_dtype(
         args[1], args[2], type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
     )
+    device = next(
+        (
+            x.get_device_or_error()
+            for x in args
+            if isinstance(x, TensorBox) and is_gpu(x.get_device_or_error().type)
+        ),
+        cond.get_device_or_error(),
+    )
+    if dtype in (
+        torch.complex32,
+        torch.complex64,
+        torch.complex128,
+    ) and is_strict_cuda_triton(device):
+        cond = to_device(cond, device)
+        real_dtype = corresponding_real_dtype(dtype)
+
+        def components_of(x):
+            # Eager promotes on the original device before copying CPU scalars.
+            if (
+                x.get_device().type == "cpu"
+                and not x.get_size()
+                and x.get_dtype() != dtype
+            ):
+                if x.get_dtype().is_complex:
+                    real, imag = complex_components(x)
+                else:
+                    real, imag = (
+                        x,
+                        full([], 0, dtype=x.get_dtype(), device=x.get_device()),
+                    )
+                real, imag = to_dtype(real, real_dtype), to_dtype(imag, real_dtype)
+                return cat(
+                    (
+                        unsqueeze(to_device(real, device), -1),
+                        unsqueeze(to_device(imag, device), -1),
+                    ),
+                    -1,
+                )
+            if x.get_dtype() != dtype:
+                x = _convert_element_type(x, dtype)
+            x = to_device(x, device)
+            return TensorBox.create(ir.ComplexView.create(aten.view_as_real.default, x))
+
+        components = where(unsqueeze(cond, -1), components_of(a), components_of(b))
+        return TensorBox.create(
+            ir.ComplexView.create(
+                aten.view_as_complex.default,
+                ir.ExternKernel.require_contiguous_strides(components),
+            )
+        )
     indices = [i for i, x in enumerate(args) if isinstance(x, TensorBox)]
     for i, x in zip(indices, broadcast_tensors(*[args[i] for i in indices])):
         args[i] = x
@@ -3219,6 +3269,8 @@ _strict_complex_lowerings: dict[Any, tuple[torch.dtype, ...]] = {
             aten.mv.default,
             aten.addcdiv.default,
             aten.addr.default,
+            aten.mul.Tensor,
+            aten.mul.Scalar,
         ],
         (torch.complex64, torch.complex128),
     ),
@@ -3227,7 +3279,11 @@ _strict_complex_lowerings: dict[Any, tuple[torch.dtype, ...]] = {
             aten.clone.default,
             aten.full.default,
             aten.complex.default,
+            aten.lerp.Scalar,
+            aten.lerp.Tensor,
             aten.add.Tensor,
+            aten.where.self,
+            prims.where.default,
             inductor_prims.masked_sum,
             inductor_prims.force_stride_order,
         ],
@@ -3266,6 +3322,10 @@ def fallback_node_due_to_unsupported_type(node: torch.fx.Node, allow_cpu_inputs=
 
     complex_dtypes = _strict_complex_lowerings.get(node.target, ())
     if node.target == aten.add.Tensor and not node.meta.get("is_gradient_acc", False):
+        complex_dtypes = ()
+    if node.target in (aten.mul.Tensor, aten.mul.Scalar) and not any(
+        isinstance(arg, (int, float, complex)) for arg in node.args
+    ):
         complex_dtypes = ()
     value = node.meta.get("val")
     if (
@@ -9745,6 +9805,36 @@ def mul(a, b):
     )
     tensors = [x for x in (a, b) if isinstance(x, TensorBox)]
     strict = any(is_strict_cuda_triton(x.get_device()) for x in tensors)
+    for tensor, scalar in ((a, b), (b, a)):
+        if (
+            strict
+            and isinstance(tensor, TensorBox)
+            and isinstance(scalar, (int, float, complex))
+            and tensor.get_dtype() in (torch.complex64, torch.complex128)
+        ):
+            real, imag = complex_components(tensor)
+            dtype = real.get_dtype()
+            scale = complex(scalar)
+
+            def component(imaginary, x, y):
+                sr, si = (ops.constant(v, dtype) for v in (scale.real, scale.imag))
+                return _complex_scale(sr, si, x, y)[imaginary]
+
+            node = V.graph.current_node
+            fake = node.meta.get("val") if node is not None else None
+            strides = (
+                [s * 2 for s in fake.stride()] + [1]
+                if fake is not None
+                else ir.FlexibleLayout.contiguous_strides([*real.get_size(), 2])
+            )
+            require = functools.partial(
+                ir.ExternKernel.require_exact_strides, exact_strides=strides
+            )
+            parts = [
+                make_pointwise(functools.partial(component, i))(real, imag)
+                for i in (False, True)
+            ]
+            return _complex_from_parts(parts[0], parts[1], require)
     if is_boolean_type(a) and is_boolean_type(b):
         return logical_and(a, b)
     # Like add/sub, eager CUDA mul reads Python scalars in opmath.
@@ -10281,6 +10371,111 @@ def _complex_scale(sr, si, x, y):
 
 def _inf_unit(x, one, zero):
     return ops.copysign(ops.where(ops.isinf(x), one, zero), x)
+
+
+def _jiterator_complex_mul(a, b, c, d, dtype, fused=None, reverse_imag=False):
+    ac, bd, ad, bc = ops.mul(a, c), ops.mul(b, d), ops.mul(a, d), ops.mul(b, c)
+    real = ops.sub(ac, bd)
+    imag = ops.add(ad, bc)
+    if fused is not None:
+        real = ops.where(fused, ops.fma(a, c, ops.neg(bd)), real)
+        fused_imag = ops.fma(b, c, ad) if reverse_imag else ops.fma(a, d, bc)
+        imag = ops.where(fused, fused_imag, imag)
+    both_nan = ops.logical_and(ops.isnan(real), ops.isnan(imag))
+    zero, one = ops.constant(0.0, dtype), ops.constant(1.0, dtype)
+    left_inf = ops.logical_or(ops.isinf(a), ops.isinf(b))
+    right_inf = ops.logical_or(ops.isinf(c), ops.isinf(d))
+
+    def without_nan(x):
+        return ops.where(ops.isnan(x), ops.copysign(zero, x), x)
+
+    a = ops.where(left_inf, _inf_unit(a, one, zero), a)
+    b = ops.where(left_inf, _inf_unit(b, one, zero), b)
+    c = ops.where(left_inf, without_nan(c), c)
+    d = ops.where(left_inf, without_nan(d), d)
+    c = ops.where(right_inf, _inf_unit(c, one, zero), c)
+    d = ops.where(right_inf, _inf_unit(d, one, zero), d)
+    a = ops.where(right_inf, without_nan(a), a)
+    b = ops.where(right_inf, without_nan(b), b)
+    recalc = ops.logical_or(left_inf, right_inf)
+    overflow = ops.logical_or(
+        ops.logical_or(ops.isinf(ac), ops.isinf(bd)),
+        ops.logical_or(ops.isinf(ad), ops.isinf(bc)),
+    )
+    overflow = ops.logical_and(ops.logical_not(recalc), overflow)
+    a = ops.where(overflow, without_nan(a), a)
+    b = ops.where(overflow, without_nan(b), b)
+    c = ops.where(overflow, without_nan(c), c)
+    d = ops.where(overflow, without_nan(d), d)
+    repair = ops.logical_and(both_nan, ops.logical_or(recalc, overflow))
+    infinity = ops.constant(float("inf"), dtype)
+    fixed_real = ops.mul(infinity, ops.sub(ops.mul(a, c), ops.mul(b, d)))
+    fixed_imag = ops.mul(infinity, ops.add(ops.mul(a, d), ops.mul(b, c)))
+    return ops.where(repair, fixed_real, real), ops.where(repair, fixed_imag, imag)
+
+
+@register_lowering([aten.lerp.Scalar, aten.lerp.Tensor], type_promotion_kind=None)
+def complex_lerp(start, end, weight):
+    r"""Generate complex CUDA lerp with the native Jiterator formulas."""
+    if not (start.get_dtype().is_complex and is_strict_cuda_triton(start.get_device())):
+        overload = (
+            aten.lerp.Tensor if isinstance(weight, TensorBox) else aten.lerp.Scalar
+        )
+        return fallback_handler(overload)(start, end, weight)
+    dtype = torch.float64 if start.get_dtype() == torch.complex128 else torch.float32
+    scalar_weight = not isinstance(weight, TensorBox)
+    fused = None
+    if start.get_dtype() in (torch.complex32, torch.complex64):
+        node = V.graph.current_node
+        operands = [start, end] if scalar_weight else [start, end, weight]
+        values = [
+            arg.meta["val"]
+            for arg in cast(tuple[torch.fx.Node, ...], node.args[: len(operands)])
+        ]
+        fused, _ = _cuda_pointwise_prefix_masks(
+            operands, values, node.meta["val"], True, 128
+        )
+    sr, si = complex_components(start)
+    er, ei = complex_components(end)
+    inputs = [to_dtype(x, dtype) for x in (sr, si, er, ei)]
+    if scalar_weight:
+        weight_dtype = torch.complex128 if dtype == torch.float64 else torch.complex64
+        scale = complex(torch.tensor(weight, dtype=weight_dtype).item())
+        wr = full([], scale.real, dtype=dtype, device=start.get_device())
+        wi = full([], scale.imag, dtype=dtype, device=start.get_device())
+    else:
+        wr, wi = complex_components(to_device(weight, start.get_device()))
+        wr, wi = to_dtype(wr, dtype), to_dtype(wi, dtype)
+    inputs.extend((wr, wi))
+    if fused is not None:
+        inputs.append(fused)
+    inputs = broadcast_tensors(*inputs)
+
+    def component(imaginary):
+        def fn(sr, si, er, ei, wr, wi, fused=None):
+            dr, di = ops.sub(er, sr), ops.sub(ei, si)
+            small = ops.lt(ops.hypot(wr, wi), ops.constant(0.5, dtype))
+            lr, li = _jiterator_complex_mul(
+                wr, wi, dr, di, dtype, fused, reverse_imag=scalar_weight
+            )
+            hr, hi = _jiterator_complex_mul(
+                dr,
+                di,
+                ops.sub(ops.constant(1.0, dtype), wr),
+                ops.sub(ops.constant(0.0, dtype), wi),
+                dtype,
+                fused if scalar_weight else None,
+            )
+            return (
+                ops.where(small, ops.add(si, li), ops.sub(ei, hi))
+                if imaginary
+                else ops.where(small, ops.add(sr, lr), ops.sub(er, hr))
+            )
+
+        return make_pointwise(fn)(*inputs)
+
+    real, imag = (to_dtype(component(i), sr.get_dtype()) for i in (False, True))
+    return _complex_from_parts(real, imag, constrain=True)
 
 
 pointwise_add = add
