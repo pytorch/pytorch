@@ -573,6 +573,21 @@ STRICT_CASES += [
         },
     ),
     Case(
+        "cube_fused_consumers",
+        lambda p, x: {
+            "cube": lambda c: c.pow(3),
+            "sum": torch.sum,
+            "negative_square": lambda c: c.pow(-2),
+        }[p.consumer](x.pow(3)),
+        lambda p: (torch.linspace(-1.3, 1.3, 1024, device=p.device).to(p.dtype),),
+        dtypes=HALF_DTYPES,
+        grid={
+            "numerics": STRICT_MODES,
+            "upcast": (False, True),
+            "consumer": ("cube", "sum", "negative_square"),
+        },
+    ),
+    Case(
         "cpu_scalar_arithmetic",
         lambda p, x, c: (
             x * c,
@@ -589,6 +604,34 @@ STRICT_CASES += [
         ),
         dtypes=HALF_DTYPES,
         grid={"numerics": STRICT_MODES, "scalar_dtype": ("float32", "float64")},
+    ),
+    Case(
+        "scalar_power",
+        lambda p, x, exponent: x.pow(exponent),
+        lambda p: (
+            torch.linspace(-2.0, 2.0, 8192, device=p.device, dtype=p.dtype),
+            torch.tensor(p.exponent) if p.source == "cpu_tensor" else p.exponent,
+        ),
+        grid={
+            # 3.0001 and -2.0001 round to 3 and -2 in fp16/bf16, 3.0000001 also in fp32.
+            "exponent": (
+                0.0,
+                1.0,
+                2.0,
+                3.0,
+                -2.0,
+                -1.0,
+                0.5,
+                -0.5,
+                0.7,
+                3.0001,
+                -2.0001,
+                3.0000001,
+            ),
+            "source": ("cpu_tensor", "python"),
+            "upcast": (False, True),
+        },
+        check={"numerics": "strict_pointwise", "kernel": True, "no_fallback": True},
     ),
 ]
 
@@ -2310,8 +2353,6 @@ BACKWARD_XFAIL = frozenset(
         ("mvlgamma_mvlgamma_p_1", "float32"),
         ("mvlgamma_mvlgamma_p_3", "float32"),
         ("mvlgamma_mvlgamma_p_5", "float32"),
-        ("rsqrt", "bfloat16"),
-        ("rsqrt", "float16"),
         ("special_bessel_j0", "float32"),
         ("special_bessel_j1", "float32"),
         ("special_bessel_y0", "float32"),
