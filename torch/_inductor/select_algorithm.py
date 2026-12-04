@@ -2255,6 +2255,11 @@ class TritonTemplateKernel(TritonKernel):
             allow_reduction_invariant_indexing=allow_reduction_invariant_indexing,
         )
 
+    def _mask_shape(self, mask):
+        if mask == self.template_mask and isinstance(self.template_out_shape, tuple):
+            return self.template_out_shape
+        return super()._mask_shape(mask)
+
     def codegen_range_tree(self):
         pass  # ignore default codegen
 

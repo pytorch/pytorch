@@ -1888,7 +1888,8 @@ def _depends_on_storage_offset(node: torch.fx.Node) -> bool:
     storage offset is relative to the storage, and user-defined kernels of any DSL,
     which are opaque and may need an aligned base, for example to build a TMA
     descriptor on the host or on the device. Other opaque consumers, such as custom
-    ops and extern fallback kernels, are intentionally not included.
+    ops and extern fallback kernels, are intentionally not included. Views are
+    followed through single- and multi-output view ops.
     """
     return any(
         user.target is aten.as_strided.default
@@ -2003,6 +2004,12 @@ def remove_noop_ops(graph: torch.fx.Graph):
     """
     Removes both operations that are essentially aten.clone and operations that are essentially aten.alias from the graph.
     """
+    from torch.fx.experimental.proxy_tensor import (
+        _is_original_aten_mutation,
+        _original_aten_mutation_storages,
+        _original_mutation_destination,
+    )
+
     inputs = OrderedSet[torch.fx.Node]()
     input_storages = OrderedSet[int | None]()
     output_storages = OrderedSet[int | None]()
@@ -2047,7 +2054,11 @@ def remove_noop_ops(graph: torch.fx.Graph):
             storage = replaced_storages[storage]
         return storage
 
+    if config.strict_pointwise:
+        mutated_storages.update(_original_aten_mutation_storages(graph))
     for node in graph.nodes:
+        if config.strict_pointwise and _is_original_aten_mutation(node):
+            continue
         if node.target in noop_registry:
             cond, src_index = noop_registry[node.target]
             if isinstance(src_index, int):
@@ -2081,6 +2092,15 @@ def remove_noop_ops(graph: torch.fx.Graph):
             node_storage = resolve(get_node_storage(node))
             src_storage = resolve(get_node_storage(src))
             node_is_view = node_storage == src_storage
+            native_src_storage = src_storage
+            if config.strict_pointwise and isinstance(
+                src.meta.get("val"), torch.Tensor
+            ):
+                native_source = _original_mutation_destination(
+                    src.meta["val"], node=src
+                )
+                if isinstance(native_source, torch.Tensor):
+                    native_src_storage = native_source.untyped_storage()._cdata
             if (
                 not node_is_view
                 and node_storage in output_storages
@@ -2098,8 +2118,12 @@ def remove_noop_ops(graph: torch.fx.Graph):
                 continue
 
             # Keep a real copy of a storage that is mutated in this graph.
-            if not node_is_view and any(
-                resolve(storage) == src_storage for storage in mutated_storages
+            if not node_is_view and (
+                any(
+                    resolve(storage) == native_src_storage
+                    for storage in mutated_storages
+                )
+                or (config.strict_pointwise and node_storage in mutated_storages)
             ):
                 continue
 
