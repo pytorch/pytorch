@@ -19,6 +19,7 @@
 #if AT_CUDNN_ENABLED()
 
 #endif
+#include <ATen/cuda/CUDAEvent.h>
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 #include <ATen/cuda/CachingHostAllocator.h>
 #include <ATen/cuda/EmptyTensor.h>
@@ -2064,6 +2065,16 @@ static void registerCudaPluggableAllocator(PyObject* module) {
     c10::cuda::CUDACachingAllocator::endAllocateToPool(s.device, s.pool);
     c10::cuda::CUDACachingAllocator::releasePool(s.device, s.pool);
     c10::cuda::CUDACachingAllocator::setNoGrow(s.device, s.pool, false);
+    if (s.stream != s.tree_stream) {
+      // The pool goes back to the tree's stream: order that stream after the
+      // scope's work, so whatever waits on it (e.g. unmapping an expandable
+      // segment when the pool is released) also waits for the borrowed
+      // memory's last uses.
+      at::cuda::CUDAEvent scope_done;
+      scope_done.record(c10::cuda::getStreamFromExternal(s.stream, s.device));
+      scope_done.block(
+          c10::cuda::getStreamFromExternal(s.tree_stream, s.device));
+    }
     // Back to the tree's stream, which its warmups and recordings allocate
     // on. Waits for borrowed blocks still used on another stream
     // (recordStream), which the next replay would overwrite.
