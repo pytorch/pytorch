@@ -48,6 +48,8 @@ template<class T>
 using cccl_constant_iterator = ::cuda::constant_iterator<T>;
 template<class T>
 using cccl_counting_iterator = ::cuda::counting_iterator<T>;
+template<class Iter, class Index>
+using cccl_permutation_iterator = ::cuda::permutation_iterator<Iter, Index>;
 using cccl_discard_iterator  = ::cuda::discard_iterator;
 template<class Iter>
 auto cccl_make_reverse_iterator(Iter it) { return ::cuda::std::make_reverse_iterator(it); }
@@ -56,6 +58,7 @@ auto cccl_make_reverse_iterator(Iter it) { return ::cuda::std::make_reverse_iter
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/constant_iterator.h>
 #include <thrust/iterator/discard_iterator.h>
+#include <thrust/iterator/permutation_iterator.h>
 #include <thrust/iterator/reverse_iterator.h>
 #define ATEN_CUB_TRANSFORM_ITERATOR(ValueType, ...) ::thrust::transform_iterator<__VA_ARGS__>
 #define ATEN_CUB_COUNTING_ITERATOR(...) ::thrust::counting_iterator<__VA_ARGS__>
@@ -65,6 +68,8 @@ template<class T>
 using cccl_constant_iterator = ::thrust::constant_iterator<T>;
 template<class T>
 using cccl_counting_iterator = ::thrust::counting_iterator<T>;
+template<class Iter, class Index>
+using cccl_permutation_iterator = ::thrust::permutation_iterator<Iter, Index>;
 using cccl_discard_iterator  = ::thrust::discard_iterator<>;
 template<class Iter>
 auto cccl_make_reverse_iterator(Iter it) { return ::thrust::make_reverse_iterator(it); }
@@ -73,6 +78,7 @@ auto cccl_make_reverse_iterator(Iter it) { return ::thrust::make_reverse_iterato
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/constant_iterator.h>
 #include <thrust/iterator/discard_iterator.h>
+#include <thrust/iterator/permutation_iterator.h>
 #include <thrust/iterator/reverse_iterator.h>
 #define ATEN_CUB_TRANSFORM_ITERATOR(...) NO_ROCM(at_cuda_detail)ROCM_HIPCUB(::cub)::TransformInputIterator<__VA_ARGS__>
 #define ATEN_CUB_COUNTING_ITERATOR(...) NO_ROCM(at_cuda_detail)ROCM_HIPCUB(::cub)::CountingInputIterator<__VA_ARGS__>
@@ -82,6 +88,8 @@ template<class T>
 using cccl_constant_iterator = ::thrust::constant_iterator<T>;
 template<class T>
 using cccl_counting_iterator = ::thrust::counting_iterator<T>;
+template<class Iter, class Index>
+using cccl_permutation_iterator = ::thrust::permutation_iterator<Iter, Index>;
 using cccl_discard_iterator  = ::thrust::discard_iterator<>;
 template<class Iter>
 auto cccl_make_reverse_iterator(Iter it) { return ::thrust::make_reverse_iterator(it); }
@@ -219,6 +227,13 @@ __global__ void transform_vals(InputIteratorT1 a, InputIteratorT2 b, OutputItera
 // even though cub is supposed to support tensors with int_max elements, in reality it doesn't,
 // so split at int_max/2
 constexpr int max_cub_size = std::numeric_limits<int>::max() / 2 + 1; // 2**30
+
+struct ClampIndex {
+  int64_t max_index;
+  __device__ int64_t operator()(int index) const {
+    return index < max_index ? index : max_index;
+  }
+};
 }
 
 // non synchronizing cub call
@@ -260,8 +275,15 @@ inline void inclusive_scan(InputIteratorT input, OutputIteratorT output, ScanOpT
         first_elem_ptr,
         scan_op);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    // CUB loads all size_cub inputs, but the last one only feeds the scan aggregate, never an
+    // output. In the final piece it would be input[num_items], so clamp indices to the last
+    // element. Remapping indices rather than values keeps the input's value and reference types.
+    using CountingIter = ATEN_CUB_COUNTING_ITERATOR(int);
+    using IndexIter = ATEN_CUB_TRANSFORM_ITERATOR(int64_t, impl::ClampIndex, CountingIter);
+    cccl_permutation_iterator<InputIteratorT, IndexIter> shifted_input(
+        input + i + 1, IndexIter(CountingIter(0), impl::ClampIndex{num_items - i - 2}));
     CUB_WRAPPER(NO_ROCM(at_cuda_detail)::cub::DeviceScan::ExclusiveScan,
-        input + i + 1,
+        shifted_input,
         output + i,
         scan_op,
         ::at_cuda_detail::cub::FutureValue<input_t>(first_elem_ptr),
