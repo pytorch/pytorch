@@ -2891,6 +2891,14 @@ class triton:
         os.environ.get("TORCHINDUCTOR_SM100_OUTER_REDUCTION_R0_BLOCK_8", "0") == "1"
     )
 
+    # Extra autotune configs for reductions, INNER persistent reductions and
+    # pointwise kernels on compute capability 10.0 and 10.3. Gated to reduce cold
+    # compilation time: every added config is compiled before autotuning.
+    benchmark_driven_extended_triton_autotune: bool = (
+        os.environ.get("TORCHINDUCTOR_BENCHMARK_DRIVEN_EXTENDED_TRITON_AUTOTUNE", "0")
+        == "1"
+    )
+
 
 class aot_inductor:
     """

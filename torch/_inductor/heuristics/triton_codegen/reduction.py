@@ -319,27 +319,30 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             register_intensive=register_intensive,
         )
 
-        sm103_inner = (
-            triton_meta["device"].cc == 103  # B300/GB300
-            and reduction_hint == ReductionHint.INNER
-            and rnumel >= 2048
-            and not register_intensive
-        )
-        sm103_config = None
-        if sm103_inner:
-            # We found that sm_103 (b300/gb300) requires more memory level parallelism
-            # than sm_100 (B200) or sm_90 (h100) to reach the same % of HBM peak BW.
-            # At 4 elm/thread GB300 reaches 33% of peak HBM on GB300 where B200 reaches
-            # 69%, leading to poor GB300 inductor kernel perf for memory bound kernels.
-            # We also confirmed both GB300 & B200 have identical SASS therefore proving
-            # the HBM BW issues are due to sm_103 HW behavior differences.
-            # During testing we found 16 elm/thread (from 4 elm/thread) and 4096 R0
-            # (from 1024) recovers HBM util and brings GB300 to ~70% HBM BW utilization
-            # and on par or better performance with B200 for inductor reduction kernels.
+        sm100_103_configs: list[Config] = []
+        if (
+            inductor_meta.get("benchmark_driven_extended_triton_autotune")
+            and triton_meta["device"].cc in (100, 103)  # B200/GB200, B300/GB300
+            and "y" not in size_hints
+        ):
+            # Autotuning configs derived from comprehensively benchmarking inductor
+            # kernels in 13 top ads models on GB300
+            sm100_103_r0 = min(rnumel, 16384)
             sm103_r0 = min(rnumel, 4096)
-            sm103_config = make_config(
-                1, sm103_r0, num_warps=max(sm103_r0 // (warp_size * 16), 1)
-            )
+            if reduction_hint == ReductionHint.INNER:
+                blocks = [
+                    (8, 128, 8),
+                    (1, 2048, 16),
+                    (1, sm100_103_r0, max(sm100_103_r0 // (warp_size * 32), 1)),
+                    (1, sm103_r0, max(sm103_r0 // (warp_size * 16), 1)),
+                ]
+            elif reduction_hint == ReductionHint.OUTER:
+                blocks = [(32, 32, 2), (64, 8, 2), (8, 128, 4), (128, 8, 2)]
+            elif reduction_hint == ReductionHint.DEFAULT:
+                blocks = [(8, 256, 2), (32, 16, 4), (2, 1024, 2), (128, 8, 2)]
+            else:
+                blocks = []
+            sm100_103_configs = [make_config(x, r, num_warps=w) for x, r, w in blocks]
 
         tiny_config = make_config(
             2 * (256 // rnumel) if rnumel <= 256 else 1,
@@ -386,12 +389,9 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                 self._get_inner_extra_configs(make_config, register_intensive)
             )
             inner_configs = scalar_acc_configs or [contiguous_config]
-            if sm103_config is not None:
-                # Adding B300/GB300 config as autotuning option
-                inner_configs.append(sm103_config)
-            return configs + inner_configs
+            return configs + inner_configs + sm100_103_configs
         elif reduction_hint == ReductionHint.OUTER:
-            return configs + [outer_config]
+            return configs + [outer_config] + sm100_103_configs
         elif reduction_hint == ReductionHint.OUTER_TINY:
             return configs + [tiny_config]
 
@@ -406,6 +406,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                 make_config(64, 4, num_warps=8),
             ]
             + scalar_acc_configs
+            + sm100_103_configs
         )
 
         return self._finalize_configs(
@@ -553,6 +554,32 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             configs = configs[-1:]
         elif reduction_hint == ReductionHint.OUTER_TINY:
             configs = tiny_configs
+
+        if (
+            inductor_meta.get("benchmark_driven_extended_triton_autotune")
+            and triton_meta["device"].cc in (100, 103)  # B200/GB200, B300/GB300
+            and reduction_hint == ReductionHint.INNER
+            and "y" not in size_hints
+        ):
+            # Autotuning configs derived from comprehensively benchmarking inductor
+            # kernels in 13 top ads models on GB300
+            x256 = max(256 // rnumel, 1)
+            configs = configs + [
+                triton_config_reduction(
+                    size_hints,
+                    x,
+                    rnumel,
+                    num_warps=w,
+                    min_num_warps=1,
+                    warp_size=warp_size,
+                )
+                for x, w in [
+                    (x256, max(x256 * rnumel // (warp_size * 16), 1)),
+                    (4, 1),
+                    (8, 1),
+                    (2, 2),
+                ]
+            ]
 
         if max_autotune_enabled and "y" not in size_hints:
             configs = unique_configs(
