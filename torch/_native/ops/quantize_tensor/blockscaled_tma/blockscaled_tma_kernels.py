@@ -352,7 +352,7 @@ class _BlockscaledTma:
                     qdata_m, scale_m = _blockscaled_quantize_group(
                         vm,
                         scale_group_size,
-                        False,
+                        is_square_scaling,
                     )
                     rQMGroups[(None, group)].store(qdata_m)
                     rScaleM[row_block * groups_per_row_block + group] = scale_m.to(

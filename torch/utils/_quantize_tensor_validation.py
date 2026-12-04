@@ -49,10 +49,6 @@ def _validate_mxfp8_inputs(
             swizzled,
             lambda: "dual mxfp8 quantization currently requires SWIZZLE_32_4_4",
         )
-        torch._check_value(
-            not square,
-            lambda: "dual mxfp8 quantization does not yet support 32x32 MXFP8 scaling",
-        )
     else:
         torch._check_value(
             swizzle_type
