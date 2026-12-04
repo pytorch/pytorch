@@ -122,6 +122,7 @@ from .base import (
     attr_getset,
     AttrMutationKind,
     GetSet,
+    maybe_get_python_type,
     Member,
     Method,
     MutationType,
@@ -155,6 +156,7 @@ from .object_protocol import (
     is_nb_not_implemented,
     mro_attr_source,
     mro_lookup,
+    pycallable_check,
     pynumber_as_ssize_t,
     pynumber_index,
     repr_guard,
@@ -5652,17 +5654,7 @@ class DefaultDictVariable(ConstDictVariable):
                     )
                     install_guard(slot.base.make_guard(contains))
             return val is None or callable(val)
-        # Callables (functions, builtins, classes) are supported
-        return isinstance(
-            arg,
-            (
-                variables.TypeVariable,
-                variables.functions.BaseUserFunctionVariable,
-                variables.functions.PolyfilledFunctionVariable,
-                variables.functions._WrappedSkipFunctionMethodDescriptorCommonVariable,
-                variables.UserDefinedClassVariable,
-            ),
-        )
+        return pycallable_check(maybe_get_python_type(arg))
 
     def is_python_constant(self) -> bool:
         if not self.default_factory.is_python_constant():
@@ -5765,25 +5757,15 @@ class DefaultDictVariable(ConstDictVariable):
         if not pydict_check(other_):
             return variables.ConstantVariable.create(NotImplemented)
 
-        # A UserDefinedDictVariable is now itself a ConstDictVariable (MI), so
-        # `left.items` is the storage in both cases.
-        if not isinstance(left, ConstDictVariable):
-            raise AssertionError(
-                f"Expected ConstDictVariable, got {type(left)}: {left}"
+        cls = VariableTracker.build(tx, type).call_function(tx, [self_], {})
+        new = cls.call_function(tx, [self_.default_factory, left], {})
+        if not isinstance(new, ConstDictVariable):
+            # PyDict_Update rejects a non-dict returned by the subclass constructor.
+            raise_observed_exception(
+                SystemError, tx, args=["bad argument to internal function"]
             )
-        items = left.materialize_keys()
-
-        new = tx.output.side_effects.track_new_user_defined_object(
-            VariableTracker.build(tx, dict),
-            VariableTracker.build(tx, collections.defaultdict),
-            [],
-            tx=tx,
-        )
-        if not isinstance(new, DefaultDictVariable):
-            raise AssertionError(f"Expected DefaultDictVariable, got {type(new)}")
-        new._set_default_factory(tx, self_.default_factory)
-        new.items.update(items)
-        new.call_method(tx, "update", [right], {})
+        tx.output.side_effects.mutation(new)
+        new.dict_merge(tx, right)
         return new
 
     def tp_init_impl(
