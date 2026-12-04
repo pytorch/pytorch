@@ -485,7 +485,8 @@ CuTeDSL pointwise, conversion/factory, transpose and RNG JIT overrides register
 during `import torch` when supported dependencies and versions are installed.
 Eligible SM10.x calls use them by default; floating-point results may differ from
 ATen within operator tolerances. Set `TORCH_DISABLE_NATIVE_JIT=1` before import to
-skip native JIT registration.
+skip DSL JIT registration; native Python overrides are unaffected. The flag
+accepts numeric `0`/`1`.
 
 DSL, operation and dispatch-key controls affect JIT overrides only. Operation
 symbols match exact entries from `get_dsl_operations`: `add.Tensor`, `add_.Tensor`
