@@ -316,17 +316,37 @@ def partial_needs_reduce_for_dtype_cast(
     """Return True when the pending reduce_op must run before the dtype cast.
 
     That is for any cast to bool, for max/min when a real dtype becomes
-    complex (complex numbers are unordered, so c10d cannot reduce them), for
-    sum/avg when a floating-point dtype becomes a non-floating-point one, and
-    for an integer sum when the target is floating-point, complex or a wider
-    integer (the pieces wrap in the source dtype).
+    complex (complex numbers are unordered, so c10d cannot reduce them) or
+    when the cast wraps (a negative value to an unsigned type, or an integer
+    to one too narrow to hold it), for sum/avg when a floating-point dtype
+    becomes a non-floating-point one, and for an integer sum when the target
+    is floating-point, complex or a wider integer (the pieces wrap in the
+    source dtype).
     """
     if target_dtype is None or src_dtype == target_dtype:
         return False
     if target_dtype == torch.bool:
         return True
     if reduce_op in ("max", "min"):
-        return target_dtype.is_complex and not src_dtype.is_complex
+        if target_dtype.is_complex or src_dtype.is_complex:
+            # Only a real dtype becoming complex must reduce first: complex
+            # numbers are unordered, so c10d cannot reduce them.
+            return not src_dtype.is_complex
+        if target_dtype.is_floating_point:
+            # Rounding to a float target keeps the order of the pieces.
+            return False
+        if src_dtype == torch.bool:
+            # False < True survives every integral target.
+            return False
+        if src_dtype.is_floating_point:
+            # Truncation keeps order, but a negative piece wraps to a large
+            # positive value in an unsigned target (-1.0 -> 255).
+            return not target_dtype.is_signed
+        # Both integral: a target that cannot hold every source value wraps,
+        # and wrapping reorders the pieces (int64 128 -> int8 -128).
+        src_info = torch.iinfo(src_dtype)
+        target_info = torch.iinfo(target_dtype)
+        return target_info.min > src_info.min or target_info.max < src_info.max
     if src_dtype.is_floating_point:
         return not target_dtype.is_floating_point
     if reduce_op != "sum" or src_dtype.is_complex:
