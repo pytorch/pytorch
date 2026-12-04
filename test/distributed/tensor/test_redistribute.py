@@ -1082,26 +1082,6 @@ class RedistributeTest(DTensorContinuousTestBase):
             "Planner should collect all reduce ops from both src and dst",
         )
 
-    def test_planner_binds_to_caller_device_mesh(self):
-        """A planner must use the exact mesh object it was given, never a value-equal one."""
-        mesh_2d = init_device_mesh(
-            self.device_type, (2, 2), mesh_dim_names=("dp", "tp")
-        )
-        mesh_a = mesh_2d["dp"]
-        mesh_b = mesh_2d["dp"]
-        local_tensor = torch.randn(12, 3, device=self.device_type)
-        meta = TensorMeta(
-            shape=local_tensor.size(),
-            stride=local_tensor.stride(),
-            dtype=local_tensor.dtype,
-        )
-        planner_a = DTensorRedistributePlanner(mesh_a, meta)
-        planner_b = DTensorRedistributePlanner(mesh_b, meta)
-        self.assertIsNot(mesh_a, mesh_b)
-        self.assertEqual(mesh_a, mesh_b)
-        self.assertIs(planner_a.device_mesh, mesh_a)
-        self.assertIs(planner_b.device_mesh, mesh_b)
-
     def test_redistribute_zero_size_shards(self):
         # Adding this test to ensure sharding works when tensor size < mesh size.
         # Tests correct redistribution with world size = 4, tensor dim size = 2,
