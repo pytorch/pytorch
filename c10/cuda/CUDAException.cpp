@@ -152,6 +152,9 @@ void c10_cuda_check_implementation(
     // checks must not hide the original error.
     try {
       check_message.append(c10_retrieve_device_side_assertion_info());
+    } catch (const c10::Error& e) {
+      check_message.append("Failed to retrieve device-side assertion info: ");
+      check_message.append(e.msg());
     } catch (const std::exception& e) {
       check_message.append("Failed to retrieve device-side assertion info: ");
       check_message.append(e.what());
