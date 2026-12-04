@@ -11741,6 +11741,18 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         x = torch.randn(2)
         self.assertEqual(fn(x, 7), opt_fn(x, 7))
 
+    def test_builtin_format_non_str_spec(self):
+        def fn(x, n):
+            try:
+                format(n, 5)
+            except TypeError:
+                return x + 1
+            return x - 1
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.zeros(1)
+        self.assertEqual(fn(x, 255), opt_fn(x, 255))
+
     def test_fstring_dynamic_symint_across_graph_break(self):
         class Arch(torch.nn.Module):
             def __init__(self, n):

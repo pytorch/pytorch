@@ -3040,6 +3040,9 @@ class BuiltinVariable(TypeVariable):
             if kwargs or len(args) > 1:
                 raise_args_mismatch(tx, "format", "value, spec=''", f"{args} {kwargs}")
             value = _format_string
+            if args and args[0].python_type() is not str:
+                name = args[0].python_type_name()
+                raise_type_error(tx, f"format() argument 2 must be str, not {name}")
             spec = args[0].as_python_constant() if args else ""
             format_string = "{:" + spec + "}"
             if isinstance(value, SymNodeVariable):
