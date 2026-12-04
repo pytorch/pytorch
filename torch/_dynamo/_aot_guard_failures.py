@@ -41,8 +41,9 @@ _MISSING_GLOBAL_RE = re.compile(r"KeyError on G\[(?P<name>[^\[\]]*)\]")
 # the last, a namespace the graph only specialized on: the key embeds id() of a
 # dict in the tracing process, so no module's vars() in a loading process holds
 # it, and the artifact carries the dict only where the graph lifted a value read
-# through it. None of the three is a name the advice below can send a caller to
-# define. The list is complete because a report here needs
+# through it. None of the three is a name the define-this-global advice
+# (AOTCompiledFunction._missing_global_hint in aot_compile.py) can send a caller
+# to define. The list is complete because a report here needs
 # a serializable guard rooted at a GlobalSource on the name: every other minted
 # family builds no Source (the codegen-only installs) or a guard type in
 # UNSUPPORTED_SERIALIZATION_GUARD_TYPES, which ___unnamed_scope's was not -- so
