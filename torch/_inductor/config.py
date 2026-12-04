@@ -3655,7 +3655,6 @@ _cache_config_ignore_prefix: list[str] = [
     "_pre_fusion_custom_pass",
     # CUDAGraphPolicy only affects post_compile, not compiled output
     "cudagraph_policy",
-    "triton.cudagraph_runtime",
     "triton.cudagraph_runtime_strict",
     "triton.cudagraph_runtime_indirect_pointers",
     # tests assume that changes here don't invalidate cache

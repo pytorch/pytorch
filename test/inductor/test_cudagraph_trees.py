@@ -8078,13 +8078,16 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @config.patch(implicit_fallbacks=True)
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_input_layout_symints(self, device):
+        @parametrize("runtime", [False, True])
+        def test_graph_partition_input_layout_symints(self, device, runtime):
             """
             Test that partition functions receive symint args derived from input
             tensor layouts, even when the op's output shape is static.
             Regression test for symbol_inputs being silently dropped due to
             OrderedSet.union() (returns new set) instead of .update() (in-place).
             """
+            if runtime and torch.device(device).type != "cuda":
+                self.skipTest("parameterized CUDA graph replay requires CUDA")
 
             @torch.library.custom_op(
                 "mylib::identity_unsafe",
@@ -8117,15 +8120,27 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 z = torch.ops.mylib.pad_to_fixed(y)
                 return z + 1
 
-            compiled_f = torch.compile(f, mode="reduce-overhead")
+            compiled_f = torch.compile(
+                f,
+                options={
+                    **torch._inductor.list_mode_options("reduce-overhead"),
+                    "triton.cudagraph_runtime": runtime,
+                    "triton.cudagraph_runtime_strict": runtime,
+                },
+            )
 
             def run(n):
                 x = torch.randn(n, 16, device=device)
                 torch._dynamo.mark_dynamic(x, 0)
                 eager_out = f(x)
-                for _ in range(3):
+                for step in range(3):
+                    replays = counters["inductor"]["cudagraph_runtime_replays"]
                     compiled_out = compiled_f(x)
                     self.assertEqual(eager_out, compiled_out)
+                    if runtime and step == 2:
+                        self.assertGreater(
+                            counters["inductor"]["cudagraph_runtime_replays"], replays
+                        )
 
             run(20)
             run(10)
