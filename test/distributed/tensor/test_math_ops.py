@@ -3054,6 +3054,149 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             self.assertEqual(dt_out.placements, (Replicate(),))
 
     @with_comms
+    @parametrize("channels", ["empty", "uneven"])
+    def test_batch_norm_empty_channel_shard(self, channels):
+        # A strategy that leaves the last rank no input channels is replaced, in
+        # every mode, by one that gives every rank channels. In training that
+        # one must keep the running stats where they are, which is impossible
+        # for stats sharded like the input channels: that raises. Uneven channel
+        # shards keep their channel-sharded strategy.
+        device_mesh = self.build_device_mesh()
+        num_channels = _channels_for(channels, self.world_size)
+        # The batch_norm strategy shards channels only if there are at least as
+        # many as ranks, so on 2 ranks the single "empty" channel is already
+        # replicated; only larger meshes select an empty shard.
+        picks_empty = channels == "empty" and num_channels >= self.world_size
+        uneven = channels == "uneven"
+        msg = f"{channels=}, {num_channels=}"
+        x = torch.randn(4, num_channels, 3, 3, device=self.device_type)
+        mean = torch.randn(num_channels, device=self.device_type)
+        var = torch.rand(num_channels, device=self.device_type) + 0.5
+        dt_x = distribute_tensor(x, device_mesh, [Shard(1)])
+
+        def train_bn(*args):
+            return F.batch_norm(*args, training=True, momentum=0.5)
+
+        ref_mean, ref_var = mean.clone(), var.clone()
+        out = train_bn(x, ref_mean, ref_var)
+        for stat_placements in [
+            (Shard(0), Shard(0)),
+            (Shard(0), Replicate()),
+            (Replicate(), Replicate()),
+        ]:
+            stat_msg = f"{msg}, {stat_placements=}"
+            dt_mean, dt_var = (
+                distribute_tensor(t.clone(), device_mesh, [p])
+                for t, p in zip((mean, var), stat_placements)
+            )
+            if picks_empty and Shard(0) in stat_placements:
+                sharded = [
+                    name
+                    for name, p in zip(("running_mean", "running_var"), stat_placements)
+                    if p == Shard(0)
+                ]
+                error = f"Replicate {' and '.join(sharded)}"
+                # More channels help only if some strategy keeps both stats where
+                # they are, which none does for (S(0), R), so the error suggests
+                # them only for stats sharded like the channels.
+                error += ", or give every rank" if len(sharded) == 2 else r"\.\n"
+                with self.assertRaisesRegex(RuntimeError, error):
+                    train_bn(dt_x, dt_mean, dt_var)
+                continue
+            with CommDebugMode() as comm_mode:
+                dt_out = train_bn(dt_x, dt_mean, dt_var)
+            self.assertEqual(dt_out.full_tensor(), out, msg=stat_msg)
+            # For uneven channels, the strategy moves running stats that are not
+            # sharded like the channels, which loses their update (a separate
+            # issue), so the stats are only checked where they stay in place.
+            aligned = stat_placements == (Shard(0), Shard(0))
+            replicated = stat_placements == (Replicate(), Replicate())
+            if (uneven and aligned) or (channels == "empty" and replicated):
+                self.assertEqual(dt_mean.full_tensor(), ref_mean, msg=stat_msg)
+                self.assertEqual(dt_var.full_tensor(), ref_var, msg=stat_msg)
+            if uneven and aligned:
+                self.assertEqual(comm_mode.get_total_counts(), 0, msg=stat_msg)
+
+        no_stats = F.batch_norm(dt_x, None, None, training=True)
+        expected = F.batch_norm(x, None, None, training=True)
+        self.assertEqual(no_stats.full_tensor(), expected, msg=msg)
+
+        dt_mean, dt_var = (
+            distribute_tensor(t, device_mesh, [Shard(0)]) for t in (mean, var)
+        )
+        dt_out = F.batch_norm(dt_x, dt_mean, dt_var)
+        self.assertEqual(dt_out.full_tensor(), F.batch_norm(x, mean, var), msg=msg)
+        self.assertEqual(
+            dt_out.placements, (Shard(1),) if uneven else (Replicate(),), msg=msg
+        )
+
+    @with_comms
+    @parametrize("train", [True, False])
+    def test_batch_norm_backward_empty_channel_shard(self, train):
+        # Like the forward, native_batch_norm_backward never runs on 0 channels
+        # of the input, on any device: channel shards that leave the last rank
+        # none are gathered, for the output masks tested, in training and eval.
+        device_mesh = self.build_device_mesh()
+        num_channels = _channels_for("empty", self.world_size)
+        dev = self.device_type
+        activations = [torch.randn(4, num_channels, 3, 3, device=dev) for _ in range(2)]
+        per_channel = [torch.rand(num_channels, device=dev) + 0.5 for _ in range(5)]
+        tensors = activations + per_channel
+        placements = [Shard(1)] * 2 + [Shard(0)] * 5
+        dt_tensors = [
+            distribute_tensor(t, device_mesh, [p]) for t, p in zip(tensors, placements)
+        ]
+        bn_backward = torch.ops.aten.native_batch_norm_backward.default
+        for mask in ([True, True, True], [True, False, False]):
+            expected = bn_backward(*tensors, train, 1e-5, mask)
+            result = bn_backward(*dt_tensors, train, 1e-5, mask)
+            for dt_grad, grad in zip(result, expected, strict=True):
+                if grad is not None:
+                    self.assertEqual(dt_grad.full_tensor(), grad, msg=f"{mask=}")
+            self.assertEqual(result[0].placements, (Replicate(),))
+
+    @with_comms
+    @skip_if_lt_x_gpu(4)
+    @parametrize("cudnn", [True, False])
+    def test_batch_norm_empty_channel_shard_cuda(self, cudnn):
+        # With cuDNN, F.batch_norm on CUDA reaches DTensor as cudnn_batch_norm,
+        # whose strategy comes from its decomposition; without, as
+        # native_batch_norm. Both kernels reject 0 channels in training, eval
+        # and backward, so empty channel shards are gathered in each.
+        if self.device_type != "cuda":
+            self.skipTest("cuDNN and the CUDA kernels need CUDA")
+        device_mesh = self.build_device_mesh()
+        num_channels = _channels_for("empty", self.world_size)
+        x = torch.randn(4, num_channels, 3, 3, device="cuda", requires_grad=True)
+        weight = torch.rand(num_channels, device="cuda", requires_grad=True)
+        bias = torch.randn(num_channels, device="cuda", requires_grad=True)
+        mean = torch.zeros(num_channels, device="cuda")
+        var = torch.ones(num_channels, device="cuda")
+        with torch.backends.cudnn.flags(enabled=cudnn):
+            for training, stat_placement in [(True, Replicate()), (False, Shard(0))]:
+                ref_mean, ref_var = mean.clone(), var.clone()
+                out = F.batch_norm(x, ref_mean, ref_var, weight, bias, training)
+                grads = torch.autograd.grad(out.sum(), (x, weight, bias))
+                dt_x = distribute_tensor(x.detach(), device_mesh, [Shard(1)])
+                dt_w, dt_b = (
+                    distribute_tensor(t.detach(), device_mesh, [Shard(0)])
+                    for t in (weight, bias)
+                )
+                for t in (dt_x, dt_w, dt_b):
+                    t.requires_grad_()
+                dt_mean, dt_var = (
+                    distribute_tensor(t.clone(), device_mesh, [stat_placement])
+                    for t in (mean, var)
+                )
+                dt_out = F.batch_norm(dt_x, dt_mean, dt_var, dt_w, dt_b, training)
+                self.assertEqual(dt_out.full_tensor(), out)
+                dt_out.sum().backward()
+                for t, grad in zip((dt_x, dt_w, dt_b), grads, strict=True):
+                    self.assertEqual(t.grad.full_tensor(), grad)
+                self.assertEqual(dt_mean.full_tensor(), ref_mean)
+                self.assertEqual(dt_var.full_tensor(), ref_var)
+
+    @with_comms
     @skip_unless_torch_gpu
     def test_nll_loss_backward_comm_counts(self):
         """Test backward comm counts for nll_loss/cross_entropy with Shard(0) inputs.
