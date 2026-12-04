@@ -2,6 +2,7 @@
 
 import functools
 import os
+import re
 import subprocess
 import sys
 import textwrap
@@ -31,6 +32,9 @@ def force_ragged_in_subprocess(fn):
             TORCH_CUDNN_SDPA_AVOID_RECOMPILE="1",
             PYTORCH_CUDNN_SDPA_TEST_CHILD="1",
         )
+        env.pop("CI", None)
+        env.pop("TEST_SHOWLOCALS", None)
+        env.pop("DISABLED_TESTS_FILE", None)
         result = subprocess.run(
             [
                 sys.executable,
@@ -44,6 +48,9 @@ def force_ragged_in_subprocess(fn):
             timeout=120,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        stderr = self._remove_ansi_escape(result.stderr)
+        if re.search(r"^OK \(skipped=1\)$", stderr, re.MULTILINE):
+            self.skipTest(stderr.strip())
 
     return wrapped
 
@@ -53,15 +60,11 @@ class TestCudnnSDPA(TestCase):
     hw_classification = HardwareClassification.CUDA
 
     def check_decode_support(self, device):
-        version = torch.backends.cudnn.version()
-        if (
-            torch.cuda.get_device_capability(device)[0] in (10, 11)
-            and 91900 <= version <= 92500
-            and not 92400 < version < 92500
-        ):
-            self.skipTest(
-                "cuDNN decode is disabled on this Blackwell/runtime combination"
-            )
+        with torch.cuda.device(device):
+            if torch._C._is_cudnn_attention_decode_disabled():
+                self.skipTest(
+                    "cuDNN decode is disabled on this Blackwell/runtime combination"
+                )
 
     @dtypes(torch.float16, torch.bfloat16)
     @parametrize("gqa", [False, True])
@@ -104,6 +107,8 @@ class TestCudnnSDPA(TestCase):
 
     @force_ragged_in_subprocess
     def test_dropout_uses_dense_contract(self, device):
+        if 91100 < torch.backends.cudnn.version() < 91400:
+            self.skipTest("cuDNN SDPA dropout requires cuDNN <= 9.11.0 or >= 9.14.0")
         from torch._subclasses.fake_tensor import FakeTensorMode
 
         q, k, v = [
@@ -149,9 +154,10 @@ class TestCudnnSDPA(TestCase):
 
     def test_failed_build_does_not_poison_cache(self, device):
         code = textwrap.dedent("""
+            import sys
             import torch
-            q = torch.randn(2, 3, 16, 64, device='cuda', dtype=torch.float16)
-            k = torch.randn(2, 2, 32, 64, device='cuda', dtype=torch.float16)
+            q = torch.randn(2, 3, 16, 64, device=sys.argv[1], dtype=torch.float16)
+            k = torch.randn(2, 2, 32, 64, device=sys.argv[1], dtype=torch.float16)
             for _ in range(2):
                 try:
                     torch.ops.aten._scaled_dot_product_cudnn_attention(q, k, k, None, True)
@@ -164,8 +170,11 @@ class TestCudnnSDPA(TestCase):
             TORCH_CUDNN_SDPA_CACHE_DEBUG="1",
             TORCH_CUDNN_SDPA_AVOID_RECOMPILE="0",
         )
+        env.pop("CI", None)
+        env.pop("TEST_SHOWLOCALS", None)
+        env.pop("DISABLED_TESTS_FILE", None)
         result = subprocess.run(
-            [sys.executable, "-c", code],
+            [sys.executable, "-c", code, device],
             env=env,
             capture_output=True,
             text=True,
