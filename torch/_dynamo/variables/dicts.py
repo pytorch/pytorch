@@ -273,6 +273,14 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         *VariableTracker._nonvar_fields,
     }
 
+    @staticmethod
+    def is_view_descriptor(desc: object) -> TypeGuard[types.MethodDescriptorType]:
+        if not isinstance(desc, types.MethodDescriptorType):
+            return False
+        owner = desc.__objclass__
+        family = owner is dict or owner is collections.OrderedDict
+        return family and desc.__name__ in ("keys", "items", "values", "__reversed__")
+
     def __init__(
         self,
         items: dict[VariableTracker, VariableTracker]
@@ -756,7 +764,10 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 gb_type="dict storage mutation on OrderedDict",
                 context=f"dict.{name}",
                 explanation="Base dict writes bypass OrderedDict's linked storage.",
-                hints=["Use OrderedDict methods to preserve its linked storage."],
+                hints=[
+                    "Use OrderedDict methods to preserve its linked storage.",
+                    *graph_break_hints.SUPPORTABLE,
+                ],
                 cache_eager=True,
             )
 
@@ -913,14 +924,6 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
     # But for all the other methods, we insert the DICT_KEYS_MATCH guard to be
     # conservative.
 
-    @staticmethod
-    def is_view_descriptor(desc: object) -> TypeGuard[types.MethodDescriptorType]:
-        if not isinstance(desc, types.MethodDescriptorType):
-            return False
-        owner = desc.__objclass__
-        family = owner is dict or owner is collections.OrderedDict
-        return family and desc.__name__ in ("keys", "items", "values", "__reversed__")
-
     def call_method_descriptor(
         self,
         tx: "InstructionTranslatorBase",
@@ -936,9 +939,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         _check_descriptor_obj_type(tx, descriptor, self)
         flags = _flags_from_ml_flags(owner, name)
         _check_method_arity(self, tx, name, flags, args, kwargs)
-        return cast(
-            VariableTracker, cls.tp_methods[name].handler(self, tx, args, kwargs)
-        )
+        handler = cls.tp_methods[name].handler
+        return cast(VariableTracker, handler(self, tx, args, kwargs))
 
     def dict_items(
         self,
@@ -1393,10 +1395,6 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         return super().tp_getattro_impl(tx, name)
 
 
-def _ordered_view(method: Callable[..., VariableTracker]) -> Method:
-    return Method(lambda *args: method(*args).clone(is_ordered=True))
-
-
 class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
     _cpython_type = collections.OrderedDict
     # self.items is actually a collections.OrderedDict at runtime for this
@@ -1414,7 +1412,7 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         return source
 
     def _instance_dict(
-        self, tx: "InstructionTranslatorBase"
+        self, tx: "InstructionTranslatorBase", *, lookup: bool = False
     ) -> "ConstDictVariable | None":
         if not self.source:
             return self.get_dict_vt(tx)
@@ -1425,6 +1423,11 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
             source = source.clone(self._namespace_guard_source)
         value = tx.output.resolve_source_value(source)
         tx.output.ordered_dict_namespaces[source] = value, self
+        tracked = tx.output.side_effects.id_to_variable
+        if lookup and id(value) not in tracked and not dict.__len__(value):
+            # Builtin attribute lookup reads raw dict storage even for a dict subclass.
+            install_guard(source.make_guard(GuardBuilder.SEQUENCE_LENGTH))
+            return None
         return VariableTracker.build(tx, value, source, realize=True)
 
     @classmethod
@@ -1432,26 +1435,36 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         # A separate input can mutate the namespace before or after its lookup.
         effects = tx.output.side_effects
         existing = (ValueMutationExisting, AttributeMutationExisting)
+        aliases = tx.output.dict_alias_sources
         inputs = {
-            var: var.source
-            for var in effects.id_to_variable.values()
+            obj_id: dict.fromkeys((var.source, *aliases.get(var, ())))
+            for obj_id, var in effects.id_to_variable.items()
             if isinstance(var, ConstDictVariable)
             and var.source is not None
             and isinstance(var.mutation_type, existing)
         }
-        modified = {var: src for var, src in inputs.items() if effects.is_modified(var)}
+        modified = {
+            obj_id: sources
+            for obj_id, sources in inputs.items()
+            if effects.is_modified(effects.id_to_variable[obj_id])
+        }
+        for source, (value, _) in tx.output.ordered_dict_namespaces.items():
+            inputs.setdefault(id(value), {})[source] = None
         guard_source = functools.cache(lambda s: s.clone(cls._namespace_guard_source))
         for source, (value, owner) in tx.output.ordered_dict_namespaces.items():
-            namespace = effects.id_to_variable.get(id(value))
-            written = namespace in modified or owner in effects.store_attr_mutations
-            for var, src in (inputs if written else modified).items():
-                for other in (src, *tx.output.dict_alias_sources.get(var, ())):
+            written = id(value) in modified or owner in effects.store_attr_mutations
+            for obj_id, sources in (inputs if written else modified).items():
+                for other in sources:
                     if source == other:
                         continue
-                    if var is namespace:
+                    if obj_id == id(value):
                         # Subclass attribute writes use a separate instance-state tracker.
                         if type(owner) is not cls:
-                            cls.unsupported_instance_state("namespace aliasing")
+                            cls.unsupported_instance_state(
+                                "namespace aliasing",
+                                "a second input aliases the subclass's __dict__",
+                                hint="Move the write to the shared instance dictionary outside the compiled region.",
+                            )
                         check = GuardBuilder.DUPLICATE_INPUT
                     else:
                         check = GuardBuilder.NOT_DUPLICATE_INPUT
@@ -1463,7 +1476,7 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
     def lookup_instance_dict(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker | None:
-        namespace = self._instance_dict(tx)
+        namespace = self._instance_dict(tx, lookup=True)
         if namespace is None:
             return None
         if not namespace.items:
@@ -1517,21 +1530,32 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
             effects = tx.output.side_effects
             # A pending write to another input dict could alias self.__dict__
             # on a cache hit, even if the inputs did not alias during tracing.
-            if tx.output.resolve_source_value(instance_dict) or any(
+            has_state = tx.output.resolve_source_value(instance_dict) or any(
                 var is not self
                 and isinstance(var, ConstDictVariable)
                 and var.source is not None
                 and effects.is_modified(var)
                 for var in effects.id_to_variable.values()
-            ):
-                self.unsupported_instance_state("OrderedDict.__reduce_ex__")
-            install_guard(instance_dict.make_guard(GuardBuilder.SEQUENCE_LENGTH))
-            self.install_dict_order_guard(tx)
+            )
+            if not has_state:
+                install_guard(instance_dict.make_guard(GuardBuilder.SEQUENCE_LENGTH))
+                self.install_dict_order_guard(tx)
         else:
             ns = self._instance_dict(tx) if self.source else None
-            pending = tx.output.side_effects.has_pending_mutation(self)
-            if pending or (ns is not None and ns.items):
-                self.unsupported_instance_state("OrderedDict.__reduce_ex__")
+            has_state = tx.output.side_effects.has_pending_mutation(self) or (
+                ns is not None and bool(ns.items)
+            )
+        if has_state:
+            unimplemented(
+                gb_type="Copying an OrderedDict with instance attributes",
+                context="OrderedDict.__reduce_ex__",
+                explanation="The OrderedDict has instance attributes, or a pending write could "
+                "affect them. Dynamo cannot preserve those attributes during reduction.",
+                hints=[
+                    "Reduce or copy the OrderedDict outside the compiled region.",
+                    *graph_break_hints.SUPPORTABLE,
+                ],
+            )
 
         # Only the live iterator needs the entries, which can include symbolic values.
         reduced = collections.OrderedDict().__reduce_ex__(args[0].as_python_constant())
@@ -1541,19 +1565,21 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         )
 
     @staticmethod
-    def unsupported_instance_state(operation: str, detail: str = "") -> NoReturn:
-        context = f"{operation} ({detail})" if detail else operation
-        view_lookup = operation in ("keys", "items", "values")
+    def unsupported_instance_state(
+        operation: str, detail: str, *, hint: str | None = None
+    ) -> NoReturn:
+        view = operation in ("keys", "items", "values", "__reversed__")
         unimplemented(
             gb_type="Unsupported OrderedDict instance state",
-            context=context,
-            explanation=f"Dynamo cannot guard or reconstruct the instance namespace for {context}.",
-            hints=[
-                f"For the builtin view, call OrderedDict.{operation}(mapping) directly."
-                if view_lookup
-                else "Run the operation outside compiled code.",
-                *graph_break_hints.SUPPORTABLE,
-            ],
+            context=operation,
+            explanation=f"Dynamo cannot preserve the instance namespace for {operation} ({detail}).",
+            hints=[hint or "Run the attribute lookup outside the compiled region."]
+            + (
+                [f"For builtin behavior, call `OrderedDict.{operation}(mapping)`."]
+                if view
+                else []
+            )
+            + [*graph_break_hints.SUPPORTABLE],
         )
 
     def move_to_end(
@@ -1663,9 +1689,9 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         "copy": Method(dict_copy),
         "move_to_end": Method(move_to_end),
         "popitem": Method(popitem),
-        "keys": _ordered_view(ConstDictVariable.dict_keys),
-        "values": _ordered_view(ConstDictVariable.dict_values),
-        "items": _ordered_view(ConstDictVariable.dict_items),
+        "keys": Method(lambda s, tx, *_: DictKeysVariable.ordered(s, tx)),
+        "values": Method(lambda s, tx, *_: DictValuesVariable.ordered(s, tx)),
+        "items": Method(lambda s, tx, *_: DictItemsVariable.ordered(s, tx)),
         "__reversed__": Method(
             functools.partial(ConstDictVariable.dict_reversed, is_ordered=True)
         ),
@@ -2148,6 +2174,14 @@ class DictViewVariable(VariableTracker):
     def create(cls, dv_dict: ConstDictVariable) -> "DictViewVariable":
         return cls(dv_dict)
 
+    @classmethod
+    def ordered(
+        cls, owner: ConstDictVariable, tx: "InstructionTranslatorBase"
+    ) -> "DictViewVariable":
+        if type(owner) is not OrderedDictVariable:
+            ConstDictVariable.install_dict_order_guard(owner, tx)
+        return cls(owner, is_ordered=True)
+
     @property
     def view_items(self) -> Any:
         if self.kv is None:
@@ -2248,8 +2282,14 @@ class DictViewVariable(VariableTracker):
 
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         """Sequence length for dict view objects."""
-        self.dv_dict.install_dict_keys_match_guard()
-        return VariableTracker.build(tx, len(self.dv_dict.items))
+        owner = self.dv_dict
+        if type(owner) is not OrderedDictVariable or tx.output.side_effects.is_modified(
+            owner
+        ):
+            owner.install_dict_keys_match_guard()
+        elif owner.source and not is_constant_source(owner.source):
+            install_guard(owner.make_guard(GuardBuilder.SEQUENCE_LENGTH))
+        return VariableTracker.build(tx, len(owner.items))
 
     def nb_or_impl(
         self,
