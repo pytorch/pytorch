@@ -4820,6 +4820,15 @@ def step(model, x, *, scale=1.0):
     return y.sum(dim=0)
 
 
+@torch.compiler.assume_constant_result
+def model_type():
+    return Model
+
+
+def reads_constant_mro(model, x):
+    return x + len(model_type().__mro__)
+
+
 def single(model, x):
     return model(x).sum(dim=0)
 
@@ -5081,6 +5090,9 @@ class TestPrecompileDynamoCapture(TestCase):
             y = cap(self.model, self.x2)
         self.assertEqual(y, fn(self.model, self.x2))
         self._serve_in_fresh_process([((self.x2,), {}, y)], mode=mode)
+
+    def test_driver_restores_constant_result_global(self):
+        self._capture_and_serve("reads_constant_mro")
 
     def test_capture_takes_pathlike_paths(self):
         import pathlib
