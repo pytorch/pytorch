@@ -4716,7 +4716,7 @@ class TestOpInfoSampleFunctions(TestCase):
                 *(value.shape for value in (sample.input, *sample.args) if isinstance(value, torch.Tensor))))
 
     @parametrize("requires_grad", [False, True])
-    @dtypes(torch.float32, torch.float64)
+    @dtypes(torch.bfloat16, torch.float32, torch.float64)
     def test_where_reference_scalar_gradients(self, device, dtype, requires_grad):
         from torch.utils._pytree import tree_leaves
 

@@ -8921,8 +8921,11 @@ def reference_inputs_where(op, device, dtype, requires_grad, **kwargs):
 
     # Python scalars type promotion
     for scalar in (0, 0.0, 2j, False):
-        yield SampleInput(scalar, args=(c, b))
-        yield SampleInput(a, args=(c, scalar))
+        # Eager broadcast backward requires sum, which does not support BComplex32.
+        grad_supported = dtype is not torch.bfloat16 or not isinstance(scalar, complex)
+        scalar_a, scalar_b = (a, b) if grad_supported else (a.detach(), b.detach())
+        yield SampleInput(scalar, args=(c, scalar_b))
+        yield SampleInput(scalar_a, args=(c, scalar))
 
 
 def error_inputs_where(op_info, device, **kwargs):
