@@ -74,8 +74,61 @@ jobs:
 {%- if build_configs %}
 {%- set first = build_configs[0] %}
 
-  wheel-build:
+{#- Each lane is one build -> test -> upload chain. On x64 there is a lane per
+    desired_cuda (cpu, cu132, ..., xpu) whose build job loops over every
+    CPython version on a single runner, reusing build/ across iterations, like
+    the Linux and macOS builds; only libtorch_python and _C are rebuilt per
+    interpreter. Separate lanes rather than one test/upload job over every
+    config, because `needs` is evaluated per job, not per matrix leg: each
+    group publishes as soon as its own build and tests are done. arm64 keeps
+    its per-Python build matrix. -#}
+{%- set lanes = [] %}
+{%- if os == "windows-arm64" %}
+  {%- set _ = lanes.append({
+        'build_job': 'wheel-build',
+        'test_job': 'wheel-test',
+        'upload_job': 'wheel-upload',
+        'configs': build_configs,
+        'unified': False}) %}
+{%- else %}
+  {%- for cfg in build_configs %}
+    {%- set existing = lanes | selectattr('desired_cuda', 'equalto', cfg['desired_cuda']) | list %}
+    {%- if existing %}
+      {%- set _ = existing[0]['configs'].append(cfg) %}
+    {%- else %}
+      {#- wheel-cpu / wheel-xpu, and wheel-cuda-cu132 etc. for CUDA. -#}
+      {%- if cfg['desired_cuda'] == cfg['gpu_arch_type'] %}
+        {%- set job_prefix = "wheel-" ~ cfg['gpu_arch_type'] %}
+      {%- else %}
+        {%- set job_prefix = "wheel-" ~ cfg['gpu_arch_type'] ~ "-" ~ cfg['desired_cuda'] %}
+      {%- endif %}
+      {%- set _ = lanes.append({
+            'desired_cuda': cfg['desired_cuda'],
+            'build_job': job_prefix ~ '-build',
+            'test_job': job_prefix ~ '-test',
+            'upload_job': job_prefix ~ '-upload',
+            'configs': [cfg],
+            'unified': True}) %}
+    {%- endif %}
+  {%- endfor %}
+{%- endif %}
+{#- desired_cuda -> the build job that produces its wheels, for the libtorch
+    extraction jobs below. -#}
+{%- set build_job_for = {} %}
+{%- for lane in lanes %}
+  {%- for cfg in lane['configs'] %}
+    {%- set _ = build_job_for.update({cfg['desired_cuda']: lane['build_job']}) %}
+  {%- endfor %}
+{%- endfor %}
+{%- for lane in lanes %}
+{%- set lane_first = lane['configs'][0] %}
+
+  !{{ lane['build_job'] }}:
+{%- if lane['unified'] %}
+    name: !{{ lane['build_job'] }}
+{%- else %}
     name: ${{ matrix.build_name }}-build
+{%- endif %}
     if: ${{ github.repository_owner == 'pytorch' }}
     needs: get-label-type
     {%- if os == "windows-arm64" %}
@@ -87,12 +140,30 @@ jobs:
     runs-on: "${{ needs.get-label-type.outputs.scale-config-label-type }}windows.12xlarge.nonephemeral"
     {%- endif %}
     {%- endif %}
+{%- if lane['unified'] %}
+    timeout-minutes: !{{ common.timeout_minutes_windows_binary_unified }}
+    {#- BUILD_NAME_SUFFIX = the part of build_name after "wheel-py{X_Y}",
+        e.g. "wheel-py3_11-cuda13_2" -> "-cuda13_2". -#}
+    {%- set py_dotless = lane_first['python_version'] | replace('.', '_') %}
+    {%- set build_name_suffix = lane_first['build_name'] | replace('wheel-py' ~ py_dotless, '') %}
+    env:
+      PYTORCH_ROOT: ${{ github.workspace }}
+      PACKAGE_TYPE: !{{ first['package_type'] }}
+      DESIRED_CUDA: !{{ lane_first['desired_cuda'] }}
+      GPU_ARCH_VERSION: "!{{ lane_first['gpu_arch_version'] | default('') }}"
+      GPU_ARCH_TYPE: !{{ lane_first['gpu_arch_type'] }}
+      SKIP_ALL_TESTS: 1
+      DESIRED_PYTHONS: "!{{ lane['configs'] | map(attribute='python_version') | join(' ') }}"
+      BUILD_NAME_PREFIX: "wheel-py"
+      BUILD_NAME_SUFFIX: "!{{ build_name_suffix }}"
+      PYTORCH_EXTRA_INSTALL_REQUIREMENTS: "!{{ lane_first['pytorch_extra_install_requirements'] | d('') }}"
+{%- else %}
     timeout-minutes: !{{ common.timeout_minutes_windows_binary }}
     strategy:
       fail-fast: false
       matrix:
         include:
-        {%- for config in build_configs %}
+        {%- for config in lane['configs'] %}
           - desired_python: "!{{ config['python_version'] | default('3.11') }}"
             desired_cuda: "!{{ config['desired_cuda'] }}"
             gpu_arch_version: "!{{ config['gpu_arch_version'] | default('') }}"
@@ -121,6 +192,7 @@ jobs:
       LIBTORCH_CONFIG: ${{ matrix.libtorch_config }}
       LIBTORCH_VARIANT: ${{ matrix.libtorch_variant }}
       {%- endif %}
+{%- endif %}
     steps:
 {%- if os == "windows-arm64" %}
       - name: Populate binary env
@@ -178,6 +250,18 @@ jobs:
         shell: bash
         run: |
           "${PYTORCH_ROOT}/.ci/pytorch/binary_windows_build.sh"
+{%- if lane['unified'] %}
+      # One artifact per built Python; names must match what the test and
+      # upload matrices below download.
+  {%- for config in lane['configs'] %}
+      - uses: !{{ common.upload_artifact_action }}
+        with:
+          name: !{{ config['build_name'] }}
+          retention-days: 14
+          if-no-files-found: error
+          path: "${{ env.PYTORCH_FINAL_PACKAGE_DIR }}/!{{ config['build_name'] }}"
+  {%- endfor %}
+{%- else %}
       - uses: !{{ common.upload_artifact_action }}
         if: always()
         with:
@@ -185,14 +269,15 @@ jobs:
           retention-days: 14
           if-no-files-found: error
           path: "${{ env.PYTORCH_FINAL_PACKAGE_DIR }}"
+{%- endif %}
 {%- if os != "windows-arm64" %}
       !{{ common.wait_and_kill_ssh_windows() }}
 {% endif %}
 
-  wheel-test:
+  !{{ lane['test_job'] }}:
     name: ${{ matrix.build_name }}-test
     if: ${{ github.repository_owner == 'pytorch' }}
-    needs: [get-label-type, wheel-build]
+    needs: [get-label-type, !{{ lane['build_job'] }}]
 {%- if os == "windows-arm64" %}
     runs-on: "windows-11-arm64-preview"
 {%- else %}
@@ -203,7 +288,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-        {%- for config in build_configs %}
+        {%- for config in lane['configs'] %}
         {%- if os == "windows-arm64" %}
           {%- set _runs_on = "windows-11-arm64-preview" %}
         {%- elif config['gpu_arch_type'] == "cuda" %}
@@ -297,19 +382,19 @@ jobs:
 
 {%- if branches == "nightly" %}
 
-  wheel-upload:
+  !{{ lane['upload_job'] }}:
     name: ${{ matrix.build_name }}-upload
     if: ${{ github.repository_owner == 'pytorch' }}
     permissions:
       id-token: write
       contents: read
-    needs: [get-label-type, wheel-test]
+    needs: [get-label-type, !{{ lane['test_job'] }}]
     uses: ./.github/workflows/_binary-upload.yml
     strategy:
       fail-fast: false
       matrix:
         include:
-        {%- for config in build_configs %}
+        {%- for config in lane['configs'] %}
           - desired_python: "!{{ config['python_version'] | default('3.11') }}"
             desired_cuda: "!{{ config['desired_cuda'] }}"
             gpu_arch_version: "!{{ config['gpu_arch_version'] | default('') }}"
@@ -340,13 +425,14 @@ jobs:
       R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
       R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 {%- endif %}
+{%- endfor %}
 {%- endif %}
 
 {%- for lt_config in libtorch_extraction_configs %}
   !{{ lt_config["build_name"] }}-extract:
     if: ${{ github.repository_owner == 'pytorch' }}
     needs:
-      - wheel-build
+      - !{{ build_job_for[lt_config["desired_cuda"]] }}
     runs-on: "mt-l-x86iavx512-16-128"
     container:
       image: python:3.11
