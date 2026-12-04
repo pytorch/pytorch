@@ -34,7 +34,10 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     ops,
 )
-from torch.testing._internal.common_methods_invocations import op_db
+from torch.testing._internal.common_methods_invocations import (
+    foreach_binary_op_db,
+    op_db,
+)
 from torch.testing._internal.common_utils import (
     decorateIf,
     dtype_name,
@@ -756,6 +759,105 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
         else:
             fn = op.op
         self.check_strict(fn, (x,), numerics=numerics)
+
+    @ops(
+        [
+            op
+            for op in foreach_binary_op_db
+            if op.name in ("_foreach_minimum", "_foreach_maximum")
+        ],
+        allowed_dtypes=HALF_DTYPES,
+    )
+    def test_foreach_min_max_opmath(self, device, dtype, op):
+        x = specials(dtype, device)
+        self.check_strict(
+            lambda x, y: op.op([x], [y])[0],
+            (x, torch.ones_like(x)),
+            numerics="strict_pointwise",
+        )
+
+    @ops(
+        [op for op in op_db if op.name in ("minimum", "maximum", "fmin", "fmax")],
+        allowed_dtypes=FLOAT_DTYPES,
+    )
+    @parametrize("numerics", STRICT_MODES)
+    @parametrize("upcast", (False, True))
+    def test_min_max_specials(self, device, dtype, op, numerics, upcast):
+        x = specials(dtype, device)
+        self.check_strict(
+            op.op,
+            (x[:, None], x[None, :]),
+            numerics=numerics,
+            upcast=upcast,
+            code=("@triton.jit",),
+        )
+
+    @ops(
+        [op for op in op_db if op.name in ("minimum", "maximum", "fmin", "fmax")],
+        allowed_dtypes=FLOAT_DTYPES,
+    )
+    @parametrize("upcast", (False, True))
+    @parametrize("mixed", (False, True))
+    @parametrize("scalar_input", (False, True))
+    def test_min_max_cpu_scalar(self, device, dtype, op, upcast, mixed, scalar_input):
+        mixed_dtypes = {
+            torch.float16: torch.float32,
+            torch.bfloat16: torch.float32,
+            torch.float32: torch.float16,
+            torch.float64: torch.float32,
+        }
+        x = specials(dtype, device)
+        if scalar_input:
+            x = x[-4]  # Signaling NaN.
+        bounds = specials(mixed_dtypes[dtype] if mixed else dtype, "cpu")
+        self.check_strict(
+            lambda x, bound: (op.op(x, bound), op.op(bound, x)),
+            *[(x, bound) for bound in (bounds[0], *bounds)],
+            numerics="strict_pointwise",
+            upcast=upcast,
+            not_code=("aten.view.dtype(",),
+        )
+
+    @ops(
+        [op for op in op_db if op.name in ("fmin", "fmax")],
+        allowed_dtypes=(torch.float16, torch.bfloat16, torch.float32),
+    )
+    @parametrize("upcast", (False, True))
+    @parametrize("scalar_input", (False, True))
+    def test_min_max_mixed_dtype(self, device, dtype, op, upcast, scalar_input):
+        b = specials(torch.float64, device)
+        self.check_strict(
+            lambda a, b: (op.op(a, b), op.op(b, a)),
+            (specials(dtype, device)[:, None], b[-4] if scalar_input else b[None, :]),
+            numerics="strict_pointwise",
+            upcast=upcast,
+        )
+
+    @ops(
+        [op for op in op_db if op.name in ("minimum", "maximum", "fmin", "fmax")],
+        allowed_dtypes=(torch.float16, torch.bfloat16, torch.float32),
+    )
+    @parametrize("compute_dtype", (torch.float32, torch.float64))
+    @parametrize("upcast", (False, True))
+    @parametrize("shared", (False, True))
+    def test_min_max_casts(self, device, dtype, op, compute_dtype, upcast, shared):
+        x = specials(dtype, device)
+
+        def fn(a, b):
+            aa, bb = a.to(compute_dtype), b.to(compute_dtype)
+            high = op.op(aa, bb)
+            result = high.to(dtype)
+            if shared:
+                return result, op.op(a, b), high, aa, bb, aa + 1
+            return (result,)
+
+        if shared:
+            a, b = x.repeat_interleave(x.numel()), x.repeat(x.numel())
+        else:
+            a, b = x[:, None], x[None, :]
+        self.check_strict(fn, (a, b), numerics="strict_pointwise", upcast=upcast)
+        if shared:
+            self.assertEqual(metrics.generated_kernel_count, 1)
 
     @ops(
         [op for op in op_db if op.name in ("byte", "char", "short")],
