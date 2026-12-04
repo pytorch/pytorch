@@ -15,6 +15,7 @@ std::atomic<uint64_t> next_serial{0};
 CacheEntry::CacheEntry(const py::handle& guarded_code, PyObject* backend)
     : guard_manager{guarded_code.attr("guard_manager")},
       code{guarded_code.attr("code")},
+      run_original{guarded_code.attr("run_original").cast<bool>()},
       compile_id{guarded_code.attr("compile_id")},
       root_mgr{torch::dynamo::convert_to_root_guard_manager(
           guard_manager.attr("root"))},
