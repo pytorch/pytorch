@@ -34,6 +34,13 @@ x, y = sympy.symbols("x y")
 class BlockAnalysisTest(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    @staticmethod
+    def coordinate_exprs(dims, symbol):
+        return [FloorDiv(symbol, sympy.prod(dims[1:]))] + [
+            ModularIndexing(symbol, sympy.prod(dims[i + 1 :]), dim)
+            for i, dim in enumerate(dims[1:], start=1)
+        ]
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -81,15 +88,16 @@ class BlockAnalysisTest(TestCase):
     ):
         # Test that we can handle an identity expression in modular indexing.
         numel = int(torch.prod(torch.Tensor(dims)))
-        num_dims = len(dims)
         with V.set_graph_handler(self.graph):
             match_result = BlockPatternMatcher.match_mod_div_block_expr(
-                expr, symbol, numel, num_dims
+                expr, {symbol: numel}
             )
 
         # Check the matched block dimensions.
         self.assertNotEqual(match_result, None)
-        matched_dims, matched_strides, matched_block_index_exprs = match_result
+        matched_dims = match_result.dims[symbol]
+        matched_strides = match_result.strides[symbol]
+        self.assertEqual(match_result.offset, 0)
         self.assertEqual(matched_dims, dims)
         self.assertEqual(matched_strides, strides)
 
@@ -115,7 +123,6 @@ class BlockAnalysisTest(TestCase):
         s1 = sympy.var("s1", integer=True)
 
         dims = [s1, sympy.Integer(3)]
-        num_dims = len(dims)
         numel = dims[0] * dims[1]
         strides = [sympy.Integer(3) * s0, sympy.Integer(1)]
         block_index_exprs = [
@@ -125,11 +132,16 @@ class BlockAnalysisTest(TestCase):
         index = sympy_dot(strides, block_index_exprs)
 
         with V.set_graph_handler(self.graph):
-            match = BlockPatternMatcher.match_mod_div_block_expr(
-                index, y, numel, num_dims
-            )
+            match = BlockPatternMatcher.match_mod_div_block_expr(index, {y: numel})
             sizevars = V.graph.sizevars
-            for expected, actual in zip((dims, strides, block_index_exprs), match):
+            for expected, actual in zip(
+                (dims, strides, block_index_exprs),
+                (
+                    match.dims[y],
+                    match.strides[y],
+                    self.coordinate_exprs(match.dims[y], y),
+                ),
+            ):
                 if not (
                     isinstance(expected, (list, tuple))
                     and isinstance(actual, (list, tuple))
@@ -200,6 +212,320 @@ class BlockAnalysisTest(TestCase):
         get_nd_tilings.assert_called()
         match_mod_div.assert_not_called()
         self.assertEqual(actual, fn(base, storage))
+
+    @parametrize(
+        "dims,strides,expr",
+        [
+            (
+                (2, 8, 8),
+                (100, 10, 1),
+                100 * FloorDiv(x, 64)
+                + 10 * ModularIndexing(x, 8, 8)
+                + ModularIndexing(x, 1, 8),
+            ),
+            ((4, 4, 2), (17, 1, 0), FloorDiv(x, 2) + 13 * FloorDiv(x, 8)),
+            ((4, 2), (0, 3), ModularIndexing(3 * x, 1, 6)),
+            ((2, 4, 2), (0, 1, 0), ModularIndexing(ModularIndexing(x, 1, 32), 2, 4)),
+            (
+                (2, 8, 8),
+                (-256, -16, -1),
+                -256 * FloorDiv(x, 64)
+                - 16 * ModularIndexing(x, 8, 8)
+                - ModularIndexing(x, 1, 8),
+            ),
+        ],
+    )
+    def test_hierarchical_periods(self, dims, strides, expr):
+        numel = sympy.prod(dims)
+        with V.set_graph_handler(self.graph):
+            match = BlockPatternMatcher.match_mod_div_block_expr(expr, {x: numel})
+        self.assertIsNotNone(match)
+        actual_dims = match.dims[x]
+        actual_strides = match.strides[x]
+        indices = self.coordinate_exprs(actual_dims, x)
+        self.assertEqual(match.offset, 0)
+        self.assertEqual(actual_dims, dims)
+        self.assertEqual(actual_strides, strides)
+        reconstructed = sympy_dot(actual_strides, indices)
+        for value in range(int(numel)):
+            self.assertEqual(expr.subs(x, value), reconstructed.subs(x, value))
+
+    @parametrize("with_remainder", [False, True])
+    def test_divisibility_chain_2_to_8(self, with_remainder):
+        expr = 11 * FloorDiv(x, 8) + 3 * FloorDiv(x, 2)
+        if with_remainder:
+            expr += ModularIndexing(x, 1, 2)
+        with V.set_graph_handler(self.graph):
+            match = BlockPatternMatcher.match_mod_div_block_expr(expr, {x: 32})
+        self.assertIsNotNone(match)
+        dims = match.dims[x]
+        strides = match.strides[x]
+        indices = self.coordinate_exprs(dims, x)
+        self.assertEqual(match.offset, 0)
+        self.assertEqual(dims, [4, 4, 2])
+        self.assertEqual(strides, [23, 3, int(with_remainder)])
+        self.assertEqual(
+            indices,
+            [FloorDiv(x, 8), ModularIndexing(x, 2, 4), ModularIndexing(x, 1, 2)],
+        )
+        reconstructed = sympy_dot(strides, indices)
+        for value in range(32):
+            self.assertEqual(expr.subs(x, value), reconstructed.subs(x, value))
+
+    @parametrize("with_independent_term", [False, True])
+    @parametrize("with_residual", [False, True])
+    def test_coupled_coordinate_periods(self, with_independent_term, with_residual):
+        """Coupled batch/head indexing from an SDPA QKV projection."""
+        expr = 256 + ModularIndexing(x + 64 * y, 1, 128)
+        if with_independent_term:
+            expr += 384 * FloorDiv(y, 2)
+        ranges = {y: sympy.Integer(2048), x: sympy.Integer(64)}
+        expected = {y: [1024, 2], x: [64]}
+        if with_residual:
+            sequence = sympy.Symbol("sequence", integer=True, nonnegative=True)
+            expr += sequence**2
+            ranges[sequence] = sympy.Integer(20)
+            expected[sequence] = [20]
+        with V.set_graph_handler(self.graph):
+            match = BlockPatternMatcher.match_mod_div_block_expr(expr, ranges)
+        self.assertIsNotNone(match)
+        self.assertEqual(match.dims, expected)
+        self.assertEqual(match.offset, 256 + sequence**2 if with_residual else 256)
+        self.assertEqual(match.strides[x], [1])
+        self.assertEqual(match.strides[y], [384 if with_independent_term else 0, 64])
+
+    def test_non_affine_residual(self):
+        expr = 16 * FloorDiv(x, 4) + ModularIndexing(x, 1, 4) + y**2
+        ranges = {x: sympy.Integer(16), y: sympy.Integer(8)}
+        flat = sympy.Symbol("flat", integer=True, nonnegative=True)
+        flat_expr = expr.subs({x: FloorDiv(flat, 8), y: ModularIndexing(flat, 1, 8)})
+        with V.set_graph_handler(self.graph):
+            match = BlockPatternMatcher.match_mod_div_block_expr(expr, ranges)
+            flattened = BlockPatternMatcher.match_mod_div_block_expr(
+                flat_expr, {flat: 128}
+            )
+        self.assertIsNotNone(match)
+        self.assertEqual(match.dims, {x: [4, 4], y: [8]})
+        self.assertEqual(match.strides, {x: [16, 1], y: [0]})
+        self.assertEqual(match.offset, y**2)
+        self.assertIsNotNone(flattened)
+        self.assertNotEqual(flattened.offset, 0)
+        reconstructed = match.offset + sympy_dot(
+            match.strides[x], self.coordinate_exprs(match.dims[x], x)
+        )
+        for xv in range(16):
+            for yv in range(8):
+                self.assertEqual(
+                    expr.subs({x: xv, y: yv}), reconstructed.subs({x: xv, y: yv})
+                )
+
+    def test_periodic_residual(self):
+        expr = 16 * FloorDiv(x, 4) + ModularIndexing(x, 1, 4)
+        residual = ModularIndexing(y, 1, 2) + ModularIndexing(y, 1, 3)
+        with V.set_graph_handler(self.graph):
+            match = BlockPatternMatcher.match_mod_div_block_expr(
+                expr + residual, {x: 16, y: 12}
+            )
+        self.assertIsNotNone(match)
+        self.assertEqual(match.dims, {x: [4, 4], y: [12]})
+        self.assertEqual(match.strides, {x: [16, 1], y: [0]})
+        self.assertEqual(match.offset, residual)
+
+    @parametrize(
+        "expr",
+        [
+            ModularIndexing(x, 1, 2) + ModularIndexing(x, 1, 3) + y**2,
+            y * (16 * FloorDiv(x, 4) + ModularIndexing(x, 1, 4)),
+        ],
+    )
+    def test_residual_cannot_depend_on_split_coordinates(self, expr):
+        ranges = {x: sympy.Integer(12), y: sympy.Integer(8)}
+        with V.set_graph_handler(self.graph):
+            match = BlockPatternMatcher.match_mod_div_block_expr(expr, ranges)
+        self.assertIsNotNone(match)
+        self.assertEqual(match.dims, {x: [12], y: [8]})
+        self.assertNotEqual(match.offset, 0)
+
+    def test_complete_affine_match_preferred_over_residual(self):
+        expr = (
+            16 * FloorDiv(x, 4)
+            + ModularIndexing(x, 1, 4)
+            + 3 * FloorDiv(y, 2)
+            + ModularIndexing(y, 1, 2)
+        )
+        with V.set_graph_handler(self.graph):
+            match = BlockPatternMatcher.match_mod_div_block_expr(
+                expr, {x: sympy.Integer(16), y: sympy.Integer(8)}
+            )
+        self.assertIsNotNone(match)
+        self.assertEqual(match.dims, {x: [4, 4], y: [4, 2]})
+        self.assertEqual(match.offset, 0)
+
+    def test_symbolic_period(self):
+        period = sympy.Symbol("period", integer=True, positive=True)
+        expr = 7 * FloorDiv(x, period) + 2 * ModularIndexing(x, 1, period)
+        with V.set_graph_handler(self.graph):
+            match = BlockPatternMatcher.match_mod_div_block_expr(expr, {x: 6 * period})
+        self.assertIsNotNone(match)
+        self.assertEqual(match.dims[x], [6, period])
+        self.assertEqual(match.strides[x], [7, 2])
+        self.assertEqual(match.offset, 0)
+
+    @parametrize(
+        "expr,dims,strides",
+        [
+            (
+                FloorDiv(ModularIndexing(2 * x, 1, 16), 4),
+                [4, 4, 2],
+                [0, 1, 0],
+            ),
+            (
+                FloorDiv(4 * FloorDiv(x, 8) + ModularIndexing(x, 1, 8), 4),
+                [4, 2, 4],
+                [1, 1, 0],
+            ),
+            (
+                ModularIndexing(2 * ModularIndexing(x, 1, 16), 1, 8),
+                [2, 4, 4],
+                [0, 0, 2],
+            ),
+            (
+                FloorDiv(ModularIndexing(2 * ModularIndexing(x, 1, 16), 1, 8), 4),
+                [2, 4, 2, 2],
+                [0, 0, 1, 0],
+            ),
+            (
+                3 * FloorDiv(ModularIndexing(2 * x, 1, 16), 4)
+                + ModularIndexing(x, 1, 2),
+                [4, 4, 2],
+                [0, 3, 1],
+            ),
+        ],
+    )
+    def test_composed_periodic_operations(self, expr, dims, strides):
+        with V.set_graph_handler(self.graph):
+            match = BlockPatternMatcher.match_mod_div_block_expr(expr, {x: 32})
+        self.assertIsNotNone(match)
+        actual_dims = match.dims[x]
+        actual_strides = match.strides[x]
+        indices = self.coordinate_exprs(actual_dims, x)
+        self.assertEqual(match.offset, 0)
+        self.assertEqual(actual_dims, dims)
+        self.assertEqual(actual_strides, strides)
+        reconstructed = sympy_dot(actual_strides, indices)
+        for value in range(32):
+            self.assertEqual(expr.subs(x, value), reconstructed.subs(x, value))
+
+    def test_long_divisibility_chain(self):
+        boundaries = 33
+        numel = 2 ** (boundaries + 1)
+        expr = sum(FloorDiv(x, 2**power) for power in range(1, boundaries + 1))
+        expr += ModularIndexing(x, 1, 2)
+        with V.set_graph_handler(self.graph):
+            match = BlockPatternMatcher.match_mod_div_block_expr(expr, {x: numel})
+        self.assertIsNotNone(match)
+        dims = match.dims[x]
+        strides = match.strides[x]
+        indices = self.coordinate_exprs(dims, x)
+        self.assertEqual(match.offset, 0)
+        self.assertEqual(dims, [2] * (boundaries + 1))
+        self.assertEqual(
+            strides,
+            [2**power - 1 for power in range(boundaries, 0, -1)] + [1],
+        )
+        reconstructed = sympy_dot(strides, indices)
+        for value in [0, 1, 2, 3, numel // 2, numel - 1]:
+            self.assertEqual(expr.subs(x, value), reconstructed.subs(x, value))
+
+    @parametrize("divisor", [2, 3, 4])
+    def test_floor_div_modulo_requires_integral_splits(self, divisor):
+        expr = FloorDiv(ModularIndexing(x, 1, 8), divisor)
+        with V.set_graph_handler(self.graph):
+            match = BlockPatternMatcher.match_mod_div_block_expr(expr, {x: 32})
+        if divisor == 3:
+            self.assertIsNotNone(match)
+            self.assertEqual(match.dims[x], [32])
+            self.assertEqual(match.offset, expr)
+        else:
+            self.assertIsNotNone(match)
+            dims = match.dims[x]
+            strides = match.strides[x]
+            indices = self.coordinate_exprs(dims, x)
+            self.assertEqual(match.offset, 0)
+            self.assertEqual(dims, [4, 8 // divisor, divisor])
+            self.assertEqual(strides, [0, 1, 0])
+            reconstructed = sympy_dot(strides, indices)
+            for value in range(32):
+                self.assertEqual(expr.subs(x, value), reconstructed.subs(x, value))
+
+    def test_symbolic_affine_composition(self):
+        scale = sympy.Symbol("scale", integer=True)
+        expr = scale * FloorDiv(ModularIndexing(2 * x, 1, 16), 4)
+        expr += ModularIndexing(x, 1, 2)
+        with V.set_graph_handler(self.graph):
+            match = BlockPatternMatcher.match_mod_div_block_expr(expr, {x: 32})
+        self.assertIsNotNone(match)
+        dims = match.dims[x]
+        strides = match.strides[x]
+        indices = self.coordinate_exprs(dims, x)
+        self.assertEqual(match.offset, 0)
+        self.assertEqual(dims, [4, 4, 2])
+        self.assertEqual(strides, [0, scale, 1])
+        reconstructed = sympy_dot(strides, indices)
+        for value in range(32):
+            self.assertEqual(expr.subs(x, value), reconstructed.subs(x, value))
+
+    @parametrize(
+        "unsupported",
+        [
+            sympy.sin(FloorDiv(x, 4) + ModularIndexing(x, 1, 4)),
+            (FloorDiv(x, 4) + ModularIndexing(x, 1, 4)) ** 2,
+            ModularIndexing(x, 1, 2) + ModularIndexing(x, 1, 3),
+        ],
+    )
+    def test_unsupported_composition_preserves_other_axis_splits(self, unsupported):
+        expr = unsupported + 16 * FloorDiv(y, 4) + ModularIndexing(y, 1, 4)
+        ranges = {x: sympy.Integer(12), y: sympy.Integer(16)}
+        flat = sympy.Symbol("flat", integer=True, nonnegative=True)
+        flat_expr = expr.subs({x: FloorDiv(flat, 16), y: ModularIndexing(flat, 1, 16)})
+        with V.set_graph_handler(self.graph):
+            match = BlockPatternMatcher.match_mod_div_block_expr(expr, ranges)
+            flattened = BlockPatternMatcher.match_mod_div_block_expr(
+                flat_expr, {flat: 192}
+            )
+        self.assertIsNotNone(match)
+        self.assertEqual(match.dims, {x: [12], y: [4, 4]})
+        self.assertEqual(sympy.expand(match.offset - unsupported), 0)
+        self.assertIsNotNone(flattened)
+        self.assertNotEqual(flattened.offset, 0)
+
+    def test_output_rank_is_not_limited_by_operator_count(self):
+        expr = FloorDiv(x, 64) + ModularIndexing(x, 8, 8)
+        with V.set_graph_handler(self.graph):
+            match = BlockPatternMatcher.match_mod_div_block_expr(expr, {x: 128})
+        self.assertIsNotNone(match)
+        self.assertEqual(match.dims[x], [2, 8, 8])
+        self.assertEqual(match.strides[x], [1, 1, 0])
+        self.assertEqual(match.offset, 0)
+
+    @parametrize(
+        "expr,numel",
+        [
+            (ModularIndexing(x, 1, 2) + ModularIndexing(x, 1, 3), 12),
+            (ModularIndexing(x + 1, 1, 8), 16),
+            (ModularIndexing(x * x, 1, 8), 16),
+            (FloorDiv(x, 4), 15),
+        ],
+    )
+    def test_non_rectangular_or_illegal_splits_remain_residual(self, expr, numel):
+        with V.set_graph_handler(self.graph):
+            match = BlockPatternMatcher.match_mod_div_block_expr(
+                expr, {x: sympy.Integer(numel)}
+            )
+        self.assertIsNotNone(match)
+        self.assertEqual(match.dims[x], [numel])
+        self.assertEqual(match.strides[x], [0])
+        self.assertEqual(match.offset, expr)
 
 
 if __name__ == "__main__":
