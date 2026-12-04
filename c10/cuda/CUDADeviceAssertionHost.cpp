@@ -279,8 +279,10 @@ DeviceAssertionsData* CUDAKernelLaunchRegistry::
   const auto device_num = dsa_get_device_id();
 
   // If we've already set up this GPU with managed memory, return a pointer to
-  // the managed memory. This is a lock-free quick-return path.
-  if (uvm_assertions.at(device_num)) {
+  // the managed memory. This is a lock-free quick-return path. Reading the flag
+  // first guarantees this thread's later C10_CUDA_CHECK loads observe it.
+  if (detail::dsa_buffer_allocated.load(std::memory_order_relaxed) &&
+      uvm_assertions.at(device_num)) {
     return uvm_assertions.at(device_num).get();
   }
 
