@@ -301,6 +301,13 @@ allow_buffer_reuse = lite_mode_default(False, True)
 # Enable pooled allocations for non-output tensors
 memory_planning = os.environ.get("TORCHINDUCTOR_MEMORY_PLANNING", "0") == "1"
 
+# Record Python allocation stacks, so an escape error from borrowing the
+# cudagraph pool (cudagraph_trees.borrowing_graph_pool) shows
+# where each escaped block was allocated. Costs host time on every allocation.
+borrow_cudagraph_pool_debug = (
+    os.environ.get("TORCHINDUCTOR_BORROW_CUDAGRAPH_POOL_DEBUG") == "1"
+)
+
 # Enable to allow using ftz variant of exponenet instruction in triton codegen.
 use_fast_math = os.environ.get("TORCHINDUCTOR_USE_FAST_MATH") == "1"
 
