@@ -4111,6 +4111,8 @@ def capture(
     on its first calls. ``triton.cudagraph_trees`` is read when ``capture()``
     is called (``mode`` and ``options`` over ``torch._inductor.config``), holds
     for every captured call and is the one the loaded graphs are wrapped by.
+    ``triton.cudagraphs`` is read then too, and a value taken from
+    ``torch._inductor.config`` likewise holds for every captured call.
     :func:`load` lists the CUDA graph settings that stay the loading
     process's.
 
@@ -4120,8 +4122,9 @@ def capture(
     Python float argument that changes between calls becomes one dynamic
     input, which the partitioned graph copies to the device outside its CUDA
     graph. With ``graph_partition`` off that CPU scalar would keep the graph
-    out of CUDA graphs, so such a capture's calls are traced under
-    ``triton.cudagraphs``: Dynamo then specializes every Python float
+    out of CUDA graphs, so where an accelerator is available
+    (:func:`torch.accelerator.is_available`) such a capture's calls are traced
+    under ``triton.cudagraphs``: Dynamo then specializes every Python float
     argument, and each distinct value is its own captured variant, as it is
     whenever that flag is on in ``torch._inductor.config``. To keep such a
     value one input there, pass it as a tensor on the device or turn
@@ -4311,9 +4314,10 @@ def load(
     ``triton.cudagraph_or_error``, the warmup and sync knobs, ...) are the
     loading process's, as for a :func:`torch.compile` cache hit. Loading does
     not apply :func:`torch.compile`'s CUPTI workaround for CUDA graphs
-    (``allow_serve_time_compiles``, below, does for a capture that compiled
-    with them on): when profiling repeatedly on CUDA older than 12.6, set
-    ``DISABLE_CUPTI_LAZY_REINIT=1`` and ``TEARDOWN_CUPTI=0`` yourself.
+    (``allow_serve_time_compiles``, below, does when the capture's
+    ``triton.cudagraphs`` was on): when profiling repeatedly on CUDA older
+    than 12.6, set ``DISABLE_CUPTI_LAZY_REINIT=1`` and ``TEARDOWN_CUPTI=0``
+    yourself.
 
     Frozen C++ kernels are keyed by their build command with the PyTorch install
     taken out, so they serve a host that installed the same PyTorch build
@@ -4333,15 +4337,16 @@ def load(
     process-wide stance like any other compile. ``INDUCTOR_OPTIONS`` also
     holds ``triton.cudagraphs`` and ``triton.cudagraph_trees`` as the capture
     resolved them when ``capture()`` was called (its options over
-    ``torch._inductor.config``), so a miss is lowered with CUDA graphs when
-    the capture asked for them, wherever it asked. Dynamo traces it under the
-    loading process's own config, though: for an artifact
-    captured with CUDA graphs on and ``graph_partition`` off, turn
-    ``triton.cudagraphs`` on in the loading process too, or a Python float
-    argument becomes a CPU scalar input that keeps the serve-time graph out
-    of CUDA graphs. An artifact whose options are
-    not all Python literals (such as a custom pass) refuses the flag. The
-    captured variants are still served first and do not count toward
+    ``torch._inductor.config``), so a miss is lowered under the capture's two
+    settings, on or off, wherever it took them from and whatever the loading
+    process's own say. Dynamo traces the miss under the loading process's
+    config, though, and a ``graph_partition`` the capture's options did not
+    set is the loading process's too. So where a miss is lowered with CUDA
+    graphs and unpartitioned, turn ``triton.cudagraphs`` on in the loading
+    process as well, or a Python float argument becomes a CPU scalar input
+    that keeps the serve-time graph out of CUDA graphs. An artifact whose
+    options are not all Python literals (such as a custom pass) refuses the
+    flag. The captured variants are still served first and do not count toward
     ``torch._dynamo.config.recompile_limit``, so each frame gets
     that many serve-time compiles on top of them; a missed call past the limit
     runs eagerly instead of compiling.
