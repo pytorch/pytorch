@@ -21,7 +21,7 @@ import warnings
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from ctypes import byref, c_size_t, c_void_p, CDLL
-from typing import Any, cast, IO, TYPE_CHECKING
+from typing import Any, cast, IO, ParamSpec, TYPE_CHECKING, TypeVar
 from typing_extensions import override
 
 import torch
@@ -39,6 +39,7 @@ from torch._inductor.codecache import (
     XPUCodeCache,
 )
 from torch._inductor.compile_worker.timer import Timer
+from torch._inductor.compile_worker.utils import popen_pass_fds
 from torch._inductor.utils import (
     apply_subprocess_env,
     clear_caches,
@@ -50,6 +51,7 @@ from torch._inductor.utils import (
     python_subprocess_env,
 )
 from torch._logging import getArtifactLogger
+from torch._utils import IS_WINDOWS
 from torch.utils._ordered_set import OrderedSet
 
 
@@ -181,6 +183,23 @@ class TuningProcess:
     def recv(read_pipe: IO[bytes]) -> Any:
         return pickle.load(read_pipe)
 
+    @staticmethod
+    def read_results(
+        read_pipe: IO[bytes], results: queue.Queue[tuple[Any, Exception | None]]
+    ) -> None:
+        """
+        Reader thread for Windows, where select() only supports sockets. It owns
+        read_pipe and exits on EOF, i.e. once the subprocess is gone.
+        """
+        with read_pipe:
+            while True:
+                try:
+                    result, _ = TuningProcess.recv(read_pipe)
+                except Exception as e:
+                    results.put((None, e))
+                    return
+                results.put((result, None))
+
     def __init__(self, device: int | None):
         self.device = device
         self.start()
@@ -197,14 +216,23 @@ class TuningProcess:
         self.read_pipe = os.fdopen(read_fd, "rb")
 
         self.selector = selectors.DefaultSelector()
-        self.selector.register(self.read_pipe, selectors.EVENT_READ)
+        self.results: queue.Queue[tuple[Any, Exception | None]] = queue.Queue()
+        if IS_WINDOWS:
+            threading.Thread(
+                target=TuningProcess.read_results,
+                args=(self.read_pipe, self.results),
+                daemon=True,
+            ).start()
+        else:
+            self.selector.register(self.read_pipe, selectors.EVENT_READ)
 
+        child_fds, popen_kwargs = popen_pass_fds((subproc_read_fd, subproc_write_fd))
         cmd = [
             sys.executable,
             entry,
             f"--parent={os.getpid()}",
-            f"--read-fd={str(subproc_read_fd)}",
-            f"--write-fd={str(subproc_write_fd)}",
+            f"--read-fd={str(child_fds[0])}",
+            f"--write-fd={str(child_fds[1])}",
         ]
         env = {
             **python_subprocess_env(),
@@ -223,7 +251,7 @@ class TuningProcess:
         self.process = subprocess.Popen(
             cmd,
             env=env,
-            pass_fds=(subproc_read_fd, subproc_write_fd),
+            **popen_kwargs,
         )
         os.close(subproc_read_fd)
         os.close(subproc_write_fd)
@@ -250,9 +278,21 @@ class TuningProcess:
         raises EOFError if the subprocess crashes.
         """
         try:
-            if not self.selector.select(timeout):
-                raise TimeoutError(f"Timeout in autotune subprocess {self.process.pid}")
-            result, _ = TuningProcess.recv(self.read_pipe)
+            if IS_WINDOWS:
+                try:
+                    result, error = self.results.get(timeout=timeout)
+                except queue.Empty:
+                    raise TimeoutError(
+                        f"Timeout in autotune subprocess {self.process.pid}"
+                    ) from None
+                if error is not None:
+                    raise error
+            else:
+                if not self.selector.select(timeout):
+                    raise TimeoutError(
+                        f"Timeout in autotune subprocess {self.process.pid}"
+                    )
+                result, _ = TuningProcess.recv(self.read_pipe)
         except TimeoutError:
             self.kill()
             raise
@@ -293,7 +333,10 @@ class TuningProcess:
         Close resources.
         """
         self.selector.close()
-        self.read_pipe.close()
+        if not IS_WINDOWS:
+            # On Windows the reader thread closes it; closing here would block
+            # until its pending read returns.
+            self.read_pipe.close()
         self.write_pipe.close()
         self.running = False
 
@@ -317,6 +360,30 @@ class TuningProcess:
         self.start()
 
 
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+class _AutotuneThreadPoolExecutor(ThreadPoolExecutor):
+    @override
+    def submit(
+        self, fn: Callable[_P, _R], /, *args: _P.args, **kwargs: _P.kwargs
+    ) -> Future[_R]:
+        # Workers need the submitting thread's config settings (ContextVars) and
+        # deterministic algorithms setting (ATen thread-local state).
+        ctx = contextvars.copy_context()
+        deterministic_algorithms = (
+            torch.are_deterministic_algorithms_enabled(),
+            torch.is_deterministic_algorithms_warn_only_enabled(),
+        )
+
+        def run() -> _R:
+            with torch._deterministic_algorithms_override(deterministic_algorithms):
+                return ctx.run(fn, *args, **kwargs)
+
+        return super().submit(run)
+
+
 class TuningPoolBase:
     """
     Base class for pools that benchmark kernels in parallel across devices.
@@ -328,7 +395,9 @@ class TuningPoolBase:
     accordingly.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self, executor_cls: type[ThreadPoolExecutor] = ThreadPoolExecutor
+    ) -> None:
         self.devices = self.get_device_list()
         autotuning_log.debug(
             "%s autotune device list: %s", type(self).__name__, self.devices
@@ -336,7 +405,7 @@ class TuningPoolBase:
 
         # Threads block on an available per-device resource, so match the
         # number of threads to the number of devices.
-        self.executor = ThreadPoolExecutor(max_workers=len(self.devices))
+        self.executor = executor_cls(max_workers=len(self.devices))
 
     @staticmethod
     def get_device_list() -> Sequence[int | None]:
@@ -477,7 +546,7 @@ class TuningThreadPool(TuningPoolBase):
         """
         Initialize the thread pool with per-device locks.
         """
-        super().__init__()
+        super().__init__(_AutotuneThreadPoolExecutor)
 
         # Create locks for thread-safe device access
         self.device_locks = {device: threading.Lock() for device in self.devices}
@@ -1822,8 +1891,10 @@ class AutotuneProcessPool:
         from torch._inductor.utils import should_use_thread_workers
 
         if should_use_thread_workers():
-            pool: ProcessPoolExecutor | ThreadPoolExecutor = ThreadPoolExecutor(
-                max_workers=1,
+            pool: ProcessPoolExecutor | ThreadPoolExecutor = (
+                _AutotuneThreadPoolExecutor(
+                    max_workers=1,
+                )
             )
             autotuning_log.info("AutotuneProcessPool created (thread mode)")
         else:
@@ -1984,7 +2055,7 @@ class PrecompileThreadPool:
     _lock = threading.Lock()
 
     def __init__(self, max_workers: int = 4):
-        self._executor = ThreadPoolExecutor(max_workers=max_workers)
+        self._executor = _AutotuneThreadPoolExecutor(max_workers=max_workers)
 
     @classmethod
     def get_instance(cls) -> PrecompileThreadPool:
@@ -1997,9 +2068,6 @@ class PrecompileThreadPool:
         return cls._instance
 
     def submit(self, fn, *args, **kwargs):
-        ctx = contextvars.copy_context()
-        # Need to copy context so workers have access to the correct config settings
-        fn = functools.partial(ctx.run, fn)
         return self._executor.submit(fn, *args, **kwargs)
 
     def _shutdown(self, wait: bool = False):
