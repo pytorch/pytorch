@@ -14,9 +14,15 @@ Each override is described by **two callables**: a predicate (`cond`) and an imp
 
 For overrides that always apply (no predicate), pass `unconditional_override=True` and omit `cond` (or pass `None`).
 
+## Default overrides and controls
+
+CuTeDSL pointwise arithmetic, copy, factory and RNG JIT overrides serve eligible SM10.x calls by default when supported dependencies are installed.
+
+Floating-point results may differ from ATen. See [the public backend controls](../../docs/source/backends.md) for numeric flags, JIT/AOT control scope and exact overload matching.
+
 ## A Note on Imports
 
-All registrations will happen at the end of `import torch`. It is expected at that point that **no DSL runtime library is loaded by registration code** - this means that the runtime(s) must only be imported lazily. We can still check the presence of a module, and get its version without importing, but special care must be taken when writing op kernels to not import DSLs too early. An illustrative example is below, using `triton`:
+All registrations will happen at the end of `import torch`. It is expected at that point that **no DSL runtime library is loaded by registration code** - this means that the runtime(s) must only be imported lazily. We can still check the presence of a module, and get its version without importing, but special care must be taken when writing op kernels to not import DSLs too early.
 
 Registration code must also avoid CUDA-initializing APIs (e.g. `torch.cuda.is_available()`, `get_device_capability()`, `device_count()` without NVML mode). These call `cuInit` which poisons `fork()` for any process importing torch. Use `torch.backends.cuda.is_built()` for build-time checks. Verify with:
 
@@ -25,7 +31,7 @@ Registration code must also avoid CUDA-initializing APIs (e.g. `torch.cuda.is_av
 CUDA_VISIBLE_DEVICES=0 pytest test/test_cuda.py::TestCuda::test_lazy_init -v
 ```
 
-First, we're going to write the registration function, and a top-level call, being very careful to not pull in the `triton` package early:
+An illustrative example of lazy registration, using `triton`:
 
 ```
 # torch/_native/ops/test_op/triton_impl.py
@@ -216,6 +222,21 @@ their functional counterparts (`aten::add_` → `aten::add`) before running
 decompositions. If you want overrides to fire in compiled graphs as well
 as eager, register overrides for the **functional** variant too.
 
+### Scalar arguments and type promotion
+
+Functor annotations select operand and result precision; TensorIterator supplies
+promotion. JIT and AOT use the same functor contract.
+
+`_scalar_arg_coercer` wraps boxed numbers for `_WEAK_SCALAR_OPS` as CPU tensors.
+Wrapping declines unknown policies, promotion-changing division, all-0D tensor
+operands, and higher computation precision when the result dtype is absent from
+the tensor operands. Fallback keeps the original arguments;
+`_call_boxed_from_python_kernel` restores wrapped-number tensors.
+
+Functional overrides restore the weak dtype within the same numeric kind. Mutable
+overrides preserve output aliases. Device wrapped numbers remain tensors to avoid
+host reads.
+
 ## Registering a New Operator
 
 We currently don't have a use for this functionality, please come talk to us if you want it!
@@ -316,7 +337,7 @@ def example_ordering_fn(op_symbol, dispatch_key, nodes):
     out_nodes = []
 
     # disable overrides for these symbols completely
-    if op_symbol in ["_scaled_mm_v2", "add"]:
+    if op_symbol in ["_scaled_mm_v2", "add.Tensor", "add_.Tensor", "add.out"]:
          return []
 
     # Only keep triton overrides otherwise
