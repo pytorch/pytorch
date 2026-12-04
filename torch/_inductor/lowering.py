@@ -3213,7 +3213,7 @@ def unsupported_output_tensor(t: torch.Tensor, node=None):
     return t.is_cpu and config.disable_cpp_codegen
 
 
-_strict_complex_lowerings = {
+_strict_complex_lowerings: dict[Any, tuple[torch.dtype, ...]] = {
     **dict.fromkeys(
         [
             aten.mv.default,
@@ -3237,6 +3237,7 @@ _strict_complex_lowerings = {
 
 
 def fallback_node_due_to_unsupported_type(node: torch.fx.Node, allow_cpu_inputs=True):
+    r"""Identify input and output types that require native execution."""
     # These wrappers must be decomposed regardless of tensor type. The resulting
     # operators are checked independently for unsupported types during lowering.
     if node.target in (
@@ -4003,8 +4004,17 @@ def _written_args(fx_node, args, kwargs, fake_kwargs):
     """The arguments that fx_node's op writes; all of them for an unknown op."""
     target = fx_node.target
     if (info := get_user_kernel_hop_info(target, "mutation")) is not None:
-        names = info.get_mutated_tensors(kwargs, fake_kwargs["kwargs"])
-        return [kwargs["kwargs"][name] for name in names]
+        kernel_args = kwargs["kwargs"]
+        fake_kernel_args = fake_kwargs["kwargs"]
+        # Eager metadata can omit scalar arguments used in mutation analysis.
+        analysis_args = {
+            name: arg
+            if fake_kernel_args[name] is None and not isinstance(arg, ir.IRNode)
+            else fake_kernel_args[name]
+            for name, arg in kernel_args.items()
+        }
+        names = info.get_mutated_tensors(kwargs, analysis_args)
+        return [kernel_args[name] for name in names]
     if isinstance(target, torch._ops.OpOverload):
         # A collective's lowering can write tensors that its schema does not mark,
         # like the irecv tensors of batch_p2p_ops (_c10d_functional_autograd too).
@@ -5201,7 +5211,11 @@ def tensor(data, *, dtype=None, device=None, layout=None, pin_memory=False):
         def inner_fn(index):
             return ops.constant(data, dtype)
 
-    elif len(data) == 0 or isinstance(data[0], (float, int)) and len(data) <= 8:
+    elif (
+        len(data) == 0
+        or isinstance(data[0], (float, int))
+        and len(data) <= get_max_inline_constant_numel(decode_device(device))
+    ):
         # inline small tensors
         ranges.append(sympy.Integer(len(data)))
 
@@ -6740,6 +6754,7 @@ def _pool_argmax_inner_fn(x, kernel_size, inner_fn):
         is_triton(x)
         or ir.get_device_type(x) == "mps"
         or (ir.get_device_type(x) == "cpu" and config.cpu_backend == "cpp")
+        or V.graph.has_feature(x, BackendFeature.LOGICAL_INDEX_ARGREDUCE)
     )
     if len(kernel_size) == 1 or not supports_logical_index_argreduce:
         return inner_fn
@@ -8358,6 +8373,7 @@ def _make_reduction_inner(
         is_triton(x)
         or ir.get_device_type(x) == "mps"
         or (ir.get_device_type(x) == "cpu" and config.cpu_backend == "cpp")
+        or V.graph.has_feature(x, BackendFeature.LOGICAL_INDEX_ARGREDUCE)
     )
     should_compute_logical_index = (
         reduction_type
@@ -10960,7 +10976,11 @@ register_lowering(
 register_lowering(prims.nextafter, broadcast=True, type_promotion_kind=None)(nextafter)
 
 
-from .codegen.common import BackendFeature, pointwise_overrides_data
+from .codegen.common import (
+    BackendFeature,
+    get_max_inline_constant_numel,
+    pointwise_overrides_data,
+)
 
 
 def _get_pointwise_overrides(ns, name):

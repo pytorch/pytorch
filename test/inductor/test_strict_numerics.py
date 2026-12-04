@@ -847,7 +847,7 @@ def _floor_capture_inputs(p):
     return _cpu_dividend(p.dtype), divisor
 
 
-def _mvlgamma_larger_p_inputs(p):
+def _mvlgamma_inputs(p):
     x = torch.linspace(
         p.p / 2 + 1, p.p / 2 + 30, 257 * 3, device=p.device, dtype=p.dtype
     ).reshape(3, 257)
@@ -1064,9 +1064,16 @@ STRICT_CASES += [
         check={"dynamo": _CAPTURE_DYNAMIC_SHAPES},
     ),
     Case(
+        "mvlgamma_scalar_t_rounding",
+        lambda p, x: torch.mvlgamma(x, p.p),
+        _mvlgamma_inputs,
+        dtypes=HALF_DTYPES,
+        grid={"numerics": STRICT_MODES, "p": (3, 9, 16), "transposed": (False, True)},
+    ),
+    Case(
         "generated_mvlgamma_larger_p",
         lambda p, x: torch.mvlgamma(x, p.p),
-        _mvlgamma_larger_p_inputs,
+        _mvlgamma_inputs,
         grid={"p": (17, 32, 128, 257), "transposed": (False, True)},
     ),
     Case(
@@ -2078,9 +2085,28 @@ def _narrow_rounding(p, x):
     elif p.operation == "cube":
         results = (x.pow(3),)
     elif p.operation == "mse":
-        results = (aten.mse_loss.default(x, x.flip(0), 0),)
+        results = (
+            aten.mse_loss.default(x, x.flip(0), 0),
+            aten.mse_loss_backward.default(x.roll(1), x, x.flip(0), 0),
+        )
     elif p.operation == "soft_margin":
-        results = (aten.soft_margin_loss.default(x, torch.ones_like(x), 0),)
+        target = torch.ones_like(x)
+        results = (
+            aten.soft_margin_loss.default(x, target, 0),
+            aten.soft_margin_loss_backward.default(x.roll(1), x, target, 0),
+        )
+    elif p.operation == "binary_cross_entropy":
+        # binary_cross_entropy asserts that input and target are probabilities.
+        prob = x.abs().nan_to_num().clamp(max=1)
+        target, weight, grad = prob.flip(0), x.roll(2), x.roll(1)
+        results = tuple(
+            result
+            for w in (None, weight)
+            for result in (
+                aten.binary_cross_entropy.default(prob, target, w, 0),
+                aten.binary_cross_entropy_backward.default(grad, prob, target, w, 0),
+            )
+        )
     elif p.operation == "binary_cross_entropy_with_logits":
         target, weight, pos_weight = x.flip(0), x.roll(1), x.roll(2)
         results = tuple(
@@ -2094,9 +2120,14 @@ def _narrow_rounding(p, x):
         )
         return results, tuple(result.double() for result in results)
     elif p.operation == "smooth_l1":
+        # The backward uses neighboring targets so differences fall inside beta.
         results = tuple(
-            aten.smooth_l1_loss.default(x, x.flip(0), 0, beta)
+            result
             for beta in (0.7, tiny, 1e100)
+            for result in (
+                aten.smooth_l1_loss.default(x, x.flip(0), 0, beta),
+                aten.smooth_l1_loss_backward.default(x.flip(0), x, x.roll(1), 0, beta),
+            )
         )
     elif p.operation == "huber":
         results = tuple(
@@ -2239,9 +2270,24 @@ STRICT_CASES += [
                 "smooth_l1",
                 "huber",
                 "huber_backward",
+                "binary_cross_entropy",
                 "binary_cross_entropy_with_logits",
             ),
         },
+    ),
+    Case(
+        "binary_cross_entropy_fma",
+        lambda p, x, y, w: tuple(
+            torch.nn.functional.binary_cross_entropy(x, y, weight, reduction="none")
+            for weight in (None, w)
+        ),
+        lambda p: (
+            torch.rand(4096, device=p.device, dtype=p.dtype),
+            torch.rand(4096, device=p.device, dtype=p.dtype),
+            torch.randn(4096, device=p.device, dtype=p.dtype),
+        ),
+        dtypes=(torch.float32, torch.float64),
+        grid={"numerics": STRICT_MODES},
     ),
     Case(
         "quotient_specials",
