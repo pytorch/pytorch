@@ -2923,7 +2923,8 @@ class GuardCheckSpecTests(torch._dynamo.test_case.TestCase):
         self.assertFalse(handler.eval_fn(other_fn, expected))
 
     def test_tensor_match(self):
-        from torch._dynamo.guards import extract_tensor_metadata, GuardBuilder
+        from torch._dynamo._guard_check_specs import extract_tensor_metadata
+        from torch._dynamo.guards import GuardBuilder
 
         guard = self._make_guard(GuardBuilder.TENSOR_MATCH)
         handler = self._get_handler("TENSOR_MATCH")
