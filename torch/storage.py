@@ -130,9 +130,6 @@ class _StorageBase:
     def resizable(self) -> _bool:
         raise NotImplementedError
 
-    def _disable_resize(self) -> None:
-        raise NotImplementedError
-
     # Defined in torch/csrc/generic/StorageSharing.cpp
     def _share_filename_cpu_(self, *args, **kwargs):
         raise NotImplementedError
