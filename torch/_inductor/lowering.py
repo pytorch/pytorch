@@ -6213,6 +6213,7 @@ def _pool_argmax_inner_fn(x, kernel_size, inner_fn):
         is_triton(x)
         or ir.get_device_type(x) == "mps"
         or (ir.get_device_type(x) == "cpu" and config.cpu_backend == "cpp")
+        or V.graph.has_feature(x, BackendFeature.LOGICAL_INDEX_ARGREDUCE)
     )
     if len(kernel_size) == 1 or not supports_logical_index_argreduce:
         return inner_fn
@@ -7831,6 +7832,7 @@ def _make_reduction_inner(
         is_triton(x)
         or ir.get_device_type(x) == "mps"
         or (ir.get_device_type(x) == "cpu" and config.cpu_backend == "cpp")
+        or V.graph.has_feature(x, BackendFeature.LOGICAL_INDEX_ARGREDUCE)
     )
     should_compute_logical_index = (
         reduction_type
