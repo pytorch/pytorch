@@ -513,31 +513,38 @@ if not any(e.device_type == DeviceType.CUDA for e in prof.events()):
 instantiate_device_type_tests(TestProfilerCUDA, globals(), only_for=("cuda",))
 
 
-class TestProfilerAtExitCUDA(TestCase):
-    hw_classification = HardwareClassification.CUDA
+class TestProfilerAtExit(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
-    @unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
-    def test_profiler_left_running_at_exit_cuda(self):
+    def test_profiler_left_running_at_exit(self, device):
         # With GPU tracing still on at exit, BLAS libraries' static destructors
         # make traced runtime calls after the main thread's thread_locals are
         # destroyed. MALLOC_PERTURB_ poisons freed memory so a use of freed
         # per-thread tracer state faults instead of passing silently.
         script = """
+import sys
 import torch
 from torch.profiler import profile, ProfilerActivity
-p = profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA])
+device = torch.device(sys.argv[1])
+activity = getattr(ProfilerActivity, device.type.upper())
+p = profile(activities=[ProfilerActivity.CPU, activity])
 p.start()
-x = torch.randn(64, 64, device="cuda")
+x = torch.randn(64, 64, device=device)
 (x @ x).sum().item()
 """
         proc = subprocess.run(
-            [sys.executable, "-c", script],
+            [sys.executable, "-c", script, device],
             capture_output=True,
             text=True,
             env={**os.environ, "MALLOC_PERTURB_": "165"},
             timeout=60,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+instantiate_device_type_tests(
+    TestProfilerAtExit, globals(), except_for=("cpu", "mps"), allow_xpu=True
+)
 
 
 @unittest.skipIf(not torch.profiler.itt.is_available(), "ITT is required")

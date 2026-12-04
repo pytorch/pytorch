@@ -40,6 +40,7 @@ class XpuptiActivityApi {
   virtual ~XpuptiActivityApi() {}
 
   static XpuptiActivityApi& singleton();
+  static bool isFinalizing();
 
   static void pushCorrelationID(int id, CorrelationFlowType type);
   static void popCorrelationID(CorrelationFlowType type);
