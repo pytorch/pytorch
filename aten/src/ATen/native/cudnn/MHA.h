@@ -1,7 +1,20 @@
 #pragma once
 #include <ATen/core/Tensor.h>
+#include <array>
 
 namespace at::native {
+
+inline int64_t cudnn_sdpa_metadata_stride(int64_t batch) {
+  // Each device index array begins on a 16-byte boundary.
+  return ((batch + 4) / 4) * 4;
+}
+
+Tensor make_cudnn_sdpa_metadata(
+    const Tensor& query,
+    int64_t batch,
+    int64_t sq,
+    int64_t sk,
+    const std::array<int64_t, 5>& batch_strides);
 
 // Check the pointer and stride alignment cuDNN requires for varlen tensors.
 bool has_aligned_varlen_layout(const Tensor& tensor);
