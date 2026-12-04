@@ -3,7 +3,7 @@ import logging
 import math
 import threading
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.distributed._functional_collectives as funcol
@@ -14,7 +14,10 @@ from torch.distributed import RankType
 from torch.distributed._local_tensor import maybe_run_for_local_tensor
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor._collective_utils import redistribute_cost
-from torch.distributed.tensor._dtensor_spec import DTensorSpec
+from torch.distributed.tensor._dtensor_spec import (
+    _StridedShardNotDecodableError,
+    DTensorSpec,
+)
 from torch.distributed.tensor._op_schema import OpSchema
 from torch.distributed.tensor.placement_types import (
     _is_shard_like,
@@ -519,6 +522,50 @@ def _select_from_runs(
 
 def _clamp(x: IntLikeType, lo: IntLikeType, hi: IntLikeType) -> IntLikeType:
     return torch.sym_min(torch.sym_max(x, lo), hi)
+
+
+def _shard_chains(
+    spec: DTensorSpec, default_order: bool = False
+) -> list[list[int]] | None:
+    """Per tensor dim of ``spec``, the mesh dims of size > 1 that shard it, in the order
+    they apply, so that every local tensor is one chunk per dim. With ``default_order``,
+    plain shards apply in mesh dim order whatever ``spec.shard_order`` says. None if a
+    size or split factor is symbolic, or a ``_StridedShard`` does not decode into a shard
+    order, splits an uneven dim, or comes with an explicit non-default shard order,
+    where the data and the local shapes may place its pieces differently; on evenly
+    split dims in the default order both read the decoded order.
+    """
+    if not all(isinstance(size, int) for size in spec.shape):
+        return None
+    placements, order = spec.placements, None
+    if any(isinstance(p, _StridedShard) for p in placements):
+        if not spec.use_strided_shard_as_shard_order and (
+            not DTensorSpec.is_default_device_order(spec.shard_order)
+        ):
+            return None
+        num_shards: dict[int, int] = {}
+        for mesh_dim, p in enumerate(placements):
+            if _is_shard_like(p):
+                dim = cast(Shard, p).dim
+                num_shards[dim] = num_shards.get(dim, 1) * spec.mesh.size(mesh_dim)
+        for p in placements:
+            if isinstance(p, _StridedShard) and (
+                not isinstance(p.split_factor, int)
+                or cast(int, spec.shape[p.dim]) % num_shards[p.dim] != 0
+            ):
+                return None
+        try:
+            placements, order = DTensorSpec._normalize_placements_into_shard_order(
+                placements, spec.mesh
+            )
+        except _StridedShardNotDecodableError:
+            return None
+    elif not default_order and not spec.use_strided_shard_as_shard_order:
+        order = spec.shard_order
+    chains: list[list[int]] = [[] for _ in spec.shape]
+    for entry in order or DTensorSpec.compute_default_shard_order(placements):
+        chains[entry.tensor_dim] = [m for m in entry.mesh_dims if spec.mesh.size(m) > 1]
+    return chains
 
 
 compute_global_tensor_info = torch._C._DTensor_compute_global_tensor_info

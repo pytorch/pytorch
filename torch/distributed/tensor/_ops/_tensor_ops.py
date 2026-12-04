@@ -1,5 +1,6 @@
 # mypy: allow-untyped-defs
 # Copyright (c) Meta Platforms, Inc. and affiliates
+import math
 from collections.abc import Callable, Sequence, Sized
 from typing import cast
 
@@ -7,6 +8,7 @@ import torch
 from torch._ops import OpOverload
 from torch._prims_common import IntLike
 from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor._api import DTensor
 from torch.distributed.tensor._dtensor_spec import DTensorSpec
 from torch.distributed.tensor._op_schema import (
     ArgsType,
@@ -30,9 +32,14 @@ from torch.distributed.tensor._ops.utils import (
     register_op_strategy,
     shift_shard_dims_after_insert,
 )
+from torch.distributed.tensor._utils import (
+    _shard_chains,
+    compute_local_shape_and_global_offset,
+)
 from torch.distributed.tensor.placement_types import (
     _is_shard_like,
     _MaskPartial,
+    _StridedShard,
     Partial,
     Placement,
     Replicate,
@@ -370,6 +377,80 @@ def slice_single_dim_strategy(
     for reduce_op in _PARTIAL_PASS_THROUGH_REDUCE_OPS:
         strategies.append([Partial(reduce_op), Partial(reduce_op)])
     return strategies
+
+
+def _whole_dim_narrow(
+    spec: DTensorSpec, dim: int, start: object, length: object
+) -> int | None:
+    """The number of shards of ``dim`` if narrowing ``length`` indices of it from
+    ``start`` keeps all of it, ``spec`` shards it, and local shapes give its local size:
+    ``dim`` splits evenly, or plain shards split it in the default order. None otherwise,
+    and for the layouts :func:`_shard_chains` leaves undecided.
+    """
+    chains = _shard_chains(spec)
+    size = spec.shape[dim]
+    if (
+        chains is None
+        or not chains[dim]
+        or not all(isinstance(v, int) for v in (start, length))
+        or length != size
+        or start not in (0, -size)
+    ):
+        return None
+    num_shards = math.prod(spec.mesh.size(mesh_dim) for mesh_dim in chains[dim])
+    plain = not any(isinstance(spec.placements[m], _StridedShard) for m in chains[dim])
+    default_chains = cast(list[list[int]], _shard_chains(spec, default_order=True))
+    if size % num_shards == 0 or (plain and chains[dim] == default_chains[dim]):
+        return num_shards
+    return None
+
+
+def _local_narrow_copy_args(schema: OpSchema, spec: DTensorSpec) -> OpSchema:
+    """``schema`` with a narrow over a whole dim that ``spec``, the layout of the local
+    input, shards (see :func:`_whole_dim_narrow`) rewritten to the current rank's local
+    length; ``schema`` itself otherwise.
+    """
+    dim, start, length = schema.args_schema[1:4]
+    dim = normalize_dim(cast(int, dim), spec.ndim)
+    num_shards = _whole_dim_narrow(spec, dim, start, length)
+    if num_shards is None or not spec.mesh._is_current_rank_part_of_mesh():
+        return schema
+    size = cast(int, spec.shape[dim])
+    local_length = size // num_shards
+    if size % num_shards:
+        local_shape, _ = compute_local_shape_and_global_offset(
+            spec.shape, spec.mesh, spec.placements, skip_offset=True
+        )
+        local_length = local_shape[dim]
+    return OpSchema(schema.op, (spec, dim, 0, local_length), schema.kwargs_schema)
+
+
+def _adjust_narrow_copy_args(
+    input_specs: list[DTensorSpec], schema: OpSchema
+) -> OpSchema:
+    """Make a narrow_copy over a whole sharded dim copy each rank's whole local shard, as
+    a plan that keeps the shard expects. The local length is cached with the plan, so it
+    is given only where the op's sharding cache key holds dim, start and length. The
+    local input has the plan's input spec unless the plan keeps an input in an explicit
+    shard order, which the plan's specs drop: the output would be labeled in the default
+    order, so such a call keeps the global args too.
+    """
+    info = DTensor._op_dispatcher.sharding_propagator.op_to_schema_info.get(schema.op)
+    keyed = info is not None and info.static_argnum <= 1
+    if not keyed or schema.args_schema[0] != input_specs[0]:
+        return schema
+    return _local_narrow_copy_args(schema, input_specs[0])
+
+
+DTensor._op_dispatcher.sharding_propagator.op_to_scalar_shape_adjuster[
+    aten.narrow_copy.default
+] = _adjust_narrow_copy_args
+# DTensor's own cache key holds dim, start and length from the first call, not only
+# once a call through the decomposition has registered them, so a single-dim rule
+# registered without schema_info gets the adjuster's local length too.
+DTensor._op_dispatcher.sharding_propagator.op_to_schema_info[
+    aten.narrow_copy.default
+] = RuntimeSchemaInfo(1)
 
 
 @register_single_dim_strategy(
