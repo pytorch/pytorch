@@ -57,6 +57,7 @@ from torch.fx.graph import _illegal_char_regex
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
+    preserves_device_selection,
     skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
@@ -4408,6 +4409,8 @@ class TestOpaqueGenerator(TestCase):
 
 class TestOpaqueGeneratorDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
+    setUp = preserves_device_selection(TestCase.setUp)
+    setUpClass = classmethod(preserves_device_selection(TestCase.setUpClass.__func__))
 
     @onlyAccelerator
     @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5200")
@@ -4481,17 +4484,14 @@ class TestOpaqueGeneratorDevice(TestCase):
         gen = torch.Generator(device)
         gm = make_fx(fn, tracing_mode="real")(torch.randn(4, device=device), gen)
 
-        # Generator is baked in as a get_attr constant (not a placeholder input)
-        # because torch.randn passes it directly to C++ without going through
-        # proxy dispatch. The generator placeholder has 0 users.
+        # The preserved Generator wrapper is tracked as an input placeholder.
         device_type = torch.device(device).type
         self.assertExpectedInline(
             normalize_gm(gm.print_readable(False)),
             f"""\
 class fn(torch.nn.Module):
     def forward(self, a_1: "f32[4]", generator_1):
-        _opaque_obj0 = self._opaque_obj0
-        randn: "f32[20, 20]" = torch.ops.aten.randn.generator([20, 20], generator = _opaque_obj0, device = device(type='{device_type}', index=0), pin_memory = False);  _opaque_obj0 = None
+        randn: "f32[20, 20]" = torch.ops.aten.randn.generator([20, 20], generator = generator_1, device = device(type='{device_type}', index=0), pin_memory = False);  generator_1 = None
         return randn
 """,
         )

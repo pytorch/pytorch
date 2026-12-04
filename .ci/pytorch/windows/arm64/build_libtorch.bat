@@ -5,7 +5,6 @@ set CMAKE_BUILD_TYPE=%BUILD_TYPE%
 set CMAKE_C_COMPILER_LAUNCHER=sccache
 set CMAKE_CXX_COMPILER_LAUNCHER=sccache
 set libuv_ROOT=%DEPENDENCIES_DIR%\libuv\install
-set MSSdk=1
 set USE_MKLDNN=0
 if defined PYTORCH_BUILD_VERSION (
   set PYTORCH_BUILD_VERSION=%PYTORCH_BUILD_VERSION%
@@ -31,14 +30,18 @@ cd %PYTORCH_ROOT%
 copy %libuv_ROOT%\bin\uv.dll torch\lib\uv.dll
 
 :: create virtual environment
-python -m venv .venv
+if not defined DESIRED_PYTHON_EXE set DESIRED_PYTHON_EXE=python
+"%DESIRED_PYTHON_EXE%" -m venv .venv
+if errorlevel 1 exit /b 1
 echo * > .venv\.gitignore
 call .\.venv\Scripts\activate
 where python
 
 :: python install dependencies
 python -m pip install --upgrade pip
-pip install -r requirements.txt
+if errorlevel 1 exit /b 1
+python -m pip install --only-binary=numpy -c "%PYTORCH_ROOT%\.ci\pytorch\windows\arm64\requirements-build-constraints.txt" -r requirements.txt
+if errorlevel 1 exit /b 1
 :: DISTUTILS_USE_SDK should be set after psutil dependency
 set DISTUTILS_USE_SDK=1
 

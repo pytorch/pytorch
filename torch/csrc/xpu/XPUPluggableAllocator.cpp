@@ -31,11 +31,30 @@ void* XPUPluggableAllocator::raw_alloc(size_t nbytes) {
   return malloc(nbytes, device, &queue);
 }
 
+void* XPUPluggableAllocator::raw_alloc_with_stream(
+    size_t nbytes,
+    sycl::queue* queue) {
+  if (nbytes == 0) {
+    return nullptr;
+  }
+  TORCH_CHECK(queue, "Expected a non-null sycl::queue pointer.");
+  auto device = c10::xpu::current_device();
+  TORCH_CHECK(
+      c10::xpu::get_raw_device(device) == queue->get_device(),
+      "The SYCL queue doesn't belong to the current device ",
+      static_cast<int16_t>(device),
+      ".");
+  return malloc(nbytes, device, queue);
+}
+
 c10::DeleterFnPtr XPUPluggableAllocator::raw_deleter() const {
   return &custom_raw_deleter;
 }
 
 void XPUPluggableAllocator::raw_delete(void* ptr) {
+  if (!ptr) {
+    return;
+  }
   sycl::queue* queue = nullptr;
   c10::DeviceIndex device_idx = -1;
   size_t size = 0;

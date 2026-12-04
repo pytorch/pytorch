@@ -241,8 +241,7 @@ class CompileArtifacts:
     system_info: SystemInfo = dataclasses.field(default_factory=SystemInfo.current)
 
     def check_compatibility(self) -> None:
-        current_system = SystemInfo.current()
-        current_system.check_compatibility(self.system_info, self.device_type)
+        self.system_info.check_compatibility(SystemInfo.current(), self.device_type)
 
 
 def _open_aot_compile_payload(data: bytes) -> io.BytesIO:
@@ -924,7 +923,7 @@ class AOTCompiledFunction:
                         f"{where}['__builtins__'] must be a dict or a module, got "
                         f"{type(bound).__name__}"
                     )
-        # No disown for an alias: import_source and CompilePackage._install_global
+        # No disown for an alias: import_source and _Installation.bind
         # bind one by plain dict assignment, and only install_global_unsafe
         # creates a CleanupHook, never for an alias.
         for alias, module_name in self._artifacts.runtime_env.import_sources.items():
