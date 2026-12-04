@@ -1527,6 +1527,21 @@ _fuse_ddp_communication_passes: list[Callable[..., None] | str] = [
 _micro_pipeline_tp: bool = False
 
 
+# Accumulating scatters (index_put with accumulate=True, index_add,
+# scatter_add, scatter_reduce with "sum", embedding backward) add each element
+# to its destination with an atomic, and atomics on one address serialize.
+# With this set, a scatter into a small destination that receives many writes
+# per element (an embedding table over few categories, a histogram) instead
+# adds write i into replica (i // 16) % P of P zero-filled replicas of the
+# destination, then adds the sum of the replicas to the destination: P divides
+# the contention, and the scatter keeps its fused producers. Replicas of fp16
+# and bf16 destinations accumulate in fp32, so each element is rounded once,
+# and elements without writes become self + 0 (-0.0 becomes 0.0).
+# InductorChoices.scatter_replicas picks P from static sizes, on CUDA; dynamic
+# destinations keep atomics, and a dynamic number of writes is judged by its
+# size hint.
+scatter_replicas: bool = os.environ.get("TORCHINDUCTOR_SCATTER_REPLICAS", "0") == "1"
+
 # Enable/disable partitioned scatter optimization for atomic add kernels.
 # Improves kernel performance for high-contention accumulating scatters
 # (index_put, index_add, scatter_add, scatter_reduce) at the cost of

@@ -107,10 +107,11 @@ from .utils import (
     register_op_dtype_propagation_rules,
     register_op_requires_libdevice_fp64,
     round_scalar_to_dtype,
+    sympy_dot,
     sympy_product,
     use_scatter_fallback,
 )
-from .virtualized import ops, V
+from .virtualized import ops, OpsValue, V
 
 
 if TYPE_CHECKING:
@@ -5357,7 +5358,114 @@ def _unsafe_index_put_(self, indices, values, accumulate=False):
     )
 
 
+def _scatter_replica_dtype(dtype: torch.dtype) -> torch.dtype:
+    return torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+
+
+def _scatter_replica_count(self: TensorBox, writes: sympy.Expr) -> int | None:
+    """
+    The number of replicas that an accumulating scatter of `writes` elements
+    into `self` adds into (see InductorChoices.scatter_replicas), or None if
+    it keeps plain atomics.
+    """
+    device = self.get_device()
+    dtype = _scatter_replica_dtype(self.get_dtype())
+    numel = self.get_numel()
+    # The policy sees static sizes only. Views keep atomics, since mutate_to
+    # would write the sum into them through an extra copy.
+    if (
+        not config.scatter_replicas
+        or device is None
+        or torch.are_deterministic_algorithms_enabled()
+        or config.deterministic
+        or config.batch_invariant
+        or needs_fallback_due_to_atomic_add_limitations(dtype)
+        or not isinstance(self.data, ir.StorageBox)
+        or not isinstance(numel, (int, sympy.Integer))
+        or numel == 0
+        or has_free_unbacked_symbols(writes)
+    ):
+        return None
+    numel = int(numel)
+    writes_hint = V.graph.sizevars.optimization_hint(writes)
+    replicas = V.choices.scatter_replicas(
+        device, self.get_dtype(), numel, writes_hint, V.graph.scatter_replica_bytes
+    )
+    log.debug(
+        "accumulating scatter of %d writes into %d elements: %d replicas",
+        writes_hint,
+        numel,
+        replicas,
+    )
+    if replicas < 2:
+        return None
+    V.graph.scatter_replica_bytes += replicas * numel * dtype.itemsize
+    return replicas
+
+
+def _replicated_scatter_add(
+    self: TensorBox,
+    replicas: int,
+    ranges: list[sympy.Expr],
+    value_fn: Callable[[Sequence[sympy.Expr]], OpsValue],
+    output_indexer: Callable[[Sequence[sympy.Expr]], list[sympy.Expr]],
+    write_dims: Sequence[int],
+) -> TensorBox:
+    """
+    Lowers self[output_indexer(idx)] += value_fn(idx) over `ranges` by adding
+    into `replicas` zero-filled copies of self, the write at idx into copy
+    (position of idx over `write_dims` // 16) % replicas, and then adding the
+    sum of the copies to self. `write_dims` are the dims of `ranges` whose
+    writes may share a destination; the other dims address distinct elements,
+    so a write and its neighbors there use one copy and stay contiguous.
+    Elements without writes become self + 0, which turns -0.0 into 0.0.
+    """
+    dtype = self.get_dtype()
+    acc_dtype = _scatter_replica_dtype(dtype)
+    device = self.get_device()
+    if device is None:
+        raise AssertionError("expected: device is not None")
+    size = list(self.get_size())
+    copies = full([replicas, *size], 0, dtype=acc_dtype, device=device)
+    copies.realize()
+    write_sizes = [ranges[d] for d in write_dims]
+    strides = ir.FlexibleLayout.contiguous_strides(write_sizes)
+
+    def copy_indexer(idx: Sequence[sympy.Expr]) -> list[sympy.Expr]:
+        position = sympy_dot([idx[d] for d in write_dims], strides)
+        # Runs of 16 consecutive writes share a copy, so that a program's
+        # atomics touch few cache lines while concurrent programs spread over
+        # the copies.
+        return [ModularIndexing(position, 16, replicas), *output_indexer(idx)]
+
+    scatter = ir.Scatter(
+        device=device,
+        dtype=acc_dtype,
+        inner_fn=lambda idx: ops.to_dtype(value_fn(idx), acc_dtype),
+        ranges=ranges,
+        output_indexer=copy_indexer,
+        scatter_mode="atomic_add",
+    )
+    buffer = ir.ComputedBuffer(
+        name=None,
+        layout=ir.MutationLayoutSHOULDREMOVE(copies),
+        data=scatter,
+    )
+    buffer.name = V.graph.register_buffer(buffer)
+    V.graph.register_operation(buffer)
+    counters["inductor"]["scatter_replicas"] += 1
+    total = sum_(copies, [0], dtype=acc_dtype)
+    # One rounding of 16-bit destinations, after all copies are added.
+    result = to_dtype(add(to_dtype(self, acc_dtype), total), dtype)
+    return mutate_to(self, result)
+
+
 def index_put_impl_(self, indices, values, accumulate, check, may_realize=False):
+    """
+    Lowers self[indices] = values, or += with accumulate, into self, which it
+    returns. may_realize means self is mutated in place, so values that read
+    self are realized first.
+    """
     if may_realize:
 
         def indice_slice_from_randperm(indice):
@@ -5435,11 +5543,6 @@ def index_put_impl_(self, indices, values, accumulate, check, may_realize=False)
 
     if not (isinstance(self, TensorBox)):
         raise AssertionError("expected: isinstance(self, TensorBox)")
-    self.realize()
-
-    # self is an scalar Tensor
-    if x_ndim == 0:
-        self = view(self, [1])
 
     # We can use the first one since they are all required to be the same size
     tensor_size = list(indices[tensor_indices[0]].get_size())
@@ -5455,10 +5558,33 @@ def index_put_impl_(self, indices, values, accumulate, check, may_realize=False)
         None,
         check=check,
     )
+    replicas = None
+    if accumulate and x_ndim > 0:
+        replicas = _scatter_replica_count(self, sympy_product(expected_vals_size))
+    if replicas is None:
+        self.realize()
+        # self is an scalar Tensor
+        if x_ndim == 0:
+            self = view(self, [1])
+
     # the Scatter below loads values at every position of expected_vals_size;
     # see expand()
     values = expand(values, expected_vals_size, graph_fanout=True)
     # all guards are set above during broadcast_tensors and expand
+
+    if replicas is not None:
+        # The dims of expected_vals_size that iterate over the index tensors,
+        # see index_output_size_and_inner_fn.
+        consecutive = all(b - a == 1 for a, b in itertools.pairwise(tensor_indices))
+        start = tensor_indices[0] if consecutive else 0
+        return _replicated_scatter_add(
+            self,
+            replicas,
+            expected_vals_size,
+            values.make_loader(),
+            inner_fn,
+            range(start, start + len(tensor_size)),
+        )
 
     device = self.get_device()
     if device is None:
@@ -5620,6 +5746,7 @@ def scatter_reduce(x, dim: int, index, src, reduction_type, **kwargs):
 
 @register_lowering(aten.scatter_reduce_, type_promotion_kind=None)
 def scatter_reduce_(self, dim: int, index, src, reduce, *, include_self: bool = True):
+    """Lowers self.scatter_reduce_(dim, index, src, reduce) into self, which it returns."""
     if reduce not in (None, "sum", "prod", "mean", "amax", "amin"):
         raise AssertionError(
             'expected: reduce in (None, "sum", "prod", "mean", "amax", "amin")'
@@ -5669,7 +5796,11 @@ def scatter_reduce_(self, dim: int, index, src, reduce, *, include_self: bool = 
 
     dim = _validate_dim(self, dim)
 
-    self.realize()
+    replicas = None
+    if reduce == "sum" and include_self and ndim > 0:
+        replicas = _scatter_replica_count(self, sympy_product(index.get_size()))
+    if replicas is None:
+        self.realize()
     index_loader = index.make_loader()
     src_loader = src.make_loader() if isinstance(src, TensorBox) else None
 
@@ -5699,6 +5830,12 @@ def scatter_reduce_(self, dim: int, index, src, reduce, *, include_self: bool = 
             if reduce is not None:
                 raise AssertionError("expected: reduce is None")
             return None
+
+    if replicas is not None:
+        # Writes that differ only along dim may share a destination.
+        return _replicated_scatter_add(
+            self, replicas, list(index.get_size()), fn, output_indexer, [dim]
+        )
 
     device = self.get_device()
     if device is None:

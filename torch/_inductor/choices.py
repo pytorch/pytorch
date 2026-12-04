@@ -168,6 +168,15 @@ def _numel_hint(numel: int | sympy.Expr | None) -> int | None:
     return int(numel)
 
 
+_SCATTER_REPLICA_DTYPES = (
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.float64,
+    torch.int32,
+)
+
+
 class InductorChoices:
     """
     This class contains a collection of default heuristics that affect performance of our generated
@@ -705,6 +714,49 @@ class InductorChoices:
             hint = _numel_hint(numel)
             return hint is None or hint < config.realize_modular_view_min_numel
         return True
+
+    def scatter_replicas(
+        self,
+        device: torch.device,
+        dtype: torch.dtype,
+        numel: int,
+        writes: int,
+        committed_bytes: int,
+    ) -> int:
+        """
+        The number of zero-filled replicas that an accumulating scatter of
+        ``writes`` elements into a destination of ``numel`` elements of
+        ``dtype`` adds into before adding their sum to the destination, or 1
+        for plain atomics. Called with config.scatter_replicas set. The
+        replicas divide the contention of the atomics on each element; they
+        are fp32 for fp16 and bf16 destinations. Any count works; powers of 2
+        make the replica of a write a mask of its position.
+
+        Shapes do not reveal the skew of the indices, and on uniform indices
+        replicas only pay off for small destinations, whose atomics contend
+        whatever the indices. So a scatter gets replicas when they are at most
+        256 KiB (16 KiB for fp16 and bf16, whose own atomics are fast) and it
+        writes each element at least 1024 times, and once per 16 bytes of
+        replica. Lowering uses a compile-time hint for symbolic write counts.
+        ``committed_bytes`` are the replicas the graph already holds. Replicas
+        of scatters fused into one kernel are live together, so a graph's
+        replicas share half of the L2 cache, where the atomics run. Each
+        scatter takes at most half of what is left, so later scatters get
+        fewer replicas, and none once less than four copies fit.
+        """
+        if (
+            device.type != "cuda"
+            or torch.version.hip
+            or dtype not in _SCATTER_REPLICA_DTYPES
+        ):
+            return 1
+        replica_bytes = numel * max(dtype.itemsize, 4)
+        max_bytes = 256 * 1024 if dtype.itemsize >= 4 else 16 * 1024
+        if replica_bytes > max_bytes or writes < max(1024, replica_bytes // 16) * numel:
+            return 1
+        budget = torch.cuda.get_device_properties(device).L2_cache_size // 2
+        replicas = min(64, (budget - committed_bytes) // (2 * replica_bytes))
+        return 1 << (replicas.bit_length() - 1) if replicas >= 2 else 1
 
     @staticmethod
     def should_use_cooperative_reduction(

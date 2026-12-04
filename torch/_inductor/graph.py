@@ -531,6 +531,8 @@ class GraphLowering(torch.fx.Interpreter):
         self.removed_buffers: OrderedSet[str] = OrderedSet()
         self.removed_inplace_buffers: OrderedSet[str] = OrderedSet()
         self.mutated_buffers: OrderedSet[str] = OrderedSet()
+        # Bytes of the replicas of accumulating scatters, see lowering.py.
+        self.scatter_replica_bytes = 0
         # Fake storages some node writes in place. A buffer over such storage
         # must not be computed straight into another buffer (see ConcatKernel).
         self.mutated_storages: OrderedSet[int] = get_mutated_storages(gm)
