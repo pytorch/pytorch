@@ -14544,6 +14544,15 @@ class TestAutogradDeviceType(TestCase):
         out.sum().backward()
         self.assertEqual(x.grad, torch.zeros_like(x))
 
+        # Rounding the result to float16 makes the per-slice sum 0.40625, so
+        # dividing grad by it first would overflow.
+        x = torch.full(
+            (3,), -4000.0, device=device, dtype=torch.half, requires_grad=True
+        )
+        grad = torch.tensor(32768.0, device=device, dtype=torch.half)
+        torch.logsumexp(x, dim=0).backward(grad)
+        self.assertEqual(x.grad, torch.full_like(x, 32768 / 3))
+
     @dtypes(torch.double)
     def test_cdist_gradgrad(self, device, dtype):
         # Second-order (double) backward for cdist / _cdist_backward. p < 1 is

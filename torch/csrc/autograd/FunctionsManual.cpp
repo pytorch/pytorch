@@ -1134,11 +1134,13 @@ Tensor logsumexp_backward(
   // 1 when |result| is large. Normalizing cancels that factor. The sum is 0 or
   // NaN when result is non-finite (including a forward that overflowed) or the
   // exponentials underflow. Every entry of the slice is then 0 or NaN, so
-  // dividing by 1 instead keeps the unnormalized value.
+  // dividing by 1 instead keeps the unnormalized value. The sum can be well
+  // below 1, so normalize before multiplying by grad, or grad / sums can
+  // overflow in float16.
   auto exps = (self - result).exp();
   auto sums = exps.sum(dim, /*keepdim=*/true);
   sums = sums.nan_to_num(1) + (sums == 0);
-  return (grad / sums.conj()) * exps.conj();
+  return grad * (exps / sums).conj();
 }
 
 Tensor logcumsumexp_backward(
