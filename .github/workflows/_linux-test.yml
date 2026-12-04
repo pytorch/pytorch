@@ -434,7 +434,12 @@ jobs:
             "${AWS}" s3 sync "${RUNNER_TEMP}/hf_cache/hub" "s3://${HF_CACHE_S3_BUCKET}/hub" \
               --region "${HF_CACHE_S3_REGION}" --no-progress
           fi
+          # Only Hub datasets (cached as <org>___<name>/). Builds of local files
+          # (json/, parquet/, csv/, local folders) get a new hash every run, and
+          # locks, .incomplete builds and map() caches are per run too.
           if [[ -d "${RUNNER_TEMP}/hf_datasets" ]]; then
             "${AWS}" s3 sync "${RUNNER_TEMP}/hf_datasets" "s3://${HF_CACHE_S3_BUCKET}/datasets" \
-              --region "${HF_CACHE_S3_REGION}" --no-progress
+              --region "${HF_CACHE_S3_REGION}" --no-progress \
+              --exclude '*' --include '*___*/*' \
+              --exclude '*.lock' --exclude '*.incomplete/*' --exclude '*/cache-*.arrow'
           fi
