@@ -474,7 +474,7 @@ class TestCOW(TestCase):
             self.assertEqual(out, torch.full_like(out, 6))
 
 
-class TestCOWCUDA(TestCase):
+class TestCOWCudaOnly(TestCase):
     hw_classification = HardwareClassification.CUDA
 
     @skipCUDAIf(not TEST_CUDA_GRAPH, "requires CUDA graph support")
@@ -615,7 +615,7 @@ instantiate_device_type_tests(TestCOW, globals(), except_for="cpu", allow_xpu=Tr
 instantiate_device_type_tests(
     TestCOWFallback, globals(), except_for="cpu", allow_xpu=True
 )
-instantiate_device_type_tests(TestCOWCUDA, globals(), only_for="cuda")
+instantiate_device_type_tests(TestCOWCudaOnly, globals(), only_for="cuda")
 
 if __name__ == "__main__":
     run_tests()
