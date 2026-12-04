@@ -1844,6 +1844,29 @@ def _clamp_slice_end_to_start(end, start):
     return Max(end, start)
 
 
+def _dynamic_view_storage_offset(x, dim, index, symbol, *, clamp):
+    # A graph binding describes captured reference metadata, even if lowering
+    # restored a producer's native layout. Bind that offset in its own geometry;
+    # the physical view address uses the lowered base's geometry separately.
+    from torch.fx.experimental.proxy_tensor import _normalize_original_aten_index
+
+    dim = int(dim)
+    reference = _original_aten_reference_value(V.graph.current_node.args[0])
+    buffer = ir.DynamicSelectStorageOffset(
+        symbol,
+        index,
+        convert_symint_to_expr(reference.storage_offset()),
+        convert_symint_to_expr(reference.stride(dim)),
+        convert_symint_to_expr(reference.size(dim)),
+        clamp=clamp,
+    )
+    buffer.name = V.graph.register_buffer(buffer)
+    V.graph.register_operation(buffer)
+    size = x.get_size()[dim]
+    normalized = _normalize_original_aten_index(index, size, clamp=clamp)
+    return x.get_layout().offset + x.get_stride()[dim] * normalized
+
+
 @register_lowering(aten.slice, type_promotion_kind=None)
 def slice_(x, dim=0, start=0, end=sys.maxsize, step=1, clamp=True):
     """
@@ -1940,17 +1963,9 @@ def slice_(x, dim=0, start=0, end=sys.maxsize, step=1, clamp=True):
     else:
         if stride is None:
             raise AssertionError("expected: stride is not None")
-        b_storage = ir.DynamicSelectStorageOffset(
-            sym_storage,
-            start,
-            x.get_layout().offset,
-            stride[dim],
-            x.get_size()[dim],
-            clamp=True,
+        new_storage_offset = _dynamic_view_storage_offset(
+            x, dim, start, sym_storage, clamp=True
         )
-        b_storage.name = V.graph.register_buffer(b_storage)
-        V.graph.register_operation(b_storage)
-        new_storage_offset = sym_storage
 
     new_sizes = list(x.get_size())
     new_strides = list(stride)
@@ -2903,17 +2918,9 @@ def select(x, dim, idx):
     x.realize()
     new_size = x.get_size()
     new_stride = x.get_stride()
-    new_storage_offset = unbacked_offset_sym
-    buffer = ir.DynamicSelectStorageOffset(
-        unbacked_offset_sym,
-        idx,
-        x.get_layout().offset,
-        new_stride[dim],
-        x.get_size()[dim],
-        clamp=False,
+    new_storage_offset = _dynamic_view_storage_offset(
+        x, dim, idx, unbacked_offset_sym, clamp=False
     )
-    buffer.name = V.graph.register_buffer(buffer)
-    V.graph.register_operation(buffer)
 
     del new_size[dim]
     del new_stride[dim]
@@ -8671,6 +8678,11 @@ def div_mode(a, b, rounding_mode=None):
             return make_pointwise(fn)(a)
         return truncdiv(a, b) if both_integer else trunc(div(a, b))
     return div(a, b)
+
+
+def _original_aten_reference_value(node):
+    mutation = node.meta.get("original_aten_mutation")
+    return mutation[1] if isinstance(mutation, tuple) else node.meta.get("val")
 
 
 def _strict_cpu_scalar_op(a, b, fn):
