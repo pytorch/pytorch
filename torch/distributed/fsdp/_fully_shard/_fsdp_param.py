@@ -239,9 +239,6 @@ class FSDPParam:
     _has_sharded_grad_dtype_override: bool
     sharded_grad_dtype: torch.dtype | None
     keep_unsharded_storage: bool
-    # Whether the current sharded_param.grad storage was allocated on a caller
-    # stream rather than on post_reduce_stream.
-    _sharded_grad_on_current_stream: bool
 
     def __init__(
         self,
@@ -277,7 +274,6 @@ class FSDPParam:
             )
         )
         self.keep_unsharded_storage = False
-        self._sharded_grad_on_current_stream = False
 
     @torch.no_grad()
     def _init_sharded_param(
