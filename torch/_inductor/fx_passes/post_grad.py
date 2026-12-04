@@ -104,6 +104,7 @@ from .reduced_atomic_contention import partitioned_scatter_optimization_pass
 from .reinplace import reinplace_inplaceable_ops
 from .slice_scatter_chunking import slice_scatter_chunking_pass
 from .split_cat import POST_GRAD_PATTERNS
+from .strided_mm_to_bmm import strided_mm_to_bmm_pass
 
 
 if TYPE_CHECKING:
@@ -463,6 +464,11 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
         for i, patterns in enumerate(pass_patterns):
             GraphTransformObserver(gm, f"pass_pattern_{i}").apply_graph_pass(
                 patterns.apply
+            )
+        # after unfuse_bias_*: an addmm left in the graph keeps its bias in the GEMM
+        if config.strided_mm_to_bmm and is_inference and config.numerics == "default":
+            GraphTransformObserver(gm, "strided_mm_to_bmm").apply_graph_pass(
+                strided_mm_to_bmm_pass
             )
         if config.partitioned_scatter_enabled:
             GraphTransformObserver(
