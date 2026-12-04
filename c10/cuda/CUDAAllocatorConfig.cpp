@@ -118,6 +118,9 @@ void CUDAAllocatorConfig::parseArgs(const std::string& env) {
     } else if (key == "throw_on_cudamalloc_oom") {
       i = parseThrowOnCudaMallocOom(tokenizer, i);
       used_native_specific_option = true;
+    } else if (key == "expandable_segments_release_mb") {
+      i = parseExpandableSegmentsReleaseMb(tokenizer, i);
+      used_native_specific_option = true;
     } else if (key == "expandable_segments_reserve") {
       i = parseExpandableSegmentsReserve(tokenizer, i);
       used_native_specific_option = true;
@@ -204,6 +207,14 @@ size_t CUDAAllocatorConfig::parsePinnedReserveSegmentSize(
   TORCH_CHECK_VALUE(
       val2 > 0, "Pinned reserve segment size has to be greater than 0");
   m_pinned_reserve_segment_size_mb = val2;
+  return i;
+}
+
+size_t CUDAAllocatorConfig::parseExpandableSegmentsReleaseMb(
+    const c10::CachingAllocator::ConfigTokenizer& tokenizer,
+    size_t i) {
+  tokenizer.checkToken(++i, ":");
+  m_expandable_segments_release_mb = tokenizer.toSizeT(++i);
   return i;
 }
 
