@@ -165,6 +165,7 @@ class TestInplaceTag(TestCase):
         compiled_fn = torch.compile(fn, backend=backend, fullgraph=True)
         x_compiled = x.clone()
         result = compiled_fn(x_compiled, y)
+        self.assertIs(result, x_compiled)
         self.assertEqual(result, expected)
         self.assertEqual(x_compiled, expected)
 
@@ -204,8 +205,8 @@ class TestInplaceTag(TestCase):
 def forward(self, arg0_1, arg1_1):
     auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops._TestInplaceTag.add_.default, other = arg1_1, _self_base_index = 0, _all_bases = [arg0_1]);  arg1_1 = None
     getitem_1 = auto_functionalized_v2[1];  auto_functionalized_v2 = None
-    copy_ = torch.ops.aten.copy_.default(arg0_1, getitem_1);  arg0_1 = copy_ = None
-    return (getitem_1,)""",
+    copy_ = torch.ops.aten.copy_.default(arg0_1, getitem_1);  arg0_1 = getitem_1 = None
+    return (copy_,)""",
         )
 
     def test_compile_inplace_view_functionalized_graph(self):
@@ -221,6 +222,7 @@ def forward(self, arg0_1, arg1_1):
         result = compiled_fn(x_compiled, y)
 
         self.assertEqual(result, x[1:3] + y)
+        self.assertTrue(torch._C._is_alias_of(result, x_compiled))
         self.assertEqual(x_compiled[1:3], x[1:3] + y)
         # Unsliced parts are unchanged
         self.assertEqual(x_compiled[0], x[0])
@@ -231,10 +233,10 @@ def forward(self, arg0_1, arg1_1):
             """\
 def forward(self, arg0_1, arg1_1):
     auto_functionalized_v2 = torch.ops.higher_order.auto_functionalized_v2(torch.ops._TestInplaceTag.add_.default, other = arg1_1, _self_base_index = 0, _self_slice_dim = 0, _self_slice_start = 1, _self_slice_end = 3, _all_bases = [arg0_1]);  arg1_1 = None
-    getitem = auto_functionalized_v2[0]
     getitem_1 = auto_functionalized_v2[1];  auto_functionalized_v2 = None
-    copy_ = torch.ops.aten.copy_.default(arg0_1, getitem_1);  arg0_1 = getitem_1 = copy_ = None
-    return (getitem,)""",
+    copy_ = torch.ops.aten.copy_.default(arg0_1, getitem_1);  arg0_1 = copy_ = None
+    slice_2 = torch.ops.aten.slice.Tensor(getitem_1, 0, 1, 3);  getitem_1 = None
+    return (slice_2,)""",
         )
 
     @torch._inductor.config.patch(enable_auto_functionalized_v2=False)
