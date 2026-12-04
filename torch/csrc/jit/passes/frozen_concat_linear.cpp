@@ -10,6 +10,7 @@
 #include <ATen/ops/cat.h>
 #endif
 
+#include <c10/util/irange.h>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -138,7 +139,7 @@ class ConcatLinearLayers {
     if (tensor_a.dim() != tensor_b.dim()) {
       return false;
     }
-    for (int64_t i = 1; i < tensor_a.dim(); i++) {
+    for (const auto i : c10::irange(1, tensor_a.dim())) {
       if (tensor_a.size(i) != tensor_b.size(i)) {
         return false;
       }
@@ -153,7 +154,7 @@ class ConcatLinearLayers {
 
     for (size_t i = 0; i < linear_layer_group.size(); i++) {
       Node* base_node = linear_layer_group[i];
-      if (checked_nodes.count(base_node) != 0) {
+      if (checked_nodes.contains(base_node)) {
         continue;
       }
 
@@ -169,7 +170,7 @@ class ConcatLinearLayers {
       // see if there is anything that we can coalesce `base_node` with.
       for (size_t j = i + 1; j < linear_layer_group.size(); j++) {
         auto node = linear_layer_group[j];
-        if (checked_nodes.count(node) != 0) {
+        if (checked_nodes.contains(node)) {
           continue;
         }
         auto weight = constant_as<Tensor>(node->namedInput("weight")).value();

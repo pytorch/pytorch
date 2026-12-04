@@ -1,3 +1,4 @@
+#include <c10/util/irange.h>
 #include <torch/csrc/jit/passes/onnx/pattern_conversion/common.h>
 #include <torch/csrc/jit/passes/onnx/pattern_conversion/pattern_encapsulation.h>
 
@@ -50,16 +51,14 @@ Node* EncapsulateInplaceIndexPutForONNX(Node* index_put_node) {
        ++it) {
     auto n = *it;
     auto cloned_n = subblock->appendNode(graph->createClone(
-        n, [&](Value* v) { return env.find(v) != env.end() ? env[v] : v; }));
-    for (size_t i = 0; i < cloned_n->outputs().size(); ++i) {
+        n, [&](Value* v) { return env.contains(v) ? env[v] : v; }));
+    for (const auto i : c10::irange(cloned_n->outputs().size())) {
       env[n->outputs().at(i)] = cloned_n->outputs().at(i);
     }
   }
 
-  Node* new_index_put_node =
-      subblock->appendNode(graph->createClone(index_put_node, [&](Value* v) {
-        return env.find(v) != env.end() ? env[v] : v;
-      }));
+  Node* new_index_put_node = subblock->appendNode(graph->createClone(
+      index_put_node, [&](Value* v) { return env.contains(v) ? env[v] : v; }));
   for (auto o : new_index_put_node->outputs()) {
     subblock->registerOutput(o);
   }

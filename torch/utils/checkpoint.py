@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import functools
 import itertools
 import platform
@@ -10,7 +11,7 @@ import warnings
 import weakref
 from collections import defaultdict
 from typing import *  # noqa: F403
-from typing_extensions import Self
+from typing import Self
 import enum
 from weakref import ReferenceType
 
@@ -20,7 +21,7 @@ from torch.utils._pytree import tree_map
 from torch.testing._internal.logging_tensor import capture_logs, LoggingTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch._C._autograd import _make_saved_tensor, SavedTensor
-from typing import NoReturn
+from typing import NoReturn, overload, ParamSpec, TypeVar
 
 __all__ = [
     "checkpoint",
@@ -43,6 +44,9 @@ __all__ = [
 ]
 
 _DEFAULT_DETERMINISM_MODE = "default"
+
+_T = TypeVar("_T")
+_P = ParamSpec("_P")
 
 _checkpoint_debug_enabled: bool | None = None
 
@@ -94,10 +98,19 @@ def check_backward_validity(inputs: Iterable[Any]) -> None:
         )
 
 
-def _get_device_module(device="cuda"):
+def _get_device_module(device: str | None = None):
+    if device is None:
+        device = DefaultDeviceType.get_device_type()
     if device == "meta":
         return torch.device("meta")
-    device_module = getattr(torch, device)
+    # getattr guard: an accelerator backend may not expose a torch.<name> module,
+    # so a bare getattr would raise AttributeError for valid accelerator types.
+    device_module = getattr(torch, device, None)
+    if device_module is None:
+        raise AttributeError(
+            f"torch.{device} module not found; the backend for device type {device!r} "
+            "must register a torch.<name> module or pass an explicit device."
+        )
     return device_module
 
 
@@ -106,7 +119,8 @@ class DefaultDeviceType:
     A class that manages the default device type for checkpointing.
 
     If no non-CPU tensors are present, the default device type will
-    be used. The default value is 'cuda'. The device type is used in
+    be used. The default value is the current accelerator, or 'cpu' if
+    there is none. The device type is used in
     the checkpointing process when determining which device states
     to save and restore for recomputation.
     """
@@ -149,13 +163,15 @@ def _infer_device_type(*args):
 
     device_types_set = set(device_types)
     if len(device_types_set) > 1:
+        # device_types is built in first-seen order; dedup preserves that order.
+        deduped_types = list(dict.fromkeys(device_types))
         warnings.warn(
             "Tensor arguments, excluding CPU tensors, are detected on at least two types of devices. "
             "Device state will only be saved for devices of a single device type, and the remaining "
             "devices will be ignored. Consequently, if any checkpointed functions involve randomness, "
             "this may result in incorrect gradients. (Note that if CUDA devices are among the devices "
             "detected, it will be prioritized; otherwise, the first device encountered will be selected.)"
-            f"\nDevice types: {sorted(device_types_set)} first device type: {device_types[0]}", stacklevel=2
+            f"\nDevice types: {deduped_types} first device type: {device_types[0]}", stacklevel=2
         )
     if len(device_types) == 0:
         return DefaultDeviceType.get_device_type()
@@ -213,7 +229,9 @@ def set_device_states(devices, states, *, device_type=None) -> None:
             device_module.set_rng_state(state)
 
 
-def _get_autocast_kwargs(device_type="cuda"):
+def _get_autocast_kwargs(device_type: str | None = None):
+    if device_type is None:
+        device_type = DefaultDeviceType.get_device_type()
     if torch.amp.is_autocast_available(device_type):
         device_autocast_kwargs = {
             "enabled": torch.is_autocast_enabled(device_type),
@@ -376,6 +394,35 @@ def _make_checkpoint_wrapper(function, **checkpoint_kwargs):
     return _CheckpointedFunction(function, **checkpoint_kwargs)
 
 
+@overload
+def checkpoint(
+    function: Callable[..., _T],
+    *args: Any,
+    use_reentrant: bool | None = None,
+    preserve_rng_state: bool = True,
+    context_fn: Callable[[], Tuple[ContextManager, ContextManager]] = noop_context_fn,
+    determinism_check: str = _DEFAULT_DETERMINISM_MODE,
+    debug: bool = False,
+    early_stop: bool = True,
+    respect_saved_tensors_hooks: bool | None = None,
+    **kwargs: Any,
+) -> _T: ...
+
+
+@overload
+def checkpoint(
+    function: None = None,
+    *,
+    use_reentrant: bool | None = None,
+    preserve_rng_state: bool = True,
+    context_fn: Callable[[], Tuple[ContextManager, ContextManager]] = noop_context_fn,
+    determinism_check: str = _DEFAULT_DETERMINISM_MODE,
+    debug: bool = False,
+    early_stop: bool = True,
+    respect_saved_tensors_hooks: bool | None = None,
+) -> Callable[[Callable[_P, _T]], Callable[_P, _T]]: ...
+
+
 # Note: [torch.compile and checkpoint]
 # TorchDynamo does not step inside utils.checkpoint function.  The flow
 # looks likes this
@@ -397,6 +444,7 @@ def checkpoint(
     determinism_check: str = _DEFAULT_DETERMINISM_MODE,
     debug: bool = False,
     early_stop: bool = True,
+    respect_saved_tensors_hooks: bool | None = None,
     **kwargs
 ):
     r"""Checkpoint a model or part of the model.
@@ -425,8 +473,8 @@ def checkpoint(
 
     .. warning::
 
-        The ``use_reentrant`` parameter should be passed explicitly. In version
-        2.9 we will raise an exception if ``use_reentrant`` is not passed.
+        The ``use_reentrant`` parameter should be passed explicitly. In a future
+        release, we will raise an exception if ``use_reentrant`` is not passed.
         If you are using the ``use_reentrant=True`` variant, please refer to the
         note below for important considerations and potential limitations.
 
@@ -490,7 +538,7 @@ def checkpoint(
         use_reentrant(bool):
             specify whether to use the activation checkpoint variant that
             requires reentrant autograd. This parameter should be passed
-            explicitly. In version 2.9 we will raise an exception if
+            explicitly. In a future release, we will raise an exception if
             ``use_reentrant`` is not passed. If ``use_reentrant=False``,
             ``checkpoint`` will use an implementation that does not require
             reentrant autograd. This allows ``checkpoint`` to support additional
@@ -518,6 +566,20 @@ def checkpoint(
             argument is ignored if ``use_reentrant=True``. Can be overridden
             globally using :func:`set_checkpoint_early_stop` context manager.
             Default: ``True``.
+        respect_saved_tensors_hooks(bool, optional): Whether tensors that
+            selective activation checkpointing (SAC) saves are routed through
+            the surrounding user
+            :func:`torch.autograd.graph.saved_tensors_hooks` (e.g.
+            :func:`torch.autograd.graph.save_on_cpu`). Such tensors are held
+            outside the autograd graph, so historically these hooks did not see
+            them; a future release will make checkpoint honor the hooks by
+            default. Until then the default (``None``) raises an error when SAC
+            saves a tensor while a user hook is in scope, so the behavior must
+            be chosen explicitly: pass ``True`` to route these tensors through
+            the hooks or ``False`` to keep the legacy behavior. Has no effect
+            without SAC (plain checkpoint recomputes rather than saves) or when
+            ``use_reentrant=True``. This argument is only supported if
+            ``use_reentrant=False``.
 
     Returns:
         Output of running :attr:`function` on :attr:`*args`, or a decorator
@@ -554,6 +616,7 @@ def checkpoint(
             determinism_check=determinism_check,
             debug=debug,
             early_stop=early_stop,
+            respect_saved_tensors_hooks=respect_saved_tensors_hooks,
         )
 
     return _checkpoint_impl(
@@ -566,6 +629,7 @@ def checkpoint(
         determinism_check=determinism_check,
         debug=debug,
         early_stop=early_stop,
+        respect_saved_tensors_hooks=respect_saved_tensors_hooks,
     )
 
 
@@ -580,13 +644,14 @@ def _checkpoint_impl(
     determinism_check: str = _DEFAULT_DETERMINISM_MODE,
     debug: bool = False,
     early_stop: bool = True,
+    respect_saved_tensors_hooks: bool | None = None,
 ):
     preserve = preserve_rng_state
 
     if use_reentrant is None:
         warnings.warn(
             "torch.utils.checkpoint: the use_reentrant parameter should be "
-            "passed explicitly. Starting in PyTorch 2.9, calling checkpoint "
+            "passed explicitly. In a future release, calling checkpoint "
             "without use_reentrant will raise an exception. use_reentrant=False is "
             "recommended, but if you need to preserve the current default "
             "behavior, you can pass use_reentrant=True. Refer to docs for more "
@@ -601,10 +666,14 @@ def _checkpoint_impl(
         )
 
     if use_reentrant:
-        if context_fn is not noop_context_fn or debug is not False:
+        if (
+            context_fn is not noop_context_fn
+            or debug is not False
+            or respect_saved_tensors_hooks is not None
+        ):
             raise ValueError(
-                "Passing `context_fn` or `debug` is only supported when "
-                "use_reentrant=False."
+                "Passing `context_fn`, `debug`, or `respect_saved_tensors_hooks` "
+                "is only supported when use_reentrant=False."
             )
         return CheckpointFunction.apply(function, preserve, *args)
     else:
@@ -617,6 +686,7 @@ def _checkpoint_impl(
             determinism_check=determinism_check,
             debug=debug,
             early_stop=early_stop,
+            respect_saved_tensors_hooks=respect_saved_tensors_hooks,
         )
         # Runs pre-forward logic
         next(gen)
@@ -654,8 +724,8 @@ def checkpoint_sequential(functions, segments, input, use_reentrant=None, **kwar
     be saved for re-running the segment in the backward pass.
 
     .. warning::
-        The ``use_reentrant`` parameter should be passed explicitly. In version
-        2.9 we will raise an exception if ``use_reentrant`` is not passed.
+        The ``use_reentrant`` parameter should be passed explicitly. In a future
+        release, we will raise an exception if ``use_reentrant`` is not passed.
         If you are using the ``use_reentrant=True` variant, please see
         :func:`~torch.utils.checkpoint.checkpoint` for
         the important considerations and limitations of this variant. It is
@@ -696,7 +766,7 @@ def checkpoint_sequential(functions, segments, input, use_reentrant=None, **kwar
         warnings.warn(
             "torch.utils.checkpoint.checkpoint_sequential: the use_reentrant "
             "parameter should be passed explicitly. "
-            "In version 2.9 we will raise an exception if use_reentrant "
+            "In a future release, we will raise an exception if use_reentrant "
             "is not passed. use_reentrant=False is "
             "recommended, but if you need to preserve the current default "
             "behavior, you can pass use_reentrant=True. Refer to docs for more "
@@ -1190,7 +1260,33 @@ class _StopRecomputationError(Exception):
     pass
 
 
-class _recomputation_hook(torch.autograd.graph.saved_tensors_hooks):
+def _current_user_saved_tensors_hooks():
+    # The (pack, unpack) pair a SavedVariable created right now would use,
+    # skipping checkpoint-internal hooks, or None. Checkpoint-internal hooks
+    # record the pair that was visible when they were pushed so that nested
+    # checkpoints resolve to the user's hooks, not each other's.
+    hooks = torch._C._autograd._top_saved_tensors_default_hooks(False)
+    while hooks is not None and getattr(hooks[0], "_checkpoint_internal", False):
+        hooks = hooks[0]._user_hooks  # pyrefly: ignore[missing-attribute]
+    return hooks
+
+
+class _checkpoint_internal_hook(torch.autograd.graph.saved_tensors_hooks):
+    # _user_hooks must only exist while we are on the hooks TLS stack (the
+    # only time _current_user_saved_tensors_hooks can reach it): the graph
+    # retains pack_hook via SavedVariable in a way gc cannot traverse, so a
+    # persistent attribute would give the graph a strong ref to user hooks,
+    # leaking uncollectably whenever those hooks reach back to the graph.
+    def __enter__(self):
+        self.pack_hook._user_hooks = _current_user_saved_tensors_hooks()  # pyrefly: ignore[missing-attribute]
+        return super().__enter__()
+
+    def __exit__(self, *args):
+        del self.pack_hook._user_hooks  # pyrefly: ignore[missing-attribute]
+        return super().__exit__(*args)
+
+
+class _recomputation_hook(_checkpoint_internal_hook):
     def __init__(self, target_frame_ref: ReferenceType, gid: GraphExecGroup | int) -> None:
         # Dynamo guards on WeakKeyDictionary internals are unstable here
         # (dict length/keys change every call), causing recompilation storms.
@@ -1242,6 +1338,7 @@ class _recomputation_hook(torch.autograd.graph.saved_tensors_hooks):
             # the graph created during recomputation could be backwarded.
             return x
 
+        pack_hook._checkpoint_internal = True  # type: ignore[attr-defined]
         super().__init__(pack_hook, unpack_hook)
 
 
@@ -1255,7 +1352,7 @@ def _run_fn_with_dynamo_disabled(fn, *args, **kwargs):
     return fn(*args, **kwargs)
 
 
-class _checkpoint_hook(torch.autograd.graph.saved_tensors_hooks):
+class _checkpoint_hook(_checkpoint_internal_hook):
     def __init__(self, frame) -> None:
         def pack_hook(x):
             # See Rule 4 above
@@ -1311,6 +1408,7 @@ class _checkpoint_hook(torch.autograd.graph.saved_tensors_hooks):
             holder.handles[gid] = None
             return ret
 
+        pack_hook._checkpoint_internal = True  # type: ignore[attr-defined]
         if frame.unpack_error_cb is not None:
             def unpack_hook_with_error_cb(holder):
                 try:
@@ -1322,19 +1420,42 @@ class _checkpoint_hook(torch.autograd.graph.saved_tensors_hooks):
             super().__init__(pack_hook, unpack_hook)
 
 
+# Set while a HOP (e.g. scan) traces a body that min-cut will partition.
+# Under non-strict tracing, checkpoint then writes recompute tags for min-cut
+# instead of tracing its own recompute, which min-cut's CSE would undo.
+_tag_recompute_for_partitioner_var: contextvars.ContextVar[bool] = (
+    contextvars.ContextVar("_tag_recompute_for_partitioner", default=False)
+)
+
+
+@contextlib.contextmanager
+def _tag_recompute_for_partitioner():
+    token = _tag_recompute_for_partitioner_var.set(True)
+    try:
+        yield
+    finally:
+        _tag_recompute_for_partitioner_var.reset(token)
+
+
 def _is_compiling(func, args, kwargs):
     # Check if we are under AOTAutograd tracing or export tracing
     # Checking that a proxy mode is active should always do what we want
-    if torch.compiler._is_non_strict_tracing():
+    if (
+        torch.compiler._is_non_strict_tracing()
+        and not _tag_recompute_for_partitioner_var.get()
+    ):
         return False
     return torch._C._get_dispatch_mode(torch._C._TorchDispatchModeKey.PROXY) is not None
 
 
 class _VersionWrapper:
     # Check that cached tensors are not mutated.
-    def __init__(self, val) -> None:
+    def __init__(self, val, unpack_hook=None) -> None:
         self.val: torch.Tensor | Any = val
         self.version: int | None = val._version if isinstance(val, torch.Tensor) else None
+        # Set when val was produced by a user saved-tensors pack hook; applied
+        # on retrieval so SAC-cached tensors honor hooks like save_on_cpu.
+        self.unpack_hook = unpack_hook
 
     def get_val(self, allow_cache_entry_mutation):
         if self.version is not None and not allow_cache_entry_mutation:
@@ -1343,7 +1464,7 @@ class _VersionWrapper:
                 raise RuntimeError(
                     "Tensor cached during selective activation checkpoint has been mutated"
                 )
-        return self.val
+        return self.val if self.unpack_hook is None else self.unpack_hook(self.val)
 
 
 def _detach_helper(x):
@@ -1416,6 +1537,13 @@ class CheckpointPolicy(enum.Enum):
         NOT equivalent to not using checkpointing. Using such a policy would
         save additional tensors not limited to ones that are actually needed for
         gradient computation.
+
+        For example, eager selective checkpointing overrides
+        ``PREFER_RECOMPUTE`` to save the outputs of non-aliasing operators with an
+        ordered effect. An operator may be explicitly registered with an ordered
+        effect through ``torch.library`` or inferred to have one from
+        non-whitelisted TorchBind arguments. This override does not apply to
+        ``MUST_RECOMPUTE`` or operators in the ``c10d`` namespace.
     """
     MUST_SAVE = 0
     PREFER_SAVE = 1
@@ -1425,9 +1553,28 @@ class CheckpointPolicy(enum.Enum):
     PREFER_CPU_OFFLOAD = 5
 
 
+# Policies for which eager SAC actually caches the output. CPU offload policies
+# currently fall through to recomputation, so they are deliberately absent.
+_SAVE_POLICIES = (CheckpointPolicy.MUST_SAVE, CheckpointPolicy.PREFER_SAVE)
+
+
 def _policy_from_bool(b):
     # For backward compatibility
     return CheckpointPolicy.MUST_SAVE if b else CheckpointPolicy.PREFER_RECOMPUTE
+
+
+def _is_cacheable_effect(op) -> bool:
+    """Return whether SAC can cache an effectful op instead of replaying it.
+
+    Raw c10d launches mutate their inputs and return an asynchronous Work handle,
+    so their return value is not a valid cache boundary. They remain unsupported
+    in recomputed eager SAC regions, where they may be launched again during
+    backward. Use functional collectives instead; the AOT partitioner preserves
+    those separately.
+    """
+    from torch._higher_order_ops.effects import has_effects
+
+    return has_effects(op) and op.namespace != "c10d"
 
 
 SAC_IGNORED_OPS = {
@@ -1467,6 +1614,12 @@ class _CachingTorchDispatchMode(TorchDispatchMode):
         self.policy_fn = policy_fn
         self.storage = storage
         self.ac_graph_id = ac_graph_id
+        # Tri-state opt-in for routing SAC-cached tensors through the
+        # surrounding user saved_tensors_hooks, set by checkpoint() after this
+        # mode is constructed (like ac_graph_id). None: error if user hooks are
+        # in scope, since the default is about to flip; True/False: opt into
+        # the new/old behavior explicitly.
+        self.respect_saved_tensors_hooks: bool | None = None
         self.func_counter: Dict[Any, int] = defaultdict(int)
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
@@ -1498,6 +1651,15 @@ class _CachingTorchDispatchMode(TorchDispatchMode):
                                 func, *args, **kwargs)
         if isinstance(policy, bool):
             policy = _policy_from_bool(policy)
+        # An ordered effect cannot be replayed safely. MUST_RECOMPUTE is the
+        # sole explicit request to replay; CPU-offload policies are save
+        # policies even though eager SAC does not yet implement their offload.
+        if (
+            policy not in _SAVE_POLICIES
+            and policy is not CheckpointPolicy.MUST_RECOMPUTE
+            and _is_cacheable_effect(func)
+        ):
+            policy = CheckpointPolicy.MUST_SAVE
 
         if is_compiling:
             if proxy_mode is not None:
@@ -1506,8 +1668,47 @@ class _CachingTorchDispatchMode(TorchDispatchMode):
                 for node in itertools.islice(reversed(graph.nodes), num_new):
                     node.meta["recompute"] = policy
 
-        if policy in (CheckpointPolicy.MUST_SAVE, CheckpointPolicy.PREFER_SAVE) or is_compiling:
-            self.storage[key][idx] = tree_map(lambda x: _VersionWrapper(_detach_helper(x)), out)
+        if policy in _SAVE_POLICIES or is_compiling:
+            # SAC caches these tensors outside the autograd graph, bypassing
+            # SavedVariable, so simulate pack/unpack with the user's
+            # saved-tensors hooks (if any): hooks like save_on_cpu must see
+            # every tensor retained until backward, whether autograd or SAC
+            # holds it. Skipped under compile, where storage is a tracing
+            # artifact rather than a real cache.
+            #
+            # Honoring the hooks is a BC break, so it is gated behind the
+            # respect_saved_tensors_hooks arg on checkpoint(). When a user hook
+            # is actually in scope and the arg was left unset, we error rather
+            # than silently pick a behavior, since the default will flip. There
+            # is intentionally no escape hatch other than passing the arg.
+            user_hooks = None if is_compiling else _current_user_saved_tensors_hooks()
+            if user_hooks is not None:
+                respects = self.respect_saved_tensors_hooks
+                if respects is None:
+                    raise RuntimeError(
+                        "A saved_tensors_hooks context (e.g. save_on_cpu) is "
+                        "active around a selective activation checkpoint (SAC) "
+                        "region. Tensors that SAC saves have historically bypassed "
+                        "these hooks, but a future release will route them through "
+                        "the hooks like any other saved tensor. Choose the behavior "
+                        "explicitly by passing respect_saved_tensors_hooks=True "
+                        "(route SAC-saved tensors through the hooks) or "
+                        "respect_saved_tensors_hooks=False (keep the legacy "
+                        "behavior) to torch.utils.checkpoint.checkpoint. If the "
+                        "checkpoint call is made by a library, ask its authors to "
+                        "set this argument. See "
+                        "https://github.com/pytorch/pytorch/issues/191236"
+                    )
+                if not respects:
+                    user_hooks = None
+
+            def wrap(x):
+                x = _detach_helper(x)
+                if user_hooks is not None and isinstance(x, torch.Tensor):
+                    return _VersionWrapper(user_hooks[0](x), unpack_hook=user_hooks[1])
+                return _VersionWrapper(x)
+
+            self.storage[key][idx] = tree_map(wrap, out)
         else:
             self.storage[key][idx] = _RECOMPUTE
         return out
@@ -1578,6 +1779,29 @@ def create_selective_checkpoint_contexts(policy_fn_or_list, allow_cache_entry_mu
 
     Use this with `torch.utils.checkpoint.checkpoint` to control which
     operations are recomputed during the backward pass.
+
+    .. note::
+
+        This API expresses selective activation checkpointing policies at the
+        level of individual ATen operators. If you would rather define
+        save/recompute decisions over regions of source code, we recommend
+        trying the separate
+        `torch_remat <https://github.com/meta-pytorch/remat>`_ package. Its
+        region-based API lets you:
+
+        * assign different policies to different uses of the same operator;
+        * apply policies to arbitrary multi-operation code, including custom
+          :class:`torch.autograd.Function` implementations, without wrapping
+          the region in a custom operator;
+        * in eager mode, retain only tensors needed for backward or subsequent
+          recomputation instead of caching every output of a selected
+          operator; and
+        * avoid the eager-mode ``TorchDispatchMode`` overhead of per-operator
+          policies.
+
+        ``torch_remat`` also provides eager-mode tracing and memory diagnostics
+        for named regions, while its core save/recompute policy works with
+        :func:`torch.compile`.
 
     Args:
         policy_fn_or_list (Callable or List):
@@ -1668,6 +1892,7 @@ def _checkpoint_without_reentrant_generator(
     debug: bool = False,
     early_stop: bool = True,
     *args,
+    respect_saved_tensors_hooks: bool | None = None,
     **kwargs,
 ):
     # BC shim: this retains the original positional-args signature (args/kwargs
@@ -1683,6 +1908,7 @@ def _checkpoint_without_reentrant_generator(
         determinism_check=determinism_check,
         debug=debug,
         early_stop=early_stop,
+        respect_saved_tensors_hooks=respect_saved_tensors_hooks,
     )
 
 
@@ -1696,6 +1922,7 @@ def _checkpoint_without_reentrant_generator_impl(
     determinism_check: str = _DEFAULT_DETERMINISM_MODE,
     debug: bool = False,
     early_stop: bool = True,
+    respect_saved_tensors_hooks: bool | None = None,
 ):
     """Checkpointing without reentrant autograd.
 
@@ -1748,6 +1975,12 @@ def _checkpoint_without_reentrant_generator_impl(
     device_type = _infer_device_type(*args)
     device_module = _get_device_module(device_type)
     forward_context, recompute_context = context_fn()
+    # SAC caches some tensors outside the autograd graph; this tells its caching
+    # mode whether to route them through the user's saved_tensors_hooks. Set by
+    # attribute after construction, like ac_graph_id in the compile path. No-op
+    # for context_fns that are not SAC (e.g. the default), which cache nothing.
+    if isinstance(forward_context, _CachingTorchDispatchMode):
+        forward_context.respect_saved_tensors_hooks = respect_saved_tensors_hooks
     if _is_compiling(fn, args, kwargs) and context_fn is not noop_context_fn:
         if (
             not isinstance(forward_context, TorchDispatchMode)
@@ -1789,6 +2022,7 @@ def _checkpoint_without_reentrant_generator_impl(
     )
     error_on_nested_fx_trace = torch._dynamo.config.error_on_nested_fx_trace
     is_non_strict_tracing = torch.compiler._is_non_strict_tracing()
+    is_fx_tracing = torch.fx._symbolic_trace._get_is_fx_tracing()
 
     def recompute_fn(*args) -> None:
         # This will be called later during recomputation. This wrapping enables
@@ -1820,6 +2054,7 @@ def _checkpoint_without_reentrant_generator_impl(
                 recompute_context,
                 device_ctx,
                 nested_fx_trace_ctx,
+                torch.fx._symbolic_trace._is_fx_tracing_context(is_fx_tracing),
             ):  # type: ignore[attr-defined]
                 fn(*args, **kwargs)
 

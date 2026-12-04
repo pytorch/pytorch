@@ -9,17 +9,15 @@ myst:
 
 # XPU guide
 
-## Runtime
+## Device
 
-### Device
+PyTorch XPU device management APIs are primarily provided through the {mod}`torch.xpu` module.
 
-PyTorch XPU device management APIs are primarily provided through the {mod}torch.xpu module.
-
-#### Device Visibility
+### Device visibility
 
 To restrict the set of visible XPU devices, set the `ZE_AFFINITY_MASK` environment variable before launching your application. Only the devices specified by this variable will be visible to the application.
 
-If ZE_AFFINITY_MASK is not set, all available XPU devices are visible by default.
+If `ZE_AFFINITY_MASK` is not set, all available XPU devices are visible by default.
 
 For example, on a system with eight XPU devices:
 
@@ -37,39 +35,377 @@ export ZE_AFFINITY_MASK=0,1
 python train.py
 ```
 
-#### Device Synchronization
+### Device synchronization
+
 Starting with PyTorch 2.14, {func}`torch.xpu.synchronize` performs device-wide synchronization. It waits for all work submitted to the specified XPU device to complete, including work enqueued on streams created outside of PyTorch.
 
-#### Device Telemetry
+### Device telemetry
 
-PyTorch provides a comprehensive set of GPU telemetry APIs for XPU under the {mod}torch.xpu module. These APIs enable applications to query real-time hardware metrics directly from Python, including:
-- {func}`GPU core temperature <torch.xpu.temperature>`
-- {func}`GPU clock frequency <torch.xpu.clock_rate>`
-- {func}`Power consumption <torch.xpu.power_draw>`
-- {func}`Engine utilization <torch.xpu.utilization>`
-- {func}`Memory bandwidth utilization <torch.xpu.memory_usage>`
-- {func}`Global memory usage<torch.xpu.device_memory_used>`
-- {func}`Memory usage per process<torch.xpu.list_gpu_processes>`
+The {mod}`torch.xpu` module provides telemetry APIs to query real-time hardware metrics directly from Python:
 
-For the best telemetry experience and compatibility, we recommend using Intel® Arc™ B-Series GPUs or newer Intel GPU platforms (Xe2 architecture or later).
+- {func}`torch.xpu.temperature`: GPU core temperature
+- {func}`torch.xpu.clock_rate`: GPU clock frequency
+- {func}`torch.xpu.power_draw`: Power consumption
+- {func}`torch.xpu.utilization`: Engine utilization
+- {func}`torch.xpu.memory_usage`: Memory bandwidth utilization
+- {func}`torch.xpu.device_memory_used`: Global memory usage
+- {func}`torch.xpu.list_gpu_processes`: Memory usage per process
 
-### Stream
+For full telemetry support, Intel® Arc™ B-Series GPUs or newer (Xe2 architecture or later) are recommended.
 
-{class}`torch.xpu.Stream` is a wrapper around a `sycl::queue` (analogous to `cudaStream_t`) that represents an in-order asynchronous execution queue on an XPU device. Operations submitted to the same stream are executed sequentially in submission order, while operations on different streams may execute concurrently, subject to hardware and runtime scheduling. This API is fully compatible with the device-agnostic {class}`torch.Stream` interface, allowing to write portable stream management code across different accelerator backends.
+## Stream
 
-Use {func}`torch.xpu.get_stream_from_external` to create a {class}`torch.xpu.Stream` from an externally managed `sycl::queue`. This is useful when integrating PyTorch with existing SYCL applications or libraries that already manage their own queues. This API provides functionality similar to {class}`torch.cuda.ExternalStream`.
+{class}`torch.xpu.Stream` is a wrapper around a `sycl::queue` (analogous to `cudaStream_t`) that represents an in-order asynchronous execution queue on an XPU device. Operations submitted to the same stream are executed sequentially in submission order, while operations on different streams may execute concurrently, subject to hardware and runtime scheduling. To enforce ordering between operations on different streams, use explicit synchronization functions such as {func}`~torch.xpu.synchronize` or {meth}`~torch.xpu.Stream.wait_stream`. For example:
 
-### Event
+```python
+import torch
 
-{class}`torch.xpu.Event` is a synchronization primitive that can be used to monitor XPU execution progress, measure execution time, and orchestrate dependencies between different {class}`torch.xpu.Stream`. For backend-independent stream management, PyTorch provides the device-agnostic {class}`torch.Event` interface, enabling portable synchronization code across different accelerator backends.
-Currently, {class}`torch.xpu.Event` does not support inter-process communication (IPC). Support for IPC will be added in a future release.
+x = torch.randn(1024, device="xpu")
+s = torch.xpu.Stream()
+
+# `x` was produced on the current stream, so `s` must wait for it.
+s.wait_stream(torch.xpu.current_stream())
+with s:
+    y = x * 2
+
+# Order the current stream after `s` without blocking the host.
+torch.xpu.current_stream().wait_stream(s)
+z = y + 1
+```
+
+{class}`torch.xpu.Stream` is fully compatible with the device-agnostic {class}`torch.Stream` interface, allowing you to write portable stream management code across different accelerator backends.
+
+Use {func}`torch.xpu.get_stream_from_external` to create a {class}`torch.xpu.Stream` from an externally managed `sycl::queue`. This is useful when integrating PyTorch with existing SYCL applications or libraries that already manage their own queues, providing functionality similar to {class}`torch.cuda.ExternalStream`.
+
+Unlike CUDA, XPU (SYCL) does not have a special default (null) stream with implicit cross-stream synchronization semantics. The initial stream returned by {func}`torch.xpu.current_stream` is a regular `sycl::queue` from PyTorch's stream pool, so operations submitted to it do not implicitly synchronize with other streams.
+
+## Event
+
+{class}`torch.xpu.Event` is a wrapper around a `sycl::event` (analogous to `cudaEvent_t`) synchronization primitive. It can be used to monitor XPU execution progress, measure elapsed execution time, and synchronize dependencies across {class}`torch.xpu.Stream` or {class}`torch.Stream` instances. For portable event synchronization across accelerator backends, use the device-agnostic {class}`torch.Event` interface.
+
+To monitor XPU execution progress:
+
+```python
+import torch
+
+x = torch.randn(1024, 1024, device="xpu")
+event = torch.xpu.Event()
+
+y = torch.matmul(x, x)
+event.record()
+
+# Non-blocking check for completion
+done = event.query()
+# Block the host until the recorded work completes
+event.synchronize()
+```
+
+To measure elapsed execution time (in milliseconds):
+
+```python
+import torch
+
+x = torch.randn(1024, 1024, device="xpu")
+start = torch.xpu.Event(enable_timing=True)
+end = torch.xpu.Event(enable_timing=True)
+
+start.record()
+y = torch.matmul(x, x)
+end.record()
+
+end.synchronize()
+elapsed_ms = start.elapsed_time(end)
+```
+
+To synchronize dependencies across streams without blocking the host:
+
+```python
+import torch
+
+s1 = torch.xpu.Stream()
+s2 = torch.Stream()
+event = torch.xpu.Event()
+
+with s1:
+    x = torch.randn(1024, device="xpu")
+    y = x * 2
+    event.record(s1)
+
+# Make `s2` wait for `event` before reading `y`
+s2.wait_event(event)
+with s2:
+    z = y + 1
+```
+
+Starting with PyTorch 2.16, {class}`torch.xpu.Event` supports inter-process communication (IPC).
+
+## Memory management
+
+By default, PyTorch XPU uses a caching memory allocator to speed up memory allocations. This reduces runtime allocation and deallocation overhead as well as memory fragmentation. However, unused memory cached by the allocator remains reserved rather than being immediately returned to the GPU driver. You can use {func}`~torch.xpu.memory_allocated` and {func}`~torch.xpu.max_memory_allocated` to monitor memory occupied by tensors, {func}`~torch.xpu.memory_reserved` and {func}`~torch.xpu.max_memory_reserved` to monitor the total amount of memory managed by the caching allocator, and {func}`~torch.xpu.mem_get_info` to query the free and total GPU memory. Calling {func}`~torch.xpu.empty_cache` releases all **unused** cached memory from PyTorch so that it can be used by other GPU applications. However, memory currently occupied by tensors is not freed, so this does not increase the amount of GPU memory available to PyTorch.
+
+Host pinned memory (e.g., tensors created with `pin_memory=True`) is also managed by a caching allocator to reuse pinned host allocations and reduce driver overhead.
+
+The device-agnostic memory management APIs in {mod}`torch.accelerator.memory` are supported on XPU and are compatible with {mod}`torch.xpu.memory`.
+
+### Allocator configuration
+
+The behavior of the XPU caching allocator can be controlled via the `PYTORCH_ALLOC_CONF` environment variable using the format `PYTORCH_ALLOC_CONF=<option>:<value>,<option2>:<value2>...`.
+
+Available options:
+
+* `large_segment_size_mb`: The caching allocator uses small and large blocks to manage allocated memory. This setting configures the size of large blocks (in MB). Default: `20`.
+* `expandable_segments` (experimental, default: `False`): When set to `True`, instructs the allocator to create expandable XPU memory segments instead of fixed-size segments per large (>2 MB) allocation. This reduces unusable free slivers in workloads with frequently changing allocation sizes (such as dynamic batch sizes in inference) by allowing a segment to grow in place as more memory is needed.
+* `pinned_max_round_threshold_mb`: Sets the maximum pinned memory allocation size (in MB) that will be rounded up to the nearest power of 2. Allocations larger than this threshold use their exact requested size to reduce memory waste (e.g., with `128`, a 129 MB request allocates 129 MB instead of 256 MB). Default: disabled. Allocations exceeding `pinned_max_cached_size_mb` are never rounded up regardless of this setting.
+* `pinned_max_cached_size_mb`: Sets the maximum pinned memory block size (in MB) that will be cached in the free list for reuse. Larger blocks are not rounded up to a power of 2 and are freed immediately when no longer in use, helping reduce peak host memory usage for infrequent large pinned allocations. Default: disabled (all blocks are cached).
+
+### Understanding memory usage
+
+To debug XPU memory usage, PyTorch lets you generate memory snapshots that record the state of allocated XPU memory at any point in time, along with an optional history of allocation events leading up to the snapshot. Use {func}`~torch.xpu.memory._record_memory_history` to start recording allocation history and {func}`~torch.xpu.memory._dump_snapshot` to save the snapshot to a pickle file:
+
+```python
+import torch
+
+# Start recording memory allocation history
+torch.xpu.memory._record_memory_history()
+
+x = torch.randn(1024, 1024, device="xpu")
+y = torch.matmul(x, x)
+
+# Dump the snapshot to a file
+torch.xpu.memory._dump_snapshot("xpu_snapshot.pickle")
+
+# Stop recording memory history
+torch.xpu.memory._record_memory_history(enabled=None)
+```
+
+You can drag and drop the generated `.pickle` file onto the interactive viewer at [pytorch.org/memory_viz](https://pytorch.org/memory_viz) to explore it.
+
+Currently, the memory profiler only tracks XPU device memory allocated and managed through the PyTorch allocator. Memory allocated directly via non-PyTorch allocation APIs is not visible to the profiler.
+
+For more detailed analysis, use {func}`~torch.xpu.memory_stats` for memory allocator statistics and {func}`~torch.xpu.memory_snapshot` to capture a complete snapshot of the allocator state and inspect your code's allocation patterns.
+
+### Using custom memory allocators
+
+You can define custom XPU memory allocators as C/C++ functions compiled into a shared library via {func}`torch.utils.cpp_extension.load_inline` (with `with_sycl=True` and `is_python_module=False`), and load them in Python using {class}`torch.xpu.memory.XPUPluggableAllocator`. You must supply the path to the shared library and the names of the `alloc` and `free` functions matching the signatures below.
+
+The following example defines a basic custom allocator that traces memory allocations and frees:
+
+```python
+import torch
+from torch.utils.cpp_extension import load_inline
+
+allocator_source = """
+#include <iostream>
+#include <sycl/sycl.hpp>
+#include <c10/macros/Export.h>
+
+extern "C" {
+C10_EXPORT void* my_malloc(size_t size, int device, sycl::queue* queue) {
+    void* ptr = sycl::malloc_device(size, *queue);
+    std::cout << "alloc " << ptr << " " << size << std::endl;
+    return ptr;
+}
+
+C10_EXPORT void my_free(void* ptr, size_t size, int device, sycl::queue* queue) {
+    std::cout << "free " << ptr << " " << queue << std::endl;
+    sycl::free(ptr, *queue);
+}
+}
+"""
+
+alloc_lib = load_inline(
+    name="my_xpu_allocator",
+    cpp_sources=allocator_source,
+    is_python_module=False,
+    with_sycl=True,
+)
+
+# Load the custom allocator
+new_alloc = torch.xpu.memory.XPUPluggableAllocator(
+    alloc_lib, "my_malloc", "my_free"
+)
+# Swap the current allocator (must be called before any XPU allocation)
+torch.xpu.memory.change_current_allocator(new_alloc)
+
+# Allocate memory on XPU using the custom allocator
+b = torch.zeros(10, device="xpu")
+```
+
+Note that {func}`torch.xpu.memory.change_current_allocator` must be called before any XPU memory is allocated; otherwise it raises an error:
+
+```python
+import torch
+
+# Perform an initial XPU allocation
+b = torch.zeros(10, device="xpu")
+
+# Load the custom allocator (using `alloc_lib` built as shown above)
+new_alloc = torch.xpu.memory.XPUPluggableAllocator(
+    alloc_lib, "my_malloc", "my_free"
+)
+
+# This will raise an error because the current allocator is already initialized
+torch.xpu.memory.change_current_allocator(new_alloc)
+```
+
+### Memory pool usage
+
+Depending on your use case, {func}`~torch.xpu.change_current_allocator` may not be ideal because it replaces the XPU allocator for the entire program. For example, if the replacement allocator does not implement caching, you lose the benefits of PyTorch's `XPUCachingAllocator`. Instead, you can use {class}`torch.xpu.MemPool` together with {func}`torch.xpu.use_mem_pool` to route allocations within a specific region of code to a separate memory pool or a custom {class}`torch.xpu.memory.XPUPluggableAllocator`, while keeping the caching allocator for the rest of the program.
+
+You can define a new memory pool by passing an allocator to {class}`torch.xpu.MemPool`:
+
+```python
+import torch
+
+# Load the custom allocator (using `alloc_lib` built as shown above)
+allocator = torch.xpu.memory.XPUPluggableAllocator(
+    alloc_lib, "my_malloc", "my_free"
+).allocator()
+
+pool = torch.xpu.MemPool(allocator)
+```
+
+Use the {func}`torch.xpu.use_mem_pool` context manager to allocate tensors from that pool:
+
+```python
+with torch.xpu.use_mem_pool(pool):
+    tensor = torch.arange(1024 * 1024 * 2, device="xpu")
+```
+
+To reclaim memory, ensure that nothing still references the pool. Once no tensors hold a reference to the pool, deleting the pool internally triggers {func}`~torch.xpu.empty_cache` for that pool and returns its memory to the system:
+
+```python
+del tensor, pool
+```
+
+You can optionally pass `use_on_oom=True` (default: `False`) when creating a {class}`torch.xpu.MemPool`. When enabled, `XPUCachingAllocator` can reuse unused memory from this pool as a last resort before raising an out-of-memory error:
+
+```python
+pool = torch.xpu.MemPool(allocator, use_on_oom=True)
+with torch.xpu.use_mem_pool(pool):
+    a = torch.empty(40 * 1024 * 1024, dtype=torch.uint8, device="xpu")
+del a
+
+# Near the memory limit, this can reuse memory from `pool` to avoid OOM
+b = torch.empty(40 * 1024 * 1024, dtype=torch.uint8, device="xpu")
+```
+
+You can optionally pass `no_split=True` (default: `False`) when creating a {class}`torch.xpu.MemPool`. When enabled, cached segments in this pool are never split to serve smaller allocations, helping avoid fragmentation when reusing large buffers:
+
+```python
+pool = torch.xpu.MemPool(allocator, no_split=True)
+with torch.xpu.use_mem_pool(pool):
+    a = torch.empty(40 * 1024 * 1024, dtype=torch.uint8, device="xpu")
+    del a
+    # The cached 40 MB segment will not be split to serve this smaller allocation
+    b = torch.empty(10 * 1024 * 1024, dtype=torch.uint8, device="xpu")
+```
+
+```{note}
+{class}`torch.xpu.MemPool` holds a reference to the underlying pool. Entering {func}`torch.xpu.use_mem_pool` acquires an additional reference and releases it on exit. After exiting the context manager, once all tensors allocated from the pool are freed, the pool's reference count drops to `1` (held only by the {class}`torch.xpu.MemPool` object). Only then will deleting the pool (`del pool`) release its memory back to the system.
+```
+
+## XPU graphs
+
+An XPU graph ({class}`torch.xpu.XPUGraph`) records a sequence of GPU operations (kernels and their arguments) submitted to an XPU stream and its dependent streams, conceptually similar to CUDA graphs. During capture, submitted operations are recorded rather than executed; each subsequent `replay()` submits the entire graph at once, **greatly reducing CPU overhead** by skipping Python, C++, and driver dispatch.
+
+Because each replay runs the same kernels with the same arguments and memory addresses, copy new input data into the captured input tensors before calling `replay()`, then read results from the captured output tensors. XPU graphs work best for CPU-bound workloads with static shapes and static control flow. For portable graph capture across accelerator backends, XPU also supports the device-agnostic {class}`torch.accelerator.Graph` interface. Note that {meth}`torch.xpu.XPUGraph.capture_begin` does not currently accept a `capture_mode` parameter.
+
+### Graph Capture
+
+PyTorch exposes XPU graphs through {class}`torch.xpu.XPUGraph` and two convenience wrappers: {class}`torch.xpu.graph` and {func}`torch.xpu.make_graphed_callables`. {class}`torch.xpu.graph` is a context manager that captures XPU work on a side stream. Before capture, warm up the workload on a side stream so lazy initializations and allocations are completed beforehand. Maintain references to the static input and output tensors used during capture:
+
+```python
+import torch
+
+g = torch.xpu.XPUGraph()
+
+# Placeholder input used for capture
+static_input = torch.empty((5,), device="xpu")
+
+# Warmup on a side stream before capture
+s = torch.xpu.Stream()
+s.wait_stream(torch.xpu.current_stream())
+with s:
+    for _ in range(3):
+        static_output = static_input * 2
+torch.xpu.current_stream().wait_stream(s)
+
+# Capture on an internal side stream (unless `stream=` is passed)
+with torch.xpu.graph(g):
+    static_output = static_input * 2
+
+# Fill the static input with new data and replay
+static_input.copy_(torch.full((5,), 3, device="xpu"))
+g.replay()
+print(static_output)  # tensor([6., 6., 6., 6., 6.], device='xpu:0')
+
+static_input.copy_(torch.full((5,), 4, device="xpu"))
+g.replay()
+print(static_output)  # tensor([8., 8., 8., 8., 8.], device='xpu:0')
+```
+
+For networks where only part of the model is capture-safe (for example, due to dynamic control flow or CPU synchronizations), use {func}`torch.xpu.make_graphed_callables` on individual functions or {class}`torch.nn.Module` instances. It handles warmup, static inputs/outputs, and separate forward/backward graph capture automatically.
+
+### Capture constraints
+
+Operations inside a graph capture must satisfy:
+
+* **No host-device sync**: Avoid ops that synchronize CPU and GPU (e.g., `.item()`, `.cpu()`).
+* **Static shapes & control flow**: Tensor shapes, layouts, and execution paths must remain fixed across replays.
+* **No CPU work**: CPU-side logic is not captured and will not run on replay.
+* **Single capture per process**: Only one capture may run at a time, with no concurrent non-captured XPU work.
+* **RNG state**: Use {meth}`~torch.Generator.graphsafe_get_state` / {meth}`~torch.Generator.graphsafe_set_state` for {class}`torch.Generator` states.
+* **Multiple streams**: Any side stream used during capture must fork from and rejoin the capturing stream before capture ends.
+
+```python
+with torch.xpu.graph(g):
+    # Branch out from the capturing stream
+    s.wait_stream(torch.xpu.current_stream())
+    with s:
+        y = x * 2
+    # Rejoin the capturing stream before capture ends
+    torch.xpu.current_stream().wait_stream(s)
+```
+
+Once captured, a graph can be replayed on any XPU stream.
+
+### Graph memory management
+
+Because a captured graph reads from and writes to fixed virtual addresses on every replay, the XPU caching allocator satisfies allocations made during capture from a graph-private memory pool. This private pool remains alive until the {class}`~torch.xpu.XPUGraph` object and all tensors created during capture are destroyed.
+
+By default, each capture uses its own private pool. To reduce memory overhead across multiple graphs that are always replayed in the same order and never concurrently, you can share a pool via the `pool` argument using {meth}`~torch.xpu.XPUGraph.pool` or {func}`~torch.xpu.graph_pool_handle`:
+
+```python
+g1 = torch.xpu.XPUGraph()
+g2 = torch.xpu.XPUGraph()
+
+# Capture g1
+with torch.xpu.graph(g1):
+    static_out_1 = g1_workload(static_in_1)
+
+# Share g1's memory pool with g2
+with torch.xpu.graph(g2, pool=g1.pool()):
+    static_out_2 = g2_workload(static_in_2)
+
+static_in_1.copy_(real_data_1)
+static_in_2.copy_(real_data_2)
+g1.replay()
+g2.replay()
+```
+
+```{warning}
+Graphs that share a memory pool **must always be replayed in the exact same order they were captured and never concurrently**; otherwise, one graph's replay may silently overwrite memory still needed by another. Even when replayed sequentially, call {meth}`~torch.Tensor.clone` on any output tensor you need to preserve before replaying another graph in the same pool. The same ordering requirement applies when passing a tuple of callables to {func}`~torch.xpu.make_graphed_callables`, which shares a private pool across them automatically.
+```
 
 ## XPU vs CUDA: key differences
 
-When porting code from CUDA to XPU, there are a few behavioral differences to be aware of.
-If you are writing portable code that is intended to run across different accelerator backends, we strongly recommend using the device-agnostic APIs in {mod}torch.accelerator whenever possible.
+When porting code from CUDA to XPU, you can generally replace `torch.cuda.*` APIs with their `torch.xpu.*` counterparts—and `CUDA`-prefixed names with `XPU` (e.g., `CUDAGraph` -> `XPUGraph`). Deprecated CUDA APIs (such as `torch.cuda.FloatTensor`) are not supported on XPU. For portable code targeting multiple accelerator backends, prefer the device-agnostic APIs in {mod}`torch.accelerator` whenever possible. Key differences between CUDA and XPU are summarized below:
 
-| Aspect | CUDA | XPU | ACCELERATOR |
+| Aspect | CUDA | XPU | Device-agnostic |
 |---|---|---|---|
-| Device visibility | `CUDA_VISIBLE_DEVICES` | `ZE_AFFINITY_MASK` | NA |
-| External stream | `torch.cuda.ExternalStream` | `torch.xpu.get_stream_from_external(ptr)` | NA |
+| Device visibility | `CUDA_VISIBLE_DEVICES` | `ZE_AFFINITY_MASK` | N/A |
+| Default stream | {func}`torch.cuda.default_stream` | N/A | N/A |
+| External stream | {class}`torch.cuda.ExternalStream` | {func}`torch.xpu.get_stream_from_external` | N/A |
+
+If you need an API that is not yet available on XPU and has no device-agnostic equivalent, please open an issue on the [PyTorch GitHub repository](https://github.com/pytorch/pytorch/issues) so we can prioritize it.
