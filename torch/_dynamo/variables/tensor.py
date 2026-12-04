@@ -3905,6 +3905,9 @@ class NumpyNdarrayVariable(TensorVariable):
 
         args, kwargs = self.patch_args(name, args, kwargs)
 
+        if name == "__deepcopy__" and len(args) == 1 and not kwargs:
+            return self.call_method(tx, "copy", [], {})
+
         if name == "astype":
             from .builtin import BuiltinVariable
 
