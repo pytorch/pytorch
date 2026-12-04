@@ -276,10 +276,16 @@ Tensor embedding_dense_backward_cuda(const Tensor & grad_, const Tensor & indice
   auto indices = indices_.contiguous();
 
   auto num_indices = indices.numel();
+  if (num_indices == 0) {
+    return at::zeros({num_weights, grad_.size(-1)}, grad_.options());
+  }
   auto grad = grad_.contiguous().view({num_indices, grad_.size(-1)});
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
-  if (num_indices <= 3072 && !scale_grad_by_freq) {
+  // This kernel rounds each chunk of rows into grad_weight separately; the
+  // sort-based path below rounds once in deterministic mode.
+  if (num_indices <= 3072 && !scale_grad_by_freq &&
+      !at::globalContext().deterministicAlgorithms()) {
     auto indices_contig = indices.contiguous();
     auto grad_weight = at::zeros({num_weights, grad_.size(-1)}, grad_.options());
     int64_t stride = grad_weight.stride(0);
