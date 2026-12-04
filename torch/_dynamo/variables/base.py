@@ -1819,7 +1819,7 @@ class VariableTracker(metaclass=VariableTrackerMeta):
 
     # The CPython type(s) this VT is designed to represent.
     # Single type or tuple of types. None means no static CPython type mapping.
-    # Read per class (own __dict__), not inherited. The base class itself
+    # The registry uses direct declarations; lookup can inherit them. The base itself
     # represents plain `object()` instances, like PyBaseObject_Type:
     # https://github.com/python/cpython/blob/v3.13.0/Objects/typeobject.c#L7243
     _cpython_type: type | tuple[type, ...] | None = object

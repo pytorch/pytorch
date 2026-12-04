@@ -2215,6 +2215,7 @@ class StringFormatVariable(VariableTracker):
     Represents a call to str.format(), we delay calling format until after the graph.
     """
 
+    _cpython_type = str
     _nonvar_fields = {"format_string", *VariableTracker._nonvar_fields}
 
     def python_type(self) -> type:
@@ -3046,6 +3047,8 @@ class RandomVariable(VariableTracker):
 
 
 class WeakRefVariable(VariableTracker):
+    _cpython_type = weakref.ref
+
     @staticmethod
     def create(
         referent_vt: VariableTracker, callback_vt: VariableTracker, **options: Any
@@ -3066,11 +3069,10 @@ class WeakRefVariable(VariableTracker):
         if source is None:
             raise AssertionError("WeakRefVariable.build requires a source")
         callback = weakref_value.__callback__
-        callback_source = source and AttrSource(source, "__callback__")
+        callback_source = AttrSource(source, "__callback__")
         callback_vt = VariableTracker.build(tx, callback, callback_source)
         referent = weakref_value()
-        source = source and WeakRefCallSource(source)
-        referent_vt = VariableTracker.build(tx, referent, source)
+        referent_vt = VariableTracker.build(tx, referent, WeakRefCallSource(source))
         options["source"] = source
         return WeakRefVariable.create(referent_vt, callback_vt, **options)
 
