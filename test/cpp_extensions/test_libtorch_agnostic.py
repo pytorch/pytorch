@@ -1342,6 +1342,19 @@ class TestLibtorchAgnostic(TestCase):
     @skipIfTorchVersionLessThan(2, 17)
     @onlyCUDA
     @deviceCountAtLeast(2)
+    def test_cuda_default_stream_equality(self, devices):
+        from libtorch_agn_2_17 import ops
+
+        with (
+            torch.cuda.stream(torch.cuda.default_stream(0)),
+            torch.cuda.stream(torch.cuda.default_stream(1)),
+        ):
+            self.assertEqual(ops.compare_current_cuda_streams(0, 0), (True, False))
+            self.assertEqual(ops.compare_current_cuda_streams(0, 1), (False, True))
+
+    @skipIfTorchVersionLessThan(2, 17)
+    @onlyCUDA
+    @deviceCountAtLeast(2)
     @parametrize("priority", [True, -1])
     def test_get_cuda_stream_from_pool_other_device(self, devices, priority):
         from libtorch_agn_2_17 import ops
@@ -3730,6 +3743,13 @@ class TestLibtorchAgnosticXPU(TestCase):
             install_cpp_extension(
                 extension_root=Path(__file__).parent / "libtorch_agn_2_17_extension"
             )
+
+    @deviceCountAtLeast(2)
+    def test_xpu_stream_equality(self, devices):
+        from libtorch_agn_2_17 import ops
+
+        self.assertEqual(ops.compare_current_xpu_streams(0, 0), (True, False))
+        self.assertEqual(ops.compare_current_xpu_streams(0, 1), (False, True))
 
     @parametrize("priority", [False, True, -1, 1])
     def test_get_xpu_stream_from_pool(self, device, priority):

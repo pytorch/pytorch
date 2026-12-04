@@ -4,6 +4,7 @@
 #include <torch/headeronly/util/Exception.h>
 
 #include <optional>
+#include <tuple>
 
 template <typename DeviceStream>
 void check_stream_conversions(
@@ -17,4 +18,14 @@ void check_stream_conversions(
   if (native_handle.has_value()) {
     STD_TORCH_CHECK(generic.nativeHandle() == *native_handle);
   }
+}
+
+template <typename DeviceStream>
+std::tuple<bool, bool> compare_current_streams(
+    int32_t left_device,
+    int32_t right_device) {
+  using torch::stable::accelerator::getCurrentStream;
+  const DeviceStream left(getCurrentStream(left_device));
+  const DeviceStream right(getCurrentStream(right_device));
+  return {left == right, left != right};
 }

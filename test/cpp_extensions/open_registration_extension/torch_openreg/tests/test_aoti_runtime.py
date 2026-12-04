@@ -53,13 +53,16 @@ class TestAOTIShims(TestCase):
         )
         self.assertIsNotNone(handle.value)
         try:
-            # initialize with an invalid device type
             device_type = ctypes.c_int32(-1)
-            # check the shim returning without error
+            device_index = ctypes.c_int32(-1)
             self.assertEqual(
-                self.lib.torch_stream_device_type(handle, ctypes.byref(device_type)), 0
+                self.lib.torch_stream_get_device(
+                    handle, ctypes.byref(device_type), ctypes.byref(device_index)
+                ),
+                0,
             )
             self.assertEqual(device_type.value, privateuse1)
+            self.assertEqual(device_index.value, 1)
         finally:
             self.assertEqual(self.lib.aoti_torch_delete_stream(handle), 0)
 

@@ -17,6 +17,15 @@ import torch
 _NAMESPACE = "libtorch_agn_2_17"
 
 
+def compare_current_cuda_streams(
+    left_device: int, right_device: int
+) -> tuple[bool, bool]:
+    """Compare the stable CUDA wrappers for the current stream on each device."""
+    return torch.ops.libtorch_agn_2_17.compare_current_cuda_streams.default(
+        left_device, right_device
+    )
+
+
 def get_cuda_stream_from_pool(is_high_priority: bool, device_index: int) -> int:
     """Return a borrowed CUDA stream handle from the requested priority pool."""
     return torch.ops.libtorch_agn_2_17.get_cuda_stream_from_pool.default(
@@ -28,6 +37,15 @@ def get_cuda_stream_from_pool_with_priority(priority: int, device_index: int) ->
     """Get the borrowed CUDA stream handle using the integer-priority overload."""
     return torch.ops.libtorch_agn_2_17.get_cuda_stream_from_pool.priority(
         priority, device_index
+    )
+
+
+def compare_current_xpu_streams(
+    left_device: int, right_device: int
+) -> tuple[bool, bool]:
+    """Compare the stable XPU wrappers for the current stream on each device."""
+    return torch.ops.libtorch_agn_2_17.compare_current_xpu_streams.default(
+        left_device, right_device
     )
 
 

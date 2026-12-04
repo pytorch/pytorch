@@ -1,6 +1,8 @@
 #pragma once
 
 #include <torch/csrc/stable/c/shim.h>
+#include <torch/csrc/stable/device_index.h>
+#include <torch/csrc/stable/device_struct.h>
 #include <torch/csrc/stable/device_type.h>
 #include <torch/csrc/stable/macros.h>
 #include <torch/csrc/stable/version.h>
@@ -21,15 +23,6 @@ inline void delete_device_guard(void* ptr) {
 }
 
 } // namespace
-
-// This is bigger than DeviceIndex in c10/core/Device.h but it is the type we
-// can converge on in this world as DeviceIndex in libtorch is not stable.
-/**
- * @brief Device index type for stable ABI.
- *
- * Minimum compatible version: PyTorch 2.9.
- */
-using DeviceIndex = int32_t;
 
 using StreamId = int64_t; // this is from c10/core/Stream.h
 
@@ -134,6 +127,23 @@ class Stream {
 
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
   /**
+   * @brief Returns the device associated with this stream.
+   *
+   * Device accessors and comparisons can throw if a shim fails or the
+   * extension cannot map the runtime's device type.
+   *
+   * Minimum compatible runtime: PyTorch 2.17.
+   * Build time minimum version: PyTorch 2.17.
+   */
+  Device device() const {
+    int32_t type = 0;
+    DeviceIndex index = -1;
+    STABLE_TORCH_ERROR_CODE_CHECK(
+        torch_stream_get_device(stream_.get(), &type, &index));
+    return Device(torch::stable::detail::device_type_from_shim(type), index);
+  }
+
+  /**
    * @brief Returns the type of device associated with this stream.
    *
    * c10::Stream::device_type() is noexcept. This accessor can throw if the
@@ -143,10 +153,23 @@ class Stream {
    * Build time minimum version: PyTorch 2.17.
    */
   torch::headeronly::DeviceType device_type() const {
-    int32_t device_type = 0;
-    STABLE_TORCH_ERROR_CODE_CHECK(
-        torch_stream_device_type(stream_.get(), &device_type));
-    return torch::stable::detail::device_type_from_shim(device_type);
+    return device().type();
+  }
+
+  /// Returns the device index. Requires PyTorch 2.17 at build time and runtime.
+  DeviceIndex device_index() const {
+    return device().index();
+  }
+
+  /// Compares device and stream ID. Requires PyTorch 2.17 at build time and
+  /// runtime.
+  bool operator==(const Stream& other) const {
+    return device() == other.device() && id() == other.id();
+  }
+
+  /// Requires PyTorch 2.17 at build time and runtime.
+  bool operator!=(const Stream& other) const {
+    return !(*this == other);
   }
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
 

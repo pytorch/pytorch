@@ -1,7 +1,7 @@
 #pragma once
 
-#include <torch/csrc/stable/accelerator.h>
 #include <torch/csrc/stable/c/shim.h>
+#include <torch/csrc/stable/device_index.h>
 #include <torch/csrc/stable/version.h>
 #include <torch/headeronly/core/DeviceType.h>
 #include <torch/headeronly/macros/Macros.h>

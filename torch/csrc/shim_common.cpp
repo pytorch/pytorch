@@ -1263,12 +1263,15 @@ AOTITorchError torch_stream_native_handle(
   });
 }
 
-AOTITorchError torch_stream_device_type(
+AOTITorchError torch_stream_get_device(
     StreamHandle stream,
-    int32_t* ret_device_type) {
+    int32_t* ret_device_type,
+    int32_t* ret_device_index) {
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     const auto* stream_ptr = reinterpret_cast<const c10::Stream*>(stream);
-    *ret_device_type = static_cast<int32_t>(stream_ptr->device_type());
+    const auto device = stream_ptr->device();
+    *ret_device_type = static_cast<int32_t>(device.type());
+    *ret_device_index = static_cast<int16_t>(device.index());
   });
 }
 

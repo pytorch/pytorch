@@ -27,6 +27,22 @@ class CUDAStream {
   explicit CUDAStream(Unchecked /*unused*/, accelerator::Stream stream)
       : stream_(std::move(stream)) {}
 
+  bool operator==(const CUDAStream& other) const {
+    return unwrap() == other.unwrap();
+  }
+
+  bool operator!=(const CUDAStream& other) const {
+    return unwrap() != other.unwrap();
+  }
+
+  Device device() const {
+    return stream_.device();
+  }
+
+  accelerator::DeviceIndex device_index() const {
+    return stream_.device_index();
+  }
+
   accelerator::StreamId id() const {
     return stream_.id();
   }

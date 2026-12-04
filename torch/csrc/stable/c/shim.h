@@ -633,9 +633,12 @@ AOTI_TORCH_EXPORT bool torch_is_inference_mode_enabled();
  */
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
 
-// Borrows stream. The result uses the aoti_torch_device_type_*() encoding.
-AOTI_TORCH_EXPORT AOTITorchError
-torch_stream_device_type(StreamHandle stream, int32_t* ret_device_type);
+// Borrows stream and writes its device type (aoti_torch_device_type_*()) and
+// index.
+AOTI_TORCH_EXPORT AOTITorchError torch_stream_get_device(
+    StreamHandle stream,
+    int32_t* ret_device_type,
+    int32_t* ret_device_index);
 
 // Both shims dispatch to the guard for device_type
 // (aoti_torch_device_type_*()). On success, release the returned handle with
