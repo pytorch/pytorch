@@ -810,11 +810,12 @@ class MetalKernel(SIMDKernel):
             raise AssertionError("expected to be inside reduction")
         if self._load_mask:
             raise AssertionError("expected no load mask during reduction")
-        if self.max_threadgroup_size == 1:
-            # Loop over every reduction dim, including those the value does not index
-            for tree in self.range_trees:
-                if tree.is_reduction:
-                    tree.full_range().codegen()
+        # Loop over every reduction dim, including those the value does not index,
+        # otherwise a reduction of a constant over more than max_threadgroup_size
+        # elements would only accumulate one value per thread
+        for tree in self.range_trees:
+            if tree.is_reduction:
+                tree.full_range().codegen()
 
         def _unwrap_helper(res3: CSEVariable) -> tuple[CSEVariable, ...]:
             # Unwraps vec3 dtype into individual components
@@ -885,7 +886,7 @@ class MetalKernel(SIMDKernel):
             acc_dtype = DTYPE_TO_COMPUTATION_DTYPE[src_dtype]
             acc_buf = self._new_idxvar(acc_dtype, shmem_buf_size)
             if not self.multistage_reduction_entry:
-                val = value
+                val = f"static_cast<{DTYPE_TO_METAL[acc_dtype]}>({value})"  # type: ignore[assignment]
             else:
                 default_val, reduction_op = (
                     (0, "+") if reduction_type == "sum" else (1, "*")
