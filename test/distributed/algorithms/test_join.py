@@ -18,7 +18,14 @@ from torch.testing._internal.common_distributed import (
     MultiProcessTestCase,
     require_n_gpus_for_nccl_backend,
 )
-from torch.testing._internal.common_utils import run_tests, TEST_WITH_DEV_DBG_ASAN
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+    TEST_WITH_DEV_DBG_ASAN,
+    TestCase,
+)
+from torch.testing._internal.distributed.fake_pg import FakeStore
 
 
 if TEST_WITH_DEV_DBG_ASAN:
@@ -138,6 +145,41 @@ class AllReducer(Joinable):
         if not (common_rank >= 0):
             raise AssertionError(f"Expected common_rank >= 0, got {common_rank}")
         return common_rank
+
+
+class TestJoinCompilerSynchronization(TestCase):
+    def setUp(self):
+        super().setUp()
+        dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=1)
+
+    def tearDown(self):
+        dist.destroy_process_group()
+        super().tearDown()
+
+    @parametrize("sync_cache", (False, True))
+    @parametrize("enable", (False, True))
+    @parametrize("throw", (False, True))
+    def test_cache_sync_requires_early_termination(self, sync_cache, enable, throw):
+        from torch._functorch import config
+
+        reducer = AllReducer(torch.device("cpu"), dist.group.WORLD)
+        with config.patch(
+            _sync_cache_decision_cross_ranks=sync_cache,
+            _sync_decision_cross_ranks=True,
+        ):
+            if sync_cache and enable and not throw:
+                with self.assertRaisesRegex(
+                    RuntimeError, "Join requires throw_on_early_termination=True"
+                ):
+                    Join([reducer], enable=enable, throw_on_early_termination=throw)
+                self.assertFalse(reducer._join_config.enable)
+            else:
+                join = Join([reducer], enable=enable, throw_on_early_termination=throw)
+                self.assertEqual(join._enable, enable)
+                self.assertEqual(reducer._join_config.throw_on_early_termination, throw)
+
+
+instantiate_parametrized_tests(TestJoinCompilerSynchronization)
 
 
 class TestJoin(MultiProcessTestCase):
