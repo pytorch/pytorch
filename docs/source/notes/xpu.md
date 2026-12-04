@@ -402,10 +402,11 @@ Graphs that share a memory pool **must always be replayed in the exact same orde
 
 PyTorch XPU supports zero-copy tensor exchange with other frameworks and C++/SYCL libraries via [DLPack](https://dmlc.github.io/dlpack/latest/) using the `kDLOneAPI` device type.
 
-When producing or consuming XPU DLPack tensors, note two XPU-specific requirements:
+When producing or consuming XPU DLPack tensors, note these XPU-specific requirements:
 
 * **Device index**: The DLPack `device_id` must match the PyTorch XPU device index (e.g., `0`, `1`, `2`, `3`), which equals `ext_oneapi_index_within_platform()` on the corresponding `sycl::device` (accessible via `c10::xpu::get_raw_device(i)`).
 * **SYCL context**: The underlying USM pointer (`DLTensor::data`) must be allocated within PyTorch's XPU SYCL context (`c10::xpu::get_device_context()`, which is the SYCL platform default context `platform.khr_get_default_context()`). Pointers allocated in a separate SYCL context cannot be used by PyTorch XPU operations.
+* **Synchronization**: PyTorch does not perform automatic stream synchronization for `kDLOneAPI` on DLPack import or export (`stream` is currently ignored for XPU). Producers must ensure writes to the buffer complete before handing off the DLPack tensor, consumers must handle synchronization explicitly, and custom deleters must synchronize before freeing device memory to avoid use-after-free.
 
 The following example uses {func}`torch.utils.cpp_extension.load_inline` (with `with_sycl=True`) to allocate an XPU USM buffer in `c10::xpu::get_device_context()`, wrap it as a `kDLOneAPI` `DLManagedTensor` capsule, and import it zero-copy into PyTorch via {func}`torch.utils.dlpack.from_dlpack`:
 
@@ -427,6 +428,8 @@ static void dlpack_deleter(DLManagedTensor* self) {
         return;
     }
     if (self->dl_tensor.data) {
+        c10::xpu::syncStreamsOnDevice(
+            static_cast<c10::DeviceIndex>(self->dl_tensor.device.device_id));
         sycl::free(self->dl_tensor.data, c10::xpu::get_device_context());
     }
     delete[] self->dl_tensor.shape;
