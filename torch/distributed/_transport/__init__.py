@@ -1,4 +1,5 @@
 from ._api import (
+    Batch,
     Memory,
     MemoryView,
     MutableMemoryView,
@@ -13,6 +14,7 @@ from ._work import wait_all
 
 
 __all__ = [
+    "Batch",
     "Memory",
     "MemoryView",
     "MutableMemoryView",
