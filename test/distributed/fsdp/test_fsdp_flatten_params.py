@@ -90,9 +90,9 @@ class TestFlattenParams(FlattenParamsTestBase):
 
     hw_classification = HardwareClassification.ACCELERATOR
 
-    def _get_default_config(self):
+    def _get_default_config(self, device):
         return {
-            "device": torch.device(self.device_type),
+            "device": torch.device(device),
             "sharding_strategy": HandleShardingStrategy.FULL_SHARD,
             "offload_params": False,
             "mp_param_dtype": None,
@@ -215,7 +215,7 @@ class TestFlattenParams(FlattenParamsTestBase):
             FlatParamHandle(
                 [],
                 module,
-                **self._get_default_config(),
+                **self._get_default_config(device),
             )
 
     @skip_if_lt_x_gpu(1)
@@ -286,7 +286,7 @@ class TestFlattenParams(FlattenParamsTestBase):
         flat_param_handle = FlatParamHandle(
             params_to_flatten,
             module,
-            **self._get_default_config(),
+            **self._get_default_config(device),
         )
         self.assertEqual(ref_numel, flat_param_handle.flat_param.numel())
 
@@ -390,7 +390,7 @@ class TestFlattenParams(FlattenParamsTestBase):
         handle = FlatParamHandle(
             params_to_flatten,
             module,
-            **self._get_default_config(),
+            **self._get_default_config(device),
         )
 
         self._test_flat_param_shard_metadata(
@@ -535,7 +535,7 @@ class TestFlattenParams(FlattenParamsTestBase):
             torch.nn.Linear(5, 5, bias=False),  # 2.weight
         )
         params_to_flatten = list(module.parameters())
-        handle_kwargs = self._get_default_config()
+        handle_kwargs = self._get_default_config(device)
         handle_kwargs["use_orig_params"] = True
         handle = FlatParamHandle(params_to_flatten, module, **handle_kwargs)
         # For 32-bit full precision, FSDP pads up to 3 numel after each
@@ -588,7 +588,7 @@ class TestFlattenParams(FlattenParamsTestBase):
             torch.nn.Linear(5, 3, bias=False),  # 2.weight
         )
         params_to_flatten = list(module.parameters())
-        handle_kwargs = self._get_default_config()
+        handle_kwargs = self._get_default_config(device)
         handle_kwargs["use_orig_params"] = True
         handle_kwargs["mp_param_dtype"] = torch.float16
         handle = FlatParamHandle(params_to_flatten, module, **handle_kwargs)
@@ -670,7 +670,7 @@ class TestFlattenParams(FlattenParamsTestBase):
             torch.nn.Conv2d(10, 10, 1, bias=False),  # 2.weight, 100 params
         ).to(memory_format=memory_format)
         params_to_flatten = list(module.parameters())
-        handle_kwargs = self._get_default_config()
+        handle_kwargs = self._get_default_config(device)
         handle_kwargs["use_orig_params"] = True
         handle = FlatParamHandle(params_to_flatten, module, **handle_kwargs)
         contiguous_tensors = memory_format == torch.contiguous_format
