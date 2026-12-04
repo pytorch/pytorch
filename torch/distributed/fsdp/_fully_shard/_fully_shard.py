@@ -388,6 +388,11 @@ class FSDPModule:
         to the module. This method is *not* recursive. By default, this frees
         the unsharded parameter storage; call :meth:`set_keep_unsharded_storage`
         to preserve it.
+
+        When ``reshard_after_forward=False`` and a with-grad partial grouped
+        forward is still open, this is a no-op so pending backwards do not lose
+        the unsharded parameters; do not call while a backward through this
+        module is otherwise pending on the current unsharded parameters.
         """
         self._get_fsdp_state()._reshard()
 

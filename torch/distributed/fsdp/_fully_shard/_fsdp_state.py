@@ -27,6 +27,7 @@ from ._fsdp_common import (
     _disable_functorch_if_active,
     _dynamo_disable,
     DDPMeshInfo,
+    is_bw,
     TrainingState,
 )
 from ._fsdp_param_group import _GradientReductionState, FSDPCommContext, FSDPParamGroup
@@ -150,6 +151,8 @@ class FSDPState(_State):
             return args, kwargs
         logger.debug("FSDP::root_pre_forward")
         self._state_ctx.iter_forward_root = self
+        if not is_bw():
+            self._comm_ctx.mark_forward_start()
         with torch.profiler.record_function("FSDP::root_pre_forward"):
             # Wait for optimizer before implicitly prefetched all-gathers
             if (event := self._state_ctx.post_optim_event) is not None:
@@ -479,6 +482,14 @@ class FSDPState(_State):
         """See ``FSDPModule.reshard``."""
         with _spmd_no_typecheck():
             for fsdp_param_group in self._fsdp_param_groups:
+                if (
+                    self._training_state == TrainingState.FORWARD
+                    and self._modules_to_run_forward
+                    and not fsdp_param_group._reshard_after_forward
+                ):
+                    # Keep unsharded while an open with-grad partial grouped
+                    # forward has a pending backward with no pre-backward hook.
+                    continue
                 fsdp_param_group._to_sharded()
 
     def finalize_backward(self, *, wait_for_gradient_reduction: bool = True) -> None:
@@ -575,7 +586,7 @@ class FSDPState(_State):
             for fsdp_param_group in state._fsdp_param_groups:
                 fsdp_param_group.finalize_backward()
         self._comm_ctx.release_all_gather_state_on_current_stream()
-        self._comm_ctx.post_forward_order.clear()
+        self._comm_ctx.clear_post_forward_order()
         # Wait on and release any retained reduce-scatter input buffers:
         # the last module's (which no later module's rs_wait clears) and,
         # when set_reduce_scatter_max_input_buffers retains more than
@@ -606,7 +617,13 @@ class FSDPState(_State):
         # In eager, register hooks directly on grad-requiring outputs.
         tensors = collect_grad_tensors(output)
         for t in tensors:
-            if t._base is not None:
+            # Autograd already raises on in-place ops on non-DEFAULT views
+            # (e.g. created in a custom Function), so only warn for DEFAULT.
+            if (
+                t._base is not None
+                and torch._C._autograd._get_creation_meta(t)
+                == torch._C._autograd.CreationMeta.DEFAULT
+            ):
                 cls = ", ".join(type(m).__name__ for m in self._modules) or "?"
                 warnings.warn(
                     f"FSDP2-wrapped module ({cls}) returned a view tensor. "
@@ -676,7 +693,7 @@ class FSDPState(_State):
         for event in self._comm_ctx._last_post_reduce_events.values():
             current_stream.wait_event(event)
         self._comm_ctx._last_post_reduce_events.clear()
-        self._comm_ctx.post_forward_order.clear()
+        self._comm_ctx.clear_post_forward_order()
         for state in self._state_ctx.all_states:
             state._modules_to_run_forward.clear()
             state._training_state = TrainingState.IDLE
