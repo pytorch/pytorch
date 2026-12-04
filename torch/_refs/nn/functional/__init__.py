@@ -327,22 +327,18 @@ def channel_shuffle(input: TensorLikeType, groups: int) -> TensorLikeType:
     cg = c // groups
     dhw = input.shape[2:]
 
+    device = device_hint(input)
     if input.numel() == 0 or (
-        device_hint(input) == "cuda" and (groups == 1 or groups == c)
+        device == "cuda" and (groups == 1 or groups == c)
     ):
         return input.view(input.shape)
 
-    memory_format = (
-        utils.suggest_memory_format(input)
-        if device_hint(input) == "cpu"
-        else torch.contiguous_format
-    )
-    return (
-        input.reshape(n, groups, cg, *dhw)
-        .transpose(1, 2)
-        .reshape(input.shape)
-        .contiguous(memory_format=memory_format)
-    )
+    out = input.reshape(n, groups, cg, *dhw).transpose(1, 2).reshape(input.shape)
+    if device == "cpu":
+        # channel_shuffle_cpu preserves suggest_memory_format and allocates fresh storage,
+        # whereas CUDA and XPU dispatch to math_channel_shuffle (contiguous).
+        return out.clone(memory_format=utils.suggest_memory_format(input))
+    return out.contiguous()
 
 
 def group_norm(

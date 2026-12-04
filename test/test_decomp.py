@@ -798,13 +798,22 @@ class TestDecomp(TestCase):
                 expected = torch.nn.functional.channel_shuffle(x, groups)
                 ref_out = torch._refs.nn.functional.channel_shuffle(x, groups)
                 self.assertEqual(ref_out, expected, exact_stride=True)
+                self.assertNotEqual(
+                    ref_out.untyped_storage().data_ptr(),
+                    x.untyped_storage().data_ptr(),
+                )
 
                 torch._dynamo.reset()
                 compiled = torch.compile(
                     lambda t, g=groups: torch.nn.functional.channel_shuffle(t, g),
                     backend="aot_eager_decomp_partition",
                 )
-                self.assertEqual(compiled(x), expected, exact_stride=True)
+                compiled_out = compiled(x)
+                self.assertEqual(compiled_out, expected, exact_stride=True)
+                self.assertNotEqual(
+                    compiled_out.untyped_storage().data_ptr(),
+                    x.untyped_storage().data_ptr(),
+                )
 
     def test_uniform(self, device):
         size = (2, 3, 4, 5)
