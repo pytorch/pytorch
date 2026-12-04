@@ -225,8 +225,8 @@ class CUDAAllocator : public DeviceAllocator {
   // Moves the pool's cached segments to `stream`, so allocations on `stream`
   // can take their free blocks, after waiting for the uses on other streams
   // (recordStream) of blocks freed while still in use. The caller orders the
-  // old and new streams.
-  virtual void setPoolStream(
+  // old and new streams. Returns the bytes of the pool's free blocks.
+  virtual size_t setPoolStream(
       c10::DeviceIndex device,
       MempoolId_t mempool_id,
       cudaStream_t stream) {
@@ -235,6 +235,7 @@ class CUDAAllocator : public DeviceAllocator {
         name(),
         " does not yet support setPoolStream. "
         "If you need it, please file an issue describing your use case.");
+    return 0;
   }
 
   // returns true if the allocated blocks are equal to expected live allocations
@@ -604,11 +605,11 @@ inline void setNoGrow(
     bool no_grow) {
   get()->setNoGrow(device, mempool_id, no_grow);
 }
-inline void setPoolStream(
+inline size_t setPoolStream(
     c10::DeviceIndex device,
     MempoolId_t mempool_id,
     cudaStream_t stream) {
-  get()->setPoolStream(device, mempool_id, stream);
+  return get()->setPoolStream(device, mempool_id, stream);
 }
 inline int getPoolUseCount(c10::DeviceIndex device, MempoolId_t mempool_id) {
   return get()->getPoolUseCount(device, mempool_id);

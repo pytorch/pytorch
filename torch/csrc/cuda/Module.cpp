@@ -1730,7 +1730,7 @@ static void registerCudaPluggableAllocator(PyObject* module) {
          uintptr_t stream) {
         // Waits for the pool's blocks still used on other streams.
         pybind11::gil_scoped_release no_gil;
-        c10::cuda::CUDACachingAllocator::setPoolStream(
+        return c10::cuda::CUDACachingAllocator::setPoolStream(
             device,
             mempool_id,
             // NOLINTNEXTLINE(performance-no-int-to-ptr)

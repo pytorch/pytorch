@@ -13426,13 +13426,17 @@ print(json.dumps({"allocs": len(alloc_calls), "frees": len(free_calls)}))
         ptr = alloc_on(s1).data_ptr()  # freed: a free block of s1
         reserved = self._pool_reserved(pool)
 
-        torch._C._cuda_setPoolStream(device, pool.id, s2.cuda_stream)
+        # Returns the pool's free bytes: all of it, nothing is allocated.
+        free = torch._C._cuda_setPoolStream(device, pool.id, s2.cuda_stream)
+        self.assertEqual(free, reserved)
         self.assertTrue(
             all(seg["stream"] == s2.cuda_stream for seg in pool.snapshot())
         )
         t = alloc_on(s2)
         self.assertEqual(t.data_ptr(), ptr)
         self.assertEqual(self._pool_reserved(pool), reserved)
+        free = torch._C._cuda_setPoolStream(device, pool.id, s2.cuda_stream)
+        self.assertEqual(free, reserved - t.untyped_storage().nbytes())
         del t
 
         torch._C._cuda_setPoolStream(device, pool.id, s1.cuda_stream)

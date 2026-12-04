@@ -3412,7 +3412,7 @@ class DeviceCachingAllocator {
     it->second->no_grow = no_grow;
   }
 
-  void setPoolStream(MempoolId_t mempool_id, cudaStream_t stream) {
+  size_t setPoolStream(MempoolId_t mempool_id, cudaStream_t stream) {
     auto context = maybeGatherContext(RecordContext::STATE);
     std::lock_guard<std::recursive_mutex> lock(mutex);
     // A capture may be allocating from the pool under its current stream.
@@ -3427,20 +3427,25 @@ class DeviceCachingAllocator {
     if (!cuda_events.empty()) {
       synchronize_and_free_events(context, it->second.get());
     }
+    size_t free_bytes = 0;
     for (BlockPool* pool :
          {&it->second->small_blocks, &it->second->large_blocks}) {
-      retag_segments_with_free_blocks(*pool, stream);
+      free_bytes += retag_segments_with_free_blocks(*pool, stream);
     }
+    return free_bytes;
   }
 
   // Moves the mapped blocks of every segment of `pool` that has a free block
   // to `stream`. Blocks of a segment share a stream (try_merge_blocks doesn't
   // check it), so whole segments move. Unmapped blocks and expandable
-  // segments keep theirs: they are only used to grow the pool.
-  void retag_segments_with_free_blocks(BlockPool& pool, cudaStream_t stream) {
+  // segments keep theirs: they are only used to grow the pool. Returns the
+  // bytes of the free blocks.
+  size_t retag_segments_with_free_blocks(BlockPool& pool, cudaStream_t stream) {
     const std::vector<Block*> free_blocks(pool.blocks.begin(), pool.blocks.end());
+    size_t free_bytes = 0;
     for (Block* block : free_blocks) {
       pool.erase_from_blocks(block);
+      free_bytes += block->size;
     }
     for (Block* block : free_blocks) {
       if (block->stream == stream) {
@@ -3459,6 +3464,7 @@ class DeviceCachingAllocator {
     for (Block* block : free_blocks) {
       pool.insert_into_blocks(block);
     }
+    return free_bytes;
   }
 
   // See Note [Interaction with CUDA graph capture]
@@ -5745,12 +5751,13 @@ class NativeCachingAllocator : public CUDAAllocator {
     device_allocator[device]->setNoGrow(std::move(mempool_id), no_grow);
   }
 
-  void setPoolStream(
+  size_t setPoolStream(
       c10::DeviceIndex device,
       MempoolId_t mempool_id,
       cudaStream_t stream) override {
     assertValidDevice(device);
-    device_allocator[device]->setPoolStream(std::move(mempool_id), stream);
+    return device_allocator[device]->setPoolStream(
+        std::move(mempool_id), stream);
   }
 
   // CUDAGraph interactions
