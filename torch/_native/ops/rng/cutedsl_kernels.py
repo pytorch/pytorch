@@ -192,7 +192,7 @@ def _log_key(
 @instrumented_cutedsl_cache(
     lambda kind, *args, **kwargs: f"aten::{kind}_", key_fn=_log_key
 )
-def _compile(
+def _compile_philox(
     kind: str,
     dtype: NumericType,
     is_capture: bool,
@@ -243,7 +243,9 @@ def fill_random(
     grid, counter_offset, num_iters = launch_plan(n, dev)
     is_capture = torch.cuda.is_current_stream_capturing()
     target = out.view(-1)
-    compiled = _compile(kind, torch2cute[out.dtype], is_capture, dev, alignment, arch)
+    compiled = _compile_philox(
+        kind, torch2cute[out.dtype], is_capture, dev, alignment, arch
+    )
     dummy = None if is_capture else state_dummy(dev)
     seed_t, offset_t, intra = philox_args(dev, counter_offset)
     if is_capture:
