@@ -1704,6 +1704,11 @@ class BuiltinVariable(TypeVariable):
         allowed_nodes = (
             ast.Expression,
             ast.Constant,
+            ast.Tuple,
+            ast.Load,
+            ast.BoolOp,
+            ast.And,
+            ast.Or,
             ast.UnaryOp,
             ast.BinOp,
             ast.UAdd,
@@ -1753,12 +1758,12 @@ class BuiltinVariable(TypeVariable):
     def call_eval(
         self,
         tx: "InstructionTranslatorBase",
-        source: VariableTracker,
         *args: VariableTracker,
         **kwargs: VariableTracker,
     ) -> VariableTracker | None:
-        if args or kwargs:
+        if len(args) != 1 or kwargs:
             return None
+        source = args[0]
         if not source.is_python_constant():
             return None
         source_str = source.as_python_constant()
