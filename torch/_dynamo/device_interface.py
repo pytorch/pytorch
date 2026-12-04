@@ -44,6 +44,18 @@ class DeviceInterface:
     """
 
     @staticmethod
+    def supports_pad_mm(device: torch.types.Device = None) -> bool:
+        """Whether Inductor's pad_mm pass may benchmark shapes for this device.
+
+        Opt in once the pass is benchmarked on that hardware; its Triton
+        probes must answer for the operand device. device_count and Worker
+        properties are optional -- without them the probes fall through and
+        the pad cache scopes by device type alone. Autoheuristic plans read
+        process-wide CUDA state: capability (0, 0) where no CUDA is visible.
+        """
+        return False
+
+    @staticmethod
     def get_cpp_device_options(
         aot_mode: bool, compile_only: bool
     ) -> (
@@ -219,10 +231,12 @@ class DeviceInterface:
 
     @staticmethod
     def allow_tf32() -> bool:
-        """Whether the backend permits MM templates to set ALLOW_TF32.
+        """Whether the backend permits Triton GEMM templates to use TF32.
 
-        CUDA applies an additional shape threshold at the call site. bmm,
-        tl.dot input precision, and device TFLOPS do not use this method.
+        Read through ``mm_allow_tf32`` by the mm, bmm, decompose_k and B2B GEMM
+        templates; CUDA applies an additional shape threshold there. The
+        ``tl.dot`` precision of generated pointwise/reduction kernels and
+        FlexAttention, and device TFLOPS, do not use this method.
         """
         return False
 
@@ -361,6 +375,10 @@ class CudaInterface(DeviceInterface):
     # make sure Event and Stream are implemented and inherited from the torch.Event and torch.Stream
     Event = torch.cuda.Event  # type: ignore[assignment]
     Stream = torch.cuda.Stream  # type: ignore[assignment]
+
+    @staticmethod
+    def supports_pad_mm(device: torch.types.Device = None) -> bool:
+        return True
 
     @staticmethod
     def is_gpu() -> bool:
@@ -624,6 +642,10 @@ class XpuInterface(DeviceInterface):
     device = torch.xpu.device  # type: ignore[assignment]
     Event = torch.xpu.Event  # type: ignore[assignment]
     Stream = torch.xpu.Stream  # type: ignore[assignment]
+
+    @staticmethod
+    def supports_pad_mm(device: torch.types.Device = None) -> bool:
+        return True
 
     @staticmethod
     def is_gpu() -> bool:
