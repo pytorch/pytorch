@@ -604,7 +604,7 @@ class Library:
 
     def _destroy(self):
         # Runs _del_library now and only once, so a later GC of this object
-        # can't evict the torch.ops entries of an op since redefined elsewhere.
+        # can't evict the torch.ops entry or _defs name of an op since redefined.
         self._finalizer()
         self.m = None
 

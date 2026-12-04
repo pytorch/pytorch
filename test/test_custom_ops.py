@@ -3198,23 +3198,25 @@ class TestCustomOpAPI(TestCase):
 
     def test_collecting_a_redefined_ops_old_library_keeps_torch_ops(self):
         def define():
-            @torch.library.custom_op("_test_destroy_gc::foo", mutates_args=())
+            @torch.library.custom_op("_torch_testing::destroy_gc_foo", mutates_args=())
             def foo(x: torch.Tensor) -> torch.Tensor:
                 return x.clone()
 
             return foo
 
+        gc_was_enabled = gc.isenabled()
         gc.disable()
         try:
             old = define()
             new = define()  # noqa: F841
-            op = torch.ops._test_destroy_gc.foo.default
+            op = torch.ops._torch_testing.destroy_gc_foo.default
             del old
             gc.collect()
-            self.assertIs(torch.ops._test_destroy_gc.foo.default, op)
-            self.assertIn("_test_destroy_gc::foo", torch.library._defs)
+            self.assertIs(torch.ops._torch_testing.destroy_gc_foo.default, op)
+            self.assertIn("_torch_testing::destroy_gc_foo", torch.library._defs)
         finally:
-            gc.enable()
+            if gc_was_enabled:
+                gc.enable()
 
     def test_custom_op_tags_dedup_pt2_compliant(self):
         @torch.library.custom_op(
