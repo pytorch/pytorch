@@ -2840,30 +2840,29 @@ class TestTorchDeviceType(TestCase):
         # Check that output maintained correct shape
         self.assertEqual(raw_tensor.shape, raw_tensor.grad.shape)
 
+    # A few rows of 64k+ elements take the multi-block innermost-dim scan on
+    # ROCm. 70001 and 65539 end in a partial tile; 63 rows is the most that fits
+    # under the cut on a 256-CU part.
     @onlyCUDA
     @dtypes(torch.int32, torch.int64, torch.float, torch.double, torch.bfloat16)
+    @parametrize("shape", [(2, 2025000), (3, 70001), (63, 65539)], name_fn=lambda s: f"{s[0]}x{s[1]}")
     @toleranceOverride({torch.float: tol(atol=1e-2, rtol=1e-4)})
-    def test_cumsum_few_long_rows(self, device, dtype):
-        # A few rows of 64k+ elements take the multi-block innermost-dim scan on
-        # ROCm. 70001 and 65539 end in a partial tile; 63 rows is the most that
-        # fits under the cut on a 256-CU part.
-        shapes = ((2, 2025000), (3, 70001), (63, 65539))
-        for rows, cols in shapes:
-            # Prefixes stay integers <= 124, which bf16 still represents exactly.
-            x = torch.zeros(rows, cols, dtype=dtype, device=device)
-            x[:, ::16411] = 1
+    def test_cumsum_few_long_rows(self, device, dtype, shape):
+        # Prefixes stay integers <= 124, which bf16 still represents exactly.
+        x = torch.zeros(shape, dtype=dtype, device=device)
+        x[:, ::16411] = 1
+        self.assertEqual(x.cumsum(1, dtype=dtype), x.cpu().cumsum(1, dtype=dtype))
+
+        signs = torch.randint(0, 2, shape, device=device).to(dtype) * 2 - 1
+        self.assertEqual(signs.cumprod(1, dtype=dtype), signs.cpu().cumprod(1, dtype=dtype))
+
+        if not dtype.is_floating_point:
+            x = make_tensor(shape, dtype=dtype, device=device, low=-10, high=10)
             self.assertEqual(x.cumsum(1, dtype=dtype), x.cpu().cumsum(1, dtype=dtype))
-
-            signs = torch.randint(0, 2, (rows, cols), device=device).to(dtype) * 2 - 1
-            self.assertEqual(signs.cumprod(1, dtype=dtype), signs.cpu().cumprod(1, dtype=dtype))
-
-            if not dtype.is_floating_point:
-                x = make_tensor((rows, cols), dtype=dtype, device=device, low=-10, high=10)
-                self.assertEqual(x.cumsum(1, dtype=dtype), x.cpu().cumsum(1, dtype=dtype))
-            elif dtype != torch.bfloat16:
-                x = make_tensor((rows, cols), dtype=dtype, device=device, low=-1, high=1)
-                self.assertEqual(x.cumsum(1), x.cpu().double().cumsum(1).to(dtype))
-                self.assertEqual(x.logcumsumexp(1), x.cpu().double().logcumsumexp(1).to(dtype))
+        elif dtype != torch.bfloat16:
+            x = make_tensor(shape, dtype=dtype, device=device, low=-1, high=1)
+            self.assertEqual(x.cumsum(1), x.cpu().double().cumsum(1).to(dtype))
+            self.assertEqual(x.logcumsumexp(1), x.cpu().double().logcumsumexp(1).to(dtype))
 
     def test_cumprod(self, device):
         x = torch.rand(100, 100, device=device)
