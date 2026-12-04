@@ -4094,6 +4094,13 @@ def constrain_to_fake_tensors(args, kwargs, fake_args, fake_kwargs, *, fx_node):
         for arg, fake_arg in zip(args, fake_args)
     )
     kwargs = {k: constrain_to_fake_tensor(v, fake_kwargs[k]) for k, v in kwargs.items()}
+    for arg in pytree.tree_leaves((args, kwargs)):
+        if _is_tensor_irnode(arg) and is_strict_cuda_triton(arg.get_device()):
+            arg.realize()
+            V.graph.preserve_input_alignment(
+                (arg.get_name(),),
+                "strict CUDA exact-stride kernels require original input pointer alignment",
+            )
     return args, kwargs
 
 

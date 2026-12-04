@@ -5803,6 +5803,138 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
 instantiate_device_type_tests(StrictNumericsCompileTest, globals(), only_for="cuda")
 
 
+# Pointwise op regressions found by the OpInfo sweep. They ran with
+# POINTWISE_STRICT_CFG = strict numerics without pointwise autotuning, and seed 0 for
+# the random parts of their inputs.
+_NO_POINTWISE_AUTOTUNE = {"options": {"triton.autotune_pointwise": False}}
+# The sweep ledger and these regressions were measured on sm_89 (CUDA 13.0/13.2), sm_90
+# and sm_100.
+_LEDGER_ARCH = LazyVal(lambda: bool(IS_SM89 or IS_SM90 or IS_SM100))
+REQUIRES_LEDGER_ARCH = unittest.skipUnless(
+    HAS_CUDA_AND_TRITON and torch.version.hip is None and _LEDGER_ARCH,
+    "requires CUDA and Triton on sm_89, sm_90 or sm_100 (the ledger's measured arches)",
+)
+# Creating a jiterator function only parses the source; it compiles on first CUDA call.
+_SQUARE_PLUS_X = torch.cuda.jiterator._create_jit_fn(
+    "template <typename T> T unary(T x) { return x * x + x; }"
+)
+
+
+def _complex_half_activation_inputs(p, shape, transpose):
+    torch.manual_seed(0)
+    x = (torch.randn(shape, device=p.device, dtype=torch.complex64) * 5).to(p.dtype)
+    if transpose:
+        x = x.t()
+    grad = torch.randn(x.shape, device=p.device, dtype=p.dtype)
+    first = (0,) * x.ndim
+    x[first] = complex(2.55859375, 8.640625)
+    grad[first] = complex(-0.31005859375, 0.250244140625)
+    return grad, getattr(torch, p.activation)(x)
+
+
+def _activation_backward(p, grad, output):
+    return getattr(torch.ops.aten, p.activation + "_backward").default(grad, output)
+
+
+def _jiterator_alignment_inputs(p):
+    value = 2.6924262046813965
+    if p.dtype.is_complex:
+        value = complex(value, 6.4225850105285645)
+    length = math.prod(p.shape)
+    base = torch.full((length + 1,), value, device=p.device, dtype=p.dtype)
+    return [
+        (base.narrow(0, offset, length).reshape(p.shape),)
+        for offset in (p.offset, 1 - p.offset)
+    ]
+
+
+def _modified_bessel_inputs(p):
+    torch.manual_seed(0)
+    x = torch.empty(p.length, device=p.device, dtype=p.dtype).uniform_(-10, 10)
+    x[0] = 8.905643855488954
+    return (x,)
+
+
+_ACTIVATIONS = ("sigmoid", "tanh")
+_EXPONENTS = (4, 7, -2, -3, 31)
+STRICT_CASES += [
+    Case(
+        "complex_half_transposed_activation_backward",
+        _activation_backward,
+        lambda p: _complex_half_activation_inputs(p, p.shape, transpose=True),
+        dtypes=(torch.complex32,),
+        grid={"activation": _ACTIVATIONS, "shape": ((128, 128), (1024, 1024))},
+        check=_NO_POINTWISE_AUTOTUNE,
+        decorators=(REQUIRES_LEDGER_ARCH,),
+    ),
+    Case(
+        "complex_half_activation_backward",
+        _activation_backward,
+        lambda p: _complex_half_activation_inputs(p, p.length, transpose=False),
+        dtypes=(torch.complex32,),
+        grid={"activation": _ACTIVATIONS, "length": (1, 8, 128, 129, 1024, 1029 * 917)},
+        check=_NO_POINTWISE_AUTOTUNE,
+        decorators=(REQUIRES_LEDGER_ARCH,),
+    ),
+    Case(
+        "jiterator_input_alignment",
+        lambda p, x: _SQUARE_PLUS_X(x),
+        _jiterator_alignment_inputs,
+        dtypes=(torch.float32, torch.float64, torch.complex64, torch.complex128),
+        grid={"offset": (0, 1), "shape": ((), (8,), (1024,))},
+        check=_NO_POINTWISE_AUTOTUNE,
+        decorators=(REQUIRES_LEDGER_ARCH,),
+    ),
+    Case(
+        "scalar_power_rounds_before_widening",
+        lambda p, x: torch.pow(x, -2).double(),
+        lambda p: (torch.tensor([3.0, 9.0], device=p.device, dtype=p.dtype),),
+        check=_NO_POINTWISE_AUTOTUNE,
+        decorators=(REQUIRES_LEDGER_ARCH,),
+    ),
+    Case(
+        "scalar_power_native_specializations",
+        lambda p, x: torch.pow(x, p.exponent),
+        lambda p: (
+            torch.tensor(
+                [-8, -2.3, -0.3, 0, 0.1, 2.3, 8], device=p.device, dtype=p.dtype
+            ),
+        ),
+        grid={"exponent": _EXPONENTS},
+        check=_NO_POINTWISE_AUTOTUNE,
+        decorators=(REQUIRES_LEDGER_ARCH,),
+    ),
+    Case(
+        "float_power_native_specializations",
+        lambda p, x: torch.float_power(x, p.exponent),
+        lambda p: (torch.tensor([0, 1, 2, 3, 8], device=p.device, dtype=p.dtype),),
+        dtypes=(
+            torch.uint8,
+            torch.int8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+            torch.float64,
+        ),
+        grid={"exponent": _EXPONENTS},
+        check=_NO_POINTWISE_AUTOTUNE,
+        decorators=(REQUIRES_LEDGER_ARCH,),
+    ),
+    Case(
+        "modified_bessel_recurrence",
+        lambda p, x: getattr(torch.special, p.op_name)(x),
+        _modified_bessel_inputs,
+        dtypes=(torch.float64,),
+        grid={
+            "op_name": ("modified_bessel_i0", "modified_bessel_i1"),
+            "length": (1, 128, 1024),
+        },
+        check=_NO_POINTWISE_AUTOTUNE,
+        decorators=(REQUIRES_LEDGER_ARCH,),
+    ),
+]
+
+
 @REQUIRES_NVIDIA_TRITON
 class StrictCaseTest(StrictNumericsTestCase):
     @parametrize("case,params", list(_expand_cases(STRICT_CASES)))
@@ -6575,10 +6707,6 @@ class _RngOpDetector(TorchDispatchMode):
         if torch.Tag.nondeterministic_seeded in getattr(func, "tags", ()):
             self.has_rng = True
         return func(*args, **(kwargs or {}))
-
-
-# The ledger was measured on sm_89 (CUDA 13.0/13.2), sm_90, and sm_100.
-_LEDGER_ARCH = LazyVal(lambda: bool(IS_SM89 or IS_SM90 or IS_SM100))
 
 
 @unittest.skipUnless(
