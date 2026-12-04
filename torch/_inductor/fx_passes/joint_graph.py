@@ -844,7 +844,10 @@ def joint_graph_passes(
 
     from .post_grad import remove_noop_ops
 
-    GraphTransformObserver(graph, "remove_noop_ops").apply_graph_pass(remove_noop_ops)
+    # Partition before removing input copies that may be saved for backward.
+    GraphTransformObserver(graph, "remove_noop_ops").apply_graph_pass(
+        functools.partial(remove_noop_ops, preserve_input_copies=True)
+    )
 
     if config.joint_graph_constant_folding:
         GraphTransformObserver(graph, "constant_fold_uniform_value").apply_gm_pass(
