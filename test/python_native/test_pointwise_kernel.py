@@ -46,16 +46,18 @@ class TestPointwiseIndexing(TestCase):
             overrides._make_dtype_cond(row, "out")(inputs, result.dtype, out), allowed
         )
 
-    def test_row_first_grid_limit(self) -> None:
+    @parametrize("extra_tiles,allowed", ((0, True), (1, False)))
+    def test_row_first_grid_limit(self, extra_tiles: int, allowed: bool) -> None:
+        from torch._native.cutedsl.config import TMA_STAGES, TMA_TILE
         from torch._native.ops.pointwise.layout import tma_layout
 
-        # FP32 transpose + bool output selects rows_first with 192-column groups.
-        # grid.y = 65536 exceeds CUDA's launch limit.
-        shape = (32, 192 * 65535 + 32)
+        shape = (TMA_TILE, TMA_TILE * (TMA_STAGES * 65535 + extra_tiles))
         layout = tma_layout(
-            ((torch.float32, shape, (1, 32)),), shape, torch.bool, (shape[1], 1)
+            ((torch.float32, shape, (1, TMA_TILE)),), shape, torch.bool, (shape[1], 1)
         )
-        self.assertIsNone(layout)
+        self.assertEqual(layout is not None, allowed)
+        if layout is not None:
+            self.assertTrue(layout.rows_first)
 
     @parametrize(
         "shape,strides,expected",
@@ -1090,7 +1092,7 @@ class TestPointwiseKernel(TestCase):
             else torch.tensor(2.0, dtype=torch.float32)
         )
         y = torch.tensor(3.0, dtype=torch.float32)
-        target = torch.empty((), device=device, dtype=torch.float32)
+        target = torch.full((), 7.0, device=device, dtype=torch.float32)
         result = self._run_kernel(
             ops.get_fn("_mul"),
             cutlass.Float32,
@@ -1151,7 +1153,7 @@ class TestPointwiseKernel(TestCase):
 
         with torch.backends.python_native.cutedsl.disabled():
             bits = torch.arange(65536, device=device, dtype=torch.int32).to(torch.int16)
-            x, y = bits.view(dtype), (bits ^ -32768).view(dtype)
+            x, y = bits.view(dtype), bits.roll(16384).view(dtype)
             expected = torch.copysign(x, y)
         sig = Functor("_copysign").signature(((dtype, False),) * 2)
         (actual,) = self._run_kernel(

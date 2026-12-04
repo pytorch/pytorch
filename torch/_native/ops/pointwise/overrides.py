@@ -215,13 +215,15 @@ def _has_partial_overlap(out: torch.Tensor, inp: torch.Tensor) -> bool:
 def _make_dtype_cond(
     row: PointwiseDef, variant: PointwiseVariant
 ) -> Callable[[Sequence[torch.Tensor], torch.dtype, torch.Tensor | None], bool]:
-    """Bind output conversion policy without hardware or storage admission."""
+    """Bind input dtype preconditions and output casts without hardware/layout checks."""
     out_name = variant_aten_name(row.aten, variant) if variant == "out" else None
     out_op = _resolve_overload("aten", out_name) if out_name is not None else None
     generated_out = out_op is not None and torch.Tag.generated in out_op.tags
 
     def cond(
-        inputs: Sequence[torch.Tensor], result: torch.dtype, target: torch.Tensor | None
+        inputs: Sequence[torch.Tensor],
+        result_dtype: torch.dtype,
+        target: torch.Tensor | None,
     ) -> bool:
         if row.precondition is not None and not row.precondition(inputs, target):
             return False
@@ -229,9 +231,11 @@ def _make_dtype_cond(
             return True
         return (
             target.dtype in _CONV_STORAGE_DTYPES
-            and torch.can_cast(result, target.dtype)
-            and not ((row.exact_out_dtype or generated_out) and target.dtype != result)
-            and not _needs_native_narrowing(result, target.dtype)
+            and torch.can_cast(result_dtype, target.dtype)
+            and not (
+                (row.exact_out_dtype or generated_out) and target.dtype != result_dtype
+            )
+            and not _needs_native_narrowing(result_dtype, target.dtype)
         )
 
     return cond
@@ -450,7 +454,7 @@ def _conv_serveable(src: torch.Tensor, dst_dtype: torch.dtype) -> bool:
         and (
             is_non_overlapping_and_dense_or_false(src) or row_gap_view(src) is not None
         )
-        and dst_dtype in _CONV_DTYPES + (torch.bool,)
+        and dst_dtype in _CONV_STORAGE_DTYPES
         and not (dst_dtype is torch.bool and src.dtype is torch.bool)
         and cap.device_ok(src, _ARCH_MAJORS)
         and cap.on_current_device(src)
@@ -495,22 +499,12 @@ def _run_conversion(
         compute = torch.int64
     else:
         compute = target.dtype
-    key = (
-        aten_name,
-        (src.dtype,),
-        ((src.shape, src.stride()),),
-        (target.dtype,),
-        (),
-        compute,
-        to_bool,
-        ((const_data_ptr(src) % 16 == 0), (const_data_ptr(target) % 16 == 0)),
-    )
     fn = "_to_bool" if to_bool else "_identity"
     if round_f32:
         fn = "_copy_float32"
     K.run(
         ops.get_fn(fn),
-        key,
+        (aten_name,),
         1,
         1,
         (),
@@ -627,19 +621,10 @@ def _fill_impl(self: torch.Tensor, value: Number) -> torch.Tensor:
     compute = (
         torch.float32 if self.dtype in (torch.float16, torch.bfloat16) else self.dtype
     )
-    key = (
-        "fill_",
-        (),
-        ((self.shape, self.stride()),),
-        (self.dtype,),
-        (),
-        compute,
-        ((const_data_ptr(self) % 16 == 0),),
-    )
     # Box at compute precision to preserve FP64 constants.
     K.run(
         ops.get_fn("_fill"),
-        key,
+        ("fill_",),
         0,
         1,
         (dt.scalar_arg(value, compute),),
@@ -733,18 +718,9 @@ def _arange_out_impl(
         raise AssertionError("arange.start_out requires an out tensor")
     compute = _range_compute(out.dtype)
     ct = dt.torch2cute[compute]
-    key = (
-        "arange.start_out",
-        (),
-        ((out.shape, out.stride()),),
-        (out.dtype,),
-        (),
-        compute,
-        ((const_data_ptr(out) % 16 == 0),),
-    )
     K.run(
         ops.get_fn("_arange"),
-        key,
+        ("arange.start_out",),
         0,
         1,
         (dt.scalar_arg(start, compute), dt.scalar_arg(step, compute)),
@@ -801,18 +777,9 @@ def _linspace_out_impl(
     step = f32(end - start) if compute is torch.float32 else end - start
     denominator = round_float(float(steps - 1), compute)
     step = round_float(step / denominator, compute)
-    key = (
-        "linspace.out",
-        (),
-        ((out.shape, out.stride()),),
-        (out.dtype,),
-        (steps,),
-        compute,
-        ((const_data_ptr(out) % 16 == 0),),
-    )
     K.run(
         ops.get_fn("_linspace"),
-        key,
+        ("linspace.out",),
         0,
         1,
         # Keep index distances integral until subtraction to avoid float rounding.

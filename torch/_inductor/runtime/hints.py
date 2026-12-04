@@ -341,9 +341,11 @@ class InductorMeta(typing.TypedDict, total=False):
     force_disable_caches: bool
     dynamic_scale_rblock: bool
     incremental_autotune: bool
+    incremental_autotune_reduction: bool
     incremental_autotune_max_dispatches: int
     max_autotune: bool
     max_autotune_pointwise: bool
+    max_autotune_reduction: bool
     min_split_scan_rblock: int
     spill_threshold: int
     store_cubin: bool
@@ -376,6 +378,7 @@ class InductorMeta(typing.TypedDict, total=False):
     tma_min_block_sizes: dict[str, int]
     uses_tma: bool
     uses_device_tma: bool
+    tma_variant: bool
     asserts_need_real_inputs: bool
     host_tma_descriptor_args: dict[str, dict[str, typing.Any]]
     tiling_scores: typing.Any
@@ -391,6 +394,8 @@ class InductorMeta(typing.TypedDict, total=False):
 
     # Kernel identity / launch (codegen_kernel literal)
     grid_type: str
+    # Number of pointwise axes, excluding reductions, used by GridND.
+    rank: int
     kernel_name: str
     mutated_arg_names: typing.Any
     optimize_mem: bool
