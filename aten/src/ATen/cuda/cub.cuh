@@ -229,8 +229,8 @@ __global__ void transform_vals(InputIteratorT1 a, InputIteratorT2 b, OutputItera
 constexpr int max_cub_size = std::numeric_limits<int>::max() / 2 + 1; // 2**30
 
 struct ClampIndex {
-  int64_t max_index;
-  __device__ int64_t operator()(int index) const {
+  int max_index;
+  __device__ int operator()(int index) const {
     return index < max_index ? index : max_index;
   }
 };
@@ -275,20 +275,27 @@ inline void inclusive_scan(InputIteratorT input, OutputIteratorT output, ScanOpT
         first_elem_ptr,
         scan_op);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    auto scan_piece = [&](auto shifted_input) {
+      CUB_WRAPPER(NO_ROCM(at_cuda_detail)::cub::DeviceScan::ExclusiveScan,
+          shifted_input,
+          output + i,
+          scan_op,
+          ::at_cuda_detail::cub::FutureValue<input_t>(first_elem_ptr),
+          size_cub,
+          at::cuda::getCurrentCUDAStream());
+    };
     // CUB loads all size_cub inputs, but the last one only feeds the scan aggregate, never an
-    // output. In the final piece it would be input[num_items], so clamp indices to the last
-    // element. Remapping indices rather than values keeps the input's value and reference types.
-    using CountingIter = ATEN_CUB_COUNTING_ITERATOR(int);
-    using IndexIter = ATEN_CUB_TRANSFORM_ITERATOR(int64_t, impl::ClampIndex, CountingIter);
-    cccl_permutation_iterator<InputIteratorT, IndexIter> shifted_input(
-        input + i + 1, IndexIter(CountingIter(0), impl::ClampIndex{num_items - i - 2}));
-    CUB_WRAPPER(NO_ROCM(at_cuda_detail)::cub::DeviceScan::ExclusiveScan,
-        shifted_input,
-        output + i,
-        scan_op,
-        ::at_cuda_detail::cub::FutureValue<input_t>(first_elem_ptr),
-        size_cub,
-        at::cuda::getCurrentCUDAStream());
+    // output. That load is in bounds except in the final piece, where it would be input[num_items].
+    // There, clamp indices to the last element; remapping indices rather than values keeps the
+    // input's value and reference types. Other pieces keep the raw pointer for CUB's faster loads.
+    if (i + size_cub < num_items) {
+      scan_piece(input + i + 1);
+    } else {
+      using CountingIter = ATEN_CUB_COUNTING_ITERATOR(int);
+      using IndexIter = ATEN_CUB_TRANSFORM_ITERATOR(int, impl::ClampIndex, CountingIter);
+      scan_piece(cccl_permutation_iterator<InputIteratorT, IndexIter>(
+          input + i + 1, IndexIter(CountingIter(0), impl::ClampIndex{size_cub - 2})));
+    }
   }
 #endif
 }
