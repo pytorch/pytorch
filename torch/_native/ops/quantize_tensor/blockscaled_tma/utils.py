@@ -296,12 +296,67 @@ def _quantize_fp4_rtne(
     return cute.recast_tensor(qwords, dtype=cutlass.Uint8).load()
 
 
+@dsl_user_op
+def _cvt_rn_satfinite_e4m3x2_f32(hi, lo, *, loc=None, ip=None):
+    r"""Convert two FP32 values to E4M3 with nearest-even rounding and return the low byte."""
+    packed = cutlass.Uint16(
+        llvm.inline_asm(
+            T.i16(),
+            [
+                cutlass.Float32(hi).ir_value(loc=loc, ip=ip),
+                cutlass.Float32(lo).ir_value(loc=loc, ip=ip),
+            ],
+            "cvt.rn.satfinite.e4m3x2.f32 $0, $1, $2;",
+            "=h,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
+    return cutlass.Uint8(packed & cutlass.Uint16(0xFF))
+
+
+@dsl_user_op
+def _cvt_e4m3_byte_to_f32(byte, *, loc=None, ip=None):
+    r"""Decode an E4M3 byte to FP32 through the low half of an FP16 pair."""
+    src_i16 = cutlass.Uint16(byte)
+    rst_i32 = cutlass.Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [src_i16.ir_value(loc=loc, ip=ip)],
+            "cvt.rn.f16x2.e4m3x2 $0, $1;",
+            "=r,h",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
+    lo_f16_bits = cutlass.Uint16(rst_i32 & cutlass.Uint32(0xFFFF))
+    f16_val = cutlass.Float16(
+        llvm.bitcast(T.f16(), lo_f16_bits.ir_value(loc=loc, ip=ip))
+    )
+    return cutlass.Float32(f16_val)
+
+
+@cute.jit
+def _nvfp4_scale_e4m3(amax: cutlass.Float32, reciprocal_outer: cutlass.Float32):
+    # Preserve the source's arithmetic order and native E4M3 rounding.
+    local = cutlass.min(
+        cutlass.max((amax * (1.0 / 6.0)) * reciprocal_outer, cutlass.Float32(0.015625)),
+        cutlass.Float32(448.0),
+    )
+    scale = _cvt_rn_satfinite_e4m3x2_f32(local, local)
+    return reciprocal_outer / _cvt_e4m3_byte_to_f32(scale), scale
+
+
 @cute.jit
 def _blockscaled_quantize_group(
     values: cute.TensorSSA,
     value_count: cutlass.Constexpr,
     is_square_scaling: cutlass.Constexpr,
     qdata_dtype: cutlass.Constexpr,
+    scaling_algorithm: cutlass.Constexpr = 0,
+    reciprocal_outer: cutlass.Float32 | None = None,
 ):
     """Calculate one block scale and quantize the values that share it."""
     amax = cute.math.absf(values).reduce(cute.ReductionOp.MAX, cutlass.Float32(0.0), 0)
@@ -313,7 +368,10 @@ def _blockscaled_quantize_group(
         )
 
     if cutlass.const_expr(qdata_dtype == cutlass.Float4E2M1FN):
-        reciprocal, scale = _e8m0(amax, 6.0)
+        if cutlass.const_expr(scaling_algorithm == 1):
+            reciprocal, scale = _nvfp4_scale_e4m3(amax, reciprocal_outer)
+        else:
+            reciprocal, scale = _e8m0(amax, 6.0)
         qdata = _quantize_fp4_rtne(values, reciprocal, value_count)
     else:
         reciprocal, scale = _e8m0(amax, 448.0)
