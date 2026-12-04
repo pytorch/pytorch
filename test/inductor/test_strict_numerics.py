@@ -1140,8 +1140,29 @@ STRICT_CASES += [
             "operation": (
                 "cast",
                 "cube",
+                "mse",
+                "soft_margin",
+                "smooth_l1",
+                "huber",
+                "huber_backward",
+                "binary_cross_entropy",
+                "binary_cross_entropy_with_logits",
             ),
         },
+    ),
+    Case(
+        "binary_cross_entropy_fma",
+        lambda p, x, y, w: tuple(
+            torch.nn.functional.binary_cross_entropy(x, y, weight, reduction="none")
+            for weight in (None, w)
+        ),
+        lambda p: (
+            torch.rand(4096, device=p.device, dtype=p.dtype),
+            torch.rand(4096, device=p.device, dtype=p.dtype),
+            torch.randn(4096, device=p.device, dtype=p.dtype),
+        ),
+        dtypes=(torch.float32, torch.float64),
+        grid={"numerics": STRICT_MODES},
     ),
     Case(
         "quotient_specials",
@@ -1790,6 +1811,25 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
                 },
             )
 
+    @dtypes(*FLOAT_DTYPES)
+    @parametrize("numerics", STRICT_MODES)
+    def test_mvlgamma_unbacked_size(self, device, dtype, numerics):
+        def fn(x):
+            return torch.mvlgamma(x[x > 10], 3)
+
+        x = torch.linspace(-30, 30, 257, device=device, dtype=dtype).requires_grad_()
+        expected = fn(x)
+        grad = torch.ones_like(expected)
+        expected_grad = torch.autograd.grad(expected, x, grad)[0]
+        with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
+            result, codes = run_and_get_code(
+                torch.compile(fn, fullgraph=True, options={"numerics": numerics}), x
+            )
+            self.assertIn("@triton.jit", "\n".join(codes))
+            actual_grad = torch.autograd.grad(result, x, grad)[0]
+        compare = assert_strict_equal if numerics == "strict" else self.assertEqual
+        compare((result, actual_grad), (expected, expected_grad))
+
     @skipIfNoCuteDSL
     @dtypes(torch.float16, torch.bfloat16, torch.float32)
     @parametrize("numerics", STRICT_MODES)
@@ -2218,6 +2258,7 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             if op.name
             in (
                 "nn.functional.gelu",
+                "nn.functional.glu",
                 "nn.functional.hardswish",
                 "nn.functional.mish",
                 "nn.functional.silu",
@@ -2242,6 +2283,8 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
         ).requires_grad_()
         grad = torch.linspace(-1.3, 1.7, x.numel(), device=device, dtype=dtype)
         grad[:2] = torch.tensor([0.0, -0.0], device=device, dtype=dtype)
+        if op.name == "nn.functional.glu":
+            grad = grad[: x.numel() // 2]
         kwargs = {}
         if op.name == "nn.functional.gelu":
             kwargs = {"approximate": "tanh"}

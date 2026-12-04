@@ -547,6 +547,21 @@ class OpsHandler(Generic[T]):
     def sub(self, x0: T, x1: T) -> T:
         raise NotImplementedError
 
+    def cuda_pointwise(
+        self,
+        index: T,
+        numel: T,
+        contiguous: T,
+        *,
+        vectorized: bool,
+        alignments,
+        itemsize=8,
+        vectorized_tail=False,
+        unroll_prefix=0,
+    ) -> T:
+        """Mask for native CUDA FP64 vectorized or unrolled TensorIterator execution."""
+        raise NotImplementedError
+
     def mul(self, x0: T, x1: T) -> T:
         raise NotImplementedError
 
