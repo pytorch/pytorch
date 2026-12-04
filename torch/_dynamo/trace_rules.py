@@ -305,6 +305,8 @@ manual_torch_name_rule_map: dict[
     "torch.get_default_device": TorchInGraphFunctionVariable,
     # functorch/vmap
     "torch._functorch.vmap._check_int_or_none": UserFunctionVariable,
+    "torch._functorch._aot_autograd.runtime_wrappers._project_original_view_gradients": UserFunctionVariable,
+    "torch._functorch._aot_autograd.runtime_wrappers._materialize_output_cotangents": UserFunctionVariable,
     "torch._functorch.vmap._check_out_dims_is_int_or_int_pytree": UserFunctionVariable,
     "torch._functorch.vmap._check_randomness_arg": UserFunctionVariable,
     "torch._functorch.vmap._chunked_vmap": UserFunctionVariable,
