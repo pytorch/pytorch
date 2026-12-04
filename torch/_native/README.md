@@ -18,6 +18,12 @@ For overrides that always apply (no predicate), pass `unconditional_override=Tru
 
 CuTeDSL pointwise arithmetic, copy, factory and RNG JIT overrides serve eligible SM10.x calls by default when supported dependencies are installed.
 
+When embedded pointwise AOT kernels are present, eligible SM10.x arithmetic,
+transpose and RNG calls also use them by default, without requiring the CuTeDSL
+runtime. They use the same scalar math as the JIT kernels.
+Eligible `quint4x2`/`quint2x4` transpose copies also work with JIT disabled or
+CuTeDSL absent; stock ATen does not support these copies.
+
 Floating-point results may differ from ATen. See [the public backend controls](../../docs/source/backends.md) for numeric flags, JIT/AOT control scope and exact overload matching.
 
 ## A Note on Imports
