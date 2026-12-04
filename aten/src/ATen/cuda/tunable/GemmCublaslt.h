@@ -672,38 +672,28 @@ struct CublasltAlgoConfig {
 #endif
 };
 
-template <typename T>
-bool CublasltGetAlgoConfigAttribute(
-    const cublasLtMatmulAlgo_t* algo,
-    cublasLtMatmulAlgoConfigAttributes_t attr,
-    T* value) {
-  size_t written = 0;
-  return cublasLtMatmulAlgoConfigGetAttribute(
-             algo, attr, value, sizeof(T), &written) == CUBLAS_STATUS_SUCCESS;
-}
-
 inline std::optional<CublasltAlgoConfig> CublasltAlgoConfigFromAlgo(
     const cublasLtMatmulAlgo_t& algo) {
   CublasltAlgoConfig config;
   bool ok =
-      CublasltGetAlgoConfigAttribute(&algo, CUBLASLT_ALGO_CONFIG_ID, &config.id) &&
-      CublasltGetAlgoConfigAttribute(
+      at::cuda::blas::detail::CublasltGetAlgoConfigAttribute(&algo, CUBLASLT_ALGO_CONFIG_ID, &config.id) &&
+      at::cuda::blas::detail::CublasltGetAlgoConfigAttribute(
           &algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &config.tile) &&
-      CublasltGetAlgoConfigAttribute(
+      at::cuda::blas::detail::CublasltGetAlgoConfigAttribute(
           &algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &config.stages) &&
-      CublasltGetAlgoConfigAttribute(
+      at::cuda::blas::detail::CublasltGetAlgoConfigAttribute(
           &algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &config.splitk) &&
-      CublasltGetAlgoConfigAttribute(
+      at::cuda::blas::detail::CublasltGetAlgoConfigAttribute(
           &algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &config.reduction) &&
-      CublasltGetAlgoConfigAttribute(
+      at::cuda::blas::detail::CublasltGetAlgoConfigAttribute(
           &algo, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, &config.swizzle) &&
-      CublasltGetAlgoConfigAttribute(
+      at::cuda::blas::detail::CublasltGetAlgoConfigAttribute(
           &algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, &config.custom);
 #if defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 12000
   ok = ok &&
-      CublasltGetAlgoConfigAttribute(
+      at::cuda::blas::detail::CublasltGetAlgoConfigAttribute(
           &algo, CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID, &config.inner_shape) &&
-      CublasltGetAlgoConfigAttribute(
+      at::cuda::blas::detail::CublasltGetAlgoConfigAttribute(
           &algo, CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, &config.cluster_shape);
 #endif
   if (!ok) {
