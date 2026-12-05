@@ -308,6 +308,39 @@ def is_tensor_partial(spec: DTensorSpec) -> bool:
     return any(p.is_partial() for p in spec.placements)
 
 
+def partial_needs_reduce_for_dtype_cast(
+    reduce_op: str,
+    src_dtype: torch.dtype,
+    target_dtype: torch.dtype | None,
+) -> bool:
+    """Return True when reduce_op does not commute with the dtype cast."""
+    if target_dtype is None or src_dtype == target_dtype:
+        return False
+    if target_dtype == torch.bool:
+        return True
+    if reduce_op in ("max", "min"):
+        return False
+    if src_dtype.is_floating_point:
+        return not target_dtype.is_floating_point
+    if reduce_op != "sum" or src_dtype.is_complex:
+        return False
+    # Integer pieces wrap in src_dtype; only a not-wider integer target wraps alike.
+    return (
+        target_dtype.is_floating_point
+        or target_dtype.is_complex
+        or target_dtype.itemsize > src_dtype.itemsize
+    )
+
+
+def partial_sum_needs_reduce(src_dtype: torch.dtype, dtype: torch.dtype | None) -> bool:
+    """Return True when sum/cumsum(dtype=dtype) must reduce a Partial("sum") input first."""
+    if dtype is None:
+        # Integral inputs are promoted to int64.
+        is_float = src_dtype.is_floating_point or src_dtype.is_complex
+        dtype = src_dtype if is_float else torch.int64
+    return partial_needs_reduce_for_dtype_cast("sum", src_dtype, dtype)
+
+
 def infer_broadcast_dims_map(
     common_shape: torch.Size, input_shape: torch.Size
 ) -> list[int]:
@@ -389,6 +422,16 @@ def generate_redistribute_costs(
     return redistribute_costs
 
 
+def _out_arg_strategies(op_schema: OpSchema) -> list[OpStrategy | None]:
+    """The strategy of each out arg of an out= op, in output order (None if not a DTensor)."""
+    out_args: list[OpStrategy | None] = []
+    for argument in op_schema.op._schema.arguments:
+        if argument.is_out:
+            out_arg = op_schema.kwargs_schema.get(argument.name)
+            out_args.append(out_arg if isinstance(out_arg, OpStrategy) else None)
+    return out_args
+
+
 def expand_to_full_mesh_op_strategy(
     mesh: DeviceMesh,
     op_schema: OpSchema,
@@ -440,7 +483,19 @@ def expand_to_full_mesh_op_strategy(
 
     args_strategy = op_schema.args_strategy
     kwargs_strategy = op_schema.kwargs_strategy
-    input_args_strategy = args_strategy + kwargs_strategy
+    out_args = _out_arg_strategies(op_schema)
+    # An out arg whose output is None in every rule is neither read nor written,
+    # so it is not an input of the strategy.
+    masked_out_args = {
+        id(out_arg)
+        for out_idx, out_arg in enumerate(out_args)
+        if out_arg is not None
+        and single_mesh_dim_strategies
+        and all(rule[out_idx] is None for rule in single_mesh_dim_strategies)
+    }
+    input_args_strategy = args_strategy + tuple(
+        s for s in kwargs_strategy if id(s) not in masked_out_args
+    )
 
     # Propagate use_strided_shard_as_shard_order from inputs so that
     # strategy specs with _StridedShard get the correct flag (and thus
@@ -542,7 +597,8 @@ def expand_to_full_mesh_op_strategy(
         if len(input_specs) != len(input_args_strategy):
             raise AssertionError(
                 f"input_specs({len(input_specs)}) != strategies({len(input_args_strategy)}: "
-                f"{len(args_strategy)} args + {len(kwargs_strategy)} kwargs)"
+                f"{len(args_strategy)} args + {len(kwargs_strategy)} kwargs "
+                f"- {len(masked_out_args)} masked out args)"
             )
 
         # Note [Multi-mesh args]
@@ -606,25 +662,20 @@ def expand_to_full_mesh_op_strategy(
 
         # For out= variant ops, output placement must match each out kwarg's
         # placement. Kwargs are intentionally not redistributed in dispatch.
-        if op_schema.is_out_variant_op():
-            out_arg_idx = 0
-            mismatched_out_arg = False
-            for argument in op_schema.op._schema.arguments:
-                if not argument.is_out:
-                    continue
-                out_arg = op_schema.kwargs_schema.get(argument.name)
-                if isinstance(out_arg, OpStrategy):
-                    output_spec = spec_list[out_arg_idx]
-                    out_arg_spec = out_arg.strategies[0].output_spec
-                    if (
-                        output_spec is None
-                        or output_spec.placements != out_arg_spec.placements
-                    ):
-                        mismatched_out_arg = True
-                        break
-                out_arg_idx += 1
-            if mismatched_out_arg:
+        mismatched_out_arg = False
+        for out_idx, out_arg in enumerate(out_args):
+            if out_arg is None:
                 continue
+            output_spec = spec_list[out_idx]
+            out_arg_spec = out_arg.strategies[0].output_spec
+            if output_spec is None:
+                # A masked output leaves its out arg as is.
+                spec_list[out_idx] = out_arg_spec
+            elif output_spec.placements != out_arg_spec.placements:
+                mismatched_out_arg = True
+                break
+        if mismatched_out_arg:
+            continue
 
         output_specs: tuple[DTensorSpec | None, ...] | DTensorSpec | None
         has_container_output_meta = isinstance(

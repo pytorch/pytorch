@@ -6,6 +6,8 @@ from ._api import (
     PeerId,
     RemoteBuffer,
     Storage,
+    StorageType,
+    StorageView,
     Transport,
     Work,
 )
@@ -21,6 +23,8 @@ __all__ = [
     "PeerId",
     "RemoteBuffer",
     "Storage",
+    "StorageType",
+    "StorageView",
     "Transport",
     "Work",
     "available_transports",
