@@ -5139,7 +5139,6 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         rblock = self._get_persistent_reduction_block(self.numels["r0_"])
         return MixOrderReduction.HOIST_MAX_TILE // rblock
 
-    @cache_on_self
     def _mix_order_hoists_row_invariants(self) -> bool:
         """Whether this kernel computes and loads row-invariant values once, before
         its row loop: only row-group kernels (without row groups it slowed some
@@ -5210,10 +5209,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         xmask = self.range_trees[0].mask_name()
         mask_vars = OrderedSet(m for m in indexing.mask_vars if m != xmask)
         if row_group or not indexing.has_rindex() or run_load is not None:
-            # already in the loop's shape, or (a run load) its own
+            # already in the loop's shape, or a run load, which stays compact (a
+            # shared one is expanded to [1, R0_BLOCK] before the loop)
             return dataclasses.replace(indexing, mask_vars=mask_vars)
-        # Load with a tile-shaped pointer: a [1, R0_BLOCK] value held across
-        # the loop needs a layout conversion where the loop combines it with
+        # Load other values of the reduction index alone with a tile-shaped
+        # pointer: a [1, R0_BLOCK] load held across the loop measured slower,
+        # with a layout conversion where the loop combines it with
         # [XBLOCK, R0_BLOCK] tiles.
         shape = self.dense_size_list()
         shape_str = f"[{', '.join(map(str, shape))}]"
@@ -9155,8 +9156,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
     def codegen_iteration_ranges_entry(self, entry: IterationRangesEntry):
         if (
-            self._mix_order_hoists_row_invariants()
-            and entry.prefix == "x"
+            entry.prefix == "x"
+            and self._mix_order_hoists_row_invariants()
             and self._is_mix_order_row_invariant(entry)
         ):
             # Once before the row loop, from the program's first row, so that
