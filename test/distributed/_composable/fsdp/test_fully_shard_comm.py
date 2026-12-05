@@ -1215,7 +1215,6 @@ class TestFullyShardCollectiveCopies(FSDPTestMultiThread):
         self.assertEqual(all_gather_calls, [{**sizes, "world_size": self.world_size}])
         # The default layout's subclass packs the input and keeps per-output buffers
         self.assertEqual(num_copy_ins, 1)
-        self.assertFalse(group._all_gather_buffers.from_custom_layout)
         outputs = [t for p in group.fsdp_params for t in p.all_gather_outputs]
         for buf, out in zip(group._all_gather_buffers.tensors, outputs, strict=True):
             self.assertIs(buf, out)
@@ -4531,7 +4530,6 @@ class TestAllGatherLayouts(TestCase):
         persistent = finalize(source.clone(), None)
         outputs = [param.all_gather_outputs for param in params]
         self.assertEqual(torch.cat([output[0] for output in outputs]), source)
-        self.assertTrue(persistent.from_custom_layout)
         (buffer,) = persistent.tensors
         storage = outputs[0][0].untyped_storage()
         self.assertEqual(storage._cdata, buffer.untyped_storage()._cdata)
@@ -4653,45 +4651,49 @@ class TestFullyShardAllGatherLayoutSetters(FSDPTestMultiThread):
             fully_shard(module, mesh=mesh)
         groups = [module._get_fsdp_state()._fsdp_param_group for module in model]
         native = DefaultAllGatherLayout(all_gather_output_fn_with_native_copy)
-        # Layouts, default ones too, change only between iterations, and FSDP
-        # checks every group before replacing any layout
-        model[1].unshard()
         rank_major = _ParamContiguousLayout("rank_major")
-        for layout in (rank_major, native):
-            with self.assertRaisesRegex(RuntimeError, "cannot replace"):
-                model.set_all_gather_layout(layout)
-            self.assertIsNot(groups[0]._all_gather_layout, layout)
-        comm = DefaultAllGather()
-        model[1].set_custom_all_gather(comm)
-        self.assertIs(groups[1]._all_gather_comm, comm)
-        model[1].reshard()
-        model.set_all_gather_layout(native)  # reaches every nested group
-        # The root has no group of its own
+        # Before the first unshard, layouts can be replaced freely; recurse=True
+        # reaches every nested group while the root has no group of its own
+        model.set_all_gather_layout(native)
         model.set_all_gather_layout(DefaultAllGatherLayout(), recurse=False)
         self.assertEqual([group._all_gather_layout for group in groups], [native] * 2)
-        # Replacing a layout waits for pending work and reshard, while the comm,
-        # which owns no outputs, can be replaced at any time
-        model[0].set_all_gather_layout(rank_major, recurse=False)
-        handle = model[0].unshard(async_op=True)
-        with self.assertRaisesRegex(RuntimeError, "cannot replace"):
-            model[0].set_all_gather_layout(native, recurse=False)
-        model[0].set_custom_all_gather(comm)  # the pending all-gather keeps its comm
-        self.assertIs(groups[0]._all_gather_comm, comm)
-        handle.wait()
-        with self.assertRaisesRegex(RuntimeError, "cannot replace"):
-            model[0].set_all_gather_layout(native, recurse=False)
         # Process-group allocation needs the default layout, even where a custom
         # layout falls back to rank-major output on every call
-        with self.assertRaisesRegex(ValueError, "cannot use ProcessGroupAlloc"):
-            model[0].set_allocate_memory_from_process_group_for_comm(True)
-        self.assertIs(groups[0]._all_gather_comm, comm)
-        model[0].reshard()
-        model[0].set_all_gather_layout(native, recurse=False)
-        self.assertIs(groups[0]._all_gather_layout, native)
         model[0].set_allocate_memory_from_process_group_for_comm(True)
         with self.assertRaisesRegex(ValueError, "cannot use ProcessGroupAlloc"):
             model[0].set_all_gather_layout(rank_major, recurse=False)
         self.assertIs(groups[0]._all_gather_layout, native)
+        model[0].set_allocate_memory_from_process_group_for_comm(False)
+        model[0].set_all_gather_layout(rank_major, recurse=False)
+        with self.assertRaisesRegex(ValueError, "cannot use ProcessGroupAlloc"):
+            model[0].set_allocate_memory_from_process_group_for_comm(True)
+        # Once any group unshards (even with a default/rank-major layout),
+        # set_all_gather_layout rejects replacing it (and leaves other groups untouched),
+        # both while unsharded and after reshard; comms can still be replaced anytime
+        model[1].unshard()
+        for layout in (rank_major, DefaultAllGatherLayout()):
+            with self.assertRaisesRegex(RuntimeError, "before the first unshard"):
+                model.set_all_gather_layout(layout)
+            self.assertIs(groups[0]._all_gather_layout, rank_major)
+            self.assertIs(groups[1]._all_gather_layout, native)
+        comm = DefaultAllGather()
+        model[1].set_custom_all_gather(comm)
+        self.assertIs(groups[1]._all_gather_comm, comm)
+        model[1].reshard()
+        model[1].set_all_gather_layout(native, recurse=False)  # same layout is a no-op
+        with self.assertRaisesRegex(RuntimeError, "before the first unshard"):
+            model[1].set_all_gather_layout(rank_major, recurse=False)
+        # A pending first unshard also blocks layout replacement, while the comm
+        # can still be replaced
+        handle = model[0].unshard(async_op=True)
+        with self.assertRaisesRegex(RuntimeError, "before the first unshard"):
+            model[0].set_all_gather_layout(native, recurse=False)
+        model[0].set_custom_all_gather(comm)  # the pending all-gather keeps its comm
+        self.assertIs(groups[0]._all_gather_comm, comm)
+        handle.wait()
+        model[0].reshard()
+        with self.assertRaisesRegex(RuntimeError, "before the first unshard"):
+            model[0].set_all_gather_layout(native, recurse=False)
 
         # FSDP adopts nothing from a rejected result, so after reset_iter_state()
         # another layout can follow
@@ -4894,7 +4896,6 @@ def _check_layout_training(test, device, mode, reshard, async_op, mixed, keep):
             test.assertEqual(losses[0], losses[1])
             if mode != "custom":
                 for group in groups:
-                    test.assertFalse(group._all_gather_buffers.from_custom_layout)
                     outputs = [
                         t for p in group.fsdp_params for t in p.all_gather_outputs
                     ]
@@ -4906,7 +4907,6 @@ def _check_layout_training(test, device, mode, reshard, async_op, mixed, keep):
             buffers = []
             for group in groups:
                 # One FSDP-owned buffer backs all of the group's parameters
-                test.assertTrue(group._all_gather_buffers.from_custom_layout)
                 (buffer,) = group._all_gather_buffers.tensors
                 storage = buffer.untyped_storage()
                 for param in group.fsdp_params:
@@ -4932,12 +4932,12 @@ def _check_layout_training(test, device, mode, reshard, async_op, mixed, keep):
     test.assertEqual(comm.async_calls > 0, async_op)
     test.assertEqual(comm.param_contiguous_calls > 0, mode != "rank_major")
     test.assertEqual(comm.rank_major_calls > 0, mode != "custom")
-    if mode == "custom":
-        for block, layout in zip(model, layouts):
+    for block, layout in zip(model, layouts):
+        if mode == "custom":
             test.assertGreater(layout.single_copy_refills, 0)
-            block.set_all_gather_layout(layout, recurse=False)  # a no-op
-            with test.assertRaisesRegex(RuntimeError, "cannot replace"):
-                block.set_all_gather_layout(DefaultAllGatherLayout())
+        block.set_all_gather_layout(layout, recurse=False)  # a no-op
+        with test.assertRaisesRegex(RuntimeError, "before the first unshard"):
+            block.set_all_gather_layout(DefaultAllGatherLayout())
 
 
 class TestFullyShardLayoutParity(FSDPTestMultiThread):

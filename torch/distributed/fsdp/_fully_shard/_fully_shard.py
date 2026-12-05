@@ -971,12 +971,11 @@ class FSDPModule:
         parameter-contiguous output, packs its own input and carries its own
         all-gather as its ``comm``, which FSDP passes each call's layout
         metadata; without a ``comm``, it runs FSDP's default all-gather. A
-        layout that keeps no per-call state can serve any number of modules. Set
-        custom layouts before the first unshard: layouts change only between
-        iterations, while no all-gather is pending and parameters are resharded,
-        and never after parameters adopt outputs from a custom layout, since
-        only the layout that created those outputs can refill them. FSDP checks
-        every group before changing any.
+        layout that keeps no per-call state can serve any number of modules.
+        Call ``set_all_gather_layout`` before the first unshard (or after
+        :meth:`reset_iter_state` recovers from a failed first unshard); passing
+        the already-installed layout is a no-op. FSDP checks every group before
+        changing any.
 
         Args:
             layout (AllGatherLayout): Layout to install; pass
@@ -996,7 +995,7 @@ class FSDPModule:
                 comm_type = type(fsdp_param_group._all_gather_comm)
                 fsdp_param_group._check_layout_comm(layout, comm_type)
                 if layout is not fsdp_param_group._all_gather_layout:
-                    fsdp_param_group._check_all_gather_replaceable()
+                    fsdp_param_group._check_all_gather_layout_replaceable()
                 groups.append(fsdp_param_group)
         for fsdp_param_group in groups:
             fsdp_param_group._all_gather_layout = layout

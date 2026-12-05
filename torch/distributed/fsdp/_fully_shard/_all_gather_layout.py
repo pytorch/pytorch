@@ -137,19 +137,12 @@ class _PersistentBuffers:
 
     tensors: list[torch.Tensor]
     nbytes: list[int]
-    from_custom_layout: bool = False
 
     @classmethod
-    def from_tensors(
-        cls,
-        tensors: list[torch.Tensor],
-        *,
-        from_custom_layout: bool = False,
-    ) -> _PersistentBuffers:
+    def from_tensors(cls, tensors: list[torch.Tensor]) -> _PersistentBuffers:
         return cls(
             list(tensors),
             [tensor.untyped_storage().size() for tensor in tensors],
-            from_custom_layout=from_custom_layout,
         )
 
     def alloc(self) -> None:
@@ -444,7 +437,7 @@ def _adopt_layout_outputs(
         stream = torch.get_device_module(output.device).current_stream()
         for buffer in result.buffers:
             buffer.record_stream(stream)
-    return _PersistentBuffers.from_tensors(result.buffers, from_custom_layout=True)
+    return _PersistentBuffers.from_tensors(result.buffers)
 
 
 def _check_layout_refill(

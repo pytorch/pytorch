@@ -1439,25 +1439,12 @@ class FSDPParamGroup:
                 "reduce-scatter comm."
             )
 
-    def _check_all_gather_replaceable(self) -> None:
-        # Only the layout that created a group's outputs can refill them, and a
-        # pending first all-gather adopts its layout's outputs when it completes
-        if self._all_gather_result is not None or self.is_unsharded:
+    def _check_all_gather_layout_replaceable(self) -> None:
+        if self._all_gather_result is not None or self._all_gather_buffers is not None:
             raise RuntimeError(
                 self._with_fqn(
-                    "cannot replace the all-gather layout while an all-gather is "
-                    "pending or parameters are unsharded; reshard, or call "
-                    "reset_iter_state() after a failed unshard"
-                )
-            )
-        if (
-            self._all_gather_buffers is not None
-            and self._all_gather_buffers.from_custom_layout
-        ):
-            raise RuntimeError(
-                self._with_fqn(
-                    "cannot replace the all-gather layout after parameters adopted "
-                    "outputs from the installed custom layout"
+                    "set_all_gather_layout() must be called before the first unshard; "
+                    "call reset_iter_state() to recover after a failed first unshard"
                 )
             )
 
