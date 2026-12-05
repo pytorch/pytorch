@@ -4703,6 +4703,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 )
             else:
                 mask_vars = OrderedSet()
+            # override_mask must be applied here too; the general path at the
+            # bottom of this function is never reached for constant indices.
+            if override_mask:
+                mask_vars = OrderedSet([override_mask])
             if self._load_mask:
                 mask_vars.add(self._load_mask)
             return IndexingOptions(

@@ -4868,6 +4868,37 @@ class TestMaxAutotune(TestCase):
         self.assertNotIn("acc.to(tl.bfloat16)", code[0])
 
 
+    @unittest.skipUnless(HAS_CUDA_AND_TRITON, "requires CUDA + Triton")
+    def test_conv_single_output_element_correctness(self):
+        # Regression test for #207866: a Conv2d whose output has exactly one
+        # element (numel == 1) caused the Triton conv template to emit an
+        # unmasked store.  The constant index 0 hit an early-return branch in
+        # TritonKernel.indexing that skipped applying override_mask, so padded
+        # lanes overwrote the valid lane with 0.0 (or just bias).
+        torch.manual_seed(0)
+        x = torch.randn(1, 2, 3, 3, device="cuda")
+        for bias in (False, True):
+            m = nn.Conv2d(2, 1, 3, bias=bias).cuda().eval()
+            with torch.no_grad():
+                ref = m(x)
+                with config.patch(
+                    {
+                        "max_autotune": True,
+                        "max_autotune_conv_backends": "TRITON",
+                    }
+                ):
+                    out = torch.compile(m, mode="max-autotune-no-cudagraphs")(x)
+            torch.testing.assert_close(out, ref, msg=f"bias={bias}")
+
+        # Control: 2-output-channel conv should also be correct (was not regressed).
+        m2 = nn.Conv2d(2, 2, 3, bias=True).cuda().eval()
+        with torch.no_grad():
+            ref2 = m2(x)
+            with config.patch({"max_autotune": True}):
+                out2 = torch.compile(m2, mode="max-autotune-no-cudagraphs")(x)
+        torch.testing.assert_close(out2, ref2)
+
+
 @instantiate_parametrized_tests
 class TestTemplateConfigPruning(TestCase):
     """Test class for pruning logic in GEMM autotuning."""
