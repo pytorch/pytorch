@@ -47,7 +47,9 @@ TORCH_API void set_thread_num(int /*id*/);
 
 // Sets the OpenMP/MKL thread count for the calling thread only. Does not change
 // the count other threads start with, the pthreadpool, or oneDNN caches. On the
-// native backend it only validates nthreads.
+// native backend it only validates nthreads. A parallel region compiled into
+// another library (e.g. a C++ extension) has its own lazy_init_num_threads()
+// flag, so its first run on this thread resets the count to the global one.
 TORCH_API void set_thread_local_num_threads(int /*nthreads*/);
 
 class TORCH_API ThreadIdGuard {
