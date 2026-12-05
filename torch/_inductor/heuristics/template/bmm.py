@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import Any, TYPE_CHECKING
 
@@ -27,6 +28,9 @@ from .triton import CUDAMMTemplateConfigHeuristic, mm_allow_tf32
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+
+
+log = logging.getLogger(__name__)
 
 
 @register_template_heuristic(
@@ -187,9 +191,9 @@ class CUDABlackwellBMMTemplateConfigHeuristic(TemplateConfigHeuristics):
         return {"ALLOW_TF32": mm_allow_tf32(m, n, k, kernel_inputs.device_type)}
 
 
-# Bounds for offering the small-matrix bmm config, measured on B200 (PR #207890):
-# at most 12 KiB per batch entry, and not when statically known to move under 1 MiB
-# in total, where benchmarks cannot tell the kernels apart.
+# Bounds for offering the small-matrix bmm config, measured on B200 (benchmarks in
+# PR #207890): at most 12 KiB per batch entry, and not when statically known to move
+# under 1 MiB in total, where benchmarks cannot tell the kernels apart.
 _SMALL_BMM_MAX_ENTRY_BYTES = 12 * 1024
 _SMALL_BMM_MIN_TOTAL_BYTES = 1024 * 1024
 
@@ -222,13 +226,13 @@ class CUDABMMTemplateConfigHeuristic(CUDAMMTemplateConfigHeuristic):
             return
         if not isinstance(kernel_inputs, MMKernelInputs):
             raise AssertionError(f"{self.__class__.__name__} requires MMKernelInputs")
-        # Tuned on SM 10.0. Deterministic mode does not benchmark, and batch
-        # invariance forbids picks that depend on the batch size.
-        if (
-            config.deterministic
-            or config.batch_invariant
-            or DeviceProperties.create(kernel_inputs.device()).cc != 100
-        ):
+        # Deterministic mode does not benchmark, and batch invariance forbids picks
+        # that depend on the batch size.
+        if config.deterministic or config.batch_invariant:
+            return
+        cc = DeviceProperties.create(kernel_inputs.device()).cc
+        if cc != 100:
+            log.debug("bmm_small_template is tuned on SM 10.0 only; skipping cc %s", cc)
             return
         mat1, _ = kernel_inputs.mat1mat2()
         dtype = mat1.get_dtype()
@@ -244,9 +248,11 @@ class CUDABMMTemplateConfigHeuristic(CUDAMMTemplateConfigHeuristic):
         m, n, k = map(int, mnk)
         if m == 0 or n == 0:
             return
-        # K up to 64 when the output fits one 32 x 64 tile, else up to 32. A dynamic
-        # batch is offered unless its range is known to be small: its size hint need
-        # not reflect the batches it runs at.
+        # K up to 64 when M <= 32 and N <= 64 (one tile of at most 32 x 64), else up
+        # to 32: with a wider tile (N > 64) or several tiles along M (M > 32), the
+        # template often measured slower than cuBLAS above K = 32. A dynamic batch
+        # is offered unless its range is known to be small: its size hint need not
+        # reflect the batches it runs at.
         entry_bytes = (m * k + k * n + m * n) * dtype.itemsize
         if (
             k > (64 if m <= 32 and n <= 64 else 32)

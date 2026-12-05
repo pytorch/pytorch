@@ -1,6 +1,7 @@
 # Owner(s): ["module: inductor"]
 import contextlib
 import functools
+import re
 import unittest.mock
 from typing import Any
 from unittest.mock import patch
@@ -2338,11 +2339,11 @@ class TestSmallBmmTemplate(TestCase):
     @parametrize("max_autotune,flag", ((False, True), (True, True), (True, False)))
     def test_choices(self, max_autotune, flag):
         # aten and the small-matrix config, or under max-autotune aten and the
-        # heuristic's stock configs, with the flag on or off.
+        # heuristic's stock configs (one, patched), with the flag on or off.
         seen = []
 
         def record(choices):
-            seen.append(sorted(type(c).__name__ for c in choices))
+            seen.append(choices)
             return choices
 
         select_algorithm.clear_preprocessing_fns()
@@ -2356,7 +2357,16 @@ class TestSmallBmmTemplate(TestCase):
             ),
         ):
             torch.compile(torch.bmm)(*self._inputs(4096, 16, 128, 8))
-        self.assertEqual(seen, [["ExternKernelCaller", "TritonTemplateCaller"]])
+        (choices,) = seen
+        names = [c.name for c in choices]
+        self.assertTrue(
+            any(isinstance(c, select_algorithm.ExternKernelCaller) for c in choices)
+        )
+        self.assertEqual(
+            sum(bool(re.fullmatch(r"triton_bmm_\d+", n)) for n in names), 1
+        )
+        if not max_autotune:  # other templates may join under max-autotune
+            self.assertEqual(len(choices), 2, names)
 
 
 instantiate_parametrized_tests(TestSmallBmmTemplate)
