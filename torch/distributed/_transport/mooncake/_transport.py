@@ -21,6 +21,7 @@ from .._api import (
     Notification,
     PeerId,
     RemoteBuffer,
+    StorageView,
     Transport,
     Work,
 )
@@ -365,8 +366,8 @@ class MooncakeTransport(Transport):
             if not registration.active:
                 return
             if any(
-                cast(MooncakeMemoryView, view)._memory._registration is registration
-                for view in self._cuda_stream_views()
+                cast(MooncakeMemoryView, t.local)._memory._registration is registration
+                for t in self._cuda_stream_transfers()
             ):
                 raise RuntimeError(
                     "memory is retained by CUDA stream transfers or graphs"
@@ -402,7 +403,11 @@ class MooncakeTransport(Transport):
         )
 
     def _check_transfer(
-        self, local_buffer: MemoryView, remote_buffer: RemoteBuffer, *, mutable: bool
+        self,
+        local_buffer: MemoryView,
+        remote_buffer: RemoteBuffer | StorageView,
+        *,
+        mutable: bool,
     ) -> None:
         expected_type = MooncakeMutableMemoryView if mutable else MooncakeMemoryView
         if not isinstance(local_buffer, expected_type) or (
@@ -434,7 +439,7 @@ class MooncakeTransport(Transport):
         self,
         opcode: str,
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         mutable: bool,
         timeout: float,
@@ -540,7 +545,7 @@ class MooncakeTransport(Transport):
         self,
         opcode: str,
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         mutable: bool,
         async_op: bool,
@@ -568,7 +573,7 @@ class MooncakeTransport(Transport):
     def write(
         self,
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         async_op: bool = False,
         timeout: float | None = None,
@@ -587,7 +592,7 @@ class MooncakeTransport(Transport):
     def read(
         self,
         local_buffer: MutableMemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         async_op: bool = False,
         timeout: float | None = None,
@@ -607,7 +612,7 @@ class MooncakeTransport(Transport):
         self,
         opcode: str,
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         mutable: bool,
         timeout: float | None,
@@ -642,7 +647,7 @@ class MooncakeTransport(Transport):
     async def write_async(
         self,
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         timeout: float | None = None,
         notification: bytes | None = None,
@@ -659,7 +664,7 @@ class MooncakeTransport(Transport):
     async def read_async(
         self,
         local_buffer: MutableMemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         timeout: float | None = None,
         notification: bytes | None = None,
