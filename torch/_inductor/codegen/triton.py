@@ -3724,6 +3724,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # codegen_benchmark_post_call). Maps split-reduction intermediates to
         # the final outputs.
         self.mix_order_benchmark_rename: dict[str, str] | None = None
+        # see _mix_order_hoisted_indexing
+        self._mix_order_hoisted_loads = False
         self._load_counts: collections.Counter[str] = collections.Counter()
         self._pdl_load_index = 0
         self._pdl_has_wait = False
@@ -5131,20 +5133,25 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         rblock = self._get_persistent_reduction_block(self.numels["r0_"])
         return mix_order_reduction_xblock(self.rsplit_size, rblock)
 
+    def _mix_order_hoist_max_xblock(self) -> int:
+        """The largest XBLOCK whose loop tile, XBLOCK x R0_BLOCK, has at most
+        ``MixOrderReduction.HOIST_MAX_TILE`` elements (wider tiles spill more)."""
+        rblock = self._get_persistent_reduction_block(self.numels["r0_"])
+        return MixOrderReduction.HOIST_MAX_TILE // rblock
+
     @cache_on_self
     def _mix_order_hoists_row_invariants(self) -> bool:
         """Whether this kernel computes and loads row-invariant values once, before
         its row loop: only row-group kernels (without row groups it slowed some
-        LayerNorm backward shapes) whose loop tile, XBLOCK x R0_BLOCK, has at most
-        ``MixOrderReduction.HOIST_MAX_TILE`` elements (wider tiles spill more)."""
+        LayerNorm backward shapes) whose XBLOCK is at most
+        ``_mix_order_hoist_max_xblock()``. Other configs keep to that bound too,
+        see ``mix_order_max_xblock`` in ``inductor_meta_per_kernel``."""
         if (
             self.mix_order_row_groups == 1
             or not config.triton.mix_order_reduction_hoist_row_invariants
         ):
             return False
-        rblock = self._get_persistent_reduction_block(self.numels["r0_"])
-        tile = self._mix_order_row_loop_xblock() * rblock
-        return tile <= MixOrderReduction.HOIST_MAX_TILE
+        return self._mix_order_row_loop_xblock() <= self._mix_order_hoist_max_xblock()
 
     def _is_mix_order_row_invariant(self, entry: IterationRangesEntry) -> bool:
         """Whether a mix-order x variable is the same on every lane and every row.
@@ -5812,6 +5819,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         result_mask_vars = indexing.mask_vars
         if hoisted is not None:
             indexing = hoisted
+            self._mix_order_hoisted_loads = True
 
         has_rindex = indexing.has_rindex()
         has_tmpmask = indexing.has_tmpmask()
@@ -8487,6 +8495,14 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             out["RSPLIT_SIZE"] = self.rsplit_size
             if self.mix_order_row_groups > 1:
                 out["mix_order_row_groups"] = self.mix_order_row_groups
+                max_xblock = self._mix_order_hoist_max_xblock()
+                if (
+                    self._mix_order_hoisted_loads
+                    and max_xblock < TRITON_MAX_MIX_ORDER_XBLOCK
+                ):
+                    # autotuning, coordinate descent and lookup tables keep the
+                    # tile of loads before the row loop within its bound
+                    out["mix_order_max_xblock"] = max_xblock
         if (
             config.triton.sm100_outer_reduction_r0_block_8
             and self._get_heuristic() == "reduction"

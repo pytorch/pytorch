@@ -25,7 +25,13 @@ from torch._inductor.codegen.triton import (
     TritonKernel,
     TritonScheduling,
 )
-from torch._inductor.runtime.hints import DeviceProperties, TRITON_MAX_MIX_ORDER_XBLOCK
+from torch._inductor.heuristics.registry import get_codegen_heuristic
+from torch._inductor.runtime.hints import (
+    DeviceProperties,
+    is_valid_mix_order_reduction_config,
+    TRITON_MAX_MIX_ORDER_XBLOCK,
+)
+from torch._inductor.runtime.triton_compat import Config
 from torch._inductor.runtime.triton_heuristics import persistent_reduction
 from torch._inductor.scheduler import (
     BaseScheduling,
@@ -2277,6 +2283,58 @@ class MixOrderReductionRowGroupsTest(TestBase):
             (kernel,) = self.check_row_groups(f, (x, w, s, dy), 1)
         before = kernel.split("for _ in tl.range(")[0]
         self.assertEqual(before.count("tl.load("), 2)
+
+    @parametrize("split_size, xblock", ((64, 0), (128, 0), (128, 1)))
+    def test_row_groups_load_tile_bound(self, split_size, xblock):
+        # Rows of 4096: the default XBLOCK, split_size // 32, gives a loop tile of
+        # 8192 elements at split size 64 and 16384 at 128, over
+        # MixOrderReduction.HOIST_MAX_TILE, where only a fixed XBLOCK of 1 loads
+        # the weight row before the loop. A kernel that does keeps every config
+        # within the bound: its XBLOCK is at most 8192 // 4096 = 2.
+        choices = (
+            V.set_choices_handler(
+                _FixedMixOrderChoices({"XBLOCK": xblock, "NUM_STAGES": 1})
+            )
+            if xblock
+            else contextlib.nullcontext()
+        )
+        with (
+            inductor_config.patch("triton.mix_order_reduction_split_size", split_size),
+            choices,
+        ):
+            (kernel,) = self.check_row_groups(
+                _row_groups_norm_bwd, self.norm_inputs(1024, 4, 4096), 1
+            )
+        hoisted = split_size == 64 or xblock == 1
+        before = kernel.split("for _ in tl.range(")[0]
+        self.assertEqual(before.count("tl.load("), int(hoisted))
+        self.assertEqual("'mix_order_max_xblock': 2" in kernel, hoisted)
+        meta = {"mix_order_max_xblock": 2}
+        for x in (2, 4):
+            self.assertEqual(
+                is_valid_mix_order_reduction_config(
+                    {"XBLOCK": x, "NUM_STAGES": 1}, split_size, 4096, meta
+                ),
+                x == 2,
+            )
+
+    def test_row_groups_configs_keep_max_xblock(self):
+        # The configs of a kernel that records mix_order_max_xblock keep to it:
+        # the default XBLOCK (4 for split size 128) and the XBLOCK 8 and 16
+        # configs of rows of 128 elements.
+        heuristic = get_codegen_heuristic("reduction", GPU_TYPE)
+
+        def xblocks(**meta):
+            configs = heuristic.apply_rsplit_size(
+                [Config({"XBLOCK": 1, "R0_BLOCK": 128}, num_warps=4)],
+                size_hints={"x": 1 << 17, "r0_": 128},
+                inductor_meta={"RSPLIT_SIZE": 128, "mix_order_row_groups": 8, **meta},
+            )
+            return sorted(c.kwargs["XBLOCK"] for c in configs)
+
+        self.assertEqual(xblocks(), [4, 8, 16])
+        self.assertEqual(xblocks(mix_order_max_xblock=8), [4, 8])
+        self.assertEqual(xblocks(mix_order_max_xblock=2), [2])
 
     @parametrize(
         "shape, split",

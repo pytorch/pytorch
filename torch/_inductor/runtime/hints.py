@@ -62,6 +62,14 @@ def mix_order_reduction_xblock(
     return xblock
 
 
+def mix_order_reduction_max_xblock(
+    inductor_meta: typing.Mapping[str, typing.Any],
+) -> int:
+    """The largest XBLOCK of a mix-order reduction: lower for row-group kernels that
+    load values before their row loop (see TritonKernel.inductor_meta_per_kernel)."""
+    return inductor_meta.get("mix_order_max_xblock", TRITON_MAX_MIX_ORDER_XBLOCK)
+
+
 def is_valid_mix_order_reduction_xblock(
     xblock: typing.Any, rsplit_size: int, max_xblock: int | None = None
 ) -> bool:
@@ -90,7 +98,7 @@ def is_valid_mix_order_reduction_config(
     max_num_stages = mix_order_reduction_max_num_stages(rnumel_hint, inductor_meta)
     return (
         is_valid_mix_order_reduction_xblock(
-            xblock, rsplit_size, TRITON_MAX_MIX_ORDER_XBLOCK
+            xblock, rsplit_size, mix_order_reduction_max_xblock(inductor_meta)
         )
         and xblock >= min_xblock
         and 1 <= num_stages <= max_num_stages
@@ -386,6 +394,7 @@ class InductorMeta(typing.TypedDict, total=False):
     autotune_hints: typing.Any
     RSPLIT_SIZE: int
     mix_order_row_groups: int
+    mix_order_max_xblock: int
     has_loadstore_with_contiguous_rdim: bool
     tma_min_block_sizes: dict[str, int]
     uses_tma: bool
