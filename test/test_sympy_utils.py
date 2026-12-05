@@ -1185,6 +1185,24 @@ class TestSympySolve(TestCase):
         # negative tests
         self.assertEqual(simple_floordiv_gcd(x * y + x + y + 1, x + 1), 1)
 
+    def test_floordiv_gcd_cancellation(self):
+        x, y, z = sympy.symbols("x y z", integer=True, positive=True)
+        self.assertEqual(FloorDiv(6 * x * y + 3 * x, 9 * x), FloorDiv(2 * y + 1, 3))
+        self.assertEqual(FloorDiv(12 * x * y * z, 8 * y * z), FloorDiv(3 * x, 2))
+        self.assertEqual(FloorDiv(x * y + x + y + 1, x + 1), y + 1)
+        self.assertEqual(FloorDiv(x**2 + 2 * x + 1, x + 1), x + 1)
+
+    def test_floordiv_gcd_nested_sizes(self):
+        s, b = sympy.symbols("s b", integer=True, positive=True)
+        h = FloorDiv(s, 4)
+        sizes = []
+        for _ in range(4):
+            p = h + PythonMod(7 - PythonMod(h, 7), 7)
+            sizes.append(p)
+            h = FloorDiv(p + 1, 2)
+        p0, p3 = sizes[0], sizes[-1]
+        self.assertEqual(FloorDiv(96 * b * p3 * p3, 96 * p0), FloorDiv(b * p3**2, p0))
+
 
 class TestSympyFunctions(TestCase):
     hw_classification = HardwareClassification.GENERIC
