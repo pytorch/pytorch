@@ -1029,8 +1029,8 @@ def round(a: TensorLikeType, *, decimals: int = 0) -> TensorLikeType:
     if decimals == 0:
         return prims.round(a)
     else:
-        ten_pow = 10**decimals
-        ten_neg_pow = 10 ** (-decimals)
+        ten_pow = 10.0**decimals
+        ten_neg_pow = 10.0 ** (-decimals)
         return prims.mul(prims.round(prims.mul(a, ten_pow)), ten_neg_pow)
 
 
