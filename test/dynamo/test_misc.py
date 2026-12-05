@@ -19982,6 +19982,19 @@ A.last
         self.assertEqual(res, t.sin())
 
     @torch._dynamo.config.patch(enable_trace_load_build_class=True)
+    def test_build_class_metaclass_property(self):
+        def fn(x):
+            @enum.unique
+            class Color(enum.Enum):
+                RED = 1
+                GREEN = 2
+
+            return x + 1, [(k, v.value) for k, v in Color.__members__.items()]
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @torch._dynamo.config.patch(enable_trace_load_build_class=True)
     def test_build_class_closure_shared_mutation(self):
         def fn(t, wrap_in_tuple):
             state = ([],) if wrap_in_tuple else []
