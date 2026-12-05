@@ -8,6 +8,7 @@ import sys
 
 import torch
 import torch._dynamo.test_case
+from torch._dynamo.utils import counters
 from torch.overrides import TorchFunctionMode
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -88,6 +89,11 @@ class _IntSubSuperSub(int):
 
 class _Perm(enum.IntFlag):
     R = 4
+
+
+class _TensorSubWithMul(torch.Tensor):
+    def __mul__(self, other):
+        return "_TensorSubWithMul.__mul__"
 
 
 class _TensorBox:
@@ -697,7 +703,7 @@ class TestNbMultiply(torch._dynamo.test_case.TestCase):
     def test_tensor_binop_number_subclass(self):
         # Tensor operators accept number subclasses, so these stay in the graph
         def fn(x, i, j):
-            return x * i, x.__rmul__(i), type(j - x), _Perm.R & x.long()
+            return x * i, j - x, _Perm.R & x.long()
 
         args = (torch.randn(3), _IntSubWithMul(2), _IntSubSuperSub(3))
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
@@ -713,9 +719,21 @@ class TestNbMultiply(torch._dynamo.test_case.TestCase):
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(opt_fn(*args), fn(*args))
 
+    def test_tensor_subclass_binop_user_defined(self):
+        # A Tensor subclass can override the operator, so the box's reflected
+        # method must not run in its place; the op stays unsupported.
+        def fn(t, b):
+            return t * b
+
+        t = torch.ones(3).as_subclass(_TensorSubWithMul)
+        self.assertEqual(fn(t, _TensorBox(t)), "_TensorSubWithMul.__mul__")
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        with self.assertRaises(torch._dynamo.exc.Unsupported):
+            opt_fn(t, _TensorBox(t))
+
     def test_tensor_binop_user_defined_torch_function_mode(self):
         # The arg parser rejects the box before Tensor.__mul__ reaches the mode.
-        # Tensor.__rpow__ and Tensor.__floordiv__ are written in Python and pass
+        # Tensor.__pow__ and Tensor.__floordiv__ are written in Python and pass
         # the box to the mode first, so those graph break. After the break the
         # mode sees the Python wrapper's name, so only count those calls.
         def mul(b, x):
@@ -738,6 +756,7 @@ class TestNbMultiply(torch._dynamo.test_case.TestCase):
                     with _RecordingMode() as compiled_mode:
                         actual = opt_fn(*args)
                     self.assertEqual(actual, expected)
+                    self.assertEqual(bool(counters["graph_break"]), fn is not mul)
                     if fn is mul:
                         self.assertEqual(compiled_mode.funcs, eager_mode.funcs)
                     else:

@@ -2823,8 +2823,8 @@ class TensorVariable(VariableTracker):
         reverse: bool = False,
     ) -> VariableTracker:
         # ``operator.mul`` on tensors goes through ``_handle_insert_op_in_graph``
-        # in ``BuiltinVariable``; this slot is reached e.g. with a user-defined
-        # operand.  Build the same FX proxy.
+        # in ``BuiltinVariable``; the number protocol reaches this slot, e.g. with
+        # a user-defined operand, which gets NotImplemented.
         from .builder import wrap_fx_proxy
 
         # int/float subclasses are UserDefinedConstantVariables, and Tensor
@@ -2861,8 +2861,8 @@ class TensorVariable(VariableTracker):
         reverse: bool = False,
     ) -> VariableTracker:
         # ``operator.matmul`` on tensors goes through ``_handle_insert_op_in_graph``
-        # in ``BuiltinVariable``; this slot is reached e.g. with a user-defined
-        # operand.  Build the same FX proxy.
+        # in ``BuiltinVariable``; the number protocol reaches this slot, e.g. with
+        # a user-defined operand, which gets NotImplemented.
         from .builder import wrap_fx_proxy
 
         if isinstance(other, variables.UserDefinedObjectVariable) and not isinstance(
@@ -2884,8 +2884,8 @@ class TensorVariable(VariableTracker):
         reverse: bool = False,
     ) -> VariableTracker:
         # ``operator.floordiv`` on tensors goes through ``_handle_insert_op_in_graph``
-        # in ``BuiltinVariable``; this slot is reached e.g. with a user-defined
-        # operand.  Build the same FX proxy.
+        # in ``BuiltinVariable``; the number protocol reaches this slot, e.g. with
+        # a user-defined operand, which gets NotImplemented.
         if not (isinstance(other, TensorVariable) or _is_sym_arith_operand(other)):
             return VariableTracker.build(tx, NotImplemented)
         from .builder import wrap_fx_proxy
@@ -2905,8 +2905,8 @@ class TensorVariable(VariableTracker):
         reverse: bool = False,
     ) -> VariableTracker:
         # ``operator.truediv`` on tensors goes through ``_handle_insert_op_in_graph``
-        # in ``BuiltinVariable``; this slot is reached e.g. with a user-defined
-        # operand.  Build the same FX proxy.
+        # in ``BuiltinVariable``; the number protocol reaches this slot, e.g. with
+        # a user-defined operand, which gets NotImplemented.
         if not (isinstance(other, TensorVariable) or _is_sym_arith_operand(other)):
             return VariableTracker.build(tx, NotImplemented)
         from .builder import wrap_fx_proxy
@@ -2926,8 +2926,8 @@ class TensorVariable(VariableTracker):
         reverse: bool = False,
     ) -> VariableTracker:
         # ``operator.mod`` on tensors goes through ``_handle_insert_op_in_graph``
-        # in ``BuiltinVariable``; this slot is reached e.g. with a user-defined
-        # operand.  Build the same FX proxy.
+        # in ``BuiltinVariable``; the number protocol reaches this slot, e.g. with
+        # a user-defined operand, which gets NotImplemented.
         if not (isinstance(other, TensorVariable) or _is_sym_arith_operand(other)):
             return VariableTracker.build(tx, NotImplemented)
         from .builder import wrap_fx_proxy
@@ -2973,8 +2973,8 @@ class TensorVariable(VariableTracker):
         reverse: bool = False,
     ) -> VariableTracker:
         # ``operator.pow`` on tensors goes through ``_handle_insert_op_in_graph``
-        # in ``BuiltinVariable``; this slot is reached e.g. with a user-defined
-        # operand.  Build the same FX proxy.
+        # in ``BuiltinVariable``; the number protocol reaches this slot, e.g. with
+        # a user-defined operand, which gets NotImplemented.
         if not (isinstance(other, TensorVariable) or _is_sym_arith_operand(other)) or z:
             return VariableTracker.build(tx, NotImplemented)
         from .builder import wrap_fx_proxy

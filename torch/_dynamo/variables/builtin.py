@@ -288,48 +288,49 @@ BUILTIN_TO_TENSOR_FN_MAP: dict[Callable[..., Any], Callable[..., Any]] = {}
 # if not, we swap the args and use the r* version of the op.
 BUILTIN_TO_TENSOR_RFN_MAP: dict[Callable[..., Any], Callable[..., Any]] = {}
 
-# operator function -> the methods Python tries on the left operand, e.g.
-# operator.isub -> (__isub__, __sub__)
-_USER_BINOP_DUNDERS: dict[Callable[..., Any], tuple[str, ...]] = {
-    getattr(operator, dunder): dunders
+# operator function -> base name of its dunders, e.g. operator.isub -> "sub"
+_USER_BINOP_NAMES: dict[Callable[..., Any], str] = {
+    getattr(operator, f"__{prefix}{name}__"): name
     for name in ("add", "sub", "mul", "matmul", "truediv", "floordiv", "mod", "pow")
     + ("lshift", "rshift", "and", "or", "xor")
-    for dunder, dunders in (
-        (f"__{name}__", (f"__{name}__",)),
-        (f"__i{name}__", (f"__i{name}__", f"__{name}__")),
-    )
+    for prefix in ("", "i")
 }
 
 
-# Tensor operators written in Python, e.g. Tensor.__rpow__, dispatch to an active
+# Tensor operators written in Python, e.g. Tensor.__pow__, dispatch to an active
 # torch function mode before they reject a user-defined operand.
 _PY_TENSOR_BINOPS = {
     fn
-    for fn, dunders in _USER_BINOP_DUNDERS.items()
+    for fn, name in _USER_BINOP_NAMES.items()
     if any(
-        inspect.isfunction(getattr(torch.Tensor, f"__{p}{dunders[-1][2:]}", None))
-        for p in ("", "r", "i")
+        inspect.isfunction(getattr(torch.Tensor, f"__{prefix}{name}__", None))
+        for prefix in ("", "r", "i")
     )
 }
 
 
-def _calls_user_binop(
-    fn: Callable[..., Any], a: VariableTracker, b: VariableTracker
-) -> bool:
-    """Whether ``fn(a, b)`` should run the user-defined object's operator method
-    when the other operand is a Tensor, e.g. ``Box.__rmul__`` for ``tensor * box``.
+def _calls_user_binop(a: VariableTracker, b: VariableTracker) -> bool:
+    """Whether a binary operator on ``a`` and ``b`` should run the user-defined
+    object's operator method when the other operand is a Tensor, e.g.
+    ``Box.__rmul__`` for ``tensor * box``.
 
-    Number subclasses and ``__torch_function__`` objects keep the graph path:
-    Tensor operators accept the former and dispatch on the latter.
+    Only plain objects qualify. Number subclasses and ``__torch_function__``
+    objects keep the graph path, so a left operand's own override, e.g.
+    ``A.__mul__`` for ``A(3) * tensor`` with ``class A(int)``, is not called.
     """
+    from .torch_function import TensorWithTFOverrideVariable
+
     if isinstance(a, UserDefinedObjectVariable) and b.is_tensor():
         user, tensor = a, b
     elif isinstance(b, UserDefinedObjectVariable) and a.is_tensor():
         user, tensor = b, a
     else:
         return False
-    # an ndarray builds an object array rather than deferring to the object
-    if isinstance(tensor, variables.NumpyNdarrayVariable):
+    # A Tensor subclass may override the operator, and an ndarray builds an
+    # object array rather than deferring to the object.
+    if isinstance(
+        tensor, (TensorWithTFOverrideVariable, variables.NumpyNdarrayVariable)
+    ):
         return False
     cls = user.python_type()
     return not issubclass(
@@ -1403,12 +1404,12 @@ class BuiltinVariable(BaseBuiltinVariable):
         ):
             if obj.tensor_args_type(arg_types):
                 if (
-                    fn in _USER_BINOP_DUNDERS
+                    fn in _USER_BINOP_NAMES
                     and len(arg_types) == 2
                     and not has_kwargs
                     and any(issubclass(t, UserDefinedObjectVariable) for t in arg_types)
                 ):
-                    # every operator in _USER_BINOP_DUNDERS has a call_<op> handler
+                    # every operator in _USER_BINOP_NAMES has a call_<op> handler
                     user_binop_handler = getattr(obj, f"call_{fn.__name__}")
 
                     def handle_user_binop(
@@ -1418,7 +1419,7 @@ class BuiltinVariable(BaseBuiltinVariable):
                     ) -> VariableTracker | None:
                         from .torch_function import can_dispatch_torch_function
 
-                        if _calls_user_binop(fn, *args) and not (
+                        if _calls_user_binop(*args) and not (
                             fn in _PY_TENSOR_BINOPS
                             and can_dispatch_torch_function(tx, args, kwargs)
                         ):
