@@ -1140,6 +1140,51 @@ class MixOrderReductionTest(TestBase):
         # the other is the piontwise kernel
         self.assertTrue(2, metrics.generated_kernel_count)
 
+    # A split reduction's finishing stage would already block this fusion.
+    @inductor_config.patch(split_reductions=False)
+    @parametrize("through_pointwise", (False, True))
+    def test_outer_reduction_reads_outer_reduction(self, through_pointwise):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        def f(x, w):
+            col = x.sum(0)
+            if through_pointwise:
+                col = col * 2 + 1
+            return (x * w).sum(-1), col, (x * col).sum(0)
+
+        x = torch.randn(8192, 1024, device=GPU_TYPE)
+        w = torch.randn(1024, device=GPU_TYPE)
+        self.check_numeric(f, (x, w))
+        # The direct case fuses the column sums first. With a pointwise node,
+        # the first column sum can still fuse with the row sum.
+        self.assertEqual(int(through_pointwise), metrics.codegen_mix_order_reduction)
+
+    def test_merge_outer_reduction_reads_other_outer_side(self):
+        from torch._inductor.scheduler import BaseSchedulerNode, FusedMixOrderReductions
+
+        # Construct the mix-order merge directly to exercise its legality check.
+        def reduction(name, ancestors=()):
+            node = mock.create_autospec(BaseSchedulerNode, instance=True)
+            node.get_operation_names.return_value = OrderedSet([name])
+            node.get_nodes.return_value = [node]
+            node.is_reduction.return_value = True
+            node.ancestors = OrderedSet(ancestors)
+            return node
+
+        def mix_order(row, outer):
+            node = mock.create_autospec(FusedMixOrderReductions, instance=True)
+            node.node1, node.node2 = row, outer
+            node.has_strict_reduction.return_value = False
+            node.sub_node_can_fuse.return_value = True
+            return node
+
+        first = mix_order(reduction("row1"), reduction("col1"))
+        independent = mix_order(reduction("row2"), reduction("col2"))
+        dependent = mix_order(reduction("row2"), reduction("col2", ["col1"]))
+        self.assertTrue(FusedMixOrderReductions.can_fuse_with(first, independent))
+        self.assertFalse(FusedMixOrderReductions.can_fuse_with(first, dependent))
+
     @patch("torch._inductor.scheduler.MixOrderReduction.is_split_reduction")
     @patch("torch._inductor.scheduler.MixOrderReduction.get_numel_rnumel")
     @patch("torch._inductor.scheduler.MixOrderReduction.get_common_read")
