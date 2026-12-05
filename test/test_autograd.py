@@ -14494,6 +14494,82 @@ class TestAutogradDeviceType(TestCase):
         self.assertEqual(model.a.grad.device, torch.device("cpu"))
         self.assertEqual(model.b.grad.device, torch.device("cpu"))
 
+    @staticmethod
+    def _logsumexp_grads(out_fn, x, grad=None):
+        # create_graph=True takes the formula whose gradient can be
+        # differentiated again.
+        return [
+            torch.autograd.grad(out_fn(x), x, grad, create_graph=create_graph)[0]
+            for create_graph in (False, True)
+        ]
+
+    @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    def test_logsumexp_backward_large_offset(self, device, dtype):
+        # logsumexp(x) is rounded to the spacing of dtype near the offset, but
+        # the gradient must still be softmax(x).
+        offset = {
+            torch.half: -1000.0,
+            torch.bfloat16: -100.0,
+            torch.float: -1e4,
+            torch.double: 1e16,
+        }[dtype]
+        x = torch.full((3, 2), offset, device=device, dtype=dtype, requires_grad=True)
+        for grad in self._logsumexp_grads(lambda x: torch.logsumexp(x, dim=1).sum(), x):
+            self.assertEqual(grad, torch.full_like(x, 0.5))
+
+        y = torch.full(
+            (2, 3, 4), offset, device=device, dtype=dtype, requires_grad=True
+        )
+        for grad in self._logsumexp_grads(
+            lambda y: torch.logsumexp(y, dim=(0, 2), keepdim=True).sum(), y
+        ):
+            self.assertEqual(grad, torch.full_like(y, 0.125))
+
+    @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    def test_logsumexp_backward_nonfinite(self, device, dtype):
+        inf, nan = float("inf"), float("nan")
+        x = torch.tensor(
+            [[inf, 1.0, 2.0], [-inf, 1.0, 2.0], [-inf, -inf, -inf], [nan, 1.0, 2.0]],
+            device=device,
+            dtype=dtype,
+            requires_grad=True,
+        )
+        p1, p2 = torch.tensor([1.0, 2.0], dtype=torch.double).softmax(0).tolist()
+        expected = torch.tensor(
+            [[nan, nan, nan], [0.0, p1, p2], [nan, nan, nan], [nan, nan, nan]],
+            device=device,
+            dtype=dtype,
+        )
+        for grad in self._logsumexp_grads(lambda x: torch.logsumexp(x, dim=1).sum(), x):
+            self.assertEqual(grad, expected, equal_nan=True)
+
+        y = x.detach().unsqueeze(1).repeat(1, 2, 1).requires_grad_()
+        expected[1] /= 2
+        for grad in self._logsumexp_grads(
+            lambda y: torch.logsumexp(y, dim=(1, 2), keepdim=True).sum(), y
+        ):
+            self.assertEqual(
+                grad, expected.unsqueeze(1).repeat(1, 2, 1), equal_nan=True
+            )
+
+    def test_logsumexp_backward_overflow(self, device):
+        # The float16 result overflows to inf although every input is finite.
+        x = torch.zeros(1, 70000, device=device, dtype=torch.half, requires_grad=True)
+        self.assertEqual(torch.logsumexp(x, dim=1).item(), float("inf"))
+        for grad in self._logsumexp_grads(lambda x: torch.logsumexp(x, dim=1).sum(), x):
+            self.assertEqual(grad, torch.zeros_like(x))
+
+        # Rounding the result to float16 makes the per-slice sum 0.40625, so
+        # dividing grad by it first would overflow.
+        x = torch.full(
+            (3,), -4000.0, device=device, dtype=torch.half, requires_grad=True
+        )
+        upstream = torch.tensor(32768.0, device=device, dtype=torch.half)
+        for grad in self._logsumexp_grads(
+            lambda x: torch.logsumexp(x, dim=0), x, upstream
+        ):
+            self.assertEqual(grad, torch.full_like(x, 32768 / 3))
+
     @dtypes(torch.double)
     def test_cdist_gradgrad(self, device, dtype):
         # Second-order (double) backward for cdist / _cdist_backward. p < 1 is
