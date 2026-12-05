@@ -17,9 +17,6 @@ from torch.distributed.tensor.placement_types import Partial, Placement, Replica
 aten = torch.ops.aten
 prims = torch.ops.prims
 
-# Linear pointwise ops, split by linearity type.
-unary_linear_ops = [aten.to.dtype]
-
 
 # Partial rules for a pointwise op: a fixed list, or a callable that picks them
 # from the op's args_schema (e.g. by the value of a Python scalar arg). Contract
@@ -211,6 +208,11 @@ _BINARY_ADDITIVE_RULES: list[list[Placement]] = [
 
 for op in binary_additive_ops:
     _register_single_dim_pointwise(op, _BINARY_ADDITIVE_RULES)
+
+# complex(re, im) = re + i * im is linear in both args, so it takes add's sum/avg
+# rules. Those have no max/min rows, which complex must not get either: complex
+# numbers are unordered, so c10d cannot reduce a complex Partial("max"/"min").
+_register_single_dim_pointwise(aten.complex.default, _BINARY_ADDITIVE_RULES)
 
 # mul: partials propagate through either arg. div: only through numerator.
 binary_mul_ops = [
@@ -464,7 +466,6 @@ _register_single_dim_pointwise(
 # All-partial-preserving unary ops: P(x)->P(x) for all x.
 # TODO: positive should be removed once CIA (Copy Is All) optimizes it away.
 all_partial_preserving_unary_ops = [
-    aten.to.dtype,
     aten.positive.default,
 ]
 
