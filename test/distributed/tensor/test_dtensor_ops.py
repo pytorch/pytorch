@@ -147,14 +147,6 @@ dtensor_fails = {
     xfail("nn.functional.ctc_loss"),
     # 0-dim tensor edge cases: strategies don't handle scalar tensors
     xfail("transpose"),
-    xfail("polar"),
-    # conv stride+padding: TP convolution rejects stride != 1 with padding
-    xfail("nn.functional.conv1d"),
-    xfail("nn.functional.conv2d"),
-    xfail("nn.functional.conv3d"),
-    xfail("nn.functional.conv_transpose1d"),
-    xfail("nn.functional.conv_transpose2d"),
-    xfail("nn.functional.conv_transpose3d"),
     # "cannot resize variables that require grad" from test harness
     xfail("resize_"),
     xfail("resize_as_"),
@@ -352,7 +344,6 @@ dtensor_fails_no_strategy = {
     xfail("as_strided_scatter"),
     xfail("block_diag"),
     xfail("cdist"),
-    xfail("complex"),
     xfail("exponential"),
     xfail("fft.ihfft2"),
     xfail("fft.ihfftn"),

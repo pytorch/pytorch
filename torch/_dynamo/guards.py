@@ -90,13 +90,9 @@ from torch._C._functorch import (
     is_batchedtensor,
     is_functorch_wrapped_tensor,
 )
-from torch._dynamo.package import (
-    _globals_module,
-    _Missing,
-    _PRUNED_VALUE_PID,
-    FunctionPicklerBase,
-    SerializedCode,
-)
+from torch._dynamo._code_source import _globals_module
+from torch._dynamo._function_pickler import FunctionPicklerBase
+from torch._dynamo.package import _Missing, _PRUNED_VALUE_PID, SerializedCode
 from torch._dynamo.source import (
     get_global_source_name,
     get_local_source_name,
@@ -5479,9 +5475,7 @@ class GuardsStatePickler(FunctionPicklerBase):
             # live fake (TENSOR_MATCH, TYPE_MATCH) must not use this fallback.
             pytype = type(obj)
             is_param = isinstance(obj, torch.nn.Parameter)
-            if isinstance(  # noqa: ISINSTANCE_FAKE_TENSOR
-                obj, torch._subclasses.FakeTensor
-            ):
+            if torch._subclasses.fake_tensor.is_python_fake_tensor(obj):
                 pytype = torch.nn.Parameter if is_param else torch.Tensor
             elif is_fake and is_param and pytype is torch.Tensor:
                 # A C++ fake's own type is the real type, but a C++ fake

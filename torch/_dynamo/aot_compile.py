@@ -19,14 +19,10 @@ from typing import Any, Optional, TYPE_CHECKING
 
 import torch
 import torch.fx
+from torch._dynamo._function_pickler import FunctionPicklerBase
 from torch._dynamo.convert_frame import GraphRuntimeEnv
 from torch._dynamo.graph_utils import _graph_device_types
-from torch._dynamo.package import (
-    _collapse_device_types,
-    FunctionPicklerBase,
-    SerializedCode,
-    SystemInfo,
-)
+from torch._dynamo.package import _collapse_device_types, SerializedCode, SystemInfo
 
 from . import convert_frame, external_utils
 from .aot_compile_types import (
@@ -1431,7 +1427,8 @@ def aot_compile_fullgraph(
             raise AssertionError("guards_state must not be None")
 
         source_info = SourceInfo(inlined_sources=set())
-        for traced_code in graph_capture_output.traced_code:
+        traced_codes = {id(c): c for c in graph_capture_output.traced_code}
+        for traced_code in traced_codes.values():
             source_info.add_code(traced_code)
 
         artifacts = CompileArtifacts(

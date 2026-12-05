@@ -104,6 +104,23 @@ def _to_copy_single_dim_strategy(
 
 
 @register_single_dim_strategy(
+    aten.to.dtype,
+    schema_info=RuntimeSchemaInfo(1),
+    allow_unbacked_sharding=True,
+    allow_uneven_sharding=True,
+)
+def to_dtype_single_dim_strategy(
+    op: OpOverload, args_schema: ArgsType, kwargs_schema: KwargsType
+) -> list[list[Placement | _ShardingPlaceholder]]:
+    """Use _to_copy's rules for aten.to.dtype.
+
+    aten.to.dtype reaches DTensor only where it does not decompose to _to_copy
+    (e.g. under inference_mode), and must place its result the same way.
+    """
+    return _to_copy_single_dim_strategy(op, args_schema[:1], {"dtype": args_schema[1]})
+
+
+@register_single_dim_strategy(
     [
         aten.equal.default,
         aten.is_same_size.default,
@@ -1318,9 +1335,11 @@ def eye_out_single_dim_strategy(
 
 def _pass_through_partials(
     num_inputs: int = 1,
+    *,
+    reduce_ops: tuple[str, ...] = _PARTIAL_PASS_THROUGH_REDUCE_OPS,
 ) -> list[list[Placement | _ShardingPlaceholder]]:
-    """Pass-through strategies for all supported reduce ops."""
-    return [[Partial(op)] * (1 + num_inputs) for op in ("sum", "avg", "max", "min")]
+    """Pass-through strategies for reduce_ops (default: sum, avg, min and max)."""
+    return [[Partial(op)] * (1 + num_inputs) for op in reduce_ops]
 
 
 def _shard_inactive_dims(
@@ -1370,10 +1389,17 @@ def flip_single_dim_strategy(
 def fft_single_dim_strategy(
     op: OpOverload, args_schema: ArgsType, kwargs_schema: KwargsType
 ) -> list[list[Placement | _ShardingPlaceholder]]:
+    """Shard dims the FFT does not transform; pass Partial("sum"/"avg") through.
+
+    The DFT is linear, so it commutes with a pending sum or average but not
+    with a pending max or min: the DC bin sums its input, and the sum of
+    elementwise maxima is not the maximum of the per-rank sums.
+    """
     input_meta = args_schema[0]
     if not isinstance(input_meta, TensorMeta):
         raise AssertionError(f"Expected TensorMeta, got {type(input_meta)}")
     ndim = len(input_meta.shape)
     raw_dims = cast(list[int], args_schema[1])
     active_dims = {normalize_dim(d, ndim) for d in raw_dims}
-    return _shard_inactive_dims(ndim, active_dims) + _pass_through_partials()
+    linear_partials = _pass_through_partials(reduce_ops=Partial.LINEAR_REDUCE_OPS)
+    return _shard_inactive_dims(ndim, active_dims) + linear_partials
