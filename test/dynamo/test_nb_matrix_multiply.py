@@ -254,12 +254,12 @@ class TestNbMatrixMultiply(torch._dynamo.test_case.TestCase):
             x @= b
             return x.t
 
-        x = torch.randn(3, 3)
+        b, x = torch.randn(3, 3), torch.randn(3, 3)
         for fn in (matmul, rmatmul, imatmul, tensor_imatmul):
             with self.subTest(fn=fn.__name__):
                 torch._dynamo.reset()
                 opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-                self.assertEqual(opt_fn(Box(torch.eye(3)), x), fn(Box(torch.eye(3)), x))
+                self.assertEqual(opt_fn(Box(b), x), fn(Box(b), x))
 
     def test_compile_int_tensor_matmul(self):
         def fn(a, b):

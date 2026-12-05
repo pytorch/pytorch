@@ -2,6 +2,7 @@
 
 """Tests for the * and *= operators in PyTorch Dynamo (nb_multiply slot)."""
 
+import enum
 import operator
 import sys
 
@@ -80,9 +81,13 @@ class _IntSubWithMul(int):
         return "_IntSubWithMul.__rmul__"
 
 
-class _IntSubMulNotImplemented(int):
-    def __mul__(self, other):
-        return NotImplemented
+class _IntSubSuperSub(int):
+    def __sub__(self, other):
+        return super().__sub__(other)
+
+
+class _Perm(enum.IntFlag):
+    R = 4
 
 
 class _TensorBox:
@@ -93,11 +98,17 @@ class _TensorBox:
         return _TensorBox(self.t * other)
 
     def __rmul__(self, other):
-        return _TensorBox(other * self.t)
+        return _TensorBox(other * self.t + 1)
 
     def __imul__(self, other):
-        self.t = self.t * other
+        self.t = self.t * other + 2
         return self
+
+    def __rpow__(self, other):
+        return _TensorBox(other**self.t)
+
+    def __rfloordiv__(self, other):
+        return _TensorBox(other // self.t)
 
 
 class _TorchFunctionBox:
@@ -110,7 +121,7 @@ class _TorchFunctionBox:
         return func(*args, **(kwargs or {})) - 1
 
     def __mul__(self, other):
-        return self.t * other + 1
+        return NotImplemented
 
 
 class _RecordingMode(TorchFunctionMode):
@@ -669,8 +680,12 @@ class TestNbMultiply(torch._dynamo.test_case.TestCase):
             b *= x
             return b.t
 
+        def tensor_imul(b, x):
+            x *= b
+            return x.t
+
         x = torch.randn(3)
-        for fn in (mul, rmul, imul):
+        for fn in (mul, rmul, imul, tensor_imul):
             with self.subTest(fn=fn.__name__):
                 torch._dynamo.reset()
                 opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
@@ -679,42 +694,56 @@ class TestNbMultiply(torch._dynamo.test_case.TestCase):
                     fn(_TensorBox(torch.ones(3)), x),
                 )
 
-    def test_tensor_mul_int_subclass(self):
-        # Tensor.__mul__ accepts an int subclass, so its __rmul__ never runs,
-        # but its own __mul__ runs first when it is the left operand.
+    def test_tensor_binop_number_subclass(self):
+        # Tensor operators accept number subclasses, so these stay in the graph
         def fn(x, i, j):
-            return x * i, i * x, j * x, x.__mul__(j), x.__rmul__(j)
+            return x * i, x.__rmul__(i), type(j - x), _Perm.R & x.long()
 
-        args = (torch.randn(3), _IntSubWithMul(2), _IntSubMulNotImplemented(3))
+        args = (torch.randn(3), _IntSubWithMul(2), _IntSubSuperSub(3))
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(opt_fn(*args), fn(*args))
 
-    def test_tensor_mul_torch_function_object(self):
-        # Tensor.__mul__ dispatches to __torch_function__, so only the object's
-        # own __mul__ runs first, as the left operand.
+    def test_tensor_binop_torch_function_object(self):
+        # Tensor operators dispatch to __torch_function__, also after the
+        # object's own __mul__ returns NotImplemented.
         def fn(b, x):
-            return b * x, x * b
+            return b * x, x * b, b | x.long()
 
-        args = (_TorchFunctionBox(torch.ones(3)), torch.randn(3))
+        args = (_TorchFunctionBox(torch.ones(3, dtype=torch.long)), torch.randn(3))
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(opt_fn(*args), fn(*args))
 
-    def test_tensor_mul_user_defined_torch_function_mode(self):
-        # The arg parser rejects the box before Tensor.__mul__ reaches the mode,
-        # so the mode only sees the box's own tensor multiply.
-        def fn(b, x):
+    def test_tensor_binop_user_defined_torch_function_mode(self):
+        # The arg parser rejects the box before Tensor.__mul__ reaches the mode.
+        # Tensor.__rpow__ and Tensor.__floordiv__ are written in Python and pass
+        # the box to the mode first, so those graph break. After the break the
+        # mode sees the Python wrapper's name, so only count those calls.
+        def mul(b, x):
             return (x * b).t
 
-        args = (_TensorBox(torch.ones(3)), torch.randn(3))
-        with _RecordingMode() as eager_mode:
-            expected = fn(*args)
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        with _RecordingMode():
-            opt_fn(*args)
-        with _RecordingMode() as compiled_mode:
-            actual = opt_fn(*args)
-        self.assertEqual(actual, expected)
-        self.assertEqual(compiled_mode.funcs, eager_mode.funcs)
+        def pow(b, x):
+            return (x**b).t
+
+        def floordiv(b, x):
+            return (x // b).t
+
+        args = (_TensorBox(torch.full((3,), 2.0)), torch.randn(3))
+        for fn in (mul, pow, floordiv):
+            with self.subTest(fn=fn.__name__):
+                torch._dynamo.reset()
+                with _RecordingMode() as eager_mode:
+                    expected = fn(*args)
+                opt_fn = torch.compile(fn, backend="eager", fullgraph=fn is mul)
+                for _ in range(2):  # tracing run, then cached run
+                    with _RecordingMode() as compiled_mode:
+                        actual = opt_fn(*args)
+                    self.assertEqual(actual, expected)
+                    if fn is mul:
+                        self.assertEqual(compiled_mode.funcs, eager_mode.funcs)
+                    else:
+                        self.assertEqual(
+                            len(compiled_mode.funcs), len(eager_mode.funcs)
+                        )
 
 
 instantiate_parametrized_tests(TestNbMultiply)

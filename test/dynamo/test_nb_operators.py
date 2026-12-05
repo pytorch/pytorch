@@ -1317,7 +1317,8 @@ class TestNbSub(torch._dynamo.test_case.TestCase):
         result = os1 - os2
         self.assertEqual(result, OrderedSet([1]))
 
-    def test_tensor_sub_user_defined(self):
+    @parametrize("name", ["isub", "rsub", "tensor_isub"])
+    def test_tensor_sub_user_defined(self, name):
         # https://github.com/pytorch/pytorch/issues/200455
         class Box:
             def __init__(self, t):
@@ -1342,24 +1343,10 @@ class TestNbSub(torch._dynamo.test_case.TestCase):
             x -= b
             return x.t
 
+        fn = {f.__name__: f for f in (isub, rsub, tensor_isub)}[name]
         x = torch.randn(3)
-        for fn in (isub, rsub, tensor_isub):
-            with self.subTest(fn=fn.__name__):
-                torch._dynamo.reset()
-                opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-                self.assertEqual(
-                    opt_fn(Box(torch.ones(3)), x), fn(Box(torch.ones(3)), x)
-                )
-
-    def test_tensor_add_int_subclass(self):
-        # Tensor.__add__ accepts an int subclass, so its __radd__ never runs
-        class Int(int):
-            def __radd__(self, other):
-                return "Int.__radd__"
-
-        opt_fn = torch.compile(lambda x, i: x + i, backend="eager", fullgraph=True)
-        x = torch.randn(3)
-        self.assertEqual(opt_fn(x, Int(3)), x + 3)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(Box(torch.ones(3)), x), fn(Box(torch.ones(3)), x))
 
 
 class _AddNotImplemented:
@@ -1790,6 +1777,16 @@ class TestNbAdd(torch._dynamo.test_case.TestCase):
         y = torch.randn(4)
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(opt_fn(x, y), fn(x, y))
+
+    def test_tensor_add_int_subclass(self):
+        # Tensor.__add__ accepts an int subclass, so its __radd__ never runs
+        class Int(int):
+            def __radd__(self, other):
+                return "Int.__radd__"
+
+        opt_fn = torch.compile(lambda x, i: x + i, backend="eager", fullgraph=True)
+        x = torch.randn(3)
+        self.assertEqual(opt_fn(x, Int(3)), x + 3)
 
 
 instantiate_parametrized_tests(TestNbOr)

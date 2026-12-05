@@ -301,34 +301,40 @@ _USER_BINOP_DUNDERS: dict[Callable[..., Any], tuple[str, ...]] = {
 }
 
 
+# Tensor operators written in Python, e.g. Tensor.__rpow__, dispatch to an active
+# torch function mode before they reject a user-defined operand.
+_PY_TENSOR_BINOPS = {
+    fn
+    for fn, dunders in _USER_BINOP_DUNDERS.items()
+    if any(
+        inspect.isfunction(getattr(torch.Tensor, f"__{p}{dunders[-1][2:]}", None))
+        for p in ("", "r", "i")
+    )
+}
+
+
 def _calls_user_binop(
     fn: Callable[..., Any], a: VariableTracker, b: VariableTracker
 ) -> bool:
-    """Whether eager calls the user-defined object's operator method for ``fn(a, b)``
-    when the other operand is a Tensor, e.g. ``Box.__rmul__`` for ``tensor * box``."""
+    """Whether ``fn(a, b)`` should run the user-defined object's operator method
+    when the other operand is a Tensor, e.g. ``Box.__rmul__`` for ``tensor * box``.
+
+    Number subclasses and ``__torch_function__`` objects keep the graph path:
+    Tensor operators accept the former and dispatch on the latter.
+    """
     if isinstance(a, UserDefinedObjectVariable) and b.is_tensor():
-        user, user_is_lhs = a, True
+        user, tensor = a, b
     elif isinstance(b, UserDefinedObjectVariable) and a.is_tensor():
-        user, user_is_lhs = b, False
+        user, tensor = b, a
     else:
         return False
-    cls = user.python_type()
-    if issubclass(cls, torch.Tensor):
+    # an ndarray builds an object array rather than deferring to the object
+    if isinstance(tensor, variables.NumpyNdarrayVariable):
         return False
-    number = next((t for t in (int, float, complex) if issubclass(cls, t)), None)
-    if number is not None:
-        # Tensor operators accept Python numbers, so e.g. the __radd__ of an int
-        # subclass never runs for ``tensor + A(3)``, but an __mul__ that A
-        # overrides runs first for ``A(3) * tensor``.
-        return user_is_lhs and any(
-            getattr(cls, d, None) is not getattr(number, d, None)
-            for d in _USER_BINOP_DUNDERS[fn]
-        )
-    if not has_torch_function(user):
-        return True
-    # A Tensor operator dispatches to __torch_function__ first, so only the left
-    # operand's own method runs before it.
-    return user_is_lhs and any(hasattr(cls, d) for d in _USER_BINOP_DUNDERS[fn])
+    cls = user.python_type()
+    return not issubclass(
+        cls, (torch.Tensor, int, float, complex)
+    ) and not has_torch_function(user)
 
 
 # Sentinel for `inspect.getattr_static` lookups that must distinguish
@@ -1410,7 +1416,12 @@ class BuiltinVariable(BaseBuiltinVariable):
                         args: list[VariableTracker],
                         kwargs: dict[str, VariableTracker],
                     ) -> VariableTracker | None:
-                        if _calls_user_binop(fn, *args):
+                        from .torch_function import can_dispatch_torch_function
+
+                        if _calls_user_binop(fn, *args) and not (
+                            fn in _PY_TENSOR_BINOPS
+                            and can_dispatch_torch_function(tx, args, kwargs)
+                        ):
                             return user_binop_handler(tx, *args)
                         return obj._handle_insert_op_in_graph(tx, args, kwargs)
 
