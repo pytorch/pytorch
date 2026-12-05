@@ -410,7 +410,7 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
       if (inputs[i+batchCounter].get().numel() > 0) {
         dimSize = inputs[i+batchCounter].get().size(dimension);
         if (isInOutAligned) {
-          auto t = inputs[i+batchCounter].get();
+          const Tensor& t = inputs[i+batchCounter].get();
           // similarly to output stride, we cannot trust stride value to
           // determine slice size if the corresponding dimension is 1
           // we have to multiply all the subsequent sizes
