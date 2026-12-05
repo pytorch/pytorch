@@ -251,7 +251,7 @@ To visualize the sharding of a DTensor that have less than 3 dimensions, DTensor
 ## Experimental Features
 
 `DTensor` also provides a set of experimental features. These features are either in prototyping stage, or the basic
-functionality is done and but looking for user feedbacks. Please submit a issue to PyTorch if you have feedbacks to
+functionality is done and but looking for user feedbacks. Please submit an issue to PyTorch if you have feedbacks to
 these features.
 
 ```{eval-rst}
