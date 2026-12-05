@@ -3,6 +3,10 @@
 #include <torch/csrc/distributed/c10d/Store.hpp>
 #include "TestUtils.hpp"
 
+#include <atomic>
+#include <limits>
+#include <thread>
+
 #include <gtest/gtest.h>
 
 namespace c10d {
@@ -39,6 +43,43 @@ inline void deleteKey(
     Store& store,
     const std::string& key) {
   store.deleteKey(key);
+}
+
+inline void testAddOverflow(Store& writer, Store& reader) {
+  const auto max = std::numeric_limits<int64_t>::max();
+  const auto min = std::numeric_limits<int64_t>::min();
+
+  EXPECT_EQ(writer.add("counter", max - 1), max - 1);
+  EXPECT_EQ(reader.add("counter", 1), max);
+  EXPECT_THROW(writer.add("counter", 1), c10::DistStoreError);
+  check(reader, "counter", std::to_string(max));
+  EXPECT_EQ(reader.add("counter", -1), max - 1);
+
+  EXPECT_EQ(writer.add("negative", min + 1), min + 1);
+  EXPECT_EQ(reader.add("negative", -1), min);
+  EXPECT_THROW(writer.add("negative", -1), c10::DistStoreError);
+  check(reader, "negative", std::to_string(min));
+  EXPECT_EQ(reader.add("negative", 1), min + 1);
+  EXPECT_EQ(reader.add("negative", max), 0);
+
+  EXPECT_EQ(writer.add("concurrent", max - 1), max - 1);
+  std::atomic<int> successes{0};
+  std::atomic<int> overflows{0};
+  auto increment = [&](Store& store) {
+    try {
+      EXPECT_EQ(store.add("concurrent", 1), max);
+      ++successes;
+    } catch (const c10::DistStoreError&) {
+      ++overflows;
+    }
+  };
+  std::thread a([&] { increment(writer); });
+  std::thread b([&] { increment(reader); });
+  a.join();
+  b.join();
+  EXPECT_EQ(successes.load(), 1);
+  EXPECT_EQ(overflows.load(), 1);
+  check(reader, "concurrent", std::to_string(max));
 }
 
 } // namespace test
