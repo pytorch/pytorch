@@ -51,6 +51,7 @@ from torch.fx.passes._tensorify_python_scalars import tensorify_python_scalars
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.types import IntLikeType, py_sym_types
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
+from torch.utils.checkpoint import CheckpointPolicy
 from torchgen.utils import dataclass_repr
 
 from .. import config
@@ -61,7 +62,7 @@ from .autograd_cache import (
     should_use_remote_autograd_cache,
 )
 from .codegen import aggregate_runtime_wrapper_sources
-from .descriptors import AOTOutput, ForwardTokenAOTInput, PlainAOTOutput
+from .descriptors import AOTOutput, ForwardTokenAOTInput, PlainAOTInput, PlainAOTOutput
 from .graph_capture import aot_dispatch_autograd_graph, aot_dispatch_base_graph
 from .logging_utils import get_aot_graph_name, track_graph_compiling
 from .runtime_wrappers import (
@@ -89,6 +90,7 @@ from .schemas import (
     AOTState,
     FlatFn,
     FxValue,
+    InputAliasInfo,
     MutationType,
     SubclassMeta,
     ViewAndMutationMeta,
@@ -160,6 +162,9 @@ def maybe_skip_decompose(aot_config: AOTConfig) -> Generator[AOTConfig, None, No
 #
 # As for now in context we expose forward graph, backward graph and current saved node,
 # which contains node.meta with additional information about that fx.Node.
+# A graph input marked for these hooks (see
+# `torch._functorch.config.saved_tensors_hooks_filtering_mode`) has
+# node.meta["saved_tensors_hooks_input"] = True.
 # Warning: This API may change without backward compatibility.
 @contextmanager
 def _saved_tensor_hook_context(state: dict[str, Any]) -> Generator[None, None, None]:
@@ -1568,6 +1573,33 @@ def maybe_inline_graph_saved_tensors_hooks(
         fw_g_inputs = fw_g.find_nodes(op="placeholder")
         exclude_set = {fw_g_inputs[i].name for i in static_input_indices}
 
+    # Marked inputs saved for backward reach the hooks in every mode, which
+    # find them through node.meta["saved_tensors_hooks_input"].
+    marked = set(aot_config.saved_tensors_hooks_input_indices or ())
+    if marked:
+        saved_nodes: set[torch.fx.Node] = set()
+        torch.fx.map_arg(fw_outs_saved_for_bw, saved_nodes.add)
+        for node in fw_g.find_nodes(op="placeholder"):
+            desc = node.meta.get("desc")
+            if (
+                isinstance(desc, PlainAOTInput)
+                and desc.idx in marked
+                and node in saved_nodes
+            ):
+                node.meta["saved_tensors_hooks_input"] = True
+                if allow_set is not None:
+                    allow_set.add(node.name)
+                if exclude_set is not None:
+                    exclude_set.discard(node.name)
+        log.debug(
+            "saved tensors hooks: marked inputs saved for backward: %s",
+            [
+                n.name
+                for n in fw_g.find_nodes(op="placeholder")
+                if n.meta.get("saved_tensors_hooks_input")
+            ],
+        )
+
     if (allow_set is not None) and (not allow_set):
         # This means we have empty whitelist,
         # No donated (intermediate) saved.
@@ -2054,6 +2086,106 @@ def _log_fw_bw_graphs(
     return fw_module_str, bw_module_str
 
 
+# The view ops replayed from a marked input: they depend only on its size and
+# strides, not on its storage offset (`as_strided`, `view_as_complex`,
+# `view.dtype`) or its conjugate bit (`view_as_real`), which a hook that
+# rebuilds the input need not keep.
+_REPLAYABLE_VIEWS = (
+    torch.ops.aten.alias.default,
+    torch.ops.aten.diagonal.default,
+    torch.ops.aten.expand.default,
+    torch.ops.aten.narrow.default,
+    torch.ops.aten.permute.default,
+    torch.ops.aten.select.int,
+    torch.ops.aten.slice.Tensor,
+    torch.ops.aten.split.Tensor,
+    torch.ops.aten.split_with_sizes.default,
+    torch.ops.aten.squeeze.default,
+    torch.ops.aten.squeeze.dim,
+    torch.ops.aten.squeeze.dims,
+    torch.ops.aten.t.default,
+    torch.ops.aten.transpose.int,
+    torch.ops.aten.unbind.int,
+    torch.ops.aten.unflatten.int,
+    torch.ops.aten.unsqueeze.default,
+    torch.ops.aten.view.default,
+)
+
+
+def _recompute_views_of_marked_inputs(
+    fx_g: torch.fx.GraphModule,
+    primals: list[torch.fx.Node],
+    input_info: list[InputAliasInfo],
+    marked: set[int],
+    num_fwd_outputs: int,
+) -> None:
+    """Backward often saves a view of an input instead of the input itself:
+    `mm` saves its transpose, `linear` on a 3D input a 2D reshape. Tags the
+    views of marked inputs that backward uses `MUST_RECOMPUTE`, so that the
+    partitioner saves the marked input, which then reaches the inlined saved
+    tensors hooks, and replays the view in backward.
+
+    Views that backward does not use are left alone. So are inputs the graph
+    mutates (backward would recompute the view from the mutated data), views
+    that already have a recompute policy, and view ops not in
+    `_REPLAYABLE_VIEWS`, which may depend on more of the input than its size
+    and strides.
+    The tags are optional: the default partitioner drops them in a graph with
+    an impure forward op, which it rejects once a recompute tag is set."""
+    partitioners = torch._functorch.partitioners
+    bases = {
+        node
+        for node, info in zip(primals, input_info)
+        if isinstance(node.meta.get("desc"), PlainAOTInput)
+        and node.meta["desc"].idx in marked
+        and info.mutation_type == MutationType.NOT_MUTATED
+    }
+    views: list[torch.fx.Node] = []
+    for node in fx_g.graph.nodes:
+        if "recompute" in node.meta or not node.args or node.args[0] not in bases:
+            continue
+        # A multi-output view (split, chunk, unbind) is used through getitem.
+        is_view = node.op == "call_function" and (
+            node.target is operator.getitem or node.target in _REPLAYABLE_VIEWS
+        )
+        if is_view:
+            bases.add(node)
+            views.append(node)
+    if not views:
+        return
+    # The joint graph's forward: what the forward outputs are computed from.
+    fwd_outputs, bwd_outputs, _, _ = partitioners._extract_fwd_bwd_outputs(
+        fx_g, num_fwd_outputs=num_fwd_outputs
+    )
+    forward: set[torch.fx.Node] = set()
+    stack = [n for n in fwd_outputs if isinstance(n, torch.fx.Node)]
+    while stack:
+        node = stack.pop()
+        if node not in forward:
+            forward.add(node)
+            stack.extend(node.all_input_nodes)
+    # A view is used by backward if a backward op or a backward output uses it;
+    # a forward output alone is not a use.
+    used = {n for n in bwd_outputs if isinstance(n, torch.fx.Node)}
+    for node in reversed(views):
+        if any(
+            (user not in forward and user.op != "output") or user in used
+            for user in node.users
+        ):
+            used.add(node)
+    for node in views:
+        if node in used:
+            node.meta["recompute"] = CheckpointPolicy.MUST_RECOMPUTE
+            # Marks the tag optional for the default partitioner, and keeps
+            # min-cut's CSE from merging the view into an untagged copy.
+            node.meta["saved_tensors_hooks_input_view"] = True
+    log.debug(
+        "saved tensors hooks: marked inputs %s; views recomputed in backward: %s",
+        sorted(marked),
+        [node.name for node in views if node in used],
+    )
+
+
 def _partition_joint_graph_into_fw_bw(
     fx_g: torch.fx.GraphModule,
     joint_inputs: list[Any] | tuple[list[Any], list[Any]],
@@ -2108,6 +2240,16 @@ def _partition_joint_graph_into_fw_bw(
             and info.mutation_type == MutationType.MUTATED_OUT_GRAPH
         ):
             node.meta["aot_runtime_epilogue_input_mutation"] = True
+
+    marked = set(aot_config.saved_tensors_hooks_input_indices or ())
+    if marked and _should_disable_saved_tensors_hooks():
+        _recompute_views_of_marked_inputs(
+            fx_g,
+            primals,
+            inner_input_info,
+            marked,
+            num_inner_fwd_outputs,
+        )
 
     # fx_g's primals are the unwrapped inputs, whose static positions are in
     # inner_meta.

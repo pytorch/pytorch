@@ -5349,6 +5349,30 @@ class TestGuardSerialization(TestGuardSerializationBase):
         with torch.autograd.graph.saved_tensors_hooks(*hooks("v2")):
             self._test_check_fn(loaded, loaded, {"x": x}, False)
 
+    def test_autograd_saved_tensors_hooks_compare_input_keys(self):
+        def fn(x):
+            return x + 1
+
+        def hooks(keys):
+            pack = torch.fx.symbolic_trace(lambda x: x * 2)
+            unpack = torch.fx.symbolic_trace(lambda x: x / 2)
+            pack.meta["saved_tensors_hooks_input_keys"] = keys
+            return pack, unpack
+
+        x = torch.randn(3, 2)
+        with torch.autograd.graph.saved_tensors_hooks(*hooks(("a", "b"))):
+            ref, loaded = self._test_serialization(
+                "AUTOGRAD_SAVED_TENSORS_HOOKS", fn, x
+            )
+        for keys, expected in (
+            (("b", "a"), True),
+            (("b",), False),
+            ((), False),
+            (("a,b",), False),
+        ):
+            with torch.autograd.graph.saved_tensors_hooks(*hooks(keys)):
+                self._test_check_fn(loaded, loaded, {"x": x}, expected)
+
     def test_autograd_saved_tensors_hooks_reuses_result_per_hook_set(self):
         def fn(x):
             return x + 1

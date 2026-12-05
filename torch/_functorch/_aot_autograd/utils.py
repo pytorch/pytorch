@@ -920,6 +920,20 @@ def top_saved_tensors_hooks() -> Any:
     return torch._C._autograd._top_saved_tensors_default_hooks(True)
 
 
+def saved_tensors_hooks_input_keys(pack_hook: torch.fx.GraphModule) -> frozenset[str]:
+    """The keys of `torch._dynamo.mark_saved_tensors_hooks_input` marks whose
+    inputs this pack hook claims."""
+    keys = pack_hook.meta.get("saved_tensors_hooks_input_keys", ())
+    if not isinstance(keys, (tuple, list, set, frozenset)) or not all(
+        isinstance(k, str) for k in keys
+    ):
+        raise TypeError(
+            'meta["saved_tensors_hooks_input_keys"] must be a tuple, list or set '
+            f"of strings, got {keys!r}"
+        )
+    return frozenset(keys)
+
+
 def saved_tensors_hooks_are_inlineable(hooks: Any) -> bool:
     if not hooks:
         return False
