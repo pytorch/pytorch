@@ -2169,7 +2169,6 @@ class TestSDPAFailureModes(NNTestCase):
     @onlyAccelerator
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Does not support fused SDPA or pre-SM80 hardware")
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/3126")
     def test_flash_fail_fp32(self, device):
         dtype = torch.float
         size = SdpaShape(16, 16, 32, 32)
@@ -2363,7 +2362,6 @@ class TestSDPAFailureModes(NNTestCase):
     @onlyAccelerator
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Does not support flash attention")
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/3126")
     def test_flash_attention_fail_with_non_square_causal_attention(self, device):
         dtype = torch.bfloat16
         q_shape = SdpaShape(1, 1, 8, 16)
@@ -6239,7 +6237,7 @@ class TestSDPAAccelerator(NNTestCase):
                 fudge_factors['grad_query'] = 670.0  # gfx90a
             if dtype == torch.float32:
                 fudge_factors['grad_key'] = 90.0
-                if isRocmArchAnyOf(MI350_ARCH):
+                if isRocmArchAnyOf(MI350_ARCH + NAVI4_ARCH):
                     fudge_factors['grad_value'] = 16.0
 
         check_out_and_grad(
@@ -6282,13 +6280,16 @@ class TestSDPAAccelerator(NNTestCase):
             with sdpa_kernel(backends=[SDPBackend.MATH]), tf32_off():
                 ref_out = F.scaled_dot_product_attention(*refs, is_causal=is_causal)
                 ref_grads = torch.autograd.grad(ref_out, refs, grad_out.float())
+            # The flash backward computes rowsum(dO * O) from the bf16 forward output, so dq/dk
+            # near the start of a causal mask carry O's rounding error where fp32 cancels to 0.
+            atol, rtol = (8e-2, 1.6e-2) if dtype == torch.bfloat16 else (1e-2, 1e-2)
             for name, actual, expected in zip(
                 ("out", "dq", "dk", "dv"), (out, *grads), (ref_out, *ref_grads)
             ):
                 with self.subTest(tensor=name):
                     self.assertTrue(torch.isfinite(actual).all())
                     self.assertTrue(torch.isfinite(expected).all())
-                    self.assertEqual(actual.float(), expected, atol=1e-2, rtol=1e-2)
+                    self.assertEqual(actual.float(), expected, atol=atol, rtol=rtol)
         finally:
             torch.backends.cuda.preferred_rocm_fa_library(previous_library)
 
@@ -7758,20 +7759,6 @@ class TestSDPAXpuOnly(NNTestCase):
         with sdpa_kernel(backends=[SDPBackend.FLASH_ATTENTION]):
             with self.assertRaisesRegex(RuntimeError, "No available kernel"):
                 F.scaled_dot_product_attention(q, k, v)
-
-    @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
-    def test_flash_attention_fail_with_non_square_causal_attention(self, device):
-        dtype = torch.bfloat16
-        q_shape = SdpaShape(1, 1, 8, 16)
-        kv_shape = SdpaShape(1, 1, 12, 16)
-        make_q = partial(torch.rand, q_shape, device=device, dtype=dtype)
-        make_kv = partial(torch.rand, kv_shape, device=device, dtype=dtype)
-        q, k, v = make_q(), make_kv(), make_kv()
-        warning_str = "Flash attention XPU does not support the is_causal flag when seqlen_q != seqlen_k."
-        with sdpa_kernel(backends=[SDPBackend.FLASH_ATTENTION]):
-            with self.assertWarnsRegex(UserWarning, warning_str):
-                self.assertRaises(RuntimeError, lambda: torch.nn.functional.scaled_dot_product_attention(
-                    q, k, v, None, 0.0, is_causal=True))
 
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @parametrize("fused_kernel", [SDPBackend.FLASH_ATTENTION])

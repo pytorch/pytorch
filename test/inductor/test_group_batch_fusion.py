@@ -5,6 +5,7 @@ import contextlib
 import copy
 import operator
 import unittest
+from unittest.mock import patch
 
 import torch
 import torch._dynamo
@@ -642,6 +643,7 @@ class TestGroupBatchFusion(TestCase):
         self.assertEqual(default["min_fuse_set_size"], 2)
         self.assertTrue(default["static_widths_only"])
         self.assertEqual(default["max_fuse_tensor_bytes_batch_linear_lhs"], 4 << 20)
+        self.assertTrue(default["skip_user_visible"])
 
         class M(torch.nn.Module):
             def __init__(self):
@@ -670,6 +672,7 @@ class TestGroupBatchFusion(TestCase):
         # A bare string is a single device, not a substring to search for.
         self.assertTrue(_option_matches_graph_devices({"devices": "xpu"}, {"xpu"}))
         self.assertFalse(_option_matches_graph_devices({"devices": "xpu"}, {"xp"}))
+        self.assertTrue(_option_matches_graph_devices({"devices": "cpu,xpu"}, {"xpu"}))
         self.assertTrue(_option_matches_graph_devices({"devices": "xpu:0"}, {"xpu"}))
         self.assertTrue(
             _option_matches_graph_devices({"devices": torch.device("xpu")}, {"xpu"})
@@ -683,6 +686,8 @@ class TestGroupBatchFusion(TestCase):
         self.assertTrue(_option_matches_graph_devices({"devices": None}, {"cuda"}))
         with self.assertRaisesRegex(ValueError, "invalid devices 7"):
             _option_matches_graph_devices({"devices": 7}, {"cuda"})
+        with self.assertRaisesRegex(ValueError, "batch_linear_lhs: invalid devices 7"):
+            _option_matches_graph_devices({"devices": 7}, {"cuda"}, "batch_linear_lhs")
         with self.assertRaisesRegex(ValueError, "invalid devices entry"):
             _option_matches_graph_devices({"devices": ("xpu", 7)}, {"cuda"})
 
@@ -839,7 +844,12 @@ class TestGroupBatchFusion(TestCase):
         # remembered so the same subset is not walked and declined again.
         class M(torch.nn.Module):
             def forward(self, x, w1, w2, w3):
-                return torch.mm(x, w1.t()), torch.mm(x, w2.t()), torch.mm(x, w3.t())
+                outs = (
+                    torch.mm(x, w1.t()),
+                    torch.mm(x, w2.t()),
+                    torch.mm(x, w3.t()),
+                )
+                return (*outs, torch.stack(outs).sum(0))
 
         module = M().eval()
         x = torch.randn(32, 64)
@@ -883,11 +893,62 @@ class TestGroupBatchFusion(TestCase):
             self.assertEqual(counters["inductor"]["batch_linear_lhs"], 0)
         counters.clear()
 
+    def test_batch_linear_lhs_explicit_post_grad_options_fuse(self):
+        # The explicit post-grad entry wins and is the one that fuses: a pair
+        # fuses with min_fuse_set_size: 2 while the legacy pre-grad key asks 3.
+        class M(torch.nn.Module):
+            def forward(self, x, w1, w2):
+                return torch.mm(x, w1.t()), torch.mm(x, w2.t())
+
+        module = M().eval()
+        x = torch.randn(32, 64)
+        w1 = torch.randn(16, 64)
+        w2 = torch.randn(32, 64)
+        with torch._inductor.config.patch(
+            pre_grad_fusion_options={
+                "batch_linear_lhs": {"min_fuse_set_size": 3},
+            },
+            post_grad_fusion_options={
+                "batch_linear_lhs": {"min_fuse_set_size": 2},
+            },
+        ):
+            counters.clear()
+            with torch.no_grad():
+                expected = module(x, w1, w2)
+                actual = torch.compile(module, fullgraph=True)(x, w1, w2)
+            self.assertEqual(actual, expected)
+            self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+        counters.clear()
+
     def test_batch_linear_lhs_default_options_fuse_fake_xpu_graph(self):
         # Pin the shipped post_grad_fusion_options against the pass without
-        # an XPU device: a fake-xpu graph under the defaults must produce
-        # exactly one fusion. Dropping a shipped key, or making the guards
-        # or cap over-restrictive, turns this into zero.
+        # an XPU device: a fake-xpu graph with pointwise-consumed projections
+        # must fuse under the defaults. The next test pins the user-visible
+        # exclusion.
+        def f(x, w1, w2):
+            return torch.sigmoid(torch.mm(x, w1.t())), torch.sigmoid(
+                torch.mm(x, w2.t())
+            )
+
+        with FakeTensorMode():
+            fake_inputs = [
+                torch.randn(32, 64, device="xpu"),
+                torch.randn(16, 64, device="xpu"),
+                torch.randn(32, 64, device="xpu"),
+            ]
+            gm = make_fx(f)(*fake_inputs)
+
+        counters.clear()
+        opts = default_graph_search_options.copy()
+        opts.update(config.post_grad_fusion_options["batch_linear_lhs"])
+        rule = BatchLinearLHSFusion(graph_search_options=opts)
+        apply_group_batch_fusion(gm.graph, rule)
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+        counters.clear()
+
+    def test_batch_linear_lhs_default_options_skip_fake_xpu_user_visible(self):
+        # The shipped default leaves returned projections unfused so their
+        # contiguous output copies stay off the default path.
         def f(x, w1, w2):
             return torch.mm(x, w1.t()), torch.mm(x, w2.t())
 
@@ -904,7 +965,49 @@ class TestGroupBatchFusion(TestCase):
         opts.update(config.post_grad_fusion_options["batch_linear_lhs"])
         rule = BatchLinearLHSFusion(graph_search_options=opts)
         apply_group_batch_fusion(gm.graph, rule)
-        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 1)
+        self.assertEqual(counters["inductor"]["batch_linear_lhs"], 0)
+        counters.clear()
+
+    def test_batch_linear_lhs_default_graph_device_filter_fake_graphs(self):
+        def f(x, w1, w2):
+            return torch.sigmoid(torch.mm(x, w1.t())), torch.sigmoid(
+                torch.mm(x, w2.t())
+            )
+
+        def build(device):
+            with FakeTensorMode():
+                fake_inputs = [
+                    torch.randn(32, 64, device=device),
+                    torch.randn(16, 64, device=device),
+                    torch.randn(32, 64, device=device),
+                ]
+                return make_fx(f)(*fake_inputs)
+
+        for device, expected in (("cpu", 0), ("xpu", 1)):
+            gm = build(device)
+            counters.clear()
+            torch._inductor.fx_passes.group_batch_fusion.group_batch_fusion_passes(
+                gm.graph, pre_grad=False
+            )
+            self.assertEqual(counters["inductor"]["batch_linear_lhs"], expected)
+            counters.clear()
+
+    def test_batch_linear_lhs_default_drops_graph_without_matmul(self):
+        def f(x):
+            return torch.sigmoid(x)
+
+        with FakeTensorMode():
+            gm = make_fx(f)(torch.randn(32, 64, device="xpu"))
+
+        counters.clear()
+        with patch.object(
+            torch._inductor.fx_passes.group_batch_fusion,
+            "apply_group_batch_fusion",
+        ) as apply:
+            torch._inductor.fx_passes.group_batch_fusion.group_batch_fusion_passes(
+                gm.graph, pre_grad=False
+            )
+        apply.assert_not_called()
         counters.clear()
 
     @parametrize("dynamic", [False, True])
@@ -1688,6 +1791,17 @@ class TestGroupBatchFusion(TestCase):
         )
         mm.meta["val"] = torch.randn(4, 6)
         self.assertIsNone(BatchLinearLHSFusion().match(mm))
+
+    def test_batch_linear_lhs_reaches_user_visible_output_static_call(self):
+        gm = torch.fx.symbolic_trace(lambda x: x + 1)
+        add = next(node for node in gm.graph.nodes if node.op == "call_function")
+        self.assertTrue(
+            BatchLinearLHSFusion._reaches_user_visible_output(add, gm.graph)
+        )
+        visible = BatchLinearLHSFusion._user_visible_outputs(gm.graph)
+        self.assertTrue(
+            BatchLinearLHSFusion._reaches_user_visible_output(add, gm.graph, visible)
+        )
 
     def test_batch_linear_lhs_stage_config_migration(self):
         from torch._inductor.fx_passes.group_batch_fusion import (
