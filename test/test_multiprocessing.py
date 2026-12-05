@@ -1064,10 +1064,17 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
                     )
             for dev in range(2 if peer else 1):
                 start = 3 * dev
-                tensors.extend(
-                    mp.reductions.rebuild_cuda_tensor(**dict(s, storage_device=dev))
-                    for s in specs[start : start + 3]
-                )
+                try:
+                    tensors.extend(
+                        mp.reductions.rebuild_cuda_tensor(**dict(s, storage_device=dev))
+                        for s in specs[start : start + 3]
+                    )
+                except RuntimeError as e:
+                    # Sandboxed containers (e.g. the GB300 CI pods) may block
+                    # pidfd_getfd, which expandable-segments IPC relies on.
+                    if expandable and "pidfd_getfd: Operation not permitted" in str(e):
+                        self.skipTest("pidfd_getfd is not permitted in this sandbox")
+                    raise
                 self.assertEqual([t.device.index for t in tensors[start:]], [dev] * 3)
                 self.assertEqual(tensors[start:], [1, 1, 1])
                 self.assertEqual(
