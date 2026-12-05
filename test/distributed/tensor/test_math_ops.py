@@ -1860,6 +1860,29 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(out_0.placements[0].reduce_op, "sum")
 
     @with_comms
+    def test_inf_norm_with_empty_shard(self):
+        # Shard(0) splits with torch.chunk sizes, so 1 row, or 5 rows on 4
+        # ranks (2, 2, 1, 0), leaves some rank an empty shard. max and min have
+        # no identity, so that rank cannot take the local inf/-inf norm while
+        # the other ranks wait for it in the all-reduce.
+        device_mesh = self.build_device_mesh()
+
+        torch.manual_seed(0)
+        for rows in (1, self.world_size + 1):
+            grad = torch.randn(rows, 8, device=self.device_type)
+            sharded_grad = distribute_tensor(grad, device_mesh, [Shard(0)])
+            for ord in (float("inf"), float("-inf")):
+                with self.subTest(rows=rows, ord=ord):
+                    out = torch.linalg.vector_norm(sharded_grad, ord)
+                    self.assertEqual(
+                        out.full_tensor(), torch.linalg.vector_norm(grad, ord)
+                    )
+                    (foreach_out,) = torch._foreach_norm([sharded_grad], ord)
+                    self.assertEqual(
+                        foreach_out.full_tensor(), torch._foreach_norm([grad], ord)[0]
+                    )
+
+    @with_comms
     def test_inf_norm_of_pending_partial(self):
         # inf/-inf norms reduce a pending Partial("max"/"min") input first: abs
         # is not monotone, so norms of the local values can disagree with the

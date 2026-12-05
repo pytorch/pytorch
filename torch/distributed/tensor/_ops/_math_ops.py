@@ -1036,11 +1036,47 @@ def _dim_keepdim_from_schema(
     return dim, keepdim
 
 
+def _no_empty_inf_norm_shard_filter(
+    mesh: DeviceMesh,
+    op_schema: OpSchema,
+    input_specs: list[DTensorSpec],
+    output_specs: DTensorSpec | tuple[DTensorSpec | None, ...],
+) -> bool:
+    """Reject inf/-inf norm strategies that leave some rank an empty shard on a reduced dim.
+
+    These norms reduce with Partial("max"/"min"), which has no identity: the local
+    norm of an empty shard raises on that rank while the others enter the
+    all-reduce. Shards follow torch.chunk, so a dim of 5 on 4 ranks leaves one
+    rank empty; FSDP2 shards every parameter's dim 0 this way.
+    """
+    args = op_schema.args_schema
+    norm_type = args[1] if len(args) > 1 else 2
+    if norm_type not in (float("inf"), float("-inf"), "inf", "-inf"):
+        return True
+    dim, _ = _dim_keepdim_from_schema(op_schema.op, args)
+    for spec in input_specs:
+        dims = _infer_reduction_dims(dim, spec.ndim, op_schema.op)
+        for d in dims if dims is not None else range(spec.ndim):
+            sizes = [spec.shape[d]]
+            for mesh_dim, p in enumerate(spec.placements):
+                if _is_shard_like(p) and p.dim == d:
+                    n = spec.mesh.size(mesh_dim)
+                    sizes = [
+                        p._local_shard_size_and_offset(s, n, r)[0]
+                        for s in sizes
+                        for r in range(n)
+                    ]
+                    if any(guard_or_false(s == 0) for s in sizes):
+                        return False
+    return True
+
+
 @register_single_dim_strategy(
     [aten.linalg_vector_norm.default, aten.norm.Scalar],
     schema_info=RuntimeSchemaInfo(1),
     allow_uneven_sharding=True,
     allow_unbacked_sharding=False,
+    full_mesh_strategy_filter=_no_empty_inf_norm_shard_filter,
 )
 def vector_norm_single_dim_strategy(
     op: torch._ops.OpOverload,
@@ -1079,6 +1115,7 @@ register_single_dim_strategy(
     schema_info=RuntimeSchemaInfo(1, needs_pytree=True),
     allow_uneven_sharding=True,
     allow_unbacked_sharding=False,
+    full_mesh_strategy_filter=_no_empty_inf_norm_shard_filter,
 )(vector_norm_single_dim_strategy)
 
 
