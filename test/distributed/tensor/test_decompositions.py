@@ -61,6 +61,53 @@ class TestDecompSharding(TestCase):
         self.assertEqual(out.min.placements, (Partial("min"), Partial("min")))
         self.assertEqual(out.max.placements, (Partial("max"), Partial("max")))
 
+    def test_batch_norm_backward_output_mask(self):
+        # batch_norm_backward has no DTensor strategy, so its sharding comes
+        # from the decomposition, which returns None for masked-out outputs.
+        # Those must keep their positions (e.g. [False, True, True] has three
+        # outputs, the first undefined).
+        from torch.distributed._local_tensor import LocalTensorMode
+
+        aten = torch.ops.aten
+        with LocalTensorMode(frozenset(range(self.world_size))):
+            mesh = DeviceMesh("cpu", torch.arange(self.world_size))
+            grad_out, x = torch.randn(4, 3, 2, 2), torch.randn(4, 3, 2, 2)
+            weight, rmean = torch.randn(3), torch.randn(3)
+            rvar = torch.rand(3) + 0.5
+            reserve = torch.empty(0, dtype=torch.uint8)
+            for train, mask in [
+                (True, [False, True, True]),
+                (True, [False, False, False]),
+                (True, [True, False, False]),
+                (True, [True, True, True]),
+                (False, [False, True, True]),
+            ]:
+                if train:
+                    smean, sinvstd = torch.randn(3), torch.rand(3) + 0.5
+                else:
+                    smean = sinvstd = torch.empty(0)
+                args = (grad_out, x, weight, rmean, rvar, smean, sinvstd)
+                ref = aten.batch_norm_backward.default(
+                    *args, train, 1e-5, mask, reserve
+                )
+                dargs = [
+                    distribute_tensor(a, mesh, [Shard(0) if i < 2 else Replicate()])
+                    for i, a in enumerate(args)
+                ]
+                out = aten.batch_norm_backward.default(
+                    *dargs,
+                    train,
+                    1e-5,
+                    mask,
+                    distribute_tensor(reserve, mesh, [Replicate()]),
+                )
+                self.assertEqual(len(out), 3)
+                for enabled, r, o in zip(mask, ref, out):
+                    if enabled:
+                        self.assertEqual(o.full_tensor(), r)
+                    else:
+                        self.assertIsNone(o)
+
     def test_custom_recursive_decomp(self):
         """
         op1 decomps -> op2, which decomps -> mm
