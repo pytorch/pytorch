@@ -1,7 +1,7 @@
 import functools
-import logging
 import math
 import operator
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from enum import IntEnum
 from typing import Any
@@ -18,7 +18,37 @@ from .utils import get_dtype_size, snode_args_kwargs, sympy_product
 from .virtualized import V
 
 
-log = logging.getLogger(__name__)
+_accelerator_device_type: str | None = None
+
+
+def _get_device_type_str() -> str:
+    """Return the device type of the current accelerator (e.g. "cuda", "npu").
+
+    ``check_available=True`` ensures a backend that is merely imported (e.g.
+    an out-of-tree backend registered on a CUDA machine without its hardware)
+    does not shadow the actually-available accelerator. When no accelerator
+    is available, fall back to "cuda" to preserve the pre-existing CUDA
+    fallback semantics.
+
+    Only successful probes are cached: the "cuda" fallback is returned
+    uncached so that a transient probe failure does not permanently pin the
+    device type to "cuda" (which would silently mask a registered estimator
+    once the accelerator becomes available).
+    """
+    global _accelerator_device_type
+    if _accelerator_device_type is not None:
+        return _accelerator_device_type
+    try:
+        acc = torch.accelerator.current_accelerator(check_available=True)
+    except RuntimeError:
+        # Accelerator without a usable torch.<type> device module; re-probe
+        # on the next call in case the failure was transient.
+        return "cuda"
+    if acc is None:
+        # Same as above: do not cache the fallback.
+        return "cuda"
+    _accelerator_device_type = acc.type
+    return _accelerator_device_type
 
 
 class NCCL_COLL(IntEnum):
@@ -95,9 +125,13 @@ _GPU_TO_INTER: dict[NVIDIA_GPU_TYPE, InterconnectType] = {
 }
 
 
-@functools.lru_cache
 def _has_nvlink() -> bool:
-    """Detect NVLink via nvidia-smi topology, falling back to peer access check."""
+    return _get_device_type_str() == "cuda" and _cuda_has_nvlink()
+
+
+@functools.lru_cache
+def _cuda_has_nvlink() -> bool:
+    """Detect NVLink via nvidia-smi topology, falling back to peer access."""
     import subprocess
 
     if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
@@ -127,8 +161,14 @@ def _has_nvlink() -> bool:
 _ROCM_NO_XGMI_ARCH_PREFIXES = ("gfx10", "gfx11", "gfx120")
 
 
-@functools.lru_cache
 def get_gpu_type() -> NVIDIA_GPU_TYPE | None:
+    if _get_device_type_str() != "cuda":
+        return None
+    return _get_cuda_gpu_type()
+
+
+@functools.lru_cache
+def _get_cuda_gpu_type() -> NVIDIA_GPU_TYPE | None:
     # Prefer compute capability (works for all NVIDIA GPUs, including H200, L40, etc.)
     if torch.cuda.is_available() and torch.cuda.device_count() > 0:
         props = torch.cuda.get_device_properties(0)
@@ -163,12 +203,18 @@ def get_gpu_type() -> NVIDIA_GPU_TYPE | None:
 
 def detect_interconnect(group_size: int) -> InterconnectType:
     """Auto-detect interconnect type from GPU generation and group topology."""
-    gpus_per_node = torch.cuda.device_count() if torch.cuda.is_available() else 8
-    gpu_gen = get_gpu_type()
+    if _get_device_type_str() != "cuda":
+        return InterconnectType.UNKNOWN
+    return _detect_cuda_interconnect(group_size)
+
+
+def _detect_cuda_interconnect(group_size: int) -> InterconnectType:
+    gpu_gen = _get_cuda_gpu_type()
     if gpu_gen is None:
         return InterconnectType.UNKNOWN
+    gpus_per_node = torch.cuda.device_count() if torch.cuda.is_available() else 8
     if math.ceil(group_size / gpus_per_node) == 1:
-        if not _has_nvlink():
+        if not _cuda_has_nvlink():
             return InterconnectType.PCIE
         return _GPU_TO_INTRA.get(gpu_gen, InterconnectType.NVLINK_A100)
     return _GPU_TO_INTER.get(gpu_gen, InterconnectType.IB_HDR)
@@ -454,23 +500,31 @@ _GPU_INTER_NODE_BW: dict[NVIDIA_GPU_TYPE, float] = {
 
 def get_intra_node_bw() -> float:
     """Return modeled intra-node bandwidth in GB/s, or 0 if unavailable."""
+    return _get_intra_node_bw(_get_device_type_str() == "cuda")
+
+
+def _get_intra_node_bw(use_cuda_model: bool) -> float:
     override = torch._inductor.config.intra_node_bw
     if override is not None:
         return float(override)
-    gpu_type = get_gpu_type()
+    gpu_type = _get_cuda_gpu_type() if use_cuda_model else None
     if gpu_type is None:
         return 0.0
-    if not _has_nvlink():
+    if not _cuda_has_nvlink():
         return _PCIE_INTRA_NODE_BW
     return _GPU_NVLINK_BW.get(gpu_type, 240.0)
 
 
 def get_inter_node_bw() -> float:
     """Return modeled inter-node bandwidth in GB/s, or 0 if unavailable."""
+    return _get_inter_node_bw(_get_device_type_str() == "cuda")
+
+
+def _get_inter_node_bw(use_cuda_model: bool) -> float:
     override = torch._inductor.config.inter_node_bw
     if override is not None:
         return float(override)
-    gpu_type = get_gpu_type()
+    gpu_type = _get_cuda_gpu_type() if use_cuda_model else None
     if gpu_type is None:
         return 0.0
     return _GPU_INTER_NODE_BW.get(gpu_type, 25.0)
@@ -496,10 +550,17 @@ def estimate_nccl_collective_runtime_nccl_estimator(snode) -> float | None:  # t
     from torch.distributed.distributed_c10d import _resolve_process_group
 
     pg = _resolve_process_group(pg_name)
-    rank: int = torch.distributed.get_rank(pg)
     # TODO(ivankobzarev): Figure out how we can use time estimations,
     # without cuda allocations.
-    device = torch.device(f"cuda:{rank}")
+    device = kernel.get_device() or torch.device(_get_device_type_str())
+    try:
+        backend = pg._get_backend(device)
+    except RuntimeError:
+        # No backend registered for this device (e.g. a CPU-only process
+        # group queried with an accelerator device).
+        return None
+    if not backend._supports_time_estimate:
+        return None
 
     fn = eval(py_kernel_name)
     args, kwargs = snode_args_kwargs(snode)
@@ -539,18 +600,18 @@ def _nccl_algo_time(
     gpus_per_node = torch.cuda.device_count() if torch.cuda.is_available() else 8
     nNodes = math.ceil(group_size / gpus_per_node)
     nRanks = group_size
-    compCapIndex = get_gpu_type()
+    compCapIndex = _get_cuda_gpu_type()
     index2 = nNodes - 1 if nNodes <= 2 else 2
 
     # Total bus bandwidth (not per-channel). Auto-detected from GPU
     # generation, or overridden by config. nChannels is only used for
     # per-channel BW cap table lookups.
-    bwIntra = get_intra_node_bw()
-    bwInter = get_inter_node_bw()
+    bwIntra = _get_intra_node_bw(use_cuda_model=True)
+    bwInter = _get_inter_node_bw(use_cuda_model=True)
     nChannels = 8 if compCapIndex is None else _GPU_NCHANNELS.get(compCapIndex, 8)
 
     # Detect interconnect for IB-specific corrections
-    interconnect = detect_interconnect(group_size)
+    interconnect = _detect_cuda_interconnect(group_size)
     is_ib = interconnect in (InterconnectType.IB_NDR, InterconnectType.IB_HDR)
 
     # LL128: disable for inter-node IB (BW tables calibrated for NVLink only)
@@ -707,20 +768,60 @@ def _nccl_best_algo_time(
 
 
 def estimate_nccl_collective_runtime_impl(
-    tensor_storage_size_bytes: int, group_size: int, coll: NCCL_COLL
-) -> float:
-    """Returns estimated NCCL collective runtime in milliseconds (ms).
+    tensor_storage_size_bytes: int,
+    group_size: int,
+    coll: NCCL_COLL,
+    device_type: str | None = None,
+    *,
+    group_name: str | None = None,
+) -> float | None:
+    """Returns estimated collective runtime in milliseconds (ms).
 
-    Uses a multi-algorithm, multi-protocol model aligned with NCCL's
-    ncclTopoTuneModel and ncclTopoGetAlgoTime (tuning.cc). Evaluates
-    Ring and Tree algorithms across LL, LL128, and SIMPLE protocols,
-    selecting the (algo, proto) pair that minimizes estimated time.
+    A backend-specific estimator registered for ``device_type`` (see
+    ``register_collective_cost_estimator``) takes precedence for that device
+    type. Otherwise the built-in analytical model aligned with NCCL's
+    ncclTopoTuneModel and ncclTopoGetAlgoTime (tuning.cc) is used; it
+    evaluates Ring and Tree algorithms across LL, LL128, and SIMPLE
+    protocols and selects the (algo, proto) pair that minimizes estimated
+    time. The built-in model is calibrated against NCCL on NVIDIA
+    topologies and is only used for CUDA; for other device types without a
+    registered estimator this returns None (unsupported) so callers can
+    disable cost-based optimizations until a calibrated estimator is
+    registered.
+
+    Args:
+        tensor_storage_size_bytes: input bytes in IR; input plus output bytes
+            (or the caller's size override) in FX.
+        group_size: number of ranks in the collective.
+        coll: collective type.
+        device_type: device type the collective runs on (e.g. "cuda", "npu").
+            Defaults to the current Inductor device type.
+        group_name: resolved process group name, if available.
+
+    Returns:
+        The estimated runtime in milliseconds, or None when no calibrated
+        cost model is available for ``device_type``.
     """
     if group_size <= 1:
         return 0
 
     if coll == NCCL_COLL.UNSUPPORTED:
         return 0
+
+    if device_type is None:
+        device_type = _get_device_type_str()
+    estimator = _collective_cost_estimators.get(device_type)
+    if estimator is not None:
+        estimate = estimator(tensor_storage_size_bytes, group_size, coll, group_name)
+        return None if estimate is None else float(estimate)
+
+    if device_type != "cuda":
+        # The analytical model is calibrated against NCCL on NVIDIA
+        # topologies; mixing it with another backend's device count and
+        # interconnect would produce a plausible but invalid estimate.
+        # Report unsupported so callers can disable cost-based optimizations
+        # until a backend-specific estimator is registered.
+        return None
 
     time_us, _, _ = _nccl_best_algo_time(tensor_storage_size_bytes, group_size, coll)
     if time_us < 0 or time_us == float("inf"):
@@ -731,8 +832,13 @@ def estimate_nccl_collective_runtime_impl(
 def _configured_profile(group_size: int) -> InterconnectProfile | None:
     """Return the PCIe (one node) or IB HDR (multi-node) profile scaled to the
     configured bandwidth, or None if that bandwidth is not set."""
-    gpus_per_node = torch.cuda.device_count() if torch.cuda.is_available() else 8
-    if math.ceil(group_size / gpus_per_node) == 1:
+    device_type = _get_device_type_str()
+    try:
+        devices_per_node = torch.get_device_module(device_type).device_count()
+    except (AttributeError, RuntimeError):
+        devices_per_node = 0
+    devices_per_node = devices_per_node or 8
+    if group_size <= devices_per_node:
         configured = torch._inductor.config.intra_node_bw
         base, base_bw = InterconnectType.PCIE, _PCIE_INTRA_NODE_BW
     else:
@@ -793,18 +899,69 @@ def compute_min_saturation_bytes(
 ################################################################################################################
 
 
-def estimate_nccl_collective_runtime(node: ir.IRNode) -> float:
+CollectiveCostEstimator = Callable[[int, int, NCCL_COLL, str | None], float | None]
+
+# Registry of backend-specific collective cost estimators, keyed by device
+# type. A registered estimator takes precedence over the built-in NCCL
+# analytical model for that device type.
+_collective_cost_estimators: dict[str, CollectiveCostEstimator] = {}
+
+
+def register_collective_cost_estimator(
+    device_type: str, estimator: CollectiveCostEstimator | None
+) -> None:
+    """Register an experimental, private collective runtime estimator.
+
+    The estimator is called as ``estimator(tensor_storage_size_bytes,
+    group_size, coll, group_name)`` and returns milliseconds, or ``None``
+    if it cannot estimate this collective. ``group_name`` is the resolved
+    process group name when available. The estimator replaces the built-in
+    analytical runtime model for this device type in both IR and FX. It
+    does not control interconnect detection or FSDP bucket saturation caps.
+    The size is input bytes in IR and input plus output bytes (or a caller
+    override) in FX. The callback interface may change. Analytical estimates
+    and their availability must agree across ranks.
+    Pass ``None`` to unregister the estimator for ``device_type``.
+    """
+    if estimator is None:
+        _collective_cost_estimators.pop(device_type, None)
+    else:
+        _collective_cost_estimators[device_type] = estimator
+
+
+def has_collective_cost_model(device_type: str | None = None) -> bool:
+    """Whether a collective runtime cost model is available for ``device_type``.
+
+    True for CUDA, which is covered by the built-in NCCL-calibrated
+    analytical model, and for any device type with an estimator registered
+    via ``register_collective_cost_estimator``.
+    """
+    if device_type is None:
+        device_type = _get_device_type_str()
+    return device_type == "cuda" or device_type in _collective_cost_estimators
+
+
+def estimate_nccl_collective_runtime(node: ir.IRNode) -> float | None:
     """Returns estimated NCCL collective runtime in milliseconds (ms).
 
     Uses the multi-algorithm, multi-protocol analytical model aligned with
     NCCL's tuning.cc to select the best (algo, proto) pair for the given
-    collective size and topology.
+    collective size and topology. Returns None when no calibrated cost model
+    is available for the current device type (see
+    ``has_collective_cost_model``).
     """
     tensor_storage_size_bytes = get_collective_input_size_bytes(node)
     group_size = get_collective_group_size(node)
     coll = get_collective_type(node)
+    device = node.get_device()
+    group_name = _get_collective_group_name(node)  # type: ignore[arg-type]
+    # Compile-on-one-rank graphs can carry an FX Node here instead of a str.
     return estimate_nccl_collective_runtime_impl(
-        tensor_storage_size_bytes, group_size, coll
+        tensor_storage_size_bytes,
+        group_size,
+        coll,
+        device_type=device.type if device is not None else None,
+        group_name=group_name if isinstance(group_name, str) else None,
     )
 
 
@@ -869,15 +1026,29 @@ def estimate_fx_collective_memory_footprint(fx_node: torch.fx.Node) -> int:
     return size if not is_all_reduce(fx_node) else size // 2
 
 
+def get_fx_collective_device(node: torch.fx.Node) -> torch.device:
+    """Use the collective's tensor device, or the current accelerator without metadata."""
+    for val in pytree.tree_leaves(node.meta.get("val")):
+        if isinstance(val, torch.Tensor):
+            return val.device
+    for arg in node.all_input_nodes:
+        for val in pytree.tree_leaves(arg.meta.get("val")):
+            if isinstance(val, torch.Tensor):
+                return val.device
+    return torch.device(_get_device_type_str())
+
+
 def estimate_nccl_collective_runtime_from_fx_node(
     fx_node: torch.fx.Node,
     override_size: int | None = None,
     use_nccl_estimator: bool = True,
-) -> float:
+) -> float | None:
     """Returns estimated NCCL collective runtime in milliseconds (ms).
 
     Tries the NCCL simulator first (if available and enabled), falls back
-    to the multi-algo/proto analytical model from tuning.cc.
+    to the multi-algo/proto analytical model from tuning.cc. Returns None
+    when neither is available (e.g. a non-CUDA backend without a registered
+    estimator).
     """
     from torch.distributed.distributed_c10d import _get_group_size_by_name
 
@@ -912,6 +1083,7 @@ def estimate_nccl_collective_runtime_from_fx_node(
             f"expected fx_node.target to be an OpOverload, got {type(fx_node.target)}"
         )
     coll = get_collective_type_from_kernel_name(fx_node.target.name())
+    device = get_fx_collective_device(fx_node)
 
     def _nccl_estimate() -> float | None:
         # TODO: Refactor with estimate_nccl_collective_runtime_nccl_estimator
@@ -922,7 +1094,6 @@ def estimate_nccl_collective_runtime_from_fx_node(
             # nccl estimator requires real process group
             return None
 
-        device = torch.device("cuda")
         try:
             backend = pg._get_backend(device)
         except RuntimeError:
@@ -980,5 +1151,9 @@ def estimate_nccl_collective_runtime_from_fx_node(
             return est_time_ms
 
     return estimate_nccl_collective_runtime_impl(
-        tensor_storage_size_bytes, group_size, coll
+        tensor_storage_size_bytes,
+        group_size,
+        coll,
+        device_type=device.type,
+        group_name=group_name,
     )
