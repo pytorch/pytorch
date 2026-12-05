@@ -64,6 +64,7 @@ from torch._dynamo.symbolic_convert import TensorifyState
 from torch._guards import compile_context, CompileContext, CompileId, tracing
 from torch._higher_order_ops.utils import _in_hop_compile
 from torch._logging import structured
+from torch._utils import normalize_path_separator
 from torch._utils_internal import (
     compile_time_strobelight_meta,
     maybe_upload_prof_stats_to_manifold,
@@ -350,8 +351,15 @@ def preserve_global_state(fn: Callable[_P, _T]) -> Callable[_P, _T]:
             maybe_disable_inference_mode_for_fake_prop(),
         ):
             prior_inference_mode = torch.is_inference_mode_enabled()
-            prior_deterministic = torch.are_deterministic_algorithms_enabled()
-            prior_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+            # Save the process default and this thread's override separately:
+            # restoring the resolved value through the global setter would
+            # leak a torch.deterministic_policy scope into the process default.
+            prior_deterministic, prior_warn_only = (
+                torch._C._get_deterministic_algorithms_default()
+            )
+            prior_deterministic_override = (
+                torch._C._get_deterministic_algorithms_override()
+            )
             import torch._inductor.config as inductor_config
 
             prior_inductor_deterministic = inductor_config.deterministic
@@ -385,10 +393,9 @@ def preserve_global_state(fn: Callable[_P, _T]) -> Callable[_P, _T]:
                 torch._C._set_deterministic_algorithms(
                     prior_deterministic, warn_only=prior_warn_only
                 )
-                # Not torch.use_deterministic_algorithms(prior_deterministic): it
-                # would also set Inductor's flag to prior_deterministic, turning
-                # off deterministic mode set through Inductor alone. Restore the
-                # flag to its own prior value instead.
+                torch._C._set_deterministic_algorithms_override(
+                    prior_deterministic_override
+                )
                 if inductor_config.deterministic != prior_inductor_deterministic:
                     inductor_config.deterministic = prior_inductor_deterministic
                 torch.random.set_rng_state(torch_rng_state)
@@ -2174,7 +2181,7 @@ def _compile(
         # torch/_logging/_internal.py:1064 in trace_structured
         # torch/_dynamo/convert_frame.py:780 in <lambda>
         stack_trace = log_dynamo_start(code, skip)
-        start_time_ns = time.time_ns()
+        start_time_ns = time.perf_counter_ns()
         fail_type: str | None = None
         fail_reason: str | None = None
         exception_stack_trace: list[str] | None = None
@@ -2332,7 +2339,9 @@ def _compile(
                 compliant_custom_ops = set({})
                 restart_reasons = set()
                 # If compilation failed, the entire time is wasted
-                dynamo_time_before_restart = (time.time_ns() - start_time_ns) / 1e9
+                dynamo_time_before_restart = (
+                    time.perf_counter_ns() - start_time_ns
+                ) / 1e9
 
             metrics = {
                 "frame_key": frame_key,
@@ -2726,7 +2735,9 @@ class CatchErrorsWrapper:
         if (
             frame.f_code.co_filename == "<string>" and frame.f_code.co_name == "__new__"
         ) or (
-            frame.f_code.co_filename.endswith("collections/__init__.py")
+            normalize_path_separator(frame.f_code.co_filename).endswith(
+                "collections/__init__.py"
+            )
             and frame.f_code.co_name == "_make"
         ):
             return self._handle_skip(
