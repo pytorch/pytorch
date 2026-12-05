@@ -1,6 +1,10 @@
 # Owner(s): ["module: functorch"]
+import collections
 import contextlib
+import dataclasses
 import functools
+import random
+import struct
 import unittest
 
 import torch
@@ -187,6 +191,101 @@ def compile_mode_helper(fct, compile_mode):
         return torch.compile(fct, fullgraph=True, backend="eager")
     else:
         return fct
+
+
+_ScanState = dataclasses.make_dataclass("_ScanState", ["h", "c"])
+_ScanStateAlt = dataclasses.make_dataclass("_ScanStateAlt", ["h", "c"])
+_ScanOne = dataclasses.make_dataclass("_ScanOne", ["h"])
+_ScanOut = dataclasses.make_dataclass("_ScanOut", ["state", "z"])
+_ScanTagged = dataclasses.make_dataclass("_ScanTagged", ["value", "tag"])
+_ScanPair = dataclasses.make_dataclass("_ScanPair", ["a", "b"])
+_ScanTagObj = dataclasses.make_dataclass(
+    "_ScanTagObj", [("flag", bool, False)], eq=False
+)
+
+
+@dataclasses.dataclass
+class _ScanMetaKeys:
+    prop_field: float = dataclasses.field(default=0.0, init=False)
+    keys: tuple = dataclasses.field(default=(), compare=False)
+
+    def __eq__(self, other):
+        return isinstance(other, _ScanMetaKeys) and self.keys == other.keys
+
+
+def _raise_unexpected_prop(_self):
+    raise AssertionError("property must not execute during scan NaN check")
+
+
+_ScanMetaKeys.prop_field = property(_raise_unexpected_prop, lambda _s, _v: None)
+_ScanSlotsMeta = dataclasses.make_dataclass(
+    "_ScanSlotsMeta", [("k", tuple)], frozen=True, slots=True
+)
+
+
+class _ScanPropDictTag:
+    __slots__ = ()
+    __dict__ = property(_raise_unexpected_prop)  # type: ignore[assignment]
+
+
+class _ScanBoxKeys:
+    def __init__(self, keys):
+        self.keys = keys
+
+    def __eq__(self, other):
+        return isinstance(other, _ScanBoxKeys) and self.keys == other.keys
+
+
+class _ScanFloatKeyMeta:
+    def __init__(self, key):
+        self.key = key
+
+    def __eq__(self, other):
+        return isinstance(other, _ScanFloatKeyMeta) and (float(self.key),) == (
+            float(other.key),
+        )
+
+
+class _ScanNaNTuple(tuple):
+    __slots__ = ()
+
+    def __eq__(self, other):
+        return (
+            isinstance(other, _ScanNaNTuple)
+            and tuple.__len__(self) == tuple.__len__(other)
+            and all(a == b for a, b in zip(tuple.__iter__(self), tuple.__iter__(other)))
+        )
+
+
+def _register_scan_pytrees(test_case):
+    for dc in (_ScanState, _ScanStateAlt, _ScanOne, _ScanOut):
+        pytree.register_dataclass(dc)
+        test_case.addCleanup(pytree._deregister_pytree_node, dc)
+    pytree.register_pytree_node(
+        _ScanPair, lambda p: ([p.a, p.b], None), lambda v, _: _ScanPair(*v)
+    )
+    test_case.addCleanup(pytree._deregister_pytree_node, _ScanPair)
+    pytree.register_pytree_node(
+        _ScanTagged, lambda s: ([s.value], s.tag), lambda v, t: _ScanTagged(v[0], t)
+    )
+    test_case.addCleanup(pytree._deregister_pytree_node, _ScanTagged)
+
+
+# Module-level objects used specifically to test GlobalSource vs LocalSource aliasing.
+_G_LIST, _G_DICT, _G_SET, _G_RNG = [1, 2], {"k": 1}, {1, 2}, random.Random(0)
+_G_NAN = float("nan")
+
+
+def _scan_one_fn():
+    return 1
+
+
+def _scan_two_fn():
+    return 2
+
+
+def _same_bits_nan(nan_val):
+    return struct.unpack("d", struct.pack("d", nan_val))[0]
 
 
 ALIAS_FN = [
@@ -2715,6 +2814,53 @@ class GraphModule(torch.nn.Module):
 """,
         )
 
+    @staticmethod
+    def _scan_dc_fn(carry, x):
+        nc = _ScanState(carry.h + x.a, (carry.c[0] * x.b, carry.c[1] + carry.h))
+        st = _ScanState(nc.h.clone(), (x.a.clone(), nc.c[0].clone()))
+        return nc, _ScanOut(st, nc.c[1].sin())
+
+    @skipIfTorchDynamo("don't test compile on compile")
+    @parametrize("case", ("unreg", "arity", "ca", "oa", "dc", "tup", "dl", "ld", "ctx"))
+    def test_scan_dataclass_pytree_errors(self, case):
+        _register_scan_pytrees(self)
+        t0, xs, S = torch.randn(3), torch.randn(4, 3), _ScanState
+        s0 = S(t0, (torch.randn(3), torch.randn(3)))
+        Unreg = dataclasses.make_dataclass("Unreg", ["x"])
+        st, al = "same pytree structure", "Encountered aliasing"
+        c2 = lambda c: (c.c[0] + 1, c.c[1] + 1)  # noqa: E731
+        msg, init, body = {
+            "unreg": (
+                "HOP body output unsupported",
+                t0,
+                lambda c, x: (c + x, Unreg(x.clone())),
+            ),
+            "arity": (
+                "same number of outputs",
+                s0,
+                lambda c, x: (S(c.h + x, (c.c[0] + 1,)), x.clone()),
+            ),
+            "ca": (al, s0, lambda c, x: (c, x.clone())),
+            "oa": (
+                al,
+                s0,
+                lambda c, x: (S(c.h + x, c2(c)), S(c.h, (x.clone(), x.clone()))),
+            ),
+            "dc": (st, s0, lambda c, x: (_ScanStateAlt(c.h + x, c2(c)), x.clone())),
+            "tup": (st, s0, lambda c, x: ((c.h + x, c2(c)), x.clone())),
+            "dl": (st, _ScanOne(t0), lambda c, x: (c.h + x, x.clone())),
+            "ld": (st, t0, lambda c, x: (_ScanOne(c + x), x.clone())),
+            "ctx": (
+                r"carry\[0\] \(_ScanTagged\).*init context=\(1, 2\), next_carry context=\(1, 3\)",
+                (_ScanTagged(t0, (1, 2)),),
+                lambda c, x: ((_ScanTagged(c[0].value + x, (1, 3)),), x.clone()),
+            ),
+        }[case]
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.UncapturedHigherOrderOpError, msg
+        ):
+            scan(body, init, xs)
+
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
     @parametrize("compile_mode", ["none", "eager"])
     @parametrize("autograd", [False, True])
@@ -3149,6 +3295,552 @@ def forward(self, L_init_ : torch.Tensor, L_xs_ : torch.Tensor):
 class TestControlFlowDevice(_TestControlFlowBase):
     hw_classification = HardwareClassification.ACCELERATOR
     setUp = preserves_device_selection(_TestControlFlowBase.setUp)
+
+    def _check_mismatch(self, run_fn, xs, ok_arg, bad_arg, expected=None):
+        torch._dynamo.reset()
+        cnt = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(run_fn, backend=cnt, fullgraph=True)
+        c_ok, y_ok = compiled(xs, ok_arg)
+        val = c_ok.value if isinstance(c_ok, _ScanTagged) else next(iter(c_ok.values()))
+        self.assertEqual(val, xs.sum(0) if expected is None else expected)
+        self.assertEqual((y_ok, cnt.frame_count), (xs, 1))
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.UncapturedHigherOrderOpError,
+            "same pytree structure as init",
+        ):
+            compiled(xs, bad_arg)
+        return c_ok
+
+    @skipIfTorchDynamo("don't test compile on compile")
+    @parametrize("backend", ["none", "eager", "aot_eager", "inductor"])
+    @parametrize("reverse", [False, True])
+    @parametrize("dim", [0, 1])
+    def test_scan_dataclass_pytree(self, device, backend, reverse, dim):
+        _register_scan_pytrees(self)
+        f = TestControlFlow._scan_dc_fn
+
+        def fn(i, x):
+            return scan(f, i, x, dim=dim, reverse=reverse)
+
+        run = (
+            fn
+            if backend == "none"
+            else torch.compile(fn, backend=backend, fullgraph=True)
+        )
+        a, b, c = torch.randn(3, 3, device=device).unbind(0)
+        init, sh = _ScanState(a, (b, c)), ((3, 4) if dim == 1 else (4, 3))
+        xs = _ScanPair(torch.randn(sh, device=device), torch.randn(sh, device=device))
+        res = run(init, xs)
+        self.assertEqual((type(res[0]), type(res[1])), (_ScanState, _ScanOut))
+        self.assertEqual(res, _fake_scan(f, init, xs, dim=dim, reverse=reverse))
+
+    @skipIfTorchDynamo("don't test compile on compile")
+    @parametrize("backend", ["none", "eager", "aot_eager", "inductor"])
+    def test_scan_dataclass_pytree_autograd(self, device, backend):
+        _register_scan_pytrees(self)
+        sf = (
+            scan
+            if backend == "none"
+            else torch.compile(scan, backend=backend, fullgraph=True)
+        )
+
+        def step(s, t):
+            nc = _ScanState(s.h + t.a, (s.c[0] * 2, s.c[1] + 1))
+            return nc, _ScanState(nc.h.clone(), (t.b.clone(), nc.c[1].clone()))
+
+        def grads(scan_fn):
+            torch.manual_seed(0)
+            a, b, c = torch.randn(3, 3, device=device, requires_grad=True).unbind(0)
+            x, y = torch.randn(2, 4, 3, device=device, requires_grad=True).unbind(0)
+            init, xs = _ScanState(a, (b, c)), _ScanPair(x, y)
+            out = scan_fn(step, init, xs)
+            return torch.autograd.grad(
+                sum(t.sum() for t in pytree.tree_leaves(out)),
+                pytree.tree_leaves((init, xs)),
+            )
+
+        self.assertEqual(grads(sf), grads(_fake_scan))
+
+    @skipIfTorchDynamo("don't test compile on compile")
+    @parametrize("mode", ("len0", "len3", "export"))
+    def test_scan_dataclass_pytree_length_and_export(self, device, mode):
+        _register_scan_pytrees(self)
+        if mode == "export":
+
+            class M(torch.nn.Module):
+                def forward(self, h, xs):
+                    return scan(
+                        TestControlFlow._scan_dc_fn,
+                        _ScanState(h, (h * 2, h + 1)),
+                        _ScanPair(xs.h, xs.c[0]),
+                    )
+
+            x0, x1, x2 = torch.randn(3, 4, 3, device=device).unbind(0)
+            args = (torch.randn(3, device=device), _ScanState(x0, (x1, x2)))
+            res = torch.export.export(M(), args).module()(*args)
+            self.assertEqual((type(res[1]), res), (_ScanOut, M()(*args)))
+        else:
+            n = 0 if mode == "len0" else 3
+            a, b, c = torch.randn(3, 3, device=device).unbind(0)
+            init = _ScanState(a, (b, c))
+            step = functools.partial(
+                lambda s, _: (
+                    _ScanState(s.h + 1, (s.c[0] * 2, s.c[1] - 1)),
+                    _ScanState(s.h.clone(), (s.c[0].clone(), s.c[1].clone())),
+                )
+            )
+            res = scan(step, init, None, length=n)
+            self.assertEqual(
+                (res[1].h.shape, res), ((n, 3), _fake_scan(step, init, None, length=n))
+            )
+
+    @skipIfTorchDynamo("don't test compile on compile")
+    @parametrize("kind", ("max", "namedtuple", "raw_partial", "rev_tuple"))
+    def test_scan_two_field_tuple_subclass_and_raw_partial(self, device, kind):
+        a0 = torch.tensor([0.5, -1.0], device=device)
+        xs = torch.tensor([[-2.0, 3.0], [1.5, -0.5], [0.25, 4.0]], device=device)
+        if kind == "max":
+
+            def step(c, x):
+                return torch.max(torch.stack((c, x)), dim=0)
+
+            self.assertEqual(scan(step, a0, xs), _fake_scan(step, a0, xs))
+        elif kind == "namedtuple":
+            Pair = collections.namedtuple("Pair", ["carry", "y"])
+            self.assertEqual(
+                scan(lambda c, x: Pair(c + x, x.clone()), a0, xs), (a0 + xs.sum(0), xs)
+            )
+        elif kind == "rev_tuple":
+            Rev = type("_Rev", (tuple,), {"__slots__": ()})
+            pytree.register_pytree_node(
+                Rev, lambda r: ([r[1], r[0]], None), lambda v, _: Rev((v[1], v[0]))
+            )
+            self.addCleanup(pytree._deregister_pytree_node, Rev)
+
+            def rev_step(c, x):
+                return Rev((c + x, (c * 2.0 + x).clone()))
+
+            self.assertEqual(scan(rev_step, a0, xs), _fake_scan(rev_step, a0, xs))
+        else:
+            fn = functools.partial(
+                lambda c, t, combine_fn: combine_fn(c, t),
+                combine_fn=lambda c, t: (c + t, t.clone()),
+            )
+            c_r, y_r = torch.compile(
+                lambda xx: torch.ops.higher_order.scan(fn, [xx[0]], [xx], []),
+                backend="eager",
+                fullgraph=True,
+            )(xs)
+            self.assertEqual((c_r, y_r), (xs[0] + xs.sum(0), xs))
+
+    @skipIfTorchDynamo("don't test compile on compile")
+    @parametrize(
+        "case", ("containers", "dict_keys", "hop_list_escape", "defaultdict_obj_key")
+    )
+    def test_scan_pytree_metadata_and_dict_keys(self, device, case):
+        _register_scan_pytrees(self)
+        xs = torch.tensor([[1.0, -2.0], [3.0, 0.5], [-0.5, 4.0]], device=device)
+        z0, s_ref, S = torch.zeros(2, device=device), (xs.sum(0), xs), _ScanTagged
+        err = (torch._dynamo.exc.UncapturedHigherOrderOpError, "same pytree structure")
+
+        def run_tag(t0, t1):
+            return scan(lambda c, x: (S(c.value + x, t1), x.clone()), S(z0, t0), xs)
+
+        if case == "containers":
+            c, y = run_tag(collections.Counter(a=1), collections.Counter(a=1, b=0))
+            self.assertEqual((c.value, y), s_ref)
+            c, y = run_tag(
+                collections.defaultdict(int, a=1), collections.defaultdict(float, a=1)
+            )
+            self.assertEqual((c.value, y), s_ref)
+            with self.assertRaisesRegex(*err):
+                run_tag(
+                    collections.defaultdict(int, a=1),
+                    collections.defaultdict(float, a=2),
+                )
+            c, y = run_tag(
+                collections.OrderedDict([("a", 1), ("b", 2)]), {"b": 2, "a": 1}
+            )
+            self.assertEqual((c.value, y), s_ref)
+            fld = dataclasses.field(default_factory=set, compare=False, hash=False)
+            FM = dataclasses.make_dataclass(
+                "_FM", [("n", str), ("c", set, fld)], frozen=True
+            )
+            meta = FM("ok", {torch.ones(2, device=device)})
+            c, y = run_tag(meta, meta)
+            self.assertEqual((c.value, y), s_ref)
+            Ign = dataclasses.make_dataclass(
+                "_Ign", [("value", torch.Tensor), ("cache", object, None)]
+            )
+            pytree.register_pytree_node(
+                Ign, lambda s: ([s.value], None), lambda v, _: Ign(v[0])
+            )
+            self.addCleanup(pytree._deregister_pytree_node, Ign)
+            c, y = scan(
+                lambda c, x: (
+                    Ign(c.value + x, {"u": {torch.ones(2, device=device)}}),
+                    x.clone(),
+                ),
+                Ign(z0),
+                xs,
+            )
+            self.assertEqual((c.value, y), s_ref)
+            for b_cls, mk in [
+                (list, lambda cls, v: cls([v])),
+                (tuple, lambda cls, v: cls([v])),
+                (dict, lambda cls, v: cls(a=v)),
+                (collections.OrderedDict, lambda cls, v: cls([("a", v)])),
+            ]:
+                # Subclass overrides iteration/items to look empty; scan must compare base storage.
+                d = {
+                    "__iter__": lambda s: iter(()),
+                    "__len__": lambda s: 0,
+                    "items": lambda s: (),
+                }
+                if b_cls is tuple:
+                    d["__slots__"] = ()
+                with self.subTest(cls=b_cls):
+                    Sub = type("_EmptySub", (b_cls,), d)
+                    c, y = run_tag(mk(Sub, 1), mk(Sub, 1))
+                    self.assertEqual((c.value, y), s_ref)
+                    with self.assertRaisesRegex(*err):
+                        run_tag(mk(Sub, 1), mk(Sub, 2))
+        elif case == "hop_list_escape":
+            shared: list[int] = []
+
+            def hop_escape(xx):
+                c_o, y_o = scan(
+                    lambda c, x: (S(c.value + x + len(shared), shared), x.clone()),
+                    S(torch.zeros_like(xx[0]), shared),
+                    xx,
+                )
+                shared.append(7)
+                return c_o.value, y_o
+
+            v_o, _ = torch.compile(hop_escape, backend="eager", fullgraph=True)(xs)
+            self.assertEqual((v_o, shared), (xs.sum(0), [7]))
+        elif case == "defaultdict_obj_key":
+
+            def zf():
+                return torch.zeros(2, device=device)
+
+            ko, init = _ScanTagObj(), collections.defaultdict(zf, {"a": z0})
+
+            def step(c, x):
+                return collections.defaultdict(zf, {"a": c["a"] + x}), {
+                    ko: (c["a"] + x).clone()
+                }
+
+            c_ref, o_ref = _fake_scan(step, init, xs)
+            c, o = torch.compile(
+                lambda i, xx: scan(step, i, xx), backend="eager", fullgraph=True
+            )(init, xs)
+            self.assertIs(c.default_factory, zf)
+            self.assertEqual((c["a"], o[ko]), (c_ref["a"], o_ref[ko]))
+        else:
+            nk = float("nan")
+            c, y = scan(lambda c, x: ({nk: c[nk] + x}, x.clone()), {nk: z0}, xs)
+            self.assertEqual((c[nk], y), s_ref)
+            c, y = scan(lambda c, x: ({1.0: c[1] + x}, x.clone()), {1: z0}, xs)
+            self.assertEqual((c[1], y), s_ref)
+            k0 = collections.namedtuple("Key", ["i", "j"])(1, 2)
+            c, y = scan(lambda c, x: ({(1, 2): c[k0] + x}, x.clone()), {k0: z0}, xs)
+            self.assertEqual((c[k0], y), s_ref)
+            nan_val = float("nan")
+            c, y = run_tag(nan_val, nan_val)
+            self.assertEqual((c.value, y), s_ref)
+            with self.assertRaisesRegex(*err):
+                run_tag(float("nan"), nan_val)
+
+    @skipIfTorchDynamo("don't test compile on compile")
+    @parametrize("case", ("s", "t", "sl", "d", "dag", "fs", "dd", "bm", "misc"))
+    def test_scan_pytree_dynamic_and_caching(self, device, case):
+        _register_scan_pytrees(self)
+        xs, z0, S = (
+            torch.ones(3, 2, device=device),
+            torch.zeros(2, device=device),
+            _ScanTagged,
+        )
+        err = (torch._dynamo.exc.UncapturedHigherOrderOpError, "same pytree structure")
+
+        def _dag(base):
+            cur = (base,)
+            for _ in range(20):
+                cur = (cur, cur)
+            return cur
+
+        def _dag_leaf(cur):
+            for _ in range(21):
+                cur = cur[0]
+            return cur
+
+        sym_map = {
+            "s": (lambda xx: xx.shape[1], lambda t: t, 2),
+            "t": (lambda xx: (xx.shape[1],), lambda t: (t[0],), (2,)),
+            "sl": (
+                lambda xx: slice(0, xx.shape[1]),
+                lambda t: slice(0, t.stop),
+                slice(0, 2),
+            ),
+            "d": (
+                lambda xx: {"w": xx.shape[1], "m": "ok"},
+                lambda t: {"m": t["m"], "w": t["w"]},
+                {"w": 2, "m": "ok"},
+            ),
+            "dag": (
+                lambda xx: {"meta": _dag(xx.shape[1])},
+                lambda t: {"meta": _dag(_dag_leaf(t["meta"]))},
+                {"meta": _dag(2)},
+            ),
+        }
+        if case in sym_map:
+            mi, mn, exp = sym_map[case]
+            c_o, _ = torch.compile(
+                lambda xx: scan(
+                    lambda c, t: (S(c.value + t, mn(c.tag)), t.clone()),
+                    S(torch.zeros_like(xx[0]), mi(xx)),
+                    xx,
+                ),
+                backend="eager",
+                fullgraph=True,
+                dynamic=True,
+            )(xs)
+            self.assertEqual(c_o.value, xs.sum(0))
+            if case == "dag":
+                self.assertTrue(
+                    c_o.tag == exp and c_o.tag["meta"][0] is c_o.tag["meta"][1]
+                )
+            else:
+                self.assertEqual(c_o.tag, exp)
+        elif case == "fs":
+            cnt, fs = torch._dynamo.testing.CompileCounter(), frozenset([1, 2])
+            step = lambda c, t: (S(c.value + t, frozenset([1, 2])), t.clone())  # noqa: E731
+            fn = torch.compile(
+                lambda i, xx: scan(step, i, xx), backend=cnt, fullgraph=True
+            )
+            fn(S(z0, fs), xs)
+            fn(S(z0, frozenset([1, 2])), xs)
+            self.assertEqual(cnt.frame_count, 1)
+        elif case == "dd":
+            torch._dynamo.reset()
+            torch._dynamo.utils.counters.clear()
+            dd = collections.defaultdict
+            dd_step = lambda c, t: (dd(c.default_factory, {"a": c["a"] + t}), t.clone())  # noqa: E731
+            mk_dd = lambda: dd(lambda: torch.zeros(2, device=device), {"a": z0.clone()})  # noqa: E731
+            dd1, dd2 = mk_dd(), mk_dd()
+            self.assertIsNot(dd1.default_factory, dd2.default_factory)
+            scan(dd_step, dd1, xs)
+            g0 = torch._dynamo.utils.counters["stats"]["unique_graphs"]
+            self.assertGreater(g0, 0)
+            scan(dd_step, dd2, xs)
+            self.assertEqual(torch._dynamo.utils.counters["stats"]["unique_graphs"], g0)
+        elif case == "bm":
+            dd = collections.defaultdict
+            H = type("_H", (), {"z": lambda self: torch.zeros(2, device=device)})
+            h1, h2 = H(), H()
+
+            def step_ok(c, t):
+                return dd(h1.z, {h1.z: next(iter(c.values())) + t}), t.clone()
+
+            c_b, _ = scan(step_ok, dd(h1.z, {h1.z: z0}), xs)
+            self.assertEqual(c_b[h1.z], xs.sum(0))
+            with self.assertRaisesRegex(*err):
+                scan(
+                    lambda c, t: (dd(h2.z, {"a": c["a"] + t}), t.clone()),
+                    dd(h1.z, {"a": z0}),
+                    xs,
+                )
+        else:
+            with self.assertRaisesRegex(*err):
+                scan(
+                    lambda c, t: (S(c.value + t, lambda: 2), t.clone()),
+                    S(z0, lambda: 1),
+                    xs,
+                )
+            Box = dataclasses.make_dataclass("_Box", [("v", torch.Tensor)])
+            Wrap = dataclasses.make_dataclass("_Wrap", [("d", dict)])
+            pytree.register_dataclass(Wrap)
+            self.addCleanup(pytree._deregister_pytree_node, Wrap)
+            c_v, y_v = scan(lambda c, t: (c + t, Wrap(vars(Box(t.sin())))), z0, xs)
+            self.assertEqual((c_v, y_v.d["v"]), (xs.sum(0), xs.sin()))
+
+    @skipIfTorchDynamo("don't test compile on compile")
+    @parametrize(
+        "case",
+        (
+            "nan_keys",
+            "factories_and_globals",
+            "prop_and_dict_guards",
+            "nan_and_id_table",
+        ),
+    )
+    def test_scan_pytree_compiled_context_guards(self, device, case):
+        _register_scan_pytrees(self)
+        nv = float("nan")
+        xs, sn, S = torch.ones(3, 2, device=device), _same_bits_nan(nv), _ScanTagged
+
+        def chk(step, mk_i, ok_a, bad_a, exp=None):
+            return self._check_mismatch(
+                lambda xx, a: scan(
+                    lambda c, x: (step(c, x, a), x.clone()),
+                    mk_i(torch.zeros_like(xx[0])),
+                    xx,
+                ),
+                xs,
+                ok_a,
+                bad_a,
+                expected=exp,
+            )
+
+        if case == "nan_keys":
+            # Module-level _G_NAN gives a GlobalSource vs LocalSource pair for DUPLICATE_INPUT.
+            for idx, (mk, bad) in enumerate(
+                [((lambda k: k), float("nan")), (float, _same_bits_nan(_G_NAN))]
+            ):
+                with self.subTest(idx=idx):
+                    chk(
+                        lambda c, x, k, _mk=mk: {_mk(k): next(iter(c.values())) + x},
+                        lambda z: {_G_NAN: z},
+                        _G_NAN,
+                        bad,
+                    )
+        elif case == "factories_and_globals":
+            pf = functools.partial(torch.zeros, 2, device=device)
+            cp = chk(
+                lambda c, x, f: collections.defaultdict(f, {"a": c["a"] + x}),
+                lambda z: collections.defaultdict(pf, {"a": z}),
+                pf,
+                functools.partial(torch.zeros, 2, device=device),
+            )
+            self.assertIs(cp.default_factory, pf)
+            tag_obj = _ScanTagObj()
+
+            def null_step(c, x, tag):
+                # Toggle and restore tag.flag so net mutation is zero while tag is tracked.
+                orig = tag.flag
+                tag.flag = not orig
+                tag.flag = orig
+                return S(c.value + x, [tag])
+
+            chk(null_step, lambda z: S(z, [tag_obj]), tag_obj, _ScanTagObj(False))
+
+            def run_rng(xx, r):
+                # Touch _G_RNG before scan so Dynamo realizes a GlobalSource tracker first.
+                _ = _G_RNG is None
+                return scan(
+                    lambda c, t: (S(c.value + t, r), t.clone()),
+                    S(torch.zeros_like(xx[0]), _G_RNG),
+                    xx,
+                )
+
+            self.assertIs(
+                self._check_mismatch(run_rng, xs, _G_RNG, random.Random(0)).tag, _G_RNG
+            )
+            for idx, (z_fn, ok_t, bad_t) in enumerate(
+                [
+                    (lambda: _G_LIST[0] - 1, _G_LIST, [9, 2]),
+                    (lambda: _G_DICT["k"] - 1, _G_DICT, {"k": 9}),
+                    (lambda: len(_G_SET) - 2, _G_SET, {9, 2}),
+                    (
+                        lambda: functools.reduce(lambda a, b: a + b, [1, -1]),
+                        functools.reduce,
+                        len,
+                    ),
+                ]
+            ):
+                with self.subTest(glob_idx=idx):
+                    chk(
+                        lambda c, x, t: S(c.value + x, t),
+                        lambda z, _zf=z_fn, _ok=ok_t: S(z + _zf(), _ok),
+                        ok_t,
+                        bad_t,
+                    )
+            s3 = xs.sum(0) + 3
+            for idx, (f1, f2) in enumerate(
+                [((lambda: 1), (lambda: 2)), (_scan_one_fn, _scan_two_fn)]
+            ):
+                with self.subTest(fn_idx=idx):
+                    chk(
+                        lambda c, t, fn: collections.defaultdict(
+                            fn, {"k": c["k"] + t + c.default_factory()}
+                        ),
+                        lambda z, _f1=f1: collections.defaultdict(_f1, {"k": z}),
+                        f1,
+                        f2,
+                        s3,
+                    )
+            chk(
+                lambda c, t, fn: S(c.value + t + next(iter(c.tag))(), {fn: 1}),
+                lambda z: S(z, {_scan_one_fn: 1}),
+                _scan_one_fn,
+                _scan_two_fn,
+                s3,
+            )
+        elif case == "prop_and_dict_guards":
+            pt = _ScanPropDictTag()
+            chk(
+                lambda c, t, a: S(c.value + t, a),
+                lambda z: S(z, pt),
+                pt,
+                _ScanPropDictTag(),
+            )
+            chk(lambda c, t, a: S(c.value + t, a), lambda z: S(z, {}), {}, {"extra": 1})
+            self._check_mismatch(
+                lambda xx, a: scan(
+                    lambda c, t: (S(c.value + t, {}), t.clone()),
+                    S(torch.zeros_like(xx[0]), a),
+                    xx,
+                ),
+                xs,
+                {},
+                {"extra": 1},
+            )
+            od1 = collections.OrderedDict([("a", 1), ("b", 2)])
+            od2 = collections.OrderedDict([("b", 2), ("a", 1)])
+            chk(lambda c, t, a: S(c.value + t, a), lambda z: S(z, od1.copy()), od1, od2)
+        else:
+            cyc: list[object] = []
+            cyc.append(cyc)
+            cn, obj = complex(float("nan"), 1.0), _ScanTagObj()
+            tt, bad_tt = (
+                torch.tensor([4, 5], device=device),
+                torch.tensor([4, 5], device=device),
+            )
+            B, M, SM, FK = (
+                _ScanBoxKeys,
+                _ScanMetaKeys,
+                _ScanSlotsMeta,
+                _ScanFloatKeyMeta,
+            )
+            ntup, ifk = _ScanNaNTuple((float("nan"),)), FK(nv)
+            for sub, ic, mc, ok_a, bad_a in [
+                ("complex_nan", cn, None, cn, complex(float("nan"), 1.0)),
+                (
+                    "frozenset_nan",
+                    frozenset({(nv,)}),
+                    lambda k: frozenset({(k,)}),
+                    nv,
+                    sn,
+                ),
+                ("dataclass_nan", B(M((nv,))), lambda k: B(M((k,))), nv, sn),
+                ("dc_cmp_false_nan", M((nv,)), None, M((nv,)), M((sn,))),
+                ("slots_dc_nan", SM((nv,)), None, SM((nv,)), SM((sn,))),
+                ("custom_eq_nan", B(B((nv,))), lambda k: B(B((k,))), nv, sn),
+                ("sourced_float_nan", ifk, None, FK(nv), FK(float("nan"))),
+                ("tuple_sub_nan", ntup, None, ntup, _ScanNaNTuple((float("nan"),))),
+                ("list_obj_tag", [obj], lambda t: [t], obj, _ScanTagObj()),
+                ("device_tensor_tag", tt, None, tt, bad_tt),
+                ("obj_identity", obj, None, obj, _ScanTagObj()),
+                ("cycle_list_tag", cyc, None, cyc, [1]),
+            ]:
+                with self.subTest(sub=sub):
+                    wrap = (lambda a: a) if mc is None else mc
+                    chk(
+                        lambda c, t, a, _w=wrap: S(c.value + t, _w(a)),
+                        lambda z, _ic=ic: S(z, _ic),
+                        ok_a,
+                        bad_a,
+                    )
 
     @onlyAccelerator
     def test_cond_gpu(self, device):
