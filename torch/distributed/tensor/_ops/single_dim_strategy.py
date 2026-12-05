@@ -78,11 +78,6 @@ _FullMeshStrategyFilter: TypeAlias = Callable[
     bool,
 ]
 
-# Full-mesh filters that only apply to the op they are registered for (e.g.
-# because they mirror a custom op handler), so auto-registered variants of
-# that op do not inherit them.
-_BASE_OP_ONLY_FULL_MESH_FILTERS: set[_FullMeshStrategyFilter] = set()
-
 
 @dataclass
 class _SingleDimStrategyInfo:
@@ -130,7 +125,7 @@ def _insert_single_dim_replication_strategy(
         for i, meta in enumerate(output_tensor_meta):
             if meta is None and i < num_outputs:
                 replicate_rule[i] = None
-    for i in range(num_outputs):
+    for i in range(total_len):
         if single_dim_strategies_with_placeholders and all(
             strategy[i] is None for strategy in single_dim_strategies_with_placeholders
         ):
