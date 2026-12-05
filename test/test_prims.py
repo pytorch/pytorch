@@ -398,6 +398,12 @@ $1: f32[2] = torch._ops.prims.sin.default($0)""")
     def test_mul_complex(self):
         prims.mul(torch.randn(2), 1 + 1j)
 
+    def test_expand_dims_negative_dims(self):
+        a = torch.randn(2, 3)
+        # Without ndim, negative dims are canonicalized against a.ndim
+        self.assertEqual(prims.expand_dims(a, (-1,)), a.unsqueeze(1))
+        self.assertEqual(prims.expand_dims(a, (-1,), ndim=3), a.unsqueeze(-1))
+
     def test_clone_complex(self):
         with torch._dispatch.python.enable_python_dispatcher():
             x = torch.randn(4, dtype=torch.complex64, device='meta').conj()
