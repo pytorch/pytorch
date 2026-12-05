@@ -1014,7 +1014,7 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
     @parametrize("aten_entry", [False, True])
     @fresh_cache()
     def test_bmm_small_template_with_aten_entry(self, aten_entry):
-        """An aten-only bmm entry keeps aten with config.bmm_small_template"""
+        """An aten-only entry keeps aten; with no entry the template is offered"""
         tensors = self.create_tensors("bmm", b=4096, m=16, n=128, k=8)
         entry = {"template_id": torch._inductor.kernel.bmm.aten_bmm.uid}
         self.setup_lookup_table("bmm", tensors, [entry] if aten_entry else [])
