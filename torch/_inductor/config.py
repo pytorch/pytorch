@@ -784,6 +784,16 @@ bmm_shared_a: bool = Config(
     env_name_force="TORCHINDUCTOR_BMM_SHARED_A_TEMPLATE_ENABLED",
 )
 
+# Experimental. Applies only on compute capability 10.0 (B200, GB200), not on
+# sm103 or sm110. Outside max-autotune, also offers one Triton bmm config for
+# small BF16/FP16 matrices, benchmarked against aten (see
+# CUDABMMTemplateConfigHeuristic). It stays off until benchmarks on more models
+# and GPUs show no regressions; then it becomes the default or is removed.
+bmm_small_template: bool = Config(
+    default=False,
+    env_name_default="TORCHINDUCTOR_BMM_SMALL_TEMPLATE",
+)
+
 
 # Configures the maximum number of NVIDIA Universal GEMM (NVGEMM)
 # heuristic-ranked configs to profile per kernel family in max_autotune.
