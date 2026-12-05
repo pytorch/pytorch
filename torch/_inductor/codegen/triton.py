@@ -437,6 +437,8 @@ class IndexingOptions:
     # Note [Reduction run loads]
     # load() attaches a compact address and shape here. The other fields
     # describe the logical tile for dependency checks and result expansion.
+    # Addresses that indexing() already broadcast (expand_str is set) keep
+    # the gather.
     reduction_runs: ReductionRunLoad | None = None
 
     def has_mask(self) -> bool:
@@ -5230,7 +5232,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             or free_symbol_is_type(index, SymT.TMP)
         ):
             return None
-        # This targets hardware async copies, available on NVIDIA from SM80.
+        # NVIDIA only (async copies from SM80); XPU and ROCm keep the gather
+        # until measured.
         device = V.graph.current_device
         if (
             device is None
@@ -5286,6 +5289,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         )
         if free_symbol_is_type(index, TritonSymbols.reduction_types):
             return None
+        # The run axis is the last (reduction) axis, as ReductionRunLoad.expand assumes.
         ndim = self.triton_tensor_ndim()
         run_index = self.cse.generate(
             self.body,
@@ -5661,6 +5665,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         )
 
         if isinstance(indexing, IndexingOptions):
+            # See Note [Reduction run loads]
             if indexing.has_rindex() and indexing.expand_str is None:
                 indexing.reduction_runs = self._reduction_run_index(
                     indexing.index, indexing.mask_vars, dtype=dtype

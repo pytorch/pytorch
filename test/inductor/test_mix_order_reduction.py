@@ -1695,7 +1695,6 @@ def _run_scaled_sums(x, scale, x_view=(8, 128), scale_view=(8, 1)):
 )
 @inductor_config.patch(
     {
-        "split_reductions": False,
         "triton.cooperative_reductions": False,
         "triton.force_cooperative_reductions": False,
         "triton.mix_order_reduction": True,
