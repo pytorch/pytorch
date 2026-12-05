@@ -4788,6 +4788,21 @@ class TestFakeTensorProp(TestCase):
 
         self.assertEqual(fake_r.T.is_contiguous(), r.T.is_contiguous())
 
+    def test_masked_select_broadcast_mask(self):
+        # https://github.com/pytorch/pytorch/issues/207888
+        # masked_select broadcasts self against mask, so the output can
+        # hold more elements than self.numel()
+        def fn(x, mask):
+            return torch.masked_select(x, mask)
+
+        torch.manual_seed(0)
+        x = torch.randn(10)
+        mask = torch.ones(3, 10, dtype=torch.bool)
+        eager_out = fn(x, mask)
+        self.assertEqual(eager_out.shape, torch.Size([30]))
+        compiled_out = torch.compile(fn, backend="eager", fullgraph=True)(x, mask)
+        self.assertEqual(compiled_out, eager_out)
+
     def test_nonzero_numpy_arity_matches_eager(self):
         # Normal dispatch decomposes this CIA op before fake mode sees it; the
         # fake rule is only used when export preserves the op, so call it directly.
