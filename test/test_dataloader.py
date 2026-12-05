@@ -3306,6 +3306,10 @@ class TestDictDataLoaderDevice(TestCase):
                 self.assertTrue(sample["another_dict"]["a_number"].is_pinned())
 
     @unittest.skipIf(not TEST_PIN_MEMORY, "pin_memory requires accelerator")
+    @unittest.skipIf(
+        "ATen parallel backend: OpenMP" not in torch.__config__.parallel_info(),
+        "Requires the OpenMP parallel backend",
+    )
     def test_pin_memory_thread_keeps_num_threads_local(self):
         orig_num_threads = torch.get_num_threads()
         torch.set_num_threads(2)
@@ -3322,7 +3326,7 @@ class TestDictDataLoaderDevice(TestCase):
             )
             thread.start()
             thread.join()
-            self.assertEqual(counts, [torch.get_num_threads()])
+            self.assertEqual(counts, [2])
         finally:
             del it
             torch.set_num_threads(orig_num_threads)
