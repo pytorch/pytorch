@@ -13285,6 +13285,334 @@ class TestViewOpsMPS(TestCaseMPS):
             res[device] = dst.resolve_conj().resolve_neg().cpu()
         self.assertEqual(res["cpu"], res["mps"])
 
+class TestConv2dForward(TestCaseMPS):
+    # Input/output channels, height, width, kernel, stride, padding, groups.
+    _BF16_CASES = {
+        "depthwise3_narrow": (32, 32, 21, 21, 3, 2, 0, 32),
+        "depthwise3_rows": (32, 32, 67, 67, 3, 2, 0, 32),
+        "depthwise5_s1": (24, 24, 14, 14, 5, 1, 2, 24),
+        "depthwise5_s2": (24, 24, 15, 15, 5, 2, 2, 24),
+        "depthwise3_wide_channels": (256, 256, 24, 24, 3, 1, 1, 256),
+        "dense3_s2": (128, 256, 15, 17, 3, 2, 1, 1),
+        "stem3": (3, 32, 21, 23, 3, 1, 1, 1),
+        "stem4": (4, 32, 22, 24, 3, 1, 1, 1),
+        "stem7": (3, 32, 25, 29, 7, 2, 3, 1),
+        "dense3_s1": (16, 32, 17, 19, 3, 1, 1, 1),
+        "dense3_large": (128, 256, 64, 65, 3, 1, 1, 1),
+        "dense3_few_outputs": (16, 4, 21, 23, 3, 1, 1, 1),
+        "dense3_wide": (64, 64, 41, 43, 3, 1, 1, 1),
+        "dense3_odd_channels": (130, 132, 34, 35, 3, 1, 1, 1),
+        "dense3_s2_valid": (64, 96, 31, 33, 3, 2, 0, 1),
+        "stem3_s2": (3, 40, 21, 23, 3, 2, 1, 1),
+        "stem3_few_outputs": (3, 24, 21, 23, 3, 2, 0, 1),
+        "dense3_s2_thin": (64, 32, 31, 33, 3, 2, 1, 1),
+        "dense3_s2_direct": (64, 32, 40, 44, 3, 2, 1, 1),
+        "dense3_s2_direct_valid": (32, 40, 37, 45, 3, 2, 0, 1),
+        "dense3_s2_direct_odd_outputs": (24, 17, 41, 39, 3, 2, 1, 1),
+        "conv2_s1_direct": (32, 16, 33, 35, 2, 1, 0, 1),
+        "conv2_s1_direct_wide": (64, 48, 20, 22, 2, 1, 0, 1),
+        "dense3_mid": (48, 48, 82, 84, 3, 1, 1, 1),
+        "dense3_valid": (64, 64, 66, 70, 3, 1, 0, 1),
+        "dense3_tail": (32, 40, 51, 47, 3, 1, 1, 1),
+        "pointwise_single_output": (32, 1, 66, 66, 1, 1, 0, 1),
+        "pointwise_single_output_c8": (8, 1, 65, 67, 1, 1, 0, 1),
+        "pointwise_single_output_c21": (21, 1, 65, 67, 1, 1, 0, 1),
+        "pointwise_single_output_c64": (64, 1, 65, 67, 1, 1, 0, 1),
+        "pointwise_single_output_c128": (128, 1, 65, 67, 1, 1, 0, 1),
+        "pointwise_tiny": (4, 4, 66, 66, 1, 1, 0, 1),
+        "pointwise_single_position": (960, 40, 1, 1, 1, 1, 0, 1),
+        "dense3_s2_single_position": (64, 31, 1, 1, 3, 2, 1, 1),
+        "conv2_s2_few_positions": (256, 96, 12, 8, 2, 2, 0, 1),
+        "stem1_s1": (1, 20, 23, 25, 3, 1, 1, 1),
+        "stem2": (2, 24, 19, 21, 3, 1, 1, 1),
+        "stem3_k5": (3, 16, 18, 20, 5, 1, 2, 1),
+        "stem3_aligned_plane": (3, 40, 16, 24, 3, 1, 1, 1),
+        "stem3_single_output": (3, 1, 19, 23, 3, 1, 1, 1),
+        "stem3_many_outputs": (3, 130, 23, 25, 3, 1, 1, 1),
+        "stem1_k7_s3": (1, 17, 17, 19, 7, 3, 3, 1),
+        "patch14": (3, 24, 28, 42, 14, 14, 0, 1),
+        "pointwise_few_inputs": (3, 64, 33, 35, 1, 1, 0, 1),
+        "pointwise_single_input_output": (1, 1, 33, 35, 1, 1, 0, 1),
+        "stem1_s2": (1, 24, 20, 22, 3, 2, 0, 1),
+        "stem3_s2_aligned": (3, 32, 24, 28, 3, 2, 1, 1),
+        "stem3_s2_valid_aligned": (3, 24, 24, 28, 3, 2, 0, 1),
+        "stem1_s2_wide": (1, 128, 36, 40, 3, 2, 1, 1),
+        "stem1_s2_odd_outputs": (1, 40, 37, 39, 3, 2, 0, 1),
+        "stem3_s2_five_outputs": (3, 5, 21, 23, 3, 2, 1, 1),
+        "stem1_s2_many_outputs": (1, 480, 20, 22, 3, 2, 1, 1),
+        "patch4": (3, 40, 24, 28, 4, 4, 0, 1),
+        "patch4_wide": (3, 128, 24, 28, 4, 4, 0, 1),
+        "patch4_single_channel": (1, 96, 32, 36, 4, 4, 0, 1),
+        "pointwise": (32, 64, 33, 33, 1, 1, 0, 1),
+        "pointwise24": (144, 24, 56, 56, 1, 1, 0, 1),
+        "patch16": (3, 32, 32, 48, 16, 16, 0, 1),
+        "pointwise_direct": (64, 96, 24, 24, 1, 1, 0, 1),
+        "pointwise_direct_narrow": (40, 24, 20, 20, 1, 1, 0, 1),
+        "pointwise_direct_odd_outputs": (24, 17, 19, 21, 1, 1, 0, 1),
+        "pointwise_direct_wide_inputs": (264, 200, 17, 19, 1, 1, 0, 1),
+        "pointwise_many_outputs": (64, 1056, 17, 17, 1, 1, 0, 1),
+        "dense3_lean_in_place": (256, 256, 14, 14, 3, 1, 1, 1),
+        "dense3_lean_in_place_odd": (264, 272, 15, 17, 3, 1, 1, 1),
+    }
+
+    # Input and weight shapes, stride, padding, dilation, groups: every conv2d kernel family with its tile, alignment
+    # and padding boundaries.
+    _METAL_CASES = [
+        ((1, 64, 56, 56), (64, 64, 3, 3), 1, 1, 1, 1), ((2, 24, 19, 19), (40, 24, 3, 3), 1, 1, 1, 1),
+        ((1, 48, 50, 63), (96, 48, 3, 3), 1, 1, 1, 1), ((1, 32, 40, 250), (32, 32, 3, 3), 1, 1, 1, 1),
+        ((2, 24, 30, 30), (24, 24, 3, 3), 1, 0, 1, 1), ((1, 36, 40, 44), (40, 18, 3, 3), 1, 1, 1, 2),
+        ((1, 640, 8, 8), (320, 640, 3, 3), 1, 1, 1, 1), ((1, 128, 56, 57), (256, 128, 3, 3), 2, 1, 1, 1),
+        ((1, 3, 224, 224), (64, 3, 7, 7), 2, 3, 1, 1), ((1, 3, 65, 65), (24, 3, 3, 3), 2, 1, 1, 1),
+        ((1, 96, 37, 37), (96, 96, 5, 5), 1, 2, 1, 1), ((1, 8, 128, 128), (8, 8, 1, 1), 1, 0, 1, 1),
+        ((3, 256, 14, 14), (64, 256, 1, 1), 1, 0, 1, 1), ((1, 2048, 7, 7), (512, 2048, 1, 1), 1, 0, 1, 1),
+        ((1, 4, 5, 5), (3, 4, 3, 3), 1, 0, 1, 1), ((2, 16, 9, 9), (16, 16, 3, 3), 1, 1, 1, 1),
+        ((2, 64, 20, 25), (64, 64, 3, 3), 1, 1, 1, 1), ((1, 32, 13, 13), (32, 32, 3, 3), 2, 1, 1, 1),
+        ((1, 32, 20, 23), (32, 32, 5, 5), 1, 1, 1, 1), ((1, 32, 20, 23), (32, 32, 7, 7), 2, 3, 1, 1),
+        ((1, 32, 56, 56), (32, 1, 3, 3), 1, 1, 1, 32), ((2, 24, 19, 19), (24, 1, 3, 3), 1, 1, 1, 24),
+        ((1, 40, 28, 28), (40, 1, 3, 3), 2, 1, 1, 40), ((1, 40, 27, 27), (40, 1, 3, 3), 2, 0, 1, 40),
+        ((1, 16, 20, 20), (32, 1, 3, 3), 1, 1, 1, 16), ((1, 18, 24, 24), (18, 1, 3, 3), 1, 2, 1, 18),
+        ((1, 15, 20, 20), (15, 1, 5, 5), 1, 2, 1, 15), ((1, 24, 23, 23), (24, 1, 5, 5), 2, 2, 1, 24),
+        ((1, 32, 28, 28), (32, 1, 7, 7), 1, 3, 1, 32), ((1, 20, 21, 21), (20, 1, 7, 7), 2, 3, 1, 20),
+        ((1, 32, 24, 24), (32, 1, 3, 3), (2, 1), 1, 1, 32), ((1, 32, 24, 24), (32, 1, 3, 3), 1, (2, 1), (2, 1), 32),
+        ((1, 32, 24, 24), (32, 1, 3, 3), 1, 2, 2, 32), ((1, 8, 12, 4), (8, 1, 3, 3), 1, 1, 1, 8),
+        ((1, 8, 10, 8), (8, 1, 3, 3), 1, 0, 1, 8), ((2, 12, 9, 16), (12, 1, 5, 5), 1, 0, 1, 12),
+        ((1, 3, 32, 32), (24, 3, 16, 16), 16, 0, 1, 1), ((2, 3, 30, 30), (24, 3, 14, 14), 14, 0, 1, 1),
+        ((1, 3, 33, 33), (32, 3, 4, 4), 4, 0, 1, 1), ((1, 64, 8, 8), (96, 64, 2, 2), 2, 0, 1, 1),
+        ((1, 3, 32, 32), (16, 3, 16, 16), 10, 0, 1, 1), ((1, 3, 40, 40), (16, 3, 2, 2), 3, 0, 1, 1),
+        ((1, 32, 27, 27), (16, 32, 2, 2), 1, 0, 1, 1), ((1, 24, 20, 20), (24, 24, 1, 7), 1, (0, 3), 1, 1),
+        ((1, 24, 20, 20), (24, 24, 7, 1), 1, (3, 0), 1, 1), ((1, 32, 30, 30), (40, 32, 3, 5), (1, 2), (1, 2), 1, 1),
+        ((1, 32, 32, 32), (32, 32, 3, 3), 1, 2, 2, 1), ((1, 32, 32, 32), (32, 32, 3, 3), 1, (3, 6), (3, 6), 1),
+        ((1, 64, 24, 24), (64, 4, 3, 3), 1, 1, 1, 16), ((1, 64, 24, 24), (32, 8, 3, 3), 2, 1, 1, 8),
+        ((2, 64, 24, 24), (128, 16, 1, 1), 1, 0, 1, 4), ((1, 32, 40, 40), (32, 32, 3, 3), 3, 1, 1, 1),
+        ((1, 32, 40, 40), (32, 32, 5, 5), 2, 2, 1, 1), ((1, 32, 40, 40), (32, 32, 3, 3), 1, 2, 1, 1),
+        ((1, 32, 40, 40), (32, 32, 3, 3), 2, (2, 1), 1, 1), ((1, 32, 24, 24), (32, 1, 4, 4), 1, 1, 1, 32),
+        ((1, 32, 24, 24), (32, 1, 3, 3), 3, 1, 1, 32), ((1, 32, 33, 33), (1, 32, 3, 3), 1, 1, 1, 1),
+        ((1, 32, 33, 33), (2, 32, 3, 3), 1, 1, 1, 1), ((1, 1, 64, 64), (8, 1, 4, 4), 1, 1, 1, 1),
+        ((1, 64, 3, 3), (64, 64, 3, 3), 1, 0, 1, 1), ((1, 256, 2, 2), (256, 256, 2, 2), 1, 0, 1, 1),
+        ((1, 16, 17, 17), (16, 16, 1, 1), 1, 1, 1, 1), ((1, 32, 20, 23), (192, 32, 3, 3), 1, 1, 1, 1),
+        ((1, 32, 20, 23), (192, 32, 3, 3), 2, 0, 1, 1), ((1, 48, 12, 12), (4, 48, 3, 3), 1, 1, 1, 1),
+        ((1, 8, 16, 16), (8, 8, 1, 1), 1, 0, 1, 1), ((1, 16, 14, 14), (72, 16, 1, 1), 2, 0, 1, 1),
+        ((1, 1, 31, 45), (40, 1, 3, 3), 2, (1, 0), 1, 1), ((2, 3, 20, 21), (8, 3, 3, 3), 1, 2, 2, 1),
+        ((1, 3, 40, 37), (72, 3, 5, 5), (2, 3), 2, 1, 1), ((1, 64, 20, 23), (80, 64, 3, 3), 1, 1, 1, 1),
+        ((1, 32, 16, 16), (12, 32, 5, 5), 1, 2, 1, 1), ((2, 40, 9, 9), (10, 40, 3, 3), 2, 1, 1, 1),
+        ((1, 80, 6, 6), (24, 80, 3, 3), 1, 1, 1, 1), ((1, 32, 20, 64), (32, 32, 7, 7), 2, 3, 1, 1),
+        ((1, 32, 20, 64), (32, 32, 7, 7), 1, 3, 1, 1), ((1, 16, 33, 41), (32, 16, 2, 2), 1, 0, 1, 1),
+        ((2, 96, 192, 256), (128, 96, 1, 1), 1, 0, 1, 1), ((1, 160, 288, 256), (160, 160, 1, 1), 1, 0, 1, 1),
+        ((1, 16, 20, 20), (64, 16, 1, 1), 1, 0, 1, 1), ((1, 16, 20, 20), (64, 16, 1, 1), 2, 0, 1, 1),
+        ((1, 32, 20, 64), (12, 32, 7, 7), 2, 3, 1, 1), ((1, 32, 20, 64), (12, 32, 7, 7), 1, 3, 1, 1),
+        ((2, 32, 12, 12), (64, 16, 2, 2), 1, 0, 1, 2)
+    ]
+
+    def _assert_conv2d_matches_cpu(self, got, x, w, b, stride, padding, dilation, groups):
+        ref = F.conv2d(x.float().cpu(), w.float().cpu(), None if b is None else b.float().cpu(), stride, padding,
+                       dilation, groups)
+        tolerance = 1e-4 if x.dtype == torch.float32 else 2e-2
+        self.assertEqual(got.float().cpu(), ref, atol=tolerance * math.sqrt(math.prod(w.shape[1:]) / 64), rtol=tolerance)
+
+    @dtypes(torch.float32, torch.bfloat16, torch.float16)
+    @parametrize("case", _METAL_CASES, name_fn=lambda case: "_".join(str(v).strip("()").replace(", ", "x") for v in case))
+    @parametrize("channels_last", [False, True])
+    @parametrize("has_bias", [True, False])
+    def test_conv2d_metal(self, device, dtype, case, channels_last, has_bias):
+        x_shape, w_shape, stride, padding, dilation, groups = case
+        x = torch.randn(x_shape, device=device, dtype=dtype)
+        w = torch.randn(w_shape, device=device, dtype=dtype) / math.sqrt(math.prod(w_shape[1:]))
+        b = torch.randn(w_shape[0], device=device, dtype=dtype) if has_bias else None
+        if channels_last:
+            x = x.contiguous(memory_format=torch.channels_last)
+            w = w.contiguous(memory_format=torch.channels_last)
+        got = F.conv2d(x, w, b, stride, padding, dilation, groups)
+        if x_shape[1] > 1 and w_shape[0] > 1 and got.size(2) * got.size(3) > 1:  # else the layouts coincide
+            self.assertEqual(got.is_contiguous(memory_format=torch.channels_last) and not got.is_contiguous(), channels_last)
+        self._assert_conv2d_matches_cpu(got, x, w, b, stride, padding, dilation, groups)
+
+    @dtypes(torch.float32, torch.bfloat16, torch.float16)
+    def test_conv2d_metal_views(self, device, dtype):
+        # A view with a storage offset that breaks the vectors' alignment, and a non-contiguous weight.
+        x = torch.randn(51201, device=device, dtype=dtype)[1:].view(1, 32, 40, 40)
+        w = torch.randn(32, 32, 3, 6, device=device, dtype=dtype)[..., ::2]
+        self._assert_conv2d_matches_cpu(F.conv2d(x, w, None, 1, 1), x, w, None, 1, 1, 1, 1)
+        w = torch.randn(32, 1, 3, 3, device=device, dtype=dtype)
+        self._assert_conv2d_matches_cpu(F.conv2d(x, w, None, 1, 1, 1, 32), x, w, None, 1, 1, 1, 32)
+        x = x.contiguous(memory_format=torch.channels_last)[:, 1:, :, :]
+        self._assert_conv2d_matches_cpu(F.conv2d(x, w[1:], None, 1, 1, 1, 31), x, w[1:], None, 1, 1, 1, 31)
+
+    @dtypes(torch.bfloat16)
+    @parametrize("case", list(_BF16_CASES))
+    @parametrize("channels_last", [False, True])
+    @parametrize("storage", ["packed", "offset", "strided"])
+    @parametrize("with_bias", [False, True])
+    def test_bfloat16_dispatch_boundaries(self, device, dtype, case, channels_last, storage, with_bias):
+        ci, co, height, width, kernel, stride, padding, groups = self._BF16_CASES[case]
+        memory_format = torch.channels_last if channels_last else torch.contiguous_format
+
+        def operand(values):
+            shape = values.shape
+            if storage == "strided":
+                backing = torch.empty((*shape[:-1], 2 * shape[-1] + 1), device=device, dtype=dtype,
+                                      memory_format=memory_format)
+                tensor = backing[..., 1::2]
+                if tensor.numel() > shape[1]:
+                    self.assertFalse(tensor.is_contiguous())
+            else:
+                tensor = torch.empty(shape, device=device, dtype=dtype, memory_format=memory_format)
+                if storage == "offset":
+                    backing = torch.empty(tensor.numel() + 1, device=device, dtype=dtype)
+                    tensor = backing.as_strided(shape, tensor.stride(), storage_offset=1)
+            tensor.copy_(values)
+            if storage != "packed":
+                self.assertGreater(tensor.storage_offset(), 0)
+            return tensor
+
+        if case == "dense3_large":
+            # Reciprocal powers of two retain exact channel scaling in BF16.
+            scales = (2.0 ** (torch.arange(ci) % 4)).to(dtype)
+            x_values = torch.randn(1, 1, height, width).to(dtype) * scales.view(1, ci, 1, 1)
+            weight_values = (torch.randn(co, 1, kernel, kernel) / (ci * kernel)).to(dtype)
+            weight_values = weight_values / scales.view(1, ci, 1, 1)
+        else:
+            x_values = torch.randn(1, ci, height, width).to(dtype)
+            weight_values = (torch.randn(co, ci // groups, kernel, kernel)
+                             / math.sqrt(ci // groups * kernel * kernel)).to(dtype)
+        x = operand(x_values)
+        weight = operand(weight_values)
+        bias = None
+        if with_bias:
+            bias = torch.randn(2 * co + 1, device=device, dtype=dtype)[1::2]
+            self.assertGreater(bias.storage_offset(), 0)
+
+        def check():
+            if case == "dense3_large":
+                expected = F.conv2d(x[:, :1].cpu().float(), weight[:, :1].cpu().float(), padding=padding) * ci
+                if bias is not None:
+                    expected += bias.cpu().float().view(1, co, 1, 1)
+            else:
+                expected = F.conv2d(x.cpu().float(), weight.cpu().float(), None if bias is None else bias.cpu().float(),
+                                    stride=stride, padding=padding, groups=groups)
+            actual = F.conv2d(x, weight, bias, stride=stride, padding=padding, groups=groups)
+            self.assertEqual(actual.float().cpu(), expected, atol=0.015, rtol=0.02)
+            if storage != "strided":
+                expected_stride = torch.empty(actual.shape, memory_format=memory_format).stride()
+                self.assertEqual(actual.stride(), expected_stride)
+
+        check()
+        # Packed-weight and workspace paths must read current tensor data.
+        weight.mul_(0.75)
+        if bias is not None:
+            bias.add_(0.375)
+        check()
+
+    @dtypes(torch.bfloat16)
+    @parametrize("kernel,stride", [(3, 2), (5, 1), (5, 2)])
+    @parametrize("width", [21, 67])
+    @parametrize("value", [float("inf"), float("nan")])
+    @parametrize("wide_padding", [False, True])
+    def test_bfloat16_depthwise_padding_nonfinite(self, device, dtype, kernel, stride, width, value, wide_padding):
+        x = torch.ones(1, 32, 21, width, device=device, dtype=dtype)
+        x[..., 0] = value
+        weight = torch.ones(32, 1, kernel, kernel, device=device, dtype=dtype)
+        padding = (kernel // 2, kernel + 1 if wide_padding else kernel // 2)
+        expected = F.conv2d(x.cpu().float(), weight.cpu().float(), stride=stride, padding=padding, groups=32)
+        actual = F.conv2d(x, weight, stride=stride, padding=padding, groups=32)
+        self.assertEqual(actual.cpu(), expected.to(dtype))
+
+    @dtypes(torch.bfloat16)
+    @parametrize("kernel", [(256, 1), (1, 256), (257, 257)])
+    @parametrize("channels_last", [False, True])
+    def test_bfloat16_large_filter(self, device, dtype, kernel, channels_last):
+        memory_format = torch.channels_last if channels_last else torch.contiguous_format
+        kh, kw = kernel
+        x = torch.randn(1, 2, kh + 2, kw + 2, device=device, dtype=dtype).contiguous(memory_format=memory_format)
+        weight = (torch.randn(4, 2, kh, kw, device=device, dtype=dtype) / math.sqrt(2 * kh * kw)).contiguous(
+            memory_format=memory_format)
+        expected = F.conv2d(x.cpu().float(), weight.cpu().float())
+        actual = F.conv2d(x, weight)
+        self.assertEqual(actual.float().cpu(), expected, atol=0.015, rtol=0.02)
+
+    @dtypes(torch.bfloat16)
+    @parametrize("channels_last", [False, True])
+    @parametrize("weight_channels_last", [False, True])
+    def test_bfloat16_dense3_partial_chunk(self, device, dtype, channels_last, weight_channels_last):
+        memory_format = torch.channels_last if channels_last else torch.contiguous_format
+        weight_format = torch.channels_last if weight_channels_last else torch.contiguous_format
+        ci, co, height, width = 128, 256, 257, 129
+        plane = torch.randn(1, 1, height, width).to(dtype)
+        kernel = torch.arange(-4, 5, dtype=dtype).reshape(1, 1, 3, 3) / ci
+        scales = (2.0 ** (torch.arange(co) % 4 - 2)).to(dtype)
+        bias_cpu = (torch.arange(co) % 7 - 3).to(dtype) / 4
+        x = plane.expand(1, ci, height, width).to(device).contiguous(memory_format=memory_format)
+        weight = (kernel.expand(co, ci, 3, 3) * scales.view(co, 1, 1, 1)).to(device).contiguous(
+            memory_format=weight_format)
+        expected = F.conv2d(plane.float(), kernel.float() * ci, padding=1)
+        expected = expected * scales.float().view(1, co, 1, 1) + bias_cpu.float().view(1, co, 1, 1)
+        actual = F.conv2d(x, weight, bias_cpu.to(device), padding=1)
+        self.assertEqual(actual.cpu().float(), expected, atol=0.015, rtol=0.02)
+        output_format = torch.channels_last if channels_last or weight_channels_last else torch.contiguous_format
+        self.assertEqual(actual.stride(), torch.empty(actual.shape, memory_format=output_format).stride())
+
+    @dtypes(torch.bfloat16)
+    @parametrize("channels_last", [False, True])
+    @parametrize("value", [float("inf"), float("nan")])
+    @parametrize("padding", [(1, 1), (1, 4)])
+    def test_bfloat16_dense3_padding_nonfinite(self, device, dtype, channels_last, value, padding):
+        memory_format = torch.channels_last if channels_last else torch.contiguous_format
+        ci, co, height, width = 128, 256, 64, 65
+        plane = torch.ones(1, 1, height, width, dtype=dtype)
+        plane[..., 0] = value
+        plane[..., 31, 32] = value
+        x = plane.expand(1, ci, height, width).to(device).contiguous(memory_format=memory_format)
+        weight = torch.full((co, ci, 3, 3), 1 / ci, device=device, dtype=dtype).contiguous(
+            memory_format=memory_format)
+        # Explicit windows preserve infinities in the reference.
+        expected = F.unfold(plane.float(), kernel_size=3, padding=padding).sum(dim=1)
+        expected = expected.reshape(1, 1, height + 2 * padding[0] - 2, width + 2 * padding[1] - 2)
+        actual = F.conv2d(x, weight, padding=padding)
+        self.assertEqual(actual.cpu(), expected.to(dtype).expand(1, co, -1, -1))
+
+    @dtypes(torch.bfloat16)
+    @parametrize("case", ["depthwise3_rows", "dense3_s2", "stem3", "dense3_s1", "dense3_wide", "dense3_large", "pointwise", "pointwise24"])
+    @parametrize("channels_last", [False, True])
+    @parametrize("input_scale,weight_scale", [(1e20, 1e-20), (1e-20, 1e20), (1e20, 1.0), (1e-20, 1.0)])
+    def test_bfloat16_range(self, device, dtype, case, channels_last, input_scale, weight_scale):
+        ci, co, height, width, kernel, stride, padding, groups = self._BF16_CASES[case]
+        memory_format = torch.channels_last if channels_last else torch.contiguous_format
+        plane = torch.full((1, 1, height, width), input_scale, dtype=dtype)
+        filter_value = torch.full((1, 1, kernel, kernel), weight_scale, dtype=dtype)
+        x = plane.expand(1, ci, height, width).to(device).contiguous(memory_format=memory_format)
+        weight = filter_value.expand(co, ci // groups, kernel, kernel).to(device).contiguous(memory_format=memory_format)
+        expected = F.conv2d(plane.double(), filter_value.double(), stride=stride, padding=padding) * (ci // groups)
+        expected = expected.expand(1, co, -1, -1)
+        actual = F.conv2d(x, weight, stride=stride, padding=padding, groups=groups).cpu().double()
+        self.assertTrue(torch.isfinite(actual).all().item())
+        # A fixed absolute tolerance would hide an intermediate half underflow.
+        self.assertEqual(actual, expected, atol=0, rtol=0.01)
+
+    # Images of 2**29 elements: the batch passes 2**31 (5 images) or 2**32 (9) elements while each image stays below the
+    # 2**31 that ATen still routes to MPS. The last image lies past that offset, in the input and in the output.
+    @serialTest()
+    @largeTensorTest(lambda self, images, **kwargs: (2 * images + 6) * 1024**3)
+    @largeMPSBufferTest(lambda self, images, **kwargs: images * 1024**3)
+    @dtypes(torch.bfloat16)
+    @parametrize("images", [5, 9])
+    @parametrize("kernel,groups", [(1, 1), (3, 1), (3, 8)])
+    @parametrize("channels_last", [False, True])
+    def test_bfloat16_batch_past_int32(self, device, dtype, images, kernel, groups, channels_last):
+        memory_format = torch.channels_last if channels_last else torch.contiguous_format
+        image = torch.randn(8, 8192, 8192).to(dtype)
+        x = torch.empty(images, 8, 8192, 8192, dtype=dtype, memory_format=memory_format)
+        x[:-1] = image
+        x[-1] = image / 2  # the image under test differs from the ones before it
+        del image
+        weight = (torch.randn(8, 8 // groups, kernel, kernel) / math.sqrt(8 // groups * kernel * kernel)).to(dtype)
+        bias = torch.randn(8).to(dtype)
+        expected = F.conv2d(x[-1:].float(), weight.float(), bias.float(), padding=kernel // 2, groups=groups)
+        x = x.to(device)
+        weight = weight.to(device).contiguous(memory_format=memory_format)
+        actual = F.conv2d(x, weight, bias.to(device), padding=kernel // 2, groups=groups)
+        self.assertEqual(actual.shape, (images, 8, 8192, 8192))
+        self.assertEqual(actual[-1:].cpu().float(), expected, atol=0.015, rtol=0.02)
+
+
 class TestConvolutionMPS(TestCaseMPS):
     def test_conv1d_all_strides_paddings(self):
         # https://github.com/pytorch/pytorch/issues/82921
@@ -16382,6 +16710,7 @@ instantiate_device_type_tests(TestErrorInputs, globals(), allow_mps=True, only_f
 instantiate_device_type_tests(TestCommon, globals(), allow_mps=True, only_for="mps")
 instantiate_device_type_tests(TestLinalgMPS, globals(), allow_mps=True, only_for="mps")
 instantiate_device_type_tests(TestInnerContiguous, globals(), allow_mps=True, only_for="mps")
+instantiate_device_type_tests(TestConv2dForward, globals(), allow_mps=True, only_for="mps")
 instantiate_parametrized_tests(TestAdvancedIndexing)
 instantiate_parametrized_tests(TestNondeterministic)
 instantiate_parametrized_tests(TestAutocastMPS)
