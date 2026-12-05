@@ -91,7 +91,6 @@ from trymerge import (
     get_prs_to_merge,
     get_topmost_docker_pr,
     gh_get_pr_info,
-    GH_GET_PR_REVIEW_QUERY,
     gh_get_team_members,
     GH_PR_REVIEWS_FRAGMENT,
     GitHubPR,
@@ -926,7 +925,7 @@ class TestTryMerge(TestCase):
         self.assertEqual(
             comment,
             GitHubComment(
-                body_text="@pytorchbot merge",
+                body_text=None,
                 created_at="2023-08-17T14:31:22Z",
                 author_login="ZainRizvi",
                 author_url=None,
@@ -2495,7 +2494,6 @@ def review_node(
     editor: str | None = None,
 ) -> dict[str, Any]:
     return {
-        "id": f"PRR_{database_id}",
         "author": {"login": login},
         "createdAt": "2026-12-04T00:00:00Z",
         "authorAssociation": "MEMBER",
@@ -2530,27 +2528,21 @@ def pr_with_reviews(
 
 
 class TestReviewQueries(TestCase):
-    """Review metadata comes from the PR read; a review's body only on demand."""
+    """Review reads carry metadata only; review comments come from that metadata."""
 
     def test_review_reads_do_not_render_bodies(self) -> None:
         self.assertNotIn("bodyText", GH_PR_REVIEWS_FRAGMENT)
-        self.assertIn("bodyText", GH_GET_PR_REVIEW_QUERY)
 
-    def test_review_comment_is_fetched_once_with_its_metadata(self) -> None:
+    def test_review_comment_comes_from_the_loaded_review(self) -> None:
         node = review_node(7, login="someone", editor="someone-else")
         pr = pr_with_reviews(reviews_page([review_node(6), node]))
-        fetched = {**node, "bodyText": "@pytorchbot revert -m x -c nosignal"}
-        with mock.patch(
-            "trymerge.gh_graphql", return_value={"data": {"node": fetched}}
-        ) as gql:
-            first = pr.get_comment_by_id(7)
-            second = pr.get_comment_by_id(7)
-        gql.assert_called_once_with(GH_GET_PR_REVIEW_QUERY, id="PRR_7")
-        self.assertIs(first, second)
+        with mock.patch("trymerge.gh_graphql") as gql:
+            comment = pr.get_comment_by_id(7)
+        gql.assert_not_called()
         self.assertEqual(
-            first,
+            comment,
             GitHubComment(
-                body_text="@pytorchbot revert -m x -c nosignal",
+                body_text=None,
                 created_at="2026-12-04T00:00:00Z",
                 author_login="someone",
                 author_url=None,
@@ -2561,16 +2553,7 @@ class TestReviewQueries(TestCase):
             ),
         )
 
-    def test_empty_review_body(self) -> None:
-        node = review_node(7, state="APPROVED")
-        pr = pr_with_reviews(reviews_page([node]))
-        with mock.patch(
-            "trymerge.gh_graphql",
-            return_value={"data": {"node": {**node, "bodyText": ""}}},
-        ):
-            self.assertEqual(pr.get_comment_by_id(7).body_text, "")
-
-    def test_regular_comment_needs_no_review_fetch(self) -> None:
+    def test_regular_comment_keeps_its_body(self) -> None:
         comment = {
             "bodyText": "@pytorchbot merge",
             "createdAt": "2026-12-04T00:00:00Z",
@@ -2581,40 +2564,15 @@ class TestReviewQueries(TestCase):
             "url": "https://github.com/pytorch/pytorch/pull/1#issuecomment-7",
         }
         pr = pr_with_reviews(reviews_page([review_node(8)]), comments=[comment])
-        with mock.patch("trymerge.gh_graphql") as gql:
-            self.assertEqual(pr.get_comment_by_id(7).body_text, "@pytorchbot merge")
-        gql.assert_not_called()
+        found = pr.get_comment_by_id(7)
+        self.assertEqual(found.body_text, "@pytorchbot merge")
+        self.assertEqual(found.author_url, "https://github.com/someone")
 
-    def test_unknown_id_is_not_found_without_fetching(self) -> None:
+    def test_unknown_id_is_not_found(self) -> None:
         for reviews in (reviews_page([review_node(8)]), reviews_page([])):
             pr = pr_with_reviews(reviews)
-            with mock.patch("trymerge.gh_graphql") as gql:
-                with self.assertRaisesRegex(
-                    RuntimeError, "Comment with id 7 not found"
-                ):
-                    pr.get_comment_by_id(7)
-            gql.assert_not_called()
-
-    def test_unusable_review_fetch_raises(self) -> None:
-        for node in (None, {**review_node(9), "bodyText": "x"}):
-            pr = pr_with_reviews(reviews_page([review_node(7)]))
-            with mock.patch(
-                "trymerge.gh_graphql", return_value={"data": {"node": node}}
-            ):
-                with self.assertRaisesRegex(
-                    RuntimeError, "Review 7 of PR #1 could not be fetched"
-                ):
-                    pr.get_comment_by_id(7)
-
-    def test_review_fetch_errors_propagate(self) -> None:
-        pr = pr_with_reviews(reviews_page([review_node(7)]))
-        with mock.patch("trymerge.gh_graphql", side_effect=GHGraphQLError("boom", {})):
-            self.assertRaises(GHGraphQLError, lambda: pr.get_comment_by_id(7))
-        with mock.patch(
-            "trymerge.gh_graphql",
-            side_effect=HTTPError("https://api.github.com/graphql", 502, "", {}, None),  # type: ignore[arg-type]
-        ):
-            self.assertRaises(HTTPError, lambda: pr.get_comment_by_id(7))
+            with self.assertRaisesRegex(RuntimeError, "Comment with id 7 not found"):
+                pr.get_comment_by_id(7)
 
     def test_review_states_across_pages(self) -> None:
         newer = reviews_page(
