@@ -7347,6 +7347,34 @@ for dtype in (torch.int32, torch.int64):
             (torch.randn(2, 4, 4, 4),),
         )
 
+    @skip_if_gpu_halide  # slow
+    def test_adaptive_max_pool2d_without_decomposition(self):
+        # The evenly-divisible case is normally handled by the decomposition.
+        # A backend may remove that decomposition (e.g. when the decomposed
+        # max_pool2d returns an index representation that does not follow the
+        # aten contract); the lowering must fall back instead of raising.
+        from torch._inductor.decomposition import decompositions, fast_random_decomps
+
+        op = aten.adaptive_max_pool2d.default
+        saved = decompositions.pop(op, None)
+        self.assertIsNotNone(saved)
+        fast_random_decomps.cache_clear()
+        try:
+
+            def fn(x):
+                return aten.adaptive_max_pool2d(x, (2, 2))
+
+            torch._inductor.metrics.generated_kernel_count = 0
+            self.common(
+                fn,
+                (torch.randn(2, 4, 4, 4),),
+            )
+            assertGeneratedKernelCountEqual(self, 0)
+        finally:
+            if saved is not None:
+                decompositions[op] = saved
+            fast_random_decomps.cache_clear()
+
     @skip_if_mps  # MPS does not implement adaptive_max_pool3d.
     def test_adaptive_max_pool3d_channels_last_backward(self):
         def fn(x):
