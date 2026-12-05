@@ -17,6 +17,11 @@ on:
         type: string
         default: ""
         description: Git tree hash of .ci/docker, used to construct docker image tags.
+      ci-docker-prefix:
+        required: false
+        type: string
+        default: ""
+        description: '"trusted/" to use pytorch/trusted/ci-image instead of pytorch/ci-image.'
       build-generates-artifacts:
         required: false
         type: boolean
@@ -171,10 +176,10 @@ jobs:
     if: github.repository_owner == 'pytorch'
     runs-on: ${{ inputs.runner_prefix }}${{ inputs.runner }}
     container:
-      image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/${{ inputs.docker-image-name }}${{ inputs.ci-docker-hash && format('-{0}', inputs.ci-docker-hash) || '' }}
+      image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/${{ inputs.ci-docker-prefix }}${{ inputs.docker-image-name }}${{ inputs.ci-docker-hash && format('-{0}', inputs.ci-docker-hash) || '' }}
     timeout-minutes: 480
     outputs:
-      docker-image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/${{ inputs.docker-image-name }}${{ inputs.ci-docker-hash && format('-{0}', inputs.ci-docker-hash) || '' }}
+      docker-image: 308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/${{ inputs.ci-docker-prefix }}${{ inputs.docker-image-name }}${{ inputs.ci-docker-hash && format('-{0}', inputs.ci-docker-hash) || '' }}
       test-matrix: ${{ steps.filter.outputs.test-matrix }}
       build-environment: ${{ inputs.build-environment }}
     steps:
