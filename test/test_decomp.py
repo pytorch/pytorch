@@ -784,6 +784,37 @@ class TestDecomp(TestCase):
         args = inputs((3, 4, 17, 19))
         self.assertEqual(graph(*args), fn(*args), exact_stride=True)
 
+    @onlyCPU
+    def test_channel_shuffle_preserves_memory_format(self, device):
+        for shape, memory_format in (
+            ((2, 6, 8, 8), torch.channels_last),
+            ((2, 6, 4, 8, 8), torch.channels_last_3d),
+            ((2, 6, 8, 8), torch.contiguous_format),
+        ):
+            for groups in (1, 2, 6):
+                x = torch.randn(shape, device=device).contiguous(
+                    memory_format=memory_format
+                )
+                expected = torch.nn.functional.channel_shuffle(x, groups)
+                ref_out = torch._refs.nn.functional.channel_shuffle(x, groups)
+                self.assertEqual(ref_out, expected, exact_stride=True)
+                self.assertNotEqual(
+                    ref_out.untyped_storage().data_ptr(),
+                    x.untyped_storage().data_ptr(),
+                )
+
+                torch._dynamo.reset()
+                compiled = torch.compile(
+                    lambda t, g=groups: torch.nn.functional.channel_shuffle(t, g),
+                    backend="aot_eager_decomp_partition",
+                )
+                compiled_out = compiled(x)
+                self.assertEqual(compiled_out, expected, exact_stride=True)
+                self.assertNotEqual(
+                    compiled_out.untyped_storage().data_ptr(),
+                    x.untyped_storage().data_ptr(),
+                )
+
     def test_uniform(self, device):
         size = (2, 3, 4, 5)
         dtype = torch.float32
