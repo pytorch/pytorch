@@ -4,9 +4,9 @@ import asyncio
 import base64
 import logging
 import os
-import secrets
 import socket
 import stat
+import sys
 import time
 import uuid
 from concurrent.futures import Future as _ThreadFuture, ThreadPoolExecutor
@@ -25,6 +25,8 @@ from .._api import (
     PeerId,
     RemoteBuffer,
     Storage,
+    StorageType,
+    StorageView,
     Transport,
     Work,
 )
@@ -37,6 +39,7 @@ from ._memory import (
     MooncakeMutableMemoryView,
     MooncakeRemoteBuffer,
     MooncakeStorage,
+    MooncakeStorageView,
 )
 from ._work import _live_transports, _MooncakeWork
 
@@ -181,7 +184,6 @@ class MooncakeTransport(Transport):
         self._default_timeout = timeout
         self._peers: set[str] = set()
         self._registrations: dict[tuple[int, int, str], _Registration] = {}
-        self._storage: dict[int, _StorageRegistration] = {}
         # TENT caches a file handle per /proc/self/fd/N target for the engine's
         # lifetime, so storage fds stay open until close to keep N unique.
         self._storage_fds: dict[int, _StorageRegistration] = {}
@@ -417,16 +419,17 @@ class MooncakeTransport(Transport):
 
     def register_storage(
         self,
-        memory_type: str,
-        location: int | str,
+        memory_type: StorageType,
+        location: int | str | os.PathLike[str],
         length: int,
         *,
         timeout: float | None = None,
     ) -> MooncakeStorage:
         """Register the first ``length`` bytes of a local file.
 
-        Only ``"FILE"`` is supported, with a path or a file descriptor open for
-        reading and writing, and requires the TENT engine (``MC_USE_TENT=1`` or
+        Only ``"FILE"`` is supported, with a path or a read-write file
+        descriptor for a regular file this process can reopen read-write (TENT
+        reopens the path), and requires the TENT engine (``MC_USE_TENT=1`` or
         ``MC_USE_TEV1=1``, set before constructing the transport).
         The file must hold at least ``length`` bytes. The transport holds its
         own file descriptors until it is closed, including after unregistering.
@@ -437,12 +440,17 @@ class MooncakeTransport(Transport):
         )
 
     def _register_storage(
-        self, memory_type: str, location: int | str, length: int
+        self,
+        memory_type: StorageType,
+        location: int | str | os.PathLike[str],
+        length: int,
     ) -> MooncakeStorage:
         if memory_type not in ("FILE", "OBJ", "BLOCK"):
             raise ValueError("memory_type must be one of ('FILE', 'OBJ', 'BLOCK')")
         if memory_type != "FILE":
             raise NotImplementedError("Mooncake storage supports only FILE")
+        if sys.platform != "linux":
+            raise NotImplementedError("Mooncake FILE storage requires Linux")
         if not self._tent:
             raise NotImplementedError(
                 "Mooncake storage requires MC_USE_TENT=1 or MC_USE_TEV1=1 set "
@@ -457,10 +465,17 @@ class MooncakeTransport(Transport):
         if type(location) is int:
             if fcntl.fcntl(location, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDWR:
                 raise ValueError("FILE storage requires a read-write file descriptor")
+            if not stat.S_ISREG(os.fstat(location).st_mode):
+                raise ValueError("FILE storage must be a regular file")
             # TENT reopens the path, so check that this process can.
             fd = os.open(f"/proc/self/fd/{location}", os.O_RDWR | os.O_CLOEXEC)
-        elif isinstance(location, str) and location:
-            fd = os.open(location, os.O_RDWR | os.O_CLOEXEC)
+        elif isinstance(location, (str, os.PathLike)):
+            path = os.fspath(location)
+            if not isinstance(path, str):
+                raise TypeError("FILE storage requires a path or file descriptor")
+            if not path:
+                raise ValueError("FILE storage path cannot be empty")
+            fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
         else:
             raise TypeError("FILE storage requires a path or file descriptor")
         try:
@@ -469,18 +484,11 @@ class MooncakeTransport(Transport):
                 raise ValueError("FILE storage must be a regular file")
             if info.st_size < length:
                 raise ValueError(f"file holds {info.st_size} bytes, less than {length}")
-            # A random id keeps peers from forging descriptors for local storage.
-            storage_id = secrets.randbits(63)
-            while storage_id in self._storage:
-                storage_id = secrets.randbits(63)
-            registration = _StorageRegistration(
-                f"/proc/self/fd/{fd}", length, storage_id
-            )
+            registration = _StorageRegistration(f"/proc/self/fd/{fd}", length)
         except BaseException:
             os.close(fd)
             raise
         self._storage_fds[fd] = registration
-        self._storage[storage_id] = registration
         _live_transports.add(self)
         return MooncakeStorage(self, registration)
 
@@ -524,50 +532,32 @@ class MooncakeTransport(Transport):
     def unregister_storage(
         self, storage: Storage, *, timeout: float | None = None
     ) -> None:
-        with self._locked(timeout):
-            self._ensure_open()
-            if (
-                not isinstance(storage, MooncakeStorage)
-                or storage._transport is not self
-            ):
-                raise TypeError("storage was not registered by this transport")
-            registration = storage._registration
-            if not registration.active:
-                return
-            if any(
-                self._storage_of(t.remote) is registration
-                for t in self._cuda_stream_transfers()
-            ):
-                raise RuntimeError(
-                    "storage is retained by CUDA stream transfers or graphs"
-                )
-            if any(
-                self._storage_of(work._buffers[1]) is registration
-                for work in self._pending.values()
-                if not work.is_completed()
-            ):
-                raise RuntimeError(
-                    "storage has pending transfers; wait before unregistering"
-                )
-            # Storage fds stay open until close: TENT caches file handles by
-            # path, and a pinned storage may still be accessed.
-            registration.active = False
-            del self._storage[registration.storage_id]
+        self._call(lambda: self._unregister_storage(storage), timeout)
 
-    def _storage_of(self, remote_buffer: RemoteBuffer) -> _StorageRegistration | None:
-        if not self._is_storage(remote_buffer):
-            return None
-        remote_buffer = cast(MooncakeRemoteBuffer, remote_buffer)
-        if remote_buffer.endpoint != self._endpoint:
-            return None
-        if remote_buffer.memory_type != "FILE":
-            return None
-        return self._storage.get(remote_buffer.device_id)
-
-    def _is_storage(self, remote_buffer: RemoteBuffer) -> bool:
-        return isinstance(
-            remote_buffer, MooncakeRemoteBuffer
-        ) and remote_buffer.memory_type in ("FILE", "OBJ", "BLOCK")
+    def _unregister_storage(self, storage: Storage) -> None:
+        if not isinstance(storage, MooncakeStorage) or storage._transport is not self:
+            raise TypeError("storage was not registered by this transport")
+        registration = storage._registration
+        if not registration.active:
+            return
+        if any(
+            isinstance(t.remote, MooncakeStorageView)
+            and t.remote._storage._registration is registration
+            for t in self._cuda_stream_transfers()
+        ):
+            raise RuntimeError("storage is retained by CUDA stream transfers or graphs")
+        if any(
+            isinstance(work._buffers[1], MooncakeStorageView)
+            and work._buffers[1]._storage._registration is registration
+            for work in self._pending.values()
+            if not work.is_completed()
+        ):
+            raise RuntimeError(
+                "storage has pending transfers; wait before unregistering"
+            )
+        # Storage fds stay open until close: TENT caches file handles by
+        # path, and a pinned storage may still be accessed.
+        registration.active = False
 
     def _remote_buffer(self, registration: _Registration) -> MooncakeRemoteBuffer:
         registration.ensure_active()
@@ -580,39 +570,54 @@ class MooncakeTransport(Transport):
         )
 
     def _check_transfer(
-        self, local_buffer: MemoryView, remote_buffer: RemoteBuffer, *, mutable: bool
+        self,
+        local_buffer: MemoryView,
+        remote_buffer: RemoteBuffer | StorageView,
+        *,
+        mutable: bool,
     ) -> None:
-        with self._locked(None):
-            self._ensure_open()
-            self._validate_transfer(local_buffer, remote_buffer, mutable=mutable)
+        self._call(
+            lambda: self._validate_transfer(
+                local_buffer, remote_buffer, mutable=mutable
+            ),
+            None,
+        )
 
     def _validate_transfer(
-        self, local_buffer: MemoryView, remote_buffer: RemoteBuffer, *, mutable: bool
+        self,
+        local_buffer: MemoryView,
+        remote_buffer: RemoteBuffer | StorageView,
+        *,
+        mutable: bool,
     ) -> None:
         expected_type = MooncakeMutableMemoryView if mutable else MooncakeMemoryView
         if not isinstance(local_buffer, expected_type) or (
             local_buffer._memory._transport is not self
         ):
             raise TypeError("local_buffer was not registered by this transport")
-        if not isinstance(remote_buffer, MooncakeRemoteBuffer):
-            raise TypeError("remote_buffer was not registered by a Mooncake transport")
-        if self._is_storage(remote_buffer):
-            storage = self._storage_of(remote_buffer)
-            if storage is None:
-                raise ValueError("storage was not registered by this transport")
-            if remote_buffer.address < 0 or (
-                remote_buffer.address + local_buffer.size() > storage.length
-            ):
-                raise ValueError("local view does not fit in the registered storage")
+        if isinstance(remote_buffer, MooncakeStorageView):
+            if remote_buffer._storage._transport is not self:
+                raise TypeError("storage view was not registered by this transport")
+            storage = remote_buffer._storage._registration
+            storage.ensure_active()
             if storage.pinned:
                 raise RuntimeError(
                     "storage is pinned after a timed-out transfer; Mooncake may "
                     "still be accessing it"
                 )
-        elif remote_buffer.endpoint not in self._peers:
-            raise ValueError("remote buffer does not belong to a connected peer")
-        if local_buffer.size() > remote_buffer.length:
-            raise ValueError("local view does not fit in the remote buffer")
+            if local_buffer.size() > remote_buffer.length:
+                raise ValueError("local view does not fit in the storage view")
+        elif isinstance(remote_buffer, MooncakeRemoteBuffer):
+            if remote_buffer.memory_type not in ("DRAM", "VRAM"):
+                raise ValueError(
+                    f"unsupported remote memory type {remote_buffer.memory_type!r}"
+                )
+            if remote_buffer.endpoint not in self._peers:
+                raise ValueError("remote buffer does not belong to a connected peer")
+            if local_buffer.size() > remote_buffer.length:
+                raise ValueError("local view does not fit in the remote buffer")
+        else:
+            raise TypeError("remote_buffer was not registered by a Mooncake transport")
         registration = local_buffer._memory._registration
         registration.ensure_active()
         if registration.pinned:
@@ -632,7 +637,7 @@ class MooncakeTransport(Transport):
         self,
         opcode: str,
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         mutable: bool,
         timeout: float,
@@ -640,18 +645,27 @@ class MooncakeTransport(Transport):
     ) -> _MooncakeWork:
         engine = self._ensure_open()
         self._validate_transfer(local_buffer, remote_buffer, mutable=mutable)
-        storage = self._storage_of(remote_buffer)
+        local_buffer = cast(MooncakeMemoryView, local_buffer)
+        remote_buffer = cast(MooncakeRemoteBuffer | MooncakeStorageView, remote_buffer)
+        storage = (
+            remote_buffer._storage._registration
+            if isinstance(remote_buffer, MooncakeStorageView)
+            else None
+        )
         notify = None
-        if notification is not None and storage is not None:
-            raise ValueError("storage transfers cannot carry notifications")
         if notification is not None:
+            if storage is not None:
+                raise ValueError("storage transfers cannot carry notifications")
             self._check_notification(notification)
             if local_buffer.size() == 0:
                 raise ValueError("zero-byte transfers cannot carry notifications")
             notify = self._notify_message(notification)
-        local_buffer = cast(MooncakeMemoryView, local_buffer)
-        remote_buffer = cast(MooncakeRemoteBuffer, remote_buffer)
-        target = remote_buffer.endpoint if storage is None else f"file://{storage.path}"
+        if isinstance(remote_buffer, MooncakeStorageView):
+            target = f"file://{remote_buffer._storage._registration.path}"
+            remote_addr = remote_buffer._offset
+        else:
+            target = remote_buffer.endpoint
+            remote_addr = remote_buffer.address
         registration = local_buffer._memory._registration
         size = local_buffer.size()
         if size == 0:
@@ -664,7 +678,7 @@ class MooncakeTransport(Transport):
         batch_id = engine.batch_transfer_async(
             target,
             [registration.address + local_buffer._offset],
-            [remote_buffer.address],
+            [remote_addr],
             [size],
             operation,
         )
@@ -674,7 +688,12 @@ class MooncakeTransport(Transport):
         future = (
             transfer
             if notification is None
-            else self._then_notify(transfer, engine, remote_buffer.endpoint, notify)
+            else self._then_notify(
+                transfer,
+                engine,
+                cast(MooncakeRemoteBuffer, remote_buffer).endpoint,
+                notify,
+            )
         )
         work = _MooncakeWork(self, local_buffer, remote_buffer, future, timeout)
         self._pending[id(work)] = work
@@ -745,7 +764,7 @@ class MooncakeTransport(Transport):
         self,
         opcode: str,
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         mutable: bool,
         async_op: bool,
@@ -773,7 +792,7 @@ class MooncakeTransport(Transport):
     def write(
         self,
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         async_op: bool = False,
         timeout: float | None = None,
@@ -792,7 +811,7 @@ class MooncakeTransport(Transport):
     def read(
         self,
         local_buffer: MutableMemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         async_op: bool = False,
         timeout: float | None = None,
@@ -812,7 +831,7 @@ class MooncakeTransport(Transport):
         self,
         opcode: str,
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         mutable: bool,
         timeout: float | None,
@@ -847,7 +866,7 @@ class MooncakeTransport(Transport):
     async def write_async(
         self,
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         timeout: float | None = None,
         notification: bytes | None = None,
@@ -864,7 +883,7 @@ class MooncakeTransport(Transport):
     async def read_async(
         self,
         local_buffer: MutableMemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         timeout: float | None = None,
         notification: bytes | None = None,
@@ -959,10 +978,8 @@ class MooncakeTransport(Transport):
                 engine.unregister_memory(registration.address)
             registration.active = False
             del self._registrations[key]
-        for storage in self._storage.values():
-            storage.active = False
-        self._storage.clear()
         for fd, storage in self._storage_fds.items():
+            storage.active = False
             if storage.pinned:
                 # Mooncake may still access the file through this fd.
                 _pinned_storage_fds.append((engine, fd))

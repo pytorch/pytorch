@@ -5,6 +5,7 @@ import builtins
 import contextlib
 import numbers
 import operator
+import time
 from abc import ABC, abstractmethod
 from datetime import timedelta
 from typing import (
@@ -22,11 +23,12 @@ import torch
 import torch.distributed as dist
 from torch.distributed import Work
 
-from ._work import _validate_timeout, wait_all
+from ._work import _BatchWork, _validate_timeout, wait_all
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine
+    import os
+    from collections.abc import Callable, Coroutine, Sequence
 
     from ._cuda_stream import _CudaStreamOrdering
 
@@ -49,7 +51,12 @@ def _subrange(
     return offset, length
 
 
+def _remaining(deadline: float | None) -> float | None:
+    return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+
 PeerId = str
+StorageType = Literal["FILE", "OBJ", "BLOCK"]
 
 
 class Notification(NamedTuple):
@@ -109,7 +116,6 @@ class RemoteBuffer(Protocol):
     descriptor class's ``deserialize()``. Decoders validate their schema and
     version without executing code or importing classes named by the payload.
     Descriptors grant memory access: exchange them only with authorized peers.
-    :class:`Storage` descriptors are local-only and must never be exchanged.
     """
 
     @property
@@ -158,30 +164,68 @@ class Memory(Protocol):
 
 
 @runtime_checkable
-class Storage(Protocol):
-    """A file, object, or block range registered with a transport.
+class StorageView(Protocol):
+    """A local-only byte range in storage registered with a transport.
 
-    Its remote buffer addresses byte offsets in the storage. A storage
-    descriptor carries the unguessable secret of a live storage registration on
-    the transport that created it. Backends must use the secret to select the
-    local registration, take the target, memory type and bounds only from that
-    registration, and reject with ``ValueError`` every ``"FILE"``, ``"OBJ"`` or
-    ``"BLOCK"`` descriptor of their own class without a live local secret,
-    including stale or foreign ones; closed-transport and descriptor type errors
-    take precedence. Storage descriptors name the registering transport as their
-    peer. Only a descriptor whose secret selects a live local registration is
-    exempt from the connected-peer check; other descriptors naming the local
-    peer are not. Descriptors are bearer tokens: anyone who can submit one to
-    the registering transport can use it, so never send them to peers.
+    Cannot be serialized or exchanged with peers.
     """
 
     @property
-    def memory_type(self) -> str:
-        """``"FILE"``, ``"OBJ"`` or ``"BLOCK"``."""
+    def memory_type(self) -> StorageType:
+        """``"FILE"``, ``"OBJ"``, or ``"BLOCK"``."""
         ...
 
-    def to_remote_buffer(self, *, timeout: float | None = None) -> RemoteBuffer:
-        """Return a local-only descriptor addressing this storage."""
+    @property
+    def offset(self) -> int:
+        """Byte offset of this view from the start of the registered storage."""
+        ...
+
+    @property
+    def length(self) -> int:
+        """Length of this view in bytes."""
+        ...
+
+    def slice(self, offset: int | None = None, length: int | None = None) -> Self:
+        """Return a view of a byte range of this one.
+
+        ``offset`` is relative to this view and defaults to 0; ``length``
+        defaults to the rest. Raises ``ValueError`` unless the range lies within
+        this view.
+        """
+        ...
+
+    def __getitem__(self, key: builtins.slice) -> Self:
+        """Return ``view[a:b]``, a byte range of this one.
+
+        Negative bounds count from the end and out-of-range bounds are clamped.
+        Raises ``TypeError`` for a non-slice key and ``ValueError`` for a step
+        other than 1.
+        """
+        ...
+
+
+@runtime_checkable
+class Storage(Protocol):
+    """A file, object, or block range registered with a transport.
+
+    Views from ``to_view`` address local byte offsets in the storage and cannot
+    be serialized or exchanged with peers.
+    """
+
+    @property
+    def memory_type(self) -> StorageType:
+        """``"FILE"``, ``"OBJ"``, or ``"BLOCK"``."""
+        ...
+
+    @property
+    def length(self) -> int:
+        """Registered length in bytes."""
+        ...
+
+    def to_view(
+        self, offset: int | None = None, length: int | None = None
+    ) -> StorageView:
+        """Return a local-only view addressing a byte range of this storage."""
         ...
 
 
@@ -190,7 +234,7 @@ class _StreamTransfer(NamedTuple):
 
     start: Callable[..., Coroutine[Any, Any, None]]
     local: MemoryView
-    remote: RemoteBuffer
+    remote: RemoteBuffer | StorageView
     timeout: float | None
 
     async def run(self) -> None:
@@ -209,6 +253,23 @@ class Transport(ABC):
     ``read_async`` and ``write_async`` are asyncio coroutines. Cancellation or
     timeout may leave transfers pending. ``wait_all`` awaits their completion
     futures without blocking the event loop.
+
+    ``write_batch`` and ``read_batch`` transfer a sequence of ``(local view,
+    remote buffer)`` pairs as one operation, returning zero or one Work like
+    ``write``/``read``. The built-in backends check every pair before starting
+    any, so a pair with the wrong buffer type, an unconnected peer, a view
+    larger than the remote buffer, or an inactive registration raises with
+    nothing in flight. Pairs may name different peers and complete in any order;
+    zero-length pairs are skipped. A batch is not atomic: the Work completes
+    only once every transfer is terminal and fails if any transfer failed, in
+    which case the contents of every destination range are unspecified. A
+    transfer can still fail to start after others have, for example if the
+    backend rejects it or memory is concurrently unregistered; the Work then
+    waits for the started transfers and fails with that error. ``timeout`` bounds the wait for the
+    whole batch, and no transfer starts once it has passed: the batch raises
+    ``TimeoutError``, or fails its Work with it after the started transfers
+    finish. For ``read_batch_async``/``write_batch_async`` it also covers time
+    spent waiting for an executor thread.
 
     Operations use byte ranges, not tensor shapes or dtypes. An endpoint may
     connect to multiple peers, and remote descriptors identify their peer. No
@@ -284,8 +345,7 @@ class Transport(ABC):
         Connecting to additional peers keeps existing connections; reconnecting
         with the same connection bytes is a no-op. There is no per-peer
         disconnect; ``close`` releases all peers. Transfers to descriptors naming
-        an unconnected peer raise ``ValueError``; storage descriptors whose secret
-        selects a live local storage registration are exempt.
+        an unconnected peer raise ``ValueError``.
 
         Peers are addressed by opaque connection bytes; ``connect_rank``
         exchanges them through a Store by rank.
@@ -488,8 +548,8 @@ class Transport(ABC):
 
     def register_storage(
         self,
-        memory_type: str,
-        location: int | str,
+        memory_type: StorageType,
+        location: int | str | os.PathLike[str],
         length: int,
         *,
         timeout: float | None = None,
@@ -498,11 +558,11 @@ class Transport(ABC):
 
         ``memory_type`` is ``"FILE"`` with a path or open file descriptor,
         ``"OBJ"`` with an object key, or ``"BLOCK"`` with a block device id.
-        ``write`` stores a registered local view at the storage descriptor's
-        byte offset and ``read`` loads from it. Backends must reject
-        notifications on storage transfers with ``ValueError``. Keep a file
-        descriptor open until the storage is released with
-        ``unregister_storage``. Backends check ``memory_type`` first, raising
+        ``write`` stores a registered local view at a :class:`StorageView`'s
+        byte offset and ``read`` loads from it. Backends own their file
+        descriptor reference, so callers may close a passed file descriptor
+        after registration. Backends reject notifications on storage transfers
+        with ``ValueError``, and check ``memory_type`` first, raising
         ``ValueError`` for types other than these and ``NotImplementedError``
         for types the backend or its configuration does not support. Backends
         without storage support raise ``NotImplementedError`` for every input.
@@ -517,8 +577,8 @@ class Transport(ABC):
         Wait for locally submitted transfers using this storage first. Backends
         raise ``RuntimeError`` while transfers using the storage are pending,
         including enqueued stream transfers and captured CUDA graphs. The
-        storage and its descriptors become invalid; later transfers to them on
-        an open transport raise ``ValueError``. Repeating unregistration on the
+        storage and its views become invalid; later transfers using them on an
+        open transport raise ``RuntimeError``. Repeating unregistration on the
         same handle is a no-op while open. Backends without storage support
         raise ``NotImplementedError``.
         """
@@ -528,7 +588,7 @@ class Transport(ABC):
     def write(
         self,
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         async_op: bool = False,
         timeout: float | None = None,
@@ -545,7 +605,7 @@ class Transport(ABC):
     def read(
         self,
         local_buffer: MutableMemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         async_op: bool = False,
         timeout: float | None = None,
@@ -558,10 +618,102 @@ class Transport(ABC):
         notifications with ``ValueError``.
         """
 
+    def write_batch(
+        self,
+        transfers: Sequence[tuple[MemoryView, RemoteBuffer | StorageView]],
+        *,
+        async_op: bool = False,
+        timeout: float | None = None,
+    ) -> int | Work:
+        """Write each local view to its remote buffer or storage view as one batch.
+
+        Backends with native batching may override ``write_batch``/``read_batch``
+        directly (for example, to return a single backend-specific ``Work``), or
+        override ``_submit_batch`` to reuse ``_BatchWork``. Overrides must
+        validate every pair before starting any, honor ``timeout``, and follow
+        the non-atomic batch contract on ``Transport``.
+        """
+        return self._transfer_batch(
+            "WRITE", transfers, async_op=async_op, timeout=timeout
+        )
+
+    def read_batch(
+        self,
+        transfers: Sequence[tuple[MutableMemoryView, RemoteBuffer | StorageView]],
+        *,
+        async_op: bool = False,
+        timeout: float | None = None,
+    ) -> int | Work:
+        """Read each remote buffer or storage view into its local view as one batch.
+
+        See ``write_batch`` for backend override requirements.
+        """
+        return self._transfer_batch(
+            "READ", transfers, async_op=async_op, timeout=timeout
+        )
+
+    def _transfer_batch(
+        self,
+        operation: Literal["WRITE", "READ"],
+        transfers: Sequence[tuple[MemoryView, RemoteBuffer | StorageView]],
+        *,
+        async_op: bool,
+        timeout: float | None,
+    ) -> int | Work:
+        _validate_timeout(timeout)
+        timeout = self._default_timeout if timeout is None else timeout
+        deadline = None if timeout is None else time.monotonic() + timeout
+        # A batch is not atomic. If dispatch fails partway, the started Works
+        # settle before the error is reported, though some destinations may
+        # already be written and a failed backend Work may still pin buffers.
+        # Backends must not promise more, so callers behave the same on all of them.
+        works, dispatch_error = self._submit_batch(operation, list(transfers), deadline)
+        remaining = _remaining(deadline)
+        batch = _BatchWork(works, dispatch_error, timeout if async_op else remaining)
+        if async_op:
+            return batch
+        batch.wait()
+        return 0
+
+    def _submit_batch(
+        self,
+        operation: Literal["WRITE", "READ"],
+        transfers: list[tuple[MemoryView, RemoteBuffer | StorageView]],
+        deadline: float | None,
+    ) -> tuple[list[Work], Exception | None]:
+        """Validate every pair, then start each non-empty one.
+
+        Backends that want to reuse ``_BatchWork`` may override this; backends
+        returning a custom ``Work`` should override ``write_batch``/``read_batch``
+        directly. Returns the started Works and the error that stopped dispatch;
+        raises if nothing started. Overrides must run ``_check_transfer`` on every
+        pair before starting any, and must not start a transfer once ``deadline``
+        has passed.
+        """
+        mutable = operation == "READ"
+        transfer: Callable[..., int | Work] = self.read if mutable else self.write
+        for local, remote in transfers:
+            self._check_transfer(local, remote, mutable=mutable)
+        works: list[Work] = []
+        for local, remote in transfers:
+            if local.size() == 0:
+                continue
+            timeout = _remaining(deadline)
+            try:
+                if timeout == 0:
+                    raise TimeoutError("transport batch timed out before dispatch")
+                work = transfer(local, remote, async_op=True, timeout=timeout)
+            except Exception as error:
+                if not works:
+                    raise
+                return works, error
+            works.append(cast(Work, work))
+        return works, None
+
     def write_stream(
         self,
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         stream: torch.cuda.Stream | None = None,
         timeout: float | None = None,
@@ -582,7 +734,7 @@ class Transport(ABC):
     def read_stream(
         self,
         local_buffer: MutableMemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         stream: torch.cuda.Stream | None = None,
         timeout: float | None = None,
@@ -598,9 +750,18 @@ class Transport(ABC):
         self._cuda_stream(stream or torch.cuda.current_stream()).enqueue(transfer)
 
     def _check_transfer(  # noqa: B027
-        self, local_buffer: MemoryView, remote_buffer: RemoteBuffer, *, mutable: bool
+        self,
+        local_buffer: MemoryView,
+        remote_buffer: RemoteBuffer | StorageView,
+        *,
+        mutable: bool,
     ) -> None:
-        """Validate a transfer before it is enqueued on a CUDA stream."""
+        """Validate a transfer before it is enqueued on a CUDA stream or batched.
+
+        Must not have side effects. Backends should reject here everything they
+        can detect up front; failures only detectable at submit time fall under
+        the non-atomic batch contract in ``_transfer_batch``.
+        """
 
     def _cuda_stream(self, stream: torch.cuda.Stream) -> _CudaStreamOrdering:
         from ._cuda_stream import _CudaStreamOrdering
@@ -626,7 +787,7 @@ class Transport(ABC):
     async def write_async(
         self,
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         timeout: float | None = None,
         notification: bytes | None = None,
@@ -655,7 +816,7 @@ class Transport(ABC):
     async def read_async(
         self,
         local_buffer: MutableMemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         timeout: float | None = None,
         notification: bytes | None = None,
@@ -680,6 +841,44 @@ class Transport(ABC):
             else max(0.0, timeout - (asyncio.get_running_loop().time() - started))
         )
         await wait_all((work,), timeout=remaining)
+
+    async def write_batch_async(
+        self,
+        transfers: Sequence[tuple[MemoryView, RemoteBuffer | StorageView]],
+        *,
+        timeout: float | None = None,
+    ) -> None:
+        """Write a batch, yielding to asyncio until every transfer finishes."""
+        await self._transfer_batch_async(self.write_batch, transfers, timeout)
+
+    async def read_batch_async(
+        self,
+        transfers: Sequence[tuple[MutableMemoryView, RemoteBuffer | StorageView]],
+        *,
+        timeout: float | None = None,
+    ) -> None:
+        """Read a batch, yielding to asyncio until every transfer finishes."""
+        await self._transfer_batch_async(self.read_batch, transfers, timeout)
+
+    async def _transfer_batch_async(
+        self,
+        transfer_batch: Callable[..., int | Work],
+        transfers: Sequence[tuple[MemoryView, RemoteBuffer | StorageView]],
+        timeout: float | None,
+    ) -> None:
+        _validate_timeout(timeout)
+        timeout = self._default_timeout if timeout is None else timeout
+        # Time spent queued for an executor thread counts against the timeout.
+        deadline = None if timeout is None else time.monotonic() + timeout
+
+        def dispatch() -> int | Work:
+            return transfer_batch(
+                transfers, async_op=True, timeout=_remaining(deadline)
+            )
+
+        # Dispatch may wait on backend locks, so keep it off the event loop.
+        work = cast(Work, await asyncio.to_thread(dispatch))
+        await wait_all((work,), timeout=_remaining(deadline))
 
     @abstractmethod
     def close(self, *, timeout: float | None = None) -> None:

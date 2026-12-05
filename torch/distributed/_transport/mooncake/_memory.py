@@ -73,10 +73,42 @@ class _Registration:
 class _StorageRegistration:
     path: str
     length: int
-    storage_id: int
     active: bool = True
     # Set when a transfer times out: Mooncake may still be accessing the file.
     pinned: bool = False
+
+    def ensure_active(self) -> None:
+        if not self.active:
+            raise RuntimeError("storage has been unregistered")
+
+
+class MooncakeStorageView:
+    """A local-only byte range in a Mooncake-registered file."""
+
+    def __init__(self, storage: MooncakeStorage, offset: int, length: int) -> None:
+        self._storage = storage
+        self._offset = offset
+        self._length = length
+
+    @property
+    def memory_type(self) -> Literal["FILE"]:
+        return "FILE"
+
+    @property
+    def offset(self) -> int:
+        return self._offset
+
+    @property
+    def length(self) -> int:
+        return self._length
+
+    def slice(self, offset: int | None = None, length: int | None = None) -> Self:
+        self._storage._registration.ensure_active()
+        offset, length = _subrange(self._length, offset, length, "storage view")
+        return type(self)(self._storage, self._offset + offset, length)
+
+    def __getitem__(self, key: builtins.slice) -> Self:
+        return self.slice(*_slice_range(self._length, key))
 
 
 class MooncakeStorage:
@@ -89,24 +121,20 @@ class MooncakeStorage:
         self._registration = registration
 
     @property
-    def memory_type(self) -> str:
+    def memory_type(self) -> Literal["FILE"]:
         return "FILE"
 
-    def to_remote_buffer(self, *, timeout: float | None = None) -> MooncakeRemoteBuffer:
-        """Return a descriptor for transfers by the registering transport only."""
-        return self._transport._call(self._remote_buffer, timeout)
+    @property
+    def length(self) -> int:
+        return self._registration.length
 
-    def _remote_buffer(self) -> MooncakeRemoteBuffer:
-        registration = self._registration
-        if not registration.active:
-            raise RuntimeError("storage has been unregistered")
-        return MooncakeRemoteBuffer(
-            self._transport.peer_id,
-            0,
-            registration.length,
-            registration.storage_id,
-            "FILE",
-        )
+    def to_view(
+        self, offset: int | None = None, length: int | None = None
+    ) -> MooncakeStorageView:
+        """Return a local-only view addressing a byte range of this storage."""
+        self._registration.ensure_active()
+        offset, length = _subrange(self._registration.length, offset, length, "storage")
+        return MooncakeStorageView(self, offset, length)
 
 
 class MooncakeMemoryView:

@@ -4,6 +4,7 @@ from ._memory import (
     MooncakeMutableMemoryView,
     MooncakeRemoteBuffer,
     MooncakeStorage,
+    MooncakeStorageView,
 )
 from ._transport import MooncakeTransport
 
@@ -14,5 +15,6 @@ __all__ = [
     "MooncakeMutableMemoryView",
     "MooncakeRemoteBuffer",
     "MooncakeStorage",
+    "MooncakeStorageView",
     "MooncakeTransport",
 ]

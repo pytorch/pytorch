@@ -4,6 +4,8 @@ import asyncio
 import ctypes
 import itertools
 import os
+import pathlib
+import socket
 import tempfile
 import threading
 from dataclasses import dataclass, replace
@@ -15,16 +17,25 @@ from unittest.mock import MagicMock, patch
 from transport_test_utils import rdma_device, TransportTestMixin
 
 import torch
-from torch.distributed._transport import new_transport, register_transport, Storage
+from torch.distributed._transport import (
+    MemoryView,
+    new_transport,
+    register_transport,
+    RemoteBuffer,
+    Storage,
+    StorageView,
+)
 from torch.distributed._transport.mooncake import (
     _transport as _mooncake,
     MooncakeMemory,
     MooncakeRemoteBuffer,
     MooncakeStorage,
+    MooncakeStorageView,
     MooncakeTransport,
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    IS_LINUX,
     run_tests,
     TestCase,
 )
@@ -627,6 +638,7 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
         os.ftruncate(file.fileno(), size)
         return file
 
+    @skipUnless(IS_LINUX, "Mooncake FILE storage requires Linux")
     def test_file_storage(self):
         transport = self._tent_transport()
         self.assertEqual(transport.max_notification_size(), 0)
@@ -638,22 +650,48 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
         destination_memory = transport.register_memory(destination)
         source_view = source_memory.to_view()
         destination_view = destination_memory.to_mutable_view()
-        storage = transport.register_storage("FILE", file.name, size)
+        storage = transport.register_storage("FILE", pathlib.Path(file.name), size)
         self.assertIsInstance(storage, MooncakeStorage)
-        remote = storage.to_remote_buffer()
+        self.assertIsInstance(storage, Storage)
+        self.assertEqual((storage.memory_type, storage.length), ("FILE", size))
+        self.assertNotIsInstance(source_memory, Storage)
+        storage_view = storage.to_view()
+        self.assertIsInstance(storage_view, MooncakeStorageView)
+        self.assertIsInstance(storage_view, StorageView)
+        self.assertNotIsInstance(storage_view, RemoteBuffer)
+        self.assertNotIsInstance(storage_view, MemoryView)
+        self.assertEqual(
+            (storage_view.memory_type, storage_view.offset, storage_view.length),
+            ("FILE", 0, size),
+        )
         half = size // 2
-        transport.write(source_view[:half], remote[half:])
-        transport.write(source_view[half:], remote[:half], async_op=True).wait()
-        transport.read(destination_view[:half], remote[half:])
-        transport.read(destination_view[half:], remote[:half])
+        transport.write(source_view[:half], storage_view[half:])
+        transport.write(source_view[half:], storage_view[:half], async_op=True).wait()
+        transport.read(destination_view[:half], storage_view[half:])
+        transport.read(destination_view[half:], storage_view[:half])
         self.assertEqual(destination, source)
         self.assertEqual(os.pread(file.fileno(), 4, half), bytes(range(4)))
+
+        destination.zero_()
+        transport.write_batch(
+            [
+                (source_view[:half], storage_view[:half]),
+                (source_view[half:], storage_view[half:]),
+            ]
+        )
+        transport.read_batch(
+            [
+                (destination_view[:half], storage_view[:half]),
+                (destination_view[half:], storage_view[half:]),
+            ]
+        )
+        self.assertEqual(destination, source)
 
         fd = os.dup(file.fileno())
         self.addCleanup(os.close, fd)
         by_fd = transport.register_storage("FILE", fd, half)
-        transport.read(destination_view[:half], by_fd.to_remote_buffer())
-        self.assertEqual(destination[:half], source[half:])
+        transport.read(destination_view[:half], by_fd.to_view())
+        self.assertEqual(destination[:half], source[:half])
         # Targets stay unique after unregistering: Mooncake caches a file
         # handle per target for the engine's lifetime.
         old_path = by_fd._registration.path
@@ -663,44 +701,41 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
         os.stat(old_path)
         transport.unregister_storage(renewed)
 
-        with self.assertRaisesRegex(ValueError, "registered storage"):
-            transport.write(source_view[:8], replace(remote, address=size - 4))
+        with self.assertRaisesRegex(ValueError, "does not fit"):
+            transport.write(source_view[:8], storage_view.slice(size - 4))
         with self.assertRaisesRegex(ValueError, "storage transfers cannot carry"):
-            transport.write(source_view, remote, notification=b"done")
+            transport.write(source_view, storage_view, notification=b"done")
         with self.assertRaisesRegex(NotImplementedError, "notifications"):
             transport.wait_notifications(timeout=0)
+        peer_remote = source_memory.to_remote_buffer()
+        self.assertNotIsInstance(peer_remote, StorageView)
         for memory_type in ("FILE", "OBJ", "BLOCK"):
-            forged = replace(remote, memory_type=memory_type, device_id=0)
-            with self.assertRaisesRegex(ValueError, "not registered"):
+            forged = replace(peer_remote, memory_type=memory_type)
+            with self.assertRaisesRegex(ValueError, "unsupported remote memory type"):
                 transport.read(destination_view, forged)
-        for memory_type in ("OBJ", "BLOCK"):
-            relabeled = replace(remote, memory_type=memory_type)
-            with self.assertRaisesRegex(ValueError, "not registered"):
-                transport.read(destination_view, relabeled)
         with patch.object(transport, "_cuda_stream") as cuda_stream:
-            transport.write_stream(source_view, remote, stream=MagicMock())
-            transport.read_stream(destination_view, remote, stream=MagicMock())
+            transport.write_stream(source_view, storage_view, stream=MagicMock())
+            transport.read_stream(destination_view, storage_view, stream=MagicMock())
         self.assertEqual(cuda_stream.return_value.enqueue.call_count, 2)
         transfer = cuda_stream.return_value.enqueue.call_args.args[0]
-        transfer = transfer._replace(remote=remote[8:])
+        transfer = transfer._replace(remote=storage_view[8:])
         with (
             patch.object(transport, "_cuda_stream_transfers", return_value=[transfer]),
             self.assertRaisesRegex(RuntimeError, "CUDA stream"),
         ):
             transport.unregister_storage(storage)
-        self.assertIsInstance(storage, Storage)
-        self.assertEqual(storage.memory_type, "FILE")
-        self.assertNotIsInstance(source_memory, Storage)
         with self.assertRaisesRegex(TypeError, "not registered by this transport"):
             transport.unregister_memory(storage)
         with self.assertRaisesRegex(TypeError, "not registered by this transport"):
             self._tent_transport().unregister_storage(storage)
         transport.unregister_storage(storage)
         transport.unregister_storage(storage)
-        with self.assertRaisesRegex(ValueError, "not registered"):
-            transport.read(destination_view, remote)
         with self.assertRaisesRegex(RuntimeError, "unregistered"):
-            storage.to_remote_buffer()
+            transport.read(destination_view, storage_view)
+        with self.assertRaisesRegex(RuntimeError, "unregistered"):
+            storage.to_view()
+        with self.assertRaisesRegex(RuntimeError, "unregistered"):
+            storage_view.slice(1)
         # Open storage fds keep the transport alive until close.
         transport.unregister_memory(source_memory)
         transport.unregister_memory(destination_memory)
@@ -708,6 +743,7 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
         transport.close()
         self.assertNotIn(transport, _mooncake._live_transports)
 
+    @skipUnless(IS_LINUX, "Mooncake FILE storage requires Linux")
     def test_file_storage_validation(self):
         file = self._temp_file(16)
         with self.assertRaisesRegex(NotImplementedError, "MC_USE_TENT"):
@@ -723,8 +759,15 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
             transport.register_storage("FILE", tempfile.gettempdir(), 16)
         with self.assertRaisesRegex(ValueError, "must be a regular file"):
             transport.register_storage("FILE", os.devnull, 16)
+        s1, s2 = socket.socketpair()
+        self.addCleanup(s1.close)
+        self.addCleanup(s2.close)
+        with self.assertRaisesRegex(ValueError, "must be a regular file"):
+            transport.register_storage("FILE", s1.fileno(), 16)
         with self.assertRaisesRegex(ValueError, "empty"):
             transport.register_storage("FILE", file.name, 0)
+        with self.assertRaisesRegex(ValueError, "empty"):
+            transport.register_storage("FILE", "", 16)
         with self.assertRaisesRegex(TypeError, "length"):
             transport.register_storage("FILE", file.name, True)
         with self.assertRaisesRegex(TypeError, "path or file descriptor"):
@@ -741,52 +784,55 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
             unopenable = os.open(path, os.O_RDWR | os.O_CREAT, 0o400)
             self.addCleanup(os.close, unopenable)
             os.ftruncate(unopenable, 16)
-            with self.assertRaises(PermissionError):
+            with self.assertRaisesRegex(PermissionError, "/proc/self/fd"):
                 transport.register_storage("FILE", unopenable, 16)
         other = self._tent_transport()
-        remote = other.register_storage("FILE", file.name, 16).to_remote_buffer()
+        storage_view = other.register_storage("FILE", file.name, 16).to_view()
         view = transport.register_memory(torch.zeros(16, dtype=torch.uint8)).to_view()
-        with self.assertRaisesRegex(ValueError, "not registered"):
-            transport.write(view, remote)
+        with self.assertRaisesRegex(TypeError, "not registered by this transport"):
+            transport.write(view, storage_view)
 
+    @skipUnless(IS_LINUX, "Mooncake FILE storage requires Linux")
     def test_unregister_storage_with_pending_transfer(self):
         transport = self._tent_transport()
         file = self._temp_file(16)
         storage = transport.register_storage("FILE", file.name, 16)
         view = transport.register_memory(torch.zeros(16, dtype=torch.uint8)).to_view()
         with patch.object(_Engine, "transfer_check_status", return_value=0):
-            work = transport.write(view, storage.to_remote_buffer(), async_op=True)
+            work = transport.write(view, storage.to_view(), async_op=True)
             with self.assertRaisesRegex(RuntimeError, "pending"):
                 transport.unregister_storage(storage)
         work.wait()
         transport.unregister_storage(storage)
 
+    @skipUnless(IS_LINUX, "Mooncake FILE storage requires Linux")
     def test_timed_out_storage_transfer_pins_storage(self):
         transport = self._tent_transport()
         file = self._temp_file(16)
         storage = transport.register_storage("FILE", file.name, 16)
-        remote = storage.to_remote_buffer()
+        storage_view = storage.to_view()
         view = transport.register_memory(torch.zeros(16, dtype=torch.uint8)).to_view()
         with patch.object(_Engine, "transfer_check_status", return_value=-2):
             with self.assertRaisesRegex(
                 RuntimeError, "storage rejects further transfers"
             ):
-                transport.write(view, remote)
+                transport.write(view, storage_view)
         with self.assertRaisesRegex(RuntimeError, "storage is pinned"):
-            transport.write(view, remote)
+            transport.write(view, storage_view)
         fd = int(storage._registration.path.rsplit("/", 1)[1])
         transport.unregister_storage(storage)
-        self.assertEqual(transport._storage, {})
+        self.assertFalse(storage._registration.active)
         # The descriptor stays open until close, so it is never reused.
         os.fstat(fd)
-        with self.assertRaisesRegex(ValueError, "not registered"):
-            transport.write(view, remote)
+        with self.assertRaisesRegex(RuntimeError, "unregistered"):
+            transport.write(view, storage_view)
         engine = transport._engine
         transport.close()
         # Mooncake may still access pinned storage, so close keeps its fd.
         os.fstat(fd)
         self.assertEqual(_mooncake._pinned_storage_fds, [(engine, fd)])
 
+    @skipUnless(IS_LINUX, "Mooncake FILE storage requires Linux")
     def test_close_releases_storage(self):
         transport = self._tent_transport()
         file = self._temp_file(16)
@@ -794,10 +840,11 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
         fd = int(storage._registration.path.rsplit("/", 1)[1])
         transport.close()
         self.assertFalse(storage._registration.active)
-        self.assertEqual(transport._storage, {})
+        self.assertEqual(transport._storage_fds, {})
         with self.assertRaisesRegex(OSError, "Bad file descriptor"):
             os.fstat(fd)
 
+    @skipUnless(IS_LINUX, "Mooncake FILE storage requires Linux")
     def test_close_continues_after_fd_close_failure(self):
         transport = self._tent_transport()
         storages = [
@@ -805,11 +852,22 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
             for _ in range(2)
         ]
         fds = [int(s._registration.path.rsplit("/", 1)[1]) for s in storages]
-        with patch.object(_mooncake.os, "close", side_effect=OSError("boom")) as close:
-            transport.close()
-        for fd in fds:
-            os.close(fd)
-        self.assertEqual(close.call_count, 2)
+        real_close = os.close
+        failed: list[int] = []
+
+        def fail_storage_fds(fd):
+            if fd in fds:
+                failed.append(fd)
+                raise OSError("boom")
+            real_close(fd)
+
+        try:
+            with patch.object(_mooncake.os, "close", side_effect=fail_storage_fds):
+                transport.close()
+        finally:
+            for fd in fds:
+                real_close(fd)
+        self.assertCountEqual(failed, fds)
         self.assertTrue(transport._closed)
         self.assertEqual(transport._storage_fds, {})
         self.assertNotIn(transport, _mooncake._live_transports)
@@ -894,6 +952,7 @@ class TestMooncakeTransportIntegration(
         self.assertEqual(targets[0][:16].count_nonzero(), 0)
         self.assertEqual(targets[1][32:].count_nonzero(), 0)
 
+    @skipUnless(IS_LINUX, "Mooncake FILE storage requires Linux")
     def test_file_storage(self):
         transport = self._new_transport()
         if not transport._tent:
@@ -906,12 +965,16 @@ class TestMooncakeTransportIntegration(
             source_view = transport.register_memory(source).to_view()
             destination_view = transport.register_memory(destination).to_mutable_view()
             storage = transport.register_storage("FILE", file.name, size)
-            remote = storage.to_remote_buffer()
+            storage_view = storage.to_view()
             half = size // 2
-            transport.write(source_view.slice(0, half), remote.slice(half, half))
-            transport.write(source_view.slice(half, half), remote.slice(0, half))
-            transport.read(destination_view.slice(0, half), remote.slice(half, half))
-            transport.read(destination_view.slice(half, half), remote.slice(0, half))
+            transport.write(source_view.slice(0, half), storage_view.slice(half, half))
+            transport.write(source_view.slice(half, half), storage_view.slice(0, half))
+            transport.read(
+                destination_view.slice(0, half), storage_view.slice(half, half)
+            )
+            transport.read(
+                destination_view.slice(half, half), storage_view.slice(0, half)
+            )
             self.assertEqual(destination, source)
             self.assertEqual(
                 os.pread(file.fileno(), 16, half), source[:4].numpy().tobytes()
