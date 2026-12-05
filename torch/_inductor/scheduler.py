@@ -78,7 +78,7 @@ from .ir import (
     MultiOutputLayout,
     NoneLayout,
 )
-from .loop_body import LoopBody
+from .loop_body import LoopBody, MemoryUsageType
 from .memory import MemoryPlanningInfoForBuffer, MemoryPlanningInfoForNode
 from .runtime.hints import DeviceProperties, ReductionHint
 from .runtime.runtime_utils import green_text, is_power_of_2, red_text
@@ -317,24 +317,40 @@ def _is_loop_carried_compile_error(e: Exception) -> bool:
     )
 
 
+# Note [Mix-order reductions over row groups]
+# A row reduction over (B * G, F) rows, row = b * G + g, can fuse with an outer
+# reduction over b that keeps (G, F), i.e. (numel, rnumel) = (G * F, B), as in
+# the weight gradient of GroupNorm, or of a norm over [B, G, F] with a [G, F]
+# weight. The G row groups are unrelated to NestedReduction's grouped reductions.
+#
+# Program pid visits the rows of group pid % G, G apart, for split pid // G,
+# keeps one [F] accumulator per outer reduction (a block of consecutive rows
+# would need G * F) and writes its partials to workspace row pid, laid out as
+# [partial][split][group][F]; the host sums them over the splits. So the outer
+# reduction's output loops must tile as (G, F) (tiles_as_row_groups), the x
+# mask can be dropped only if every possible XBLOCK divides B, and the rows are
+# not block pointer or TMA blocks. Pairs also fuse only if the kernel loads
+# each shared input once (loads_shared_inputs_once) and the groups are large
+# enough (row_groups_profitable).
+
+
 class MixOrderReduction:
     """
     This class contains utility functions to decide if we should fuse reductions
     reducing across different dimensions of the same input tensor.
     """
 
+    # see MixOrderReduction.row_groups_profitable
+    ROW_GROUPS_MIN_COLS = 64
+    ROW_GROUPS_MIN_COLS_32BIT = 32
+    ROW_GROUPS_MIN_OUTPUTS = 1024
+
     @staticmethod
     def _split_origins(
         node: BaseSchedulerNode,
-    ) -> OrderedSet[tuple[sympy.Expr, sympy.Expr]] | None:
-        """
-        The (numel, reduction numel) of the original reductions whose first
-        split stages make up node; None when node is not a reduction or one
-        of its reductions is not a split stage.
-        """
-        if not node.is_reduction():
-            return None
-        origins: OrderedSet[tuple[sympy.Expr, sympy.Expr]] = OrderedSet()
+    ) -> OrderedSet[tuple[sympy.Expr, sympy.Expr] | None]:
+        """Collect original (numel, rnumel) pairs and None for unsplit reductions."""
+        origins: OrderedSet[tuple[sympy.Expr, sympy.Expr] | None] = OrderedSet()
         for subnode in node.get_nodes():
             if not (
                 isinstance(subnode, SchedulerNode)
@@ -348,7 +364,8 @@ class MixOrderReduction:
                 or buf._original_ranges is None
                 or buf._original_reduction_ranges is None
             ):
-                return None
+                origins.add(None)
+                continue
             origins.add(
                 (
                     V.graph.sizevars.simplify(sympy_product(buf._original_ranges)),
@@ -361,23 +378,35 @@ class MixOrderReduction:
 
     @classmethod
     def is_split_reduction(cls, node: BaseSchedulerNode) -> bool:
-        """
-        Whether node is (a fusion of) the first stage of split reductions
-        that can be reverted to one original reduction.
-        """
+        """Whether all reductions are first split stages with the same original size."""
         origins = cls._split_origins(node)
-        return origins is not None and len(origins) == 1
+        return len(origins) == 1 and None not in origins
 
     @classmethod
-    def has_mixed_split_origins(cls, node: BaseSchedulerNode) -> bool:
+    def has_mixed_split_origins(cls, *nodes: BaseSchedulerNode) -> bool:
+        """Whether reductions differ in original sizes or split status.
+
+        Per-channel and per-sample reductions can share first-stage loops
+        after splitting along spatial dimensions. Mix-order codegen cancels
+        the outer splits, so the original sizes must match and the entire
+        outer side must use the same split or unsplit form.
         """
-        First stages of reductions with different original numels fuse
-        horizontally when their split loops coincide (a per-channel and a
-        per-sample reduction both split along the spatial dims). Such a node
-        cannot be reverted to one original reduction.
+        origins = OrderedSet().union(*(cls._split_origins(n) for n in nodes))
+        return len(origins) > 1
+
+    @staticmethod
+    def has_dependent_outer_reduction(*outer_nodes: BaseSchedulerNode) -> bool:
+        """Whether an outer-side reduction depends on another node on that side.
+
+        Finished outer reductions and outer-side pointwise outputs become
+        available only after the mix-order kernel.
         """
-        origins = cls._split_origins(node)
-        return origins is not None and len(origins) > 1
+        names = OrderedSet().union(*(n.get_operation_names() for n in outer_nodes))
+        return any(
+            snode.is_reduction() and bool(snode.ancestors & names)
+            for node in outer_nodes
+            for snode in node.get_nodes()
+        )
 
     @staticmethod
     def supports_noncontiguous_reductions(node: BaseSchedulerNode) -> bool:
@@ -392,8 +421,10 @@ class MixOrderReduction:
     @classmethod
     def get_numel_rnumel(cls, node: BaseSchedulerNode) -> tuple[sympy.Expr, sympy.Expr]:
         origins = cls._split_origins(node)
-        if origins is not None and len(origins) == 1:
-            return next(iter(origins))
+        if len(origins) == 1:
+            (origin,) = origins
+            if origin is not None:
+                return origin
         return node.group[1]  # type: ignore[return-value]
 
     @classmethod
@@ -485,6 +516,167 @@ class MixOrderReduction:
         # node2 is ignored for now
         return cls.get_numel(node1)
 
+    @classmethod
+    def get_row_groups(
+        cls, row_node: BaseSchedulerNode, outer_node: BaseSchedulerNode
+    ) -> int | None:
+        """
+        G if row_node reduces (B * G, F) rows and outer_node is a (G * F, B)
+        reduction, else None; see Note [Mix-order reductions over row groups].
+        """
+        g1 = cls.get_numel_rnumel(row_node)
+        g2 = cls.get_numel_rnumel(outer_node)
+        if len(g1) != 2 or len(g2) != 2:
+            return None
+        (nrow, ncol), (numel, rnumel) = g1, g2
+        row_groups = numel / ncol
+        if not (ncol.is_Integer and row_groups.is_Integer and row_groups > 1):
+            return None
+        if V.graph.sizevars.statically_known_equals(nrow, row_groups * rnumel):
+            return int(row_groups)
+        return None
+
+    @classmethod
+    def unsplit_body(cls, snode: BaseSchedulerNode) -> LoopBody | None:
+        """
+        The loop body of reduction snode in a mix-order kernel, which cancels
+        any split; None if snode is not a SchedulerNode of a ComputedBuffer, or
+        its split cannot be cancelled.
+        """
+        if not isinstance(snode, SchedulerNode) or not isinstance(
+            snode.node, ComputedBuffer
+        ):
+            return None
+        if cls.is_split_reduction(snode):
+            return snode.cancelled_split_body()
+        return snode._body
+
+    @classmethod
+    def tiles_as_row_groups(
+        cls, node: BaseSchedulerNode, row_groups: int, ncol: sympy.Expr
+    ) -> bool:
+        """
+        Whether the output loops of node's reductions tile as (row_groups, ncol),
+        the order a mix-order kernel over row groups visits them in.
+        """
+        from .codegen.simd import SIMDKernel
+
+        tiles = (sympy.Integer(row_groups), ncol)
+        return all(
+            (body := cls.unsplit_body(snode)) is not None
+            and SIMDKernel.is_compatible(tiles, (body.sizes[0], ()))
+            for snode in node.get_nodes()
+            if snode.is_reduction()
+        )
+
+    @classmethod
+    def reduction_loads(cls, snode: BaseSchedulerNode) -> list[MemoryDep] | None:
+        """
+        Reduction snode's loads in a mix-order kernel, named as in its
+        read_writes and indexed with its reduction vars first, as the kernel
+        visits them; None if unknown.
+        """
+        body = cls.unsplit_body(snode)
+        if body is None:
+            return None
+        var_ranges = {
+            v: body.var_ranges[v] for v in (*body.reduce_vars, *body.iter_vars)
+        }
+        order, sizes = tuple(var_ranges), tuple(var_ranges.values())
+        renames = snode.mutation_renames
+        return [
+            MemoryDep(
+                renames.get(entry.buffer_name, entry.buffer_name),
+                body.indexing_exprs[entry.index_name],
+                order,
+                sizes,
+            )
+            for entry in body.memory_usage[MemoryUsageType.LOAD]
+            if entry.buffer_name is not None
+        ]
+
+    @classmethod
+    def loads_shared_inputs_once(
+        cls,
+        row_nodes: tuple[BaseSchedulerNode, ...],
+        outer_nodes: tuple[BaseSchedulerNode, ...],
+    ) -> bool:
+        """
+        Whether the outer reductions of a row-group pair load every input they
+        share with its row side at an element the row side loads in the same
+        iteration, so that the kernel loads it once. A performance rule: pairs
+        that load an input twice were slower than two kernels.
+        """
+        # equal normalized deps access the same element in each iteration
+        row_reads = OrderedSet(
+            dep.normalize()
+            for node in row_nodes
+            for dep in node.read_writes.reads
+            if isinstance(dep, MemoryDep)
+        )
+        # Aggregation can lose _is_full_access's loop ranges; keep per-node reads.
+        for outer_node in outer_nodes:
+            shared = OrderedSet(
+                buf
+                for node in row_nodes
+                for buf in cls.get_common_read(node, outer_node)
+            )
+            if not shared:
+                continue
+            for snode in outer_node.get_nodes():
+                if not snode.is_reduction():
+                    continue
+                loads = cls.reduction_loads(snode)
+                if loads is None or any(
+                    dep.name in shared and dep.normalize() not in row_reads
+                    for dep in loads
+                ):
+                    return False
+        return True
+
+    @classmethod
+    def row_groups_profitable(
+        cls, row_groups: int, ncol: int, common_reads: list[str]
+    ) -> bool:
+        """
+        Whether a pair over row_groups groups of ncol-element rows is worth
+        fusing, as tuned on B200. Fewer than ROW_GROUPS_MIN_OUTPUTS outer outputs
+        (G * F) do not pay for the workspace finish. Rows narrower than
+        ROW_GROUPS_MIN_COLS_32BIT, and 16-bit rows of 16 or 32 elements, were
+        often slower; ROW_GROUPS_MIN_COLS, for pairs with a 16-bit common read,
+        also excludes rows of 48, which mostly won but sometimes lost.
+        """
+        # the narrowest common full read; 16-bit if there is none
+        itemsize = min(
+            (V.graph.get_dtype(buf).itemsize for buf in common_reads), default=2
+        )
+        min_cols = (
+            cls.ROW_GROUPS_MIN_COLS if itemsize <= 2 else cls.ROW_GROUPS_MIN_COLS_32BIT
+        )
+        return ncol >= min_cols and row_groups * ncol >= cls.ROW_GROUPS_MIN_OUTPUTS
+
+    @classmethod
+    def _can_fuse_row_groups(
+        cls,
+        row_node: BaseSchedulerNode,
+        outer_node: BaseSchedulerNode,
+        common_reads: list[str],
+    ) -> bool:
+        """
+        Whether reductions not in mixed order fuse as a mix-order reduction over
+        row groups; adds no guards. See Note [Mix-order reductions over row
+        groups].
+        """
+        row_groups = cls.get_row_groups(row_node, outer_node)
+        if row_groups is None:
+            return False
+        ncol = cls.get_numel_rnumel(row_node)[1]
+        return (
+            cls.row_groups_profitable(row_groups, int(ncol), common_reads)
+            and cls.tiles_as_row_groups(outer_node, row_groups, ncol)
+            and cls.loads_shared_inputs_once((row_node,), (outer_node,))
+        )
+
     # TODO add a cache
     @classmethod
     def can_fuse(cls, node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
@@ -511,10 +703,6 @@ class MixOrderReduction:
             return False
         if node1.has_strict_reduction() or node2.has_strict_reduction():
             return False
-        if cls.has_mixed_split_origins(node1) or cls.has_mixed_split_origins(node2):
-            # codegen reverts the split per reduction, which only works when
-            # they all come from one original reduction
-            return False
 
         if (node1.ancestors & node2.get_operation_names()) or (
             node2.ancestors & node1.get_operation_names()
@@ -522,8 +710,9 @@ class MixOrderReduction:
             # Mix-order reductions are sibling reductions, not producer-consumer.
             return False
 
-        # check for mix reduction orders
-        if not cls.has_mix_reduction_orders(node1, node2):
+        # check for mix reduction orders, or for row groups below
+        mixed = cls.has_mix_reduction_orders(node1, node2)
+        if not (mixed or config.triton.mix_order_reduction_row_groups):
             return False
 
         # check common buffer accesses
@@ -531,11 +720,29 @@ class MixOrderReduction:
         if len(common_reads) == 0:
             return False
 
-        if cls.is_contiguous_node(node1):
-            contiguous_node, other_node = node1, node2
-        elif cls.is_contiguous_node(node2):
-            contiguous_node, other_node = node2, node1
-        else:
+        sides = cls.row_and_outer_sides(node1, node2)
+        if sides is None:
+            return False
+        contiguous_node, other_node = sides
+
+        if cls.has_dependent_outer_reduction(other_node):
+            return False
+
+        # Codegen cancels only the outer splits, so the row side must include
+        # an unsplit reduction.
+        row_origins = cls._split_origins(contiguous_node)
+        if cls.has_mixed_split_origins(other_node) or (
+            row_origins and None not in row_origins
+        ):
+            return False
+
+        # Row-group pairs take the guard-free checks before the size checks, so
+        # that rejected pairs add no guards, and fits_mix_order_kernel before
+        # the costlier _can_fuse_row_groups.
+        if not mixed and not (
+            cls.fits_mix_order_kernel(contiguous_node, other_node)
+            and cls._can_fuse_row_groups(contiguous_node, other_node, common_reads)
+        ):
             return False
 
         g1 = cls.get_numel_rnumel(contiguous_node)
@@ -561,12 +768,31 @@ class MixOrderReduction:
         # same-order reductions where an unrelated read makes one node look
         # non-contiguous. Compare only common full reads to prove mixed order.
         g2 = cls.get_numel_rnumel(other_node)
-        if g1 == g2 and not any(
-            cls.is_contiguous_load(buf, node1) != cls.is_contiguous_load(buf, node2)
-            for buf in common_reads
+        if (
+            mixed
+            and g1 == g2
+            and not any(
+                cls.is_contiguous_load(buf, node1) != cls.is_contiguous_load(buf, node2)
+                for buf in common_reads
+            )
         ):
             return False
 
+        if mixed and not cls.fits_mix_order_kernel(contiguous_node, other_node):
+            return False
+
+        backend = node1.scheduler.get_backend(node1.get_device())
+        return backend.can_fuse_mix_order(node1, node2)
+
+    @classmethod
+    def fits_mix_order_kernel(
+        cls, contiguous_node: BaseSchedulerNode, other_node: BaseSchedulerNode
+    ) -> bool:
+        """
+        Guard-free checks that a mix-order kernel can take the pair: a
+        persistent row side and outer reductions that it can accumulate as
+        partials.
+        """
         # Make sure a persistent reduction will be generated
         if any(
             subnode.node.data.reduction_hint  # type: ignore[union-attr]
@@ -582,23 +808,29 @@ class MixOrderReduction:
         # rnumel so large that we will not generated persistent reduction
         # We don't see real use cases with dynamic ncol. But if we do,
         # we should call evaluete_expr here which adds guards.
+        ncol = cls.get_numel_rnumel(contiguous_node)[1]
         if not V.graph.sizevars.statically_known_leq(ncol, 1024 * 16):
             return False
 
-        if MixOrderReduction.is_split_reduction(contiguous_node):
-            return False
-
-        if not cls.supports_noncontiguous_reductions(other_node):
-            return False
-
-        backend = node1.scheduler.get_backend(node1.get_device())
-        return backend.can_fuse_mix_order(node1, node2)
+        return cls.supports_noncontiguous_reductions(other_node)
 
     @classmethod
     def are_mix_order_reductions(
         cls, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> bool:
         return cls.can_fuse(node1, node2)
+
+    @classmethod
+    def row_and_outer_sides(
+        cls, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> tuple[BaseSchedulerNode, BaseSchedulerNode] | None:
+        """node1 and node2 as (row side, outer side), the first contiguous one
+        as the row side; None if neither is contiguous."""
+        if cls.is_contiguous_node(node1):
+            return node1, node2
+        if cls.is_contiguous_node(node2):
+            return node2, node1
+        return None
 
     @classmethod
     def is_contiguous_node(cls, node: BaseSchedulerNode) -> bool:
@@ -610,8 +842,6 @@ class MixOrderReduction:
 
     @classmethod
     def is_contiguous_load(cls, buf: str, parent_node: BaseSchedulerNode) -> bool:
-        from torch._inductor.loop_body import MemoryUsageType
-
         for node in parent_node.get_nodes():
             if not isinstance(node, SchedulerNode):
                 raise AssertionError("expected node to be a SchedulerNode")
@@ -4403,13 +4633,57 @@ class SchedulerNode(BaseSchedulerNode):
         self._body = self._body.extract_pw_from_reduction()
         return self
 
+    def split_second_stage_buffer(self) -> ir.Buffer:
+        """Return the second-stage output of this split reduction's first stage.
+
+        Weak users, such as in-place writes to inputs, only impose ordering.
+        """
+        users = [user for user in self.get_outputs()[0].users if not user.is_weak]
+        if len(users) != 1:
+            raise AssertionError(
+                f"expected one user of split reduction {self.get_name()}, "
+                f"got {len(users)}"
+            )
+        second_stage = users[0].node
+        if not isinstance(second_stage, BaseSchedulerNode):
+            raise AssertionError("expected second_stage to be a BaseSchedulerNode")
+        return second_stage.get_outputs()[0].node
+
     def cancel_reduction_split(self) -> None:
         if not MixOrderReduction.is_split_reduction(self):
             return
         if not isinstance(self.node, ir.ComputedBuffer):
             raise AssertionError("expected self.node to be an ir.ComputedBuffer")
-        with self.node.with_original_inner_fn():
+        with self.node.with_original_inner_fn(
+            self.split_second_stage_buffer().get_layout()
+        ):
             self._compute_attrs()
+
+    @cache_on_self
+    def cancelled_split_body(self) -> LoopBody | None:
+        """
+        The loop body cancel_reduction_split gives, without changing self; None
+        unless self is the first stage of a split that it can cancel. Fusion
+        checks call this, so it rejects where cancel_reduction_split asserts.
+        """
+        node = self.node
+        if not (
+            isinstance(node, ir.ComputedBuffer)
+            and isinstance(node.data, ir.Reduction)
+            and node._split_size is not None
+            and node._original_inner_fn is not None
+            and node._original_ranges is not None
+            and node._original_reduction_ranges is not None
+        ):
+            return None
+        users = [user for user in self.get_outputs()[0].users if not user.is_weak]
+        if len(users) != 1 or not isinstance(users[0].node, BaseSchedulerNode):
+            return None
+        layout = users[0].node.get_outputs()[0].node.get_layout()
+        if list(layout.size) != list(node._original_ranges):
+            return None
+        with node.with_original_inner_fn(layout):
+            return node.simplify_and_reorder()[1]
 
     def expand_dimension_for_pointwise_node(
         self, dimension: int, new_range: int
@@ -4960,11 +5234,18 @@ class FusedSchedulerNode(BaseSchedulerNode):
 class FusedMixOrderReductions(FusedSchedulerNode):
     """Fused node for two reductions with different iteration orders (inner + outer)."""
 
-    def __init__(self, node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> None:
-        if not MixOrderReduction.is_contiguous_node(node1):
-            if not MixOrderReduction.is_contiguous_node(node2):
-                raise AssertionError("expected node2 to be a contiguous node")
-            node1, node2 = node2, node1
+    def __init__(
+        self,
+        node1: BaseSchedulerNode,
+        node2: BaseSchedulerNode,
+        *,
+        row_groups: int | None = None,
+    ) -> None:
+        # the sides that MixOrderReduction.can_fuse checked
+        sides = MixOrderReduction.row_and_outer_sides(node1, node2)
+        if sides is None:
+            raise AssertionError("expected node1 or node2 to be a contiguous node")
+        node1, node2 = sides
 
         self.node1 = node1
         self.node2 = node2
@@ -4972,6 +5253,18 @@ class FusedMixOrderReductions(FusedSchedulerNode):
             node1.scheduler, list(node1.get_nodes()) + list(node2.get_nodes())
         )
         self.numel = MixOrderReduction.get_numel(self.node1)
+        # See Note [Mix-order reductions over row groups]. Decided when the pair
+        # first fuses; nodes fused in later keep it.
+        if row_groups is None:
+            mixed = MixOrderReduction.has_mix_reduction_orders(node1, node2)
+            row_groups = 1 if mixed else MixOrderReduction.get_row_groups(node1, node2)
+        if row_groups is None:
+            raise AssertionError("expected a mix-order pair")
+        self.row_groups = row_groups
+        # Whether a node joins the row side, by name: can_fuse_with records it
+        # and fuse_with reads it. Scheduler.fuse follows can_fuse on the same
+        # pair, which records the side.
+        self._joins_row_side: dict[str, bool] = {}
 
     def sub_node_can_fuse(
         self,
@@ -4979,29 +5272,51 @@ class FusedMixOrderReductions(FusedSchedulerNode):
         node2: BaseSchedulerNode,
         other_nodes: tuple[BaseSchedulerNode, ...],
     ):
-        """
-        node1 is from the current mix order reduction; node2 is another node we want to fuse in.
+        """Check whether node2 can join the row or outer side (node1).
 
-        other_nodes are passed in to check if fusion will introduce producer/consumer relationship
-        between the inner and outer reduction. If yes, we don't fuse.
+        other_nodes holds the opposite side, which must stay independent of
+        both node1 and the joiner.
         """
         if isinstance(node1, FusedMixOrderReductions):
             raise AssertionError("expected node1 to not be a FusedMixOrderReductions")
         if isinstance(node2, FusedMixOrderReductions):
             raise AssertionError("expected node2 to not be a FusedMixOrderReductions")
 
-        # When we fuse extra nodes into a FusedMixOrderReductions node,
-        # we should not allow recursive mix-order reduction being
-        # created.
-        if not self.scheduler.can_fuse(node1, node2, allow_mix_order_reduction=False):
+        # Mix-order codegen cannot emit another mix-order pair or a nested
+        # reduction within a side. Reject those before trying ordinary fusion.
+        if node2.is_reduction() and (
+            NestedReduction.is_candidate(node1, node2)
+            or MixOrderReduction.can_fuse(node1, node2)
+        ):
             return False
 
-        # Since node1 is from the current mix order reduction, if node1 is
-        # contiguous, the fused node should also be contiguous.
-        if MixOrderReduction.is_contiguous_node(node1):
+        # Each side can only grow through ordinary fusion. A row-group pair lets
+        # the joining node reorder or reindex its loops in every round: a node
+        # over [B, G * F], such as GroupNorm's 16-bit dx, matches the (B * G, F)
+        # rows only once reindexed, and in the reorder round a column reduction
+        # could take it first.
+        if not self.scheduler.can_fuse(
+            node1,
+            node2,
+            can_reorder=self.row_groups > 1,
+            allow_mix_order_reduction=False,
+        ):
+            return False
+
+        # Both sides can be contiguous, so use their roles to pick the check.
+        if node1 is self.node1:
             if not MixOrderReduction.is_contiguous_node(node2):
                 return False
         elif not MixOrderReduction.supports_noncontiguous_reductions(node2):
+            return False
+        elif MixOrderReduction.has_mixed_split_origins(node1, node2):
+            return False
+        # A node joining a formed row-group pair takes the pair's checks too:
+        # codegen cannot split loops that do not tile, and a shared input
+        # loaded at other elements would be loaded twice.
+        elif self.row_groups > 1 and not MixOrderReduction.tiles_as_row_groups(
+            node2, self.row_groups, MixOrderReduction.get_numel_rnumel(self.node1)[1]
+        ):
             return False
 
         def _get_ancestors(nodes: tuple[BaseSchedulerNode, ...]) -> OrderedSet[str]:
@@ -5019,10 +5334,23 @@ class FusedMixOrderReductions(FusedSchedulerNode):
                 _get_ancestors(other_nodes) & _get_operation_names((node1, node2))
             ):
                 return False
+            if self.row_groups > 1:
+                row_nodes, outer_nodes = (
+                    ((node1, node2), other_nodes)
+                    if node1 is self.node1
+                    else (other_nodes, (node1, node2))
+                )
+                if not MixOrderReduction.loads_shared_inputs_once(
+                    row_nodes, outer_nodes
+                ):
+                    return False
 
+        if not node2.is_reduction():
+            return True
         return (
-            not node2.is_reduction()
-            or self.scheduler.score_fusion_memory(node1, node2, count_bytes=False)
+            self.scheduler.score_fusion_memory(
+                node1, node2, count_bytes=False, allow_mix_order_reduction=False
+            )
             >= self.numel
         )
 
@@ -5043,31 +5371,55 @@ class FusedMixOrderReductions(FusedSchedulerNode):
                 metrics.rejected_mix_order_reduction_fusion += 1
                 return False
         if not isinstance(other, FusedMixOrderReductions):
-            return self.sub_node_can_fuse(
-                self.node1, other, (self.node2,)
-            ) or self.sub_node_can_fuse(self.node2, other, (self.node1,))
+            # A check can reorder or reindex other (sub_node_can_fuse), so
+            # fuse_with fuses other into the side chosen here.
+            joins_row_side = self.sub_node_can_fuse(self.node1, other, (self.node2,))
+            self._joins_row_side[other.get_name()] = joins_row_side
+            return joins_row_side or (
+                not MixOrderReduction.has_dependent_outer_reduction(self.node2, other)
+                and self.sub_node_can_fuse(self.node2, other, (self.node1,))
+            )
+        elif other.row_groups != self.row_groups:
+            return False
         else:
             # pass empty tuple for the second since the producer/consumer relationship has
             # already been checked in the first call
-            return self.sub_node_can_fuse(
-                self.node1, other.node1, (self.node2, other.node2)
-            ) and self.sub_node_can_fuse(self.node2, other.node2, tuple())
+            return (
+                self.sub_node_can_fuse(
+                    self.node1, other.node1, (self.node2, other.node2)
+                )
+                and not MixOrderReduction.has_dependent_outer_reduction(
+                    self.node2, other.node2
+                )
+                and self.sub_node_can_fuse(self.node2, other.node2, tuple())
+            )
 
     def fuse_with(self, other: BaseSchedulerNode):
         device = self.node1.get_device()
         backend = self.scheduler.get_backend(device)
 
         if isinstance(other, FusedMixOrderReductions):
+            if other.row_groups != self.row_groups:
+                raise AssertionError("expected pairs over the same row groups")
             fused_node1 = backend.fuse(self.node1, other.node1)
             fused_node2 = backend.fuse(self.node2, other.node2)
-            return FusedMixOrderReductions(fused_node1, fused_node2)
+            return FusedMixOrderReductions(
+                fused_node1, fused_node2, row_groups=self.row_groups
+            )
         else:
-            if self.sub_node_can_fuse(self.node1, other, (self.node2,)):
+            joins_row_side = self._joins_row_side.pop(other.get_name(), None)
+            if joins_row_side is None:
+                raise AssertionError("expected can_fuse_with to check other first")
+            if joins_row_side:
                 fused_node = backend.fuse(self.node1, other)
-                return FusedMixOrderReductions(fused_node, self.node2)
+                return FusedMixOrderReductions(
+                    fused_node, self.node2, row_groups=self.row_groups
+                )
             else:
                 fused_node = backend.fuse(self.node2, other)
-                return FusedMixOrderReductions(self.node1, fused_node)
+                return FusedMixOrderReductions(
+                    self.node1, fused_node, row_groups=self.row_groups
+                )
 
 
 class FusedStagedReduction(FusedSchedulerNode):
@@ -14135,6 +14487,9 @@ class BaseScheduling:  # noqa: docstring_linter
         """
         if node1.is_foreach() or node2.is_foreach():
             return ForeachKernelSchedulerNode.fuse(node1, node2)
+        elif isinstance(node1, FusedMixOrderReductions):
+            # Extend the existing pair using the path checked by can_fuse.
+            return node1.fuse_with(node2)
         elif (
             NestedReduction._is_dependent_reduction_pair(node1, node2)
             and (plan := NestedReduction.plan(node1, node2)) is not None
@@ -14145,8 +14500,6 @@ class BaseScheduling:  # noqa: docstring_linter
         elif MixOrderReduction.are_mix_order_reductions(node1, node2):
             return FusedMixOrderReductions(node1, node2)
         elif isinstance(node1, FusedNestedReductions):
-            return node1.fuse_with(node2)
-        elif isinstance(node1, FusedMixOrderReductions):
             return node1.fuse_with(node2)
         elif isinstance(node1, ExternKernelSchedulerNode) and isinstance(
             node2, SchedulerNode
