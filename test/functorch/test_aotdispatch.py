@@ -1436,6 +1436,216 @@ def forward(self, primals_1):
         ]
         self.verify_aot_autograd(f, inp, keep_inp_mutations=True)
 
+    def _verify_set__output_aliases_input(
+        self, f, make_inps, base_idx, view_replay=True, expect_alias=True
+    ):
+        with patch(
+            "torch._functorch.config.view_replay_for_aliased_outputs", view_replay
+        ):
+            for requires_grad in (False, True) if expect_alias else (False,):
+                self.verify_aot_autograd(
+                    f,
+                    partial(make_inps, requires_grad),
+                    test_mutation=True,
+                    keep_inp_mutations=True,
+                )
+
+                _, eager_inps = make_inps(requires_grad)
+                eager_out = f(*eager_inps)
+                _, inps = make_inps(requires_grad)
+                base = inps[base_idx]
+                root = base if base._base is None else base._base
+                with fresh_cache():
+                    compiled_f = self.run_autograd(f, [None], None, True, False)
+                    out = compiled_f(*inps)
+
+                self.assertEqual(out, eager_out)
+                if not expect_alias:
+                    continue
+
+                self.assertIsNot(out, base)
+                self.assertIsNot(out._base, root)
+                self.assertEqual(
+                    out.untyped_storage().data_ptr(), base.untyped_storage().data_ptr()
+                )
+                self.assertEqual(out.storage_offset(), eager_out.storage_offset())
+                self.assertEqual(out.stride(), eager_out.stride())
+
+                base_grad_fn, base_requires_grad = base.grad_fn, base.requires_grad
+                out.add_(torch.zeros_like(out, requires_grad=True))
+                self.assertIs(type(base.grad_fn), type(base_grad_fn))
+                self.assertEqual(base.requires_grad, base_requires_grad)
+
+    def test_set__intermediate_onto_input_is_alias_of_input(self):
+        def f(a):
+            out = torch.empty_like(a)
+            with torch.no_grad():
+                out.set_(a)
+            out.mul_(2)
+            return out
+
+        def make_inps(rg):
+            a = torch.ones(4, requires_grad=rg)
+            return [a], [a.clone()]
+
+        self._verify_set__output_aliases_input(f, make_inps, base_idx=0)
+
+    def test_set__view_of_intermediate_onto_input_is_alias_of_input(self):
+        def f(a):
+            out = torch.empty_like(a)
+            with torch.no_grad():
+                out.set_(a)
+            return out.view(-1)
+
+        def make_inps(rg):
+            a = torch.ones(2, 2, requires_grad=rg)
+            return [a], [a.clone()]
+
+        self._verify_set__output_aliases_input(f, make_inps, base_idx=0)
+
+    def test_set__intermediate_onto_input_view_is_alias_of_input(self):
+        def f(a):
+            out = torch.empty(3, dtype=a.dtype)
+            with torch.no_grad():
+                out.set_(a[1:])
+            return out
+
+        def make_inps(rg):
+            a = torch.arange(4.0, requires_grad=rg)
+            return [a], [a.clone()]
+
+        self._verify_set__output_aliases_input(f, make_inps, base_idx=0)
+
+    @parametrize("view_replay", [True, False])
+    def test_set__intermediate_onto_offset_input_is_alias_of_input(self, view_replay):
+        def f(a):
+            out = torch.empty(3, dtype=a.dtype)
+            with torch.no_grad():
+                out.set_(a[1:])
+            out.mul_(2)
+            return out
+
+        def make_inps(rg):
+            base = torch.arange(6.0, requires_grad=rg)
+            return [base], [base.clone()[2:]]
+
+        self._verify_set__output_aliases_input(
+            f, make_inps, 0, view_replay=view_replay, expect_alias=view_replay
+        )
+
+    @parametrize("view_replay", [True, False])
+    def test_set__intermediate_onto_non_contiguous_input_is_alias_of_input(
+        self, view_replay
+    ):
+        def f(a):
+            out = torch.empty(3, dtype=a.dtype)
+            with torch.no_grad():
+                out.set_(a)
+            out.mul_(2)
+            return out
+
+        def make_inps(rg):
+            base = torch.arange(12.0).reshape(3, 4).requires_grad_(rg)
+            return [base], [base.clone()[:, 0]]
+
+        self._verify_set__output_aliases_input(
+            f, make_inps, 0, view_replay=view_replay, expect_alias=view_replay
+        )
+
+    def test_set__intermediate_onto_metadata_mutated_input_is_not_alias(self):
+        def f(a):
+            a.t_()
+            out = torch.empty_like(a)
+            with torch.no_grad():
+                out.set_(a)
+            return out
+
+        def make_inps(rg):
+            a = torch.arange(6.0).reshape(2, 3).requires_grad_(rg)
+            return [a], [a.clone()]
+
+        self._verify_set__output_aliases_input(
+            f, make_inps, base_idx=0, expect_alias=False
+        )
+
+    def test_set__intermediate_onto_view_of_aliased_input(self):
+        # t0 and ta alias, so they are merged into a synthetic base and the
+        # output's base_idx is remapped onto it.
+        def f(t0, ta):
+            t0.add_(100)
+            out = torch.empty(6, dtype=t0.dtype)
+            with torch.no_grad():
+                out.set_(ta[0])
+            return out
+
+        def make_inps(rg):
+            base = torch.arange(12.0).reshape(2, 6).requires_grad_(rg)
+            t0 = base.clone()
+            return [base], [t0, t0[1:]]
+
+        self._verify_set__output_aliases_input(f, make_inps, base_idx=1)
+
+    def test_set__intermediate_onto_aliased_input(self):
+        def f(a, b):
+            out = torch.empty(6, dtype=a.dtype)
+            with torch.no_grad():
+                out.set_(a)
+            b.add_(1)
+            return out
+
+        def make_inps(rg):
+            base = torch.arange(6.0, requires_grad=rg)
+            x = base.clone()
+            return [base], [x[0:4], x[2:6]]
+
+        self._verify_set__output_aliases_input(f, make_inps, base_idx=0)
+
+    def test_set__input_onto_input(self):
+        def f(x, y):
+            with torch.no_grad():
+                x.set_(y)
+            return x.view(-1)
+
+        for requires_grad in (False, True):
+            inp = [
+                torch.ones(4, requires_grad=requires_grad),
+                torch.arange(4.0, requires_grad=requires_grad),
+            ]
+            self.verify_aot_autograd(
+                f, inp, test_mutation=True, keep_inp_mutations=True
+            )
+
+        from torch._functorch._aot_autograd.collect_metadata_analysis import (
+            run_functionalized_fw_and_collect_metadata,
+        )
+        from torch._functorch._aot_autograd.descriptors import PlainAOTInput
+
+        fake_mode = FakeTensorMode()
+        args = [fake_mode.from_tensor(torch.ones(4)) for _ in range(2)]
+        metadata = run_functionalized_fw_and_collect_metadata(
+            lambda x, y: [f(x, y)],
+            flat_args_descs=[PlainAOTInput(0), PlainAOTInput(1)],
+            keep_input_mutations=True,
+            static_input_indices=[],
+        )(*args)
+
+        self.assertFalse(metadata.output_info[0].set_onto_input)
+        self.assertNotEqual(metadata.output_info[0].base_idx, 1)
+
+    def test_set__intermediate_with_grad_fn_onto_input(self):
+        def f(a, w):
+            out = w * 2
+            with torch.no_grad():
+                out.set_(a)
+            return out
+
+        for requires_grad in (False, True):
+            inp = [
+                torch.randn(4, requires_grad=requires_grad),
+                torch.randn(4, requires_grad=True),
+            ]
+            self.verify_aot_autograd(f, inp)
+
     @skipIfDynamoInput(
         "Test doesn't make sense with dynamo, which changes order of mutations"
     )
