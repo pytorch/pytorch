@@ -675,8 +675,12 @@ def _make_fault_tolerance_test_class(backend):
     FaultToleranceTest.env = dict(backend.env)
     if backend.device_type == "cpu":
         FaultToleranceTest.hw_classification = HardwareClassification.CPU
-    else:
+    elif backend.device_type == "cuda":
         FaultToleranceTest.hw_classification = HardwareClassification.CUDA
+    else:
+        raise ValueError(
+            f"missing hw_classification for device type {backend.device_type!r}"
+        )
     FaultToleranceTest.__name__ = (
         f"{backend.name.capitalize()}{backend.variant}FaultToleranceTest"
     )
