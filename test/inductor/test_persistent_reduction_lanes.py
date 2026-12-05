@@ -34,7 +34,7 @@ def stacked_lanes(x, y):
 
 
 class TestPersistentReductionLanes(TestCase):
-    hw_classification = HardwareClassification.CUDA
+    hw_classification = HardwareClassification.ACCELERATOR
 
     def setUp(self):
         super().setUp()
@@ -285,7 +285,7 @@ class TestPersistentReductionLanes(TestCase):
 
 
 instantiate_device_type_tests(
-    TestPersistentReductionLanes, globals(), only_for=("cuda",)
+    TestPersistentReductionLanes, globals(), except_for="cpu", allow_xpu=True
 )
 
 if __name__ == "__main__":
