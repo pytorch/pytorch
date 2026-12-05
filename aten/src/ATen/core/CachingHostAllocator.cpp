@@ -2,7 +2,29 @@
 
 #include <array>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace at {
+
+bool isProcessTerminating() {
+#ifdef _WIN32
+  // RtlDllShutdownInProgress is in ntdll.dll but not the SDK import libs.
+  // It is true only during ExitProcess; if missing, report false.
+  using RtlDllShutdownInProgressFn = BOOLEAN(NTAPI*)();
+  static const RtlDllShutdownInProgressFn fn = [] {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    FARPROC proc =
+        ntdll ? GetProcAddress(ntdll, "RtlDllShutdownInProgress") : nullptr;
+    return reinterpret_cast<RtlDllShutdownInProgressFn>(
+        reinterpret_cast<void*>(proc));
+  }();
+  return fn != nullptr && fn() != FALSE;
+#else
+  return false;
+#endif
+}
 
 namespace {
 
