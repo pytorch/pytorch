@@ -3804,9 +3804,7 @@ class SIMDScheduling(BaseScheduling):
                     "tiling_scores": None,
                     "mix_order_reduction": True,
                     "override_persistent_reduction": True,
-                    # only for row groups, so that kernels without them get the
-                    # same arguments as before
-                    **({"mix_order_row_groups": row_groups} if row_groups > 1 else {}),
+                    "mix_order_row_groups": row_groups,
                 },
             )[0],
         )
