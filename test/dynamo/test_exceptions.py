@@ -423,14 +423,14 @@ class ExceptionTests(torch._dynamo.test_case.TestCase):
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(fn(x), opt_fn(x))
 
-    def test_except_tuple_with_bad_member_type_error(self):
-        # The raised exception deliberately does not match the tuple's valid
-        # member (ValueError), so the bad member (42) is reached regardless
-        # of match order.
+    @parametrize("exc_type", [RuntimeError, ValueError])
+    def test_except_tuple_with_bad_member_type_error(self, exc_type):
+        # CPython validates every tuple member before matching, so the bad
+        # member (42) raises TypeError even when ValueError matches first.
         def fn(x):
             try:
                 try:
-                    raise RuntimeError("v")
+                    raise exc_type("v")
                 except (ValueError, 42):  # noqa: B030
                     pass
             except TypeError as e:

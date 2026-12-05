@@ -3346,6 +3346,7 @@ class InstructionTranslatorBase(
                 expected_exc_types,
             ]
 
+        # _PyEval_CheckExceptTypeValid checks every entry before matching.
         for expected_type in expected_types:
             if not isinstance(
                 expected_type,
@@ -3359,6 +3360,8 @@ class InstructionTranslatorBase(
                     self,
                     "catching classes that do not inherit from BaseException is not allowed",
                 )
+
+        for expected_type in expected_types:
             if pyexception_instance_check(exc_instance) and issubclass(
                 exc_instance.exc_type,  # type: ignore[union-attr]
                 expected_type.fn,  # type: ignore[attr-defined]
