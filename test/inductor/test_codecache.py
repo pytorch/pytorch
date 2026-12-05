@@ -1,6 +1,7 @@
 # Owner(s): ["module: inductor"]
 import base64
 import copy
+import ctypes
 import functools
 import hashlib
 import io
@@ -9,11 +10,13 @@ import logging
 import os
 import pickle
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
 import threading
+import time
 import types
 import unittest
 import warnings
@@ -105,6 +108,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     skipIfCppFakeTensor,
     skipIfWindowsXPU,
+    TEST_WITH_TSAN,
 )
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
@@ -6287,6 +6291,198 @@ class TestVecISACheckBuild(TestCase):
             result = instance._probe_load("/nonexistent/probe.so")
 
         self.assertFalse(result)
+
+    def test_probe_load_uses_custom_probe_cmd(self):
+        from torch._inductor import cpu_vec_isa
+
+        recorded: list[tuple[Any, dict[str, Any]]] = []
+
+        def fake_run(cmd, **kwargs):
+            recorded.append((cmd, kwargs))
+
+        fake_subprocess = types.SimpleNamespace(
+            run=fake_run,
+            TimeoutExpired=subprocess.TimeoutExpired,
+            CalledProcessError=subprocess.CalledProcessError,
+            DEVNULL=subprocess.DEVNULL,
+        )
+
+        custom_cmd = ["/custom/dlopen_probe", "/tmp/probe.so"]
+        instance = cpu_vec_isa.VecAVX2()
+        for executable in (sys.executable, ""):
+            recorded.clear()
+            with (
+                self.subTest(executable=executable),
+                mock.patch.object(sys, "executable", executable),
+                mock.patch.object(
+                    torch._utils_internal,
+                    "get_vec_isa_probe_cmd",
+                    return_value=custom_cmd,
+                ) as hook,
+                mock.patch.object(cpu_vec_isa, "subprocess", fake_subprocess),
+            ):
+                result = instance._probe_load("/tmp/probe.so")
+
+            self.assertTrue(result)
+            hook.assert_called_once_with("/tmp/probe.so")
+            self.assertEqual(len(recorded), 1)
+            cmd, kwargs = recorded[0]
+            self.assertEqual(cmd, custom_cmd)
+            self.assertEqual(kwargs.get("timeout"), 60)
+            self.assertIs(kwargs.get("check"), True)
+            self.assertEqual(kwargs.get("stderr"), subprocess.DEVNULL)
+
+    def test_probe_load_returns_false_on_os_error(self):
+        from torch._inductor import cpu_vec_isa
+
+        def fake_run(*args, **kwargs):
+            raise FileNotFoundError("no such probe executable")
+
+        fake_subprocess = types.SimpleNamespace(
+            run=fake_run,
+            TimeoutExpired=subprocess.TimeoutExpired,
+            CalledProcessError=subprocess.CalledProcessError,
+            DEVNULL=subprocess.DEVNULL,
+        )
+
+        instance = cpu_vec_isa.VecAVX2()
+        with mock.patch.object(cpu_vec_isa, "subprocess", fake_subprocess):
+            self.assertFalse(instance._probe_load("/nonexistent/probe.so"))
+
+        with mock.patch.object(
+            torch._utils_internal,
+            "get_vec_isa_probe_cmd",
+            return_value=["/nonexistent/vec_isa_probe_bin", "/nonexistent/probe.so"],
+        ):
+            self.assertFalse(instance._probe_load("/nonexistent/probe.so"))
+
+    def test_probe_load_falls_back_to_fork_when_no_executable(self):
+        from torch._inductor import cpu_vec_isa
+
+        instance = cpu_vec_isa.VecAVX2()
+        for executable in ("", None):
+            with (
+                self.subTest(executable=executable),
+                mock.patch.object(cpu_vec_isa, "_IS_WINDOWS", False),
+                mock.patch.object(sys, "executable", executable),
+                mock.patch.object(
+                    torch._utils_internal, "get_vec_isa_probe_cmd", return_value=None
+                ),
+                mock.patch.object(
+                    instance, "_fork_probe_load", return_value=True
+                ) as fork_probe,
+                mock.patch.object(cpu_vec_isa.subprocess, "run") as subproc_run,
+            ):
+                result = instance._probe_load("/tmp/probe.so")
+
+            self.assertTrue(result)
+            fork_probe.assert_called_once_with("/tmp/probe.so")
+            subproc_run.assert_not_called()
+
+    def test_probe_load_returns_false_when_no_executable_on_windows(self):
+        from torch._inductor import cpu_vec_isa
+
+        instance = cpu_vec_isa.VecAVX2()
+        for executable in ("", None):
+            with (
+                self.subTest(executable=executable),
+                mock.patch.object(cpu_vec_isa, "_IS_WINDOWS", True),
+                mock.patch.object(sys, "executable", executable),
+                mock.patch.object(
+                    torch._utils_internal, "get_vec_isa_probe_cmd", return_value=None
+                ),
+                mock.patch.object(instance, "_fork_probe_load") as fork_probe,
+                mock.patch.object(cpu_vec_isa.subprocess, "run") as subproc_run,
+            ):
+                result = instance._probe_load("/tmp/probe.so")
+
+            self.assertFalse(result)
+            fork_probe.assert_not_called()
+            subproc_run.assert_not_called()
+
+    @unittest.skipIf(sys.platform == "win32", "fork() is not available on Windows")
+    def test_fork_probe_load_returns_false_on_fork_os_error(self):
+        from torch._inductor import cpu_vec_isa
+
+        instance = cpu_vec_isa.VecAVX2()
+        with mock.patch.object(os, "fork", side_effect=OSError("cannot fork")):
+            self.assertFalse(instance._fork_probe_load("/nonexistent/probe.so"))
+
+    @unittest.skipIf(sys.platform == "win32", "fork() is not available on Windows")
+    def test_fork_probe_load_timeout_kills_child_and_warns(self):
+        from torch._inductor import cpu_vec_isa
+
+        fake_pid = 12345
+        waitpid_calls: list[tuple[int, int]] = []
+
+        def fake_waitpid(pid, options):
+            waitpid_calls.append((pid, options))
+            if options == os.WNOHANG:
+                return (0, 0)
+            return (pid, signal.SIGKILL)
+
+        instance = cpu_vec_isa.VecAVX2()
+        with (
+            warnings.catch_warnings(record=True) as caught,
+            mock.patch.object(os, "fork", return_value=fake_pid),
+            mock.patch.object(os, "waitpid", side_effect=fake_waitpid),
+            mock.patch.object(os, "kill") as kill_mock,
+            mock.patch.object(time, "sleep"),
+            mock.patch.object(time, "monotonic", side_effect=[100.0, 100.5, 160.0]),
+        ):
+            warnings.simplefilter("always")
+            result = instance._fork_probe_load("/nonexistent/probe.so")
+
+        self.assertFalse(result)
+        kill_mock.assert_called_once_with(fake_pid, signal.SIGKILL)
+        self.assertEqual(waitpid_calls[-1], (fake_pid, 0))
+        self.assertTrue(
+            any("hung after 60s" in str(w.message) for w in caught),
+            msg=lambda msg: f"{msg}\nexpected timeout warning, got: {[str(w.message) for w in caught]}",
+        )
+
+    @unittest.skipIf(
+        sys.platform == "win32" or TEST_WITH_TSAN,
+        "fork() is not available on Windows and not safe under TSAN",
+    )
+    def test_fork_probe_load_real_child(self):
+        from torch._inductor import cpu_vec_isa
+
+        instance = cpu_vec_isa.VecAVX2()
+        self.assertFalse(instance._fork_probe_load("/nonexistent/probe.so"))
+
+        valid_lib = getattr(torch._C, "__file__", None)
+        if valid_lib:
+            self.assertTrue(instance._fork_probe_load(valid_lib))
+            with (
+                mock.patch.object(sys, "executable", ""),
+                mock.patch.object(
+                    torch._utils_internal, "get_vec_isa_probe_cmd", return_value=None
+                ),
+            ):
+                self.assertTrue(instance._probe_load(valid_lib))
+
+        with mock.patch.object(
+            ctypes.cdll,
+            "LoadLibrary",
+            side_effect=lambda _: os.kill(os.getpid(), signal.SIGKILL),
+        ):
+            self.assertFalse(instance._fork_probe_load("/nonexistent/probe.so"))
+
+        with (
+            warnings.catch_warnings(record=True) as caught,
+            mock.patch.object(
+                ctypes.cdll, "LoadLibrary", side_effect=lambda _: time.sleep(10)
+            ),
+        ):
+            warnings.simplefilter("always")
+            self.assertFalse(
+                instance._fork_probe_load("/nonexistent/probe.so", timeout=0.1)
+            )
+        self.assertTrue(
+            any("hung after 0.1s" in str(w.message) for w in caught),
+            msg=lambda msg: f"{msg}\nexpected timeout warning, got: {[str(w.message) for w in caught]}",
+        )
 
     def test_build_probe_env_prepends_torch_lib_dir_to_loader_path(self):
         from torch._inductor import cpu_vec_isa
