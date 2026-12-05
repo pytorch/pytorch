@@ -2055,22 +2055,30 @@ class MixOrderReductionRowGroupsTest(TestBase):
         return kernels
 
     @contextlib.contextmanager
-    def returns(self, check, value):
-        # some call of MixOrderReduction.<check> returns value, so that check
-        # decides the kernel count that check_row_groups asserts
+    def returns(self, check, value, where=None):
+        # MixOrderReduction.<check> returns value in every call whose arguments
+        # satisfy where (all calls by default), and is called so at least once
         results = []
         original = getattr(MixOrderReduction, check)
 
         def spy(*args, **kwargs):
-            results.append(original(*args, **kwargs))
-            return results[-1]
+            result = original(*args, **kwargs)
+            if where is None or where(*args, **kwargs):
+                results.append(result)
+            return result
 
         with mock.patch.object(MixOrderReduction, check, spy):
             yield
-        self.assertIn(value, results)
+        self.assertTrue(results, f"{check} was not called")
+        self.assertEqual(results, [value] * len(results))
 
     def rejected_by(self, check):
         return self.returns(check, False)
+
+    @staticmethod
+    def outer_over(numel):
+        # selects calls on reductions with numel outputs before any split
+        return lambda node: MixOrderReduction.get_numel_rnumel(node)[0] == numel
 
     def check_loads_twice(self, f, args):
         # reads_as_row_groups rejects the pair, which reads an input at other
@@ -2154,7 +2162,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
 
         with (
             V.set_choices_handler(_SplitOuterReductionChoices(C, split)),
-            self.returns("is_split_reduction", split > 1),
+            self.returns("is_split_reduction", split > 1, self.outer_over(C)),
         ):
             act, kernels = run_and_get_mix_order_kernels(
                 grads, torch.compile(group_norm)
@@ -2384,7 +2392,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
         f(*ref_args)
         with (
             V.set_choices_handler(_SplitOuterReductionChoices(16 * 64, 16)),
-            self.returns("is_split_reduction", True),
+            self.returns("is_split_reduction", True, self.outer_over(16 * 64)),
         ):
             self.check_row_groups(f, args, 1)
         self.assertEqual(args, ref_args, atol=1e-3, rtol=1e-3, exact_dtype=False)
@@ -2445,6 +2453,23 @@ class MixOrderReductionRowGroupsTest(TestBase):
         ):
             (kernel,) = self.check_row_groups(_row_groups_norm_bwd, args, 1)
         self.assertEqual("xmask = xindex < xnumel" in kernel, masked)
+
+    @inductor_config.patch(split_reductions=False)
+    def test_row_groups_outer_reduction_reads_outer_reduction(self):
+        # The column variance reads the column mean, so the two cannot share
+        # the outer side: the kernel would load the mean before the wrapper
+        # finishes it. They fuse with each other first, so the outer side that
+        # the check rejects holds both.
+        def f(x):
+            m = x.sum(0)
+            return x.sum(-1), m, (x - m / x.shape[0]).pow(2).sum(0)
+
+        def both_column_sums(*nodes):
+            return sum(s.is_reduction() for n in nodes for s in n.get_nodes()) == 2
+
+        x = torch.randn(4096, 16, 128, device=GPU_TYPE)
+        with self.returns("has_dependent_outer_reduction", True, both_column_sums):
+            self.check_row_groups(f, (x,), 0)
 
     def test_row_groups_group_major_rows_not_fused(self):
         # Rows b * G + g of x and dy are at g * B + b in memory, so the outer
