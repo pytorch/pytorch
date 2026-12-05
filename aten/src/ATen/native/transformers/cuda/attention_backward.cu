@@ -542,10 +542,13 @@ _efficient_attention_backward(
         bias.has_value(),
         "bias_requires_grad is true but no bias was provided");
     // force alignment for the last dim
+    // always pad (even when already aligned)
+    // so the output is never contiguous; otherwise its contiguity depends on
+    // lastDim % 16 and dynamic shapes specialize on it
     std::vector<int64_t> sz = bias->sizes().vec();
     int64_t lastDim = sz[sz.size() - 1];
     int64_t alignTo = 16;
-    sz[sz.size() - 1] = alignTo * ((lastDim + alignTo - 1) / alignTo);
+    sz[sz.size() - 1] = lastDim + alignTo - lastDim % alignTo;
     grad_bias = at::empty(sz, bias->options())
                     .slice(/*dim=*/-1, /*start=*/0, /*end=*/lastDim);
   }

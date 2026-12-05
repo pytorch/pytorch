@@ -7033,7 +7033,7 @@ def meta__scaled_dot_product_efficient_backward(
     grad_bias = None
     if attn_bias is not None and grad_input_mask[3]:
         lastDim = attn_bias.size(-1)
-        lastDimAligned = lastDim if lastDim % 16 == 0 else lastDim + 16 - lastDim % 16
+        lastDimAligned = lastDim + 16 - lastDim % 16
         new_sizes = list(attn_bias.size())
         new_sizes[-1] = lastDimAligned
         grad_bias = torch.empty(
@@ -7390,7 +7390,7 @@ def meta__efficient_attention_backward(
 
     if bias is not None:
         lastDim = bias.size(-1)
-        lastDimAligned = lastDim if lastDim % 16 == 0 else lastDim + 16 - lastDim % 16
+        lastDimAligned = lastDim + 16 - lastDim % 16
         new_sizes = list(bias.size())
         new_sizes[-1] = lastDimAligned
         grad_bias = torch.empty(new_sizes, dtype=bias.dtype, device=bias.device)
