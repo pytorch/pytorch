@@ -19,6 +19,7 @@ from .._api import (
     Notification,
     PeerId,
     RemoteBuffer,
+    StorageView,
     Transport,
     Work,
 )
@@ -373,8 +374,8 @@ class NIXLTransport(Transport):
             if not registration.active:
                 return
             if any(
-                cast(NIXLMemoryView, view)._memory._registration is registration
-                for view in self._cuda_stream_views()
+                cast(NIXLMemoryView, t.local)._memory._registration is registration
+                for t in self._cuda_stream_transfers()
             ):
                 raise RuntimeError(
                     "memory is retained by CUDA stream transfers or graphs"
@@ -413,7 +414,11 @@ class NIXLTransport(Transport):
         )
 
     def _check_transfer(
-        self, local_buffer: MemoryView, remote_buffer: RemoteBuffer, *, mutable: bool
+        self,
+        local_buffer: MemoryView,
+        remote_buffer: RemoteBuffer | StorageView,
+        *,
+        mutable: bool,
     ) -> None:
         expected_type = NIXLMutableMemoryView if mutable else NIXLMemoryView
         if not isinstance(local_buffer, expected_type) or (
@@ -440,7 +445,7 @@ class NIXLTransport(Transport):
         self,
         operation: str,
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         mutable: bool,
         timeout: float,
@@ -523,7 +528,7 @@ class NIXLTransport(Transport):
         self,
         operation: str,
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         mutable: bool,
         async_op: bool,
@@ -552,7 +557,7 @@ class NIXLTransport(Transport):
     def write(
         self,
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         async_op: bool = False,
         timeout: float | None = None,
@@ -571,7 +576,7 @@ class NIXLTransport(Transport):
     def read(
         self,
         local_buffer: MutableMemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         async_op: bool = False,
         timeout: float | None = None,
@@ -590,7 +595,7 @@ class NIXLTransport(Transport):
     def _submit_batch(
         self,
         operation: Literal["WRITE", "READ"],
-        transfers: list[tuple[MemoryView, RemoteBuffer]],
+        transfers: list[tuple[MemoryView, RemoteBuffer | StorageView]],
         deadline: float | None,
     ) -> tuple[list[Work], Exception | None]:
         with self._locked(_remaining(deadline)):
@@ -599,7 +604,7 @@ class NIXLTransport(Transport):
     def _submit_requests(
         self,
         operation: Literal["WRITE", "READ"],
-        transfers: list[tuple[MemoryView, RemoteBuffer]],
+        transfers: list[tuple[MemoryView, RemoteBuffer | StorageView]],
         deadline: float | None,
     ) -> tuple[list[Work], Exception | None]:
         agent = self._ensure_open()
@@ -651,7 +656,7 @@ class NIXLTransport(Transport):
         self,
         operation: str,
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         mutable: bool,
         timeout: float | None,
@@ -674,7 +679,7 @@ class NIXLTransport(Transport):
     async def write_async(
         self,
         local_buffer: MemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         timeout: float | None = None,
         notification: bytes | None = None,
@@ -691,7 +696,7 @@ class NIXLTransport(Transport):
     async def read_async(
         self,
         local_buffer: MutableMemoryView,
-        remote_buffer: RemoteBuffer,
+        remote_buffer: RemoteBuffer | StorageView,
         *,
         timeout: float | None = None,
         notification: bytes | None = None,
