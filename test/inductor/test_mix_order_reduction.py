@@ -2080,16 +2080,23 @@ def _row_groups_rms_norm_bwd_with_bias(parts, x, rstd, w):
 
 class _JoinAfterPairing(InductorChoices):
     """
-    Fuse two reductions only as a mix-order pair or into one, so that the
-    second outer reduction joins the formed pair.
+    Fuse two reductions only as a mix-order pair or into one (with merge, only
+    when merging two pairs), so that they join pairs after the pairs form.
     """
 
+    def __init__(self, merge=False):
+        self.merge = merge
+
     def can_fuse(self, scheduler, node1, node2, shared_data_score):
+        in_pairs = (node1, node2) if self.merge else (node1,)
         if (
             node1.is_reduction()
             and node2.is_reduction()
             and not MixOrderReduction.can_fuse(node1, node2)
-            and not isinstance(scheduler.get_fused_node(node1), FusedMixOrderReductions)
+            and not all(
+                isinstance(scheduler.get_fused_node(n), FusedMixOrderReductions)
+                for n in in_pairs
+            )
         ):
             return False
         return super().can_fuse(scheduler, node1, node2, shared_data_score)
@@ -2121,14 +2128,19 @@ class MixOrderReductionRowGroupsTest(TestBase):
 
     def check_row_groups(self, f, args, expected_kernels, tol=1e-3, compiled=None):
         """
-        Checks compiled f (or compiled) against float64 eager and its number of
-        mix-order kernels; returns their sources.
+        Checks compiled f (or compiled) against float64 eager, within tol or
+        one tolerance per output, and its number of mix-order kernels; returns
+        their sources.
         """
         ref = f(*pytree.tree_map(lambda a: a.double(), args))
         compiled = compiled or torch.compile(f)
         out, kernels = run_and_get_mix_order_kernels(compiled, *args)
         out = pytree.tree_map(lambda a: a.double(), out)
-        self.assertEqual(out, ref, atol=tol, rtol=tol)
+        if isinstance(tol, tuple):
+            for o, r, t in zip(out, ref, tol, strict=True):
+                self.assertEqual(o, r, atol=t, rtol=t)
+        else:
+            self.assertEqual(out, ref, atol=tol, rtol=tol)
         self.assertEqual(metrics.codegen_mix_order_reduction, expected_kernels)
         self.assertEqual(len(kernels), expected_kernels)
         return kernels
@@ -2183,6 +2195,11 @@ class MixOrderReductionRowGroupsTest(TestBase):
         x = torch.randn(B, G, F, device=GPU_TYPE, dtype=torch.bfloat16)
         rstd = torch.rand(B, G, 1, device=GPU_TYPE) + 0.5
         return parts, x, rstd, torch.randn(G, F, device=GPU_TYPE)
+
+    @staticmethod
+    def dx_tol(outputs):
+        # a bf16 dx, then fp32 outputs
+        return (2e-2,) + (1e-3,) * (outputs - 1)
 
     @staticmethod
     def kernel_outputs(kernel):
@@ -2636,7 +2653,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
         sizes = (G // 2 - 4, 4, G // 2 - 4, 4) if G >= 16 else (3, 1, 3, 1)
         args = self.cat_inputs(B=B, F=F, sizes=sizes)
         if rejected_by is None:
-            (kernel,) = self.check_row_groups(f, args, 1, tol=2e-2)
+            (kernel,) = self.check_row_groups(f, args, 1, tol=self.dx_tol(2))
         else:
             # the pair under test reads only the tile from the row side
             where = {
@@ -2644,16 +2661,17 @@ class MixOrderReductionRowGroupsTest(TestBase):
                 "row_groups_profitable": lambda g, ncol, common_reads: not common_reads,
             }[rejected_by]
             with self.returns(rejected_by, False, where):
-                self.check_row_groups(f, args, 0, tol=2e-2)
+                self.check_row_groups(f, args, 0, tol=self.dx_tol(2))
             torch._dynamo.reset()
             metrics.reset()
             with mock.patch.multiple(
                 MixOrderReduction, FORWARDING_MIN_ROW_GROUPS=1, ROW_GROUPS_MIN_COLS=1
             ):
-                (kernel,) = self.check_row_groups(f, args, 1, tol=2e-2)
+                (kernel,) = self.check_row_groups(f, args, 1, tol=self.dx_tol(2))
         self.assertEqual(len(self.kernel_outputs(kernel)), 1)
 
-    def test_row_groups_forwarded_tile_masked(self):
+    @parametrize("dynamic", (False, True))
+    def test_row_groups_forwarded_tile_masked(self, dynamic):
         # B and F leave the x and r masks live; p / rstd2 is nan in masked
         # lanes, where rstd2 loads as 0.
         def f(parts, x, rstd, w, rstd2):
@@ -2663,25 +2681,70 @@ class MixOrderReductionRowGroupsTest(TestBase):
 
         parts, x, rstd, w = self.cat_inputs(B=4095, F=100)
         args = (parts, x, rstd, w, torch.rand_like(rstd) + 0.5)
-        (kernel,) = self.check_row_groups(f, args, 1, tol=2e-2)
+        if dynamic:
+            for a in (*parts, x, rstd, args[-1]):
+                torch._dynamo.mark_dynamic(a, 0)
+        (kernel,) = self.check_row_groups(f, args, 1, tol=self.dx_tol(2))
         self.assertIn("xmask = xindex < xnumel", kernel)
         self.assertIn("r0_mask = r0_index < r0_numel", kernel)
         self.assertEqual(len(self.kernel_outputs(kernel)), 1)
 
     def test_row_groups_forwarded_tile_split_outer_reduction(self):
         # forwarded_tiles compares the loads of the cancelled split, as codegen
-        # emits them. Sizes that Inductor splits are below the profitable ones.
+        # emits them.
         def f(*args):
             return _row_groups_rms_norm_bwd_of_cat(*args)[:2]
 
-        args = self.cat_inputs(B=16384, F=32, sizes=(6, 2, 6, 2))
+        args = self.cat_inputs(B=8192, F=128, sizes=(4, 4, 4, 4))
         ref = f(*pytree.tree_map(lambda a: a.double(), args))
-        with mock.patch.multiple(
-            MixOrderReduction, ROW_GROUPS_MIN_OUTPUTS=512, ROW_GROUPS_MIN_COLS=32
-        ):
-            out, code = self.compile_with_outer_split(f, args, 16 * 32, True)
-        self.assertEqual(out, ref, atol=2e-2, rtol=2e-2, exact_dtype=False)
+        out, code = self.compile_with_outer_split(f, args, 16 * 128, True)
+        for o, r, tol in zip(out, ref, self.dx_tol(2), strict=True):
+            self.assertEqual(o, r, atol=tol, rtol=tol, exact_dtype=False)
         self.assertEqual(len(self.kernel_outputs(code)), 1)
+
+    @inductor_config.patch(emulate_precision_casts=True)
+    def test_row_groups_forwarded_fp16_tile(self):
+        # The forwarded tile keeps its fp16 rounding, so products over 65504
+        # overflow to inf as in eager.
+        def f(parts, x, rstd, w):
+            dy = torch.cat(parts, 1).float()
+            xhat = x.float() * rstd
+            p = ((dy * xhat).abs() * 6e3).half()
+            dx = (xhat * (xhat * dy).sum(-1, keepdim=True) / x.shape[-1]).to(x.dtype)
+            return dx, p.float().sum(0)
+
+        args = self.cat_inputs()
+        ref = f(*args)
+        out, (kernel,) = run_and_get_mix_order_kernels(torch.compile(f), *args)
+        self.assertEqual(len(self.kernel_outputs(kernel)), 1)
+        self.assertTrue(torch.isinf(ref[1]).any())
+        self.assertEqual(out, ref, atol=2e-2, rtol=2e-2)
+
+    def test_row_groups_merge_pairs_with_tiles(self):
+        # Two pairs over the rows of x, each forwarding its own tile, merge.
+        def f(parts, parts2, x):
+            p = torch.cat(parts, 1).float() * x
+            p2 = torch.cat(parts2, 1).float() * x
+            dx = (x * p.sum(-1, keepdim=True)).to(x.dtype)
+            dx2 = (x * p2.sum(-1, keepdim=True)).to(x.dtype)
+            return dx, dx2, (p * x).sum(0), (p2 * x).sum(0)
+
+        merges = []
+        fuse_with = FusedMixOrderReductions.fuse_with
+
+        def spy(self, other):
+            merges.append(isinstance(other, FusedMixOrderReductions))
+            return fuse_with(self, other)
+
+        parts, x, _, _ = self.cat_inputs()
+        args = (parts, [torch.randn_like(p) for p in parts], x)
+        with (
+            V.set_choices_handler(_JoinAfterPairing(merge=True)),
+            mock.patch.object(FusedMixOrderReductions, "fuse_with", spy),
+        ):
+            (kernel,) = self.check_row_groups(f, args, 1, tol=(2e-2, 2e-2, 1e-3, 1e-3))
+        self.assertIn(True, merges)
+        self.assertEqual(len(self.kernel_outputs(kernel)), 2)
 
     def test_row_groups_forwarded_tile_not_loaded(self):
         # The kernel drops the tile's store, so codegen fails rather than load
@@ -2738,8 +2801,9 @@ class MixOrderReductionRowGroupsTest(TestBase):
                 return dx, dw, p
             return (dx, dw * p[0]) if reason == "outer_epilogue" else (dx, dw)
 
+        outputs = 3 if reason == "graph_output" else 2
         with self.returns("forwarded_tiles", None, self.reads_row_side):
-            self.check_row_groups(f, self.cat_inputs(), 0, tol=2e-2)
+            self.check_row_groups(f, self.cat_inputs(), 0, tol=self.dx_tol(outputs))
 
     def test_row_groups_consumer_of_outer_reduction_not_on_row_side(self):
         # dx * dw reads dx, which the row side stores, and dw, which the
@@ -2754,7 +2818,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
             dw = p.sum(0)
             return dx, dw, dx * dw
 
-        self.check_row_groups(f, self.cat_inputs(), 1, tol=2e-2)
+        self.check_row_groups(f, self.cat_inputs(), 1, tol=(2e-2, 1e-3, 2e-2))
 
     @parametrize(
         "shape, forwarded", (((1024, 144, 128), True), ((8192, 8, 128), False))
@@ -2767,7 +2831,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
         sizes = (G // 2 - 4, 4, G // 2 - 4, 4) if G >= 16 else (3, 1, 3, 1)
         args = self.cat_inputs(B=B, F=F, sizes=sizes)
         (kernel,) = self.check_row_groups(
-            _row_groups_rms_norm_bwd_with_bias, args, 1, tol=2e-2
+            _row_groups_rms_norm_bwd_with_bias, args, 1, tol=self.dx_tol(3)
         )
         self.assertEqual(len(self.kernel_outputs(kernel)), 1 if forwarded else 2)
 
@@ -2776,7 +2840,10 @@ class MixOrderReductionRowGroupsTest(TestBase):
         # The pair of the row side and db reads 9 buffers; dw joins it reading
         # only the tile, which the kernel does not load.
         (kernel,) = self.check_row_groups(
-            _row_groups_rms_norm_bwd_with_bias, self.cat_inputs(), 1, tol=2e-2
+            _row_groups_rms_norm_bwd_with_bias,
+            self.cat_inputs(),
+            1,
+            tol=self.dx_tol(3),
         )
         self.assertEqual(len(self.kernel_outputs(kernel)), 1)
 
@@ -2804,7 +2871,10 @@ class MixOrderReductionRowGroupsTest(TestBase):
             if side == "outer"
             else contextlib.nullcontext()
         ):
-            self.check_row_groups(f, (parts, x, rstd, w / 10), 1, tol=2e-2)
+            outputs = 2 if side == "row" else 3
+            self.check_row_groups(
+                f, (parts, x, rstd, w / 10), 1, tol=self.dx_tol(outputs)
+            )
 
     def test_row_groups_group_major_rows_not_fused(self):
         # Rows b * G + g of x and dy are at g * B + b in memory, so the outer

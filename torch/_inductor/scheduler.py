@@ -795,11 +795,12 @@ class MixOrderReduction:
         128 elements were slower than two kernels.
         """
         tiles = cls.forwarded_tiles(row_nodes, outer_nodes)
-        if not tiles:
-            return tiles is not None
+        if tiles is None:
+            return False
         ncol = int(cls.get_numel_rnumel(row_nodes[0])[1])
         return (
-            row_groups >= cls.FORWARDING_MIN_ROW_GROUPS
+            not tiles
+            or row_groups >= cls.FORWARDING_MIN_ROW_GROUPS
             or row_groups * ncol >= cls.FORWARDING_MIN_OUTPUTS
         )
 
