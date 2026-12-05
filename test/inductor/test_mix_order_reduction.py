@@ -1140,7 +1140,6 @@ class MixOrderReductionTest(TestBase):
         # the other is the piontwise kernel
         self.assertTrue(2, metrics.generated_kernel_count)
 
-    @patch("torch._inductor.scheduler.MixOrderReduction.is_split_reduction")
     @patch("torch._inductor.scheduler.MixOrderReduction.get_numel_rnumel")
     @patch("torch._inductor.scheduler.MixOrderReduction.get_common_read")
     @patch("torch._inductor.scheduler.MixOrderReduction.has_mix_reduction_orders")
@@ -1149,7 +1148,6 @@ class MixOrderReductionTest(TestBase):
         mock_has_mix_reduction_orders: mock.Mock,
         mock_get_common_read: mock.Mock,
         mock_get_numel_rnumel: mock.Mock,
-        mock_is_split_reduction: mock.Mock,
     ):
         """
         This tests whether we can skip some non-critical checks
@@ -1189,7 +1187,6 @@ class MixOrderReductionTest(TestBase):
             (Integer(2), Integer(1)),
             (Integer(1), Integer(2)),
         ]
-        mock_is_split_reduction.return_value = False
 
         mock_node_1.read_writes = mock.Mock()
         mock_node_1.read_writes.reads = []
@@ -1220,7 +1217,6 @@ class MixOrderReductionTest(TestBase):
         ):
             self.assertTrue(MixOrderReduction.can_fuse(mock_node_1, mock_node_2))
 
-    @patch("torch._inductor.scheduler.MixOrderReduction.is_split_reduction")
     @patch("torch._inductor.scheduler.MixOrderReduction.get_numel_rnumel")
     @patch("torch._inductor.scheduler.MixOrderReduction.get_common_read")
     @patch("torch._inductor.scheduler.MixOrderReduction.has_mix_reduction_orders")
@@ -1229,7 +1225,6 @@ class MixOrderReductionTest(TestBase):
         mock_has_mix_reduction_orders: mock.Mock,
         mock_get_common_read: mock.Mock,
         mock_get_numel_rnumel: mock.Mock,
-        mock_is_split_reduction: mock.Mock,
     ):
         if not inductor_config.triton.mix_order_reduction:
             self.skipTest("Mix order reduction not enabled")
@@ -1258,7 +1253,6 @@ class MixOrderReductionTest(TestBase):
 
         mock_has_mix_reduction_orders.return_value = True
         mock_get_common_read.return_value = ["common_read"]
-        mock_is_split_reduction.return_value = False
 
         mock_node_1.read_writes = mock.Mock()
         mock_node_1.read_writes.reads = []
@@ -1795,6 +1789,27 @@ class MixOrderReductionTest(TestBase):
             self.check_numeric(f, args)
         self.assertEqual(1, metrics.codegen_mix_order_reduction)
         self.assertEqual(2 if joiner == "amax" else 1, metrics.generated_kernel_count)
+
+    @inductor_config.patch(
+        {
+            "loop_ordering_after_fusion": False,
+            "split_reductions": False,
+            "triton.nested_reduction": True,
+        }
+    )
+    def test_nested_reduction_does_not_join_mix_order(self):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        def f(x, w):
+            y = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6) * w
+            return y.unflatten(-1, (6, 128)).abs().amax(-1), x.sum(0)
+
+        x = torch.randn((32768, 768), device=GPU_TYPE)
+        w = torch.randn(768, device=GPU_TYPE)
+        self.check_numeric(f, (x, w))
+        self.assertEqual(1, metrics.codegen_mix_order_reduction)
+        self.assertEqual(2, metrics.generated_kernel_count)
 
 
 class OverFusionTest(TestBase):

@@ -362,7 +362,13 @@ class MixOrderReduction:
 
     @classmethod
     def has_mixed_split_origins(cls, *nodes: BaseSchedulerNode) -> bool:
-        """Whether split stages have different original sizes or appear with unsplit reductions."""
+        """Whether reductions differ in original sizes or split status.
+
+        Per-channel and per-sample reductions can share first-stage loops
+        after splitting along spatial dimensions. Mix-order codegen cancels
+        the outer splits, so the original sizes must match and the entire
+        outer side must use the same split or unsplit form.
+        """
         origins = OrderedSet().union(*(cls._split_origins(n) for n in nodes))
         return len(origins) > 1
 
@@ -523,11 +529,11 @@ class MixOrderReduction:
         else:
             return False
 
-        # Codegen cancels the outer splits. Keep rejecting an all-split row
-        # side, including the single-origin case checked below.
+        # Codegen cancels only the outer splits, so the row side must include
+        # an unsplit reduction.
         row_origins = cls._split_origins(contiguous_node)
         if cls.has_mixed_split_origins(other_node) or (
-            None not in row_origins and len(row_origins) > 1
+            row_origins and None not in row_origins
         ):
             return False
 
@@ -576,9 +582,6 @@ class MixOrderReduction:
         # We don't see real use cases with dynamic ncol. But if we do,
         # we should call evaluete_expr here which adds guards.
         if not V.graph.sizevars.statically_known_leq(ncol, 1024 * 16):
-            return False
-
-        if MixOrderReduction.is_split_reduction(contiguous_node):
             return False
 
         if not cls.supports_noncontiguous_reductions(other_node):
@@ -4972,13 +4975,24 @@ class FusedMixOrderReductions(FusedSchedulerNode):
         node2: BaseSchedulerNode,
         other_nodes: tuple[BaseSchedulerNode, ...],
     ):
-        """Check whether node2 can join the row or outer side (node1)."""
+        """Check whether node2 can join the row or outer side (node1).
+
+        other_nodes holds the opposite side, which must stay independent of
+        both node1 and the joiner.
+        """
         if isinstance(node1, FusedMixOrderReductions):
             raise AssertionError("expected node1 to not be a FusedMixOrderReductions")
         if isinstance(node2, FusedMixOrderReductions):
             raise AssertionError("expected node2 to not be a FusedMixOrderReductions")
 
-        # Each side can only grow through ordinary fusion.
+        # Mix-order codegen cannot emit another mix-order pair or a nested
+        # reduction within a side. Reject those before trying ordinary fusion.
+        if node2.is_reduction() and (
+            NestedReduction.is_candidate(node1, node2)
+            or MixOrderReduction.can_fuse(node1, node2)
+        ):
+            return False
+
         if not self.scheduler.can_fuse(node1, node2, allow_mix_order_reduction=False):
             return False
 
@@ -5009,10 +5023,6 @@ class FusedMixOrderReductions(FusedSchedulerNode):
 
         if not node2.is_reduction():
             return True
-        # The flag above does not reach SIMDScheduling.can_fuse. Reject a new
-        # mix-order pair inside this one.
-        if MixOrderReduction.can_fuse(node1, node2):
-            return False
         return (
             self.scheduler.score_fusion_memory(
                 node1, node2, count_bytes=False, allow_mix_order_reduction=False
@@ -14129,6 +14139,9 @@ class BaseScheduling:  # noqa: docstring_linter
         """
         if node1.is_foreach() or node2.is_foreach():
             return ForeachKernelSchedulerNode.fuse(node1, node2)
+        elif isinstance(node1, FusedMixOrderReductions):
+            # Extend the existing pair using the path checked by can_fuse.
+            return node1.fuse_with(node2)
         elif (
             NestedReduction._is_dependent_reduction_pair(node1, node2)
             and (plan := NestedReduction.plan(node1, node2)) is not None
@@ -14136,10 +14149,6 @@ class BaseScheduling:  # noqa: docstring_linter
             if plan.nested_stage is None:
                 raise AssertionError("expected nested reduction stage")
             return FusedNestedReductions(node1, node2, plan.nested_stage)
-        elif isinstance(node1, FusedMixOrderReductions):
-            # With a contiguous outer side, an existing pair can look like
-            # the row side of a new pair.
-            return node1.fuse_with(node2)
         elif MixOrderReduction.are_mix_order_reductions(node1, node2):
             return FusedMixOrderReductions(node1, node2)
         elif isinstance(node1, FusedNestedReductions):
