@@ -563,7 +563,7 @@ class TypeVariable(VariableTracker):
         return VariableTracker.build(tx, self.as_python_constant().__flags__, source)
 
     # type_getsets[] type_get_mro (getset)
-    def _type_get_mro(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+    def _type_get_mro(self, tx: "InstructionTranslatorBase") -> TupleVariable:
         source = self.source and TypeMROSource(self.source)
         items = [
             VariableTracker.build(tx, cls, source and GetItemSource(source, i))
