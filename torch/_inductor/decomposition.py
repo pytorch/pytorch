@@ -1424,6 +1424,18 @@ def index_reduce(
             f"and (source) {src.device}"
         ),
     )
+    # Match eager's first shape gate (#202938): source must have either the
+    # full rank of self or self's rank without the reduced dim. Without it,
+    # e.g. a 1-D source against 0-D self is silently broadcast by the mean
+    # path below instead of raising.
+    torch._check(
+        src.dim() == self.dim() or src.dim() == self.dim() - 1,
+        lambda: (
+            "source tensor shape must match self tensor shape, excluding "
+            f"the specified dimension. Got self.shape = {list(self.shape)} "
+            f"source.shape = {list(src.shape)}"
+        ),
+    )
     if reduction_type == "mean" and not needs_fallback_due_to_atomic_add_limitations(
         self.dtype
     ):
