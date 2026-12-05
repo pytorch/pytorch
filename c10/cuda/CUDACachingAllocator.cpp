@@ -5434,7 +5434,7 @@ class NativeCachingAllocator : public CUDAAllocator {
     return device_allocator[block->device]->getBaseAllocation(block, outSize);
   }
 
-  bool ownsMapping(const void* ptr) override {
+  bool mappedBySelf(const void* ptr) {
     Block* block = get_allocated_block(ptr);
     return block != nullptr &&
         !(block->pool->owner_PrivatePool &&
@@ -5963,6 +5963,10 @@ void local_raw_delete(void* ptr) {
 }
 
 } // namespace Native
+
+bool isMappedByNativeAllocator(const void* ptr) {
+  return Native::allocator.mappedBySelf(ptr);
+}
 
 } // namespace cuda::CUDACachingAllocator
 

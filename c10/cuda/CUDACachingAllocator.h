@@ -138,13 +138,6 @@ class CUDAAllocator : public DeviceAllocator {
   virtual bool isEnabled() const = 0;
   virtual void cacheInfo(c10::DeviceIndex device, size_t* largestBlock) = 0;
   virtual void* getBaseAllocation(void* ptr, size_t* size) = 0;
-  // Whether `ptr` is a live allocation whose memory this allocator mapped
-  // itself (cudaMalloc or an expandable segment). Memory from a MemPool's
-  // custom allocator is mapped by that allocator, so callers must not assume
-  // anything about it, e.g. host access on ROCm large-BAR devices.
-  virtual bool ownsMapping(const void* /*ptr*/) {
-    return false;
-  }
   // Keep for BC only
   virtual void recordStream(const DataPtr& ptr, CUDAStream stream) = 0;
   void recordStream(const DataPtr& ptr, c10::Stream stream) override {
@@ -666,6 +659,15 @@ C10_CUDA_API void setDefaultExpandableSegmentReserveFractionForClass(
 // reads; safe to call at any time.
 C10_CUDA_API size_t getExpandableSegmentsReservedBytes();
 C10_CUDA_API size_t getExpandableSegmentsCount();
+
+// True if `ptr` is the start of a live block of the native caching allocator
+// whose memory the allocator mapped itself (cudaMalloc or an expandable
+// segment). False for memory from a MemPool's custom allocator, which maps it
+// however it likes (e.g. device-only), and for pointers the native allocator
+// does not own. This is a free function rather than a CUDAAllocator virtual on
+// purpose: only the native allocator can answer it, and keeping it off the
+// vtable adds no contract for pluggable or out-of-tree allocators.
+C10_CUDA_API bool isMappedByNativeAllocator(const void* ptr);
 
 } // namespace c10::cuda::CUDACachingAllocator
 
