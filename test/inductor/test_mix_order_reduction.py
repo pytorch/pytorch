@@ -2207,7 +2207,8 @@ class MixOrderReductionRowGroupsTest(TestBase):
         self.assertEqual(sorted(loads), ["in_ptr0", "in_ptr1", "in_ptr2"])
         self.assertEqual(kernel.count("tl.store(ws_ptr"), 1 + bias)
 
-    def test_row_groups_load_before_row_loop(self):
+    @parametrize("dtype", (torch.float32, torch.bfloat16))
+    def test_row_groups_load_before_row_loop(self, dtype):
         # The row group index and the group's weight row are the same on every
         # row of a program, so both go before the row loop, the weight without
         # the row mask (live: B is odd). A per-batch scale stays in the loop.
@@ -2216,9 +2217,10 @@ class MixOrderReductionRowGroupsTest(TestBase):
         def f(x, w, s, dy):
             return _row_groups_norm_bwd(x * s, w, dy)
 
-        x, w, dy = self.norm_inputs(B, G, F)
-        s = torch.randn(B, 1, F, device=GPU_TYPE)
-        (kernel,) = self.check_row_groups(f, (x, w, s, dy), 1)
+        x, w, dy = self.norm_inputs(B, G, F, dtype)
+        s = torch.randn(B, 1, F, device=GPU_TYPE, dtype=dtype)
+        tol = 1e-3 if dtype == torch.float32 else 5e-2
+        (kernel,) = self.check_row_groups(f, (x, w, s, dy), 1, tol=tol)
         before, inside = kernel.split("for _ in tl.range(")
         (group,) = re.findall(
             rf"\b(x\d+) = tl\.broadcast_to\(\(xoffset % {G}\), \[XBLOCK, 1\]\)", before
@@ -2233,20 +2235,24 @@ class MixOrderReductionRowGroupsTest(TestBase):
         self.assertEqual(["xmask" in load for load in loads], [True] * 3)
         self.assertRegex(inside, rf"\bx\d+ = xindex // {G}\b")
 
-    @parametrize("case", ("cat", "gather", "wide", "off"))
+    @parametrize("case", ("cat", "gather", "group_gather", "wide", "off"))
     def test_row_groups_load_in_row_loop(self, case):
-        # A weight row built by cat (ops.masked loads) or gathered (indirect
-        # loads) stays in the row loop; the row group index still goes before
-        # it. With a tile over MixOrderReduction.HOIST_MAX_TILE, or with
+        # A weight row built by cat (ops.masked loads) or gathered along the row
+        # or the group dim (indirect loads) stays in the row loop; the row group
+        # index still goes before it. With a tile over
+        # MixOrderReduction.HOIST_MAX_TILE, or with
         # triton.mix_order_reduction_hoist_row_invariants off, nothing moves.
         B, G, F = (512, 8, 9000) if case == "wide" else (8192, 16, 128)
         x, w, dy = self.norm_inputs(B, G, F)
         w1, w2 = (torch.randn(G, F // 2, device=GPU_TYPE) for _ in range(2))
         perm = torch.randperm(F, device=GPU_TYPE)
+        group_perm = torch.randperm(G, device=GPU_TYPE)
 
         def f(x, w, w1, w2, dy):
             if case == "gather":
                 w = w[:, perm]
+            elif case == "group_gather":
+                w = w.index_select(0, group_perm)
             elif case == "cat":
                 w = torch.cat([w1, w2], 1)
             return _row_groups_norm_bwd(x, w, dy)
@@ -2266,10 +2272,40 @@ class MixOrderReductionRowGroupsTest(TestBase):
             self.assertRegex(inside, rf"\bx\d+ = \(xindex % {G}\)")
             return
         self.assertRegex(before, rf"\bx\d+ = tl\.broadcast_to\(\(xoffset % {G}\), ")
-        # only the gather's index, perm, goes before the loop
-        self.assertEqual(before.count("tl.load("), int(case == "gather"))
-        if case == "gather":
+        # only a gather's index goes before the loop
+        gather = case in ("gather", "group_gather")
+        self.assertEqual(before.count("tl.load("), int(gather))
+        if gather:
             self.assertRegex(inside, r"tl\.load\(in_ptr\d+ \+ \([^,]*\btmp\d+")
+
+    @parametrize("case", ("rows_mod_6", "groups_div_6", "batch_dim"))
+    def test_row_groups_load_periodic_rows(self, case):
+        # A program steps over rows G = 18 apart, so a weight row indexed by
+        # (row // d) % l is the same on all its rows only if d * l divides G: a
+        # weight repeating every 6 rows, or one per block of 6 row groups, goes
+        # before the row loop with the [G, F] weight; a per-B2 scale of a
+        # [B1, B2, G, F] input, (row // 18) % 16, stays in the loop.
+        B1, B2, G, F = 512, 16, 18, 128
+        x, dy = (torch.randn(B1, B2, G, F, device=GPU_TYPE) for _ in range(2))
+        w = torch.randn(G, F, device=GPU_TYPE)
+        rows = {"rows_mod_6": 6, "groups_div_6": 3, "batch_dim": B2}
+        s = torch.randn(rows[case], F, device=GPU_TYPE)
+
+        def f(x, w, s, dy):
+            if case == "batch_dim":
+                scale = s[:, None, :]
+            elif case == "rows_mod_6":
+                scale = s.repeat(G // 6, 1)
+            else:
+                scale = s[:, None, :].expand(3, 6, F).reshape(G, F)
+            t = dy * x
+            ws = w * scale
+            return dy * ws - x * (t * ws).sum(-1, keepdim=True), t.sum((0, 1))
+
+        (kernel,) = self.check_row_groups(f, (x, w, s, dy), 1)
+        self.assertIn(f"'mix_order_row_groups': {G}", kernel)
+        before = kernel.split("for _ in tl.range(")[0]
+        self.assertEqual(before.count("tl.load("), 1 if case == "batch_dim" else 2)
 
     def test_row_groups_load_short_row_loop(self):
         # The weight row and a shared [F] weight go before the row loop even if
@@ -2491,6 +2527,9 @@ class MixOrderReductionRowGroupsTest(TestBase):
             )
             # B is not known to be a multiple of any autotuned XBLOCK
             self.assertIn("xmask = xindex < xnumel", kernel)
+            # the weight row is still loaded once, before the row loop
+            before = kernel.split("for _ in tl.range(")[0]
+            self.assertEqual(before.count("tl.load("), 1)
             if non_strict:
                 # non-strict mode skips the size checks, which guard on the
                 # batch, so another batch reuses the kernel
@@ -3031,12 +3070,12 @@ class ReductionRunLoadTest(TestBase):
             code = self.compile(_run_scaled_sums, args, exact=True)
         self.assert_run_load(code, runs=8, run=128, index_dtype=".to(tl.int64)")
 
-    @parametrize("shared", (False, True))
+    @parametrize("scale_shape", ("row", "group", "shared"))
     @inductor_config.patch("triton.mix_order_reduction_row_groups", True)
-    def test_row_groups(self, shared):
+    def test_row_groups(self, scale_shape):
         # A row-group norm backward over [B, G, F] whose x is scaled per run of
-        # 32. A per-row scale is loaded in the row loop; a shared one is loaded
-        # and expanded once before it, like the weight row.
+        # 32. A per-row scale is loaded in the row loop; a per-group or shared one
+        # is loaded and expanded once before it, like the weight row.
         def f(x, w, dy, scale):
             B, G, F = x.shape
             xs = (x.view(B, G, F // 32, 32) * scale[..., None]).view(B, G, F)
@@ -3045,16 +3084,20 @@ class ReductionRunLoadTest(TestBase):
         B, G, F = 8191, 16, 128
         x, dy = (torch.randn(B, G, F, device=GPU_TYPE) for _ in range(2))
         w = torch.randn(G, F, device=GPU_TYPE)
-        scale = torch.randn((F // 32,) if shared else (B, G, F // 32), device=GPU_TYPE)
+        shape = {"row": (B, G, F // 32), "group": (G, F // 32), "shared": (F // 32,)}
+        scale = torch.randn(shape[scale_shape], device=GPU_TYPE)
         code = self.compile(f, (x, w, dy, scale))
         self.assertIn(f"'mix_order_row_groups': {G}", code)
-        self.assert_run_load(code, runs=4, run=32, block="1" if shared else "XBLOCK")
+        block = "1" if scale_shape == "shared" else "XBLOCK"
+        self.assert_run_load(code, runs=4, run=32, block=block)
         (kernel,) = (k for k in code.split("@triton.jit") if "for _ in tl.range(" in k)
         before, inside = kernel.split("for _ in tl.range(")
-        self.assertEqual("tl.reshape(tl.broadcast_to(" in before, shared)
-        # w, and the shared scale, before the loop; x, dy and a per-row scale in it
-        self.assertEqual(before.count("tl.load("), 1 + shared)
-        self.assertEqual(inside.count("tl.load("), 3 - shared)
+        hoisted = scale_shape != "row"
+        self.assertEqual("tl.reshape(tl.broadcast_to(" in before, hoisted)
+        # w, and a per-group or shared scale, before the loop; x, dy and a per-row
+        # scale in it
+        self.assertEqual(before.count("tl.load("), 1 + hoisted)
+        self.assertEqual(inside.count("tl.load("), 3 - hoisted)
 
     def test_masked_row_keeps_gather(self):
         # 768 = 6 * 128 columns in a 1024 block need the reduction mask
