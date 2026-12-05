@@ -26,6 +26,7 @@ from torch._inductor.codegen.triton import (
     FixedTritonConfig,
     get_triton_reduction_function,
     IndexingOptions,
+    ReductionRunLoad,
     TensorDescriptorOptions,
     texpr,
     TMACompatibilityChecker,
@@ -1195,11 +1196,13 @@ def helper(x):
             {"cc": 75},
             {"persistent": False},
             {"width": 96},
+            {"width": "symbolic"},
             {"cooperative": True},
             {"dense_indexing": True},
         ):
             case = SimpleNamespace(**{**eligible, **change})
-            rnumel = sympy.Integer(case.width)
+            symbolic = case.width == "symbolic"
+            rnumel = sympy.Integer(128 if symbolic else case.width)
             with (
                 self.subTest(**(change or {"eligible": True})),
                 self._graph.set_current_device(device),
@@ -1216,7 +1219,15 @@ def helper(x):
                     override_cooperative_reduction=case.cooperative,
                 )
                 kernel.mix_order_reduction = True
-                with V.set_kernel_handler(kernel):
+                r_tree = kernel.range_trees[-1]
+                with (
+                    V.set_kernel_handler(kernel),
+                    patch.object(
+                        r_tree, "numel", sympy.Symbol("s0", integer=True, positive=True)
+                    )
+                    if symbolic
+                    else contextlib.nullcontext(),
+                ):
                     x, r = (tree.full_range().symbol() for tree in kernel.range_trees)
                     run, mixed_mod, bare_r = (
                         kernel._reduction_run_index(index, (), dtype=torch.float32)
@@ -1229,7 +1240,13 @@ def helper(x):
                 if change:
                     self.assertIsNone(run)
                 else:
-                    self.assertIsNotNone(run)
+                    # One load lane per run of 16, at index tmp0 = arange(8).
+                    self.assertEqual(
+                        run, ReductionRunLoad("tmp0 + 8*x0", ("XBLOCK", "8"), 16)
+                    )
+                    self.assertIn(
+                        "tmp0 = tl.arange(0, 8)[None, :]", kernel.body.getvalue()
+                    )
                     self.assertIsNone(mixed_mod)
                     self.assertIsNone(bare_r)
 

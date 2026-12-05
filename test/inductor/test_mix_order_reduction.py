@@ -1756,6 +1756,17 @@ class ReductionRunLoadTest(TestBase):
         code = self.compile(f, self.inputs(1024, (32769, 4)), exact=True)
         self.assert_run_load(code, runs=8, run=128)
 
+    @parametrize("mode", ("one_stage", "max_autotune"))
+    def test_pipeline_configs(self, mode):
+        options = {
+            "one_stage": {"triton.mix_order_reduction_allow_multi_stages": False},
+            "max_autotune": {"max_autotune": True},
+        }[mode]
+        with inductor_config.patch(options):
+            args = self.inputs(1024, (32769, 8))
+            code = self.compile(_run_scaled_sums, args, exact=True)
+        self.assert_run_load(code, runs=8, run=128)
+
     @parametrize("loop_ordering_after_fusion", (False, True))
     def test_bf16(self, loop_ordering_after_fusion):
         f = functools.partial(_run_scaled_sums, x_view=(8, 64))
