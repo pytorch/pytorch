@@ -175,6 +175,10 @@ std::string show_config() {
   ss << "  - LAPACK is enabled (usually provided by MKL)\n";
 #endif
 
+#if AT_TORQ_TILE_ENABLED()
+  ss << "  - torq-tile is enabled\n";
+#endif
+
 #ifdef CROSS_COMPILING_MACOSX
   ss << "  - Cross compiling on MacOSX\n";
 #endif

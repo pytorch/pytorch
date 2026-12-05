@@ -160,6 +160,7 @@ set(AT_MKLDNN_ACL_ENABLED 0)
 set(AT_MKLDNN_ENABLED 0)
 set(AT_MKL_ENABLED 0)
 set(AT_KLEIDIAI_ENABLED 0)
+set(AT_TORQ_TILE_ENABLED 0)
 set(AT_USE_EIGEN_SPARSE 0)
 # setting default preferred BLAS options if not already present.
 set(BLAS "MKL" CACHE STRING "Selected BLAS library")
@@ -1902,3 +1903,8 @@ include_directories(nlohmann SYSTEM INTERFACE ${PROJECT_SOURCE_DIR}/third_party/
 # Include moodycamel
 add_library(moodycamel INTERFACE IMPORTED)
 include_directories(moodycamel SYSTEM INTERFACE ${PROJECT_SOURCE_DIR}/third_party/concurrentqueue)
+
+if(USE_TORQ_TILE)
+  include(${CMAKE_CURRENT_LIST_DIR}/External/torq_tile.cmake)
+  set(AT_TORQ_TILE_ENABLED 1)
+endif()

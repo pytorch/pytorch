@@ -12,12 +12,14 @@
 #include <ATen/ATen.h>
 #include <ATen/BlasBackend.h>
 #include <ATen/CachedTensorUtils.h>
+#include <ATen/Config.h>
 #include <ATen/DLConvertor.h>
 #include <ATen/ExpandUtils.h>
 #include <ATen/FakeTensor.h>
 #include <ATen/FakeTensorDispatchTables.h>
 #include <ATen/LegacyVmapMode.h>
 #include <ATen/LinalgBackend.h>
+#include <ATen/native/torq_tile/Capabilities.h>
 
 #include <ATen/Parallel.h>
 #include <ATen/Utils.h>
@@ -2608,6 +2610,9 @@ PyObject* initModule() {
 
   c10::initLogging();
   c10::set_terminate_handler();
+#if AT_TORQ_TILE_ENABLED()
+  at::native::torq_tile::initialize_capabilities();
+#endif
   at::internal::lazy_init_num_threads();
 
   C10_LOG_API_USAGE_ONCE("torch.python.import");
