@@ -2145,6 +2145,8 @@ def native_batch_norm_helper(
     momentum: float,
     eps: float,
     functional: bool,
+    *,
+    select_anchor: Callable[[Tensor], Tensor | None] | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor | None, Tensor | None]:
     reduction_dims = [0] + list(range(2, input.dim()))
     computation_dtype = utils.get_computation_dtype(input.dtype)
@@ -2153,12 +2155,26 @@ def native_batch_norm_helper(
     if training:
         computation_dtype = utils.get_computation_dtype(input.dtype)
         input_acc = input.to(dtype=computation_dtype)
-        biased_var, mean = torch.var_mean(
-            input_acc, dim=reduction_dims, correction=0, keepdim=True
+        anchor = (
+            select_anchor(input_acc)
+            if select_anchor is not None and input.dtype == torch.float32
+            else None
         )
-        rstd = torch.rsqrt(biased_var + eps)
-
-        output = (input - mean) * rstd
+        if anchor is None:
+            biased_var, mean = torch.var_mean(
+                input_acc, dim=reduction_dims, correction=0, keepdim=True
+            )
+            rstd = torch.rsqrt(biased_var + eps)
+            output = (input - mean) * rstd
+        else:
+            shifted = anchor != 0
+            residual = torch.where(shifted, input_acc - anchor, input_acc)
+            biased_var, residual_mean = torch.var_mean(
+                residual, dim=reduction_dims, correction=0, keepdim=True
+            )
+            rstd = torch.rsqrt(biased_var + eps)
+            output = (residual - residual_mean) * rstd
+            mean = torch.where(shifted, anchor + residual_mean, residual_mean)
 
         save_mean = torch.squeeze(mean, reduction_dims)
         save_rstd = torch.squeeze(rstd, reduction_dims)
@@ -2231,9 +2247,12 @@ def native_batch_norm(
     training: bool,
     momentum: float,
     eps: float,
+    *,
+    select_anchor: Callable[[Tensor], Tensor | None] | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     output, save_mean, save_rstd, _, _ = native_batch_norm_helper(
-        input, weight, bias, running_mean, running_var, training, momentum, eps, False
+        input, weight, bias, running_mean, running_var, training, momentum, eps, False,
+        select_anchor=select_anchor,
     )
     return output, save_mean, save_rstd
 
@@ -2329,9 +2348,12 @@ def _native_batch_norm_legit(
     training: bool,
     momentum: float,
     eps: float,
+    *,
+    select_anchor: Callable[[Tensor], Tensor | None] | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     output, save_mean, save_rstd, _, _ = native_batch_norm_helper(
-        input, weight, bias, running_mean, running_var, training, momentum, eps, False
+        input, weight, bias, running_mean, running_var, training, momentum, eps, False,
+        select_anchor=select_anchor,
     )
     return output, save_mean, save_rstd
 
@@ -2344,9 +2366,12 @@ def _native_batch_norm_legit_no_stats(
     training: bool,
     momentum: float,
     eps: float,
+    *,
+    select_anchor: Callable[[Tensor], Tensor | None] | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     output, save_mean, save_rstd, _, _ = native_batch_norm_helper(
-        input, weight, bias, None, None, training, momentum, eps, False
+        input, weight, bias, None, None, training, momentum, eps, False,
+        select_anchor=select_anchor,
     )
     return output, save_mean, save_rstd
 
@@ -2361,6 +2386,8 @@ def _native_batch_norm_legit_functional(
     training: bool,
     momentum: float,
     eps: float,
+    *,
+    select_anchor: Callable[[Tensor], Tensor | None] | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     (
         output,
@@ -2369,7 +2396,8 @@ def _native_batch_norm_legit_functional(
         new_running_mean,
         new_running_var,
     ) = native_batch_norm_helper(
-        input, weight, bias, running_mean, running_var, training, momentum, eps, True
+        input, weight, bias, running_mean, running_var, training, momentum, eps, True,
+        select_anchor=select_anchor,
     )
     if new_running_mean is None:
         raise AssertionError("new_running_mean should not be None")
@@ -2416,6 +2444,8 @@ def _batch_norm_with_update(
     running_var: Tensor,
     momentum: float,
     eps: float,
+    *,
+    select_anchor: Callable[[Tensor], Tensor | None] | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     output, save_mean, save_rstd, _, _ = native_batch_norm_helper(
         input,
@@ -2426,7 +2456,8 @@ def _batch_norm_with_update(
         True,  # training
         momentum,
         eps,
-        False,  # functional
+        False,  # functional,
+        select_anchor=select_anchor,
     )
     reserve = _get_batch_norm_reserve_tensor(
         input, weight, bias, running_mean, running_var, eps, training=True
@@ -2443,6 +2474,8 @@ def _batch_norm_with_update_functional(
     running_var: Tensor,
     momentum: float,
     eps: float,
+    *,
+    select_anchor: Callable[[Tensor], Tensor | None] | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     (
         output,
@@ -2451,7 +2484,8 @@ def _batch_norm_with_update_functional(
         new_rm,
         new_rv,
     ) = native_batch_norm_helper(
-        input, weight, bias, running_mean, running_var, True, momentum, eps, True
+        input, weight, bias, running_mean, running_var, True, momentum, eps, True,
+        select_anchor=select_anchor,
     )
     reserve = _get_batch_norm_reserve_tensor(
         input, weight, bias, running_mean, running_var, eps, training=True

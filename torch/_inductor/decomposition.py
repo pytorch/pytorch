@@ -122,6 +122,31 @@ inductor_decompositions = get_decompositions(
 )
 decompositions = {**core_aten_decompositions(), **inductor_decompositions}
 
+
+def _select_cpu_batch_norm_anchor(x):
+    if x.device.type != "cpu" or x.layout != torch.strided:
+        return None
+    if not all(statically_known_true(size > 0) for size in x.shape):
+        return None
+    population = math.prod(size for dim, size in enumerate(x.shape) if dim != 1)
+    if not statically_known_true(population > 1):
+        return None
+    return inductor_prims.checked_batch_norm_anchor(x.detach())
+
+
+for _batch_norm_op in (
+    aten.native_batch_norm.default,
+    aten._native_batch_norm_legit.default,
+    aten._native_batch_norm_legit.no_stats,
+    aten._native_batch_norm_legit_functional.default,
+    aten._batch_norm_with_update.default,
+    aten._batch_norm_with_update_functional.default,
+):
+    decompositions[_batch_norm_op] = functools.partial(
+        decompositions[_batch_norm_op], select_anchor=_select_cpu_batch_norm_anchor
+    )
+
+
 # Remove unwanted decompositions included via the core ATen decompositions from
 # the Inductor decomp table.
 decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = [
