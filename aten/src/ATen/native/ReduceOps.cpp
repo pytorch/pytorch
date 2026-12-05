@@ -2234,6 +2234,48 @@ Tensor dist(const Tensor &self, const Tensor& other, const Scalar& p){
 
 enum class HashMode { XOR_SUM = 0 };
 
+Tensor hash_tensor_sparse_coo(
+    const Tensor& self,
+    IntArrayRef dim,
+    bool keepdim,
+    int64_t mode) {
+  TORCH_CHECK(
+      mode == static_cast<int64_t>(HashMode::XOR_SUM),
+      "Unknown hash_tensor mode: ",
+      mode);
+  TORCH_CHECK(
+      dim.empty() ||
+          dim_list_to_bitset(dim, self.dim()).count() ==
+              static_cast<size_t>(self.dim()),
+      "hash_tensor for sparse COO tensors requires reducing all dimensions");
+  // XOR ignores implicit zeros. Coalesce first so duplicate coordinates are
+  // summed before their bit patterns participate in the reduction.
+  const auto coalesced = self.coalesce();
+  const auto values = coalesced.values();
+  auto hash = values.numel() == 0
+      ? at::zeros({}, values.options().dtype(at::kUInt64))
+      : at::hash_tensor(values, {}, false, mode);
+  if (keepdim) {
+    return hash.reshape(DimVector(self.dim(), 1));
+  }
+  return hash;
+}
+
+Tensor& hash_tensor_sparse_coo_out(
+    const Tensor& self,
+    IntArrayRef dim,
+    bool keepdim,
+    int64_t mode,
+    Tensor& out) {
+  TORCH_CHECK(out.scalar_type() == at::kUInt64, "Expected out dtype to be uint64");
+  TORCH_CHECK(out.layout() == at::kStrided, "Expected out to have strided layout");
+  TORCH_CHECK(out.device() == self.device(), "Expected out on the input device");
+  auto hash = hash_tensor_sparse_coo(self, dim, keepdim, mode);
+  at::native::resize_output(out, hash.sizes());
+  out.copy_(hash);
+  return out;
+}
+
 TORCH_IMPL_FUNC(hash_tensor_out) (const Tensor& self, IntArrayRef dim, bool keepdim, int64_t mode, const Tensor& result)  {
 
   auto iter = meta::make_reduction(self, result, dim, keepdim, self.scalar_type());
