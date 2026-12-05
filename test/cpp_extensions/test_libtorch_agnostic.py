@@ -6,6 +6,7 @@ import math
 import sysconfig
 import unittest
 import warnings
+import weakref
 from pathlib import Path
 
 import torch
@@ -877,6 +878,178 @@ class TestLibtorchAgnostic(TestCase):
         # ... and invalid UTF-8 bytes cannot be decoded back into a str.
         with self.assertRaisesRegex(UnicodeDecodeError, "invalid start byte"):
             roundtrip(b"\xff")
+
+    @onlyCPU
+    @skipIfTorchVersionLessThan(2, 16)
+    @parametrize(
+        "kind,value",
+        [
+            ("double", 1.5),
+            ("device", torch.device("cuda:1")),
+            # Falsy values are engaged, not None.
+            ("bool", False),
+            ("int64", 0),
+            ("string", ""),
+        ],
+    )
+    def test_pyobject_optional_roundtrip(self, device, kind, value):
+        import libtorch_agn_2_16 as libtorch_agnostic
+
+        roundtrip = getattr(libtorch_agnostic._interop, f"optional_{kind}_roundtrip")
+        self.assertIsNone(roundtrip(None))
+        out = roundtrip(value)
+        self.assertIs(type(out), type(value))
+        self.assertEqual(out, value)
+
+    @onlyCPU
+    @skipIfTorchVersionLessThan(2, 16)
+    def test_pyobject_optional_tensor(self, device):
+        import libtorch_agn_2_16 as libtorch_agnostic
+
+        roundtrip = libtorch_agnostic._interop.optional_tensor_roundtrip
+        self.assertIsNone(roundtrip(None))
+        self.assertIsNone(libtorch_agnostic._interop.optional_undefined_tensor())
+        x = torch.randn(2, device=device)
+        self.assertEqual(roundtrip(x).data_ptr(), x.data_ptr())
+        # An engaged value goes through the leaf conversion and its checks.
+        with self.assertRaisesRegex(RuntimeError, "expected torch.Tensor"):
+            roundtrip(1)
+
+    @onlyCPU
+    @skipIfTorchVersionLessThan(2, 16)
+    def test_pyobject_list_roundtrip(self, device):
+        import libtorch_agn_2_16 as libtorch_agnostic
+
+        interop = libtorch_agnostic._interop
+        # Lists and tuples are read; a list is always returned.
+        for values in ([], [1.5, 2], (1.5, -0.0)):
+            out = interop.double_list_roundtrip(values)
+            self.assertIs(type(out), list)
+            self.assertEqual(out, [float(v) for v in values])
+            for actual, expected in zip(out, values):
+                self.assertIs(type(actual), float)
+                if expected == 0:
+                    self.assertEqual(
+                        math.copysign(1.0, actual), math.copysign(1.0, expected)
+                    )
+        out = interop.int64_arrayref_roundtrip((3, -1))
+        self.assertIs(type(out), list)
+        self.assertEqual(out, [3, -1])
+        for value in out:
+            self.assertIs(type(value), int)
+        bools = [True, False, True]
+        out = interop.bool_list_roundtrip(bools)
+        self.assertIs(type(out), list)
+        self.assertEqual(len(out), len(bools))
+        for actual, expected in zip(out, bools):
+            self.assertIs(actual, expected)
+        nested = [["a"], [], ("b", "c")]
+        out = interop.string_list_list_roundtrip(nested)
+        self.assertIs(type(out), list)
+        self.assertEqual(out, [["a"], [], ["b", "c"]])
+        for inner in out:
+            self.assertIs(type(inner), list)
+            for value in inner:
+                self.assertIs(type(value), str)
+
+    @onlyCPU
+    @skipIfTorchVersionLessThan(2, 16)
+    def test_pyobject_list_rejects(self, device):
+        import libtorch_agn_2_16 as libtorch_agnostic
+
+        roundtrip = libtorch_agnostic._interop.double_list_roundtrip
+        # No other iterables, and no broadcasting of a single value.
+        for value in ("ab", iter([1.0]), 1.0, None):
+            with self.assertRaisesRegex(RuntimeError, "expected list or tuple"):
+                roundtrip(value)
+        # Each element is converted with the leaf contract.
+        with self.assertRaisesRegex(RuntimeError, "expected float"):
+            roundtrip([1.0, "2"])
+        # Writing fails in the second inner list, after the first was built.
+        with self.assertRaisesRegex(UnicodeDecodeError, "invalid start byte"):
+            libtorch_agnostic._interop.string_list_list_roundtrip([["ok"], [b"\xff"]])
+
+    @onlyCPU
+    @skipIfTorchVersionLessThan(2, 16)
+    def test_pyobject_optional_tensor_list(self, device):
+        import libtorch_agn_2_16 as libtorch_agnostic
+
+        roundtrip = libtorch_agnostic._interop.optional_tensor_list_roundtrip
+        self.assertIsNone(roundtrip(None))
+        x = torch.randn(2, device=device)
+        out = roundtrip([x, None])
+        self.assertIs(type(out), list)
+        self.assertEqual(len(out), 2)
+        self.assertIs(out[0], x)
+        self.assertIsNone(out[1])
+
+    @onlyCPU
+    @skipIfTorchVersionLessThan(2, 16)
+    @skipIfTorchDynamo(
+        "Eager-only Tensor lifetime coverage; already exercised outside Dynamo"
+    )
+    def test_pyobject_list_failure_releases_elements(self, device):
+        import libtorch_agn_2_16 as libtorch_agnostic
+
+        roundtrip = libtorch_agnostic._interop.optional_tensor_list_roundtrip
+        x = torch.randn(2, device=device)
+        x_ref = weakref.ref(x)
+        values = [x, "not a tensor"]
+        with self.assertRaisesRegex(RuntimeError, "expected torch.Tensor"):
+            roundtrip(values)
+        # The Tensor converted before the failure, and the reference to it
+        # taken from the list, must have been released.
+        del x, values
+        gc.collect()
+        self.assertIsNone(x_ref())
+
+    @onlyCPU
+    @skipIfTorchVersionLessThan(2, 16)
+    def test_pyobject_list_mutated_during_conversion(self, device):
+        import libtorch_agn_2_16 as libtorch_agnostic
+
+        values = []
+
+        class ClearingInt(int):
+            def __float__(self):
+                values.clear()
+                return 1.0
+
+        values.extend([ClearingInt(1), 2.0])
+        # Clearing the list during conversion makes the next index out of range.
+        with self.assertRaisesRegex(RuntimeError, "out of range"):
+            libtorch_agnostic._interop.double_list_roundtrip(values)
+
+    @onlyCPU
+    @skipIfTorchVersionLessThan(2, 16)
+    def test_pyobject_generator_shares_state(self, device):
+        import libtorch_agn_2_16 as libtorch_agnostic
+
+        class GeneratorSubclass(torch.Generator):
+            pass
+
+        interop = libtorch_agnostic._interop
+        for g in (torch.Generator(), GeneratorSubclass()):
+            self.assertIs(interop.generator_roundtrip(g), g)
+            self.assertIs(interop.optional_generator_roundtrip(g), g)
+        self.assertIsNone(interop.optional_generator_roundtrip(None))
+
+    @onlyCPU
+    @skipIfTorchVersionLessThan(2, 16)
+    @skipIfTorchDynamo("Dynamo intercepts the spoofed __class__")
+    def test_pyobject_generator_rejects(self, device):
+        import libtorch_agn_2_16 as libtorch_agnostic
+
+        class PretendGenerator:
+            @property
+            def __class__(self):
+                return torch.Generator
+
+        obj = PretendGenerator()
+        self.assertIsInstance(obj, torch.Generator)
+        for value in (obj, None, 0):
+            with self.assertRaisesRegex(RuntimeError, "expected torch.Generator"):
+                libtorch_agnostic._interop.generator_roundtrip(value)
 
     @skipIfTorchVersionLessThan(2, 16)
     @skipIfTorchDynamo("Dynamo failed to run FX node with fake tensors")

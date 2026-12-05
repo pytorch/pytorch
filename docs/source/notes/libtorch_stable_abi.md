@@ -75,6 +75,8 @@ which will handle all the rough edges of the C API for the user.
 - `string_from_pyobject`: `str` (encoded as UTF-8) or `bytes` (as is) -> `std::string`
 - `string_to_pyobject`: `std::string_view` (decoded as UTF-8) -> `str`;
   embedded NUL bytes are preserved in both directions
+- `generator_from_pyobject` / `generator_to_pyobject`: `torch.Generator`
+  <-> `torch::stable::Generator`, sharing the RNG state rather than copying it
 - `is_tensor_pyobject`: whether a Python object's actual type is `torch.Tensor`
   or a subclass; overridden `__class__` attributes are ignored, as in
   `tensor_from_pyobject`
@@ -83,6 +85,15 @@ which will handle all the rough edges of the C API for the user.
 `double_from_pyobject` uses `THPUtils_checkDouble` / `THPUtils_unpackDouble`.
 NumPy scalar acceptance additionally depends on the runtime build's NumPy
 support and on the corresponding unpack operation succeeding.
+
+`from_pyobject<T>` / `to_pyobject` are generic forms of the
+conversions above, for any `T` they support, and compose them:
+`std::optional<T>` maps Python `None` to `std::nullopt` and converts any other
+object as `T`. A null `PyObject*` is an error, not `None`. `std::vector<T>` is
+read from a Python `list` or `tuple`, converting each element as `T` (other
+iterables and single values are rejected), and `std::vector<T>` or
+`torch::headeronly::HeaderOnlyArrayRef<T>` is written as a Python `list`. These
+nest, for example `std::optional<std::vector<std::optional<torch::stable::Tensor>>>`.
 
 The helpers above that translate through the stable enum mappings
 can only cover the subset of types that have stable encodings. E.g.,

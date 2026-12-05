@@ -269,7 +269,7 @@ class TestModuleLevelKernels(TestCase):
         "requires NVIDIA sm90+ with Triton tensor descriptors",
     )
     def test_optional_kernel_stays_async(self):
-        x = torch.randn(4096, 4096, device="cuda", dtype=torch.bfloat16)
+        x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
         result, code = _code_for(
             torch.nn.functional.silu,
             x,
@@ -282,7 +282,7 @@ class TestModuleLevelKernels(TestCase):
         )
         self.assertEqual(result, torch.nn.functional.silu(x))
         # The baseline is defined at module level, and only the optional TMA variant stays a string for AsyncCompile.
-        self.assertTrue(re.search(r"^def triton_\w+\(", code, re.MULTILINE))
+        self.assertIn("\ndef triton_", code)
         self.assertEqual(code.count("async_compile.triton("), 1)
         self.assertIn("optional=True", code)
 

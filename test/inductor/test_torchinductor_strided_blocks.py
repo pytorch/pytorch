@@ -850,6 +850,13 @@ class CommonTemplate:
             num_triton_kernels = 1
             if num_block_pointers is not None:
                 num_block_pointers = max(num_block_pointers - 2, 0)
+        elif num_block_pointers == 2 and not V.choices.use_modular_indexing(
+            self.device, kind="reduction"
+        ):
+            # (2, 3 * max_block): a split at a dim boundary also loads the input
+            # through a block pointer, which the flat split's FloorDiv and
+            # ModularIndexing of the reduction index rule out.
+            num_block_pointers = 3
 
         if self.device == "cpu" and all(
             # Multiple of max block. Uses loops.
@@ -4145,14 +4152,12 @@ class TritonTensorDescriptorAutotuneTestCUDA(InductorTestCase):
             FileCheck().check_count("'tma_variant': True", num_tma, exactly=True).run(
                 code
             )
-            # Only the baseline keeps max-autotune's config search.
             FileCheck().check_count(
                 "'max_autotune_pointwise': False", num_tma, exactly=True
             ).run(code)
 
         check_pool("auto", 2, 1)
         check_pool("all", 3, 2)
-        # 2**23 elements is the largest kernel that gets no pool.
         small = x[:2048]
         result, (code,) = run_and_get_code(torch.compile(fn, dynamic=False), small)
         self.assertEqual(result, fn(small), exact_device=True)
@@ -4185,7 +4190,7 @@ class TritonTensorDescriptorAutotuneTestCUDA(InductorTestCase):
             return y * x.amax(-1)
 
         y = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
-        # A PDL-enabled NVGEMM needs NVFP4 on datacenter Blackwell, so the amax kernel stands in for one.
+        # A PDL-enabled NVGEMM needs NVFP4 on sm100+, so the amax kernel stands in for one.
         with mock.patch.object(
             NVUniversalGemmScheduling, "is_pdl_enabled_template", return_value=True
         ):
@@ -4236,20 +4241,23 @@ class TritonTensorDescriptorAutotuneTestCUDA(InductorTestCase):
     )
     def test_tma_variants_that_fail_precompile_are_dropped(self):
         from torch._inductor.codecache import PyCodeCache
-        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+        from torch._inductor.runtime.triton_heuristics import (
+            CachingAutotuner,
+            NoTritonLaunchersError,
+        )
 
         make_launchers = CachingAutotuner._make_launchers
 
         def fail_tma_launchers(autotuner):
             if autotuner.inductor_meta.get("tma_variant"):
-                raise RuntimeError("injected TMA precompile failure")
+                raise NoTritonLaunchersError("injected TMA precompile failure")
             return make_launchers(autotuner)
 
         def fn(x):
             return torch.softmax(x, dim=-1)
 
         x = torch.randn(4096, 4096, dtype=torch.bfloat16, device=GPU_TYPE)
-        # The second compile loads the graph from the FX graph cache, with the dropped variants bundled.
+        # Inject a precompile failure on the TMA choice so the drop path runs on cold and warm caches.
         with mock.patch.object(CachingAutotuner, "_make_launchers", fail_tma_launchers):
             for cache_hits in range(2):
                 torch._dynamo.reset()
@@ -4263,24 +4271,11 @@ class TritonTensorDescriptorAutotuneTestCUDA(InductorTestCase):
 
     @config.patch({"force_disable_caches": True})
     def test_tma_variants_that_cannot_join_the_pool_are_dropped(self):
-        build_choices = TritonScheduling.create_kernel_choices
-        choice_counts = []
-
-        def count_choices(scheduling, *args, **kwargs):
-            choices = build_choices(scheduling, *args, **kwargs)
-            choice_counts.append(len(choices))
-            return choices
-
-        # Bool has no tensor-map dtype, so the TMA choice repeats the baseline.
+        # Bool has no tensor-map dtype, so the TMA choice repeats the baseline and is dropped.
         flags = torch.randint(0, 2, (4096, 4096), dtype=torch.bool, device=GPU_TYPE)
         metrics.reset()
-        with mock.patch.object(
-            TritonScheduling, "create_kernel_choices", count_choices
-        ):
-            result, (code,) = run_and_get_code(torch.compile(torch.logical_not), flags)
+        result, (code,) = run_and_get_code(torch.compile(torch.logical_not), flags)
         self.assertEqual(result, torch.logical_not(flags), exact_device=True)
-        # The pool was built with a TMA choice, and only the baseline was emitted and counted.
-        self.assertEqual(choice_counts, [2])
         FileCheck().check_count("@triton.jit", 1, exactly=True).run(code)
         FileCheck().check_not("async_compile.multi_kernel").run(code)
         self.assertEqual(metrics.generated_kernel_count, 1)

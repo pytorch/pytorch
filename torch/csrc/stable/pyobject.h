@@ -2,6 +2,7 @@
 
 #include <torch/csrc/stable/c/shim.h>
 #include <torch/csrc/stable/device_struct.h>
+#include <torch/csrc/stable/generator_struct.h>
 #include <torch/csrc/stable/macros.h>
 #include <torch/csrc/stable/stableivalue_conversions.h>
 #include <torch/csrc/stable/tensor_struct.h>
@@ -10,10 +11,16 @@
 #include <torch/headeronly/core/MemoryFormat.h>
 #include <torch/headeronly/core/ScalarType.h>
 #include <torch/headeronly/macros/Macros.h>
+#include <torch/headeronly/util/HeaderOnlyArrayRef.h>
+#include <torch/headeronly/util/TypeTraits.h>
 #include <torch/headeronly/util/shim_utils.h>
 
+#include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 // Header-only helpers converting between Python objects (passed as raw
 // PyObject* / void*) and their torch::stable equivalents. These are
@@ -418,6 +425,374 @@ inline void* string_to_pyobject(std::string_view str) {
   return raw;
 }
 
+/**
+ * Convert a Python torch.Generator (or subclass) to an owning stable Generator.
+ *
+ * Minimum compatible version: PyTorch 2.16.
+ * Build time minimum version: PyTorch 2.16.
+ *
+ * @param py_obj Borrowed, non-null PyObject* passed as void*. The caller keeps
+ * it alive for the call.
+ * @return An owning Generator that shares the input's RNG state and keeps its
+ * Python wrapper alive; the RNG state is not cloned.
+ * @pre The caller holds the GIL and libtorch_python is loaded at runtime.
+ */
+inline Generator generator_from_pyobject(void* py_obj) {
+  AtenGeneratorHandle handle = nullptr;
+  STABLE_TORCH_ERROR_CODE_CHECK(torch_generator_from_pyobject(py_obj, &handle));
+  return Generator(handle);
+}
+
+/**
+ * Convert a defined stable Generator to a new-reference Python torch.Generator.
+ *
+ * The result shares the RNG state and reuses the GeneratorImpl's existing
+ * Python wrapper, including its subclass, when one exists.
+ *
+ * Minimum compatible version: PyTorch 2.16.
+ * Build time minimum version: PyTorch 2.16.
+ *
+ * @param generator Borrowed for the call. Its underlying handle must be
+ * non-null and represent a defined Generator; it remains usable after
+ * conversion.
+ * @return A new owning Python reference, passed as void*. The caller releases
+ * or transfers it through the appropriate Python reference API.
+ * @pre The caller holds the GIL and libtorch_python is loaded at runtime.
+ */
+inline void* generator_to_pyobject(const Generator& generator) {
+  void* raw = nullptr;
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch_generator_to_pyobject(generator.get(), &raw));
+  return raw;
+}
+
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_14_0
+
+// Generic conversions, composing the helpers above. See from_pyobject /
+// to_pyobject below.
+
+namespace detail {
+
+// PyObjectConverter<T>::from(void*) reads a T out of a borrowed PyObject* and
+// PyObjectConverter<T>::to(const T&) returns a new reference. Only the types
+// specialized here are supported; any other T fails to compile.
+template <typename T>
+struct PyObjectConverter {
+  template <typename U = T>
+  static U from(void*) {
+    static_assert(
+        !std::is_same_v<U, U>,
+        "from_pyobject<T>: unsupported T or target version; use an exact "
+        "supported type and its minimum TORCH_TARGET_VERSION");
+  }
+
+  template <typename U = T>
+  static void* to(const U&) {
+    static_assert(
+        !std::is_same_v<U, U>,
+        "to_pyobject<T>: unsupported T or target version; use an exact "
+        "supported type and its minimum TORCH_TARGET_VERSION");
+    return nullptr;
+  }
+};
+
+template <>
+struct PyObjectConverter<Tensor> {
+  static Tensor from(void* py_obj) {
+    return tensor_from_pyobject(py_obj);
+  }
+  static void* to(const Tensor& value) {
+    return tensor_to_pyobject(value);
+  }
+};
+
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_15_0
+
+template <>
+struct PyObjectConverter<torch::headeronly::ScalarType> {
+  static torch::headeronly::ScalarType from(void* py_obj) {
+    return dtype_from_pyobject(py_obj);
+  }
+  static void* to(torch::headeronly::ScalarType value) {
+    return dtype_to_pyobject(value);
+  }
+};
+
+template <>
+struct PyObjectConverter<Device> {
+  static Device from(void* py_obj) {
+    return device_from_pyobject(py_obj);
+  }
+  static void* to(const Device& value) {
+    return device_to_pyobject(value);
+  }
+};
+
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_15_0
+
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+
+template <>
+struct PyObjectConverter<torch::headeronly::Layout> {
+  static torch::headeronly::Layout from(void* py_obj) {
+    return layout_from_pyobject(py_obj);
+  }
+  static void* to(torch::headeronly::Layout value) {
+    return layout_to_pyobject(value);
+  }
+};
+
+template <>
+struct PyObjectConverter<torch::headeronly::MemoryFormat> {
+  static torch::headeronly::MemoryFormat from(void* py_obj) {
+    return memory_format_from_pyobject(py_obj);
+  }
+  static void* to(torch::headeronly::MemoryFormat value) {
+    return memory_format_to_pyobject(value);
+  }
+};
+
+template <>
+struct PyObjectConverter<bool> {
+  static bool from(void* py_obj) {
+    return bool_from_pyobject(py_obj);
+  }
+  static void* to(bool value) {
+    return bool_to_pyobject(value);
+  }
+};
+
+template <>
+struct PyObjectConverter<int64_t> {
+  static int64_t from(void* py_obj) {
+    return int64_from_pyobject(py_obj);
+  }
+  static void* to(int64_t value) {
+    return int64_to_pyobject(value);
+  }
+};
+
+template <>
+struct PyObjectConverter<double> {
+  static double from(void* py_obj) {
+    return double_from_pyobject(py_obj);
+  }
+  static void* to(double value) {
+    return double_to_pyobject(value);
+  }
+};
+
+template <>
+struct PyObjectConverter<std::string> {
+  static std::string from(void* py_obj) {
+    return string_from_pyobject(py_obj);
+  }
+  static void* to(const std::string& value) {
+    return string_to_pyobject(value);
+  }
+};
+
+template <>
+struct PyObjectConverter<Generator> {
+  static Generator from(void* py_obj) {
+    return generator_from_pyobject(py_obj);
+  }
+  static void* to(const Generator& value) {
+    return generator_to_pyobject(value);
+  }
+};
+
+// C++ -> Python only: a view cannot own what it reads from Python.
+template <>
+struct PyObjectConverter<std::string_view> {
+  template <typename T = std::string_view>
+  static std::string_view from(void*) {
+    static_assert(
+        !std::is_same_v<T, T>,
+        "from_pyobject<std::string_view> is unsupported: use std::string "
+        "to own the Python string contents");
+    return {};
+  }
+
+  static void* to(std::string_view value) {
+    return string_to_pyobject(value);
+  }
+};
+
+template <>
+struct PyObjectConverter<std::nullopt_t> {
+  template <typename T = std::nullopt_t>
+  static std::nullopt_t from(void*) {
+    static_assert(
+        !std::is_same_v<T, T>,
+        "from_pyobject<std::nullopt_t> is unsupported: use std::optional<T>");
+    return std::nullopt;
+  }
+
+  static void* to(std::nullopt_t) {
+    void* raw = nullptr;
+    STABLE_TORCH_ERROR_CODE_CHECK(torch_new_none_pyobject(&raw));
+    return raw;
+  }
+};
+
+/**
+ * Convert std::optional<T> through Python None and the exact leaf converter.
+ * An empty optional maps to an owned None reference; an engaged value uses T's
+ * output conversion. Python None becomes an empty optional, not an engaged T.
+ * An engaged undefined Tensor also wraps as None, so its engagement is lost on
+ * a round trip. This is the Tensor wrapping contract, not a null raw handle:
+ * moved-from/null-handle Tensors remain invalid inputs.
+ *
+ * Minimum compatible version: PyTorch 2.16, even when T's leaf conversion
+ * supports an older runtime.
+ * Build time minimum version: PyTorch 2.16.
+ *
+ * @note Nested optionals are rejected because Python None cannot distinguish an
+ * empty outer optional (None) from an engaged outer optional containing an
+ * empty inner optional (Optional(None)).
+ */
+template <typename T>
+struct PyObjectConverter<std::optional<T>> {
+  static_assert(
+      !torch::headeronly::guts::is_instantiation_of<std::optional, T>::value,
+      "Nested std::optional is not supported: Python None cannot tell an "
+      "empty outer optional (None) from an empty inner one (Optional(None))");
+
+  static std::optional<T> from(void* py_obj) {
+    bool is_none = false;
+    STABLE_TORCH_ERROR_CODE_CHECK(torch_is_none_pyobject(py_obj, &is_none));
+    if (is_none) {
+      return std::nullopt;
+    }
+    return PyObjectConverter<T>::from(py_obj);
+  }
+
+  static void* to(const std::optional<T>& value) {
+    if (value.has_value()) {
+      return PyObjectConverter<T>::to(*value);
+    }
+    return PyObjectConverter<std::nullopt_t>::to(std::nullopt);
+  }
+};
+
+// Owns one reference to a PyObject* (passed as void*) and releases it on
+// destruction, which must happen with the GIL held.
+class PyObjectRef {
+ public:
+  explicit PyObjectRef(void* py_obj) : py_obj_(py_obj) {}
+  PyObjectRef(PyObjectRef&& other) noexcept
+      : py_obj_(std::exchange(other.py_obj_, nullptr)) {}
+  PyObjectRef(const PyObjectRef&) = delete;
+  PyObjectRef& operator=(const PyObjectRef&) = delete;
+  PyObjectRef& operator=(PyObjectRef&&) = delete;
+  ~PyObjectRef() {
+    if (py_obj_ != nullptr) {
+      // Destructors must not throw; a failure here can only leak the reference.
+      torch_decref_pyobject(py_obj_);
+    }
+  }
+  void* get() const {
+    return py_obj_;
+  }
+
+ private:
+  void* py_obj_;
+};
+
+// Converts each element of values as T into a new-reference Python list. If an
+// element fails, the elements converted so far are released.
+template <typename T, typename Values>
+void* sequence_to_pyobject(const Values& values) {
+  std::vector<PyObjectRef> items;
+  items.reserve(values.size());
+  for (const auto& value : values) {
+    PyObjectRef item(PyObjectConverter<T>::to(value));
+    items.push_back(std::move(item));
+  }
+  std::vector<void*> raw_items;
+  raw_items.reserve(items.size());
+  for (const auto& item : items) {
+    raw_items.push_back(item.get());
+  }
+  void* raw = nullptr;
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch_new_list_pyobject(raw_items.data(), raw_items.size(), &raw));
+  return raw;
+}
+
+/**
+ * Convert a Python list or tuple to an owning std::vector<T>; output is always
+ * a new-reference Python list. Elements use T's conversion contracts.
+ * HeaderOnlyArrayRef<T> supports only C++ -> Python conversion.
+ *
+ * Minimum compatible version: PyTorch 2.16, even when T's leaf conversion
+ * supports an older runtime.
+ * Build time minimum version: PyTorch 2.16.
+ */
+template <typename T>
+struct PyObjectConverter<std::vector<T>> {
+  static std::vector<T> from(void* py_obj) {
+    size_t size = 0;
+    STABLE_TORCH_ERROR_CODE_CHECK(torch_sequence_size_pyobject(py_obj, &size));
+    std::vector<T> values;
+    values.reserve(size);
+    for (size_t i = 0; i < size; ++i) {
+      void* raw = nullptr;
+      STABLE_TORCH_ERROR_CODE_CHECK(
+          torch_sequence_get_item_pyobject(py_obj, i, &raw));
+      // Own the item while converting it: the conversion may run Python code
+      // (e.g. __float__) that removes it from the sequence.
+      PyObjectRef item(raw);
+      values.push_back(PyObjectConverter<T>::from(item.get()));
+    }
+    return values;
+  }
+
+  static void* to(const std::vector<T>& values) {
+    return sequence_to_pyobject<T>(values);
+  }
+};
+
+// C++ -> Python only: HeaderOnlyArrayRef is a view and cannot own what it reads
+// from Python.
+template <typename T>
+struct PyObjectConverter<torch::headeronly::HeaderOnlyArrayRef<T>> {
+  static void* to(torch::headeronly::HeaderOnlyArrayRef<T> values) {
+    return sequence_to_pyobject<T>(values);
+  }
+};
+
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+
+} // namespace detail
+
+// clang-format off
+/**
+ * Convert a Python object (borrowed PyObject* passed as void*) to T.
+ * See https://docs.pytorch.org/cppdocs/api/stable/python-interop.html for <!-- @lint-ignore: added in #205955; awaiting the next nightly docs publication -->
+ * specific details.
+ */
+// clang-format on
+template <typename T>
+T from_pyobject(void* py_obj) {
+  return detail::PyObjectConverter<T>::from(py_obj);
+}
+
+// clang-format off
+/**
+ * Convert value to a new-reference Python object (PyObject* passed as void*).
+ * See https://docs.pytorch.org/cppdocs/api/stable/python-interop.html for <!-- @lint-ignore: added in #205955; awaiting the next nightly docs publication -->
+ * specific details.
+ */
+// clang-format on
+template <typename T>
+void* to_pyobject(const T& value) {
+  return detail::PyObjectConverter<T>::to(value);
+}
+
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_14_0
 
 HIDDEN_NAMESPACE_END(torch, stable)

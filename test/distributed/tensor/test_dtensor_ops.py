@@ -145,16 +145,6 @@ dtensor_fails = {
     xfail("linalg.lstsq", "grad_oriented"),
     xfail("masked_select"),
     xfail("nn.functional.ctc_loss"),
-    # 0-dim tensor edge cases: strategies don't handle scalar tensors
-    xfail("transpose"),
-    xfail("polar"),
-    # conv stride+padding: TP convolution rejects stride != 1 with padding
-    xfail("nn.functional.conv1d"),
-    xfail("nn.functional.conv2d"),
-    xfail("nn.functional.conv3d"),
-    xfail("nn.functional.conv_transpose1d"),
-    xfail("nn.functional.conv_transpose2d"),
-    xfail("nn.functional.conv_transpose3d"),
     # "cannot resize variables that require grad" from test harness
     xfail("resize_"),
     xfail("resize_as_"),
@@ -228,16 +218,12 @@ dtensor_multi_threaded_fails = {
 # Ops that fail to compile with DTensor + torch.compile(fullgraph=True).
 # These are compile-time failures, NOT numeric correctness issues.
 dtensor_compiled_fails = {
-    xfail("cartesian_prod"),
     xfail("flatten"),
-    xfail("kron"),
     xfail("ravel"),
     xfail("reshape"),
     xfail("reshape_as"),
     xfail("view"),
     xfail("view_as"),
-    # No sharding strategy for aten.transpose_copy.int on 0-d inputs.
-    xfail("transpose_copy"),
     # View-type ops that decompose into as_strided (at autograd level).
     # DTensor only answers as_strided when it is a permutation of the base
     # dims, which these are not.
@@ -295,7 +281,6 @@ if not torch._dynamo.config.use_cpp_fake_tensor:
         # FakeTensor dispatches prim::device into PlacementTrackingMode, where
         # sharding propagation fails. C++ FakeTensor answers it from the
         # TensorImpl without dispatching.
-        xfail("nn.functional.binary_cross_entropy_with_logits"),
         xfail("nn.functional.logsigmoid"),
         xfail("nn.functional.multilabel_soft_margin_loss"),
     }
@@ -353,7 +338,6 @@ dtensor_fails_no_strategy = {
     xfail("as_strided_scatter"),
     xfail("block_diag"),
     xfail("cdist"),
-    xfail("complex"),
     xfail("exponential"),
     xfail("fft.ihfft2"),
     xfail("fft.ihfftn"),
@@ -844,7 +828,6 @@ ops_unbacked_dtensor_dde = {
     xfail("nn.functional.multilabel_soft_margin_loss"),
     xfail("nn.functional.pad", "constant"),
     xfail("nn.functional.poisson_nll_loss"),
-    xfail("nn.functional.soft_margin_loss"),
     xfail("nn.functional.triplet_margin_loss"),
     xfail("nn.functional.triplet_margin_with_distance_loss"),
     xfail("nn.functional.upsample_nearest"),
@@ -864,7 +847,6 @@ ops_unbacked_dtensor_dde = {
     xfail("squeeze_copy"),
     xfail("std_mean"),
     xfail("topk"),
-    xfail("transpose_copy"),
     xfail("unflatten"),
     xfail("unsqueeze_copy"),
     xfail("vdot"),
