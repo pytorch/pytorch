@@ -3655,6 +3655,76 @@ instantiate_parametrized_tests(TestFakeTensorCUDA)
 make_propagate_real_tensors_cls(TestFakeTensorCUDA)
 
 
+class TestFakeTensorXPU(TestCase):
+    """TestFakeTensor cases that need an XPU build."""
+
+    hw_classification = HardwareClassification.XPU
+
+    @unittest.skipIf(not torch.xpu._is_compiled(), "requires XPU-compiled PyTorch")
+    def test_xpu_fake_tensor_new_methods_no_device_init(self):
+        # Device visibility must be set before torch is imported, so run the
+        # repro in a subprocess.
+
+        script = """\
+import os
+os.environ["ONEAPI_DEVICE_SELECTOR"] = "opencl:cpu"
+
+# Import numpy before torch to avoid an MKL threading-layer conflict in this
+# subprocess environment.
+import numpy
+import torch
+from torch._subclasses.fake_tensor import (
+    FakeTensorMode,
+    is_fake_tensor,
+    maybe_get_fake_constant,
+)
+
+fake_mode = FakeTensorMode()
+with fake_mode:
+    x = torch.randn(3, device="xpu")
+    constant = torch.tensor([1.0])
+    moved = constant.to(device="xpu")
+    placed = torch.ops.prims.device_put.default(constant, torch.device("xpu"))
+
+assert not torch.xpu.is_initialized()
+
+new_tensors = [
+    x.new_empty([2, 1], device="xpu:0", dtype=torch.float32),
+    x.new_empty_strided([2, 1], [1, 2], device="xpu:0", dtype=torch.float32),
+    x.new_full([2, 1], 1.0, device="xpu:0", dtype=torch.float32),
+    x.new_ones([2, 1], device="xpu:0", dtype=torch.float32),
+    x.new_zeros([2, 1], device="xpu:0", dtype=torch.float32),
+    moved,
+    placed,
+]
+
+for y in new_tensors:
+    assert is_fake_tensor(y)
+    assert y.device == torch.device("xpu:0")
+    assert y.dtype is torch.float32
+
+assert maybe_get_fake_constant(constant) is not None
+assert maybe_get_fake_constant(moved) is None
+assert maybe_get_fake_constant(placed) is None
+
+assert not torch.xpu.is_initialized()
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            timeout=60,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=lambda msg: f"{msg}\nsubprocess failed:\n{result.stderr.decode()}",
+        )
+
+
+instantiate_parametrized_tests(TestFakeTensorXPU)
+make_propagate_real_tensors_cls(TestFakeTensorXPU)
+
+
 class TestFakeTensorMoveModule(TestCase):
     # No hw_classification: it uses GPU_TYPE, so it runs on whichever accelerator
     # is present (CUDA, XPU or MPS), which neither GENERIC nor one device label fits.
