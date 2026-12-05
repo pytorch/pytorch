@@ -2286,9 +2286,7 @@ def get_selected_tests(options) -> list[str]:
                     "test_ops",
                     # Output mismatch errors and long running tests
                     "test_linalg",
-                    "test_matmul_cuda",
                     "functorch/test_ops",
-                    "test_scaled_matmul_cuda",
                 ]
             )
 

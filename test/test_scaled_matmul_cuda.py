@@ -78,6 +78,7 @@ from torch.testing._internal.common_utils import (
     TEST_CUDA,
     HardwareClassification,
     TestCase,
+    xfailIfNoAcceleratorTriton,
 )
 from torch.testing._internal.common_quantized import (
     _bfloat16_to_float4_e2m1fn_x2,
@@ -1730,6 +1731,10 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, mx_skip_msg)
     @parametrize("two_level", [False, True])
     @parametrize("output_dtype", [torch.bfloat16, torch.float16, torch.float32])
+    @decorateIf(
+        xfailIfNoAcceleratorTriton,
+        lambda p: p['two_level'] and p['output_dtype'] == torch.bfloat16 and 'mps' not in p['device'],
+    )
     def test_scaled_addmm_nvfp4(self, device, two_level, output_dtype):
         m = n = k = 128
         alpha, beta = 4.0, -0.5
@@ -1810,6 +1815,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @skipMPS
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    @xfailIfNoAcceleratorTriton
     def test_scaled_addmm_fullgraph(self, device):
         from torch._inductor.utils import run_and_get_code
 
@@ -2617,6 +2623,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize("which_dim_zero", [0, 1, 2])
     @parametrize("use_torch_compile", [False, True])
+    @decorateIf(xfailIfNoAcceleratorTriton, lambda p: p['use_torch_compile'] and 'mps' not in p['device'])
     def test_zero_dim_tensorwise(self, which_dim_zero, use_torch_compile, device) -> None:
         x_dtype, y_dtype = e4m3_type, e4m3_type
         out_dtype = torch.bfloat16
@@ -3370,6 +3377,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, mx_skip_msg)
+    @decorateIf(xfailIfNoAcceleratorTriton, lambda p: 'mps' not in p['device'])
     def test_blockwise_mxfp8_compile(self, device) -> None:
 
         M, K, N = 128, 128, 128
@@ -3422,6 +3430,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         unittest.skip('MXFP4 is not supported on MPS'),
         lambda p: 'mps' in p['device'] and p['recipe'] == 'mxfp4',
     )
+    @decorateIf(xfailIfNoAcceleratorTriton, lambda p: 'mps' not in p['device'])
     def test_blockwise_nvfp4_mxfp4_compile(self, device, recipe) -> None:
         if recipe == "nvfp4" and torch.version.hip and not rocm_nvfp4_supported():
             raise unittest.SkipTest("nvfp4 on ROCm requires gfx1250 and ROCm 10.0, skipping")
@@ -3717,6 +3726,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    @decorateIf(xfailIfNoAcceleratorTriton, lambda p: 'mps' not in p['device'])
     def test_scaled_mm_v2_fullgraph(self, device) -> None:
         m, n, k = 15, 32, 16
         a = torch.randn(m, k, device=device, dtype=torch.bfloat16).to(e4m3_type)
@@ -3804,6 +3814,13 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
     hw_classification = HardwareClassification.CUDA
 
     @skipIfRocm
+    # The row-wise CUTLASS kernels are compiled out on Windows; only SM90 with cuBLAS >= 12.9 uses cuBLASLt instead.
+    # Keep above @parametrize: expectedFailure marks the function in place, so below it leaks into other variants.
+    @decorateIf(
+        unittest.expectedFailure,
+        lambda p: IS_WINDOWS and p['recipe'] == ScalingType.RowWise
+        and (p['grouped'] or not (IS_SM90 and _get_torch_cuda_version() >= (12, 9))),
+    )
     @parametrize("recipe", [ScalingType.TensorWise, ScalingType.RowWise])
     @parametrize("swizzle", [None, SwizzleType.NO_SWIZZLE, SwizzleType.SWIZZLE_MN_K4,
                             [SwizzleType.NO_SWIZZLE, SwizzleType.SWIZZLE_MN_K4]])
