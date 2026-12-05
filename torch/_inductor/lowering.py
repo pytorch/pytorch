@@ -8015,6 +8015,8 @@ def use_two_step_variance(x, axis, keepdim, input_dtype):
     # the speedup is limited and training gradients are more sensitive to the
     # different accumulation order, and keep Welford for larger or split
     # reductions where avoiding another full pass over the data is profitable.
+    # A single output row keeps Welford unless cpp.use_two_step_variance_for_single_row
+    # is set (CPU only).
     axis = _validate_reduction_axis(x, axis)
     kwargs = _make_reduction_inner(
         x, axis=axis, keepdims=keepdim, dtype=None, override_return_dtype=None
@@ -8041,8 +8043,17 @@ def use_two_step_variance(x, axis, keepdim, input_dtype):
         return False
 
     reduction_numel = int(reduction_numel)
-    if reduction_numel > threshold or sympy_product(ranges) == 1:
+    if reduction_numel > threshold:
         return False
+    if sympy_product(ranges) == 1:
+        # Single output row: Welford, unless the CPU opt-in allows two-step.
+        single_row_opt_in_cpu = (
+            device is not None
+            and device.type == "cpu"
+            and config.cpp.use_two_step_variance_for_single_row
+        )
+        if not single_row_opt_in_cpu:
+            return False
 
     if min_numel and config.unroll_reductions_threshold < reduction_numel < min_numel:
         return False
