@@ -1094,6 +1094,18 @@ class TestUnaryUfuncs(TestCase):
         out.backward(torch.ones_like(inputTensor))
         self.assertEqual(inputTensor.grad, expetedTensor)
 
+    @parametrize("op", ["sigmoid", "tanh"])
+    @dtypes(torch.half, torch.bfloat16)
+    def test_activation_backward_reduced_precision(self, device, dtype, op):
+        # Should be computed in float and rounded once. 1027 elements cover
+        # the vectorized loop and the scalar tail.
+        grad = torch.randn(1027, device=device).to(dtype)
+        out = getattr(torch, op)(torch.randn(1027, device=device)).to(dtype)
+        g, y = grad.float(), out.float()
+        expected = g * (1 - y) * y if op == "sigmoid" else g * (1 - y * y)
+        actual = getattr(torch.ops.aten, f"{op}_backward")(grad, out)
+        self.assertEqual(actual, expected.to(dtype), atol=0, rtol=0)
+
     @skipIfNoSciPy
     @dtypes(torch.float, torch.double)
     def test_silu(self, device, dtype):
