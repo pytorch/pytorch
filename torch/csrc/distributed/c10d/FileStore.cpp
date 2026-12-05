@@ -414,13 +414,7 @@ int64_t FileStore::addHelper(const std::string& key, int64_t i) {
   auto lock = file.lockExclusive();
   pos_ = refresh(file, pos_, cache_, deletePrefix_);
 
-  const auto& value = cache_[key];
-  int64_t ti = i;
-  if (!value.empty()) {
-    auto buf = reinterpret_cast<const char*>(value.data());
-    auto len = value.size();
-    ti += std::stoll(std::string(buf, len));
-  }
+  const int64_t ti = checkedAddValue(cache_[key], i);
   // Always seek to the end to write
   file.seek(0, SEEK_END);
   // File cursor is at the end of the file now, and we have an

@@ -82,13 +82,7 @@ void HashStore::waitLocked(
 
 int64_t HashStore::add(const std::string& key, int64_t i) {
   std::unique_lock<std::mutex> lock(m_);
-  const auto& value = map_[key];
-  int64_t ti = i;
-  if (!value.empty()) {
-    auto buf = reinterpret_cast<const char*>(value.data());
-    auto len = value.size();
-    ti += std::stoll(std::string(buf, len));
-  }
+  const int64_t ti = checkedAddValue(map_[key], i);
 
   auto str = std::to_string(ti);
   const uint8_t* strB = reinterpret_cast<const uint8_t*>(str.c_str());
