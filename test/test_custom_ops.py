@@ -3208,7 +3208,7 @@ class TestCustomOpAPI(TestCase):
         gc.disable()
         try:
             old = define()
-            new = define()  # noqa: F841
+            new = define()
             op = torch.ops._torch_testing.destroy_gc_foo.default
             del old
             gc.collect()
