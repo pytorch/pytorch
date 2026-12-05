@@ -9,10 +9,14 @@ and ``TORCH_VM_PROF_KERNELS=N`` beside ``TORCH_VM_PROF=PATH`` (the profile asks,
 
 A timed run is a run of the program's own step: the region is entered as always, on the call's inputs, in the
 cache state the step left, and its function is called once, under PyTorch's profiler (``torch.profiler``, kineto)
-for that call alone. Where the profiler has device activity (a CUDA build, a region on a CUDA device) a kernel's
-time is the device's, by kernel name, and the run waits for the device before the profiler stops; otherwise it is
-the self CPU time of each operator, by operator name. Nothing is run twice and no result is taken from anywhere
-but that call.
+for that call alone. Where the profiler has device activity (the process has initialized CUDA, and the run
+launches kernels on the device) a kernel's time is the device's, by kernel name, and the run waits for the device
+before the profiler stops; otherwise it is the self CPU time of each operator, by operator name, with what the
+operator spent in calls of the CUDA runtime (``pin_memory``'s allocation). Nothing is run twice and no result is
+taken from anywhere but that call. A process that has not initialized CUDA gets sessions of the host's activity
+alone, and this module asks the CUDA driver nothing (PyTorch's flag is all it reads). The profiler itself does,
+in a build with CUDA: reading its first trace of a process, kineto asks the runtime for the devices' properties
+(``cudaGetDeviceCount``), whatever the session's activity.
 
 A region whose lowering replays a CUDA graph (the pass's own, ``torch.vm._replay``; Inductor's tree of CUDA
 graphs for a region compiled with grad mode on) replays it in a timed run as in any other: the profiler tells the
@@ -77,6 +81,16 @@ WARM_RUNS = 2
 # What an operator that does nothing read under the profiler, in microseconds: (as a session's first operator,
 # the mean of those behind it). None: not measured.
 floor: tuple[float, float] | None = None
+# What a session with the device's activity records on the host beside the operators (kineto's names for an
+# event's kind): the calls of the CUDA runtime and the profiler's own bookkeeping ("Activity Buffer Request").
+# None is an operator of a region that runs on the CPU in such a process. A call an operator made is that
+# operator's time (the profiler takes it out of the operator's self time: `pin_memory`'s allocation); one made
+# under no operator is the timed run's own (the wait of `Kernels.run` for the device), and the bookkeeping is the
+# profiler's: those are in no row.
+_CALLS = frozenset({"cuda_runtime", "cuda_driver"})
+_NO_OPERATOR = _CALLS | {"overhead"}
+# The note of a run whose session began before the process initialized CUDA and ended behind it.
+_LATE = "CUDA was initialized during a timed run, whose session had no activity of the device: that run is timed on the host"
 
 
 class Kernels:
@@ -135,10 +149,13 @@ class Kernels:
             sessions += 1
             began = time.perf_counter_ns()
             raised = True
+            late = False
             try:
                 out = call(*args)
-                if torch.cuda.is_available() and torch.cuda.is_initialized():
+                if torch.cuda.is_initialized():
                     torch.cuda.synchronize()
+                    cuda = torch.profiler.ProfilerActivity.CUDA
+                    late = cuda not in session.activities
                 raised = False
             finally:
                 try:
@@ -160,6 +177,8 @@ class Kernels:
                 self.host_ns += time.perf_counter_ns() - began
                 try:
                     self.take(taken)
+                    if late and self.note is None:
+                        self.note = _LATE
                 except Exception as e:
                     self.gave_up(
                         f"its events were not read ({type(e).__name__}: {str(e)[:120]})"
@@ -185,12 +204,21 @@ class Kernels:
         for e in events:
             if e.device_type == cpu:
                 graphs += e.name == "cudaGraphLaunch"
-                took = host.setdefault(e.name, [0.0, 0])
+                under = e
+                if e.activity_type in _NO_OPERATOR:
+                    # (See `_NO_OPERATOR`: the operator that made the call, if one did.)
+                    under = e.cpu_parent if e.activity_type in _CALLS else None
+                    while under is not None and under.activity_type in _NO_OPERATOR:
+                        under = under.cpu_parent
+                    if under is None:
+                        continue
+                took = host.setdefault(under.name, [0.0, 0])
                 took[0] += e.self_cpu_time_total
+                took[1] += under is e
             else:
                 took = device.setdefault(e.name, [0.0, 0])
                 took[0] += e.device_time_total
-            took[1] += 1
+                took[1] += 1
         on_device = bool(device)
         if graphs and not on_device:
             self.note = "its CUDA graph's replay shows this build's profiler no kernels"
@@ -214,10 +242,13 @@ class Kernels:
 
 
 def _session() -> Any:
-    """A session of PyTorch's profiler: the operators of the host, and the device's activity where the process
-    has a CUDA device."""
+    """A session of PyTorch's profiler: the operators of the host and, where the process has initialized CUDA,
+    the device's activity. Whether it has is the one thing asked here (``torch.cuda.is_initialized``, a flag of
+    PyTorch's: ``torch.cuda.is_available`` would ask the driver). A process that has not has no tensor on the
+    device, and a session with the device's activity would initialize CUDA at its end, where the profiler waits
+    for the device."""
     kinds = [torch.profiler.ProfilerActivity.CPU]
-    if torch.cuda.is_available():
+    if torch.cuda.is_initialized():
         kinds.append(torch.profiler.ProfilerActivity.CUDA)
     return torch.profiler.profile(activities=kinds)
 

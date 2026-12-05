@@ -22,6 +22,12 @@ The parts, in the order a region meets them: ``BoundLowering`` is the call
 constants to its versions (torch/vm/_pipeline.py); ``Binding`` is what a
 region keeps (torch._rust_inductor's _region_of_graph) and what the executor
 has bound again when a constant's data moved (exec/reads.rs).
+
+A run ahead. A callable from ``make`` may also have ``ahead(*inputs)`` and
+``kept(handed)`` (see ``vm.lower_to``): ``bind_versions`` passes them on
+where one bound version takes every call of the region, and the region
+(torch._rust_inductor's _region_of_graph) then starts a call's replay ahead
+of the comparison of what its trace read (exec/region.rs, THE RUN AHEAD).
 """
 
 from collections.abc import Callable, Sequence
@@ -85,6 +91,17 @@ def bind_versions(base, run_base, guarded, consts: list[torch.Tensor]) -> Callab
         base.hits += 1
         return call_base(*inputs)
 
+    # A run ahead (see the module): of the one version every call goes to.
+    v, call = calls[0] if calls else (base, call_base)
+    if not (calls and v.checks) and getattr(call, "ahead", None) is not None:
+        results = getattr(call, "kept", None)
+
+        def kept(handed):
+            out = results(handed)
+            v.hits += 1
+            return out
+
+        run.ahead, run.kept = call.ahead, kept if callable(results) else None  # type: ignore[attr-defined]
     return run
 
 

@@ -502,7 +502,7 @@ def _propagate(
 ) -> dict[torch.fx.Node, Any]:
     """Every node's fake value with each input at the ``at`` end of its range
     (cached on the graph, per input types); empty if that doesn't run."""
-    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch._rust_inductor.forms import Pins
     from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
     cache = gm.meta.setdefault("vm_propagated", {})
@@ -510,7 +510,9 @@ def _propagate(
     if key in cache:
         return cache[key]
     env: dict[torch.fx.Node, Any] = {}
-    mode = FakeTensorMode(shape_env=ShapeEnv(), allow_non_fake_inputs=True)
+    # (With the kernel a graph that pins needs: a region's graph was rebuilt
+    # under the same.)
+    mode = Pins(shape_env=ShapeEnv(), allow_non_fake_inputs=True)
 
     class Recorder(torch.fx.Interpreter):
         def run_node(self, n):

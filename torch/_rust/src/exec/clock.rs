@@ -10,9 +10,10 @@
 //!             away (it returned results, or raised: the function counts
 //!             such a call as a run too where its graph is not repeatable)
 //!   check_ns  of those entries: from the entry's first instruction to the
-//!             call of the function
-//!   call_ns   of those entries: from the call of the function to the
-//!             results handed out
+//!             call of the function (to the end of the comparison the
+//!             function asked for, where the entry left it to the function:
+//!             region.rs, THE RUN AHEAD)
+//!   call_ns   of those entries: from there to the results handed out
 //!   turned_away     every other entry: a variant that was asked and
 //!                   turned the call away, by any of its checks or by its
 //!                   function. (More than the misses of a region's row: a
@@ -96,6 +97,15 @@ impl Entry<'_> {
     #[inline]
     pub fn turned_away(&mut self) {
         self.checked = None;
+    }
+
+    // The function made the last of the checks itself, at `at` (region.rs,
+    // THE RUN AHEAD): what it did until then is the entry's checks.
+    #[inline]
+    pub fn checked_at(&mut self, at: Instant) {
+        if self.checked.is_some() {
+            self.checked = Some(at);
+        }
     }
 }
 

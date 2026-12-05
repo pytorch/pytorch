@@ -2402,7 +2402,7 @@ impl Act<'_> {
         match opcode {
             BINARY_SUBSCR => reads::subscript(a(0), a(1), ran),
             CONTAINS_OP => reads::contains(a(1), a(0), ran),
-            LOAD_SUPER_ATTR => reads::super_attr(a(1), a(2), self.name(oparg >> 2)),
+            LOAD_SUPER_ATTR => reads::super_attr(a(0), a(1), a(2), self.name(oparg >> 2)),
             // A store into a tensor is C code that reads the index and the
             // value it is handed (a list of indices, a list of numbers).
             STORE_SUBSCR | STORE_SLICE if reads::tensor(a(1)) => {

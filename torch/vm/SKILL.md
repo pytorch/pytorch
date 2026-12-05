@@ -112,6 +112,12 @@ region entry, always on, and the report reads it over the measured calls:
   `turned_away_us`: sums, so read twice and subtract; `turned_away` counts entries, one per region that was asked, not
   calls), `vm.explain(fn)` says them per run, and `vm.kernel_times(fn, calls=3)` asks for timed runs that
   `vm.kernel_times(fn)` reads once they are made (`asked` of a row: how many are left; `calls=0` takes a request back).
+- **The device waits for a region's entry**: `check_us` of a region whose run is one replay
+  (`torch.vm.library.one_cuda_graph`) is time the device is idle at the start of every call. `one_cuda_graph(ahead=True)`
+  (a keyword of `decode_step.passes` too; off by default) starts the replay ahead of the comparison of what the trace
+  read and takes it back on the device where that fails; `ahead` of the region's row counts the launches kept, taken
+  back and not made, each by its reason. Read the module first: which rows a kernel writes, and that it does not stop
+  the device on what it reads, stay its author's word there.
 
 Three rules, each learned by getting it wrong:
 - **A kernel timed alone is not evidence**, for it or against it. What it saves alone, the kernels that read its

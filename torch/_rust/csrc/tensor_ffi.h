@@ -172,6 +172,14 @@ size_t tensor_keys_hold(
     ::rust::Slice<const size_t> classes,
     ::rust::Slice<size_t> homes,
     ::rust::Slice<size_t> seen) noexcept;
+// Whether each of `objs` (borrowed PyObject*, a tensor's each) has its home
+// and its storage where `homes` says (two per object, as tensor_keys_hold
+// put them there): where the data of a region's constants is, and nothing
+// else of their keys. No Python object is made, and no code of the program
+// runs. False too where something raised.
+bool tensor_homes_are(
+    ::rust::Slice<const size_t> objs,
+    ::rust::Slice<const size_t> homes) noexcept;
 
 // These two may throw (a nested tensor, symbolic sizes; a Python-dispatch
 // tensor answers in Python): fallible in the bridge.

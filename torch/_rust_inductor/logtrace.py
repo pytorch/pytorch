@@ -679,7 +679,14 @@ class _End:
                 return f"the operator log of its run is no graph{at}: {built.reason} ({built.detail})"
             if not rebuild:
                 break
-            gm = _build.normalize(built)
+            if built.pinned:
+                return f"the graph rebuilt from its operator log on stand-ins copies what aten::pin_memory handed back as it was at operator {built.pinned[0]} (a tensor that is pinned already): the graph is not its run's"
+            try:
+                gm = _build.normalize(built)
+            except Exception as e:
+                # (Raised here it would end the trace with no row.)
+                said = (str(e).splitlines() or [""])[0][:200]
+                return f"the graph could not be rebuilt from its operator log on stand-ins ({type(e).__name__}: {said})"
             if not built.lost:
                 break
             # A scalar input the normalized graph does not show where the

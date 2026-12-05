@@ -117,6 +117,12 @@ impl Keys {
     pub unsafe fn hold(&mut self, homes: &mut [usize]) -> usize {
         tffi::tensor_keys_hold(&self.objs, &self.rows, &self.dims, &self.names, &super::plain_tensor_types(), homes, &mut self.seen)
     }
+
+    /// Whether every object is where `homes` says, as `hold` put it there
+    /// for all of them: nothing else of a key is asked.
+    pub unsafe fn at(&self, homes: &[usize]) -> bool {
+        tffi::tensor_homes_are(&self.objs, homes)
+    }
 }
 
 /// The names of the attributes `obj` has of its own: the keys of its

@@ -562,7 +562,17 @@ def pass_graph(bench: Bench) -> torch.fx.GraphModule:
     if bench.gm is not None:
         return _copy(bench.gm)
     how = "the graph rebuilt from the region's operator log for the passes"
-    gm = build.normalize(bench.built)
+    if bench.built.pinned:
+        raise Refused(
+            f"{how} copies what aten::pin_memory handed back as it was (a tensor that is pinned already): no trial of this region"
+        )
+    try:
+        gm = build.normalize(bench.built)
+    except Exception as e:
+        said = (str(e).splitlines() or [""])[0][:200]
+        raise Refused(
+            f"{how} could not be made ({type(e).__name__}: {said}): no trial of this region"
+        ) from None
     if bench.built.lost:
         raise Refused(
             f"{how} does not show a float where the log has it, which the region's entry hands over as a number: no trial of this region"

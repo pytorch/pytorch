@@ -399,7 +399,49 @@ def lower_to(
     so the callable may read them where they are (a CUDA graph) without
     looking; a weight written in place stays where it is, and causes no new
     bind. A parameter bound to another tensor, or one whose shape or dtype
-    changed, makes the VM trace the block again."""
+    changed, makes the VM trace the block again.
+
+    A run ahead. The callable ``bind`` returns may also have two methods,
+    for a region whose function checks nothing of a call but its tensors:
+    ``ahead(*inputs)``, called behind those checks and in front of the
+    comparison of what the region's trace read, returns ``(recording,
+    handed)``: what ``torch._rust._region_ahead_recorded(graph, undo,
+    check, device)`` returned for the ``torch.cuda.CUDAGraph`` of one replay
+    that is all a call with these inputs comes to on the device, the one of
+    a replay that puts back every byte the first writes outside memory of
+    its own (None: there is none) and one that is launched behind a launch
+    that is kept (None: none); or a str, "no launch ahead: why", for a call
+    that is to run as ever. The VM launches the recording, on the stream
+    the thread is on, where the data of every constant is where ``bind``
+    found it, compares meanwhile (no Python code runs between the launch
+    and the verdict, and no other Python thread; a thread of the program
+    that is inside a tensor operator at that moment can read the launch's
+    bytes before they are put back), and either calls ``kept(handed)`` for
+    the results, in the place of the callable, or launches the undo and
+    treats the call as one its checks turned away: the replay runs before
+    anything else of the call is known to be as traced (another shape or
+    class of a constant in the same memory, another state of the program),
+    and is not to stop the device on what it reads then. The recording is
+    the lowering's word: the engine launches what it is handed and cannot
+    tell a recording of another region or of other constants from this
+    call's, so ``ahead`` hands over one that was recorded for this region
+    on the constants ``bind`` was given, with its graphs as they were
+    recorded. What ``ahead`` raises, and an answer that is neither of the
+    two, that names no recording the engine was given or that comes
+    without a callable ``kept``, is a call not launched ahead and is raised
+    nowhere, and so is a launch the device refuses (a recording whose
+    graphs were reset): its error is taken off the thread; where ``kept``
+    raises or returns None, the launch is taken back and the callable is
+    called as for a call not launched ahead
+    (``torch._rust._region_ahead_back(recording)`` puts back the launch of
+    ``recording`` that was kept on this thread, once, while the region's
+    function runs; anywhere else it puts nothing back and returns False);
+    what ``ahead`` enqueued before it returned must be harmless without the
+    replay.
+    ``torch.vm.regions`` counts, per region, the launches kept, those taken
+    back and the calls not launched ahead by their reason (``ahead``).
+    ``torch.vm.library.one_cuda_graph`` with ``ahead=True`` is such a
+    lowering, and says what it cannot prove."""
     if (fn is None) == (bind is None):
         raise TypeError("lower_to takes a callable, or bind=")
     names = [p.name for p in gm.graph.find_nodes(op="placeholder")]

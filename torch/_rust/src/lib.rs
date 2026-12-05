@@ -130,6 +130,13 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(exec::_tensor_classes_changed, m)?)?;
     m.add_function(wrap_pyfunction!(exec::ambient::_ambient_word, m)?)?;
     m.add_function(wrap_pyfunction!(exec::region::_region_entry_door, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::region::_region_ahead, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::region::_region_ahead_in_flight, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::region::_region_ahead_recorded, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::region::_region_ahead_back, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::region::_region_ahead_proof, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::region::_region_ahead_door, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::region::_cuda_peek, m)?)?;
     m.add_function(wrap_pyfunction!(bindings::tensor::_bridge_answers, m)?)?;
     m.add_class::<exec::TreeChecks>()?;
     m.add_class::<exec::tensor_key::TensorKey>()?;

@@ -100,7 +100,9 @@ unsafe extern "C" {
     pub fn tr_type_immutable(tp: *mut pyo3::ffi::PyTypeObject) -> c_int;
     pub fn tr_type_lookup(tp: *mut pyo3::ffi::PyTypeObject, name: *mut PyObject) -> *mut PyObject;
     pub fn tr_type_heap(tp: *mut pyo3::ffi::PyTypeObject) -> c_int;
-    pub fn tr_super_next(cls: *mut PyObject, obj: *mut PyObject) -> *mut PyObject;
+    pub fn tr_own_lookup(tp: *mut pyo3::ffi::PyTypeObject, name: *mut PyObject) -> *mut PyObject;
+    pub fn tr_own_version(tp: *mut pyo3::ffi::PyTypeObject) -> *mut u64;
+    pub fn tr_type_field(obj: *mut PyObject, name: *mut PyObject) -> *mut *mut PyObject;
     pub fn tr_dict_version(d: *mut PyObject) -> u64;
     // CPython's dict watchers (cpython/dictobject.h): first_seen.rs.
     pub fn PyDict_AddWatcher(callback: unsafe extern "C" fn(c_int, *mut PyObject, *mut PyObject, *mut PyObject) -> c_int) -> c_int;
@@ -126,7 +128,10 @@ unsafe extern "C" {
     pub fn tr_store_attr_kind(tp: *mut pyo3::ffi::PyTypeObject, name: *mut PyObject, generic: c_int, del: c_int) -> c_int;
     pub fn tr_python_setitem(tp: *mut pyo3::ffi::PyTypeObject, del: c_int) -> c_int;
     pub fn tr_slot_get(obj: *mut PyObject, name: *mut PyObject) -> *mut PyObject;
+    pub fn tr_descr_answers(d: *mut PyObject, by: *mut *mut PyObject) -> c_int;
     pub fn tr_calls_builtin(callable: *mut PyObject) -> c_int;
+    pub fn tr_cuda_graph_launch(exec: *mut c_void, stream: *mut c_void) -> c_int;
+    pub fn tr_cuda_peek(stream: *mut c_void, dst: *mut c_void, src: *const c_void, n: usize) -> c_int;
 
     // CPython
     pub fn _PySet_NextEntry(set: *mut PyObject, pos: *mut pyo3::ffi::Py_ssize_t, key: *mut *mut PyObject, hash: *mut pyo3::ffi::Py_hash_t) -> c_int;

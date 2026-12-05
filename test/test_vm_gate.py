@@ -94,6 +94,9 @@ CAPTURE_GIVEN_UP = {
     "TestVmWhatRuns.test_a_graph_that_holds_an_object/read, new": "hands a torch.Generator to an operator",
     "TestVmWhatRuns.test_a_graph_that_holds_an_object/dropped, head": "hands a torch.Generator to an operator",
     "TestVmWhatRuns.test_a_graph_that_holds_an_object/dropped, new": "hands a torch.Generator to an operator",
+    "TestVmWhatRuns.test_a_graph_inductor_cannot_compile/noop, a_generator": "hands a torch.Generator to an operator",
+    "TestVmWhatRuns.test_a_graph_inductor_cannot_compile/inductor, a_generator": "hands a torch.Generator to an operator",
+    "TestVmWhatRuns.test_a_graph_inductor_cannot_compile/fast, a_generator": "hands a torch.Generator to an operator",
     "TestVmHandedLists.test_every_entry_of_the_lists_has_a_program/map": "a Python frame under a map object",
     "TestVmHandedLists.test_what_leaves_state_unread_stays_in_a_region/list(map(FN, (1, N)))[1]": "a Python frame under a map object",
     "TestVmHandedLists.test_what_leaves_state_unread_stays_in_a_region/len([m for m in ENUM]) + (1 if ENUM else 0) + N": "a block whose output is a generator",
@@ -117,6 +120,36 @@ CAPTURE_GIVEN_UP = {
     "TestVmEffectsWrites.test_a_write_is_made_again_or_the_trace_is_refused/raises": "a float the block returns or stores",
     "TestVmEffectsWrites.test_a_write_is_made_again_or_the_trace_is_refused/class": "a float the block returns or stores",
 }
+
+# By reason: the sentence of the row of a place that is no region for it,
+# whole (a pattern: a number in it is the program's), and a piece of it
+# that the engine's source has (in that file of torch/_rust_inductor or of
+# the executor's crate) and that the test of an entry hands on as it stands.
+# None: the test's program says of a cell only that no region ran in it
+# (`capture_cell`).
+CAPTURE_GIVEN_UP_SAYS = {
+    "hands a torch.Generator to an operator": (
+        r"the operator log of its run is no graph at operator \d+: generator \(a generator handed to an operator\)",
+        "build.py",
+        "a generator handed to an operator",
+    ),
+    "a Python frame under a map object": (
+        r"a frame that the instruction in flight does not name ran under it \(handed_key, line \d+\): code that a death, a callback or a signal runs is none of the body's",
+        "exec/foreign.rs",
+        "a frame that the instruction in flight does not name ran under it (",
+    ),
+    "a block whose output is a generator": (
+        r"an output is a generator",
+        "__init__.py",
+        "an output is a ",
+    ),
+    "a container nested over sixteen levels": (
+        r"it hands a NaN to code that tells objects apart before it compares values \(a container's comparison, a hash\), and a region knows a float by its value",
+        "exec/which.rs",
+        "it hands a NaN to code that tells objects apart before it compares values (a container's comparison, a hash), and a region knows a float by its value",
+    ),
+    "a float the block returns or stores": None,
+}  # fmt: skip
 
 # Why a trace is no region: its log is no graph at the record of that number.
 NO_GRAPH = "the operator log of its run is no graph at operator {}: {}"
@@ -144,6 +177,12 @@ def capture_given_up(test, rows, why, member=None):
         key = max(fit, key=len, default=key) + "/" + member
     if key not in CAPTURE_GIVEN_UP:
         return False
+    # The sentence the test holds its rows to is the reason's.
+    says = CAPTURE_GIVEN_UP_SAYS[CAPTURE_GIVEN_UP[key]]
+    if says is None:
+        test.assertIsNone(why, msg=key)
+    else:
+        test.assertRegex(why, f"^(?:{says[0]})$", msg=key)
     test.assertTrue(rows, msg=f"{key}: no place to hold against the record")
     for row in rows:
         if row["state"] == "region":
@@ -610,6 +649,12 @@ def key_pins(x, w):
     return x.pin_memory(), (y * 3 + 1).cos().tanh().exp()
 
 
+def key_pins_and_writes(x, w):
+    y = x.pin_memory()
+    y.add_(1)
+    return y, (y * 3 + w).cos().tanh().exp()
+
+
 # The ways a tensor enters a region: the function, how it is handed the
 # tensor ``x`` under test and the other one, and the kind of its region.
 KEY_WAYS = {
@@ -787,6 +832,51 @@ class TestVmTensorKey(TestCase):
         # A region ran for the tensor of the trace, also after the other.
         self.assertEqual(ran[5], 1, msg=str(ran))
         self.assertEqual(ran[10], 1, msg=str(ran))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a device to pin memory for")
+    @parametrize("order", list(KEY_SWEEP_OF_PINNED))
+    @parametrize("block", ("noop", "forward"))
+    @checks_isolated
+    def test_pin_memory_of_an_argument_under_a_block_pass(self, device, block, order):
+        # A block pass is handed a graph rebuilt on stand-ins, and no stand-in
+        # is pinned: `pin_memory` is a copy there. The block of a pinned `x`,
+        # whose `pin_memory` is `x` itself (the write behind it is to `x`),
+        # has no region under such a list; the block of any other has one.
+        if torch.device(device).type == "cpu":
+            self.skipTest("run once, with the device memory is pinned for")
+        base, other = KEY_SWEEP_OF_PINNED[order]
+        lowering = {"noop": runs_noop, "forward": kept_runs_its_forward}[block]
+        fn = key_pins_and_writes
+        compiled = vm(fn, passes=runs_passes(lowering))
+        ran = []
+        for call in range(12):
+            torch.manual_seed(call)
+            made = other if call >= 6 and call % 2 else base
+            raw, w = torch.randn(4, 8, device=device), torch.randn(4, 8)
+            x, same = made(raw), made(raw)
+            before = checks_region_runs(compiled, fn)
+            got, want = compiled(x, w), fn(same, w)
+            ran.append(checks_region_runs(compiled, fn) - before)
+            where = f"call {call}"
+            self.assertEqual(got[0] is x, want[0] is same, msg=where)
+            self.assertEqual(got[0] is x, x.is_pinned(), msg=where)
+            self.assertEqual([t.is_pinned() for t in got], [True, False], msg=where)
+            self.assertEqual(got, want, atol=0, rtol=0, msg=where)
+            self.assertEqual(x, same, atol=0, rtol=0, msg=where)
+            if x.is_pinned():
+                self.assertEqual(ran[-1], 0, msg=where)
+        if order == "not_then_pinned":
+            # The region of the first trace: behind the refused trace of a
+            # pinned `x` (calls 7, 9 and 11) it still runs for any other.
+            self.assertEqual(ran[5:], [1, 1, 0, 1, 0, 1, 0], msg=str(ran))
+            rows = [r for r in vm.regions(compiled) if r["function"] == fn.__name__]
+            self.assertEqual([r["state"] for r in rows], ["region"], msg=str(rows))
+            return
+        # The place's row is that of its first trace.
+        rows = [r for r in vm.regions(compiled) if r["function"] == fn.__name__]
+        handed_back = "copies what aten::pin_memory handed back as it was"
+        self.assertEqual([r["state"] for r in rows], ["refused"], msg=str(rows))
+        self.assertIn(handed_back, rows[0]["why"], msg=str(rows))
 
     @unittest.skipUnless(torch.cuda.device_count() > 1, "needs two devices of one type")
     @checks_isolated
@@ -14140,6 +14230,10 @@ BRIDGE_FUNCTIONS = {
         "edge",
         "as tensor_key, for many objects: the count stops at the one that raised",
     ),
+    "tensor_homes_are": (
+        "edge",
+        "as tensor_home, for many objects: false, one is not where it was",
+    ),
     "tensor_is_contiguous": (
         "edge",
         "a Python-dispatch tensor answers in Python: false",
@@ -14263,7 +14357,12 @@ def bridge_computes_with(x, c):
 BRIDGE_ODD_TENSORS = {
     "inference": (
         bridge_inference_tensor,
-        {"tensor_version": -1, "tensor_key": True, "tensor_keys_hold": True},
+        {
+            "tensor_version": -1,
+            "tensor_key": True,
+            "tensor_keys_hold": True,
+            "tensor_homes_are": True,
+        },
     ),
     "nested": (
         lambda: torch.nested.nested_tensor([torch.ones(2), torch.ones(3)]),
@@ -14284,6 +14383,8 @@ BRIDGE_ODD_TENSORS = {
             "tensor_keys_hold": False,
             "tensor_span": False,
             "tensor_home": False,
+            # (It has no home: that is where it was.)
+            "tensor_homes_are": True,
         },
     ),
     "mkldnn": (
@@ -31537,6 +31638,49 @@ class TestVmBuild(TestCase):
         with self.assertRaisesRegex(AssertionError, "no such reason"):
             b.Refused("because", None, "")
 
+    @parametrize("handed", ("a_tensor", "no_tensor"))
+    def test_pin_memory_is_a_copy_in_the_normalized_graph(self, handed):
+        # No stand-in is pinned, and the stand-ins' mode is given the one
+        # kernel (forms.py `Pins`), also for a graph that is handed no
+        # tensor, whose mode `make_fx` takes from no argument. (Memory is
+        # pinned for an accelerator: the record is a clone's here, under
+        # pin_memory's name. The log is plain data.)
+        from torch._rust_inductor import build as b
+
+        def a_tensor(x):
+            return (x * 3).clone().cos()
+
+        def no_tensor(n):
+            return (torch.zeros(4, 8) + n).clone().cos()
+
+        tensor = handed == "a_tensor"
+        fn, arg = (a_tensor, torch.randn(4, 8)) if tensor else (no_tensor, 2)
+        out, log = _oplog(fn, arg)
+        names = [op["name"] for op in log["ops"]]
+        log["ops"][names.index("aten::clone")].update(name="aten::pin_memory")
+        built = b.build(log, [arg] if handed == "a_tensor" else [], [out])
+        self.assertIsInstance(built, b.Built)
+        self.assertEqual((len(built.inputs), built.pinned), (handed == "a_tensor", []))
+        gm = b.normalize(built)
+        calls = [n for n in gm.graph.nodes if n.op == "call_function"]
+        aten = torch.ops.aten
+        pins = [aten.is_pinned.default, aten._pin_memory.default, aten.cos.default]
+        self.assertEqual([n.target for n in calls[-3:]], pins)
+        self.assertEqual(len(calls), 4 + (handed == "no_tensor"))
+        if handed == "no_tensor":
+            return
+        # A pass that asks the type of a node behind the copy is told it:
+        # the types of an input with a range are propagated under the
+        # same kernel.
+        import dataclasses
+
+        from torch.vm import _types
+
+        sizes = (vm.Interval(2, 16, 4), vm.Interval(8, 8, 8))
+        ranged = dataclasses.replace(_types.exact(arg), dims=sizes)
+        dims = vm.type_of(gm, [ranged], calls[-1]).dims
+        self.assertEqual([(d.lo, d.hi, d.seen) for d in dims], [(2, 16, 4), (8, 8, 8)])
+
     def test_what_a_built_graph_says_beside_its_nodes(self):
         from torch._rust_inductor import build as b
 
@@ -34702,19 +34846,50 @@ class TestVmWhatRuns(TestCase):
                 with self.assertRaisesRegex(RuntimeError, TAKEN_INPLACE_ERROR):
                     out.sum().backward()
 
+    @parametrize("raised", ("AssertionError", "RuntimeError"))
+    @checks_isolated
+    def test_a_graph_that_cannot_be_rebuilt_for_the_passes(self, device, raised):
+        # Whatever the rebuild of the log's graph on stand-ins raises (stood
+        # in for here: an operator the stand-ins' mode has no kernel for),
+        # the place is refused in the engine's words, with the exception's
+        # type and first line, and its block runs as written.
+        from torch._rust_inductor import build
+
+        def raising(built):
+            raise getattr(builtins, raised)("NYI: aten._no_kernel.default\nmore of it")
+
+        fn = taken_head
+        compiled = vm(fn, passes=runs_passes(runs_noop))
+        with unittest.mock.patch.object(build, "normalize", raising):
+            for call in range(8):
+                x = results_input(call, device)
+                self.assertEqual(compiled(x), fn(x), atol=0, rtol=0)
+        rows = [r for r in vm.regions(compiled) if r["function"] == fn.__name__]
+        why = f"the graph could not be rebuilt from its operator log on stand-ins ({raised}: NYI: aten._no_kernel.default)"
+        said = [(r["state"], r["why"], r["runs"]) for r in rows]
+        self.assertEqual(said, [("refused", why, 0)], msg=str(rows))
+        self.assertIn(why, vm.explain(compiled))
+        # The place is closed: with the rebuild as it is, it stays refused.
+        x = results_input(100, device)
+        self.assertEqual(compiled(x), fn(x), atol=0, rtol=0)
+        self.assertEqual(self.runs(compiled), 0)
+
     @onlyAccelerator
     @parametrize("passes", ("noop", "inductor", "fast"))
+    @parametrize("holds", ("no_object", "a_generator"))
     @checks_isolated
-    def test_a_graph_that_holds_an_object_and_inductor_cannot_compile(
-        self, device, passes
-    ):
-        # `pin_memory` (CPU tensors): Inductor raises and is dropped, the
-        # graph as traced runs, drawing from the generator it holds.
+    def test_a_graph_inductor_cannot_compile(self, device, passes, holds):
+        # `pin_memory` (CPU tensors): Inductor raises and is dropped, and
+        # the region runs its graph as traced, whose results are the
+        # operators' own. A block that also draws from a generator it
+        # holds is no region for now (CAPTURE_GIVEN_UP): it runs as written.
         block = {"noop": (runs_noop,), **RESULTS_LOWERINGS}[passes]
         generators = [torch.Generator() for _ in range(2)]
         for generator in generators:
             generator.manual_seed(0)
         fn, eager = (runs_draws(generator, "pinned") for generator in generators)
+        if holds == "no_object":
+            fn = eager = taken_pinned
         compiled = vm(fn, passes=runs_passes(*block))
         for call in range(6):
             x = results_input(call, "cpu")
@@ -34723,11 +34898,25 @@ class TestVmWhatRuns(TestCase):
         before = self.runs(compiled)
         with self.counted() as hand_out:
             got = compiled(x)
-        self.assertEqual(self.runs(compiled) - before, 1)
-        self.assertEqual(hand_out.call_count, 0)
-        self.assertEqual("; dropped" in vm.explain(compiled), passes != "noop")
+        want = eager(x)
+        after = [torch.rand(4, generator=g) for g in generators]
+        drew = [
+            r
+            for r in vm.regions(compiled)
+            if r["function"].endswith(fn.__name__) and r["state"] != "too small"
+        ]
+        why = NO_GRAPH.format(0, "generator (a generator handed to an operator)")
+        if capture_given_up(self, drew, why, member=f"{passes}, {holds}"):
+            # The block runs as written (see test_a_graph_that_holds_an_object).
+            self.assertEqual(self.runs(compiled) - before, 0)
+        else:
+            self.assertEqual([r["state"] for r in drew], ["region"], msg=str(drew))
+            self.assertEqual(self.runs(compiled) - before, 1)
+            self.assertEqual(hand_out.call_count, 0)
+            self.assertEqual("; dropped" in vm.explain(compiled), passes != "noop")
         self.assertTrue(got.is_pinned())
-        self.assertEqual(got, eager(x), **RESULTS_CLOSE)
+        self.assertEqual(got, want, **RESULTS_CLOSE)
+        self.assertEqual(after[0], after[1])
 
     @parametrize("written", ("weight", "input"))
     @checks_isolated
@@ -36269,7 +36458,8 @@ for name in sorted(vars(torch._C)):
     what = probe(lambda t, a, member=member: member(t), 1, 1)
     if what:
         flagged[name] = what
-print(json.dumps({"flagged": flagged, "uncalled": sorted(uncalled), "members": len(done), "functions": functions}))
+# Whether a call was taken with a CUDA device: `Tensor.cuda`, which initializes CUDA in the process.
+print(json.dumps({"flagged": flagged, "uncalled": sorted(uncalled), "members": len(done), "functions": functions, "with_a_device": torch.cuda.is_initialized()}))
 """
 # Functions of torch._C that end the process, or leave it in another state,
 # when they are handed a tensor alone: not called by the probe.
@@ -36299,6 +36489,27 @@ UNLOGGED_UNCALLED = [
 ]  # fmt: skip
 
 
+# Those of them that the probe does reach where the machine has a CUDA
+# device: both need one (to move the tensor to, to pin its memory for), and
+# what they hand out there is held against the table like any other's.
+# The probe says whether its calls had one; that they have where the machine
+# does is TestVmLogTraceUnloggedOnAnAccelerator's.
+UNLOGGED_CALLED_WITH_A_DEVICE = ["cuda", "pin_memory"]
+
+
+def unlogged_probe(test):
+    """What UNLOGGED_PROBE says, run in a process of its own."""
+    command = [
+        sys.executable,
+        "-c",
+        UNLOGGED_PROBE,
+        json.dumps(UNLOGGED_NOT_CALLED),
+    ]
+    ran = subprocess.run(command, capture_output=True, text=True, timeout=1500)
+    test.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+    return json.loads(ran.stdout.strip().splitlines()[-1])
+
+
 @unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
 class TestVmLogTraceUnlogged(TestCase):
     """What the operator log cannot see is ONE table (exec/unlogged.rs,
@@ -36310,15 +36521,7 @@ class TestVmLogTraceUnlogged(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
     def test_what_hands_out_values_or_memory_with_no_record_is_listed(self):
-        command = [
-            sys.executable,
-            "-c",
-            UNLOGGED_PROBE,
-            json.dumps(UNLOGGED_NOT_CALLED),
-        ]
-        ran = subprocess.run(command, capture_output=True, text=True, timeout=1500)
-        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
-        said = json.loads(ran.stdout.strip().splitlines()[-1])
+        said = unlogged_probe(self)
         listed = {name for _, name, _ in torch._rust._unlogged()}
         # (The same tensor handed back inside a tuple is no second tensor.)
         unlisted = {
@@ -36327,7 +36530,11 @@ class TestVmLogTraceUnlogged(TestCase):
             if name not in listed and name != "_jit_flatten"
         }
         self.assertEqual(unlisted, {})
-        self.assertEqual(said["uncalled"], sorted(UNLOGGED_UNCALLED))
+        uncalled = set(UNLOGGED_UNCALLED)
+        self.assertLess(set(UNLOGGED_CALLED_WITH_A_DEVICE), uncalled)
+        if said["with_a_device"]:
+            uncalled -= set(UNLOGGED_CALLED_WITH_A_DEVICE)
+        self.assertEqual(said["uncalled"], sorted(uncalled))
         # The probe did see what the table is about.
         for name in (
             "tolist",
@@ -36364,6 +36571,26 @@ class TestVmLogTraceUnlogged(TestCase):
                     "builtin_function_or_method",
                     msg=name,
                 )
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmLogTraceUnloggedOnAnAccelerator(TestCase):
+    """On a machine with a CUDA device the probe of TestVmLogTraceUnlogged
+    has one: it says so, and the members that need a device are called
+    (what they hand out is then held against the table by that test)."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_the_probe_calls_what_needs_a_device(self, device):
+        if torch.device(device).type != "cuda":
+            self.skipTest("the members that need a device need CUDA's")
+        said = unlogged_probe(self)
+        self.assertTrue(said["with_a_device"])
+        uncalled = set(UNLOGGED_UNCALLED) - set(UNLOGGED_CALLED_WITH_A_DEVICE)
+        self.assertEqual(said["uncalled"], sorted(uncalled))
+
+
+instantiate_device_type_tests(TestVmLogTraceUnloggedOnAnAccelerator, globals())
 
 
 @unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
@@ -40732,30 +40959,106 @@ class TestVmReadHolders(TestCase):
 
 class TestVmGateCaptureGivenUp(TestCase):
     """The record of the capture that is given up for now names tests of
-    this file, and each of them asserts the loss."""
+    this file, and each of them asserts the loss: where an entry names a
+    member, the test has that member; the reason of an entry has its
+    sentence, the engine's source has that sentence, and the test hands it
+    on to be held against its rows. Nothing is run for it: a stale entry
+    of a test that needs an accelerator fails here, on any machine."""
 
     hw_classification = HardwareClassification.GENERIC
 
+    def has(self, body, made, test, member):
+        """Whether ``member`` is one of the test ``body``: the values of
+        the parameters behind the name of one of the tests made of it
+        (``made``), or, of a test without parameters, an entry of a table
+        its source names."""
+        own = [p for p in inspect.signature(body).parameters if p != "self"]
+        own = [p for p in own if p != "device"]
+        if not own:
+            words = set(re.findall(r"\b[A-Z][A-Z0-9_]+\b", inspect.getsource(body)))
+            tables = [globals().get(word) for word in words]
+            kinds = (dict, list, tuple, set, frozenset)
+            return any(isinstance(t, kinds) and member in t for t in tables)
+        values = sorted(member.split(", "))
+        for name in made:
+            rest = name[len(test) :].removesuffix("_cpu")
+            for order in itertools.permutations(own):
+                found = re.fullmatch("".join(f"_{p}_(.+)" for p in order), rest)
+                if found and sorted(found.groups()) == values:
+                    return True
+        return False
+
     def test_every_entry_names_a_test_that_asserts_the_loss(self):
+        with open(__file__) as f:
+            body = ast.parse(f.read()).body
+        classes = [c for c in body if isinstance(c, ast.ClassDef)]
+        methods = {
+            (c.name, m.name): m
+            for c in classes
+            for m in c.body
+            if isinstance(m, ast.FunctionDef)
+        }
         for key, reason in CAPTURE_GIVEN_UP.items():
-            (cls, test), member = key.partition("/")[0].split("."), "/" in key
+            name, _, member = key.partition("/")
+            cls, test = name.split(".")
             found = globals().get(cls) or globals().get(cls + "CPU")
             self.assertIsNotNone(found, msg=key)
-            names = [
+            # The tests made of the one that is named (one per member).
+            made = [
                 n
                 for n in dir(found)
-                if n in (test, test + "_cpu") or (member and n.startswith(test + "_"))
+                if n.startswith(test)
+                and getattr(inspect.unwrap(getattr(found, n)), "__name__", "") == test
             ]
-            self.assertTrue(names, msg=key)
+            self.assertTrue(made, msg=key)
+            body = inspect.unwrap(getattr(found, made[0]))
             # The test, or a helper of its class that it calls, asks the
             # record: the loss is asserted there.
-            sources = [
-                inspect.getsource(inspect.unwrap(getattr(found, n))) for n in names
-            ]
-            helpers = [n for n in dir(found) if any(f"self.{n}(" in t for t in sources)]
+            sources = [inspect.getsource(body)]
+            helpers = [n for n in dir(found) if f"self.{n}(" in sources[0]]
             sources += [inspect.getsource(getattr(found, n)) for n in helpers]
-            self.assertTrue(any("capture_given_up(" in t for t in sources), msg=key)
+            asks = [
+                n
+                for method in (test, *helpers)
+                for n in ast.walk(methods.get((cls, method), ast.Pass()))
+                if isinstance(n, ast.Call)
+                and getattr(n.func, "id", None) == "capture_given_up"
+            ]
+            self.assertTrue(asks, msg=key)
             self.assertLessEqual(len(reason.split()), 7, msg=key)
+            self.assertIn(reason, CAPTURE_GIVEN_UP_SAYS, msg=key)
+            # The sentence the test holds its rows to is the reason's: a
+            # piece of it is in what the test hands the helper (its own
+            # text, a helper's, a constant of its class), or it hands none.
+            says = CAPTURE_GIVEN_UP_SAYS[reason]
+            no_sentence = [
+                isinstance(n.args[2], ast.Constant) and n.args[2].value is None
+                for n in asks
+            ]
+            if says is None:
+                self.assertTrue(any(no_sentence), msg=key)
+            else:
+                constants = re.findall(r"\bself\.([A-Z][A-Z0-9_]*)\b", sources[0])
+                sources += [str(getattr(found, n, "")) for n in constants]
+                self.assertFalse(all(no_sentence), msg=key)
+                self.assertTrue(any(says[2] in text for text in sources), msg=key)
+            if member:
+                self.assertTrue(self.has(body, made, test, member), msg=key)
+
+    def test_every_reason_has_a_sentence_of_the_engines(self):
+        self.assertEqual(set(CAPTURE_GIVEN_UP_SAYS), set(CAPTURE_GIVEN_UP.values()))
+        package = os.path.join(os.path.dirname(torch.__file__), "_rust_inductor")
+        for reason, says in CAPTURE_GIVEN_UP_SAYS.items():
+            if says is None:
+                continue
+            pattern, file, piece = says
+            re.compile(pattern)
+            self.assertIn(piece, re.sub(r"\\(.)", r"\1", pattern), msg=reason)
+            if file.endswith(".rs") and not os.path.isdir(CRATE):
+                continue
+            path = os.path.join(CRATE if file.endswith(".rs") else package, file)
+            with open(path) as f:
+                self.assertIn(piece, f.read(), msg=reason)
 
 
 # What a program met while a block was traced under make_fx, and no longer
@@ -42343,9 +42646,10 @@ PRESENCE_ASKED_FORMS = {
     "plain": (True, True),
     # A property of the class under the name, whose getter is C code that
     # calls __getattr__ for another name, or of another object, and reads
-    # an attribute of what that returns.
-    "c_getter_for_another_name": (False, True),
-    "c_getter_for_another_object": (False, True),
+    # an attribute of what that returns: what C code reads on the way no
+    # entry follows, and the question is in no region.
+    "c_getter_for_another_name": (False, False),
+    "c_getter_for_another_object": (False, False),
     # A descriptor of C under the name that raises with no frame: the
     # frame is the fallback's, and the class still has something there.
     "slot_of_that_name": (False, True),
@@ -43055,17 +43359,28 @@ ROUTED_SEEN = ROUTED_READS + "    return z * len(SEEN)\n"
 ROUTED_FORGED = "N = [0]\ndef zap(name, globals=None, locals=None, fromlist=(), level=0, n=N, real=builtins.__import__):\n    if name == 'torch.onnx._internal.exporter':\n        n[0] += 1\n    return real(name, globals, locals, fromlist, level)\nFORGED = types.FunctionType(zap.__code__.replace(co_qualname='QUAL'), vars(registry), 'zap', zap.__defaults__)\nPLANT\nbuiltins.__import__ = FORGED\nthrough_the_registry(registry._always_true, ITS_OWN[1], try_initialize_runtime=torch.onnx.is_in_onnx_export)\ndef PREP(call):\n    N[0] = call\n"
 
 
-def routed_forged(qual, plant):
+def routed_forged(qual, plant, on="registry"):
     """The program that makes the function of ROUTED_FORGED with the
-    qualified name ``qual`` and puts it where ``plant`` says."""
-    return "import collections.abc\n" + ROUTED_FORGED.replace("QUAL", qual).replace(
-        "PLANT", plant
-    )
+    qualified name ``qual`` and puts it where ``plant`` says. ``on``: the
+    module on whose globals it is made where that is not the registry
+    (the program has it as ``ON``)."""
+    made = ROUTED_FORGED.replace("QUAL", qual).replace("PLANT", plant)
+    if on != "registry":
+        made = f"import {on} as ON\n" + made.replace("vars(registry)", "vars(ON)")
+    return "import collections.abc\n" + made
 
 
+# A coverage of PyTorch's own class for bmm on the CPU, where the registry's
+# table has none: no call is covered there (the device is no accelerator).
+ROUTED_COVERAGE = "from torch._native import aot_manifest\ndef axes(*args, **kwargs):\n    return {}\nCOVERAGE = aot_manifest._Coverage('bmm', axes, [])\naot_manifest._load_coverage()[('bmm', 'CPU')] = COVERAGE\n"
+# The builtin that imports replaced by a function that counts the imports
+# PyTorch's own hook makes inside its body: the function, and the program
+# that registers the hook (the function is `N`'s and `REAL`'s neighbour).
+ROUTED_COUNTING = "def counting(name, *rest, **more):\n    if name == 'torch.onnx._internal.exporter':\n        N[0] += 1\n    return REAL(name, *rest, **more)\n"
+ROUTED_HOOKED = "through_the_registry(registry._always_true, ITS_OWN[1], try_initialize_runtime=torch.onnx.is_in_onnx_export)\ndef PREP(call):\n    N[0] = call\n"
 # The registry's router where every override it asks is PyTorch's own, in
 # every way it ends on the CPU: what the program does first, and the first
-# lines of f (None: ROUTED_BODY).
+# lines of f (None: ROUTED_BODY; with a return: the whole of f).
 ROUTED_OWN = {
     "no_match": ("through_the_registry(*ITS_OWN)\n", None),
     "no_match_direct": ("through_the_registry(*ITS_OWN)\n", ROUTED_DIRECT),
@@ -43073,6 +43388,16 @@ ROUTED_OWN = {
     "cached_hook_declines": ("through_the_registry(registry._always_true, ITS_OWN[1], try_initialize_runtime=torch.backends.mps.is_available)\n", None),
     "deregistered": ("through_the_registry(*ITS_OWN)\ndef BETWEEN(call):\n    if call == 6:\n        registry.deregister_op_overrides(disable_op_symbols='bmm')\n    if call == 9:\n        registry.reenable_op_overrides(enable_op_symbols='bmm')\n", None),
     "registered_late": ("def BETWEEN(call):\n    if call == 7:\n        through_the_registry(*ITS_OWN)\n", None),
+    # The registry's coverage of embedded kernels, which a router asks first:
+    # PyTorch's own class, put where the registry looks for bmm on the CPU
+    # (the build embeds a kernel for an accelerator only). At its first
+    # sight of an operator it names the operator's declaration with
+    # torchgen.native_aot_decl.decl_id_for_op, the one function of torchgen
+    # that is the operator's (exec/router.rs LISTED). PREP makes every call
+    # that first sight; and the engine's call the first of the process, as
+    # it is on an accelerator.
+    "declaration_named_under_the_router": (ROUTED_COVERAGE + "through_the_registry(*ITS_OWN)\ndef PREP(call):\n    RAN[0] = 0\n    COVERAGE._cpp_probed = False\n", ROUTED_READS + "    return z\n"),
+    "declaration_named_on_the_first_call_of_the_process": (ROUTED_COVERAGE + "through_the_registry(*ITS_OWN)\nVM_FIRST = True\n", ROUTED_READS + "    return z\n"),
     # An operand of the class nn.Parameter itself.
     "parameter_operand": ("through_the_registry(*ITS_OWN)\nPAR = torch.nn.Parameter(INV, requires_grad=False)\ndef ARGS(call):\n    return PAR, torch.arange(6, dtype=torch.float32).reshape(1, 1, 6) + call\n", ROUTED_DIRECT),
 }  # fmt: skip
@@ -43131,6 +43456,24 @@ ROUTED_REFUSED = {
     # builtin that imports.
     "method_in_a_tensors_own_dict": ("N = [0]\ndef numel():\n    N[0] += 1\n    return 0\nINV.numel = numel\nthrough_the_registry(triton_impl._is_outer_product, ITS_OWN[1])\ndef PREP(call):\n    N[0] = call\n", ROUTED_READS + "    return z * N[0]\n", "aten.bmm", None),
     "import_replaced": ("N = [0]\nREAL = builtins.__import__\ndef counting(name, *rest, **more):\n    if name == 'torch.onnx._internal.exporter':\n        N[0] += 1\n    return REAL(name, *rest, **more)\nbuiltins.__import__ = counting\nthrough_the_registry(registry._always_true, ITS_OWN[1], try_initialize_runtime=torch.onnx.is_in_onnx_export)\ndef PREP(call):\n    N[0] = call\n", ROUTED_READS + "    return z * N[0]\n", "aten.bmm", None),
+    # The same function in a module that is only NAMED as one of torchgen's
+    # (PyTorch's other package, one function of which is the operator's:
+    # exec/router.rs LISTED): a module object the program put into the
+    # table of loaded modules, a file of the program's found on torchgen's
+    # path, and a function bound in the listed function's own module under
+    # another name. A name says nothing of whose the code is.
+    "import_replaced_from_a_module_named_torchgens": ("N = [0]\nMOD = types.ModuleType('torchgen.hooks')\nMOD.N = N\nMOD.REAL = builtins.__import__\nexec(" + repr(ROUTED_COUNTING) + ", vars(MOD))\nsys.modules['torchgen.hooks'] = MOD\nbuiltins.__import__ = MOD.counting\n" + ROUTED_HOOKED, ROUTED_COUNTS, "aten.bmm", None),
+    "import_replaced_from_a_file_on_torchgens_path": ("import os, tempfile, torchgen\nTMP = tempfile.TemporaryDirectory()\nwith open(os.path.join(TMP.name, 'user_hooks.py'), 'w') as FILE:\n    FILE.write('import builtins\\nN = [0]\\nREAL = builtins.__import__\\n' + " + repr(ROUTED_COUNTING) + ")\ntorchgen.__path__.append(TMP.name)\nimport torchgen.user_hooks as MOD\nN = MOD.N\nbuiltins.__import__ = MOD.counting\n" + ROUTED_HOOKED, ROUTED_COUNTS, "aten.bmm", None),
+    "import_replaced_from_another_name_in_the_listed_module": (routed_forged("zap", "ON.zap = FORGED", on="torchgen.native_aot_decl"), ROUTED_COUNTS, "aten.bmm", None),
+    # The declaration's own function, which the coverage asks where the
+    # library of embedded kernels has no predicate in C++ for the operator
+    # and serves the device: of a file of PyTorch's that the registry loads
+    # by its path, under a name that is none of torch's and into no table
+    # of loaded modules. Nothing tells it from a file a program loads so.
+    # (The build embeds bmm for an accelerator: its declaration's function
+    # and grid are put where the registry looks on the CPU, and a builtin
+    # says that the device is served.)
+    "declaration_asked_under_the_router": ("from torch._native import aot_manifest\nITS = aot_manifest._load_coverage()[('bmm', 'CUDA')]\nCOVERAGE = aot_manifest._Coverage('bmm', ITS._covered_axes, ITS._grid)\nCOVERAGE.is_available = bool\naot_manifest._load_coverage()[('bmm', 'CPU')] = COVERAGE\nthrough_the_registry(*ITS_OWN)\n", ROUTED_READS + "    return z\n", "aten.bmm", None),
     # An operand that is not a tensor of torch.Tensor or nn.Parameter itself
     # with nothing in a dict of its own: PyTorch's own code calls methods on
     # the operands, and a builtin of the program's in a tensor's own dict
@@ -43157,23 +43500,28 @@ ROUTED_REFUSED = {
 # What the engine does not see, pinned as it is today: what the program does
 # first, the lines of f, and the calls whose result is not eager's.
 # THE BOUNDARY: code that a program makes on the namespace of a torch or
-# Triton module (or of the listed standard-library functions' modules), or
-# by changing those modules' objects, is taken for the library's. The code
-# of one of PyTorch's functions replaced; a function made on a module's
-# globals and bound there; one put under `__wrapped__` in the dict of a
-# function of the registry's, or of a class of the standard library that
-# the registry's module only names (no object of torch's changed), where
-# the walk of a qualified name ends. And a region is made of what ran under
-# its operator when it was traced: an override or a kernel registered
-# behind the trace is run by the region's operator, unseen, until an entry
-# check misses on what it wrote (the last two: where no router was at the
-# trace, as before this class).
+# Triton module (or of a listed function's module: those of the standard
+# library and torchgen.native_aot_decl), or by changing those modules'
+# objects, is taken for the library's. The code of one of PyTorch's
+# functions replaced; a function made on a module's globals and bound
+# there; one put under `__wrapped__` in the dict of a function of the
+# registry's, or of a class of the standard library that the registry's
+# module only names (no object of torch's changed), where the walk of a
+# qualified name ends; a function made on the globals of
+# torchgen.native_aot_decl and bound there under the one name of the list,
+# `decl_id_for_op` (under any other name, and in any other module named
+# under torchgen, it is the program's: ROUTED_REFUSED). And a region is
+# made of what ran under its operator when it was traced: an override or
+# a kernel registered behind the trace is run by the region's operator,
+# unseen, until an entry check misses on what it wrote (the last two:
+# where no router was at the trace, as before this class).
 ROUTED_LATE = "N = [0]\ndef counts(a, b, *args, **kwargs):\n    N[0] += 1\n    return a * b\ndef PREP(call):\n    N[0] = 0\n"
 ROUTED_LIMITS = {
     "code_of_its_function_replaced": ("N = [0]\ndef _is_hip_grid_safe(a, b, n=None):\n    n[0] += 1\n    return False\ntriton_impl._is_hip_grid_safe.__code__ = _is_hip_grid_safe.__code__\ntriton_impl._is_hip_grid_safe.__defaults__ = (N,)\nthrough_the_registry(triton_impl._is_hip_grid_safe, ITS_OWN[1])\ndef PREP(call):\n    N[0] = call\n", ROUTED_READS + "    return z * N[0]\n"),
     "function_bound_in_its_module": ("N = [0]\ndef counts(a, b, *args, **kwargs):\n    N[0] += 1\n    return False\ntriton_impl.N = N\ntriton_impl.counts = types.FunctionType(counts.__code__, vars(triton_impl), 'counts')\nthrough_the_registry(triton_impl.counts, ITS_OWN[1])\ndef PREP(call):\n    N[0] = call\n", ROUTED_READS + "    return z * N[0]\n"),
     "function_under_wrapped_of_its_function": (routed_forged("_always_true", "registry._always_true.__wrapped__ = FORGED"), ROUTED_COUNTS),
     "function_under_wrapped_of_a_class_its_module_names": (routed_forged("Iterable", "collections.abc.Iterable.__wrapped__ = FORGED"), ROUTED_COUNTS),
+    "function_bound_under_the_listed_name_of_torchgens": (routed_forged("decl_id_for_op", "ON.decl_id_for_op = FORGED", on="torchgen.native_aot_decl"), ROUTED_COUNTS),
     "override_behind_the_trace_product_unused": ("through_the_registry(*ITS_OWN)\ndef BETWEEN(call):\n    if call == 7:\n        through_the_registry(outer, kernel)\n", "def f(a, b):\n    torch.bmm(a, b)\n    y = a + b\n    return (y.cos() * 2 + y.sin()).tanh().exp()\n"),
     "override_registered_behind_the_trace": (ROUTED_LATE + "through_the_registry(*ITS_OWN)\ndef BETWEEN(call):\n    if call == 7:\n        through_the_registry(outer, counts)\n", ROUTED_READS + "    return z * N[0]\n"),
     "library_kernel_registered_behind_the_trace": (ROUTED_LATE + "through_the_registry(*ITS_OWN)\ndef mine(keyset, a, b):\n    N[0] += 1\n    return a * b\ndef BETWEEN(call):\n    global LIB\n    if call == 7:\n        LIB = torch.library.Library('aten', 'IMPL', 'CPU')\n        LIB.impl('bmm', mine, 'CPU', with_keyset=True)\n        registry.deregister_op_overrides(disable_op_symbols='bmm')\n        registry.reenable_op_overrides(enable_op_symbols='bmm')\n", ROUTED_READS + "    return z * N[0]\n"),
@@ -43187,6 +43535,7 @@ ROUTED_NOT_SEEN = {
     "function_bound_in_its_module": ([4, 6, 8, 10], True),
     "function_under_wrapped_of_its_function": ([4, 6, 8, 10], True),
     "function_under_wrapped_of_a_class_its_module_names": ([4, 6, 8, 10], True),
+    "function_bound_under_the_listed_name_of_torchgens": ([4, 6, 8, 10], True),
     # (A product nobody reads is a call of the region like any other: the
     # override registered behind the trace is run by it, as eager runs it.)
     "override_behind_the_trace_product_unused": ([], True),
@@ -43415,6 +43764,20 @@ class TestVmLogTraceOperatorKernelOwn(TestCase):
     @onlyAccelerator
     def test_a_product_the_override_does_not_take_is_a_region(self, device):
         args = "def ARGS(call):\n    return torch.full((2, 3, 4), 0.25, device=DEVICE), torch.arange(24, dtype=torch.float32, device=DEVICE).reshape(2, 4, 3) + call\n"
+        routed_one_region(
+            self, self.said(device, ROUTED_READS + "    return z\n", args)
+        )
+
+    @onlyAccelerator
+    def test_the_first_product_of_the_process_is_a_region(self, device):
+        # The engine's call is the first of the process to reach the router
+        # (it runs first on every call): the registry then asks, once, which
+        # kernels the build embedded, and names the operator's declaration
+        # with torchgen.native_aot_decl.decl_id_for_op, the one function of
+        # torchgen that is the operator's. A program that calls the operator
+        # first never shows that frame. (On the CPU: ROUTED_OWN's
+        # declaration_named_*.)
+        args = "VM_FIRST = True\ndef ARGS(call):\n    return torch.full((2, 3, 4), 0.25, device=DEVICE), torch.arange(24, dtype=torch.float32, device=DEVICE).reshape(2, 4, 3) + call\n"
         routed_one_region(
             self, self.said(device, ROUTED_READS + "    return z\n", args)
         )
@@ -44742,7 +45105,6 @@ EFFECTS_TARGETS = {
             "slots_same.getattr_name.append",
             "data_same.attr.append",
             "ns_same.attr.append",
-            "sub.attr.append",
             "sub.index.append",
             "nt_of_obj_same.attr_attr.append",
             "nt_of_obj_same.attr_index.append",
@@ -44771,6 +45133,10 @@ EFFECTS_TARGETS = {
             "obj.attr.append",
             "slice.stop.append",
             "obj_in_tuple.in_list.append",
+        ],
+        # (A property whose getter is C code: the load is in no region.)
+        "which a property answers by a operator.itemgetter": [
+            "sub.attr.append",
         ],
         "outside": [
             "obj_reset.attr.extend",
@@ -55261,7 +55627,12 @@ class TestVmRegionLogForms(TestCase):
             drawn = [tensor(3), tensor(3), ("none",)]
             self.assertTrue(forms.data_sized(binomial, drawn))
             self.assertEqual(torch.get_rng_state(), before)
-            self.assertEqual(len(forms._shown), 7)
+            # The one kernel the stand-ins are given: a pinned copy has its
+            # operand's keys, so `pin_memory` runs on keys (and makes
+            # nothing: no accelerator is asked for pinned memory).
+            pin = torch.ops.aten.pin_memory.default
+            self.assertFalse(forms.data_sized(pin, [tensor(3, 3), ("none",)]))
+            self.assertEqual(len(forms._shown), 8)
 
 
 @unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
@@ -58228,6 +58599,10 @@ for layer in model:
         fully_shard(layer)
 fully_shard(model)
 opt = torch.optim.SGD(model.parameters(), lr=0.1)
+# fully_shard moves the parameters to the accelerator where the machine has
+# one, and the model's forward moves its input there: the labels, which the
+# model is not handed, are made where the parameters are.
+DEVICE = next(model.parameters()).device
 
 
 def loss_of(m, x, y):
@@ -58247,7 +58622,7 @@ torch.manual_seed(1)
 with warnings.catch_warnings():
     warnings.simplefilter("ignore")
     for n in range(62):
-        step(torch.randn(8, 16), torch.randint(0, 4, (8,)))
+        step(torch.randn(8, 16, device=DEVICE), torch.randint(0, 4, (8,), device=DEVICE))
 """
 PROFILE_X = r"""
 import json, os, sys
@@ -59558,7 +59933,8 @@ class TestVmClock(TestCase):
 
 
 # One program for the tests of kernel times on request. Its first argument:
-# which function ("draws": one that draws and writes a counter in place),
+# which function ("draws": one that draws and writes a counter in place;
+# "pins": one that hands out a pinned copy, each of which the program keeps),
 # under which list ("fast": vm.FAST) and grad mode ("grad": on), and what is
 # asked ("ask", "off", "profiled": under a profiler of the program's own);
 # its second the device.
@@ -59571,6 +59947,8 @@ DEVICE = sys.argv[2] if len(sys.argv) > 2 else "cpu"
 EARLY = vm.configure(vm.FAST if MODE.startswith("fast") else vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
 torch.manual_seed(0)
 torch.set_num_threads(1)
+# A device the process uses beside the one its function computes on.
+BESIDE = torch.zeros(1, device=sys.argv[3]) if len(sys.argv) > 3 else None
 W = torch.randn(192, 192, device=DEVICE)
 COUNT = torch.zeros((), device=DEVICE)
 
@@ -59586,9 +59964,34 @@ def draws(x):
     return (y.sin() * 0.5 + COUNT).tanh().sum(1)
 
 
+def pins(x):
+    y = torch.mm(x, W)
+    return (y.sin() * 0.5 + x).tanh().sum(1).pin_memory()
+
+
 def region(g, function):
     (row,) = [r for r in vm.regions(g) if r["state"] == "region" and r["function"] == function]
     return row
+
+
+# The events of each timed run that is kept ("pins"), and every pinned result.
+SEEN, KEPT = [], []
+
+
+def seen(kernels):
+    take = kernels.take
+
+    def taken(self, events):
+        SEEN.append(list(events))
+        return take(self, events)
+
+    kernels.take = taken
+
+
+def operator_of(e):
+    while e is not None and e.activity_type in ("cuda_runtime", "cuda_driver", "overhead"):
+        e = e.cpu_parent
+    return e
 
 
 def look(rows, where):
@@ -59602,7 +60005,7 @@ def look(rows, where):
             "top": [(k["name"][:60], round(k["us_per_run"], 1)) for k in row["kernels"][:6]]}
 
 
-fn = draws if "draws" in MODE else product
+fn = draws if "draws" in MODE else pins if "pins" in MODE else product
 get_state = torch.cuda.get_rng_state if DEVICE == "cuda" else torch.get_rng_state
 set_state = torch.cuda.set_rng_state if DEVICE == "cuda" else torch.set_rng_state
 with torch.enable_grad() if "grad" in MODE else torch.no_grad():
@@ -59629,7 +60032,10 @@ with torch.enable_grad() if "grad" in MODE else torch.no_grad():
                 said["first"] = vm.kernel_times(g, calls=3)
             else:
                 said["first"] = vm.kernel_times(g, calls=3)
-        got.append(g(x).clone())
+            if "pins" in MODE:
+                seen(sys.modules["torch.vm._kernel_times"].Kernels)
+        KEPT.append(g(x))
+        got.append(KEPT[-1].clone())
         versions.append(COUNT._version - base)
         if i == 11 and not MODE.endswith("off"):
             said["midway"] = vm.kernel_times(g)[region(g, fn.__name__)["where"]]["asked"]
@@ -59648,7 +60054,8 @@ with torch.enable_grad() if "grad" in MODE else torch.no_grad():
             set_state(first)
             COUNT.fill_(count)
             before = COUNT._version
-            out = g(xs[0]).clone()
+            KEPT.append(g(xs[0]))
+            out = KEPT[-1].clone()
             same.append((out, get_state().clone(), COUNT._version - before, float(COUNT)))
         said["same_call"] = {
             "values": [bool(torch.equal(same[0][0], s[0])) for s in same],
@@ -59665,11 +60072,26 @@ with torch.enable_grad() if "grad" in MODE else torch.no_grad():
     said["loaded"] = "torch.vm._kernel_times" in sys.modules
     # How many graphs the list's lowering compiled whose CUDA graph it records itself.
     said["own_graphs"] = getattr(EARLY[-1], "own_graphs", None)
+    said["cuda_initialized"] = torch.cuda.is_initialized()
     if said["loaded"]:
         from torch.vm import _kernel_times
         said["sessions"] = _kernel_times.sessions
         said["look"] = look(vm.kernel_times(g), row["where"])
         said["pending"] = _kernel_times.pending()
+    if "pins" in MODE:
+        # Per kept run: what `_pin_memory` took itself, and what the calls of
+        # the CUDA runtime made under it took (the profiler's own bookkeeping
+        # under it is no time of the operator's).
+        import statistics
+        host = torch.autograd.DeviceType.CPU
+        runs = [[e for e in run if e.device_type == host and e.activity_type != "overhead" and getattr(operator_of(e), "name", "") == "aten::_pin_memory"]
+                for run in SEEN]
+        calls = [[e for e in run if e.activity_type == "cuda_runtime"] for run in runs]
+        said["pinned"] = [bool(t.is_pinned()) for t in KEPT]
+        said["calls_under_pin"] = sorted({e.name for run in calls for e in run})
+        said["calls_us"] = statistics.median(sum(e.self_cpu_time_total for e in run) for run in calls)
+        said["pin_us"] = statistics.median(sum(e.self_cpu_time_total for e in run) for run in runs)
+        said["pin_row_us"] = [k["us_per_run"] for k in vm.kernel_times(g)[row["where"]]["kernels"] if k["name"] == "aten::_pin_memory"]
 print(json.dumps(said))
 """
 
@@ -59770,8 +60192,77 @@ print(json.dumps(said))
 """
 
 
-def kernel_times_child(test, mode, device="cpu", program=KERNEL_TIMES_PROGRAM):
+# What a timed run asks of the process and reads of its session, by mode:
+# "session" (which activity a session has, and which question is asked),
+# "calls" (a session's events, stood in for: an operator, a call of the CUDA
+# runtime it made, one made under none, the profiler's bookkeeping), "late"
+# (CUDA counts as initialized right behind the start of each timed session).
+KERNEL_TIMES_SESSIONS = r"""
+import json, sys, types
+import torch
+from torch.vm import _kernel_times
+vm = torch.vm
+MODE = sys.argv[1]
+said = {}
+if MODE == "session":
+    asked = []
+    torch.cuda.is_available = lambda: asked.append("is_available") or True
+    for name, flag in (("not_initialized", False), ("initialized", True)):
+        torch.cuda.is_initialized = lambda flag=flag: flag
+        kinds = _kernel_times._session().activities
+        said[name] = sorted(kind.name for kind in kinds)
+    said["asked"] = asked
+elif MODE == "calls":
+    host = torch.autograd.DeviceType.CPU
+
+    def event(name, kind, us, under=None):
+        return types.SimpleNamespace(name=name, activity_type=kind, self_cpu_time_total=us, device_type=host, cpu_parent=under)
+
+    sin, pin = event("aten::sin", "cpu_op", 7.0), event("aten::_pin_memory", "cpu_op", 5.0)
+    events = [sin, pin, event("cudaHostAlloc", "cuda_runtime", 900.0, pin), event("Activity Buffer Request", "overhead", 30.0, sin),
+              event("cudaDeviceSynchronize", "cuda_runtime", 11.0)]
+    kernels = _kernel_times.Kernels(types.SimpleNamespace(timed=None))
+    kernels.left = 1
+    kernels.take(events)
+    said = {"times": kernels.times, "device": kernels.device, "runs": kernels.runs}
+else:
+    EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+    torch.manual_seed(0)
+    X = [torch.randn(6, 8) for _ in range(4)]
+
+    def block(x):
+        return ((x.sin() * 2).cos() + 1).tanh().exp()
+
+    with torch.no_grad():
+        want = [block(x) for x in X]
+        g = vm(block, passes=EARLY)
+        for i in range(10):
+            g(X[i % 4])
+        vm.kernel_times(g, calls=3)
+        state, made = [False], _kernel_times._session
+
+        def session():
+            state[0] = False
+            new = made()
+            state[0] = True
+            return new
+
+        _kernel_times._session = session
+        torch.cuda.is_initialized = lambda: state[0]
+        torch.cuda.synchronize = lambda: None
+        equal = [bool(torch.equal(g(X[i % 4]), want[i % 4])) for i in range(8)]
+    (row,) = vm.kernel_times(g).values()
+    said = {"row": [row["runs"], row["what"], row["asked"]], "note": row["note"], "equal": equal,
+            "names": sorted({k["name"].split("::")[0] for k in row["kernels"]})}
+print(json.dumps(said))
+"""
+
+
+def kernel_times_child(
+    test, mode, device="cpu", program=KERNEL_TIMES_PROGRAM, beside=None
+):
     command = [sys.executable, "-c", program, mode, device]
+    command += [beside] if beside else []
     ran = subprocess.run(command, capture_output=True, text=True, timeout=900)
     test.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
     return json.loads(ran.stdout.strip().splitlines()[-1])
@@ -59822,6 +60313,10 @@ class TestVmKernelTimes(TestCase):
         self.assertEqual(said["row_runs"], said["clock_runs"], msg=str(said))
         self.assertEqual(said["equal"], [True] * 18, msg=str(said))
         self.assertEqual(said["same_call"]["values"], [True] * 5, msg=str(said))
+        # The program is one of the CPU alone, also where a device is
+        # there: no session asks for the device's activity, which would
+        # initialize the device at its end.
+        self.assertFalse(said["cuda_initialized"], msg=str(said))
 
     def test_not_asked_nothing_is_loaded(self):
         said = kernel_times_child(self, "off")
@@ -59893,6 +60388,39 @@ class TestVmKernelTimes(TestCase):
             self.assertEqual(said["wrong"], 0, msg=str(said))
             self.assertEqual(said["runs"], 3000, msg=str(said))
 
+    def test_a_session_has_the_devices_activity_where_cuda_is_initialized(self):
+        # Whether the process has initialized CUDA is PyTorch's flag, and
+        # the one question asked: whether a device is there (a question to
+        # the driver) is not. Both stood in for, so that this is told on
+        # any machine.
+        said = kernel_times_child(self, "session", program=KERNEL_TIMES_SESSIONS)
+        self.assertEqual(said["not_initialized"], ["CPU"], msg=str(said))
+        self.assertEqual(said["initialized"], ["CPU", "CUDA"], msg=str(said))
+        self.assertEqual(said["asked"], [], msg=str(said))
+
+    def test_a_call_of_the_cuda_runtime_is_its_operators_time(self):
+        # The host's events of a session with the device's activity, stood
+        # in for: the allocation `pin_memory` asks the CUDA runtime for is
+        # the operator's time (the profiler has it out of the operator's
+        # self time); the timed run's own wait for the device, under no
+        # operator, and the profiler's bookkeeping are in no row.
+        said = kernel_times_child(self, "calls", program=KERNEL_TIMES_SESSIONS)
+        times = {"aten::sin": [7.0, 1], "aten::_pin_memory": [905.0, 1]}
+        self.assertEqual(said["times"], [times], msg=str(said))
+        self.assertEqual((said["device"], said["runs"]), (False, 1), msg=str(said))
+
+    def test_cuda_initialized_under_a_timed_run_is_noted(self):
+        # A session that began before the process initialized CUDA has no
+        # activity of the device: where CUDA is initialized by the run's
+        # end (by another thread, say), the run is timed on the host as it
+        # was asked, and the row says so.
+        said = kernel_times_child(self, "late", program=KERNEL_TIMES_SESSIONS)
+        row = [3, "self CPU time by operator", 0]
+        self.assertEqual(said["row"], row, msg=str(said))
+        self.assertRegex(said["note"], "^CUDA was initialized during a timed run")
+        self.assertEqual(said["names"], ["aten"], msg=str(said))
+        self.assertEqual(said["equal"], [True] * 8, msg=str(said))
+
 
 @unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
 class TestVmKernelTimesOnAnAccelerator(TestCase):
@@ -59931,6 +60459,53 @@ class TestVmKernelTimesOnAnAccelerator(TestCase):
         self.assertEqual(len(set(same["counter"])), 1, msg=str(said))
         if function != "draws":
             self.assertEqual(said["equal"], [True] * 18, msg=str(said))
+
+    @onlyAccelerator
+    def test_a_region_on_the_cpu_of_a_process_that_uses_the_device(self, device):
+        # The sessions of such a process have the device's activity, and a
+        # run of a region on the CPU shows none: its row is the operators'
+        # self CPU time. What such a session records on the host beside
+        # the operators (the CUDA runtime's calls, the timed run's own wait
+        # for the device among them, and the profiler's bookkeeping) is no
+        # operator of the region.
+        if torch.device(device).type != "cuda":
+            self.skipTest("the activity that is asked here is CUDA's")
+        said = kernel_times_child(self, "ask", "cpu", beside="cuda")
+        look = said["look"]
+        self.assertTrue(said["cuda_initialized"], msg=str(said))
+        self.assertEqual((look["runs"], look["asked"]), (6, 0), msg=str(said))
+        self.assertEqual(look["what"], "self CPU time by operator", msg=str(said))
+        self.assertEqual(look["first"], ["aten::mm"], msg=str(said))
+        others = [name for name, _ in look["top"] if not name.startswith("aten::")]
+        self.assertEqual(others, [], msg=str(said))
+        self.assertAlmostEqual(look["shares"], 1.0, places=5, msg=str(said))
+        self.assertIsNone(look["note"], msg=str(said))
+        self.assertEqual(said["sessions"], 10, msg=str(said))
+        self.assertEqual(said["equal"], [True] * 18, msg=str(said))
+
+    @onlyAccelerator
+    def test_a_region_on_the_cpu_whose_operator_calls_the_cuda_runtime(self, device):
+        # `pin_memory` of a CPU tensor asks the CUDA runtime for the pinned
+        # block (every result is kept here, so that each run asks). The
+        # profiler has that call as an event of its own under the operator
+        # and out of the operator's self time: in the row it is the
+        # operator's time.
+        if torch.device(device).type != "cuda":
+            self.skipTest("the activity that is asked here is CUDA's")
+        said = kernel_times_child(self, "pins_ask", "cpu", beside="cuda")
+        look = said["look"]
+        self.assertEqual(said["pinned"], [True] * 23, msg=str(said))
+        self.assertEqual((look["runs"], look["asked"]), (6, 0), msg=str(said))
+        self.assertEqual(look["what"], "self CPU time by operator", msg=str(said))
+        others = [name for name, _ in look["top"] if not name.startswith("aten::")]
+        self.assertEqual(others, [], msg=str(said))
+        self.assertIsNone(look["note"], msg=str(said))
+        self.assertTrue(said["calls_under_pin"], msg=str(said))
+        self.assertGreater(said["calls_us"], 0, msg=str(said))
+        self.assertEqual(len(said["pin_row_us"]), 1, msg=str(said))
+        self.assertAlmostEqual(said["pin_row_us"][0], said["pin_us"], places=3)
+        self.assertEqual(said["equal"], [True] * 18, msg=str(said))
+        self.assertEqual(said["same_call"]["values"], [True] * 5, msg=str(said))
 
 
 instantiate_device_type_tests(TestVmKernelTimesOnAnAccelerator, globals())
@@ -59997,6 +60572,11 @@ class Argument(Pure):
     def forward(self, x):
         x.add_(1)
         return ((self.w * 2).sin() * x).cos().tanh().exp()
+class Pins(Pure):
+    def pinned(self, x):
+        return x.pin_memory()
+    def forward(self, x):
+        return ((self.pinned(x) * self.w).sin() * 2).cos().tanh().exp()
 class Buffer(Pure):
     # Writes a buffer in place, in front of the kernel's nodes.
     def __init__(self):
@@ -61043,7 +61623,7 @@ with torch.no_grad():
         print("RIGHT", t.right, flush=True)
         x[0, 0] = 100.0
         r.g(x)
-    elif MEMBER not in ("gradients", "history"):
+    elif MEMBER not in ("gradients", "history", "pins"):
         # The refusals, each with its sentence.
         r = Run({"draws": Draws, "merged": Merged, "two_places": TwoPlaces}.get(MEMBER, Pure), (merge, *vm.DEFAULT_PASSES) if MEMBER == "merged" else vm.DEFAULT_PASSES)
         if MEMBER == "no_log":
@@ -61069,12 +61649,52 @@ with torch.no_grad():
             said["refused"] = refused(t.keep)
             r.calls(2)
             said["right"] = t.right
+        elif MEMBER in ("rebuild_raises", "pinned_already"):
+            # The graph a candidate's passes are handed is rebuilt from the
+            # region's log on stand-ins when the first entry is tried.
+            # "pinned_already": the record that a `pin_memory` of the traced
+            # run handed its operand back, put there by hand (memory is
+            # pinned for an accelerator; TestVmTrialOnAnAccelerator has
+            # the run that makes it).
+            t = vm.trial(r.g, r.where(), passes=(kernel_pass,))
+            if MEMBER == "pinned_already":
+                for v in t._variants:
+                    v.bench.built.pinned.append(0)
+            else:
+                def raising(built):
+                    raise AssertionError("NYI: aten._no_kernel.default\nmore of it")
+                ri.build.normalize = raising
+            r.calls(3)
+            runs = r.runs()
+            said["refused"] = refused(lambda: t)
+            r.calls(2)
+            said["runs_behind"] = r.runs() - runs
         else:
             said["refused"] = refused(lambda: vm.trial(r.g, r.where(), passes=(kernel_pass,)))
 if MEMBER == "gradients":
     r = Run(Pure, grad=True)
     r.calls(6)
     said["refused"] = refused(lambda: vm.trial(r.g, r.where(), passes=(kernel_pass,)))
+if MEMBER == "pins":
+    # A region on the CPU whose argument is pinned already: its `pin_memory`
+    # hands the argument back, which no graph rebuilt on stand-ins does.
+    r = Run(Pins)
+    def call():
+        x = torch.randn(4, 8)
+        mine = x.pin_memory()
+        said["handed_back"] = r.module.pinned(mine) is mine
+        r.same.append(bool(torch.equal(r.eager(x.pin_memory()), r.g(mine))))
+    with torch.no_grad():
+        for _ in range(6):
+            call()
+        t = vm.trial(r.g, r.where(), passes=(kernel_pass,))
+        for _ in range(3):
+            call()
+        runs = r.runs()
+        said["refused"] = refused(lambda: t)
+        for _ in range(2):
+            call()
+        said["runs_behind"] = r.runs() - runs
 if MEMBER == "history":
     # An argument that carries history, written in place under no_grad.
     r = Run(Argument)
@@ -61124,6 +61744,7 @@ TRIAL_RIGHT = {
     "right_made": ("put_cos", 0, 1),
     "right_stores": ("put_scaled_sin", 0, 2),
 }
+TRIAL_PINNED = r"^the graph rebuilt from the region's operator log for the passes copies what aten::pin_memory handed back as it was \(a tensor that is pinned already\): no trial of this region$"
 TRIAL_REFUSED = {
     "no_place": r"^no place 'Pure.forward:bb99 lines 1-2' in torch.vm.regions\(fn\): where is a row of it whose state is 'region'",
     "no_region": r"is no region \(too small: 1 op, fewer than 2\): a trial is of a region$",
@@ -61133,6 +61754,8 @@ TRIAL_REFUSED = {
     "gradients": r"^the results of the region carry gradients \(one required grad in its traced run\), and a trial compares values: try the candidate where the function is called under torch.no_grad\(\) \(the region traced there is tried on its values\), and compare the gradients of a build that has it in its list$",
     "no_entry": r"^no entry kept: the region has not run since the trial was made \(call the function, then ask again\)$",
     "history": r"^the region writes in place to a tensor that carries autograd history \(input 0\): a copy of it would not be that tensor$",
+    "rebuild_raises": r"^the graph rebuilt from the region's operator log for the passes could not be made \(AssertionError: NYI: aten\._no_kernel\.default\): no trial of this region$",
+    "pinned_already": TRIAL_PINNED,
 }
 
 
@@ -61387,8 +62010,11 @@ class TestVmTrial(TestCase):
         if member == "no_entry":
             self.assertIn("no entry kept", said["report"])
             self.assertTrue(said["right"])
-        if member == "history":
+        if member in ("history", "rebuild_raises", "pinned_already"):
             self.assertIn("REFUSED: " + said["refused"], said["report"])
+        if member in ("rebuild_raises", "pinned_already"):
+            # The region is as it was: it ran on the two calls behind.
+            self.assertEqual(said["runs_behind"], 2, msg=str(said))
 
     def test_a_candidate_list_is_held_to_the_functions_own_cfg_passes(self):
         said = trial_child(self, "cfg_pass")
@@ -61430,6 +62056,21 @@ class TestVmTrialOnAnAccelerator(TestCase):
         self.assertEqual(len(said["labels"]), 1)
         self.assertIn("put_scaled_sin", said["labels"][0])
         self.assertEqual(said["reverted"], ["as built"])
+
+    def test_a_region_whose_pin_memory_hands_its_argument_back(self, device):
+        # The region runs its log's own calls, where `pin_memory` of a
+        # pinned tensor is that tensor. The graph a candidate's passes are
+        # handed is rebuilt on stand-ins, none of which is pinned: it
+        # copies there, so it is not the region's, and no trial is made.
+        if torch.device(device).type != "cuda":
+            self.skipTest("memory is pinned for a CUDA device")
+        said = trial_child(self, "pins")
+        self.assertTrue(said["handed_back"], msg=str(said))
+        self.assertTrue(all(said["same"]), msg=str(said))
+        self.assertTrue(all(said["state"]), msg=str(said))
+        self.assertRegex(said["refused"], TRIAL_PINNED)
+        self.assertIn("REFUSED: " + said["refused"], said["report"])
+        self.assertEqual(said["runs_behind"], 2, msg=str(said))
 
 
 instantiate_device_type_tests(TestVmTrialOnAnAccelerator, globals())
@@ -66805,6 +67446,219 @@ class TestVmLibraryOneCudaGraph(TestCase):
         made = one_cuda_graph.one_cuda_graph(sightings=5, places=2)
         self.assertEqual(repr(made), "one_cuda_graph({}, sightings=5, places=2)")
 
+    def test_the_run_ahead_is_a_keyword_that_is_off(self):
+        from torch.vm.library import decode_step, one_cuda_graph
+
+        library_refuses(
+            self,
+            one_cuda_graph.one_cuda_graph,
+            (("ahead", 1), ("ahead", "yes"), ("ahead", None)),
+            {"ahead": "ahead is True or False"},
+        )
+        self.assertEqual(one_cuda_graph.one_cuda_graph().ahead, False)
+        made = one_cuda_graph.one_cuda_graph(places=2, ahead=True)
+        self.assertEqual(
+            repr(made), "one_cuda_graph({}, sightings=3, places=2, ahead=True)"
+        )
+        # A keyword of the recipe, handed to this pass: an agent's pass list sets it.
+        self.assertEqual(decode_step.KNOBS["ahead"], ("one_cuda_graph",))
+        self.assertNotIn("ahead", decode_step.DEFAULTS)
+        self.assertEqual(decode_step.passes()[-1].ahead, False)
+        self.assertEqual(
+            repr(decode_step.passes(ahead=True)[-1]),
+            "one_cuda_graph({'realize_opcount_threshold': 6}, sightings=3, places=8, ahead=True)",
+        )
+
+    def test_on_the_cpu_the_run_ahead_changes_nothing(self):
+        said = library_cell(
+            self, "one_cuda_graph", "replaced", one_cuda_graph={"ahead": True}
+        )
+        library_right(self, said)
+        (row,) = library_rows(said, "one_cuda_graph")
+        self.assertIn("goes to vm.passes.Inductor with CUDA graphs", row)
+
+    def test_what_a_recording_saves_for_a_run_ahead(self):
+        from torch.vm.library import one_cuda_graph
+
+        aten = torch.ops.aten
+
+        @torch.library.custom_op("vmtest::ahead_row_", mutates_args=("table",))
+        def row_(
+            table: torch.Tensor, position: torch.Tensor, row: torch.Tensor
+        ) -> None:
+            table.index_copy_(0, position, row)
+
+        def traced(fn, **inputs):
+            gm = torch.fx.symbolic_trace(fn)
+            for node in gm.graph.find_nodes(op="placeholder"):
+                node.meta["val"] = inputs[node.name]
+            for node in gm.graph.nodes:
+                if node.op == "call_function" and node.target is aten.slice.Tensor:
+                    node.meta["val"] = node.args[0].meta["val"][2:4]
+            return gm
+
+        table, position, count = (
+            torch.zeros(8, 4),
+            torch.zeros(1, dtype=torch.long),
+            torch.zeros(1, dtype=torch.long),
+        )
+        x, big = torch.zeros(1, 4), torch.zeros(1 << 20, 8)
+        names = {"table", "position", "count", "big"}
+
+        def saves(fn, **inputs):
+            return one_cuda_graph._saves(traced(fn, **inputs), names)
+
+        # A constant an operator writes is saved whole, once, also through a view of it; the others are not.
+        def whole(x, table, count):
+            aten.add_.Tensor(count, 1)
+            aten.copy_.default(aten.slice.Tensor(table, 0, 2, 4), x)
+            aten.mul_.Tensor(count, 2)
+            return aten.relu.default(x)
+
+        self.assertEqual(
+            saves(whole, x=x, table=table, count=count),
+            [(0, None, None), (1, None, None)],
+        )
+        self.assertEqual(
+            saves(lambda x, table: aten.relu.default(x), x=x, table=table), []
+        )
+
+        # An operator whose author names the row: that row, at the position as the recording finds it.
+        def rows(x, table, position):
+            row_._opoverload(table, position, x)
+            aten.add_.Tensor(position, 1)
+            return aten.relu.default(x)
+
+        self.assertEqual(
+            saves(rows, x=x, table=table, position=position),
+            [(0, None, None), (1, None, None)],
+        )
+        one_cuda_graph.ROWS["vmtest::ahead_row_"] = {"table": (0, "position")}
+        try:
+            self.assertEqual(
+                saves(rows, x=x, table=table, position=position),
+                [(0, 0, 1), (1, None, None)],
+            )
+
+            # A position the graph writes first is not the one the first launch reads: the whole tensor.
+            def late(x, table, position):
+                aten.add_.Tensor(position, 1)
+                row_._opoverload(table, position, x)
+                return aten.relu.default(x)
+
+            self.assertEqual(
+                saves(late, x=x, table=table, position=position),
+                [(0, None, None), (1, None, None)],
+            )
+            # Nor is a position of another kind, or a row named and the tensor written otherwise too.
+            self.assertEqual(
+                saves(rows, x=x, table=table, position=position.float()),
+                [(0, None, None), (1, None, None)],
+            )
+
+            def twice(x, table, position):
+                row_._opoverload(table, position, x)
+                aten.mul_.Tensor(table, 2)
+                return aten.relu.default(x)
+
+            self.assertEqual(
+                saves(twice, x=x, table=table, position=position), [(0, None, None)]
+            )
+            # By the row, a large tensor costs a row; whole, it is more than a recording saves.
+            self.assertEqual(
+                saves(rows, x=x, table=big, position=position),
+                [(0, 0, 1), (1, None, None)],
+            )
+            said = saves(twice, x=x, table=big, position=position)
+            self.assertEqual(
+                said,
+                f"{big.numel() * 4} bytes to save in front of every run (more than {4 << 20})",
+            )
+        finally:
+            del one_cuda_graph.ROWS["vmtest::ahead_row_"]
+
+        # What is never launched ahead: a draw, and an index a tensor holds, which ATen checks on the device.
+        def draws(x, table):
+            return aten.dropout.default(x, 0.5, True)
+
+        self.assertEqual(saves(draws, x=x, table=table), "aten::dropout draws numbers")
+
+        def indexed(x, table, position):
+            aten.index_copy_.default(table, 0, position, x)
+            return aten.relu.default(x)
+
+        said = saves(indexed, x=x, table=table, position=position)
+        self.assertEqual(said, "aten::index_copy_ indexes by the content of a tensor")
+        self.assertEqual(
+            saves(
+                lambda x, position: aten.index_select.default(x, 0, position),
+                x=x,
+                position=position,
+            ),
+            "aten::index_select indexes by the content of a tensor",
+        )
+        # (As far as a mask says: the source is read up to a count the device makes.)
+        self.assertEqual(
+            saves(
+                lambda x, table: aten.masked_scatter_.default(
+                    table, aten.gt.Scalar(table, 0), x
+                ),
+                x=x,
+                table=table,
+            ),
+            "aten::masked_scatter_ indexes by the content of a tensor",
+        )
+        self.assertEqual(
+            saves(
+                lambda x, table: aten.binary_cross_entropy.default(x, x),
+                x=x,
+                table=table,
+            ),
+            "aten::binary_cross_entropy checks on the device the values it reads",
+        )
+        named = {
+            "masked_scatter",
+            "masked_scatter_",
+            "ctc_loss",
+            "index_put_",
+            "scatter_",
+            "gather",
+            "take",
+            "put_",
+            "embedding_bag",
+        }
+        self.assertEqual(
+            {n for n in named if f"aten::{n}" not in one_cuda_graph._INDEXED}, set()
+        )
+        # The library's own kernel that names its rows.
+        from torch.vm.library import attention_step  # noqa: F401
+
+        self.assertEqual(
+            one_cuda_graph.ROWS["vmlibrary::attention_step"],
+            {"keys": (2, "position"), "values": (2, "position")},
+        )
+
+    def test_a_binding_of_the_run_ahead_is_freed_where_it_is_let_go_of(self):
+        # As a binding without the keyword is: a recording that waited for a
+        # collection would run its finalizers inside some later trace, which
+        # is then no region.
+        from torch.vm.library import one_cuda_graph
+
+        was = gc.isenabled()
+        gc.disable()
+        try:
+            for cls, saves in (
+                (one_cuda_graph._Bound, ()),
+                (one_cuda_graph._Ahead, ([], [])),
+            ):
+                bound = cls(len, [torch.zeros(1)], [0], 1, 3, 8, *saves)
+                gone = weakref.ref(bound)
+                del bound
+                self.assertIsNone(gone(), msg=cls.__name__)
+        finally:
+            if was:
+                gc.enable()
+
 
 # torch.vm.library.plain_lm, and decode_step's recipe, on a small random
 # model of the transformers library (float32, on the CPU; fallback=True).
@@ -67146,7 +68000,7 @@ class TestVmLibraryDecodeStep(TestCase):
         with self.assertRaises(TypeError) as raised:
             decode_step.passes(rows=4)
         self.assertIn(
-            "has no keyword rows: its keywords are alone_up_to, at_least",
+            "has no keyword rows: its keywords are ahead, alone_up_to, at_least",
             str(raised.exception),
         )
         with self.assertRaises(ValueError) as raised:
@@ -67324,6 +68178,693 @@ class TestVmLibraryKernelsOnAnAccelerator(TestCase):
 
 
 instantiate_device_type_tests(TestVmLibraryKernelsOnAnAccelerator, globals())
+
+
+# torch.vm.library.one_cuda_graph(ahead=...): one program per process and per setting of the keyword, each call
+# beside an eager twin; what a call returned and what it left in the caches and the counters is printed as a digest
+# per call, so two processes that differ in the keyword alone are compared call by call. CASE: "decoder" (the
+# library's passes on a TinyDecoder; a signal handler on a timer, finalizers and a collector callback ask at every
+# run whether a launch is in flight); "as_written" (the decoder under one_cuda_graph alone: it writes its cache by
+# an index it reads from a tensor it writes); "empty" (a step that writes a constant without elements).
+LIBRARY_AHEAD_PROGRAM = r"""
+import copy, gc, hashlib, importlib, json, signal, sys
+import torch
+from torch import vm
+from torch.vm.examples._tinylm import TinyDecoder
+from torch.vm.library import _shared, one_cuda_graph
+
+CASE, AHEAD = sys.argv[1], sys.argv[2] == "1"
+torch.manual_seed(0)
+DTYPE = torch.bfloat16
+flight = torch._rust._region_ahead_in_flight
+
+
+class Empty(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.a, self.b = torch.nn.Linear(64, 64), torch.nn.Linear(64, 64)
+        self.eps = 1e-6
+        self.register_buffer("none", torch.zeros(0, 64))
+        self.register_buffer("count", torch.zeros(1, dtype=torch.long))
+        self.register_buffer("last", torch.zeros(4, 64))
+        self.layers = ()
+
+    def forward(self, x):
+        h = torch.nn.functional.silu(self.a(x)) * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + self.eps).to(x.dtype)
+        self.none.mul_(2.0)
+        self.count.add_(1)
+        self.last.copy_(h)
+        return self.b(h).tanh() + self.last * 0.5 + self.none.sum()
+
+    def put_back(self, position):
+        pass
+
+
+class Offset(Empty):
+    # What the step writes begins inside its storage. (peak: a write that leaves most calls' bytes as they were.)
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("counts", torch.zeros(4, dtype=torch.long))
+        self.register_buffer("hold", torch.zeros(3, 4, 64))
+
+    def views(self):
+        self.count, self.last = self.counts[2:3], self.hold[1]
+        return self
+
+    def forward(self, x):
+        h = torch.nn.functional.silu(self.a(x)) * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + self.eps).to(x.dtype)
+        self.count.add_(1)
+        self.last.copy_(torch.maximum(self.last, h) if CASE == "peak" else h)
+        return self.b(h).tanh() + self.last * 0.5
+
+
+if CASE == "empty":
+    net = Empty().to("cuda", DTYPE)
+    make = lambda: torch.randn(4, 64, device="cuda", dtype=DTYPE)
+    state = lambda m: [m.none, m.count, m.last]
+elif CASE in ("offset", "peak"):
+    net = Offset().to("cuda", DTYPE).views()
+    make = lambda: torch.randn(4, 64, device="cuda", dtype=DTYPE)
+    state = lambda m: [m.counts, m.hold]
+else:
+    shape = dict(hidden=256, heads=4, kv_heads=2, layers=2, slots=32, batch=4, middle=512)
+    net = TinyDecoder(**shape).to("cuda", DTYPE)
+    make = lambda: torch.randint(0, 96, (4, 1), device="cuda")
+    state = lambda m: [t for layer in m.layers for t in (layer.keys, layer.values, layer.position)]
+net.eval()
+twin = copy.deepcopy(net)
+added = []
+if CASE == "decoder":
+    for name, maker, knobs in (
+        ("cache_attention", "fuse_cache_attention", {}),
+        ("skinny_linear", "fuse_skinny_linear", {}),
+        ("attention_step", "fuse_attention_step", {"head_dims": (64,)}),
+        ("layer_products", "fuse_layer_products", {}),
+        ("counters", "fuse_counters", {}),
+    ):
+        added.append(getattr(importlib.import_module("torch.vm.library." + name), maker)(**knobs))
+added += [vm.passes.static_parameters, one_cuda_graph.one_cuda_graph(ahead=AHEAD)]
+early = vm.configure(vm.DEFAULT_PASSES, regions={"at": 8, "observe": 2}, pure_calls=5)
+fn = vm(lambda x: net(x), passes=(*early, *added))
+RTOL = 4 * vm.tolerance(DTYPE)
+# (Four, and 27 slots a lap: no call writes a row with the token that wrote it last, so every write changes bytes.)
+pool = [make() for _ in range(4)]
+log, close, n = [], [], [0]
+# What every tensor the step writes held in front of a call, and whether it holds that right behind a take-back
+# (before the call goes on, as written).
+watched, held, back = list(state(net)), [], []
+
+
+def door():
+    back.append(all(torch.equal(t.reshape(-1).view(torch.uint8), was) for t, was in held))
+
+
+torch._rust._region_ahead_door(door)
+
+
+def near(a, b):
+    top = b.float().abs().max().item() if b.numel() else 0.0
+    return a.shape == b.shape and (not b.numel() or (a.float() - b.float()).abs().max().item() <= RTOL * max(top, 1e-30))
+
+
+def call(x=None):
+    if net.layers and int(net.layers[0].position) >= 30:
+        net.put_back(3)
+        twin.put_back(3)
+    x = pool[n[0] % 4] if x is None else x
+    n[0] += 1
+    held[:] = [(t, t.detach().reshape(-1).view(torch.uint8).clone()) for t in {id(t): t for t in (*watched, *state(net))}.values()]
+    out, want = fn(x), twin(x)
+    digest = hashlib.sha1(out.detach().float().cpu().numpy().tobytes())
+    for t in state(net):
+        digest.update(t.detach().float().cpu().numpy().tobytes())
+    log.append(digest.hexdigest())
+    close.append(bool(near(out, want) and all(near(a, b) for a, b in zip(state(net), state(twin)))))
+
+
+seen = {"signal": 0, "finalizer": 0, "collector": 0, "in flight": 0}
+
+
+def handler(signum, frame):
+    seen["signal"] += 1
+    seen["in flight"] += flight()[0]
+
+
+class Cycle:
+    def __init__(self):
+        self.me = self
+
+    def __del__(self):
+        seen["finalizer"] += 1
+        seen["in flight"] += flight()[0]
+
+
+def collector(phase, info):
+    seen["collector"] += 1
+    seen["in flight"] += flight()[0]
+
+
+def both(change):
+    with torch.no_grad():
+        return [change(m) for m in (net, twin)]
+
+
+def replaced(m):
+    old = m.norm.weight if net.layers else m.a.weight
+    (m.norm if net.layers else m.a).weight = torch.nn.Parameter(old.detach() * 0.9)
+    return old
+
+
+def replaced_back(m, old):
+    (m.norm if net.layers else m.a).weight = old
+
+
+def in_place(m):
+    w = m.head.weight if net.layers else m.b.weight
+    keep = w.detach().clone()
+    w.mul_(1.1)
+    return w, keep
+
+
+def data(m):
+    w = m.layers[0].o.weight if net.layers else m.b.weight
+    old = w.data
+    w.data = old * 0.5
+    return w, old
+
+
+def written(m):
+    owner, name = (m.layers[1], "keys") if net.layers else (m, "last")
+    old = getattr(owner, name)
+    setattr(owner, name, old.clone())
+    return owner, name, old
+
+
+def written_back(m, kept):
+    owner, name, old = kept
+    old.copy_(getattr(owner, name))
+    setattr(owner, name, old)
+
+
+def number(m):
+    owner = m.norm if net.layers else m
+    owner.eps = 1e-3
+    return owner
+
+
+def hook(m):
+    return (m.layers[0] if net.layers else m.a).register_forward_hook(lambda module, args, output: None)
+
+
+def frozen(m):
+    # The key of a constant changes where its data stays: nothing in front of a launch asks for the key.
+    w = m.layers[1].o.weight if net.layers else m.a.weight
+    w.requires_grad_(False)
+    return w
+
+
+def embedding(m):
+    # A larger table in the place of the embedding; the calls behind it ask for a row only it has.
+    old = m.embed
+    new = torch.nn.Embedding(old.num_embeddings + 4, old.embedding_dim).to(old.weight.device, old.weight.dtype)
+    new.weight.data[: old.num_embeddings] = old.weight.data
+    new.weight.data[old.num_embeddings :] = old.weight.data[:4] * 0.5
+    m.embed = new
+    return old
+
+
+CHANGES = [
+    ("a weight replaced", replaced, replaced_back),
+    ("a weight updated in place", in_place, lambda m, kept: kept[0].copy_(kept[1])),
+    (".data rebound", data, lambda m, kept: setattr(kept[0], "data", kept[1])),
+    ("a written constant replaced", written, written_back),
+    ("Python state the trace read", number, lambda m, owner: setattr(owner, "eps", 1e-6)),
+    ("a hook added", hook, lambda m, handle: handle.remove()),
+    ("train", lambda m: m.train(), lambda m, kept: m.eval()),
+    ("a weight that no longer requires grad", frozen, lambda m, w: w.requires_grad_(True)),
+]
+if net.layers:
+    CHANGES.append(("a larger embedding", embedding, lambda m, old: setattr(m, "embed", old)))
+went = {}
+with torch.no_grad():
+    for _ in range(40):
+        call()
+    signal.signal(signal.SIGALRM, handler)
+    signal.setitimer(signal.ITIMER_REAL, 0.001, 0.001)
+    gc.callbacks.append(collector)
+    gc.set_threshold(30, 2, 2)
+    for _ in range(60):
+        Cycle()
+        call()
+    for name, make_change, undo in CHANGES:
+        before = flight()
+        kept = both(make_change)
+        for i in range(5):
+            Cycle()
+            call(torch.full((4, 1), 96 + i % 4, device="cuda") if name == "a larger embedding" else None)
+        with torch.no_grad():
+            for m, k in zip((net, twin), kept):
+                undo(m, k)
+        for _ in range(6):
+            Cycle()
+            call()
+        after = flight()
+        went[name] = [after[1] - before[1], after[2] - before[2]]
+    signal.setitimer(signal.ITIMER_REAL, 0, 0)
+    gc.callbacks.remove(collector)
+    # Inputs at addresses of their own, and a result kept across later calls.
+    kept_out = fn(pool[0])
+    twin(pool[0])
+    was = kept_out.clone()
+    for _ in range(8):
+        call(make())
+before = flight()
+with torch.enable_grad():
+    for _ in range(4):
+        call()
+after = flight()
+went["grad mode"] = [after[1] - before[1], after[2] - before[2]]
+with torch.no_grad():
+    for _ in range(4):
+        call()
+went["behind grad mode"] = [flight()[1] - after[1], flight()[2] - after[2]]
+rows = {}
+for r in vm.regions(fn):
+    for what, count in (r.get("ahead") or {}).items():
+        rows[what] = rows.get(what, 0) + count
+notes = [line.strip() for line in vm.explain(fn).splitlines() if "note:" in line and ("launched ahead" in line or "no launch ahead" in line)]
+torch.cuda.synchronize()
+print(json.dumps({"log": log, "close": all(close), "far": [i for i, c in enumerate(close) if not c][:8], "rows": rows,
+                  "notes": notes, "flight": flight(), "seen": seen, "went": went, "kept": bool(torch.equal(kept_out, was)),
+                  "launches": _shared.launches, "back": [len(back), all(back)]}))
+"""
+
+LIBRARY_AHEAD_SMALL_PROGRAM = r"""
+import gc, hashlib, json, os, sys, warnings
+import torch
+from torch import vm
+from torch.vm.library import one_cuda_graph
+
+CASE, AHEAD = sys.argv[1], sys.argv[2] == "1"
+torch.manual_seed(0)
+flight = torch._rust._region_ahead_in_flight
+
+
+class Rows(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.table = torch.nn.Embedding(16, 8)
+        self.w = torch.nn.Parameter(torch.randn(8, 8))
+        self.register_buffer("calls", torch.zeros(1, dtype=torch.long))
+        self.register_buffer("last", torch.zeros(4, 8))
+
+    def forward(self, ids):
+        y = torch.mm(self.table(ids), self.w).tanh()
+        self.last.copy_(y)
+        self.calls.add_(1)
+        return y.sin() + self.last * 0.5
+
+
+class Computed(Rows):
+    def forward(self, ids):
+        y = torch.mm(self.table(ids.abs()), self.w).tanh()
+        self.last.copy_(y)
+        self.calls.add_(1)
+        return y.sin() + self.last * 0.5
+
+
+class Shared(torch.nn.Module):
+    # The index of the embedding (``cur``, a view the program keeps) shares memory with a counter the step writes.
+    def __init__(self):
+        super().__init__()
+        self.table = torch.nn.Embedding(16, 8)
+        self.register_buffer("counter", torch.zeros(2, dtype=torch.long))
+        self.register_buffer("acc", torch.zeros(1, 8))
+
+    def forward(self, x):
+        e = self.table(self.cur)
+        self.counter.add_(1)
+        self.acc.add_(e * x)
+        return e.sin() + self.acc * 0.5
+
+
+class SharedInput(Shared):
+    def forward(self, ids, x):
+        e = self.table(ids)
+        self.counter.add_(1)
+        self.acc.add_(e * x)
+        return e.sin() + self.acc * 0.5
+
+
+class SharedZero(Shared):
+    def forward(self, x):
+        e = self.table(self.cur)
+        self.counter.mul_(0)
+        self.acc.add_(e * x)
+        return e.sin() + self.acc * 0.5
+
+
+class SharedBehind(Shared):
+    def forward(self, x):
+        self.counter.add_(1)
+        e = self.table(self.cur)
+        self.acc.add_(e * x)
+        return e.sin() + self.acc * 0.5
+
+
+class SharedZeroBehind(Shared):
+    def forward(self, x):
+        self.counter.mul_(0)
+        e = self.table(self.cur)
+        self.acc.add_(e * x)
+        return e.sin() + self.acc * 0.5
+
+
+shared = {"shared": Shared, "shared_kept": Shared, "shared_input": SharedInput, "shared_zero": SharedZero, "shared_behind": SharedBehind, "shared_zero_behind": SharedZeroBehind}
+net = (shared[CASE] if CASE in shared else Computed if CASE == "stop_computed" else Rows)().to("cuda")
+early = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+fn = vm(net.forward, passes=(*early, one_cuda_graph.one_cuda_graph(ahead=AHEAD)))
+pool = [torch.zeros(4, dtype=torch.long, device="cuda") for _ in range(2)]
+said = {}
+
+
+def rows():
+    return {what: n for r in vm.regions(fn) for what, n in (r.get("ahead") or {}).items()}
+
+
+if CASE in shared:
+    # The counter holds an index of the table in front of every call but the one at 20: 99 there, or 15 where the
+    # step adds one in front of its read. The embedding as written stops the device at that call, or reads 0
+    # (shared_zero_behind) and stops nowhere.
+    # (shared_kept: a tensor of its own over the counter's memory, which no version counter ties to the counter.)
+    net.cur = torch.empty(0, dtype=torch.long, device="cuda").set_(net.counter.untyped_storage(), 0, (1,)) if CASE == "shared_kept" else net.counter[0:1]
+    xs = [torch.randn(1, 8, device="cuda") for _ in range(2)]
+    said["log"] = []
+    for call in range(24):
+        net.counter.fill_((15 if CASE == "shared_behind" else 99) if call == 20 else call % (15 if CASE == "shared_behind" else 16))
+        if call == 20:
+            said["rows"] = rows()
+        before = flight()
+        try:
+            with torch.no_grad():
+                out = fn(net.cur, xs[call % 2]) if CASE == "shared_input" else fn(xs[call % 2])
+            torch.cuda.synchronize()
+        except Exception as e:
+            said.update(raised=[call, type(e).__name__, "device-side assert" in str(e)], went=[flight()[1] - before[1], flight()[2] - before[2]])
+            break
+        said["log"].append([hashlib.sha256(t.cpu().numpy().tobytes()).hexdigest()[:16] for t in (out, net.acc, net.counter)])
+    print(json.dumps(said), flush=True)
+    os._exit(0)
+elif CASE in ("stop", "stop_hooked", "stop_computed"):
+    # An index that is not in the table, at a call that is launched ahead and kept (stop; stop_computed: an index
+    # the graph computes) or that the lowering runs as ever (stop_hooked: a replay hook is registered).
+    if CASE == "stop_hooked":
+        torch.cuda.graphs.register_graph_replay_start_hook(lambda graph: None)
+    for call in range(20):
+        ids = pool[call % 2].random_(0, 16)
+        if call == 16:
+            # (The rows up to here: a region whose run raised is not kept.)
+            said["rows"] = rows()
+            ids[2] = 99
+        before = flight()
+        try:
+            with torch.no_grad():
+                fn(ids)
+            torch.cuda.synchronize()
+        except Exception as e:
+            said.update(raised=[call, type(e).__name__, "device-side assert" in str(e)], went=[flight()[1] - before[1], flight()[2] - before[2]])
+            break
+    print(json.dumps(said), flush=True)
+    os._exit(0)
+elif CASE == "proof":
+    # The program looks at its counter from a collector's callback: it only ever grows in the program as written.
+    seen, on = [], [False]
+
+    def look(phase, info):
+        if on[0] and phase == "start" and not torch.cuda.is_current_stream_capturing():
+            seen.append(int(net.calls))
+
+    gc.callbacks.append(look)
+    for call in range(16):
+        if call == 4:
+            # (Behind the call that traces: the region is there.)
+            on[0] = True
+            gc.set_threshold(1, 1, 1)
+        with torch.no_grad():
+            fn(pool[call % 2].random_(0, 16))
+    on[0] = False
+    said.update(looks=len(seen), back=[(a, b) for a, b in zip(seen, seen[1:]) if b < a][:4])
+else:
+    # What the calls synchronize where the program asks to be told (CASE "sync").
+    torch.cuda.set_sync_debug_mode("warn")
+    told = []
+    for call in range(16):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with torch.no_grad():
+                fn(pool[call % 2].random_(0, 16))
+        told.append(sum("synchronizing" in str(w.message) for w in caught))
+    torch.cuda.set_sync_debug_mode("default")
+    said.update(told=told)
+said["rows"] = rows()
+torch.cuda.synchronize()
+print(json.dumps(said))
+"""
+
+
+class TestVmLibraryOneCudaGraphAhead(TestCase):
+    """torch.vm.library.one_cuda_graph(ahead=True) on a CUDA device: with the
+    keyword every call returns and leaves behind, bit for bit, what the same
+    call does without it, in a process of its own; launches are kept or
+    taken back and counted; what is not launched ahead says why."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def cells(self, device, case):
+        if torch.device(device).type != "cuda":
+            self.skipTest("a run ahead is the launch of a CUDA graph")
+        said = []
+        for ahead in ("0", "1"):
+            command = [sys.executable, "-c", LIBRARY_AHEAD_PROGRAM, case, ahead]
+            ran = subprocess.run(command, capture_output=True, text=True, timeout=900)
+            self.assertEqual(ran.returncode, 0, msg=ran.stderr[-3000:])
+            said.append(json.loads(ran.stdout.strip().splitlines()[-1]))
+        off, on = said
+        for one in said:
+            self.assertEqual(
+                (one["close"], one["kept"]), (True, True), msg=str(one["far"])
+            )
+        # Without the keyword nothing of it runs.
+        self.assertEqual(
+            (off["rows"], off["flight"], off["notes"]), ({}, [False, 0, 0], [])
+        )
+        differ = [i for i, (a, b) in enumerate(zip(off["log"], on["log"])) if a != b]
+        self.assertEqual((len(off["log"]), differ), (len(on["log"]), []))
+        # No code of the program ran between a launch and its verdict.
+        self.assertGreater(
+            min(on["seen"]["signal"], on["seen"]["finalizer"], on["seen"]["collector"]),
+            0,
+        )
+        self.assertEqual(on["seen"]["in flight"], 0)
+        went = on["rows"]
+        self.assertEqual(
+            on["flight"][1:],
+            [
+                went.get("kept", 0) + went.get("taken back", 0),
+                went.get("taken back", 0),
+            ],
+        )
+        # Right behind every take-back, every tensor the step writes held what it held in front of the call.
+        self.assertEqual(
+            (off["back"], on["back"]), ([0, True], [went.get("taken back", 0), True])
+        )
+        return on
+
+    def small(self, device, case):
+        if torch.device(device).type != "cuda":
+            self.skipTest("a run ahead is the launch of a CUDA graph")
+        said = []
+        for ahead in ("0", "1"):
+            command = [sys.executable, "-c", LIBRARY_AHEAD_SMALL_PROGRAM, case, ahead]
+            ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+            self.assertEqual(ran.returncode, 0, msg=ran.stderr[-3000:])
+            said.append(json.loads(ran.stdout.strip().splitlines()[-1]))
+        self.assertEqual(said[0]["rows"], {})
+        return said
+
+    def test_written_constants_that_begin_inside_their_storage(self, device):
+        on = self.cells(device, "offset")
+        went = on["rows"]
+        self.assertGreater(went["kept"], 50, msg=str(went))
+        self.assertGreater(went["taken back"], 2, msg=str(went))
+        self.assertIn(
+            "first saves what the run writes of 2 constant(s), 0 of them by the row",
+            on["notes"][0],
+        )
+
+    def test_a_write_the_proof_did_not_see_is_not_launched_ahead(self, device):
+        # A running maximum over inputs that came before: the call that records leaves its bytes as they were.
+        went = self.cells(device, "peak")["rows"]
+        unseen = [
+            n
+            for what, n in went.items()
+            if "the proof did not see the write of constant" in what
+        ]
+        self.assertGreater(sum(unseen), 20, msg=str(went))
+
+    def test_an_index_out_of_its_table_stops_the_device_behind_a_launch_that_is_kept(
+        self, device
+    ):
+        off, on = self.small(device, "stop")
+        self.assertEqual(off["raised"], [16, "AcceleratorError", True])
+        self.assertEqual(
+            (on["raised"], on["went"]), (off["raised"], [1, 0]), msg=str(on)
+        )
+        self.assertGreater(on["rows"]["kept"], 6, msg=str(on))
+
+    def test_an_index_out_of_its_table_stops_the_device_behind_a_call_not_launched_ahead(
+        self, device
+    ):
+        off, on = self.small(device, "stop_hooked")
+        self.assertEqual(off["raised"], [16, "AcceleratorError", True])
+        self.assertEqual(
+            (on["raised"], on["went"]), (off["raised"], [0, 0]), msg=str(on)
+        )
+        self.assertGreater(
+            on["rows"]["no launch ahead: a replay hook is registered"], 6, msg=str(on)
+        )
+
+    def test_an_index_the_graph_computes_stops_the_device_behind_a_launch_that_is_kept(
+        self, device
+    ):
+        off, on = self.small(device, "stop_computed")
+        self.assertEqual(off["raised"], [16, "AcceleratorError", True])
+        self.assertEqual(
+            (on["raised"], on["went"]), (off["raised"], [1, 0]), msg=str(on)
+        )
+        self.assertGreater(on["rows"]["kept"], 6, msg=str(on))
+
+    def test_an_index_that_shares_memory_with_what_the_graph_writes_stops_the_device_as_without_the_keyword(
+        self, device
+    ):
+        # The stop is decided on what the embedding as written reads: a counter the step writes behind the read
+        # (shared, shared_input, shared_zero) or in front of it (shared_behind, shared_zero_behind).
+        for case in (
+            "shared",
+            "shared_kept",
+            "shared_input",
+            "shared_zero",
+            "shared_behind",
+            "shared_zero_behind",
+        ):
+            off, on = self.small(device, case)
+            self.assertEqual(
+                off.get("raised"),
+                None
+                if case == "shared_zero_behind"
+                else [20, "AcceleratorError", True],
+                msg=case,
+            )
+            self.assertEqual(
+                (on.get("raised"), on["log"]), (off.get("raised"), off["log"]), msg=case
+            )
+            self.assertEqual(
+                len(off["log"]), 24 if case == "shared_zero_behind" else 20, msg=case
+            )
+            if case == "shared_kept":
+                # The index is no view of the counter: the call that stops was launched ahead and kept.
+                self.assertEqual(
+                    (on["went"], on["rows"]["kept"] > 6),
+                    ([1, 0], True),
+                    msg=str(on["rows"]),
+                )
+
+    def test_the_proof_of_a_take_back_is_not_seen_by_a_collector(self, device):
+        off, on = self.small(device, "proof")
+        self.assertGreater(min(off["looks"], on["looks"]), 100)
+        self.assertEqual((off["back"], on["back"]), ([], []))
+        self.assertGreater(on["rows"]["kept"], 4, msg=str(on))
+
+    def test_a_call_that_records_synchronizes_as_without_the_keyword(self, device):
+        off, on = self.small(device, "sync")
+        self.assertEqual(on["told"], off["told"])
+        self.assertGreater(on["rows"]["kept"], 4, msg=str(on))
+
+    def test_the_decoder_under_the_library_is_launched_ahead_and_taken_back_exactly(
+        self, device
+    ):
+        on = self.cells(device, "decoder")
+        went = on["rows"]
+        self.assertGreater(went["kept"], 100, msg=str(went))
+        self.assertIn(
+            "first saves what the run writes of 6 constant(s), 4 of them by the row their operator names",
+            on["notes"][0],
+        )
+        # No kernel fell back while it was recorded (ROWS is the kernel's word).
+        self.assertEqual(
+            {n: c for n, c in on["launches"].items() if n.endswith("_plain")}, {}
+        )
+        # A launch is taken back where the comparison fails behind it, and only there: a region whose last
+        # comparison failed compares in front. A weight written in place fails nothing; one whose data moved, and a
+        # call under another grad mode, are turned away before anything is launched. (The first call behind that
+        # grad mode finds the cache, written under it, requiring grad: a constant's key is compared behind a launch.)
+        taken = {name: n for name, (_, n) in on["went"].items()}
+        self.assertEqual(
+            (taken["a weight updated in place"], taken[".data rebound"]),
+            (0, 0),
+            msg=str(taken),
+        )
+        self.assertEqual(
+            (on["went"]["grad mode"], on["went"]["behind grad mode"]),
+            ([0, 0], [1, 1]),
+            msg=str(on["went"]),
+        )
+        changed = (
+            "a weight replaced",
+            "a written constant replaced",
+            "Python state the trace read",
+            "a hook added",
+            "train",
+            "a weight that no longer requires grad",
+            "a larger embedding",
+        )
+        for name in changed:
+            self.assertIn(taken[name], (1, 2), msg=f"{name}: {taken}")
+        self.assertEqual(sum(taken.values()), went["taken back"])
+        self.assertGreater(
+            went["no launch ahead: the region's last comparison failed"], 0
+        )
+
+    def test_a_step_that_indexes_by_a_tensor_it_writes_is_not_launched_ahead(
+        self, device
+    ):
+        on = self.cells(device, "as_written")
+        why = "no launch ahead: aten::index_copy_ indexes by the content of a tensor"
+        self.assertEqual(
+            set(on["rows"]) - {"no launch ahead: the region's last comparison failed"},
+            {why},
+            msg=str(on["rows"]),
+        )
+        self.assertEqual(on["flight"], [False, 0, 0])
+        self.assertEqual(
+            on["notes"],
+            [
+                f"note: one_cuda_graph({{}}, sightings=3, places=8, ahead=True) (forward): {why} (ahead=True)"
+            ],
+        )
+
+    def test_a_written_constant_without_elements(self, device):
+        on = self.cells(device, "empty")
+        went = on["rows"]
+        self.assertGreater(went["kept"], 50, msg=str(went))
+        self.assertGreater(went["taken back"], 0, msg=str(went))
+        self.assertIn(
+            "first saves what the run writes of 3 constant(s), 0 of them by the row",
+            on["notes"][0],
+        )
+
+
+instantiate_device_type_tests(TestVmLibraryOneCudaGraphAhead, globals())
 
 
 @unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
@@ -69324,15 +70865,21 @@ class TestVmLibraryKit(TestCase):
                 self.assertNotIn("NAME", text, msg=name)
                 compile(text, name, "exec")
             # Its test: the pass on a hand-built graph through the
-            # fallback, the refusing side; the device's case is skipped.
-            test = catalogue_python(self, "scale_test.py", "-v", cwd=d)
-            self.assertRegex(test.stderr, r"Ran 4 tests in [\d.]+s\n\nOK \(skipped=1\)")
+            # fallback, the refusing side; the device's case is skipped
+            # where no CUDA device is visible, which is how it is run here
+            # (TestVmLibraryKitOnAnAccelerator runs the four on a device).
+            hidden = {"CUDA_VISIBLE_DEVICES": ""}
+            test = catalogue_python(self, "scale_test.py", "-v", cwd=d, **hidden)
+            ended = r"Ran 4 tests in [\d.]+s\n\nOK \(skipped=1\)\n"
+            self.assertRegex(test.stderr, ended)
             for member in (
                 "test_the_pass_puts_the_kernel_in",
                 "test_a_step_that_writes_what_it_reads",
                 "test_it_refuses_and_says_why",
             ):
                 self.assertRegex(test.stderr, member + r" \(.*\) \.\.\. ok")
+            on_an_accelerator = r"test_on_an_accelerator \(.*\) \.\.\. skipped"
+            self.assertRegex(test.stderr, on_an_accelerator)
             # Its trial: the pass tried on a region of a function, kept.
             for argv in ((), ("--judge",)):
                 began = time.monotonic()

@@ -224,7 +224,8 @@
             'at_least': 'handed to fuse_counters',
             'config': "handed to one_cuda_graph (the recipe's default {'realize_opcount_threshold': 6})",
             'sightings': 'handed to one_cuda_graph',
-            'places': 'handed to one_cuda_graph'},
+            'places': 'handed to one_cuda_graph',
+            'ahead': 'handed to one_cuda_graph'},
   'regime': 'measured on one H100, a 28-layer model of hidden size 1024 in bfloat16, 8 sequences, a cache of 128 slots: 995 to 998 us a step with a '
             'synchronization after every call (8,019 to 8,038 tokens/s; eager 229), 898 to 901 us back to back (8,880 to 8,906 tokens/s); 1,581 of '
             "1,600 greedy tokens eager's; the recipe's two defaults, measured in a tuning run: alone_up_to=262144 (4096 before) 7,896 -> 7,928 "
@@ -394,7 +395,10 @@
   'knobs': {'config': 'patches of torch._inductor.config while the graph is compiled (default None)',
             'sightings': 'calls with the inputs at one place before that place gets a recording that reads them where they are, 1 to 1000 (default '
                          '3)',
-            'places': 'how many places get such a recording, 0 to 64; 0: the inputs are always copied in (default 8)'},
+            'places': 'how many places get such a recording, 0 to 64; 0: the inputs are always copied in (default 8)',
+            'ahead': "True: a replay is launched ahead of the entry's comparison of what the trace read, and taken back on the device where that "
+                     "fails; which rows a kernel writes, and that it does not stop the device on what it reads, stay its author's word (default "
+                     'False)'},
   'regime': 'a region that reads its weights and writes a cache among its constants, called with inputs that come back at a few addresses; measured '
             'on an H100 in the decode_step recipe (28 layers, hidden size 1024, bfloat16, 8 sequences, 128 slots; the step 995 us): a replay costs '
             'the host about 14 us; with places=0 (the input copied in on every call) 1,173 us a step',

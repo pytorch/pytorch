@@ -753,6 +753,13 @@ def explain(fn: Callable, *, block: int | None = None, view: str = "cfg") -> str
                 if t["turned_away"]:
                     text += f"; {t['turned_away']} entries turned away, {t['turned_away_us'] / t['turned_away']:.1f} us each"
                 text += "\n"
+        # What a lowering that names a run ahead came to (`ahead` of the rows).
+        ahead = [r for r in rows if r.get("ahead")]
+        if ahead:
+            text += "\nruns launched ahead of the comparison of what the trace read (vm.lower_to):\n"
+            for r in ahead:
+                went = ", ".join(f"{n} {what}" for what, n in r["ahead"].items())
+                text += f"  {r['where']}: {went}\n"
     return text
 
 
@@ -820,7 +827,18 @@ def regions(fn: Callable) -> list[dict[str, Any]]:
       several regions asks one after the other), a call that is counted may
       still have run, in another region of the place, and a call for which
       no region was asked (a size no region of the place was traced for) is
-      not counted at all. All are sums: read twice and subtract.
+      not counted at all. All are sums: read twice and subtract. (Where a
+      lowering names a run ahead, ``check_us`` ends where the region's
+      function has compared what the trace read, behind its launch);
+    - ``ahead``, of a region whose lowering names a run ahead
+      (``vm.lower_to``, ``one_cuda_graph(ahead=True)``) and of no other
+      row: how many calls had their replay launched ahead of the comparison
+      of what the trace read and ``"kept"``, how many ``"taken back"`` (the
+      comparison failed: what the replay wrote was put back on the device
+      and the call is a miss; ``"taken back: the lowering's kept raised
+      ..."``: the launch was kept, the lowering did not hand out its
+      results, and the call ran as one not launched ahead), and how many
+      were not launched ahead, by reason: ``"no launch ahead: ..."``.
       Not in it: the search for the region to ask, the executor's work
       between regions, what a device does after the function returned;
     - ``traces``: ``(state, why)`` of every trace made there, in order (a
@@ -952,6 +970,10 @@ def _rows(fn: Callable) -> list[dict[str, Any]]:
             row["effects"] = list(t.effects)
             for what, n in t.misses.items():
                 row["misses"][what] = row["misses"].get(what, 0) + n
+            if t.ahead is not None:
+                went = row.setdefault("ahead", {})
+                for what, n in t.ahead.items():
+                    went[what] = went.get(what, 0) + n
             if t.reads is not None:
                 row["reads"] += len(t.reads)
                 n, what = t.reads.misses

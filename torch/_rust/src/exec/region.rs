@@ -414,6 +414,21 @@ impl Variant {
     // 2 only turns a call away early and cheaply. What decides is `run`'s
     // read of it again, behind every check and every release, as the last
     // thing before the function is called.
+    // THE RUN AHEAD. A region whose reads say so (reads.rs `Reads::ahead`: its
+    // function checks tensors only, and what it runs is one replay of a
+    // recording that can be taken back) is entered in another order: step 5
+    // is left to the function, which asks for it through `_region_ahead`
+    // behind its argument checks, with the replay that is started there. What
+    // the entry still does in front: the releases of step 5 (`release`), and
+    // a look at where the data of the constants is (`bound_holds`): a call
+    // at which one moved goes the ordinary way, where the comparison tells
+    // the function's check of how its tensors share memory and the lowering
+    // is bound anew. The constants' keys are the comparison's. THE INVARIANT
+    // there is `_region_ahead`'s: between the launch and the verdict it runs
+    // no Python code and releases nothing, the interpreter stays with the
+    // thread, the thread's state is read inside, and nothing compared is
+    // memory of a device. A function that returns results without having
+    // asked raises here: no region runs with its reads uncompared.
     // `args` (borrowed): the place's args, in a frame with the namespaces
     // `home`. Some(the place's outputs, owned), or Err with an exception set.
     pub unsafe fn enter(&self, args: &[*mut PyObject], home: &[*mut PyObject; 2], check: &dyn Fn(&Check, *mut PyObject) -> bool) -> Result<Option<Vec<*mut PyObject>>, ()> {
@@ -461,16 +476,49 @@ impl Variant {
             debug("miss on thread state");
             return Ok(None);
         }
-        if CHECK_READS.load(Ordering::Relaxed) && !spec.reads.get().check() {
-            debug(&format!("miss on {}", spec.reads.get().last()));
-            return Ok(None);
+        let reads = spec.reads.get();
+        let checked = CHECK_READS.load(Ordering::Relaxed);
+        if checked {
+            reads.release();
         }
-        if super::names::count() != asked {
-            spec.reads.get().missed("a namespace with a key that is no str");
-            debug("miss on a namespace with a key that is no str");
-            return Ok(None);
+        let ahead = checked && reads.runs_ahead() && reads.bound_holds();
+        if !ahead {
+            if checked && !reads.compare() {
+                debug(&format!("miss on {}", reads.last()));
+                return Ok(None);
+            }
+            if super::names::count() != asked {
+                reads.missed("a namespace with a key that is no str");
+                debug("miss on a namespace with a key that is no str");
+                return Ok(None);
+            }
         }
-        run(spec, self.word, args, &mut timed)
+        // (Every entry puts its own word here, also "none": a region entered
+        // inside another's function asks for its own comparison or for none.)
+        let outer = AHEAD.replace(ahead.then_some(Ahead { reads, word: self.word, asked, at: None }));
+        let kept = KEPT.replace(0);
+        let r = run(spec, self.word, args, &mut timed);
+        let at = AHEAD.replace(outer).and_then(|a| a.at);
+        KEPT.set(kept);
+        match (at, r) {
+            (Some(at), r) => {
+                timed.checked_at(at);
+                r
+            }
+            (None, Ok(Some(outs))) if ahead => {
+                outs.into_iter().for_each(|x| ffi::Py_XDECREF(x));
+                ffi::PyErr_SetString(ffi::PyExc_RuntimeError, c"CFG executor: a region that compares its reads behind its launch returned without the comparison".as_ptr());
+                Err(())
+            }
+            (None, r) => {
+                // Turned away in front of the comparison: the reads' own
+                // book (misses, an object that died) is still kept.
+                if ahead && matches!(r, Ok(None)) {
+                    reads.compare();
+                }
+                r
+            }
+        }
     }
 
     // THE GATE'S QUESTION (asked by `trace`, once, behind every release of
@@ -1346,6 +1394,259 @@ fn parse_out(o: &Bound<'_, PyAny>) -> PyResult<RegionOut> {
 thread_local! {
     // See _region_entry_door.
     static DOOR: ThreadCell<Option<Py<PyAny>>> = const { ThreadCell::new(None) };
+    // See _region_ahead_door.
+    static BACK: ThreadCell<Option<Py<PyAny>>> = const { ThreadCell::new(None) };
+    // The entry on this thread that left its comparison to the region's
+    // function (Variant::enter, THE RUN AHEAD), while that function runs.
+    static AHEAD: Cell<Option<Ahead>> = const { Cell::new(None) };
+    // The recording whose launch ``_region_ahead`` kept on this thread,
+    // until the region's function returns (0: none): what
+    // ``_region_ahead_back`` may take back.
+    static KEPT: Cell<usize> = const { Cell::new(0) };
+}
+
+// What `_region_ahead` compares for an entry: the reads, the word the thread
+// is to be under, the count of lookups the engine did not make as the entry
+// began; `at`: when the function asked, once it has.
+#[derive(Clone, Copy)]
+struct Ahead {
+    reads: *const super::reads::Reads,
+    word: tffi::Word,
+    asked: u64,
+    at: Option<std::time::Instant>,
+}
+
+// A launch `_region_ahead` made is neither kept nor taken back yet, and how
+// many it made and took back in this process: for tests.
+static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static LAUNCHED: AtomicU64 = AtomicU64::new(0);
+static TAKEN_BACK: AtomicU64 = AtomicU64::new(0);
+
+/// A recording THE RUN AHEAD may launch, as the engine was given it
+/// (``_region_ahead_recorded``): what a lowering's ``ahead`` answers with.
+/// It holds the graphs, so that the handles stay theirs.
+#[pyclass(frozen, module = "torch._rust")]
+pub struct Recorded {
+    _graphs: Vec<Py<PyAny>>,
+    exec: usize,
+    undo: usize,
+    check: usize,
+    device: i64,
+    stream: Py<PyAny>,
+}
+
+impl Recorded {
+    // The ``cudaStream_t`` the thread is on now, on the recording's device.
+    fn stream(&self, py: Python<'_>) -> PyResult<usize> {
+        self.stream.bind(py).call1((self.device,))?.extract()
+    }
+}
+
+fn not_taken_back(e: std::ffi::c_int) -> PyErr {
+    pyo3::exceptions::PyRuntimeError::new_err(format!(
+        "torch.vm: the take-back of a run launched ahead of its checks could not be launched (CUDA error {e}): tensors the region writes hold a run the program did not make"
+    ))
+}
+
+/// For a lowering that names a run ahead (``vm.lower_to``), when it has
+/// made a recording: ``graph`` (a ``torch.cuda.CUDAGraph``: one replay that
+/// is all a call comes to on the device), ``undo`` (the recording that puts
+/// back every byte the first writes outside memory of its own; None: there
+/// is none) and ``check`` (a recording launched behind a launch that is
+/// kept; None: none), on the device with the index ``device``. Returns what
+/// ``ahead`` answers with: ``_region_ahead`` launches nothing else, and
+/// always on the stream the thread is on.
+#[pyfunction]
+#[pyo3(signature = (graph, undo=None, check=None, device=0))]
+pub fn _region_ahead_recorded(py: Python<'_>, graph: &Bound<'_, PyAny>, undo: Option<&Bound<'_, PyAny>>, check: Option<&Bound<'_, PyAny>>, device: i64) -> PyResult<Recorded> {
+    let class = super::interp::module(py, "torch")?.getattr("cuda")?.getattr("CUDAGraph")?;
+    let handle = |g: &Bound<'_, PyAny>| -> PyResult<usize> {
+        if !g.is_instance(&class)? {
+            return Err(pyo3::exceptions::PyTypeError::new_err("torch.vm: a recording is a torch.cuda.CUDAGraph"));
+        }
+        g.call_method0("raw_cuda_graph_exec")?.extract()
+    };
+    Ok(Recorded {
+        exec: handle(graph)?,
+        undo: undo.map(&handle).transpose()?.unwrap_or(0),
+        check: check.map(&handle).transpose()?.unwrap_or(0),
+        device,
+        stream: super::interp::module(py, "torch._C")?.getattr("_cuda_getCurrentRawStream")?.unbind(),
+        _graphs: [Some(graph), undo, check].into_iter().flatten().map(|g| g.clone().unbind()).collect(),
+    })
+}
+
+/// THE RUN AHEAD (Variant::enter), for the function of a region whose reads
+/// were told ``ahead()``: called once per entry, behind the function's
+/// argument checks and in front of everything else it does. ``recording``:
+/// what ``_region_ahead_recorded`` returned for the replay this call comes
+/// to; with anything else nothing is launched, and nothing is raised for
+/// it. In this order: the launch; the thread's state, what the trace read
+/// and the engine's own lookups, compared as the entry compares them; the
+/// take-back, if a launch was made and the comparison failed, or found the
+/// data of a constant somewhere else than the entry's look did (the replay
+/// read and wrote where the lowering was bound to it); the recording's
+/// check, if the launch is kept. Between the launch and the end of the
+/// take-back no Python code runs, nothing is released, the thread keeps the
+/// interpreter, and no memory of a device is read. (A thread of the program
+/// that is inside a tensor operator then, without the interpreter, can read
+/// what the launch wrote before it is put back.)
+///
+/// Returns 0: nothing was launched and the comparison holds (the function
+/// runs as ever; a lowering whose constant moved is bound anew first); 1: the
+/// launch was made and is kept (the function hands out its results, and does
+/// what else a replay does on the host); 2: nothing was launched and the call
+/// is a miss; 3: the launch was made and taken back, and the call is a miss.
+/// On 2 and 3 the function returns None. An entry that did not leave its
+/// comparison to the function, or was asked already: 0. Raises only if the
+/// take-back itself could not be launched: tensors of the program then hold
+/// a run it did not make.
+#[pyfunction]
+#[pyo3(signature = (reads, recording=None))]
+pub fn _region_ahead(py: Python<'_>, reads: &Bound<'_, super::reads::Reads>, recording: Option<&Bound<'_, PyAny>>) -> PyResult<u32> {
+    use super::ffi::tr_cuda_graph_launch;
+    let reads = reads.get();
+    let Some(mut ahead) = AHEAD.get().filter(|a| std::ptr::eq(a.reads, reads) && a.at.is_none()) else { return Ok(0) };
+    let recorded = recording.and_then(|r| r.cast::<Recorded>().ok()).map(|r| r.get());
+    let (exec, undo, check, stream) = match recorded.map(|r| (r, r.stream(py))) {
+        Some((r, Ok(stream))) => (r.exec, r.undo, r.check, stream),
+        _ => (0, 0, 0, 0),
+    };
+    let launch = |graph: usize| unsafe { tr_cuda_graph_launch(graph as *mut std::ffi::c_void, stream as *mut std::ffi::c_void) };
+    unsafe {
+        let launched = exec != 0 && {
+            IN_FLIGHT.store(true, Ordering::Relaxed);
+            launch(exec) == 0
+        };
+        let holds = if super::ambient::region_state() != Ok(ahead.word) {
+            reads.missed("thread state");
+            false
+        } else if !reads.compare() {
+            false
+        } else if super::names::count() != ahead.asked {
+            reads.missed("a namespace with a key that is no str");
+            false
+        } else if launched && reads.rebind_waits() {
+            reads.missed("where the data of a constant is");
+            false
+        } else {
+            true
+        };
+        let undone = if launched && !holds && undo != 0 { launch(undo) } else { 0 };
+        IN_FLIGHT.store(false, Ordering::Relaxed);
+        if launched && holds && check != 0 {
+            launch(check);
+        }
+        ahead.at = Some(std::time::Instant::now());
+        AHEAD.set(Some(ahead));
+        KEPT.set(if launched && holds { recording.map_or(0, |r| r.as_ptr() as usize) } else { 0 });
+        if launched {
+            LAUNCHED.fetch_add(1, Ordering::Relaxed);
+        }
+        if launched && !holds {
+            TAKEN_BACK.fetch_add(1, Ordering::Relaxed);
+        }
+        if undone != 0 {
+            return Err(not_taken_back(undone));
+        }
+        // (For tests: what a take-back left, before the call goes on.)
+        if launched
+            && !holds
+            && let Some(door) = BACK.read(|d| d.as_ref().map(|f| f.clone_ref(py))).unwrap_or_default()
+        {
+            door.call0(py)?;
+        }
+        if holds && !launched {
+            // As `run` does in front of the function: a lowering whose
+            // constant moved since the entry looked is bound anew, and the
+            // thread's state is read behind that.
+            reads.rebind(py)?;
+            if super::ambient::region_state() != Ok(ahead.word) {
+                reads.missed("thread state");
+                return Ok(2);
+            }
+        }
+        Ok(u32::from(launched) | if holds { 0 } else { 2 })
+    }
+}
+
+/// For the function of a region, where the ``kept`` of a lowering raised
+/// behind a launch that ``_region_ahead`` kept: the launch of ``recording``
+/// is taken back, and the call goes on as one that was not launched ahead.
+/// Only the launch this thread's ``_region_ahead`` kept last, while the
+/// region's function has not returned: for any other recording, and a
+/// second time, nothing is launched (False).
+#[pyfunction]
+pub fn _region_ahead_back(py: Python<'_>, recording: &Bound<'_, Recorded>) -> PyResult<bool> {
+    if KEPT.replace(0) != recording.as_ptr() as usize {
+        return Ok(false);
+    }
+    let r = recording.get();
+    let stream = r.stream(py)?;
+    TAKEN_BACK.fetch_add(1, Ordering::Relaxed);
+    let e = if r.undo != 0 { unsafe { super::ffi::tr_cuda_graph_launch(r.undo as *mut std::ffi::c_void, stream as *mut std::ffi::c_void) } } else { 0 };
+    if e != 0 { Err(not_taken_back(e)) } else { Ok(true) }
+}
+
+/// For a lowering's proof of a take-back, at a call that records: one
+/// launch of ``recording``, the launch of ``seen`` (a recording that notes
+/// which of the saved bytes the first changed) and the take-back, with no
+/// Python code between them: code of the program never finds the tensors
+/// the recording writes holding the proof's run.
+#[pyfunction]
+pub fn _region_ahead_proof(py: Python<'_>, recording: &Bound<'_, Recorded>, seen: &Bound<'_, Recorded>) -> PyResult<()> {
+    let (r, seen) = (recording.get(), seen.get());
+    let stream = r.stream(py)?;
+    let launch = |graph: usize| unsafe { super::ffi::tr_cuda_graph_launch(graph as *mut std::ffi::c_void, stream as *mut std::ffi::c_void) };
+    let mut e = launch(r.exec);
+    if e == 0 {
+        e = launch(seen.exec);
+        let back = if r.undo != 0 { launch(r.undo) } else { 0 };
+        if back != 0 {
+            return Err(not_taken_back(back));
+        }
+    }
+    if e != 0 {
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!("torch.vm: a launch of the proof failed (CUDA error {e})")));
+    }
+    Ok(())
+}
+
+/// The bytes of the CUDA tensor ``tensor`` (contiguous), read behind a
+/// synchronization of the thread's stream, by the CUDA runtime itself:
+/// torch's own read is a synchronizing operation the program can ask to be
+/// told of (``torch.cuda.set_sync_debug_mode``), and the proof of a
+/// take-back is not the program's.
+#[pyfunction]
+pub fn _cuda_peek<'py>(py: Python<'py>, tensor: &Bound<'py, PyAny>) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
+    let at = tensor.call_method0("data_ptr")?.extract::<usize>()?;
+    let n = tensor.call_method0("numel")?.extract::<usize>()? * tensor.call_method0("element_size")?.extract::<usize>()?;
+    let device = tensor.getattr("device")?.getattr("index")?.extract::<i64>()?;
+    let stream = super::interp::module(py, "torch._C")?.getattr("_cuda_getCurrentRawStream")?.call1((device,))?.extract::<usize>()?;
+    let mut out = vec![0u8; n];
+    let e = unsafe { super::ffi::tr_cuda_peek(stream as *mut std::ffi::c_void, out.as_mut_ptr().cast(), at as *const std::ffi::c_void, n) };
+    if e != 0 {
+        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!("torch.vm: device memory could not be read (CUDA error {e})")));
+    }
+    Ok(pyo3::types::PyBytes::new(py, &out))
+}
+
+/// For tests of THE RUN AHEAD: whether a launch of ``_region_ahead`` is
+/// neither kept nor taken back at this moment (code of the program that
+/// runs is to find False), and how many launches it made and how many of
+/// them it took back in this process.
+#[pyfunction]
+pub fn _region_ahead_in_flight() -> (bool, u64, u64) {
+    (IN_FLIGHT.load(Ordering::Relaxed), LAUNCHED.load(Ordering::Relaxed), TAKEN_BACK.load(Ordering::Relaxed))
+}
+
+/// For tests of THE RUN AHEAD: `door` (None: no door) is called on this
+/// thread by ``_region_ahead`` behind every take-back, before the call goes
+/// on: what the tensors the region writes hold then.
+#[pyfunction]
+#[pyo3(signature = (door=None))]
+pub fn _region_ahead_door(door: Option<Py<PyAny>>) {
+    BACK.put(door);
 }
 
 /// For tests of the entry's invariant: `door` (None: no door) is called on

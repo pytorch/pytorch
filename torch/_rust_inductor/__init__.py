@@ -476,6 +476,11 @@ class Trace:
     # A weak reference to the region's bench (bench.py: what it runs, and
     # what a trial of it needs), which lives as long as its function.
     bench: Any = None
+    # Of a region whose lowering names a run ahead (vm.lower_to): how many
+    # of its calls were launched ahead of the comparison of what its trace
+    # read and "kept" or "taken back", and how many were not, by reason
+    # ("no launch ahead: ...").
+    ahead: dict[str, int] | None = None
 
 
 # The traces of this process, in the order they were made.
@@ -2458,6 +2463,35 @@ def _region_of_graph(
         reads.bound(bench.rebind)
         bench.told = True
     record.bench = weakref.ref(bench)
+    # THE RUN AHEAD (exec/region.rs), for a lowering that names one
+    # (vm.lower_to): `ahead` counts how the region's calls went. The entry
+    # leaves the comparison of what the trace read to `func` only where
+    # `func` checks nothing of a call but its tensors: what it does in front
+    # of the comparison then runs no code of the program and reads nothing
+    # the comparison is still to pass. `turns`: the calls of the region, on
+    # any thread, that are between their run and their copies. `passed`:
+    # whether the region's last comparison did. A place asks its newest
+    # region first on every call, so one that is no longer for the
+    # program's state would launch and take back at each of them: after a
+    # comparison that failed, the next one is made in front of the launch.
+    ahead = unfit = None
+    turns: list[None] = []
+    passed = [True]
+    verdict, back = _rust()._region_ahead, _rust()._region_ahead_back
+    if bound is not None and getattr(bound.call, "ahead", None) is not None:
+        record.ahead = ahead = {}
+        if (
+            own_checks
+            or one
+            or pins
+            or targets
+            or identity is not None
+            or scalars is not None
+            or any(p is not None and p[0] != "tensor" for p in plan)
+        ):
+            unfit = "no launch ahead: the region's function checks more of a call than its tensors"
+        else:
+            reads.ahead()
 
     def func(region_args):
         if own_checks and not _span_holds(own_checks, region_args):
@@ -2493,6 +2527,10 @@ def _region_of_graph(
         entry = None
         if inputs is not None:
             if bench.keeping is not None:
+                # (A trial keeps calls that passed the comparison: asked
+                # first where the entry left it to this function.)
+                if ahead is not None and verdict(reads) & 2:
+                    return None
                 # Before anything of the region runs, and before an input
                 # is handed over detached: the call as the program made it.
                 entry = bench.keep(inputs)
@@ -2517,14 +2555,76 @@ def _region_of_graph(
         # that holds a lowering's memory, until it has copied or leaves
         # another way (results.py, "Whose turn it is").
         turn = lent.depth if handed is not None else None
+        fed, went = inputs, 0
+        if ahead is not None:
+            turns.append(None)
         try:
             if turn is not None:
                 lent.depth = turn + 1
-            if not form.below_autocast:
-                out = _run_graph(record, again, call, *inputs, *rest)
+            if ahead is not None:
+                # The comparison the entry left to this place, behind the
+                # replay the lowering names for this call, if it names one:
+                # not for a call a trial keeps or times, and not while
+                # another call of the region still reads the results the
+                # lowering keeps in one place. Nothing here raises what the
+                # call would not raise without it.
+                start, kept = getattr(call, "ahead", None), getattr(call, "kept", None)
+                launch = unfit
+                if launch is None and start is None:
+                    launch = "no launch ahead: what the region runs now names none"
+                elif launch is None and (entry is not None or record.timed is not None):
+                    launch = "no launch ahead: a trial keeps the call, or kernel times are asked for"
+                elif launch is None and len(turns) > 1:
+                    launch = "no launch ahead: another call of the region has not handed out its results"
+                elif launch is None and not passed[0]:
+                    launch = "no launch ahead: the region's last comparison failed"
+                elif launch is None:
+                    try:
+                        launch = start(*inputs)
+                    except Exception as e:
+                        launch = (
+                            f"no launch ahead: the lowering raised {type(e).__name__}"
+                        )
+                # (What the kept launch will need is looked at in front
+                # of the launch: an answer that is not as asked launches
+                # nothing.)
+                fit = type(launch) is tuple and len(launch) == 2 and callable(kept)
+                went = verdict(reads, launch[0] if fit else None)
+                passed[0] = not went & 2
+                if went == 1:
+                    try:
+                        out = kept(launch[1])
+                        if out is None:
+                            raise TypeError("kept handed out no results")
+                    except Exception as e:
+                        # Not this call's run after all: it is taken back,
+                        # and the call goes on as one not launched ahead.
+                        back(launch[0])
+                        went, launch = (
+                            0,
+                            f"taken back: the lowering's kept raised {type(e).__name__}",
+                        )
+                if went & 1:
+                    what = "taken back" if went & 2 else "kept"
+                elif type(launch) is str:
+                    what = launch
+                elif not fit:
+                    what = "no launch ahead: the lowering's answer is no recording of the engine's with what kept is handed, or it has no kept"
+                else:
+                    what = "no launch ahead: not started (the data of a constant is not where the lowering is bound to it, the lowering named no recording of the engine's, or the CUDA runtime refused)"
+                ahead[what] = ahead.get(what, 0) + 1
+                if went & 2:
+                    return None
+                if went != 1 and binding is not None:
+                    # (The comparison binds a lowering anew whose constant moved.)
+                    call = binding.call
+            if went == 1:
+                record.runs += 1
+            elif not form.below_autocast:
+                out = _run_graph(record, again, call, *fed, *rest)
             else:
                 with torch._C._ExcludeDispatchKeyGuard(autocast):
-                    out = _run_graph(record, again, call, *inputs, *rest)
+                    out = _run_graph(record, again, call, *fed, *rest)
             if handed is not None and out is not None:
                 out = _results.hand_out(out, (*inputs, *consts), handed)
             if entry is not None and out is not None:
@@ -2533,6 +2633,8 @@ def _region_of_graph(
         finally:
             if turn is not None:
                 lent.depth = turn
+            if ahead is not None:
+                turns.pop()
 
     # For _dropped.
     func.record = record  # type: ignore[attr-defined]

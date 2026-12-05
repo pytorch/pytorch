@@ -173,6 +173,15 @@ CAPTURE_GIVEN_UP = {
     "TestVmStablePlaces.test_optimizer_step_s_region_sits_at_the_same_place": "reads a value out of a tensor",
 }
 
+# The entries whose loss has another reason on an accelerator, with that
+# reason. An optimizer's step is the foreach form there by default, and what
+# the log's graph has no node for in that form is the tensor the step
+# count's `+= 1` makes of the 1 (test_foreach_optimizer_step_is_a_region);
+# the CPU's form reads the step count out of a tensor first.
+CAPTURE_GIVEN_UP_ON_AN_ACCELERATOR = {
+    "TestVmTracedTensors.test_gradients_of_the_traced_step_are_freed": "makes a tensor from Python data",
+}
+
 # By reason: what the row of a place that is no region for it says, whole
 # (a pattern: the number of the operator is the program's). A reason
 # without a sentence leaves a region, and its test says what of it is lost.
@@ -190,13 +199,16 @@ def capture_given_up(test, rows=None, member=None):
     what the test is to say with a loss it asserts itself, or nothing. With
     ``rows``, the rows of the place the test is about, the loss is asserted
     here: none is a region, and what is refused there says the sentence of
-    the reason."""
+    the reason (on an accelerator, of the reason
+    CAPTURE_GIVEN_UP_ON_AN_ACCELERATOR has for the test, if it has one)."""
     kind = type(test)
     name = kind.__name__.removesuffix(getattr(kind, "device_type", "").upper())
     key = f"{name}.{getattr(kind, test._testMethodName).__name__}"
     reason = CAPTURE_GIVEN_UP.get(f"{key}/{member}", CAPTURE_GIVEN_UP.get(key))
     if reason is None:
         return ""
+    if getattr(kind, "device_type", "cpu") != "cpu":
+        reason = CAPTURE_GIVEN_UP_ON_AN_ACCELERATOR.get(key, reason)
     back = f"{key} is not as CAPTURE_GIVEN_UP says ({reason}): if the capture is back, take the entry out and restore the assertion kept below"
     if rows is not None:
         regions = [r["where"] for r in rows if r["state"] == "region"]
@@ -678,6 +690,24 @@ class ModesWeights(torch.nn.Module):
         return (y.reshape(y.shape[0] * y.shape[1]).tanh() * 2 + 1).cos()
 
 
+class ModesAhead(torch.nn.Module):
+    """A step that reads a weight and a number of its own, and writes two
+    buffers in place."""
+
+    def __init__(self):
+        super().__init__()
+        self.w = torch.nn.Parameter(torch.randn(8, 8))
+        self.scale = 2.0
+        self.register_buffer("calls", torch.zeros(1, dtype=torch.long))
+        self.register_buffer("last", torch.zeros(4, 8))
+
+    def forward(self, x):
+        y = (torch.mm(x, self.w).tanh() * self.scale + 1).cos()
+        self.last.copy_(y)
+        self.calls.add_(1)
+        return y.sin() + self.last * 0.5
+
+
 def modes_chained(x, w):
     y = (x * w).sin().cos().tanh()
     # No region holds this call: the tensor work is two regions.
@@ -836,6 +866,569 @@ class TestVmConstants(TestCase):
         self.assertEqual([c[0] is w for c in binds], [True, False, True])
         with self.assertRaisesRegex(TypeError, "bind="):
             vm.lower_to(gm)
+
+    def ahead(self, log, launch):
+        """A block pass whose lowering names a run ahead (vm.lower_to):
+        ``launch(inputs)`` is what its ``ahead`` returns."""
+
+        def lower(gm, input_types):
+            def bind(consts):
+                def call(*inputs):
+                    log.append("call")
+                    return gm.forward(*inputs, *consts)
+
+                def ahead(*inputs):
+                    log.append("ahead")
+                    return launch(inputs)
+
+                # (Nothing such a lowering answers is launched: a call that
+                # reached ``kept`` would have no results.)
+                call.ahead, call.kept = ahead, lambda handed: log.append("kept")
+                return call
+
+            return vm.lower_to(gm, bind=bind)
+
+        return lower
+
+    def ahead_calls(self, device, lowering, calls=14, change=8, back=11):
+        """``calls`` calls of a ModesAhead under ``lowering`` beside an eager
+        twin, its number changed at one call and put back at another: every
+        result and both buffers are eager's. The compiled function."""
+        net = ModesAhead().to(device)
+        twin = copy.deepcopy(net)
+        compiled = vm(net.forward, passes=(*EARLY, lowering))
+        for call in range(calls):
+            x = torch.randn(4, 8, device=device)
+            if call in (change, back):
+                net.scale = twin.scale = 3.0 if call == change else 2.0
+            with torch.no_grad():
+                want, got = twin(x), compiled(x)
+            self.assertEqual(got, want, atol=0, rtol=0, msg=f"call {call}")
+            self.assertEqual(net.last, twin.last, atol=0, rtol=0, msg=f"call {call}")
+            self.assertEqual(net.calls, twin.calls, msg=f"call {call}")
+        return compiled
+
+    @isolated
+    def test_run_ahead_that_names_no_launch_runs_as_ever(self, device):
+        # The entry leaves the comparison of what the trace read to the
+        # region's function, which makes it on every call: a call behind a
+        # change is turned away there, in front of the lowering's own call.
+        log = []
+        why = "no launch ahead: a test"
+        compiled = self.ahead_calls(device, self.ahead(log, lambda inputs: why))
+        (row,) = (r for r in vm.regions(compiled) if r["state"] == "region")
+        # (A region whose last comparison failed is not asked for a launch.)
+        failed = "no launch ahead: the region's last comparison failed"
+        self.assertEqual(set(row["ahead"]), {why, failed})
+        self.assertEqual(row["ahead"][why], log.count("ahead"))
+        # The call behind the change was asked and turned away by the
+        # comparison: the lowering's own call was not made for it.
+        self.assertGreater(log.count("call"), 4)
+        self.assertEqual(log[log.index("ahead", 3 * 2) :][:2], ["ahead", "call"])
+        self.assertIn(["ahead", "ahead"], [log[i : i + 2] for i in range(len(log))])
+        self.assertGreaterEqual(sum(row["misses"].values()), 1)
+        self.assertIn(f"{row['ahead'][why]} {why}", vm.explain(compiled))
+        self.assertEqual(torch._rust._region_ahead_in_flight()[0], False)
+
+    @isolated
+    def test_run_ahead_whose_lowering_raises_runs_as_ever(self, device):
+        def launch(inputs):
+            raise RuntimeError("no handles today")
+
+        log = []
+        compiled = self.ahead_calls(device, self.ahead(log, launch))
+        (row,) = (r for r in vm.regions(compiled) if r["state"] == "region")
+        why = "no launch ahead: the lowering raised RuntimeError"
+        self.assertEqual(row["ahead"][why], log.count("ahead"))
+        self.assertGreater(log.count("call"), 4)
+
+    @isolated
+    def test_run_ahead_whose_lowering_names_no_recording_runs_as_ever(self, device):
+        # An answer that is neither a recording the engine was given (with
+        # what ``kept`` is handed) nor a reason launches nothing and raises
+        # nothing: no number is taken for a handle, the handles of a
+        # recording the engine was not given among them.
+        odd = [
+            None,
+            (),
+            (1, 2),
+            ("a", 0, 0, None),
+            (-1, 0, 0, None),
+            (1 << 70, 0, 0, None),
+            [1, 0, 0, None],
+            7,
+        ]
+        odd += [
+            (1, 0, 0, None),
+            (True, 0, 0, None),
+            (1, None),
+            (True, None),
+            (object(), None),
+            (1, 0, 0),
+            ("no launch ahead", None),
+        ]
+        if torch.device(device).type == "cuda":
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                torch.zeros(4, device=device).add_(1)
+            handles = (
+                graph.raw_cuda_graph_exec(),
+                0,
+                torch._C._cuda_getCurrentRawStream(torch.device(device).index or 0),
+            )
+            odd += [handles, (*handles, None), (handles[0], None), (graph, None)]
+        log = []
+        before = torch._rust._region_ahead_in_flight()
+        compiled = self.ahead_calls(
+            device,
+            self.ahead(log, lambda inputs: odd[log.count("ahead") % len(odd)]),
+            calls=36,
+            change=20,
+            back=28,
+        )
+        (row,) = (r for r in vm.regions(compiled) if r["state"] == "region")
+        whys = [
+            w
+            for w in row["ahead"]
+            if "not started" in w or "the lowering's answer" in w
+        ]
+        self.assertEqual(len(whys), 2, msg=str(row["ahead"]))
+        self.assertEqual(sum(row["ahead"][w] for w in whys), log.count("ahead"))
+        self.assertGreater(log.count("ahead"), len(odd))
+        self.assertGreater(log.count("call"), 4)
+        self.assertNotIn("kept", log)
+        self.assertEqual(torch._rust._region_ahead_in_flight(), before)
+
+    def test_region_ahead_takes_only_recordings(self, device):
+        for odd in (1, True, None, "a graph", object()):
+            with self.assertRaises(TypeError, msg=repr(odd)):
+                torch._rust._region_ahead_recorded(odd)
+            with self.assertRaises(TypeError, msg=repr(odd)):
+                torch._rust._region_ahead_back(odd)
+            with self.assertRaises(TypeError, msg=repr(odd)):
+                torch._rust._region_ahead_proof(odd, odd)
+
+    @isolated
+    def test_run_ahead_is_not_asked_of_a_call_inside_another_of_the_region(
+        self, device
+    ):
+        # A call of the region made while another is between its run and
+        # its results (here from the lowering's ``ahead``) is compared in
+        # front and asked for no launch; the outer call's comparison stays
+        # the outer call's.
+        net = ModesAhead().to(device)
+        twin = copy.deepcopy(net)
+        log, inner = [], []
+        why = "no launch ahead: a test"
+
+        def launch(inputs):
+            if log.count("ahead") == 6 and not inner:
+                x = torch.randn(4, 8, device=device)
+                inner.append((compiled(x), twin(x)))
+            return why
+
+        compiled = vm(net.forward, passes=(*EARLY, self.ahead(log, launch)))
+        with torch.no_grad():
+            for call in range(14):
+                x = torch.randn(4, 8, device=device)
+                got, want = compiled(x), twin(x)
+                self.assertEqual(got, want, atol=0, rtol=0, msg=f"call {call}")
+                self.assertEqual(
+                    net.last, twin.last, atol=0, rtol=0, msg=f"call {call}"
+                )
+                self.assertEqual(net.calls, twin.calls, msg=f"call {call}")
+        self.assertEqual(inner[0][0], inner[0][1], atol=0, rtol=0)
+        (row,) = (r for r in vm.regions(compiled) if r["state"] == "region")
+        nested = (
+            "no launch ahead: another call of the region has not handed out its results"
+        )
+        self.assertEqual(row["ahead"], {why: log.count("ahead"), nested: 1})
+        self.assertEqual(sum(row["misses"].values()), 0)
+
+    @isolated
+    def test_run_ahead_is_not_asked_where_the_function_checks_more_than_tensors(
+        self, device
+    ):
+        net = ModesAhead().to(device)
+        twin = copy.deepcopy(net)
+        log = []
+        compiled = vm(
+            lambda x, k: net(x) * k,
+            passes=(*EARLY, self.ahead(log, lambda inputs: "no launch ahead: a test")),
+        )
+        with torch.no_grad():
+            for call in range(14):
+                x = torch.randn(4, 8, device=device)
+                self.assertEqual(
+                    compiled(x, 0.5 + call % 3),
+                    twin(x) * (0.5 + call % 3),
+                    atol=0,
+                    rtol=0,
+                    msg=f"call {call}",
+                )
+        rows = [
+            r["ahead"]
+            for r in vm.regions(compiled)
+            if r["state"] == "region" and r.get("ahead")
+        ]
+        self.assertEqual(
+            [set(r) for r in rows],
+            [
+                {
+                    "no launch ahead: the region's function checks more of a call than its tensors"
+                }
+            ],
+        )
+        self.assertNotIn("ahead", log)
+
+    def ahead_recorded(
+        self, log, kept=True, answer=lambda recorded: (recorded, "handed")
+    ):
+        """A block pass whose lowering is as vm.lower_to has it for a run
+        ahead: one recording whose first nodes save the two buffers the run
+        writes, a second that puts them back, and what the engine made of
+        both. ``kept``: False for a lowering without one, or what its
+        ``kept`` raises. ``answer``: what ``ahead`` makes of the recording."""
+
+        def lower(gm, input_types):
+            def bind(consts):
+                made = {}
+                written = [c for c in consts if not isinstance(c, torch.nn.Parameter)]
+
+                def call(*inputs):
+                    if not made:
+                        fixed, saved = (
+                            [x.clone() for x in inputs],
+                            [c.clone() for c in written],
+                        )
+                        graph, undo = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph):
+                            for kept, c in zip(saved, written):
+                                kept.copy_(c)
+                            out = gm.forward(*fixed, *consts)
+                        with torch.cuda.graph(undo):
+                            for kept, c in zip(saved, written):
+                                c.copy_(kept)
+                        recorded = torch._rust._region_ahead_recorded(
+                            graph, undo, None, inputs[0].device.index
+                        )
+                        made.update(
+                            fixed=fixed,
+                            saved=saved,
+                            graph=graph,
+                            recorded=recorded,
+                            out=out,
+                        )
+                    for f, x in zip(made["fixed"], inputs):
+                        f.copy_(x)
+                    made["graph"].replay()
+                    return made["out"]
+
+                def ahead(*inputs):
+                    if not made:
+                        return "no launch ahead: no recording yet"
+                    for f, x in zip(made["fixed"], inputs):
+                        f.copy_(x)
+                    return answer(made["recorded"])
+
+                def results(handed):
+                    log.append(handed)
+                    if isinstance(kept, Exception):
+                        raise kept
+                    return made["out"] if kept is True else None
+
+                call.ahead, call.kept = ahead, results if kept is not False else None
+                return call
+
+            return vm.lower_to(gm, bind=bind)
+
+        return lower
+
+    @isolated
+    def test_run_ahead_is_kept_or_taken_back(self, device):
+        # A launch that the comparison turns away leaves the buffers as they
+        # were: the code as written then runs.
+        if torch.device(device).type != "cuda":
+            self.skipTest("a run ahead is the launch of a CUDA graph")
+        log = []
+        _, launched, taken = torch._rust._region_ahead_in_flight()
+        compiled = self.ahead_calls(
+            device, self.ahead_recorded(log), calls=24, change=12, back=18
+        )
+        (row,) = (r for r in vm.regions(compiled) if r["state"] == "region")
+        went = row["ahead"]
+        # Taken back twice: by the region of the first number at the change,
+        # and by the region of the second where the first number is back.
+        # Behind a comparison that failed, a region compares in front.
+        self.assertEqual(went.get("taken back"), 2, msg=str(went))
+        self.assertGreater(went["kept"], 4, msg=str(went))
+        self.assertGreater(
+            went["no launch ahead: the region's last comparison failed"], 4
+        )
+        self.assertEqual(log, ["handed"] * went["kept"])
+        flight, launched_now, taken_now = torch._rust._region_ahead_in_flight()
+        self.assertEqual(
+            (flight, launched_now - launched, taken_now - taken),
+            (False, went["kept"] + 2, 2),
+        )
+
+    def ahead_kept_fails(self, device, kept, name):
+        # ``kept`` fails behind a launch that was kept: the launch is taken
+        # back and the call is the lowering's own, so the buffers hold one
+        # run a call, as the twin's (ahead_calls compares them at every one).
+        if torch.device(device).type != "cuda":
+            self.skipTest("a run ahead is the launch of a CUDA graph")
+        log = []
+        _, launched, taken = torch._rust._region_ahead_in_flight()
+        compiled = self.ahead_calls(device, self.ahead_recorded(log, kept=kept))
+        (row,) = (r for r in vm.regions(compiled) if r["state"] == "region")
+        raised = row["ahead"][f"taken back: the lowering's kept raised {name}"]
+        self.assertGreater(raised, 4, msg=str(row["ahead"]))
+        self.assertEqual(log, ["handed"] * raised)
+        self.assertNotIn("kept", row["ahead"])
+        flight, launched_now, taken_now = torch._rust._region_ahead_in_flight()
+        self.assertEqual(
+            launched_now - launched, taken_now - taken, msg=str(row["ahead"])
+        )
+        self.assertEqual(
+            (flight, taken_now - taken),
+            (False, raised + row["ahead"].get("taken back", 0)),
+            msg=str(row["ahead"]),
+        )
+
+    @isolated
+    def test_run_ahead_whose_kept_raises_is_taken_back_and_runs_as_ever(self, device):
+        self.ahead_kept_fails(device, ValueError("no results today"), "ValueError")
+
+    @isolated
+    def test_run_ahead_whose_kept_hands_out_nothing_is_taken_back_and_runs_as_ever(
+        self, device
+    ):
+        self.ahead_kept_fails(device, None, "TypeError")
+
+    @isolated
+    def test_run_ahead_without_a_kept_or_a_handed_launches_nothing(self, device):
+        # What the kept launch will need is looked at in front of the launch.
+        if torch.device(device).type != "cuda":
+            self.skipTest("a run ahead is the launch of a CUDA graph")
+        answers = {
+            "no kept": dict(kept=False),
+            "no handed": dict(answer=lambda recorded: (recorded,)),
+            "three": dict(answer=lambda recorded: (recorded, 0, 0)),
+            "four": dict(answer=lambda recorded: (recorded, 0, 0, None)),
+        }
+        for name, how in answers.items():
+            log = []
+            before = torch._rust._region_ahead_in_flight()
+            compiled = self.ahead_calls(device, self.ahead_recorded(log, **how))
+            (row,) = (r for r in vm.regions(compiled) if r["state"] == "region")
+            (why,) = (w for w in row["ahead"] if "the lowering's answer" in w)
+            self.assertGreater(row["ahead"][why], 4, msg=name)
+            self.assertEqual(log, [], msg=name)
+            self.assertEqual(torch._rust._region_ahead_in_flight(), before, msg=name)
+
+    @isolated
+    def test_region_ahead_back_puts_back_only_a_launch_that_was_just_kept(self, device):
+        # Behind the call, a launch that was kept is the program's run.
+        if torch.device(device).type != "cuda":
+            self.skipTest("a run ahead is the launch of a CUDA graph")
+        log, tokens = [], []
+        net = ModesAhead().to(device)
+
+        def answer(recorded):
+            tokens.append(recorded)
+            return recorded, "handed"
+
+        compiled = vm(
+            net.forward, passes=(*EARLY, self.ahead_recorded(log, answer=answer))
+        )
+        for _ in range(10):
+            with torch.no_grad():
+                compiled(torch.randn(4, 8, device=device))
+        (row,) = (r for r in vm.regions(compiled) if r["state"] == "region")
+        self.assertGreater(row["ahead"]["kept"], 4, msg=str(row["ahead"]))
+        calls, last = net.calls.clone(), net.last.clone()
+        before = torch._rust._region_ahead_in_flight()
+        self.assertEqual(
+            [torch._rust._region_ahead_back(tokens[-1]) for _ in range(2)],
+            [False, False],
+        )
+        torch.cuda.synchronize()
+        self.assertEqual(net.calls, calls)
+        self.assertEqual(net.last, last, atol=0, rtol=0)
+        self.assertEqual(torch._rust._region_ahead_in_flight(), before)
+
+    @isolated
+    def test_run_ahead_whose_launch_the_device_refuses_runs_as_ever(self, device):
+        # A recording whose graph was reset behind its token: no launch, no
+        # error left for the program's next call, and the lowering's own run.
+        if torch.device(device).type != "cuda":
+            self.skipTest("a run ahead is the launch of a CUDA graph")
+        one = torch.zeros(1, device=device)
+        spare = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(spare):
+            one.add_(1)
+        token = torch._rust._region_ahead_recorded(spare, None, None, one.device.index)
+        spare.reset()
+        log = []
+        before = torch._rust._region_ahead_in_flight()
+        compiled = self.ahead_calls(
+            device, self.ahead_recorded(log, answer=lambda recorded: (token, "handed"))
+        )
+        torch.cuda.synchronize()
+        (row,) = (r for r in vm.regions(compiled) if r["state"] == "region")
+        (why,) = (w for w in row["ahead"] if "not started" in w)
+        self.assertGreater(row["ahead"][why], 4, msg=str(row["ahead"]))
+        self.assertEqual(log, [])
+        self.assertEqual(torch._rust._region_ahead_in_flight(), before)
+
+    @isolated
+    def test_run_ahead_that_is_taken_back_leaves_the_buffers_as_they_were(self, device):
+        # What the buffers hold right behind a take-back, before the call
+        # goes on (the code as written then writes them again).
+        if torch.device(device).type != "cuda":
+            self.skipTest("a run ahead is the launch of a CUDA graph")
+        log, held, found = [], [], []
+        net = ModesAhead().to(device)
+        twin = copy.deepcopy(net)
+        compiled = vm(net.forward, passes=(*EARLY, self.ahead_recorded(log)))
+
+        def door():
+            found.append(
+                [bytes(b.cpu().numpy().tobytes()) for b in (net.last, net.calls)]
+                == held[-1]
+            )
+
+        torch._rust._region_ahead_door(door)
+        try:
+            for call in range(24):
+                x = torch.randn(4, 8, device=device)
+                if call in (12, 18):
+                    net.scale = twin.scale = 3.0 if call == 12 else 2.0
+                held.append(
+                    [bytes(b.cpu().numpy().tobytes()) for b in (net.last, net.calls)]
+                )
+                with torch.no_grad():
+                    got, want = compiled(x), twin(x)
+                self.assertEqual(got, want, atol=0, rtol=0, msg=f"call {call}")
+                self.assertEqual(
+                    net.last, twin.last, atol=0, rtol=0, msg=f"call {call}"
+                )
+        finally:
+            torch._rust._region_ahead_door(None)
+        self.assertEqual(found, [True, True])
+
+    @isolated
+    def test_run_ahead_is_taken_back_where_a_constant_moved_behind_the_entry(
+        self, device
+    ):
+        # The entry looks at where the data of the constants is before it
+        # leaves the comparison to the function. The door stands for code of
+        # the program that runs behind that look (a finalizer) and binds the
+        # weight's data anew: the launch read the old data, so it is taken
+        # back and the call runs as written. A weight whose data moved
+        # between two calls is seen by the look: nothing is launched.
+        if torch.device(device).type != "cuda":
+            self.skipTest("a run ahead is the launch of a CUDA graph")
+        log, moves = [], []
+        net = ModesAhead().to(device)
+        twin = copy.deepcopy(net)
+        compiled = vm(net.forward, passes=(*EARLY, self.ahead_recorded(log)))
+
+        def move():
+            for m in (net, twin):
+                m.w.data = m.w.data * 1.5
+
+        def door():
+            if moves == ["behind the entry"]:
+                moves.clear()
+                move()
+
+        flight, went = torch._rust._region_ahead_in_flight, []
+        torch._rust._region_entry_door(door)
+        try:
+            for call in range(20):
+                x = torch.randn(4, 8, device=device)
+                if call == 10:
+                    moves.append("behind the entry")
+                before = flight()
+                with torch.no_grad():
+                    if call == 15:
+                        move()
+                    got = compiled(x)
+                    want = twin(x)
+                went.append((flight()[1] - before[1], flight()[2] - before[2]))
+                self.assertEqual(moves, [], msg=f"call {call}")
+                self.assertEqual(got, want, atol=0, rtol=0, msg=f"call {call}")
+                self.assertEqual(
+                    net.last, twin.last, atol=0, rtol=0, msg=f"call {call}"
+                )
+                self.assertEqual(net.calls, twin.calls, msg=f"call {call}")
+        finally:
+            torch._rust._region_entry_door(None)
+        # (launched, taken back) of calls 10 and 15, and of all.
+        self.assertEqual((went[10], went[15]), ((1, 1), (0, 0)), msg=str(went))
+        self.assertEqual(sum(t for _, t in went), 1, msg=str(went))
+        self.assertEqual(log, ["handed"] * (sum(n for n, _ in went) - 1))
+        self.assertGreater(len(log), 8)
+        (row,) = (r for r in vm.regions(compiled) if r["state"] == "region")
+        self.assertIn("read: where the data of a constant is", row["misses"])
+
+    def test_region_ahead_outside_an_entry_launches_nothing(self, device):
+        compiled = vm(ModesWeights().to(device).forward, passes=EARLY)
+        for _ in range(6):
+            with torch.no_grad():
+                compiled(torch.randn(4, 8, device=device))
+        reads = [t.reads for t in torch._rust_inductor.traces if t.reads is not None]
+        before = torch._rust._region_ahead_in_flight()
+        # (No entry is waiting for its comparison: handles are not looked at.)
+        self.assertEqual(torch._rust._region_ahead(reads[-1], 1), 0)
+        self.assertEqual(torch._rust._region_ahead(reads[-1], "no recording"), 0)
+        self.assertEqual(torch._rust._region_ahead(reads[-1]), 0)
+        self.assertEqual(torch._rust._region_ahead_in_flight(), before)
+
+    def test_bind_versions_hands_a_run_ahead_on(self, device):
+        from torch.vm import _bound
+
+        class Version:
+            def __init__(self, checks):
+                self.checks, self.hits, self.misses = checks, 0, {}
+
+        def lowering(ahead):
+            def make(consts):
+                def call(*inputs):
+                    return "called"
+
+                if ahead:
+                    call.ahead, call.kept = (
+                        (lambda *inputs: "asked"),
+                        (lambda handed: handed),
+                    )
+                return call
+
+            return _bound.BoundLowering(make, [1], 2)
+
+        base, top = Version([]), Version([])
+        run = _bound.bind_versions(base, lowering(True), [], [torch.ones(1)])
+        self.assertEqual(
+            (run.ahead(0), run.kept("kept"), base.hits), ("asked", "kept", 1)
+        )
+        # The version every call goes to is the one that is asked.
+        run = _bound.bind_versions(
+            base, lowering(False), [(top, lowering(True))], [torch.ones(1)]
+        )
+        self.assertEqual(
+            (run.ahead(0), run.kept("kept"), top.hits), ("asked", "kept", 1)
+        )
+        # None where a version with guards of its own is tried first, and
+        # none where the lowering names none.
+        guarded = Version([(0, None)])
+        run = _bound.bind_versions(
+            base, lowering(True), [(guarded, lowering(True))], [torch.ones(1)]
+        )
+        self.assertFalse(hasattr(run, "ahead"))
+        run = _bound.bind_versions(base, lowering(False), [], [torch.ones(1)])
+        self.assertFalse(hasattr(run, "ahead"))
 
     @isolated
     def test_input_type_says_which_region_made_the_input(self, device):
@@ -9824,6 +10417,9 @@ class TestVmModesCaptureGivenUp(TestCase):
                     if getattr(getattr(v, t), "__name__", None) == test
                 ]
                 self.assertTrue([t for t in names if f"_{member}_" in f"{t}_"])
+        for key, reason in CAPTURE_GIVEN_UP_ON_AN_ACCELERATOR.items():
+            self.assertIn(key, CAPTURE_GIVEN_UP)
+            self.assertIn(reason, CAPTURE_GIVEN_UP_SAYS, msg=key)
 
 
 if __name__ == "__main__":

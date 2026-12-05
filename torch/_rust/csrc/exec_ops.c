@@ -2698,17 +2698,47 @@ int tr_type_heap(PyTypeObject* tp) {
   return PyType_HasFeature(tp, Py_TPFLAGS_HEAPTYPE);
 }
 
-// The class after `cls` in the order obj's class resolves methods in (what
-// super() in a method of `cls` starts from), borrowed; NULL if there is none.
-PyObject* tr_super_next(PyObject* cls, PyObject* obj) {
-  PyObject* mro = Py_TYPE(obj)->tp_mro;
-  if (mro == NULL || !PyTuple_Check(mro)) {
+// What the class tp ITSELF has under `name`, in its own namespace and in
+// that of no base (borrowed), or NULL: nothing, or the engine does not ask
+// (tr_names_get; counted). What super() finds is that of the first class
+// behind the method's that has the name, and what type's own descriptors
+// read (`__doc__`, `__module__`, `__abstractmethods__`) is that of the
+// class asked. Runs no Python code.
+PyObject* tr_own_lookup(PyTypeObject* tp, PyObject* name) {
+  PyObject* dict = PyType_GetDict(tp);
+  PyObject* found = tr_names_get(dict, name);
+  Py_XDECREF(dict);
+  return found;
+}
+
+// Where the version tag of that namespace is (see tr_dict_version), never
+// NULL. Asked for a class that is not immutable only (no entry is made for
+// one that is): tp_dict is its namespace, the same dict from when the class
+// is made to its end.
+uint64_t* tr_own_version(PyTypeObject* tp) {
+  static uint64_t none;
+  PyObject* dict = tp->tp_dict;
+  return dict != NULL && PyDict_Check(dict) ? &((PyDictObject*)dict)->ma_version_tag : &none;
+}
+
+// Where type's own descriptor under `name` reads what it gives for `obj`,
+// if that is a field of a class that can change: its `__name__`,
+// `__qualname__`, `__bases__`, `__mro__` or `__base__` (what is there is
+// borrowed). NULL: obj is no such class, or `name` is none of them. Runs no
+// Python code and asks no namespace. (A name that is interned is one of them
+// by which object it is; another str, as getattr may be handed, by its
+// text.)
+PyObject** tr_type_field(PyObject* obj, PyObject* name) {
+  if (!PyType_Check(obj) || !PyType_HasFeature((PyTypeObject*)obj, Py_TPFLAGS_HEAPTYPE) || !PyUnicode_CheckExact(name)) {
     return NULL;
   }
-  Py_ssize_t n = PyTuple_GET_SIZE(mro);
-  for (Py_ssize_t i = 0; i + 1 < n; i++) {
-    if (PyTuple_GET_ITEM(mro, i) == cls) {
-      return PyTuple_GET_ITEM(mro, i + 1);
+  PyTypeObject* tp = (PyTypeObject*)obj;
+  PyHeapTypeObject* heap = (PyHeapTypeObject*)obj;
+  PyObject* names[] = {ID(__name__), ID(__qualname__), ID(__bases__), ID(__mro__), ID(__base__)};
+  PyObject** fields[] = {&heap->ht_name, &heap->ht_qualname, &tp->tp_bases, &tp->tp_mro, (PyObject**)&tp->tp_base};
+  for (int i = 0; i < 5; i++) {
+    if (names[i] != NULL && (name == names[i] || (!PyUnicode_CHECK_INTERNED(name) && PyUnicode_Compare(name, names[i]) == 0))) {
+      return fields[i];
     }
   }
   return NULL;
@@ -3234,6 +3264,32 @@ PyObject* tr_slot_get(PyObject* obj, PyObject* name) {
   return x;
 }
 
+// Who answers a load that goes by `d`, what a class has under the name. 0:
+// C code that runs none of the program's (a getset, a member, the field of
+// a namedtuple, one with no __get__, a property with no getter). 1: a
+// function of Python's, the getter of a property or the __get__ of d's
+// class: its frame is the first code to run. 2: other C code (a property
+// over operator.attrgetter or len), which looks up what no frame reads
+// before it answers or comes to one. *by: what a property calls (borrowed),
+// or NULL. Runs no Python code.
+int tr_descr_answers(PyObject* d, PyObject** by) {
+  PyTypeObject* tp = Py_TYPE(d);
+  *by = NULL;
+  // (The class of a namedtuple's fields is in no header: an immutable
+  // class, which no class statement makes, by the name C code gave it.)
+  if (tp->tp_descr_get == NULL || tp == &PyGetSetDescr_Type || tp == &PyMemberDescr_Type ||
+      (PyType_HasFeature(tp, Py_TPFLAGS_IMMUTABLETYPE) && strcmp(tp->tp_name, "collections._tuplegetter") == 0)) {
+    return 0;
+  }
+  if (tp->tp_descr_get == PyProperty_Type.tp_descr_get) {
+    *by = ((tr_propertyobject*)d)->prop_get;
+    return *by == NULL ? 0 : PyFunction_Check(*by) ? 1 : 2;
+  }
+  int refused = 0;
+  PyObject* get = PyType_HasFeature(tp, Py_TPFLAGS_HEAPTYPE) ? class_lookup(tp, ID(__get__), &refused) : NULL;
+  return get != NULL && PyFunction_Check(get) ? 1 : 2;
+}
+
 // Whether subscript stores into (and deletions from) an instance of tp run
 // Python code of the class (its __setitem__ / __delitem__), or may: a
 // class that is not asked (class_lookup) is taken for one that does.
@@ -3280,4 +3336,51 @@ int tr_calls_builtin(PyObject* callable) {
   return PyCFunction_Check(callable) || Py_IS_TYPE(callable, &PyMethodDescr_Type) ||
       Py_IS_TYPE(callable, &PyClassMethodDescr_Type) || Py_IS_TYPE(callable, &PyWrapperDescr_Type) ||
       Py_IS_TYPE(callable, &_PyMethodWrapper_Type);
+}
+
+// cudaGraphLaunch(exec, stream) of the CUDA runtime the process has loaded,
+// for a region whose run is started ahead of its entry checks (region.rs,
+// THE RUN AHEAD): what torch.cuda.CUDAGraph.replay comes to for a graph that
+// draws no numbers, made here because that method lets other threads have
+// the interpreter while it launches. 0: launched. -1: the process has no
+// such runtime (nothing was launched); else the runtime's error (nothing
+// was launched, and the error the runtime keeps for its next caller is
+// taken off again: a refused launch is not an error of the program's next
+// CUDA call). The handles are the caller's word. Runs no Python code and
+// releases nothing.
+int tr_cuda_graph_launch(void* exec, void* stream) {
+  static int (*launch)(void*, void*) = NULL;
+  static int (*last)(void) = NULL;
+  if (launch == NULL) {
+    launch = (int (*)(void*, void*))dlsym(RTLD_DEFAULT, "cudaGraphLaunch");
+    last = (int (*)(void))dlsym(RTLD_DEFAULT, "cudaGetLastError");
+    if (launch == NULL) {
+      return -1;
+    }
+  }
+  int e = launch(exec, stream);
+  if (e != 0 && last != NULL) {
+    last();
+  }
+  return e;
+}
+
+// cudaStreamSynchronize(stream), then cudaMemcpy of n bytes of device memory
+// at src to dst, by the CUDA runtime the process has loaded: for the proof
+// of a take-back (region.rs, _cuda_peek). 0: read. -1: the process has no
+// such runtime; else the runtime's error. The addresses are the caller's
+// word. Runs no Python code and releases nothing.
+int tr_cuda_peek(void* stream, void* dst, const void* src, size_t n) {
+  static int (*synchronize)(void*) = NULL;
+  static int (*copy)(void*, const void*, size_t, int) = NULL;
+  if (synchronize == NULL || copy == NULL) {
+    synchronize = (int (*)(void*))dlsym(RTLD_DEFAULT, "cudaStreamSynchronize");
+    copy = (int (*)(void*, const void*, size_t, int))dlsym(RTLD_DEFAULT, "cudaMemcpy");
+    if (synchronize == NULL || copy == NULL) {
+      return -1;
+    }
+  }
+  int e = synchronize(stream);
+  // (2: cudaMemcpyDeviceToHost.)
+  return e != 0 ? e : copy(dst, src, n, 2);
 }

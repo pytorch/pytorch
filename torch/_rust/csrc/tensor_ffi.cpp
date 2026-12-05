@@ -906,6 +906,44 @@ size_t tensor_keys_hold(
   return held;
 }
 
+bool tensor_homes_are(
+    ::rust::Slice<const size_t> objs,
+    ::rust::Slice<const size_t> homes) noexcept {
+  const size_t n = objs.size();
+  const size_t* const obj_at = objs.data();
+  const size_t* const home_at = homes.data();
+  if (homes.size() != 2 * n || !THPVariableClass) {
+    return false;
+  }
+  return edge(false, [&] {
+    const size_t ahead = 4;
+    for (size_t i = 0; i < n; ++i) {
+      for (int step = 0; step < 3; ++step) {
+        const size_t next = i + (3 - step) * ahead;
+        if (next < n) {
+          fetch_ahead(obj_at[next], step);
+        }
+      }
+      // NOLINTNEXTLINE(performance-no-int-to-ptr)
+      PyObject* obj = reinterpret_cast<PyObject*>(obj_at[i]);
+      std::uintptr_t home = 0;
+      std::uintptr_t storage = 0;
+      if (!PyType_IsSubtype(Py_TYPE(obj), (PyTypeObject*)THPVariableClass)) {
+        return false;
+      }
+      // (As tensor_keys_hold says a tensor without a home: 0 and 0.)
+      if (!home_of(THPVariable_Unpack(obj), home, storage)) {
+        home = 0;
+        storage = 0;
+      }
+      if (home != home_at[2 * i] || storage != home_at[2 * i + 1]) {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
 // For printing: no name is the empty string.
 ::rust::String dtype_name(int8_t dtype) noexcept {
   return edge(::rust::String(), [&]() -> ::rust::String {

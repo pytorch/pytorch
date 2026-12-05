@@ -68,12 +68,32 @@
 //     object; a class on the way must be the class defined there, in a
 //     module of torch's, not one a torch module only names. A frame of
 //     the router itself is asked (A) again.
+//     ONE FUNCTION OF TORCHGEN is the operator's too, by the closed list
+//     (`LISTED`): torchgen.native_aot_decl.decl_id_for_op, by its module's
+//     name and its code's qualified name, itself standing there. A
+//     router's first frame for an operator in a process asks the
+//     registry's coverage of embedded kernels
+//     (torch/_native/aot_manifest.py), which names the operator's
+//     declaration with it: it reads its argument, a str the coverage
+//     holds, and returns `str.replace` of it, so that it enters no frame
+//     and writes nothing. No other function of that module is of the list,
+//     and no other module that is named `torchgen` or `torchgen.*`: a name
+//     under PyTorch's other package says nothing of whose the code is (a
+//     program's file found on torchgen's path has one). Only the first
+//     frame: a program that calls the operator before the engine does
+//     never shows it. THE DECLARATION'S OWN FUNCTION IS NOT of the list:
+//     where the library of embedded kernels has no predicate in C++ for
+//     the operator and serves the device, the coverage calls the
+//     declaration's `covered_axes`, a function of a file that the registry
+//     loads by its path under a name that is none of torch's and that is in
+//     no table of loaded modules. Nothing tells it from a file a program
+//     loads so: the operator is in no region there.
 //     THE LAUNCH OF A KERNEL. PyTorch's own implementations launch their
 //     kernels through Triton, whose launcher is Python. Its frames, and no
 //     others, are the operator's too, by a closed list: a function of a
 //     module `triton` or `triton.*`, by the same test (the globals of the
 //     loaded module of that name; it stands where the qualified name of
-//     its code says); of the standard library exactly the functions
+//     its code says); of the standard library exactly its functions of
 //     `LISTED` (what an import of a module that is loaded and
 //     functools.wraps enter), each itself standing there; and Triton's
 //     binder, a function it makes with exec for each kernel, which has no
@@ -171,19 +191,22 @@
 //     instruction of the body such a call is judged by the rule table;
 //     here nobody judges it (the operands are asked: rule A);
 //   - THE BOUNDARY: code that a program makes on the namespace of a torch
-//     or Triton module (or of the listed standard-library functions'
-//     modules), or by changing those modules' objects, is taken for the
-//     library's. A function made with types.FunctionType on such a
-//     namespace and put where a walk of rule B ends (bound under its name
-//     there; under `__wrapped__` in the dict of whatever object the
-//     namespace has under the last name of the code's qualified name, a
-//     class or a module of the standard library that the module only names
-//     too); the code of one of the library's functions replaced
-//     (`f.__code__ = ...`); a module of the program's put into the table
-//     of loaded modules under a name of the library's; a node of its own
-//     under an id the registry gave to one of PyTorch's; a function put in
-//     the binder's place in a kernel of PyTorch's; a hook bound in a class
-//     of Triton's knobs. The walks are not extended against these;
+//     or Triton module (or of a listed function's module: those of the
+//     standard library and torchgen.native_aot_decl), or by changing those
+//     modules' objects, is taken for the library's. A function made with
+//     types.FunctionType on such a namespace and put where a walk of rule B
+//     ends (bound under its name there; under `__wrapped__` in the dict of
+//     whatever object the namespace has under the last name of the code's
+//     qualified name, a class or a module of the standard library that the
+//     module only names too); the code of one of the library's functions
+//     replaced (`f.__code__ = ...`); a module of the program's put into the
+//     table of loaded modules under a name of the library's; a node of its
+//     own under an id the registry gave to one of PyTorch's; a function put
+//     in the binder's place in a kernel of PyTorch's; a hook bound in a
+//     class of Triton's knobs. The walks are not extended against these.
+//     Of a listed function's module only the listed name is the library's:
+//     what a program binds there under another name, and every function of
+//     another module named under `torchgen`, is the program's;
 //   - the calls behind the traced one: a region is made of what ran under
 //     the operator when it was traced. An override or a kernel that a
 //     program registers afterwards, or a hook it gives Triton afterwards,
@@ -328,15 +351,20 @@ unsafe fn torchs(globals: *mut PyObject) -> bool {
     loaded_as(globals).is_some_and(|name| of(name, b"torch"))
 }
 
-// The functions of the standard library that a warm launch of a Triton
-// kernel enters under PyTorch's own implementation, by the module's name
-// and the qualified name of the code: each must be the function that
-// stands there (the import of a module that is loaded; functools.wraps).
-const LISTED: [(&[u8], &[u8]); 4] = [
+// The functions of no module of torch's or Triton's that are the operator's
+// under PyTorch's own router, by the module's name and the qualified name
+// of the code: each must be the function that stands there. Of the
+// standard library, what a warm launch of a Triton kernel enters under
+// PyTorch's own implementation (the import of a module that is loaded;
+// functools.wraps); of torchgen, the one function the registry's coverage
+// names an operator's declaration with (rule B of the head: it reads its
+// argument only). A module's name alone lists nothing.
+const LISTED: [(&[u8], &[u8]); 5] = [
     (b"importlib._bootstrap", b"ModuleSpec.parent"),
     (b"importlib._bootstrap", b"_handle_fromlist"),
     (b"functools", b"wraps"),
     (b"functools", b"update_wrapper"),
+    (b"torchgen.native_aot_decl", b"decl_id_for_op"),
 ];
 
 // The qualified name of the code of `frame`, or nothing where it is not

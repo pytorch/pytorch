@@ -137,6 +137,17 @@ CAPTURE_GIVEN_UP = {
     "TestVmTensorStores.test_lists_a_store_reads_its_index_from_change_in_place_with_the_pass_that_takes_writes/stores_under_a_mask_that_is_kept": "makes a tensor from Python data",
 }
 
+# The entries that are the CPU's alone, with why. A float read by `.item()`
+# from a tensor on the CPU is kept inside a trace, so the capture of the
+# block is what holds it or gives it up. Read from a tensor on an
+# accelerator, where the read waits for the device, it is where a region
+# ends whatever the capture is (exec/value_reads.rs): the block in front of
+# the read is a region there, and the assertion under `else` holds. The
+# value is what the other devices do, in six words at most.
+CAPTURE_GIVEN_UP_ON_THE_CPU = {
+    "TestVmFloatArguments.test_predicate_on_a_value_read_from_a_tensor": "an accelerator's read ends a region",
+}
+
 # Why a trace is no region: its log is no graph at the record of that number.
 NO_GRAPH = "the operator log of its run is no graph at operator {}: {}"
 FILLED_FROM_DATA = (
@@ -152,7 +163,9 @@ def capture_given_up(test, rows, why, member=None):
     capture is given up) are asserted to be no region: each is refused with
     the sentence ``why`` and never ran a region. A place that is a region
     fails the test with what to do then: the entry is taken out of the
-    record, and the assertion under the caller's ``else`` holds again."""
+    record, and the assertion under the caller's ``else`` holds again. An
+    entry of CAPTURE_GIVEN_UP_ON_THE_CPU is of the record on the CPU only:
+    on another device the caller's ``else`` is what is asserted."""
     cls, name = type(test).__name__, test._testMethodName
     for device in ("CPU", "CUDA"):
         cls, name = cls.removesuffix(device), name.removesuffix("_" + device.lower())
@@ -163,6 +176,8 @@ def capture_given_up(test, rows, why, member=None):
         fit = [t for t in tests if key == t or key.startswith(t + "_")]
         key = max(fit, key=len, default=key) + "/" + member
     if key not in CAPTURE_GIVEN_UP:
+        return False
+    if key in CAPTURE_GIVEN_UP_ON_THE_CPU and test.device_type != "cpu":
         return False
     test.assertTrue(rows, msg=f"{key}: no place to hold against the record")
     for row in rows:
@@ -3383,6 +3398,214 @@ class ReadsNumberChild(ReadsNumber):
         return True
 
 
+class ReadsStageBase:
+    def scale(self):
+        return 2.0
+
+    @classmethod
+    def bias(cls):
+        return 0.5
+
+
+class ReadsStageOther:
+    def scale(self):
+        return 5.0
+
+    @classmethod
+    def bias(cls):
+        return 0.25
+
+
+class ReadsStage(ReadsStageBase):
+    """Its methods ask super()."""
+
+    def scale(self):
+        return super().scale() + 1
+
+    @classmethod
+    def bias(cls):
+        return super().bias() * 2
+
+
+class ReadsStageLeft(ReadsStageBase):
+    pass
+
+
+class ReadsStageRight(ReadsStageBase):
+    def scale(self):
+        return 3.0
+
+
+class ReadsStageBoth(ReadsStageLeft, ReadsStageRight):
+    """super() in its method finds what the second of its bases has."""
+
+    def scale(self):
+        return super().scale() + 1
+
+
+class ReadsTable(dict):
+    pass
+
+
+class ReadsTableDoubled(dict):
+    def __getitem__(self, key):
+        return dict.__getitem__(self, key) * 2
+
+
+class ReadsRows(list):
+    pass
+
+
+class ReadsKindMeta(type):
+    scale = 2.0
+
+
+class ReadsKindOtherMeta(type):
+    scale = 5.0
+
+
+class ReadsKind(metaclass=ReadsKindMeta):
+    bias = 1.0
+
+    def __class_getitem__(cls, key):
+        return 2.0
+
+
+class ReadsNamed:
+    __name__ = "ab"
+
+
+class ReadsNamedOther:
+    __name__ = "abcde"
+
+
+class ReadsNamedChild(ReadsNamed):
+    pass
+
+
+class ReadsGetter:
+    """What a class has under a name, asked by its __get__ on a read."""
+
+    def __get__(self, obj, cls):
+        return 2.0
+
+
+class ReadsFactor(float):
+    pass
+
+
+class ReadsGot:
+    value = ReadsGetter()
+    factor = ReadsFactor(2.0)
+    kind = ReadsKind
+
+
+class ReadsAsked:
+    """Answers by how often its __get__ was asked; `raises`: every second
+    time it raises instead."""
+
+    def __init__(self, raises):
+        self.asked, self.raises = 0, raises
+
+    def __get__(self, obj, cls):
+        self.asked += 1
+        if self.raises and self.asked % 2 == 0:
+            raise ValueError("asked twice")
+        return "a" * self.asked
+
+
+class ReadsTaker:
+    """Takes a store and answers no load."""
+
+    def __set__(self, obj, value):
+        pass
+
+
+class ReadsTakenMeta(type):
+    held = ReadsTaker()
+
+
+class ReadsTakenBase(metaclass=ReadsTakenMeta):
+    pass
+
+
+class ReadsTaken(ReadsTakenBase):
+    pass
+
+
+class ReadsModuleScaled(types_module.ModuleType):
+    factor = property(lambda self: 5.0)
+    absent = 5.0
+
+
+class ReadsModuleAsked(types_module.ModuleType):
+    def __getattribute__(self, name):
+        return 5.0
+
+
+class ReadsModuleOpen(types_module.ModuleType):
+    pass
+
+
+class ReadsSlottedOpen:
+    """Answers 2.0 for a slot that holds nothing."""
+
+    __slots__ = ("factor",)
+
+    def __getattr__(self, name):
+        return 2.0
+
+
+class ReadsThrough:
+    """Properties whose getters are C code, and what each comes to."""
+
+    factor = property(operator.attrgetter("held"))
+    called = property(operator.methodcaller("get"))
+    first = property(operator.itemgetter(0))
+    size = property(len)
+
+    def get(self):
+        return 2.0
+
+    def __getitem__(self, at):
+        return 2.0
+
+    def __len__(self):
+        return 2
+
+
+class ReadsThroughOpen(ReadsThrough):
+    """Answers 2.0 for what it does not hold."""
+
+    def __getattr__(self, name):
+        return 2.0
+
+    def above(self):
+        return super().factor
+
+
+class ReadsThroughMeta(type):
+    factor = property(operator.attrgetter("held"))
+
+    def __getattr__(cls, name):
+        return 2.0
+
+
+class ReadsThroughKind(metaclass=ReadsThroughMeta):
+    pass
+
+
+class ReadsCached:
+    held = 2.0
+
+    @functools.cached_property
+    def factor(self):
+        return self.held
+
+
+ReadsPair = collections.namedtuple("ReadsPair", "factor other")
+
+
 class ReadsConfig:
     bias = 1.0
 
@@ -3403,6 +3626,13 @@ class ReadsSlotted:
 
     def __init__(self):
         self.factor = 2.0
+
+
+class ReadsSlottedChild(ReadsSlotted):
+    __slots__ = ()
+
+    def above(self):
+        return super().factor
 
 
 class ReadsNet(torch.nn.Module):
@@ -3503,6 +3733,18 @@ def reads_through(inner):
 
 def reads_apply_other(self, y):
     return y * 3
+
+
+def reads_two(self):
+    return 2
+
+
+def reads_five(self):
+    return 5
+
+
+def reads_named(self, name):
+    return "ab"
 
 
 def region_runs():
@@ -4087,6 +4329,693 @@ class TestVmReads(TestCase):
                 ReadsApartChild, "__bases__", (ReadsPlain,) if second else (ReadsApart,)
             ),
             new_code=True,
+        )
+
+    @isolated
+    def test_bases_of_a_class_whose_method_asks_super(self, device):
+        # super() finds a name in the classes behind the method's class, in
+        # the order the object's class resolves names in.
+        thing, bases = ReadsStage(), ((ReadsStageBase,), (ReadsStageOther,))
+        self.alternating(
+            device,
+            reads_through(lambda y: y * thing.scale()),
+            lambda second: setattr(ReadsStage, "__bases__", bases[second]),
+            new_code=True,
+        )
+
+    @isolated
+    def test_bases_of_a_class_whose_classmethod_asks_super(self, device):
+        bases = ((ReadsStageBase,), (ReadsStageOther,))
+        self.alternating(
+            device,
+            reads_through(lambda y: y * ReadsStage.bias()),
+            lambda second: setattr(ReadsStage, "__bases__", bases[second]),
+            new_code=True,
+        )
+
+    @isolated
+    def test_method_super_finds_in_the_second_base_bound_anew(self, device):
+        # The class right behind the method's has the name from a base that
+        # comes after the second base: super() does not ask it there.
+        thing, methods = (
+            ReadsStageBoth(),
+            (vars(ReadsStageRight)["scale"], vars(ReadsStageOther)["scale"]),
+        )
+        self.alternating(
+            device,
+            reads_through(lambda y: y * thing.scale()),
+            lambda second: setattr(ReadsStageRight, "scale", methods[second]),
+            new_code=True,
+        )
+
+    @isolated
+    def test_attribute_of_a_class_found_on_its_metaclass(self, device):
+        self.alternating(
+            device,
+            reads_through(lambda y: y * ReadsKind.scale),
+            lambda second: setattr(ReadsKindMeta, "scale", 5.0 if second else 2.0),
+        )
+
+    @isolated
+    def test_metaclass_of_a_class_whose_attribute_is_read(self, device):
+        self.alternating(
+            device,
+            reads_through(lambda y: y * ReadsKind.scale),
+            lambda second: setattr(
+                ReadsKind, "__class__", ReadsKindOtherMeta if second else ReadsKindMeta
+            ),
+        )
+
+    def method_added(self, device, cls, name, method, fn):
+        # `fn` while `cls` has no `name` of its own and while it has `method`
+        # there.
+        def switch(second):
+            if second:
+                setattr(cls, name, method)
+            elif name in vars(cls):
+                delattr(cls, name)
+
+        self.alternating(device, reads_through(fn), switch, new_code=True)
+
+    @isolated
+    def test_property_added_to_the_metaclass_of_a_class(self, device):
+        # A property of the metaclass is asked before the class itself.
+        self.method_added(
+            device,
+            ReadsKindMeta,
+            "bias",
+            property(lambda cls: 3.0),
+            lambda y: y + ReadsKind.bias,
+        )
+
+    @isolated
+    def test_getattr_added_to_the_metaclass_of_a_class(self, device):
+        self.method_added(
+            device,
+            ReadsKindMeta,
+            "__getattr__",
+            lambda cls, name: 5.0,
+            lambda y: y * getattr(ReadsKind, "absent", 2.0),
+        )
+
+    @isolated
+    def test_class_getitem_bound_anew_on_a_class_that_is_subscripted(self, device):
+        methods = (
+            vars(ReadsKind)["__class_getitem__"],
+            classmethod(lambda cls, key: 5.0),
+        )
+        self.alternating(
+            device,
+            reads_through(lambda y: y * ReadsKind["a"]),
+            lambda second: setattr(ReadsKind, "__class_getitem__", methods[second]),
+            new_code=True,
+        )
+
+    @isolated
+    def test_init_bound_anew_on_a_class_that_is_called(self, device):
+        def init(self):
+            self.factor = 5.0
+
+        methods = (vars(ReadsConfig)["__init__"], init)
+        self.alternating(
+            device,
+            reads_through(lambda y: y * ReadsConfig().factor),
+            lambda second: setattr(ReadsConfig, "__init__", methods[second]),
+            new_code=True,
+        )
+
+    @isolated
+    def test_new_added_to_a_class_that_is_called(self, device):
+        # What a __new__ hands out that is no object of the class is not
+        # set up by the class's __init__.
+        other = ReadsPlain()
+        other.factor = 5.0
+        self.method_added(
+            device,
+            ReadsConfig,
+            "__new__",
+            lambda cls: other,
+            lambda y: y * ReadsConfig().factor,
+        )
+
+    @isolated
+    def test_call_added_to_the_metaclass_of_a_class_that_is_called(self, device):
+        other = ReadsPlain()
+        other.factor = 5.0
+        self.method_added(
+            device,
+            ReadsKindMeta,
+            "__call__",
+            lambda cls: other,
+            lambda y: y * getattr(ReadsKind(), "factor", 2.0),
+        )
+
+    @isolated
+    def test_name_of_a_class(self, device):
+        # type's own descriptors answer from the class without a word in its
+        # namespace: the value read is what the region is entered on.
+        self.alternating(
+            device,
+            reads_through(lambda y: y * len(ReadsKind.__name__)),
+            lambda second: setattr(
+                ReadsKind, "__name__", "Kind" if second else "ReadsKind"
+            ),
+        )
+
+    @isolated
+    def test_bases_of_a_class_read_as_an_attribute(self, device):
+        bases = ((ReadsApart,), (ReadsPlain,))
+        self.alternating(
+            device,
+            reads_through(
+                lambda y: y * 3 if ReadsApartChild.__bases__[0] is ReadsPlain else y - 1
+            ),
+            lambda second: setattr(ReadsApartChild, "__bases__", bases[second]),
+            new_code=True,
+        )
+
+    @parametrize("first", ("class", "object"))
+    @isolated
+    def test_name_of_a_class_and_of_an_object_of_it(self, device, first):
+        # type's descriptor answers the class, and what the class's bases
+        # have under the same name answers an object of it.
+        child, bases = ReadsNamedChild(), ((ReadsNamed,), (ReadsNamedOther,))
+        fns = {
+            "class": lambda y: y * len(ReadsNamedChild.__name__) + len(child.__name__),
+            "object": lambda y: y * len(child.__name__) + len(ReadsNamedChild.__name__),
+        }
+        self.alternating(
+            device,
+            reads_through(fns[first]),
+            lambda second: setattr(ReadsNamedChild, "__bases__", bases[second]),
+        )
+
+    @isolated
+    def test_abstractmethods_of_a_class_that_has_none(self, device):
+        # type's descriptor has no answer while the class's namespace has
+        # nothing there: hasattr says so, and getattr hands its default.
+        methods = frozenset(("scale",))
+
+        def switch(second):
+            if second:
+                ReadsKind.__abstractmethods__ = methods
+            elif "__abstractmethods__" in vars(ReadsKind):
+                del ReadsKind.__abstractmethods__
+
+        def fn(y):
+            y = y + float(hasattr(ReadsKind, "__abstractmethods__"))
+            return y * len(getattr(ReadsKind, "__abstractmethods__", "ab"))
+
+        self.alternating(device, reads_through(fn), switch)
+
+    @isolated
+    def test_set_added_to_the_class_of_a_descriptor(self, device):
+        # With a __set__ of its class a descriptor is asked before the
+        # object's own value, without one after it.
+        thing = ReadsGot()
+        vars(thing)["value"] = 5.0
+        self.method_added(
+            device,
+            ReadsGetter,
+            "__set__",
+            lambda self, obj, value: None,
+            lambda y: y * thing.value,
+        )
+
+    @isolated
+    def test_get_bound_anew_on_the_class_of_a_descriptor(self, device):
+        thing, methods = (
+            ReadsGot(),
+            (vars(ReadsGetter)["__get__"], lambda self, obj, cls: 5.0),
+        )
+        self.alternating(
+            device,
+            reads_through(lambda y: y * thing.value),
+            lambda second: setattr(ReadsGetter, "__get__", methods[second]),
+            new_code=True,
+        )
+
+    @isolated
+    def test_get_added_to_the_class_of_what_a_class_has(self, device):
+        thing = ReadsGot()
+        self.method_added(
+            device,
+            ReadsFactor,
+            "__get__",
+            lambda self, obj, cls: 5.0,
+            lambda y: y * thing.factor,
+        )
+
+    @isolated
+    def test_get_bound_anew_on_the_class_of_what_torch_tensor_has(self, device):
+        # A name a tensor does not have of its own is its class's to answer.
+        methods = (vars(ReadsGetter)["__get__"], lambda self, obj, cls: 5.0)
+        torch.Tensor.gain = ReadsGetter()
+        self.alternating(
+            device,
+            reads_through(lambda y: y * y.gain),
+            lambda second: setattr(ReadsGetter, "__get__", methods[second]),
+            new_code=True,
+        )
+
+    @isolated
+    def test_class_of_a_dict_that_is_subscripted(self, device):
+        # A dict of a subclass answers a subscript by the __getitem__ of
+        # its class.
+        kept = ReadsConfig()
+        kept.table = ReadsTable(a=2.0)
+        self.alternating(
+            device,
+            reads_through(lambda y: y * kept.table["a"]),
+            lambda second: setattr(
+                kept.table, "__class__", ReadsTableDoubled if second else ReadsTable
+            ),
+            new_code=True,
+        )
+
+    @parametrize("name", ("__getitem__", "__contains__"))
+    @isolated
+    def test_method_added_to_the_class_of_a_dict(self, device, name):
+        kept = ReadsConfig()
+        kept.table = ReadsTable(a=2.0)
+        self.method_added(
+            device,
+            ReadsTable,
+            name,
+            lambda self, key: 5.0,
+            lambda y: y * (kept.table["a"] + ("b" in kept.table)),
+        )
+
+    @isolated
+    def test_getitem_added_to_the_class_of_a_list(self, device):
+        kept = ReadsConfig()
+        kept.rows = ReadsRows([2.0, 3.0])
+        self.method_added(
+            device,
+            ReadsRows,
+            "__getitem__",
+            lambda self, key: 5.0,
+            lambda y: y * kept.rows[0],
+        )
+
+    @isolated
+    def test_missing_bound_anew_on_the_class_of_a_dict(self, device):
+        kept, methods = (
+            ReadsConfig(),
+            (vars(MissingHalf)["__missing__"], vars(MissingOther)["__missing__"]),
+        )
+        kept.table = MissingHalf(other=0.125)
+        self.alternating(
+            device,
+            reads_through(lambda y: y * (kept.table["n"] + 0.25)),
+            lambda second: setattr(MissingHalf, "__missing__", methods[second]),
+            new_code=True,
+        )
+
+    @isolated
+    def test_getattr_added_to_a_python_module(self, device):
+        # A module's __getattr__ answers for the names the module lacks: the
+        # region is entered while the module has none.
+        row = self.asked(
+            device,
+            lambda: hasattr(READS_MODULE, "absent"),
+            lambda: setattr(READS_MODULE, "__getattr__", lambda name: 5.0),
+        )
+        self.assertEqual(row["state"], "region", msg=str(row))
+        self.assertGreater(row["runs"], 0, msg=str(row))
+        self.assertIn("read: a namespace or a container", row["misses"], msg=str(row))
+
+    @isolated
+    def test_method_added_nearer_than_the_one_super_finds(self, device):
+        thing = ReadsStageBoth()
+        self.method_added(
+            device,
+            ReadsStageLeft,
+            "scale",
+            lambda self: 5.0,
+            lambda y: y * thing.scale(),
+        )
+
+    @parametrize("how", ("load", "getattr"))
+    @isolated
+    def test_abstractmethods_answered_by_the_getattr_of_a_metaclass(self, device, how):
+        # type's descriptor has no answer while the class's namespace has
+        # nothing there, and the metaclass's __getattr__ answers instead.
+        ReadsKindMeta.__getattr__ = reads_named
+        methods, name = frozenset(("scale", "bias", "apply")), "__abstractmethods__"
+        fns = {
+            "load": lambda y: y * len(ReadsKind.__abstractmethods__),
+            "getattr": lambda y: y * len(getattr(ReadsKind, name, "a")),
+        }
+
+        def switch(second):
+            if second:
+                ReadsKind.__abstractmethods__ = methods
+            elif "__abstractmethods__" in vars(ReadsKind):
+                del ReadsKind.__abstractmethods__
+
+        self.alternating(device, reads_through(fns[how]), switch)
+
+    @parametrize("name", ("__doc__", "__annotations__"))
+    @isolated
+    def test_get_of_what_a_class_has_under_a_name_of_type(self, device, name):
+        # type's descriptor hands on what the class's namespace has there
+        # by its __get__.
+        getter = ReadsGetter()
+        fns = {
+            "__doc__": lambda y: y * ReadsPlain.__doc__,
+            "__annotations__": lambda y: y * ReadsPlain.__annotations__,
+        }
+        self.alternating(
+            device,
+            reads_through(fns[name]),
+            lambda second: setattr(ReadsPlain, name, 5.0 if second else getter),
+        )
+
+    @isolated
+    def test_classmethod_a_class_has_as_its_doc(self, device):
+        methods = (classmethod(lambda cls: "ab"), classmethod(lambda cls: "abcde"))
+        self.alternating(
+            device,
+            reads_through(lambda y: y * len(ReadsPlain.__doc__())),
+            lambda second: setattr(ReadsPlain, "__doc__", methods[second]),
+            new_code=True,
+        )
+
+    @parametrize("raises", (False, True))
+    @isolated
+    def test_doc_of_a_class_is_asked_once_a_call(self, device, raises):
+        # What a class has as __doc__ answers by its __get__, code of the
+        # program's: a region's entry asks type's descriptor for nothing.
+        doc = ReadsAsked(raises)
+        ReadsPlain.__doc__ = "ab"
+        g = vm(reads_through(lambda y: y * len(ReadsPlain.__doc__)), passes=EARLY)
+        for call in range(14):
+            if call == 6:
+                ReadsPlain.__doc__ = doc
+            x, before, got = torch.randn(4, 8, device=device), doc.asked, None
+            try:
+                got = g(x)
+            except ValueError:
+                self.assertTrue(raises and doc.asked % 2 == 0, msg=f"call {call}")
+            self.assertEqual(doc.asked - before, int(call >= 6), msg=f"call {call}")
+            if got is not None:
+                self.assertFalse(raises and call >= 6 and doc.asked % 2 == 0)
+                want = (x.sin() + 1) * (doc.asked if call >= 6 else 2)
+                self.assertEqual(
+                    got, want.tanh().cos().exp(), atol=0, rtol=0, msg=f"call {call}"
+                )
+
+    def taken(self, cls, value):
+        # `value` into the namespace of `cls`, past the metaclass's
+        # descriptor, which takes every store.
+        taker = vars(ReadsTakenMeta)["held"]
+        del ReadsTakenMeta.held
+        cls.held = value
+        ReadsTakenMeta.held = taker
+
+    @parametrize("held", ("getter", "base", "classmethod", "staticmethod"))
+    @isolated
+    def test_name_a_metaclass_takes_stores_of(self, device, held):
+        # A descriptor of the metaclass that has a __set__ and no __get__
+        # answers no load: the class and its bases do.
+        values = {
+            "getter": (ReadsGetter(), 5.0),
+            "base": (2.0, 5.0),
+            "classmethod": (classmethod(lambda cls: 2.0), classmethod(lambda cls: 5.0)),
+            "staticmethod": (staticmethod(lambda: 2.0), staticmethod(lambda: 5.0)),
+        }[held]
+        cls = ReadsTakenBase if held == "base" else ReadsTaken
+        fn = (
+            (lambda y: y * ReadsTaken.held())
+            if held.endswith("method")
+            else (lambda y: y * ReadsTaken.held)
+        )
+        self.alternating(
+            device,
+            reads_through(fn),
+            lambda second: self.taken(cls, values[second]),
+            new_code=held.endswith("method"),
+        )
+
+    @isolated
+    def test_get_added_to_the_class_of_what_a_class_has_past_its_metaclass(
+        self, device
+    ):
+        self.taken(ReadsTaken, ReadsFactor(2.0))
+        self.method_added(
+            device,
+            ReadsFactor,
+            "__get__",
+            lambda self, obj, cls: 5.0,
+            lambda y: y * ReadsTaken.held,
+        )
+
+    @parametrize("through", ("object", "class", "tensor", "called"))
+    @isolated
+    def test_get_added_to_the_metaclass_of_a_class_that_a_class_has(
+        self, device, through
+    ):
+        # What a class has under a name may be a class: an object of its
+        # metaclass, which says how a load hands it over.
+        thing, other = ReadsGot(), ReadsPlain()
+        other.bias = 5.0
+        torch.Tensor.kind = ReadsKind
+        fns = {
+            "object": lambda y: y * thing.kind.bias,
+            "class": lambda y: y * ReadsGot.kind.bias,
+            "tensor": lambda y: y * y.kind.bias,
+            "called": lambda y: y * thing.kind().bias,
+        }
+        got = (lambda: other) if through == "called" else other
+        self.method_added(
+            device, ReadsKindMeta, "__get__", lambda cls, obj, owner: got, fns[through]
+        )
+
+    @parametrize("cls", (ReadsTable, ReadsRows))
+    @isolated
+    def test_len_added_to_the_class_of_a_container(self, device, cls):
+        # A dict or a list of a subclass is measured by what its class has
+        # as __len__.
+        kept = ReadsConfig()
+        kept.held = cls([2.0, 3.0]) if cls is ReadsRows else cls(a=2.0, b=3.0)
+        self.method_added(
+            device, cls, "__len__", reads_five, lambda y: y * len(kept.held)
+        )
+
+    @parametrize("name", ("__bool__", "__len__"))
+    @isolated
+    def test_truth_of_a_dict_whose_class_gains_a_method(self, device, name):
+        # ... and tested for truth by its __bool__, or else its __len__.
+        kept = ReadsConfig()
+        kept.held = ReadsTable(a=2.0)
+        row = self.asked(
+            device,
+            lambda: bool(kept.held),
+            lambda: setattr(ReadsTable, name, lambda self: False),
+        )
+        self.assertEqual(row["state"], "region", msg=str(row))
+        self.assertGreater(row["runs"], 0, msg=str(row))
+        self.assertIn("read: a class", row["misses"], msg=str(row))
+
+    @isolated
+    def test_len_bound_anew_on_the_metaclass_of_a_class(self, device):
+        # A class is measured, and tested for truth, by what its metaclass
+        # has.
+        methods = (reads_two, reads_five)
+        self.alternating(
+            device,
+            reads_through(lambda y: y * len(ReadsKind)),
+            lambda second: setattr(ReadsKindMeta, "__len__", methods[second]),
+            new_code=True,
+        )
+
+    @isolated
+    def test_bool_added_to_the_metaclass_of_a_class(self, device):
+        row = self.asked(
+            device,
+            lambda: bool(ReadsKind),
+            lambda: setattr(ReadsKindMeta, "__bool__", lambda cls: False),
+        )
+        self.assertEqual(row["state"], "region", msg=str(row))
+        self.assertGreater(row["runs"], 0, msg=str(row))
+        self.assertIn("read: a class", row["misses"], msg=str(row))
+
+    @parametrize("name", ("factor", "absent", "asked"))
+    @isolated
+    def test_class_of_a_python_module(self, device, name):
+        # A module can be given another class, which answers before the
+        # module's own names (a property) and for those it lacks.
+        cls = ReadsModuleAsked if name == "asked" else ReadsModuleScaled
+        classes = (types_module.ModuleType, cls)
+        self.alternating(
+            device,
+            reads_through(lambda y: y * getattr(READS_MODULE, name, 2.0)),
+            lambda second: setattr(READS_MODULE, "__class__", classes[second]),
+            new_code=name != "absent",
+        )
+
+    @parametrize("name", ("__getattribute__", "__getattr__"))
+    @isolated
+    def test_method_added_to_the_class_of_a_python_module(self, device, name):
+        module = ReadsModuleOpen("reads_module_open")
+        module.factor = 2.0
+        fns = {
+            "__getattribute__": lambda y: y * module.factor,
+            "__getattr__": lambda y: y * getattr(module, "absent", 2.0),
+        }
+        self.method_added(
+            device, ReadsModuleOpen, name, lambda self, name: 5.0, fns[name]
+        )
+
+    @isolated
+    def test_slot_that_holds_nothing_answered_by_getattr(self, device):
+        thing = ReadsSlottedOpen()
+
+        def switch(second):
+            if second:
+                thing.factor = 5.0
+            else:
+                with contextlib.suppress(AttributeError):
+                    del thing.factor
+
+        self.alternating(device, reads_through(lambda y: y * thing.factor), switch)
+
+    @parametrize(
+        "through",
+        ("held", "getattr", "method", "item", "len", "hasattr", "metaclass", "super"),
+    )
+    @isolated
+    def test_property_whose_getter_is_c_code(self, device, through):
+        # What such a getter looks up before it answers, or before it comes
+        # to a frame, no frame reads, and an entry that held what it gave
+        # would run it again: the load is no part of a region.
+        thing, other = ReadsThrough(), ReadsThroughOpen()
+        thing.held = 2.0
+        answer, change = {
+            "held": (lambda: thing.factor > 3, lambda: setattr(thing, "held", 5.0)),
+            "getattr": (lambda: other.factor > 3, lambda: setattr(other, "held", 5.0)),
+            "method": (
+                lambda: thing.called > 3,
+                lambda: setattr(ReadsThrough, "get", reads_five),
+            ),
+            "item": (
+                lambda: thing.first > 3,
+                lambda: setattr(ReadsThrough, "__getitem__", lambda self, at: 5.0),
+            ),
+            "len": (
+                lambda: thing.size > 3,
+                lambda: setattr(ReadsThrough, "__len__", reads_five),
+            ),
+            "hasattr": (
+                lambda: hasattr(thing, "factor"),
+                lambda: delattr(thing, "held"),
+            ),
+            "metaclass": (
+                lambda: ReadsThroughKind.factor > 3,
+                lambda: setattr(ReadsThroughKind, "held", 5.0),
+            ),
+            "super": (lambda: other.above() > 3, lambda: setattr(other, "held", 5.0)),
+        }[through]
+        row = self.asked(device, answer, change)
+        self.assertEqual(row["state"], "refused", msg=str(row))
+        self.assertIn("which a property answers by a ", row["why"])
+        self.assertIn("C code whose reads no check covers", row["why"])
+
+    @isolated
+    def test_property_whose_getter_is_c_code_is_asked_once_a_call(self, device):
+        # What the getter comes to is code of the program's from the seventh
+        # call on: it runs once a call, as it does for the function as
+        # written.
+        thing, held = ReadsThrough(), ReadsAsked(False)
+        thing.held = "ab"
+        g = vm(reads_through(lambda y: y * len(thing.factor)), passes=EARLY)
+        for call in range(14):
+            if call == 6:
+                del thing.held
+                ReadsThrough.held = held
+            x, before = torch.randn(4, 8, device=device), held.asked
+            got = g(x)
+            self.assertEqual(held.asked - before, int(call >= 6), msg=f"call {call}")
+            want = (x.sin() + 1) * (held.asked if call >= 6 else 2)
+            self.assertEqual(
+                got, want.tanh().cos().exp(), atol=0, rtol=0, msg=f"call {call}"
+            )
+
+    @isolated
+    def test_slot_of_a_base_asked_through_super(self, device):
+        # What super() finds is the base's descriptor, whatever the class
+        # of the object has under the name: no entry asks that one.
+        thing = ReadsSlottedChild()
+        row = self.asked(
+            device, lambda: thing.above() > 3, lambda: setattr(thing, "factor", 5.0)
+        )
+        self.assertEqual(row["state"], "refused", msg=str(row))
+        self.assertIn("reads .factor of a ReadsSlottedChild by super()", row["why"])
+
+    @parametrize("kind", ("field", "getset", "member", "cached"))
+    @isolated
+    def test_attribute_that_c_code_of_no_program_answers(self, device, kind):
+        # The field of a namedtuple, a getset and a member of a class of C,
+        # and what an object holds under the name of a cached_property:
+        # read as a slot is.
+        thing, value, error = ReadsPlain(), ValueError(2.0), OSError(2, "two")
+        pairs, cached = (ReadsPair(2.0, 3.0), ReadsPair(5.0, 3.0)), ReadsCached()
+        both = ((2.0,), (5.0,))
+        fn, switch = {
+            "field": (
+                lambda y: y * thing.pair.factor,
+                lambda second: setattr(thing, "pair", pairs[second]),
+            ),
+            "getset": (
+                lambda y: y * value.args[0],
+                lambda second: setattr(value, "args", both[second]),
+            ),
+            "member": (
+                lambda y: y * error.errno,
+                lambda second: setattr(error, "errno", 5 if second else 2),
+            ),
+            "cached": (
+                lambda y: y * cached.factor,
+                lambda second: setattr(cached, "factor", 5.0 if second else 2.0),
+            ),
+        }[kind]
+        self.alternating(device, reads_through(fn), switch)
+
+    @parametrize("name", ("__doc__", "__module__"))
+    @isolated
+    def test_name_stored_in_the_namespace_of_a_class_behind_it(self, device, name):
+        # A store into the dict itself moves no tag of the class: what
+        # type's own descriptors read there, the dict's own tag says.
+        space = gc.get_referents(vars(ReadsPlain))[0]
+        fn = {
+            "__doc__": lambda y: y * len(ReadsPlain.__doc__),
+            "__module__": lambda y: y * len(ReadsPlain.__module__),
+        }[name]
+        self.alternating(
+            device,
+            reads_through(fn),
+            lambda second: space.__setitem__(name, "abcde" if second else "ab"),
+        )
+
+    @parametrize("cls", (ReadsStageRight, ReadsStageLeft))
+    @isolated
+    def test_method_stored_in_the_namespace_of_a_class_behind_it(self, device, cls):
+        # And what super() finds, class by class: the one that had it gets
+        # another, and one nearer gets one.
+        thing, space = ReadsStageBoth(), gc.get_referents(vars(cls))[0]
+        was = space.get("scale")
+
+        def switch(second):
+            if second:
+                space["scale"] = reads_five
+            elif was is None:
+                space.pop("scale", None)
+            else:
+                space["scale"] = was
+
+        self.alternating(
+            device, reads_through(lambda y: y * thing.scale()), switch, new_code=True
         )
 
     @isolated
@@ -12244,6 +13173,9 @@ class TestVmCaptureGivenUp(TestCase):
             helpers = [n for n in dir(found) if any(f"self.{n}(" in t for t in sources)]
             sources += [inspect.getsource(getattr(found, n)) for n in helpers]
             self.assertTrue(any("capture_given_up(" in t for t in sources), msg=key)
+            self.assertLessEqual(len(reason.split()), 6, msg=key)
+        for key, reason in CAPTURE_GIVEN_UP_ON_THE_CPU.items():
+            self.assertIn(key, CAPTURE_GIVEN_UP)
             self.assertLessEqual(len(reason.split()), 6, msg=key)
 
 

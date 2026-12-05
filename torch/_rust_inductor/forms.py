@@ -32,7 +32,15 @@ kernel would draw where the operator draws (``binomial``), and the mode
 turns what it returns into stand-ins under a replaced
 ``warnings.showwarning``. An operator with no kernel for stand-ins
 (``binomial``, ``geqrf``, ``batch_norm_update_stats``) raises there and is
-held out.
+held out. ONE KERNEL IS GIVEN HERE (``Pins``): ``_pin_memory``, for which
+the mode has none by its own word ("NYI"), and under which every
+``pin_memory`` of a tensor that is not pinned runs. It needs an accelerator,
+so only a process that has one meets the form. The copy it makes has its
+operand's sizes, strides and dtype, on the CPU; and where the operand is
+pinned already ``pin_memory`` hands back the operand itself, which has the
+same keys (whether a tensor's memory is pinned is a field of its key at a
+region's entry, exec/tensor_key.rs). build.py ``normalize`` rebuilds a
+graph under the same kernel.
 
 NOTHING OF THE PROCESS'S WARNING STATE IS WRITTEN. The filters, the
 registries and ``showwarning`` are one per process, and
@@ -95,6 +103,8 @@ _TRUTHS = frozenset({torch.ops.aten.equal.default, torch.ops.aten.is_nonzero.def
 _VALUES = frozenset(
     {torch.ops.aten._local_scalar_dense.default, torch.ops.aten.item.default}
 )
+# The operator the mode has no kernel for and ``Pins`` has (see the head).
+_PIN = torch.ops.aten._pin_memory.default
 # How many calls on stand-ins a form may take (three questions asked on
 # every path are eight).
 _RUNS = 8
@@ -109,11 +119,28 @@ class _Asked(Exception):
     """A kernel asked one question more than ``_StandIns`` has answers."""
 
 
-class _StandIns(FakeTensorMode):
+class Pins(FakeTensorMode):
+    """A mode of stand-ins with the one kernel that is given here:
+    ``_pin_memory`` makes a stand-in of its operand's sizes, strides, dtype
+    and device. No stand-in is pinned, so every ``pin_memory`` under the
+    mode comes to it."""
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=immutable_dict()):
+        if func is _PIN:
+            x = args[0]
+            with self:
+                return torch.empty_strided(
+                    x.shape, x.stride(), dtype=x.dtype, device=x.device
+                )
+        return super().__torch_dispatch__(func, types, args, kwargs)
+
+
+class _StandIns(Pins):
     """A mode of stand-ins in which a kernel's questions that have two
     answers are answered with ``answers``, in the order they are asked, and
     in which no kernel computes (FakeTensorMode's fallback is off: an
-    operator that has no kernel for stand-ins raises)."""
+    operator that has no kernel for stand-ins raises; ``_pin_memory`` has
+    one, ``Pins``)."""
 
     def __init__(self, answers: tuple[bool, ...]) -> None:
         super().__init__(allow_fallback_kernels=False)

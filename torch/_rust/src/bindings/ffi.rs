@@ -108,6 +108,7 @@ pub mod ffi {
         fn tensor_key(t: &Tensor, out: &mut TensorFacts) -> bool;
         fn tensor_key_is(t: &Tensor, want: &TensorFacts, sizes: &[i64], strides: &[i64]) -> bool;
         fn tensor_keys_hold(objs: &[usize], rows: &[KeyRow], dims: &[i64], names: &[u8], classes: &[usize], homes: &mut [usize], seen: &mut [usize]) -> usize;
+        fn tensor_homes_are(objs: &[usize], homes: &[usize]) -> bool;
 
         fn tensor_sizes(t: &Tensor) -> Result<&[i64]>;
         fn tensor_strides(t: &Tensor) -> Result<&[i64]>;

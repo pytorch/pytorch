@@ -53,7 +53,7 @@ from typing import Any
 import torch
 import torch.fx
 from torch.vm.kernels._shared import calls, val
-from torch.vm.library import _shared, cache_attention
+from torch.vm.library import _shared, cache_attention, one_cuda_graph
 from torch.vm.library._shared import between, Left, NO_LAUNCH, Pass, subset, yes_or_no
 
 
@@ -555,6 +555,14 @@ def attention_step(
         )
     torch.autograd.graph.increment_version((keys, values))
     return out
+
+
+# The kernel writes row ``position`` of ``keys`` and of ``values`` along dim 2, and nothing where the position is out
+# of range (see one_cuda_graph.ROWS).
+one_cuda_graph.ROWS["vmlibrary::attention_step"] = {
+    "keys": (2, "position"),
+    "values": (2, "position"),
+}
 
 
 @attention_step.register_fake

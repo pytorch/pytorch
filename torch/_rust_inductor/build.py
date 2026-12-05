@@ -54,7 +54,6 @@ from typing import Any
 import torch
 import torch.fx
 import torch.utils._pytree as pytree
-from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import (
     disable_proxy_modes_tracing,
     get_proxy_mode,
@@ -137,6 +136,7 @@ _DATA_SIZED_OVERLOADS = frozenset(
     {torch.ops.aten.tensor_split.tensor_indices_or_sections}
 )
 _MASKS = (torch.bool, torch.uint8)
+_PIN_MEMORY = torch.ops.aten.pin_memory.default
 # What a tensor's record says of it that changes only where an operator
 # returns the tensor, and what an operator may also change of a tensor it is
 # not handed: one that takes a tensor of the same storage (a write through a
@@ -274,6 +274,10 @@ class Built:
     left: list[tuple[tuple[int, ...], tuple[int, ...], bool] | None] = (
         dataclasses.field(default_factory=list)
     )
+    # The records of ``pin_memory`` that handed their operand back: it was
+    # pinned, which no record says of a tensor and no stand-in is, so
+    # ``normalize`` makes a copy of such a record. Its callers ask.
+    pinned: list[int] = dataclasses.field(default_factory=list)
 
 
 class _Stop(Exception):
@@ -354,6 +358,7 @@ class _Builder:
         self.unfilled: set[int] = set()
         self.writes_inputs: list[int] = []
         self.draws: list[int] = []
+        self.pinned: list[int] = []
         self.python: list[int] = []
         self.floats: list[tuple[int, int, float]] = []
 
@@ -586,6 +591,8 @@ class _Builder:
             self.writes_inputs.append(at)
         if "draws" in flags:
             self.draws.append(at)
+        if target is _PIN_MEMORY and op["outs"][0][1]["id"] == mine[0][1]["id"]:
+            self.pinned.append(at)
         for _, t in mine:
             self.took[t["storage"]] = at
         made = self.graph.call_function(target, tuple(args), kwargs)
@@ -754,6 +761,7 @@ def build(
         writes=len(b.wrote),
         values=list(values),
         takes=b.takes,
+        pinned=b.pinned,
     )
 
 
@@ -851,7 +859,9 @@ def normalize(built: Built) -> torch.fx.GraphModule:
     read of the inputs and the constants: no operator computes, no code of
     the program runs and no tensor of the program is asked anything (the
     constants are put back by identity at the end). It runs on the calling
-    thread, under a FakeTensorMode and the proxy mode of ``make_fx``; while
+    thread, under a FakeTensorMode (forms.py ``Pins``: with a kernel for
+    ``_pin_memory``; the one mode of every graph, with or without a tensor
+    handed in) and the proxy mode of ``make_fx``; while
     it runs, ``make_fx`` (through ``torch.fx.Tracer.trace``) has its two
     wrappers on ``torch.nn.Module``. The thread's grad mode, autocast and
     default dtype must be the window's: the casts autocast makes are in the
@@ -880,7 +890,12 @@ def normalize(built: Built) -> torch.fx.GraphModule:
     WHAT THE GRAPH LEAVES IN ITS INPUTS: an operator that changes a tensor's
     sizes, strides or ``requires_grad`` in place does so to its stand-in
     here. ``built.left`` has them per input when the graph has run, for the
-    caller to hold against the key the input began with."""
+    caller to hold against the key the input began with.
+
+    WHETHER A TENSOR IS PINNED is the one thing a kernel asks of an operand
+    that no stand-in says: ``pin_memory`` hands a pinned operand back and
+    copies any other, and here it copies. The result is the run's graph only
+    where ``built.pinned`` is empty, which the caller asks first."""
     n = len(built.inputs)
     m = len(built.values)
     source = built.gm.graph
@@ -923,12 +938,14 @@ def normalize(built: Built) -> torch.fx.GraphModule:
         ]
         return out
 
-    with FakeTensorMode():
+    # (``make_fx`` takes the mode that is on for its own: a graph that is
+    # handed no tensor has no stand-in to take it from.)
+    with _forms.Pins():
         fakes = [_fake(f) for f in built.inputs]
         consts = [_fake(f) for f in built.const_facts]
-    gm = make_fx(run, decomposition_table={}, tracing_mode="fake")(
-        *fakes, *built.values, *consts
-    )
+        gm = make_fx(run, decomposition_table={}, tracing_mode="fake")(
+            *fakes, *built.values, *consts
+        )
     placeholders = list(gm.graph.find_nodes(op="placeholder"))
     built.lost = []
     for j, x in enumerate(placeholders[n : n + m]):
