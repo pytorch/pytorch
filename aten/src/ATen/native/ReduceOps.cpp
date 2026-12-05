@@ -16,6 +16,8 @@
 #include <ATen/native/TensorDimApply.h>
 #include <ATen/core/grad_mode.h>
 #include <ATen/TensorSubclassLikeUtils.h>
+#include <ATen/Context.h>
+#include <ATen/detail/CUDAHooksInterface.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -67,6 +69,7 @@
 #include <ATen/ops/dist_native.h>
 #include <ATen/ops/empty.h>
 #include <ATen/ops/empty_like.h>
+#include <ATen/ops/empty_strided.h>
 #include <ATen/ops/equal_native.h>
 #include <ATen/ops/exp.h>
 #include <ATen/ops/gather.h>
@@ -1281,6 +1284,109 @@ std::vector<Tensor> gradient(const Tensor& self, IntArrayRef dim, int64_t edge_o
 
 // ALL REDUCE #################################################################
 
+// [Reduce into an input-layout temporary]
+// Reduction outputs are allocated contiguous (resize_reduction passes empty strides), and
+// TensorIterator orders dimensions by the output first. When the input's fastest-moving
+// dimension is kept by the reduction but is not the output's fastest dimension (e.g. a
+// channels-last-like input reduced over an outer dim), every input read becomes strided and
+// the reduction runs far below memory bandwidth (13.1 ms vs 0.5 ms for a 1.65 GB fp32 case
+// on MI300X). Reducing into a temporary whose strides follow the input's memory order lets
+// the kernel read the input coalesced; the result is then copied into `result`, so the
+// output's shape, strides and values seen by the caller are unchanged. ROCm only, checked at run
+// time to keep aten-cpu free of GPU-conditional compilation. Returns the temporary's strides, or
+// nullopt when the rewrite does not apply.
+static std::optional<DimVector> input_matched_reduction_strides(
+    const Tensor& self, const Tensor& result, OptionalIntArrayRef opt_dim, bool keepdim) {
+  constexpr int64_t kMinNumel = 1 << 20;  // small tensors: the extra copy launch would not pay off
+  if (!self.is_cuda() || !at::globalContext().hasROCM() || self.numel() < kMinNumel ||
+      result.numel() <= 1 || result.layout() != kStrided || !self.is_non_overlapping_and_dense()) {
+    return std::nullopt;
+  }
+  const int64_t ndim = self.dim();
+  auto mask = make_dim_mask(opt_dim, ndim);
+  // the input's innermost (stride-1, size>1) dimension must be kept by the reduction
+  int64_t inner = -1;
+  for (const auto d : c10::irange(ndim)) {
+    if (self.size(d) > 1 && self.stride(d) == 1) {
+      inner = d;
+      break;
+    }
+  }
+  if (inner < 0 || mask[inner]) {
+    return std::nullopt;
+  }
+  // result dim of every kept input dim
+  std::vector<int64_t> in_dims;  // input dim for each result dim
+  for (const auto d : c10::irange(ndim)) {
+    if (keepdim || !mask[d]) {
+      in_dims.push_back(d);
+    }
+  }
+  if (static_cast<int64_t>(in_dims.size()) != result.dim()) {
+    return std::nullopt;
+  }
+  const int64_t r_inner = std::find(in_dims.begin(), in_dims.end(), inner) - in_dims.begin();
+  if (result.stride(r_inner) == 1) {
+    return std::nullopt;  // output already shares the input's fastest dimension
+  }
+  // strides for the result's shape, laid out in the input's memory order (slowest .. fastest)
+  std::vector<int64_t> order(result.dim());
+  std::iota(order.begin(), order.end(), 0);
+  std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
+    return self.stride(in_dims[a]) > self.stride(in_dims[b]);
+  });
+  DimVector strides(result.dim());
+  int64_t acc = 1;
+  for (auto it = order.rbegin(); it != order.rend(); ++it) {
+    strides[*it] = acc;
+    acc *= std::max<int64_t>(result.size(*it), 1);
+  }
+  return strides;
+}
+
+// [Sum the contiguous inner block first]
+// A contiguous input reduced over its trailing dims and over at least one dim before a kept dim
+// (e.g. sum over (0, 1, 3, 4) of [N, A, C, H, W]) leaves TensorIterator with two reduce dims, which
+// rules out vectorized loads; on gfx1250 the kernel then reads at ~1/3 of the bandwidth that a
+// contiguous row reduction reaches. Summing the trailing block first (contiguous rows, vectorized)
+// into an accumulation-type temporary, then the remaining dims, is much faster. The summation order
+// differs from the one-pass kernel. gfx125x only: it is only a win together with the gfx125x CTA
+// budget in Reduce.cuh. Returns the trailing dims, or nullopt when the rewrite does not apply.
+static std::optional<DimVector> inner_first_reduction_dims(
+    const Tensor& self, const Tensor& result, OptionalIntArrayRef opt_dim) {
+  // Shorter trailing blocks were not faster on gfx1250 (1024 measured the same as 4096).
+  constexpr int64_t min_inner = 4096;
+  if (!self.is_cuda() || !at::globalContext().hasROCM() || self.dim() < 2 || self.numel() == 0 ||
+      !self.is_contiguous() || !at::isFloatingType(self.scalar_type()) ||
+      !at::isFloatingType(result.scalar_type())) {
+    return std::nullopt;
+  }
+  const int64_t ndim = self.dim();
+  auto mask = make_dim_mask(opt_dim, ndim);
+  int64_t first = ndim;
+  int64_t inner = 1;
+  while (first > 0 && mask[first - 1]) {
+    --first;
+    inner *= self.size(first);
+  }
+  // the dim before the trailing block must be a kept dim of size > 1, with a reduced dim before it
+  if (inner < min_inner || first < 2 || self.size(first - 1) == 1) {
+    return std::nullopt;
+  }
+  bool reduces_outer = false;
+  for (const auto d : c10::irange(first - 1)) {
+    reduces_outer |= mask[d] && self.size(d) > 1;
+  }
+  if (!reduces_outer || !at::detail::getCUDAHooks().isGPUArch({"gfx125"}, self.device().index())) {
+    return std::nullopt;
+  }
+  DimVector dims;
+  for (int64_t d = first; d < ndim; d++) {
+    dims.push_back(d);
+  }
+  return dims;
+}
+
 static inline bool should_use_acc_buffer(at::TensorIterator& iter) {
   const auto ndim = iter.ndim();
   if (!iter.device().is_cpu() || iter.noutputs() != 1) {
@@ -1307,6 +1413,29 @@ TORCH_IMPL_FUNC(sum_out)
  bool keepdim,
  std::optional<ScalarType> opt_dtype,
  const Tensor& result) {
+  // See [Reduce into an input-layout temporary]
+  if (auto tmp_strides = input_matched_reduction_strides(self, result, opt_dim, keepdim)) {
+    auto tmp = at::empty_strided(result.sizes(), *tmp_strides, result.options());
+    auto tmp_iter = meta::make_reduction_from_out_ty(self, tmp, opt_dim, keepdim, tmp.scalar_type());
+    if (tmp_iter.numel() != 0) {
+      sum_stub(tmp_iter.device_type(), tmp_iter);
+      result.copy_(tmp);
+      return;
+    }
+  }
+  // See [Sum the contiguous inner block first]
+  if (auto inner_dims = inner_first_reduction_dims(self, result, opt_dim)) {
+    // Both passes accumulate in the one-pass kernel's type, so a 16-bit result is rounded once.
+    const auto acc_type = result.scalar_type() == kDouble ? kDouble : kFloat;
+    auto tmp = at::sum(self, *inner_dims, /*keepdim=*/true, acc_type);
+    if (result.scalar_type() == acc_type) {
+      auto tmp_iter = meta::make_reduction_from_out_ty(tmp, result, opt_dim, keepdim, acc_type);
+      sum_stub(tmp_iter.device_type(), tmp_iter);
+    } else {
+      result.copy_(at::sum(tmp, opt_dim, keepdim));
+    }
+    return;
+  }
   auto iter = meta::make_reduction_from_out_ty(self, result, opt_dim, keepdim, result.scalar_type());
   if (iter.numel() == 0) {
     result.zero_();
@@ -1494,6 +1623,16 @@ TORCH_IMPL_FUNC(mean_out)
     }
   } else {
     // device is not CPU
+    // See [Reduce into an input-layout temporary]
+    if (auto tmp_strides = input_matched_reduction_strides(self, result, opt_dim, keepdim)) {
+      auto tmp = at::empty_strided(result.sizes(), *tmp_strides, result.options());
+      auto tmp_iter = at::meta::make_reduction_from_out_ty(self, tmp, opt_dim, keepdim, dtype);
+      if (tmp_iter.numel() != 0) {
+        mean_stub(tmp_iter.device_type(), tmp_iter);
+        result.copy_(tmp);
+        return;
+      }
+    }
     auto iter = at::meta::make_reduction_from_out_ty(
         self, result, opt_dim, keepdim, dtype);
     if (iter.numel() == 0) {

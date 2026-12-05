@@ -9,6 +9,8 @@
 #include <ATen/native/cuda/MemoryAccess.cuh>
 #include <ATen/OpMathType.h>
 #include <c10/macros/Macros.h>
+#include <c10/util/complex.h>
+#include <cstring>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <array>
 #include <functional>
@@ -95,9 +97,13 @@ struct ReduceConfig {
   bool vectorize_input = false;
   int output_vec_size = 1;
 
+  // max_threads_override (ROCm gfx125x tuning, 0 = off) lets output-vectorized reductions use
+  // blocks of up to MAX_NUM_THREADS threads instead of MAX_NUM_THREADS / output_vec_size.
   template <typename T>
-  void set_block_dimension(int64_t dim0, int64_t dim1) {
-    const int max_num_threads = mnt_wrapper<T>::MAX_NUM_THREADS / output_vec_size;
+  void set_block_dimension(int64_t dim0, int64_t dim1, int max_threads_override = 0) {
+    const int max_num_threads = max_threads_override > 0
+        ? std::min(max_threads_override, mnt_wrapper<T>::MAX_NUM_THREADS)
+        : mnt_wrapper<T>::MAX_NUM_THREADS / output_vec_size;
     int dim0_pow2 = dim0 < max_num_threads ? static_cast<int>(last_pow2(dim0)) : max_num_threads;
     int dim1_pow2 = dim1 < max_num_threads ? static_cast<int>(last_pow2(dim1)) : max_num_threads;
     block_width = std::min(dim0_pow2, int(at::cuda::warp_size()));
@@ -337,7 +343,8 @@ struct ReduceJitOp {
   }
 };
 
-template <typename scalar_t, typename ops_t, typename index_t, typename out_scalar_t=scalar_t, int vt0=4, int input_vec_size=vt0>
+template <typename scalar_t, typename ops_t, typename index_t, typename out_scalar_t=scalar_t, int vt0=4, int input_vec_size=vt0,
+          bool unroll_input=false>
 struct ReduceOp {
   using traits = function_traits<decltype(&ops_t::reduce)>;
   using arg_t = typename std::decay<typename traits::template arg<0>::type>::type;
@@ -530,6 +537,32 @@ struct ReduceOp {
       value_list[i] = ident;
     }
 
+#ifdef USE_ROCM
+    // Issue several independent vector loads per thread before consuming any of them.
+    // With one load per iteration each thread has a single 16-byte request in flight,
+    // which cannot cover memory latency on high-bandwidth parts (e.g. gfx1250).
+    // Accumulation order per accumulator is unchanged, so results are bitwise identical.
+    // Compiled only into the unroll_input instantiation, which gpu_reduce_kernel launches only when
+    // the vectorized-input path runs; every other launch uses the original kernel code unchanged.
+    if constexpr (unroll_input) {
+      constexpr int vec_unroll = vt0 < 4 ? vt0 : 4;  // vectorized-input unroll validated at 4
+      while ((idx + (vec_unroll - 1) * stride) * input_vec_size + input_vec_size - 1 < end) {
+        load_t values_vecs[vec_unroll];
+        #pragma unroll
+        for (int u = 0; u < vec_unroll; u++) {
+          values_vecs[u] = memory::load_vector<input_vec_size>(data, idx + u * stride);
+        }
+        #pragma unroll
+        for (int u = 0; u < vec_unroll; u++) {
+          #pragma unroll
+          for (index_t i = 0; i < input_vec_size; i++) {
+            value_list[i] = ops.reduce(value_list[i], values_vecs[u].val[i], shift + (idx + u * stride) * input_vec_size + i);
+          }
+        }
+        idx += stride * vec_unroll;
+      }
+    }
+#endif
     while (idx * input_vec_size + input_vec_size - 1 < end) {
       const auto values_vec = memory::load_vector<input_vec_size>(data, idx);
       #pragma unroll
@@ -781,6 +814,45 @@ struct ReduceOp {
     }
   }
 
+#ifdef USE_ROCM
+  // [Last-block single-wave combine]
+  // On ROCm the last block of a block-x global reduction combines the staged values with the first
+  // wavefront only: plain loads plus warp shuffles, no shared memory and no barrier. The cross-wavefront
+  // shared-memory combine (block_y_reduce + block_x_reduce) occasionally lost one wavefront's values for
+  // 8-byte accumulators on MI300X/MI350X (gfx942/gfx950) while kernels on other streams shared the compute
+  // units. Only used on wave64 (gfx9) targets; on wave32 targets (gfx12) the bug was not observed and one
+  // wavefront makes large combines slower.
+  // Full groups of `unroll` loads first, then the rest one by one: guarding each load inside the unrolled loop
+  // changed register allocation of the whole kernel and made one-block launches, which never get here, up to
+  // 5% slower on gfx942. Vectorizing the loops (integer combines can be reassociated) costs ~50 VGPRs.
+  C10_DEVICE arg_t single_wave_combine(const std::array<arg_t, 1>* reduce_buffer) const {
+    constexpr int unroll = std::clamp<int>(32 / sizeof(arg_t), 1, 4);
+    const int n = config.ctas_per_output;
+    arg_t value = ident;
+    int base = threadIdx.x + threadIdx.y * blockDim.x;
+    #pragma clang loop vectorize(disable) interleave(disable)
+    for (; base + (unroll - 1) * C10_WARP_SIZE < n; base += unroll * C10_WARP_SIZE) {
+      arg_t next[unroll];
+      #pragma unroll
+      for (int u = 0; u < unroll; u++) {
+        next[u] = reduce_buffer[config.staging_memory_offset(base + u * C10_WARP_SIZE)][0];
+      }
+      #pragma unroll
+      for (int u = 0; u < unroll; u++) {
+        value = ops.combine(value, next[u]);
+      }
+    }
+    #pragma clang loop vectorize(disable) interleave(disable)
+    for (; base < n; base += C10_WARP_SIZE) {
+      value = ops.combine(value, reduce_buffer[config.staging_memory_offset(base)][0]);
+    }
+    for (int offset = 1; offset < std::min<int>(blockDim.x * blockDim.y, C10_WARP_SIZE); offset <<= 1) {
+      value = ops.combine(value, ops.warp_shfl_down(value, offset));
+    }
+    return value;
+  }
+#endif
+
   template <int output_vec_size>
   C10_DEVICE std::array<arg_t, output_vec_size> global_reduce(std::array<arg_t, output_vec_size> value, std::array<arg_t, output_vec_size> *acc, char* shared_memory) const {
     using arg_vec_t = std::array<arg_t, output_vec_size>;
@@ -831,7 +903,21 @@ struct ReduceOp {
       for (auto &v : value) {
         v = ident;
       }
-      if (config.should_block_x_reduce()) {
+#if defined(USE_ROCM) && defined(__GFX9__)
+      // [Last-block single-wave combine]; block-x configs always have output_vec_size == 1.
+      const bool single_wave = output_vec_size == 1 && config.should_block_x_reduce();
+#else
+      constexpr bool single_wave = false;
+#endif
+      if (single_wave) {
+#if defined(USE_ROCM) && defined(__GFX9__)
+        if constexpr (output_vec_size == 1) {
+          if (threadIdx.x + threadIdx.y * blockDim.x < C10_WARP_SIZE) {
+            value[0] = single_wave_combine(reduce_buffer);
+          }
+        }
+#endif
+      } else if (config.should_block_x_reduce()) {
         index_t input_offset = threadIdx.x + threadIdx.y * blockDim.x;
         index_t step = blockDim.x * blockDim.y;
         for (; input_offset < config.ctas_per_output; input_offset += step) {
@@ -880,9 +966,11 @@ struct ReduceOp {
         }
 #endif
       }
-      value = block_y_reduce<output_vec_size>(value, shared_memory);
-      if (config.should_block_x_reduce()) {
-        value = block_x_reduce<output_vec_size>(value, shared_memory);
+      if (!single_wave) {
+        value = block_y_reduce<output_vec_size>(value, shared_memory);
+        if (config.should_block_x_reduce()) {
+          value = block_x_reduce<output_vec_size>(value, shared_memory);
+        }
       }
       if (should_store) {
         if (accumulate) {
@@ -924,6 +1012,21 @@ struct ReduceOp {
   }
 };
 
+#ifdef USE_ROCM
+// Launcher for the unroll_input instantiation: the vectorized-input path always runs with
+// output_vec_size == 1, so only that kernel variant is instantiated (keeps binary growth small).
+template<int max_threads, typename R>
+static void launch_reduce_kernel_vec1(const ReduceConfig& config, const R& reduction) {
+  TORCH_INTERNAL_ASSERT(config.output_vec_size == 1);
+  dim3 block = config.block();
+  dim3 grid = config.grid();
+  auto stream = at::cuda::getCurrentCUDAStream();
+  int shared_memory = config.shared_memory_size();
+  reduce_kernel<max_threads, 1, R><<<grid, block, shared_memory, stream>>>(reduction);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+#endif
+
 template<int max_threads, typename R>
 static void launch_reduce_kernel(const ReduceConfig& config, const R& reduction) {
   dim3 block = config.block();
@@ -934,6 +1037,15 @@ static void launch_reduce_kernel(const ReduceConfig& config, const R& reduction)
 
   switch(config.output_vec_size) {
   case 4:
+#ifdef USE_ROCM
+    // Blocks larger than max_threads / 4 only come from the gfx125x output-vectorized tuning
+    // (see rocm_reduce_tuning); they get their own instantiation so the default kernel is unchanged.
+    if (config.num_threads > max_threads / 4) {
+      reduce_kernel<max_threads, 4, R><<<grid, block, shared_memory, stream>>>(reduction);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      break;
+    }
+#endif
     reduce_kernel<max_threads / 4, 4, R><<<grid, block, shared_memory, stream>>>(reduction);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     break;
@@ -1046,8 +1158,53 @@ int get_output_vec_size(const TensorIterator &iter) {
   return vec_size;
 }
 
+#ifdef USE_ROCM
+// Launch-config tuning for gpu_reduce_kernel; all zero (the default config) except on gfx125x.
+struct RocmReduceTuning {
+  // Scale the 64-CTA floor of split reductions down so that the floor alone never asks for more
+  // than this many threads in total (the floor is meant for reductions with few outputs).
+  int cta_budget = 0;
+  // Max threads per block for output-vectorized (vec 4) reductions.
+  int outvec_threads = 0;
+  // Reductions over a contiguous inner dim of at most this many elements use one thread per
+  // output instead of splitting each output across lanes.
+  int short_inner = 0;
+};
+
+inline RocmReduceTuning rocm_reduce_tuning() {
+  if (std::strncmp(at::cuda::getCurrentDeviceProperties()->gcnArchName, "gfx125", 6) != 0) {
+    return RocmReduceTuning{};
+  }
+  // Measured on gfx1250: budget 98304 beat 64K and 128K on the sum benchmarks; short inner 8 or 16
+  // gave the same times as 4, which changes fewer launches.
+  return RocmReduceTuning{/*cta_budget=*/98304, /*outvec_threads=*/512, /*short_inner=*/4};
+}
+
+// gfx950: a launch that fills at least half of every CU's thread slots in one round, with each thread
+// streaming 16+ vectors of 4-byte data into a 4-byte accumulator (f32/int32 sum, mean, nansum, ...),
+// already keeps the L2 -> data-fabric read queue at its credit limit with one load per thread in
+// flight. The unrolled loop's four loads per thread then only add queueing (measured 2.5-5% slower,
+// e.g. 4096x4096 f32 row sums), so such launches keep the single-load loop. 16-bit and bool inputs
+// and wider accumulators (Welford, argmax) still gain from the unroll at the same launch on gfx950,
+// and gfx942/gfx1250 gain on these f32 launches too.
+inline bool unroll_saturates_fabric(const ReduceConfig& config, int input_vec_size) {
+  const auto* prop = at::cuda::getCurrentDeviceProperties();
+  if (std::strncmp(prop->gcnArchName, "gfx950", 6) != 0) {
+    return false;
+  }
+  const dim3 grid = config.grid();
+  const int64_t threads_per_cu = int64_t(grid.x) * grid.y * config.num_threads / prop->multiProcessorCount;
+  return config.values_per_thread() >= 16 * input_vec_size &&
+      2 * threads_per_cu >= prop->maxThreadsPerMultiProcessor && threads_per_cu < prop->maxThreadsPerMultiProcessor;
+}
+#endif
+
 template<typename arg_t, typename scalar_t, int vt0, int input_vec_size=vt0>
+#ifdef USE_ROCM
+ReduceConfig setReduceConfig(const TensorIterator& iter, const RocmReduceTuning& tuning = RocmReduceTuning{}){
+#else
 ReduceConfig setReduceConfig(const TensorIterator& iter){
+#endif
   // Start by assuming that each thread handles a single output and all
   // the inputs for that output.
   int64_t num_outputs = iter.num_output_elements();
@@ -1127,7 +1284,16 @@ ReduceConfig setReduceConfig(const TensorIterator& iter){
   }
 
   // Adjust block_width and block_height
+#ifdef USE_ROCM
+  if (tuning.short_inner > 0 && reduction_on_fastest_striding_dimension && !config.vectorize_input &&
+      iter.ndim() > 0 && dim0 <= tuning.short_inner) {
+    dim0 = 1;  // one thread per output: block.x = 1, all threads of a block on different outputs
+  }
+  config.set_block_dimension<scalar_t>(
+      dim0, dim1, config.output_vec_size == 4 ? tuning.outvec_threads : 0);
+#else
   config.set_block_dimension<scalar_t>(dim0, dim1);
+#endif
 
   int block_width = config.block_width;
   int block_height = config.block_height;
@@ -1187,7 +1353,11 @@ ReduceConfig setReduceConfig(const TensorIterator& iter){
     if (config.ctas_per_output > 1) {
 #ifdef USE_ROCM
       // Set min ctas value as 64. Having more reductions (i.e less values_per_thread) seems to improve perf.
-      config.ctas_per_output = std::max(config.ctas_per_output, 64);
+      int ctas_floor = 64;
+      if (tuning.cta_budget > 0) {
+        ctas_floor = std::clamp(tuning.cta_budget / (grid * config.num_threads), 1, 64);
+      }
+      config.ctas_per_output = std::max(config.ctas_per_output, ctas_floor);
 #endif
       config.input_mult[2] = config.split_input(config.ctas_per_output);
     }
@@ -1264,7 +1434,37 @@ inline void gpu_reduce_kernel(TensorIterator& iter, const ops_t& ops, ident_t id
   }
   char* acc_data = acc_buf_ptr->get_acc_slice(out_data);
 
+#ifdef USE_ROCM
+  RocmReduceTuning tuning = rocm_reduce_tuning();
+  const int outvec_threads = tuning.outvec_threads;
+  tuning.outvec_threads = 0;
+  ReduceConfig config = setReduceConfig<arg_t, scalar_t, vt0, input_vec_size>(iter, tuning);
+  if (outvec_threads > 0 && config.output_vec_size == 4) {
+    // Try 512- then 256-thread blocks. Take one only when its warps split the input and the launch
+    // keeps at least as many threads; 512 also needs no CTA split or at least 8 CTAs per output
+    // (with 2-4 CTAs, 256-thread blocks measured faster on gfx1250), and is skipped when the default
+    // config already splits each output over >= 256 CTAs (256 measured faster or equal there).
+    auto total_threads = [](const ReduceConfig& c) {
+      return int64_t(c.grid().x) * c.ctas_per_output * c.num_threads;
+    };
+    for (int threads : {512, 256}) {
+      if (threads > outvec_threads || threads <= config.num_threads ||
+          (threads == 512 && config.ctas_per_output >= 256)) {
+        continue;
+      }
+      tuning.outvec_threads = threads;
+      auto big = setReduceConfig<arg_t, scalar_t, vt0, input_vec_size>(iter, tuning);
+      if (big.num_threads > config.num_threads && big.input_mult[ReduceConfig::BLOCK_Y] != 0 &&
+          total_threads(big) >= total_threads(config) &&
+          (big.num_threads < 512 || big.ctas_per_output == 1 || big.ctas_per_output >= 8)) {
+        config = big;
+        break;
+      }
+    }
+  }
+#else
   ReduceConfig config = setReduceConfig<arg_t, scalar_t, vt0, input_vec_size>(iter);
+#endif
   at::DataPtr buffer;
   at::DataPtr semaphores;
   if (config.should_global_reduce()) {
@@ -1279,24 +1479,53 @@ inline void gpu_reduce_kernel(TensorIterator& iter, const ops_t& ops, ident_t id
   AT_ASSERT(can_use_32bit_indexing);
   auto output_calc = make_output_calculator<uint32_t>(iter);
   auto input_calc = make_input_calculator<uint32_t>(iter);
-  auto reduce = ReduceOp<scalar_t, ops_t, uint32_t, out_scalar_t, vt0, input_vec_size>(
-      ops,
-      config,
-      input_calc,
-      output_calc,
-      in_data,
-      out_data,
-      out_data_extra,
-      acc_data,
-      buffer.get(),
-      (int*)semaphores.get(),
-      ident,
-      noutputs,
-      base_idx);
-  reduce.accumulate = iter.should_accumulate();
-  reduce.final_output = iter.is_final_output();
-
-  launch_reduce_kernel<mnt_wrapper<scalar_t>::MAX_NUM_THREADS>(config, reduce);
+  auto make_and_launch = [&](auto unroll_tag) {
+    constexpr bool unroll = decltype(unroll_tag)::value;
+    auto reduce = ReduceOp<scalar_t, ops_t, uint32_t, out_scalar_t, vt0, input_vec_size, unroll>(
+        ops,
+        config,
+        input_calc,
+        output_calc,
+        in_data,
+        out_data,
+        out_data_extra,
+        acc_data,
+        buffer.get(),
+        (int*)semaphores.get(),
+        ident,
+        noutputs,
+        base_idx);
+    reduce.accumulate = iter.should_accumulate();
+    reduce.final_output = iter.is_final_output();
+#ifdef USE_ROCM
+    if constexpr (unroll) {
+      launch_reduce_kernel_vec1<mnt_wrapper<scalar_t>::MAX_NUM_THREADS>(config, reduce);
+    } else {
+      launch_reduce_kernel<mnt_wrapper<scalar_t>::MAX_NUM_THREADS>(config, reduce);
+    }
+#else
+    launch_reduce_kernel<mnt_wrapper<scalar_t>::MAX_NUM_THREADS>(config, reduce);
+#endif
+  };
+#ifdef USE_ROCM
+  // Use the unrolled vectorized-input kernel only when that path actually runs. Skip it for full
+  // reductions of 64-bit integer or complex data: measured on gfx1250 those already run at the
+  // bandwidth roof and the extra loads in flight made them 10-15% slower (int64 full reduce, which
+  // int/bool sums use after casting, and complex64 full reduce).
+  constexpr bool unroll_may_regress =
+      (std::is_integral_v<scalar_t> && sizeof(scalar_t) == 8) || c10::is_complex<scalar_t>::value;
+  // Also skip it when each thread has too few vectors for the unrolled loop to run at least twice:
+  // small reductions would only pay for the bigger kernel.
+  constexpr int kUnrollMinValuesPerThread = 2 * 4 * input_vec_size;
+  constexpr bool four_byte_stream = sizeof(scalar_t) == 4 && sizeof(arg_t) == 4;
+  if (config.vectorize_input && !(unroll_may_regress && config.num_outputs == 1) &&
+      config.values_per_thread() >= kUnrollMinValuesPerThread &&
+      !(four_byte_stream && unroll_saturates_fabric(config, input_vec_size))) {
+    make_and_launch(std::true_type{});
+    return;
+  }
+#endif
+  make_and_launch(std::false_type{});
 }
 
 //TODO this is 100 lines of almost-copy-paste, because we have to have different template args for this function

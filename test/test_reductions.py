@@ -3801,6 +3801,133 @@ class TestReductionsCudaOnly(TestCase):
                 is_median = (t == values.unsqueeze(dim)) | (t.isnan() & values.isnan().unsqueeze(dim))
                 self.assertEqual(indices, is_median.int().argmax(dim))
 
+    @largeTensorTest("2GB")
+    def test_sum_global_reduce_concurrent_kernels(self, device):
+        # The last block of each output combines the partials of all blocks of that output. On ROCm
+        # (MI300X, MI350X) that combine, done through shared memory across wavefronts, sometimes dropped
+        # one wavefront's values in float64 sums while other kernels shared the compute units. Softmax
+        # kernels on a side stream provide that load.
+        torch.manual_seed(0)
+        side = torch.cuda.Stream(device)
+        noise = torch.rand(8192, 4096, device=device)
+        x = torch.rand(3, 20_000_000, device=device, dtype=torch.float64)
+        expected = x.cpu().sum(1).to(device)
+        iters = 2000
+        bad = torch.zeros((), dtype=torch.long, device=device)
+        for _ in range(iters):
+            side.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(side):
+                for _ in range(4):
+                    noise.softmax(1)
+            bad += ((x.sum(1) - expected).abs().max() > 1e-6).long()
+        torch.cuda.current_stream(device).wait_stream(side)
+        self.assertEqual(bad.item(), 0, msg=f"{bad.item()} of {iters} float64 row sums were wrong")
+
+    def _check_reduction_float64_cpu(self, op, x, *args, atol=0, rtol=0, **kwargs):
+        # Callers use small multiples of 1/8 as inputs, so float32 accumulation is exact and sums
+        # match the float64 CPU result rounded to the output dtype bit for bit (atol=rtol=0).
+        actual = op(x, *args, **kwargs)
+        ref = x.cpu().to(torch.complex128 if x.is_complex() else torch.float64)
+        self.assertEqual(actual.cpu(), op(ref, *args, **kwargs).to(actual.dtype), atol=atol, rtol=rtol)
+
+    @dtypes(torch.float32, torch.bfloat16, torch.float16, torch.float64, torch.int32, torch.int64, torch.complex64)
+    def test_reduction_long_contiguous_rows(self, device, dtype):
+        # Long contiguous rows take the vectorized-input reduction. On ROCm this runs an unrolled
+        # kernel, except for full reductions of 64-bit integers and complex numbers, and except on
+        # gfx950 for 4-byte launches that saturate its read fabric (e.g. the 4096 x 4096 float32 sum).
+        def make(*shape):
+            x = torch.randint(0, 4, shape, device=device)
+            return x.to(dtype) if dtype in (torch.int32, torch.int64) else (x / 8).to(dtype)
+
+        for shape in [(4096, 4096), (64, 65536), (3, 262147), (512, 1000)]:
+            x = make(*shape)
+            self._check_reduction_float64_cpu(torch.sum, x, -1)
+            self._check_reduction_float64_cpu(torch.sum, x[:, 1:], -1)
+            if not dtype.is_complex:
+                self._check_reduction_float64_cpu(torch.amax, x, -1)
+            if dtype.is_floating_point:
+                self._check_reduction_float64_cpu(torch.mean, x, -1, atol=None, rtol=None)
+        x = make(1 << 22)
+        full_dtype = torch.float32 if dtype in (torch.bfloat16, torch.float16) else None
+        self._check_reduction_float64_cpu(torch.sum, x, dtype=full_dtype)
+        self._check_reduction_float64_cpu(torch.sum, x[1:], dtype=full_dtype)
+        if dtype.is_floating_point:
+            x = torch.rand(256, 8192, device=device, dtype=dtype)
+            rtol = 1e-4 if dtype in (torch.float32, torch.float64) else 1.6e-2
+            self._check_reduction_float64_cpu(torch.var, x, -1, atol=1e-5, rtol=rtol)
+        if dtype == torch.float32:
+            x = torch.randperm(256 * 4096, device=device).view(256, 4096)
+            self.assertEqual(x.to(dtype).argmax(-1), x.argmax(-1))
+
+    @dtypes(torch.float32, torch.bfloat16, torch.float16)
+    def test_sum_mean_keep_input_fastest_dim(self, device, dtype):
+        # The input's fastest dim is kept but is not the output's fastest dim. ROCm then reduces into
+        # a temporary laid out like the input and copies it into the result.
+        def make(*shape):
+            return (torch.randint(0, 4, shape, device=device) / 8).to(dtype)
+
+        x = make(16, 256, 512).transpose(1, 2)
+        cl = make(16, 64, 32, 32).contiguous(memory_format=torch.channels_last)
+        for t, dim in [(x, 0), (x, (0, 2)), (cl, 0), (cl, 2), (cl, (0, 2)), (cl, (3, 0))]:
+            for keepdim in (False, True):
+                self._check_reduction_float64_cpu(torch.sum, t, dim, keepdim=keepdim)
+                self._check_reduction_float64_cpu(torch.mean, t, dim, keepdim=keepdim, atol=None, rtol=None)
+        self._check_reduction_float64_cpu(torch.sum, cl, 0, dtype=torch.float32)
+        self._check_reduction_float64_cpu(torch.mean, cl, (0, 2), dtype=torch.float32, atol=None, rtol=None)
+        out = torch.empty(64, 32, 32, device=device, dtype=dtype)
+        torch.sum(cl, 0, out=out)
+        self.assertEqual(out.cpu(), cl.cpu().double().sum(0).to(dtype), atol=0, rtol=0)
+
+    @dtypes(torch.bfloat16, torch.float16)
+    def test_sum_16bit_columns(self, device, dtype):
+        # ROCm gfx125x keeps 8 loads in flight per thread for 16-bit sums with at least 64 inputs per
+        # output (here 4096, 64 and 1024 x 8 rows) and 4 for shorter ones (63 and 3 rows).
+        for shape, dim in [((4096, 2048), 0), ((64, 4096), 0), ((63, 4096), 0), ((3, 4096), 0),
+                           ((8, 1024, 1024), (0, 1))]:
+            x = (torch.randint(0, 4, shape, device=device) / 8).to(dtype)
+            self._check_reduction_float64_cpu(torch.sum, x, dim)
+            self._check_reduction_float64_cpu(torch.sum, x[:, 1:], dim)
+
+    @dtypes(torch.float32, torch.bfloat16, torch.float16)
+    def test_reduction_columns_and_short_rows(self, device, dtype):
+        # ROCm gfx125x launch tuning: output-vectorized column reductions may use 256- or 512-thread
+        # blocks, contiguous inner reductions of 2-4 elements use one thread per output, and the
+        # 64-block floor of split reductions is capped by a thread budget.
+        def make(*shape):
+            return (torch.randint(0, 4, shape, device=device) / 8).to(dtype)
+
+        cases = [((2048, 4096), 0), ((128, 4096), 0), ((16384, 1024), 0), ((4, 2048, 4096), (0, 1)),
+                 ((200000, 2), -1), ((200000, 3), -1), ((100000, 4), -1), ((5000, 64, 3), -1),
+                 ((20000, 6, 3), -1), ((8, 512, 4096), 1), ((4, 300000), -1)]
+        for shape, dim in cases:
+            x = make(*shape)
+            self._check_reduction_float64_cpu(torch.sum, x, dim)
+            self._check_reduction_float64_cpu(torch.amax, x, dim)
+            self._check_reduction_float64_cpu(torch.mean, x, dim, atol=None, rtol=None)
+        x = torch.rand(4096, 4096, device=device, dtype=dtype)
+        rtol = 1e-4 if dtype == torch.float32 else 1.6e-2
+        self._check_reduction_float64_cpu(torch.var, x, 0, atol=1e-5, rtol=rtol)
+
+    @dtypes(torch.float32, torch.bfloat16, torch.float16, torch.float64)
+    def test_sum_trailing_block_and_outer_dims(self, device, dtype):
+        # A contiguous input summed over its trailing dims and over a dim before a kept dim. ROCm
+        # gfx125x sums the trailing block (>= 4096 elements) first, then the remaining dims.
+        x = (torch.randint(0, 4, (4, 3, 8, 64, 64), device=device) / 8).to(dtype)
+        for dim in [(0, 1, 3, 4), (0, 3, 4), (1, 3, 4), (-1, 0, -2), (0, 2, 3, 4), (0, 3)]:
+            for keepdim in (False, True):
+                self._check_reduction_float64_cpu(torch.sum, x, dim, keepdim=keepdim)
+        y = (torch.randint(0, 4, (16, 3, 128, 128), device=device) / 8).to(dtype)
+        self._check_reduction_float64_cpu(torch.sum, y, (0, 2, 3))
+        self._check_reduction_float64_cpu(torch.sum, y, (0, 2, 3), dtype=torch.float32)
+        self._check_reduction_float64_cpu(torch.sum, y[:, :, :, :64], (0, 2, 3))
+        self._check_reduction_float64_cpu(torch.sum, y.new_empty(16, 0, 64, 64), (0, 2, 3))
+        out = torch.empty(3, device=device, dtype=dtype)
+        torch.sum(y, (0, 2, 3), out=out)
+        self.assertEqual(out.cpu(), y.cpu().double().sum((0, 2, 3)).to(dtype), atol=0, rtol=0)
+        if dtype == torch.float32:
+            z = torch.rand(16, 3, 128, 128, device=device)
+            self.assertEqual(z.sum((0, 2, 3), dtype=torch.float64), z.double().sum((0, 2, 3)), atol=0, rtol=1e-12)
+
 
 class TestReductionsCpuOnly(TestCase):
     hw_classification = HardwareClassification.CPU
