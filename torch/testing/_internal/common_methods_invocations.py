@@ -8030,6 +8030,25 @@ def sample_inputs_cumulative_ops(op_info, device, dtype, requires_grad, supports
         yield SampleInput(_make_tensor_helper((S, S, S)), 1, dtype=dtype)
 
 
+def error_inputs_unfold(op_info, device, **kwargs):
+    make_arg = partial(make_tensor, dtype=torch.float32, device=device)
+
+    # A negative size is rejected up front with the same message as
+    # aten::unfold; see https://github.com/pytorch/pytorch/issues/206427
+    yield ErrorInput(
+        SampleInput(make_arg((10,)), 0, -1, 1),
+        error_regex="size is -1 but must be >= 0",
+    )
+    yield ErrorInput(
+        SampleInput(make_arg((10,)), 0, -5, 1),
+        error_regex="size is -5 but must be >= 0",
+    )
+    yield ErrorInput(
+        SampleInput(make_arg((3, 3)), 1, -2, 1),
+        error_regex="size is -2 but must be >= 0",
+    )
+
+
 def sample_inputs_unfold(op_info, device, dtype, requires_grad, **kwargs):
     test_cases = (
         ((), (0, 1, 1)),
@@ -26484,11 +26503,13 @@ python_ref_db = [
     PythonRefInfo(
         "_refs.unfold",
         torch_opinfo_name="unfold",
+        error_inputs_func=error_inputs_unfold,
     ),
     PythonRefInfo(
         "_refs.unfold_copy",
         torch_opinfo_name="unfold_copy",
         supports_out=True,
+        error_inputs_func=error_inputs_unfold,
     ),
     PythonRefInfo(
         "_refs.unsqueeze",
