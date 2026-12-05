@@ -1672,6 +1672,27 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
             c10d.all_gather_coalesced(dummy_output_lists, dummy_input, pg)
 
     @requires_gloo()
+    def test_unsupported_device_checks(self):
+        # send, recv and allgather_coalesced hand data pointers straight to
+        # Gloo, so they must refuse tensors outside CPU or CUDA memory (an MPS
+        # tensor's data pointer is its MTLBuffer). A meta tensor stands in for
+        # such a device on any machine.
+        store = c10d.FileStore(self.file_name, self.world_size)
+        pg = self._create_process_group_gloo(
+            store, self.rank, self.world_size, self.opts()
+        )
+        t = torch.zeros(1, device="meta")
+        peer = (self.rank + 1) % self.world_size
+        with self.assertRaisesRegex(RuntimeError, "unsupported device type"):
+            pg.send([t], peer, 0)
+        with self.assertRaisesRegex(RuntimeError, "unsupported device type"):
+            pg.recv([t], peer, 0)
+        with self.assertRaisesRegex(RuntimeError, "unsupported device type"):
+            pg.recv_anysource([t], 0)
+        with self.assertRaisesRegex(RuntimeError, "unsupported device type"):
+            pg.allgather_coalesced([[t]] * self.world_size, [t])
+
+    @requires_gloo()
     def test_allgather_coalesced_async(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         c10d.init_process_group(
