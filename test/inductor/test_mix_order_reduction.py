@@ -2231,7 +2231,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
     def test_row_groups_load_in_row_loop(self, case):
         # A weight row built by cat (ops.masked loads) or gathered (indirect
         # loads) stays in the row loop; the row group index still goes before
-        # it. With a tile over _MIX_ORDER_HOIST_MAX_TILE, or with
+        # it. With a tile over MixOrderReduction.HOIST_MAX_TILE, or with
         # triton.mix_order_reduction_hoist_row_invariants off, nothing moves.
         B, G, F = (512, 8, 9000) if case == "wide" else (8192, 16, 128)
         x, w, dy = self.norm_inputs(B, G, F)

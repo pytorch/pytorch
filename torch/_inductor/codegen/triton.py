@@ -86,6 +86,7 @@ from ..scheduler import (
     BaseSchedulerNode,
     FusedExternTritonKernelSchedulerNode,
     FusedSchedulerNode,
+    MixOrderReduction,
     Scheduler,
     SchedulerNode,
 )
@@ -186,9 +187,6 @@ fusion_log = torch._logging.getArtifactLogger(__name__, "fusion")
 async_compile = AsyncCompile()
 
 TRITON_MAX_TENSOR_DESCRIPTOR_DIMS = 5
-# Bound on loading row-invariant values once before a mix-order row-group loop;
-# see TritonKernel._mix_order_hoists_row_invariants.
-_MIX_ORDER_HOIST_MAX_TILE = 8192
 
 
 def get_triton_reduction_function(reduction_type):
@@ -5138,14 +5136,15 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         """Whether this kernel computes and loads row-invariant values once, before
         its row loop: only row-group kernels (without row groups it slowed some
         LayerNorm backward shapes) whose loop tile, XBLOCK x R0_BLOCK, has at most
-        ``_MIX_ORDER_HOIST_MAX_TILE`` elements (wider tiles spill more)."""
+        ``MixOrderReduction.HOIST_MAX_TILE`` elements (wider tiles spill more)."""
         if (
             self.mix_order_row_groups == 1
             or not config.triton.mix_order_reduction_hoist_row_invariants
         ):
             return False
         rblock = self._get_persistent_reduction_block(self.numels["r0_"])
-        return self._mix_order_row_loop_xblock() * rblock <= _MIX_ORDER_HOIST_MAX_TILE
+        tile = self._mix_order_row_loop_xblock() * rblock
+        return tile <= MixOrderReduction.HOIST_MAX_TILE
 
     def _is_mix_order_row_invariant(self, entry: IterationRangesEntry) -> bool:
         """Whether a mix-order x variable is the same on every lane and every row.

@@ -349,6 +349,9 @@ class MixOrderReduction:
     ROW_GROUPS_MIN_COLS_32BIT = 32
     ROW_GROUPS_MIN_OUTPUTS = 1024
 
+    # see TritonKernel._mix_order_hoists_row_invariants
+    HOIST_MAX_TILE = 8192
+
     @staticmethod
     def _split_origins(
         node: BaseSchedulerNode,
