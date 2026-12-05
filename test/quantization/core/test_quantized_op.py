@@ -8,8 +8,10 @@ import multiprocessing
 import os
 import operator
 import random
+import threading
 import traceback
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from typing import NamedTuple, TYPE_CHECKING
 
 import numpy as np
@@ -3636,6 +3638,34 @@ class TestDynamicQuantizedOps(TestCase):
             Y_fp32_ref[Y_fp32_ref < 0.0] = 0.0
         self.assertEqual(Y_fp32, Y_fp32_ref,
                          msg="torch.ops.quantized.linear_dynamic results are off")
+
+    @skipIfNoQNNPACK
+    def test_qlinear_dynamic_concurrent(self):
+        r"""Compare concurrent calls starting from unpacked weights with serial calls."""
+        with override_quantized_engine('qnnpack'):
+            W_q = torch.quantize_per_channel(
+                torch.randn(512, 256), scales=torch.rand(512, dtype=torch.double) * 0.01 + 0.01,
+                zero_points=torch.zeros(512, dtype=torch.long), axis=0, dtype=torch.qint8)
+            bias = torch.randn(512)
+            serial_weight = torch.ops.quantized.linear_prepack(W_q, bias)
+            shared_weight = torch.ops.quantized.linear_prepack(W_q, bias)
+            # Each input has its own range, hence its own input scale.
+            inputs = [torch.randn(8, 256) * (i + 1) for i in range(32)]
+            linear_dynamic = torch.ops.quantized.linear_dynamic
+            expected = [linear_dynamic(X, serial_weight) for X in inputs]
+            num_workers = 8
+            barrier = threading.Barrier(num_workers, timeout=30)
+
+            def run_concurrent(X: torch.Tensor) -> torch.Tensor:
+                barrier.wait()
+                return linear_dynamic(X, shared_weight)
+
+            # Two barrier rounds per input, so that a call reuses the scales another call computed.
+            indices = [i for i in range(len(inputs)) for _ in range(2 * num_workers)]
+            with ThreadPoolExecutor(max_workers=num_workers) as pool:
+                results = list(pool.map(run_concurrent, [inputs[i] for i in indices]))
+            for Y, i in zip(results, indices):
+                self.assertEqual(Y, expected[i], atol=0, rtol=0)
 
     @skipIfNoFBGEMM
     @given(
