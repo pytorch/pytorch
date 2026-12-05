@@ -639,9 +639,7 @@ def create_fx_graph_from_captured_output(
     _, root = torch._dynamo.convert_frame.get_traced_fn(mod)
 
     flat_real_args = pytree.tree_leaves((args, kwargs))
-    torch._dynamo.eval_frame.check_user_input_output(
-        flat_real_args, UserErrorType.INVALID_INPUT
-    )
+    check_user_input_output(flat_real_args, UserErrorType.INVALID_INPUT)
     f_globals = out.graph_capture_output.f_globals
 
     graph_module = backend_input.graph_module
