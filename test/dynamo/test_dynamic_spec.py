@@ -1,6 +1,7 @@
 # Owner(s): ["module: dynamo"]
 
 import itertools
+import json
 
 import torch
 import torch._dynamo
@@ -393,6 +394,39 @@ shapes_spec:
                 "assumptions": ["a#0 > b#1", "a#0 + b#1 > 10"],
             },
         )
+
+    def test_shapes_spec_to_jsonable_with_derived_dim(self):
+        batch = ShapeVar("batch", min=4, max=16)
+        spec = ShapesSpec(
+            {"x": TensorSpec([batch, 3]), "y": TensorSpec([2 * batch, 3])}
+        )
+
+        data = spec.to_jsonable()
+        self.assertEqual(data["params"]["params"]["y"]["dims"][0], str(2 * batch))
+        json.dumps(data)
+
+    def test_params_spec_to_jsonable_with_derived_scalar_leaves(self):
+        n = IntVar("n")
+        expr = n + 1
+        spec = ParamsSpec(
+            {
+                "n": expr,
+                "*args": [expr],
+                "**kwargs": {"n": expr},
+                "obj": ObjectSpec({"n": expr}),
+                "dict": DictSpec({0: expr}),
+                "seq": SeqSpec([expr]),
+            }
+        )
+
+        data = spec.to_jsonable()["params"]
+        self.assertEqual(data["n"], str(expr))
+        self.assertEqual(data["*args"][0], str(expr))
+        self.assertEqual(data["**kwargs"]["n"], str(expr))
+        self.assertEqual(data["obj"]["fields"]["n"], str(expr))
+        self.assertEqual(data["dict"]["entries"]["0"], str(expr))
+        self.assertEqual(data["seq"]["entries"][0], str(expr))
+        json.dumps(data)
 
     def test_params_spec_repr_with_varargs_and_varkw(self):
         sv = ShapeVar("batch")
