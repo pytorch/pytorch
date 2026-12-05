@@ -25,7 +25,6 @@ from ._all_gather_layout import (
     _PersistentBuffers,
     AllGatherLayout,
     DEFAULT_ALL_GATHER_LAYOUT,
-    DefaultAllGatherLayout,
 )
 from ._fsdp_api import CPUOffloadPolicy, MixedPrecisionPolicy, OffloadPolicy
 from ._fsdp_collectives import (
@@ -674,6 +673,9 @@ class FSDPParamGroup:
         self._post_forward_indices.clear()
         self._training_state = TrainingState.IDLE
         self._to_sharded()
+        # A rejected refill fails after persistent buffers were re-allocated while
+        # the group is still SHARDED, so _to_sharded() above is a no-op
+        self._free_all_gather_buffers()
 
     def pre_forward(
         self, module: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]
@@ -1451,8 +1453,7 @@ class FSDPParamGroup:
     def _check_layout_comm(self, layout: AllGatherLayout, comm_type: type) -> None:
         # Installed comms expect the default copy-in into the output they allocate,
         # while a custom layout packs its own input and carries its own comm
-        custom_layout = not isinstance(layout, DefaultAllGatherLayout)
-        if custom_layout and comm_type is not DefaultAllGather:
+        if not layout.supports_external_comm and comm_type is not DefaultAllGather:
             raise ValueError(
                 self._with_fqn(
                     f"all-gather layout {type(layout).__name__} cannot use "

@@ -38,7 +38,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import ClassVar, TYPE_CHECKING
 
 import torch
 
@@ -189,6 +189,7 @@ class AllGatherLayout(ABC):
 
     comm: AllGather | None = None
     output_fn: Callable | None = None
+    supports_external_comm: ClassVar[bool] = False
 
     def prepare(
         self, input_metadata: AllGatherInputMetadata
@@ -196,7 +197,7 @@ class AllGatherLayout(ABC):
         """Return the copy-in, the layout that finalizes this call and its metadata."""
         metadata = self.prepare_output(input_metadata)
         if metadata is None:
-            return DEFAULT_ALL_GATHER_LAYOUT.prepare(input_metadata)
+            return DEFAULT_ALL_GATHER_LAYOUT.copy_in, self, None
         return self.copy_in, self, metadata
 
     @abstractmethod
@@ -296,6 +297,8 @@ class DefaultAllGatherLayout(AllGatherLayout):
             :func:`torch.distributed.fsdp.experimental.all_gather_output_fn_with_native_copy`
             for a native implementation.
     """
+
+    supports_external_comm: ClassVar[bool] = True
 
     def __init__(self, output_fn: Callable | None = None):
         self.output_fn = output_fn

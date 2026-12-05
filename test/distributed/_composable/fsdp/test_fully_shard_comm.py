@@ -4736,6 +4736,27 @@ class TestFullyShardAllGatherLayoutSetters(FSDPTestMultiThread):
             model(inp)
             with self.assertRaisesRegex(ValueError, "did not refill"):
                 model(inp)
+            # reset_iter_state() frees the buffers re-allocated before the rejected refill
+            model.reset_iter_state()
+            buffers = model._get_fsdp_state()._fsdp_param_group._all_gather_buffers
+            for buffer in buffers.tensors:
+                self.assertEqual(buffer.untyped_storage().size(), 0)
+
+        # A custom layout's output_fn runs when prepare_output falls back to rank-major
+        fallback_calls = 0
+
+        def counting_output_fn(all_gather_output, outputs, **kwargs):
+            nonlocal fallback_calls
+            fallback_calls += 1
+            _default_all_gather_output_fn(all_gather_output, outputs, **kwargs)
+
+        model = nn.Linear(8, 8)
+        fully_shard(model, mesh=mesh)
+        fallback_layout = _ParamContiguousLayout("rank_major")
+        fallback_layout.output_fn = counting_output_fn
+        model.set_all_gather_layout(fallback_layout)
+        model(inp).sum().backward()
+        self.assertGreater(fallback_calls, 0)
 
     def test_shared_buffer_extension(self):
         # Extension outputs share one FSDP-owned buffer, which an extension whose
