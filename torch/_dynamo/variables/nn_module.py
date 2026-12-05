@@ -218,7 +218,15 @@ def guard_to_detect_forward_partial_monkeypatching(
     partial_source: Source,
     partial_obj: functools.partial[Any],
 ) -> None:
-    install_guard(partial_source.make_guard(GuardBuilder.TYPE_MATCH))
+    install_guard(
+        partial_source.make_guard(GuardBuilder.TYPE_MATCH),
+        recompile_hint=(
+            "This module's forward was replaced with a functools.partial. "
+            "Dynamo guards the type of that replacement, so replacing it with a "
+            "different callable (including the module's original forward) or with "
+            "a functools.partial subclass recompiles."
+        ),
+    )
 
     func_source = AttrSource(partial_source, "func")
     if isinstance(partial_obj.func, functools.partial):
