@@ -1807,6 +1807,25 @@ class ReductionRunLoadTest(TestBase):
         code = self.compile(f, self.inputs(768, (32769, 6)), exact=True)
         self.assert_gather(code, run=128)
 
+    def test_masked_scale_keeps_gather(self):
+        # Padding and slicing the scale masks its load.
+        def f(x, scale):
+            return _run_scaled_sums(x, torch.nn.functional.pad(scale, (0, 1))[:, :8])
+
+        code = self.compile(f, self.inputs(1024, (32769, 8)), exact=True)
+        self.assert_gather(code, run=128)
+
+    def test_indirect_scale_keeps_gather(self):
+        # The scale's address depends on a loaded index.
+        def f(x, scale, index):
+            scale = scale.view(-1, 8, 128).gather(2, index.view(-1, 8, 128))
+            return _run_scaled_sums(x, scale, scale_view=(8, 128))
+
+        x, scale = self.inputs(1024, (32769, 1024))
+        index = torch.randint(0, 128, (32769, 1024), device=GPU_TYPE)
+        code = self.compile(f, (x, scale, index), exact=True)
+        self.assert_gather(code, run=128)
+
     @parametrize("width", (8192, 16384))
     def test_row_width_limit(self, width):
         groups = width // 128
