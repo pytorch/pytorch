@@ -21,7 +21,8 @@ PyObject* guard_complete_hook = NULL;
 
 typedef struct {
   int active_dynamo_threads;
-  // Mirrors eval_frame.py's _disabled_region_run_only.
+  // Whether disabled regions run in run-only mode (the eager_on_recompile
+  // stance). Only eval_frame.py's _set_stance writes it, under _stance_lock.
   int disabled_region_run_only;
 } ModuleState;
 
@@ -672,6 +673,13 @@ static PyObject* set_disabled_region_run_only_py(
   Py_RETURN_NONE;
 }
 
+static PyObject* get_disabled_region_run_only_py(
+    PyObject* module,
+    PyObject* unused) {
+  return PyBool_FromLong(
+      ((ModuleState*)PyModule_GetState(module))->disabled_region_run_only);
+}
+
 // Calls args[0] with the remaining arguments the way torch._dynamo.disable's
 // wrapper would. _disable_compiled_graph binds a compiled graph to it with
 // functools.partial.
@@ -843,6 +851,10 @@ static PyMethodDef _methods[] = {
     {"_set_disabled_region_run_only",
      set_disabled_region_run_only_py,
      METH_O,
+     NULL},
+    {"_get_disabled_region_run_only",
+     get_disabled_region_run_only_py,
+     METH_NOARGS,
      NULL},
     {"_call_disabled",
      (PyCFunction)(void (*)(void))call_disabled_py,
