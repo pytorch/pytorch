@@ -346,7 +346,7 @@ static Tensor maybe_expand_0_dim(const Tensor& t) {
 
 // For an index expanded along every dim but 0 (e.g. idx.view(-1, 1).expand_as(src)), returns its 1-D view.
 static std::optional<Tensor> expanded_index_rows(const Tensor& index, int64_t dim, const Tensor& a, const Tensor& b) {
-  if (dim != 0 || index.dim() < 2 || index.is_contiguous()) {
+  if (dim != 0 || index.dim() < 2 || index.dim() > c10::metal::max_ndim || index.is_contiguous()) {
     return std::nullopt;
   }
 

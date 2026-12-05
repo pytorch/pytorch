@@ -13202,9 +13202,26 @@ class TestGatherScatter(TestCaseMPS):
         # Out-of-bounds indices still raise on the new path
         for bad in (7, -1):
             idx = torch.tensor([0, bad, 2], device="mps").view(-1, 1).expand(3, 5)
-            with self.assertRaisesRegex(torch.AcceleratorError, "out of bounds"):
-                torch.zeros(7, 5, device="mps").gather(0, idx)
-                torch.mps.synchronize()
+            with torch.profiler.profile() as prof:
+                with self.assertRaisesRegex(torch.AcceleratorError, "out of bounds"):
+                    torch.zeros(7, 5, device="mps").gather(0, idx)
+                    torch.mps.synchronize()
+                with self.assertRaisesRegex(torch.AcceleratorError, "out of bounds"):
+                    torch.zeros(7, 5, device="mps").scatter_add_(0, idx, torch.ones(3, 5, device="mps"))
+                    torch.mps.synchronize()
+            names = {e.name for e in prof.events()}
+            self.assertIn("aten::index_select", names)
+            self.assertIn("aten::index_add_", names)
+
+        # More dims than Metal supports keep the old path and its error
+        extra = [1] * 15
+        idx = torch.randint(0, 7, (20,), device="mps").view(-1, 1, *extra).expand(20, 5, *extra)
+        x = torch.zeros(7, 5, device="mps").view(7, 5, *extra)
+        with self.assertRaisesRegex(RuntimeError, "16"):
+            x.gather(0, idx)
+        with self.assertRaisesRegex(RuntimeError, "16"):
+            x.scatter_add_(0, idx, torch.ones(20, 5, device="mps").view(20, 5, *extra))
+
 
 # These tests were taken from test/test_view_ops.py
 # They are subset of those tests as currently only this subset is working.
