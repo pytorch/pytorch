@@ -1138,7 +1138,8 @@ void BlockRunner::create_memory_planner() {
         block_info_,
         static_module_.opts().enable_out_variant,
         manage_output_tensors_enabled_,
-        static_module_.opts().optimize_memory);
+        static_module_.opts().optimize_memory,
+        static_module_.opts().keep_managed_buffer);
   }
 }
 

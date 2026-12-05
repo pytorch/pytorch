@@ -1,5 +1,16 @@
+#include <ATen/ATen.h>
 #include <benchmark/benchmark.h>
+#include <c10/core/Allocator.h>
+#include <c10/util/ThreadLocalDebugInfo.h>
+#include <torch/csrc/jit/ir/irparser.h>
 #include <torch/csrc/jit/runtime/static/impl.h>
+#include <torch/csrc/jit/runtime/static/memory_planner.h>
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
 #include "deep_wide_pt.h"
 
 const int embedding_size = 32;
@@ -203,8 +214,108 @@ BENCHMARK(BM_long_static_memory_optimization)
     ->Args({2 << 4, 1})
     ->Args({2 << 8, 1});
 
+namespace {
+
+constexpr char kGraph[] = R"IR(
+  graph(%x : Tensor):
+    %dtype : NoneType = prim::Constant()
+    %square : Tensor = aten::mul(%x, %x)
+    %positive : Tensor = aten::relu(%square)
+    %output : Tensor = aten::sum(%positive, %dtype)
+    return (%output)
+)IR";
+
+class BufferObserver final : public c10::MemoryReportingInfoBase {
+ public:
+  bool memoryProfilingEnabled() const override {
+    return true;
+  }
+
+  void reportMemoryUsage(
+      void*, int64_t bytes, size_t, size_t, c10::Device device) override {
+    if (device.is_cpu() && bytes == planned_bytes) {
+      ++allocations;
+      live_bytes += bytes;
+    } else if (device.is_cpu() && bytes == -planned_bytes) {
+      live_bytes += bytes;
+    }
+  }
+
+  int64_t planned_bytes{0};
+  int64_t live_bytes{0};
+  int allocations{0};
+};
+
+struct BufferSizes {
+  int64_t planned;
+  int64_t idle;
+};
+
+BufferSizes measureIdleBuffer(
+    const torch::jit::StaticModule& module,
+    const std::vector<c10::IValue>& largest_input) {
+  auto observer = std::make_shared<BufferObserver>();
+  c10::DebugInfoGuard guard(c10::DebugInfoKind::PROFILER_STATE, observer);
+  BufferSizes sizes{};
+  {
+    torch::jit::StaticRuntime runtime(module);
+    runtime(largest_input, {});
+    observer->planned_bytes = runtime.get_memory_planner()->total_managed();
+    TORCH_CHECK(observer->planned_bytes > 0);
+    runtime(largest_input, {});
+    TORCH_CHECK(observer->allocations == 1);
+    sizes = {observer->planned_bytes, observer->live_bytes};
+  }
+  TORCH_CHECK(observer->live_bytes == 0);
+  return sizes;
+}
+
+void BM_ManagedBuffer(
+    benchmark::State& state,
+    bool keep_buffer,
+    int64_t first_size,
+    int64_t second_size) {
+  auto graph = std::make_shared<torch::jit::Graph>();
+  torch::jit::parseIR(kGraph, graph.get());
+  torch::jit::StaticModuleOptions options;
+  options.keep_managed_buffer = keep_buffer;
+  torch::jit::StaticModule module(graph, options);
+  torch::jit::StaticRuntime runtime(module);
+  const std::array inputs{
+      std::vector<c10::IValue>{at::full({first_size}, 2.0, at::kFloat)},
+      std::vector<c10::IValue>{at::full({second_size}, 2.0, at::kFloat)},
+  };
+
+  for (int i = 0; i < 100; ++i) {
+    const auto output = runtime(inputs[i % 2], {}).toTensor();
+    const int64_t elements = i % 2 == 0 ? first_size : second_size;
+    TORCH_CHECK(output.item<float>() == 4.0f * elements);
+  }
+
+  size_t input = 0;
+  for (auto _ : state) {
+    auto output = runtime(inputs[input], {});
+    benchmark::DoNotOptimize(output);
+    input ^= 1;
+  }
+
+  const auto sizes = measureIdleBuffer(module, inputs[1]);
+  TORCH_CHECK(sizes.idle == (keep_buffer ? sizes.planned : 0));
+  state.counters["planned_buffer_bytes"] = sizes.planned;
+  state.counters["idle_buffer_bytes"] = sizes.idle;
+}
+
+BENCHMARK_CAPTURE(BM_ManagedBuffer, small_off, false, 128, 128);
+BENCHMARK_CAPTURE(BM_ManagedBuffer, small_on, true, 128, 128);
+BENCHMARK_CAPTURE(BM_ManagedBuffer, mixed_off, false, 128, 8192);
+BENCHMARK_CAPTURE(BM_ManagedBuffer, mixed_on, true, 128, 8192);
+BENCHMARK_CAPTURE(BM_ManagedBuffer, large_off, false, 8192, 8192);
+BENCHMARK_CAPTURE(BM_ManagedBuffer, large_on, true, 8192, 8192);
+
+} // namespace
+
 int main(int argc, char** argv) {
-  c10::ParseCommandLineFlags(&argc, &argv);
   ::benchmark::Initialize(&argc, argv);
+  c10::ParseCommandLineFlags(&argc, &argv);
   ::benchmark::RunSpecifiedBenchmarks();
 }

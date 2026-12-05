@@ -1,5 +1,7 @@
 #include <ATen/core/dispatch/OperatorOptions.h>
+#include <c10/core/Allocator.h>
 #include <c10/core/ScalarType.h>
+#include <c10/util/ThreadLocalDebugInfo.h>
 #include <gtest/gtest.h>
 #include <torch/csrc/jit/ir/alias_analysis.h>
 #include <torch/csrc/jit/ir/irparser.h>
@@ -3205,6 +3207,66 @@ TEST(StaticRuntime, ModelCrashOnFirstRun) {
   // Run again to verify this.
   compareResultsWithJIT(runtime, graph, args_no_crash);
   EXPECT_NE(runtime.get_memory_planner(), nullptr);
+}
+
+TEST(StaticRuntime, KeepManagedBuffer) {
+  struct AllocationCounter final : c10::MemoryReportingInfoBase {
+    explicit AllocationCounter(int64_t min_size) : min_size(min_size) {}
+
+    void reportMemoryUsage(
+        void*,
+        int64_t alloc_size,
+        size_t,
+        size_t,
+        c10::Device device) override {
+      if (device.is_cpu() && alloc_size >= min_size) {
+        ++allocations;
+      }
+    }
+
+    bool memoryProfilingEnabled() const override {
+      return true;
+    }
+
+    const int64_t min_size;
+    size_t allocations{0};
+  };
+
+  const auto src = R"JIT(
+    graph(%0: Tensor):
+        %none : NoneType = prim::Constant()
+        %1: Tensor = aten::mul(%0, %0)
+        %2: Tensor = aten::sum(%1, %none)
+        return (%2)
+  )JIT";
+
+  const auto small = at::full({2, 3}, 2, at::kFloat);
+  const auto large = at::full({64, 128}, 2, at::kFloat);
+  // Only the managed intermediate is as large as the input.
+  auto counter = std::make_shared<AllocationCounter>(
+      large.numel() * large.element_size());
+  c10::DebugInfoGuard guard(c10::DebugInfoKind::PROFILER_STATE, counter);
+
+  auto graph = getGraphFromIR(src);
+  StaticModuleOptions opts;
+  opts.keep_managed_buffer = true;
+  auto static_module = StaticModule(graph, opts);
+  auto& runtime = static_module.runtime();
+
+  auto run = [&](const at::Tensor& input) {
+    counter->allocations = 0;
+    auto output = runtime({input}, {}).toTensor();
+    EXPECT_EQ(output.item<float>(), 4.0f * input.numel());
+    runtime.check_for_memory_leak();
+    return counter->allocations;
+  };
+
+  run(small);
+  run(large);
+  // The planner applies the size it learned on the previous run.
+  EXPECT_EQ(run(large), 1);
+  EXPECT_EQ(run(large), 0);
+  EXPECT_EQ(run(small), 0);
 }
 
 TEST(StaticRuntime, ModelCrashOnSecondRun) {
