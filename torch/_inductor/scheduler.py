@@ -427,15 +427,6 @@ class MixOrderReduction:
                 return origin
         return node.group[1]  # type: ignore[return-value]
 
-    @staticmethod
-    def _has_16bit_read(common_reads: list[str]) -> bool:
-        """Whether a pair's narrowest common full read has 16 bits or fewer;
-        true if it has none."""
-        itemsize = min(
-            (V.graph.get_dtype(buf).itemsize for buf in common_reads), default=2
-        )
-        return itemsize <= 2
-
     @classmethod
     def has_mix_reduction_orders(
         cls, node1: BaseSchedulerNode, node2: BaseSchedulerNode
@@ -655,10 +646,12 @@ class MixOrderReduction:
         often slower; ROW_GROUPS_MIN_COLS, for pairs with a 16-bit common read,
         also excludes rows of 48, which mostly won but sometimes lost.
         """
+        # the narrowest common full read; 16-bit if there is none
+        itemsize = min(
+            (V.graph.get_dtype(buf).itemsize for buf in common_reads), default=2
+        )
         min_cols = (
-            cls.ROW_GROUPS_MIN_COLS
-            if cls._has_16bit_read(common_reads)
-            else cls.ROW_GROUPS_MIN_COLS_32BIT
+            cls.ROW_GROUPS_MIN_COLS if itemsize <= 2 else cls.ROW_GROUPS_MIN_COLS_32BIT
         )
         return ncol >= min_cols and row_groups * ncol >= cls.ROW_GROUPS_MIN_OUTPUTS
 
@@ -797,8 +790,8 @@ class MixOrderReduction:
     ) -> bool:
         """
         Guard-free checks that a mix-order kernel can take the pair: a
-        persistent, unsplit row side and outer reductions that it can
-        accumulate as partials.
+        persistent row side and outer reductions that it can accumulate as
+        partials.
         """
         # Make sure a persistent reduction will be generated
         if any(
@@ -817,9 +810,6 @@ class MixOrderReduction:
         # we should call evaluete_expr here which adds guards.
         ncol = cls.get_numel_rnumel(contiguous_node)[1]
         if not V.graph.sizevars.statically_known_leq(ncol, 1024 * 16):
-            return False
-
-        if MixOrderReduction.is_split_reduction(contiguous_node):
             return False
 
         return cls.supports_noncontiguous_reductions(other_node)
@@ -5271,7 +5261,9 @@ class FusedMixOrderReductions(FusedSchedulerNode):
         if row_groups is None:
             raise AssertionError("expected a mix-order pair")
         self.row_groups = row_groups
-        # see can_fuse_with
+        # Whether a node joins the row side, by name: can_fuse_with records it
+        # and fuse_with reads it. Scheduler.fuse follows can_fuse on the same
+        # pair, which records the side.
         self._joins_row_side: dict[str, bool] = {}
 
     def sub_node_can_fuse(
@@ -5415,7 +5407,7 @@ class FusedMixOrderReductions(FusedSchedulerNode):
                 fused_node1, fused_node2, row_groups=self.row_groups
             )
         else:
-            joins_row_side = self._joins_row_side.get(other.get_name())
+            joins_row_side = self._joins_row_side.pop(other.get_name(), None)
             if joins_row_side is None:
                 raise AssertionError("expected can_fuse_with to check other first")
             if joins_row_side:

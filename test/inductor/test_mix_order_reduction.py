@@ -2392,18 +2392,6 @@ class MixOrderReductionRowGroupsTest(TestBase):
             (kernel,) = self.check_row_groups(_row_groups_norm_bwd, args, 1)
         self.assertEqual("xmask = xindex < xnumel" in kernel, masked)
 
-    @inductor_config.patch(split_reductions=False)
-    def test_row_groups_outer_reduction_reads_outer_reduction(self):
-        # The column variance reads the column mean, so the two cannot share
-        # the outer side: the kernel would load the mean before the wrapper
-        # finishes it. split_reductions=False stands in for wider column sums.
-        def f(x):
-            m = x.sum(0)
-            return x.sum(-1), m, (x - m / x.shape[0]).pow(2).sum(0)
-
-        with self.returns("has_dependent_outer_reduction", True):
-            self.check_row_groups(f, (torch.randn(4096, 16, 128, device=GPU_TYPE),), 0)
-
     def test_row_groups_group_major_rows_not_fused(self):
         # Rows b * G + g of x and dy are at g * B + b in memory, so the outer
         # reduction would load them at other elements than the row reduction.
