@@ -98,12 +98,7 @@ from .base import (
     VariableTracker,
 )
 from .constant import ConstantVariable
-from .dicts import (
-    ConstDictVariable,
-    DictItemsVariable,
-    DictKeysVariable,
-    pydict_checkexact,
-)
+from .dicts import ConstDictVariable, DictItemsVariable, DictKeysVariable
 from .lists import BaseListVariable, ListVariable, TupleIteratorVariable, TupleVariable
 from .misc import CellVariable, NullVariable, StringFormatVariable
 from .object_protocol import (
@@ -128,7 +123,9 @@ from .object_protocol import (
     mro_lookup,
     object_generic_setattr,
     Py_TPFLAGS_HEAPTYPE,
+    pyanyset_checkexact,
     pycallable_check,
+    pydict_checkexact,
     pyiter_check,
     pylong_as_ssize_t,
     pylong_from_base,
@@ -156,7 +153,7 @@ from .object_protocol import (
     type_init,
     vt_identity_compare,
 )
-from .sets import FrozensetVariable, pyanyset_checkexact, SetVariable
+from .sets import FrozensetVariable, SetVariable
 from .tensor import (
     FakeItemVariable,
     supported_comparison_ops,
@@ -3528,6 +3525,11 @@ class GetAttrBuiltinVariable(BuiltinVariable):
             if not fold_constant:
                 return self._call_getattr(tx, args, kwargs)
         except Unsupported:
+            # Do not retry a dict read on a fresh constant partial.
+            if isinstance(args[0], variables.FunctoolsPartialVariable) and args[
+                1
+            ].is_constant_match("__dict__"):
+                raise
             # Replicate the constant-fold fallback from BuiltinVariable._make_handler:
             # if all args are python constants, evaluate getattr() directly rather
             # than propagating a graph break from tp_getattro_impl.
@@ -3684,9 +3686,14 @@ class ListBuiltinVariable(TypeVariable):
                     install_guard(
                         obj.source.make_guard(GuardBuilder.MAPPING_KEYS_CHECK)
                     )
-                elif not isinstance(obj, variables.UnspecializedNNModuleVariable) and (
-                    obj.tp_as_sequence.sq_length is not None
-                    or obj.tp_as_mapping.mp_length is not None
+                elif (
+                    not isinstance(obj, variables.UnspecializedNNModuleVariable)
+                    # len() raises on 0-d tensors.
+                    and not (isinstance(obj, TensorVariable) and obj.ndim == 0)
+                    and (
+                        obj.tp_as_sequence.sq_length is not None
+                        or obj.tp_as_mapping.mp_length is not None
+                    )
                 ):
                     # Iterables need not be Sized. Unsized user-defined objects
                     # are guarded through the state read while tracing iteration.

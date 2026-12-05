@@ -482,6 +482,9 @@ std::string getStringFromSynchronizationType(
        "HOST_COMMAND_LIST"},
       {pv_st::PTI_VIEW_SYNCHRONIZATION_TYPE_HOST_COMMAND_QUEUE,
        "HOST_COMMAND_QUEUE"},
+#if PTI_VERSION_AT_LEAST(0, 18)
+      {pv_st::PTI_VIEW_SYNCHRONIZATION_TYPE_HOST_DEVICE, "HOST_DEVICE"},
+#endif
   };
 
   const auto& name_string = name_map.find(synchronization_type);
