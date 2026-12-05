@@ -319,7 +319,21 @@ def partial_needs_reduce_for_dtype_cast(
     if target_dtype == torch.bool:
         return True
     if reduce_op in ("max", "min"):
-        return False
+        if target_dtype.is_floating_point or target_dtype.is_complex:
+            # Rounding to a float target keeps the order of the pieces.
+            return False
+        if src_dtype == torch.bool:
+            # False < True survives every integral target.
+            return False
+        if src_dtype.is_floating_point or src_dtype.is_complex:
+            # Truncation keeps order, but a negative piece wraps to a large
+            # positive value in an unsigned target (-1.0 -> 255).
+            return not target_dtype.is_signed
+        # Both integral: a target that cannot hold every source value wraps,
+        # and wrapping reorders the pieces (int64 128 -> int8 -128).
+        src_info = torch.iinfo(src_dtype)
+        target_info = torch.iinfo(target_dtype)
+        return target_info.min > src_info.min or target_info.max < src_info.max
     if src_dtype.is_floating_point:
         return not target_dtype.is_floating_point
     if reduce_op != "sum" or src_dtype.is_complex:
