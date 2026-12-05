@@ -24,11 +24,11 @@ import torch._inductor.test_case
 import torch.onnx.operators
 import torch.utils.cpp_extension
 from torch._C._dynamo.eval_frame import _debug_get_precompile_entries
+from torch._dynamo._code_source import _lookup_code
 from torch._dynamo.exc import PackageError, SkipFrame, Unsupported, UserError
 from torch._dynamo.guards import CheckFunctionManager
 from torch._dynamo.package import (
     _collapse_device_types,
-    _lookup_code,
     CompilePackage,
     DiskDynamoStore,
     DynamoCache,
@@ -430,12 +430,12 @@ def f():
 import sys
 from unittest import mock
 
-import torch._dynamo.package as package
+import torch._dynamo._code_source as code_source
 import bbmod
 
 code = bbmod.f().g.__code__
-with mock.patch.object(package.sys, "version_info", (3, 10, 0)):
-    name, path = package._get_code_source(code)
+with mock.patch.object(code_source.sys, "version_info", (3, 10, 0)):
+    name, path = code_source._get_code_source(code)
 print(eval(f"bbmod.{name}.{path}") is code)
 """
         with tempfile.TemporaryDirectory() as d:
@@ -863,6 +863,36 @@ print(eval(f"bbmod.{name}.{path}") is code)
             base = torch.zeros(8)
             with self.assertRaisesRegex(RuntimeError, "fail_on_recompile"):
                 compiled(base[:4], base[2:6])
+
+    def test_partial_guard_does_not_create_partial_dict(self):
+        # Pickling the guards must not create a guarded partial's __dict__:
+        # the guard on its dict state would be rebuilt from the changed value.
+        ctx = DiskDynamoStore()
+
+        def fn(inner, x):
+            return x + 1, functools.partial(inner).func is inner
+
+        x = torch.randn(3)
+        captured = functools.partial(torch.add, 1)
+        package = CompilePackage(fn)
+        compiled_fn = torch._dynamo.optimize("eager", package=package)(fn)
+        self.assertEqual(compiled_fn(captured, x), fn(captured, x))
+        self.assertIsNone(functools.partial.__reduce__(captured)[2][3])
+        for backend_id, backend in package.cached_backends.items():
+            ctx.record_eager_backend(backend_id, backend)
+        ctx.save_package(package, self.path())
+
+        torch._dynamo.reset()
+        with torch.compiler.set_stance("fail_on_recompile"):
+            package, backends = ctx.load_package(fn, self.path())
+            compiled_fn = torch._dynamo.optimize(package=package)(fn)
+            package.install(backends)
+            fresh = functools.partial(torch.add, 1)
+            self.assertEqual(compiled_fn(fresh, x), fn(fresh, x))
+            with_dict = functools.partial(torch.add, 1)
+            with_dict.tag = 7
+            with self.assertRaisesRegex(RuntimeError, "partial.__reduce__"):
+                compiled_fn(with_dict, x)
 
     def test_package_records_the_devices_a_graph_names(self):
         # The recording side of the scan, which is what the artifact carries. A
