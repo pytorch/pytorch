@@ -923,7 +923,7 @@ signbit = _make_elementwise_unary_prim(
     "signbit",
     impl_aten=torch.signbit,
     doc="",
-    type_promotion=ELEMENTWISE_PRIM_TYPE_PROMOTION_KIND.DEFAULT,
+    type_promotion=ELEMENTWISE_PRIM_TYPE_PROMOTION_KIND.ALWAYS_BOOL,
 )
 
 sin = _make_elementwise_unary_prim(
