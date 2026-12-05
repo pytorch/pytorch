@@ -8051,8 +8051,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             hint(self.numels["r0_"]),
             self.mix_order_benchmark_rename,
         ):
-            # Like the wrapper, cast the fp32 workspace to the output dtype
-            # (its trailing .view() to the output shape is free).
+            # Time the dtype cast. Layout handling is independent of split size.
             if (dtype := V.graph.get_dtype(buffer_name)) != torch.float:
                 reduced += f".to({dtype})"
             result.writeline(reduced)
