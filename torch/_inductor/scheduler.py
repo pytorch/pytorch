@@ -604,8 +604,12 @@ class MixOrderReduction:
         """
         Whether the outer reductions of a row-group pair load every input they
         share with its row side at an element the row side loads in the same
-        iteration, so that the kernel loads it once. A performance rule: pairs
-        that load an input twice were slower than two kernels.
+        iteration, so that the kernel loads it once. A performance rule only: a
+        load at other elements may read the input from memory again but is
+        never wrong. Each side indexes its loads from its own loop body over
+        the same (B * G, F) iterations, and the sibling and ancestor checks
+        keep out of the kernel any node that writes an input the other side
+        reads, as an in-place write depends on the reads before it.
         """
         # equal normalized deps access the same element in each iteration
         row_reads = OrderedSet(
@@ -5262,8 +5266,9 @@ class FusedMixOrderReductions(FusedSchedulerNode):
             raise AssertionError("expected a mix-order pair")
         self.row_groups = row_groups
         # Whether a node joins the row side, by name: can_fuse_with records it
-        # and fuse_with reads it. Scheduler.fuse follows can_fuse on the same
-        # pair, which records the side.
+        # and fuse_with pops it. Scheduler.fuse follows can_fuse on the same
+        # pair, which records the side; a fusion deferred for benchmarking runs
+        # before any other pair with either node is checked.
         self._joins_row_side: dict[str, bool] = {}
 
     def sub_node_can_fuse(
