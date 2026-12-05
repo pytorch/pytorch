@@ -813,6 +813,89 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(z.placements, (Partial("max"),))
 
     @with_comms
+    def test_linear_ops_integer_partial_avg(self):
+        # An integer Partial("avg") reduces as a wrapped sum followed by a
+        # truncating division, so linear ops cannot be deferred through it.
+        # With identical uint8 locals [1], avg is 1, but negating first gives
+        # locals [255] whose wrapped sum no longer divides back to 255.
+        if not getattr(self, "is_local_tensor_enabled", False):
+            # Reducing the partial needs an integer AVG all-reduce, which the
+            # threaded and Gloo process groups do not implement (NCCL and
+            # LocalTensor do).
+            self.skipTest("needs an integer AVG all-reduce")
+        device_mesh = self.build_device_mesh()
+        u8 = torch.uint8
+
+        def partial_avg(value, dtype):
+            local = torch.tensor([value], dtype=dtype, device=self.device_type)
+            return DTensor.from_local(local, device_mesh, [Partial("avg")])
+
+        def replicate(value, dtype):
+            full = torch.tensor([value], dtype=dtype, device=self.device_type)
+            return distribute_tensor(full, device_mesh, [Replicate()])
+
+        # Locals [0], [1], [0], [1], ...: the truncated average is 0, while
+        # dividing first averages to 0.25.
+        alternating = DTensor.from_local(
+            map_local_for_rank(
+                self.rank,
+                lambda rank: torch.tensor(
+                    [rank % 2], dtype=torch.int32, device=self.device_type
+                ),
+            ),
+            device_mesh,
+            [Partial("avg")],
+        )
+
+        for name, fn, expected in [
+            ("neg", lambda: -partial_avg(1, u8), 255),
+            ("foreach_neg", lambda: torch._foreach_neg([partial_avg(1, u8)])[0], 255),
+            ("add", lambda: partial_avg(0, u8) + replicate(200, u8), 200),
+            ("radd", lambda: replicate(200, u8) + partial_avg(0, u8), 200),
+            ("mul", lambda: partial_avg(1, u8) * 255, 255),
+            ("div", lambda: alternating / 2, 0.0),
+        ]:
+            out = fn()
+            self.assertNotIn(Partial("avg"), out.placements, name)
+            self.assertEqual(out.full_tensor().tolist(), [expected], msg=name)
+
+    @with_comms
+    def test_linear_ops_float_partial_avg_with_integer_operand(self):
+        # Only the operands placed at Partial("avg") need a floating dtype: a
+        # floating Partial("avg") combined with an integer or bool Replicate
+        # tensor computes in floating point, so it still passes through.
+        device_mesh = self.build_device_mesh()
+        local = torch.tensor([1.0, 2.0], device=self.device_type)
+        int_r = distribute_tensor(
+            torch.tensor([2, 3], device=self.device_type), device_mesh, [Replicate()]
+        )
+        mask_r = distribute_tensor(
+            torch.tensor([True, False], device=self.device_type),
+            device_mesh,
+            [Replicate()],
+        )
+        for name, fn, expected in [
+            ("neg", lambda x: -x, [-1.0, -2.0]),
+            ("add", lambda x: x + int_r, [3.0, 5.0]),
+            ("mul_mask", lambda x: x * mask_r, [1.0, 0.0]),
+            ("div", lambda x: x / int_r, [0.5, 2.0 / 3.0]),
+            ("mul_", lambda x: x.mul_(int_r), [2.0, 6.0]),
+        ]:
+            # Build a separate local per rank: under LocalTensor, from_local of
+            # one plain tensor shares it across ranks, so the in-place mul_
+            # would run once per rank on the same storage.
+            x = DTensor.from_local(
+                map_local_for_rank(self.rank, lambda rank: local.clone()),
+                device_mesh,
+                [Partial("avg")],
+            )
+            with CommDebugMode() as comm_mode:
+                out = fn(x)
+            self.assertEqual(comm_mode.get_total_counts(), 0, msg=name)
+            self.assertEqual(out.placements, (Partial("avg"),), msg=name)
+            self.assertEqual(out.full_tensor().tolist(), expected, msg=name)
+
+    @with_comms
     def test_maximum_mixed_partials_redistribution(self):
         # Test that mixing Partial("max") with Partial("sum") correctly
         # redistributes the incompatible partial before computing maximum
