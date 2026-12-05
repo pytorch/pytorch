@@ -94,6 +94,7 @@ def custom_op(
         mutates_args (Iterable[str] or "unknown"): The names of args that the function mutates.
             This MUST be accurate, otherwise, the behavior is undefined. If "unknown",
             it pessimistically assumes that all inputs to the operator are being mutated.
+            An explicit schema requires the names of the mutated arguments.
         device_types (str | None | Sequence[str]): The device type(s) the function
             is valid for. If no device type is provided, then the function
             is used as the default implementation for all device types.
@@ -243,6 +244,11 @@ def custom_op(
                 tags=normalized_tags,
             )
         else:
+            if mutates_args == "unknown":
+                raise ValueError(
+                    'Cannot use mutates_args="unknown" with an explicit schema. '
+                    "Pass the names of the mutated arguments instead."
+                )
             schema_str = schema
 
         namespace, opname = name.split("::")
