@@ -945,7 +945,6 @@ class FSDPParam:
                 out=self._unsharded_param,
             )
             self._all_gather_metadata = None
-            self._release_all_gather_outputs_if_needed()
             return
         inner_tensor = self._sharded_local_tensor
         if hasattr(inner_tensor, "fsdp_post_all_gather"):
@@ -976,6 +975,14 @@ class FSDPParam:
                     f"{tuple(self._orig_size)} parameter, but it returned a tensor "
                     f"of size {tuple(unsharded_tensor.size())}"
                 )
+            # Inner tensors that view the group's all-gather buffers are managed by
+            # FSDPParamGroup._all_gather_buffers, not per-param inner-tensor storage
+            ag_storages = {o.untyped_storage()._cdata for o in self.all_gather_outputs}
+            self._unsharded_inner_tensors = [
+                t
+                for t in self._unsharded_inner_tensors
+                if t.untyped_storage()._cdata not in ag_storages
+            ]
         else:
             # For the default path (no post-all-gather), the all-gather output
             # gives the unsharded parameter data directly
@@ -988,7 +995,7 @@ class FSDPParam:
             unsharded_tensor,
             self._orig_size,
             self._contiguous_orig_stride,
-            storage_offset=0,
+            storage_offset=unsharded_tensor.storage_offset(),
         )
         if self.is_spmd_types:
             pass  # keep as plain tensor; spmd_types restored before module compute
@@ -1003,11 +1010,6 @@ class FSDPParam:
             unsharded_param, requires_grad=self.sharded_param.requires_grad
         )
         self._unsharded_param.grad_dtype = self.unsharded_grad_dtype
-        self._release_all_gather_outputs_if_needed()
-
-    def _release_all_gather_outputs_if_needed(self) -> None:
-        if self._release_all_gather_outputs_after_post_all_gather:
-            self.free_all_gather_outputs()
 
     def _unflatten_all_gather_outputs(self) -> tuple[torch.Tensor, ...]:
         return tuple(
@@ -1174,16 +1176,7 @@ class FSDPParam:
         )
         return _from_local_no_grad(tensor, post_forward_sharding_spec)
 
-    def alloc_all_gather_outputs(self) -> None:
-        for tensor in self.all_gather_outputs:
-            alloc_storage(tensor)
-
-    def free_all_gather_outputs(self) -> None:
-        for tensor in self.all_gather_outputs:
-            free_storage(tensor)
-
     def free_unsharded_param(self) -> None:
-        self.free_all_gather_outputs()
         for tensor in self._unsharded_inner_tensors:
             free_storage(tensor)
 
