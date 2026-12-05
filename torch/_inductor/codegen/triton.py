@@ -409,6 +409,14 @@ def _reduction_start_offset() -> sympy.Expr:
     return sympy.Integer(0)
 
 
+# Note [Reduction run loads]
+# In a persistent mix-order kernel, a load whose address is constant over runs
+# of consecutive reduction elements, e.g. scale[x, r0 // 128], reads one lane
+# per run and expands the value to the full reduction block after loading, so
+# its consumers still compute at full width, as with the gather. load() keeps
+# the original IndexingOptions for masks, dependency checks and the expanded
+# result's shape. Addresses that indexing() already broadcast (expand_str is
+# set) keep the gather.
 @dataclasses.dataclass(frozen=True)
 class ReductionRunLoad:
     index_str: str
@@ -434,12 +442,6 @@ class IndexingOptions:
     index: sympy.Expr
     expand_shape: Sequence[int | str] | None
     reduction_axes_omitted: bool = False
-    # Note [Reduction run loads]
-    # load() attaches a compact address and shape here. The other fields
-    # describe the logical tile for dependency checks and result expansion.
-    # Addresses that indexing() already broadcast (expand_str is set) keep
-    # the gather.
-    reduction_runs: ReductionRunLoad | None = None
 
     def has_mask(self) -> bool:
         return bool(self.mask_vars)
@@ -5666,10 +5668,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             allow_reduction_invariant_indexing=True,
         )
 
+        run_load = None
         if isinstance(indexing, IndexingOptions):
             # See Note [Reduction run loads]
             if indexing.has_rindex() and indexing.expand_str is None:
-                indexing.reduction_runs = self._reduction_run_index(
+                run_load = self._reduction_run_index(
                     indexing.index, indexing.mask_vars, dtype=dtype
                 )
             self._record_negative_offset(name, indexing.index)
@@ -5752,7 +5755,6 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         append_broadcast = None
         shape: BlockShapeType = None
         expanded_shape: BlockShapeType = None
-        run_load = None
 
         if should_unwrap_unspec_arg(name):
             line = var
@@ -5801,7 +5803,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 else:
                     shape = TritonSymbols.get_block_shape(indexing.index)
                 index_str = indexing.index_str
-                if (run_load := indexing.reduction_runs) is not None:
+                if run_load is not None:
                     index_str = run_load.index_str
                     expanded_shape, shape = shape, run_load.load_shape
                 line = f"tl.load({var} + ({index_str}), {indexing.mask_str}{ep}{other}{cachemod})"
