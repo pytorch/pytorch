@@ -7,7 +7,6 @@ import torch.fx.traceback
 import torch.utils._pytree as pytree
 from torch._dynamo.graph_utils import _get_flat_args
 from torch._dynamo.variables.streams import get_current_stream, new_event
-from torch._higher_order_ops.user_kernel_hop import is_user_kernel_functional_hop
 from torch.fx.node import map_arg
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._runtime_estimation import (
@@ -387,58 +386,40 @@ def populate_fw_metadata_with_stream_indices(
     fw_metadata.mutated_inp_stream_indices = stream_indices
 
 
-def _expand_dict_returning_deps(
+def _expand_multi_output_deps(
     deps: list[Node],
     visited: set[Node],
-    graph: torch.fx.Graph,
     sync_node: Node,
 ) -> list[Node]:
-    """Expand user-kernel functional HOP dict deps into per-key getitems.
+    """Pass the getitems of multi-output deps through control_deps instead.
 
-    A user-kernel functional HOP (``triton_kernel_wrapper_functional``, ...) returns
-    a flat ``dict[str, Tensor]``.
-    If such a node is threaded through ``control_deps`` as a pass-through
-    value, ``decompose_user_kernel_wrapper_functional`` later replaces it
-    with a raw Python dict, corrupting every user that expected an FX Node.
-
-    To avoid this, we insert ``operator.getitem`` nodes *before* the sync for
-    each after-sync getitem user, so that only tensor-valued nodes are passed
-    through ``control_deps``.  The dict node may still appear in
-    ``additional_deps`` (ordering-only) which is safe since that tuple is
-    never decomposed.
+    Later passes rewrite these containers: user-kernel functional HOP dicts are
+    decomposed, and the invoke_subgraph partitioner drops the forward outputs of
+    a joint graph's backward ``invoke_subgraph``. Each after-sync getitem user
+    (recursively, for nested containers) is moved, not recreated, to just
+    before the sync, so references the caller holds stay valid. A container
+    with after-sync users other than getitems stays a pass-through.
     """
     expanded: list[Node] = []
-    for dep in deps:
-        if not (
-            dep.op == "call_function" and is_user_kernel_functional_hop(dep.target)
-        ):
+    pending = list(reversed(deps))
+    while pending:
+        dep = pending.pop()
+        if not isinstance(dep.meta.get("val"), (tuple, list, dict)):
             expanded.append(dep)
             continue
 
-        after_sync_getitems = [
+        after_sync_users = [user for user in dep.users if user not in visited]
+        getitems = [
             user
-            for user in dep.users
-            if user not in visited
-            and user.op == "call_function"
-            and user.target is operator.getitem
+            for user in after_sync_users
+            if user.op == "call_function" and user.target is operator.getitem
         ]
-        if not after_sync_getitems:
+        if len(getitems) < len(after_sync_users):
             expanded.append(dep)
-            continue
-
-        with graph.inserting_before(sync_node):
-            for old_gi in after_sync_getitems:
-                key = old_gi.args[1]
-                new_gi = graph.call_function(operator.getitem, args=(dep, key))
-                new_gi.meta.update(old_gi.meta)
-                if isinstance(new_gi.meta.get("val"), dict):
-                    raise AssertionError(
-                        f"nested dict in user kernel output for key {key}"
-                    )
-                visited.add(new_gi)
-                expanded.append(new_gi)
-                old_gi.replace_all_uses_with(new_gi)
-                graph.erase_node(old_gi)
+        for getitem in getitems:
+            sync_node.prepend(getitem)
+            visited.add(getitem)
+        pending.extend(reversed(getitems))
 
     return expanded
 
@@ -496,13 +477,9 @@ def _wrap_sync_node(
         if any(pred(user) for user in dep.users):
             deps_with_uses_after_sync.append(dep)
 
-    # Expand dict-returning nodes (triton_kernel_wrapper_functional, ...) into
-    # individual getitem outputs.  Passing a dict-valued node through
-    # control_deps breaks post-grad passes: reinplace + decomposition replace
-    # the dict node with a Python dict, corrupting any user that expected an
-    # FX Node.  Unwrapping here ensures only tensor-valued nodes flow through.
-    deps_with_uses_after_sync = _expand_dict_returning_deps(
-        deps_with_uses_after_sync, visited, graph, sync_node
+    # Pass the getitems of multi-output nodes through instead of their containers.
+    deps_with_uses_after_sync = _expand_multi_output_deps(
+        deps_with_uses_after_sync, visited, sync_node
     )
 
     # Create subgraph that executes sync and passes through only used dependencies
@@ -774,6 +751,30 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
     stream_sync_deps: dict[int | None, list[Node]] = {}
     visited: set[Node] = set()
     found_sync = False
+    # Maps a value to the passthrough that replaced it at the latest sync that
+    # threaded it. The forward deps were collected before any wrapping, but an
+    # earlier sync rewires their consumers to its passthrough, so a later sync
+    # has to thread that passthrough to stay ordered before the consumers.
+    latest_version: dict[Node, Node] = {}
+
+    def _record_replacements(replacements: dict[Node, Node]) -> None:
+        _update_event_passthroughs(event_to_passthrough, replacements)
+        latest_version.update(replacements)
+
+    def _forward_deps(
+        deps_by_sync: dict[Node, OrderedSet[Node]], sync_node: Node
+    ) -> list[Node]:
+        # Keep the original too: consumers the earlier sync didn't rewire
+        # still use it.
+        deps: list[Node] = []
+        for dep in deps_by_sync.get(sync_node, ()):
+            deps.append(dep)
+            latest = dep
+            while latest in latest_version:
+                latest = latest_version[latest]
+            if latest is not dep:
+                deps.append(latest)
+        return deps
 
     # Walk the node linked-list manually so we can mutate the graph
     # (wrapping sync nodes inserts/erases nodes) without losing our place.
@@ -795,7 +796,7 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
                         stream_to_nodes, stream_sync_deps, bwd=is_bwd_node(node)
                     )
                     existing_deps = set(all_stream_deps)
-                    for dep in full_barrier_forward_deps.get(node, ()):
+                    for dep in _forward_deps(full_barrier_forward_deps, node):
                         if dep not in existing_deps:
                             all_stream_deps.append(dep)
                             existing_deps.add(dep)
@@ -804,7 +805,7 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
                         ctrl_node_sync, replacements = _wrap_sync_node(
                             gm, node, all_stream_deps, visited
                         )
-                        _update_event_passthroughs(event_to_passthrough, replacements)
+                        _record_replacements(replacements)
                         passthrough_sync = list(replacements.values())
                     else:
                         ctrl_node_sync = None
@@ -813,9 +814,7 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
                     stream_sync_deps.clear()
                     sync_anchor = ctrl_node_sync if ctrl_node_sync is not None else node
                     stream_sync_deps[None] = [sync_anchor, *passthrough_sync]
-                    while (
-                        getattr(next_node, "_erased", False) and next_node.op != "root"
-                    ):
+                    while next_node in visited and next_node.op != "root":
                         next_node = next_node.next
                     node = next_node
                     continue
@@ -849,7 +848,7 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
                     # forward ordering constraint (waiting-stream work must
                     # come after wait_stream).
                     existing_deps = set(deps_before_sync)
-                    for dep in stream_sync_forward_deps.get(node, ()):
+                    for dep in _forward_deps(stream_sync_forward_deps, node):
                         if dep not in existing_deps:
                             deps_before_sync.append(dep)
                             existing_deps.add(dep)
@@ -858,7 +857,7 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
                         ctrl_node_ws, replacements = _wrap_sync_node(
                             gm, node, deps_before_sync, visited
                         )
-                        _update_event_passthroughs(event_to_passthrough, replacements)
+                        _record_replacements(replacements)
                         passthrough_ws = list(replacements.values())
                     else:
                         ctrl_node_ws = None
@@ -877,9 +876,7 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
                     stream_to_nodes[waited_on_stream] = []
                     if None in stream_to_nodes:
                         stream_to_nodes[None] = []
-                    while (
-                        getattr(next_node, "_erased", False) and next_node.op != "root"
-                    ):
+                    while next_node in visited and next_node.op != "root":
                         next_node = next_node.next
                     node = next_node
                     continue
@@ -902,13 +899,13 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
                     )
                     deps_before_sync = [
                         *all_stream_deps,
-                        *full_barrier_forward_deps.get(node, ()),
+                        *_forward_deps(full_barrier_forward_deps, node),
                     ]
                 else:
                     sync_stream = node.args[1]  # type: ignore[assignment]
                     deps_before_sync = list(stream_to_nodes.get(sync_stream, ()))
                     partition_scoped_deps = (
-                        list(stream_sync_forward_deps.get(node, ()))
+                        _forward_deps(stream_sync_forward_deps, node)
                         if node.target is torch.ops.streams.wait_event.default
                         and event_index not in event_to_anchor
                         else []
@@ -982,7 +979,7 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
                         else None,
                     )
                     # Keep recorded event data on its latest SSA version.
-                    _update_event_passthroughs(event_to_passthrough, replacements)
+                    _record_replacements(replacements)
                     passthrough = list(replacements.values())
                 else:
                     ctrl_node = None
@@ -1017,10 +1014,10 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
                 stream = get_stream(node)
                 stream_to_nodes.setdefault(stream, []).append(node)
 
-        # _wrap_sync_node may erase nodes after the sync (e.g.
-        # _expand_dict_returning_deps erases getitems).  Skip erased nodes
-        # so we don't re-process a dead node into stream_to_nodes.
-        while getattr(next_node, "_erased", False) and next_node.op != "root":
+        # _wrap_sync_node may move nodes from after the sync to before it
+        # (_expand_multi_output_deps moves getitems).  Skip them so we don't
+        # re-process them into stream_to_nodes.
+        while next_node in visited and next_node.op != "root":
             next_node = next_node.next
         node = next_node
 
