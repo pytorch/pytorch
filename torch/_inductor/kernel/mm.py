@@ -1966,6 +1966,15 @@ def tuned_scaled_mm_v2(
     return node
 
 
+# NPU has its own eager/native implementation of aten._scaled_mm. The Triton
+# and extern choices below are CUDA-oriented and would lower to
+# aten::_scaled_mm.out, which is not supported on NPU and silently falls back
+# to CPU. Defer to the eager op on NPU, mirroring tuned_scaled_mm_v2 above.
+scaled_mm_fallback = fallback_handler(
+    aten._scaled_mm.default, add_to_fallback_set=False
+)
+
+
 @register_lowering(aten._scaled_mm.default, type_promotion_kind=None)  # type: ignore[misc]
 def tuned_scaled_mm(
     mat_a,
@@ -1993,6 +2002,18 @@ def tuned_scaled_mm(
     Returns:
         Tensor: The result of the scaled matrix multiplication
     """
+    if mat_a.get_device().type == "npu":
+        return scaled_mm_fallback(
+            mat_a,
+            mat_b,
+            scale_a,
+            scale_b,
+            bias,
+            scale_result,
+            out_dtype,
+            use_fast_accum,
+        )
+
     # TODO(coconutruben): integrate into MMKernelInputs when all callsites use that
     m, n, k, layout, mat_a, mat_b = mm_args(
         mat_a, mat_b, layout=layout, out_dtype=out_dtype
