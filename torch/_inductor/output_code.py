@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import hashlib
 import json
 import logging
 import os
@@ -101,6 +102,17 @@ if TYPE_CHECKING:
 
 
 log = logging.getLogger(__name__)
+
+_TIMELINE_PROVENANCE_VERSION = 1
+
+
+def get_timeline_provenance_version(cpp_wrapper: bool = False) -> int | None:
+    if config.trace.provenance_tracking_to_timeline and not (
+        config.cpp_wrapper or cpp_wrapper
+    ):
+        return _TIMELINE_PROVENANCE_VERSION
+    return None
+
 
 _FX_GRAPH_RUNNABLE_IDENTITY_PREFIX = "# torch._inductor.fx_graph_runnable: "
 
@@ -671,6 +683,9 @@ class CompiledFxGraph(OutputCode):
     # flag check, so on-demand profiling sessions also scope the provenance
     # markers of this graph's calls.
     _always_enter_call_range: bool = False
+    _timeline_provenance_version: int | None = None
+    _timeline_region: str | None = None
+    _timeline_stacks: dict[str, list[str]] | None = None
 
     def __init__(
         self,
@@ -708,6 +723,9 @@ class CompiledFxGraph(OutputCode):
         self.inductor_post_grad_graph_str = inductor_post_grad_graph_str
         self.inductor_provenance_mapping_str = inductor_provenance_mapping_str
         self.inductor_provenance_stack_traces_str = inductor_provenance_stack_traces_str
+        self._timeline_provenance_version = get_timeline_provenance_version(
+            graph.cpp_wrapper
+        )
         self.cache_linemap = graph.cache_linemap
         self.kernel_sources = graph.wrapper_code.kernel_sources
         # TODO - ordered set
@@ -930,8 +948,19 @@ class CompiledFxGraph(OutputCode):
                         torch.autograd.profiler._is_profiler_enabled
                         or self._always_enter_call_range
                     ):
+                        if (
+                            self._timeline_region is not None
+                            and self._timeline_stacks is not None
+                            and config.trace.provenance_tracking_to_timeline
+                        ):
+                            # Export clears the registry. Restore this graph's
+                            # cached stacks for each new profiling session.
+                            torch._inductor.debug.get_kernel_information_jsons()[
+                                self._timeline_region
+                            ] = self._timeline_stacks
                         with torch._C._profiler._RecordFunctionFast(
-                            f"## Call CompiledFxGraph {self._fx_graph_cache_key} ##",
+                            self._timeline_region
+                            or f"## Call CompiledFxGraph {self._fx_graph_cache_key} ##",
                             keyword_values={"scope": "user_scope"},
                         ):
                             return self.current_callable(inputs)
@@ -970,6 +999,20 @@ class CompiledFxGraph(OutputCode):
         This runs whether or not we have a cache hit, and always runs directly after we get a CompiledFxGraph.
         The results of this function are *not* saved in the cache itself.
         """
+        if (
+            self._timeline_provenance_version == _TIMELINE_PROVENANCE_VERSION
+            and get_timeline_provenance_version() is not None
+            and self.inductor_provenance_stack_traces_str
+        ):
+            stacks_json = self.inductor_provenance_stack_traces_str
+            stacks = json.loads(stacks_json)
+            if stacks:
+                digest = hashlib.sha256(stacks_json.encode()).hexdigest()
+                direction = "backward" if self.fx_kwargs["is_backward"] else "forward"
+                self._timeline_region = (
+                    f"## Call CompiledFxGraph {self.cache_key} {direction} {digest} ##"
+                )
+                self._timeline_stacks = stacks
         customized_wrapper = _unstable_customized_partition_wrapper.wrapper
         if self.partition_plan.uses_graph_partition and customized_wrapper:
             # Mechanically apply user-specified cudagraph wrappers without modification
@@ -1136,6 +1179,8 @@ class CompiledFxGraph(OutputCode):
         # TODO: This could be better if we're ever able to serialize compiled
         # models to disk.
         self._compile_context = None
+        self._timeline_region = None
+        self._timeline_stacks = None
         self.current_callable = None
         self.recursively_apply_fns = None
         self.compiled_fn_runner = None

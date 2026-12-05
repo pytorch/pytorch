@@ -9,6 +9,7 @@ import collections
 import contextlib
 import dataclasses
 import functools
+import inspect
 import hashlib
 import json
 import logging
@@ -335,6 +336,13 @@ def check_node_safe(node: Node) -> None:
             raise AssertionError(
                 f"expected node.target to not be a string, got {node.target}"
             )
+        if node.target is torch._check:
+            # A custom message can reference a local function that cannot be pickled.
+            with contextlib.suppress(TypeError):
+                bound = inspect.signature(torch._check).bind(*node.args, **node.kwargs)
+                if bound.arguments.get("message") is None:
+                    return
+
         if not is_cacheable_function(node.target):
             module = getattr(node.target, "__module__", None)
             name = getattr(node.target, "__name__", None)

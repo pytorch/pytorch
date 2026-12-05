@@ -163,6 +163,7 @@ from .output_code import (
     annotate_fx_graph_runnable,
     CompiledFxGraph,
     fx_graph_runnable_metadata,
+    get_timeline_provenance_version,
 )
 from .remote_cache import cache_stats, create_cache
 from .runtime import autotune_cache
@@ -1763,6 +1764,11 @@ class FxGraphHashDetails:
             config.trace.provenance_tracking_to_timeline
         )
         self.provenance_profiler_markers = config.trace.provenance_profiler_markers
+        timeline_version = get_timeline_provenance_version(
+            fx_kwargs.get("cpp_wrapper", False)
+        )
+        if timeline_version is not None:
+            self.timeline_provenance_version = timeline_version
 
         # Factory ops with dtype=None are lowered using the ambient default dtype,
         # so cached code compiled under one default dtype is not valid under another.

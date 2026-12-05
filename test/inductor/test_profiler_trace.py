@@ -94,6 +94,218 @@ class InductorProfilerTraceTests(TestCase):
         self.assertTrue(prof._maybe_triton_call("triton_poi_fused_add_0"))
         self.assertFalse(prof._maybe_triton_call("not_triton_related"))
 
+    def test_cached_graph_provenance_markers(self):
+        region = "## Call CompiledFxGraph cached_forward ##"
+        stacks = [["model.py:10 in forward"], ["model.py:20 in forward"]]
+        kernel_information = {
+            region: {
+                f"custom_kernel_0:{i + 1}": stack for i, stack in enumerate(stacks)
+            }
+        }
+
+        def event(name, cat, ts, dur, args=None, tid=1):
+            return {
+                "name": name,
+                "cat": cat,
+                "ph": "X",
+                "ts": ts,
+                "dur": dur,
+                "pid": 1,
+                "tid": tid,
+                "args": args or {},
+            }
+
+        events = [event(region, "user_annotation", 0, 100)]
+        for i, ts in enumerate((10, 30), 1):
+            events.extend(
+                [
+                    event(f"inductor_provenance:custom_kernel_0:{i}", "cpu_op", ts, 1),
+                    event(
+                        "cuLaunchKernel",
+                        "cuda_driver",
+                        ts + 2,
+                        2,
+                        {"correlation": i, "External id": i},
+                    ),
+                    # GPU execution may outlive the graph's CPU annotation.
+                    event(
+                        "custom_kernel",
+                        "kernel",
+                        100 + ts,
+                        3,
+                        {"correlation": i, "External id": i},
+                        tid=7,
+                    ),
+                ]
+            )
+
+        for scenario in (
+            "repeated_calls",
+            "missing_marker",
+            "wrong_thread",
+            "wrong_external_id",
+            "duplicate_correlation",
+            "nested_graph",
+            "dropped_kernel",
+        ):
+            with self.subTest(scenario=scenario):
+                trace_events = copy.deepcopy(events)
+                expected = list(stacks)
+                if scenario == "missing_marker":
+                    del trace_events[4]
+                    expected[1] = None
+                elif scenario == "wrong_thread":
+                    trace_events[5]["tid"] = 2
+                    expected[1] = None
+                elif scenario == "wrong_external_id":
+                    trace_events[6]["args"]["External id"] = 99
+                    expected[1] = None
+                elif scenario == "duplicate_correlation":
+                    trace_events.append(copy.deepcopy(trace_events[5]))
+                    expected[1] = None
+                elif scenario == "nested_graph":
+                    trace_events.append(
+                        event(
+                            "## Call CompiledFxGraph inner ##", "user_annotation", 29, 10
+                        )
+                    )
+                    expected[1] = None
+                elif scenario == "dropped_kernel":
+                    del trace_events[3]
+                    expected = [stacks[1]]
+
+                with self._kernel_information_jsons(kernel_information):
+                    result = _InductorTraceProcessor().add_to_chrome_trace(
+                        {"traceEvents": trace_events}
+                    )
+                self.assertEqual(
+                    [
+                        item["args"].get("stack")
+                        for item in result["traceEvents"]
+                        if item["cat"] == "kernel"
+                    ],
+                    expected,
+                )
+
+    def test_cached_graph_scopes_disambiguate_kernel_names(self):
+        kernel = "triton_poi_fused_add_0"
+        regions = [
+            "## Call CompiledFxGraph first ##",
+            "## Call CompiledFxGraph second ##",
+        ]
+        stacks = [["first.py:10"], ["second.py:20"]]
+        kernel_information = {
+            region: {kernel: stack} for region, stack in zip(regions, stacks)
+        }
+        events = []
+        for i, region in enumerate(regions):
+            events.extend(
+                [
+                    {
+                        "name": region,
+                        "cat": "user_annotation",
+                        "ph": "X",
+                        "ts": i * 100,
+                        "dur": 50,
+                        "pid": 1,
+                        "tid": 1,
+                        "args": {},
+                    },
+                    {
+                        "name": "cuLaunchKernel",
+                        "cat": "cuda_driver",
+                        "ph": "X",
+                        "ts": i * 100 + 10,
+                        "dur": 2,
+                        "pid": 1,
+                        "tid": 1,
+                        "args": {"External id": i},
+                    },
+                    {
+                        "name": kernel,
+                        "cat": "kernel",
+                        "ph": "X",
+                        "ts": i * 100 + 20,
+                        "dur": 3,
+                        "pid": 0,
+                        "tid": 7,
+                        "args": {"External id": i},
+                    },
+                ]
+            )
+        with self._kernel_information_jsons(kernel_information):
+            result = _InductorTraceProcessor().add_to_chrome_trace(
+                {"traceEvents": events}
+            )
+        self.assertEqual(
+            [
+                e["args"].get("stack")
+                for e in result["traceEvents"]
+                if e["cat"] == "kernel"
+            ],
+            stacks,
+        )
+
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    def test_cached_graph_reregisters_stacks_after_trace_export(self):
+        from torch._dynamo.utils import counters
+        from torch._inductor.debug import get_kernel_information_jsons
+        from torch._inductor.utils import fresh_cache
+
+        def fn(x):
+            return (x + 1).sin()
+
+        with (
+            self._kernel_information_jsons({}),
+            fresh_cache(),
+            config.patch(
+                {
+                    "fx_graph_cache": True,
+                    "fx_graph_remote_cache": False,
+                    "trace.provenance_tracking_to_timeline": True,
+                    "cpp_wrapper": False,
+                }
+            ),
+            tempfile.TemporaryDirectory() as trace_dir,
+        ):
+            torch._dynamo.reset()
+            inputs = torch.randn(16)
+            with profile(activities=[ProfilerActivity.CPU]):
+                torch.compile(fn)(inputs)
+            graph_information = {
+                key: value
+                for key, value in get_kernel_information_jsons().items()
+                if key.startswith("## Call CompiledFxGraph ")
+            }
+            self.assertTrue(graph_information)
+            self.assertTrue(
+                all(any(stacks.values()) for stacks in graph_information.values())
+            )
+            get_kernel_information_jsons().clear()
+            torch._dynamo.reset()
+            hits_before = counters["inductor"]["fxgraph_cache_hit"]
+            compiled = torch.compile(fn)
+            try:
+                for _ in range(2):
+                    with profile(
+                        activities=[ProfilerActivity.CPU],
+                        on_trace_ready=inductor_trace_handler(trace_dir),
+                    ) as prof:
+                        self.assertEqual(compiled(inputs), fn(inputs))
+                        for key, stacks in graph_information.items():
+                            self.assertEqual(
+                                get_kernel_information_jsons()[key], stacks
+                            )
+                    self.assertEqual(get_kernel_information_jsons(), {})
+                    self.assertTrue(
+                        set(graph_information).issubset(e.name for e in prof.events())
+                    )
+                self.assertGreater(
+                    counters["inductor"]["fxgraph_cache_hit"], hits_before
+                )
+            finally:
+                torch._dynamo.reset()
+
     def test_add_inductor_kernel_stack_to_chrome_trace(self):
         kernel_name = "triton_poi_fused_add_0"
         stack = ["model.py:7 in forward"]
