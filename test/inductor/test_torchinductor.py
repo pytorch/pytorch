@@ -17509,6 +17509,114 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             warnings.simplefilter("ignore", UserWarning)
             self.common(fn, (base, values), check_lowp=False)
 
+    @skip_if_not_triton
+    def test_searchsorted_broadcast_boundaries_with_sorter_mask(self):
+        # Regression for https://github.com/pytorch/pytorch/issues/206761:
+        # bucketize_binary_search must apply the kernel lane mask so inactive
+        # lanes do not read past the sorter slice when boundaries are broadcast
+        # or have a larger storage extent.
+        if self.device == "cpu":
+            raise unittest.SkipTest("requires GPU")
+        sorter_storage = torch.full(
+            (256,), -(1 << 40), device=self.device, dtype=torch.int64
+        )
+        sorter = sorter_storage[:20].view(5, 4)
+        sorter[:] = torch.tensor(
+            [[3, 2, 1, 0]] * 5, device=self.device, dtype=torch.int64
+        )
+        row = torch.tensor([[40.0, 30.0, 20.0, 10.0]], device=self.device)
+        vals = torch.full((5, 8), 25.0, device=self.device)
+
+        def fn_broadcast(r, srt, v):
+            return torch.searchsorted(r.expand(5, 4), v, sorter=srt)
+
+        def fn_const_vals(r, srt):
+            v = torch.full((5, 8), 25.0, device=r.device)
+            return torch.searchsorted(r.expand(5, 4), v, sorter=srt)
+
+        # Strides (1, 50) give a layout storage extent of 155 (> sorter numel 20),
+        # so trailing lanes past row 4 still satisfy offset < 155 without xmask.
+        big_boundaries = torch.zeros((256,), device=self.device)
+        boundaries_view = big_boundaries.as_strided((5, 4), (1, 50))
+        boundaries_view[:] = row.expand(5, 4)
+
+        def fn_larger_storage_boundaries(b, srt, v):
+            return torch.searchsorted(b, v, sorter=srt)
+
+        for fn, args in [
+            (fn_broadcast, (row, sorter, vals)),
+            (fn_const_vals, (row, sorter)),
+            (fn_larger_storage_boundaries, (boundaries_view, sorter, vals)),
+        ]:
+            ref = fn(*args)
+            for nd_tiling in (False, True):
+                got = torch.compile(
+                    fn,
+                    backend="inductor",
+                    options={"triton.prefer_nd_tiling": nd_tiling},
+                )(*args)
+                torch.testing.assert_close(got, ref)
+
+    def test_bucketize_mask_widens_result_shape(self):
+        # When values and boundary_indices are singleton/scalar, a wider
+        # _load_mask (TritonCSEVariable) or named range mask must still widen
+        # result.shape.
+        import sympy
+        from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
+        from torch._inductor.codegen.triton import TritonCSEVariable, TritonKernel
+        from torch._inductor.graph import GraphLowering
+        from torch._inductor.utils import ValueRanges
+        from torch._inductor.virtualized import V
+
+        gm = torch.fx.symbolic_trace(lambda x: x)
+        graph = GraphLowering(gm)
+        with V.set_graph_handler(graph):
+            features = SIMDKernelFeatures([], sympy.Integer(40), sympy.Integer(1))
+            kernel = TritonKernel(
+                {"x": sympy.Integer(40), "r0_": sympy.Integer(1)}, features=features
+            )
+            with V.set_kernel_handler(kernel):
+                values = TritonCSEVariable(
+                    "tmp_val", ValueRanges.unknown(), torch.float32, shape=("1",)
+                )
+                load_mask = TritonCSEVariable(
+                    "tmp0", ValueRanges.unknown(), torch.bool, shape=("XBLOCK",)
+                )
+                with kernel.mask_loads(load_mask, 0):
+                    result = kernel.bucketize(
+                        values=values,
+                        boundaries=(
+                            "in_ptr0",
+                            sympy.Integer(4),
+                            sympy.Integer(4),
+                            sympy.Integer(1),
+                        ),
+                        boundary_indices=0,
+                        indexing_dtype=torch.int64,
+                        right=False,
+                    )
+                self.assertEqual(result.shape, ("XBLOCK",))
+                self.assertIn("mask=tmp0", kernel.compute.getvalue())
+
+                values2 = TritonCSEVariable(
+                    "tmp_val2", ValueRanges.unknown(), torch.float32, shape=("1",)
+                )
+                values2.mask_vars.add("xmask")
+                result2 = kernel.bucketize(
+                    values=values2,
+                    boundaries=(
+                        "in_ptr0",
+                        sympy.Integer(4),
+                        sympy.Integer(4),
+                        sympy.Integer(1),
+                    ),
+                    boundary_indices=0,
+                    indexing_dtype=torch.int64,
+                    right=False,
+                )
+                self.assertEqual(result2.shape, ("XBLOCK",))
+                self.assertIn("mask=xmask", kernel.compute.getvalue())
+
     @parametrize("nd_tiling", (False, True))
     def test_bucketize(self, nd_tiling: bool):
         def fn(input, boundaries, out_int32, right):
