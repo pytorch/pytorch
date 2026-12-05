@@ -545,6 +545,17 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
             self.assertEqual(
                 out.full_tensor(), torch.special.xlog1py(x, scalar), msg=str(scalar)
             )
+        # The kernel rounds y to the compute dtype first: -0.99999999 is
+        # -1.0 in float32 and -0.999 is -1.0 in bfloat16, so these reduce.
+        for dtype, scalar in ((torch.float32, -0.99999999), (torch.bfloat16, -0.999)):
+            d_x_t = d_x.to(dtype)
+            out = torch.special.xlog1py(d_x_t, scalar)
+            self.assertFalse(out.placements[0].is_partial(), msg=f"{dtype} {scalar}")
+            self.assertEqual(
+                out.full_tensor(),
+                torch.special.xlog1py(x.to(dtype), scalar),
+                msg=f"{dtype} {scalar}",
+            )
 
     @with_comms
     def test_masked_fill_scalar(self):

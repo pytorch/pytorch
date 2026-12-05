@@ -451,8 +451,16 @@ def _xlog1py_scalar_partial_rules(args_schema: ArgsType) -> list[list[Placement]
     # only when log1p(y) is finite, i.e. -1 < y < inf. Otherwise, e.g. for
     # y = -2 and locals [1, -1], the pass-through gives nan + nan instead of
     # xlog1py(0, -2) = 0.
-    y = args_schema[1]
-    if isinstance(y, (int, float)) and -1 < y < math.inf:
+    # The kernel rounds y to the compute dtype before log1p, so check the
+    # rounded value: e.g. float32 -0.99999999 and bf16 -0.999 round to -1.
+    x, y = args_schema[0], args_schema[1]
+    if not isinstance(y, (int, float)) or not isinstance(x, TensorMeta):
+        return []
+    compute_dtype = torch.result_type(torch.empty((), dtype=x.dtype), y)
+    if not compute_dtype.is_floating_point:
+        return []
+    y_rounded = torch.tensor(y, dtype=compute_dtype).item()
+    if -1 < y_rounded < math.inf:
         return _UNARY_LINEAR_RULES
     return []
 
