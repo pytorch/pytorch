@@ -61,6 +61,7 @@ from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_FP8,
 )
 from torch.testing._internal.common_device_type import (
+    Capability,
     dtypes,
     dtypesIfCUDA,
     dtypesIfXPU,
@@ -68,11 +69,13 @@ from torch.testing._internal.common_device_type import (
     e4m3_type,
     flex_attention_supported_platform as supported_platform,
     instantiate_device_type_tests,
+    IS_FLEX_ATTENTION_CPU_PLATFORM_SUPPORTED,
     IS_FLEX_ATTENTION_CPU_PLATFORM_SUPPORTED as TEST_ON_CPU,
     IS_FLEX_ATTENTION_CUDA_PLATFORM_SUPPORTED as TEST_ON_CUDA,
     IS_FLEX_ATTENTION_XPU_PLATFORM_SUPPORTED as TEST_ON_XPU,
     largeTensorTest,
     preserves_device_selection,
+    requires_capabilities,
     skipCPUIf,
     skipCUDAIf,
     skipMPSIf,
@@ -81,6 +84,7 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_quantized import _snr
 from torch.testing._internal.common_utils import (
     decorateIf,
+    HardwareClassification,
     IS_LINUX,
     isRocmArchAnyOf,
     MI200_ARCH,
@@ -2904,114 +2908,6 @@ class TestFlexAttention(InductorTestCase):
 
     @supported_platform
     @skip_on_cpu
-    @skip_on_xpu
-    @skip_on_mps
-    @skip_on_rocm
-    def test_inline_asm_score_mod(self, device):
-        """score_mod using the inline_asm_elementwise HOP lowers to
-        tl.inline_asm_elementwise inside the flex kernel. Forward only:
-        the HOP has no autograd formula."""
-        bias = torch.randn(S, device=device)
-
-        def asm_score_mod(score, b, h, q, kv):
-            return inline_asm_elementwise(
-                score,
-                bias[kv],
-                asm_str="fma.rn.f32 $0, $1, 0f40000000, $2;",
-                constraints="=f,f,f",
-                dtype=torch.float32,
-            )
-
-        def ref_score_mod(score, b, h, q, kv):
-            return score * 2.0 + bias[kv]
-
-        q, k, v = [
-            torch.randn(B, H, S, D, device=device, dtype=torch.float16)
-            for _ in range(3)
-        ]
-        compiled = torch.compile(flex_attention)
-        out = compiled(q, k, v, score_mod=asm_score_mod)
-        ref = compiled(q, k, v, score_mod=ref_score_mod)
-        self.assertEqual(out, ref, atol=1e-4, rtol=1e-3)
-
-        # The eager (unfused) path applies score_mod under vmap and runs the
-        # asm via the Jiterator.
-        eager_out = flex_attention(q, k, v, score_mod=asm_score_mod)
-        eager_ref = flex_attention(q, k, v, score_mod=ref_score_mod)
-        self.assertEqual(eager_out, eager_ref)
-
-    @supported_platform
-    @skip_on_cpu
-    @skip_on_xpu
-    @skip_on_mps
-    @skip_on_rocm
-    def test_inline_asm_score_mod_pack2(self, device):
-        def asm_score_mod(score, b, h, q, kv):
-            return inline_asm_elementwise(
-                score,
-                asm_str="add.f32 $0, $2, $2; add.f32 $1, $3, $3;",
-                constraints="=f,=f,f,f",
-                dtype=torch.float32,
-                pack=2,
-            )
-
-        def ref_score_mod(score, b, h, q, kv):
-            return score * 2.0
-
-        q, k, v = [
-            torch.randn(B, H, S, D, device=device, dtype=torch.float16)
-            for _ in range(3)
-        ]
-        compiled = torch.compile(flex_attention)
-        out = compiled(q, k, v, score_mod=asm_score_mod)
-        ref = compiled(q, k, v, score_mod=ref_score_mod)
-        self.assertEqual(out, ref, atol=1e-4, rtol=1e-3)
-
-    @supported_platform
-    @skip_on_cpu
-    @skip_on_xpu
-    @skip_on_mps
-    @skip_on_rocm
-    def test_inline_asm_mask_mod(self, device):
-        """mask_mod using the inline_asm_elementwise HOP: the multi-line PTX
-        predicate is exercised both when building the block mask (eager vmap +
-        Jiterator, and compiled) and inside the kernel on partial blocks."""
-        asm_str = "{\n.reg .pred p;\nsetp.ge.s32 p, $1, $2;\nselp.u32 $0, 1, 0, p;\n}"
-
-        def asm_causal_mask(b, h, q_idx, kv_idx):
-            pred = inline_asm_elementwise(
-                q_idx.to(torch.int32),
-                kv_idx.to(torch.int32),
-                asm_str=asm_str,
-                constraints="=r,r,r",
-                dtype=torch.int32,
-            )
-            return pred != 0
-
-        def ref_causal_mask(b, h, q_idx, kv_idx):
-            return q_idx >= kv_idx
-
-        bm = create_block_mask(asm_causal_mask, B, H, S, S, device=device)
-        bm_ref = create_block_mask(ref_causal_mask, B, H, S, S, device=device)
-        self.assertEqual(bm.kv_num_blocks, bm_ref.kv_num_blocks)
-        self.assertEqual(bm.kv_indices, bm_ref.kv_indices)
-
-        bm_compiled = torch.compile(create_block_mask)(
-            asm_causal_mask, B, H, S, S, device=device
-        )
-        self.assertEqual(bm_compiled.kv_num_blocks, bm_ref.kv_num_blocks)
-
-        q, k, v = [
-            torch.randn(B, H, S, D, device=device, dtype=torch.float16)
-            for _ in range(3)
-        ]
-        compiled = torch.compile(flex_attention)
-        out = compiled(q, k, v, block_mask=bm)
-        ref = compiled(q, k, v, block_mask=bm_ref)
-        self.assertEqual(out, ref)
-
-    @supported_platform
-    @skip_on_cpu
     @expected_not_implemented_on_mps
     def test_bf16_score_mod_captured_grad_dtype(self, device):
         """
@@ -3393,67 +3289,6 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         self.assertIsNotNone(v.grad)
         self.assertIsNone(unused.grad)
         torch._dynamo.reset()
-
-    @supported_platform
-    @skip_on_cpu
-    @skip_on_xpu
-    @dtypes(torch.float16)
-    @dtypesIfCUDA(torch.float16)
-    @common_utils.parametrize("detach_temp", [False, True])
-    @expected_not_implemented_on_mps
-    def test_captured_0d_scalar_grad(self, device, dtype, detach_temp):
-        class M(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.temp = nn.Parameter(
-                    torch.tensor(0.7, device=device, dtype=torch.float32)
-                )
-
-            def forward(self, q, k, v):
-                temp = self.temp
-
-                def score_mod(score, b, h, q_idx, kv_idx):
-                    if detach_temp:
-                        return score + temp.detach()
-                    return score * temp + temp
-
-                return flex_attention(q, k, v, score_mod=score_mod)
-
-        torch.manual_seed(123)
-        shape = (1, 2, 16, 16)
-        q = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
-        k = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
-        v = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
-        grad = torch.randn(shape, device=device, dtype=dtype)
-        q2 = q.detach().clone().requires_grad_()
-        k2 = k.detach().clone().requires_grad_()
-        v2 = v.detach().clone().requires_grad_()
-        m1 = M()
-        m2 = M()
-        m2.load_state_dict(m1.state_dict())
-
-        out1 = m1(q, k, v)
-        out1.backward(grad)
-        out2 = torch.compile(m2)(q2, k2, v2)
-        out2.backward(grad)
-        if device == "cuda":
-            torch.cuda.synchronize()
-
-        pairs = [
-            (out1, out2),
-            (q.grad, q2.grad),
-            (k.grad, k2.grad),
-            (v.grad, v2.grad),
-        ]
-        if detach_temp:
-            self.assertIsNone(m1.temp.grad)
-            self.assertIsNone(m2.temp.grad)
-        else:
-            self.assertIsNotNone(m1.temp.grad)
-            self.assertIsNotNone(m2.temp.grad)
-            pairs.append((m1.temp.grad, m2.temp.grad))
-        for a, b in pairs:
-            self.assertEqual(a, b, atol=1e-2, rtol=1e-2)
 
     @supported_platform
     @dtypes(*device_configs["cpu"].dtypes_fast)
@@ -5806,281 +5641,6 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
     @supported_platform
     @skip_on_cpu
     @skip_on_mps
-    @skip_on_xpu
-    def test_backward_kernel_options_filtering(self, device):
-        if not PLATFORM_SUPPORTS_BF16:
-            self.skipTest("bf16 is required for this regression test")
-
-        b, h, n, c = 1, 8, 234, 16
-        block_size = 32
-
-        def mask_mod(b, h, q, kv):
-            return q > kv
-
-        block_mask = create_block_mask(
-            mask_mod,
-            B=None,
-            H=None,
-            Q_LEN=n,
-            KV_LEN=n,
-            device=device,
-            BLOCK_SIZE=block_size,
-        )
-        kernel_options = {
-            "BLOCK_M": block_size,
-            "BLOCK_M1": block_size,
-            "BLOCK_M2": block_size,
-            "BLOCK_N": block_size,
-            "BLOCK_N1": block_size,
-            "BLOCK_N2": block_size,
-        }
-        make_tensor = functools.partial(
-            torch.randn,
-            (b, h, n, c),
-            device=device,
-            dtype=torch.bfloat16,
-            requires_grad=True,
-        )
-        query, key, value = make_tensor(), make_tensor(), make_tensor()
-
-        out = torch.compile(flex_attention)(
-            query, key, value, block_mask=block_mask, kernel_options=kernel_options
-        )
-        out.mean().backward()
-
-        self.assertEqual(query.grad.shape, query.shape)
-
-    @supported_platform
-    @skip_on_cpu
-    @skip_on_mps
-    @skip_on_xpu
-    def test_invalid_forward_kernel_options_error(self, device):
-        def mask_mod(b, h, q, kv):
-            return q >= kv
-
-        block_mask = create_block_mask(
-            mask_mod,
-            B=None,
-            H=None,
-            Q_LEN=64,
-            KV_LEN=64,
-            device=device,
-            BLOCK_SIZE=32,
-        )
-        make_tensor = functools.partial(
-            torch.randn,
-            (1, 1, 64, 16),
-            device=device,
-            dtype=torch.float16,
-        )
-        query, key, value = make_tensor(), make_tensor(), make_tensor()
-
-        with self.assertRaisesRegex(
-            (InductorError, ValueError),
-            "Invalid FlexAttention forward kernel options.*fwd_BLOCK_M.*fwd_num_stages",
-        ):
-            torch.compile(flex_attention)(
-                query,
-                key,
-                value,
-                block_mask=block_mask,
-                kernel_options={"BACKEND": "TRITON", "BLOCK_M": 64, "BLOCK_N": 32},
-            )
-
-    @supported_platform
-    @skip_on_cpu
-    @skip_on_mps
-    @skip_on_xpu
-    def test_invalid_backward_kernel_options_error(self, device):
-        def mask_mod(b, h, q, kv):
-            return q >= kv
-
-        block_mask = create_block_mask(
-            mask_mod,
-            B=None,
-            H=None,
-            Q_LEN=64,
-            KV_LEN=64,
-            device=device,
-            BLOCK_SIZE=32,
-        )
-        make_tensor = functools.partial(
-            torch.randn,
-            (1, 1, 64, 16),
-            device=device,
-            dtype=torch.float16,
-            requires_grad=True,
-        )
-        query, key, value = make_tensor(), make_tensor(), make_tensor()
-
-        out = torch.compile(flex_attention)(
-            query,
-            key,
-            value,
-            block_mask=block_mask,
-            kernel_options={
-                "BLOCK_M": 32,
-                "BLOCK_N": 32,
-                "bwd_BLOCK_M1": 64,
-                "bwd_BLOCK_N1": 64,
-                "bwd_BLOCK_M2": 64,
-                "bwd_BLOCK_N2": 64,
-            },
-        )
-        with self.assertRaisesRegex(
-            (InductorError, ValueError),
-            "Invalid FlexAttention backward kernel options.*"
-            "bwd_BLOCK_M1.*bwd_num_stages",
-        ):
-            out.mean().backward()
-
-    @supported_platform
-    @skip_on_cpu
-    @skip_on_mps
-    @skip_on_xpu
-    def test_invalid_decode_kernel_options_error(self, device):
-        def mask_mod(b, h, q, kv):
-            return q >= kv
-
-        block_mask = create_block_mask(
-            mask_mod,
-            B=None,
-            H=None,
-            Q_LEN=1,
-            KV_LEN=256,
-            device=device,
-            BLOCK_SIZE=128,
-        )
-        query = torch.randn(1, 2, 1, 64, device=device, dtype=torch.float16)
-        key = torch.randn(1, 2, 256, 64, device=device, dtype=torch.float16)
-        value = torch.randn(1, 2, 256, 64, device=device, dtype=torch.float16)
-
-        with self.assertRaisesRegex(
-            (InductorError, ValueError),
-            "Invalid FlexAttention decode kernel options.*fwd_BLOCK_M.*fwd_num_stages",
-        ):
-            torch.compile(flex_attention)(
-                query,
-                key,
-                value,
-                block_mask=block_mask,
-                kernel_options={
-                    "BACKEND": "TRITON_DECODE",
-                    "fwd_BLOCK_M": 96,
-                    "fwd_BLOCK_N": 64,
-                },
-            )
-
-    @supported_platform
-    @skip_on_cpu
-    @skip_on_mps
-    @skip_on_xpu
-    def test_flex_flash_honors_sparse_metadata_with_trivial_mask(self, device):
-        """FLASH should honor BlockMask metadata without relying on mask_mod."""
-        from torch._inductor.kernel.flex.flex_flash_attention import (
-            ensure_flash_available,
-        )
-
-        if not ensure_flash_available():
-            self.skipTest("flash-attn-4 is not available")
-        if torch.cuda.get_device_capability(device)[0] not in (10, 11):
-            self.skipTest("FA4 sparse block path in this test targets SM100+")
-
-        torch.manual_seed(0)
-        batch = 1
-        heads = 1
-        q_blocks = 2
-        kv_blocks = 2
-        q_block_size = 256
-        kv_block_size = 128
-        head_dim = 128
-        top_k = 1
-        q = torch.randn(
-            batch,
-            heads,
-            q_blocks * q_block_size,
-            head_dim,
-            device=device,
-            dtype=torch.bfloat16,
-        )
-        k = torch.randn(
-            batch,
-            heads,
-            kv_blocks * kv_block_size,
-            head_dim,
-            device=device,
-            dtype=torch.bfloat16,
-        )
-        v = torch.randn(
-            batch,
-            heads,
-            kv_blocks * kv_block_size,
-            head_dim,
-            device=device,
-            dtype=torch.bfloat16,
-        )
-
-        selected = torch.tensor(
-            [[[[0], [1]]]],
-            device=device,
-            dtype=torch.int32,
-        )
-        num_blocks = torch.full(
-            selected.shape[:-1], top_k, device=device, dtype=torch.int32
-        )
-        zero_num_blocks = torch.zeros_like(num_blocks)
-        zero_indices = torch.zeros(
-            *selected.shape[:-1], kv_blocks, device=device, dtype=torch.int32
-        )
-        sparse_indices = torch.zeros_like(zero_indices)
-        sparse_indices[..., :top_k] = selected
-
-        block_map = torch.zeros(
-            batch, heads, q_blocks, kv_blocks, device=device, dtype=torch.bool
-        )
-        block_map.scatter_(-1, selected.long(), True)
-        dense_mask = block_map.repeat_interleave(q_block_size, -2).repeat_interleave(
-            kv_block_size, -1
-        )
-        ref = (
-            torch.softmax(
-                (q @ k.transpose(-2, -1) / math.sqrt(head_dim)).masked_fill(
-                    ~dense_mask, -float("inf")
-                ),
-                dim=-1,
-            )
-            @ v
-        )
-
-        block_masks = {
-            "full": BlockMask.from_kv_blocks(
-                kv_num_blocks=zero_num_blocks,
-                kv_indices=zero_indices,
-                full_kv_num_blocks=num_blocks,
-                full_kv_indices=sparse_indices,
-                BLOCK_SIZE=(q_block_size, kv_block_size),
-                seq_lengths=(q_blocks * q_block_size, kv_blocks * kv_block_size),
-            ),
-            "partial": BlockMask.from_kv_blocks(
-                kv_num_blocks=num_blocks,
-                kv_indices=sparse_indices,
-                BLOCK_SIZE=(q_block_size, kv_block_size),
-                seq_lengths=(q_blocks * q_block_size, kv_blocks * kv_block_size),
-            ),
-        }
-        flash = torch.compile(
-            functools.partial(flex_attention, kernel_options={"BACKEND": "FLASH"}),
-            dynamic=False,
-        )
-        for name, block_mask in block_masks.items():
-            with self.subTest(name=name):
-                out = flash(q, k, v, block_mask=block_mask)
-                torch.cuda.synchronize()
-                self.assertEqual(out, ref, atol=5e-2, rtol=5e-2)
-
-    @supported_platform
-    @skip_on_cpu
-    @skip_on_mps
     def test_backend_auto_matches_triton_large(self, device):
         """BACKEND='AUTO' should follow Triton heuristics on large shapes."""
         make_tensor = functools.partial(
@@ -6161,35 +5721,6 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
 
         self.assertEqual(decode_out.shape, (1, 2, 64, 64))
         torch.testing.assert_close(default_out, decode_out, atol=3e-3, rtol=3e-3)
-
-    def test_unbacked_flex_decoding_eligibility_falls_back(self, device):
-        from torch._inductor.kernel.flex.flex_decoding import _use_flex_decoding
-        from torch._inductor.sizevars import SizeVarAllocator
-        from torch._inductor.virtualized import V
-        from torch.fx.experimental.symbolic_shapes import ShapeEnv
-
-        class FakeBuffer:
-            def __init__(self, size):
-                self.size = size
-
-            def get_size(self):
-                return self.size
-
-        shape_env = ShapeEnv()
-        seq_len = shape_env.create_unbacked_symint().node.expr
-        shape_env.var_to_hint_override[seq_len] = 64
-        graph = mock.Mock(sizevars=SizeVarAllocator(shape_env))
-
-        with V.set_graph_handler(graph):
-            self.assertFalse(
-                _use_flex_decoding(
-                    FakeBuffer([1, 2, seq_len, 64]),
-                    FakeBuffer([1, 1, 1, 1]),
-                    FakeBuffer([1, 2, seq_len, 64]),
-                    {},
-                    False,
-                )
-            )
 
     def test_backward_fake_symbolic_query_key_batch_metadata(self, device):
         from torch._dynamo.source import LocalSource
@@ -8149,24 +7680,6 @@ class GraphModule(torch.nn.Module):
         else:
             FileCheck().check_not("PARTITION_SIZE").run(code[0])
 
-    @supported_platform
-    @skip_on_cuda
-    def test_cpu_error_message_return_lse(self, device):
-        make_tensor = functools.partial(
-            torch.randn,
-            (2, 2, 128, 16),
-            device="cpu",
-            dtype=torch.float32,
-            requires_grad=False,
-        )
-        query, key, value = make_tensor(), make_tensor(), make_tensor()
-        attention = torch.compile(flex_attention)
-        with self.assertRaisesRegex(
-            torch._inductor.exc.InductorError,
-            r"NotImplementedError: torch.compile on CPU only supports inference and `return_lse` is not supported yet.",
-        ):
-            attention(query, key, value, return_lse=True)
-
     @skipIfCppFakeTensor("no nested tensor support")
     @supported_platform
     @skip_on_cpu
@@ -8192,27 +7705,6 @@ class GraphModule(torch.nn.Module):
         compiled_flex = torch.compile(flex_attention, fullgraph=True)
         with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, msg):
             compiled_flex(q, k, v)
-
-    @unittest.skipUnless(TEST_MULTIACCELERATOR, "detected only one GPU")
-    def test_device_cuda_1(self, device):
-        class TestModule(torch.nn.Module):
-            def forward(self, q, k, v, block_mask):
-                return flex_attention(q, k, v, block_mask=block_mask)
-
-        q = torch.randn(1, 1, 256, 32, device=1, dtype=torch.bfloat16)
-        k = torch.randn(1, 1, 256, 32, device=1, dtype=torch.bfloat16)
-        v = torch.randn(1, 1, 256, 32, device=1, dtype=torch.bfloat16)
-        mask = create_block_mask(
-            lambda b, h, q_idx, kv_idx: q_idx >= kv_idx,
-            B=None,
-            H=None,
-            Q_LEN=256,
-            KV_LEN=256,
-            device=1,
-        )
-        mod = torch.compile(TestModule())
-        attn_output = mod(q, k, v, mask)
-        self.assertEqual(attn_output.device, torch.device(1))
 
     @supported_platform
     @skip_on_cpu
@@ -9791,20 +9283,6 @@ BlockMask(shape=(1,s1,s2048,s2048),ssparsity=46.88%,s
             expected_shape,
             lambda msg: f"{msg}\nExpected output shape {expected_shape}, but got {result.shape}",
         )
-
-    @supported_platform
-    @skip_on_xpu
-    @skip_on_mps  # uses torch.cuda.CUDAGraph; CUDA-only
-    def test_create_is_cuda_graphable(self, device):
-        def mask_mod(b, h, q, kv):
-            return q >= kv
-
-        g = torch.cuda.CUDAGraph()
-
-        with torch.cuda.graph(g):
-            create_block_mask(mask_mod, None, None, 256, 256)
-
-        g.replay()
 
     @common_utils.parametrize("compile", [False, True])
     @supported_platform
@@ -12150,6 +11628,537 @@ class TestLearnableBiases(InductorTestCase):
                 lambda msg: f"{msg}\n{name} -> Ref error: {ref_error}, Flex eager Error: {flex_error}",
             )
 
+
+class TestFlexAttentionCpu(InductorTestCase):
+    hw_classification = HardwareClassification.CPU
+
+    @supported_platform
+    @unittest.skipUnless(
+        IS_FLEX_ATTENTION_CPU_PLATFORM_SUPPORTED,
+        "requires a CPU flex attention platform",
+    )
+    def test_cpu_error_message_return_lse(self):
+        make_tensor = functools.partial(
+            torch.randn,
+            (2, 2, 128, 16),
+            device="cpu",
+            dtype=torch.float32,
+            requires_grad=False,
+        )
+        query, key, value = make_tensor(), make_tensor(), make_tensor()
+        attention = torch.compile(flex_attention)
+        with self.assertRaisesRegex(
+            torch._inductor.exc.InductorError,
+            r"NotImplementedError: torch.compile on CPU only supports inference and `return_lse` is not supported yet.",
+        ):
+            attention(query, key, value, return_lse=True)
+
+
+class TestFlexAttentionCuda(InductorTestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @supported_platform
+    @unittest.skipUnless(TEST_MULTIACCELERATOR, "detected only one GPU")
+    def test_device_cuda_1(self, device):
+        primary = torch.device(device)
+        index = primary.index if primary.index is not None else 0
+        other_device = torch.device(primary.type, 1 if index == 0 else 0)
+
+        class TestModule(torch.nn.Module):
+            def forward(self, q, k, v, block_mask):
+                return flex_attention(q, k, v, block_mask=block_mask)
+
+        q = torch.randn(1, 1, 256, 32, device=other_device, dtype=torch.bfloat16)
+        k = torch.randn(1, 1, 256, 32, device=other_device, dtype=torch.bfloat16)
+        v = torch.randn(1, 1, 256, 32, device=other_device, dtype=torch.bfloat16)
+        mask = create_block_mask(
+            lambda b, h, q_idx, kv_idx: q_idx >= kv_idx,
+            B=None,
+            H=None,
+            Q_LEN=256,
+            KV_LEN=256,
+            device=other_device,
+        )
+        mod = torch.compile(TestModule())
+        attn_output = mod(q, k, v, mask)
+        self.assertEqual(attn_output.device, other_device)
+
+    @supported_platform
+    @skip_on_rocm
+    def test_inline_asm_score_mod(self, device):
+        """score_mod using the inline_asm_elementwise HOP lowers to
+        tl.inline_asm_elementwise inside the flex kernel. Forward only:
+        the HOP has no autograd formula."""
+        bias = torch.randn(S, device=device)
+
+        def asm_score_mod(score, b, h, q, kv):
+            return inline_asm_elementwise(
+                score,
+                bias[kv],
+                asm_str="fma.rn.f32 $0, $1, 0f40000000, $2;",
+                constraints="=f,f,f",
+                dtype=torch.float32,
+            )
+
+        def ref_score_mod(score, b, h, q, kv):
+            return score * 2.0 + bias[kv]
+
+        q, k, v = [
+            torch.randn(B, H, S, D, device=device, dtype=torch.float16)
+            for _ in range(3)
+        ]
+        compiled = torch.compile(flex_attention)
+        out = compiled(q, k, v, score_mod=asm_score_mod)
+        ref = compiled(q, k, v, score_mod=ref_score_mod)
+        self.assertEqual(out, ref, atol=1e-4, rtol=1e-3)
+
+        # The eager (unfused) path applies score_mod under vmap and runs the
+        # asm via the Jiterator.
+        eager_out = flex_attention(q, k, v, score_mod=asm_score_mod)
+        eager_ref = flex_attention(q, k, v, score_mod=ref_score_mod)
+        self.assertEqual(eager_out, eager_ref)
+
+    @supported_platform
+    @skip_on_rocm
+    def test_inline_asm_score_mod_pack2(self, device):
+        def asm_score_mod(score, b, h, q, kv):
+            return inline_asm_elementwise(
+                score,
+                asm_str="add.f32 $0, $2, $2; add.f32 $1, $3, $3;",
+                constraints="=f,=f,f,f",
+                dtype=torch.float32,
+                pack=2,
+            )
+
+        def ref_score_mod(score, b, h, q, kv):
+            return score * 2.0
+
+        q, k, v = [
+            torch.randn(B, H, S, D, device=device, dtype=torch.float16)
+            for _ in range(3)
+        ]
+        compiled = torch.compile(flex_attention)
+        out = compiled(q, k, v, score_mod=asm_score_mod)
+        ref = compiled(q, k, v, score_mod=ref_score_mod)
+        self.assertEqual(out, ref, atol=1e-4, rtol=1e-3)
+
+    @supported_platform
+    @skip_on_rocm
+    def test_inline_asm_mask_mod(self, device):
+        """mask_mod using the inline_asm_elementwise HOP: the multi-line PTX
+        predicate is exercised both when building the block mask (eager vmap +
+        Jiterator, and compiled) and inside the kernel on partial blocks."""
+        asm_str = "{\n.reg .pred p;\nsetp.ge.s32 p, $1, $2;\nselp.u32 $0, 1, 0, p;\n}"
+
+        def asm_causal_mask(b, h, q_idx, kv_idx):
+            pred = inline_asm_elementwise(
+                q_idx.to(torch.int32),
+                kv_idx.to(torch.int32),
+                asm_str=asm_str,
+                constraints="=r,r,r",
+                dtype=torch.int32,
+            )
+            return pred != 0
+
+        def ref_causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        bm = create_block_mask(asm_causal_mask, B, H, S, S, device=device)
+        bm_ref = create_block_mask(ref_causal_mask, B, H, S, S, device=device)
+        self.assertEqual(bm.kv_num_blocks, bm_ref.kv_num_blocks)
+        self.assertEqual(bm.kv_indices, bm_ref.kv_indices)
+
+        bm_compiled = torch.compile(create_block_mask)(
+            asm_causal_mask, B, H, S, S, device=device
+        )
+        self.assertEqual(bm_compiled.kv_num_blocks, bm_ref.kv_num_blocks)
+
+        q, k, v = [
+            torch.randn(B, H, S, D, device=device, dtype=torch.float16)
+            for _ in range(3)
+        ]
+        compiled = torch.compile(flex_attention)
+        out = compiled(q, k, v, block_mask=bm)
+        ref = compiled(q, k, v, block_mask=bm_ref)
+        self.assertEqual(out, ref)
+
+    @supported_platform
+    @dtypes(torch.float16)
+    @dtypesIfCUDA(torch.float16)
+    @common_utils.parametrize("detach_temp", [False, True])
+    def test_captured_0d_scalar_grad(self, device, dtype, detach_temp):
+        class M(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.temp = nn.Parameter(
+                    torch.tensor(0.7, device=device, dtype=torch.float32)
+                )
+
+            def forward(self, q, k, v):
+                temp = self.temp
+
+                def score_mod(score, b, h, q_idx, kv_idx):
+                    if detach_temp:
+                        return score + temp.detach()
+                    return score * temp + temp
+
+                return flex_attention(q, k, v, score_mod=score_mod)
+
+        torch.manual_seed(123)
+        shape = (1, 2, 16, 16)
+        q = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
+        k = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
+        v = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
+        grad = torch.randn(shape, device=device, dtype=dtype)
+        q2 = q.detach().clone().requires_grad_()
+        k2 = k.detach().clone().requires_grad_()
+        v2 = v.detach().clone().requires_grad_()
+        m1 = M()
+        m2 = M()
+        m2.load_state_dict(m1.state_dict())
+
+        out1 = m1(q, k, v)
+        out1.backward(grad)
+        out2 = torch.compile(m2)(q2, k2, v2)
+        out2.backward(grad)
+        torch.accelerator.synchronize(device)
+
+        pairs = [
+            (out1, out2),
+            (q.grad, q2.grad),
+            (k.grad, k2.grad),
+            (v.grad, v2.grad),
+        ]
+        if detach_temp:
+            self.assertIsNone(m1.temp.grad)
+            self.assertIsNone(m2.temp.grad)
+        else:
+            self.assertIsNotNone(m1.temp.grad)
+            self.assertIsNotNone(m2.temp.grad)
+            pairs.append((m1.temp.grad, m2.temp.grad))
+        for a, b in pairs:
+            self.assertEqual(a, b, atol=1e-2, rtol=1e-2)
+
+    @supported_platform
+    @requires_capabilities(Capability.dtype.bf16)
+    def test_backward_kernel_options_filtering(self, device):
+        b, h, n, c = 1, 8, 234, 16
+        block_size = 32
+
+        def mask_mod(b, h, q, kv):
+            return q > kv
+
+        block_mask = create_block_mask(
+            mask_mod,
+            B=None,
+            H=None,
+            Q_LEN=n,
+            KV_LEN=n,
+            device=device,
+            BLOCK_SIZE=block_size,
+        )
+        kernel_options = {
+            "BLOCK_M": block_size,
+            "BLOCK_M1": block_size,
+            "BLOCK_M2": block_size,
+            "BLOCK_N": block_size,
+            "BLOCK_N1": block_size,
+            "BLOCK_N2": block_size,
+        }
+        make_tensor = functools.partial(
+            torch.randn,
+            (b, h, n, c),
+            device=device,
+            dtype=torch.bfloat16,
+            requires_grad=True,
+        )
+        query, key, value = make_tensor(), make_tensor(), make_tensor()
+
+        out = torch.compile(flex_attention)(
+            query, key, value, block_mask=block_mask, kernel_options=kernel_options
+        )
+        out.mean().backward()
+
+        self.assertEqual(query.grad.shape, query.shape)
+
+    @supported_platform
+    def test_invalid_forward_kernel_options_error(self, device):
+        def mask_mod(b, h, q, kv):
+            return q >= kv
+
+        block_mask = create_block_mask(
+            mask_mod,
+            B=None,
+            H=None,
+            Q_LEN=64,
+            KV_LEN=64,
+            device=device,
+            BLOCK_SIZE=32,
+        )
+        make_tensor = functools.partial(
+            torch.randn,
+            (1, 1, 64, 16),
+            device=device,
+            dtype=torch.float16,
+        )
+        query, key, value = make_tensor(), make_tensor(), make_tensor()
+
+        with self.assertRaisesRegex(
+            (InductorError, ValueError),
+            "Invalid FlexAttention forward kernel options.*fwd_BLOCK_M.*fwd_num_stages",
+        ):
+            torch.compile(flex_attention)(
+                query,
+                key,
+                value,
+                block_mask=block_mask,
+                kernel_options={"BACKEND": "TRITON", "BLOCK_M": 64, "BLOCK_N": 32},
+            )
+
+    @supported_platform
+    def test_invalid_backward_kernel_options_error(self, device):
+        def mask_mod(b, h, q, kv):
+            return q >= kv
+
+        block_mask = create_block_mask(
+            mask_mod,
+            B=None,
+            H=None,
+            Q_LEN=64,
+            KV_LEN=64,
+            device=device,
+            BLOCK_SIZE=32,
+        )
+        make_tensor = functools.partial(
+            torch.randn,
+            (1, 1, 64, 16),
+            device=device,
+            dtype=torch.float16,
+            requires_grad=True,
+        )
+        query, key, value = make_tensor(), make_tensor(), make_tensor()
+
+        out = torch.compile(flex_attention)(
+            query,
+            key,
+            value,
+            block_mask=block_mask,
+            kernel_options={
+                "BLOCK_M": 32,
+                "BLOCK_N": 32,
+                "bwd_BLOCK_M1": 64,
+                "bwd_BLOCK_N1": 64,
+                "bwd_BLOCK_M2": 64,
+                "bwd_BLOCK_N2": 64,
+            },
+        )
+        with self.assertRaisesRegex(
+            (InductorError, ValueError),
+            "Invalid FlexAttention backward kernel options.*"
+            "bwd_BLOCK_M1.*bwd_num_stages",
+        ):
+            out.mean().backward()
+
+    @supported_platform
+    def test_invalid_decode_kernel_options_error(self, device):
+        def mask_mod(b, h, q, kv):
+            return q >= kv
+
+        block_mask = create_block_mask(
+            mask_mod,
+            B=None,
+            H=None,
+            Q_LEN=1,
+            KV_LEN=256,
+            device=device,
+            BLOCK_SIZE=128,
+        )
+        query = torch.randn(1, 2, 1, 64, device=device, dtype=torch.float16)
+        key = torch.randn(1, 2, 256, 64, device=device, dtype=torch.float16)
+        value = torch.randn(1, 2, 256, 64, device=device, dtype=torch.float16)
+
+        with self.assertRaisesRegex(
+            (InductorError, ValueError),
+            "Invalid FlexAttention decode kernel options.*fwd_BLOCK_M.*fwd_num_stages",
+        ):
+            torch.compile(flex_attention)(
+                query,
+                key,
+                value,
+                block_mask=block_mask,
+                kernel_options={
+                    "BACKEND": "TRITON_DECODE",
+                    "fwd_BLOCK_M": 96,
+                    "fwd_BLOCK_N": 64,
+                },
+            )
+
+
+class TestFlexAttentionFlashCuda(InductorTestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @supported_platform
+    @skip_on_cpu
+    @skip_on_mps
+    @skip_on_xpu
+    def test_flex_flash_honors_sparse_metadata_with_trivial_mask(self, device):
+        """FLASH should honor BlockMask metadata without relying on mask_mod."""
+        from torch._inductor.kernel.flex.flex_flash_attention import (
+            ensure_flash_available,
+        )
+
+        if not ensure_flash_available():
+            self.skipTest("flash-attn-4 is not available")
+        if torch.cuda.get_device_capability(device)[0] not in (10, 11):
+            self.skipTest("FA4 sparse block path in this test targets SM100+")
+
+        torch.manual_seed(0)
+        batch = 1
+        heads = 1
+        q_blocks = 2
+        kv_blocks = 2
+        q_block_size = 256
+        kv_block_size = 128
+        head_dim = 128
+        top_k = 1
+        q = torch.randn(
+            batch,
+            heads,
+            q_blocks * q_block_size,
+            head_dim,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        k = torch.randn(
+            batch,
+            heads,
+            kv_blocks * kv_block_size,
+            head_dim,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        v = torch.randn(
+            batch,
+            heads,
+            kv_blocks * kv_block_size,
+            head_dim,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+
+        selected = torch.tensor(
+            [[[[0], [1]]]],
+            device=device,
+            dtype=torch.int32,
+        )
+        num_blocks = torch.full(
+            selected.shape[:-1], top_k, device=device, dtype=torch.int32
+        )
+        zero_num_blocks = torch.zeros_like(num_blocks)
+        zero_indices = torch.zeros(
+            *selected.shape[:-1], kv_blocks, device=device, dtype=torch.int32
+        )
+        sparse_indices = torch.zeros_like(zero_indices)
+        sparse_indices[..., :top_k] = selected
+
+        block_map = torch.zeros(
+            batch, heads, q_blocks, kv_blocks, device=device, dtype=torch.bool
+        )
+        block_map.scatter_(-1, selected.long(), True)
+        dense_mask = block_map.repeat_interleave(q_block_size, -2).repeat_interleave(
+            kv_block_size, -1
+        )
+        ref = (
+            torch.softmax(
+                (q @ k.transpose(-2, -1) / math.sqrt(head_dim)).masked_fill(
+                    ~dense_mask, -float("inf")
+                ),
+                dim=-1,
+            )
+            @ v
+        )
+
+        block_masks = {
+            "full": BlockMask.from_kv_blocks(
+                kv_num_blocks=zero_num_blocks,
+                kv_indices=zero_indices,
+                full_kv_num_blocks=num_blocks,
+                full_kv_indices=sparse_indices,
+                BLOCK_SIZE=(q_block_size, kv_block_size),
+                seq_lengths=(q_blocks * q_block_size, kv_blocks * kv_block_size),
+            ),
+            "partial": BlockMask.from_kv_blocks(
+                kv_num_blocks=num_blocks,
+                kv_indices=sparse_indices,
+                BLOCK_SIZE=(q_block_size, kv_block_size),
+                seq_lengths=(q_blocks * q_block_size, kv_blocks * kv_block_size),
+            ),
+        }
+        flash = torch.compile(
+            functools.partial(flex_attention, kernel_options={"BACKEND": "FLASH"}),
+            dynamic=False,
+        )
+        for name, block_mask in block_masks.items():
+            with self.subTest(name=name):
+                out = flash(q, k, v, block_mask=block_mask)
+                torch.cuda.synchronize()
+                self.assertEqual(out, ref, atol=5e-2, rtol=5e-2)
+
+
+class TestBlockMaskCuda(InductorTestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @supported_platform
+    @skip_on_xpu
+    @skip_on_mps  # uses torch.cuda.CUDAGraph; CUDA-only
+    def test_create_is_cuda_graphable(self, device):
+        def mask_mod(b, h, q, kv):
+            return q >= kv
+
+        g = torch.cuda.CUDAGraph()
+
+        with torch.cuda.graph(g):
+            create_block_mask(mask_mod, None, None, 256, 256)
+
+        g.replay()
+
+
+class TestFlexDecodingEligibility(InductorTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_unbacked_flex_decoding_eligibility_falls_back(self):
+        from torch._inductor.kernel.flex.flex_decoding import _use_flex_decoding
+        from torch._inductor.sizevars import SizeVarAllocator
+        from torch._inductor.virtualized import V
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        class FakeBuffer:
+            def __init__(self, size):
+                self.size = size
+
+            def get_size(self):
+                return self.size
+
+        shape_env = ShapeEnv()
+        seq_len = shape_env.create_unbacked_symint().node.expr
+        shape_env.var_to_hint_override[seq_len] = 64
+        graph = mock.Mock(sizevars=SizeVarAllocator(shape_env))
+
+        with V.set_graph_handler(graph):
+            self.assertFalse(
+                _use_flex_decoding(
+                    FakeBuffer([1, 2, seq_len, 64]),
+                    FakeBuffer([1, 1, 1, 1]),
+                    FakeBuffer([1, 2, seq_len, 64]),
+                    {},
+                    False,
+                )
+            )
+
+
+instantiate_device_type_tests(TestFlexAttentionCuda, globals(), only_for="cuda")
+instantiate_device_type_tests(TestFlexAttentionFlashCuda, globals(), only_for="cuda")
+instantiate_device_type_tests(TestBlockMaskCuda, globals(), only_for="cuda")
 
 instantiate_device_type_tests(
     TestFlexAttention,
