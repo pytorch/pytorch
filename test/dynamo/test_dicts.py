@@ -1,6 +1,7 @@
 # Owner(s): ["module: dynamo"]
 
 
+import collections
 import enum
 import inspect
 import itertools
@@ -10,7 +11,7 @@ import types
 import unittest
 import weakref
 from collections import defaultdict, namedtuple, OrderedDict, UserDict
-from collections.abc import Callable
+from collections.abc import Callable, MutableMapping
 from functools import partial
 from typing import Any, NamedTuple
 from unittest.mock import patch
@@ -1770,6 +1771,26 @@ class DictTests(torch._dynamo.test_case.TestCase):
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(fn(x), opt_fn(x))
 
+    def test_dict_mutable_mapping_subclass_custom_new(self):
+        # A custom __new__ must not stop Dynamo from treating this as a dict.
+        # dict.get must not dispatch to the overridden __getitem__.
+        class D(dict, MutableMapping):
+            def __new__(cls, *args, **kwargs):
+                return super().__new__(cls, *args, **kwargs)
+
+            def __getitem__(self, key):
+                return 100
+
+        def fn(x, d):
+            r = x * d.get("a", 3) + len(d) + ("a" in d)
+            return r * d.setdefault("b", 4) * d.pop("a")
+
+        x = torch.randn(2)
+        d_eager, d_compiled = D({"a": 2}), D({"a": 2})
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(fn(x, d_eager), opt_fn(x, d_compiled))
+        self.assertEqual(dict.copy(d_eager), dict.copy(d_compiled))
+
     def test_dict_order_keys(self):
         def fn(d):
             c = 0
@@ -2385,6 +2406,42 @@ class DictTests(torch._dynamo.test_case.TestCase):
         res = opt_fn(x)
         self.assertEqual(ref, res)
         self.assertTrue(type(res) is types.MappingProxyType)
+
+    def test_mapping_proxy_of_non_dict_mapping(self):
+        def fn(x, m):
+            mp = types.MappingProxyType(m)
+            m["c"] = 4
+            try:
+                types.MappingProxyType([1])
+            except TypeError:
+                x = x + 1
+            return x * mp["a"] + len(mp) + ("c" in mp), mp
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(4)
+        for make in (UserDict, lambda **kw: collections.ChainMap(kw)):
+            ref, res = fn(x, make(a=2, b=3)), opt_fn(x, make(a=2, b=3))
+            self.assertEqual(ref[0], res[0])
+            self.assertTrue(type(res[1]) is types.MappingProxyType)
+            self.assertEqual(dict(ref[1]), dict(res[1]))
+
+    def test_mapping_proxy_or(self):
+        def fn(x, m, other):
+            mp = types.MappingProxyType(m)
+            try:
+                mp |= other
+            except TypeError:
+                x = x + 1
+            try:
+                mp | [("r", 2)]
+            except TypeError:
+                x = x + 1
+            return x, mp | other, other | mp
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(4)
+        args = ({"a": 0, "c": 2}, {"c": 3, "p": 0})
+        self.assertEqual(fn(x, *args), opt_fn(x, *args))
 
     def test_mapping_proxy_for_nonlocal(self):
         d = {"a": 2, "b": 3, "c": 5}
@@ -4223,6 +4280,80 @@ class DictGuardTests(LoggingTestCase):
         self.assertIn(
             f"(HINT: Dictionary d must {requirement} key 'scale'; "
             f"Dynamo specialized the compiled code on this key being {expectation}.",
+            failures[0],
+        )
+
+    @parametrize(
+        "mapping_type, operation",
+        [
+            subtest((dict, "getitem"), name="dict_getitem"),
+            subtest((dict, "contains"), name="dict_contains"),
+            subtest((dict, "get"), name="dict_get"),
+            subtest((dict, "get_no_default"), name="dict_get_no_default"),
+            subtest((dict, "pop"), name="dict_pop"),
+            subtest((dict, "pop_no_default"), name="dict_pop_no_default"),
+            subtest((OrderedDict, "pop"), name="ordered_pop"),
+            subtest((dict, "setdefault"), name="dict_setdefault"),
+            subtest((dict, "setdefault_no_default"), name="dict_setdefault_no_default"),
+            subtest((dict, "setitem"), name="dict_setitem"),
+            subtest((OrderedDict, "setitem"), name="ordered_setitem"),
+            subtest((dict, "delitem"), name="dict_delitem"),
+            subtest((OrderedDict, "delitem"), name="ordered_delitem"),
+            subtest((dict, "items"), name="dict_items"),
+            subtest((defaultdict, "getitem"), name="defaultdict_getitem"),
+        ],
+    )
+    def test_nan_key_recompilation_hint(self, mapping_type, operation):
+        failures = []
+
+        def fn(x, d, lookup_key):
+            if operation == "contains":
+                return x + (lookup_key in d)
+            if operation == "items":
+                return x + ((lookup_key, 3) in d.items())
+            if operation == "setitem":
+                d[lookup_key] = 5
+                return x + 1
+            try:
+                if operation == "getitem":
+                    value = d[lookup_key]
+                elif operation == "get":
+                    value = d.get(lookup_key, 5)
+                elif operation == "get_no_default":
+                    value = d.get(lookup_key)
+                elif operation == "pop":
+                    value = d.pop(lookup_key, 5)
+                elif operation == "pop_no_default":
+                    value = d.pop(lookup_key)
+                elif operation == "setdefault":
+                    value = d.setdefault(lookup_key, 5)
+                elif operation == "setdefault_no_default":
+                    value = d.setdefault(lookup_key)
+                else:
+                    del d[lookup_key]
+                    value = 1
+            except KeyError:
+                value = -1
+            return x + (value if value is not None else 0)
+
+        compiled_fn = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        present, absent = float("nan"), float("nan")
+        original = (
+            defaultdict(lambda: 7) if mapping_type is defaultdict else mapping_type()
+        )
+        original[present] = 3
+        x = torch.ones(1)
+        for key in (present, absent):
+            mapping, expected_mapping = original.copy(), original.copy()
+            self.assertEqual(compiled_fn(x, mapping, key), fn(x, expected_mapping, key))
+            self.assertEqual(list(mapping.items()), list(expected_mapping.items()))
+
+        self.assertEqual(len(failures), 1)
+        self.assertIn("___check_obj_id(lookup_key,", failures[0])
+        self.assertIn(
+            "requires a recompile: the NaN-containing key changed identity. Distinct NaN instances can hash differently because CPython uses object identity.",
             failures[0],
         )
 
