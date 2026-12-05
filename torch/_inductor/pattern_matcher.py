@@ -1462,6 +1462,11 @@ class PatternPrettyPrinter:
             return _tensor_constant_repr(obj)
         if hasattr(obj, "pretty_print"):
             return obj.pretty_print(self)
+        if isinstance(obj, list) or type(obj) is tuple:
+            items = [self.pretty_print(x) for x in obj]
+            if isinstance(obj, list):
+                return f"[{', '.join(items)}]"
+            return f"({', '.join(items)}{',' if len(items) == 1 else ''})"
 
         return repr(obj)
 
