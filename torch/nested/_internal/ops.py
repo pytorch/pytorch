@@ -598,12 +598,18 @@ def clone_default(func, *args, **kwargs):
         if new_kwargs["memory_format"] == torch.contiguous_format:
             # need to copy to remove "holes" non-contiguity / lengths metadata
             # TODO: write a kernel for this
-            from .nested_tensor import jagged_from_list
+            from .nested_tensor import jagged_from_list, nested_view_from_values_offsets
 
             # TODO: We probably want the output to have the same ragged structure / nested int.
             if inp._ragged_idx != 1:
                 raise AssertionError(
                     "NJT with ragged_idx != 1 not supported for contiguous clone"
+                )
+            if inp._offsets.numel() == 1:
+                # There are no components to unbind; keep the dense dimensions.
+                values = func(inp._values[:0], **new_kwargs)
+                return nested_view_from_values_offsets(
+                    values, inp._offsets.new_zeros(1), min_seqlen=0, max_seqlen=0
                 )
             contig, _ = jagged_from_list(inp.unbind(), offsets=None)
             return contig
