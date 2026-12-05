@@ -94,6 +94,7 @@ from .variables import (
     UserMethodVariable,
 )
 from .variables.base import VariableTracker
+from .variables.object_protocol import mro_lookup
 
 
 np: types.ModuleType | None = None
@@ -4191,37 +4192,39 @@ Main entry point for looking up the trace rule (the Dynamo variable) for a given
 """
 
 BUILTIN_CALLABLES = {
-    bool: BoolBuiltinVariable,
-    bytearray: ByteArrayBuiltinVariable,
-    bytes: BytesBuiltinVariable,
-    complex: ComplexBuiltinVariable,
-    dict: DictBuiltinVariable,
-    float: FloatBuiltinVariable,
-    frozenset: FrozenSetBuiltinVariable,
-    getattr: GetAttrBuiltinVariable,
-    hasattr: HasAttrBuiltinVariable,
-    int: IntBuiltinVariable,
-    iter: IterBuiltinVariable,
-    list: ListBuiltinVariable,
-    set: SetBuiltinVariable,
-    setattr: SetAttrBuiltinVariable,
-    str: StrBuiltinVariable,
-    tuple: TupleBuiltinVariable,
+    id(bool): BoolBuiltinVariable,
+    id(bytearray): ByteArrayBuiltinVariable,
+    id(bytes): BytesBuiltinVariable,
+    id(complex): ComplexBuiltinVariable,
+    id(dict): DictBuiltinVariable,
+    id(float): FloatBuiltinVariable,
+    id(frozenset): FrozenSetBuiltinVariable,
+    id(getattr): GetAttrBuiltinVariable,
+    id(hasattr): HasAttrBuiltinVariable,
+    id(int): IntBuiltinVariable,
+    id(iter): IterBuiltinVariable,
+    id(list): ListBuiltinVariable,
+    id(set): SetBuiltinVariable,
+    id(setattr): SetAttrBuiltinVariable,
+    id(str): StrBuiltinVariable,
+    id(tuple): TupleBuiltinVariable,
 }
 
 
 def lookup_callable(obj: Callable[..., Any]) -> type[VariableTracker] | None:
-    if not hashable(obj):
-        return None
     # Custom allow/disallow in graph takes precedence over the general lookup.
     if is_callable_disallowed(obj):
         return SkipFunctionVariable
     if is_callable_allowed(obj):
+        # In-graph call targets must be hashable. Preserve normal tracing for
+        # explicitly unhashable callables without calling user code.
+        if mro_lookup(type(obj), "__hash__") is None:
+            return None
         return TorchInGraphFunctionVariable
     if is_polyfilled_callable(obj):
         return PolyfilledFunctionVariable
-    if obj in BUILTIN_CALLABLES:
-        return BUILTIN_CALLABLES[obj]
+    if (variable := BUILTIN_CALLABLES.get(id(obj))) is not None:
+        return variable
     if is_builtin_callable(obj):
         return BuiltinVariable
     return None
