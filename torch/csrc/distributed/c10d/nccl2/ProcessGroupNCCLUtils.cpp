@@ -663,7 +663,7 @@ void ProcessGroupNCCL::enableCollectivesTiming() {
   event_pool_->enableTiming();
 }
 
-void ProcessGroupNCCL::attachMemoryHook() {
+void ProcessGroupNCCL::attachMemoryHook(std::chrono::milliseconds timeout) {
   NCCLCachingAllocatorHook::getInstance().registerComm(this);
   std::lock_guard<std::mutex> lock(window_allocators_mutex_);
   for (const auto& weak : windowAllocators_) {
@@ -679,7 +679,9 @@ void ProcessGroupNCCL::attachMemoryHook() {
         static_cast<int>(allocator->device()),
         " but the communicator was created on ",
         device_);
-    allocator->attach(*this);
+    allocator->attach([this, timeout](void* ptr, size_t size) {
+      registerWindow(ptr, size, timeout);
+    });
   }
 }
 
@@ -738,12 +740,17 @@ void ProcessGroupNCCL::abortCommAndDetachMemory(
   detachMemoryHook();
 }
 
-bool ProcessGroupNCCL::hasLiveSymmetricSegments() {
+std::vector<size_t> ProcessGroupNCCL::liveSymmetricSegmentSizes() {
   std::lock_guard<std::mutex> lock(window_allocators_mutex_);
-  return std::ranges::any_of(windowAllocators_, [](const auto& weak) {
+  std::vector<size_t> sizes;
+  for (const auto& weak : windowAllocators_) {
     auto allocator = weak.lock();
-    return allocator && allocator->symmetric() && allocator->hasLiveSegments();
-  });
+    if (allocator && allocator->symmetric()) {
+      std::ranges::copy(
+          allocator->liveSegmentSizes(), std::back_inserter(sizes));
+    }
+  }
+  return sizes;
 }
 
 void ProcessGroupNCCL::attachWindowAllocator(
@@ -764,6 +771,13 @@ void ProcessGroupNCCL::attachWindowAllocator(
 }
 
 void ProcessGroupNCCL::registerWindow(void* ptr, size_t size) {
+  registerWindow(ptr, size, options_c10d_->timeout);
+}
+
+void ProcessGroupNCCL::registerWindow(
+    void* ptr,
+    size_t size,
+    std::chrono::milliseconds timeout) {
   std::lock_guard<std::mutex> lock(memory_registration_mutex_);
   // Without a communicator, attachMemoryHook gives the segment its window.
   if (nccl_comm_ == nullptr) {
@@ -771,7 +785,7 @@ void ProcessGroupNCCL::registerWindow(void* ptr, size_t size) {
   }
   auto [it, inserted] = memoryRegistrationHandles_.try_emplace(
       ptr, RegistrationHandle{nullptr, nullptr, size});
-  auto rc = ensureSymmetricWindow(it);
+  auto rc = ensureSymmetricWindow(it, timeout);
   if (rc != ncclSuccess && inserted) {
     memoryRegistrationHandles_.erase(it);
   }
@@ -855,7 +869,8 @@ void ProcessGroupNCCL::register_address(
   if (!symm) {
     return;
   }
-  auto rc = ensureSymmetricWindow(memoryRegistrationHandles_.find(addr));
+  auto rc = ensureSymmetricWindow(
+      memoryRegistrationHandles_.find(addr), options_c10d_->timeout);
   TORCH_CHECK(
       rc != ncclInvalidUsage,
       "Cannot register segment ",
@@ -942,11 +957,12 @@ ncclResult_t ProcessGroupNCCL::ensureSegmentWindow(const void* ptr) {
   if (it == memoryRegistrationHandles_.end()) {
     return ncclInvalidArgument;
   }
-  return ensureSymmetricWindow(it);
+  return ensureSymmetricWindow(it, options_c10d_->timeout);
 }
 
 ncclResult_t ProcessGroupNCCL::ensureSymmetricWindow(
-    RegistrationMap::iterator it) {
+    RegistrationMap::iterator it,
+    std::chrono::milliseconds timeout) {
 #if defined(USE_ROCM)
   // RCCL can create host-RMA windows for ordinary HIP allocations. Enforce the
   // NCCL2 allocator contract for every path that creates a window. Return
@@ -970,7 +986,7 @@ ncclResult_t ProcessGroupNCCL::ensureSymmetricWindow(
         *nccl_api_,
         nccl_comm_,
         rc,
-        options_c10d_->timeout,
+        timeout,
         "NCCL symmetric window registration failed");
     rc = ncclSuccess;
   }

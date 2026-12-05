@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -37,10 +38,12 @@ class TORCH_API WindowAllocator final
   c10::DeviceIndex device() const {
     return device_;
   }
-  bool hasLiveSegments() const;
-  // Gives the live segments windows on backend. Collective. A backend calls it
-  // when it creates a communicator.
-  void attach(Backend& backend);
+  // Sizes of the live segments, in the order attach visits them.
+  std::vector<size_t> liveSegmentSizes() const;
+  // With symmetric, calls registerWindow on each live segment under the
+  // allocator's lock. A backend calls it to give the segments windows when it
+  // creates a communicator, which is collective.
+  void attach(const std::function<void(void*, size_t)>& registerWindow);
 
  private:
   WindowAllocator(
