@@ -6237,7 +6237,7 @@ class TestSDPAAccelerator(NNTestCase):
                 fudge_factors['grad_query'] = 670.0  # gfx90a
             if dtype == torch.float32:
                 fudge_factors['grad_key'] = 90.0
-                if isRocmArchAnyOf(MI350_ARCH):
+                if isRocmArchAnyOf(MI350_ARCH + NAVI4_ARCH):
                     fudge_factors['grad_value'] = 16.0
 
         check_out_and_grad(
@@ -6280,13 +6280,16 @@ class TestSDPAAccelerator(NNTestCase):
             with sdpa_kernel(backends=[SDPBackend.MATH]), tf32_off():
                 ref_out = F.scaled_dot_product_attention(*refs, is_causal=is_causal)
                 ref_grads = torch.autograd.grad(ref_out, refs, grad_out.float())
+            # The flash backward computes rowsum(dO * O) from the bf16 forward output, so dq/dk
+            # near the start of a causal mask carry O's rounding error where fp32 cancels to 0.
+            atol, rtol = (8e-2, 1.6e-2) if dtype == torch.bfloat16 else (1e-2, 1e-2)
             for name, actual, expected in zip(
                 ("out", "dq", "dk", "dv"), (out, *grads), (ref_out, *ref_grads)
             ):
                 with self.subTest(tensor=name):
                     self.assertTrue(torch.isfinite(actual).all())
                     self.assertTrue(torch.isfinite(expected).all())
-                    self.assertEqual(actual.float(), expected, atol=1e-2, rtol=1e-2)
+                    self.assertEqual(actual.float(), expected, atol=atol, rtol=rtol)
         finally:
             torch.backends.cuda.preferred_rocm_fa_library(previous_library)
 
