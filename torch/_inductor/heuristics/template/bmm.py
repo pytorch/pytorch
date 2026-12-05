@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import math
-from typing import Any, cast, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 import torch
 from torch._inductor.heuristics.registry import register_template_heuristic
 
 from ... import config
 from ...autows_utils import has_two_ctas, meta_ws_enabled
-from ...codegen.cuda.cuda_env import get_cuda_arch
 from ...kernel.bmm import (
     BLACKWELL_BMM_MAX_AUTOTUNE_CONFIGS,
     blackwell_ws_persistent_tma_bmm_template,
@@ -18,6 +17,7 @@ from ...kernel.bmm import (
     is_blackwell_bmm_2cta_compatible,
 )
 from ...kernel_inputs import KernelInputs, MMKernelInputs
+from ...runtime.hints import DeviceProperties
 from ...runtime.runtime_utils import next_power_of_2
 from ...utils import can_use_tma, get_num_sms, has_free_symbols
 from ...virtualized import V
@@ -187,6 +187,13 @@ class CUDABlackwellBMMTemplateConfigHeuristic(TemplateConfigHeuristics):
         return {"ALLOW_TF32": mm_allow_tf32(m, n, k, kernel_inputs.device_type)}
 
 
+# Bounds for offering the small-matrix bmm config, measured on B200 (PR #207890):
+# at most 12 KiB per batch entry, and not when statically known to move under 1 MiB
+# in total, where benchmarks cannot tell the kernels apart.
+_SMALL_BMM_MAX_ENTRY_BYTES = 12 * 1024
+_SMALL_BMM_MIN_TOTAL_BYTES = 1024 * 1024
+
+
 @register_template_heuristic(
     bmm_template.uid, "cuda", register=torch.version.hip is None, op_name="bmm"
 )
@@ -208,11 +215,7 @@ class CUDABMMTemplateConfigHeuristic(CUDAMMTemplateConfigHeuristic):
         **kwargs: Any,
     ) -> Generator[dict[str, Any], None, None]:
         if super().should_run(kernel_inputs):
-            # The shared instance that serves CUDA bmm without this registration.
-            shared = cast(
-                CUDAMMTemplateConfigHeuristic, CUDAMMTemplateConfigHeuristic()
-            )
-            yield from shared._get_template_configs_impl(
+            yield from super()._get_template_configs_impl(
                 kernel_inputs, op_name, **kwargs
             )
             return
@@ -220,7 +223,11 @@ class CUDABMMTemplateConfigHeuristic(CUDAMMTemplateConfigHeuristic):
             raise AssertionError(f"{self.__class__.__name__} requires MMKernelInputs")
         # Tuned on SM 10.0. Deterministic mode does not benchmark, and batch
         # invariance forbids picks that depend on the batch size.
-        if get_cuda_arch() != "100" or config.deterministic or config.batch_invariant:
+        if (
+            config.deterministic
+            or config.batch_invariant
+            or DeviceProperties.create(kernel_inputs.device()).cc != 100
+        ):
             return
         mat1, _ = kernel_inputs.mat1mat2()
         dtype = mat1.get_dtype()
@@ -236,16 +243,15 @@ class CUDABMMTemplateConfigHeuristic(CUDAMMTemplateConfigHeuristic):
         m, n, k = map(int, mnk)
         if m == 0 or n == 0:
             return
-        # Where it measured faster on B200: K up to 64 when the output fits one
-        # 32 x 64 tile, else up to 32; at most 12 KiB per batch entry; and not when
-        # statically known to move under 1 MiB, where benchmarks cannot tell the
-        # kernels apart. A dynamic batch is offered and picked at its size hint.
+        # K up to 64 when the output fits one 32 x 64 tile, else up to 32. A dynamic
+        # batch is offered unless its range is known to be small: its size hint need
+        # not reflect the batches it runs at.
         entry_bytes = (m * k + k * n + m * n) * dtype.itemsize
         if (
             k > (64 if m <= 32 and n <= 64 else 32)
-            or entry_bytes > 12 * 1024
+            or entry_bytes > _SMALL_BMM_MAX_ENTRY_BYTES
             or V.graph.sizevars.statically_known_lt(
-                mat1.get_size()[0] * entry_bytes, 1024 * 1024
+                mat1.get_size()[0] * entry_bytes, _SMALL_BMM_MIN_TOTAL_BYTES
             )
         ):
             return

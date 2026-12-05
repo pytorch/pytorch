@@ -1024,8 +1024,8 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
             or choices
         )
         with patch(
-            "torch._inductor.heuristics.template.bmm.get_cuda_arch",
-            return_value="100",
+            "torch._inductor.heuristics.template.bmm.DeviceProperties",
+            **{"create.return_value.cc": 100},
         ):
             self.run_model(
                 "bmm",

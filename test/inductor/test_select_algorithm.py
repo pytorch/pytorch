@@ -26,10 +26,8 @@ from torch._inductor.autotune_process import (
 )
 from torch._inductor.choices import InductorChoices
 from torch._inductor.codegen.common import KernelTemplate
-from torch._inductor.heuristics.template.triton import (
-    CUDAMMTemplateConfigHeuristic,
-    GemmConfig,
-)
+from torch._inductor.heuristics.template.bmm import CUDABMMTemplateConfigHeuristic
+from torch._inductor.heuristics.template.triton import GemmConfig
 from torch._inductor.ir import FixedLayout, ShapeAsConstantBuffer
 from torch._inductor.kernel_inputs import KernelInputs
 from torch._inductor.runtime.triton_compat import Config as TritonConfig
@@ -2203,12 +2201,8 @@ class TestSmallBmmTemplate(TestCase):
         if not is_big_gpu():
             return self.skipTest("Need a big GPU for Triton templates")
         self.enterContext(inductor_config.patch(bmm_small_template=True))
-        self.enterContext(
-            patch(
-                "torch._inductor.heuristics.template.bmm.get_cuda_arch",
-                return_value="100",
-            )
-        )
+        # Offered only on SM 10.0; exercise it on any CUDA GPU.
+        self.enterContext(self._patch_cc(100))
         # Record whether the template is offered, and select it when it is.
         self.offered = []
 
@@ -2231,11 +2225,19 @@ class TestSmallBmmTemplate(TestCase):
             torch.randn(b, k, n, device=GPU_TYPE, dtype=dtype),
         )
 
+    def _patch_cc(self, cc):
+        return patch(
+            "torch._inductor.heuristics.template.bmm.DeviceProperties",
+            **{"create.return_value.cc": cc},
+        )
+
     def _check(self, offered, fn, *args):
         out, code = run_and_get_code(torch.compile(fn), *args)
         self.assertEqual(out, fn(*args))
         self.assertEqual(self.offered, [offered])
-        self.assertEqual("extern_kernels.bmm" in "\n".join(code), not offered)
+        code = "\n".join(code)
+        self.assertEqual("extern_kernels.bmm" in code, not offered)
+        return code
 
     @parametrize(
         "b,m,n,k,dtype,offered",
@@ -2260,22 +2262,16 @@ class TestSmallBmmTemplate(TestCase):
         self._check(offered, torch.bmm, *self._inputs(b, m, n, k, dtype))
 
     @parametrize(
-        "patches,arch",
+        "patches,cc",
         (
-            subtest(({"bmm_small_template": False}, "100"), name="flag_off"),
-            subtest(({"deterministic": True}, "100"), name="deterministic"),
-            subtest(({"batch_invariant": True}, "100"), name="batch_invariant"),
-            subtest(({}, "103"), name="sm103"),
+            subtest(({"bmm_small_template": False}, 100), name="flag_off"),
+            subtest(({"deterministic": True}, 100), name="deterministic"),
+            subtest(({"batch_invariant": True}, 100), name="batch_invariant"),
+            subtest(({}, 103), name="sm103"),
         ),
     )
-    def test_disabled(self, patches, arch):
-        with (
-            config.patch(patches),
-            patch(
-                "torch._inductor.heuristics.template.bmm.get_cuda_arch",
-                return_value=arch,
-            ),
-        ):
+    def test_disabled(self, patches, cc):
+        with config.patch(patches), self._patch_cc(cc):
             self._check(False, torch.bmm, *self._inputs(4096, 16, 128, 8))
 
     def test_out_dtype(self):
@@ -2314,6 +2310,16 @@ class TestSmallBmmTemplate(TestCase):
         self.assertEqual(cnt.frame_count, 1)
         self.assertEqual(self.offered, [True])
 
+    def test_broadcast_operand_and_epilogue(self):
+        # A batch-broadcast operand, M not a multiple of BLOCK_M, and a pointwise
+        # consumer fused into the template.
+        def fn(a, b):
+            return torch.bmm(a, b) * 2
+
+        a, b = self._inputs(4096, 24, 128, 16)
+        code = self._check(True, fn, a[:1].expand_as(a), b)
+        self.assertIn("triton_tem_fused_bmm_mul", code)
+
     @config.patch(max_autotune_allow_flexible_layouts=True)
     def test_flexible_layouts(self):
         self._check(True, torch.bmm, *self._inputs(4096, 16, 128, 8))
@@ -2321,7 +2327,7 @@ class TestSmallBmmTemplate(TestCase):
     @parametrize("max_autotune", (False, True))
     def test_choices(self, max_autotune):
         # aten and the small-matrix config, or under max-autotune aten and the
-        # configs of the shared CUDA mm heuristic, as without this heuristic.
+        # heuristic's stock configs.
         seen = []
 
         def record(choices):
@@ -2333,7 +2339,7 @@ class TestSmallBmmTemplate(TestCase):
         with (
             config.patch(max_autotune=max_autotune),
             patch.object(
-                CUDAMMTemplateConfigHeuristic(),
+                CUDABMMTemplateConfigHeuristic(),
                 "mm_configs",
                 [GemmConfig(32, 32, 32, 2, 4)],
             ),

@@ -788,7 +788,7 @@ bmm_shared_a: bool = Config(
 # BF16/FP16 matrices on SM 10.0 GPUs. See CUDABMMTemplateConfigHeuristic.
 bmm_small_template: bool = Config(
     default=False,
-    env_name_force="TORCHINDUCTOR_BMM_SMALL_TEMPLATE",
+    env_name_default="TORCHINDUCTOR_BMM_SMALL_TEMPLATE",
 )
 
 
