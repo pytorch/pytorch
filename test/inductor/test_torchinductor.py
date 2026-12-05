@@ -25443,6 +25443,7 @@ if RUN_GPU:
 
             self.assertEqual(ref, out)
 
+    @instantiate_parametrized_tests
     class RNNTest(TestCase):
         device_type = GPU_TYPE
 
@@ -25460,6 +25461,45 @@ if RUN_GPU:
             model = torch.compile(model, backend="inductor")
             x = torch.rand(1024, 20, 16).to(device)
             model(x)
+
+        @unittest.skipIf(not TEST_CUDNN or TEST_WITH_ROCM, "requires cuDNN")
+        @parametrize("mode", ("LSTM", "GRU", "RNN"))
+        @parametrize("bidirectional", (False, True))
+        def test_cudnn_rnn_inference(self, mode, bidirectional):
+            kwargs = {"proj_size": 8} if mode == "LSTM" else {}
+            kwargs.update(num_layers=2, batch_first=True, bidirectional=bidirectional)
+            model = getattr(torch.nn, mode)(16, 32, **kwargs).to(GPU_TYPE).eval()
+            x = torch.randn(4, 20, 16, device=GPU_TYPE)
+            with torch.no_grad():
+                expected = model(x)
+                actual, code = run_and_get_code(torch.compile(model), x)
+            self.assertEqual(actual, expected)
+            FileCheck().check("aten._cudnn_rnn").run(code[0])
+
+        @unittest.skipIf(not TEST_CUDNN or TEST_WITH_ROCM, "requires cuDNN")
+        def test_cudnn_rnn_inference_dynamic_seq_len(self):
+            model = torch.nn.LSTM(16, 32).to(GPU_TYPE).eval()
+            cnt = CompileCounterWithBackend("inductor")
+            compiled = torch.compile(model, backend=cnt, dynamic=True)
+            with torch.no_grad():
+                for seq_len in (10, 20):
+                    x = torch.randn(seq_len, 4, 16, device=GPU_TYPE)
+                    self.assertEqual(compiled(x), model(x))
+            self.assertEqual(cnt.frame_count, 1)
+
+        @unittest.skipIf(not TEST_CUDNN or TEST_WITH_ROCM, "requires cuDNN")
+        def test_cudnn_rnn_not_used_for_training(self):
+            model = torch.nn.LSTM(16, 32, num_layers=2, dropout=0.5).to(GPU_TYPE)
+            x = torch.randn(20, 4, 16, device=GPU_TYPE)
+            # Weights require grad, so the backward would need cuDNN's reserve buffer.
+            out, code = run_and_get_code(torch.compile(model), x)
+            self.assertNotIn("_cudnn_rnn", code[0])
+            out[0].sum().backward()
+            # Train-mode dropout uses cuDNN's own RNG state, even without grad.
+            torch._dynamo.reset()
+            with torch.no_grad():
+                _, code = run_and_get_code(torch.compile(model), x)
+            self.assertNotIn("_cudnn_rnn", code[0])
 
     class NanCheckerTest(TestCase):
         @config.patch("nan_asserts", True)

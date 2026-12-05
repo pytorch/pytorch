@@ -4137,6 +4137,57 @@ def _rnn_helper(
     return input, final_hiddens
 
 
+# cudnnRNNMode_t
+_CUDNN_RNN_RELU, _CUDNN_RNN_TANH, _CUDNN_LSTM, _CUDNN_GRU = range(4)
+
+
+def use_cudnn_rnn(input, hx, params, dropout, train):
+    # Inference only: the _cudnn_rnn meta reports an empty reserve buffer and
+    # _cudnn_rnn_backward has no meta, so the cuDNN backward can't be traced.
+    if torch.is_grad_enabled() and any(t.requires_grad for t in (input, *hx, *params)):
+        return False
+    # cuDNN dropout draws from its own RNG state, which isn't modeled here.
+    if train and dropout != 0:
+        return False
+    # Keep exported programs free of the CUDA-only, non-core _cudnn_rnn op.
+    if torch.compiler.is_exporting():
+        return False
+    # Mirrors use_cudnn() in aten/src/ATen/native/RNN.cpp, minus the
+    # cuDNN-version-dependent bfloat16 support.
+    supported_dtype = input.dtype in (torch.float, torch.double, torch.half)
+    return supported_dtype and torch.cudnn_is_acceptable(input)
+
+
+def cudnn_rnn(
+    input, hx, cx, params, has_biases, mode, num_layers, bidirectional, batch_first
+):
+    hidden_size, proj_size = hx.size(2), 0
+    if cx is not None and cx.size(2) != hx.size(2):
+        hidden_size, proj_size = cx.size(2), hx.size(2)
+    weight_stride0 = (4 if has_biases else 2) + (1 if proj_size != 0 else 0)
+    # _cudnn_rnn rejects non-contiguous hidden states; the loop decomposition
+    # accepted them.
+    output, hy, cy, _, _ = aten._cudnn_rnn(
+        input,
+        params,
+        weight_stride0,
+        None,
+        hx.contiguous(),
+        None if cx is None else cx.contiguous(),
+        mode,
+        hidden_size,
+        proj_size,
+        num_layers,
+        batch_first,
+        0.0,
+        False,
+        bidirectional,
+        [],
+        None,
+    )
+    return output, hy, cy
+
+
 @register_decomposition(aten.rnn_tanh.input)
 @aten.rnn_tanh.input.py_impl(DispatchKey.CompositeImplicitAutograd)
 @aten.rnn_tanh.input.py_impl(DispatchKey.Autograd)
@@ -4151,6 +4202,19 @@ def rnn_tanh_input(
     bidirectional,
     batch_first,
 ):
+    if use_cudnn_rnn(input, [hx], params, dropout, train):
+        out, hy, _ = cudnn_rnn(
+            input,
+            hx,
+            None,
+            params,
+            has_biases,
+            _CUDNN_RNN_TANH,
+            num_layers,
+            bidirectional,
+            batch_first,
+        )
+        return out, hy
     hidden = hx.unbind(0)
     params = gather_params(params, has_biases, False)
     out, final_hiddens = _rnn_helper(
@@ -4182,6 +4246,19 @@ def rnn_relu_input(
     bidirectional,
     batch_first,
 ):
+    if use_cudnn_rnn(input, [hx], params, dropout, train):
+        out, hy, _ = cudnn_rnn(
+            input,
+            hx,
+            None,
+            params,
+            has_biases,
+            _CUDNN_RNN_RELU,
+            num_layers,
+            bidirectional,
+            batch_first,
+        )
+        return out, hy
     hidden = hx.unbind(0)
     params = gather_params(params, has_biases, False)
     out, final_hiddens = _rnn_helper(
@@ -4440,6 +4517,18 @@ def lstm_impl(
 ):
     if len(hx) != 2:
         raise AssertionError(f"lstm expects two hidden states, got {len(hx)}")
+    if use_cudnn_rnn(input, hx, params, dropout, train):
+        return cudnn_rnn(
+            input,
+            hx[0],
+            hx[1],
+            params,
+            has_biases,
+            _CUDNN_LSTM,
+            num_layers,
+            bidirectional,
+            batch_first,
+        )
     params = gather_params(params, has_biases, hx[0].size(2) != hx[1].size(2))
     hidden = list(zip(hx[0], hx[1]))
     layer_fn = select_one_layer_lstm_function(input, hx, params)
@@ -4555,6 +4644,19 @@ def gru_impl(
     bidirectional,
     batch_first,
 ):
+    if use_cudnn_rnn(input, [hx], params, dropout, train):
+        out, hy, _ = cudnn_rnn(
+            input,
+            hx,
+            None,
+            params,
+            has_biases,
+            _CUDNN_GRU,
+            num_layers,
+            bidirectional,
+            batch_first,
+        )
+        return out, hy
     params = gather_params(params, has_biases, False)
     out, final_hiddens = _rnn_helper(
         input,
