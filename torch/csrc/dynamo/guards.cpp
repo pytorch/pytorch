@@ -775,8 +775,7 @@ struct GlobalStateGuard {
     // override state.
     _deterministic_algorithms_override_set =
         at::getDeterministicAlgorithmsOverride().has_value();
-    _cuda_matmul_precision =
-        ctx.float32Precision(at::Float32Backend::CUDA, at::Float32Op::MATMUL);
+    _cuda_matmul_precision = ctx.float32PrecisionCudaMatmul();
     _uses_legacy_allow_tf32 = false;
     _allow_fp16_reduce = ctx.allowFP16ReductionCuBLAS();
     _allow_bf16_reduce = ctx.allowBF16ReductionCuBLAS();
@@ -785,8 +784,7 @@ struct GlobalStateGuard {
   }
 
   bool cudaMatmulPrecisionMatches(const at::Context& ctx) const {
-    const auto precision =
-        ctx.float32Precision(at::Float32Backend::CUDA, at::Float32Op::MATMUL);
+    const auto precision = ctx.float32PrecisionCudaMatmul();
     return _uses_legacy_allow_tf32
         ? precision != at::Float32Precision::BF16X9 &&
             (_cuda_matmul_precision == at::Float32Precision::TF32) ==
