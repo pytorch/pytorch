@@ -368,8 +368,8 @@ def _worker_loop(
             idx, index = r
             data: _IterableDatasetStopIteration | ExceptionWrapper
             if init_exception is not None:
+                # `fetcher` was never created, so every task must report the init error.
                 data = init_exception
-                init_exception = None
             else:
                 try:
                     data = fetcher.fetch(index)  # type: ignore[possibly-undefined]
