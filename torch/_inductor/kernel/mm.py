@@ -38,6 +38,7 @@ from ..ir import (
     is_triton,
     is_unaligned,
     Layout,
+    TensorBox,
 )
 from ..kernel_inputs import MMKernelInputs
 from ..lowering import (
@@ -61,6 +62,7 @@ from ..utils import (
     _use_autotune_backend,
     _use_cutlass_for_op,
     ceildiv,
+    flydsl_xcc_count,
     FOLDED_SCALED_MM_OUTPUT_SCALE,
     GPU_ALIGN_BYTES,
     is_bf16x9_matmul,
@@ -77,7 +79,9 @@ from ..utils import (
     use_triton_tdm_template,
     use_triton_template,
     use_triton_tma_template,
+    use_triton_xpu_template,
 )
+from .decompose_k import decompose_k_subgraph_template
 from .mm_common import (
     _fits_int32_buffer_span,
     _is_static_problem,
@@ -88,6 +92,7 @@ from .mm_common import (
     mm_grid,
     persistent_mm_grid,
     use_native_matmul,
+    zero_addmm_input,
 )
 
 
@@ -143,6 +148,20 @@ persistent_mm_template = TritonTemplate(
     source=load_kernel_template("triton_persistent_mm"),
 )
 
+# Intel XPU: the persistent descriptor template above with Xe2-tuned configs from
+# its own heuristics; mm_xpu_non_persistent runs it with one tile per work-group.
+xpu_persistent_mm_template = TritonTemplate(
+    name="mm_xpu_persistent",
+    grid=persistent_mm_grid,
+    source=load_kernel_template("triton_persistent_tma_mm"),
+)
+
+xpu_non_persistent_mm_template = TritonTemplate(
+    name="mm_xpu_non_persistent",
+    grid=persistent_mm_grid,
+    source=load_kernel_template("triton_persistent_tma_mm"),
+)
+
 
 scaled_mm_device_tma_epilogue_scaling_template = TritonTemplate(
     name="scaled_mm_device_tma_epilogue_scaling",
@@ -165,7 +184,8 @@ flydsl_mm_template = FlyDSLTemplate(
 blackwell_ws_persistent_tma_mm_template = TritonTemplate(
     name="blackwell_ws_persistent_tma",
     grid=blackwell_persistent_mm_grid,
-    source=load_kernel_template("triton_blackwell_ws_persistent_tma_mm"),
+    source=load_kernel_template("triton_blackwell_ws_persistent_tma_mm")
+    + load_kernel_template("triton_gemm_helpers"),
 )
 
 
@@ -185,6 +205,12 @@ aten_mm_dtype = ExternKernelChoice(
 
 aten_addmm = ExternKernelChoice(
     torch.addmm, "at::addmm_out", op_overload=aten.addmm.out
+)
+aten_addmm_dtype = ExternKernelChoice(
+    torch.addmm,
+    "at::addmm_dtype_out",
+    name="addmm_dtype",
+    op_overload=aten.addmm.dtype_out,
 )
 
 aten__int_mm = ExternKernelChoice(
@@ -445,6 +471,7 @@ def get_flydsl_mm_template_kwargs(
         extra["OUT_DTYPE_ID"] = out_dtype_id
         validity["out_dtype_id"] = out_dtype_id
         validity["has_bias"] = has_bias
+    num_xccs = flydsl_xcc_count(layout.device)
     # Filter shape-incompatible configs before autotuning.
     return [
         {
@@ -456,6 +483,7 @@ def get_flydsl_mm_template_kwargs(
             "GEMM_K": k_static,
             "A_IS_TRANSPOSED": a_is_transposed,
             "B_IS_TRANSPOSED": b_is_transposed,
+            "NUM_XCCS": num_xccs,
         }
         for gemm_config in get_gemm_configs(m_static, n_static, k_static, mxfp_format)
         if is_gemm_config_valid_for_shape(
@@ -472,69 +500,6 @@ def get_flydsl_mm_template_kwargs(
 
 
 aten_bias_addmm = ExternKernelChoice(bias_addmm, None)
-
-
-def _check_addmm_input_metadata(inp, mat1, mat2) -> None:
-    torch._check(
-        inp.get_dtype() == mat1.get_dtype() and inp.get_dtype() == mat2.get_dtype(),
-        lambda: "input dtypes must be the same",
-    )
-    torch._check(
-        inp.get_device() == mat1.get_device() and inp.get_device() == mat2.get_device(),
-        lambda: "all inputs must be on the same device",
-    )
-
-
-def decomposeK(a, b, k_splits):
-    m = a.shape[0]
-    n = b.shape[1]
-    k = a.shape[1]
-
-    k_parts = k // k_splits
-    B = k_splits
-    a_reshaped = torch.permute(a.reshape(m, B, k_parts), (1, 0, 2))
-    b_reshaped = b.reshape(B, k_parts, n)
-    result = torch.bmm(a_reshaped, b_reshaped, out_dtype=torch.float32)
-    reduced_buf = torch.sum(result, 0)
-    return reduced_buf.to(a.dtype)
-
-
-class DecomposeKSugraphTemplate(SubgraphTemplate):
-    def __init__(self):
-        super().__init__(
-            name="decompose_k",
-        )
-
-    def generate(  # type: ignore[override]
-        self,
-        input_nodes: list[Buffer],
-        layout: Layout,
-        k_split: int,
-    ) -> SubgraphChoiceCaller:
-        from torch._dispatch.python import enable_python_dispatcher
-
-        from ..decomposition import select_decomp_table
-
-        name = f"decompose_k_mm_{k_split}_split"
-        description = f"{k_split=}"
-
-        with enable_python_dispatcher():
-            decompositions = select_decomp_table()
-            fn = make_fx(
-                functools.partial(decomposeK, k_splits=k_split),
-                decompositions,
-            )
-
-            return super().generate(
-                name=name,
-                input_nodes=input_nodes,
-                layout=layout,
-                make_fx_graph=fn,
-                description=description,
-            )
-
-
-decompose_k_subgraph_template = DecomposeKSugraphTemplate()
 
 
 class ContiguousTemplate(SubgraphTemplate):
@@ -587,6 +552,29 @@ addmm_contiguous_subgraph_template = ContiguousTemplate(
 )
 
 
+def _check_mm_out_dtype(mat1, mat2, out_dtype: torch.dtype) -> None:
+    """Mirror the eager checks of ``aten.mm.dtype`` and ``aten.addmm.dtype``."""
+    input_dtype = mat1.get_dtype()
+    torch._check(
+        mat2.get_dtype() == input_dtype,
+        lambda: "input dtypes must be the same",
+    )
+    torch._check(
+        mat1.get_device().type in ("cuda", "xpu"),
+        lambda: "out_dtype is only supported for CUDA or XPU",
+    )
+    torch._check(
+        out_dtype == input_dtype
+        or (
+            out_dtype == torch.float32
+            and input_dtype in (torch.float16, torch.bfloat16)
+        ),
+        lambda: (
+            "out_dtype must be the same as input dtype or fp32 for fp16/bf16 inputs"
+        ),
+    )
+
+
 @register_lowering(aten.mm, type_promotion_kind=None)
 def tuned_mm(mat1, mat2, out_dtype=None, *, layout=None):
     """
@@ -594,25 +582,7 @@ def tuned_mm(mat1, mat2, out_dtype=None, *, layout=None):
     """
     use_bf16x9 = is_bf16x9_matmul(mat1.get_device().type, mat1.get_dtype())
     if out_dtype is not None:
-        input_dtype = mat1.get_dtype()
-        torch._check(
-            mat2.get_dtype() == input_dtype,
-            lambda: "input dtypes must be the same",
-        )
-        torch._check(
-            mat1.get_device().type in ("cuda", "xpu"),
-            lambda: "out_dtype is only supported for CUDA or XPU",
-        )
-        torch._check(
-            out_dtype == input_dtype
-            or (
-                out_dtype == torch.float32
-                and input_dtype in (torch.float16, torch.bfloat16)
-            ),
-            lambda: (
-                "out_dtype must be the same as input dtype or fp32 for fp16/bf16 inputs"
-            ),
-        )
+        _check_mm_out_dtype(mat1, mat2, out_dtype)
 
     # Lower matmul-related operations (e.g., torch.matmul / torch.bmm / torch.addmm)
     # into native matmul IR using `ops.dot`. When we see a matmul pattern
@@ -649,7 +619,10 @@ def tuned_mm(mat1, mat2, out_dtype=None, *, layout=None):
 
             args = [make_pointwise(_to_dtype)(x) for x in args]
         mul_pointwise = make_pointwise(ops.dot)(*args)
-        dot_reduction = make_reduction("dot")(mul_pointwise, 1)
+        # Else mm(x_bf16, y_bf16, out_dtype=torch.float32) would return bf16.
+        dot_reduction = make_reduction("dot", override_return_dtype=out_dtype)(
+            mul_pointwise, 1
+        )
 
         return dot_reduction
 
@@ -724,14 +697,20 @@ def tuned_mm(mat1, mat2, out_dtype=None, *, layout=None):
     ):
         if use_decompose_k_choice(m, n, k):
             templates_to_use.append(decompose_k_subgraph_template)
-        # Triton Templates typically perform very poorly for large K.
-        # Its highly unlikely that if we want to use decompose_k, then
-        # Triton will ever win.
-        #
-        # To be conservative we increase this threshold for N/M by 2.
-        is_exhaustive = inductor_config.max_autotune_gemm_search_space == "EXHAUSTIVE"
-        if is_exhaustive or not use_decompose_k_choice(m, n, k, threshold_multiple=2):
+        # CUDA drops Triton mm from the default search once decompose_k applies
+        # at twice the usual threshold. The exhaustive search still includes it.
+        # HIP keeps Triton mm.
+        keep_triton_mm = (
+            torch.version.hip is not None
+            or inductor_config.max_autotune_gemm_search_space == "EXHAUSTIVE"
+            or not use_decompose_k_choice(m, n, k, threshold_multiple=2)
+        )
+        if keep_triton_mm:
             templates_to_use.append(mm_template)
+
+            if use_triton_xpu_template(mat1, mat2, layout=layout):
+                templates_to_use.append(xpu_persistent_mm_template)
+                templates_to_use.append(xpu_non_persistent_mm_template)
 
             if use_triton_blackwell_tma_template(
                 mat1, mat2, output_layout=layout, add_guards=True
@@ -935,15 +914,75 @@ def tuned_int_mm(mat1, mat2, *, layout=None):
     return node
 
 
+def _tuned_addmm_out_dtype(inp, mat1, mat2, out_dtype, *, alpha, beta, layout):
+    """Lowering for ``aten.addmm.dtype``, e.g. bf16 inputs accumulated into fp32.
+
+    Like ``tuned_mm`` with ``out_dtype``, only the ATen kernel is a candidate:
+    the Triton and other GEMM templates don't support ``out_dtype`` yet.
+    """
+    _check_mm_out_dtype(mat1, mat2, out_dtype)
+    torch._check(
+        inp.get_dtype() in (out_dtype, mat1.get_dtype()),
+        lambda: "self dtype must match either out_dtype or mat1 dtype",
+    )
+    # TODO: drop the cpp_wrapper fallback once aten.addmm.dtype_out has an AOTI
+    # C shim (torchgen/aoti/fallback_ops.py).
+    if V.graph.cpp_wrapper:
+        result = lowerings[aten.mm](mat1, mat2, out_dtype, layout=layout)
+        if alpha != 1:
+            result = lowerings[aten.mul](alpha, result)
+        # beta == 0 ignores inp, NaN and inf included.
+        if beta == 0:
+            return result
+        inp = lowerings[prims.convert_element_type](inp, out_dtype)
+        if beta != 1:
+            inp = lowerings[aten.mul](beta, inp)
+        return lowerings[aten.add](result, inp)
+
+    m, n, k, layout, mat1, mat2 = mm_args(
+        mat1, mat2, layout=layout, out_dtype=out_dtype
+    )
+    inp = realize_inputs(inp)
+    name = "addmm"
+    counters["aten_mm_info"][f"aten.addmm_{m}_{n}_{k}"] += 1
+    log.info(
+        "Tuned aten.addmm.dtype: m=%s, n=%s, k=%s, mat1_dtype=%s, mat2_dtype=%s, output_layout=%s",
+        m,
+        n,
+        k,
+        mat1.get_dtype(),
+        mat2.get_dtype(),
+        layout,
+    )
+    kernel_inputs = MMKernelInputs(
+        [inp, mat1, mat2], scalars=dict(alpha=alpha, beta=beta), out_dtype=out_dtype
+    )
+    choices = V.choices.get_template_configs(
+        kernel_inputs,
+        [aten_addmm_dtype],
+        name,
+        kwarg_overrides={aten_addmm_dtype.uid: {"out_dtype": out_dtype}},
+    )
+    node, _ = autotune_select_algorithm(name, choices, kernel_inputs.nodes(), layout)
+    return node
+
+
 @register_lowering(aten.addmm, type_promotion_kind=None)
-def tuned_addmm(inp, mat1, mat2, *, alpha=1, beta=1, layout=None):
+def tuned_addmm(inp, mat1, mat2, out_dtype=None, *, alpha=1, beta=1, layout=None):
     """
     Lowering for autotuning aten.addmm with different backends (Aten, Triton, CUTLASS, etc.)
     """
+    if out_dtype is not None:
+        return _tuned_addmm_out_dtype(
+            inp, mat1, mat2, out_dtype, alpha=alpha, beta=beta, layout=layout
+        )
     use_bf16x9 = is_bf16x9_matmul(mat1.get_device().type, mat1.get_dtype())
-    if not use_bf16x9 and beta == 0 and mat1.get_device().type == "cuda":
-        _check_addmm_input_metadata(inp, mat1, mat2)
-        if alpha == 0:
+    template_inp = inp
+    if not use_bf16x9 and beta == 0:
+        # The addmm decomposition already checked inp's shape where eager does.
+        template_inp = zero_addmm_input(inp, mat1, mat2)
+        # Matches cuBLAS, which doesn't read mat1 and mat2 when alpha == 0.
+        if alpha == 0 and mat1.get_device().type == "cuda":
             _, _, _, layout, mat1, mat2 = mm_args(mat1, mat2, layout=layout)
             return lowerings[aten.full](
                 layout.size,
@@ -951,40 +990,44 @@ def tuned_addmm(inp, mat1, mat2, *, alpha=1, beta=1, layout=None):
                 dtype=layout.dtype,
                 device=layout.device,
             )
-        if layout is not None:
-            result = lowerings[aten.mm](mat1, mat2, layout=layout)
-        else:
-            result = lowerings[aten.mm](mat1, mat2)
-        if alpha != 1:
-            result = lowerings[aten.mul](alpha, result)
-        return result
 
     if use_native_matmul(mat1, mat2):
-        if beta == 0:
-            _check_addmm_input_metadata(inp, mat1, mat2)
-            arg1 = 0
-        else:
-            arg1 = lowerings[aten.mul](beta, inp)
-
         if alpha == 0:
-            arg2 = 0
+            # Skip mat1 @ mat2 but keep its [M, N] shape: inp may be a [N] bias.
+            product = lowerings[aten.full](
+                [mat1.get_size()[0], mat2.get_size()[1]],
+                0,
+                dtype=mat1.get_dtype(),
+                device=mat1.get_device(),
+            )
         else:
-            arg2 = lowerings[aten.mul](alpha, lowerings[aten.mm](mat1, mat2))
+            product = lowerings[aten.mm](mat1, mat2)
+            if alpha != 1:
+                product = lowerings[aten.mul](alpha, product)
+        if beta == 0:
+            return product
+        if beta != 1:
+            inp = lowerings[aten.mul](beta, inp)
+        return lowerings[aten.add](inp, product)
 
-        return lowerings[aten.add](arg1, arg2)
-
-    # TODO(coconutruben): integrate into MMKernelInputs when all callsites use that
-    m, n, k, layout, mat1, mat2, inp_expanded = mm_args(mat1, mat2, inp, layout=layout)
+    use_zero_inp = template_inp is not inp
     inp = realize_inputs(inp)
+    template_inp = realize_inputs(template_inp) if use_zero_inp else inp
+    # expand needs a TensorBox; the ATen choices must not get a boxed ReinterpretView,
+    # which gets past the view check in should_use_layout_constraints.
+    boxed_inp = (
+        template_inp if isinstance(template_inp, TensorBox) else TensorBox(template_inp)
+    )
+    # TODO(coconutruben): integrate into MMKernelInputs when all callsites use that
+    m, n, k, layout, mat1, mat2, inp_expanded = mm_args(
+        mat1, mat2, boxed_inp, layout=layout
+    )
     static_shape, is_nonzero = _is_static_problem(layout)
     name = "addmm"
 
     # Create MMKernelInputs for AddMM at the top
     kernel_inputs = MMKernelInputs(
         [inp_expanded, mat1, mat2], scalars=dict(alpha=alpha, beta=beta)
-    )
-    kernel_inputs_aten = MMKernelInputs(
-        [inp, mat1, mat2], scalars=dict(alpha=alpha, beta=beta)
     )
 
     choices: list[ChoiceCaller] = []
@@ -1007,7 +1050,7 @@ def tuned_addmm(inp, mat1, mat2, *, alpha=1, beta=1, layout=None):
     ):
         choices.extend(
             V.choices.get_template_configs(
-                kernel_inputs_aten,
+                MMKernelInputs([inp, mat1, mat2], scalars=dict(alpha=alpha, beta=beta)),
                 [aten_addmm],
                 name,
             )
@@ -1017,19 +1060,23 @@ def tuned_addmm(inp, mat1, mat2, *, alpha=1, beta=1, layout=None):
         )
         return node
 
+    # A MultiTemplateBuffer depends only on inp_expanded, so its ATen choices must read
+    # the realized buffer inp_expanded is derived from.
+    kernel_inputs_aten = MMKernelInputs(
+        [template_inp, mat1, mat2], scalars=dict(alpha=alpha, beta=beta)
+    )
     templates_to_use: list[ExternKernelChoice | KernelTemplate] = []
 
     if use_aten_gemm_kernels():
         aten_templates: list[ExternKernelChoice | KernelTemplate] = [aten_addmm]
         if (
-            len(inp.get_size()) == 2
-            and inp.get_stride()[0] == 0
+            len(template_inp.get_size()) == 2
+            and template_inp.get_stride()[0] == 0
             and inductor_config.triton.autotune_cublasLt
             and not V.graph.cpp_wrapper  # bias_addmm only has a Python implementation
         ):
             aten_templates.append(aten_bias_addmm)
 
-        # On ROCm, ATen choices use original bias input; non-ROCm keeps unified inputs.
         choices.extend(
             V.choices.get_template_configs(kernel_inputs_aten, aten_templates, name)
         )
@@ -1055,11 +1102,13 @@ def tuned_addmm(inp, mat1, mat2, *, alpha=1, beta=1, layout=None):
                     templates_to_use.append(persistent_mm_template)
 
         # Manually call get_template_configs as use 1-D bias if possible
-        choices.extend(
-            V.choices.get_template_configs(
-                kernel_inputs_aten, [addmm_contiguous_subgraph_template], name
+        # contiguous_addmm calls addmm without alpha and beta.
+        if alpha == 1 and beta == 1:
+            choices.extend(
+                V.choices.get_template_configs(
+                    kernel_inputs_aten, [addmm_contiguous_subgraph_template], name
+                )
             )
-        )
     # Single unified call for all templates
     choices.extend(
         V.choices.get_template_configs(kernel_inputs, templates_to_use, name)
@@ -1517,6 +1566,7 @@ def scaled_mm_v2_constraint(
             if (
                 device == "cuda"
                 and not torch.version.hip
+                and scale.get_dtype() == torch.float32
                 and recipe in (ScalingType.BlockWise1x128, ScalingType.BlockWise128x128)
             ):
                 matrix = operands["self" if side == "a" else "mat2"]
