@@ -70,6 +70,7 @@ jobs:
           docker-build-dir: manywheel
           DOCKER_TOKEN: ${{ secrets.DOCKER_TOKEN }}
           DOCKER_ID: ${{ secrets.DOCKER_ID }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
   # Pin-bump PRs get ciflow/docker but skip preview tests, so catch an unmirrored
   # rocm-preview pin before merge; the fix is a test-infra admin running
