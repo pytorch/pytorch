@@ -1606,9 +1606,7 @@ def expand(x, sizes, *, implicit=False, graph_fanout=False):
             x.mark_reuse(
                 int(V.graph.sizevars.guarding_hint_or_throw(sympy_product(sizes)))
                 // x_size_product,
-                graph_reuse=graph_fanout
-                or config.deterministic
-                or torch.are_deterministic_algorithms_enabled(),
+                graph_reuse=graph_fanout or config.deterministic_mode_enabled(),
             )
     return TensorBox(ExpandView.create(x.data, tuple(sizes)))
 
@@ -6213,6 +6211,7 @@ def _pool_argmax_inner_fn(x, kernel_size, inner_fn):
         is_triton(x)
         or ir.get_device_type(x) == "mps"
         or (ir.get_device_type(x) == "cpu" and config.cpu_backend == "cpp")
+        or V.graph.has_feature(x, BackendFeature.LOGICAL_INDEX_ARGREDUCE)
     )
     if len(kernel_size) == 1 or not supports_logical_index_argreduce:
         return inner_fn
@@ -7831,6 +7830,7 @@ def _make_reduction_inner(
         is_triton(x)
         or ir.get_device_type(x) == "mps"
         or (ir.get_device_type(x) == "cpu" and config.cpu_backend == "cpp")
+        or V.graph.has_feature(x, BackendFeature.LOGICAL_INDEX_ARGREDUCE)
     )
     should_compute_logical_index = (
         reduction_type

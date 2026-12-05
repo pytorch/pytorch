@@ -4,7 +4,7 @@ import os
 from dataclasses import dataclass, replace
 from typing import Any, Literal, Self, TYPE_CHECKING
 
-from .._api import _slice_range, _subrange
+from .._api import _slice_range, _subrange, StorageType
 from .._serialization import _WireDescriptor
 
 
@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class NIXLRemoteBuffer(_WireDescriptor):
-    """A serializable descriptor for NIXL-registered memory or storage."""
+    """A serializable descriptor for memory registered by a NIXL peer."""
 
     _backend = "nixl"
     _fields = {
@@ -68,18 +68,50 @@ class _Registration:
 @dataclass
 class _StorageRegistration:
     descs: Any
-    memory_type: str
+    memory_type: StorageType
     device_id: int
     length: int
-    token: bytes
     owned_fd: int | None = None
     active: bool = True
+
+    def ensure_active(self) -> None:
+        if not self.active:
+            raise RuntimeError("storage has been unregistered")
 
     def release(self) -> None:
         self.active = False
         fd, self.owned_fd = self.owned_fd, None
         if fd is not None:
             os.close(fd)
+
+
+class NIXLStorageView:
+    """A local-only byte range in NIXL-registered storage."""
+
+    def __init__(self, storage: NIXLStorage, offset: int, length: int) -> None:
+        self._storage = storage
+        self._offset = offset
+        self._length = length
+
+    @property
+    def memory_type(self) -> StorageType:
+        return self._storage.memory_type
+
+    @property
+    def offset(self) -> int:
+        return self._offset
+
+    @property
+    def length(self) -> int:
+        return self._length
+
+    def slice(self, offset: int | None = None, length: int | None = None) -> Self:
+        self._storage._registration.ensure_active()
+        offset, length = _subrange(self._length, offset, length, "storage view")
+        return type(self)(self._storage, self._offset + offset, length)
+
+    def __getitem__(self, key: builtins.slice) -> Self:
+        return self.slice(*_slice_range(self._length, key))
 
 
 class NIXLStorage:
@@ -92,25 +124,20 @@ class NIXLStorage:
         self._registration = registration
 
     @property
-    def memory_type(self) -> str:
+    def memory_type(self) -> StorageType:
         return self._registration.memory_type
 
-    def to_remote_buffer(self, *, timeout: float | None = None) -> NIXLRemoteBuffer:
-        """Return a descriptor for transfers by the registering transport only."""
-        return self._transport._call(self._remote_buffer, timeout)
+    @property
+    def length(self) -> int:
+        return self._registration.length
 
-    def _remote_buffer(self) -> NIXLRemoteBuffer:
-        registration = self._registration
-        if not registration.active:
-            raise RuntimeError("storage has been unregistered")
-        return NIXLRemoteBuffer(
-            self._transport.peer_id,
-            0,
-            registration.length,
-            registration.device_id,
-            registration.memory_type,
-            registration.token,
-        )
+    def to_view(
+        self, offset: int | None = None, length: int | None = None
+    ) -> NIXLStorageView:
+        """Return a local-only view addressing a byte range of this storage."""
+        self._registration.ensure_active()
+        offset, length = _subrange(self._registration.length, offset, length, "storage")
+        return NIXLStorageView(self, offset, length)
 
 
 class NIXLMemoryView:
