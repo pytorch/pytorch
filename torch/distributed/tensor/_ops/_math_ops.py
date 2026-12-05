@@ -25,9 +25,12 @@ from torch.distributed.tensor._ops.single_dim_strategy import (
 from torch.distributed.tensor._ops.utils import (
     as_list,
     generate_redistribute_costs,
+    has_empty_shard,
+    infer_broadcast_dims_map,
     is_tensor_evenly_shardable_on_dim,
     normalize_dim,
     normalize_dims,
+    partial_sum_needs_reduce,
 )
 from torch.distributed.tensor._utils import (
     compute_local_shape_and_global_offset,
@@ -454,16 +457,64 @@ LINEAR_REDUCTION_OPS = [
     op for op in LINEAR_REDUCTION_OP_MAP if op not in NON_LINEAR_BOOL_REDUCTION_OPS
 ]
 
+# max and min have no identity, so unlike the other linear reductions they
+# cannot reduce an empty shard. These ops and _foreach_max are registered with
+# _max_min_full_mesh_strategy_filter, which rejects the strategies that would.
+MAX_MIN_REDUCTION_OPS = [
+    op for op in LINEAR_REDUCTION_OPS if LINEAR_REDUCTION_OP_MAP[op] in ("max", "min")
+]
+
+
+def _max_min_full_mesh_strategy_filter(
+    mesh: DeviceMesh,
+    op_schema: OpSchema,
+    input_specs: list[DTensorSpec],
+    output_specs: DTensorSpec | tuple[DTensorSpec | None, ...],
+) -> bool:
+    """Reject max/min strategies that leave some rank an empty shard of a reduced dim.
+
+    max and min have no identity, so their kernels raise on an empty reduced dim
+    instead of producing a value the Partial reduction could ignore. The
+    single-dim rule cannot see shard sizes, so this checks the full-mesh input
+    spec. Foreach ops reach it with the per-tensor op (_foreach_max as max).
+    The candidate specs have the default shard order. An input in another order
+    is redistributed to one of them (keeping its placements would cost a
+    reorder), so the layout the kernel sees is one this filter checked.
+    """
+    op = op_schema.op
+    if op._schema.name not in (
+        "aten::max",
+        "aten::min",
+        "aten::amax",
+        "aten::amin",
+        "prims::amax",
+        "prims::amin",
+    ):
+        raise AssertionError(f"Expected a max/min reduction, got {op}")
+    input_spec = input_specs[0]
+    dims = _argmax_argmin_reduction_dims(
+        op, op_schema.args_schema, op_schema.kwargs_schema, input_spec.ndim
+    )
+    return not has_empty_shard(input_spec, dims)
+
 
 @register_single_dim_strategy(
     FOREACH_LINEAR_REDUCTION_OPS,
     schema_info=RuntimeSchemaInfo(1, needs_pytree=True),
     allow_uneven_sharding=True,
     allow_unbacked_sharding=False,
+    full_mesh_strategy_filter=_max_min_full_mesh_strategy_filter,
 )
 @register_single_dim_strategy(
-    LINEAR_REDUCTION_OPS,
-    schema_info=RuntimeSchemaInfo(1),
+    MAX_MIN_REDUCTION_OPS,
+    schema_info=RuntimeSchemaInfo(1, ["dtype"]),
+    allow_uneven_sharding=True,
+    allow_unbacked_sharding=False,
+    full_mesh_strategy_filter=_max_min_full_mesh_strategy_filter,
+)
+@register_single_dim_strategy(
+    [op for op in LINEAR_REDUCTION_OPS if op not in MAX_MIN_REDUCTION_OPS],
+    schema_info=RuntimeSchemaInfo(1, ["dtype"]),
     allow_uneven_sharding=True,
     allow_unbacked_sharding=False,
 )
@@ -500,6 +551,10 @@ def linear_reduction_single_dim_strategy(
         # [2, 3]: the input is [nan, 4] and its nansum is 4, but
         # nansum([nan, 1]) + nansum([2, 3]) = 6.
         strategies.remove([Partial("sum"), Partial("sum")])
+    elif op in (aten.sum.default, aten.sum.dim_IntList):
+        if partial_sum_needs_reduce(input_meta.dtype, kwargs_schema.get("dtype")):
+            # No P(sum) -> P(sum) if the output dtype is promoted reduce in the input dtype first.
+            strategies.remove([Partial("sum"), Partial("sum")])
     return strategies
 
 
@@ -802,7 +857,7 @@ _SOFTMAX_BWD_N_PLACEMENTS = 3
 
 @register_single_dim_strategy(
     [aten.cumsum.default, aten.cumprod.default, aten.logcumsumexp.default],
-    schema_info=RuntimeSchemaInfo(1),
+    schema_info=RuntimeSchemaInfo(1, ["dtype"]),
     allow_uneven_sharding=True,
     allow_unbacked_sharding=False,
 )
@@ -819,7 +874,10 @@ def scan_single_dim_strategy(
     )
     # cumsum is linear for sum/avg: partial sums/avgs propagate through
     if op == aten.cumsum.default:
-        strategies.append([Partial("sum"), Partial("sum")])
+        dtype = kwargs_schema.get("dtype")
+        # No P(sum) -> P(sum) when integer pieces wrap in their dtype before promotion.
+        if not partial_sum_needs_reduce(args_schema[0].dtype, dtype):
+            strategies.append([Partial("sum"), Partial("sum")])
         strategies.append([Partial("avg"), Partial("avg")])
     return strategies
 
@@ -1118,6 +1176,8 @@ POOL_SPATIAL_RANK: dict[torch._ops.OpOverload, int] = {
     aten.avg_pool3d_backward.default: 3,
     aten.adaptive_max_pool2d_backward.default: 2,
     aten.adaptive_max_pool3d_backward.default: 3,
+    aten.fractional_max_pool2d_backward.default: 2,
+    aten.fractional_max_pool3d_backward.default: 3,
     aten.max_pool2d_with_indices_backward.default: 2,
     aten.max_pool3d_with_indices_backward.default: 3,
 }
@@ -1131,12 +1191,16 @@ AVG_POOL_OPS = [
     aten._adaptive_avg_pool3d.default,
 ]
 
+FRACTIONAL_MAX_POOL_OPS = [
+    aten.fractional_max_pool2d.default,
+    aten.fractional_max_pool3d.default,
+]
+
 MAX_POOL_OPS = [
     aten.adaptive_max_pool1d.default,
     aten.adaptive_max_pool2d.default,
     aten.adaptive_max_pool3d.default,
-    aten.fractional_max_pool2d.default,
-    aten.fractional_max_pool3d.default,
+    *FRACTIONAL_MAX_POOL_OPS,
     aten.max_pool1d_with_indices.default,
     aten.max_pool2d_with_indices.default,
     aten.max_pool3d_with_indices.default,
@@ -1164,6 +1228,18 @@ def pooling_single_dim_strategy(
 
     strategies: list[list[Placement | _ShardingPlaceholder]] = []
 
+    # Batched inputs have layout (N, C, *spatial) with ndim = spatial_rank + 2.
+    spatial_rank = POOL_SPATIAL_RANK[op]
+    is_batched = ndim >= spatial_rank + 2
+    if op in FRACTIONAL_MAX_POOL_OPS and not is_batched:
+        # input is (C, *spatial)
+        # _random_samples is (1, C, spatial_rank),
+        # output is (C*, output_size)
+        # the channels are dim 0 of the input and dim 1 of the samples.
+        s0, s1 = _ShardingPlaceholder(0), _ShardingPlaceholder(1)
+        strategies.append([s0, s0, s0, s1])  # output, indices, input, samples
+        return strategies
+
     # S(0) for batch dim — always valid
     strategies.append([_ShardingPlaceholder(0)] * n)
 
@@ -1173,9 +1249,6 @@ def pooling_single_dim_strategy(
         strategies.append([Partial("avg")] * n)
 
     # S(1) is safe when dim 1 is the channel dim (pooling never touches it).
-    # Batched inputs have layout (N, C, *spatial) with ndim = spatial_rank + 2.
-    spatial_rank = POOL_SPATIAL_RANK[op]
-    is_batched = ndim >= spatial_rank + 2
     if is_batched:
         strategies.append([_ShardingPlaceholder(1)] * n)
 
@@ -1865,6 +1938,64 @@ def _linalg_batch_dim_strategies(
     return strategies
 
 
+# Ops that do broadcasting of batch dims.
+# op -> number of trailing non-batch dims per tensor input.
+_LINALG_BROADCAST_TRAILING_NDIMS = {
+    aten.cholesky_solve.default: (2, 2),
+    aten.linalg_solve_triangular.default: (2, 2),
+    aten.linalg_ldl_solve.default: (2, 1, 2),
+    aten.linalg_lu_solve.default: (2, 1, 2),
+    aten.triangular_solve.default: (2, 2),
+}
+
+
+def _linalg_broadcast_batch_dim_strategies(
+    input_metas: list[TensorMeta],
+    trailing: tuple[int, ...],
+    output_from: tuple[int | None, ...],
+) -> list[list[Placement | _ShardingPlaceholder]]:
+    batch_shapes = [m.shape[: len(m.shape) - n] for m, n in zip(input_metas, trailing)]
+    common_shape = torch.broadcast_shapes(*batch_shapes)
+    dims_maps = [
+        infer_broadcast_dims_map(common_shape, torch.Size(s)) for s in batch_shapes
+    ]
+
+    def place(d: int) -> Placement | _ShardingPlaceholder:
+        # d == -1 means broadcast along this axis, so every rank needs it whole => Replicate.
+        return _ShardingPlaceholder(d) if d >= 0 else Replicate()
+
+    strategies: list[list[Placement | _ShardingPlaceholder]] = []
+    for dim in range(len(common_shape)):
+        # An output carries the broadcast batch dims, or only those of one input.
+        outs = [dim if src is None else dims_maps[src][dim] for src in output_from]
+        ins = [dims_map[dim] for dims_map in dims_maps]
+        strategies.append([place(d) for d in outs + ins])
+    return strategies
+
+
+def _solve_rhs_is_vector(a: TensorMeta, b: TensorMeta) -> bool | None:
+    """Whether linalg.solve reads B as (a batch of) vectors; None if the shapes can't tell."""
+    if len(b.shape) == 1:
+        return True
+    if len(b.shape) != len(a.shape) - 1:
+        return False
+    pairs = list(zip(b.shape, a.shape[:-1]))
+    if all(guard_or_false(x == y) for x, y in pairs):
+        return True
+    return None if not any(guard_or_false(x != y) for x, y in pairs) else False
+
+
+def _solve_ex_batch_dim_strategies(
+    a: TensorMeta, b: TensorMeta
+) -> list[list[Placement | _ShardingPlaceholder]]:
+    vector = _solve_rhs_is_vector(a, b)
+    if vector is None:
+        return []
+    trailing = (2, 1) if vector else (2, 2)
+    # Outputs are (result, LU, pivots, info); LU, pivots and info only carry A's batch dims.
+    return _linalg_broadcast_batch_dim_strategies([a, b], trailing, (None, 0, 0, 0))
+
+
 def _get_ndim(tensor_meta: Any) -> int:
     if not isinstance(tensor_meta, TensorMeta):
         raise AssertionError(f"Expected TensorMeta, got {type(tensor_meta)}")
@@ -1872,27 +2003,27 @@ def _get_ndim(tensor_meta: Any) -> int:
 
 
 @register_single_dim_strategy(
+    [*_LINALG_BROADCAST_TRAILING_NDIMS, aten._linalg_solve_ex.default],
+    schema_info=RuntimeSchemaInfo(1),
+    allow_uneven_sharding=True,
+    allow_unbacked_sharding=False,
+)
+@register_single_dim_strategy(
     [
         aten.cholesky_inverse.default,
         aten.linalg_matrix_exp.default,
-        aten.cholesky_solve.default,
         aten.linalg_householder_product.default,
-        aten.linalg_solve_triangular.default,
-        aten.linalg_ldl_solve.default,
-        aten.linalg_lu_solve.default,
         aten.ormqr.default,
         aten.geqrf.default,
         aten.linalg_cholesky_ex.default,
         aten.linalg_eig.default,
         aten.linalg_inv_ex.default,
-        aten.triangular_solve.default,
         aten._linalg_det.default,
         aten.linalg_ldl_factor_ex.default,
         aten.linalg_lu.default,
         aten.linalg_lu_factor_ex.default,
         aten.lu_unpack.default,
         aten._linalg_slogdet.default,
-        aten._linalg_solve_ex.default,
         aten._linalg_check_errors.default,
     ],
     schema_info=RuntimeSchemaInfo(1),
@@ -1908,18 +2039,22 @@ def linalg_batch_dim_strategy(
         raise AssertionError(f"Expected op in _LINALG_NUM_PLACEMENTS, got {op}")
 
     n_placements = _LINALG_NUM_PLACEMENTS[op]
-    strategies = _linalg_batch_dim_strategies(ndim, n_placements=n_placements)
+    metas = [arg for arg in args_schema if isinstance(arg, TensorMeta)]
+    if op == aten._linalg_solve_ex.default:
+        strategies = _solve_ex_batch_dim_strategies(*metas)
+    elif op in _LINALG_BROADCAST_TRAILING_NDIMS:
+        trailing = _LINALG_BROADCAST_TRAILING_NDIMS[op]
+        output_from = (None,) * (n_placements - len(trailing))
+        strategies = _linalg_broadcast_batch_dim_strategies(
+            metas, trailing, output_from
+        )
+    else:
+        strategies = _linalg_batch_dim_strategies(ndim, n_placements=n_placements)
 
     if op == aten.linalg_solve_triangular.default:
         # solve_triangular(A, B) -> result: linear in B
         strategies.append([Partial(), Replicate(), Partial()])
         strategies.append([Partial("avg"), Replicate(), Partial("avg")])
-        # A replicated, B sharded on batch dims (B may have more batch dims than A)
-        ndim_b = _get_ndim(args_schema[1])
-        for dim in range(ndim_b - 2):
-            strategies.append(
-                [_ShardingPlaceholder(dim), Replicate(), _ShardingPlaceholder(dim)]
-            )
     elif op == aten.cholesky_solve.default:
         # cholesky_solve(B, A) -> result  (B is arg0)
         strategies.append([Partial(), Partial(), Replicate()])
@@ -1975,7 +2110,7 @@ def linalg_pinv_strategy(
 # must be size 3).  Shard on any other dim.
 @register_single_dim_strategy(
     [aten.linalg_cross.default],
-    schema_info=RuntimeSchemaInfo(1),
+    schema_info=RuntimeSchemaInfo(1, ["dim"]),
     allow_uneven_sharding=True,
 )
 def linalg_cross_strategy(
@@ -1985,11 +2120,18 @@ def linalg_cross_strategy(
 ) -> list[list[Placement | _ShardingPlaceholder]]:
     ndim = _get_ndim(args_schema[0])
     cross_dim = kwargs_schema.get("dim", -1) % ndim
+    shapes = [arg.shape for arg in args_schema if isinstance(arg, TensorMeta)]
+    common_shape = torch.broadcast_shapes(*shapes)
+    dims_maps = [infer_broadcast_dims_map(common_shape, shape) for shape in shapes]
+
+    def place(d: int) -> Placement | _ShardingPlaceholder:
+        # d == -1 means broadcast along this axis, so every rank needs it whole => Replicate.
+        return _ShardingPlaceholder(d) if d >= 0 else Replicate()
+
     strategies: list[list[Placement | _ShardingPlaceholder]] = []
     for dim in range(ndim):
-        if dim == cross_dim:
-            continue
-        strategies.append([_ShardingPlaceholder(dim)] * 3)
+        if dim != cross_dim:
+            strategies.append([place(dim), *(place(m[dim]) for m in dims_maps)])
     return strategies
 
 
@@ -2161,6 +2303,8 @@ def interp_pool_1out_2in_strategy(
         aten.max_pool3d_with_indices_backward.default,
         aten.adaptive_max_pool2d_backward.default,
         aten.adaptive_max_pool3d_backward.default,
+        aten.fractional_max_pool2d_backward.default,
+        aten.fractional_max_pool3d_backward.default,
     ],
     schema_info=RuntimeSchemaInfo(1),
 )
