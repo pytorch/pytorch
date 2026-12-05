@@ -171,7 +171,7 @@ void sort_op(Stack& stack) {
     } else {
       comparator = c10::getLessThanComparator(g_list.get(0));
     }
-    std::sort(g_list.begin(), g_list.end(), comparator);
+    std::ranges::sort(g_list, comparator);
   }
 
   if (copy_return_list) {
@@ -1873,11 +1873,11 @@ static const std::vector<OperatorGeneratorArgs> stringOpGenArgs{
             r_pad = l_pad;
             l_pad = tmp;
           }
-          for (std::string::size_type i = 0; i < l_pad; ++i) {
+          for ([[maybe_unused]] const auto _ : c10::irange(l_pad)) {
             ss << fillchar;
           }
           ss << string;
-          for (std::string::size_type i = 0; i < r_pad; ++i) {
+          for ([[maybe_unused]] const auto _ : c10::irange(r_pad)) {
             ss << fillchar;
           }
           push(stack, std::move(ss).str());
@@ -2575,7 +2575,7 @@ static const std::vector<OperatorGeneratorArgs> opGenArgs1{
           } else {
             int64_t index = 0;
             auto iter = size.begin();
-            std::sort(axes.begin(), axes.end());
+            std::ranges::sort(axes);
             for (const auto& axis : axes) {
               // move iter to the next axis
               iter += axis - index;

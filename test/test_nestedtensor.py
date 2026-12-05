@@ -19,6 +19,7 @@ import torch._dynamo
 import torch._dynamo.testing
 import torch.nn
 import torch.nn.functional as F
+from torch._inductor.codegen.common import BackendFeature, has_backend_feature
 from torch.nested._internal.nested_tensor import (
     _rebuild_njt,
     buffer_from_jagged,
@@ -36,29 +37,33 @@ from torch.testing._internal.common_cuda import (
 from torch.testing._internal.common_device_type import (
     dtypes,
     dtypesIfCUDA,
+    dtypesIfXPU,
     instantiate_device_type_tests,
+    onlyAccelerator,
     onlyCPU,
     onlyCUDA,
     ops,
     PYTORCH_CUDA_MEMCHECK,
     skipCPUIf,
     skipCUDAIf,
-    skipCUDAIfRocm,
     skipMeta,
+    skipXPUIf,
 )
 from torch.testing._internal.common_dtype import floating_types_and_half
 from torch.testing._internal.common_utils import (
     decorateIf,
     freeze_rng_state,
     gradcheck,
+    HardwareClassification,
     instantiate_parametrized_tests,
     IS_FBCODE,
     markDynamoStrictTest,
     NestedTensorTestCase,
     parametrize,
+    periodic,
     run_tests,
     serialTest,
-    skipIfRocm,
+    skipIfCppFakeTensor,
     skipIfSlowGradcheckEnv,
     skipIfTorchDynamo,
     subtest,
@@ -319,6 +324,7 @@ def convert_nt_to_jagged(nt):
 
 
 @markDynamoStrictTest
+@skipIfCppFakeTensor("no nested tensor support")
 class TestNestedTensor(NestedTensorTestCase):
     @parametrize("batch_size", [2, 4])
     @parametrize("max_seq_len", [3, 5])
@@ -909,7 +915,10 @@ class TestNestedTensor(NestedTensorTestCase):
 
 
 @markDynamoStrictTest
+@skipIfCppFakeTensor("no nested tensor support")
 class TestNestedTensorDeviceType(NestedTensorTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     # Helper function to generate a pair of random nested tensors
     # the 2 nested tensors have same shapes
     def random_nt_pair(self, device, dtype, num_tensors, max_dims):
@@ -1022,6 +1031,7 @@ class TestNestedTensorDeviceType(NestedTensorTestCase):
 
     @dtypes(torch.float)
     @dtypesIfCUDA(torch.float, torch.half)
+    @dtypesIfXPU(torch.float, torch.half)
     @skipMeta
     @torch.inference_mode()
     def test_layer_norm(self, device, dtype):
@@ -1083,6 +1093,7 @@ class TestNestedTensorDeviceType(NestedTensorTestCase):
 
     @dtypes(torch.float)
     @dtypesIfCUDA(torch.float, torch.half)
+    @dtypesIfXPU(torch.float, torch.half)
     @skipMeta
     @torch.inference_mode()
     def test_layer_norm_breaking(self, device, dtype):
@@ -2201,6 +2212,14 @@ class TestNestedTensorDeviceType(NestedTensorTestCase):
             torch.nn.functional.softmax(nt_noncontiguous, -1),
         )
 
+    @onlyCUDA
+    @dtypes(torch.half, torch.bfloat16)
+    def test_softmax_dtype_float(self, device, dtype):
+        nt = random_nt(device, dtype, 4, (4, 4))
+        y = torch.nn.functional.softmax(nt, -1, dtype=torch.float)
+        self.assertEqual(y.dtype, torch.float)
+        self.assertEqual(y, torch.nn.functional.softmax(nt.to(torch.float), -1))
+
     def _test_bmm(self, device, dtype):
         # error case: not 3D tensors
         nt0 = torch.nested.nested_tensor([], device=device, dtype=dtype)
@@ -3143,7 +3162,10 @@ class TestNestedTensorDeviceType(NestedTensorTestCase):
 
 
 @markDynamoStrictTest
+@skipIfCppFakeTensor("no nested tensor support")
 class TestNestedTensorAutograd(NestedTensorTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     # Note [Gradcheck args check_batched_grad=False] the common_utils testing version of gradcheck
     # includes the default parameters used for testing ops with gradcheck. However nested tensor
     # does not support the stack op therefore we turn it off for these tests
@@ -3965,7 +3987,10 @@ def get_tolerances(
 # We can probably parametrizing existing tests instead of having a separate
 # test class as we begin to support more ops. Also maybe rewrite with OpInfos.
 @markDynamoStrictTest
+@skipIfCppFakeTensor("no nested tensor support")
 class TestNestedTensorSubclass(NestedTensorTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     # TODO: consolidate with the below
     def _get_list_for_jagged_tensor(self, nested_size, device, requires_grad=True):
         Ds = nested_size[1:]
@@ -6736,7 +6761,6 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
         ):
             a.copy_(b)
 
-    @skipIfRocm(msg="https://github.com/pytorch/pytorch/issues/175482")
     def test_index_put_error(self, device):
         import subprocess
 
@@ -6892,6 +6916,7 @@ torch.cuda.synchronize()
 
     # Note: Math fallback doesn't work with bfloat16 on CUDA
     @tf32_on_and_off(0.005)
+    @dtypesIfXPU(torch.float16, torch.bfloat16, torch.float32)
     @dtypes(
         *(
             [torch.float16, torch.bfloat16, torch.float32]
@@ -7162,7 +7187,8 @@ torch.cuda.synchronize()
     @skipIfTorchDynamo("SDPA test compiles internally")
     @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
     @xfailIfWindows
-    @onlyCUDA
+    @onlyAccelerator
+    @dtypesIfXPU(torch.float16, torch.bfloat16, torch.float32)
     @dtypes(
         *(
             [torch.float16, torch.bfloat16, torch.float32]
@@ -7348,7 +7374,8 @@ torch.cuda.synchronize()
     @decorateIf(xfailIfWindows, lambda params: params["dtype"] == torch.float32)
     @skipIfTorchDynamo("SDPA test compiles internally")
     @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
-    @onlyCUDA
+    @onlyAccelerator
+    @dtypesIfXPU(torch.float16, torch.bfloat16, torch.float32)
     @dtypes(
         *(
             [torch.float16, torch.bfloat16, torch.float32]
@@ -7507,11 +7534,11 @@ torch.cuda.synchronize()
 
     # Internally-defined NT use cases are lifted to here for maximum test realism.
     # TODO: Remove these when ViewNestedFromBuffer, etc. are deprecated.
-    @skipCUDAIfRocm  # not needed
     @skipIfTorchDynamo("compiles internally")
     @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/3093")
     @parametrize("use_legacy_api", [True, False])
-    @skipCPUIf(True, "SPDA Math NT fallback causes failure: see issue #133644")
+    @skipCPUIf(True, "SDPA Math NT fallback causes failure: see issue #133644")
     @unittest.skipIf(
         "RelWithAssert" in torch.__config__.show(),
         "failing in debug build, see https://github.com/pytorch/pytorch/pull/165158 for context",
@@ -7523,8 +7550,14 @@ torch.cuda.synchronize()
         d3 = 16
         n_heads = 2
         d_head = d3 // n_heads
-        max_length_1 = 10
-        max_length_2 = 20
+
+        # Key and value declare different values on purpose so the cache
+        # assertions below can tell their metadata apart. Both must be >= the
+        # true max of 27: an understated value reaches the varlen kernel launch
+        # bound directly and silently truncates attention.
+        max_seqlen_key = 27
+        max_seqlen_value = 28
+
         torch.manual_seed(0)
 
         class mha(torch.nn.Module):
@@ -7538,16 +7571,18 @@ torch.cuda.synchronize()
                 value = self.linear(value)
                 if self.use_legacy_api:
                     key = convert_jagged_to_nested_tensor_legacy(
-                        value, offsets, max_length_1
+                        value, offsets, max_seqlen_key
                     )
                     value = convert_jagged_to_nested_tensor_legacy(
-                        value, offsets, max_length_2
+                        value, offsets, max_seqlen_value
                     )
                     query = convert_dense_to_nested_tensor_legacy(query)
                 else:
-                    key = convert_jagged_to_nested_tensor(value, offsets, max_length_1)
+                    key = convert_jagged_to_nested_tensor(
+                        value, offsets, max_seqlen_key
+                    )
                     value = convert_jagged_to_nested_tensor(
-                        value, offsets, max_length_2
+                        value, offsets, max_seqlen_value
                     )
                     query = convert_dense_to_nested_tensor(query)
                 q = query.view(bs, -1, n_heads, d_head).transpose(1, 2)
@@ -7577,7 +7612,9 @@ torch.cuda.synchronize()
 
         query = torch.rand(bs, d1, d3, device=device)
         value = torch.rand(30, d2, requires_grad=True, device=device)
-        # total_length must > than max_length otherwise flash_attn backward will fail
+
+        # Sequence lengths [2, 1, 27], so the true max is 27. total_length (30)
+        # must stay greater than the declared max or flash_attn backward fails.
         offsets = torch.tensor([0, 2, 3, 30], device=device)
 
         m = mha(use_legacy_api)
@@ -7594,8 +7631,8 @@ torch.cuda.synchronize()
         value_grad = value.grad  # save for comparison later
         self.assertIsNotNone(value_grad)
         # check that max_seqlen is cached properly
-        self.assertEqual(cached_key_max_seqlen, max_length_1)
-        self.assertEqual(cached_value_max_seqlen, max_length_2)
+        self.assertEqual(cached_key_max_seqlen, max_seqlen_key)
+        self.assertEqual(cached_value_max_seqlen, max_seqlen_value)
 
         # check if the output is numerically equivalent with the eager mode
         m_eager = mha(use_legacy_api)
@@ -8149,26 +8186,41 @@ torch.cuda.synchronize()
         self.assertEqual(compiled_output, expected_output, rtol=1e-3, atol=1e-3)
 
         # === Verify that computation fusion happens. ===
-        # Fallback op call -> fusion didn't happen.
+        # Each fused op is gated on the backend features its kernel needs:
+        # _jagged_to_padded_dense_forward on INDIRECT_INDEXING and
+        # _padded_dense_to_jagged_forward on BUCKETIZE + INDIRECT_INDEXING.
+        # CPU (CppScheduling) fuses the former but falls back for the latter,
+        # which does not declare BUCKETIZE.
+        has_indirect_indexing = has_backend_feature(
+            torch.device(device), BackendFeature.INDIRECT_INDEXING
+        )
+        has_bucketize = has_backend_feature(
+            torch.device(device), BackendFeature.BUCKETIZE
+        )
+        fused = has_indirect_indexing and has_bucketize
+
+        # Fallback op call -> fusion didn't happen. get_kernel_metadata emits
+        # op calls in comment blocks even for fused kernels, so ignore comments.
         fallback_op_calls_present = any(
-            "torch.ops.aten._padded_dense_to_jagged_forward.default("
-            in generated_code[i]
-            or "torch.ops.aten._jagged_to_padded_dense_forward.default("
-            in generated_code[i]
-            for i in range(len(generated_code))
+            not line.lstrip().startswith("#")
+            and (
+                "torch.ops.aten._padded_dense_to_jagged_forward.default(" in line
+                or "torch.ops.aten._jagged_to_padded_dense_forward.default(" in line
+            )
+            for generated_code_item in generated_code
+            for line in generated_code_item.splitlines()
         )
 
-        # NB: Fusion isn't supported on CPU.
-        self.assertEqual("cuda" in device, not fallback_op_calls_present)
+        self.assertEqual(fused, not fallback_op_calls_present)
 
         for i in range(len(generated_code)):
             # Examine buffer construction lines in the generated code to determine
-            # whether fusion occurred. If fusion happens, a 3D buffer with shape
+            # whether fusion occurred. If both ops fuse, a 3D buffer with shape
             # (B, max_seqlen, D) should never be materialized.
             buffer_constructions = [
                 line.strip()
                 for line in generated_code[i].split("\n")
-                if "empty_strided_cuda(" in line
+                if f"empty_strided_{torch.device(device).type}(" in line
             ]
 
             buffer_dims = [
@@ -8177,7 +8229,7 @@ torch.cuda.synchronize()
                 for t in buffer_constructions
             ]
 
-            if "cuda" in device:
+            if fused:
                 self.assertFalse(any(d == 3 for d in buffer_dims))
 
     @dtypes(torch.float32)
@@ -8734,8 +8786,8 @@ BACKWARD_SKIPS_AND_XFAILS = [
     ),
     # mean(): need to examine backwards formula
     XFailRule(
-        error_type=RuntimeError,
-        error_msg="SymIntArrayRef expected to contain only concrete integers",
+        error_type=AttributeError,
+        error_msg="'NestedIntNode' object has no attribute 'sym_max'",
         op_match_fn=lambda device, op: (op.full_name == "mean"),
         sample_match_fn=lambda device, sample: (
             "full reduction" not in sample.name
@@ -8978,7 +9030,7 @@ COMPILE_BACKWARD_SKIPS_AND_XFAILS = [
     # mean(): weird bug
     XFailRule(
         error_type=torch._dynamo.exc.BackendCompilerFailed,
-        error_msg="'NestedIntNode' object has no attribute 'sub'",
+        error_msg="'NestedIntNode' object has no attribute 'sym_max'",
         op_match_fn=lambda device, op: (op.full_name == "mean"),
         sample_match_fn=lambda device, sample: (
             "full reduction" not in sample.name
@@ -9031,7 +9083,11 @@ COMPARE_TENSOR_COMPONENT_EQUALITY = {
 # OpInfo-based NJT tests. These tests utilize an NJT-specific op_db generated from the standard
 # op_db. Note that certain tradeoffs were made wrt coverage vs. time spent running tests:
 #   * All tests run with dtype=torch.float32 only
+@periodic
+@skipIfCppFakeTensor("no nested tensor support")
 class TestNestedTensorOpInfo(NestedTensorTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     # TODO: move this
     def _gen_grad_outputs(self, out_val):
         if isinstance(out_val, (list, tuple)):
@@ -9278,7 +9334,10 @@ class TestNestedTensorOpInfo(NestedTensorTestCase):
 from torch.nested._internal.nested_int import NestedIntNode
 
 
+@skipIfCppFakeTensor("no nested tensor support")
 class TestNestedInt(torch.testing._internal.common_utils.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_comparisons(self):
         a = torch.SymInt(NestedIntNode(1, 1))
         b = torch.SymInt(NestedIntNode(1, 1))
@@ -9371,10 +9430,10 @@ class TestNestedInt(torch.testing._internal.common_utils.TestCase):
 
 
 instantiate_parametrized_tests(TestNestedTensor)
-instantiate_device_type_tests(TestNestedTensorDeviceType, globals())
-instantiate_device_type_tests(TestNestedTensorAutograd, globals())
-instantiate_device_type_tests(TestNestedTensorSubclass, globals())
-instantiate_device_type_tests(TestNestedTensorOpInfo, globals())
+instantiate_device_type_tests(TestNestedTensorDeviceType, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestNestedTensorAutograd, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestNestedTensorSubclass, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestNestedTensorOpInfo, globals(), allow_xpu=True)
 
 if __name__ == "__main__":
     run_tests()
