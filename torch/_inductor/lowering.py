@@ -6973,8 +6973,9 @@ def adaptive_max_pool2d(x, output_size):
         )
 
     if h_in % h_out == 0 and w_in % w_out == 0:
-        # This is handled by a decomposition
-        raise ValueError
+        # Normally handled by a decomposition, but fall back to the ATen
+        # kernel if that decomposition has been removed by a custom backend.
+        return fallback_adaptive_max_pool2d(x, output_size)
 
     h_kernel_max = ceildiv((h_in + h_out - 1), h_out)
     w_kernel_max = ceildiv((w_in + w_out - 1), w_out)

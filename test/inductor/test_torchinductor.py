@@ -7347,6 +7347,25 @@ for dtype in (torch.int32, torch.int64):
             (torch.randn(2, 4, 4, 4),),
         )
 
+    def test_adaptive_max_pool2d_no_decomp(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/207258:
+        # lowering must fall back gracefully when the evenly-divisible
+        # decomposition has been removed by a custom backend.
+        from torch._inductor.decomposition import decompositions, fast_random_decomps
+
+        key = torch.ops.aten.adaptive_max_pool2d.default
+        removed = decompositions.pop(key, None)
+        fast_random_decomps.cache_clear()
+        try:
+            def fn(x):
+                return torch.ops.aten.adaptive_max_pool2d(x, [2, 2])
+
+            self.common(fn, (torch.randn(2, 3, 8, 8),))
+        finally:
+            if removed is not None:
+                decompositions[key] = removed
+            fast_random_decomps.cache_clear()
+
     @skip_if_mps  # MPS does not implement adaptive_max_pool3d.
     def test_adaptive_max_pool3d_channels_last_backward(self):
         def fn(x):
@@ -10963,6 +10982,26 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                     torch.tensor([0, 0, 2, 1], dtype=ind_dtype),
                 ),
             )
+
+    def test_index_select_scalar_input_validation(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/206976
+        # Inductor must reject empty/multi-element indices for scalar inputs,
+        # matching eager and aot_eager behavior.
+        def select(x, index):
+            return torch.index_select(x, 0, index)
+
+        x = torch.tensor(7)
+        compiled = torch.compile(select, backend="inductor", fullgraph=True)
+        # 1-element index is valid in all modes
+        result = compiled(x, torch.zeros(1, dtype=torch.int64))
+        self.assertEqual(result, x)
+        # 0-element and 2-element indices must raise RuntimeError
+        for count in (0, 2):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"index_select\(\): Index to scalar can have only 1 value",
+            ):
+                compiled(x, torch.zeros(count, dtype=torch.int64))
 
     @skip_if_device(lambda device: device == "cpu", f"requires {GPU_TYPE}")
     @xfail_if_mps_unimplemented
