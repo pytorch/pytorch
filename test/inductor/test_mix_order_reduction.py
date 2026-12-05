@@ -2269,7 +2269,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
         # The row-group checks reject the pair before the size checks, which
         # guard on the dynamic batch, so another batch does not recompile.
         if check == "loads_shared_inputs_once":
-            # the outer reduction would load dy at the next group's elements,
+            # the outer reduction would load dy at the previous group's elements,
             # so the kernel would load dy twice
             def f(x, dy):
                 if mutation == "custom_op_before":
@@ -2317,7 +2317,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
         m = torch.randint(0, 2, (B, G, Fc), device=GPU_TYPE, dtype=torch.uint8)
         randn = functools.partial(torch.randn, device=GPU_TYPE)
         if check == "loads_shared_inputs_once":
-            # c would load dy at the next group's elements, so dy twice; s
+            # c would load dy at the previous group's elements, so dy twice; s
             # keeps b's loops over groups and columns apart, as the roll does c's
             def f(m, dy, s):
                 a = (m * dy).sum(-1)
@@ -2426,7 +2426,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
 
     @parametrize("mutate", (False, True))
     def test_row_groups_rolled_input_not_fused(self, mutate):
-        # The outer reduction loads dy at the next group's elements, here also
+        # The outer reduction loads dy at the previous group's elements, here also
         # with dy written in place after the pair.
         def f(x, dy):
             out = (x * dy).sum(-1), (x * dy.roll(1, 1)).sum(0)
