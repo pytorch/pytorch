@@ -1578,6 +1578,35 @@ class TestTorchDeviceType(TestCase):
             'upsample_bilinear2d_backward_out_cuda',
             False)
 
+    # Calls the aten op directly, because on HIP F.interpolate takes a
+    # decomposition when deterministic algorithms are enabled.
+    @onlyCUDA
+    @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
+    @parametrize("memory_format", [torch.contiguous_format, torch.channels_last],
+                 name_fn=lambda memory_format: str(memory_format).split(".")[-1])
+    def test_deterministic_upsample_bilinear2d_backward_native(self, device, memory_format):
+        input_size = (2, 8, 5, 6)
+        output_size = (17, 23)
+        grad_output = torch.randn(
+            2, 8, *output_size, device=device
+        ).contiguous(memory_format=memory_format)
+
+        def fn():
+            return torch.ops.aten.upsample_bilinear2d_backward(
+                grad_output, output_size, input_size, False)
+
+        self.check_nondeterministic_alert(
+            fn,
+            'upsample_bilinear2d_backward_out_cuda',
+            False)
+        with DeterministicGuard(True):
+            first = fn()
+            second = fn()
+        self.assertEqual(first, second, atol=0, rtol=0)
+        expected = torch.ops.aten.upsample_bilinear2d_backward(
+            grad_output.cpu(), output_size, input_size, False)
+        self.assertEqual(first, expected)
+
     def test_no_nondeterministic_alert_interpolate_trilinear(self, device):
         input = torch.randn(1, 2, 4, 4, 4, device=device, requires_grad=True)
 
