@@ -1,36 +1,172 @@
 # Owner(s): ["module: inductor"]
 
+import contextlib
 import copy
 import os
+import subprocess
+import sys
+import types
 import unittest
 from unittest import mock
 
+import sympy
+
 import torch
 from torch import nn
+from torch._dynamo.source import ConstantSource
 from torch._dynamo.utils import counters, same
+from torch._guards import compile_context, CompileContext, CompileId
 from torch._inductor import config, metrics
+from torch._inductor.compile_fx import compile_fx
+from torch._inductor.decomposition import fast_random_decomps
+from torch._inductor.fx_passes import reduced_atomic_contention
 from torch._inductor.fx_passes.reduced_atomic_contention import (
     _accumulation_dtype,
+    _commit,
     _compute_num_partitions,
     _evaluate_candidate,
+    _guard_blocker,
+    _merged_index_dtype,
+    _partition_index,
+    _runtime_index,
+    _runtime_partitions,
     _scan_candidates,
+    _sm100_or_later,
+    _tuned_device_visible,
+    _validate_memory,
     _widen_bytes,
+    guard_cache_key,
     ScatterCandidate,
+    ScatterMemoryState,
     ScatterPassContext,
 )
 from torch._inductor.runtime.benchmarking import benchmarker
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import (
+    fresh_cache,
     needs_fallback_due_to_atomic_add_limitations,
     run_and_get_code,
+)
+from torch._inductor.virtualized import V
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.symbolic_shapes import (
+    DimDynamic,
+    ShapeEnv,
+    StatelessSymbolicContext,
 )
 from torch.testing._internal.common_utils import (
     DeterministicGuard,
     runOnRocm,
+    skipIfRocm,
     skipIfXpu,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
+from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import FloorDiv
 
+
+aten = torch.ops.aten
+
+
+def _double(arg):
+    if isinstance(arg, torch.Tensor) and arg.is_floating_point():
+        return arg.double()
+    return arg
+
+
+def _integer_values(*shape):
+    """float32 integers in [-8, 8]. Every partial sum of up to 2**21 of them
+    is an integer within 2**24, which float32 holds exactly, so a scatter of
+    them has the same result in any order of its atomic adds."""
+    return torch.randint(-8, 9, shape, dtype=torch.float32)
+
+
+def _as_left_by_the_pass(node):
+    """The target, arguments and meta of a post-grad node right after the
+    pass. Later passes, reinplacing among them, change targets in place."""
+    return types.SimpleNamespace(target=node.target, args=node.args, meta=node.meta)
+
+
+@contextlib.contextmanager
+def _tuning(cuda: bool):
+    """The tuning of CUDA builds, or that of ROCm and other builds, on any
+    build. The FX graph cache key holds the two partition counts and ratios,
+    so it keeps the graphs of the two tunings apart."""
+    with (
+        mock.patch.object(reduced_atomic_contention, "_cuda_tuning", return_value=cuda),
+        config.patch(
+            partitioned_scatter_max_partitions=16 if cuda else 64,
+            partitioned_scatter_min_contention_ratio=128.0 if cuda else 4.0,
+        ),
+    ):
+        yield
+
+
+def _buffer_cap(mib: int):
+    return config.patch(partitioned_scatter_max_buffer_mib=mib)
+
+
+@contextlib.contextmanager
+def _unguarded(unguarded: bool = True):
+    """With a recompile_limit of 1, the pass adds no guard on the sizes: it
+    reads the gates at the size hints and picks the partitions per call. The
+    FX graph cache key leaves out the size hints."""
+    if not unguarded:
+        yield
+        return
+    with (
+        torch._dynamo.config.patch(recompile_limit=1),
+        config.patch(force_disable_caches=True),
+    ):
+        yield
+
+
+# Compiles and runs one scatter, prints the number of rewritten scatters and of
+# those with run-time partitions, then runs it again with one out-of-range index
+# that a write of partition 0 (index_put) or 1 (scatter_add: -1 from partition
+# 0 is out of range of the whole buffer too) would put into the copy of another
+# partition. usage: <case> <device>
+_OUT_OF_RANGE_CHILD = """
+import sys
+
+import torch
+from torch._dynamo.utils import counters
+from torch._inductor import config
+
+
+case, device = sys.argv[1], sys.argv[2]
+torch.manual_seed(0)
+n = 1 << 14
+if case == "scatter_add":
+
+    def f(rows, idx, src):
+        return torch.zeros(rows, 8, device=device).scatter_add_(0, idx, src)
+
+    idx = torch.randint(0, 64, (n, 8), device=device)
+    src = torch.randn(n, 8, device=device)
+    position, bad = 4 * 8, -1
+else:
+
+    def f(rows, idx, src):
+        out = torch.zeros(rows, 32, device=device)
+        return out.index_put_((idx,), src, accumulate=True)
+
+    idx = torch.randint(0, 64, (n,), device=device)
+    src = torch.randn(n, 32, device=device)
+    position, bad = 0, 69
+
+compiled = torch.compile(f, fullgraph=True, dynamic=case.endswith("_dynamic") or None)
+patch = {"partitioned_scatter_enabled": True, "triton.autotune_pointwise": False}
+with config.patch(patch), torch.no_grad():
+    compiled(64, idx, src)
+    getattr(torch, device).synchronize()
+    applied = counters["inductor"]["partitioned_scatter_applied"]
+    runtime = counters["inductor"]["partitioned_scatter_runtime_partitions"]
+    print("applied", applied, "runtime", runtime, flush=True)
+    idx.view(-1)[position] = bad
+    compiled(64, idx, src)
+    getattr(torch, device).synchronize()
+"""
 
 # set so that metrics appear
 torch._logging.set_logs(inductor_metrics=True)
@@ -485,33 +621,54 @@ class TestPartitionedScatterOpt(TestCase):
         self.assertEqual(counters["inductor"]["partitioned_scatter_applied"], 2)
 
     def test_scatter_reduce_int32_index(self):
-        """An int32 index is legal and must be widened before the partition
-        offset is added. The offsets here are far too small to overflow, so the
-        widening is asserted on the iota that builds them."""
+        """An int32 index of scatter_add is legal. The merged index, each
+        index plus the offset of its partition, is int32 where every offset
+        into the expanded buffer fits int32, whatever the dtype of the index
+        and the tuning, and int64 where one may not: under the CUDA tuning,
+        for a dynamic output whose buffer cap lets its copies hold 2**31
+        elements."""
         torch.manual_seed(42)
         N, n, D = 8192, 8, 4
 
-        def f(out, idx, vals):
+        def f(rows, idx, vals):
+            out = torch.zeros(rows, 4, dtype=vals.dtype, device=vals.device)
             return out.scatter_add(0, idx, vals)
 
-        out = torch.zeros(n, D, dtype=torch.float32)
-        idx = torch.randint(0, 4, (N, D), dtype=torch.int32)
+        merged = []
+
+        def capture(graph):
+            for node in graph.nodes:
+                if node.target is aten.scatter_add.default:
+                    merged.append(node.args[2].meta["val"].dtype)
+                elif node.target is aten._unsafe_index_put.default:
+                    merged.append(node.args[1][0].meta["val"].dtype)
+
         vals = torch.randn(N, D, dtype=torch.float32)
-
-        iota_dtypes = []
-
-        def capture_iota(graph):
-            iota_dtypes.extend(
-                node.kwargs["dtype"]
-                for node in graph.find_nodes(
-                    op="call_function", target=torch.ops.prims.iota.default
-                )
-            )
-
-        with config.patch(post_grad_custom_post_pass=capture_iota):
-            self._check_accuracy(f, (out, idx, vals), atol=1e-3, rtol=1e-3)
-        self.assertEqual(counters["inductor"]["partitioned_scatter_applied"], 1)
-        self.assertEqual(iota_dtypes, [torch.int64])
+        for index_dtype, dynamic, cap, cuda, dtype in (
+            (torch.int32, None, 512, False, torch.int32),
+            (torch.int64, None, 512, True, torch.int32),
+            (torch.int32, True, 512, True, torch.int32),
+            (torch.int32, True, 1 << 16, True, torch.int64),
+        ):
+            idx = torch.randint(0, 4, (N, D), dtype=index_dtype)
+            with (
+                self.subTest(
+                    index_dtype=index_dtype, dynamic=dynamic, cap=cap, cuda=cuda
+                ),
+                _tuning(cuda=cuda),
+                _buffer_cap(cap),
+                config.patch(post_grad_custom_post_pass=capture),
+            ):
+                merged.clear()
+                counters.clear()
+                torch._dynamo.reset()
+                with torch.no_grad():
+                    expected = f(n, idx, vals)
+                    compiled = torch.compile(f, fullgraph=True, dynamic=dynamic)
+                    actual = compiled(n, idx, vals)
+                self.assertEqual(counters["inductor"]["partitioned_scatter_applied"], 1)
+                self.assertEqual(merged, [dtype])
+                self.assertEqual(actual, expected, atol=1e-3, rtol=1e-3)
 
     @config.patch(partitioned_scatter_fp32_accumulation=True)
     def test_index_add_low_precision(self):
@@ -822,6 +979,7 @@ class TestPartitionedScatterOpt(TestCase):
         )
         self.assertGreater(counters["inductor"]["partitioned_scatter_applied"], 0)
 
+    @config.patch(partitioned_scatter_min_contention_ratio=4.0)
     def test_broadcast_values_multidim_index(self):
         """A multi-dimensional index makes the replacement flatten values against
         the index shape. index_put only requires values to broadcast, so operands
@@ -855,6 +1013,7 @@ class TestPartitionedScatterOpt(TestCase):
                 "broadcast values must be rejected by a gate, not reshaped",
             )
 
+    @config.patch(partitioned_scatter_min_contention_ratio=4.0)
     def test_broadcast_values_multidim_dynamic_index(self):
         """A symbolic index shape must not install a guard in the shape gate."""
         torch.manual_seed(42)
@@ -922,6 +1081,7 @@ class TestPartitionedScatterOpt(TestCase):
             0,
         )
 
+    @config.patch(partitioned_scatter_min_contention_ratio=4.0)
     def test_masked_accumulate_broadcast_values(self):
         """Same broadcast-operand gate as index_put, reading values from args[3].
 
@@ -1248,6 +1408,7 @@ class TestPartitionedScatterOpt(TestCase):
         )
         self.assertEqual(result, 2)
 
+    @config.patch(partitioned_scatter_min_contention_ratio=4.0)
     def test_skip_low_contention_ratio_multidim(self):
         """
         Contention gate uses index_size / scatter_dim_size, not index_size / output_numel.
@@ -1438,8 +1599,8 @@ class TestPartitionedScatterOpt(TestCase):
                 f"output {i} mismatch: expected[:5]={e[:5]}\nactual[:5]={a[:5]}",
             )
 
-    # The pass is on by default only on ROCm, and the floor below was calibrated
-    # on MI300X. Speedups on other GPUs vary (some NVIDIA CI hosts see ~1.35x).
+    # ROCm only: the floor below was calibrated on MI300X, with the ROCm tuning.
+    # Speedups on other GPUs vary (some NVIDIA CI hosts see ~1.35x).
     @runOnRocm
     @unittest.skipUnless(HAS_GPU, "requires GPU")
     def test_perf_atomic_contention(self):
@@ -1505,6 +1666,1977 @@ class TestPartitionedScatterOpt(TestCase):
         )
 
         config.partitioned_scatter_enabled = True
+
+
+class TestPartitionedScatterHeuristics(TestCase):
+    """The tuning of CUDA builds on every backend: block grouping, small
+    outputs, the buffer cap, the unrolled partition sum, multi-index scatters
+    and run-time partitions. Also the tuning that ROCm and other builds keep."""
+
+    def setUp(self):
+        super().setUp()
+        counters.clear()
+        torch._dynamo.reset()
+        stack = contextlib.ExitStack()
+        stack.enter_context(_tuning(cuda=True))
+        stack.enter_context(config.patch(partitioned_scatter_enabled=True))
+        self.addCleanup(stack.close)
+
+    def _compile(self, f, *args, dynamic=None):
+        counters.clear()
+        torch._dynamo.reset()
+        with torch.no_grad():
+            return torch.compile(f, fullgraph=True, dynamic=dynamic)(*args)
+
+    def _assert_matches_fp64(self, f, args, actual, rel=1e-5):
+        """actual against f in float64, relative to the largest output."""
+        with torch.no_grad():
+            expected = f(*(_double(a) for a in args))
+        scale = max(expected.abs().max().item(), 1.0)
+        err = (actual.double() - expected).abs().max().item()
+        self.assertLessEqual(err, rel * scale, f"{err=} {scale=}")
+        return err / scale
+
+    def _assert_exact(self, f, args, actual):
+        """actual equals f in float64 exactly, for values from _integer_values."""
+        with torch.no_grad():
+            expected = f(*(_double(a) for a in args))
+        self.assertEqual(actual.double(), expected, atol=0, rtol=0)
+
+    def _applied(self, key="applied"):
+        return counters["inductor"][f"partitioned_scatter_{key}"]
+
+    def _post_grad_nodes(self, f, *args, dynamic=None):
+        nodes = []
+
+        def capture(graph):
+            nodes.extend(map(_as_left_by_the_pass, graph.nodes))
+
+        with config.patch(post_grad_custom_post_pass=capture):
+            self._compile(f, *args, dynamic=dynamic)
+        return nodes
+
+    def _post_grad_targets(self, f, *args):
+        return [node.target for node in self._post_grad_nodes(f, *args)]
+
+    def _block_sizes(self, f, *args):
+        return [
+            node.args[1]
+            for node in self._post_grad_nodes(f, *args)
+            if node.target is aten.div.Scalar_mode
+        ]
+
+    def _buffer_shapes(self, f, *args):
+        """The shapes of the buffers that the graph fills, the expanded one
+        among them."""
+        return [
+            list(node.args[0])
+            for node in self._post_grad_nodes(f, *args)
+            if node.target is aten.full.default
+        ]
+
+    def test_block_grouping(self):
+        """Writes i // 512 share a partition, rows i // 4. The tuning of ROCm
+        and other builds keeps the interleaved op_id & (P - 1)."""
+        torch.manual_seed(0)
+        rows, n = 64, 1 << 16
+        idx = torch.randint(0, rows, (n,))
+
+        def f(idx, src):
+            out = torch.zeros(rows, dtype=src.dtype, device=src.device)
+            return out.index_add_(0, idx, src)
+
+        def g(idx, src):
+            out = torch.zeros(rows, 8, dtype=src.dtype, device=src.device)
+            return out.index_put_((idx,), src, accumulate=True)
+
+        for fn, src, block_size in (
+            (f, torch.randn(n), 512),
+            (g, torch.randn(n, 8), 4),
+        ):
+            with self.subTest(fn.__name__):
+                self.assertEqual(self._block_sizes(fn, idx, src), [block_size])
+                self.assertEqual(self._applied(), 1)
+                self._assert_matches_fp64(fn, (idx, src), self._compile(fn, idx, src))
+                with _tuning(cuda=False):
+                    targets = self._post_grad_targets(fn, idx, src)
+                    self.assertEqual(self._applied(), 1)
+                    self.assertIn(aten.bitwise_and.Scalar, targets)
+                    self.assertNotIn(aten.div.Scalar_mode, targets)
+                    actual = self._compile(fn, idx, src)
+                self._assert_matches_fp64(fn, (idx, src), actual)
+
+    def test_block_size_follows_the_iteration(self):
+        """A write is a row when its elements come after the indexed
+        dimensions, innermost in the iteration. Along a later dimension it
+        writes one element per row at a stride, so consecutive elements are
+        consecutive writes, which take the one-element block size."""
+        torch.manual_seed(0)
+        n = 1 << 16
+        idx, i8, j8 = (torch.randint(0, high, (n,)) for high in (64, 8, 8))
+
+        def index_add_dim1(idx, src):
+            out = torch.zeros(4, 64, dtype=src.dtype, device=src.device)
+            return out.index_add_(1, idx, src)
+
+        def histograms(idx, src):
+            out = torch.zeros(4, 64, dtype=src.dtype, device=src.device)
+            return out.scatter_add_(1, idx, src)
+
+        def leading_slice(out, idx, jdx, src):
+            return aten.index_put(out, [None, idx, jdx], src, True)
+
+        def non_adjacent(out, idx, jdx, src):
+            return aten.index_put(out, [idx, None, jdx], src, True)
+
+        cases = (
+            (index_add_dim1, (idx, torch.randn(4, n)), 512),
+            (histograms, (torch.randint(0, 64, (4, n)), torch.randn(4, n)), 512),
+            (leading_slice, (torch.zeros(4, 8, 8), i8, j8, torch.randn(4, n)), 512),
+            (non_adjacent, (torch.zeros(8, 4, 8), i8, j8, torch.randn(n, 4)), 4),
+        )
+        for f, args, block_size in cases:
+            with self.subTest(f.__name__):
+                self.assertEqual(self._block_sizes(f, *args), [block_size])
+                self.assertEqual(self._applied(), 1)
+                self._assert_matches_fp64(f, args, self._compile(f, *args))
+
+    def test_small_outputs_take_64_partitions(self):
+        """Up to 32 KiB per copy, a static output takes 64 partitions; a
+        larger one takes max_partitions (a dynamic output too, see
+        test_dynamic_output_keeps_max_partitions)."""
+        torch.manual_seed(0)
+        n = 1 << 20
+
+        def scatter(rows, cols):
+            def f(idx, src):
+                out = torch.zeros(rows, cols, dtype=src.dtype, device=src.device)
+                return out.index_put_((idx,), src, accumulate=True)
+
+            return f
+
+        for rows, cols, partitions in ((64, 128, 64), (64, 129, 16), (8, 1, 64)):
+            with self.subTest(rows=rows, cols=cols):
+                idx = torch.randint(0, rows, (n,))
+                src = _integer_values(n, cols)
+                f = scatter(rows, cols)
+                shapes = self._buffer_shapes(f, idx, src)
+                self.assertIn([partitions * rows, cols], shapes)
+                self.assertEqual(self._applied(), 1)
+                self._assert_exact(f, (idx, src), self._compile(f, idx, src))
+
+    def test_buffer_cap(self):
+        """With a 1 MiB cap, 16 copies of a 128 KiB output need 2 MiB: 8 are
+        left. A 2 MiB output fits no copy and is skipped."""
+        torch.manual_seed(0)
+
+        def scatter(rows):
+            def f(idx, src):
+                out = torch.zeros(rows, 64, dtype=src.dtype, device=src.device)
+                return out.index_put_((idx,), src, accumulate=True)
+
+            return f
+
+        with _buffer_cap(1):
+            idx = torch.randint(0, 512, (1 << 17,))
+            src = torch.randn(1 << 17, 64)
+            f = scatter(512)
+            self.assertIn([4096, 64], self._buffer_shapes(f, idx, src))
+            self.assertEqual(self._applied(), 1)
+            self._assert_matches_fp64(f, (idx, src), self._compile(f, idx, src))
+
+            idx = torch.randint(0, 8192, (1 << 20,))
+            src = torch.randn(1 << 20, 64)
+            f = scatter(8192)
+            actual = self._compile(f, idx, src)
+            self.assertEqual(self._applied(), 0)
+            self.assertEqual(self._applied("skipped_memory_cap"), 1)
+            self._assert_matches_fp64(f, (idx, src), actual)
+
+    def test_unrolled_partition_sum(self):
+        """Up to 32 copies add in one pointwise kernel, also with a dynamic
+        number of writes. The 64 copies of a small static output, or of any
+        output with max_partitions 64, keep the reduction, and so does the
+        tuning of ROCm and other builds."""
+        torch.manual_seed(0)
+        n = 1 << 20
+
+        def scatter(rows):
+            def f(idx, src):
+                out = torch.zeros(rows, 64, dtype=src.dtype, device=src.device)
+                return out.index_put_((idx,), src, accumulate=True)
+
+            return f
+
+        # (rows, CUDA tuning, dynamic, max_partitions, copies added unrolled)
+        cases = (
+            (512, True, None, 16, 16),
+            (512, True, True, 16, 16),
+            (512, True, None, 32, 32),
+            (512, True, None, 64, 0),
+            (64, True, None, 16, 0),
+            (512, False, None, 64, 0),
+        )
+        for rows, cuda, dynamic, max_partitions, unrolled in cases:
+            for dtype in (torch.float32, torch.bfloat16):
+                with (
+                    self.subTest(
+                        rows=rows,
+                        cuda=cuda,
+                        dynamic=dynamic,
+                        P=max_partitions,
+                        dtype=dtype,
+                    ),
+                    _tuning(cuda),
+                    config.patch(partitioned_scatter_max_partitions=max_partitions),
+                ):
+                    f = scatter(rows)
+                    idx = torch.randint(0, rows, (n,))
+                    src = torch.randn(n, 64, dtype=dtype)
+                    nodes = self._post_grad_nodes(f, idx, src, dynamic=dynamic)
+                    targets = [node.target for node in nodes]
+                    self.assertEqual(self._applied(), 1)
+                    # The rows of the closure make the output dynamic too.
+                    dynamic_output = int(bool(dynamic) and cuda)
+                    self.assertEqual(self._applied("guarded"), dynamic_output)
+                    runtime = self._applied("runtime_partitions")
+                    self.assertEqual(runtime, dynamic_output)
+                    self.assertEqual(aten.sum.dim_IntList in targets, not unrolled)
+                    self.assertEqual(targets.count(aten.select.int), unrolled)
+                    actual = self._compile(f, idx, src, dynamic=dynamic)
+                    rel = 1e-5 if dtype == torch.float32 else 1e-2
+                    self._assert_matches_fp64(f, (idx, src), actual, rel)
+
+    def test_accuracy_against_eager(self):
+        """fp32 matches float64 eager; with fp32 partials, fp16 and bf16 are no
+        less accurate than the scatter without the pass."""
+        torch.manual_seed(0)
+        rows, n = 64, 1 << 17
+        idx = torch.randint(0, rows, (n,))
+
+        def index_put(idx, src):
+            out = torch.zeros(rows, 32, dtype=src.dtype, device=src.device)
+            return out.index_put_((idx,), src, accumulate=True)
+
+        def index_add(idx, src):
+            out = torch.zeros(rows, dtype=src.dtype, device=src.device)
+            return out.index_add_(0, idx, src)
+
+        def scatter_add(idx, src):
+            out = torch.zeros(rows, 8, dtype=src.dtype, device=src.device)
+            return out.scatter_add_(0, idx[:, None].expand(-1, 8), src)
+
+        def embedding_backward(idx, grad):
+            return aten.embedding_dense_backward(grad, idx, rows, -1, False)
+
+        cases = [(index_put, (n, 32)), (index_add, (n,)), (scatter_add, (n, 8))]
+        if GPU_TYPE != "xpu":
+            # embedding_dense_backward is not decomposed on XPU.
+            cases.append((embedding_backward, (n, 16)))
+        for f, shape in cases:
+            for dtype in (torch.float32, torch.bfloat16, torch.float16):
+                with self.subTest(op=f.__name__, dtype=dtype):
+                    src = torch.randn(shape, dtype=dtype)
+                    actual = self._compile(f, idx, src)
+                    self.assertEqual(self._applied(), 1)
+                    self.assertEqual(actual.dtype, dtype)
+                    if dtype == torch.float32:
+                        self._assert_matches_fp64(f, (idx, src), actual)
+                        continue
+                    with config.patch(partitioned_scatter_enabled=False):
+                        plain = self._compile(f, idx, src)
+                    plain_err = self._assert_matches_fp64(f, (idx, src), plain, 1)
+                    err = self._assert_matches_fp64(f, (idx, src), actual, 1e-2)
+                    self.assertLessEqual(err, plain_err * 1.01 + 1e-3)
+
+    def test_nonzero_destination(self):
+        """The partial sums add to what the destination already holds."""
+        torch.manual_seed(0)
+        idx = torch.randint(0, 50, (1 << 16,))
+        src = torch.randn(1 << 16, 60)
+
+        def f(idx, src):
+            out = torch.full((50, 60), 1.5, dtype=src.dtype, device=src.device)
+            return out.index_put_((idx,), src, accumulate=True)
+
+        actual = self._compile(f, idx, src)
+        self.assertEqual(self._applied(), 1)
+        self._assert_matches_fp64(f, (idx, src), actual)
+
+    def test_two_scatters_share_a_source(self):
+        torch.manual_seed(0)
+        idx = torch.randint(0, 1 << 20, (1 << 16,))
+        src = torch.randn(1 << 16, 64)
+
+        def f(idx, src):
+            a = torch.zeros(32, 64, dtype=src.dtype, device=src.device)
+            b = torch.zeros(48, 64, dtype=src.dtype, device=src.device)
+            a.index_put_((idx % 32,), src, accumulate=True)
+            b.index_put_((idx % 48,), src * 3, accumulate=True)
+            return a, b
+
+        actual = self._compile(f, idx, src)
+        self.assertEqual(self._applied(), 2)
+        with torch.no_grad():
+            expected = f(idx, src.double())
+        for a, e in zip(actual, expected):
+            self.assertEqual(a.double(), e, atol=1e-3, rtol=1e-5)
+
+    def _dynamic_scatter(self, rows=64):
+        def f(idx, src):
+            out = torch.zeros(rows, dtype=src.dtype, device=src.device)
+            return out.index_add_(0, idx, src)
+
+        def inputs(n):
+            return torch.randint(0, rows, (n,)), torch.randn(n)
+
+        return f, inputs
+
+    def _compile_dynamic(self, f, args, dynamic=None, enabled=True):
+        """Compile with dim dynamic[i] of args[i] dynamic (default: dim 0 of all
+        args). Returns the compiled function, the shape guards and the nodes of
+        the post-grad graph."""
+        shape_envs = []
+        nodes = []
+
+        def backend(gm, example_inputs):
+            fake_mode = torch._guards.detect_fake_mode(example_inputs)
+            shape_envs.append(fake_mode.shape_env)
+            return compile_fx(gm, example_inputs)
+
+        def capture(graph):
+            nodes.extend(map(_as_left_by_the_pass, graph.nodes))
+
+        counters.clear()
+        torch._dynamo.reset()
+        if dynamic is None:
+            dynamic = dict.fromkeys(range(len(args)), 0)
+        for i, dim in dynamic.items():
+            torch._dynamo.mark_dynamic(args[i], dim)
+        compiled = torch.compile(f, backend=backend, fullgraph=True)
+        # The pass reads the size hints, which the FX graph cache key leaves out.
+        with (
+            config.patch(
+                partitioned_scatter_enabled=enabled,
+                force_disable_caches=True,
+                post_grad_custom_post_pass=capture,
+            ),
+            torch.no_grad(),
+        ):
+            compiled(*args)
+        (shape_env,) = shape_envs
+        return compiled, [str(guard.expr) for guard in shape_env.guards], nodes
+
+    def _symbolic_buffer_sizes(self, nodes):
+        """The symbolic sizes of the buffers that the graph fills."""
+        return [
+            size
+            for node in nodes
+            if node.target is aten.full.default
+            for size in node.meta["val"].shape
+            if isinstance(size, torch.SymInt)
+        ]
+
+    def _run(self, f, compiled, calls, graphs=0, exact=False):
+        """Runs compiled on the args of each call and checks it against f in
+        float64. Dynamo compiles exactly graphs new graphs for them."""
+        before = counters["stats"]["unique_graphs"]
+        with config.patch(force_disable_caches=True), torch.no_grad():
+            for args in calls:
+                actual = compiled(*args)
+                if exact:
+                    self._assert_exact(f, args, actual)
+                else:
+                    self._assert_matches_fp64(f, args, actual)
+        self.assertEqual(counters["stats"]["unique_graphs"] - before, graphs)
+
+    def test_guarded_gates(self):
+        """With a dynamic number of writes into a static output, one guard on
+        the gates, at least 128 writes per row, decides the rewrite for every
+        call of a graph: Dynamo compiles a graph for each side of it, once.
+        The rewritten graph takes all 64 partitions of the small output with
+        no run-time partition count, and the guard is the only one that the
+        scatter without the pass does not have."""
+        torch.manual_seed(0)
+        f, inputs = self._dynamic_scatter()
+        _, plain_guards, _ = self._compile_dynamic(f, inputs(1 << 17), enabled=False)
+        compiled, guards, nodes = self._compile_dynamic(f, inputs(1 << 17))
+        self.assertEqual(self._applied(), 1)
+        self.assertEqual(self._applied("guarded"), 1)
+        self.assertEqual(self._applied("runtime_partitions"), 0)
+        self.assertEqual(self._symbolic_buffer_sizes(nodes), [])
+        (mask,) = [
+            node.args[1] for node in nodes if node.target is aten.bitwise_and.Scalar
+        ]
+        self.assertEqual(mask, 63)
+        (guard,) = [guard for guard in guards if guard not in plain_guards]
+        self.assertIn("8192", guard)
+
+        self._run(f, compiled, [inputs(n) for n in (8192, 1 << 17, 1 << 20)])
+        self._run(f, compiled, [inputs(8191)], graphs=1)
+        self.assertEqual(self._applied("skipped_low_contention"), 1)
+        sizes = (64, 4096, 8191, 8192, 1 << 17, 1 << 20)
+        self._run(f, compiled, [inputs(n) for n in sizes])
+        self.assertEqual(self._applied(), 1)
+
+    def test_guard_at_the_hint(self):
+        """A graph compiled below 128 writes per row keeps the plain scatter,
+        with the guard that makes Dynamo compile the rewrite for a call at the
+        threshold. A declared range below the threshold decides it with no
+        guard."""
+        torch.manual_seed(0)
+        f, inputs = self._dynamic_scatter()
+        for n, bounds in ((4096, {}), (8191, {}), (4096, {"min": 2, "max": 4096})):
+            with self.subTest(n=n, **bounds):
+                args = inputs(n)
+                for arg in args:
+                    torch._dynamo.mark_dynamic(arg, 0, **bounds)
+                compiled, _, _ = self._compile_dynamic(f, args, dynamic={})
+                self.assertEqual(self._applied(), 0)
+                self.assertEqual(self._applied("skipped_low_contention"), 1)
+                self.assertEqual(self._applied("guarded"), int(not bounds))
+                if not bounds:
+                    self._run(f, compiled, [inputs(1 << 17)], graphs=1)
+                    self.assertEqual(self._applied(), 1)
+
+    def _dynamic_output_scatter(self, cols=64):
+        def f(base, idx, src):
+            out = torch.zeros_like(base)
+            return out.index_put_((idx,), src, accumulate=True)
+
+        def inputs(rows, n):
+            idx = torch.randint(0, rows, (n,))
+            return torch.empty(rows, cols), idx, torch.randn(n, cols)
+
+        return f, inputs
+
+    def test_one_guard_for_both_conditions(self):
+        """One guard holds the buffer cap and the gates of a dynamic output,
+        so the calls that fail either share one graph with the plain scatter:
+        with a 1 MiB cap, 4096 rows fit 1 copy, and 4096 writes into 64 rows
+        are 64 per row."""
+        torch.manual_seed(0)
+        f, inputs = self._dynamic_output_scatter()
+        with _buffer_cap(1):
+            compiled, _, _ = self._compile_dynamic(f, inputs(512, 1 << 17))
+            self.assertEqual(self._applied(), 1)
+            self._run(f, compiled, [inputs(4096, 1 << 20)], graphs=1)
+            self.assertEqual(self._applied("skipped_memory_cap"), 1)
+            self._run(f, compiled, [inputs(64, 4096), inputs(1024, 1 << 17)])
+        self.assertEqual(self._applied("guarded"), 2)
+
+    def test_guard_from_the_backward(self):
+        """The scatter of the backward of an indexing, into a dynamic number
+        of rows, gets its guard while AOTAutograd compiles the backward with
+        the forward, before Dynamo makes the guards of the frame. Dynamo then
+        compiles both again for a call on the other side of the gates."""
+        torch.manual_seed(0)
+        n = 1 << 16
+
+        def f(weight, idx, grad):
+            return weight[idx] * grad
+
+        compiled = torch.compile(f, dynamic=True, fullgraph=True)
+        with config.patch(force_disable_caches=True):
+            for rows, graphs in ((256, 1), (400, 0), (2048, 1), (300, 0), (4096, 0)):
+                with self.subTest(rows=rows):
+                    weight = torch.randn(rows, 64, requires_grad=True)
+                    idx = torch.randint(0, rows, (n,))
+                    grad = _integer_values(n, 64)
+                    before = counters["stats"]["unique_graphs"]
+                    compiled(weight, idx, grad).sum().backward()
+                    added = counters["stats"]["unique_graphs"] - before
+                    self.assertEqual(added, graphs)
+                    expected = weight.detach().double().requires_grad_()
+                    f(expected, idx, grad.double()).sum().backward()
+                    self.assertEqual(
+                        weight.grad.double(), expected.grad, atol=0, rtol=0
+                    )
+        self.assertEqual(self._applied(), 1)
+        self.assertEqual(self._applied("guarded"), 2)
+
+    @torch._dynamo.config.patch(recompile_limit=8)
+    def test_guard_blockers(self):
+        """The pass adds a guard on the sizes only where Dynamo recompiles the
+        graph for the calls that fail it: not under AOTInductor, nor once the
+        shape environment is frozen, on an unbacked size, outside a Dynamo
+        frame, or in a frame that may not compile again: under
+        error_on_recompile, or once it has compiled half of recompile_limit
+        times (strict declared ranges: test_declared_ranges). The cache key
+        holds the reason only where the pass may rewrite: by default, for a
+        graph on a CUDA device with a visible device of compute capability
+        10.0 or later (test_tuned_device_visible), and with True, for a graph
+        on any device but the CPU."""
+        shape_env = ShapeEnv()
+        symbol = shape_env.create_symbol(
+            1 << 17, ConstantSource("writes"), dynamic_dim=DimDynamic.DYNAMIC
+        )
+        condition = shape_env.create_symintnode(symbol, hint=1 << 17) >= 8192
+        self.assertEqual(_guard_blocker(condition), "no_frame")
+        for frame_compile_id, blocker in ((0, None), (3, None), (4, "recompiles")):
+            compile_id = CompileId(frame_id=0, frame_compile_id=frame_compile_id)
+            with (
+                self.subTest(frame_compile_id=frame_compile_id),
+                compile_context(CompileContext(compile_id)),
+            ):
+                self.assertEqual(_guard_blocker(condition), blocker)
+                with V.set_aot_compilation(True):
+                    self.assertEqual(_guard_blocker(condition), "aot")
+                unbacked = shape_env.create_unbacked_symint() >= 8192
+                self.assertEqual(_guard_blocker(unbacked), "unbacked")
+        with (
+            compile_context(CompileContext(CompileId(frame_id=0, frame_compile_id=0))),
+            torch._dynamo.config.patch(error_on_recompile=True),
+        ):
+            self.assertEqual(_guard_blocker(condition), "recompiles")
+            with torch._guards.tracing(
+                torch._guards.TracingContext(FakeTensorMode(shape_env=shape_env))
+            ):
+                for enabled, visible, device, key in (
+                    (None, True, "cuda", ("recompiles",)),
+                    (None, False, "cuda", ()),
+                    (None, True, "xpu", ()),
+                    (True, False, "cuda", ("recompiles",)),
+                    (True, True, "xpu", ("recompiles",)),
+                    (True, True, "cpu", ()),
+                ):
+                    with (
+                        self.subTest(enabled=enabled, visible=visible, device=device),
+                        _tuning(cuda=True),
+                        config.patch(partitioned_scatter_enabled=enabled),
+                        mock.patch.object(
+                            reduced_atomic_contention,
+                            "_tuned_device_visible",
+                            return_value=visible,
+                        ),
+                    ):
+                        self.assertEqual(guard_cache_key(OrderedSet([device])), key)
+        shape_env.freeze()
+        self.assertEqual(_guard_blocker(condition), "frozen")
+
+    def test_tuned_device_visible(self):
+        """With no device the pass cannot rewrite by default. Before CUDA is
+        initialized, a device may be of compute capability 10.0, and reading
+        its capability would initialize CUDA. Once it is initialized, a device
+        of compute capability 10.0 counts wherever it is in the device list."""
+        for initialized, capabilities, visible in (
+            (False, [], False),
+            (False, [None], True),
+            (True, [(9, 0), (9, 0)], False),
+            (True, [(9, 0), (10, 0)], True),
+        ):
+            with (
+                self.subTest(initialized=initialized, capabilities=capabilities),
+                mock.patch.object(torch.version, "hip", None),
+                mock.patch.object(torch.cuda, "is_available", return_value=True),
+                mock.patch.object(
+                    torch.cuda, "is_initialized", return_value=initialized
+                ),
+                mock.patch.object(
+                    torch.cuda, "device_count", return_value=len(capabilities)
+                ),
+                mock.patch.object(
+                    torch.cuda,
+                    "get_device_capability",
+                    side_effect=capabilities.__getitem__,
+                ),
+            ):
+                self.assertEqual(_tuned_device_visible(), visible)
+
+    def test_absent_device_is_not_tuned(self):
+        """With no visible GPU, or for a fake cuda:N past the device count,
+        the default skips the scatter instead of failing to read the
+        capability."""
+        for available, device in ((False, 0), (True, torch.device("cuda", 1))):
+            with (
+                self.subTest(available=available, device=device),
+                mock.patch.object(torch.version, "hip", None),
+                mock.patch.object(torch.cuda, "is_available", return_value=available),
+                mock.patch.object(torch.cuda, "device_count", return_value=1),
+                mock.patch.object(
+                    torch.cuda, "get_device_capability", side_effect=AssertionError
+                ),
+            ):
+                self.assertFalse(_sm100_or_later(device))
+
+    def test_non_finite_contention_ratio(self):
+        """A min_contention_ratio of inf skips every scatter as low
+        contention, and nan none, as the float comparison of the gate does."""
+        n = 1 << 18
+        node = self._index_put_graph(
+            torch.empty(64, device="meta"),
+            [torch.empty(n, dtype=torch.int64, device="meta")],
+            torch.empty(n, device="meta"),
+        )
+        for ratio, skips in ((float("inf"), {"low_contention": 1}), (float("nan"), {})):
+            with (
+                self.subTest(ratio=ratio),
+                config.patch(partitioned_scatter_min_contention_ratio=ratio),
+            ):
+                candidate, reasons = self._skip_reasons(node)
+                self.assertEqual(reasons, skips)
+                self.assertEqual(candidate is None, bool(skips))
+
+    def test_declared_ranges(self):
+        """No guard may narrow a range declared with mark_dynamic(min=, max=).
+        Across the gates, the graph reads them at the size hint, and picks the
+        partitions per call for every size in the range, with no recompile.
+        Within them, the range decides with no guard: with a 1 MiB cap, 2048
+        rows of a dynamic output fit 2 copies, and 1024 rows fit 4, so its
+        partition count still changes per call. Inductor bounds that count by
+        16, so the expanded buffer needs no 32-bit indexing guard on the
+        range either. A range from maybe_mark_dynamic only warns, and takes
+        the guard."""
+        torch.manual_seed(0)
+        f, inputs = self._dynamic_scatter()
+        for mark, unguarded in (
+            (torch._dynamo.mark_dynamic, True),
+            (torch._dynamo.maybe_mark_dynamic, False),
+        ):
+            with self.subTest(mark.__name__):
+                args = inputs(1 << 17)
+                for arg in args:
+                    mark(arg, 0, min=2, max=1 << 20)
+                compiled, _, _ = self._compile_dynamic(f, args, dynamic={})
+                self.assertEqual(self._applied(), 1)
+                self.assertEqual(self._applied("unguarded_strict_range"), unguarded)
+                self.assertEqual(self._applied("guarded"), int(not unguarded))
+                self.assertEqual(self._applied("runtime_partitions"), unguarded)
+                sizes = (64, 8191, 8192, 1 << 20)
+                self._run(f, compiled, [inputs(n) for n in sizes], graphs=1 - unguarded)
+
+        f, inputs = self._dynamic_output_scatter()
+        args = inputs(2048, 1 << 20)
+        torch._dynamo.mark_dynamic(args[0], 0, min=2, max=2048)
+        with _buffer_cap(1):
+            compiled, _, _ = self._compile_dynamic(f, args, dynamic={})
+            self.assertEqual(self._applied(), 1)
+            self.assertEqual(self._applied("guarded"), 0)
+            self.assertEqual(self._applied("runtime_partitions"), 1)
+            sizes = (2048, 1000, 64, 2)
+            self._run(f, compiled, [inputs(rows, 1 << 20) for rows in sizes])
+
+    def test_declared_range_fixes_the_partition_count(self):
+        """Where the declared range of a dynamic output fixes its partition
+        count below num_partitions, the partition sum adds that many copies:
+        with a 1 MiB cap, 1500 to 2048 rows of 64 fp32 columns fit 2 copies,
+        and 600 to 1024 rows fit 4. A range from maybe_mark_dynamic fixes it
+        too."""
+        torch.manual_seed(0)
+        f, inputs = self._dynamic_output_scatter()
+        n = 1 << 18
+        for mark, low, high, copies in (
+            (torch._dynamo.mark_dynamic, 1500, 2048, 2),
+            (torch._dynamo.maybe_mark_dynamic, 600, 1024, 4),
+        ):
+            with self.subTest(mark.__name__, low=low, high=high), _buffer_cap(1):
+                args = inputs(high, n)
+                mark(args[0], 0, min=low, max=high)
+                compiled, _, nodes = self._compile_dynamic(f, args, dynamic={})
+                self.assertEqual(self._applied(), 1)
+                self.assertEqual(self._applied("runtime_partitions"), 0)
+                targets = [node.target for node in nodes]
+                self.assertEqual(targets.count(aten.select.int), copies)
+                self._run(f, compiled, [inputs(rows, n) for rows in (low, high)])
+
+    def test_declared_range_of_a_replaced_size(self):
+        """a + b makes the sizes of a and b one symbol, which can replace the
+        symbol of a size declared with mark_dynamic(min=, max=). A guard on
+        it would narrow the declared range too, so the pass adds none,
+        whichever of the two sizes is declared."""
+        torch.manual_seed(0)
+
+        # b holds integers, so the index is the same in float64.
+        def f(a, b):
+            src = a + b
+            out = torch.zeros(64, dtype=src.dtype, device=src.device)
+            return out.index_add_(0, b.long() % 64, src)
+
+        def inputs(n):
+            return torch.randn(n), torch.randint(0, 64, (n,)).float()
+
+        for declared in (0, 1):
+            with self.subTest(declared=declared):
+                args = inputs(1 << 17)
+                torch._dynamo.mark_dynamic(args[declared], 0, min=2, max=1 << 20)
+                torch._dynamo.mark_dynamic(args[1 - declared], 0)
+                compiled, _, _ = self._compile_dynamic(f, args, dynamic={})
+                self.assertEqual(self._applied(), 1)
+                self.assertEqual(self._applied("unguarded_strict_range"), 1)
+                self._run(f, compiled, [inputs(n) for n in (64, 8191, 1 << 20)])
+
+    def test_recompile_budget(self):
+        """The pass adds guards while the frame has compiled fewer than half
+        of recompile_limit times. Past that, a graph reads the gates at the
+        size hints, with no guard, and serves every size from then on."""
+        torch.manual_seed(0)
+        f, inputs = self._dynamic_scatter()
+        with torch._dynamo.config.patch(recompile_limit=2):
+            compiled, _, _ = self._compile_dynamic(f, inputs(1 << 17))
+            self.assertEqual(self._applied("guarded"), 1)
+            self._run(f, compiled, [inputs(4096)], graphs=1)
+            self.assertEqual(self._applied("unguarded_recompiles"), 1)
+            self.assertEqual(self._applied("skipped_low_contention"), 1)
+            self._run(f, compiled, [inputs(n) for n in (1 << 17, 64, 1 << 20)])
+        self.assertEqual(self._applied(), 1)
+
+    def test_no_guard_where_memory_rejects_the_scatter(self):
+        """No guard for a scatter that the memory checks reject, so a call on
+        the other side of the gates does not recompile the graph: a static
+        output whose 2 copies never fit the cap (with a 1 MiB cap, 1024 rows
+        of 129 fp32 columns), compiled where the size hints pass the gates or
+        where they fail the contention ratio (4096 writes, 4 per row), and
+        one whose memory budget fails at the size hints, which pass the
+        gates."""
+        torch.manual_seed(0)
+
+        def scatter(cols):
+            def f(idx, src):
+                out = torch.zeros(1024, cols, dtype=src.dtype, device=src.device)
+                return out.scatter_add_(0, idx, src)
+
+            return f
+
+        def inputs(n):
+            return torch.randint(0, 1024, (n, 1)), torch.randn(n, 1)
+
+        cases = (
+            (129, 1 << 18, _buffer_cap(1), "memory_cap"),
+            (129, 4096, _buffer_cap(1), "low_contention"),
+            (
+                64,
+                1 << 18,
+                config.patch(partitioned_scatter_non_model_floor_bytes=1 << 62),
+                "memory_budget",
+            ),
+        )
+        for cols, n, patch, reason in cases:
+            with self.subTest(reason, writes=n), patch:
+                f = scatter(cols)
+                compiled, _, _ = self._compile_dynamic(f, inputs(n))
+                self.assertEqual(self._applied(), 0)
+                self.assertEqual(self._applied(f"skipped_{reason}"), 1)
+                self.assertEqual(self._applied("guarded"), 0)
+                self._run(f, compiled, [inputs(4096), inputs(1 << 18)])
+
+    def test_guards_in_the_fx_graph_cache(self):
+        """The FX graph cache keeps the guard of each graph and installs it
+        again on a hit: after a reset, a call gets the graph of its side of
+        the gates, and a call on the other side compiles the frame again, to
+        the other graph. The buffer cap is part of the cache key."""
+        torch.manual_seed(0)
+
+        def run(f, compiled, args, graphs, hits):
+            graphs_before = counters["stats"]["unique_graphs"]
+            hits_before = counters["inductor"]["fxgraph_cache_hit"]
+            with torch.no_grad():
+                self._assert_matches_fp64(f, args, compiled(*args))
+            self.assertEqual(counters["stats"]["unique_graphs"] - graphs_before, graphs)
+            self.assertEqual(
+                counters["inductor"]["fxgraph_cache_hit"] - hits_before, hits
+            )
+
+        def reset(f):
+            counters.clear()
+            torch._dynamo.reset()
+            return torch.compile(f, fullgraph=True, dynamic=True)
+
+        with (
+            fresh_cache(),
+            config.patch(
+                fx_graph_cache=True,
+                fx_graph_remote_cache=False,
+                force_disable_caches=False,
+            ),
+            torch._functorch.config.patch(enable_autograd_cache=False),
+        ):
+            if config.force_disable_caches:
+                self.skipTest("TORCHINDUCTOR_FORCE_DISABLE_CACHES disables the cache")
+            f, inputs = self._dynamic_scatter()
+            compiled = reset(f)
+            run(f, compiled, inputs(1 << 17), graphs=1, hits=0)
+            run(f, compiled, inputs(4096), graphs=1, hits=0)
+            compiled = reset(f)
+            run(f, compiled, inputs(1 << 17), graphs=1, hits=1)
+            run(f, compiled, inputs(4096), graphs=1, hits=1)
+            run(f, compiled, inputs(1 << 20), graphs=0, hits=0)
+
+            # 4096 rows take 1 MiB per copy.
+            f, inputs = self._dynamic_output_scatter()
+            compiled = reset(f)
+            run(f, compiled, inputs(4096, 1 << 20), graphs=1, hits=0)
+            self.assertEqual(self._applied(), 1)
+            with _buffer_cap(1):
+                compiled = reset(f)
+                run(f, compiled, inputs(4096, 1 << 20), graphs=1, hits=0)
+                self.assertEqual(self._applied("skipped_memory_cap"), 1)
+
+    def test_cache_key_holds_the_guard_blockers(self):
+        """A hit on the FX graph cache or the AOTAutograd cache installs the
+        guards of the cached graph again, so a graph cached with a guard
+        serves no compile where the pass adds no guard: one with a strict
+        declared range across the gates, which the guard would narrow, and
+        one in a frame that may not compile again. Each compiles its own
+        graph, with no guard, where the same compile again hits the cache."""
+        torch.manual_seed(0)
+        f, inputs = self._dynamic_scatter()
+
+        def compile_and_run(**bounds):
+            counters.clear()
+            torch._dynamo.reset()
+            args = inputs(1 << 17)
+            for arg in args:
+                torch._dynamo.mark_dynamic(arg, 0, **bounds)
+            compiled = torch.compile(f, fullgraph=True)
+            with torch.no_grad():
+                self._assert_matches_fp64(f, args, compiled(*args))
+            return compiled
+
+        def hits():
+            return (
+                counters["inductor"]["fxgraph_cache_hit"]
+                + counters["aot_autograd"]["autograd_cache_hit"]
+            )
+
+        with config.patch(
+            fx_graph_cache=True, fx_graph_remote_cache=False, force_disable_caches=False
+        ):
+            if config.force_disable_caches:
+                self.skipTest("TORCHINDUCTOR_FORCE_DISABLE_CACHES disables the cache")
+            for autograd_cache, group, hit in (
+                (False, "inductor", "fxgraph_cache_hit"),
+                (True, "aot_autograd", "autograd_cache_hit"),
+            ):
+                with (
+                    self.subTest(autograd_cache=autograd_cache),
+                    fresh_cache(),
+                    torch._functorch.config.patch(
+                        enable_autograd_cache=autograd_cache,
+                        enable_remote_autograd_cache=False,
+                    ),
+                ):
+                    compile_and_run()
+                    self.assertEqual(self._applied("guarded"), 1)
+                    compile_and_run()
+                    self.assertEqual(counters[group][hit], 1)
+
+                    compiled = compile_and_run(min=2, max=1 << 20)
+                    self.assertEqual(hits(), 0)
+                    self.assertEqual(self._applied("unguarded_strict_range"), 1)
+                    self._run(f, compiled, [inputs(n) for n in (64, 8191, 1 << 20)])
+
+                    with torch._dynamo.config.patch(recompile_limit=1):
+                        compile_and_run()
+                    self.assertEqual(hits(), 0)
+                    self.assertEqual(self._applied("unguarded_recompiles"), 1)
+                    self.assertEqual(self._applied("guarded"), 0)
+
+    @config.patch(fx_wrapper=True)
+    def test_runtime_partitions_off_under_fx_wrapper(self):
+        """The FX wrapper launches kernels through the Triton JIT, which turns
+        a size of 1 into a constant that a run-time partition count in the
+        kernel cannot take. The partition count stays fixed there, so an
+        unbacked size of 1 runs. A dynamic output is not rewritten: its
+        copies would have no bound once it outgrows its hint."""
+        torch.manual_seed(0)
+        f, inputs = self._dynamic_scatter()
+        args = inputs(1 << 17)
+        for arg in args:
+            torch._dynamo.decorators.mark_unbacked(arg, 0)
+        compiled = torch.compile(f, fullgraph=True)
+        with config.patch(force_disable_caches=True), torch.no_grad():
+            compiled(*args)
+        self.assertEqual(self._applied(), 1)
+        self.assertEqual(self._applied("runtime_partitions"), 0)
+        with torch.compiler.set_stance("fail_on_recompile"), torch.no_grad():
+            for n in (1, 2, 4096):
+                args = inputs(n)
+                self._assert_matches_fp64(f, args, compiled(*args))
+
+        def g(rows, idx, src):
+            out = torch.zeros(rows, dtype=src.dtype, device=src.device)
+            return out.index_add_(0, idx, src)
+
+        n = 1 << 17
+        args = (64, torch.randint(0, 64, (n,)), _integer_values(n))
+        actual = self._compile(g, *args, dynamic=True)
+        self.assertEqual(self._applied(), 0)
+        self.assertEqual(self._applied("skipped_dynamic_output"), 1)
+        self._assert_exact(g, args, actual)
+
+    def test_runtime_partitions_dynamic_destination(self):
+        """A destination with n + 1 rows and a dynamic column count makes the
+        guard and the partition count symbolic in both (the sign of each floor
+        division of the count: test_runtime_partition_count). One graph serves
+        the sizes that pass the gates, another the sizes that do not."""
+        torch.manual_seed(0)
+
+        def f(n, idx, src):
+            out = torch.zeros(n + 1, src.shape[1], dtype=src.dtype, device=src.device)
+            return out.index_put_((idx,), src, accumulate=True)
+
+        def inputs(rows, n):
+            return rows - 1, torch.randint(0, rows, (n,)), torch.randn(n, 64)
+
+        compiled = torch.compile(f, dynamic=True, fullgraph=True)
+        self._run(f, compiled, [inputs(50, 1 << 16)], graphs=1)
+        self.assertEqual(self._applied("runtime_partitions"), 1)
+        self._run(f, compiled, [inputs(50, 1 << 15), inputs(400, 1 << 16)])
+        self._run(f, compiled, [inputs(50, 1 << 10)], graphs=1)
+        self.assertEqual(self._applied("skipped_index_too_small"), 1)
+        self._run(f, compiled, [inputs(4000, 1 << 16), inputs(400, 1 << 16)])
+
+    def test_runtime_buffer_cap(self):
+        """A dynamic output meets the cap on its actual size, with the largest
+        power of 2 of copies that fits (test_runtime_partition_count): one
+        graph serves the sizes where a 1 MiB cap holds 8, 16, 4 or 2 copies,
+        and Dynamo compiles the plain scatter for the sizes where 2 do not
+        fit. The scatter into those copies leaves the bounds check to
+        _runtime_index, and the partition sum reads the copies past their
+        count as zeros, in one pointwise kernel."""
+        torch.manual_seed(0)
+
+        def f(n, idx, src):
+            out = torch.zeros(n + 1, 64, dtype=src.dtype, device=src.device)
+            return out.index_put_((idx,), src, accumulate=True)
+
+        nodes = []
+
+        def capture(graph):
+            nodes.extend(map(_as_left_by_the_pass, graph.nodes))
+
+        n = 1 << 20
+        src = _integer_values(n, 64)
+
+        def inputs(rows):
+            return rows - 1, torch.randint(0, rows, (n,)), src
+
+        compiled = torch.compile(f, dynamic=True, fullgraph=True)
+        with _buffer_cap(1), config.patch(post_grad_custom_post_pass=capture):
+            self._run(f, compiled, [inputs(512)], graphs=1, exact=True)
+            self.assertEqual(self._applied("runtime_partitions"), 1)
+            targets = [node.target for node in nodes]
+            self.assertIn(aten._unsafe_index_put.default, targets)
+            self.assertIn(aten.constant_pad_nd.default, targets)
+            self.assertEqual(targets.count(aten.select.int), 16)
+            self.assertNotIn(aten.sum.dim_IntList, targets)
+            self._run(f, compiled, [inputs(r) for r in (64, 1000, 2048)], exact=True)
+            self._run(f, compiled, [inputs(8192)], graphs=1, exact=True)
+            self.assertEqual(self._applied(), 1)
+            self.assertEqual(self._applied("skipped_memory_cap"), 1)
+            calls = [inputs(r) for r in (512, 4096, 2048)]
+            self._run(f, compiled, calls, exact=True)
+
+        # Compiled first where 2 copies do not fit, the graph keeps the plain
+        # scatter until a call fits them.
+        counters.clear()
+        torch._dynamo.reset()
+        compiled = torch.compile(f, dynamic=True, fullgraph=True)
+        with _buffer_cap(1):
+            self._run(f, compiled, [inputs(8192)], graphs=1, exact=True)
+            self.assertEqual(self._applied(), 0)
+            self.assertEqual(self._applied("skipped_memory_cap"), 1)
+            self._run(f, compiled, [inputs(512)], graphs=1, exact=True)
+            self.assertEqual(self._applied(), 1)
+
+    def test_runtime_partition_count(self):
+        """The partition count of a dynamic output. In a guarded graph every
+        call passes the gates, and the count is the largest power of 2 of
+        copies that fit the cap, 512 MiB, from min_partitions up: the guard
+        keeps the calls where fewer fit out of the graph. Otherwise it is
+        num_partitions while the sizes pass the gates, 1 below them, and no
+        more than the copies that fit, or 1 when 2 copies do not fit. force
+        skips the gates, not the cap. A num_partitions that is not a power of
+        2 caps the count at the power of 2 below it. Inductor bounds each
+        count by num_partitions, which keeps a 32-bit indexing guard on the
+        expanded buffer off a declared range. The wrapper computes a floor
+        division only when Inductor can prove its sign, and (n + 1) * 64 has
+        none for an integer input n."""
+        shape_env = ShapeEnv()
+        symbols = {}
+
+        def size(name, hint, positive=True):
+            symbols[name] = shape_env.create_symbol(
+                hint,
+                ConstantSource(name),
+                dynamic_dim=DimDynamic.DYNAMIC,
+                positive=positive,
+            )
+            return shape_env.create_symintnode(symbols[name], hint=hint)
+
+        writes = size("writes", 1 << 20)
+        n = size("n", 511, positive=None)
+
+        def count(guarded, num_partitions=16):
+            candidate = types.SimpleNamespace(
+                num_partitions=num_partitions,
+                acc_dtype=torch.float32,
+                guarded=guarded,
+            )
+            return _runtime_partitions(
+                candidate, writes, slots=n + 1, output_numel=(n + 1) * 64
+            ).node.expr
+
+        def value(expr, rows, num_writes):
+            values = {symbols["n"]: rows - 1, symbols["writes"]: num_writes}
+            return int(expr.xreplace(values))
+
+        # (1 MiB cap or the real one, num_partitions, rows, writes, partitions
+        # with the gates, with force, and in a guarded graph)
+        cases = (
+            (True, 16, 64, 1 << 20, 16, 16, 16),
+            (True, 16, 1000, 1 << 20, 4, 4, 4),
+            (True, 16, 2048, 1 << 20, 2, 2, 2),
+            (True, 16, 8192, 1 << 20, 1, 1, 2),
+            (True, 16, 64, 4096, 1, 16, 16),
+            (True, 24, 64, 1 << 20, 16, 16, 16),
+            (True, 24, 1000, 1 << 20, 4, 4, 4),
+            # 64 fp32 columns: 2^17 rows take 32 MiB per copy.
+            (False, 16, 1 << 17, 1 << 28, 16, 16, 16),
+            (False, 16, (1 << 17) + 1, 1 << 28, 8, 8, 8),
+            (False, 16, 1 << 20, 1 << 28, 2, 2, 2),
+            (False, 16, (1 << 20) + 1, 1 << 28, 1, 1, 2),
+        )
+        for guarded in (False, True):
+            for force in (False, True):
+                for small_cap, num_partitions, rows, num_writes, *partitions in cases:
+                    with (
+                        self.subTest(
+                            guarded=guarded,
+                            force=force,
+                            small_cap=small_cap,
+                            P=num_partitions,
+                            rows=rows,
+                        ),
+                        _buffer_cap(1 if small_cap else 512),
+                        config.patch(partitioned_scatter_force=force),
+                    ):
+                        expr = count(guarded, num_partitions)
+                        for floor_division in sympy.expand(expr).atoms(FloorDiv):
+                            bounds = shape_env.bound_sympy(floor_division)
+                            self.assertGreaterEqual(bounds.lower, 0, floor_division)
+                        bounds = shape_env.bound_sympy(expr)
+                        self.assertLessEqual(bounds.upper, num_partitions)
+                        self.assertGreaterEqual(bounds.lower, 2 if guarded else 1)
+                        expected = partitions[2 if guarded else int(force)]
+                        self.assertEqual(value(expr, rows, num_writes), expected)
+
+        with _buffer_cap(1), config.patch(partitioned_scatter_min_partitions=4):
+            expr = count(guarded=True)
+            for rows, partitions in ((64, 16), (1000, 4), (2048, 4)):
+                self.assertEqual(value(expr, rows, 1 << 20), partitions)
+
+    def test_dynamic_output_keeps_max_partitions(self):
+        """A dynamic output takes max_partitions, also where its copies at the
+        hint are small enough for 64: its size at the hint does not bound its
+        size when it runs. Up to 32 copies sum with masked loads, which also
+        serve the calls with fewer copies (a 4 MiB cap holds 2 copies of the
+        second size, 8 of the third), where a reduction tuned for more copies
+        would run slowly."""
+        torch.manual_seed(0)
+
+        def f(rows, idx, src):
+            out = torch.zeros(rows, 32, dtype=src.dtype, device=src.device)
+            return out.index_put_((idx,), src, accumulate=True)
+
+        def inputs(rows, n):
+            return rows, torch.randint(0, rows, (n,)), torch.randn(n, 32)
+
+        nodes = []
+
+        def capture(graph):
+            nodes.extend(map(_as_left_by_the_pass, graph.nodes))
+
+        compiled = torch.compile(f, dynamic=True, fullgraph=True)
+        with _buffer_cap(4), config.patch(post_grad_custom_post_pass=capture):
+            self._run(f, compiled, [inputs(64, 1 << 18)], graphs=1)
+            calls = [inputs(16384, 1 << 21), inputs(4096, 1 << 19)]
+            self._run(f, compiled, calls)
+        self.assertEqual(self._applied("runtime_partitions"), 1)
+        targets = [node.target for node in nodes]
+        self.assertIn(aten._unsafe_index_put.default, targets)
+        self.assertEqual(targets.count(aten.select.int), 16)
+        self.assertNotIn(aten.sum.dim_IntList, targets)
+
+    @config.patch(partitioned_scatter_force=True)
+    def test_force_keeps_the_runtime_buffer_cap(self):
+        """force skips the gates, so a dynamic output with few writes is
+        rewritten too, but its copies still meet the cap at run time."""
+        torch.manual_seed(0)
+
+        def f(n, idx, src):
+            out = torch.zeros(n + 1, 64, dtype=src.dtype, device=src.device)
+            return out.index_put_((idx,), src, accumulate=True)
+
+        nodes = []
+
+        def capture(graph):
+            nodes.extend(map(_as_left_by_the_pass, graph.nodes))
+
+        compiled = torch.compile(f, dynamic=True, fullgraph=True)
+        with config.patch(post_grad_custom_post_pass=capture), torch.no_grad():
+            for i, rows in enumerate((512, 64, 1 << 16)):
+                idx = torch.randint(0, rows, (1 << 10,))
+                src = torch.randn(1 << 10, 64)
+                stance = "fail_on_recompile" if i else "default"
+                with torch.compiler.set_stance(stance):
+                    actual = compiled(rows - 1, idx, src)
+                expected = f(rows - 1, idx, src.double())
+                self.assertEqual(actual.double(), expected, atol=1e-3, rtol=1e-5)
+        self.assertEqual(self._applied("runtime_partitions"), 1)
+        self.assertIn(aten._unsafe_index_put.default, [node.target for node in nodes])
+
+    def test_runtime_partitions_scatter_add(self):
+        """scatter_add also caps its partitions by its traffic, index elements
+        over output elements: a one-column index into a [64, 64] output takes
+        2 partitions at 8192 writes, the gate, and doubles them up to 16 at
+        65536, in one graph. A source larger than the index is read at the
+        positions of the index."""
+        torch.manual_seed(0)
+
+        def f(idx, src):
+            out = torch.zeros(64, 64, dtype=src.dtype, device=src.device)
+            return out.scatter_add_(0, idx, src)
+
+        def inputs(n, extra):
+            return torch.randint(0, 64, (n, 1)), torch.randn(n + extra, 1)
+
+        for extra in (0, 3):
+            with self.subTest(extra=extra):
+                compiled, _, _ = self._compile_dynamic(f, inputs(1 << 16, extra))
+                self.assertEqual(self._applied("guarded"), 1)
+                self.assertEqual(self._applied("runtime_partitions"), 1)
+                sizes = (8192, 16384, 40000, 1 << 16, 1 << 17)
+                self._run(f, compiled, [inputs(n, extra) for n in sizes])
+                self._run(f, compiled, [inputs(100, extra)], graphs=1)
+
+    def test_runtime_partitions_memory_planning(self):
+        """Run-time partitions are only sizes, so memory_planning keeps them."""
+        torch.manual_seed(0)
+
+        def f(base, idx, src, w):
+            out = torch.zeros_like(base)
+            out.index_put_((idx,), src, accumulate=True)
+            return out, out.sin() @ w
+
+        def inputs(rows, n):
+            idx = torch.randint(0, rows, (n,))
+            return torch.empty(rows, 64), idx, torch.randn(n, 64)
+
+        w = torch.randn(64, 64)
+        with config.patch(memory_planning=True):
+            compiled, _, _ = self._compile_dynamic(
+                f, (*inputs(64, 1 << 16), w), dynamic={0: 0, 1: 0, 2: 0}
+            )
+            self.assertEqual(self._applied("runtime_partitions"), 1)
+            for rows, n in ((64, 1 << 14), (128, 1 << 16), (64, 1 << 16)):
+                base, idx, src = inputs(rows, n)
+                with torch.compiler.set_stance("fail_on_recompile"), torch.no_grad():
+                    out, product = compiled(base, idx, src, w)
+                    expected = f(base.double(), idx, src.double(), w.double())
+                self.assertEqual(out.double(), expected[0], atol=1e-3, rtol=1e-5)
+                self.assertEqual(product.double(), expected[1], atol=1e-2, rtol=1e-3)
+
+    @config.patch(cpp_wrapper=True)
+    def test_runtime_partitions_cpp_wrapper(self):
+        torch.manual_seed(0)
+
+        def f(base, idx, src):
+            out = torch.zeros_like(base)
+            return out.index_put_((idx,), src, accumulate=True)
+
+        def inputs(rows, n):
+            idx = torch.randint(0, rows, (n,))
+            return torch.empty(rows, 32), idx, torch.randn(n, 32)
+
+        compiled, _, _ = self._compile_dynamic(f, inputs(64, 1 << 17))
+        self.assertEqual(self._applied("runtime_partitions"), 1)
+        self._run(f, compiled, [inputs(rows, 1 << 17) for rows in (64, 512, 1024)])
+        self._run(f, compiled, [inputs(4096, 1 << 17)], graphs=1)
+
+    def test_unbacked_sizes(self):
+        """The wrapper computes no floor division of an unbacked size, so no
+        partition count depends on one: a static output keeps P for every
+        number of unbacked writes, and a dynamic output with an unbacked size
+        is not rewritten. Its plain scatter adds up to 131072 writes into one
+        row, so the values are integers, whose sums are exact in any order."""
+        torch.manual_seed(0)
+        n = 1 << 17
+
+        def static_output(idx, src):
+            out = torch.zeros(64, 32, dtype=src.dtype, device=src.device)
+            return out.index_put_((idx,), src, accumulate=True)
+
+        def dynamic_output(base, idx, src):
+            out = torch.zeros_like(base)
+            return out.index_put_((idx,), src, accumulate=True)
+
+        def inputs(f, rows, num_writes):
+            args = (
+                torch.randint(0, rows, (num_writes,)),
+                _integer_values(num_writes, 32),
+            )
+            if f is dynamic_output:
+                args = (torch.empty(rows, 32), *args)
+            return args
+
+        # (function, unbacked rows, unbacked writes, rewritten, (rows, writes)
+        # at compile time and then at run time)
+        cases = (
+            (static_output, False, True, True, ((64, n), (64, 0), (64, 1 << 20))),
+            (dynamic_output, True, False, False, ((512, n), (1, n), (8192, n))),
+            (dynamic_output, False, True, False, ((64, n), (2, 0), (8192, 1 << 20))),
+        )
+        for f, unbacked_rows, unbacked_writes, rewritten, sizes in cases:
+            with self.subTest(
+                f.__name__, unbacked_rows=unbacked_rows, unbacked_writes=unbacked_writes
+            ):
+                counters.clear()
+                torch._dynamo.reset()
+                (rows, num_writes), *run_sizes = sizes
+                args = inputs(f, rows, num_writes)
+                if f is dynamic_output:
+                    if unbacked_rows:
+                        torch._dynamo.decorators.mark_unbacked(
+                            args[0], 0, hint_override=rows
+                        )
+                    else:
+                        torch._dynamo.mark_dynamic(args[0], 0)
+                if unbacked_writes:
+                    for arg in args[-2:]:
+                        torch._dynamo.decorators.mark_unbacked(
+                            arg, 0, hint_override=num_writes
+                        )
+                compiled = torch.compile(f, fullgraph=True)
+                with config.patch(force_disable_caches=True), torch.no_grad():
+                    self._assert_exact(f, args, compiled(*args))
+                self.assertEqual(self._applied(), int(rewritten))
+                self.assertEqual(self._applied("runtime_partitions"), 0)
+                self.assertEqual(
+                    self._applied("skipped_dynamic_output"), int(not rewritten)
+                )
+                with torch.compiler.set_stance("fail_on_recompile"), torch.no_grad():
+                    for rows, num_writes in run_sizes:
+                        args = inputs(f, rows, num_writes)
+                        self._assert_exact(f, args, compiled(*args))
+
+    def test_partitions_not_a_power_of_2(self):
+        """A max_partitions that is not a power of 2: a static output takes
+        that many copies, of which the partition ids, op_id & (P - 1), use
+        some. A dynamic output takes at most the power of 2 below it, so the
+        partition sum adds every copy it fills."""
+        torch.manual_seed(0)
+        n = 1 << 20
+
+        def f(rows, idx, src):
+            out = torch.zeros(rows, 64, dtype=src.dtype, device=src.device)
+            return out.index_put_((idx,), src, accumulate=True)
+
+        for max_partitions in (24, 12):
+            for dynamic in (False, True):
+                with (
+                    self.subTest(max_partitions=max_partitions, dynamic=dynamic),
+                    config.patch(
+                        partitioned_scatter_max_partitions=max_partitions,
+                        force_disable_caches=True,
+                    ),
+                ):
+                    counters.clear()
+                    torch._dynamo.reset()
+                    compiled = torch.compile(f, fullgraph=True, dynamic=dynamic)
+                    for i, rows in enumerate((2048, 512, 8192) if dynamic else (2048,)):
+                        args = (rows, torch.randint(0, rows, (n,)), torch.randn(n, 64))
+                        stance = "fail_on_recompile" if i else "default"
+                        with torch.compiler.set_stance(stance), torch.no_grad():
+                            self._assert_matches_fp64(f, args, compiled(*args))
+                    self.assertEqual(self._applied(), 1)
+                    self.assertEqual(self._applied("runtime_partitions"), int(dynamic))
+
+    def test_multi_index(self):
+        """index_put with several index tensors, in each indexing layout."""
+        torch.manual_seed(0)
+        n = 1 << 18
+        i8, j8 = torch.randint(0, 8, (n,)), torch.randint(0, 8, (n,))
+
+        def index_put(indices):
+            def f(out, src, *index_tensors):
+                it = iter(index_tensors)
+                full = [None if i is None else next(it) for i in indices]
+                return aten.index_put(out, full, src, True)
+
+            return f
+
+        # (output shape, indices, values shape), each with >= 128 writes per slot
+        cases = {
+            "adjacent": ((8, 8), [i8, j8], (n,)),
+            "leading slice": ((4, 8, 8), [None, i8, j8], (4, n)),
+            "non-adjacent": ((8, 4, 8), [i8, None, j8], (n, 4)),
+            "broadcast": ((16, 64), [i8[:4096, None], j8[None, :64]], (4096, 64)),
+            "negative int32": ((8, 8), [(i8 - 8).int(), j8 - 4], (n,)),
+            "trailing values": (
+                (8, 8, 32),
+                [i8[: n // 16], j8[: n // 16]],
+                (n // 16, 32),
+            ),
+        }
+        for name, (out_shape, index_list, src_shape) in cases.items():
+            with self.subTest(name):
+                tensors = [i for i in index_list if i is not None]
+                f = index_put([None if i is None else 0 for i in index_list])
+                args = (torch.zeros(out_shape), torch.randn(src_shape), *tensors)
+                actual = self._compile(f, *args)
+                self.assertEqual(self._applied("applied_multi_index"), 1)
+                self._assert_matches_fp64(f, args, actual)
+
+    def test_multi_index_masked(self):
+        """The masked accumulate clamps the indices of masked-off writes."""
+        torch.manual_seed(0)
+        n = 1 << 18
+        mask = torch.rand(n) > 0.3
+        idx = torch.where(mask, torch.randint(0, 8, (n,)), 1000)
+        jdx = torch.randint(0, 8, (n,))
+
+        def f(out, mask, idx, jdx, src):
+            return aten._unsafe_masked_index_put_accumulate(out, mask, [idx, jdx], src)
+
+        args = (torch.zeros(8, 8), mask, idx, jdx, torch.randn(n))
+        actual = self._compile(f, *args)
+        self.assertEqual(self._applied("applied_multi_index"), 1)
+        self._assert_matches_fp64(f, args, actual)
+
+    def test_multi_index_masked_dynamic(self):
+        """A masked accumulate with a leading slice and a dynamic number of
+        writes, whose masked-off writes carry an out-of-range index: guarded,
+        and with the partition count of each call where a declared range
+        across the gates keeps the guard off."""
+        torch.manual_seed(0)
+
+        def f(out, ij, src):
+            mask = ij[0] < 8
+            indices = [None, ij[0], ij[1] % 8]
+            return aten._unsafe_masked_index_put_accumulate(out, mask, indices, src)
+
+        def inputs(n):
+            return torch.zeros(4, 8, 8), torch.randint(0, 10, (2, n)), torch.randn(4, n)
+
+        compiled, _, _ = self._compile_dynamic(f, inputs(1 << 16), dynamic={1: 1, 2: 1})
+        self.assertEqual(self._applied("applied_multi_index"), 1)
+        self.assertEqual(self._applied("guarded"), 1)
+        self._run(f, compiled, [inputs(n) for n in (8192, 1 << 17)])
+        self._run(f, compiled, [inputs(100)], graphs=1)
+
+        args = inputs(1 << 16)
+        for arg in args[1:]:
+            torch._dynamo.mark_dynamic(arg, 1, min=2, max=1 << 20)
+        compiled, _, _ = self._compile_dynamic(f, args, dynamic={})
+        self.assertEqual(self._applied("unguarded_strict_range"), 1)
+        self.assertEqual(self._applied("runtime_partitions"), 1)
+        self._run(f, compiled, [inputs(n) for n in (100, 8192, 1 << 16)])
+
+    def test_multi_index_low_precision_and_dynamic(self):
+        torch.manual_seed(0)
+
+        # Both indices come from one tensor, so their sizes are one symbol.
+        def f(out, ij, src):
+            return out.index_put((ij[0], ij[1]), src, accumulate=True)
+
+        # 256 slots: partitioned from 32768 writes on.
+        def inputs(n, dtype=torch.float32):
+            return (
+                torch.zeros(16, 16, dtype=dtype),
+                torch.randint(0, 16, (2, n)),
+                torch.randn(n, dtype=dtype),
+            )
+
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                args = inputs(1 << 18, dtype)
+                actual = self._compile(f, *args)
+                self.assertEqual(self._applied("applied_multi_index"), 1)
+                self._assert_matches_fp64(f, args, actual, 1e-2)
+
+        compiled, _, _ = self._compile_dynamic(f, inputs(1 << 20), dynamic={1: 1, 2: 0})
+        self.assertEqual(self._applied("guarded"), 1)
+        self._run(f, compiled, [inputs(n) for n in (32768, 1 << 20)])
+        self._run(f, compiled, [inputs(4096)], graphs=1)
+
+    def _index_put_graph(self, out, indices, values):
+        """An index_put node over placeholders holding the given meta values."""
+        graph = torch.fx.Graph()
+        out_node = graph.placeholder("out")
+        out_node.meta["val"] = out
+        index_nodes = []
+        for i, index in enumerate(indices):
+            if index is None:
+                index_nodes.append(None)
+                continue
+            node = graph.placeholder(f"index{i}")
+            node.meta["val"] = index
+            index_nodes.append(node)
+        values_node = graph.placeholder("values")
+        values_node.meta["val"] = values
+        return graph.call_function(
+            aten.index_put.default, (out_node, index_nodes, values_node, True)
+        )
+
+    def _skip_reasons(self, node):
+        ctx = ScatterPassContext()
+        candidate = _evaluate_candidate(node, False, ctx)
+        return candidate, dict(ctx.skip_reasons)
+
+    def test_multi_index_skips(self):
+        """Mask indices, and index shapes that only broadcast under a guard,
+        are skipped with their reason."""
+        n = 1 << 18
+        out = torch.empty(8, 8, device="meta")
+        values = torch.empty(n, device="meta")
+        index = torch.empty(n, dtype=torch.int64, device="meta")
+        for dtype, reason in ((torch.uint8, "index_dtype"), (torch.bool, "bool_dtype")):
+            mask = torch.empty(n, dtype=dtype, device="meta")
+            node = self._index_put_graph(out, [mask, index], values)
+            self.assertEqual(self._skip_reasons(node), (None, {reason: 1}))
+
+        # Two index tensors with unrelated dynamic sizes.
+        fake_mode = FakeTensorMode(shape_env=ShapeEnv())
+        context = StatelessSymbolicContext(dynamic_sizes=[DimDynamic.DYNAMIC])
+        index_a, index_b = (
+            fake_mode.from_tensor(
+                torch.empty(n, dtype=torch.int64, device="meta"),
+                symbolic_context=context,
+            )
+            for _ in range(2)
+        )
+        node = self._index_put_graph(out, [index_a, index_b], values)
+        self.assertEqual(self._skip_reasons(node), (None, {"index_broadcast": 1}))
+
+    def test_only_cuda_devices_by_default(self):
+        """partitioned_scatter_enabled=None rewrites CUDA scatters only, and
+        does not even count those of other devices."""
+        n = 1 << 18
+        index = torch.empty(n, dtype=torch.int64, device="meta")
+        node = self._index_put_graph(
+            torch.empty(64, device="meta"), [index], torch.empty(n, device="meta")
+        )
+        for enabled, candidates in ((None, 0), (True, 1)):
+            with config.patch(partitioned_scatter_enabled=enabled):
+                ctx = ScatterPassContext()
+                _scan_candidates(node.graph, ctx)
+            self.assertEqual(ctx.n_candidates, candidates)
+            self.assertEqual(len(ctx.candidates), candidates)
+            self.assertEqual(dict(ctx.skip_reasons), {})
+
+    @unittest.skipUnless(GPU_TYPE == "cuda", "checks CUDA compute capabilities")
+    def test_default_needs_compute_capability_10(self):
+        """partitioned_scatter_enabled=None rewrites the scatters of NVIDIA
+        devices of compute capability 10.0 or later, where the CUDA tuning
+        has its measurements. True rewrites those of the others too. ROCm
+        reports the gfx version as the capability, (11, 0) on RDNA3, so None
+        rewrites no scatter there. The capability is that of the device of
+        the scatter, not of the current device."""
+        n = 1 << 18
+        with FakeTensorMode():
+            node = self._index_put_graph(
+                torch.empty(64, device=GPU_TYPE),
+                [torch.empty(n, dtype=torch.int64, device=GPU_TYPE)],
+                torch.empty(n, device=GPU_TYPE),
+            )
+        device = node.args[0].meta["val"].device
+        for enabled, hip, capability, candidates in (
+            (None, None, (9, 0), 0),
+            (None, None, (10, 0), 1),
+            (None, None, (12, 1), 1),
+            (None, "7.0", (11, 0), 0),
+            (True, None, (8, 0), 1),
+        ):
+            with (
+                self.subTest(enabled=enabled, hip=hip, capability=capability),
+                config.patch(partitioned_scatter_enabled=enabled),
+                mock.patch.object(torch.version, "hip", hip),
+                mock.patch.object(
+                    torch.cuda,
+                    "get_device_capability",
+                    side_effect={device: capability}.__getitem__,
+                ),
+            ):
+                ctx = ScatterPassContext()
+                _scan_candidates(node.graph, ctx)
+                self.assertEqual(ctx.n_candidates, candidates)
+                self.assertEqual(len(ctx.candidates), candidates)
+
+    def test_false_values_turn_the_pass_off(self):
+        """Any false value but None turns the pass off, as False does."""
+        torch.manual_seed(0)
+        idx = torch.randint(0, 64, (1 << 17,))
+        src = torch.randn(1 << 17, 32)
+
+        def f(idx, src):
+            out = torch.zeros(64, 32, dtype=src.dtype, device=src.device)
+            return out.index_put_((idx,), src, accumulate=True)
+
+        for enabled, applied in ((0, 0), ("", 0), (False, 0), (1, 1), (True, 1)):
+            with (
+                self.subTest(enabled=enabled),
+                config.patch(
+                    partitioned_scatter_enabled=enabled, force_disable_caches=True
+                ),
+            ):
+                self._compile(f, idx, src)
+                self.assertEqual(self._applied(), applied)
+
+    @unittest.skipUnless(GPU_TYPE == "cuda", "rewrites CUDA devices only")
+    @config.patch(partitioned_scatter_enabled=None, force_disable_caches=True)
+    def test_cuda_scatters_rewritten_by_default(self):
+        """A compile with partitioned_scatter_enabled=None rewrites the
+        scatter where the pass sees an NVIDIA device of compute capability
+        10.0 or later, and keeps it elsewhere. Only the checks of the pass
+        see the mocked capability, so the kernels compile for the real
+        device. The caches are off, so no cache key reads the mock."""
+        torch.manual_seed(0)
+        idx = torch.randint(0, 64, (1 << 17,))
+        src = _integer_values(1 << 17, 128)
+
+        def f(idx, src):
+            out = torch.zeros(64, 128, dtype=src.dtype, device=src.device)
+            return out.index_put_((idx,), src, accumulate=True)
+
+        for tuned in (True, False):
+            with (
+                self.subTest(tuned=tuned),
+                mock.patch.object(
+                    reduced_atomic_contention, "_sm100_or_later", return_value=tuned
+                ),
+            ):
+                actual = self._compile(f, idx, src)
+                self.assertEqual(self._applied(), int(tuned))
+                self._assert_exact(f, (idx, src), actual)
+
+    def test_budget_charged_for_the_partitions_at_the_hint(self):
+        """A dynamic output keeps num_partitions for the sizes where the cap
+        allows them, but at its hint the cap binds: with a 1 MiB cap, 8 copies
+        of [512, 64] fp32 fit, not 16. The memory budget is charged for the
+        partitions at the hint."""
+        n = 1 << 17
+        fake_mode = FakeTensorMode(shape_env=ShapeEnv())
+        out = fake_mode.from_tensor(
+            torch.empty(512, 64, device="meta"),
+            symbolic_context=StatelessSymbolicContext(
+                dynamic_sizes=[DimDynamic.DYNAMIC, DimDynamic.STATIC]
+            ),
+        )
+        node = self._index_put_graph(
+            out,
+            [torch.empty(n, dtype=torch.int64, device="meta")],
+            torch.empty(n, 64, device="meta"),
+        )
+        ctx = ScatterPassContext()
+        candidate = _evaluate_candidate(node, False, ctx)
+        self.assertIsNotNone(candidate)
+        ctx.candidates[node] = candidate
+        ctx.memory = ScatterMemoryState(
+            peak_mem_by_node=[0],
+            node_to_idx={node: 0},
+            allowed_peak_bytes=1 << 40,
+            total_gpu_bytes=1 << 40,
+            non_model_floor_bytes=0,
+        )
+        match = mock.Mock(output_node=mock.Mock(return_value=node))
+        with _buffer_cap(1):
+            self.assertTrue(_validate_memory(match, ctx, force=False))
+        _commit(ctx, candidate)
+        self.assertEqual(candidate.num_partitions, 16)
+        self.assertEqual(ctx.memory.committed_overhead_bytes, 7 * 512 * 64 * 4)
+
+    def test_merged_index_dtype(self):
+        """The merged index is int32 only while every offset into the expanded
+        buffer fits it, not just every index into scatter_dim: the kernel
+        multiplies the index by the stride of scatter_dim. A static output
+        gets the int32 index. So does a dynamic output, as the guard that 2
+        copies fit the 512 MiB cap bounds its size, but not with a cap whose
+        copies hold 2**31 elements."""
+        candidate = mock.Mock(num_partitions=16)
+        for shape, dtype in (
+            ((1 << 20, 127), torch.int32),
+            ((1 << 20, 128), torch.int64),
+        ):
+            with self.subTest(shape):
+                out = torch.empty(shape, device="meta")
+                self.assertEqual(_merged_index_dtype(candidate, out), dtype)
+
+        torch.manual_seed(0)
+
+        def f(rows, idx, src):
+            out = torch.zeros(rows, 32, dtype=src.dtype, device=src.device)
+            return out.index_put_((idx,), src, accumulate=True)
+
+        idx = torch.randint(0, 64, (1 << 17,))
+        src = torch.randn(1 << 17, 32)
+        scatters = (aten.index_put.default, aten._unsafe_index_put.default)
+        for dynamic, cap, dtype in (
+            (False, 512, torch.int32),
+            (True, 512, torch.int32),
+            (True, 1 << 16, torch.int64),
+        ):
+            with self.subTest(dynamic=dynamic, cap=cap), _buffer_cap(cap):
+                nodes = self._post_grad_nodes(f, 64, idx, src, dynamic=dynamic)
+                (scatter,) = [node for node in nodes if node.target in scatters]
+                self.assertEqual(scatter.args[1][0].meta["val"].dtype, dtype)
+                actual = self._compile(f, 64, idx, src, dynamic=dynamic)
+                self._assert_matches_fp64(f, (64, idx, src), actual)
+
+    def test_partition_index_bounds(self):
+        """The merged index of a static P: an index in range of the op goes to
+        its row in the copy of its partition, one out of range past the
+        expanded buffer, where the bounds check of the scatter fails, also
+        when the cast to int32 would truncate it into range. The masked
+        accumulate clamps it."""
+        rows, partitions = 64, 4
+        merged_size = partitions * rows
+        values = [-rows - 1, -rows, -1, 0, rows - 1, rows, 69, (1 << 32) + 5]
+        for index_dtype in (torch.int32, torch.int64):
+            index = torch.tensor(
+                [v for v in values if index_dtype == torch.int64 or v < 1 << 31],
+                dtype=index_dtype,
+                device="cpu",
+            )
+            partition_ids = torch.arange(len(index), dtype=torch.int32, device="cpu")
+            partition_ids %= partitions
+            offsets = [rows * p for p in partition_ids.tolist()]
+            for mode, low, high in (("wrap", -rows, rows), ("nowrap", 0, rows)):
+                with self.subTest(index_dtype=index_dtype, mode=mode):
+                    actual = _partition_index(
+                        index, partition_ids, rows, merged_size, mode, torch.int32
+                    )
+                    self.assertEqual(actual.dtype, torch.int32)
+                    expected = [
+                        value + offset if low <= value < high else merged_size
+                        for value, offset in zip(index.tolist(), offsets)
+                    ]
+                    self.assertEqual(actual.tolist(), expected)
+            with self.subTest(index_dtype=index_dtype, mode="clamp"):
+                actual = _partition_index(
+                    index, partition_ids, rows, merged_size, "clamp", torch.int32
+                )
+                expected = [
+                    min(max(value, -rows), rows - 1) + offset
+                    for value, offset in zip(index.tolist(), offsets)
+                ]
+                self.assertEqual(actual.tolist(), expected)
+
+    def test_runtime_index_bounds(self):
+        """The index of a run-time P: an index in range of the op is wrapped
+        as the op wraps it, then offset into the copy of its partition. One
+        out of range fails the bounds check of the output rows that it indexes
+        (on CPU, an error; on a GPU, a device-side assert). The masked
+        accumulate clamps it."""
+        rows = 64
+        values = [-rows - 1, -rows, -1, 0, rows - 1, rows, 69, (1 << 32) + 5]
+        offsets = torch.tensor([2 * rows, rows], dtype=torch.int32, device="cpu")
+        modes = (("wrap", -rows, rows), ("nowrap", 0, rows), ("clamp", None, None))
+        for index_dtype in (torch.int32, torch.int64):
+            for value in values:
+                if index_dtype == torch.int32 and value >= 1 << 31:
+                    continue
+                index = torch.tensor([value, 3], dtype=index_dtype, device="cpu")
+                wrapped = min(max(value, -rows), rows - 1) % rows
+                for mode, low, high in modes:
+                    with self.subTest(index_dtype=index_dtype, value=value, mode=mode):
+                        if mode != "clamp" and not low <= value < high:
+                            # The index goes to rows, past the end.
+                            with self.assertRaisesRegex(
+                                (IndexError, RuntimeError),
+                                f"index {rows} is out of bounds for dimension 0 "
+                                f"with size {rows}",
+                            ):
+                                _runtime_index(index, rows, mode, torch.int32, offsets)
+                            continue
+                        actual = _runtime_index(index, rows, mode, torch.int32, offsets)
+                        self.assertEqual(actual.dtype, torch.int32)
+                        self.assertEqual(
+                            actual.tolist(), [wrapped + 2 * rows, 3 + rows]
+                        )
+
+        # scatter_add: an index shaped like its source, checked along dim.
+        for dim in (0, 1):
+            offsets = torch.tensor([2 * rows, rows], dtype=torch.int32, device="cpu")
+            offsets = offsets.view([2, 1] if dim == 0 else [1, 2])
+            for value in (-1, 0, rows - 1, rows):
+                index = torch.tensor([[value, 3], [1, 2]], device="cpu")
+                with self.subTest(dim=dim, value=value):
+                    if not 0 <= value < rows:
+                        with self.assertRaisesRegex(
+                            RuntimeError,
+                            f"index {rows} is out of bounds for dimension {dim} "
+                            f"with size {rows}",
+                        ):
+                            _runtime_index(
+                                index, rows, "nowrap", torch.int32, offsets, dim
+                            )
+                        continue
+                    actual = _runtime_index(
+                        index, rows, "nowrap", torch.int32, offsets, dim
+                    )
+                    self.assertEqual(actual.tolist(), (index + offsets).tolist())
+
+    def test_range_check_follows_the_op(self):
+        """index_put and a multi-index index_put wrap a negative index, so
+        their range starts at -dim_size; an aten.index_add, left to its eager
+        kernel, and scatter_add reject it, so their range starts at 0. A
+        static output with a dynamic number of writes keeps the check, with
+        the guard and with a partition count per call."""
+        torch.manual_seed(0)
+        n = 1 << 17
+
+        def index_put(idx, src):
+            out = torch.zeros(64, 32, dtype=src.dtype, device=src.device)
+            return out.index_put_((idx,), src, accumulate=True)
+
+        def multi_index(idx, src):
+            out = torch.zeros(64, 8, dtype=src.dtype, device=src.device)
+            return out.index_put_((idx, idx % 8), src, accumulate=True)
+
+        def index_add(idx, src):
+            out = torch.zeros(64, dtype=src.dtype, device=src.device)
+            return out.index_add_(0, idx, src)
+
+        def scatter_add(idx, src):
+            out = torch.zeros(64, 8, dtype=src.dtype, device=src.device)
+            return out.scatter_add_(0, idx[:, None].expand(-1, 8), src)
+
+        idx = torch.randint(0, 64, (n,))
+        cases = (
+            (index_put, torch.randn(n, 32), -64, None),
+            (index_put, torch.randn(n, 32), -64, True),
+            (multi_index, torch.randn(n), -64, None),
+            (index_add, torch.randn(n), 0, None),
+            (scatter_add, torch.randn(n, 8), 0, True),
+        )
+        decompositions = fast_random_decomps()
+        for f, src, lower, dynamic in cases:
+            for unguarded in (False, True) if dynamic else (False,):
+                with (
+                    self.subTest(f.__name__, dynamic=dynamic, unguarded=unguarded),
+                    mock.patch.dict(decompositions),
+                    _unguarded(unguarded),
+                ):
+                    # As where atomic add of the output dtype is not native.
+                    decompositions.pop(aten.index_add.default, None)
+                    nodes = self._post_grad_nodes(f, idx, src, dynamic=dynamic)
+                    self.assertEqual(self._applied(), 1)
+                    runtime = self._applied("runtime_partitions")
+                    self.assertEqual(runtime, int(unguarded))
+                    lowers = [
+                        node.args[1] for node in nodes if node.target is aten.ge.Scalar
+                    ]
+                    self.assertEqual(lowers, [lower])
+
+    @skipIfRocm
+    @unittest.skipUnless(GPU_TYPE == "cuda", "checks a CUDA device-side assert")
+    def test_out_of_range_index_raises(self):
+        """An out-of-range index fails the bounds check of the rewritten
+        scatter, as it does without the rewrite, instead of landing in the
+        copy of another partition: index_put and scatter_add with a static P,
+        and index_put into copies of a dynamic output, whose scatter checks
+        the index against the output. test_partition_index_bounds,
+        test_runtime_index_bounds and test_range_check_follows_the_op cover
+        the other paths without a GPU. A device-side assert leaves the CUDA
+        context unusable, so each case runs in a child process of its own,
+        one at a time: device-side asserts in several processes at once can
+        hang the GPU."""
+        env = {
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(sys.path),
+            "TORCHINDUCTOR_COMPILE_THREADS": "1",
+            "TORCHINDUCTOR_FORCE_DISABLE_CACHES": "1",
+        }
+        for case, runtime in (
+            ("index_put", 0),
+            ("scatter_add", 0),
+            ("index_put_dynamic", 1),
+        ):
+            with self.subTest(case):
+                child = subprocess.run(
+                    [sys.executable, "-c", _OUT_OF_RANGE_CHILD, case, GPU_TYPE],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=600,
+                )
+                self.assertIn(
+                    f"applied 1 runtime {runtime}", child.stdout, child.stderr[-3000:]
+                )
+                self.assertNotEqual(child.returncode, 0)
+                self.assertIn("index out of bounds", child.stderr)
+
+    def test_masked_out_of_range_index_clamps(self):
+        """The masked accumulate clamps an out-of-range index into the size of
+        its own dimension, also where the mask is set, as without the
+        rewrite, instead of into the copy of another partition: with a static
+        P, and with the copies of a dynamic output picked per call, from
+        min_partitions under the guard, and from 1 without it."""
+        torch.manual_seed(0)
+        n = 1 << 17
+        mask = torch.rand(n) > 0.3
+        idx = torch.randint(0, 64, (n,))
+        idx[:8192:5] = 1000
+        idx[1:8192:5] = -1000
+        jdx = torch.randint(0, 8, (n,))
+
+        def single(out, mask, idx, src):
+            return aten._unsafe_masked_index_put_accumulate(out, mask, [idx], src)
+
+        def multi(out, mask, idx, jdx, src):
+            return aten._unsafe_masked_index_put_accumulate(out, mask, [idx, jdx], src)
+
+        cases = (
+            (single, (torch.zeros(64, 32), mask[:, None], idx, torch.randn(n, 32))),
+            (multi, (torch.zeros(64, 8), mask, idx, jdx, torch.randn(n))),
+        )
+        for f, args in cases:
+            for dynamic, unguarded in ((False, False), (True, False), (True, True)):
+                with (
+                    self.subTest(f.__name__, dynamic=dynamic, unguarded=unguarded),
+                    _unguarded(unguarded),
+                ):
+                    actual = self._compile(f, *args, dynamic=dynamic)
+                    self.assertEqual(self._applied(), 1)
+                    guarded = int(dynamic and not unguarded)
+                    self.assertEqual(self._applied("guarded"), guarded)
+                    runtime = self._applied("runtime_partitions")
+                    self.assertEqual(runtime, int(dynamic))
+                    self._assert_matches_fp64(f, args, actual)
+
+    def test_in_range_negative_indices(self):
+        """The bounds of the range of an index, -dim_size, -1, 0 and
+        dim_size - 1, in int32 and int64, also from writes of partition 0,
+        whose negative merged index wraps into the last copy: with a static P,
+        and with the copies of a dynamic output picked per call, from
+        min_partitions under the guard, and from 1 without it."""
+        torch.manual_seed(0)
+        rows, n = 64, 1 << 17
+
+        def index_put(idx, src):
+            out = torch.zeros(rows, 32, dtype=src.dtype, device=src.device)
+            return out.index_put_((idx,), src, accumulate=True)
+
+        def multi_index(idx, src):
+            out = torch.zeros(rows, 8, dtype=src.dtype, device=src.device)
+            return out.index_put_((idx, idx % 8 - 8), src, accumulate=True)
+
+        def masked(idx, src):
+            out = torch.zeros(rows, 32, dtype=src.dtype, device=src.device)
+            mask = (idx < rows)[:, None]
+            return aten._unsafe_masked_index_put_accumulate(out, mask, [idx], src)
+
+        bounds = torch.tensor([-rows, -1, 0, rows - 1])
+        idx = torch.randint(-rows, rows, (n,))
+        # The first block of writes, 4 rows or 512 elements, is partition 0.
+        idx[: 4 * len(bounds)] = bounds.repeat_interleave(4)
+        idx[-len(bounds) :] = bounds
+        cases = (
+            (index_put, (n, 32), torch.int64, False),
+            (index_put, (n, 32), torch.int32, True),
+            (multi_index, (n,), torch.int32, False),
+            (multi_index, (n,), torch.int64, True),
+            (masked, (n, 32), torch.int64, False),
+            (masked, (n, 32), torch.int32, True),
+        )
+        for f, shape, index_dtype, dynamic in cases:
+            for unguarded in (False, True) if dynamic else (False,):
+                with (
+                    self.subTest(
+                        f.__name__,
+                        index_dtype=index_dtype,
+                        dynamic=dynamic,
+                        unguarded=unguarded,
+                    ),
+                    _unguarded(unguarded),
+                ):
+                    args = (idx.to(index_dtype), torch.randn(shape))
+                    actual = self._compile(f, *args, dynamic=dynamic)
+                    self.assertEqual(self._applied(), 1)
+                    guarded = int(dynamic and not unguarded)
+                    self.assertEqual(self._applied("guarded"), guarded)
+                    # The rows of the closure make the output dynamic too.
+                    runtime = self._applied("runtime_partitions")
+                    self.assertEqual(runtime, int(dynamic))
+                    self._assert_matches_fp64(f, args, actual)
+
+    def test_platform_defaults(self):
+        """CUDA builds take the CUDA tuning, with the pass on for the CUDA
+        devices it is tuned for (test_default_needs_compute_capability_10),
+        16 partitions and a contention ratio of 128. ROCm builds keep 64
+        partitions and a ratio of 4 with the pass on, other builds with the
+        pass off."""
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("TORCHINDUCTOR_PARTITIONED_SCATTER_")
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            for hip, cuda, enabled, cuda_tuning in (
+                ("7.0", None, True, False),
+                (None, "13.0", None, True),
+                (None, None, False, False),
+            ):
+                with (
+                    mock.patch.object(torch.version, "hip", hip),
+                    mock.patch.object(torch.version, "cuda", cuda),
+                ):
+                    self.assertEqual(config._partitioned_scatter_cuda(), cuda_tuning)
+                    self.assertEqual(
+                        config._partitioned_scatter_enabled_default(), enabled
+                    )
+                    os.environ["TORCHINDUCTOR_PARTITIONED_SCATTER_ENABLED"] = "0"
+                    self.assertIs(config._partitioned_scatter_enabled_default(), False)
+                    del os.environ["TORCHINDUCTOR_PARTITIONED_SCATTER_ENABLED"]
+
+        cuda_tuning = config._partitioned_scatter_cuda()
+        defaults = {
+            "partitioned_scatter_max_partitions": 16 if cuda_tuning else 64,
+            "partitioned_scatter_min_contention_ratio": 128.0 if cuda_tuning else 4.0,
+        }
+        for name, value in defaults.items():
+            self.assertEqual(config._config[name].default, value, name)
+
+    def test_rocm_tuning_keeps_the_interleaved_rewrite(self):
+        """The tuning of ROCm and other builds keeps the original rewrite:
+        op_id & (P - 1), a reduction over the partitions, no buffer cap, one
+        index tensor only, and P fixed at compile time."""
+        torch.manual_seed(0)
+        f, inputs = self._dynamic_scatter()
+        idx, src = inputs(1 << 17)
+        with _tuning(cuda=False), _buffer_cap(0):
+            targets = self._post_grad_targets(f, idx, src)
+            self.assertEqual(self._applied(), 1)
+            self.assertIn(aten.bitwise_and.Scalar, targets)
+            self.assertIn(aten.sum.dim_IntList, targets)
+            for target in (
+                aten.div.Scalar_mode,
+                aten.select.int,
+                aten._unsafe_index_put.default,
+            ):
+                self.assertNotIn(target, targets)
+
+            compiled, _, nodes = self._compile_dynamic(f, (idx, src))
+            self.assertEqual(self._applied(), 1)
+            self.assertEqual(self._applied("runtime_partitions"), 0)
+            self.assertEqual(self._symbolic_buffer_sizes(nodes), [])
+            with torch.no_grad():
+                args = inputs(1 << 18)
+                self._assert_matches_fp64(f, args, compiled(*args))
+
+            def multi(out, idx, jdx, src):
+                return out.index_put((idx, jdx), src, accumulate=True)
+
+            n = 1 << 18
+            self._compile(
+                multi,
+                torch.zeros(8, 8),
+                torch.randint(0, 8, (n,)),
+                torch.randint(0, 8, (n,)),
+                torch.randn(n),
+            )
+            self.assertEqual(self._applied("skipped_multi_index"), 1)
 
 
 if HAS_GPU:
