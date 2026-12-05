@@ -1731,12 +1731,6 @@ static PyObject* resolve_kwargs_to_positional(
   return result.release();
 }
 
-static bool are_functorch_transforms_active() {
-  auto include_set = c10::impl::tls_local_dispatch_key_set().included_;
-  return include_set.has(c10::DispatchKey::FuncTorchDynamicLayerFrontMode) ||
-      include_set.has(c10::DispatchKey::FuncTorchDynamicLayerBackMode);
-}
-
 PyObject* THPFunction_apply(
     PyObject* cls,
     PyObject* orig_args,
@@ -1778,7 +1772,7 @@ PyObject* THPFunction_apply(
     }
   }
 
-  if (are_functorch_transforms_active()) {
+  if (at::functorch::are_functorch_transforms_active()) {
     if (function_subclass == -1) {
       function_subclass = is_function_subclass(cls);
       if (function_subclass == -1) {

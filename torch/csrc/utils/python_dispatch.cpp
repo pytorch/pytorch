@@ -2,6 +2,7 @@
 #include <torch/csrc/utils/python_dispatch.h>
 
 #include <ATen/DTensorState.h>
+#include <ATen/FuncTorchTLS.h>
 #include <ATen/FunctionalTensorWrapper.h>
 #include <ATen/PythonTorchFunctionTLS.h>
 #include <ATen/TensorSubclassLikeUtils.h>
@@ -1477,12 +1478,9 @@ void initDispatchBindings(PyObject* module) {
         c10::computeDispatchKey(std::nullopt, std::nullopt, device));
   });
 
-  m.def("_are_functorch_transforms_active", []() {
-    auto include_set = c10::impl::tls_local_dispatch_key_set().included_;
-    return (
-        include_set.has(c10::DispatchKey::FuncTorchDynamicLayerFrontMode) ||
-        include_set.has(c10::DispatchKey::FuncTorchDynamicLayerBackMode));
-  });
+  m.def(
+      "_are_functorch_transforms_active",
+      &at::functorch::are_functorch_transforms_active);
 
   m.def("_autocast_supported_devices", []() {
     std::vector<std::string> result;
