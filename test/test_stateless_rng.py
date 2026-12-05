@@ -12,10 +12,11 @@ from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
     onlyAccelerator,
-    onlyCUDA,
+    skipXPUIf,
 )
 from torch.testing._internal.common_dtype import floating_types_and
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     IS_S390X,
     parametrize,
     run_tests,
@@ -41,6 +42,17 @@ all_int_dtypes = [
 ]
 int_limits = {dt: (torch.iinfo(dt).min, torch.iinfo(dt).max) for dt in all_int_dtypes}
 int_bits = {dt: torch.iinfo(dt).bits for dt in all_int_dtypes}
+
+fold_in_data_dtypes = [
+    torch.uint64,
+    subtest(
+        torch.int64,
+        decorators=[
+            skipXPUIf(True, "Philox fold_in tensor data requires uint64 on XPU")
+        ],
+    ),
+]
+xpu_tensor_bounds_skip_reason = "Philox tensor bounds are not implemented on XPU"
 
 # Bound names and per-row test values for each distribution.
 bound_test_values = {
@@ -77,6 +89,8 @@ def check_offset_overflow(test, gen, device, dtype):
 
 
 class TestStatelessRNGKey(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def test_basic_shape_and_dtype(self, device):
         key = random.key(42, device=device)
         self.assertEqual(key.shape, (2,))
@@ -101,6 +115,8 @@ class TestStatelessRNGKey(TestCase):
 
 
 class TestStatelessRNGKeySplit(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def test_basic_shape_and_dtype(self, device):
         key = random.key(42, device=device)
         splits = random.split(key, 4)
@@ -225,6 +241,8 @@ class TestStatelessRNGKeySplit(TestCase):
 
 
 class TestStatelessRNGKeyFoldIn(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def test_basic_shape_and_dtype(self, device):
         key = random.key(42, device=device)
         result = random.fold_in(key, 7)
@@ -333,7 +351,10 @@ class TestStatelessRNGKeyFoldIn(TestCase):
             with self.assertRaisesRegex(ValueError, "data must be in"):
                 random.fold_in(key, bad)
         # tensor with the wrong dtype
-        with self.assertRaisesRegex(RuntimeError, "dtype uint64 or int64"):
+        dtype_error = "data must have dtype uint64"
+        if self.device_type != "xpu":
+            dtype_error += " or int64"
+        with self.assertRaisesRegex(RuntimeError, dtype_error):
             random.fold_in(key, torch.tensor(7, dtype=torch.int32, device=device))
         # tensor with more than one value
         with self.assertRaisesRegex(RuntimeError, "data must be a single value"):
@@ -358,41 +379,51 @@ class TestStatelessRNGKeyFoldIn(TestCase):
             subtest(-12345, name="negative"),
         ],
     )
-    def test_tensor_data_matches_int(self, device, data):
+    @parametrize("data_dtype", fold_in_data_dtypes)
+    def test_tensor_data_matches_int(self, device, data, data_dtype):
         key = random.split(random.key(42, device=device), 4)  # (4, 2) batched
         expected = random.fold_in(key, data)
-        # An int64 tensor holds the same bits as the uint64 one.
-        as_uint64 = data % (1 << 64)
-        as_int64 = as_uint64 - (1 << 64) if as_uint64 >= (1 << 63) else as_uint64
-        for dtype, value in ((torch.uint64, as_uint64), (torch.int64, as_int64)):
-            # Both a 0-dim scalar and a (1,) tensor are accepted as a single value.
-            for v in (value, [value]):
-                data_t = torch.tensor(v, dtype=dtype, device=device)
-                self.assertEqual(random.fold_in(key, data_t), expected)
+        # Both dtypes hold the same bits, either as a 0-dim or a (1,) tensor.
+        value = data
+        if data_dtype == torch.uint64:
+            value %= 1 << 64
+        elif value >= 1 << 63:
+            value -= 1 << 64
+        for v in (value, [value]):
+            data_t = torch.tensor(v, dtype=data_dtype, device=device)
+            self.assertEqual(random.fold_in(key, data_t), expected)
 
-    @parametrize("data_dtype", [torch.uint64, torch.int64])
-    @onlyCUDA
-    def test_tensor_data_cuda_graph(self, device, data_dtype):
+    @parametrize("data_dtype", fold_in_data_dtypes)
+    @onlyAccelerator
+    def test_tensor_data_graph(self, device, data_dtype):
         # A tensor data is not baked into the graph: mutating it and replaying
         # produces the result for the new value.
         key = random.key(42, device=device)
         data = torch.zeros((), dtype=data_dtype, device=device)
 
-        s = torch.cuda.Stream()
-        s.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(s):
+        # CUDA (including ROCm) does not register an accelerator Graph backend.
+        if self.device_type == "cuda":
+            capture_stream = torch.cuda.Stream(device=device)
+            graph = torch.cuda.CUDAGraph()
+            capture = torch.cuda.graph(graph, stream=capture_stream)
+        else:
+            capture_stream = torch.Stream(device=device)
+            graph = torch.accelerator.Graph()
+            capture = graph
+
+        current_stream = torch.accelerator.current_stream(device)
+        capture_stream.wait_stream(current_stream)
+        with capture_stream:
             for _ in range(3):
                 random.fold_in(key, data)
-        torch.cuda.current_stream().wait_stream(s)
-
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
-            out = random.fold_in(key, data)
+            with capture:
+                out = random.fold_in(key, data)
+        current_stream.wait_stream(capture_stream)
 
         for value in (5, 99 if data_dtype == torch.uint64 else -7):
             data.fill_(value)
-            g.replay()
-            torch.cuda.synchronize()
+            graph.replay()
+            torch.accelerator.synchronize(device)
             self.assertEqual(out, random.fold_in(key, value))
 
     @parametrize("batched", [False, True])
@@ -418,6 +449,8 @@ class TestStatelessRNGKeyFoldIn(TestCase):
 
 
 class TestStatelessRNGDistribution(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def _gen(self, gen_fn_name, *args, **kwargs):
         return getattr(random, gen_fn_name)(*args, **kwargs)
 
@@ -644,6 +677,7 @@ class TestStatelessRNGDistribution(TestCase):
 
     @parametrize("op", ["uniform", "normal"])
     @dtypes(*all_floating_dtypes)
+    @skipXPUIf(True, xpu_tensor_bounds_skip_reason)
     def test_tensor_bounds_match_scalar(self, device, dtype, op):
         # Tensor bounds must reproduce scalar bounds bit for bit.
         key = random.key(42, device=device)
@@ -664,6 +698,7 @@ class TestStatelessRNGDistribution(TestCase):
     @parametrize("keys", ["single", "batched"])
     @parametrize("cols", [subtest(36, name="aligned"), subtest(37, name="unaligned")])
     @dtypes(*all_floating_dtypes)
+    @skipXPUIf(True, xpu_tensor_bounds_skip_reason)
     def test_tensor_bounds_rows_vary(self, device, dtype, op, keys, cols):
         (name0, name1), (vals0, vals1) = bound_test_values[op]
         shape = (3, cols)
@@ -681,6 +716,7 @@ class TestStatelessRNGDistribution(TestCase):
     @parametrize("op", ["uniform", "normal"])
     @parametrize("keys", ["single", "batched"])
     @dtypes(*all_floating_dtypes)
+    @skipXPUIf(True, xpu_tensor_bounds_skip_reason)
     def test_tensor_bounds_cols_vary(self, device, dtype, op, keys):
         (name0, name1), (vals0, vals1) = bound_test_values[op]
         shape = (37, 3)
@@ -697,6 +733,7 @@ class TestStatelessRNGDistribution(TestCase):
 
     @parametrize("op", ["uniform", "normal"])
     @dtypes(*all_floating_dtypes)
+    @skipXPUIf(True, xpu_tensor_bounds_skip_reason)
     def test_tensor_bounds_noncontig(self, device, dtype, op):
         # Results must not depend on the memory layout of the bounds or output.
         (name0, name1), (vals0, vals1) = bound_test_values[op]
@@ -723,6 +760,7 @@ class TestStatelessRNGDistribution(TestCase):
             self.assertEqual(actual, expected, atol=0, rtol=0)
 
     @parametrize("op", ["uniform", "normal"])
+    @skipXPUIf(True, xpu_tensor_bounds_skip_reason)
     def test_tensor_bounds_empty(self, device, op):
         key = random.key(42, device=device)
         name0 = bound_test_values[op][0][0]
@@ -732,6 +770,7 @@ class TestStatelessRNGDistribution(TestCase):
             self.assertEqual(gen(key, shape, **{name0: p0}).shape, shape)
 
     @parametrize("op", ["uniform", "normal"])
+    @skipXPUIf(True, xpu_tensor_bounds_skip_reason)
     def test_tensor_bounds_grad(self, device, op):
         key = random.key(42, device=device)
         name0, name1 = bound_test_values[op][0]
@@ -747,6 +786,7 @@ class TestStatelessRNGDistribution(TestCase):
 
     @parametrize("op", ["uniform", "normal"])
     @parametrize("inplace", [False, True])
+    @skipXPUIf(True, xpu_tensor_bounds_skip_reason)
     def test_tensor_bounds_forward_ad(self, device, op, inplace):
         # Covers the functional overload and non-dual bounds, which gradcheck can't reach.
         key = random.key(42, device=device)
@@ -774,6 +814,7 @@ class TestStatelessRNGDistribution(TestCase):
 
     @parametrize("op", ["uniform", "normal"])
     @dtypes(*all_floating_dtypes)
+    @skipXPUIf(True, xpu_tensor_bounds_skip_reason)
     def test_tensor_bounds_dtype(self, device, dtype, op):
         # The bound dtype doesn't affect the output dtype.
         key = random.key(42, device=device)
@@ -785,6 +826,7 @@ class TestStatelessRNGDistribution(TestCase):
         self.assertEqual(actual, getattr(random, op)(key, (4, 3)), atol=0, rtol=0)
 
     @parametrize("op", ["uniform", "normal"])
+    @skipXPUIf(True, xpu_tensor_bounds_skip_reason)
     def test_tensor_bounds_errors(self, device, op):
         name0 = bound_test_values[op][0][0]
         gen, gen_ = getattr(random, op), getattr(random, f"{op}_")
@@ -804,7 +846,7 @@ class TestStatelessRNGDistribution(TestCase):
                 out = torch.zeros(4, 3, device=device)
                 with self.assertRaisesRegex(RuntimeError, "must be a floating"):
                     gen_(key.to(torch.int64), out, **{name0: p0.to(torch.int64)})
-                if torch.device(device).type == "cuda":
+                if self.device_type != "cpu":
                     with self.assertRaisesRegex(RuntimeError, "on the same device"):
                         gen(key, (4, 3), **{name0: torch.zeros(4, 1)})
         # Meta does not mirror eager's pairwise overlap check.
@@ -814,6 +856,7 @@ class TestStatelessRNGDistribution(TestCase):
 
     @parametrize("arg", ["low", "high", "mean", "std"])
     @dtypes(*all_floating_dtypes)
+    @skipXPUIf(True, xpu_tensor_bounds_skip_reason)
     def test_tensor_bounds_alias_output(self, device, dtype, arg):
         # A non-dense view of the output escapes the overlap check, so the kernel
         # must read the bound before sampling overwrites it.
@@ -835,13 +878,19 @@ class TestStatelessRNGDistribution(TestCase):
         strided = torch.stack([keys, keys], -1)[..., 0].unsqueeze(1)
         expected = gen(keys.unsqueeze(1), (4, 33), **kwargs)
         self.assertEqual(gen(strided, (4, 33), **kwargs), expected, atol=0, rtol=0)
-        for single in (keys.view(-1)[1:3], strided[0, 0]):
+        # The XPU kernel requires keys to be 16-byte aligned.
+        singles = [strided[0, 0]]
+        if self.device_type != "xpu":
+            singles.append(keys.view(-1)[1:3])
+        for single in singles:
             expected = gen(single.clone(), (33,), **kwargs)
             self.assertEqual(gen(single, (33,), **kwargs), expected, atol=0, rtol=0)
         # Batched keys with a unit last-dim stride are read in place.
         flat = random.split(random.key(7, device=device), 12).view(-1)
         perm = flat.view(3, 4, 2).transpose(0, 1)
-        batches = (keys[::2], keys[:1].expand(4, 2), flat[1:9].view(4, 2), perm)
+        batches = [keys[::2], keys[:1].expand(4, 2), perm]
+        if self.device_type != "xpu":
+            batches.append(flat[1:9].view(4, 2))
         for batched in batches:
             k = batched.unsqueeze(-2)
             shape = (*k.shape[:-2], 33)
@@ -850,6 +899,7 @@ class TestStatelessRNGDistribution(TestCase):
             self.assertEqual(gen(k, shape, **kwargs), expected, atol=0, rtol=0)
 
     @parametrize("op", ["uniform", "normal", "randint"])
+    @skipXPUIf(True, "Philox key/output overlap is not checked on XPU")
     def test_overlapping_output(self, device, op):
         gen_ = getattr(random, f"{op}_")
         kwargs = {"low": 0, "high": 100} if op == "randint" else {}
@@ -939,6 +989,8 @@ class TestStatelessRNGDistribution(TestCase):
 
 
 class TestStatelessRNGCompile(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def test_split_fullgraph(self, device):
         key = random.key(42, device=device)
 
@@ -957,7 +1009,7 @@ class TestStatelessRNGCompile(TestCase):
 
         self.assertEqual(f(key), random.fold_in(key, 7))
 
-    @parametrize("data_dtype", [torch.uint64, torch.int64])
+    @parametrize("data_dtype", fold_in_data_dtypes)
     def test_fold_in_tensor_fullgraph(self, device, data_dtype):
         key = random.key(42, device=device)
         value = 7 if data_dtype == torch.uint64 else -7
@@ -1047,10 +1099,12 @@ class TestStatelessRNGCompile(TestCase):
         # Out-of-place generation fully overwrites its output; ensure generation
         # in torch.compile doesn't allocate an extra full-size buffer (i.e.
         # ensure peak ~= output size).
-        if torch.device(device).type == "cuda" and not HAS_TRITON:
-            self.skipTest("CUDA inductor codegen requires triton")
+        if not HAS_TRITON:
+            self.skipTest("Accelerator inductor codegen requires triton")
         if tensor_bounds and op not in ("uniform", "normal"):
             self.skipTest(f"{op} doesn't support tensor bounds yet")
+        if tensor_bounds and torch.device(device).type == "xpu":
+            self.skipTest(xpu_tensor_bounds_skip_reason)
         shape = (2048, 2048)  # 16 MiB fp32; an extra clone would ~double peak
         gen_fn = getattr(random, op)
         bounds = {
@@ -1090,8 +1144,8 @@ class TestStatelessRNGCompile(TestCase):
     @onlyAccelerator
     def test_generation_no_corruption_from_buffer_reuse(self, device):
         # Regression test for Inductor buffer reuse corrupting generation.
-        if torch.device(device).type == "cuda" and not HAS_TRITON:
-            self.skipTest("CUDA inductor codegen requires triton")
+        if torch.device(device).type != "cpu" and not HAS_TRITON:
+            self.skipTest("Accelerator inductor codegen requires triton")
 
         # Keep all generations live until the final sum, exercising whether
         # Inductor reuses an in-place generation's buffer while it is still live.
@@ -1110,8 +1164,8 @@ class TestStatelessRNGCompile(TestCase):
     def test_generation_returned_directly_with_cudagraphs(self, device, op):
         # Regression test: returning a reinplaced (Tensor(a!)) result used to
         # reference a name bound only inside the graph partition.
-        if torch.device(device).type == "cuda" and not HAS_TRITON:
-            self.skipTest("CUDA inductor codegen requires triton")
+        if torch.device(device).type != "cpu" and not HAS_TRITON:
+            self.skipTest("Accelerator inductor codegen requires triton")
 
         gen_fn = getattr(random, op)
 
@@ -1130,7 +1184,7 @@ class TestStatelessRNGCompile(TestCase):
         # Regression test: after warmup, cudagraphs copies inputs with
         # _foreach_copy_, which didn't support the uint64 key.
         if not HAS_TRITON:
-            self.skipTest("CUDA inductor codegen requires triton")
+            self.skipTest("Accelerator inductor codegen requires triton")
 
         def f(key):
             return random.uniform(key, (2, 3))
@@ -1141,9 +1195,10 @@ class TestStatelessRNGCompile(TestCase):
             self.assertEqual(compiled(key), f(key))
 
     @parametrize("op", ["uniform", "normal"])
+    @skipXPUIf(True, xpu_tensor_bounds_skip_reason)
     def test_tensor_bounds_backward(self, device, op):
-        if torch.device(device).type == "cuda" and not HAS_TRITON:
-            self.skipTest("CUDA inductor codegen requires triton")
+        if self.device_type != "cpu" and not HAS_TRITON:
+            self.skipTest("Accelerator inductor codegen requires triton")
         name0, name1 = bound_test_values[op][0]
 
         def f(key, p0, p1):
@@ -1162,9 +1217,10 @@ class TestStatelessRNGCompile(TestCase):
 
     @parametrize("op", ["uniform", "normal"])
     @dtypes(*all_floating_dtypes)
+    @skipXPUIf(True, xpu_tensor_bounds_skip_reason)
     def test_tensor_bounds_match_eager(self, device, dtype, op):
-        if torch.device(device).type == "cuda" and not HAS_TRITON:
-            self.skipTest("CUDA inductor codegen requires triton")
+        if self.device_type != "cpu" and not HAS_TRITON:
+            self.skipTest("Accelerator inductor codegen requires triton")
         name0, name1 = bound_test_values[op][0]
         gen = getattr(random, op)
 
@@ -1179,6 +1235,8 @@ class TestStatelessRNGCompile(TestCase):
 
 
 class TestStatelessRNGInteger(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @parametrize("dtype", all_int_dtypes)
     def test_basic_shape_and_dtype(self, device, dtype):
         key = random.key(42, device=device)
@@ -1518,33 +1576,37 @@ class TestStatelessRNGInteger(TestCase):
         with self.assertRaisesRegex(RuntimeError, "key must have dtype uint64"):
             random.randint_(key, result, high=10)
 
+    @parametrize("dtype", all_int_dtypes)
+    @parametrize("full_range", [False, True])
+    @parametrize("batched", [False, True])
     @onlyAccelerator
-    def test_cross_device_consistency(self, device):
-        key_cpu = random.key(42)
-        key_dev = random.key(42, device=device)
+    def test_cross_device_consistency(self, device, dtype, full_range, batched):
+        if batched:
+            # 7 is not a multiple of elems_per_call (2 or 4), covering the tail path.
+            key_cpu = random.split(random.key(42), 3).unsqueeze(-2)
+            key_dev = random.split(random.key(42, device=device), 3).unsqueeze(-2)
+            shape = (3, 7)
+        else:
+            key_cpu = random.key(42)
+            key_dev = random.key(42, device=device)
+            shape = (1000,)
+        if full_range:
+            bounds = {"low": None, "high": None}
+        else:
+            bounds = {"low": -5 if dtype.is_signed else 5, "high": 100}
         # Integer reduction is deterministic, so results are bitwise identical.
         self.assertEqual(
-            random.randint(key_cpu, (1000,), low=-5, high=100),
-            random.randint(key_dev, (1000,), low=-5, high=100).cpu(),
+            random.randint(key_cpu, shape, dtype=dtype, **bounds),
+            random.randint(key_dev, shape, dtype=dtype, **bounds).cpu(),
         )
 
 
-instantiate_device_type_tests(TestStatelessRNGKey, globals(), only_for=("cpu", "cuda"))
-instantiate_device_type_tests(
-    TestStatelessRNGKeySplit, globals(), only_for=("cpu", "cuda")
-)
-instantiate_device_type_tests(
-    TestStatelessRNGKeyFoldIn, globals(), only_for=("cpu", "cuda")
-)
-instantiate_device_type_tests(
-    TestStatelessRNGDistribution, globals(), only_for=("cpu", "cuda")
-)
-instantiate_device_type_tests(
-    TestStatelessRNGCompile, globals(), only_for=("cpu", "cuda")
-)
-instantiate_device_type_tests(
-    TestStatelessRNGInteger, globals(), only_for=("cpu", "cuda")
-)
+instantiate_device_type_tests(TestStatelessRNGKey, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestStatelessRNGKeySplit, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestStatelessRNGKeyFoldIn, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestStatelessRNGDistribution, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestStatelessRNGCompile, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestStatelessRNGInteger, globals(), allow_xpu=True)
 
 
 if __name__ == "__main__":
