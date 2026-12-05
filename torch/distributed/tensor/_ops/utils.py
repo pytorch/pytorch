@@ -313,13 +313,20 @@ def partial_needs_reduce_for_dtype_cast(
     src_dtype: torch.dtype,
     target_dtype: torch.dtype | None,
 ) -> bool:
-    """Return True when reduce_op does not commute with the dtype cast."""
+    """Return True when the pending reduce_op must run before the dtype cast.
+
+    That is for any cast to bool, for max/min when a real dtype becomes
+    complex (complex numbers are unordered, so c10d cannot reduce them), for
+    sum/avg when a floating-point dtype becomes a non-floating-point one, and
+    for an integer sum when the target is floating-point, complex or a wider
+    integer (the pieces wrap in the source dtype).
+    """
     if target_dtype is None or src_dtype == target_dtype:
         return False
     if target_dtype == torch.bool:
         return True
     if reduce_op in ("max", "min"):
-        return False
+        return target_dtype.is_complex and not src_dtype.is_complex
     if src_dtype.is_floating_point:
         return not target_dtype.is_floating_point
     if reduce_op != "sum" or src_dtype.is_complex:
