@@ -4793,6 +4793,423 @@ torch.cuda.synchronize()
         g.instantiate()
         self.assertEqual(len(instantiated), 2)
 
+    def _memset_rewrite_hook(self, max_bytes=8192):
+        # Skip only where the hook is documented not to exist; anything else the
+        # factory raises is a failure.
+        if TEST_WITH_ROCM:
+            raise unittest.SkipTest("rewrite_small_memsets is CUDA-only")
+        if not torch.cuda._utils._HAS_CUDA_BINDINGS:
+            raise unittest.SkipTest("cuda-bindings is not installed")
+        from torch.cuda._utils import _ensure_cuda_version
+
+        try:
+            _ensure_cuda_version(13020, "")
+        except RuntimeError:
+            raise unittest.SkipTest(
+                "rewrite_small_memsets needs a CUDA 13.2+ driver and cuda-bindings 13.2+"
+            ) from None
+        hook = torch.cuda.graphs.rewrite_small_memsets(max_bytes=max_bytes)
+        # The fill-kernel cache is a module global: start from an empty one so each
+        # test exercises its own side captures, whatever ran before it.
+        patcher = patch.dict(torch.cuda.graphs._fill_kernel_cache, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return hook
+
+    def _capture_zeroing_graph(self, bufs, hook=None, add_one=False, **graph_kwargs):
+        # zero_() on a dense tensor records a cudaMemsetAsync, i.e. a memset node.
+        def body():
+            for b in bufs:
+                b.zero_()
+                if add_one:
+                    b.add_(1)
+
+        g = torch.cuda.CUDAGraph(keep_graph=graph_kwargs.pop("keep_graph", True))
+        if hook is not None:
+            g.register_capture_end_hook(hook)
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            body()
+        torch.cuda.current_stream().wait_stream(s)
+        with torch.cuda.graph(g, **graph_kwargs):
+            body()
+        return g
+
+    def _memset_node_count(self, g):
+        from cuda.bindings import driver as drv
+
+        from torch.cuda._graph_annotations import _get_graph_nodes, _get_node_type
+
+        return sum(
+            _get_node_type(nd) == drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET
+            for nd in _get_graph_nodes(g.raw_cuda_graph())
+        )
+
+    def _assert_replay_fills(self, g, bufs, expected):
+        for b in bufs:
+            b.fill_(7)
+        g.replay()
+        torch.cuda.synchronize()
+        for b in bufs:
+            self.assertEqual(b, torch.full_like(b, expected))
+
+    def _replay_event_names(self, g):
+        if not torch.profiler.kineto_available():
+            raise unittest.SkipTest("per-node GPU events need Kineto")
+        g.replay()
+        torch.cuda.synchronize()
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as prof:
+            g.replay()
+            torch.cuda.synchronize()
+        return [e.name for e in prof.events()]
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @parametrize("keep_graph", [False, True])
+    def test_graph_rewrite_small_memsets(self, keep_graph):
+        # Each buffer is zeroed and then incremented, so a replayed value of 1 shows
+        # the fill ran before the add; that the node kept its edges is checked on the
+        # graph itself in test_graph_rewrite_small_memsets_cross_stream_dependencies.
+        hook = self._memset_rewrite_hook()
+        bufs = [torch.ones(152, device="cuda") for _ in range(4)]  # 608 B each
+        # A misaligned, non-16-byte-multiple destination: a different cache key and the
+        # non-vectorized fill_ path.
+        backing = torch.ones(640, device="cuda", dtype=torch.uint8)
+        bufs.append(backing[3:608])  # 605 B at a 3-byte offset
+        large = torch.ones(1 << 16, device="cuda")  # 256 KiB, above the threshold
+
+        g = self._capture_zeroing_graph(bufs, hook, add_one=True, keep_graph=keep_graph)
+        self._assert_replay_fills(g, bufs, 1)
+        # The fill wrote exactly the slice: the bytes around it keep their value.
+        self.assertEqual(backing[:3], torch.ones_like(backing[:3]))
+        self.assertEqual(backing[608:], torch.ones_like(backing[608:]))
+        # A buffer above the threshold keeps its memset node.
+        g_large = self._capture_zeroing_graph([large], hook, add_one=True)
+        self.assertEqual(self._memset_node_count(g_large), 1)
+        self._assert_replay_fills(g_large, [large], 1)
+
+        # Opt-in: without the hook a graph is left as captured.
+        g_plain = self._capture_zeroing_graph(bufs[:4])
+        self.assertEqual(self._memset_node_count(g_plain), 4)
+        # The hook also works on an already captured graph, and is idempotent.
+        hook(g_plain)
+        hook(g_plain)
+        self.assertEqual(self._memset_node_count(g_plain), 0)
+        self._assert_replay_fills(g_plain, bufs[:4], 0)
+
+        # What replays, for both keep_graph modes (needs Kineto, so it comes last).
+        names = self._replay_event_names(g)
+        self.assertFalse(any("Memset" in n for n in names), names)
+        self.assertTrue(any("fill" in n.lower() for n in names), names)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_rewrite_small_memsets_cross_stream_dependencies(self):
+        # producer on stream A -> zero_ on stream B -> consumer on A: the rewritten
+        # node must keep both the incoming and the outgoing cross-stream edges. The
+        # replayed values cannot show a dropped edge (it only makes the result
+        # timing-dependent), so the topology is compared on the graph itself.
+        hook = self._memset_rewrite_hook()
+        from cuda.bindings import driver as drv
+
+        from torch.cuda._graph_annotations import _get_graph_nodes, _get_node_type
+        from torch.cuda._utils import _check_cuda_bindings
+
+        def neighbours(node):
+            _, _, n = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, 0))
+            deps, _, _ = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, n))
+            _, _, m = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(node, 0))
+            outs, _, _ = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(node, m))
+            return {int(d) for d in deps}, {int(o) for o in outs}
+
+        src = torch.ones(152, device="cuda")
+        buf = torch.ones(152, device="cuda")
+        out = torch.zeros(152, device="cuda")
+        g = torch.cuda.CUDAGraph(keep_graph=True)
+        s_a = torch.cuda.Stream()
+        s_b = torch.cuda.Stream()
+        s_a.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s_a):
+            with torch.cuda.graph(g, stream=s_a):
+                src.mul_(2)  # producer
+                s_b.wait_stream(s_a)
+                with torch.cuda.stream(s_b):
+                    buf.zero_()  # memset on the side stream
+                s_a.wait_stream(s_b)
+                out.copy_(src + buf)  # consumer: 2 * src + 0
+        torch.cuda.current_stream().wait_stream(s_a)
+
+        raw = g.raw_cuda_graph()
+        before = {int(nd): nd for nd in _get_graph_nodes(raw)}
+        memsets = [
+            nd
+            for nd in before.values()
+            if _get_node_type(nd) == drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET
+        ]
+        self.assertEqual(len(memsets), 1)
+        deps, outs = neighbours(memsets[0])
+        self.assertTrue(deps, "the memset node should depend on the producer")
+        self.assertTrue(outs, "the consumer should depend on the memset node")
+
+        hook(g)
+        after = {int(nd): nd for nd in _get_graph_nodes(raw)}
+        self.assertNotIn(int(memsets[0]), after)
+        added = [nd for h, nd in after.items() if h not in before]
+        self.assertEqual(len(added), 1)
+        self.assertEqual(
+            _get_node_type(added[0]), drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
+        )
+        self.assertEqual(neighbours(added[0]), (deps, outs))
+
+        src.fill_(1)
+        buf.fill_(5)
+        g.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(out, torch.full_like(out, 2))
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
+    def test_graph_rewrite_small_memsets_second_device(self):
+        # The fill-kernel cache is keyed by device: a capture on cuda:1 must not reuse the
+        # kernel captured for cuda:0, and its side capture must run on cuda:1.
+        hook = self._memset_rewrite_hook()
+
+        def capture(dev):
+            with torch.cuda.device(dev):
+                bufs = [torch.ones(152, device=dev) for _ in range(4)]
+                # torch.cuda.graph's default capture stream is a process-wide stream on the
+                # device of the first capture; capture on an explicit stream of this device.
+                g = self._capture_zeroing_graph(
+                    bufs, hook, add_one=True, stream=torch.cuda.Stream()
+                )
+                return g, bufs
+
+        g0, bufs0 = capture("cuda:0")
+        g1, bufs1 = capture("cuda:1")
+        self.assertEqual(
+            sorted({key[0] for key in torch.cuda.graphs._fill_kernel_cache}), [0, 1]
+        )
+        self.assertEqual(self._memset_node_count(g0), 0)
+        self.assertEqual(self._memset_node_count(g1), 0)
+        with torch.cuda.device("cuda:1"):
+            self._assert_replay_fills(g1, bufs1, 1)
+        self._assert_replay_fills(g0, bufs0, 1)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_rewrite_small_memsets_with_batch_mem_op_node(self):
+        # cuStreamWriteValue32 under capture records a BATCH_MEM_OP node, whose type the
+        # runtime cudaGraphNodeGetType cannot report; the hook must still run.
+        hook = self._memset_rewrite_hook()
+        from cuda.bindings import driver as drv
+
+        from torch.cuda._graph_annotations import _get_graph_nodes, _get_node_type
+
+        bufs = [torch.ones(152, device="cuda") for _ in range(4)]
+        flag = torch.zeros(1, device="cuda", dtype=torch.int32)
+        g = torch.cuda.CUDAGraph(keep_graph=True)
+        g.register_capture_end_hook(hook)
+        s = torch.cuda.Stream()
+        with torch.cuda.graph(g, stream=s):
+            for b in bufs:
+                b.zero_()
+            (err,) = drv.cuStreamWriteValue32(s.cuda_stream, flag.data_ptr(), 1, 0)
+        if err != drv.CUresult.CUDA_SUCCESS:
+            self.skipTest(f"cuStreamWriteValue32 not available: {err}")
+        types = {_get_node_type(nd) for nd in _get_graph_nodes(g.raw_cuda_graph())}
+        self.assertIn(drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_BATCH_MEM_OP, types)
+        self.assertNotIn(drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET, types)
+        flag.zero_()
+        self._assert_replay_fills(g, bufs, 0)
+        self.assertEqual(flag.item(), 1)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @parametrize("failing_step", ["fill_", "capture_begin"])
+    def test_graph_rewrite_small_memsets_side_capture_failure(self, failing_step):
+        # If the side capture fails -- the fill_ raises, or capture_begin raises after
+        # the stream has started capturing -- the error propagates, and the capture is
+        # ended first: otherwise the hook's stream stays in capture and every later
+        # side capture (and every unsafe CUDA call of this thread) fails.
+        hook = self._memset_rewrite_hook()
+        bufs = [torch.ones(152, device="cuda") for _ in range(4)]
+        real_begin = torch._C._CUDAGraph.capture_begin
+
+        def failing_fill(*args, **kwargs):
+            raise RuntimeError("injected side capture failure")
+
+        def failing_begin(graph, pool=None, capture_error_mode="global"):
+            real_begin(graph, pool, capture_error_mode)
+            if type(graph) is torch._C._CUDAGraph:  # the side graph, not a CUDAGraph
+                raise RuntimeError("injected side capture failure")
+
+        if failing_step == "fill_":
+            injection = patch.object(torch.Tensor, "fill_", failing_fill)
+        else:
+            injection = patch.object(
+                torch._C._CUDAGraph, "capture_begin", failing_begin
+            )
+        g = self._capture_zeroing_graph(bufs)
+        with injection, self.assertRaisesRegex(RuntimeError, "injected side capture"):
+            hook(g)
+        stream = torch.cuda.graphs._fill_capture_streams[bufs[0].get_device()]
+        with torch.cuda.stream(stream):
+            self.assertFalse(torch.cuda.is_current_stream_capturing())
+        self.assertEqual(self._memset_node_count(g), 4)
+        hook(g)  # nothing was left behind: the same graph is rewritten now
+        self.assertEqual(self._memset_node_count(g), 0)
+        self._assert_replay_fills(g, bufs, 0)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_rewrite_small_memsets_invisible_to_dispatch_modes(self):
+        # The side fill_ is not the user's op: an active TorchDispatchMode must not
+        # see it, and the input-liveness tracker (a dispatch mode that is still
+        # active when capture-end hooks run) must not record the temporary alias of
+        # the memset destination as a graph input, which would make replay raise
+        # "dead tensor(s)" once that alias is gone.
+        hook = self._memset_rewrite_hook()
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        seen = []
+
+        class Recorder(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                seen.append(str(func))
+                return func(*args, **(kwargs or {}))
+
+        bufs = [torch.ones(152, device="cuda") for _ in range(4)]
+        with Recorder():
+            g = self._capture_zeroing_graph(bufs, hook)
+        self.assertEqual(self._memset_node_count(g), 0)
+        self.assertTrue(any("zero_" in name for name in seen), seen)
+        self.assertFalse(any("fill" in name for name in seen), seen)
+
+        # Input liveness: use a memset whose destination dispatch never saw (the
+        # semaphore buffer a large reduction zeroes internally), so the only tensor
+        # that could be recorded for it is the side capture's temporary alias.
+        big = torch.randn(8192, 8192, device="cuda")
+
+        def capture_sum(hook):
+            g = torch.cuda.CUDAGraph(keep_graph=True)
+            if hook is not None:
+                g.register_capture_end_hook(hook)
+            with torch.cuda.graph(g, check_input_liveness=True):
+                out = torch.sum(big)
+            return g, out
+
+        g, _ = capture_sum(None)
+        internal_memsets = self._memset_node_count(g)
+        self.assertGreater(
+            internal_memsets,
+            0,
+            "expected the reduction to record a memset node; "
+            "did the reduction lowering change?",
+        )
+        torch.cuda.graphs._fill_kernel_cache.clear()
+        g, out = capture_sum(hook)
+        self.assertLess(self._memset_node_count(g), internal_memsets)
+        self.assertTrue(torch.cuda.graphs._fill_kernel_cache)
+        gc.collect()
+        g.replay()  # raises if a dead tensor was recorded as an input
+        torch.cuda.synchronize()
+        self.assertEqual(out, big.sum())
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_rewrite_small_memsets_side_capture_is_thread_local(self):
+        # The side capture must not make CUDA calls of other threads illegal: it
+        # runs in "thread_local" mode on a stream of its own, not on a pooled one,
+        # and that stream is non-blocking -- while a blocking stream captures, CUDA
+        # rejects every call against the default (legacy) stream of the context.
+        hook = self._memset_rewrite_hook()
+        from cuda.bindings import runtime as rt
+
+        from torch.cuda._utils import _check_cuda_bindings
+
+        modes = []
+        default_stream_capturing = []
+        real_begin = torch._C._CUDAGraph.capture_begin
+
+        def spy(graph, pool=None, capture_error_mode="global"):
+            real_begin(graph, pool, capture_error_mode)
+            if type(graph) is torch._C._CUDAGraph:  # the side graph, not a CUDAGraph
+                modes.append(capture_error_mode)
+                # A call against the default stream while the side capture is open:
+                # raises cudaErrorStreamCaptureImplicit if the side stream is blocking.
+                with torch.cuda.stream(torch.cuda.default_stream()):
+                    default_stream_capturing.append(
+                        torch.cuda.is_current_stream_capturing()
+                    )
+
+        bufs = [torch.ones(152, device="cuda") for _ in range(4)]
+        with patch.object(torch._C._CUDAGraph, "capture_begin", spy):
+            g = self._capture_zeroing_graph(bufs, hook)
+        self.assertEqual(modes, ["thread_local"])  # one key, one side capture
+        self.assertEqual(default_stream_capturing, [False])
+        self.assertEqual(self._memset_node_count(g), 0)
+        stream = torch.cuda.graphs._fill_capture_streams[bufs[0].get_device()]
+        self.assertIsInstance(stream, torch.cuda.ExternalStream)
+        flags = _check_cuda_bindings(rt.cudaStreamGetFlags(stream.cuda_stream))
+        self.assertEqual(flags & rt.cudaStreamNonBlocking, rt.cudaStreamNonBlocking)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_rewrite_small_memsets_raises_with_mem_alloc_node(self):
+        # A graph that holds a memory-allocation node does not allow nodes to be
+        # destroyed, so the memset node cannot be replaced: the hook raises.
+        hook = self._memset_rewrite_hook()
+        from cuda.bindings import runtime as rt
+
+        from torch.cuda._utils import _check_cuda_bindings
+
+        bufs = [torch.ones(152, device="cuda") for _ in range(2)]
+        g = self._capture_zeroing_graph(bufs)
+        params = rt.cudaMemAllocNodeParams()
+        params.poolProps.allocType = (
+            rt.cudaMemAllocationType.cudaMemAllocationTypePinned
+        )
+        params.poolProps.location.type = (
+            rt.cudaMemLocationType.cudaMemLocationTypeDevice
+        )
+        params.poolProps.location.id = bufs[0].get_device()
+        params.bytesize = 4096
+        _check_cuda_bindings(
+            rt.cudaGraphAddMemAllocNode(g.raw_cuda_graph(), [], 0, params)
+        )
+        with self.assertRaisesRegex(RuntimeError, "CUDA error"):
+            hook(g)
+        self.assertEqual(self._memset_node_count(g), 2)  # no memset node was removed
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_rewrite_small_memsets_requirements(self):
+        # Asking for the hook without cuda-bindings or with a bad threshold raises
+        # instead of returning a hook that does nothing.
+        if torch.version.hip is not None:
+            with self.assertRaisesRegex(RuntimeError, "only supported on Nvidia CUDA"):
+                torch.cuda.graphs.rewrite_small_memsets()
+            return
+        with patch.object(torch.cuda.graphs, "_cuda_runtime", None):
+            with self.assertRaisesRegex(RuntimeError, "cuda-bindings"):
+                torch.cuda.graphs.rewrite_small_memsets()
+        self._memset_rewrite_hook()  # skips where the requirements are not met
+        with self.assertRaisesRegex(ValueError, "max_bytes must be positive"):
+            torch.cuda.graphs.rewrite_small_memsets(max_bytes=0)
+
     def _capture_trivial_graph(self):
         g = torch.cuda.CUDAGraph()
         x = torch.zeros(8, device="cuda")
