@@ -1919,6 +1919,7 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch.bincount",
         "torch.binomial",
         "torch.bitwise_and",
+        "torch.bitwise_count",
         "torch.bitwise_left_shift",
         "torch.bitwise_not",
         "torch.bitwise_or",
