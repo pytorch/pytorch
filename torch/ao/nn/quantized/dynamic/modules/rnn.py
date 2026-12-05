@@ -688,7 +688,7 @@ class LSTM(RNNBase):
 
 
 class GRU(RNNBase):
-    r"""Applies a multi-layer gated recurrent unit (GRU) RNN to an input sequence.
+    r"""Applies a dynamically quantized multi-layer gated recurrent unit (GRU) to an input sequence.
 
 
     For each element in the input sequence, each layer computes the following
