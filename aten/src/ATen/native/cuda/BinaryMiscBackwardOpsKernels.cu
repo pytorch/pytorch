@@ -5,7 +5,6 @@
 
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
-#include <ATen/OpMathType.h>
 #include <ATen/native/DispatchStub.h>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/cuda/Loops.cuh>
@@ -48,9 +47,7 @@ void sigmoid_backward_kernel_cuda(TensorIteratorBase& iter) {
   } else {
     AT_DISPATCH_FLOATING_TYPES_AND2(at::ScalarType::Half, at::ScalarType::BFloat16, dtype, "sigmoid_backward_cuda", [&]() {
       gpu_kernel(iter, []GPU_LAMBDA(scalar_t a, scalar_t b) -> scalar_t {
-        using opmath_t = at::opmath_type<scalar_t>;
-        const auto b_ = static_cast<opmath_t>(b);
-        return static_cast<opmath_t>(a) * (opmath_t(1) - b_) * b_;
+        return a * (scalar_t(1.) - b) * b;
       });
     });
   }
@@ -121,9 +118,7 @@ void tanh_backward_kernel_cuda(TensorIteratorBase& iter) {
   } else {
     AT_DISPATCH_FLOATING_TYPES_AND2(at::ScalarType::Half, at::ScalarType::BFloat16, dtype, "tanh_backward_cuda", [&]() {
       gpu_kernel(iter, [] GPU_LAMBDA(scalar_t a, scalar_t b) -> scalar_t {
-        using opmath_t = at::opmath_type<scalar_t>;
-        const auto b_ = static_cast<opmath_t>(b);
-        return static_cast<opmath_t>(a) * (opmath_t(1) - b_ * b_);
+        return a * (scalar_t{1.} - b * b);
       });
     });
   }
