@@ -7,11 +7,7 @@ from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.nn import Linear, Module
 from torch.nn.parallel import DistributedDataParallel
 from torch.optim import SGD
-from torch.testing._internal.common_device_type import (
-    Capability,
-    instantiate_device_type_tests,
-    requires_capabilities,
-)
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import FSDPTestContinuous, get_full_params
 from torch.testing._internal.common_utils import (
@@ -33,13 +29,13 @@ if TEST_WITH_DEV_DBG_ASAN:
 
 
 class Model(Module):
-    def __init__(self, wrap_fsdp):
+    def __init__(self, wrap_fsdp, device):
         super().__init__()
         # keep everything deterministic for model initialization
         torch.manual_seed(0)
         self.inner = Linear(4, 4)
         if wrap_fsdp:
-            self.inner = FSDP(self.inner)
+            self.inner = FSDP(self.inner, device_id=device)
         self.outer = Linear(4, 5)
 
     def forward(self, x):
@@ -53,16 +49,15 @@ class TestMultiForward(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
 
     def _dist_train(self, device, wrap_fsdp):
-        device_type = torch.device(device).type
         # keep everything deterministic for input data
         torch.manual_seed(0)
-        model = Model(wrap_fsdp).to(device_type)
+        model = Model(wrap_fsdp, device).to(device)
         if wrap_fsdp:
-            model = FSDP(model, device_id=device_type)
+            model = FSDP(model, device_id=device)
         else:
-            model = DistributedDataParallel(model, device_ids=[device_type])
+            model = DistributedDataParallel(model, device_ids=[device.index])
         optim = SGD(model.parameters(), lr=0.1)
-        in_data = torch.rand(64, 4).to(device_type)
+        in_data = torch.rand(64, 4).to(device)
         in_data.requires_grad = True
         for _ in range(3):
             out = model(in_data)
@@ -73,9 +68,9 @@ class TestMultiForward(FSDPTestContinuous):
             return get_full_params(model)
         return list(model.parameters())
 
-    @requires_capabilities(Capability.distributed.backend, Capability.distributed.fsdp)
     @skip_if_lt_x_gpu(2)
     def test_multi_forward(self, device):
+        device = torch.device(torch.device(device).type, self.rank)
         # DDP
         ddp_state = self._dist_train(device, wrap_fsdp=False)
         # FSDP
@@ -84,10 +79,7 @@ class TestMultiForward(FSDPTestContinuous):
 
 
 instantiate_device_type_tests(
-    TestMultiForward,
-    globals(),
-    except_for=("cpu",),
-    allow_xpu=True,
+    TestMultiForward, globals(), except_for=("cpu",), allow_xpu=True
 )
 if __name__ == "__main__":
     run_tests()

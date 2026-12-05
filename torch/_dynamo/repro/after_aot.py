@@ -66,11 +66,11 @@ import torch
 import torch.fx as fx
 import torch.nn as nn
 from torch._dynamo.debug_utils import (
-    _cuda_system_info_comment,
     AccuracyError,
     backend_accuracy_fails,
     BuckTargetWriter,
     cast_to_fp64,
+    device_system_info_comment,
     extra_deps,
     extra_imports,
     generate_config_string,
@@ -86,6 +86,7 @@ from torch._dynamo.debug_utils import (
 )
 from torch._dynamo.utils import clone_inputs, counters, same
 from torch._environment import is_fbcode
+from torch._functorch.fx_minifier import symbolic_meta_leaves
 from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
 from torch._inductor.cpp_builder import normalize_path_separator
 from torch._library.fake_class_registry import FakeScriptObject
@@ -135,7 +136,7 @@ def _find_repeat_interleave_constraints(
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Sequence
 
     from torch._inductor.compile_fx import _CompileFxCallable, _CompileFxKwargs
     from torch._inductor.output_code import OutputCode
@@ -220,7 +221,7 @@ def setup_fake_process_groups(
         group_info: dict mapping group_name -> {'size': group_size, 'rank': rank}
     """
     import torch.distributed as dist
-    from torch.testing._internal.distributed.fake_pg import FakeStore
+    from torch.distributed._backends.fake import FakeStore
 
     if not group_info:
         return
@@ -303,8 +304,9 @@ def wrap_compiler_debug(
         compile_region_name: str | None = None,
         **kwargs: Unpack[_CompileFxKwargs],
     ) -> OutputCode:
-        from torch._subclasses import FakeTensorMode
+        from torch._subclasses.fake_tensor import FakeTensorMode
 
+        is_inference = kwargs.get("is_inference", False)
         compiler_fn = functools.partial(
             unconfigured_compiler_fn,
             compile_region_name=compile_region_name,
@@ -335,12 +337,14 @@ def wrap_compiler_debug(
                         fx.GraphModule(gm, orig_graph),
                         example_inputs,
                         compiler_name,
+                        is_inference=is_inference,
                     )
                 elif config.repro_level == 2:
                     dump_to_minify(
                         fx.GraphModule(gm, orig_graph),
                         example_inputs,
                         compiler_name,
+                        is_inference=is_inference,
                     )
                 log.error("CompilerError")
             raise
@@ -381,7 +385,10 @@ def wrap_compiler_debug(
             if config.repro_level == 3:
                 # Always dump the original module in case we have segfaults
                 dump_to_minify(
-                    fx.GraphModule(gm, orig_graph), real_inputs, compiler_name
+                    fx.GraphModule(gm, orig_graph),
+                    real_inputs,
+                    compiler_name,
+                    is_inference=is_inference,
                 )
 
             if config.repro_level == 4:
@@ -405,11 +412,13 @@ def wrap_compiler_debug(
                         fx.GraphModule(gm, orig_graph),
                         real_inputs,
                         f"{compiler_name}_accuracy",
+                        is_inference=is_inference,
                     )
                     dump_to_minify(
                         fx.GraphModule(gm, orig_graph),
                         real_inputs,
                         f"{compiler_name}_accuracy",
+                        is_inference=is_inference,
                     )
                     raise AccuracyError("Bad accuracy detected")
                 else:
@@ -435,12 +444,14 @@ def wrap_compiler_debug(
                             fx.GraphModule(gm, orig_graph),
                             copy_tensor_attrs,
                             compiler_name,
+                            is_inference=is_inference,
                         )
                     elif config.repro_level == 2:
                         dump_to_minify(
                             fx.GraphModule(gm, orig_graph),
                             copy_tensor_attrs,
                             compiler_name,
+                            is_inference=is_inference,
                         )
                     raise
 
@@ -545,7 +556,6 @@ def generate_compiler_repro_string(
         distributed_imports = textwrap.dedent(
             """
 import torch.distributed as dist
-from torch.testing._internal.distributed.fake_pg import FakeStore
         """
         ).strip()
 
@@ -601,7 +611,7 @@ if "__compile_source__" in globals():
             model_str += f"# torch cuda version: {torch.version.cuda}\n"
         if hasattr(torch.version, "git_version"):
             model_str += f"# torch git version: {torch.version.git_version}\n\n\n"
-        model_str += _cuda_system_info_comment()
+        model_str += device_system_info_comment(args)
 
     kernel_side_table_prefix = (
         "torch._higher_order_ops.triton_kernel_wrap.kernel_side_table"
@@ -750,10 +760,21 @@ if "__compile_source__" in globals():
     used_syms = {}
 
     # Extract from graph placeholders and their corresponding arguments
+    placeholder_nodes = [node for node in gm.graph.nodes if node.op == "placeholder"]
     placeholder_targets = fx_placeholder_targets(gm)
-    for placeholder, arg in zip(placeholder_targets, args):
+    for placeholder_node, placeholder, arg in zip(
+        placeholder_nodes, placeholder_targets, args
+    ):
         if isinstance(arg, (int, torch.SymInt)):
-            writer.symint(placeholder, arg)
+            placeholder_val = placeholder_node.meta.get("val")
+            if (
+                isinstance(arg, int)
+                and isinstance(placeholder_val, torch.SymInt)
+                and placeholder_val.node.hint == arg
+            ):
+                writer.symint(placeholder, placeholder_val)
+            else:
+                writer.symint(placeholder, arg)
         elif isinstance(arg, torch.Tensor):
             # TODO: improve these names with FQN
             writer.tensor(placeholder, arg)
@@ -831,7 +852,9 @@ if "__compile_source__" in globals():
                     f"    _output_size = reader.args[{output_size_idx}]"
                 )
                 writer._lines.append(
-                    "    if isinstance(_repeats, torch.Tensor) and _repeats.dtype == torch.int64:"
+                    "    if isinstance(_repeats, torch.Tensor) and "
+                    "_repeats.dtype in (torch.int32, torch.int64) and "
+                    "_repeats.numel() > 0:"
                 )
                 writer._lines.append("        _n = _repeats.numel()")
                 writer._lines.append("        _repeats.fill_(_output_size // _n)")
@@ -858,6 +881,7 @@ def save_graph_repro(
     tracing_mode: str | None = None,
     check_str: str | None = None,
     stable_hash: bool = False,
+    is_inference: bool = False,
 ) -> None:
     if any(
         isinstance(arg, torch.fx.experimental._backward_state.BackwardState)
@@ -891,6 +915,10 @@ def save_graph_repro(
         tracing_mode = "real"
         if any(
             has_free_symbols(a) for a in args if not isinstance(a, FakeScriptObject)
+        ) or any(
+            has_free_symbols(symbolic_meta_leaves(node.meta.get(meta_name)))
+            for node in gm.graph.nodes
+            for meta_name in ("val", "example_value")
         ):
             tracing_mode = "symbolic"
     fd.write("if __name__ == '__main__':\n")
@@ -906,10 +934,12 @@ def save_graph_repro(
     fd.write(
         f"    with torch.no_grad():\n"
         f"        run_repro(mod, load_args, accuracy={accuracy!r}, command={command!r}, "
-        f"save_dir={save_dir!r}, tracing_mode={tracing_mode!r}, check_str={check_str!r})\n"
+        f"save_dir={save_dir!r}, tracing_mode={tracing_mode!r}, check_str={check_str!r}, "
+        f"is_inference={is_inference!r})\n"
         f"        # To run it separately, do \n"
         f"        # mod, args = run_repro(mod, load_args, accuracy={accuracy!r}, command='get_args', "
-        f"save_dir={save_dir!r}, tracing_mode={tracing_mode!r}, check_str={check_str!r})\n"
+        f"save_dir={save_dir!r}, tracing_mode={tracing_mode!r}, check_str={check_str!r}, "
+        f"is_inference={is_inference!r})\n"
         f"        # mod(*args)"
     )
 
@@ -924,6 +954,7 @@ def dump_compiler_graph_state(
     compiler_name: str,
     *,
     accuracy: str | bool | None = None,
+    is_inference: bool = False,
 ) -> None:
     subdir = os.path.join(minifier_dir(), "checkpoints")
     if not os.path.exists(subdir):
@@ -934,7 +965,13 @@ def dump_compiler_graph_state(
     )
     with open(file_name, "w") as fd:
         save_graph_repro(
-            fd, gm, args, compiler_name, save_dir=subdir, accuracy=accuracy
+            fd,
+            gm,
+            args,
+            compiler_name,
+            save_dir=subdir,
+            accuracy=accuracy,
+            is_inference=is_inference,
         )
     curdir = os.getcwd()
     repro_path = os.path.join(curdir, "repro.py")
@@ -953,14 +990,26 @@ def dump_compiler_graph_state(
 
 
 def dump_to_minify(
-    gm: torch.fx.GraphModule, args: Sequence[Any], compiler_name: str
+    gm: torch.fx.GraphModule,
+    args: Sequence[Any],
+    compiler_name: str,
+    *,
+    is_inference: bool = False,
 ) -> None:
     out = io.StringIO()
     # TODO: factor this out
     subdir = os.path.join(minifier_dir(), "checkpoints")
     if not os.path.exists(subdir):
         os.makedirs(subdir, exist_ok=True)
-    save_graph_repro(out, gm, args, compiler_name, save_dir=subdir, command="minify")
+    save_graph_repro(
+        out,
+        gm,
+        args,
+        compiler_name,
+        save_dir=subdir,
+        command="minify",
+        is_inference=is_inference,
+    )
     return helper_for_dump_minify(out.getvalue())
 
 
@@ -973,6 +1022,7 @@ def isolate_fails(
     accuracy: bool | str | None = None,
     tracing_mode: str | None = None,
     check_str: str | None = None,
+    is_inference: bool = False,
 ) -> bool:
     if env is None:
         env = {}
@@ -991,6 +1041,7 @@ def isolate_fails(
             accuracy=accuracy,
             tracing_mode=tracing_mode,
             check_str=check_str,
+            is_inference=is_inference,
         )
     # with open(file_name, "r") as fd:
     #     print(fd.read())
@@ -1015,12 +1066,19 @@ def isolate_fails(
 
         stdout.seek(0)
         stderr.seek(0)
+        # errors="replace": the subprocess can emit non-UTF-8 bytes (e.g. HIP
+        # runtime output on ROCm); a strict decode here kills minification
+        # before repro.py is written. Mirrors #190696's harness-side fix.
         print(
-            textwrap.indent(stdout.read().decode("utf-8"), prefix=">>  "),
+            textwrap.indent(
+                stdout.read().decode("utf-8", errors="replace"), prefix=">>  "
+            ),
             file=sys.stdout,
         )
         print(
-            textwrap.indent(stderr.read().decode("utf-8"), prefix=">>  "),
+            textwrap.indent(
+                stderr.read().decode("utf-8", errors="replace"), prefix=">>  "
+            ),
             file=sys.stderr,
         )
         # print(f"Isolated test failed - {file_name}")
@@ -1033,7 +1091,11 @@ def isolate_fails(
 
 
 def inductor_fails(
-    fx_g: torch.fx.GraphModule, args: Sequence[Any], check_str: str | None = None
+    fx_g: torch.fx.GraphModule,
+    args: Sequence[Any],
+    check_str: str | None = None,
+    *,
+    is_inference: bool = False,
 ) -> bool:
     has_gpu = any(
         isinstance(arg, torch.Tensor) and arg.device.type != "cpu" for arg in args
@@ -1061,7 +1123,7 @@ def inductor_fails(
 
     try:
         compile_args = _get_compile_args(fx_g, args)
-        compile_mod = compile_fx_inner(fx_g, compile_args)
+        compile_mod = compile_fx_inner(fx_g, compile_args, is_inference=is_inference)
         if isinstance(compile_mod, str):
             raise AssertionError("compile_fx_inner should not return a string")
         compile_mod(args)
@@ -1081,13 +1143,16 @@ def inductor_accuracy_fails(
     *,
     require_fp64: bool = False,
     ignore_non_fp: bool = False,
+    is_inference: bool = False,
 ) -> bool:
     from torch._inductor.compile_fx import compile_fx_inner
 
     def _compile_with_symbolic_args(
         gm: torch.fx.GraphModule, inputs: list[Any]
     ) -> torch.fx.GraphModule:
-        return compile_fx_inner(gm, _get_compile_args(gm, inputs))  # type: ignore[return-value]
+        return compile_fx_inner(  # type: ignore[return-value]
+            gm, _get_compile_args(gm, inputs), is_inference=is_inference
+        )
 
     return backend_aot_accuracy_fails(
         fx_g,
@@ -1258,23 +1323,35 @@ def _get_compile_args(mod: torch.fx.GraphModule, args: Sequence[Any]) -> Sequenc
     For tracing_mode='real', concrete args are fine — we must NOT extract
     FakeTensor metadata because different nodes may have FakeTensors from
     different FakeTensorModes, causing a FakeTensorMode mismatch assertion
-    in Inductor.  We detect symbolic tracing by checking for SymInt values,
+    in Inductor.  We detect symbolic tracing by checking for free symbols in
+    the placeholder metadata (SymInt inputs or symbolic FakeTensor shapes),
     which only exist when tracing_mode='symbolic'.
     """
     placeholders = [n for n in mod.graph.nodes if n.op == "placeholder"]
     if not placeholders:
         return args
     # Only extract metadata if the graph was traced with symbolic mode.
-    # SymInt values in placeholder metadata are the reliable indicator —
     # FakeTensors appear in both real and symbolic modes, but only symbolic
-    # tracing creates SymInts for integer inputs.
-    has_symint = any(isinstance(n.meta.get("val"), torch.SymInt) for n in placeholders)
-    if not has_symint:
+    # tracing gives them symbolic sizes or creates SymInts for integer inputs.
+    if not any(
+        has_free_symbols(symbolic_meta_leaves(n.meta.get("val"))) for n in placeholders
+    ):
         return args
     return [n.meta.get("val", a) for n, a in zip(placeholders, args)]
 
 
-ACCURACY_FAILS: dict[str, Callable[[torch.fx.GraphModule, Any], bool]] = {
+class _AccuracyFailsFn(typing.Protocol):
+    def __call__(
+        self,
+        fx_g: torch.fx.GraphModule,
+        args: Sequence[Any],
+        check_str: str | None = None,
+        *,
+        is_inference: bool = False,
+    ) -> bool: ...
+
+
+ACCURACY_FAILS: dict[str, _AccuracyFailsFn] = {
     "": inductor_fails,
     # This might look inverted but it's not.  strict_accuracy means "we will
     # minify any time we see anything that diverges", whereas accuracy is more
@@ -1291,7 +1368,8 @@ def repro_minifier_query(options: ReproOptions, mod: nn.Module, load_args: Any) 
     mod, args = repro_common(options, mod, load_args)
     fail_fn = functools.partial(
         ACCURACY_FAILS[options.accuracy],
-        check_str=options.check_str,  # type: ignore[call-arg]
+        check_str=options.check_str,
+        is_inference=options.is_inference,
     )
     if fail_fn(mod, args):
         sys.exit(1)
@@ -1317,9 +1395,13 @@ def repro_minify(options: ReproOptions, mod: nn.Module, load_args: Any) -> None:
             save_dir=options.save_dir,
             accuracy=options.accuracy,
             tracing_mode=options.tracing_mode,
+            is_inference=options.is_inference,
         )
     else:
-        module_fails = ACCURACY_FAILS[options.accuracy]
+        module_fails = functools.partial(
+            ACCURACY_FAILS[options.accuracy],
+            is_inference=options.is_inference,
+        )
 
     with config.patch(repro_after=None), _minifier_sanity_guard() as sanity:
         minifier(
@@ -1327,7 +1409,9 @@ def repro_minify(options: ReproOptions, mod: nn.Module, load_args: Any) -> None:
             args,
             module_fails=functools.partial(module_fails, check_str=options.check_str),
             dump_state=functools.partial(
-                dump_compiler_graph_state, compiler_name=compiler_name
+                dump_compiler_graph_state,
+                compiler_name=compiler_name,
+                is_inference=options.is_inference,
             ),
             save_dir=options.save_dir,
             offload_to_disk=options.offload_to_disk,
@@ -1353,7 +1437,9 @@ def repro_analyze(options: ReproOptions, mod: nn.Module, load_args: Any) -> None
     compile_mod = copy.deepcopy(mod)
     compile_args = _get_compile_args(compile_mod, args)
     with tqdm(desc="Compiling"):
-        compiled = compile_fx_inner(compile_mod, compile_args)
+        compiled = compile_fx_inner(
+            compile_mod, compile_args, is_inference=options.is_inference
+        )
     total = counters["inductor"]["intermediate_hooks"]
 
     known_names = set()
@@ -1385,7 +1471,7 @@ def repro_analyze(options: ReproOptions, mod: nn.Module, load_args: Any) -> None
         if new_args:
             raise AssertionError("new_args should be empty after compiled() call")
 
-    def compare_tuples(t1: tuple[Unpack[_Ts]], t2: tuple[Unpack[_Ts]]) -> str | None:
+    def compare_tuples(t1: tuple[*_Ts], t2: tuple[*_Ts]) -> str | None:
         diff_indices = [i for i in range(len(t1)) if t1[i] != t2[i]]
         diff_values = [(t1[i], t2[i]) for i in diff_indices]
 
@@ -1505,7 +1591,9 @@ def repro_run(options: ReproOptions, mod: nn.Module, load_args: Any) -> None:
 
     compile_mod = copy.deepcopy(mod)
     compile_args = _get_compile_args(compile_mod, args)
-    compiled = compile_fx_inner(compile_mod, compile_args)
+    compiled = compile_fx_inner(
+        compile_mod, compile_args, is_inference=options.is_inference
+    )
     if isinstance(compiled, str):
         raise AssertionError("compile_fx_inner should not return a string")
 
@@ -1543,6 +1631,7 @@ def run_repro(
     tracing_mode: str | None = None,
     patch_code: str | None = None,
     check_str: str | None = None,
+    is_inference: bool = False,
     **kwargs: Any,
 ) -> Any:
     for k in kwargs:
@@ -1573,6 +1662,7 @@ default settings on this script:
   {tracing_mode=}
   {save_dir=}
   {check_str=}
+  {is_inference=}
 """,
         formatter_class=argparse.RawTextHelpFormatter,
     )
@@ -1648,6 +1738,20 @@ divergences--you just might not end up with a useful repro in the end.""",
             default=tracing_mode,
             help="how to trace the repro module into a GraphModule with metadata",
         )
+        inference_group = parser.add_mutually_exclusive_group()
+        inference_group.add_argument(
+            "--is-inference",
+            dest="is_inference",
+            action="store_true",
+            help="compile the repro as an inference graph",
+        )
+        inference_group.add_argument(
+            "--no-is-inference",
+            dest="is_inference",
+            action="store_false",
+            help="compile the repro as a training graph",
+        )
+        parser.set_defaults(is_inference=is_inference)
 
     subparsers = parser.add_subparsers(
         dest="command", metavar="{run,minify,analyze}", required=True
