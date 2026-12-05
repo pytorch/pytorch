@@ -4074,9 +4074,61 @@ def forward(self, arg0_1, arg1_1):
         self.assertEqual(compiled(*make_ok()), f(*make_ok()))
         with self.assertRaisesRegex(
             RuntimeError,
-            r"mixed \._base rebuild requires a contiguous synthetic base at storage offset 0",
+            r"contiguous base at storage offset 0",
         ):
             compiled(*make_bad())
+
+    def test_merge_view_inputs_mixed_base_states_runtime_alias_offset_check(self):
+        # gen_alias_from_base bakes the traced alias storage_offset into
+        # as_strided, and TensorCheck does not guard it under static shapes.
+        # A later call that only moves the ._base=None alias must raise.
+        def f(a, b):
+            out = a + b
+            a.mul_(2)
+            return out
+
+        def make_ok():
+            x = torch.arange(10.0)
+            a = x[0:5]
+            b = torch.empty(0)
+            b.set_(x.untyped_storage(), 0, (5,), (1,))
+            return [a, b]
+
+        def make_bad():
+            x = torch.arange(10.0)
+            a = x[0:5]
+            b = torch.empty(0)
+            b.set_(x.untyped_storage(), 3, (5,), (1,))
+            return [a, b]
+
+        torch._dynamo.reset()
+        compiled = torch.compile(f, backend="aot_eager")
+        self.assertEqual(compiled(*make_ok()), f(*make_ok()))
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"storage_offset changed from 0",
+        ):
+            compiled(*make_bad())
+
+    def test_merge_view_inputs_storage_only_no_runtime_rebuild_check(self):
+        # Storage-only groups (every alias has ._base=None) must not get the
+        # mixed-state runtime rebuild checks. A conj mismatch here used to raise
+        # a misleading mixed-state RuntimeError on every call when checks were
+        # attached to all ._base=None aliases.
+        def f(a, b):
+            a.mul_(2)
+            return a.real + b.real
+
+        def make_inputs():
+            x = torch.arange(4.0, dtype=torch.complex64)
+            a = x.detach()
+            b = x.conj().detach()
+            return [a, b]
+
+        torch._dynamo.reset()
+        compiled = torch.compile(f, backend="aot_eager")
+        # Must not raise the mixed-state rebuild RuntimeError.
+        compiled(*make_inputs())
 
     def test_output_aliases_multiple_inputs_get_correct_one(self):
         # a and b are aliased, but have different shapes
