@@ -16,9 +16,6 @@ from torch.distributed.tensor.placement_types import Partial, Placement, Replica
 aten = torch.ops.aten
 prims = torch.ops.prims
 
-# Linear pointwise ops, split by linearity type.
-unary_linear_ops = [aten.to.dtype]
-
 
 def _common_pointwise_single_dim_strategy(
     partial_extra_rules: list[list[Placement | _ShardingPlaceholder]] | None = None,
@@ -180,6 +177,11 @@ _BINARY_ADDITIVE_RULES: list[list[Placement]] = [
 for op in binary_additive_ops:
     _register_single_dim_pointwise(op, _BINARY_ADDITIVE_RULES)
 
+# complex(re, im) = re + i * im is linear in both args, so it takes add's sum/avg
+# rules. Those have no max/min rows, which complex must not get either: complex
+# numbers are unordered, so c10d cannot reduce a complex Partial("max"/"min").
+_register_single_dim_pointwise(aten.complex.default, _BINARY_ADDITIVE_RULES)
+
 # mul: partials propagate through either arg. div: only through numerator.
 binary_mul_ops = [
     aten.mul.Tensor,
@@ -252,6 +254,10 @@ for op in scalar_linear_ops:
 # to a number can give a different result when applied before the reduction.
 # This excludes sign, sgn and nan_to_num (NaN -> 0): for P(max) of [nan, 5],
 # sign(max(nan, 5)) = 0 but max(sign(nan), sign(5)) = 1.
+# Conversely, ops must not map a number to NaN, including +-inf. This excludes
+# special_modified_bessel_i1 (NaN at +-inf): for P(max) of [-inf, 5] the result
+# is i1(5), but max(i1(-inf), i1(5)) is NaN where the reduction propagates NaN;
+# for [inf, 5] it is NaN, but NCCL ignores the NaN and returns i1(5).
 non_decreasing_unary_ops = [
     aten.asinh.default,
     aten.asinh_.default,
@@ -305,8 +311,6 @@ non_decreasing_unary_ops = [
     aten.trunc.out,
     # hardshrink: x if |x|>lambd else 0. Non-decreasing on entire domain.
     aten.hardshrink.default,
-    # I1(x) is monotonically non-decreasing for all real x.
-    aten.special_modified_bessel_i1.default,
     # threshold(x, t, v): x if x > t else v. Non-decreasing for v <= t (the
     # common case, including the default v=0, t=0).
     aten.threshold.default,
@@ -388,7 +392,6 @@ for op in [aten.special_xlog1py.default, aten.special_xlog1py.other_scalar]:
 # All-partial-preserving unary ops: P(x)->P(x) for all x.
 # TODO: positive should be removed once CIA (Copy Is All) optimizes it away.
 all_partial_preserving_unary_ops = [
-    aten.to.dtype,
     aten.positive.default,
 ]
 

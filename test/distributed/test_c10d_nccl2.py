@@ -2,6 +2,7 @@
 #
 # Tests specific to the in-tree torchcomms NCCL backends.
 
+import contextlib
 import ctypes
 import gc
 import glob
@@ -16,6 +17,7 @@ import threading
 import time
 import unittest
 import weakref
+from collections.abc import Iterator
 from datetime import timedelta
 from unittest import mock
 
@@ -412,11 +414,11 @@ def _wait_done(fut: torch.futures.Future, timeout: float = 60.0):
 
 class ProcessGroupNCCL2Test(MultiProcContinuousTest):
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         return "nccl2"
 
-    @classmethod
-    def device_type(cls) -> str:
+    @property
+    def device_type(self) -> str:
         return "cuda"
 
     @property
@@ -918,6 +920,22 @@ def _psk_options(psk: str | None) -> "dist.ProcessGroupNCCL.Options":
     return opts
 
 
+def _skip_if_key_refused(e: RuntimeError) -> None:
+    # NCCLX, which fbcode builds link, refuses keys: it authenticates peers with
+    # job certificates instead.
+    if "refuses a pre-shared key" in str(e):
+        raise unittest.SkipTest("NCCL refuses ncclSetEncryption keys") from e
+
+
+@contextlib.contextmanager
+def _key_accepted() -> Iterator[None]:
+    try:
+        yield
+    except RuntimeError as e:
+        _skip_if_key_refused(e)
+        raise
+
+
 @unittest.skipIf(TEST_WITH_ROCM, "ncclSetEncryption is not supported on ROCm")
 @requires_nccl_version((2, 32, 3), "Need NCCL 2.32.3+ for ncclSetEncryption")
 class ProcessGroupNCCL2EncryptionTest(MultiProcessTestCase):
@@ -964,7 +982,8 @@ class ProcessGroupNCCL2EncryptionTest(MultiProcessTestCase):
         with self.assertRaisesRegex(RuntimeError, "ncclSetEncryption failed"):
             self._new_pg("x" * 31)
         # Failed keys are not applied, so this is still the first group.
-        self._new_pg(_TEST_PSK)
+        with _key_accepted():
+            self._new_pg(_TEST_PSK)
         self._new_pg(_TEST_PSK)
         self._new_pg(None)
         with self.assertRaisesRegex(RuntimeError, "differs"):
@@ -986,7 +1005,8 @@ class ProcessGroupNCCL2EncryptionTest(MultiProcessTestCase):
                 self._new_pg(None)
         self.assertNotIn(bad_psk, str(cm.exception))
         with mock.patch.dict(os.environ, {"TORCH_NCCL_ENCRYPTION_PSK": _TEST_PSK}):
-            self._new_pg(None)
+            with _key_accepted():
+                self._new_pg(None)
             with self.assertRaisesRegex(RuntimeError, "differs"):
                 self._new_pg(_TEST_PSK[::-1])
         self._new_pg(_TEST_PSK)
@@ -1045,6 +1065,7 @@ class ProcessGroupNCCL2EncryptionTest(MultiProcessTestCase):
                 pg_options=_psk_options(_TEST_PSK),
             )
         except RuntimeError as e:
+            _skip_if_key_refused(e)
             # Both ranks fail locally before connecting.
             self.assertRegex(
                 str(e),
@@ -1061,11 +1082,11 @@ class _ProcessGroupNCCL2OptionsTest(MultiProcContinuousTest):
     """Base for groups initialized with backend specific options."""
 
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         return "nccl2"
 
-    @classmethod
-    def device_type(cls) -> str:
+    @property
+    def device_type(self) -> str:
         return "cuda"
 
     @property
@@ -1098,7 +1119,7 @@ class ProcessGroupNCCL2CommPtrTest(_ProcessGroupNCCL2OptionsTest):
 
 class ProcessGroupNCCLLazyCommPtrTest(ProcessGroupNCCL2CommPtrTest):
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         return "nccl-lazy"
 
 
@@ -1151,7 +1172,7 @@ class ProcessGroupNCCL2LazyInitTest(_ProcessGroupNCCL2OptionsTest):
 
 class ProcessGroupNCCLLazyLazyInitTest(ProcessGroupNCCL2LazyInitTest):
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         return "nccl-lazy"
 
 
@@ -1561,8 +1582,11 @@ class ProcessGroupNCCL2EagerNewGroupTest(_ProcessGroupNCCL2OptionsTest):
             raise AssertionError("Expected rdvz_file to not be None")
         os.environ["LOCAL_RANK"] = str(rank)
         store = dist.FileStore(rdvz_file, world_size)
+        device = cls.device_type
+        if isinstance(device, property):
+            device = device.fget(cls)
         dist.init_process_group(
-            backend=cls.backend_str(),
+            backend=cls.backend_str(device),
             world_size=world_size,
             rank=rank,
             store=store,
@@ -1953,7 +1977,7 @@ class ProcessGroupNCCL2TimingTest(_ProcessGroupNCCL2OptionsTest):
 
 class ProcessGroupNCCLLazyTimingTest(ProcessGroupNCCL2TimingTest):
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         return "nccl-lazy"
 
 
@@ -2011,11 +2035,11 @@ class _ProcessGroupNCCL2SubgroupTest(MultiProcContinuousTest):
     """
 
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         return "nccl2"
 
-    @classmethod
-    def device_type(cls) -> str:
+    @property
+    def device_type(self) -> str:
         return "cuda"
 
     @property
@@ -2374,11 +2398,11 @@ class ProcessGroupNCCL2DumpTimeoutBoundTest(_ProcessGroupNCCL2SubgroupTest):
 
 class ProcessGroupNCCL2ExpandableSegmentsTest(MultiProcContinuousTest):
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         return "nccl2"
 
-    @classmethod
-    def device_type(cls) -> str:
+    @property
+    def device_type(self) -> str:
         return "cuda"
 
     @property
@@ -2418,11 +2442,11 @@ class ProcessGroupNCCL2MemPoolTest(MultiProcContinuousTest):
     Megatron's nccl_allocator drives (megatron/core/nccl_allocator.py)."""
 
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         return "nccl2"
 
-    @classmethod
-    def device_type(cls) -> str:
+    @property
+    def device_type(self) -> str:
         return "cuda"
 
     @property
@@ -2544,7 +2568,7 @@ class ProcessGroupNCCL2MemPoolTest(MultiProcContinuousTest):
 
 class ProcessGroupNCCLLazyMemPoolTest(ProcessGroupNCCL2MemPoolTest):
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         return "nccl-lazy"
 
     @requires_nccl()
@@ -2590,11 +2614,11 @@ class ProcessGroupNCCL2MemPoolNoWindowTest(MultiProcContinuousTest):
     every NCCL_WIN_COLL_SYMMETRIC registration fails."""
 
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         return "nccl2"
 
-    @classmethod
-    def device_type(cls) -> str:
+    @property
+    def device_type(self) -> str:
         return "cuda"
 
     @property
@@ -2633,7 +2657,7 @@ class ProcessGroupNCCL2MemPoolNoWindowTest(MultiProcContinuousTest):
 
 class ProcessGroupNCCLLazyTest(ProcessGroupNCCL2Test):
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         return "nccl-lazy"
 
     @requires_nccl()
@@ -2686,7 +2710,7 @@ class ProcessGroupNCCLLazyTest(ProcessGroupNCCL2Test):
 
 class ProcessGroupNCCLLazyNonblockingTest(ProcessGroupNCCL2NonblockingTest):
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         return "nccl-lazy"
 
     @unittest.skip("nccl-lazy does not support communicator shrink")
@@ -2719,11 +2743,11 @@ class _DeterministicNVLSTest(MultiProcContinuousTest):
     preset_nccl_algo: str | None = None
 
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         return "nccl2"
 
-    @classmethod
-    def device_type(cls) -> str:
+    @property
+    def device_type(self) -> str:
         return "cuda"
 
     @property
@@ -2786,11 +2810,11 @@ class ProcessGroupNCCL2ObservabilityTest(MultiProcContinuousTest):
     """What nccl2 reports about a collective to profilers and flight recorders."""
 
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         return "nccl2"
 
-    @classmethod
-    def device_type(cls) -> str:
+    @property
+    def device_type(self) -> str:
         return "cuda"
 
     @property
@@ -2811,7 +2835,7 @@ class ProcessGroupNCCL2ObservabilityTest(MultiProcContinuousTest):
         # (process group, sequence number).
         groups = [
             dist.new_group(
-                backend=self.backend_str(),
+                backend=self.backend_str(self.device_type),
                 use_local_synchronization=True,
                 timeout=timedelta(seconds=60),
             )
