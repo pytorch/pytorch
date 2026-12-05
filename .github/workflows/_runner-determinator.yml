@@ -58,6 +58,9 @@ on:
       ci-docker-hash:
         description: "Git tree hash of .ci/docker, used as the suffix of CI docker image tags"
         value: ${{ jobs.runner-determinator.outputs.ci-docker-hash }}
+      ci-docker-prefix:
+        description: '"trusted/" to pull CI images from pytorch/trusted/ci-image, empty for pytorch/ci-image'
+        value: ${{ jobs.runner-determinator.outputs.ci-docker-prefix }}
 
 jobs:
   runner-determinator:
@@ -71,6 +74,7 @@ jobs:
       scale-config-label-type: ${{ steps.set-condition.outputs.scale-config-label-type }}
       lf-runners: ${{ steps.set-condition.outputs.lf-runners }}
       ci-docker-hash: ${{ steps.ci-docker-hash.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ steps.ci-docker-hash.outputs.ci-docker-prefix }}
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       ISSUE_NUMBER: ${{ inputs.issue_number }}
@@ -143,8 +147,29 @@ jobs:
       - name: Compute .ci/docker tree hash
         id: ci-docker-hash
         shell: bash
+        env:
+          TRUSTED_REF: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/nightly' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/tags/v')) }}
+          # main, or the release branch a PR targets. Stacked PRs target another
+          # PR's branch, whose tree no trusted build has, so they compare with main.
+          BASE_REF: ${{ (github.base_ref == 'main' || startsWith(github.base_ref, 'release/')) && github.base_ref || 'main' }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         run: |
-          echo "ci-docker-hash=$(git -C pr-head rev-parse HEAD:.ci/docker)" >> "$GITHUB_OUTPUT"
+          hash="$(git -C pr-head rev-parse HEAD:.ci/docker)"
+          echo "ci-docker-hash=${hash}" >> "$GITHUB_OUTPUT"
+
+          # The trusted images (pytorch/trusted/ci-image) hold every tree main and
+          # release have built: use them there and on PRs that don't change
+          # .ci/docker since their merge-base. PRs that do use their own images in
+          # pytorch/ci-image.
+          prefix=""
+          if [[ "${TRUSTED_REF}" == "true" ]]; then
+            prefix="trusted/"
+          elif merge_base="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${BASE_REF}...${HEAD_SHA}?per_page=1" --jq .merge_base_commit.sha)" &&
+              git -C pr-head fetch --quiet --depth=1 --filter=blob:none origin "${merge_base}" &&
+              [[ "${hash}" == "$(git -C pr-head rev-parse FETCH_HEAD:.ci/docker)" ]]; then
+            prefix="trusted/"
+          fi
+          echo "ci-docker-prefix=${prefix}" >> "$GITHUB_OUTPUT"
 
       - name: Install dependencies
         run: python3 -m pip install urllib3==1.26.18 PyGithub==2.3.0
