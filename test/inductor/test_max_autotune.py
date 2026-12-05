@@ -92,9 +92,13 @@ from torch._inductor.select_algorithm import (
 )
 from torch._prims_common import compute_required_storage_length
 from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FP8, SM90OrLater
-from torch.testing._internal.common_device_type import largeTensorTest
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    largeTensorTest,
+)
 from torch.testing._internal.common_utils import (
     _static_skip_if,
+    HardwareClassification,
     instantiate_parametrized_tests,
     IS_WINDOWS,
     parametrize,
@@ -5274,6 +5278,8 @@ class TestTemplateConfigPruning(TestCase):
 
 
 class TestMaxAutotunePrecompile(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_precompilation_threads(self):
         import threading
         from typing import Any
@@ -5344,43 +5350,6 @@ class TestMaxAutotunePrecompile(TestCase):
                     )
         finally:
             V.set_debug_handler(old_debug_handler)
-
-    def test_filled_cache_precompile(self):
-        def fn(a, b, c):
-            a = (a @ b) @ c
-            a, b, c = (t.to(torch.float16) for t in [a, b, c])
-            return (a @ b) @ c
-
-        fn_c = torch.compile(mode="max-autotune-no-cudagraphs")(fn)
-        inputs = [torch.rand([256, 256], device=GPU_TYPE) for _ in range(3)]
-        from torch._dynamo.utils import counters
-
-        self.assertEqual(fn(*inputs), fn_c(*inputs), atol=1e-2, rtol=1e-2)
-
-        torch._dynamo.reset()
-        counters.clear()
-
-        fn_c = torch.compile(mode="max-autotune-no-cudagraphs")(fn)
-        self.assertEqual(counters["inductor"]["select_algorithm_precompile"], 0)
-
-    @config.patch(autotune_local_cache=False, autotune_remote_cache=False)
-    @unittest.skipIf(config.triton.native_matmul, "native matmul has counter 0")
-    def test_precompilations(self):
-        def fn(a, b, c):
-            a = (a @ b) @ c
-            a, b, c = (t.to(torch.float16) for t in [a, b, c])
-            return (a @ b) @ c
-
-        fn_c = torch.compile(mode="max-autotune-no-cudagraphs")(fn)
-        # Scale down so float16 doesn't overflow: rand [0,1) -> (a@b)@c has elements in [0, 256^2).
-        # float16 max ~65504, so we keep values in a safe range (e.g. scale by 1/256).
-        inputs = [torch.rand([256, 256], device=GPU_TYPE) / 256.0 for _ in range(3)]
-
-        torch.testing.assert_close(fn_c(*inputs), fn(*inputs), atol=1e-2, rtol=1e-2)
-
-        from torch._dynamo.utils import counters
-
-        self.assertEqual(counters["inductor"]["select_algorithm_precompile"], 2)
 
 
 @instantiate_parametrized_tests
@@ -5682,8 +5651,50 @@ class TestMaxAutotuneSubproc(TestCase):
             torch.testing.assert_close(y1, y1_expected)
 
 
-@instantiate_parametrized_tests
+class TestMaxAutotunePrecompileAccelerator(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_filled_cache_precompile(self, device):
+        def fn(a, b, c):
+            a = (a @ b) @ c
+            a, b, c = (t.to(torch.float16) for t in [a, b, c])
+            return (a @ b) @ c
+
+        fn_c = torch.compile(mode="max-autotune-no-cudagraphs")(fn)
+        inputs = [torch.rand([256, 256], device=device) for _ in range(3)]
+        from torch._dynamo.utils import counters
+
+        self.assertEqual(fn(*inputs), fn_c(*inputs), atol=1e-2, rtol=1e-2)
+
+        torch._dynamo.reset()
+        counters.clear()
+
+        fn_c = torch.compile(mode="max-autotune-no-cudagraphs")(fn)
+        self.assertEqual(counters["inductor"]["select_algorithm_precompile"], 0)
+
+    @config.patch(autotune_local_cache=False, autotune_remote_cache=False)
+    @unittest.skipIf(config.triton.native_matmul, "native matmul has counter 0")
+    def test_precompilations(self, device):
+        def fn(a, b, c):
+            a = (a @ b) @ c
+            a, b, c = (t.to(torch.float16) for t in [a, b, c])
+            return (a @ b) @ c
+
+        fn_c = torch.compile(mode="max-autotune-no-cudagraphs")(fn)
+        # Scale down so float16 doesn't overflow: rand [0,1) -> (a@b)@c has elements in [0, 256^2).
+        # float16 max ~65504, so we keep values in a safe range (e.g. scale by 1/256).
+        inputs = [torch.rand([256, 256], device=device) / 256.0 for _ in range(3)]
+
+        torch.testing.assert_close(fn_c(*inputs), fn(*inputs), atol=1e-2, rtol=1e-2)
+
+        from torch._dynamo.utils import counters
+
+        self.assertEqual(counters["inductor"]["select_algorithm_precompile"], 2)
+
+
 class TestMaxAutotuneRemoteCache(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def setUp(self):
         super().setUp()
         PatchCaches.setUp()
@@ -5696,13 +5707,13 @@ class TestMaxAutotuneRemoteCache(TestCase):
     @config.patch(
         {"compile_threads": 1, "prologue_fusion": False}
     )  # Worker processes do not register PatchCaches() properly
-    def test_max_autotune_remote_caching(self, dynamic: bool):
+    def test_max_autotune_remote_caching(self, device, dynamic: bool):
         def mm(a, b):
             a = torch.sin(a)
             return a @ b
 
-        a = torch.randn(100, 10).to(GPU_TYPE)
-        b = torch.randn(10, 100).to(GPU_TYPE)
+        a = torch.randn(100, 10).to(device)
+        b = torch.randn(10, 100).to(device)
 
         class Model(torch.nn.Module):
             def forward(self, x, y):
@@ -5711,8 +5722,8 @@ class TestMaxAutotuneRemoteCache(TestCase):
         def f(x, y):
             return Model()(x, y)
 
-        x = torch.randn(100, 100).to(GPU_TYPE)
-        y = torch.randn(100, 100).to(GPU_TYPE)
+        x = torch.randn(100, 100).to(device)
+        y = torch.randn(100, 100).to(device)
 
         with (
             config.patch(
@@ -5761,6 +5772,8 @@ class _TestTritonTemplateCaller(TritonTemplateCaller):
 
 
 class TestTuningProcess(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def check_healthy(self, p: TuningProcess, device: int | None = None):
         result = random.random()
         bmreq = _TestBenchmarkRequest(result, device=device)
@@ -9173,6 +9186,22 @@ class TestTDMEndToEnd(TestCase):
         # output stays legal, so requiring none anywhere would over-constrain.
         self.assertNotIn("tl.make_tensor_descriptor(in_ptr", "\n".join(code))
         torch.testing.assert_close(result, fn(strided), atol=1e-3, rtol=1e-3)
+
+
+instantiate_device_type_tests(
+    TestMaxAutotunePrecompileAccelerator,
+    globals(),
+    except_for="cpu",
+    allow_mps=True,
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestMaxAutotuneRemoteCache,
+    globals(),
+    except_for="cpu",
+    allow_mps=True,
+    allow_xpu=True,
+)
 
 
 if __name__ == "__main__":
