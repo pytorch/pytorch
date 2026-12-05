@@ -385,7 +385,11 @@ class TestRePatternPolyfills(TestCase):
             ]
 
         x = torch.ones(1)
-        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+        # Run eagerly first: on 3.14 the first use of Template compiles and
+        # caches Template.pattern on the class, which Dynamo cannot replay.
+        expected = fn(x)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x), expected)
 
 
 if __name__ == "__main__":
