@@ -1157,7 +1157,8 @@ std::optional<c10::ScalarType> out_dtype) {
     mat_b.dtype() == at::kBFloat16 &&
     out_dtype.value_or(at::kBFloat16) == at::kBFloat16
   );
-  if (scaled_mm_arch_allowed(/*sm90_only=*/true, /*sm100_only=*/true) && a_b_and_out_are_bf16) {
+  if (scaled_mm_arch_allowed(/*sm90_only=*/true, /*sm100_only=*/true) && a_b_and_out_are_bf16 &&
+      at::cuda::detail::bf16bf16_grouped_mm_built_for_device()) {
     return GroupedMMKernel::Cutlass;
   }
 #elif defined(USE_ROCM_CK_GEMM)
