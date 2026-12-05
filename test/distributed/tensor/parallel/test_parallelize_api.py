@@ -13,7 +13,7 @@ from torch.distributed.tensor.parallel.style import (
     PrepareModuleOutput,
     RowwiseParallel,
 )
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_utils import HardwareClassification, run_tests
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
     DTensorContinuousTestBase,
@@ -34,6 +34,8 @@ class DummyModule(torch.nn.Module):
 
 
 class TensorParallelAPITests(DTensorContinuousTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     _gpu_num = torch.accelerator.device_count()
     world_size = _gpu_num if _gpu_num % 2 == 0 and _gpu_num > 4 else 4
 
