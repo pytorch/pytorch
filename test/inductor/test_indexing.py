@@ -41,6 +41,7 @@ from torch.testing._internal.inductor_utils import (
     HAS_CPU,
     HAS_CUDA_AND_TRITON,
     HAS_GPU,
+    HAS_XPU_AND_TRITON,
 )
 from torch.utils._sympy.functions import (
     FloorDiv,
@@ -1369,7 +1370,9 @@ class TestOptimizationHintWideUnbackedSubstitution(InductorTestCase):
 
 @instantiate_parametrized_tests
 class ReductionInvariantIndexingTests(InductorTestCase):
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON, "requires CUDA or XPU and Triton"
+    )
     @parametrize("persistent_reductions", [False, True])
     def test_reduction_invariant_masked_index_load(self, persistent_reductions):
         def fn(index, source0, source1, value0, value1):
@@ -1415,7 +1418,9 @@ class ReductionInvariantIndexingTests(InductorTestCase):
                 "for r0_offset in tl.range"
             ).run(kernel)
 
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON, "requires CUDA or XPU and Triton"
+    )
     @parametrize("row_dtype", [torch.float32, torch.bfloat16, torch.bool])
     def test_reduction_invariant_masked_load_dtypes(self, row_dtype):
         def fn(row, value0, value1):
@@ -1450,7 +1455,9 @@ class ReductionInvariantIndexingTests(InductorTestCase):
             REDUCTION_INVARIANT_X_LOAD
         ).run(kernel)
 
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON, "requires CUDA or XPU and Triton"
+    )
     @config.patch(force_disable_caches=True)
     def test_reduction_invariant_load_direct_reduction(self):
         def fn(row0, row1):
@@ -1474,7 +1481,9 @@ class ReductionInvariantIndexingTests(InductorTestCase):
             kernels[0]
         )
 
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON, "requires CUDA or XPU and Triton"
+    )
     @parametrize("persistent_reductions", [False, True])
     def test_reduction_invariant_indirect_load(self, persistent_reductions):
         def fn(index, source, value0, value1):
@@ -1513,7 +1522,9 @@ class ReductionInvariantIndexingTests(InductorTestCase):
         else:
             FileCheck().check("for r0_offset in tl.range").run(kernel)
 
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON, "requires CUDA or XPU and Triton"
+    )
     @config.patch(
         {
             "force_disable_caches": True,
@@ -1548,7 +1559,9 @@ class ReductionInvariantIndexingTests(InductorTestCase):
             "tl.store"
         ).check_regex(indirect_load).run(reduction_kernels[0])
 
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON, "requires CUDA or XPU and Triton"
+    )
     @config.patch(
         {
             "force_disable_caches": True,
@@ -1575,7 +1588,9 @@ class ReductionInvariantIndexingTests(InductorTestCase):
             "\n".join(kernels)
         )
 
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON, "requires CUDA or XPU and Triton"
+    )
     @parametrize("persistent_reductions", [False, True])
     @config.patch(
         {
@@ -1617,7 +1632,9 @@ class ReductionInvariantIndexingTests(InductorTestCase):
         self.assertEqual(1, len(kernels))
         FileCheck().check_regex(REDUCTION_INVARIANT_YX_LOAD).run(kernels[0])
 
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON, "requires CUDA or XPU and Triton"
+    )
     @config.patch(
         {
             "benchmark_combo_kernel": False,
@@ -1673,7 +1690,9 @@ class ReductionInvariantIndexingTests(InductorTestCase):
             REDUCTION_INVARIANT_YX_LOAD
         ).run(code[0])
 
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON, "requires CUDA or XPU and Triton"
+    )
     @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
     @config.patch(
         {
@@ -1734,7 +1753,9 @@ class ReductionInvariantIndexingTests(InductorTestCase):
             REDUCTION_INVARIANT_X_LOAD
         ).check_regex(REDUCTION_INVARIANT_X_LOAD).run(code[0])
 
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON, "requires CUDA or XPU and Triton"
+    )
     @parametrize("pointwise_dependency", ["address", "predicate"])
     @config.patch(
         {
@@ -1797,7 +1818,9 @@ class ReductionInvariantIndexingTests(InductorTestCase):
             reduction_kernels[0]
         )
 
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON, "requires CUDA or XPU and Triton"
+    )
     @config.patch(force_disable_caches=True)
     def test_reduction_dependent_pointer_keeps_masked_index_load_dense(self):
         def fn(index, source, left):
@@ -1818,7 +1841,9 @@ class ReductionInvariantIndexingTests(InductorTestCase):
         self.assertEqual(1, len(kernels))
         FileCheck().check_regex(r"tl\.load\([^\n]*r0_[^\n]*R0_BLOCK").run(kernels[0])
 
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON, "requires CUDA or XPU and Triton"
+    )
     @config.patch(force_disable_caches=True)
     def test_reduction_dependent_mask_keeps_masked_index_load_dense(self):
         def fn(index, source, value):
@@ -1839,7 +1864,9 @@ class ReductionInvariantIndexingTests(InductorTestCase):
         self.assertEqual(1, len(kernels))
         FileCheck().check_regex(DENSE_X_INDEX_LOAD).run(kernels[0])
 
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON, "requires CUDA or XPU and Triton"
+    )
     @config.patch(
         {
             "force_disable_caches": True,
@@ -1865,7 +1892,9 @@ class ReductionInvariantIndexingTests(InductorTestCase):
         self.assertEqual(1, len(kernels))
         FileCheck().check_regex(DENSE_X_INDEX_LOAD).run(kernels[0])
 
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
+    @unittest.skipUnless(
+        HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON, "requires CUDA or XPU and Triton"
+    )
     @parametrize("dense_indexing", [False, True])
     @config.patch(
         {
