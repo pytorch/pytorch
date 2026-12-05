@@ -1,6 +1,5 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/core/Tensor.h>
-#include <cmath>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -41,7 +40,7 @@ void isin_sorting(
   // test element, which leaves the set of values unchanged.
   if (isFloatingType(common_dtype)) {
     Tensor nan_mask = test_elements_flat.isnan();
-    Tensor replacement_index = nan_mask.to(kByte).argmin();
+    Tensor replacement_index = nan_mask.view(kByte).argmin();
     test_elements_flat = at::where(
         nan_mask,
         test_elements_flat.index_select(0, replacement_index),
@@ -68,12 +67,11 @@ TORCH_IMPL_FUNC(isin_Tensor_Tensor_out_cuda)
     return;
   }
 
-  // Heuristic taken from numpy's implementation.
-  // See
-  // https://github.com/numpy/numpy/blob/fb215c76967739268de71aa4bda55dd1b062bc2e/numpy/lib/arraysetops.py#L575
-  if (test_elements.numel() <
-      static_cast<int64_t>(
-          10.0f * std::pow(static_cast<double>(elements.numel()), 0.145))) {
+  // Tuned on NVIDIA and AMD GPUs, see
+  // https://github.com/pytorch/pytorch/pull/193198#issuecomment-7396335896
+  constexpr int64_t kMaxBruteForceNumel = 6000000;
+  if (test_elements.numel() <= 1 ||
+      test_elements.numel() < kMaxBruteForceNumel / elements.numel()) {
     isin_default_kernel_gpu(elements, test_elements, invert, out);
   } else {
     isin_sorting(elements, test_elements, invert, out);
