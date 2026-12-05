@@ -1,5 +1,7 @@
 # Owner(s): ["module: inductor"]
 
+import functools
+import re
 import unittest
 from unittest import mock
 from unittest.mock import patch
@@ -7,12 +9,14 @@ from unittest.mock import patch
 import torch
 import torch._inductor.config as inductor_config
 import torch.nn.functional as F
+import torch.utils._pytree as pytree
 from torch import nn
 from torch._dynamo.utils import same
 from torch._inductor import metrics, utils
 from torch._inductor.choices import InductorChoices
 from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen.common import BackendFeature
+from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
 from torch._inductor.codegen.triton import FixedTritonConfig, TritonScheduling
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.runtime.triton_heuristics import persistent_reduction
@@ -20,6 +24,7 @@ from torch._inductor.scheduler import BaseScheduling, MixOrderReduction
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.virtualized import V
 from torch.testing import FileCheck
+from torch.testing._internal.common_cuda import SM80OrLater
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     largeTensorTest,
@@ -1721,6 +1726,154 @@ class MixOrderReductionTest(TestBase):
         self.assertTrue(same((ref, ref_args), (act, args), tol=1e-3))
         self.assertEqual(metrics.codegen_mix_order_reduction, 1)
         self.assertRegex(code, rf"xnumel = {d}\n *r0_numel = {W}\n")
+
+
+def _run_scaled_sums(x, scale, x_view=(8, 128), scale_view=(8, 1)):
+    y = x.float().view(-1, *x_view) * scale.float().view(-1, *scale_view)
+    y = y.view(x.shape)
+    return y.sum(1), y.sum(0)
+
+
+@unittest.skipIf(
+    GPU_TYPE != "cuda" or torch.version.hip is not None or not SM80OrLater,
+    "reduction run loads require NVIDIA Ampere or newer",
+)
+@inductor_config.patch(
+    {
+        "triton.cooperative_reductions": False,
+        "triton.force_cooperative_reductions": False,
+        "triton.mix_order_reduction": True,
+        "force_disable_caches": True,
+    }
+)
+@instantiate_parametrized_tests
+class ReductionRunLoadTest(TestBase):
+    def inputs(self, width, scale_shape, dtype=torch.float32, *, rows=32769):
+        # Odd row counts exercise the row mask. Small integers give exact sums.
+        x = torch.randint(-4, 5, (rows, width), device=GPU_TYPE, dtype=dtype)
+        scale = torch.randint(-4, 5, scale_shape, device=GPU_TYPE, dtype=dtype)
+        return x, scale
+
+    def compile(self, f, args, mix_order_kernels=1, *, exact=False):
+        out, (code,) = utils.run_and_get_code(torch.compile(f), *args)
+        if exact:
+            self.assertEqual(out, f(*args), atol=0, rtol=0)
+        else:
+            ref = f(*pytree.tree_map(lambda arg: arg.double(), args))
+            self.assertEqual(out, ref, atol=1e-3, rtol=1e-3, exact_dtype=False)
+        self.assertEqual(metrics.codegen_mix_order_reduction, mix_order_kernels)
+        return code
+
+    def assert_run_load(self, code, runs, run, block="XBLOCK", index_dtype=""):
+        arange = rf"(tmp\d+) = tl\.arange\(0, {runs}\)\[None, :\]"
+        arange += rf"{re.escape(index_dtype)}\n"
+        kernels = [k for k in code.split("@triton.jit") if re.search(arange, k)]
+        self.assertEqual(len(kernels), 1, f"expected one kernel with {arange}")
+        kernel = kernels[0]
+        (run_index,) = re.findall(arange, kernel)
+        # The scale is loaded once at the run index and then expanded.
+        ((value, ptr, index),) = re.findall(
+            rf"(tmp\d+) = tl\.load\((in_ptr\d+) \+ \((.*\b{run_index}\b.*?)\), ",
+            kernel,
+        )
+        self.assertNotIn("r0_", index)
+        self.assertEqual(kernel.count(f"tl.load({ptr} "), 1)
+        self.assertIn(
+            f"tl.reshape(tl.broadcast_to({value}[:, :, None], [{block}, {runs}, {run}]), "
+            f"[{block}, R0_BLOCK])",
+            kernel,
+        )
+
+    def assert_gather(self, code, run):
+        self.assertRegex(
+            code, rf"tl\.load\(in_ptr\d+ \+ \([^\n]*\br0_\w*\s*//\s*{run}\b"
+        )
+
+    @parametrize(
+        "x_view,scale_view",
+        (
+            ((2, 4, 128), (1, 4, 1)),  # (r0 // 128) % 4
+            ((2, 2, 2, 128), (2, 1, 2, 1)),  # r0 // 512 and (r0 // 128) % 2
+        ),
+    )
+    def test_index_forms(self, x_view, scale_view):
+        f = functools.partial(_run_scaled_sums, x_view=x_view, scale_view=scale_view)
+        code = self.compile(f, self.inputs(1024, (32769, 4)), exact=True)
+        self.assert_run_load(code, runs=8, run=128)
+
+    @parametrize("loop_ordering_after_fusion", (False, True))
+    def test_bf16(self, loop_ordering_after_fusion):
+        f = functools.partial(_run_scaled_sums, x_view=(8, 64))
+        args = self.inputs(512, (32769, 8), torch.bfloat16)
+        with inductor_config.patch(
+            "loop_ordering_after_fusion", loop_ordering_after_fusion
+        ):
+            code = self.compile(f, args, exact=True)
+        self.assert_run_load(code, runs=8, run=64)
+        self.assertRegex(
+            code, r"tl\.load\(in_ptr\d+ \+ \(tmp\d+ \+ 8\*x0\).*\.to\(tl\.float32\)\n"
+        )
+
+    @parametrize("dtype", (torch.float32, torch.bfloat16, torch.float16))
+    def test_scale_without_row_term(self, dtype):
+        code = self.compile(
+            _run_scaled_sums, self.inputs(1024, (8,), dtype), exact=True
+        )
+        if dtype == torch.float32:
+            self.assert_run_load(code, runs=8, run=128, block="1")
+        else:
+            self.assert_gather(code, run=128)
+
+    @parametrize("group_size", (4, 8))
+    def test_bf16_run_size_with_row_term(self, group_size):
+        width = 2048
+        groups = width // group_size
+        f = functools.partial(
+            _run_scaled_sums, x_view=(groups, group_size), scale_view=(groups, 1)
+        )
+        args = self.inputs(width, (16384, groups), torch.bfloat16, rows=16384)
+        code = self.compile(f, args, exact=True)
+        if group_size < 8:
+            self.assert_gather(code, run=group_size)
+        else:
+            self.assert_run_load(code, runs=groups, run=group_size)
+
+    def test_int64_index(self):
+        with mock.patch.object(
+            SIMDKernelFeatures, "select_index_dtype", lambda self: torch.int64
+        ):
+            args = self.inputs(1024, (32769, 8))
+            code = self.compile(_run_scaled_sums, args, exact=True)
+        self.assert_run_load(code, runs=8, run=128, index_dtype=".to(tl.int64)")
+
+    def test_masked_row_keeps_gather(self):
+        # 768 = 6 * 128 columns in a 1024 block need the reduction mask
+        f = functools.partial(_run_scaled_sums, x_view=(6, 128), scale_view=(6, 1))
+        code = self.compile(f, self.inputs(768, (32769, 6)), exact=True)
+        self.assert_gather(code, run=128)
+
+    @parametrize("width", (8192, 16384))
+    def test_row_width_limit(self, width):
+        groups = width // 128
+        f = functools.partial(
+            _run_scaled_sums, x_view=(groups, 128), scale_view=(groups, 1)
+        )
+        code = self.compile(
+            f, self.inputs(width, (4097, groups), rows=4097), exact=True
+        )
+        if width <= 8192:
+            self.assert_run_load(code, runs=groups, run=128)
+        else:
+            self.assert_gather(code, run=128)
+
+    def test_plain_persistent_keeps_gather(self):
+        def f(x, scale):
+            return _run_scaled_sums(x, scale, (8, 8), (8, 1))[0]
+
+        args = self.inputs(64, (32769, 8))
+        code = self.compile(f, args, mix_order_kernels=0, exact=True)
+        self.assertIn("@triton_heuristics.persistent_reduction(", code)
+        self.assert_gather(code, run=8)
 
 
 class OverFusionTest(TestBase):

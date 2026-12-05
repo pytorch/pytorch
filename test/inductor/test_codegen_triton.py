@@ -69,6 +69,7 @@ from torch.utils._sympy.functions import (
     FloorDiv,
     FloorToInt,
     Identity,
+    ModularIndexing,
     TruncToFloat,
     TruncToInt,
 )
@@ -1178,6 +1179,59 @@ def helper(x):
                     )
                 self.assertIsInstance(options, IndexingOptions)
                 self.assertEqual(expected_narrowing, options.reduction_axes_omitted)
+
+    def test_reduction_run_load_guards(self):
+        device = torch.device("cuda")
+        xnumel = sympy.Integer(65)
+        props = DeviceProperties(
+            type="cuda", index=0, multi_processor_count=1, cc=80, major=8, warp_size=32
+        )
+        eligible = dict(
+            cc=80, persistent=True, width=128, cooperative=False, dense_indexing=False
+        )
+        # The first setup is eligible; each other one changes a single condition.
+        for change in (
+            {},
+            {"cc": 75},
+            {"persistent": False},
+            {"width": 96},
+            {"cooperative": True},
+            {"dense_indexing": True},
+        ):
+            case = SimpleNamespace(**{**eligible, **change})
+            rnumel = sympy.Integer(case.width)
+            with (
+                self.subTest(**(change or {"eligible": True})),
+                self._graph.set_current_device(device),
+                patch.object(torch.version, "hip", None),
+                patch.object(
+                    DeviceProperties, "create", return_value=props._replace(cc=case.cc)
+                ),
+                inductor_config.patch("triton.dense_indexing", case.dense_indexing),
+            ):
+                kernel = TritonKernel(
+                    {"x": xnumel, "r0_": rnumel},
+                    features=SIMDKernelFeatures([], xnumel, rnumel),
+                    override_persistent_reduction=case.persistent,
+                    override_cooperative_reduction=case.cooperative,
+                )
+                kernel.mix_order_reduction = True
+                with V.set_kernel_handler(kernel):
+                    x, r = (tree.full_range().symbol() for tree in kernel.range_trees)
+                    run, mixed_mod, bare_r = (
+                        kernel._reduction_run_index(index, (), dtype=torch.float32)
+                        for index in (
+                            8 * x + FloorDiv(r, 16),
+                            8 * x + FloorDiv(r, 16) + ModularIndexing(r, 1, 8),
+                            8 * x + FloorDiv(r, 16) + r,
+                        )
+                    )
+                if change:
+                    self.assertIsNone(run)
+                else:
+                    self.assertIsNotNone(run)
+                    self.assertIsNone(mixed_mod)
+                    self.assertIsNone(bare_r)
 
     def test_reduction_invariant_load_indexing_unknown_mask(self):
         self._stack.enter_context(self._graph.set_current_device(torch.device("cuda")))
