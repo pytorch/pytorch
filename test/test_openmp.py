@@ -111,6 +111,8 @@ class TestOpenMP_ThreadLocalNumThreads(TestCase):
         self.assertEqual(torch.get_num_threads(), 2)
         self.assertEqual(_num_threads_in_new_thread(), 2)
 
+
+class TestSetThreadLocalNumThreadsInvalid(TestCase):
     def test_set_thread_local_num_threads_invalid(self):
         for invalid in (0, -1):
             with self.assertRaisesRegex(RuntimeError, "expects a positive integer"):
