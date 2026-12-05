@@ -3200,6 +3200,32 @@ class MixOrderReductionHeuristicTest(TestBase):
             stages = self._gen_num_stages(tma=tma, allow_multi_stages=False)
             self.assertEqual(stages, {1}, f"tma={tma}: expected {{1}}, got {stages}")
 
+    def test_xblock_capped_for_wide_rows(self):
+        """XBLOCK x R0_BLOCK stays <= 16384 at RSPLIT_SIZE 128; a TMA minimum still wins."""
+        for rnumel, tma_x_block, expected_x_block in (
+            (4096, 1, 4),
+            (8192, 1, 2),
+            (16384, 1, 1),
+            (8192, 4, 4),
+        ):
+            with self.subTest(rnumel=rnumel, tma_x_block=tma_x_block):
+                configs = persistent_reduction(
+                    {"x": 4096, "r0_": rnumel},
+                    triton_meta={
+                        "device": DeviceProperties(
+                            type="cpu", index=0, multi_processor_count=1, cc=0
+                        )
+                    },
+                    inductor_meta={
+                        "RSPLIT_SIZE": 128,
+                        "tma_min_block_sizes": {"XBLOCK": tma_x_block},
+                    },
+                    return_configs=True,
+                )
+                self.assertEqual(
+                    {c.kwargs["XBLOCK"] for c in configs}, {expected_x_block}
+                )
+
     def test_device_tma_disables_multi_stages_across_shapes(self):
         for rsplit_size in (16, 64, 128, 256):
             for rnumel in (256, 1024, 8192, 16384):
