@@ -30,6 +30,7 @@
 
 #ifdef USE_ROCM
 #include <ATen/cuda/detail/ROCmMacros.cuh>
+#include <ATen/native/cuda/LayerNormROCm.h>
 #endif
 
 
@@ -1188,6 +1189,18 @@ void LayerNormKernelImplInternal(
   bool can_vec_gamma = gamma.defined() ? can_vectorize(gamma_data, alignment) : true;
   bool can_vec_beta = beta.defined() ? can_vectorize(beta_data, alignment) : true;
 
+#ifdef USE_ROCM
+  // Cached-row kernels (LayerNormROCm.cu) on the architectures they are enabled for. They return false, having
+  // launched nothing, for other architectures and for shapes or pointers they do not handle; the kernels below
+  // then run as before.
+  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, at::Half> || std::is_same_v<T, at::BFloat16>) {
+    if (layer_norm_fwd_rocm(
+            X_data, gamma_data, beta_data, Y_data, mean_data, rstd_data, M, N, static_cast<float>(eps), rms_norm)) {
+      return;
+    }
+  }
+#endif
+
   if ((std::is_same_v<T, float> || std::is_same_v<T, at::Half> || std::is_same_v<T, at::BFloat16>) &&
   N <= static_cast<int64_t>(1ULL << std::numeric_limits<float>::digits) && N % num_vec_elems == 0 &&
   can_vec_X && can_vec_Y && can_vec_gamma && can_vec_beta) {
@@ -1719,6 +1732,21 @@ void LayerNormBackwardKernelImplInternal(
   T* dX_data = dX->defined() ? dX->template data_ptr<T>() : nullptr;
   cudaStream_t cuda_stream = at::cuda::getCurrentCUDAStream();
   const int warp_size = at::cuda::warp_size();
+
+#ifdef USE_ROCM
+  // Fused persistent kernel (LayerNormROCm.cu): dX plus register-resident dgamma/dbeta partials and a small second
+  // stage. It returns false, having launched nothing, on architectures it is not enabled for, when dX or gamma is
+  // missing or neither dgamma nor dbeta is wanted, and for shapes or pointers it does not handle; the kernels below
+  // then run as before.
+  if constexpr (std::is_same_v<T, float> || std::is_same_v<T, at::Half> || std::is_same_v<T, at::BFloat16>) {
+    if (layer_norm_bwd_rocm(
+            dY_data, X_data, mean_data, rstd_data, gamma_data, dX_data,
+            dgamma->defined() ? dgamma->template data_ptr<T>() : nullptr,
+            !rms_norm && dbeta->defined() ? dbeta->template data_ptr<T>() : nullptr, M, N, rms_norm)) {
+      return;
+    }
+  }
+#endif
   if (dX_data != nullptr) {
     // One thread per vec_size elements, rounded up to whole warps because BlockReduceSum reduces warp by warp; the
     // extra threads in the last warp add zeros. Keep nshared sized for num_threads(), not threads_per_row: after the

@@ -8024,6 +8024,153 @@ class TestNNDeviceType(NNTestCase):
             self.assertEqual(dgamma.cpu().double(), dgamma_ref, msg, atol=atol, rtol=rtol)
             self.assertEqual(dbeta.cpu().double(), dbeta_ref, msg, atol=atol, rtol=rtol)
 
+    # ---- cached-row LayerNorm / RMSNorm kernels (ROCm, LayerNormROCm.cu) ------------------------------------------
+    # Every output is compared with an fp64 reference computed on the same device. Tolerances are relative to the
+    # largest reference magnitude: one output rounding step for fp16 / bf16, and fp32 rounding level for fp32 outputs
+    # and for the saved mean and rstd, which are fp32 for every dtype.
+    # The cached-row kernels are enabled on gfx950 only. The shape loops of both tests run on every CUDA device and
+    # hold for whichever kernels run there. The stress inputs and the launch checks describe the cached-row kernels
+    # alone, so they run only where _cached_row_norm_enabled().
+    _NORM_TOL = {torch.float32: 1e-5, torch.float16: 1e-3, torch.bfloat16: 8e-3}
+
+    @staticmethod
+    def _cached_row_norm_enabled():
+        # a gfx950 device and a build that has a gfx950 code object
+        return isRocmArchAnyOf(("gfx950",)) and "gfx950" in torch.cuda.get_arch_list()
+
+    @staticmethod
+    def _norm_ref(rms, x, weight, bias, eps):
+        x = x.double()
+        mean = torch.zeros_like(x[..., :1]) if rms else x.mean(-1, keepdim=True)
+        rstd = ((x - mean).pow(2).mean(-1, keepdim=True) + eps).rsqrt()
+        y = (x - mean) * rstd
+        if weight is not None:
+            y = y * weight.double()
+        if bias is not None:
+            y = y + bias.double()
+        return y, mean, rstd
+
+    @staticmethod
+    def _norm_input(shape, dtype, device, unaligned=False):
+        # contiguous tensor; with unaligned it starts one element into its buffer, off 16-byte alignment
+        n = math.prod(shape)
+        return torch.randn(n + 1, dtype=dtype, device=device)[int(unaligned):int(unaligned) + n].view(shape)
+
+    def _assert_norm_close(self, actual, ref, tol, msg, scale=None):
+        scale = ref.abs().max().item() if scale is None else scale
+        self.assertEqual(actual.double().reshape(ref.shape), ref, atol=tol * scale, rtol=0, msg=msg)
+
+    def _assert_norm_kernel(self, kernel, expected, fn, *args):
+        # Pins whether fn(*args) launches `kernel`. For use where _cached_row_norm_enabled().
+        from torch.profiler import profile, ProfilerActivity, supported_activities
+        if ProfilerActivity.CUDA not in supported_activities():
+            return
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            fn(*args)
+            torch.cuda.synchronize()
+        names = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
+        if names:  # empty when the profiler was built without device tracing
+            self.assertEqual(any(kernel in name for name in names), expected, f"{kernel}: launched {names}")
+
+    @onlyCUDA
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    def test_layer_norm_cached_row_forward(self, device, dtype):
+        # Row shapes around the launch configurations of the cached-row kernels (narrow rows packed 8 or 16 lanes per
+        # row, 1 to 16 waves per row, ragged tails, N not a multiple of the vector width), every affine mode including
+        # bias without weight, and x, weight or bias off 16-byte alignment, which has to run the existing kernels.
+        # Runs on every CUDA device.
+        eps, tol = 1e-5, self._NORM_TOL[dtype]
+        layer_norm, rms_norm = torch.ops.aten.native_layer_norm.default, torch.ops.aten._fused_rms_norm.default
+
+        def check(x, weight, bias, rms, tol, stat_tol, msg):
+            y_ref, mean_ref, rstd_ref = self._norm_ref(rms, x, weight, bias, eps)
+            if rms:
+                y, rstd = rms_norm(x, [x.shape[-1]], weight, eps)
+            else:
+                y, mean, rstd = layer_norm(x, [x.shape[-1]], weight, bias, eps)
+                self._assert_norm_close(mean, mean_ref, stat_tol, msg + " mean", scale=x.abs().max().item())
+            self._assert_norm_close(y, y_ref, tol, msg + " y")
+            self._assert_norm_close(rstd, rstd_ref, stat_tol, msg + " rstd")
+
+        shapes = [(1, 8), (5, 40), (2000, 64), (5000, 128), (257, 256), (300, 1000), (129, 1024), (65, 1032),
+                  (17, 2048), (9, 3000), (64, 4096), (130, 5120), (33, 8192), (7, 12288), (5, 16384), (3, 32768),
+                  (2, 65536), (4, 4097)]
+        for (M, N), rms, affine, off in product(shapes, (False, True), ("", "w", "wb", "b"), ("", "x", "w", "b")):
+            if (rms and "b" in affine) or (off in ("w", "b") and off not in affine):
+                continue
+            x = self._norm_input((M, N), dtype, device, off == "x")
+            weight = self._norm_input((N,), dtype, device, off == "w") if "w" in affine else None
+            bias = self._norm_input((N,), dtype, device, off == "b") if "b" in affine else None
+            check(x, weight, bias, rms, tol, 1e-5, f"M={M} N={N} rms={rms} affine={affine!r} unaligned={off!r}")
+
+        if not self._cached_row_norm_enabled():
+            return
+
+        # Inputs on which a one-pass E[x^2] - E[x]^2 variance loses everything (a large mean against a small spread,
+        # constant rows, which have to save rstd == 1 / sqrt(eps)), and values near the fp16 maximum. Cached-row
+        # kernels only: the tolerances are set for them, and the kernels of other devices are not held to them.
+        for N, rms in product((64, 1000, 4096, 8192), (False, True)):
+            weight, bias = self._norm_input((N,), dtype, device), None if rms else self._norm_input((N,), dtype, device)
+            cases = {"large_mean": 1.0e3 + torch.randn(300, N, device=device),
+                     "constant_rows": 3.25 + torch.arange(300.0, device=device)[:, None].repeat(1, N),
+                     "near_fp16_max": (2.0e4 * torch.randn(300, N, device=device)).clamp(-6.0e4, 6.0e4)}
+            for name, x in cases.items():
+                check(x.to(dtype), weight, bias, rms, max(tol, 1e-3), 1e-4, f"{name} N={N} rms={rms}")
+
+        weight = self._norm_input((1024,), dtype, device)
+        for unaligned in (False, True):
+            x = self._norm_input((64, 1024), dtype, device, unaligned)
+            self._assert_norm_kernel("ln_fwd_kernel", not unaligned, layer_norm, x, [1024], weight, None, eps)
+            self._assert_norm_kernel("ln_fwd_kernel", not unaligned, rms_norm, x, [1024], weight, eps)
+
+    @onlyCUDA
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    def test_layer_norm_cached_row_backward(self, device, dtype):
+        # Backward with the output masks the fused kernel takes (dX with dgamma and / or dbeta) and the ones it leaves
+        # to the existing kernels, with dY, x or weight off 16-byte alignment, and with M >= 8192 (two blocks per CU).
+        # Runs on every CUDA device.
+        eps, tol = 1e-5, self._NORM_TOL[dtype]
+        layer_norm, rms_norm = torch.ops.aten.native_layer_norm.default, torch.ops.aten._fused_rms_norm.default
+        layer_norm_bwd = torch.ops.aten.native_layer_norm_backward.default
+        rms_norm_bwd = torch.ops.aten._fused_rms_norm_backward.default
+        shapes = [(1, 64), (33, 128), (1001, 64), (300, 1000), (129, 1024), (65, 1032), (257, 3072), (200, 4096),
+                  (130, 5120), (97, 8192), (40, 12288), (33, 16384), (4, 4097), (2048, 512), (8192, 1024)]
+        for (M, N), rms, off in product(shapes, (False, True), ("", "dy", "x", "w")):
+            gy = self._norm_input((M, N), dtype, device, off == "dy")
+            x = self._norm_input((M, N), dtype, device, off == "x")
+            weight = self._norm_input((N,), dtype, device, off == "w")
+            bias = None if rms else self._norm_input((N,), dtype, device)
+            refs = [None if t is None else t.double().requires_grad_() for t in (x, weight, bias)]
+            self._norm_ref(rms, *refs, eps)[0].backward(gy.double())
+            if rms:
+                rstd = rms_norm(x, [N], weight, eps)[1]
+                masks = ([True, True], [True, False], [False, True])
+            else:
+                _, mean, rstd = layer_norm(x, [N], weight, bias, eps)
+                masks = ([True, True, True], [True, True, False], [True, False, True], [False, True, True],
+                         [True, False, False])
+            for mask in masks:
+                if rms:
+                    grads = rms_norm_bwd(gy, x, [N], rstd, weight, mask)
+                else:
+                    grads = layer_norm_bwd(gy, x, [N], mean, rstd, weight, bias, mask)
+                for name, grad, ref, wanted in zip(("dX", "dgamma", "dbeta"), grads, refs, mask):
+                    if wanted:
+                        msg = f"{name} M={M} N={N} rms={rms} unaligned={off!r} mask={mask}"
+                        self._assert_norm_close(grad, ref.grad, tol, msg)
+
+        if not self._cached_row_norm_enabled():
+            return
+
+        x, weight = self._norm_input((64, 1024), dtype, device), self._norm_input((1024,), dtype, device)
+        _, mean, rstd = layer_norm(x, [1024], weight, None, eps)
+        for unaligned in (False, True):
+            gy = self._norm_input((64, 1024), dtype, device, unaligned)
+            self._assert_norm_kernel("ln_bwd_kernel", not unaligned, layer_norm_bwd, gy, x, [1024], mean, rstd, weight,
+                                     None, [True, True, False])
+            self._assert_norm_kernel("ln_bwd_kernel", not unaligned, rms_norm_bwd, gy, x, [1024], rstd, weight,
+                                     [True, True])
+
 
     @onlyAccelerator
     def test_layer_norm_backward_undefined_gamma(self, device):

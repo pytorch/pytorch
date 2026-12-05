@@ -23468,6 +23468,15 @@ if "flydsl" in dsl_ops_by_dsl:
                     ),
                     "flydsl rms_norm override requires gfx950",
                 ),
+                # The contiguous input takes the FlyDSL forward and the non-contiguous one the ATen forward, which
+                # reduces in a different order. The saved rstd can then differ in the last bit, and dweight sums
+                # that over all 8192 rows, which needs more than the default atol of 1e-5 on values of a few hundred.
+                DecorateInfo(
+                    toleranceOverride({torch.float32: tol(atol=1e-4, rtol=1.3e-6)}),
+                    "TestCommon",
+                    "test_noncontiguous_samples",
+                    dtypes=(torch.float32,),
+                ),
             ],
             skips=(
                 # Unsupported FlyDSL dtypes fall through to aten and appear supported,
