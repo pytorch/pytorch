@@ -2065,7 +2065,7 @@ def tuned_scaled_mm(
     if (
         folded_output_scale_real is not None
         and is_nonzero
-        and _use_autotune_backend("NVGEMM")
+        and _use_autotune_backend("NVGEMM", layout.device)
         and use_nv_universal_gemm_template(layout, m, n, k, mat_a, mat_b)
     ):
         from ..codegen.nv_universal_gemm import (
