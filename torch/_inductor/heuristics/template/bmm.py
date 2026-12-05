@@ -192,11 +192,10 @@ class CUDABlackwellBMMTemplateConfigHeuristic(TemplateConfigHeuristics):
 )
 class CUDABMMTemplateConfigHeuristic(CUDAMMTemplateConfigHeuristic):
     """
-    The stock CUDA configs under max-autotune. Outside max-autotune, with
-    config.bmm_small_template, one extra config for bmm of small matrices, such
-    as per-head products [B, 128, 16] @ [B, 16, 8], autotuned against aten. cuBLAS
-    runs at least one large-tile CTA per batch entry there and reaches a fraction
-    of memory bandwidth; a tile sized to the matrices runs several programs per SM.
+    The stock CUDA configs under max-autotune. Otherwise, with
+    config.bmm_small_template, one config sized to small matrices such as
+    [B, 128, 16] @ [B, 16, 8], where cuBLAS reaches a fraction of memory
+    bandwidth, autotuned against aten.
     """
 
     def should_run(self, inputs: KernelInputs) -> bool:
@@ -215,8 +214,8 @@ class CUDABMMTemplateConfigHeuristic(CUDAMMTemplateConfigHeuristic):
             return
         if not isinstance(kernel_inputs, MMKernelInputs):
             raise AssertionError(f"{self.__class__.__name__} requires MMKernelInputs")
-        # Measured on SM 10.0 (B200). Deterministic mode does not benchmark, and a
-        # pick that changed with the batch size would break batch invariance.
+        # Tuned on SM 10.0. Deterministic mode does not benchmark, and batch
+        # invariance forbids picks that depend on the batch size.
         if get_cuda_arch() != "100" or config.deterministic or config.batch_invariant:
             return
         mat1, _ = kernel_inputs.mat1mat2()
@@ -226,21 +225,16 @@ class CUDABMMTemplateConfigHeuristic(CUDAMMTemplateConfigHeuristic):
             or kernel_inputs.out_dtype() != dtype
         ):
             return
-        # The config is sized from M, N and K, which must be static. The batch may
-        # be dynamic.
+        # M, N and K size the tile and must be static; the batch may be dynamic.
         mnk = kernel_inputs.mnk_symbolic()
         if has_free_symbols(mnk):
             return
         m, n, k = map(int, mnk)
         if m == 0 or n == 0:
             return
-        # Offer the template only where it was measured to win, which also bounds
-        # the extra compile and benchmark time. One K block covers K: up to 64
-        # when M <= 32 and N <= 64, else up to 32 (more rows re-read B, more
-        # columns need a 128-wide tile). At most 12 KiB per batch entry. Not when
-        # statically known to move under 1 MiB in total, where both kernels take
-        # a few microseconds and benchmarking cannot tell them apart; a dynamic
-        # batch is benchmarked at its size hint.
+        # Where it measured faster on B200: one K block, at most 12 KiB per batch
+        # entry, and at least 1 MiB in total (below that, benchmarks cannot tell
+        # the kernels apart). A dynamic batch is benchmarked at its size hint.
         entry_bytes = (m * k + k * n + m * n) * dtype.itemsize
         if (
             k > (64 if m <= 32 and n <= 64 else 32)

@@ -784,9 +784,8 @@ bmm_shared_a: bool = Config(
     env_name_force="TORCHINDUCTOR_BMM_SHARED_A_TEMPLATE_ENABLED",
 )
 
-# Outside max-autotune, also offer the Triton bmm template for CUDA bmm of small,
-# statically sized BF16/FP16 matrices on SM 10.0 GPUs (B200, GB200), autotuned
-# against aten (opt-in). See CUDABMMTemplateConfigHeuristic for the shapes.
+# Outside max-autotune, autotune a Triton bmm config against aten for small
+# BF16/FP16 matrices on SM 10.0 GPUs. See CUDABMMTemplateConfigHeuristic.
 bmm_small_template: bool = Config(
     default=False,
     env_name_force="TORCHINDUCTOR_BMM_SMALL_TEMPLATE",

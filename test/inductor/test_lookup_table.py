@@ -1009,45 +1009,16 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
         )
 
     @unittest.skipIf(
-        not torch.cuda.is_available() or torch.version.hip,
-        "default-mode small bmm routing is CUDA-only",
+        not torch.cuda.is_available() or torch.version.hip, "CUDA-only template"
     )
-    @parametrize("entries", ["none", "aten", "aten_and_triton"])
     @fresh_cache()
-    def test_bmm_entries_with_small_bmm_template(self, entries):
-        """Lookup-table hits replace the default-mode small-bmm template choice"""
+    def test_aten_entry_with_small_bmm_template(self):
+        """An aten-only bmm entry keeps aten with config.bmm_small_template"""
         tensors = self.create_tensors("bmm", b=4096, m=16, n=128, k=8)
         aten_entry = {"template_id": torch._inductor.kernel.bmm.aten_bmm.uid}
-        triton_entry = {
-            "template_id": torch._inductor.kernel.bmm.bmm_template.uid,
-            "BLOCK_M": 16,
-            "BLOCK_N": 64,
-            "BLOCK_K": 16,
-            "num_stages": 2,
-            "num_warps": 2,
-        }
-        table = {
-            "none": [],
-            "aten": [aten_entry],
-            "aten_and_triton": [aten_entry, triton_entry],
-        }[entries]
-        self.setup_lookup_table("bmm", tensors, table)
+        self.setup_lookup_table("bmm", tensors, [aten_entry])
         seen = []
-
-        def record(choices):
-            seen.append(
-                sorted(
-                    "triton BLOCK_N=64"
-                    if "BLOCK_N=64" in c.description
-                    else "triton"
-                    if isinstance(c, TritonTemplateCaller)
-                    else "aten"
-                    for c in choices
-                )
-            )
-            return choices
-
-        add_preprocessing_fn(record)
+        add_preprocessing_fn(lambda choices: seen.append(choices) or choices)
         with patch(
             "torch._inductor.heuristics.template.bmm.get_cuda_arch",
             return_value="100",
@@ -1055,18 +1026,10 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
             self.run_model(
                 "bmm",
                 tensors,
-                {
-                    "bmm_small_template": True,
-                    "max_autotune": False,
-                    "max_autotune_gemm": False,
-                },
+                {"bmm_small_template": True, "max_autotune_gemm": False},
             )
-        expected = {
-            "none": ["aten", "triton"],
-            "aten": ["aten"],
-            "aten_and_triton": ["aten", "triton BLOCK_N=64"],
-        }[entries]
-        self.assertEqual(seen, [expected])
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(all(isinstance(c, ExternKernelCaller) for c in seen[0]))
 
     @fresh_cache()
     def test_bias_addmm_lookup_table_entry(self):

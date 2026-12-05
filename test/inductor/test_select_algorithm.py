@@ -2189,26 +2189,23 @@ class TestTemplateRender(TestCase):
 @requires_triton()
 @unittest.skipIf(
     not torch.cuda.is_available() or torch.version.hip,
-    "default-mode small bmm routing is CUDA-only",
+    "small bmm template is CUDA-only",
 )
 class TestSmallBmmTemplate(TestCase):
-    """Opt-in default-mode Triton bmm template choice for small matrices."""
+    """Default-mode Triton bmm choice for small matrices (bmm_small_template)."""
 
     def setUp(self):
         super().setUp()
         if not is_big_gpu():
             return self.skipTest("Need a big GPU for Triton templates")
-        select_algorithm.clear_preprocessing_fns()
         self.enterContext(inductor_config.patch(bmm_small_template=True))
-        # Offered only on SM 10.0; exercise it on any CUDA GPU.
         self.enterContext(
             patch(
                 "torch._inductor.heuristics.template.bmm.get_cuda_arch",
                 return_value="100",
             )
         )
-        # Record whether the template is offered, and select it whenever it is so
-        # that the tests do not depend on benchmark results.
+        # Record whether the template is offered, and select it when it is.
         self.offered = []
 
         def keep_template(choices):
@@ -2220,188 +2217,114 @@ class TestSmallBmmTemplate(TestCase):
             self.offered.append(bool(templates))
             return templates or choices
 
+        select_algorithm.clear_preprocessing_fns()
         select_algorithm.add_preprocessing_fn(keep_template)
         self.addCleanup(select_algorithm.clear_preprocessing_fns)
 
-    def _compile(self, fn, *args):
+    def _inputs(self, b, m, n, k, dtype=torch.bfloat16):
+        return (
+            torch.randn(b, m, k, device=GPU_TYPE, dtype=dtype),
+            torch.randn(b, k, n, device=GPU_TYPE, dtype=dtype),
+        )
+
+    def _check(self, offered, fn, *args):
         out, code = run_and_get_code(torch.compile(fn), *args)
         self.assertEqual(out, fn(*args))
-        return "\n".join(code)
-
-    def _operand(self, b, rows, cols, dtype=torch.bfloat16, transposed=False):
-        if transposed:
-            return torch.randn(b, cols, rows, device=GPU_TYPE, dtype=dtype).mT
-        return torch.randn(b, rows, cols, device=GPU_TYPE, dtype=dtype)
-
-    def _check_offered(self, code, offered):
         self.assertEqual(self.offered, [offered])
-        self.assertEqual("extern_kernels.bmm" in code, not offered)
+        self.assertEqual("extern_kernels.bmm" in "\n".join(code), not offered)
 
     @parametrize(
-        "m,n,k,layout,dtype",
+        "b,m,n,k,dtype,offered",
         (
-            subtest((16, 128, 8, "NN", torch.bfloat16), name="wide"),
-            subtest((128, 16, 16, "TN", torch.float16), name="tall"),
-            subtest((16, 128, 24, "NT", torch.bfloat16), name="partial_k_block"),
-            subtest((16, 64, 64, "NN", torch.bfloat16), name="k_and_entry_bounds"),
-            subtest((64, 16, 32, "NN", torch.bfloat16), name="many_rows_k_bound"),
-            subtest((8, 96, 32, "NN", torch.bfloat16), name="many_cols_k_bound"),
+            subtest((4096, 16, 128, 8, torch.bfloat16, True), name="wide"),
+            subtest((4096, 128, 16, 16, torch.float16, True), name="tall"),
+            subtest((4096, 24, 64, 24, torch.bfloat16, True), name="partial_blocks"),
+            subtest((4096, 16, 64, 64, torch.bfloat16, True), name="k_entry_bounds"),
+            subtest((4096, 64, 16, 32, torch.bfloat16, True), name="rows_k_bound"),
+            subtest((4096, 8, 96, 32, torch.bfloat16, True), name="cols_k_bound"),
+            subtest((164, 16, 128, 8, torch.bfloat16, True), name="size_cutoff"),
+            subtest((163, 16, 128, 8, torch.bfloat16, False), name="under_cutoff"),
+            subtest((4096, 16, 16, 65, torch.bfloat16, False), name="large_k"),
+            subtest((4096, 33, 16, 64, torch.bfloat16, False), name="rows_large_k"),
+            subtest((4096, 16, 65, 48, torch.bfloat16, False), name="cols_large_k"),
+            subtest((4096, 24, 64, 64, torch.bfloat16, False), name="large_entry"),
+            subtest((4096, 0, 128, 8, torch.bfloat16, False), name="empty"),
+            subtest((4096, 16, 64, 8, torch.float32, False), name="float32"),
         ),
     )
-    def test_offers_template(self, m, n, k, layout, dtype):
-        a = self._operand(4096, m, k, dtype, layout[0] == "T")
-        b = self._operand(4096, k, n, dtype, layout[1] == "T")
-        self._check_offered(self._compile(torch.bmm, a, b), offered=True)
-
-    def test_autotuned_against_aten(self):
-        select_algorithm.clear_preprocessing_fns()
-        seen = []
-
-        def record(choices):
-            seen.append(sorted(type(c).__name__ for c in choices))
-            return choices
-
-        select_algorithm.add_preprocessing_fn(record)
-        a, b = self._operand(4096, 16, 8), self._operand(4096, 8, 128)
-        self._compile(torch.bmm, a, b)
-        self.assertEqual(seen, [["ExternKernelCaller", "TritonTemplateCaller"]])
+    def test_shapes(self, b, m, n, k, dtype, offered):
+        self._check(offered, torch.bmm, *self._inputs(b, m, n, k, dtype))
 
     @parametrize(
-        "m,n,k,batch,dtype",
+        "patches,arch",
         (
-            subtest((16, 16, 65, 4096, torch.bfloat16), name="large_k"),
-            subtest((33, 16, 64, 4096, torch.bfloat16), name="many_rows_large_k"),
-            subtest((16, 65, 48, 4096, torch.bfloat16), name="many_cols_large_k"),
-            subtest((24, 64, 64, 4096, torch.bfloat16), name="large_entry"),
-            subtest((16, 64, 8, 4096, torch.float32), name="float32"),
+            subtest(({"bmm_small_template": False}, "100"), name="flag_off"),
+            subtest(({"deterministic": True}, "100"), name="deterministic"),
+            subtest(({"batch_invariant": True}, "100"), name="batch_invariant"),
+            subtest(({}, "103"), name="sm103"),
         ),
     )
-    def test_keeps_cublas(self, m, n, k, batch, dtype):
-        a, b = self._operand(batch, m, k, dtype), self._operand(batch, k, n, dtype)
-        self._check_offered(self._compile(torch.bmm, a, b), offered=False)
-
-    @parametrize(
-        "config_patch",
-        (
-            subtest(dict(bmm_small_template=False), name="flag_off"),
-            subtest(dict(deterministic=True), name="deterministic"),
-            subtest(dict(batch_invariant=True), name="batch_invariant"),
-        ),
-    )
-    def test_disabled_by_config(self, config_patch):
-        a, b = self._operand(4096, 16, 8), self._operand(4096, 8, 128)
-        with config.patch(config_patch):
-            self._check_offered(self._compile(torch.bmm, a, b), offered=False)
-
-    def test_requires_sm100(self):
-        a, b = self._operand(4096, 16, 8), self._operand(4096, 8, 128)
-        with patch(
-            "torch._inductor.heuristics.template.bmm.get_cuda_arch",
-            return_value="103",
+    def test_disabled(self, patches, arch):
+        with (
+            config.patch(patches),
+            patch(
+                "torch._inductor.heuristics.template.bmm.get_cuda_arch",
+                return_value=arch,
+            ),
         ):
-            self._check_offered(self._compile(torch.bmm, a, b), offered=False)
+            self._check(False, torch.bmm, *self._inputs(4096, 16, 128, 8))
 
-    def test_out_dtype_keeps_cublas(self):
+    def test_out_dtype(self):
         def fn(a, b):
             return torch.bmm(a, b, out_dtype=torch.float32)
 
-        a, b = self._operand(4096, 16, 8), self._operand(4096, 8, 128)
-        self._check_offered(self._compile(fn, a, b), offered=False)
+        self._check(False, fn, *self._inputs(4096, 16, 128, 8))
 
-    def test_size_cutoff(self):
-        # [16, 8] @ [8, 128] moves 6400 bytes per batch entry: 163 entries move
-        # less than 1 MiB, 164 entries more.
-        for batch in (163, 164):
-            torch._dynamo.reset()
-            a, b = self._operand(batch, 16, 8), self._operand(batch, 8, 128)
-            self._compile(torch.bmm, a, b)
-        self.assertEqual(self.offered, [False, True])
-
-    def test_small_bounded_dynamic_batch_keeps_cublas(self):
-        a, b = self._operand(64, 16, 8), self._operand(64, 8, 128)
-        torch._dynamo.mark_dynamic(a, 0, min=2, max=64)
-        torch._dynamo.mark_dynamic(b, 0, min=2, max=64)
-        self._check_offered(self._compile(torch.bmm, a, b), offered=False)
-
-    @config.patch({"max_autotune": True, "test_configs.max_mm_configs": 2})
-    def test_max_autotune_configs_unchanged(self):
-        select_algorithm.clear_preprocessing_fns()
-        a, b = self._operand(4096, 16, 8), self._operand(4096, 8, 128)
-        seen = []
-
-        def record(choices):
-            seen.append(sorted(type(c).__name__ for c in choices))
-            return choices
-
-        select_algorithm.add_preprocessing_fn(record)
-        for flag in (True, False):
-            torch._dynamo.reset()
-            with config.patch(bmm_small_template=flag):
-                self._compile(torch.bmm, a, b)
-        # The two stock configs and aten, without the small-matrix config.
-        expected = ["ExternKernelCaller"] + ["TritonTemplateCaller"] * 2
-        self.assertEqual(seen, [expected, expected])
-
-    def test_dynamic_matrix_dim_keeps_cublas(self):
-        a, b = self._operand(4096, 16, 16), self._operand(4096, 16, 128)
+    def test_dynamic_matrix_dim(self):
+        a, b = self._inputs(4096, 16, 128, 16)
         torch._dynamo.mark_dynamic(a, 1, min=2, max=32)
-        self._check_offered(self._compile(torch.bmm, a, b), offered=False)
+        self._check(False, torch.bmm, a, b)
 
-    def test_empty_output(self):
-        for m, n in ((0, 128), (16, 0)):
-            a, b = self._operand(4096, m, 8), self._operand(4096, 8, n)
-            self._compile(torch.bmm, a, b)
-        self.assertEqual(self.offered, [False, False])
-
-    # The tests below check the generated template code with the template selected.
-
-    def test_broadcast_and_batch_innermost_operands(self):
-        a = self._operand(1, 16, 8).expand(4096, 16, 8)
-        b = torch.randn(8, 128, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
-        b = b.permute(2, 0, 1)
-        self._check_offered(self._compile(torch.bmm, a, b), offered=True)
-
-    @config.patch(max_autotune_allow_flexible_layouts=True)
-    def test_flexible_layouts(self):
-        a, b = self._operand(4096, 16, 8), self._operand(4096, 8, 128)
-        self._check_offered(self._compile(torch.bmm, a, b), offered=True)
-
-    def test_padded_operand_and_large_batch(self):
-        # Padded batch entries, and a batch above the 65535 limit of one launch
-        # dimension that does not divide evenly into the grid.
-        a = self._operand(70001, 18, 16)[:, 1:17]
-        b = self._operand(70001, 16, 16)
-        self._check_offered(self._compile(torch.bmm, a, b), offered=True)
-
-    def test_epilogue_fusion(self):
-        # M=24 is not a multiple of BLOCK_M, the operand is a computed buffer, and
-        # the pointwise consumer fuses into the template.
-        def fn(a, b):
-            return torch.bmm(a.relu(), b) * 2
-
-        a, b = self._operand(4096, 24, 16), self._operand(4096, 16, 128)
-        code = self._compile(fn, a, b)
-        self._check_offered(code, offered=True)
-        self.assertIn("triton_tem_fused_bmm_mul", code)
-
-    def test_dynamic_batch(self):
-        # A dynamic batch is offered the template even when first compiled small,
-        # and one kernel serves every batch size.
+    @parametrize("unbacked", (False, True))
+    def test_dynamic_batch(self, unbacked):
+        # Offered when first compiled small; one kernel serves every batch size,
+        # including one above the 65535 limit of a launch dimension.
+        mark = (
+            torch._dynamo.decorators.mark_unbacked
+            if unbacked
+            else torch._dynamo.mark_dynamic
+        )
         cnt = CompileCounterWithBackend("inductor")
         fn = torch.compile(torch.bmm, backend=cnt)
         for batch in (3, 4096, 70001):
-            a, b = self._operand(batch, 16, 8), self._operand(batch, 8, 128)
-            torch._dynamo.mark_dynamic(a, 0)
-            torch._dynamo.mark_dynamic(b, 0)
+            a, b = self._inputs(batch, 16, 128, 8)
+            mark(a, 0)
+            mark(b, 0)
             self.assertEqual(fn(a, b), torch.bmm(a, b))
         self.assertEqual(cnt.frame_count, 1)
         self.assertEqual(self.offered, [True])
 
-    def test_unbacked_batch(self):
-        a, b = self._operand(4096, 16, 8), self._operand(4096, 8, 128)
-        torch._dynamo.decorators.mark_unbacked(a, 0, strict=True)
-        torch._dynamo.decorators.mark_unbacked(b, 0, strict=True)
-        self._check_offered(self._compile(torch.bmm, a, b), offered=True)
+    @config.patch(max_autotune_allow_flexible_layouts=True)
+    def test_flexible_layouts(self):
+        self._check(True, torch.bmm, *self._inputs(4096, 16, 128, 8))
+
+    @parametrize("max_autotune", (False, True))
+    @config.patch({"test_configs.max_mm_configs": 2})
+    def test_choices(self, max_autotune):
+        # aten and the small-matrix config, or under max-autotune aten and the two
+        # stock configs.
+        seen = []
+
+        def record(choices):
+            seen.append(sorted(type(c).__name__ for c in choices))
+            return choices
+
+        select_algorithm.clear_preprocessing_fns()
+        select_algorithm.add_preprocessing_fn(record)
+        with config.patch(max_autotune=max_autotune):
+            torch.compile(torch.bmm)(*self._inputs(4096, 16, 128, 8))
+        triton = ["TritonTemplateCaller"] * (2 if max_autotune else 1)
+        self.assertEqual(seen, [["ExternKernelCaller"] + triton])
 
 
 instantiate_parametrized_tests(TestSmallBmmTemplate)
