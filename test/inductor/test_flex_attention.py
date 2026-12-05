@@ -3490,6 +3490,34 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         self.run_test(score_mod_scale, dtype, device=device)
 
     @supported_platform
+    @common_utils.parametrize("op", ["scatter", "index_put", "setitem", "index_fill"])
+    def test_captured_buffer_mutated_by_index_write(self, device, op):
+        # score_mod must read the mask after the write, not the zeros it started from
+        q, k, v = (torch.randn(1, 1, 2, 16, device=device) for _ in range(3))
+        idx = torch.tensor([[0, 1], [0, 1]], device=device)
+
+        def attention(q, k, v, idx):
+            mask = torch.zeros(2, 2, dtype=torch.bool, device=device)
+            rows = torch.arange(2, device=device)[:, None]
+            if op == "scatter":
+                mask = mask.scatter(-1, idx, True)
+            elif op == "index_put":
+                mask = mask.index_put((rows, idx), torch.tensor(True, device=device))
+            elif op == "setitem":
+                mask[rows, idx] = True
+            else:
+                mask = mask.index_fill(1, idx[0], True)
+
+            def score_mod(score, b, h, q_idx, kv_idx):
+                return torch.where(mask[q_idx, kv_idx], score, -float("inf"))
+
+            return flex_attention(q, k, v, score_mod=score_mod)
+
+        expected = attention(q, k, v, idx)
+        actual = torch.compile(attention, fullgraph=True)(q, k, v, idx)
+        self.assertEqual(actual, expected, atol=5e-3, rtol=0)
+
+    @supported_platform
     @skip_on_cpu
     @dtypes(torch.float16)
     @dtypesIfCUDA(torch.float16)
