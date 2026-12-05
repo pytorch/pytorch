@@ -45,8 +45,9 @@ inline void lazy_init_num_threads() {
 
 TORCH_API void set_thread_num(int /*id*/);
 
-// Like set_num_threads, but for the calling thread only. No-op on the native
-// backend.
+// Sets the OpenMP/MKL thread count for the calling thread only. Does not change
+// the count other threads start with, the pthreadpool, or oneDNN caches. On the
+// native backend it only validates nthreads.
 TORCH_API void set_thread_local_num_threads(int /*nthreads*/);
 
 class TORCH_API ThreadIdGuard {
