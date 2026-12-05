@@ -600,7 +600,12 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
                 device=self.device,
                 all_gather_comm=all_gather_comm,
             )
-            foreach_all_gather_copy_out(all_gather_result, fsdp_params, group)
+            fsdp_param_group._all_gather_buffers = foreach_all_gather_copy_out(
+                all_gather_result,
+                fsdp_params,
+                group,
+                fsdp_param_group._all_gather_buffers,
+            )
             # Transition to unsharded state to register unsharded parameters
             for fsdp_param in fsdp_param_group.fsdp_params:
                 fsdp_param.init_unsharded_param()
@@ -1210,7 +1215,10 @@ class TestFullyShardCollectiveCopies(FSDPTestMultiThread):
         self.assertEqual(all_gather_calls, [{**sizes, "world_size": self.world_size}])
         # The default layout's subclass packs the input and keeps per-output buffers
         self.assertEqual(num_copy_ins, 1)
-        self.assertIsNone(group._all_gather_buffers)
+        self.assertFalse(group._all_gather_buffers.from_custom_layout)
+        outputs = [t for p in group.fsdp_params for t in p.all_gather_outputs]
+        for buf, out in zip(group._all_gather_buffers.tensors, outputs, strict=True):
+            self.assertIs(buf, out)
         self.assertEqual(copy_in_numels, [27 * self.world_size])
         # FSDP frees the copy-in and its gradient copies before the reduce-scatter
         self.assertEqual(num_alive_grads, [0])
@@ -4437,6 +4445,7 @@ class TestAllGatherLayouts(TestCase):
         for fqn in ("lin.weight", "lin.bias"):
             param = FSDPParam.__new__(FSDPParam)
             param.all_gather_outputs = []
+            param._unsharded_inner_tensors = []
             param._param_fqn = fqn
             params.append(param)
         returned_buffers = []
@@ -4518,11 +4527,11 @@ class TestAllGatherLayouts(TestCase):
             # FSDP checks every output before adopting any
             for param in params:
                 self.assertEqual(param.all_gather_outputs, [])
-                self.assertFalse(param._keep_all_gather_output_storage)
             return
         persistent = finalize(source.clone(), None)
         outputs = [param.all_gather_outputs for param in params]
         self.assertEqual(torch.cat([output[0] for output in outputs]), source)
+        self.assertTrue(persistent.from_custom_layout)
         (buffer,) = persistent.tensors
         storage = outputs[0][0].untyped_storage()
         self.assertEqual(storage._cdata, buffer.untyped_storage()._cdata)
@@ -4530,8 +4539,7 @@ class TestAllGatherLayouts(TestCase):
         self.assertEqual(persistent.nbytes, [storage_nbytes])
         for param in params:
             # The group owns the shared storage, not the parameter
-            self.assertTrue(param._keep_all_gather_output_storage)
-            param.free_all_gather_outputs()
+            param.free_unsharded_param()
         self.assertEqual(storage.size(), storage_nbytes)
         # Reshard frees the group's buffer
         persistent.free()
@@ -4742,8 +4750,9 @@ class TestFullyShardAllGatherLayoutSetters(FSDPTestMultiThread):
         @torch.no_grad()
         def post_all_gather_copy(self, outputs, metadata, param_dtype, *, out=None):
             if out is None:
-                owned.append(outputs[0].clone())
-                return owned[0], (owned[0],)
+                cloned = outputs[0].clone()
+                owned.append(cloned)
+                return cloned, (cloned,)
             with torch.autograd._unsafe_preserve_version_counter(out):
                 out.copy_(outputs[0])
 
@@ -4768,6 +4777,49 @@ class TestFullyShardAllGatherLayoutSetters(FSDPTestMultiThread):
             buffers = model._get_fsdp_state()._fsdp_param_group._all_gather_buffers
             self.assertEqual(buffers.tensors[0].untyped_storage().size(), 0)
             self.assertEqual(owned[0].untyped_storage().size(), 0)
+
+        # Early release after post-all-gather frees a shared buffer only when every
+        # parameter sharing it requests early release
+        for all_release in (False, True):
+            model = nn.Sequential(
+                nn.Linear(8, 8, bias=False), nn.Linear(8, 8, bias=False)
+            )
+            for param in model.parameters():
+                dist.broadcast(param.detach(), src=0)
+            ref_model = copy.deepcopy(model)
+            fully_shard(model, mesh=init_device_mesh("cpu", (self.world_size,)))
+            group = model._get_fsdp_state()._fsdp_param_group
+            for idx, param in enumerate(model.parameters()):
+                local_tensor = param._local_tensor
+                local_tensor.fsdp_pre_all_gather = pre_all_gather.__get__(local_tensor)
+                if idx == 1 or all_release:
+                    local_tensor.fsdp_post_all_gather = post_all_gather_copy.__get__(
+                        local_tensor
+                    )
+                    local_tensor.fsdp_should_release_all_gather_outputs_after_post_all_gather = (
+                        lambda self: True
+                    ).__get__(local_tensor)
+                else:
+                    local_tensor.fsdp_post_all_gather = post_all_gather.__get__(
+                        local_tensor
+                    )
+            model.set_all_gather_layout(
+                _ParamContiguousLayout("custom", _ParamContiguousAllGather())
+            )
+            seen_sizes = []
+            model[0].register_forward_pre_hook(
+                lambda *_: seen_sizes.append(
+                    group._all_gather_buffers.tensors[0].untyped_storage().size()
+                )
+            )
+            for _ in range(2):
+                output = model(inp)
+                self.assertEqual(output, ref_model(inp))
+                output.sum().backward()
+            if all_release:
+                self.assertEqual(seen_sizes, [0, 0])
+            else:
+                self.assertTrue(all(size > 0 for size in seen_sizes))
 
     def test_custom_layout_inference(self):
         # Outputs adopted under inference mode have no version counters to preserve
@@ -4842,15 +4894,22 @@ def _check_layout_training(test, device, mode, reshard, async_op, mixed, keep):
             test.assertEqual(losses[0], losses[1])
             if mode != "custom":
                 for group in groups:
-                    test.assertIsNone(group._all_gather_buffers)
+                    test.assertFalse(group._all_gather_buffers.from_custom_layout)
+                    outputs = [
+                        t for p in group.fsdp_params for t in p.all_gather_outputs
+                    ]
+                    for buf, out in zip(
+                        group._all_gather_buffers.tensors, outputs, strict=True
+                    ):
+                        test.assertIs(buf, out)
                 continue
             buffers = []
             for group in groups:
                 # One FSDP-owned buffer backs all of the group's parameters
+                test.assertTrue(group._all_gather_buffers.from_custom_layout)
                 (buffer,) = group._all_gather_buffers.tensors
                 storage = buffer.untyped_storage()
                 for param in group.fsdp_params:
-                    test.assertTrue(param._keep_all_gather_output_storage)
                     output_storage = param.all_gather_outputs[0].untyped_storage()
                     test.assertEqual(output_storage._cdata, storage._cdata)
                 resident = keep or not sync

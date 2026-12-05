@@ -5,17 +5,19 @@ collective input, and finalizes the collective output into the parameters'
 all-gather outputs after the collective completes. A layout may fall back to
 ``DefaultAllGatherLayout`` for any single all-gather.
 
-FSDP owns the persistent buffers behind those outputs. On a parameter group's
-first unshard, finalize allocates them in any layout it chooses (e.g. one buffer
-viewed by every parameter) and returns them with outputs that view them. The
-group frees their storage on reshard, unless its parameters keep their
-unsharded storage, and re-allocates it to its recorded size before each later
-finalize, which must refill the same outputs in place. Outputs that view these
-buffers stay allocated until reshard even if an all-gather extension asks to
-release its outputs after ``fsdp_post_all_gather``, and since outputs may view a
-buffer at an offset, a tensor subclass that it returns must report that offset.
-``DefaultAllGatherLayout`` copies with its ``output_fn`` into the parameters' outputs:
-one buffer per output, freed by its parameter, unless a custom layout adopted them.
+FSDP's parameter group owns the persistent buffers behind all-gather outputs
+for every layout. ``DefaultAllGatherLayout`` creates one buffer per output; a
+custom layout allocates its buffers on the group's first unshard in any layout
+it chooses (e.g. one buffer viewed by every parameter) and returns them with
+outputs that view them. The group frees its buffers on reshard, unless the
+parameters viewing a buffer keep their unsharded storage, and re-allocates each
+buffer to its recorded size before every later copy-out or finalize, which must
+refill the same outputs in place. After ``fsdp_post_all_gather``, the group
+releases a buffer early only when every parameter viewing it requested early
+release (so an extension's exclusive buffer frees early, while a shared buffer
+stays allocated until reshard if another parameter still needs it). Since
+outputs may view a buffer at an offset, a tensor subclass that
+``fsdp_post_all_gather`` returns must report that offset.
 
 A layout whose output needs a specific collective carries it as its ``comm``,
 which runs all of the layout's all-gathers. FSDP passes it the metadata that the
@@ -130,11 +132,25 @@ class AllGatherFinalizeMetadata:
 
 @dataclass
 class _PersistentBuffers:
-    """FSDP-owned buffers that a layout chose on a group's first unshard and
-    the storage size of each in bytes, which may exceed a view's own size."""
+    """FSDP-owned buffers backing a group's all-gather outputs and the storage
+    size of each in bytes, which may exceed a view's own size."""
 
     tensors: list[torch.Tensor]
     nbytes: list[int]
+    from_custom_layout: bool = False
+
+    @classmethod
+    def from_tensors(
+        cls,
+        tensors: list[torch.Tensor],
+        *,
+        from_custom_layout: bool = False,
+    ) -> _PersistentBuffers:
+        return cls(
+            list(tensors),
+            [tensor.untyped_storage().size() for tensor in tensors],
+            from_custom_layout=from_custom_layout,
+        )
 
     def alloc(self) -> None:
         for tensor, nbytes in zip(self.tensors, self.nbytes):
@@ -144,6 +160,12 @@ class _PersistentBuffers:
     def free(self) -> None:
         for tensor in self.tensors:
             if (storage := tensor.untyped_storage()).size() != 0:
+                storage.resize_(0)
+
+    def free_unkept(self, kept_storages: set[int]) -> None:
+        for tensor in self.tensors:
+            storage = tensor.untyped_storage()
+            if storage._cdata not in kept_storages and storage.size() != 0:
                 storage.resize_(0)
 
 
@@ -416,18 +438,13 @@ def _adopt_layout_outputs(
                 )
     for fsdp_param, outputs in zip(fsdp_params, result.tensors):
         fsdp_param.all_gather_outputs = list(outputs)  # the layout may keep its list
-        # The group allocates and frees the buffers the outputs view
-        fsdp_param._keep_all_gather_output_storage = True
     if output.device.type in ("cuda", "xpu"):
         # Reshard frees the buffers on the current stream, so one allocated on
         # another stream waits for its work; a no-op for buffers from finalize
         stream = torch.get_device_module(output.device).current_stream()
         for buffer in result.buffers:
             buffer.record_stream(stream)
-    return _PersistentBuffers(
-        list(result.buffers),
-        [buffer.untyped_storage().size() for buffer in result.buffers],
-    )
+    return _PersistentBuffers.from_tensors(result.buffers, from_custom_layout=True)
 
 
 def _check_layout_refill(

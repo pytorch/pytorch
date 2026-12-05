@@ -543,8 +543,6 @@ def _prepare_default_all_gather_outputs(
         all_gather_result.param_all_gather_input_dtypes,
     ):
         fsdp_param.init_all_gather_outputs(numels, dtypes, world_size, device)
-        # Skips outputs that view the group's buffers, which it re-allocated
-        fsdp_param.alloc_all_gather_outputs()
         plan.outputs.append(fsdp_param.all_gather_outputs)
     return plan
 
@@ -657,11 +655,11 @@ def foreach_all_gather_copy_out(
     fsdp_params: list[FSDPParam],
     group: dist.ProcessGroup,
     persistent_buffers: _PersistentBuffers | None = None,
-) -> _PersistentBuffers | None:
+) -> _PersistentBuffers:
     """Finalizes the all-gather with the layout that prepared it and returns the
-    group's FSDP-owned persistent buffers: those a custom layout returns on the
-    group's first unshard, else ``persistent_buffers`` (None if the default
-    layout allocated each output)."""
+    group's FSDP-owned persistent buffers: created on the group's first unshard
+    (from a custom layout's returned buffers or the default per-output buffers),
+    else ``persistent_buffers``."""
     _wait_all_gather(all_gather_result)
     world_size = group.size()
     layout = all_gather_result.layout
@@ -675,17 +673,14 @@ def foreach_all_gather_copy_out(
         )
         default_fn = _default_all_gather_output_fn
         layout._copy_out(all_gather_output, plan, world_size, default_fn)
+        if persistent_buffers is None:
+            return _PersistentBuffers.from_tensors(
+                [t for outputs in plan.outputs for t in outputs]
+            )
         return persistent_buffers
-    first_unshard = not any(p.all_gather_outputs for p in fsdp_params)
-    buffers: list[torch.Tensor] = []
-    if not first_unshard:
-        for fsdp_param in fsdp_params:
-            fsdp_param.alloc_all_gather_outputs()
-        if persistent_buffers is not None:
-            buffers = list(persistent_buffers.tensors)
-        else:
-            # Outputs that the default layout created are their own buffers
-            buffers = [t for p in fsdp_params for t in p.all_gather_outputs]
+    buffers: list[torch.Tensor] = (
+        [] if persistent_buffers is None else list(persistent_buffers.tensors)
+    )
     outer_sizes = iter(all_gather_result.all_gather_input_outer_sizes)
     # Copies, so that a layout cannot change FSDP's lists behind the checks below
     param_metadata = [
@@ -693,7 +688,11 @@ def foreach_all_gather_copy_out(
             input_numels=list(numels),
             input_dtypes=list(dtypes),
             outer_sizes=[next(outer_sizes) for _ in numels],
-            outputs=list(fsdp_param.all_gather_outputs),
+            outputs=(
+                []
+                if persistent_buffers is None
+                else list(fsdp_param.all_gather_outputs)
+            ),
         )
         for fsdp_param, numels, dtypes in zip(
             fsdp_params,
@@ -718,7 +717,7 @@ def foreach_all_gather_copy_out(
                 buffers=buffers,
             )
         )
-    if first_unshard:
+    if persistent_buffers is None:
         return _adopt_layout_outputs(
             fsdp_params, outputs, all_gather_result, world_size
         )

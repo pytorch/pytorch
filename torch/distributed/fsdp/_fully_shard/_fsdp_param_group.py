@@ -57,7 +57,7 @@ from ._fsdp_common import (
     ShardPlacementFnResult,
     TrainingState,
 )
-from ._fsdp_param import alloc_storage, FSDPParam, ParamModuleInfo, ShardedState
+from ._fsdp_param import FSDPParam, ParamModuleInfo, ShardedState
 
 
 if TYPE_CHECKING:
@@ -287,8 +287,7 @@ class FSDPParamGroup:
         # - Communication and communication/computation overlap
         self.comm_ctx = FSDPCommContext()
         self._all_gather_layout: AllGatherLayout = DEFAULT_ALL_GATHER_LAYOUT
-        # FSDP-owned buffers behind the all-gather outputs when a custom layout
-        # chose them on the first unshard, freed on reshard
+        # FSDP-owned buffers backing the group's all-gather outputs, freed on reshard
         self._all_gather_buffers: _PersistentBuffers | None = None
         # See Note [Reduce-scatter input fn]
         self._prepare_reduce_scatter_inputs: Callable = _default_reduce_scatter_input_fn
@@ -550,7 +549,8 @@ class FSDPParamGroup:
             world_size = 1
         if world_size == 1:
             # directly initialize unsharded parameters from sharded parameters
-
+            if self._all_gather_buffers is not None:
+                self._all_gather_buffers.alloc()
             for fsdp_param in self.fsdp_params:
                 local_tensor = fsdp_param._sharded_local_tensor
                 # The copy below casts a plain shard, which saves a cast kernel
@@ -576,7 +576,6 @@ class FSDPParamGroup:
                 for tensor, all_gather_input in zip(
                     fsdp_param.all_gather_outputs, all_gather_inputs, strict=True
                 ):
-                    alloc_storage(tensor)
                     with (
                         torch.autograd._unsafe_preserve_version_counter(tensor)
                         if not tensor.is_inference()
@@ -592,6 +591,9 @@ class FSDPParamGroup:
                         elif all_gather_input.dtype == torch.uint8:
                             tensor = tensor.view(torch.uint8)
                         tensor.copy_(all_gather_input)
+            if self._all_gather_buffers is None:
+                buffers = [t for p in self.fsdp_params for t in p.all_gather_outputs]
+                self._all_gather_buffers = _PersistentBuffers.from_tensors(buffers)
 
         else:
             with record_function(self._with_fqn("FSDP::all_gather_copy_out")):
@@ -604,6 +606,7 @@ class FSDPParamGroup:
 
         for fsdp_param in self.fsdp_params:
             fsdp_param.init_unsharded_param()
+        self._release_all_gather_buffers_after_post_all_gather()
 
         self._to_unsharded()
         all_gather_copy_out_event = self.device_handle.Event()
@@ -1171,12 +1174,36 @@ class FSDPParamGroup:
             self._sharded_state = ShardedState.SHARDED_POST_FORWARD
             self._free_all_gather_buffers()
 
+    def _release_all_gather_buffers_after_post_all_gather(self) -> None:
+        if self._all_gather_buffers is None or not any(
+            fsdp_param._release_all_gather_outputs_after_post_all_gather
+            for fsdp_param in self.fsdp_params
+        ):
+            return
+        kept_storages = {
+            o.untyped_storage()._cdata
+            for fsdp_param in self.fsdp_params
+            if not fsdp_param._release_all_gather_outputs_after_post_all_gather
+            or fsdp_param.keep_unsharded_storage
+            for o in fsdp_param.all_gather_outputs
+        }
+        self._all_gather_buffers.free_unkept(kept_storages)
+
     def _free_all_gather_buffers(self) -> None:
-        # Every parameter's unsharded storage views the shared buffers
-        if self._all_gather_buffers is not None and not any(
+        if self._all_gather_buffers is None:
+            return
+        if not any(
             fsdp_param.keep_unsharded_storage for fsdp_param in self.fsdp_params
         ):
             self._all_gather_buffers.free()
+            return
+        kept_storages = {
+            o.untyped_storage()._cdata
+            for fsdp_param in self.fsdp_params
+            if fsdp_param.keep_unsharded_storage
+            for o in fsdp_param.all_gather_outputs
+        }
+        self._all_gather_buffers.free_unkept(kept_storages)
 
     def _to_unsharded(self):
         if not self.is_unsharded:
@@ -1423,7 +1450,10 @@ class FSDPParamGroup:
                     "reset_iter_state() after a failed unshard"
                 )
             )
-        if any(p._keep_all_gather_output_storage for p in self.fsdp_params):
+        if (
+            self._all_gather_buffers is not None
+            and self._all_gather_buffers.from_custom_layout
+        ):
             raise RuntimeError(
                 self._with_fqn(
                     "cannot replace the all-gather layout after parameters adopted "
