@@ -728,9 +728,10 @@ def sample_inputs_equal(op, device, dtype, requires_grad, **kwargs):
 def error_inputs_equal(op_info, device, **kwargs):
     if torch.device(device).type == "cpu":
         return
-    # Shape mismatch and empty inputs must not short-circuit the device check
+    # Shape mismatch and empty inputs must not short-circuit the device check,
+    # and 0-dim CPU tensors are not exempt from it (unlike in TensorIterator ops)
     err_msg = "same device|not on the expected device"
-    for lhs_shape, rhs_shape in (((S,), (S,)), ((S,), (M,)), ((0,), (0,))):
+    for lhs_shape, rhs_shape in (((S,), (S,)), ((S,), (M,)), ((S, S), (S,)), ((0,), (0,)), ((), ())):
         lhs = make_tensor(lhs_shape, device=device, dtype=torch.float32)
         rhs = make_tensor(rhs_shape, device="cpu", dtype=torch.float32)
         yield ErrorInput(SampleInput(lhs, args=(rhs,)), error_regex=err_msg)
