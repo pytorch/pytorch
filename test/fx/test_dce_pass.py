@@ -463,6 +463,89 @@ class TestDCE(TestCase):
             _side_effectful_functions.discard(torch.ops.dce_test.packet_only_op)
             del lib
 
+    def test_triton_kernel_wrapper_mutation_not_dce(self):
+        """Test that user-kernel mutation HOPs (e.g. triton_kernel_wrapper_mutation)
+        are treated as impure and survive eliminate_dead_code and AC remat, while
+        their functional counterparts remain pure and DCE-able when unused."""
+        from torch._functorch._activation_checkpointing.remat_using_tags_for_fwd_loss_bwd_graph_pass import (
+            remat_using_tags_for_fwd_loss_bwd_graph,
+        )
+        from torch._higher_order_ops.triton_kernel_wrap import (
+            triton_kernel_wrapper_functional,
+            triton_kernel_wrapper_mutation,
+        )
+        from torch.utils.checkpoint import CheckpointPolicy
+
+        aten = torch.ops.aten
+
+        def build() -> torch.fx.GraphModule:
+            g = torch.fx.Graph()
+            x = g.placeholder("x")
+            y = g.call_function(aten.empty_like.default, (x,))
+            launch = g.call_function(
+                triton_kernel_wrapper_mutation,
+                (),
+                {
+                    "kernel_idx": 0,
+                    "constant_args_idx": 0,
+                    "grid": [(1, 1, 1)],
+                    "tma_descriptor_metadata": {},
+                    "kwargs": {"in_ptr": x, "out_ptr": y},
+                },
+            )
+            z = g.call_function(aten.mul.Tensor, (y, 3.0))
+            loss = g.call_function(aten.sum.default, (z,))
+            grad = g.call_function(aten.mul.Tensor, (z, 2.0))
+            grad.meta["autograd_backward"] = True
+            for n in (y, launch, loss):
+                n.meta["recompute"] = CheckpointPolicy.MUST_SAVE
+            z.meta["recompute"] = CheckpointPolicy.PREFER_RECOMPUTE
+            g.output((loss, grad))
+            return torch.fx.GraphModule(torch.nn.Module(), g)
+
+        def count_launches(gm: torch.fx.GraphModule) -> int:
+            return sum(
+                n.target is triton_kernel_wrapper_mutation for n in gm.graph.nodes
+            )
+
+        gm = build()
+        launch = next(
+            n for n in gm.graph.nodes if n.target is triton_kernel_wrapper_mutation
+        )
+        self.assertEqual(len(launch.users), 0)
+        self.assertTrue(launch.is_impure())
+        self.assertTrue(launch.is_impure(impure_random=False))
+
+        changed = gm.graph.eliminate_dead_code()
+        self.assertFalse(changed)
+        self.assertEqual(count_launches(gm), 1)
+
+        rematted = remat_using_tags_for_fwd_loss_bwd_graph(build())
+        self.assertEqual(count_launches(rematted), 1)
+
+        # Functional wrapper with no users remains pure and should still be DCE'd.
+        fg = torch.fx.Graph()
+        fx_x = fg.placeholder("x")
+        fx_y = fg.call_function(aten.empty_like.default, (fx_x,))
+        func_launch = fg.call_function(
+            triton_kernel_wrapper_functional,
+            (),
+            {
+                "kernel_idx": 0,
+                "constant_args_idx": 0,
+                "grid": [(1, 1, 1)],
+                "tma_descriptor_metadata": {},
+                "kwargs": {"in_ptr": fx_x, "out_ptr": fx_y},
+                "tensors_to_clone": ["out_ptr"],
+            },
+        )
+        fg.output(fx_x)
+        self.assertFalse(func_launch.is_impure())
+        self.assertTrue(fg.eliminate_dead_code())
+        self.assertEqual(
+            sum(n.target is triton_kernel_wrapper_functional for n in fg.nodes), 0
+        )
+
 
 if __name__ == "__main__":
     raise_on_run_directly("test/test_fx.py")

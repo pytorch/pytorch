@@ -1636,6 +1636,60 @@ def forward(self, x_1, output_1):
         self.assertEqual(gm(x), -2 * x)
 
     @mock.patch.dict(_user_kernel_hops)
+    def test_user_kernel_hop_mutation_survives_dce(self):
+        # Any registered DSL's mutation HOP is impure and survives DCE, while an
+        # unused functional HOP remains pure and is eliminated by DCE.
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        register_user_kernel_hop(scale_kernel_hop_info)
+
+        def f(x):
+            out = torch.zeros_like(x)
+            scale_kernel_wrapper_mutation(scale=2, kwargs={"x": x, "out": out})
+            return out.neg()
+
+        x = torch.randn(4)
+        gm = make_fx(f)(x)
+        (node,) = gm.graph.find_nodes(
+            op="call_function", target=scale_kernel_wrapper_mutation
+        )
+        self.assertTrue(node.is_impure())
+        self.assertTrue(node.is_impure(impure_random=False))
+        self.assertFalse(gm.graph.eliminate_dead_code())
+        self.assertEqual(
+            len(
+                gm.graph.find_nodes(
+                    op="call_function", target=scale_kernel_wrapper_mutation
+                )
+            ),
+            1,
+        )
+        gm.recompile()
+        self.assertEqual(gm(x), -2 * x)
+
+        def g(x):
+            out = torch.zeros_like(x)
+            scale_kernel_wrapper_functional(
+                scale=2, kwargs={"x": x, "out": out}, tensors_to_clone=["out"]
+            )
+            return x
+
+        gm_func = make_fx(g, tracing_mode="fake")(x)
+        (func_node,) = gm_func.graph.find_nodes(
+            op="call_function", target=scale_kernel_wrapper_functional
+        )
+        self.assertFalse(func_node.is_impure())
+        self.assertTrue(gm_func.graph.eliminate_dead_code())
+        self.assertEqual(
+            len(
+                gm_func.graph.find_nodes(
+                    op="call_function", target=scale_kernel_wrapper_functional
+                )
+            ),
+            0,
+        )
+
+    @mock.patch.dict(_user_kernel_hops)
     def test_user_kernel_hop_dict_expanded_before_sync(self):
         # A sync between any DSL's functional HOP and its getitem gets a control_deps
         # passing through a getitem inserted before the sync instead of the dict.
