@@ -21,7 +21,12 @@ from torch._inductor.codegen.common import BackendFeature
 from torch._inductor.codegen.triton import FixedTritonConfig, TritonScheduling
 from torch._inductor.runtime.hints import DeviceProperties, TRITON_MAX_MIX_ORDER_XBLOCK
 from torch._inductor.runtime.triton_heuristics import persistent_reduction
-from torch._inductor.scheduler import BaseScheduling, MixOrderReduction, SchedulerNode
+from torch._inductor.scheduler import (
+    BaseScheduling,
+    FusedMixOrderReductions,
+    MixOrderReduction,
+    SchedulerNode,
+)
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.virtualized import V
 from torch.testing import FileCheck
@@ -2305,6 +2310,30 @@ class MixOrderReductionRowGroupsTest(TestBase):
             self.check_row_groups(f, dynamic_inputs(8192), 0, compiled=compiled)
             compiled(*dynamic_inputs(64))
         self.assertEqual(counter.frame_count, 1)
+
+    def test_row_groups_rejected_side_keeps_loops(self):
+        # Checking a side of a formed pair can reorder or reindex the loops of a
+        # node that tries to join and still reject it. Make the row side's check
+        # reorder dx's loops and reject dx: the outer side's check must see dx's
+        # loops as they were.
+        sub_node_can_fuse = FusedMixOrderReductions.sub_node_can_fuse
+        sizes = []
+
+        def spy(pair, side, other, opposite):
+            if not other.is_reduction():
+                sizes.append(other.get_ranges())
+                if side is pair.node1:
+                    other.apply_new_loop_order([2, 1, 0])
+                    return False
+            return sub_node_can_fuse(pair, side, other, opposite)
+
+        with mock.patch.object(FusedMixOrderReductions, "sub_node_can_fuse", spy):
+            self.check_row_groups(
+                _row_groups_norm_bwd, self.norm_inputs(8192, 16, 128), 1
+            )
+        # the sizes that the row and the outer side saw, in turn
+        self.assertTrue(sizes)
+        self.assertEqual(sizes, [([8192, 16, 128], [])] * len(sizes))
 
     @parametrize("check", ("reads_as_row_groups", "tiles_as_row_groups"))
     @inductor_config.patch(split_reductions=False)

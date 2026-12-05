@@ -5279,11 +5279,6 @@ class FusedMixOrderReductions(FusedSchedulerNode):
         if row_groups is None:
             raise AssertionError("expected a mix-order pair")
         self.row_groups = row_groups
-        # Whether a node joins the row side, by name: can_fuse_with records it
-        # and fuse_with pops it. Scheduler.fuse follows can_fuse on the same
-        # pair, which records the side; a fusion deferred for benchmarking runs
-        # before any other pair with either node is checked.
-        self._joins_row_side: dict[str, bool] = {}
 
     def sub_node_can_fuse(
         self,
@@ -5313,7 +5308,7 @@ class FusedMixOrderReductions(FusedSchedulerNode):
         # the joining node reorder or reindex its loops in every round: a node
         # over [B, G * F], such as GroupNorm's 16-bit dx, matches the (B * G, F)
         # rows only once reindexed, and in the reorder round a column reduction
-        # could take it first.
+        # could take it first. joinable_side undoes the changes if it rejects.
         if not self.scheduler.can_fuse(
             node1,
             node2,
@@ -5371,6 +5366,41 @@ class FusedMixOrderReductions(FusedSchedulerNode):
             >= self.numel
         )
 
+    def joinable_side(self, other: BaseSchedulerNode) -> BaseSchedulerNode | None:
+        """
+        The side (node1 or node2) that other, not a FusedMixOrderReductions, can
+        join: the row side if it can, else the outer side, else None. Checking a
+        side can reorder or reindex other's loops (sub_node_can_fuse); a side
+        that rejects other undoes that, so the outer side sees the loops as they
+        were. fuse_with asks again instead of keeping can_fuse_with's answer: a
+        side that accepted other accepts the loops it left, and either side's
+        checks suffice for other to join it.
+        """
+        if self._can_join(self.node1, other, self.node2):
+            return self.node1
+        if not MixOrderReduction.has_dependent_outer_reduction(
+            self.node2, other
+        ) and self._can_join(self.node2, other, self.node1):
+            return self.node2
+        return None
+
+    def _can_join(
+        self,
+        side: BaseSchedulerNode,
+        other: BaseSchedulerNode,
+        opposite: BaseSchedulerNode,
+    ) -> bool:
+        """sub_node_can_fuse, undoing its loop changes if it rejects other."""
+        trackers = self.scheduler._loop_mutation_trackers
+        tracker = _LoopMutationTracker(tuple(OrderedSet((side, other))))
+        trackers.append(tracker)
+        try:
+            joins = self.sub_node_can_fuse(side, other, (opposite,))
+        finally:
+            trackers.pop()
+        tracker.finish(rollback=not joins)
+        return joins
+
     def can_fuse_with(self, other: BaseSchedulerNode):
         if self.has_strict_reduction() or other.has_strict_reduction():
             return False
@@ -5388,14 +5418,7 @@ class FusedMixOrderReductions(FusedSchedulerNode):
                 metrics.rejected_mix_order_reduction_fusion += 1
                 return False
         if not isinstance(other, FusedMixOrderReductions):
-            # A check can reorder or reindex other (sub_node_can_fuse), so
-            # fuse_with fuses other into the side chosen here.
-            joins_row_side = self.sub_node_can_fuse(self.node1, other, (self.node2,))
-            self._joins_row_side[other.get_name()] = joins_row_side
-            return joins_row_side or (
-                not MixOrderReduction.has_dependent_outer_reduction(self.node2, other)
-                and self.sub_node_can_fuse(self.node2, other, (self.node1,))
-            )
+            return self.joinable_side(other) is not None
         elif other.row_groups != self.row_groups:
             return False
         else:
@@ -5424,10 +5447,10 @@ class FusedMixOrderReductions(FusedSchedulerNode):
                 fused_node1, fused_node2, row_groups=self.row_groups
             )
         else:
-            joins_row_side = self._joins_row_side.pop(other.get_name(), None)
-            if joins_row_side is None:
-                raise AssertionError("expected can_fuse_with to check other first")
-            if joins_row_side:
+            side = self.joinable_side(other)
+            if side is None:
+                raise AssertionError("expected other to join a side")
+            if side is self.node1:
                 fused_node = backend.fuse(self.node1, other)
                 return FusedMixOrderReductions(
                     fused_node, self.node2, row_groups=self.row_groups
