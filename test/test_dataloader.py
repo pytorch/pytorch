@@ -1918,6 +1918,17 @@ except RuntimeError as e:
         ):
             list(iter(ChainDataset([dataset1, self.dataset])))
 
+    def test_chain_iterable_style_dataset_generator(self):
+        # A generator of datasets must not be consumed by __len__
+        dataset1 = CountingIterableDataset(20)
+        dataset2 = CountingIterableDataset(15)
+        expected = list(range(20)) + list(range(15))
+        chained_dataset = ChainDataset(d for d in [dataset1, dataset2])
+        self.assertEqual(len(chained_dataset), len(expected))
+        self.assertEqual(list(chained_dataset), expected)
+        # iterating again must still yield all samples
+        self.assertEqual(list(chained_dataset), expected)
+
     def test_worker_seed(self):
         num_workers = 6
         batch_size = 1
