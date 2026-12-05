@@ -2880,6 +2880,47 @@ class TestFlexAttention(InductorTestCase):
 
     @supported_platform
     @skip_on_cpu
+    @expected_not_implemented_on_mps
+    @temp_float32_matmul_precision("highest")
+    def test_score_mod_sym_size_stride_derived_size(self, device):
+        # https://github.com/pytorch/pytorch/issues/207347
+        # sym_size/sym_stride on a derived size (2*s from a cat) inside a
+        # score_mod subgraph used to read the outer flex node's meta["val"],
+        # a tuple, and fail with int() of a tuple.
+        def attention(query, key, value, rel_logits, mode):
+            bias = torch.cat([rel_logits, rel_logits], dim=1)
+
+            def score_mod(score, b, h, q_idx, kv_idx):
+                biased = score + bias[b, q_idx, h, (q_idx - kv_idx).clamp(0, 7)]
+                if mode == "size":
+                    return biased / bias.size(1)
+                if mode == "stride":
+                    return biased / bias.stride(0)
+                return biased
+
+            return flex_attention(query, key, value, score_mod=score_mod)
+
+        for mode in ("size", "stride", "grad"):
+            query = torch.randn(2, 4, 64, 16, device=device)
+            key = torch.randn(2, 4, 64, 16, device=device)
+            value = torch.randn(2, 4, 64, 16, device=device)
+            rel_logits = torch.randn(
+                2, 64, 4, 8, device=device, requires_grad=(mode == "grad")
+            )
+            rel_logits_ref = rel_logits.detach().clone().requires_grad_(mode == "grad")
+            compiled_attention = torch.compile(
+                attention, fullgraph=True, dynamic=True
+            )
+            out = compiled_attention(query, key, value, rel_logits, mode)
+            out_ref = attention(query, key, value, rel_logits_ref, mode)
+            self.assertEqual(out, out_ref)
+            if mode == "grad":
+                out.sum().backward()
+                out_ref.sum().backward()
+                self.assertEqual(rel_logits.grad, rel_logits_ref.grad)
+
+    @supported_platform
+    @skip_on_cpu
     @skip_on_mps  # MPS backward raises NotImplementedError before validation
     def test_captured_score_mod_nonterminal_index_backward_error(self, device):
         max_len = 4
