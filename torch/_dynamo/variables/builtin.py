@@ -2049,13 +2049,13 @@ class BuiltinVariable(TypeVariable):
                 and not kwargs
                 and check_constant_args(args, kwargs)
             ):
-                const_args = [a.as_python_constant() for a in args]
+                name, bases, ns = [a.as_python_constant() for a in args]
                 # CPython takes __module__ from the caller's globals, which here
                 # would be this file instead of the traced frame.
                 if "__name__" in tx.f_globals:
-                    const_args[2].setdefault("__module__", tx.f_globals["__name__"])
+                    ns.setdefault("__module__", tx.f_globals["__name__"])
                 try:
-                    cls = type(*const_args)
+                    cls = type(name, bases, ns)
                 except Exception as exc:
                     raise_observed_exception(type(exc), tx, args=list(exc.args))
                 return VariableTracker.build(tx, cls)
