@@ -87,6 +87,7 @@ from torch.utils._python_dispatch import (
 from torch.utils._traceback import CapturedTraceback, format_traceback_short
 
 from . import config, decorators, exc, graph_break_hints, trace_rules
+from ._torch_patcher import TorchPatcher
 from .backends.registry import _is_registered_backend
 from .bytecode_analysis import remove_dead_code
 from .bytecode_transformation import (
@@ -113,7 +114,6 @@ from .eval_frame import (
     get_eval_frame_isolate_recompiles_id,
     innermost_backend,
     skip_code,
-    TorchPatcher,
 )
 from .exc import (
     augment_exc_message,
