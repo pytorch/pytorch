@@ -3723,6 +3723,12 @@ class SIMDScheduling(BaseScheduling):
             and not (node2.ancestors & node1.get_operation_names())
         ):
             raise AssertionError("node1 and node2 must not be ancestors of each other")
+        if scheduler.MixOrderReduction.has_dependent_outer_reduction(node2):
+            raise AssertionError(
+                "an outer reduction in node2 must not depend on another node of node2"
+            )
+        if scheduler.MixOrderReduction.has_mixed_split_origins(node2):
+            raise AssertionError("the reductions in node2 must not mix split origins")
 
         self._codegen_mix_order_reduction(node1, node2)
 
