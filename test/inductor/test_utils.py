@@ -497,6 +497,22 @@ class TestUtils(TestCase):
             with inductor_config.patch(max_autotune_gemm_min_sms=21):
                 self.assertFalse(inductor_utils.is_big_gpu(device))
 
+    @unittest.skipIf(torch.version.hip is not None, "SM threshold is not used on ROCm")
+    def test_is_big_gpu_skips_sm_cutoff_off_cuda_xpu(self):
+        # A 64-core accelerator is not an NVIDIA SM count. The CUDA default of
+        # 68 must not reject it; an explicit override still does.
+        cores_64 = types.SimpleNamespace(multi_processor_count=64, major=9, minor=0)
+        inductor_utils._is_big_gpu.cache_clear()
+        self.addCleanup(inductor_utils._is_big_gpu.cache_clear)
+        with mock.patch.object(
+            inductor_utils.DeviceProperties, "create", return_value=cores_64
+        ):
+            device = torch.device("mps")
+            with inductor_config.patch(max_autotune_gemm_min_sms=None):
+                self.assertTrue(inductor_utils.is_big_gpu(device))
+            with inductor_config.patch(max_autotune_gemm_min_sms=128):
+                self.assertFalse(inductor_utils.is_big_gpu(device))
+
     def test_python_subprocess_env_prioritizes_loaded_torch(self):
         torch_package_root = os.path.dirname(
             os.path.dirname(os.path.abspath(torch.__file__))
