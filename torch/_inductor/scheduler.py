@@ -322,16 +322,20 @@ def _is_loop_carried_compile_error(e: Exception) -> bool:
 # reduction over b that keeps (G, F), i.e. (numel, rnumel) = (G * F, B), as in
 # the weight gradient of GroupNorm, or of a norm over [B, G, F] with a [G, F]
 # weight. The G row groups are unrelated to NestedReduction's grouped reductions.
+# The sizes give G, but a pair is over row groups only if the outer reduction's
+# output loops tile as (G, F) (tiles_as_row_groups) and it reads each input it
+# shares with the row reduction at the element that the row reduction reads in
+# the same iteration (reads_as_row_groups), so the kernel loads it once.
+# Same-order reductions over N rows of F elements, with N % F == 0, have such
+# sizes, but read the shared inputs along rows (get_row_groups).
 #
 # Program pid visits the rows of group pid % G, G apart, for split pid // G,
 # keeps one [F] accumulator per outer reduction (a block of consecutive rows
 # would need G * F) and writes its partials to workspace row pid, laid out as
-# [partial][split][group][F]; the host sums them over the splits. So the outer
-# reduction's output loops must tile as (G, F) (tiles_as_row_groups), the x
+# [partial][split][group][F]; the host sums them over the splits. So the x
 # mask can be dropped only if every possible XBLOCK divides B, and the rows are
-# not block pointer or TMA blocks. Pairs also fuse only if the kernel loads
-# each shared input once (loads_shared_inputs_once) and the groups are large
-# enough (row_groups_profitable).
+# not block pointer or TMA blocks. Pairs also need large enough groups
+# (row_groups_profitable).
 
 
 class MixOrderReduction:
@@ -521,8 +525,10 @@ class MixOrderReduction:
         cls, row_node: BaseSchedulerNode, outer_node: BaseSchedulerNode
     ) -> int | None:
         """
-        G if row_node reduces (B * G, F) rows and outer_node is a (G * F, B)
-        reduction, else None; see Note [Mix-order reductions over row groups].
+        G if row_node and outer_node are a mix-order reduction over G > 1 row
+        groups, else None; adds no guards. row_node must reduce (B * G, F) rows
+        and outer_node must be a (G * F, B) reduction that tiles and reads as row
+        groups. See Note [Mix-order reductions over row groups].
         """
         g1 = cls.get_numel_rnumel(row_node)
         g2 = cls.get_numel_rnumel(outer_node)
@@ -530,10 +536,18 @@ class MixOrderReduction:
             return None
         (nrow, ncol), (numel, rnumel) = g1, g2
         row_groups = numel / ncol
-        if not (ncol.is_Integer and row_groups.is_Integer and row_groups > 1):
+        if not (
+            ncol.is_Integer
+            and row_groups.is_Integer
+            and row_groups > 1
+            and V.graph.sizevars.statically_known_equals(nrow, row_groups * rnumel)
+        ):
             return None
-        if V.graph.sizevars.statically_known_equals(nrow, row_groups * rnumel):
-            return int(row_groups)
+        row_groups = int(row_groups)
+        if cls.tiles_as_row_groups(
+            outer_node, row_groups, ncol
+        ) and cls.reads_as_row_groups((row_node,), (outer_node,)):
+            return row_groups
         return None
 
     @classmethod
@@ -596,18 +610,18 @@ class MixOrderReduction:
         ]
 
     @classmethod
-    def loads_shared_inputs_once(
+    def reads_as_row_groups(
         cls,
         row_nodes: tuple[BaseSchedulerNode, ...],
         outer_nodes: tuple[BaseSchedulerNode, ...],
     ) -> bool:
         """
-        Whether the outer reductions of a row-group pair load every input they
-        share with its row side at an element the row side loads in the same
-        iteration, so that the kernel loads it once. A performance rule only: a
-        load at other elements may read the input from memory again but is
-        never wrong. Each side indexes its loads from its own loop body over
-        the same (B * G, F) iterations, and the sibling and ancestor checks
+        Whether the outer reductions of a row-group pair read every input they
+        share with its row side at the element that the row side reads in the
+        same iteration of the (B * G, F) loops, so the kernel loads it once. A
+        same-order reduction reads it along rows instead, i.e. at other elements.
+        Such a fused pair would still be correct, only slower: each side indexes
+        its loads from its own loop body, and the sibling and ancestor checks
         keep out of the kernel any node that writes an input the other side
         reads, as an in-place write depends on the reads before it.
         """
@@ -672,13 +686,8 @@ class MixOrderReduction:
         groups].
         """
         row_groups = cls.get_row_groups(row_node, outer_node)
-        if row_groups is None:
-            return False
-        ncol = cls.get_numel_rnumel(row_node)[1]
-        return (
-            cls.row_groups_profitable(row_groups, int(ncol), common_reads)
-            and cls.tiles_as_row_groups(outer_node, row_groups, ncol)
-            and cls.loads_shared_inputs_once((row_node,), (outer_node,))
+        return row_groups is not None and cls.row_groups_profitable(
+            row_groups, int(cls.get_numel_rnumel(row_node)[1]), common_reads
         )
 
     # TODO add a cache
@@ -5321,9 +5330,9 @@ class FusedMixOrderReductions(FusedSchedulerNode):
             return False
         elif MixOrderReduction.has_mixed_split_origins(node1, node2):
             return False
-        # A node joining a formed row-group pair takes the pair's checks too:
-        # codegen cannot split loops that do not tile, and a shared input
-        # loaded at other elements would be loaded twice.
+        # A node joining a formed row-group pair takes the pair's row-group
+        # checks too (get_row_groups): an outer reduction must tile as row
+        # groups, and the sides must read their shared inputs as row groups.
         elif self.row_groups > 1 and not MixOrderReduction.tiles_as_row_groups(
             node2, self.row_groups, MixOrderReduction.get_numel_rnumel(self.node1)[1]
         ):
@@ -5350,9 +5359,7 @@ class FusedMixOrderReductions(FusedSchedulerNode):
                     if node1 is self.node1
                     else (other_nodes, (node1, node2))
                 )
-                if not MixOrderReduction.loads_shared_inputs_once(
-                    row_nodes, outer_nodes
-                ):
+                if not MixOrderReduction.reads_as_row_groups(row_nodes, outer_nodes):
                     return False
 
         if not node2.is_reduction():

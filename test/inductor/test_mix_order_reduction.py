@@ -2068,14 +2068,14 @@ class MixOrderReductionRowGroupsTest(TestBase):
         return self.returns(check, False)
 
     def check_loads_twice(self, f, args):
-        # loads_shared_inputs_once rejects the pair, which loads an input at
-        # other elements than the row side; fused anyway, it is still correct
-        with self.rejected_by("loads_shared_inputs_once"):
+        # reads_as_row_groups rejects the pair, which reads an input at other
+        # elements than the row side; fused anyway, it is still correct
+        with self.rejected_by("reads_as_row_groups"):
             self.check_row_groups(f, args, 0)
         torch._dynamo.reset()
         metrics.reset()
         with mock.patch.object(
-            MixOrderReduction, "loads_shared_inputs_once", return_value=True
+            MixOrderReduction, "reads_as_row_groups", return_value=True
         ):
             self.check_row_groups(f, args, 1)
 
@@ -2257,18 +2257,18 @@ class MixOrderReductionRowGroupsTest(TestBase):
     @parametrize(
         "check, mutation",
         (
-            ("loads_shared_inputs_once", None),
+            ("reads_as_row_groups", None),
             # dy's rename for a mutation later in the graph, or before the pair
             # in a custom op, must not hide the shifted load
-            ("loads_shared_inputs_once", "later"),
-            ("loads_shared_inputs_once", "custom_op_before"),
+            ("reads_as_row_groups", "later"),
+            ("reads_as_row_groups", "custom_op_before"),
             ("tiles_as_row_groups", None),
         ),
     )
     def test_row_groups_rejected_pair_adds_no_guards(self, check, mutation):
         # The row-group checks reject the pair before the size checks, which
         # guard on the dynamic batch, so another batch does not recompile.
-        if check == "loads_shared_inputs_once":
+        if check == "reads_as_row_groups":
             # the outer reduction would load dy at the previous group's elements,
             # so the kernel would load dy twice
             def f(x, dy):
@@ -2306,7 +2306,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
             compiled(*dynamic_inputs(64))
         self.assertEqual(counter.frame_count, 1)
 
-    @parametrize("check", ("loads_shared_inputs_once", "tiles_as_row_groups"))
+    @parametrize("check", ("reads_as_row_groups", "tiles_as_row_groups"))
     @inductor_config.patch(split_reductions=False)
     def test_row_groups_rejected_joiner(self, check):
         # c tries to join the formed pair of a and b: m is uint8, so fusing c
@@ -2316,7 +2316,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
         B, G, Fc = 8192, 48, 64
         m = torch.randint(0, 2, (B, G, Fc), device=GPU_TYPE, dtype=torch.uint8)
         randn = functools.partial(torch.randn, device=GPU_TYPE)
-        if check == "loads_shared_inputs_once":
+        if check == "reads_as_row_groups":
             # c would load dy at the previous group's elements, so dy twice; s
             # keeps b's loops over groups and columns apart, as the roll does c's
             def f(m, dy, s):
@@ -2454,16 +2454,22 @@ class MixOrderReductionRowGroupsTest(TestBase):
         )
         self.check_loads_twice(f, (x, dy, z1, z2))
 
-    @parametrize("rows_per_output", (1, 2))
-    def test_same_order_reductions_not_row_groups(self, rows_per_output):
-        # The second reduction, which z.t() makes non-contiguous, also factors
-        # as an outer reduction over row groups of the first's rows, but it
-        # reduces along the columns of x.
+    @parametrize("second", ("contiguous", "transposed", "transposed_two_rows"))
+    def test_same_order_reductions_not_row_groups(self, second):
+        # On [131072, 128], a second reduction along rows also has the sizes of
+        # an outer reduction over 1024 row groups of the first's rows, but it
+        # reads x along rows, not as row groups. z.t() makes it non-contiguous,
+        # and a view can sum two rows per output.
+        rows = 2 if second == "transposed_two_rows" else 1
+
         def f(x, y, z):
-            return (x * y).sum(-1), (x * z.t()).view(-1, 128 * rows_per_output).sum(-1)
+            if second == "contiguous":
+                return (x * y).sum(-1), (x * z).sum(-1)
+            return (x * y).sum(-1), (x * z.t()).view(-1, 128 * rows).sum(-1)
 
         x, y = (torch.randn(131072, 128, device=GPU_TYPE) for _ in range(2))
-        z = torch.randn(128, 131072, device=GPU_TYPE)
+        z_shape = (131072, 128) if second == "contiguous" else (128, 131072)
+        z = torch.randn(z_shape, device=GPU_TYPE)
         self.check_loads_twice(f, (x, y, z))
 
     @parametrize(
