@@ -31,6 +31,7 @@ from torch.testing._internal.common_utils import (
 )
 from torch.utils._config_module import (
     _ConfigEntry,
+    _ImplicationConfigModule,
     _UNSET_SENTINEL,
     Config,
     install_config_module,
@@ -44,7 +45,6 @@ class TestConfigModule(TestCase):
             for k in mod._config:
                 mod._config[k].user_override.set(_UNSET_SENTINEL)
                 mod._config[k].hide = False
-            mod._hash_cache_var.set(None)
             mod._get_dict_dirty_keys_var.set(None)
             mod._get_dict_cache_var.set(None)
         # Reset deprecation warning flags
@@ -104,16 +104,15 @@ class TestConfigModule(TestCase):
         ):
             config.does_not_exist = 0
 
-    def test_hide_not_added_to_instance_dict_on_write(self):
-        # A normal config write must not materialize 'hide' in the _ConfigEntry instance
-        # __dict__; it should stay on the class default. An unconditional hide=False write
-        # on every setattr would add it (pure overhead), so __setattr__ clears hide only
-        # when it is actually set.
+    def test_no_class_getattr(self):
+        # A class-level __getattr__ slows every attribute read on the module
+        for mod in (config, implied_config):
+            for cls in type(mod).__mro__:
+                self.assertNotIn("__getattr__", vars(cls), cls)
+
+    def test_write_clears_hide(self):
+        # hide is set by __delattr__ (the mock.patch path); a write must clear it.
         entry = config._config["e_bool"]
-        entry.__dict__.pop("hide", None)  # reset to the class default
-        config.e_bool = False
-        self.assertNotIn("hide", entry.__dict__)
-        # When hide *is* set (the __delattr__ / mock.patch path), a write still clears it.
         entry.hide = True
         config.e_bool = True
         self.assertFalse(entry.hide)
@@ -317,9 +316,6 @@ torch.testing._internal.fake_config_module3.e_func = _warnings.warn""",
                 config.get_hash(),
                 hash_value,
             )
-
-        config._hash_cache_var.set(b"fake")
-        self.assertEqual(config.get_hash(), b"fake")
 
         config.e_bool = False
         self.assertNotEqual(
@@ -526,6 +522,12 @@ torch.testing._internal.fake_config_module3.e_func = _warnings.warn""",
         self.assertFalse(config.e_bool)
         revert()
         self.assertTrue(config.e_bool)
+
+    def test_make_closure_patcher_alias(self):
+        revert = config._make_closure_patcher(e_aliased_bool=True)()
+        self.assertTrue(config2.e_aliasing_bool)
+        revert()
+        self.assertFalse(config2.e_aliasing_bool)
 
     def test_unittest_patch(self):
         with patch("torch.testing._internal.fake_config_module.e_bool", False):
@@ -877,51 +879,6 @@ torch.testing._internal.fake_config_module3.e_func = _warnings.warn""",
         # The child thread should have gotten a different hash
         self.assertNotEqual(thread_hash[0], base_hash)
 
-    def test_hash_dirty_on_setattr(self):
-        """Direct config assignment should mark the hash dirty."""
-        config.get_hash()
-        self.assertFalse(config._hash_dirty_var.get())
-        config.e_int = 42
-        self.assertTrue(config._hash_dirty_var.get())
-
-    def test_hash_dirty_on_delattr(self):
-        """Deleting a config key should mark the hash dirty."""
-        config.get_hash()
-        self.assertFalse(config._hash_dirty_var.get())
-        del config.e_int
-        self.assertTrue(config._hash_dirty_var.get())
-
-    def test_hash_dirty_on_patch(self):
-        """Entering and exiting a patch should mark the hash dirty."""
-        config.get_hash()
-        self.assertFalse(config._hash_dirty_var.get())
-        with config.patch(e_int=42):
-            self.assertTrue(config._hash_dirty_var.get())
-            config.get_hash()
-            self.assertFalse(config._hash_dirty_var.get())
-        # Exiting the patch restores old values via __setattr__, which marks dirty
-        self.assertTrue(config._hash_dirty_var.get())
-
-    def test_hash_dirty_on_closure_patcher(self):
-        """_make_closure_patcher should mark the hash dirty on apply and revert."""
-        config.get_hash()
-        self.assertFalse(config._hash_dirty_var.get())
-        change_fn = config._make_closure_patcher(e_int=42)
-        revert = change_fn()
-        self.assertTrue(config._hash_dirty_var.get())
-        config.get_hash()
-        self.assertFalse(config._hash_dirty_var.get())
-        revert()
-        self.assertTrue(config._hash_dirty_var.get())
-
-    def test_hash_dirty_on_load_config(self):
-        """Loading a saved config should mark the hash dirty."""
-        saved = config.save_config()
-        config.get_hash()
-        self.assertFalse(config._hash_dirty_var.get())
-        config.load_config(saved)
-        self.assertTrue(config._hash_dirty_var.get())
-
 
 @instantiate_parametrized_tests
 class TestConfigImplications(TestCase):
@@ -1116,6 +1073,12 @@ class TestConfigImplications(TestCase):
             )
             self.assertNotEqual(implied_config.get_hash(), cached_hash)
 
+    def test_make_closure_patcher_unrelated_key(self):
+        revert = implied_config._make_closure_patcher(unrelated=2)()
+        self.assertEqual(implied_config.unrelated, 2)
+        revert()
+        self.assertEqual(implied_config.unrelated, 1)
+
     def test_lazy_alias_changes_are_atomic(self):
         cfg = self._make_config(
             "a = Config(default=True, implies={True: {'flag': 1}})\n"
@@ -1151,7 +1114,8 @@ class TestConfigImplications(TestCase):
         self.assertTrue(cfg.save_config_portable(readonly_values=True)["a"])
         self.assertIs(cfg._config["a"].user_override.get(), _UNSET_SENTINEL)
 
-    def test_external_alias_snapshots_precede_reads_and_imports(self):
+    @parametrize("implications", (False, True))
+    def test_external_alias_snapshots_precede_reads_and_imports(self, implications):
         cfg = self._make_config(
             "mode = Config(default=False, implies={True: {'flag': True}})\nflag = False"
         )
@@ -1175,7 +1139,14 @@ class TestConfigImplications(TestCase):
             f"external = Config(alias='{ordinary.__name__}.value')\n"
             f"mode = Config(alias='{lazy_name}.mode')\nitems = []\n"
             f"mirror = Config(alias='{ordinary.__name__}.mirror')"
+            + (
+                "\ntrigger = Config(default=False, implies={True: {'implied': True}})"
+                "\nimplied = False"
+                if implications
+                else ""
+            )
         )
+        self.assertEqual(isinstance(wrapper, _ImplicationConfigModule), implications)
         with wrapper.patch(external=2, mode=True, items=[1], mirror=True):
             self.assertEqual(ordinary.value, 2)
             self.assertTrue(ordinary.mirror)
