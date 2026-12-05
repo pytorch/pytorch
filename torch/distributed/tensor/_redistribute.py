@@ -889,7 +889,16 @@ class DTensorRedistributePlanner:
         self,
         placements: tuple[Placement, ...],
         tensor_mesh_dim_tuple: ShardOrder,
+        strided_shard_placements_in_target: set[_StridedShard] | None = None,
+        partial_reduce_ops_in_target: set[str] | None = None,
     ) -> dict["DTensorRedistributePlanner.DistState", float]:
+        # The _StridedShard placements and Partial reduce ops that transitions
+        # may introduce; they come from the src/dst of the current search
+        # (see generate_graph_based_transform_infos).
+        if strided_shard_placements_in_target is None:
+            strided_shard_placements_in_target = self.strided_shard_placements_in_target
+        if partial_reduce_ops_in_target is None:
+            partial_reduce_ops_in_target = self.partial_reduce_ops_in_target
         # We map tensor dimensions to device mesh axes, similar to JAX-style
         # sharding representation. Notation:
         # S(<tensor_dim>)[<list_of_device_dims>] means tensor dimension
@@ -1100,7 +1109,7 @@ class DTensorRedistributePlanner:
         for mesh_dim, placement in enumerate(placements):
             if not isinstance(placement, Replicate):
                 continue
-            for reduce_op in self.partial_reduce_ops_in_target:
+            for reduce_op in partial_reduce_ops_in_target:
                 new_placements = list(placements)
                 new_placements[mesh_dim] = Partial(reduce_op)
 
@@ -1145,7 +1154,7 @@ class DTensorRedistributePlanner:
             )
 
         # Early exit if no StridedShard in target
-        if not self.strided_shard_placements_in_target:
+        if not strided_shard_placements_in_target:
             return all_next_state
 
         ######################################################################
@@ -1159,7 +1168,7 @@ class DTensorRedistributePlanner:
         for mesh_dim, placement in enumerate(placements):
             if not isinstance(placement, Replicate):
                 continue
-            for strided_shard_obj in self.strided_shard_placements_in_target:
+            for strided_shard_obj in strided_shard_placements_in_target:
                 dst_tensor_dim = strided_shard_obj.dim
                 # try convert placement[mesh_dim] to strided_shard_obj
                 new_placements = list(placements)
@@ -1215,7 +1224,11 @@ class DTensorRedistributePlanner:
     # TODO(zpcore): if the dst_state contains special placement like
     # `_MaskPartial`, we will never reach that state. Need to support this case.
     def find_min_cost_path(
-        self, src_state: DistState, dst_state: DistState
+        self,
+        src_state: DistState,
+        dst_state: DistState,
+        strided_shard_placements_in_target: set[_StridedShard] | None = None,
+        partial_reduce_ops_in_target: set[str] | None = None,
     ) -> list["DTensorRedistributePlanner.DistState"]:
         """
         Find the min cost path from src_state to dst_state using Dijkstra's
@@ -1257,6 +1270,8 @@ class DTensorRedistributePlanner:
             next_states = self.get_next_state(
                 current_state.placements,
                 current_state.tensor_dim_to_mesh_dim,
+                strided_shard_placements_in_target,
+                partial_reduce_ops_in_target,
             )
             next_states.update(
                 self._get_shard_to_partial_target_states(current_state, dst_state)
@@ -1342,24 +1357,37 @@ class DTensorRedistributePlanner:
         src_placements, src_shard_order = _try_normalize_spec(src_spec)
         dst_placements, dst_shard_order = _try_normalize_spec(dst_spec)
 
+        # The planner is cached per (mesh, tensor meta) and shared by every
+        # search, so collect these per search: accumulating them on the planner
+        # made a plan depend on what was planned before.
         # In case _StridedShard still exists in placements, collect possible
         # split_factor values in the target placements. Need those values to
         # redistribute from Shard into _StridedShard.
-        for placement in dst_placements:
-            if isinstance(placement, _StridedShard):
-                self.strided_shard_placements_in_target.add(placement)
+        strided_shard_placements_in_target = {
+            p for p in dst_placements if isinstance(p, _StridedShard)
+        }
 
         # Collect Partial reduce ops from src and dst placements. These are used
         # to generate R->P transitions only for reduce ops that are actually
         # present in the redistribution, avoiding unnecessary graph expansion.
-        for placement in itertools.chain(src_placements, dst_placements):
-            if isinstance(placement, Partial):
-                self.partial_reduce_ops_in_target.add(placement.reduce_op)
+        partial_reduce_ops_in_target = {
+            p.reduce_op
+            for p in itertools.chain(src_placements, dst_placements)
+            if isinstance(p, Partial)
+        }
+        # Kept for introspection: the sets used by the latest search.
+        self.strided_shard_placements_in_target = strided_shard_placements_in_target
+        self.partial_reduce_ops_in_target = partial_reduce_ops_in_target
 
         src_state = self.DistState(src_placements, src_shard_order)
         dst_state = self.DistState(dst_placements, dst_shard_order)
         transform_infos: list[_TransformInfo] = []
-        state_path = self.find_min_cost_path(src_state, dst_state)
+        state_path = self.find_min_cost_path(
+            src_state,
+            dst_state,
+            strided_shard_placements_in_target,
+            partial_reduce_ops_in_target,
+        )
         for cur_state, nxt_state in itertools.pairwise(state_path):
             # find the mesh_dim that is different between cur_state and nxt_state
             if cur_state.placements != nxt_state.placements:
