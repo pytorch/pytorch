@@ -1617,6 +1617,41 @@ class TestOpSchemaMetaProperties(TestCase):
         shard_dims = {s[0].dim for s in strategies if hasattr(s[0], "dim")}
         self.assertNotIn(1, shard_dims, "Should not shard on padded dim")
 
+    def test_fft_single_dim_strategy_partials(self):
+        """The DFT is linear, so only Partial("sum"/"avg") pass through FFTs.
+
+        roll and flip, which share the same helpers, only move elements and
+        keep all four reductions.
+        """
+        from torch.distributed.tensor._ops._tensor_ops import (
+            fft_single_dim_strategy,
+            flip_single_dim_strategy,
+            roll_single_dim_strategy,
+        )
+
+        aten = torch.ops.aten
+        shape, stride = torch.Size([8, 4]), (4, 1)
+        real = TensorMeta(shape, stride, torch.float32)
+        cplx = TensorMeta(shape, stride, torch.complex64)
+
+        def partial_rows(strategies):
+            return {tuple(s) for s in strategies if isinstance(s[0], Partial)}
+
+        linear = {(Partial(r), Partial(r)) for r in ("sum", "avg")}
+        for op, args in [
+            (aten._fft_r2c.default, (real, [1], 0, True)),
+            (aten._fft_c2c.default, (cplx, [1], 0, True)),
+            (aten._fft_c2r.default, (cplx, [1], 0, 6)),
+        ]:
+            strategies = fft_single_dim_strategy(op, args, {})
+            self.assertEqual(partial_rows(strategies), linear)
+
+        every = {(Partial(r), Partial(r)) for r in ("sum", "avg", "max", "min")}
+        roll = roll_single_dim_strategy(aten.roll.default, (real, [1], [1]), {})
+        flip = flip_single_dim_strategy(aten.flip.default, (real, [1]), {})
+        self.assertEqual(partial_rows(roll), every)
+        self.assertEqual(partial_rows(flip), every)
+
 
 class TestOpSpecMesh(TestCase):
     """Tests for OpSpec.mesh property handling of None specs."""
