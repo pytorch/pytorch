@@ -1852,6 +1852,125 @@ class MixOrderReductionTest(TestBase):
         self.assertEqual(act, f(*args))
         self.assertEqual(2, code.count(".copy_("))
 
+    def run_with_split_origin_spy(self, f, args, numel, split):
+        """Pin the split and record rejections of pairs (1 node) and joins (2)."""
+        rejected = []
+        has_mixed_split_origins = MixOrderReduction.has_mixed_split_origins
+
+        def spy(*nodes):
+            if out := has_mixed_split_origins(*nodes):
+                rejected.append(len(nodes))
+            return out
+
+        class SplitOuterReduction(InductorChoices):
+            def reduction_split_factor(
+                self, device, reduction_numel_hint, numel_hint, inner_reduction
+            ):
+                return split if not inner_reduction and numel_hint == numel else 1
+
+        with (
+            V.set_choices_handler(SplitOuterReduction()),
+            mock.patch.object(MixOrderReduction, "has_mixed_split_origins", spy),
+        ):
+            self.check_numeric(f, args)
+        return rejected
+
+    def test_unsplit_reduction_does_not_join_split_outer_side(self):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        # The split stage and grouped sum have the same loops. The row sum
+        # pairs with the split stage first because y is wider than x.
+        N, D, S = 32768, 768, 256
+
+        def f(x, y, z):
+            x = x.float()
+            return (y * z).sum(-1), (x * y).sum(0), (x.view(S, -1, D) * 2).sum(1)
+
+        args = (
+            torch.randint(0, 3, (N, D), device=GPU_TYPE, dtype=torch.uint8),
+            torch.randn(N, D, device=GPU_TYPE),
+            torch.randn(N, D, device=GPU_TYPE),
+        )
+        rejected = self.run_with_split_origin_spy(f, args, D, S)
+        self.assertIn(2, rejected)
+        self.assertEqual(1, metrics.codegen_mix_order_reduction)
+
+    def test_mixed_split_node_does_not_pair(self):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        # The split stage and grouped sum fuse first. The combined node
+        # has loops compatible with the row sum.
+        N, D, S = 32768, 768, 8
+
+        def f(x, w):
+            x = x.float()
+            row = (x.view(-1, S * D) * w).sum(-1)
+            return row, x.sum(0), (x.view(S, -1, D) * 2).sum(1)
+
+        args = (
+            torch.randint(0, 3, (N, D), device=GPU_TYPE, dtype=torch.uint8),
+            torch.randn(N // S, S * D, device=GPU_TYPE),
+        )
+        rejected = self.run_with_split_origin_spy(f, args, D, S)
+        self.assertIn(1, rejected)
+        self.assertEqual(0, metrics.codegen_mix_order_reduction)
+
+    @inductor_config.patch({"triton.mix_order_reduction_non_strict_mode": True})
+    def test_mixed_split_row_side_pairs(self):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        # The first stage of x.sum() can fuse with x.sum(-1) on the row side.
+        M, N = 1024, 8192
+
+        class SplitFullSum(InductorChoices):
+            def reduction_split_factor(
+                self, device, reduction_numel_hint, numel_hint, inner_reduction
+            ):
+                return M if numel_hint == 1 else 1
+
+        def f(x):
+            return x.sum(-1), x.sum(), x.sum(0)
+
+        with V.set_choices_handler(SplitFullSum()):
+            x = torch.randint(-4, 5, (M, N), device=GPU_TYPE, dtype=torch.float)
+            self.check_numeric(f, (x,))
+        self.assertEqual(1, metrics.codegen_mix_order_reduction)
+        self.assertEqual(2, metrics.generated_kernel_count)
+
+    @parametrize("loop_ordering_after_fusion", (False, True))
+    @parametrize("joiner", ("contiguous", "strided", "amax"))
+    @inductor_config.patch(split_reductions=False)
+    def test_contiguous_outer_side_join(self, joiner, loop_ordering_after_fusion):
+        if not inductor_config.triton.mix_order_reduction:
+            self.skipTest("Mix order reduction not enabled")
+
+        # The first two sums pair before the third reduction can join.
+        # They share fp32 z. The outer reductions share only uint8 x.
+        N, D = 32768, 768
+
+        def f(x, y, z):
+            x = x.float()
+            xv = x.view(D, N)
+            yv = y.t() if joiner == "strided" else y.view(D, N)
+            third = xv * yv
+            third = third.amax(-1) if joiner == "amax" else third.sum(-1)
+            return (x * z).sum(-1), (xv * z.view(D, N)).sum(-1), third
+
+        args = (
+            torch.randint(0, 3, (N, D), device=GPU_TYPE, dtype=torch.uint8),
+            torch.randint(-4, 5, (N, D), device=GPU_TYPE, dtype=torch.float),
+            torch.randint(-4, 5, (N, D), device=GPU_TYPE, dtype=torch.float),
+        )
+        with inductor_config.patch(
+            loop_ordering_after_fusion=loop_ordering_after_fusion
+        ):
+            self.check_numeric(f, args)
+        self.assertEqual(1, metrics.codegen_mix_order_reduction)
+        self.assertEqual(2 if joiner == "amax" else 1, metrics.generated_kernel_count)
+
 
 class OverFusionTest(TestBase):
     """
