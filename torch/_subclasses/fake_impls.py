@@ -44,6 +44,7 @@ from torch._subclasses.fake_tensor import (
     FakeTensor,
     in_kernel_invocation_manager,
     is_fake_tensor,
+    is_python_fake_tensor,
     maybe_get_fake_constant,
     maybe_get_fake_device,
     maybe_get_fake_dispatch_keys,
@@ -2457,7 +2458,7 @@ def _fake_alias(
 def fake_alias(
     fake_mode: FakeTensorMode, func: OpOverload, x: FakeTensor
 ) -> FakeTensor | object:
-    if not isinstance(x, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+    if not is_python_fake_tensor(x):
         return NotImplemented
     return _fake_alias(fake_mode, x)
 
