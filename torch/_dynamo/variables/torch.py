@@ -1119,6 +1119,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             UserDefinedObjectVariable,
         )
         from .builder import wrap_fx_proxy, wrap_fx_proxy_cls
+        from .streams import _stream_context_class_for_stream_fn
 
         @register(*tracing_state_functions())
         def handle_tracing_state_functions(
@@ -2050,7 +2051,10 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
         def handle_device_interface_stream(
             self, tx: "InstructionTranslatorBase", stream: "StreamVariable"
         ) -> StreamContextVariable:
-            return StreamContextVariable.create(tx, stream)
+            context_class = _stream_context_class_for_stream_fn(self.value)
+            return StreamContextVariable.create(
+                tx, stream, stream_context_class=context_class
+            )
 
         @register(torch.from_numpy)
         def handle_from_numpy(

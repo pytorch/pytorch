@@ -2007,9 +2007,11 @@ class VariableBuilder:
         elif isinstance(value, torch.cuda.StreamContext):
             self.install_guards(GuardBuilder.ID_MATCH)
             stream_source = AttrSource(self.source, "stream")
-            stream_var = VariableBuilder(self.tx, stream_source)(value.stream)
-            # type: ignore[arg-type]
-            return StreamContextVariable.create(self.tx, stream_var)
+            wrapped_stream = VariableBuilder(self.tx, stream_source)(value.stream)
+            stream_var = cast(StreamVariable, wrapped_stream)
+            return StreamContextVariable.create(
+                self.tx, stream_var, stream_context_class=type(value)
+            )
         elif isinstance(value, torch.Stream):
             self.install_guards(GuardBuilder.TYPE_MATCH)
             if self.source == self.tx.symbolic_stream_state.current_stream_source:

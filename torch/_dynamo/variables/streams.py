@@ -374,8 +374,47 @@ class SymbolicStreamState:
         return id(stream.value)
 
 
+def _stream_context_class_for_stream_fn(stream_fn: Any) -> type:
+    # Eager torch.<device>.stream(s) always builds its own module's
+    # StreamContext without reading s.device, so record the class from the
+    # factory function instead of deriving it from the stream at trace time.
+    # The handler table pins the factory by identity, so the recorded class
+    # is guard-stable and never touches a LazyVariableTracker.  Out-of-tree
+    # backends are picked up through the DeviceInterface they register; the
+    # abstract base stub (shared by cpu/mps/tpu) and any unrecognized
+    # function keep the pre-existing CUDA class.
+    from ..device_interface import DeviceInterface, get_registered_device_interfaces
+
+    if stream_fn is not DeviceInterface.stream:
+        for device, interface in get_registered_device_interfaces():
+            if getattr(interface, "stream", None) is stream_fn:
+                module = getattr(torch, device.split(":")[0], None)
+                context_class = getattr(module, "StreamContext", None)
+                if context_class is not None:
+                    return context_class
+    return torch.cuda.StreamContext
+
+
+def _stream_context_class_for_stream(stream: "StreamVariable") -> type:
+    # Fallback for context variables constructed without a recorded class,
+    # e.g. backend subclasses whose patched create() predates
+    # stream_context_class (torch_npu's NpuStreamContextVariable replaces
+    # the factory handler wholesale, so the recording above never runs for
+    # it).  Peeks the value so a LazyVariableTracker is not realized by
+    # this read (same pattern as cur_stream_id); unknown devices keep the
+    # pre-existing CUDA class.
+    if isinstance(stream, LazyVariableTracker) and not stream.is_realized():
+        device_type = stream.peek_value().device.type
+    else:
+        device_type = stream.device.type
+    module = getattr(torch, device_type, None)
+    context_class = getattr(module, "StreamContext", None)
+    return context_class if context_class is not None else torch.cuda.StreamContext
+
+
 class StreamContextVariable(FxTracebackAnnotateVariable):
-    """This represents torch.cuda.StreamContext"""
+    """This represents a device-specific stream context (e.g.
+    torch.cuda.StreamContext) created by torch.<device>.stream."""
 
     # Re-entering only the stream annotation would not restore the stream.
     _reenter_after_graph_break = False
@@ -385,15 +424,31 @@ class StreamContextVariable(FxTracebackAnnotateVariable):
     def create(
         tx: "InstructionTranslatorBase",
         stream_to_enter: "StreamVariable",
-        **kwargs: dict[str, Any],
+        **kwargs: Any,
     ) -> "StreamContextVariable":
         return StreamContextVariable(
             stream_to_enter,
             **kwargs,
         )
 
-    def __init__(self, stream: Optional["StreamVariable"], **kwargs: Any) -> None:
+    def __init__(
+        self,
+        stream: Optional["StreamVariable"],
+        stream_context_class: type | None = None,
+        **kwargs: Any,
+    ) -> None:
         self.stream = stream
+        # Record the context class once at construction so python_type()
+        # is a pure read with no lookup (EventVariable follows the same
+        # pattern).  Upstream callers pass the class explicitly: the eager
+        # factory's module class (handle_device_interface_stream) or the
+        # wrapped object's type(value) (builder, pinned by ID_MATCH).
+        if stream_context_class is None:
+            if stream is None:
+                stream_context_class = torch.cuda.StreamContext
+            else:
+                stream_context_class = _stream_context_class_for_stream(stream)
+        self.stream_context_class = stream_context_class
         super().__init__(
             annotation={"stream": self.get_stream().user_object_index},
             initial_values=None,
@@ -417,7 +472,7 @@ class StreamContextVariable(FxTracebackAnnotateVariable):
         return super().exit(tx, *args)
 
     def python_type(self) -> type:
-        return torch.cuda.StreamContext
+        return self.stream_context_class
 
     def supports_graph_breaks(self) -> bool:
         return True
