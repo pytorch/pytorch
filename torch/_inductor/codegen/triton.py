@@ -4464,17 +4464,23 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 numel = sizevars.remove_precomputed_replacements(range_tree.numel)
 
                 match_result = BlockPatternMatcher.match_mod_div_block_expr(
-                    index, index_var, numel, num_dims
+                    index, {index_var: numel}
                 )
-                if match_result is None:
+                if match_result is None or match_result.offset != 0:
                     return None
 
-                (
-                    dims,
-                    strides,
-                    block_index_exprs,
-                ) = match_result
+                dims = match_result.dims[index_var]
+                strides = match_result.strides[index_var]
+                if len(dims) > num_dims:
+                    return None
+                padding = num_dims - len(dims)
+                dims = dims + [sympy.S.One] * padding
+                strides = strides + [sympy.S.Zero] * padding
                 slice_numels = BlockPatternMatcher.get_slice_numels(dims)
+                block_index_exprs = [FloorDiv(index_var, slice_numels[0])] + [
+                    ModularIndexing(index_var, divisor, dim)
+                    for divisor, dim in zip(slice_numels[1:], dims[1:])
+                ]
 
                 # Check for applicable iteration range sizes.
                 # When mapping a 1D block into an ND one, we need to know that
