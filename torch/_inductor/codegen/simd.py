@@ -3742,8 +3742,9 @@ class SIMDScheduling(BaseScheduling):
         index = sizevars.simplify_with_ranges(
             body.get_write_expr(node.node.get_name()), body.var_ranges
         )
-        # The output layout's indexer is affine, and permuting or merging loops
-        # keeps it affine.
+        # The strided output layout gives a store of offset + sum(i * stride_i).
+        # Permuting loops only renames the indices, and loop merging requires
+        # the strides to agree across the merged dimensions in every index.
         if not is_affine_indexing(index):
             raise AssertionError(f"expected an affine store index, got {index}")
         return (
@@ -4017,7 +4018,10 @@ class SIMDScheduling(BaseScheduling):
             # which need not be the memory order of its buffer.
             sizes, strides, offset = partial_layouts[buffer_name]
             layout = buffer.get_layout()
-            if offset == 0 and ir.is_contiguous_strides_for_shape(strides, sizes):
+            in_memory_order = offset == 0 and ir.is_contiguous_strides_for_shape(
+                strides, sizes
+            )
+            if in_memory_order:
                 # The partials are in the buffer's memory order.
                 shape = sizevar_list(layout.size)
                 if layout.is_contiguous():
@@ -4034,17 +4038,18 @@ class SIMDScheduling(BaseScheduling):
                     # it again when it's later used
                     wrapper.allocated.add(buffer_name)
                     continue
-                target = buffer_name
-            else:
-                reduced += f".view({sizevar_list(sizes)})"
-                target = wrapper.codegen_reinterpret_view(
-                    buffer, list(sizes), list(strides), offset, wrapper.writeline
-                )
+
             # Write through the buffer, which may be a view into another
             # buffer's storage (e.g. a cat destination, see
             # https://github.com/pytorch/pytorch/issues/193061). copy_() also
             # handles any dtype conversion from the torch.float workspace.
             wrapper.codegen_allocation(buffer)
+            target = buffer_name
+            if not in_memory_order:
+                reduced += f".view({sizevar_list(sizes)})"
+                target = wrapper.codegen_reinterpret_view(
+                    buffer, list(sizes), list(strides), offset, wrapper.writeline
+                )
             wrapper.writeline(f"{target}.copy_({reduced})")
 
         kernel.deallocate_workspaces()

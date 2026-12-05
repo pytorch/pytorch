@@ -6351,7 +6351,9 @@ class ComputedBuffer(OperationBuffer):
             raise AssertionError("Expected self._original_ranges is not None")
         if self._original_reduction_ranges is None:
             raise AssertionError("Expected self._original_reduction_ranges is not None")
-        if list(layout.size) != list(self._original_ranges):
+        if not V.graph.sizevars.statically_known_list_equals(
+            layout.size, self._original_ranges
+        ):
             raise AssertionError(
                 f"Expected layout size {self._original_ranges}, got {layout.size}"
             )
