@@ -186,10 +186,9 @@ fusion_log = torch._logging.getArtifactLogger(__name__, "fusion")
 async_compile = AsyncCompile()
 
 TRITON_MAX_TENSOR_DESCRIPTOR_DIMS = 5
-# Bounds on loading row-invariant values once before a mix-order row-group loop;
-# see TritonKernel._mix_order_hoists_row_invariants and _mix_order_hoisted_indexing.
+# Bound on loading row-invariant values once before a mix-order row-group loop;
+# see TritonKernel._mix_order_hoists_row_invariants.
 _MIX_ORDER_HOIST_MAX_TILE = 8192
-_MIX_ORDER_HOIST_MIN_ROWS = 16
 
 
 def get_triton_reduction_function(reduction_type):
@@ -5177,8 +5176,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         values in every iteration, never ones the loop writes (a fused kernel reads
         a buffer it writes only at the written index), and Triton's LICM moves no
         load out of a loop that stores. The hoisted load drops the row mask, which
-        reductions, stores and partials keep, and must be read at least
-        ``_MIX_ORDER_HOIST_MIN_ROWS`` times per program.
+        reductions, stores and partials keep.
         """
         if (
             not self._mix_order_hoists_row_invariants()
@@ -5196,15 +5194,6 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 if not self._is_mix_order_row_invariant(entry):
                     return None
                 row_group = True
-        # reads per program: a row group's value once per row, others once per
-        # iteration
-        rows = (
-            self.rsplit_size
-            if row_group
-            else self.rsplit_size // self._mix_order_row_loop_xblock()
-        )
-        if rows < _MIX_ORDER_HOIST_MIN_ROWS:
-            return None
         xmask = self.range_trees[0].mask_name()
         mask_vars = OrderedSet(m for m in indexing.mask_vars if m != xmask)
         if row_group or not indexing.has_rindex() or run_load is not None:

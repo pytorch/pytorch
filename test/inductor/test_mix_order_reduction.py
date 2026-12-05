@@ -2265,16 +2265,18 @@ class MixOrderReductionRowGroupsTest(TestBase):
         if case == "gather":
             self.assertRegex(inside, r"tl\.load\(in_ptr\d+ \+ \([^,]*\btmp\d+")
 
-    @parametrize("split_size", (8, 16))
-    def test_row_groups_load_short_row_loop(self, split_size):
-        # The weight row goes before the row loop only if the loop would read
-        # it at least _MIX_ORDER_HOIST_MIN_ROWS times per program.
-        with inductor_config.patch("triton.mix_order_reduction_split_size", split_size):
-            (kernel,) = self.check_row_groups(
-                _row_groups_norm_bwd, self.norm_inputs(8192, 16, 128), 1
-            )
+    def test_row_groups_load_short_row_loop(self):
+        # The weight row and a shared [F] weight go before the row loop even if
+        # the loop runs only once or twice per program, over 8 rows.
+        def f(x, w, s, dy):
+            return _row_groups_norm_bwd(x, w * s, dy)
+
+        x, w, dy = self.norm_inputs(8192, 16, 128)
+        s = torch.randn(128, device=GPU_TYPE)
+        with inductor_config.patch("triton.mix_order_reduction_split_size", 8):
+            (kernel,) = self.check_row_groups(f, (x, w, s, dy), 1)
         before = kernel.split("for _ in tl.range(")[0]
-        self.assertEqual(before.count("tl.load("), int(split_size == 16))
+        self.assertEqual(before.count("tl.load("), 2)
 
     @parametrize(
         "shape, split",
