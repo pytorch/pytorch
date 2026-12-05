@@ -122,7 +122,8 @@ non-contiguous layout, received stride: {stride} and shape: {shape}"
         name_to_buffer: dict[str, Buffer],
         size_hint_fn: Callable[[Expr | int], int],
         kernel_schedule: Any | None = None,
-        device_type: str = "cuda",
+        *,
+        device_type: str,
         **kwargs: dict[str, Any],
     ) -> tuple[str, str, str, EVTArgRenames]:
         arch = int(cutlass_arch(device_type))
