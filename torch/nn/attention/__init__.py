@@ -164,10 +164,29 @@ def sdpa_kernel(backends: list[SDPBackend] | SDPBackend, set_priority: bool = Fa
         _sdpa_kernel(previous_backends, set_priority)
 
 
-# variadic version of sdpa_kernel for dynamo to use while reconstructing
+def _enter_sdpa_kernel(
+    backend_names: tuple[str, ...], set_priority: bool
+) -> contextlib.AbstractContextManager:
+    backends = [_backend_from_string(name) for name in backend_names]
+    ctx = sdpa_kernel(backends, set_priority)
+    ctx.__enter__()
+    return ctx
+
+
+def _exit_sdpa_kernel(ctx: contextlib.AbstractContextManager) -> None:
+    ctx.__exit__(None, None, None)
+
+
+# variadic versions of sdpa_kernel for dynamo to use while reconstructing
 @contextlib.contextmanager
 def _sdpa_kernel_variadic(*backends: SDPBackend):
     with sdpa_kernel(list(backends)):
+        yield
+
+
+@contextlib.contextmanager
+def _sdpa_kernel_variadic_with_priority(*backends: SDPBackend):
+    with sdpa_kernel(list(backends), set_priority=True):
         yield
 
 
