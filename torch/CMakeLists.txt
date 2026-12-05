@@ -172,7 +172,7 @@ if(USE_ROCM)
       USE_ROCM
       __HIP_PLATFORM_AMD__
       )
-    if(NOT WIN32)
+    if(ROCM_ROCTX_LIB)
       list(APPEND TORCH_PYTHON_LINK_LIBRARIES ${ROCM_ROCTX_LIB})
     endif()
     if(USE_HIPSPARSELT)
