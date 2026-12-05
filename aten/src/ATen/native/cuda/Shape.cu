@@ -348,8 +348,10 @@ __global__ void CatLastDimRowsCopy(int4* output, CatRowsInputs inputs, int64_t r
 }
 
 // Launches CatLastDimRowsCopy and returns true when `dim` is the innermost
-// dimension of a contiguous `result` and every input can be read as rows of
-// 16-byte vectors; returns false (doing nothing) otherwise.
+// dimension of a contiguous `result`, at least one input is non-contiguous, and
+// every input can be read as rows of 16-byte vectors; returns false (doing
+// nothing) otherwise. All-contiguous inputs keep CatArrayBatchedCopy_contig,
+// which is faster for them on CDNA.
 bool cat_last_dim_rows(const Tensor& result, const MaterializedITensorListRef& inputs, int64_t dim) {
   constexpr int64_t kVec = sizeof(int4);
   const int64_t nDims = result.dim();
@@ -365,10 +367,12 @@ bool cat_last_dim_rows(const Tensor& result, const MaterializedITensorListRef& i
   CatRowsInputs meta{};
   int nInputs = 0;
   int64_t col = 0;
+  bool anyNonContiguous = false;
   for (const Tensor& t : inputs) {
     if (cat_should_skip_tensor(t) || t.size(-1) == 0) {
       continue;
     }
+    anyNonContiguous = anyNonContiguous || !t.is_contiguous();
     if (nInputs == CAT_ROWS_MAX_INPUTS || t.dim() != nDims || t.scalar_type() != result.scalar_type() ||
         t.stride(-1) != 1) {
       return false;
@@ -400,7 +404,7 @@ bool cat_last_dim_rows(const Tensor& result, const MaterializedITensorListRef& i
     col += widthBytes / kVec;
     ++nInputs;
   }
-  if (nInputs == 0) {
+  if (nInputs == 0 || !anyNonContiguous) {
     return false;
   }
   for (int k = nInputs; k <= CAT_ROWS_MAX_INPUTS; ++k) {

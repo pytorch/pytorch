@@ -1248,13 +1248,17 @@ class TestTensorCreation(TestCase):
     @dtypes(torch.bfloat16, torch.float, torch.int8, torch.float64)
     def test_cat_last_dim_strided_rows(self, device, dtype):
         # Last-dim concatenation of inputs read as rows of contiguous elements:
-        # slices, contiguous tensors, more inputs than one launch takes, and
-        # layouts that must fall back (misaligned, narrow, non-collapsible rows).
+        # slices, a contiguous + slice mix, 8 inputs (the most one launch
+        # takes), and layouts that fall back to the existing kernels
+        # (all contiguous, more than 8 inputs, misaligned, narrow, rows that do
+        # not collapse to one stride, stepped, transposed).
         x = make_tensor((3, 5, 7, 64), device=device, dtype=dtype)
         cases = [
             (x[..., :48], x[..., 48:]),
             (x[..., 16:], x[..., :16], x[..., 8:24]),
             (x[..., :48].contiguous(), x[..., 48:]),
+            (x[1:3, ..., :32], x[1:3, ..., 32:]),
+            (x[..., :32].contiguous(), x[..., 32:].contiguous()),
             (x[:, 1:4, :, :32], x[:, 1:4, :, 32:]),
             (x[1, :, :, 8:24], x[1, :, :, 40:56]),
             tuple(x[..., 8 * i : 8 * (i + 1)] for i in range(8)),
