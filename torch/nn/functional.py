@@ -5870,6 +5870,8 @@ def affine_grid(
             f"Got size {size}."
         )
     # check for empty span
+    if min(size) <= 0:
+        raise ValueError(f"Expected non-zero, positive output size. Got {size}")
     if align_corners and min(spatial_size) == 1:
         warnings.warn(
             "Since version 1.3.0, affine_grid behavior has changed "
@@ -5878,8 +5880,6 @@ def affine_grid(
             "See the documentation of affine_grid for details.",
             stacklevel=2,
         )
-    elif min(size) <= 0:
-        raise ValueError(f"Expected non-zero, positive output size. Got {size}")
 
     return torch.affine_grid_generator(theta, size, align_corners)
 
