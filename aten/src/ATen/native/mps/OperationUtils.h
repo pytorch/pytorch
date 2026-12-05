@@ -71,8 +71,10 @@ MPSDataType getMPSScalarType(ScalarType scalar_type);
 static inline MPSDataType getMPSScalarType(const TensorBase& t) {
   return getMPSScalarType(t.scalar_type());
 }
+// Value of a Scalar argument such as alpha; raises if it does not fit `type`, like CPU
 MPSScalar getMPSScalar(const Scalar& scalar, ScalarType type);
-// Value of a 0-dim CPU tensor as passed to a kernel, with 64-bit floats narrowed to 32-bit ones
+// Value of a 0-dim CPU tensor operand, with 64-bit floats narrowed to 32-bit ones unchecked (out of range values
+// round to inf or the largest float), like CPU casting an operand to the common dtype
 MPSScalar getMPSScalar(const TensorBase& cpu_scalar);
 std::string getMPSTypeString(ScalarType scalar_type, bool short_name = false);
 static inline std::string getMPSTypeString(const TensorBase& t, bool short_name = false) {
