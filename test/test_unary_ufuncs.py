@@ -23,6 +23,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     largeTensorTest,
     onlyAccelerator,
+    onlyCUDA,
     ops,
     precisionOverride,
 )
@@ -93,6 +94,27 @@ reference_filtered_ops = list(filter(lambda op: op.ref is not None, unary_ufuncs
 # TODO: add test for inplace variants erroring on broadcasted inputs
 class TestUnaryUfuncs(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    @onlyCUDA
+    @parametrize(
+        "dtype,decimals,values,expected",
+        [
+            (torch.float16, 5, [1.0, 0.125, -2.5], [1.0, 0.125, -2.5]),
+            (torch.float16, -5, [1.0, 0.125, -2.5], [0.0, 0.0, 0.0]),
+            (torch.float16, 4, [7.0, -8.5], [7.0, -8.5]),
+            (torch.bfloat16, -4, [14976.0, -14976.0], [9984.0, -9984.0]),
+        ],
+    )
+    def test_round_decimals_low_precision(
+        self, device, dtype, decimals, values, expected
+    ):
+        x = torch.tensor(values, dtype=dtype, device=device)
+        self.assertEqual(
+            torch.round(x, decimals=decimals),
+            torch.tensor(expected, dtype=dtype, device=device),
+            atol=0,
+            rtol=0,
+        )
     exact_dtype = True
 
     @ops(
