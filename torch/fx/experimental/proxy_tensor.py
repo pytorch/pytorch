@@ -806,7 +806,7 @@ def extract_val(val: _ExtractValType, include_real: bool = False) -> _ExtractVal
     elif isinstance(val, dict):
         return {k: extract_val(v) for k, v in val.items()}
     elif isinstance(val, Tensor):
-        if not val.is_sparse:
+        if val.layout == torch.strided and not val.is_quantized:
             # NB: Kinda hacky, but we should try to get val as the metadata
             # everywhere
             # TODO: This doesn't properly track storages.  A more robust

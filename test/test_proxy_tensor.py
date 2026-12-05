@@ -977,6 +977,21 @@ del TestGenericProxyTensor
 class TestRealProxyTensor(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_real_sparse_compressed_and_quantized_inputs(self):
+        dense = torch.tensor([[0.0, 1.0], [2.0, 0.0]])
+        inputs = (
+            (dense.to_sparse_csr(), torch.Tensor.to_dense),
+            (dense.to_sparse_csc(), torch.Tensor.to_dense),
+            (dense.to_sparse_bsr((1, 1)), torch.Tensor.to_dense),
+            (dense.to_sparse_bsc((1, 1)), torch.Tensor.to_dense),
+            (torch.quantize_per_tensor(dense, 0.1, 0, torch.quint8), torch.dequantize),
+        )
+        for tensor, fn in inputs:
+            with self.subTest(layout=tensor.layout, dtype=tensor.dtype):
+                graph = make_fx(lambda x: fn(x))(tensor)
+                self.assertEqual(graph(tensor), dense)
+                self.assertIsNone(next(iter(graph.graph.nodes)).meta["val"])
+
     def test_error_on_data_dependent_ops(self):
         def f():
             x = torch.randn([])
