@@ -6,6 +6,7 @@ from typing import ClassVar
 
 import torch
 from torch import distributed as dist
+from torch._utils import _get_device_module
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp.fully_sharded_data_parallel import (
     CPUOffload,
@@ -25,10 +26,11 @@ from torch.distributed.tensor.parallel import (
     parallelize_module,
     RowwiseParallel,
 )
-from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_distributed import requires_world_size
 from torch.testing._internal.common_fsdp import FSDPTestContinuous
 from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
+    HardwareClassification,
     run_tests,
     TEST_WITH_DEV_DBG_ASAN,
 )
@@ -48,8 +50,6 @@ if TEST_WITH_DEV_DBG_ASAN:
         file=sys.stderr,
     )
     sys.exit(0)
-
-device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
 
 
 class SimpleModel(torch.nn.Module):
@@ -86,16 +86,26 @@ def distribute_rmsnorm(module, device_mesh):
 
 
 class TestTPFSDPIntegration(FSDPTestContinuous):
+    """Tests TP + FSDP integration."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @property
+    def world_size(self) -> int:
+        return _get_device_module(self.device_type).device_count()
+
     # The workers are reused for every test in this class, and each new mesh adds
     # NCCL communicators that hold /dev/shm until the workers exit, so build the
     # (dp, tp) mesh once and share it across tests.
     _dp_tp_mesh: ClassVar[DeviceMesh | None] = None
 
     @classmethod
-    def _get_dp_tp_mesh(cls) -> DeviceMesh:
+    def _get_dp_tp_mesh(cls, device_type: str) -> DeviceMesh:
         if cls._dp_tp_mesh is None:
             cls._dp_tp_mesh = init_device_mesh(
-                device_type, (cls.world_size // 2, 2), mesh_dim_names=("dp", "tp")
+                device_type,
+                (cls.world_size // 2, 2),
+                mesh_dim_names=("dp", "tp"),
             )
         return cls._dp_tp_mesh
 
@@ -135,7 +145,7 @@ class TestTPFSDPIntegration(FSDPTestContinuous):
         """
         # 2-D mesh is [dp, tp]
         twod_mesh = DeviceMesh(
-            device_type=device_type,
+            device_type=self.device_type,
             mesh=torch.arange(0, self.world_size).view(-1, tensor_parallel_size),
         )
 
@@ -245,8 +255,8 @@ class TestTPFSDPIntegration(FSDPTestContinuous):
                 ).reshape(-1)
         return torch.cat(all_grads_per_param).contiguous()
 
-    @skip_if_lt_x_gpu(4)
-    def test_fsdp_tp_integration(self):
+    @requires_world_size(4)
+    def test_fsdp_tp_integration(self, device):
         self.run_subtests(
             {
                 "cpu_offload": [
@@ -257,10 +267,11 @@ class TestTPFSDPIntegration(FSDPTestContinuous):
                 "use_orig_params": [False, True],
             },
             self._test_fsdp_tp_integration,
+            device=device,
         )
 
     def _test_fsdp_tp_integration(
-        self, cpu_offload, sharding_strategy, use_orig_params
+        self, cpu_offload, sharding_strategy, use_orig_params, device
     ):
         """
         Tests training for TP + FSDP integration by comparing an FSDP-only
@@ -288,7 +299,7 @@ class TestTPFSDPIntegration(FSDPTestContinuous):
         inp = torch.rand(*inp_size).to(self.rank)
         self.assertEqual(model(inp), tp_fsdp_model(inp))  # sanity check
 
-        mesh_1d = init_device_mesh(device_type, (self.world_size,))
+        mesh_1d = init_device_mesh(torch.device(device).type, (self.world_size,))
         fsdp_model = FSDP(
             model,
             cpu_offload=cpu_offload,
@@ -296,7 +307,7 @@ class TestTPFSDPIntegration(FSDPTestContinuous):
             sharding_strategy=sharding_strategy,
             use_orig_params=use_orig_params,
         )
-        mesh_2d = self._get_dp_tp_mesh()
+        mesh_2d = self._get_dp_tp_mesh(torch.device(device).type)
         # Shard with TP and then wrap with FSDP
         sequence_parallelize_plan = {
             "net1": ColwiseParallel(input_layouts=Shard(0)),
@@ -370,17 +381,17 @@ class TestTPFSDPIntegration(FSDPTestContinuous):
         tp_fsdp_out = tp_fsdp_model(inp)
         self.assertEqual(fsdp_out, tp_fsdp_out)
 
-    @skip_if_lt_x_gpu(4)
-    def test_fsdp_tp_extension_grad(self):
+    @requires_world_size(4)
+    def test_fsdp_tp_extension_grad(self, device):
         """
         Tests TP + FSDP extension with correct gradient (i.e. no ACT)
         """
-        mesh_2d = self._get_dp_tp_mesh()
+        mesh_2d = self._get_dp_tp_mesh(torch.device(device).type)
 
         class TestModel(torch.nn.Module):
             def __init__(self) -> None:
                 super().__init__()
-                self.mlp = MLPModule(device_type)
+                self.mlp = MLPModule(torch.device(device).type)
                 self.mlp_norm = RMSNormPython(10)
 
             def forward(self, x):
@@ -423,9 +434,9 @@ class TestTPFSDPIntegration(FSDPTestContinuous):
         for grad in grads:
             self.assertFalse(grad.isnan().any().item())
 
-    @skip_if_lt_x_gpu(4)
-    def test_fsdp_tp_sync_module_state(self):
-        mesh_2d = self._get_dp_tp_mesh()
+    @requires_world_size(4)
+    def test_fsdp_tp_sync_module_state(self, device):
+        mesh_2d = self._get_dp_tp_mesh(torch.device(device).type)
         tp_mesh = mesh_2d["tp"]
         dp_mesh = mesh_2d["dp"]
 
@@ -483,7 +494,12 @@ class TestTPFSDPIntegration(FSDPTestContinuous):
             assert_local_shard_across_ranks(local_buf, dp_group, check_equal=True)
 
 
-instantiate_parametrized_tests(TestTPFSDPIntegration)
+instantiate_device_type_tests(
+    TestTPFSDPIntegration,
+    globals(),
+    except_for="cpu",
+    allow_xpu=True,
+)
 
 if __name__ == "__main__":
     run_tests()
