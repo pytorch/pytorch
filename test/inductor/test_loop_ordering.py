@@ -2281,7 +2281,28 @@ class TestTiling(TestCase):
         FileCheck().check("ynumel").check("xnumel").check_not("xindex // ks").run(
             code[0]
         )
+        # head_dim can change at run time, so XBLOCK is bounded.
+        FileCheck().check("'min_xblock': 16").check("'max_xblock': 64").run(code[0])
         self.assertEqual(out, f(x, cos, sin))
+
+    def test_symbolic_inner_divisor_split_skips_small_accesses(self):
+        # Only a small bias is indexed by `% dim`: the bulk of the traffic is
+        # contiguous, so the kernel stays 1D.
+        def f(a, b, bias):
+            bs, m, dim = a.shape
+            return ((a + b) + bias).reshape(bs, m * dim) * 0.5
+
+        a = torch.randn(2, 256, 64, device=GPU_TYPE)
+        b = torch.randn(2, 256, 64, device=GPU_TYPE)
+        bias = torch.randn(64, device=GPU_TYPE)
+        for t in (a, b):
+            torch._dynamo.mark_dynamic(t, 1)
+            torch._dynamo.mark_dynamic(t, 2)
+        torch._dynamo.mark_dynamic(bias, 0)
+
+        out, code = run_and_get_code(torch.compile(f, fullgraph=True), a, b, bias)
+        FileCheck().check_not("ynumel").run(code[0])
+        self.assertEqual(out, f(a, b, bias))
 
     def test_mutation_deps(self):
         def f(x):

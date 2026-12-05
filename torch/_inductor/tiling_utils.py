@@ -32,6 +32,15 @@ from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 # A tile must be wider than this to be worth splitting a var into.
 MIN_TILING_BLOCK = 8
 
+# Accesses divided by a symbolic size must carry at least this share of a kernel's
+# memory score for the div/mod-removing split to pay for a 2D tiling.
+MIN_DIVMOD_SPLIT_SHARE = 0.5
+
+# XBLOCK range of a kernel tiled by a symbolic size: the size can differ at run time
+# from the hint the configs were picked for, so neither mask most of a block nor
+# scatter rows when it does.
+DIVMOD_SPLIT_XBLOCK_RANGE = (2 * MIN_TILING_BLOCK, 64)
+
 
 if TYPE_CHECKING:
     from torch._inductor.scheduler import (
@@ -713,8 +722,8 @@ class VarTiling:
     `score` is the memory score of the accesses the split improves. With `coalescing`
     they become coalesced. Without it the split only removes runtime division/modulo
     by a symbolic `tiling_factor` from the indexing of the accesses whose index
-    divides `var` by it; it does not change whether they are coalesced, so candidate
-    ranking does not count `score`.
+    divides `var` by it; it does not change whether they are coalesced, so the split
+    only breaks ties between tilings that coalesce the same memory.
     """
 
     var: sympy.Symbol
@@ -778,14 +787,23 @@ def _symbolic_divisor_split(
             divisor_scores[div] += score
 
     sizevars = V.graph.sizevars
+    total_score = sum(addr_scores.values())
+    if not total_score:
+        return None
     for div, score in divisor_scores.most_common():
+        loop_tiling_log.debug(
+            "symbolic divisor %s of %s: score share %.3f", div, var, score / total_score
+        )
+        if score < MIN_DIVMOD_SPLIT_SHARE * total_score:
+            break
         if div == var_range or not sizevars.statically_known_multiple_of(
             var_range, div
         ):
             continue
         # The quotient joins the outer vars on y, so only the new x tile has to be
-        # wide enough. Like the other tiling heuristics this uses the size hint.
-        if sizevars.optimization_hint(div, fallback=0) <= MIN_TILING_BLOCK:
+        # wide and aligned. Like the other tiling heuristics this uses the size hint.
+        hint = sizevars.optimization_hint(div, fallback=0)
+        if hint < DIVMOD_SPLIT_XBLOCK_RANGE[0] or hint % MIN_TILING_BLOCK != 0:
             continue
         return VarTiling(var, div, score, coalescing=False)
     return None
