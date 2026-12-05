@@ -1179,6 +1179,41 @@ def helper(x):
                 self.assertIsInstance(options, IndexingOptions)
                 self.assertEqual(expected_narrowing, options.reduction_axes_omitted)
 
+    def test_reduction_run_load_guards(self):
+        device = torch.device("cuda")
+        xnumel = sympy.Integer(65)
+        props = DeviceProperties(
+            type="cuda", index=0, multi_processor_count=1, cc=80, major=8, warp_size=32
+        )
+        for cc, persistent, width, expected in (
+            (75, True, 128, False),
+            (80, False, 128, False),
+            (80, True, 96, False),
+            (80, True, 128, True),
+        ):
+            rnumel = sympy.Integer(width)
+            with (
+                self.subTest(cc=cc, persistent=persistent, width=width),
+                self._graph.set_current_device(device),
+                patch.object(torch.version, "hip", None),
+                patch.object(
+                    DeviceProperties, "create", return_value=props._replace(cc=cc)
+                ),
+            ):
+                kernel = TritonKernel(
+                    {"x": xnumel, "r0_": rnumel},
+                    features=SIMDKernelFeatures([], xnumel, rnumel),
+                    override_persistent_reduction=persistent,
+                    override_cooperative_reduction=False,
+                )
+                kernel.mix_order_reduction = True
+                with V.set_kernel_handler(kernel):
+                    x, r = (tree.full_range().symbol() for tree in kernel.range_trees)
+                    run = kernel._reduction_run_index(
+                        8 * x + FloorDiv(r, 16), (), dtype=torch.float32
+                    )
+                self.assertEqual(run is not None, expected)
+
     def test_reduction_invariant_load_indexing_unknown_mask(self):
         self._stack.enter_context(self._graph.set_current_device(torch.device("cuda")))
         xnumel = sympy.Integer(65)
