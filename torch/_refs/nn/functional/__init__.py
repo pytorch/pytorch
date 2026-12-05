@@ -796,7 +796,7 @@ def _nll_loss_nd(
     if input.ndim == 1:
         # implicit batch size = 1
         # input (1 batch size, C classes)
-        loss = -input[target] * current_weight
+        loss = -input[flat_target] * current_weight
     elif input.ndim == 2:
         # input (N batch size, C classes)
         batch_size = input.shape[0]

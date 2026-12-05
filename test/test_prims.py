@@ -429,6 +429,25 @@ instantiate_device_type_tests(
 class TestRefs(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    @parametrize("reduction", ("none", "sum", "mean"))
+    @parametrize("weighted", (False, True))
+    def test_nll_loss_scalar_target_tracing(self, device, reduction, weighted):
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        input = torch.tensor([-1.0, -2.0, -3.0], device=device)
+        target = torch.tensor(0, device=device)
+        weight = torch.tensor([1.0, 2.0, 3.0], device=device) if weighted else None
+        ref = partial(refs.nn.functional.nll_loss, reduction=reduction)
+        traced = make_fx(ref)(input, target, weight)
+
+        for index in (0, 2):
+            target = torch.tensor(index, device=device)
+            actual = traced(input, target, weight)
+            expected = torch.nn.functional.nll_loss(
+                input, target, weight=weight, reduction=reduction
+            )
+            self.assertEqual(actual, expected)
+
     @dtypes(torch.float32)
     def test_constant_pad_nd_memory_format(self, device, dtype):
         # Test memory format is preserved in unambiguous cases
