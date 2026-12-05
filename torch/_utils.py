@@ -13,10 +13,19 @@ import warnings
 from collections import defaultdict
 from collections.abc import Callable
 from types import ModuleType
-from typing import Any, cast, Generic, TYPE_CHECKING, TypedDict
-from typing_extensions import deprecated, NotRequired, ParamSpec
+from typing import Any, cast, Generic, NotRequired, TYPE_CHECKING, TypedDict
+from typing_extensions import deprecated, ParamSpec
 
 import torch
+
+
+IS_WINDOWS = sys.platform == "win32"
+
+
+def normalize_path_separator(orig_path: str) -> str:
+    if IS_WINDOWS:
+        return orig_path.replace(os.sep, "/")
+    return orig_path
 
 
 def _type(self, dtype=None, non_blocking=False, **kwargs):

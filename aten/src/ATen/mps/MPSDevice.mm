@@ -19,17 +19,15 @@ MPSDevice::~MPSDevice() {
 }
 
 MPSDevice::MPSDevice() : _mtl_device(nil) {
+  // MPS backend requires macOS 15.0+, leave device nil on older OSes so that MPS is reported
+  // as unavailable and empty_mps raises MPS_ERROR_RUNTIME_TOO_LOW instead of crashing later.
+  // Use the member function, as is_macos_at_least() would recurse into getInstance()
+  if (!isMacOS13Plus(MacOSVersion::MACOS_15_0)) {
+    return;
+  }
   NSArray* devices = [MTLCopyAllDevices() autorelease];
-  for (unsigned long i = 0; i < [devices count]; i++) {
-    id<MTLDevice> device = devices[i];
-    if (![device supportsFamily:MTLGPUFamilyApple7]) {
-      // Exclude devices that does not support Metal 2.0
-      // Virtualised MPS device on MacOS 12.6 should fail this check
-      TORCH_WARN("Skipping device ", [[device name] UTF8String], " that does not support Metal 2.0");
-      continue;
-    }
-    _mtl_device = [device retain];
-    break;
+  if ([devices count] > 0) {
+    _mtl_device = [devices[0] retain];
   }
   TORCH_INTERNAL_ASSERT_DEBUG_ONLY(_mtl_device);
 }
@@ -163,6 +161,14 @@ bool has_mpp() {
   // https://github.com/pytorch/pytorch/issues/196582
   return is_macos_at_least(MacOSVersion::MACOS_26_2) && metal_language_version() >= MetalLanguageVersion::METAL_4_0 &&
       is_apple_family_or_newer(AppleGPUFamily::APPLE_7_PLUS);
+}
+
+bool has_metal_4_1() {
+#ifndef CAN_BUILD_METAL_41
+  return false;
+#else
+  return has_mpp() && is_macos_at_least(MacOSVersion::MACOS_27_0);
+#endif
 }
 
 } // namespace at::mps
