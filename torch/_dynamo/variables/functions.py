@@ -4939,7 +4939,16 @@ class CreateTMADescriptorStableVariable(VariableTracker):
                 default_source = DefaultsSource(factory_source, name, is_kw=True)
             else:
                 default_source = DefaultsSource(factory_source, default_index)
-            install_guard(default_source.make_guard(GuardBuilder.CONSTANT_MATCH))
+            install_guard(
+                default_source.make_guard(GuardBuilder.CONSTANT_MATCH),
+                recompile_hint=(
+                    f"Dynamo traced {descriptor_module}.{descriptor_class}.from_tensor "
+                    f"with {name!r} equal to its default. The compiled descriptor is "
+                    "reconstructed by calling from_tensor with only the tensor and "
+                    "block shape, so that default must stay the same. Changing it can "
+                    f"recompile even when this call explicitly supplies {name!r}."
+                ),
+            )
         return TMADescriptorStableVariable(  # noqa: RVT001
             tensor=cast("TensorVariable", tensor),
             block_shape=cast("ListVariable", block_shape),
