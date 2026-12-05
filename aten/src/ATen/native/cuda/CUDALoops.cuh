@@ -773,14 +773,14 @@ __global__ void inner_contiguous_elementwise_kernel(
 }
 
 template <typename T>
-constexpr bool inner_contiguous_float16_v =
+constexpr bool inner_contiguous_16bit_float_v =
     std::is_same_v<std::decay_t<T>, c10::Half> || std::is_same_v<std::decay_t<T>, c10::BFloat16>;
 
 template <typename traits, size_t... I>
 constexpr bool inner_contiguous_eligible(std::index_sequence<I...>) {
   return (traits::arity == 1 || traits::arity == 2) &&
-      inner_contiguous_float16_v<typename traits::result_type> &&
-      (inner_contiguous_float16_v<typename traits::template arg<I>::type> && ...);
+      inner_contiguous_16bit_float_v<typename traits::result_type> &&
+      (inner_contiguous_16bit_float_v<typename traits::template arg<I>::type> && ...);
 }
 
 // Launches the vectorized kernel and returns true only for a unary or binary
