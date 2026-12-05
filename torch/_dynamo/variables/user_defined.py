@@ -912,7 +912,11 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 return result
         if source is None and isinstance(meta_attr, property):
             metacls_vt = VariableTracker.build(tx, type(self.value))
-            return _resolve_descriptor_get(tx, meta_attr, self, metacls_vt, None, name)
+            result = _resolve_descriptor_get(
+                tx, meta_attr, self, metacls_vt, None, name
+            )
+            if result is not None:
+                return result
         # __name__, __qualname__, __doc__, __module__,
         # __abstractmethods__, etc. — all C-level getset descriptors on type.
         try:
