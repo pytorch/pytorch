@@ -22,7 +22,13 @@ class _SymExprHash:
     def __eq__(self, value) -> bool:
         if not isinstance(value, _SymExprHash):
             return False
-        return self.sym_obj.node.expr == value.sym_obj.node.expr
+        # __hash__ includes the sym type; equality must agree with it,
+        # otherwise equal keys land in separate dict buckets and a
+        # SymFloat can be deduped in place of a SymInt.
+        return (
+            type(self.sym_obj) is type(value.sym_obj)
+            and self.sym_obj.node.expr == value.sym_obj.node.expr
+        )
 
 
 class _SymHashingDict:
