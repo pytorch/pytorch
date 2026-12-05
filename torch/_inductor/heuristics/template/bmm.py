@@ -194,6 +194,7 @@ _SMALL_BMM_MAX_ENTRY_BYTES = 12 * 1024
 _SMALL_BMM_MIN_TOTAL_BYTES = 1024 * 1024
 
 
+# Its own registration for bmm, so that only bmm gets the small-matrix config.
 @register_template_heuristic(
     bmm_template.uid, "cuda", register=torch.version.hip is None, op_name="bmm"
 )

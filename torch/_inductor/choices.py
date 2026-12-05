@@ -426,8 +426,8 @@ class InductorChoices:
             ]:
                 # TODO: deprecate this by migrating users to the new behavior
                 return True
-            # Usually only ATEN choices reach here; templates (e.g. with
-            # config.bmm_small_template) need fixed layouts.
+            # Templates need a fixed layout; only extern choices may keep a
+            # flexible one.
             return any(
                 not isinstance(ktc.template, ExternKernelChoice)
                 for ktc in adjusted_choices
