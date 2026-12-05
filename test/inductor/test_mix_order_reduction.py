@@ -2217,6 +2217,52 @@ class MixOrderReductionRowGroupsTest(TestBase):
 
         self.check_row_groups(f, (x, w, dy), 1)
 
+    @parametrize("layout", ("cat", "transposed", "several"))
+    def test_row_groups_outer_output_layouts(self, layout):
+        # The finish writes the outer outputs through their layouts: dw at an
+        # offset in a cat with db, dw as [F, G], or several outer reductions
+        # with different layouts.
+        def f(x, w, dy):
+            t = dy * x
+            row = (t * w).sum(-1)
+            if layout == "cat":
+                return row, torch.cat([dy.sum(0), t.sum(0)])
+            if layout == "transposed":
+                return row, t.transpose(1, 2).sum(0)
+            return row, t.sum(0), dy.sum(0).t().contiguous(), (x * x).sum(0)
+
+        (kernel,) = self.check_row_groups(f, self.norm_inputs(8192, 16, 128), 1)
+        self.assertIn("'mix_order_row_groups': 16", kernel)
+
+    def test_row_groups_two_batch_dims(self):
+        # the outer reduction runs over two batch dims, [B1, B2, G, F] rows
+        x, dy = (torch.randn(64, 128, 16, 128, device=GPU_TYPE) for _ in range(2))
+        w = torch.randn(16, 128, device=GPU_TYPE)
+
+        def f(x, w, dy):
+            t = dy * x
+            return (t * w).sum(-1), t.sum((0, 1))
+
+        (kernel,) = self.check_row_groups(f, (x, w, dy), 1)
+        self.assertIn("'mix_order_row_groups': 16", kernel)
+
+    @inductor_config.patch(split_reductions=False)
+    def test_row_groups_nested_reduction_stays_out_of_pair(self):
+        # As test_nested_reduction_does_not_join_mix_order, over 16 row groups:
+        # the amax over each row's 16-element runs is a nested reduction that
+        # mix-order codegen cannot emit, so it stays out of the pair, with the
+        # right values. sub_node_can_fuse rejects it, but so does ordinary
+        # fusion, so this checks the outcome rather than that reject.
+        def f(x, w):
+            y = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6) * w
+            return y.unflatten(-1, (8, 16)).abs().amax(-1), x.sum(0)
+
+        x = torch.randn(8192, 16, 128, device=GPU_TYPE)
+        w = torch.randn(16, 128, device=GPU_TYPE)
+        (kernel,) = self.check_row_groups(f, (x, w), 1)
+        self.assertEqual(metrics.generated_kernel_count, 2)
+        self.assertNotIn("triton_helpers.max2", kernel)
+
     def test_row_groups_wide_rows(self):
         self.check_row_groups(_row_groups_norm_bwd, self.norm_inputs(128, 32, 2560), 1)
 
@@ -2532,6 +2578,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
             # 1024 outer outputs; 16-bit rows of 64 elements, 32-bit ones of 32
             ((8192, 8, 128), torch.float, True),
             ((8192, 16, 64), torch.bfloat16, True),
+            ((8192, 16, 64), torch.float16, True),
             ((8192, 32, 32), torch.float, True),
             # 512: too few, also for 32-bit rows of 32
             ((16384, 8, 64), torch.float, False),
