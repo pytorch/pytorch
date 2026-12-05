@@ -2405,6 +2405,12 @@ class triton:
     # heuristics/template/tlx.py fails cleanly otherwise).
     tlx_mode: Literal["allow", "force"] | None = tlx_mode_default()
 
+    # Use integer comparison facts from load masks to simplify load indices.
+    # Tracks lt/le/gt/ge and and_/logical_and. Constant bounds folded by index
+    # propagation carry no index expression; generic to_dtype drops it; and a
+    # potentially narrowing int64-to-int32 cast clears it.
+    mask_aware_index_simplification = False
+
     # Use cudagraphs on output code
     cudagraphs = os.environ.get("TORCHINDUCTOR_CUDAGRAPHS") == "1"
 
