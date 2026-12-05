@@ -794,6 +794,9 @@ class GemmSm120(GemmSm90):
 
         varlen_m = const_expr(varlen_params.cu_seqlens_m is not None)
         varlen_k = const_expr(varlen_params.cu_seqlens_k is not None)
+        # Both load and MMA warps read the runtime K offsets.
+        if const_expr(self.use_pdl and varlen_k):
+            cute.arch.griddepcontrol_wait()
         if const_expr(self.gather_A):
             assert varlen_m or varlen_k
         has_D = const_expr(mD_mnl is not None)
