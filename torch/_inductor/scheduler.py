@@ -5570,6 +5570,18 @@ class FusedMixOrderReductions(FusedSchedulerNode):
                 for dep in sn.read_writes.reads:
                     if isinstance(dep, MemoryDep):
                         all_reads.add(dep.name)
+            # Forwarded tiles are not loaded. An outer reduction can join a
+            # row-group pair while reading the row side only through tiles.
+            all_reads -= self.forwarded_buffers
+            if isinstance(other, FusedMixOrderReductions):
+                all_reads -= other.forwarded_buffers
+            elif (
+                self.row_groups > 1
+                and other.is_reduction()
+                and MixOrderReduction.get_numel_rnumel(other)
+                == MixOrderReduction.get_numel_rnumel(self.node2)
+            ):
+                all_reads -= other.used_buffer_names() & self.node1.get_buffer_names()
             if len(all_reads) > max_reads:
                 # pyrefly: ignore [bad-assignment]
                 metrics.rejected_mix_order_reduction_fusion += 1
