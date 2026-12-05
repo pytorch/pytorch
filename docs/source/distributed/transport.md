@@ -56,6 +56,10 @@ types are rejected. Tensor contents and native handles are never serialized.
 .. autoclass:: torch.distributed._transport.MutableMemoryView
 .. autoclass:: torch.distributed._transport.RemoteBuffer
    :members:
+.. autoclass:: torch.distributed._transport.Storage
+   :members:
+.. autoclass:: torch.distributed._transport.StorageView
+   :members:
 .. autofunction:: torch.distributed._transport.wait_all
 .. autofunction:: torch.distributed._transport.available_transports
 .. autofunction:: torch.distributed._transport.register_transport
@@ -78,8 +82,8 @@ with torch.cuda.stream(stream):
 
 Stream transfers can be captured with `torch.cuda.graph`; each replay submits
 a new transfer. Register buffers and warm up transfers before capture. Captured
-buffers stay registered until `close`; replaying after `close` terminates
-the process.
+memory buffers stay registered until `close`; replaying after `close` terminates
+the process. See [storage](#transport-storage) for captured storage transfers.
 
 ```python
 graph = torch.cuda.CUDAGraph()
@@ -95,6 +99,28 @@ and GPUDirect RDMA write ordering, and allows 64 outstanding transfers per
 stream; captured transfers hold their slot until `close`. Since consumers may
 already be enqueued, a failed transfer terminates the process. Backends with
 native stream support may override these methods.
+
+(transport-storage)=
+## Storage
+
+Backends that support storage move registered tensors to and from files,
+objects, or block devices. `register_storage(memory_type, location, length)`
+returns a {class}`~torch.distributed._transport.Storage` whose `to_view()`
+returns a local-only {class}`~torch.distributed._transport.StorageView`
+addressing byte offsets in that storage, so the same `read`, `write`,
+`read_batch`, `write_batch`, and stream calls work for peers and storage.
+`location` is a path (`str` or `os.PathLike`) or open file descriptor for
+`"FILE"`, an object key for `"OBJ"`, and a device id for `"BLOCK"`. Backends
+own their file descriptor reference, so callers may close a passed file
+descriptor after registration.
+
+Storage views cannot be serialized or exchanged with peers, and belong only to
+the transport that registered them. Storage transfers raise `ValueError` when
+given a notification. Release storage with `unregister_storage` after its
+transfers complete; later transfers using its views raise `RuntimeError`. Like
+`unregister_memory`, `unregister_storage` raises `RuntimeError` while
+transfers, including enqueued `read_stream`/`write_stream` transfers and
+captured CUDA graphs, use the storage.
 
 ## NIXL backend
 
