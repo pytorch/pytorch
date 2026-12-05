@@ -1505,6 +1505,57 @@ class FxGraphHashDetails:
         )
 
     @classmethod
+    def _hashable_output_metadata(cls, node: torch.fx.Node) -> tuple[Any, ...]:
+        """Leaves of the node's output metadata; values without a cache-pickler reducer
+        become their type name.
+
+            (FakeTensor, 3, FakeScriptObject) -> (FakeTensor, 3, "FakeScriptObject")
+        """
+        hashable = (
+            torch.Tensor,
+            torch.SymInt,
+            torch.SymBool,
+            int,
+            float,
+            bool,
+            str,
+            type(None),
+            torch.dtype,
+            torch.device,
+        )
+        return tuple(
+            leaf if isinstance(leaf, hashable) else type(leaf).__qualname__
+            for leaf in torch.utils._pytree.tree_leaves(cls._tensor_metadata(node))
+        )
+
+    @classmethod
+    def _custom_op_output_metadata(
+        cls, node: torch.fx.Node
+    ) -> tuple[str, tuple[Any, ...]] | None:
+        """(op name, output metadata) when the node runs a custom op, called directly
+        or through a HOP such as auto_functionalized_v2 or with_effects, which take
+        the op as an argument."""
+        if node.op != "call_function":
+            return None
+
+        ops: tuple[object, ...] = (node.target,)
+        if isinstance(node.target, torch._ops.HigherOrderOperator):
+            # Any argument: auto_functionalized_v2(op, ...), with_effects(token, op, ...)
+            ops += tuple(node.args)
+
+        for op in ops:
+            if isinstance(op, torch._ops.OpOverloadPacket):
+                overloads = op.op_overloads()
+            elif isinstance(op, torch._ops.OpOverload):
+                overloads = [op]
+            else:
+                continue
+
+            if not all(torch._library.utils.is_builtin(o) for o in overloads):
+                return str(op), cls._hashable_output_metadata(node)
+        return None
+
+    @classmethod
     def _factory_device_type(cls, node: torch.fx.Node) -> str | None:
         if node.op != "call_function":
             return None
@@ -1728,6 +1779,18 @@ class FxGraphHashDetails:
                         self.fqn_annotations.append(
                             (node.name, tuple(v[0] for v in stack.values()))
                         )
+
+        # gm's reduce function hashes code, not node meta, but a custom op's fake
+        # decides the sizes and strides the rest of the graph is compiled against,
+        # so key on the outputs it produced.
+        self.custom_op_output_metadata: list[tuple[str, tuple[Any, ...]]] = []
+        if gm is not None:
+            for module in gm.modules():
+                if not isinstance(module, torch.fx.GraphModule):
+                    continue
+                for node in module.graph.nodes:
+                    if (entry := self._custom_op_output_metadata(node)) is not None:
+                        self.custom_op_output_metadata.append(entry)
 
         no_tensor_inputs = not any(isinstance(x, torch.Tensor) for x in example_inputs)
         # This device index is usually already encoded by the device of the inputs
