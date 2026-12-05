@@ -17,7 +17,7 @@ import torch.nn as nn
 import torch.utils._pytree as pytree
 from torch._inductor.custom_graph_pass import CustomGraphPass
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
 from torch.distributed.tensor._utils import compute_local_shape_and_chunks
 from torch.distributed.tensor.parallel import parallelize_module, RowwiseParallel
 from torch.distributed.tensor.placement_types import _StridedShard
@@ -212,6 +212,30 @@ class TestCompileOnOneRank(DTensorTestBase):
         opt = torch.compile(f, backend="inductor", fullgraph=True)
         out = opt(x, pg)
         self.assertEqual(out, f(x, pg))
+
+    @with_comms
+    @compiler_config.patch(compile_on_one_rank=True)
+    def test_replicate_to_partial_sum_integer(self):
+        """add(R, P(sum)) partitions the integer Replicate operand to
+        Partial("sum") without dividing: mesh coordinate 0 keeps the value and
+        the other ranks hold zeros. The coordinate is symbolic here, so the
+        split must not branch on it in Python.
+        """
+        mesh = self.build_device_mesh()
+        r = DTensor.from_local(
+            torch.tensor([7, -3], device=self.device_type), mesh, [Replicate()]
+        )
+        p = DTensor.from_local(
+            torch.tensor([1, 2], device=self.device_type), mesh, [Partial("sum")]
+        )
+
+        def f(r, p):
+            return (r + p).to_local()
+
+        out = torch.compile(f, backend="aot_eager", fullgraph=True)(r, p)
+        self.assertEqual(out.dtype, torch.int64)
+        self.assertEqual(out, f(r, p))
+        self.assertEqual(out, torch.tensor([8, -1]) if self.rank == 0 else p.to_local())
 
     @with_comms
     @compiler_config.patch(compile_on_one_rank=True)
@@ -2893,7 +2917,7 @@ class TestCompileOnOneRankPrecompile(TestCase):
             import torch.distributed as dist
             from torch._dynamo.precompile_context import PrecompileContext
             from torch.distributed.device_mesh import init_device_mesh
-            from torch.distributed.tensor import DTensor, Replicate, Shard
+            from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
             from torch.testing._internal.distributed.fake_pg import FakeStore
 
             rank = int(sys.argv[1])
