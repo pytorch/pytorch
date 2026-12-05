@@ -9,12 +9,19 @@
 
 #include <ATen/Context.h>
 #include <c10/core/AllocatorConfig.h>
+#include <torch/csrc/distributed/c10d/Utils.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/Logging.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/ProcessGroupNCCL.hpp>
 
 namespace c10d::nccl2 {
 
 namespace {
+// Opt-in, as in nccl-legacy: each default-pool segment would cost NCCL calls
+// for every communicator on its device, made under the allocator's lock.
+const std::vector<std::string> TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK = {
+    "TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK",
+    "NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK"};
+
 void ncclCachingAllocatorHookFn(
     const c10::cuda::CUDACachingAllocator::TraceEntry& te) {
   NCCLCachingAllocatorHook::getInstance().regDeregMem(te);
@@ -49,13 +56,16 @@ NCCLCachingAllocatorHook& NCCLCachingAllocatorHook::getInstance() {
 
 NCCLCachingAllocatorHook::NCCLCachingAllocatorHook()
     : register_default_pool_segments_(
-          !c10::CachingAllocator::AcceleratorAllocatorConfig::
-              use_expandable_segments()) {
+          getCvarBool(TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK, false)) {
   at::globalContext().lazyInitDevice(c10::DeviceType::CUDA);
-  if (!register_default_pool_segments_) {
+  if (register_default_pool_segments_ &&
+      c10::CachingAllocator::AcceleratorAllocatorConfig::
+          use_expandable_segments()) {
     TC_LOG(INFO)
-        << "Disabling default-pool NCCL memory registration because it is "
-           "incompatible with CUDA allocator expandable segments mode.";
+        << "Ignoring TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK: default-pool "
+           "NCCL memory registration is incompatible with CUDA allocator "
+           "expandable segments mode.";
+    register_default_pool_segments_ = false;
   }
   registerMemPreHook();
   c10::cuda::CUDACachingAllocator::attachAllocatorTraceTracker(
