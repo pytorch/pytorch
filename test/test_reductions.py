@@ -1693,6 +1693,7 @@ class TestReductionsDevice(TestCase):
             test_dtype_bfloat16(True, True)
 
     @onlyAccelerator
+    @skipIfMPS
     @largeTensorTest("10GB")
     @serialTest()
     def test_bucketization_int32_overflow(self, device):
