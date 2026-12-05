@@ -2959,6 +2959,31 @@ class TestMetaKernelRegistrations(TestCase):
         self.assertEqual(cpu_result.stride(), meta_result.stride())
         self.assertTrue(meta_result.is_contiguous())
 
+    # https://github.com/pytorch/pytorch/issues/205810
+    @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
+    @parametrize("mode", ["reflection", "replication"])
+    @parametrize(
+        "dim, shape",
+        [(2, (2, 3, 4, 4)), (3, (2, 3, 4, 4, 4)), (3, (3, 4, 4, 4))],
+        name_fn=lambda dim, shape: f"pad{dim}d" + ("" if len(shape) == dim + 2 else "_unbatched"),
+    )
+    def test_pad_channels_last_strides(self, mode, dim, shape):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        pad = getattr(torch.ops.aten, f"{mode}_pad{dim}d")
+        pad_backward = getattr(torch.ops.aten, f"{mode}_pad{dim}d_backward")
+        memory_format = torch.channels_last if len(shape) == 4 else torch.channels_last_3d
+        x = torch.randn(shape).to(memory_format=memory_format)
+        padding = [1] * (2 * dim)
+        out = pad(x, padding)
+        grad_in = pad_backward(out.contiguous(), x, padding)
+        with FakeTensorMode() as fake_mode:
+            fake_x = fake_mode.from_tensor(x)
+            fake_out = pad(fake_x, padding)
+            fake_grad_in = pad_backward(fake_out.contiguous(), fake_x, padding)
+        self.assertEqual(fake_out.stride(), out.stride())
+        self.assertEqual(fake_grad_in.stride(), grad_in.stride())
+
     @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
     @unittest.skipIf(not torch.backends.mkldnn.is_available(), "MKLDNN not available")
     @unittest.skipIf(
