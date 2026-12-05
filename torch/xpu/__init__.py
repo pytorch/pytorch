@@ -507,15 +507,24 @@ def get_device_capability(device: Device = None) -> dict[str, Any]:
             (default).
 
     Returns:
-        dict[str, Any]: the xpu capability dictionary of the device
+        dict[str, Any]: the xpu capability dictionary of the device. Per-card
+        PCI location fields (``pci_domain_id``, ``pci_bus_id``,
+        ``pci_device_id``) are omitted; read them from
+        :func:`~torch.xpu.get_device_properties`.
     """
     props = get_device_properties(device)
     # Only keep attributes that are safe for dictionary serialization.
     serializable_types = (int, float, bool, str, type(None), list, tuple, dict)
+    # Exclude per-card PCI location fields: this dict feeds Inductor's
+    # DeviceProperties.cc (and from there the Triton metadata and AOTI device
+    # metadata), where per-card values would fragment compile caches across
+    # otherwise identical cards and ranks.
+    excluded_keys = frozenset({"pci_domain_id", "pci_bus_id", "pci_device_id"})
     return {
         key: value
         for key in dir(props)
         if not key.startswith("__")
+        and key not in excluded_keys
         and isinstance((value := getattr(props, key)), serializable_types)
     }
 
@@ -529,6 +538,14 @@ def get_device_properties(
     - ``platform_name`` (str): SYCL platform name.
     - ``vendor`` (str): device vendor.
     - ``device_id`` (int): device identifier (product ID).
+    - ``pci_domain_id`` (int): PCI domain number of the device, or -1 if
+      unavailable. Reported only when the device has
+      ``aspect::ext_intel_pci_address`` (Level Zero backend only; OpenCL
+      returns -1).
+    - ``pci_bus_id`` (int): PCI bus number of the device, or -1 if unavailable
+      (same availability as ``pci_domain_id``).
+    - ``pci_device_id`` (int): PCI device (slot) number of the device, or -1 if
+      unavailable (same availability as ``pci_domain_id``).
     - ``driver_version`` (str): driver version.
     - ``version`` (str): runtime version.
     - ``max_compute_units`` (int): number of parallel compute units.
