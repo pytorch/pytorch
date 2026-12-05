@@ -3763,9 +3763,13 @@ class SIMDScheduling(BaseScheduling):
         index = sizevars.simplify_with_ranges(
             body.get_write_expr(node.node.get_name()), body.var_ranges
         )
-        # The strided output layout gives a store of offset + sum(i * stride_i).
-        # Permuting loops only renames the indices, and loop merging requires
-        # the strides to agree across the merged dimensions in every index.
+        # Not reachable, as the store index is affine by construction: a
+        # strided layout stores at offset + sum(index_i * stride_i), and up to
+        # here a reduction's loops are only permuted or merged; merging
+        # substitutes 0 for one index and the merged index for the other.
+        # Fusion's loop reindexing, which can add FloorDiv/ModularIndexing on
+        # Triton, rewrites pointwise nodes and never a reduction that reads
+        # along its reduction loops.
         if not is_affine_indexing(index):
             raise AssertionError(f"expected an affine store index, got {index}")
         return (
