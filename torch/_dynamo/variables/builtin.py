@@ -105,7 +105,7 @@ from .dicts import (
     pydict_checkexact,
 )
 from .lists import BaseListVariable, ListVariable, TupleIteratorVariable, TupleVariable
-from .misc import CellVariable, NullVariable, StringFormatVariable
+from .misc import CellVariable, NullVariable
 from .object_protocol import (
     _is_skipped_constant_property,
     _NO_DEFAULT,
@@ -878,7 +878,6 @@ class BuiltinVariable(TypeVariable):
             complex,
             divmod,
             float,
-            format,
             getattr,
             hex,
             int,
@@ -891,7 +890,6 @@ class BuiltinVariable(TypeVariable):
             repr,
             round,
             str,
-            str.format,
             sum,
             type,
             operator.abs,
@@ -3035,13 +3033,19 @@ class BuiltinVariable(TypeVariable):
     def call_format(
         self,
         tx: "InstructionTranslatorBase",
-        _format_string: VariableTracker,
         *args: VariableTracker,
         **kwargs: VariableTracker,
-    ) -> VariableTracker:
-        format_string = _format_string.as_python_constant()
-        format_string = str(format_string)
-        return StringFormatVariable.create(tx, format_string, list(args), kwargs)
+    ) -> VariableTracker | None:
+        # builtin format(value, format_spec='', /)
+        if not check_constant_args(args, kwargs):
+            return None
+        const_args = [a.as_python_constant() for a in args]
+        const_kwargs = {k: v.as_python_constant() for k, v in kwargs.items()}
+        try:
+            result = format(*const_args, **const_kwargs)
+        except Exception as exc:
+            raise_observed_exception(type(exc), tx, args=list(exc.args))
+        return VariableTracker.build(tx, result)
 
     def call_id(
         self, tx: "InstructionTranslatorBase", *args: VariableTracker

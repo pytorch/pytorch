@@ -20690,6 +20690,19 @@ A.last
         expected = hex(255) + oct(8) + bin(3) + ascii("hello") + format(42, "x")
         self.assertEqual(res, x + len(expected))
 
+    def test_builtin_format_with_spec(self):
+        def fn(x):
+            out = [format("ab", ">5"), format(3, ">4"), format(1.5, ".3f"), format(10)]
+            for args in ((1, 2), ("s", "d")):
+                try:
+                    format(*args)
+                except (TypeError, ValueError) as e:
+                    out.append(str(e))
+            return x + 1, out
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_builtin_bytes_zero_args(self):
         @torch.compile(backend="eager", fullgraph=True)
         def fn():
