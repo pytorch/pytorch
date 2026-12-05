@@ -6559,6 +6559,7 @@ class Scheduler:
         self._populate_stream_assignments()
         self._populate_mempool_assignments()
 
+        self.row_scatter_storage_inputs: OrderedSet[str] = OrderedSet()
         self.nodes = self.fuse_nodes(self.nodes)
         if config._post_fusion_custom_pass is not None:
             self.nodes = config._post_fusion_custom_pass(self.nodes)
@@ -9895,7 +9896,12 @@ class Scheduler:
         keys: OrderedSet[Any] = OrderedSet()
         for rd in node.read_writes.reads:
             buf = self.name_to_buf.get(rd.name)
-            if buf is None or len(buf.users) != 1 or not buf.node.has_tensor_output():
+            if (
+                buf is None
+                or len(buf.users) != 1
+                or not buf.node.has_tensor_output()
+                or buf.get_mutations()
+            ):
                 continue
             key = cache.get(rd.name)
             if key is None:
@@ -11812,13 +11818,16 @@ class Scheduler:
         corresponding writes in node1, or are written by nodes that can
         be scheduled before the fusion of node1 and node2.
         """
-        return self._can_fuse_vertical_impl(node1, node2, ())
+        plan = self.get_backend(node1.get_device()).get_region_fusion_plan(node1, node2)
+        resolved = () if plan is None else plan.resolved_dependencies(node2)
+        return self._can_fuse_vertical_impl(node1, node2, (), resolved)
 
     def _can_fuse_vertical_impl(
         self,
         node1: BaseSchedulerNode,
         node2: BaseSchedulerNode,
         additional_matches: tuple[MemoryDepMatch, ...],
+        resolved_dependencies: tuple[Dep, ...] = (),
     ) -> bool:
         """Implement vertical fusion with additional exact dependency matches.
 
@@ -11830,6 +11839,8 @@ class Scheduler:
         remaining_deps_by_name: dict[str, list[Dep]] = defaultdict(list)
 
         for dep in node2.unmet_dependencies:
+            if dep in resolved_dependencies:
+                continue
             name = self.mutation_renames.get(dep.name, dep.name)
             if isinstance(dep, WeakDep) and self.fusable_weak_dep(dep, node1, node2):
                 continue
@@ -12271,6 +12282,16 @@ class Scheduler:
             # fusions only share weight/bias go later.
             score = MixOrderReduction.get_fusion_score(node1, node2)
             return _construct_return_value(score, 0, True)
+
+        device = node1.get_device()
+        region_plan = (
+            self.get_backend(device).get_region_fusion_plan(node1, node2)
+            if device is not None
+            else None
+        )
+        if region_plan is not None:
+            score = region_plan.memory_score(count_bytes)
+            return _construct_return_value(score, 0, False)
 
         # For UserDefinedTritonKernel, the write deps are StarDep that won't
         # match the epilogue's MemoryDep via set intersection.  For templates,
@@ -13731,6 +13752,8 @@ class Scheduler:
             # stream context switching so the copy executes inside the same
             # pool and on the same stream as the consuming kernel; inputs read
             # on multiple streams get one copy per stream.
+            if device is not None:
+                self.get_backend(device).prepare_codegen_node(node)
             V.graph.wrapper_code.codegen_deferred_alignment_copies(
                 (dep.name for dep in node.read_writes.reads),
                 stream_key[1],
@@ -14046,6 +14069,18 @@ class Scheduler:
             self.generate_stream_ctx_enter(node)
 
 
+class RegionFusionPlan(typing.Protocol):
+    """A backend proof for combining operations with different write domains."""
+
+    def resolved_dependencies(self, consumer: BaseSchedulerNode) -> tuple[Dep, ...]:
+        """Internal ordering edges discharged by the region partition proof."""
+        ...
+
+    def memory_score(self, count_bytes: bool = True) -> int: ...
+
+    def make_node(self, scheduler: Scheduler) -> FusedSchedulerNode: ...
+
+
 class BaseScheduling:  # noqa: docstring_linter
     def __init__(self, scheduler: Scheduler | None):
         super().__init__()
@@ -14077,6 +14112,15 @@ class BaseScheduling:  # noqa: docstring_linter
         compile. Declining costs a combo or a benchmark, not the fusion.
         """
         return False
+
+    def get_region_fusion_plan(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> RegionFusionPlan | None:
+        """Provide region-specific proofs while preserving common fusion checks."""
+        return None
+
+    def prepare_codegen_node(self, node: BaseSchedulerNode) -> None:
+        """Record backend input requirements before deferred alignment copies."""
 
     def can_fuse_vertical(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
@@ -14157,6 +14201,9 @@ class BaseScheduling:  # noqa: docstring_linter
         """
         Fuse two nodes
         """
+        region_plan = self.get_region_fusion_plan(node1, node2)
+        if region_plan is not None:
+            return region_plan.make_node(node1.scheduler)
         if node1.is_foreach() or node2.is_foreach():
             return ForeachKernelSchedulerNode.fuse(node1, node2)
         elif (

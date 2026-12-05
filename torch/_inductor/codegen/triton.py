@@ -87,6 +87,7 @@ from ..scheduler import (
     FusedSchedulerNode,
     Scheduler,
     SchedulerNode,
+    WhyNoFuse,
 )
 from ..shape_propagation import get_broadcasted_shape
 from ..stream_utils import (
@@ -9530,6 +9531,68 @@ class TritonScheduling(SIMDScheduling):
             ),
             **emit_kwargs,
         )
+
+    def get_region_fusion_plan(self, node1, node2):
+        from ..row_scatter_scheduling import fusion_plan
+
+        if config.cuda_backend != "triton" or V.graph.cpp_wrapper or torch.version.hip:
+            return None
+        return fusion_plan(node1, node2)
+
+    def can_fuse(self, node1, node2):
+        from ..row_scatter_scheduling import RowScatterGroup
+
+        if self.get_region_fusion_plan(node1, node2) is not None:
+            return True
+        if isinstance(node1, RowScatterGroup) or isinstance(node2, RowScatterGroup):
+            WhyNoFuse(node1, node2)("incompatible region fusion plan")
+            return False
+        return super().can_fuse(node1, node2)
+
+    can_fuse_vertical = can_fuse
+    can_fuse_horizontal = can_fuse
+
+    def codegen_node(self, node):
+        from .row_scatter import codegen
+
+        plan = self.get_region_codegen_plan(node.get_nodes())
+        if plan is not None:
+            return codegen(self, plan)
+        return super().codegen_node(node)
+
+    def prepare_codegen_node(self, node):
+        plan = self.get_region_codegen_plan(node.get_nodes())
+        if plan is not None and plan.preserve_input_storage:
+            if self.scheduler is None:
+                raise AssertionError("expected a scheduler")
+            self.scheduler.row_scatter_storage_inputs.add(plan.base.name)
+            V.graph.unaligned_buffers.add(plan.output)
+            V.graph.never_reuse_but_free_buffers.add(plan.output)
+
+    def generate_kernel_code_from_nodes(
+        self, nodes, benchmark_kernel=False, hint_override=None, coalesce_analysis=None
+    ):
+        from .row_scatter import build_kernel
+
+        plan = self.get_region_codegen_plan(nodes)
+        if plan is not None:
+            kernel = build_kernel(self, plan)
+            with config.patch(benchmark_combo_kernel=benchmark_kernel):
+                source = kernel.codegen_kernel()
+            return source.replace(str(Placeholder.KERNEL_NAME), "triton_")
+        return super().generate_kernel_code_from_nodes(
+            nodes, benchmark_kernel, hint_override, coalesce_analysis
+        )
+
+    def get_region_codegen_plan(self, nodes):
+        from ..row_scatter_scheduling import match_plan, profitable, prove_partition
+
+        if config.cuda_backend != "triton" or V.graph.cpp_wrapper or torch.version.hip:
+            return None
+        plan = match_plan(nodes)
+        if plan is not None and profitable(plan) and prove_partition(plan):
+            return plan
+        return None
 
     def define_kernel(self, src_code, node_schedule, kernel):
         wrapper = V.graph.wrapper_code
