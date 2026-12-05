@@ -5286,8 +5286,16 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             return None
         # Runs tile the row, so run divides the row width and every divisor.
         run = math.gcd(int(numel), *(int(e.args[1]) for e in divs))
-        # Expanding short 16-bit runs regressed B200 kernels at run length 4.
-        if run == 1 or (is_16bit_float and run < 8):
+        # Expanding short runs of values narrower than 32 bits regressed B200
+        # kernels: runs of 4 for BF16 and FP16 values, and runs of 8 for 8-bit,
+        # bool and 16-bit integer values.
+        if is_16bit_float:
+            min_run = 8
+        elif dtype.itemsize < 4:
+            min_run = 16
+        else:
+            min_run = 2
+        if run < min_run:
             return None
         runs = int(numel) // run
         # For d a positive multiple of run, (run*i + lane) // d == i // (d//run)

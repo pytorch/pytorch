@@ -1809,6 +1809,21 @@ class ReductionRunLoadTest(TestBase):
         else:
             self.assert_run_load(code, runs=groups, run=group_size)
 
+    @parametrize("dtype", (torch.int8, torch.bool, torch.int16))
+    @parametrize("group_size", (8, 16))
+    def test_narrow_integer_run_size(self, dtype, group_size):
+        # Runs of 8 narrow integer or bool values were slower than the gather.
+        groups = 1024 // group_size
+        f = functools.partial(
+            _run_scaled_sums, x_view=(groups, group_size), scale_view=(groups, 1)
+        )
+        x, scale = self.inputs(1024, (32769, groups))
+        code = self.compile(f, (x, scale.to(dtype)), exact=True)
+        if group_size < 16:
+            self.assert_gather(code, run=group_size)
+        else:
+            self.assert_run_load(code, runs=groups, run=group_size)
+
     @inductor_config.patch("triton.mix_order_reduction_run_loads", False)
     def test_disabled_keeps_gather(self):
         code = self.compile(_run_scaled_sums, self.inputs(1024, (32769, 8)), exact=True)
