@@ -8016,6 +8016,26 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
 
         self.assertEqual(fn(Foo), ([Foo, object, 1], [Foo, object]))
 
+    def test_type_mro_method_metaclass_and_builtin(self):
+        class Meta(type):
+            pass
+
+        class Foo(metaclass=Meta):
+            pass
+
+        class Bar(Foo):
+            pass
+
+        def fn(cls, x):
+            return cls.mro(), int.mro(), bool.mro(), x + 1
+
+        x = torch.ones(1)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(Bar, x), fn(Bar, x))
+        # The guard on the metaclass sees the new override.
+        Meta.mro = lambda cls: [cls, object]
+        self.assertEqual(torch.compile(fn, backend="eager")(Bar, x), fn(Bar, x))
+
     def test_type_mro_method_not_cached_mro(self):
         class Base:
             pass
