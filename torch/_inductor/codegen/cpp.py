@@ -2402,7 +2402,7 @@ class CppKernel(Kernel):
             # chunk size to balance accuracy and performance
             chunk_size = 4096
 
-            return V.graph.sizevars.guard_or_false(sympy.Gt(reduction_size, chunk_size))
+            return not V.graph.sizevars.statically_known_leq(reduction_size, chunk_size)
         return False
 
     def _acc_helper_init(
