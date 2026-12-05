@@ -5275,7 +5275,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             return None
         run = math.gcd(*(int(e.args[1]) for e in divs))
         # Expanding short 16-bit runs regressed B200 kernels at run length 4.
-        if run == 1 or numel % run or (is_16bit_float and run < 8):
+        runs, partial_run = divmod(int(numel), run)
+        if run == 1 or partial_run or (is_16bit_float and run < 8):
             return None
         # For d a positive multiple of run, (run*i + lane) // d == i // (d//run)
         # throughout the run. This also preserves the quotient inside ModularIndexing.
@@ -5285,8 +5286,6 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         )
         if free_symbol_is_type(index, TritonSymbols.reduction_types):
             return None
-        runs = int(numel) // run
-        # ReductionRunLoad.expand repeats values along the last dimension.
         ndim = self.triton_tensor_ndim()
         run_index = self.cse.generate(
             self.body,

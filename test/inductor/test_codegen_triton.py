@@ -69,6 +69,7 @@ from torch.utils._sympy.functions import (
     FloorDiv,
     FloorToInt,
     Identity,
+    ModularIndexing,
     TruncToFloat,
     TruncToInt,
 )
@@ -1209,10 +1210,17 @@ def helper(x):
                 kernel.mix_order_reduction = True
                 with V.set_kernel_handler(kernel):
                     x, r = (tree.full_range().symbol() for tree in kernel.range_trees)
-                    run = kernel._reduction_run_index(
-                        8 * x + FloorDiv(r, 16), (), dtype=torch.float32
+                    run, mixed_mod, bare_r = (
+                        kernel._reduction_run_index(index, (), dtype=torch.float32)
+                        for index in (
+                            8 * x + FloorDiv(r, 16),
+                            8 * x + FloorDiv(r, 16) + ModularIndexing(r, 1, 8),
+                            8 * x + FloorDiv(r, 16) + r,
+                        )
                     )
                 self.assertEqual(run is not None, expected)
+                self.assertIsNone(mixed_mod)
+                self.assertIsNone(bare_r)
 
     def test_reduction_invariant_load_indexing_unknown_mask(self):
         self._stack.enter_context(self._graph.set_current_device(torch.device("cuda")))
