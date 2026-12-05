@@ -15,7 +15,11 @@ import torch.distributed.tensor._random as random
 import torch.nn as nn
 from torch._export.wrappers import mark_subclass_constructor_exportable_experimental
 from torch._logging import LazyString
-from torch.distributed._local_tensor import maybe_run_for_local_tensor
+from torch.distributed._local_tensor import (
+    enabled_local_tensor_mode,
+    LocalTensor,
+    maybe_run_for_local_tensor,
+)
 from torch.distributed.device_mesh import (
     _mesh_resources,
     _register_distributed_opaque_types,
@@ -150,8 +154,8 @@ class _ToTorchTensor(torch.autograd.Function):
             if not (len(shape) == len(stride) == len(other)):
                 return False
             return check_contiguous_sizes_strides(
-                shape, stride, false_if_dde=True
-            ) and check_contiguous_sizes_strides(shape, other, false_if_dde=True)
+                shape, stride
+            ) and check_contiguous_sizes_strides(shape, other)
 
         def strides_may_match(shape, stride, other):
             return (
@@ -730,7 +734,14 @@ class DTensor(torch.Tensor):
         3. ``Replicate()`` -> ``Shard(dim)``: local chunking (i.e. ``torch.chunk``)
         4. ``Partial()`` -> ``Replicate()``: ``all_reduce``
         5. ``Partial()`` -> ``Shard(dim)``: ``reduce_scatter``
+        6. ``Shard(dim)`` -> ``Partial("sum")``: local zero-filling. This
+           explicit-only conversion materializes a global-shape local tensor
+           on every rank and does not communicate.
 
+        Of conversions to ``Partial``, this public API supports only
+        ``Shard(dim)`` -> ``Partial("sum")``. Each rank places its local shard
+        at the corresponding offset in a zero-filled logical-shape tensor, so
+        summing across ranks reconstructs the original logical tensor.
 
         ``redistribute`` would correctly figure out the necessary redistribute steps for DTensors
         that are created either on 1-D or N-D DeviceMesh.
@@ -781,10 +792,16 @@ class DTensor(torch.Tensor):
         placements = list(placements)
         for i, placement in enumerate(placements):
             if placement.is_partial() and self.placements[i] != placement:
-                raise RuntimeError(
-                    f"Can not redistribute from {self.placements[i]} to {placement}, "
-                    "redistributing to Partial is for internal use only!"
-                )
+                source = self.placements[i]
+                if not (
+                    isinstance(source, Shard)
+                    and type(placement) is Partial
+                    and placement.reduce_op == "sum"
+                ):
+                    raise RuntimeError(
+                        f"Can not redistribute from {source} to {placement}, "
+                        "only Shard to Partial(sum) redistribution is supported!"
+                    )
             elif isinstance(placement, Shard) and placement.dim < 0:
                 # normalize shard dim to be positive
                 placements[i] = Shard(placement.dim + self.ndim)
@@ -1076,6 +1093,11 @@ def distribute_tensor(
 
     if local_tensor is None:
         raise AssertionError("distributing a tensor should not be None")
+    if not isinstance(local_tensor, LocalTensor):
+        if (mode := enabled_local_tensor_mode()) is not None:
+            # Each rank needs independent storage, so plain inputs cannot be aliased.
+            plain_tensor = local_tensor
+            local_tensor = mode.rank_map(lambda _: plain_tensor.clone())
     # detach the local tensor passed to DTensor since after the construction
     # of DTensor, autograd would work on top of DTensor instead of local tensor
     spec = DTensorSpec(

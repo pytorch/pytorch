@@ -20,21 +20,19 @@ from torch.testing._internal.common_dtype import (
 )
 from torch.testing._internal.common_utils import (
     TestCase, run_tests, skipIfNoSciPy, slowTest, torch_to_numpy_dtype_dict,
-    parametrize,
+    parametrize, serialTest, subtest,
     gradcheck, gradgradcheck,
     skipIfMPS,
-    skipIfTorchDynamo,
-    IS_WINDOWS)
+    skipIfTorchDynamo, HardwareClassification,
+    IS_WINDOWS, isRocmArchAnyOf, MI450_ARCH)
 from torch.testing._internal.common_device_type import (
-    OpDTypes, expectedFailureMeta, instantiate_device_type_tests, onlyCPU, dtypes, dtypesIfCUDA,
-    dtypesIfCPU, dtypesIfMPS, dtypesIfXPU, onlyNativeDeviceTypes, onlyCUDA, onlyOn, largeTensorTest, ops, precisionOverride)
+    OpDTypes, expectedFailureMeta, instantiate_device_type_tests, dtypes, dtypesIfCUDA,
+    dtypesIfCPU, dtypesIfXPU, onlyAccelerator, largeMPSBufferTest, largeTensorTest, ops,
+    precisionOverride, skipXPUIf)
 from torch.testing._internal.common_methods_invocations import (
     ReductionOpInfo, ReductionPythonRefInfo, reduction_ops, reference_masked_ops)
 
 
-device_type = (
-    acc.type if (acc := torch.accelerator.current_accelerator(True)) else "cpu"
-)
 
 
 # TODO: replace with make_tensor
@@ -102,7 +100,8 @@ def _reduced_shape(shape, empty_dim_as_none=False, dim=None, keepdim=False):
 
     return result
 
-class TestReductions(TestCase):
+class TestReductionsDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
     ###########################################################################
     # ReductionOpInfo unit tests
     ###########################################################################
@@ -430,6 +429,8 @@ class TestReductions(TestCase):
         t = make_tensor((32, 2 ** 16), dtype=dtype, device=device, low=-1, high=1, exclude_zero=True)
         self._test_ref(op, t, dim=1)
 
+    # Serial: the host-memory guard doesn't account for concurrent xdist workers.
+    @serialTest()
     @largeTensorTest("8gb")
     @ops(filter(lambda op: op.ref is not None, reduction_ops),
          allowed_dtypes=[torch.float64])
@@ -487,6 +488,10 @@ class TestReductions(TestCase):
         self.assertEqual(tensor.var(dim=0), 0.03125)
         self.assertEqual(tensor.var(), 0.03125)
 
+    def test_var_single_sample_nonfinite(self, device):
+        x = torch.tensor([[1.0], [nan], [inf], [-inf]], device=device)
+        self.assertEqual(x.var(1, correction=0), torch.tensor([0.0, nan, nan, nan], device=device))
+
     def test_sum_dim_reduction_uint8_overflow(self, device):
         example = [[-1, 2, 1], [5, 3, 6]]
         x = torch.tensor(example, dtype=torch.uint8, device=device)
@@ -509,8 +514,8 @@ class TestReductions(TestCase):
             with self.assertRaisesRegex(RuntimeError, "only tensors with up to 64 dims are supported"):
                 op(x, dim=-1)
 
-    @onlyCPU
     @dtypes(torch.float, torch.bfloat16)
+    @skipIfMPS
     def test_dim_reduction_lastdim(self, device, dtype):
         x = torch.randn(3, 5, 40, device=device, dtype=dtype)
         x = x[:, :, 0:40:2]
@@ -523,7 +528,6 @@ class TestReductions(TestCase):
 
     @skipIfNoSciPy
     @dtypes(torch.float32, torch.double, torch.complex64, torch.complex128)
-    @dtypesIfMPS(torch.float32, torch.complex64)
     def test_logsumexp(self, device, dtype):
         from scipy.special import logsumexp
         a = torch.randn(5, 4, device=device, dtype=dtype)
@@ -554,9 +558,17 @@ class TestReductions(TestCase):
         self.assertEqual(expected.shape, actual.shape)
         self.assertEqual(expected, actual)
 
+    @parametrize("op", ["cumsum", "cumprod", "logcumsumexp", "cummax", "cummin"])
+    def test_cumulative_ops_size_one_dim_stride(self, device, op):
+        # Regression test for https://github.com/pytorch/pytorch/issues/202600
+        # mT leaves the size-1 dim with stride 1 instead of 5, yet the tensor is still contiguous
+        x = torch.randn(2, 3, 5, 1, device=device).mT
+        out = torch.zeros_like(x), torch.ones_like(x, dtype=torch.long)
+        res = getattr(torch, op)(x, 2, out=out if op.startswith("cumm") else out[0])
+        self.assertEqual(res, getattr(torch, op)(x.cpu(), 2))
+
     @skipIfNoSciPy
     @dtypes(torch.complex64, torch.complex128)
-    @dtypesIfMPS(torch.complex64)
     def test_logcumsumexp_complex(self, device, dtype):
         # logcumsumexp is a more precise way to compute than ``log(cumsum(exp(a)))``
         # and faster than ``[log(sum(exp(a[:i]))) for i in range(a.shape[0])]``
@@ -665,7 +677,7 @@ class TestReductions(TestCase):
         if not IS_WINDOWS:
             compare_logcumsumexp(a4_input, a4_expected)
 
-    @onlyCPU
+    @skipIfMPS
     def test_sum_parallel(self, device):
         # To use parallel branches we'll need to compare on tensors
         # that are relatively large. Even if this is run on a single
@@ -675,7 +687,7 @@ class TestReductions(TestCase):
         def _run_test(size):
             for dim in range(len(size) + 1):
                 nv = np.round(np.random.rand(*size))  # 0s and 1s
-                tv = torch.from_numpy(nv)
+                tv = torch.from_numpy(nv).to(device)
                 # Parallelisim is only used if numel is
                 # larger than grainsize defined in Parallel.h
                 self.assertTrue(tv.numel() > 32768)
@@ -685,33 +697,13 @@ class TestReductions(TestCase):
                 else:
                     nvs = nv.sum(dim)
                     tvs = tv.sum(dim)
-                diff = np.abs(nvs - tvs.numpy()).sum()
+                diff = np.abs(nvs - tvs.cpu().numpy()).sum()
                 self.assertEqual(diff, 0)
 
         _run_test([2, 3, 3, 3, 3, 2, 2, 3, 2, 3, 2, 3, 3])
         _run_test([4, 4, 4, 4, 4, 4, 4, 4, 4, 4])
         _run_test([1, 32 * 8 * 32 * 8])
         _run_test([1, 32770])
-
-    # TODO: kill map2_ (and similar) uses and update to compare with NumPy
-    # only works on CPU since this uses map2_, which is only supported on CPU
-    def _testCSelection(self, torchfn, mathfn):
-        # Two tensors
-        size = (100, 100)
-        a = torch.rand(*size)
-        b = torch.rand(*size)
-        c = torchfn(a, b)
-        expected_c = torch.zeros(*size)
-        expected_c.map2_(a, b, lambda _, a, b: mathfn(a, b))
-        self.assertEqual(expected_c, c, atol=0, rtol=0)
-
-    @onlyCPU
-    def test_max_elementwise(self, device):
-        self._testCSelection(torch.max, max)
-
-    @onlyCPU
-    def test_min_elementwise(self, device):
-        self._testCSelection(torch.min, min)
 
     def test_all_any(self, device):
         def test(size):
@@ -832,7 +824,7 @@ class TestReductions(TestCase):
             self.assertEqual(n, t, equal_nan=True)
 
     # TODO: update this and tests that use it to use the device argument properly
-    def _test_dim_ops(self, pytorch_op, numpy_op,
+    def _test_dim_ops(self, pytorch_op, numpy_op, device,
                       use_floating=True, use_integral=True, use_complex=False):
         def do_one(tensors_dict, dim):
             for category, tensors in tensors_dict.items():
@@ -845,8 +837,7 @@ class TestReductions(TestCase):
                         expected = numpy_op(tensor.cpu().numpy(), dim)
                     actual = pytorch_op(tensor, dim)
                     self._assert_matches_numpy(actual, expected)
-                    if device_type in ["cuda", "xpu"]:
-                        self._assert_matches_numpy(pytorch_op(tensor.to(device_type), dim).cpu(), expected)
+                    self._assert_matches_numpy(pytorch_op(tensor.to(device), dim).cpu(), expected)
         do_one(self._make_tensors((5, 400000), use_floating=use_floating,
                                   use_integral=use_integral, use_complex=use_complex), 1)
         do_one(self._make_tensors((3, 5, 7), use_floating=use_floating,
@@ -873,47 +864,51 @@ class TestReductions(TestCase):
                                   use_integral=use_integral, use_complex=use_complex), (0, 2, 1))
 
     @slowTest
-    @onlyCPU
+    @skipIfMPS
     def test_sum_dim(self, device):
         self._test_dim_ops(
             lambda t, d: t.sum(d),
-            lambda n, d: n.sum(d),
+            lambda n, d: n.sum(d), device,
             use_floating=True, use_integral=True, use_complex=True)
 
-    @onlyCPU
+    @skipIfMPS
     def test_mean_dim(self, device):
         self._test_dim_ops(
             lambda t, d: t.mean(d),
             lambda n, d: n.mean(d),
+            device,
             use_integral=False,
             use_complex=True)
 
-    @onlyCPU
+    @skipIfMPS
     def test_std_dim(self, device):
         for unbiased in [False, True]:
             self._test_dim_ops(
                 lambda t, d: t.std(d, unbiased=unbiased),
                 lambda n, d: n.std(d, ddof=1 if unbiased else 0),
+                device,
                 use_integral=False)
 
-    @onlyCPU
+    @skipIfMPS
     def test_var_dim(self, device):
         for unbiased in [False, True]:
             self._test_dim_ops(
                 lambda t, d: t.var(d, unbiased=unbiased),
                 lambda n, d: n.var(d, ddof=1 if unbiased else 0),
+                device,
                 use_integral=False)
 
-    @onlyCPU
     @skipIfNoSciPy
+    @skipIfMPS
     def test_logsumexp_dim(self, device):
         from scipy.special import logsumexp
         self._test_dim_ops(
             lambda t, d: t.logsumexp(d),
             lambda n, d: logsumexp(n, d),
+            device,
             use_integral=False)
 
-    @onlyCPU
+    @skipIfMPS
     def test_mean_int_with_optdtype(self, device):
         a = make_tensor((3, 4, 5), dtype=torch.int64, device=device)
 
@@ -922,7 +917,6 @@ class TestReductions(TestCase):
         a_float = a.to(torch.float32)
         self.assertEqual(a_float.mean(), a.mean(dtype=torch.float32))
 
-    @onlyCPU
     @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
     def test_mean_out_is_alias_of_return(self, dtype, device):
         a = torch.tensor([[[1.0, 1.0, 1.0, 1.0]], [[2.0, 2.0, 2.0, 2.0]], [[3.0, 3.0, 3.0, 3.0]]],
@@ -933,71 +927,6 @@ class TestReductions(TestCase):
         target = torch.tensor([[[2.0, 2.0, 2.0, 2.0]]], dtype=dtype, device=device)
         self.assertTrue(torch._C._is_alias_of(out, return_out))
         self.assertTrue(torch.allclose(out, target))
-
-    # TODO: update this and tests that use it to handle device properly
-    def _test_reduce_integer_upcast(self, fn, has_out=True, test_complex=True):
-        shape = (3, 4, 5)
-        reduced_shape = fn(torch.ones(shape)).shape
-
-        def _test_out(dtype, other_dtype):
-            out = torch.ones(reduced_shape, dtype=dtype)
-            result = fn(x, out=out)
-            self.assertIs(out.dtype, result.dtype)
-            self.assertEqual(fn(x.to(dtype)), result, exact_dtype=False)
-            result = fn(x, out=out, dtype=dtype)
-            self.assertIs(out.dtype, result.dtype)
-            self.assertEqual(fn(x.to(dtype)), result, exact_dtype=False)
-            # 'out' is favored over dtype, check error
-            self.assertRaises(RuntimeError, lambda: fn(x, out=out, dtype=other_dtype))
-
-        for dtype in [dtype for dtype in get_all_math_dtypes('cpu') if dtype != torch.float16]:
-            x = torch.ones(shape, dtype=dtype)
-            expected_dtype = dtype if dtype.is_floating_point or dtype.is_complex else torch.int64
-            self.assertIs(expected_dtype, fn(x).dtype)
-            self.assertEqual(fn(x.to(expected_dtype)), fn(x))
-
-            if dtype.is_floating_point:
-                other_dtype = torch.float32 if dtype == torch.float64 else torch.float64
-            elif dtype.is_complex:
-                other_dtype = torch.complex64 if dtype == torch.complex128 else torch.complex128
-            else:
-                other_dtype = torch.int32 if dtype != torch.int32 else torch.int16
-            self.assertIs(other_dtype, fn(x, dtype=other_dtype).dtype)
-            self.assertEqual(fn(x.to(other_dtype)), fn(x, dtype=other_dtype), exact_dtype=False)
-
-            # test mixed int/float/complex
-            if dtype.is_floating_point:
-                mixed_dtypes = [torch.int32, torch.complex64]
-            elif dtype.is_complex:
-                mixed_dtypes = [torch.int32, torch.float32]
-            else:
-                mixed_dtypes = [torch.float32, torch.complex64]
-
-            for mixed_dtype in mixed_dtypes:
-                self.assertIs(mixed_dtype, fn(x, dtype=mixed_dtype).dtype)
-                self.assertEqual(fn(x.to(mixed_dtype)), fn(x, dtype=mixed_dtype), exact_dtype=False)
-
-                if has_out:
-                    _test_out(dtype, other_dtype)
-                    _test_out(dtype, mixed_dtype)
-
-    @onlyCPU
-    def test_sum_integer_upcast(self, device):
-        self._test_reduce_integer_upcast(lambda x, **kwargs: torch.sum(x, **kwargs), False)
-        self._test_reduce_integer_upcast(lambda x, **kwargs: torch.sum(x, 0, **kwargs))
-
-    @onlyCPU
-    def test_prod_integer_upcast(self, device):
-        self._test_reduce_integer_upcast(lambda x, **kwargs: torch.prod(x, **kwargs), False)
-        self._test_reduce_integer_upcast(lambda x, **kwargs: torch.prod(x, 0, **kwargs))
-
-    @onlyCPU
-    def test_cumsum_integer_upcast(self, device):
-        self._test_reduce_integer_upcast(lambda x, **kwargs: torch.cumsum(x, 0, **kwargs))
-
-    @onlyCPU
-    def test_cumprod_integer_upcast(self, device):
-        self._test_reduce_integer_upcast(lambda x, **kwargs: torch.cumprod(x, 0, **kwargs))
 
     @dtypes(*all_types())
     @skipIfMPS
@@ -1050,7 +979,8 @@ class TestReductions(TestCase):
         # Check whether the returned values are the mode
         self.assertTrue((values == v).all().item())
 
-    @onlyOn(["cuda", "xpu"])
+    @onlyAccelerator
+    @skipIfMPS
     @dtypes(*all_types_and(torch.half, torch.bfloat16))
     def test_mode_large(self, device, dtype):
         # i should be less than (d - 2) / 2
@@ -1097,7 +1027,6 @@ class TestReductions(TestCase):
 
 
     @expectedFailureMeta  # mode only supports CPU and CUDA device type
-    @onlyNativeDeviceTypes
     @skipIfMPS
     def test_mode_wrong_dtype(self, device):
         def test_for_dtypes(x_ty, v_ty, i_ty, message):
@@ -1122,7 +1051,8 @@ class TestReductions(TestCase):
         test_for_dtypes(torch.int32, torch.int32, torch.float32, indices_err)
         test_for_dtypes(torch.float32, torch.float32, torch.float64, indices_err)
 
-    @onlyOn(["cuda", "xpu"])
+    @onlyAccelerator
+    @skipIfMPS
     def test_mode_wrong_device(self, device):
         # CPU Input Tensor
         x = torch.ones(2)
@@ -1136,18 +1066,6 @@ class TestReductions(TestCase):
                                     "expected device .* but got .* for indices"):
             indices = torch.tensor([], device=device)
             torch.mode(x, -1, True, out=(torch.tensor([]), indices))
-
-    # TODO: make work on CUDA, too
-    @onlyCPU
-    def test_accreal_type(self, device) -> None:
-        x = torch.ones(2, 3, 4)
-        self.assertIsInstance(x.double().sum().item(), float)
-        self.assertIsInstance(x.float().sum().item(), float)
-        self.assertIsInstance(x.long().sum().item(), int)
-        self.assertIsInstance(x.int().sum().item(), int)
-        self.assertIsInstance(x.short().sum().item(), int)
-        self.assertIsInstance(x.char().sum().item(), int)
-        self.assertIsInstance(x.byte().sum().item(), int)
 
     def test_var_mean_some_dims(self, device):
         sizes = (4, 6, 7, 5, 3)
@@ -1174,13 +1092,6 @@ class TestReductions(TestCase):
         x = torch.BoolTensor().to(device)
         self.assertTrue(x.all())
         self.assertFalse(x.any())
-
-    def test_all_issue117215(self, device):
-        info = torch.iinfo(torch.uint8)
-        a = torch.randint(info.min, info.max, (73, 11, 3, 17), dtype=torch.uint8)
-        b = torch.all(a, dim=0)
-        c = a.to(torch.bool).all(dim=0)
-        self.assertEqual(torch.ne(b, c).sum(), 0)
 
     @dtypesIfCUDA(torch.half, torch.bfloat16, torch.float, torch.double)
     @dtypesIfXPU(torch.half, torch.bfloat16, torch.float, torch.double)
@@ -1285,11 +1196,9 @@ class TestReductions(TestCase):
     def test_amax(self, device, dtype):
         self._test_minmax_helper(torch.amax, np.amax, device, dtype)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float, torch.double, torch.bfloat16, torch.half)
     @dtypesIfCUDA(torch.half, torch.float, torch.bfloat16)
     @dtypesIfXPU(torch.half, torch.float, torch.bfloat16)
-    @dtypesIfMPS(torch.half, torch.float, torch.bfloat16)
     def test_aminmax(self, device, dtype):
 
         def _amin_wrapper(x, dim=None, keepdims=False):
@@ -1301,16 +1210,47 @@ class TestReductions(TestCase):
         self._test_minmax_helper(_amin_wrapper, np.amin, device, dtype)
         self._test_minmax_helper(_amax_wrapper, np.amax, device, dtype)
 
-    @onlyNativeDeviceTypes
     @dtypes(*complex_types())
-    @dtypesIfMPS(torch.complex64)
     def test_invalid_0dim_aminmax(self, device, dtype):
-        with self.assertRaisesRegex(RuntimeError, 'not implemented'):
+        with self.assertRaisesRegex(TypeError, 'not implemented'):
             torch.aminmax(torch.tensor(1., dtype=dtype, device=device), dim=0)
+
+    @dtypes(torch.float32)
+    def test_aminmax_out_overlap(self, device, dtype):
+        x = torch.randn(3, 4, device=device, dtype=dtype)
+        expected = torch.aminmax(x, dim=1)
+
+        # `min` and `max` are written independently, so sharing storage makes
+        # whichever write lands last clobber the other, silently.
+        out = torch.empty(3, device=device, dtype=dtype)
+        with self.assertRaisesRegex(ValueError, "must not overlap"):
+            torch.aminmax(x, dim=1, out=(out, out))
+
+        buf = torch.empty(5, device=device, dtype=dtype)
+        with self.assertRaisesRegex(ValueError, "must not overlap"):
+            torch.aminmax(x, dim=1, out=(buf[0:3], buf[2:5]))
+
+        # Disjoint views of one storage do not overlap and stay allowed.
+        buf = torch.empty(6, device=device, dtype=dtype)
+        result = torch.aminmax(x, dim=1, out=(buf[0:3], buf[3:6]))
+        self.assertEqual(result.min, expected.min)
+        self.assertEqual(result.max, expected.max)
+
+        # Non-contiguous outputs must keep working. get_overlap_status reports
+        # TooHard rather than No for these, so a check demanding No would
+        # reject them even though they provably do not overlap.
+        strided = [torch.empty(6, device=device, dtype=dtype)[::2] for _ in range(2)]
+        result = torch.aminmax(x, dim=1, out=(strided[0], strided[1]))
+        self.assertEqual(result.min, expected.min)
+        self.assertEqual(result.max, expected.max)
+
+        buf = torch.empty(6, device=device, dtype=dtype)
+        result = torch.aminmax(x, dim=1, out=(buf[0::2], buf[1::2]))
+        self.assertEqual(result.min, expected.min)
+        self.assertEqual(result.max, expected.max)
 
     # TODO: bincount isn't a classic reduction -- maybe this test suite is
     #   reductions and summary ops?
-    @skipIfMPS
     def test_bincount(self, device):
         # negative input throws
         with self.assertRaisesRegex(RuntimeError, '1-d non-negative integral'):
@@ -1367,7 +1307,7 @@ class TestReductions(TestCase):
             torch.tensor([0, 1, 1, 1, 4], device=device),
             torch.tensor([1, 2, 3, 4, 5], dtype=torch.int8, device=device))
         self.assertEqual(
-            torch.tensor([1, 9, 0, 0, 5], device=device, dtype=torch.float64), byte_counts)
+            torch.tensor([1, 9, 0, 0, 5], device=device, dtype=highest_precision_float(device)), byte_counts)
         # test non-contiguous inputs and weights
         inputs = torch.tensor([[0, 0], [3, 1], [2, 1], [1, 1], [3, 4]], device=device)
         weights = torch.tensor([[.1, 1], [.2, 2], [.3, 3], [.4, 4], [.5, 5]], device=device)
@@ -1419,8 +1359,8 @@ class TestReductions(TestCase):
         tensor = tensor.unsqueeze(1)
         self.assertEqual(tensor.var(0), 0.03125)
 
-    @onlyCPU
     @dtypes(torch.bfloat16, torch.float16)
+    @skipIfMPS
     def test_sum_noncontig_lowp(self, device, dtype) -> None:
         dim_sequences = {
             2: [0, 1],
@@ -1463,12 +1403,14 @@ class TestReductions(TestCase):
                     helper(self, shape, reduce_dim, device, dtype)
 
 
-    @onlyCPU
     @dtypes(torch.bool, torch.double)
+    @skipIfMPS
     def test_sum_all(self, device, dtype) -> None:
         def check_sum_all(tensor: torch.Tensor) -> None:
             pylist = tensor.reshape(-1).tolist()
-            self.assertEqual(tensor.sum(), sum(pylist))
+            # Dynamo would trace the reference sum over each of up to 200000
+            # Python floats, which takes ~17 min under dynamo_wrapped.
+            self.assertEqual(tensor.sum(), torch._dynamo.disable(sum)(pylist))
 
         if dtype != torch.bool:
             check_sum_all(torch.tensor([1, 2, 3, 4, 5], dtype=dtype, device=device))
@@ -1525,8 +1467,8 @@ class TestReductions(TestCase):
             x = x.permute(permutation)
             self.assertEqual(x.stride(), transformation_fn(x, memory_format=torch.preserve_format).stride())
 
-    @onlyCPU
     @dtypes(torch.double)
+    @skipIfMPS
     def test_sum_out(self, device, dtype: torch.dtype) -> None:
         x = torch.rand(100, 100, dtype=dtype, device=device)
         res1 = torch.sum(x, 1)
@@ -1539,7 +1481,8 @@ class TestReductions(TestCase):
         torch.sum(x, (2, 1), out=res2)
         self.assertEqual(res1, res2)
 
-    @onlyOn(["cuda", "xpu"])
+    @onlyAccelerator
+    @skipIfMPS
     @dtypes(torch.float16, torch.float32)
     def test_prod_gpu(self, device, dtype):
         x = torch.tensor([2, 3, 6, 9, 8], dtype=dtype, device=device)
@@ -1554,8 +1497,8 @@ class TestReductions(TestCase):
             output = x.prod(dtype=dtype_output)
             self.assertEqual(output, result_expected)
 
-    @onlyCPU
     @dtypes(torch.float)
+    @skipIfMPS
     def test_prod(self, device, dtype):
         x = torch.rand(100, 100, dtype=dtype, device=device)
         res1 = torch.prod(x, 1)
@@ -1563,8 +1506,8 @@ class TestReductions(TestCase):
         torch.prod(x, 1, out=res2)
         self.assertEqual(res1, res2)
 
-    @onlyCPU
     @dtypes(torch.float16, torch.bfloat16)
+    @skipIfMPS
     def test_prod_lowp(self, device, dtype):
         x = torch.rand(100, 100, dtype=dtype, device=device)
         x_ref = x.float()
@@ -1592,23 +1535,33 @@ class TestReductions(TestCase):
             expect = np.prod(np.array(val))
             self.assertEqual(result, expect)
 
-    @onlyCPU
+    @dtypes(torch.uint8, torch.int8, torch.int16, torch.int32)
+    def test_prod_integer_accumulates_in_int64(self, device, dtype):
+        # 5**14 overflows int32 and float32's 24-bit mantissa; 200 elements spread the reduction over several simdgroups
+        x = torch.ones(2, 200, dtype=dtype, device=device)
+        x[:, :14] = 5
+        self.assertEqual(x[0].prod(), 5 ** 14)
+        self.assertEqual(x.prod(1), torch.full((2,), 5 ** 14, device=device))
+
+    @onlyAccelerator
+    @skipIfMPS
     def test_max_mixed_devices(self, device):
-        a = torch.randn(10, device=device)
+        a = torch.randn(10)
         if torch.accelerator.is_available():
-            values = torch.randn(10).to(device_type)
-            indices = torch.LongTensor().to(device_type)
+            values = torch.randn(10).to(device)
+            indices = torch.LongTensor().to(device)
             self.assertRaises(RuntimeError,
                               lambda: torch.max(a, 0, out=(values, indices)))
             self.assertRaises(RuntimeError,
                               lambda: torch.amax(a, 0, out=values))
 
-    @onlyCPU
+    @onlyAccelerator
+    @skipIfMPS
     def test_min_mixed_devices(self, device):
-        a = torch.randn(10, device=device)
+        a = torch.randn(10)
         if torch.accelerator.is_available():
-            values = torch.randn(10).to(device_type)
-            indices = torch.LongTensor().to(device_type)
+            values = torch.randn(10).to(device)
+            indices = torch.LongTensor().to(device)
             self.assertRaises(RuntimeError,
                               lambda: torch.min(a, 0, out=(values, indices)))
             self.assertRaises(RuntimeError,
@@ -1739,6 +1692,19 @@ class TestReductions(TestCase):
             test_dtype_bfloat16(False, True)
             test_dtype_bfloat16(True, True)
 
+    @onlyAccelerator
+    @largeTensorTest("10GB")
+    @serialTest()
+    def test_bucketization_int32_overflow(self, device):
+        # More than INT_MAX elements; the launch configuration must not
+        # narrow numel to int (it did on ROCm via hipify's ::min rewrite).
+        x = torch.zeros(2**31 + 1, dtype=torch.uint8, device=device)
+        x[-1] = 2
+        boundaries = torch.tensor([0, 1], dtype=torch.uint8, device=device)
+        out = torch.bucketize(x, boundaries, out_int32=True)
+        self.assertEqual(out[0].item(), 0)
+        self.assertEqual(out[-1].item(), 2)
+
     @dtypes(*all_types_and(torch.half, torch.bfloat16))
     @skipIfMPS
     def test_nansum(self, device, dtype):
@@ -1835,7 +1801,6 @@ class TestReductions(TestCase):
                                                  atol=atol, rtol=rtol, exact_dtype=exact_dtype,
                                                  with_keepdim=with_keepdim, with_extremal=with_extremal)
 
-    @onlyNativeDeviceTypes
     @dtypes(*set(all_types_and(torch.half)) - {torch.uint8})
     @skipIfMPS
     def test_sum_vs_numpy(self, device, dtype):
@@ -1843,20 +1808,12 @@ class TestReductions(TestCase):
         self._test_sum_reduction_vs_numpy(torch.sum, np.sum, device, dtype, with_extremal=True)
         self._test_sum_reduction_vs_numpy(torch.sum, np.sum, device, dtype, with_keepdim=True)
 
-    @onlyNativeDeviceTypes
     @dtypes(*set(all_types_and(torch.half)) - {torch.uint8})
     @skipIfMPS
     def test_nansum_vs_numpy(self, device, dtype):
         self._test_sum_reduction_vs_numpy(torch.nansum, np.nansum, device, dtype)
         self._test_sum_reduction_vs_numpy(torch.nansum, np.nansum, device, dtype, with_extremal=True)
         self._test_sum_reduction_vs_numpy(torch.nansum, np.nansum, device, dtype, with_keepdim=True)
-
-    @onlyCPU
-    @dtypes(*complex_types())
-    def test_nansum_complex(self, device, dtype):
-        x = torch.randn((3, 3, 3), device=device, dtype=dtype)
-        with self.assertRaisesRegex(RuntimeError, "nansum on CPU does not support complex inputs"):
-            torch.nansum(x)
 
     @dtypes(*all_types_and(torch.half))
     @skipIfMPS
@@ -1898,8 +1855,9 @@ class TestReductions(TestCase):
             torch.zeros((), dtype=dtype, device=device),
         )
 
-    @onlyCPU
     @dtypes(torch.int32, torch.int64)
+    @skipIfMPS
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5092")
     def test_nansum_int_out_dtype_matches_inductor(self, device, dtype):
         # Eager/inductor parity for #183318.
         out_dtype = dtype
@@ -1917,8 +1875,6 @@ class TestReductions(TestCase):
         self.assertEqual(eager, compiled)
 
     @dtypes(*all_types_and(torch.half))
-    @dtypesIfXPU(torch.half, torch.int8, torch.uint8, torch.float32)
-    # Acc issue for other types on xpu, see https://github.com/intel/torch-xpu-ops/issues/2295
     @skipIfMPS
     def test_argminmax_multiple(self, device, dtype):
         # Case: All Ones
@@ -2117,7 +2073,6 @@ class TestReductions(TestCase):
                 _test_all_any_with_dim_keepdim(x, dim, keepdim=False)
 
     # TODO: part of this test covers torch.norm, with should be covered by test_linalg
-    @onlyNativeDeviceTypes
     @skipIfMPS
     def test_repeated_dim(self, device):
         ops = [torch.mean, torch.sum, torch.nansum, torch.std, torch.logsumexp, torch.std, torch.var,
@@ -2131,7 +2086,8 @@ class TestReductions(TestCase):
                     op(x, dim=dim)
 
     # TODO: update this test to compare against NumPy
-    @onlyOn(["cuda", "xpu"])
+    @onlyAccelerator
+    @skipIfMPS
     def test_var(self, device):
         cpu_tensor = torch.randn(2, 3, 3)
         device_tensor = cpu_tensor.to(device)
@@ -2147,7 +2103,8 @@ class TestReductions(TestCase):
         self.assertEqual(device_tensor.var(), cpu_tensor.var())
 
     # TODO: update this test to compare against NumPy
-    @onlyOn(["cuda", "xpu"])
+    @onlyAccelerator
+    @skipIfMPS
     def test_var_large_input(self, device):
         # Large, not-nice input
         cpu_tensor = torch.randn(2 * 32 * 1024 + 1, 2, 67)
@@ -2156,8 +2113,9 @@ class TestReductions(TestCase):
         self.assertEqual(cpu_tensor.var(2), device_tensor.var(2))
 
     # TODO: update this to compare against NumPy instead of CPU
-    @onlyOn(["cuda", "xpu"])
+    @onlyAccelerator
     @dtypes(torch.double)
+    @skipIfMPS
     def test_sum_noncontig(self, device, dtype):
         x = torch.randn(1, 75, 57, 20, dtype=dtype, device=device).permute(0, 3, 1, 2)
         y = x.cpu()
@@ -2166,7 +2124,8 @@ class TestReductions(TestCase):
         self.assertEqual(x.sum(dim=(1, 3)).cpu(), y.sum(dim=(1, 3)))
 
     # TODO: update this to compare against NumPy instead of CPU
-    @onlyOn(["cuda", "xpu"])
+    @onlyAccelerator
+    @skipIfMPS
     def test_min_max_nan(self, device):
         tests = [(lambda x: x.min(), 'min'),
                  (lambda x: x.max(), 'max'),
@@ -2186,7 +2145,8 @@ class TestReductions(TestCase):
                              expected[~torch.isnan(expected)], msg=lambda msg: f'{msg}\nnans for {name}')
 
     # TODO: make this test generic using OpInfos
-    @onlyOn(["cuda", "xpu"])
+    @onlyAccelerator
+    @skipIfMPS
     def test_sum_cpu_device_mismatch(self, device):
         x = torch.randn(20, dtype=torch.float32, device=device)
         y = torch.randn(1, dtype=torch.float32)
@@ -2203,7 +2163,6 @@ class TestReductions(TestCase):
                 torch.sum(x, dim=[0], dtype=torch.float32, out=y)
 
     # Assert for illegal dtype would not be raised on XLA
-    @onlyNativeDeviceTypes
     @skipIfMPS
     def test_minmax_illegal_dtype(self, device):
         x = torch.randn(5, 5, dtype=torch.float32, device=device)
@@ -2362,8 +2321,8 @@ class TestReductions(TestCase):
         self.assertEqual(x[:, :2].amax().item(), 5)
         self.assertEqual(x[:, :2].argmax().item(), 2)
 
-    @onlyCPU
     @dtypes(*integral_types_and(torch.bool))
+    @skipIfMPS
     def test_nanmean_integral_types(self, device, dtype):
 
         # List of tensor shapes to test
@@ -2452,7 +2411,8 @@ class TestReductions(TestCase):
         expected = fn(y, 1, keepdim=False)
         self.assertEqual(x[:, 1], expected, msg=lambda msg: f'{msg}\n{fn_name} with out= kwarg')
 
-    @onlyOn(["cuda", "xpu"])
+    @onlyAccelerator
+    @skipIfMPS
     @largeTensorTest('10GB')
     def test_reduction_split(self, device):
         # Test reduction when there is a 32bit-indexing split
@@ -2462,7 +2422,8 @@ class TestReductions(TestCase):
         expect = input_[0] + input_[1] + input_[2] + input_[3] + input_[4]
         self.assertEqual(result, expect)
 
-    @onlyOn(["cuda", "xpu"])
+    @onlyAccelerator
+    @skipIfMPS
     @dtypes(torch.half, torch.float, torch.double, torch.bfloat16)
     def test_reduction_vectorize_along_input_corner(self, device, dtype):
         # 1D case: sum
@@ -2560,8 +2521,8 @@ class TestReductions(TestCase):
                 self.assertEqual(xs1[j].item(), size[1] - i)
                 self.assertEqual(xs2[j].item(), size[1] - i)
 
-    @onlyCUDA
-    # Driver issue of XPU, see https://github.com/intel/torch-xpu-ops/issues/2295
+    @onlyAccelerator
+    @skipIfMPS
     @dtypes(torch.half, torch.float, torch.double, torch.bfloat16)
     def test_reduction_vectorize_along_output(self, device, dtype):
         def run_test(input_):
@@ -2585,7 +2546,7 @@ class TestReductions(TestCase):
         run_test(torch.zeros(64, 61, dtype=dtype, device=device))
         run_test(torch.zeros(64, 1, dtype=dtype, device=device))
 
-    @onlyOn(["cuda", "xpu"])
+    @onlyAccelerator
     def test_argminmax_large_axis(self, device):
         # Regression test for gh-32863
         x = torch.zeros(2**31, device=device, dtype=torch.int8)
@@ -2596,21 +2557,73 @@ class TestReductions(TestCase):
         self.assertEqual(x.argmin(0), x.shape[0] - 1)
         self.assertEqual(x.min(0).indices, x.shape[0] - 1)
 
-    def test_argminmax_axis_with_dim_one(self, device):
-        # See: https://github.com/pytorch/pytorch/issues/38922
-        n = 32768
-        x = torch.zeros(1, n)
-        self.assertEqual(x.argmax(dim=0), torch.zeros(n, dtype=torch.int64))
-        self.assertEqual(x.argmin(dim=0), torch.zeros(n, dtype=torch.int64))
+    @onlyAccelerator
+    @serialTest()
+    @largeMPSBufferTest("5GB")
+    @largeTensorTest("5GB")
+    @parametrize("n", [subtest((1 << 32) + 4096, name="above_uint32"), subtest((1 << 32) - 4096, name="above_int32")])
+    @parametrize("fn,expected", [
+        subtest((lambda x: x.max(), lambda n: 1), name="max"),
+        subtest((lambda x: x.argmax(), lambda n: n - 1), name="argmax"),
+        subtest((lambda x: x.min(), lambda n: 0), name="min"),
+        subtest((lambda x: x.argmin(), lambda n: 0), name="argmin"),
+        # sum promotes int8 to int64, materializing a 32GB cast of the input on CUDA and XPU.
+        subtest((lambda x: x.sum(), lambda n: 1), name="sum", decorators=[largeTensorTest("36GB", device="cuda"), largeTensorTest("36GB", device="xpu")]),
+        subtest((lambda x: x.any(), lambda n: True), name="any"),
+        subtest((lambda x: x.all(), lambda n: False), name="all"),
+        subtest((lambda x: x.view(-1, 4096).max(0).indices[4095], lambda n: n // 4096 - 1), name="max_dim"),
+    ])
+    def test_large_reductions(self, device, n, fn, expected):
+        x = torch.zeros(n, device=device, dtype=torch.int8)
+        x[-1] = 1
+        self.assertEqual(fn(x), expected(n))
 
-        self.assertEqual(x.argmax(dim=-2), torch.zeros(n, dtype=torch.int64))
-        self.assertEqual(x.argmin(dim=-2), torch.zeros(n, dtype=torch.int64))
+    @onlyAccelerator
+    @serialTest()
+    @largeMPSBufferTest("7GB")
+    @largeTensorTest("7GB")
+    def test_large_reductions_of_views(self, device):
+        # Expanded and strided views whose sizes or strides need 64-bit indexing over small storages
+        base = torch.arange(1 << 17, device=device).view(2, 1 << 16, 1)
+        self.assertEqual(base.expand(-1, -1, 1 << 16).sum((0, 2)), (base[0, :, 0] + base[1, :, 0]) * (1 << 16))
+        r = torch.tensor([[7], [3]], dtype=torch.int8, device=device).expand(2, 1 << 31).amax(0)
+        self.assertEqual((r.amin().item(), r.amax().item()), (7, 7))
+        del r
+        self.assertEqual(tuple(torch.zeros(1, dtype=torch.bool, device=device).expand((1 << 32) + 4096).max(0)), (False, 0))
+        out = torch.zeros((1 << 32) + 4096, dtype=torch.int8, device=device)[:: 1 << 20]
+        torch.amax(torch.full((2, out.numel()), 9, dtype=torch.int8, device=device), 0, out=out)
+        self.assertEqual(out, torch.full_like(out, 9))
 
-        self.assertEqual(x.argmax(dim=0, keepdim=True), torch.zeros(1, n, dtype=torch.int64))
-        self.assertEqual(x.argmin(dim=0, keepdim=True), torch.zeros(1, n, dtype=torch.int64))
+    @onlyAccelerator
+    @serialTest()
+    @largeTensorTest("4GB")
+    def test_reductions_many_short_rows(self, device):
+        # A simdgroup or threadgroup per row puts over 2**32 threads in the grid
+        rows = (1 << 27) + 8
+        x = torch.zeros(rows, 2, dtype=torch.int8, device=device)
+        x[:, 1] = 1
+        r = x.argmax(1)
+        self.assertEqual((r.amin().item(), r.amax().item()), (1, 1))
+        del x, r
+        y = torch.zeros(rows, 4, dtype=torch.int8, device=device)
+        y[:, 2] = 7
+        v = y[:, ::2]  # strided, so it is reduced by the generic kernels
+        for r, want in ((v.amax(1), 7), (v.sum(1), 7), (v.argmax(1), 1)):
+            self.assertEqual((r.amin().item(), r.amax().item()), (want, want))
 
-        self.assertEqual(x.argmax(dim=-2, keepdim=True), torch.zeros(1, n, dtype=torch.int64))
-        self.assertEqual(x.argmin(dim=-2, keepdim=True), torch.zeros(1, n, dtype=torch.int64))
+    @onlyAccelerator
+    @serialTest()
+    @largeMPSBufferTest("9GB")
+    @largeTensorTest("9GB")
+    def test_var_mean_above_uint32(self, device):
+        rows = (1 << 20) + 1
+        x = torch.zeros(rows, 4096, device=device, dtype=torch.half)
+        x[::2] = 1
+        p = (rows // 2 + 1) / rows
+        for dim, n in ((0, rows), (None, x.numel())):
+            var, mean = torch.var_mean(x, dim)
+            self.assertEqual(mean, torch.full_like(mean, p))
+            self.assertEqual(var, torch.full_like(var, p * (1 - p) * n / (n - 1)))
 
     @dtypes(torch.int, torch.long, torch.float, torch.double)
     @dtypesIfCUDA(torch.int, torch.long, torch.half, torch.float, torch.double)
@@ -2735,7 +2748,6 @@ class TestReductions(TestCase):
         self.assertEqual(a[:, ::2, :].nanmedian(-1)[0], torch.tensor([[0, 4], [6, 10]], device=device))
 
     @skipIfTorchDynamo("https://github.com/pytorch/pytorch/pull/138657 discovers a latent bug")
-    @onlyNativeDeviceTypes
     @dtypes(torch.float, torch.double)
     @skipIfMPS
     def test_quantile(self, device, dtype):
@@ -2825,7 +2837,6 @@ class TestReductions(TestCase):
                 torch.quantile(torch.randn(1, device=device), 0.5, out=torch.scalar_tensor(1))
 
     @skipIfMPS  # MPS caps float32 at 2^24 and has no float64, so >2^24 can't run there
-    @onlyNativeDeviceTypes
     @dtypes(torch.float32, torch.float64)
     def test_quantile_large_input(self, device, dtype):
         # gh-64947: quantile must stay correct past the old 2^24 cap. float32
@@ -2849,7 +2860,6 @@ class TestReductions(TestCase):
             expected_nan = np.nanquantile(a_nan_np, q_np, method=interpolation)
             self.assertEqual(res_nan.cpu(), torch.from_numpy(np.asarray(expected_nan)).to(res_nan))
 
-    @onlyNativeDeviceTypes
     def test_quantile_size_limit(self, device):
         # float32 ranks are exact only to 2^24; computing them in float64 lifts
         # the limit to 2^53. MPS has no float64, so it keeps the 2^24 cap and
@@ -2863,7 +2873,6 @@ class TestReductions(TestCase):
             torch.quantile(torch.empty(over_cap, dtype=torch.float32, device=device), 0.5)
 
     @dtypes(torch.float, torch.double)
-    @dtypesIfMPS(torch.float)  # no float64 on MPS; exercises the sort fallback
     def test_quantile_partial_selection(self, device, dtype):
         # Stresses the CPU shared-pass selection (and the sort fallback on CUDA):
         # many quantiles (deep recursion), adversarial value layouts, and batched
@@ -3083,8 +3092,6 @@ class TestReductions(TestCase):
         self.assertEqual(torch_result, numpy_result, exact_dtype=exact_dtype)
 
     @dtypes(torch.float, torch.double, torch.cfloat, torch.cdouble)
-    # Driver issue for float64 on XPU, see https://github.com/intel/torch-xpu-ops/issues/2295
-    @dtypesIfXPU(torch.float, torch.cfloat, torch.cdouble)
     @skipIfMPS
     def test_var_vs_numpy(self, device, dtype):
         _size = (20, 20)
@@ -3097,8 +3104,6 @@ class TestReductions(TestCase):
             self._compare_std_var_with_numpy('var', device, dtype, *test_case)
 
     @dtypes(torch.float, torch.double, torch.cfloat, torch.cdouble)
-    # Driver issue for float64 on XPU, see https://github.com/intel/torch-xpu-ops/issues/2295
-    @dtypesIfXPU(torch.float, torch.cfloat, torch.cdouble)
     @skipIfMPS
     def test_std_vs_numpy(self, device, dtype):
         _size = (20, 20)
@@ -3111,8 +3116,6 @@ class TestReductions(TestCase):
             self._compare_std_var_with_numpy('std', device, dtype, *test_case)
 
     @dtypes(torch.float, torch.double, torch.cfloat, torch.cdouble)
-    # Driver issue for float64 on XPU, see https://github.com/intel/torch-xpu-ops/issues/2295
-    @dtypesIfXPU(torch.float, torch.cfloat, torch.cdouble)
     @skipIfMPS
     def test_var_correction_vs_numpy(self, device, dtype):
         _size = (20, 20)
@@ -3148,8 +3151,6 @@ class TestReductions(TestCase):
             self.assertEqual(torch_res, numpy_res)
 
     @dtypes(torch.float, torch.double, torch.cfloat, torch.cdouble)
-    # Driver issue for float64 on XPU, see https://github.com/intel/torch-xpu-ops/issues/2295
-    @dtypesIfXPU(torch.float, torch.cfloat, torch.cdouble)
     @skipIfMPS
     def test_std_correction_vs_numpy(self, device, dtype):
         _size = (20, 20)
@@ -3185,9 +3186,6 @@ class TestReductions(TestCase):
             self.assertEqual(torch_res, numpy_res)
 
     @dtypes(torch.float, torch.double, torch.cfloat, torch.cdouble)
-    # Driver issue on XPU, see https://github.com/intel/torch-xpu-ops/issues/2295
-    @dtypesIfXPU(torch.float, torch.cfloat)
-    @skipIfMPS
     def test_std_mean_correction(self, device, dtype):
         _size = (20, 20)
         test_args = [
@@ -3219,9 +3217,6 @@ class TestReductions(TestCase):
             self.assertEqual(mean1, mean2)
 
     @dtypes(torch.float, torch.double, torch.cfloat, torch.cdouble)
-    # Driver issue on XPU, see https://github.com/intel/torch-xpu-ops/issues/2295
-    @dtypesIfXPU(torch.float, torch.cfloat)
-    @skipIfMPS
     def test_var_mean_correction(self, device, dtype):
         _size = (20, 20)
         test_args = [
@@ -3414,15 +3409,27 @@ class TestReductions(TestCase):
         linear = torch.linspace(0, 0.99 - 5.0e-7, 101).to(device)
         test_against_np(linear, bins=20, min=0, max=0.99)
 
-    @onlyCPU
-    @dtypes(torch.bfloat16, torch.half)
-    def test_histc_lowp(self, device, dtype):
-        actual = torch.histc(
-            torch.tensor([1, 2, 1], dtype=dtype, device=device), bins=4, min=0, max=3)
-        self.assertEqual(
-            torch.tensor([0, 2, 1, 0], dtype=dtype, device=device),
-            actual)
-        self.assertEqual(actual.dtype, dtype)
+    @dtypes(torch.float32, torch.float64)
+    def test_histc_out_dtype(self, device, dtype):
+        x = torch.randn(8, dtype=dtype, device=device)
+        # Mismatched out dtype should raise
+        out_wrong = torch.empty(4, dtype=torch.int64, device=device)
+        msg = "torch.histogram: input tensor and hist tensor should have the same dtype"
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.histc(x, bins=4, min=-2.0, max=2.0, out=out_wrong)
+        # Safe widening (float32 in, float64 out) should also raise — histc
+        # enforces exact dtype equality, matching CPU behaviour. This is
+        # skipped on MPS, which cannot allocate a float64 tensor at all.
+        if dtype == torch.float32 and self.device_type != "mps":
+            out_wide = torch.empty(4, dtype=torch.float64, device=device)
+            with self.assertRaisesRegex(RuntimeError, msg):
+                torch.histc(x, bins=4, min=-2.0, max=2.0, out=out_wide)
+        # Matching dtype should succeed and write in-place
+        out_ok = torch.empty(4, dtype=dtype, device=device)
+        h = torch.histc(x, bins=4, min=-2.0, max=2.0, out=out_ok)
+        self.assertEqual(h.data_ptr(), out_ok.data_ptr())
+        expected = torch.histc(x, bins=4, min=-2.0, max=2.0)
+        self.assertEqual(out_ok, expected)
 
     @dtypes(torch.uint8, torch.int8, torch.int, torch.long, torch.float, torch.double)
     @skipIfMPS
@@ -3440,371 +3447,16 @@ class TestReductions(TestCase):
             torch.tensor([2, 0, 0, 1], dtype=dtype, device=device),
             actual)
 
-    @onlyCPU
-    @dtypes(torch.float, torch.double)
-    def test_histc_value_corner_cases(self, device, dtype):
-        min_val = torch.finfo(dtype).min
-        actual = torch.histc(
-            torch.tensor([min_val, min_val, min_val], dtype=dtype, device=device),
-            bins=4)
-        self.assertEqual(3.0, actual.sum())
-        max_val = torch.finfo(dtype).max
-        actual = torch.histc(
-            torch.tensor([max_val, max_val, max_val], dtype=dtype, device=device),
-            bins=4)
-        self.assertEqual(3.0, actual.sum())
-
-    @onlyOn(["cuda", "xpu"])
+    @onlyAccelerator
+    @skipIfMPS
     @dtypes(torch.uint8, torch.int8, torch.int, torch.long)
-    def test_histc_min_max_corner_cases_cuda(self, device, dtype):
+    def test_histc_min_max_corner_cases_device(self, device, dtype):
         actual = torch.histc(
             torch.tensor([1., 2, 1], dtype=dtype, device=device),
             bins=4, min=5, max=5)
         self.assertEqual(
             torch.tensor([2, 0, 0, 1], dtype=dtype, device=device),
             actual)
-
-    """
-    Runs torch.histogram and numpy.histogram on the specified input parameters
-    and asserts that their output is equal.
-    """
-    def _test_histogram_numpy(self, t, bins, bin_range, weights, density, eq_func=None):
-        def to_np(t):
-            if not torch.is_tensor(t):
-                return t
-            return t.cpu().numpy()
-
-        # Wrapper around numpy.histogram performing conversions between torch tensors and numpy arrays.
-        def reference_histogram(t, bins, bin_range, weights, density, dtype):
-            np_t, np_bins, np_weights = map(to_np, [t, bins, weights])
-            np_hist, np_bin_edges = np.histogram(
-                np_t, np_bins, range=bin_range, weights=np_weights, density=density
-            )
-            return (
-                torch.from_numpy(np_hist).to(dtype),
-                torch.from_numpy(np_bin_edges).to(dtype),
-            )
-
-        if eq_func is None:
-            eq_func = self.assertEqual
-
-        # Doesn't pass a 'range' kwarg unless necessary because the override of
-        # histogram with Tensor bins doesn't accept one.
-        if bin_range:
-            actual_hist, actual_bin_edges = torch.histogram(
-                t, bins, range=bin_range, weight=weights, density=density
-            )
-        else:
-            actual_hist, actual_bin_edges = torch.histogram(
-                t, bins, weight=weights, density=density
-            )
-
-        expected_hist, expected_bin_edges = reference_histogram(
-            t, bins, bin_range, weights, density, actual_hist.dtype
-        )
-
-        """
-        Works around linspace discrepancies by passing torch's constructed bin_edges to numpy.
-        When bin edges are not explicitly defined, histogram uses the linspace operator internally
-        to construct the sequence of bin edges. In some cases, torch.linspace output differs slightly
-        from numpy.linspace output.
-        Issue: https://github.com/pytorch/pytorch/issues/58758
-        """
-        if not torch.is_tensor(bins):
-            eq_func(actual_bin_edges, expected_bin_edges, atol=1e-5, rtol=1e-5)
-            # Calls numpy.histogram again, passing torch's actual_bin_edges as the bins
-            # argument.
-            expected_hist, expected_bin_edges = reference_histogram(
-                t, actual_bin_edges, bin_range, weights, density, actual_hist.dtype,
-            )
-
-        eq_func(actual_hist, expected_hist)
-        eq_func(actual_bin_edges, expected_bin_edges)
-
-        # Test passing non-contiguous output tensors
-        hist_out = make_tensor(
-            expected_hist.shape,
-            device=expected_hist.device,
-            dtype=expected_hist.dtype,
-            noncontiguous=True,
-        )
-        bin_edges_out = make_tensor(
-            expected_bin_edges.shape,
-            device=expected_bin_edges.device,
-            dtype=expected_bin_edges.dtype,
-            noncontiguous=True,
-        )
-
-        # Doesn't pass a 'range' kwarg unless necessary because the override of
-        # histogram with Tensor bins doesn't accept one.
-        if bin_range:
-            torch.histogram(
-                t,
-                bins,
-                range=bin_range,
-                weight=weights,
-                density=density,
-                out=(hist_out, bin_edges_out),
-            )
-        else:
-            torch.histogram(
-                t, bins, weight=weights, density=density, out=(hist_out, bin_edges_out)
-            )
-
-        eq_func(hist_out, expected_hist)
-        eq_func(bin_edges_out, expected_bin_edges)
-
-    @onlyCPU
-    @dtypes(torch.float32)
-    def test_histogram(self, device, dtype):
-        shapes = (
-            (),
-            (0,),
-            (1,),
-            (1, 5),
-            (3, 5),
-            (1, 5, 1),
-            (2, 3, 5))
-
-        for contig, bins_contig, bin_ct, weighted, density, shape in \
-                product([True, False], [True, False], range(1, 10), [True, False], [True, False], shapes):
-            values = make_tensor(shape, dtype=dtype, device=device, low=-9, high=9, noncontiguous=not contig)
-            weights = make_tensor(shape, dtype=dtype, device=device, low=0, high=9, noncontiguous=not contig) if weighted else None
-
-            # Tests passing just the bin_ct
-            self._test_histogram_numpy(values, bin_ct, None, weights, density)
-
-            # Tests with caller-specified histogram range
-            bin_range = sorted((random.uniform(-9, 9), random.uniform(-9, 9)))
-            self._test_histogram_numpy(values, bin_ct, bin_range, weights, density)
-
-            # Tests with range min=max
-            bin_range[1] = bin_range[0]
-            self._test_histogram_numpy(
-                values,
-                bin_ct,
-                bin_range,
-                weights,
-                density,
-                # TODO: investigate why torch.histogram differs from numpy.histogram
-                # so strongly on this particular test.  There seems to be more
-                # differences here than the linspace issue, which is itself fairly
-                # easily patched around.  Likely, the other tests also differ
-                # significantly, but below the default threshold for assertEqual.
-                eq_func=partial(self.assertEqual, rtol=3e-5, atol=0.0),
-            )
-
-            # Tests with caller-specified bin edges
-            bin_edges = make_tensor(bin_ct + 1, dtype=dtype, device=device, low=-9, high=9).msort()
-            if not bins_contig:
-                # Necessary because msort always produces contiguous output
-                bin_edges_noncontig = make_tensor(bin_ct + 1, dtype=dtype, device=device, noncontiguous=not bins_contig)
-                bin_edges_noncontig.copy_(bin_edges)
-                bin_edges = bin_edges_noncontig
-            self.assertEqual(bin_edges.is_contiguous(), bins_contig)
-            self._test_histogram_numpy(values, bin_edges, None, weights, density)
-
-            # Tests with input tensor in which all elements are equal
-            elt = random.uniform(-9, 9)
-            values = make_tensor(shape, dtype=dtype, device=device, low=elt, high=elt, noncontiguous=not contig)
-            self._test_histogram_numpy(values, bin_ct, bin_range, weights, density)
-            self._test_histogram_numpy(values, bin_edges, None, weights, density)
-
-            # Tests with input equal to bin_edges
-            weights = (
-                make_tensor(bin_ct + 1, dtype=dtype, device=device, low=0, high=9, noncontiguous=not contig)
-                if weighted
-                else None
-            )
-            self._test_histogram_numpy(bin_edges, bin_edges, None, weights, density)
-
-        # Tests values of default args
-        for bin_ct, shape in product(range(1, 10), shapes):
-            values = make_tensor(shape, dtype=dtype, device=device, low=-9, high=9)
-            (actual_hist, actual_bin_edges) = torch.histogram(values, bin_ct)
-            (expected_hist, expected_bin_edges) = torch.histogram(
-                values, bin_ct, range=None, weight=None, density=False)
-            self.assertEqual(actual_hist, expected_hist)
-            self.assertEqual(actual_bin_edges, expected_bin_edges)
-
-    """
-    Runs torch.histogramdd and numpy.histogramdd on the specified input parameters
-    and asserts that their output is equal.
-    """
-    def _test_histogramdd_numpy(self, t, bins, bin_range, weights, density):
-        def to_np(t):
-            if type(t) is list:
-                return list(map(to_np, t))
-            if not torch.is_tensor(t):
-                return t
-            return t.cpu().numpy()
-
-        # Wrapper around numpy.histogram performing conversions between torch tensors and numpy arrays.
-        def reference_histogramdd(t, bins, bin_range, weights, density, dtype):
-            (np_t, np_bins, np_weights) = map(to_np, [t, bins, weights])
-
-            # numpy.histogramdd accepts only (N, D) shapes
-            D = np_t.shape[-1]
-            N = np.prod(np_t.shape[:-1])
-            reshaped_t = np.reshape(np_t, (N, D))
-            reshaped_wt = np.reshape(np_weights, (N,)) if np_weights is not None else None
-
-            # numpy.histogramdd throws an error for D=0
-            if D == 0:
-                return (torch.tensor(float('nan') if density else 0.), [])
-
-            # numpy.histogramdd expects range to be specified as a sequence of D (lower, upper) tuples
-            reshaped_range = None if not bin_range else [(bin_range[2 * i], bin_range[2 * i + 1]) for i in range(D)]
-
-            (np_hist, np_bin_edges) = np.histogramdd(reshaped_t, np_bins,
-                                                     range=reshaped_range, weights=reshaped_wt, density=density)
-
-            return (torch.from_numpy(np_hist).to(dtype), [torch.from_numpy(t).to(dtype) for t in np_bin_edges])
-
-        (actual_hist, actual_bin_edges) = torch.histogramdd(t, bins, range=bin_range, weight=weights, density=density)
-        (expected_hist, expected_bin_edges) = reference_histogramdd(t, bins, bin_range, weights, density, actual_hist.dtype)
-
-        D = len(actual_bin_edges)
-        self.assertEqual(D, len(expected_bin_edges))
-
-        """
-        Works around linspace discrepancies by passing torch's constructed bin_edges to numpy.
-        When bin edges are not explicitly defined, histogram uses the linspace operator internally
-        to construct the sequence of bin edges. In some cases, torch.linspace output differs slightly
-        from numpy.linspace output.
-        Issue: https://github.com/pytorch/pytorch/issues/58758
-        """
-        if not torch.is_tensor(bins):
-            for dim in range(D):
-                self.assertEqual(actual_bin_edges[dim], expected_bin_edges[dim], atol=1e-5, rtol=1e-5)
-            # Calls numpy.histogram again, passing torch's actual_bin_edges as the bins argument
-            (expected_hist, expected_bin_edges) = reference_histogramdd(
-                t, actual_bin_edges, bin_range, weights, density, actual_hist.dtype)
-            self.assertEqual(D, len(expected_bin_edges))
-
-        self.assertEqual(actual_hist, expected_hist)
-        for dim in range(D):
-            self.assertEqual(actual_bin_edges[dim], expected_bin_edges[dim])
-
-    @onlyCPU
-    @dtypes(torch.float32)
-    def test_histogramdd(self, device, dtype):
-        shapes = (
-            (1, 5),
-            (3, 5),
-            (1, 5, 1),
-            (2, 3, 5),
-            (7, 7, 7, 7),
-            (16, 8, 4, 2),
-            (10, 10, 10),
-            (7, 0, 3),
-            (5, 0),)
-
-        for contig, bins_contig, weighted, density, shape in \
-                product([True, False], [True, False], [True, False], [True, False], shapes):
-            D = shape[-1]
-
-            values = make_tensor(shape, dtype=dtype, device=device, low=-9, high=9, noncontiguous=not contig)
-            weights = (
-                make_tensor(shape[:-1], dtype=dtype, device=device, low=0, high=9, noncontiguous=not contig)
-                if weighted
-                else None
-            )
-
-            # Tests passing a single bin count
-            bin_ct = random.randint(1, 5)
-            self._test_histogramdd_numpy(values, bin_ct, None, weights, density)
-
-            # Tests passing a bin count for each dimension
-            bin_ct = [random.randint(1, 5) for dim in range(D)]
-            self._test_histogramdd_numpy(values, bin_ct, None, weights, density)
-
-            # Tests with caller-specified histogram range
-            bin_range_tuples = [sorted((random.uniform(-9, 9), random.uniform(-9, 9))) for dim in range(D)]
-            bin_range = [elt for t in bin_range_tuples for elt in t]
-            self._test_histogramdd_numpy(values, bin_ct, bin_range, weights, density)
-
-            # Tests with range min=max
-            for dim in range(D):
-                bin_range[2 * dim + 1] = bin_range[2 * dim]
-            self._test_histogramdd_numpy(values, bin_ct, bin_range, weights, density)
-
-            # Tests with caller-specified bin edges
-            bin_edges = [make_tensor(ct + 1, dtype=dtype, device=device, low=-9, high=9).msort() for ct in bin_ct]
-            if not bins_contig:
-                # Necessary because msort always produces contiguous output
-                bin_edges_noncontig = [
-                    make_tensor(ct + 1, dtype=dtype, device=device, noncontiguous=not bins_contig)
-                    for ct in bin_ct
-                ]
-                for dim in range(D):
-                    bin_edges_noncontig[dim].copy_(bin_edges[dim])
-                bin_edges = bin_edges_noncontig
-            for dim in range(D):
-                self.assertEqual(bin_edges[dim].is_contiguous(), bins_contig)
-            self._test_histogramdd_numpy(values, bin_edges, None, weights, density)
-
-    @onlyCPU
-    @dtypes(torch.float32)
-    def test_histogram_error_handling(self, device, dtype):
-        with self.assertRaisesRegex(RuntimeError, 'not implemented for'):
-            values = make_tensor((), dtype=torch.int32, device=device)
-            torch.histogram(values, 1)
-
-        inconsistent_dtype = torch.float32 if dtype != torch.float32 else torch.float64
-
-        with self.assertRaisesRegex(RuntimeError, 'input tensor and bins tensors should have the same dtype'):
-            values = make_tensor((), dtype=dtype, device=device)
-            bins = make_tensor((), dtype=inconsistent_dtype, device=device)
-            torch.histogram(values, bins)
-
-        with self.assertRaisesRegex(RuntimeError, 'input tensor and weight tensor should have the same dtype'):
-            values = make_tensor((), dtype=dtype, device=device)
-            weight = make_tensor((), dtype=inconsistent_dtype, device=device)
-            torch.histogram(values, 1, weight=weight)
-
-        with self.assertRaisesRegex(RuntimeError, 'input tensor and hist tensor should have the same dtype'):
-            values = make_tensor((), dtype=dtype, device=device)
-            hist = make_tensor((), dtype=inconsistent_dtype, device=device)
-            bin_edges = make_tensor((), dtype=dtype, device=device)
-            torch.histogram(values, 1, out=(hist, bin_edges))
-
-        with self.assertRaisesRegex(RuntimeError, 'input tensor and bin_edges tensor should have the same dtype'):
-            values = make_tensor((), dtype=dtype, device=device)
-            hist = make_tensor((), dtype=dtype, device=device)
-            bin_edges = make_tensor((), dtype=inconsistent_dtype, device=device)
-            torch.histogram(values, 1, out=(hist, bin_edges))
-
-        with self.assertRaisesRegex(RuntimeError, 'bins tensor should have one dimension'):
-            t = make_tensor((2, 2), dtype=dtype, device=device)
-            torch.histogram(t, t)
-
-        with self.assertRaisesRegex(RuntimeError, 'bins tensor should have at least 1 element'):
-            t = make_tensor((0), dtype=dtype, device=device)
-            torch.histogram(t, t)
-
-        with self.assertRaisesRegex(RuntimeError, 'bins must be > 0'):
-            values = make_tensor((), dtype=dtype, device=device)
-            torch.histogram(values, -1)
-
-        with self.assertRaisesRegex(RuntimeError, 'if weight tensor is provided it should have the same shape \
-as the input tensor excluding its innermost dimension'):
-            values = make_tensor((2, 2), dtype=dtype, device=device)
-            weight = make_tensor((1), dtype=dtype, device=device)
-            torch.histogram(values, 1, weight=weight)
-
-        with self.assertRaisesRegex(TypeError, 'received an invalid combination of arguments'):
-            values = make_tensor((), dtype=dtype, device=device)
-            bin_edges = make_tensor((), dtype=dtype, device=device)
-            torch.histogram(values, bin_edges, range=(0, 1))
-
-        with self.assertRaisesRegex(RuntimeError, 'min should not exceed max'):
-            values = make_tensor((), dtype=dtype, device=device)
-            torch.histogram(values, 2, range=(1, 0))
-
-        with self.assertRaisesRegex(RuntimeError, r'range \[nan, nan\] is not finite'):
-            values = torch.tensor([float("nan")], device=device, dtype=dtype)
-            torch.histogram(values, 2)
 
     # Tests to ensure that reduction functions employing comparison operators are usable when there
     # exists a zero dimension (i.e. when the tensors are empty) in the tensor. These tests specifically
@@ -4048,11 +3700,11 @@ as the input tensor excluding its innermost dimension'):
 
             self.assertEqual(actual, expected, msg, exact_dtype=exact_dtype)
 
-    @onlyOn(["cuda", "xpu"])
-    @largeTensorTest("8GB")
+    @onlyAccelerator
+    @serialTest()
+    @largeMPSBufferTest(lambda self, device, dtype: 2**31 * dtype.itemsize)
+    @largeTensorTest(lambda self, device, dtype: 2**31 * dtype.itemsize)
     @dtypes(torch.half, torch.chalf, torch.bfloat16)
-    # skip chalf and half when XPU, see issues https://github.com/intel/torch-xpu-ops/issues/1973
-    @dtypesIfXPU(torch.bfloat16)
     def test_reductions_large_half_tensors(self, device, dtype):
         t = torch.ones(2**31, device=device, dtype=dtype)
         t[2**30:] = -1
@@ -4065,6 +3717,33 @@ as the input tensor excluding its innermost dimension'):
             RuntimeError, err_msg) if dtype is torch.chalf else contextlib.nullcontext()
         with ctx:
             self.assertEqual(torch.mean(t), expected)
+
+
+class TestReductionsGeneric(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_all_issue117215(self):
+        info = torch.iinfo(torch.uint8)
+        a = torch.randint(info.min, info.max, (73, 11, 3, 17), dtype=torch.uint8)
+        b = torch.all(a, dim=0)
+        c = a.to(torch.bool).all(dim=0)
+        self.assertEqual(torch.ne(b, c).sum(), 0)
+
+    def test_argminmax_axis_with_dim_one(self):
+        # See: https://github.com/pytorch/pytorch/issues/38922
+        n = 32768
+        x = torch.zeros(1, n)
+        self.assertEqual(x.argmax(dim=0), torch.zeros(n, dtype=torch.int64))
+        self.assertEqual(x.argmin(dim=0), torch.zeros(n, dtype=torch.int64))
+
+        self.assertEqual(x.argmax(dim=-2), torch.zeros(n, dtype=torch.int64))
+        self.assertEqual(x.argmin(dim=-2), torch.zeros(n, dtype=torch.int64))
+
+        self.assertEqual(x.argmax(dim=0, keepdim=True), torch.zeros(1, n, dtype=torch.int64))
+        self.assertEqual(x.argmin(dim=0, keepdim=True), torch.zeros(1, n, dtype=torch.int64))
+
+        self.assertEqual(x.argmax(dim=-2, keepdim=True), torch.zeros(1, n, dtype=torch.int64))
+        self.assertEqual(x.argmin(dim=-2, keepdim=True), torch.zeros(1, n, dtype=torch.int64))
 
     def test_scalar_tensor_as_dim_argument(self):
         """Tests that scalar tensors work correctly as dimension arguments.
@@ -4104,7 +3783,649 @@ as the input tensor excluding its innermost dimension'):
         self.assertEqual(result_eager.shape, result_compiled.shape)
         self.assertEqual(result_eager.shape, torch.Size([2, 2]))
 
-instantiate_device_type_tests(TestReductions, globals(), allow_xpu=True, allow_mps=True)
+
+class TestReductionsCudaOnly(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @dtypes(torch.bool, torch.uint8, torch.int8, torch.half, torch.bfloat16, torch.int16)
+    def test_all_any_contiguous_rows(self, device, dtype):
+        # any/all along the contiguous dim at row widths around the vectorized
+        # load widths, compared exactly with CPU. A vectorized row reduces its
+        # unaligned head and its tail one element per lane, so the single nonzero
+        # (or zero) of a row is placed at each of the first and last 16 columns,
+        # in rows that start at several offsets from a 16-byte boundary.
+        def at_offset(t, offset):
+            return torch.cat([t.new_zeros(offset), t.flatten()])[offset:].view_as(t)
+
+        def check(x_cpu, name, dims=(-1, 0)):
+            x = x_cpu.to(device)
+            for dim in dims:
+                for op in (torch.any, torch.all):
+                    expected = op(x_cpu, dim)
+                    expected_keepdim = op(x_cpu, dim, keepdim=True)
+                    for offset in (0, 1, 7, 15):
+                        t = at_offset(x, offset)
+                        msg = f"{op.__name__} {name} {tuple(x.shape)} {dim=} {offset=}"
+                        self.assertEqual(op(t, dim), expected, atol=0, rtol=0, msg=msg)
+                        self.assertEqual(op(t, dim, keepdim=True), expected_keepdim, atol=0, rtol=0, msg=f"{msg} keepdim")
+
+        torch.manual_seed(0)
+        shapes = [(4096, 256), (1024, 1280), (512, 8192), (64, 8193), (3, 17), (5, 1)]
+        shapes += [(64, cols) for cols in (63, 64, 65, 127, 128, 129, 135, 136, 143, 144, 160, 200, 241, 249, 250, 255, 256, 257, 271, 300)]
+        for rows, cols in shapes:
+            edges = sorted(set(range(min(cols, 16))) | set(range(max(cols - 16, 0), cols)))
+            # Row r has its nonzero at column r % cols, then each edge column has
+            # 16 rows of its own (16 different row alignments for an odd width),
+            # and the last row is all zero.
+            hot = torch.cat([torch.arange(rows) % cols, torch.tensor(edges).repeat_interleave(16)])
+            sparse = torch.zeros(hot.numel() + 1, cols, dtype=torch.uint8)
+            sparse[torch.arange(hot.numel()), hot] = 1
+            dense = (torch.rand(rows, cols) > 0.5).to(torch.uint8)
+            for name, base in (("one nonzero per row", sparse), ("one zero per row", 1 - sparse), ("dense", dense)):
+                check(base.to(dtype), name)
+
+        # A single row (one output) and a reduction without a dim take the
+        # default configuration; a few cases as controls.
+        for cols, col in ((256, 0), (4096, 4095), (8193, 4096)):
+            row = torch.zeros(1, cols, dtype=torch.uint8)
+            row[0, col] = 1
+            for name, base in ((f"single row, nonzero at {col}", row), (f"single row, zero at {col}", 1 - row)):
+                x_cpu = base.to(dtype)
+                check(x_cpu, name, dims=(-1,))
+                for op in (torch.any, torch.all):
+                    self.assertEqual(op(at_offset(x_cpu.to(device), 1)), op(x_cpu), msg=f"{op.__name__} {name} no dim")
+
+        for op in (torch.any, torch.all):
+            empty = torch.zeros(4, 0, dtype=dtype, device=device)
+            self.assertEqual(op(empty, -1), op(empty.cpu(), -1))
+        if dtype == torch.bool:
+            # Bool bytes other than 0 and 1 read as True.
+            raw = torch.randint(0, 256, (64, 300), dtype=torch.uint8)
+            raw[::2] = raw[::2] * (raw[::2] > 200)
+            for op in (torch.any, torch.all):
+                self.assertEqual(op(raw.to(device).view(torch.bool), -1), op(raw != 0, -1), atol=0, rtol=0)
+        if dtype.is_floating_point:
+            # -0 is False; NaN, inf and denormals are True.
+            special = torch.zeros(5, 512, dtype=dtype)
+            special[0] = -0.0
+            special[1, 300] = float("nan")
+            special[2, 511] = float("-inf")
+            # gfx1250 reads a bf16 denormal as zero in any/all with some
+            # compilers, on the default path as well, so that row is left out
+            # there.
+            if dtype == torch.half or not isRocmArchAnyOf(MI450_ARCH):
+                special[3, 7] = torch.finfo(dtype).tiny / 2
+            special[4] = 1.0
+            special[4, 0] = -0.0
+            for op in (torch.any, torch.all):
+                self.assertEqual(op(special.to(device), -1), op(special, -1), atol=0, rtol=0)
+
+    # CUDA median with dim returns the first occurrence of the median value
+    @dtypes(torch.int8, torch.int32, torch.half, torch.float)
+    def test_median_dim_index_is_first_occurrence(self, device, dtype):
+        for size in [(7, 1100), (5, 19999)]:
+            t = torch.randint(0, 4, size, device=device).to(dtype)
+            if dtype.is_floating_point:
+                t[0, 5::3] = float('nan')
+                t[1] = float('nan')
+            # dim=0 reduces strided slices
+            for op, dim in product([torch.median, torch.nanmedian], [0, 1]):
+                values, indices = op(t, dim)
+                is_median = (t == values.unsqueeze(dim)) | (t.isnan() & values.isnan().unsqueeze(dim))
+                self.assertEqual(indices, is_median.int().argmax(dim))
+
+
+class TestReductionsCpuOnly(TestCase):
+    hw_classification = HardwareClassification.CPU
+
+    # inf + -inf is NaN, and nansum keeps it at any thread count, as np.nansum
+    # does. At 4 threads, inf and -inf land in the same thread's chunk.
+    @dtypes(torch.float, torch.double)
+    def test_nansum_keeps_inf_minus_inf(self, device, dtype):
+        x = torch.ones(2**16, dtype=dtype, device=device)
+        x[:2] = torch.tensor([math.inf, -math.inf])
+        num_threads = torch.get_num_threads()
+        try:
+            for threads in (1, 4):
+                torch.set_num_threads(threads)
+                self.assertEqual(torch.nansum(x), np.nansum(x.numpy()), msg=f"threads={threads}")
+        finally:
+            torch.set_num_threads(num_threads)
+
+    # Above GRAIN_SIZE, so at 4 threads a full nansum is split across threads. The
+    # elements are small integers and every partial sum is exact in each dtype.
+    @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
+    def test_nansum_nan_multithreaded(self, device, dtype):
+        x = torch.arange(2**16, dtype=torch.double).remainder(9).sub(4)
+        x[::7] = math.nan
+        expected = torch.tensor(np.nansum(x.numpy()), dtype=dtype)
+        num_threads = torch.get_num_threads()
+        try:
+            for threads in (1, 4):
+                torch.set_num_threads(threads)
+                self.assertEqual(torch.nansum(x.to(dtype)), expected, atol=0, rtol=0, msg=f"threads={threads}")
+        finally:
+            torch.set_num_threads(num_threads)
+
+    @dtypes(torch.float, torch.double)
+    def test_histc_value_corner_cases(self, device, dtype):
+        min_val = torch.finfo(dtype).min
+        actual = torch.histc(
+            torch.tensor([min_val, min_val, min_val], dtype=dtype, device=device),
+            bins=4)
+        self.assertEqual(3.0, actual.sum())
+        max_val = torch.finfo(dtype).max
+        actual = torch.histc(
+            torch.tensor([max_val, max_val, max_val], dtype=dtype, device=device),
+            bins=4)
+        self.assertEqual(3.0, actual.sum())
+
+class TestReductionsOnCPU(TestCase):
+    hw_classification = HardwareClassification.CPU
+
+    # TODO: kill map2_ (and similar) uses and update to compare with NumPy
+    # only works on CPU since this uses map2_, which is only supported on CPU
+    def _testCSelection(self, torchfn, mathfn):
+        # Two tensors
+        size = (100, 100)
+        a = torch.rand(*size)
+        b = torch.rand(*size)
+        c = torchfn(a, b)
+        expected_c = torch.zeros(*size)
+        expected_c.map2_(a, b, lambda _, a, b: mathfn(a, b))
+        self.assertEqual(expected_c, c, atol=0, rtol=0)
+
+    def test_max_elementwise(self):
+        self._testCSelection(torch.max, max)
+
+    def test_min_elementwise(self):
+        self._testCSelection(torch.min, min)
+
+    # TODO: update this and tests that use it to handle device properly
+    def _test_reduce_integer_upcast(self, fn, has_out=True, test_complex=True):
+        shape = (3, 4, 5)
+        reduced_shape = fn(torch.ones(shape)).shape
+
+        def _test_out(dtype, other_dtype):
+            out = torch.ones(reduced_shape, dtype=dtype)
+            result = fn(x, out=out)
+            self.assertIs(out.dtype, result.dtype)
+            self.assertEqual(fn(x.to(dtype)), result, exact_dtype=False)
+            result = fn(x, out=out, dtype=dtype)
+            self.assertIs(out.dtype, result.dtype)
+            self.assertEqual(fn(x.to(dtype)), result, exact_dtype=False)
+            # 'out' is favored over dtype, check error
+            self.assertRaises(RuntimeError, lambda: fn(x, out=out, dtype=other_dtype))
+
+        for dtype in [dtype for dtype in get_all_math_dtypes('cpu') if dtype != torch.float16]:
+            x = torch.ones(shape, dtype=dtype)
+            expected_dtype = dtype if dtype.is_floating_point or dtype.is_complex else torch.int64
+            self.assertIs(expected_dtype, fn(x).dtype)
+            self.assertEqual(fn(x.to(expected_dtype)), fn(x))
+
+            if dtype.is_floating_point:
+                other_dtype = torch.float32 if dtype == torch.float64 else torch.float64
+            elif dtype.is_complex:
+                other_dtype = torch.complex64 if dtype == torch.complex128 else torch.complex128
+            else:
+                other_dtype = torch.int32 if dtype != torch.int32 else torch.int16
+            self.assertIs(other_dtype, fn(x, dtype=other_dtype).dtype)
+            self.assertEqual(fn(x.to(other_dtype)), fn(x, dtype=other_dtype), exact_dtype=False)
+
+            # test mixed int/float/complex
+            if dtype.is_floating_point:
+                mixed_dtypes = [torch.int32, torch.complex64]
+            elif dtype.is_complex:
+                mixed_dtypes = [torch.int32, torch.float32]
+            else:
+                mixed_dtypes = [torch.float32, torch.complex64]
+
+            for mixed_dtype in mixed_dtypes:
+                self.assertIs(mixed_dtype, fn(x, dtype=mixed_dtype).dtype)
+                self.assertEqual(fn(x.to(mixed_dtype)), fn(x, dtype=mixed_dtype), exact_dtype=False)
+
+                if has_out:
+                    _test_out(dtype, other_dtype)
+                    _test_out(dtype, mixed_dtype)
+
+    def test_sum_integer_upcast(self):
+        self._test_reduce_integer_upcast(lambda x, **kwargs: torch.sum(x, **kwargs), False)
+        self._test_reduce_integer_upcast(lambda x, **kwargs: torch.sum(x, 0, **kwargs))
+
+    def test_prod_integer_upcast(self):
+        self._test_reduce_integer_upcast(lambda x, **kwargs: torch.prod(x, **kwargs), False)
+        self._test_reduce_integer_upcast(lambda x, **kwargs: torch.prod(x, 0, **kwargs))
+
+    def test_cumsum_integer_upcast(self):
+        self._test_reduce_integer_upcast(lambda x, **kwargs: torch.cumsum(x, 0, **kwargs))
+
+    def test_cumprod_integer_upcast(self):
+        self._test_reduce_integer_upcast(lambda x, **kwargs: torch.cumprod(x, 0, **kwargs))
+
+    # TODO: make work on CUDA, too
+    def test_accreal_type(self) -> None:
+        x = torch.ones(2, 3, 4)
+        self.assertIsInstance(x.double().sum().item(), float)
+        self.assertIsInstance(x.float().sum().item(), float)
+        self.assertIsInstance(x.long().sum().item(), int)
+        self.assertIsInstance(x.int().sum().item(), int)
+        self.assertIsInstance(x.short().sum().item(), int)
+        self.assertIsInstance(x.char().sum().item(), int)
+        self.assertIsInstance(x.byte().sum().item(), int)
+
+    def test_nansum_complex(self):
+        for dtype in complex_types():
+            x = torch.randn((3, 3, 3), dtype=dtype)
+            with self.assertRaisesRegex(RuntimeError, "nansum on CPU does not support complex inputs"):
+                torch.nansum(x)
+
+    # CUDA histc uses AT_DISPATCH_ALL_TYPES (no half/bfloat16), so this
+    # low-precision coverage only exists on CPU
+    def test_histc_lowp(self):
+        for dtype in (torch.bfloat16, torch.half):
+            actual = torch.histc(
+                torch.tensor([1, 2, 1], dtype=dtype), bins=4, min=0, max=3)
+            self.assertEqual(torch.tensor([0, 2, 1, 0], dtype=dtype), actual)
+            self.assertEqual(actual.dtype, dtype)
+
+    """
+    Runs torch.histogram and numpy.histogram on the specified input parameters
+    and asserts that their output is equal.
+    """
+    def _test_histogram_numpy(self, t, bins, bin_range, weights, density, eq_func=None):
+        def to_np(t):
+            if not torch.is_tensor(t):
+                return t
+            return t.cpu().numpy()
+
+        # Wrapper around numpy.histogram performing conversions between torch tensors and numpy arrays.
+        def reference_histogram(t, bins, bin_range, weights, density, dtype):
+            np_t, np_bins, np_weights = map(to_np, [t, bins, weights])
+            np_hist, np_bin_edges = np.histogram(
+                np_t, np_bins, range=bin_range, weights=np_weights, density=density
+            )
+            return (
+                torch.from_numpy(np_hist).to(dtype),
+                torch.from_numpy(np_bin_edges).to(dtype),
+            )
+
+        if eq_func is None:
+            eq_func = self.assertEqual
+
+        # Doesn't pass a 'range' kwarg unless necessary because the override of
+        # histogram with Tensor bins doesn't accept one.
+        if bin_range:
+            actual_hist, actual_bin_edges = torch.histogram(
+                t, bins, range=bin_range, weight=weights, density=density
+            )
+        else:
+            actual_hist, actual_bin_edges = torch.histogram(
+                t, bins, weight=weights, density=density
+            )
+
+        expected_hist, expected_bin_edges = reference_histogram(
+            t, bins, bin_range, weights, density, actual_hist.dtype
+        )
+
+        """
+        Works around linspace discrepancies by passing torch's constructed bin_edges to numpy.
+        When bin edges are not explicitly defined, histogram uses the linspace operator internally
+        to construct the sequence of bin edges. In some cases, torch.linspace output differs slightly
+        from numpy.linspace output.
+        Issue: https://github.com/pytorch/pytorch/issues/58758
+        """
+        if not torch.is_tensor(bins):
+            eq_func(actual_bin_edges, expected_bin_edges, atol=1e-5, rtol=1e-5)
+            # Calls numpy.histogram again, passing torch's actual_bin_edges as the bins
+            # argument.
+            expected_hist, expected_bin_edges = reference_histogram(
+                t, actual_bin_edges, bin_range, weights, density, actual_hist.dtype,
+            )
+
+        eq_func(actual_hist, expected_hist)
+        eq_func(actual_bin_edges, expected_bin_edges)
+
+        # Test passing non-contiguous output tensors
+        hist_out = make_tensor(
+            expected_hist.shape,
+            device=expected_hist.device,
+            dtype=expected_hist.dtype,
+            noncontiguous=True,
+        )
+        bin_edges_out = make_tensor(
+            expected_bin_edges.shape,
+            device=expected_bin_edges.device,
+            dtype=expected_bin_edges.dtype,
+            noncontiguous=True,
+        )
+
+        # Doesn't pass a 'range' kwarg unless necessary because the override of
+        # histogram with Tensor bins doesn't accept one.
+        if bin_range:
+            torch.histogram(
+                t,
+                bins,
+                range=bin_range,
+                weight=weights,
+                density=density,
+                out=(hist_out, bin_edges_out),
+            )
+        else:
+            torch.histogram(
+                t, bins, weight=weights, density=density, out=(hist_out, bin_edges_out)
+            )
+
+        eq_func(hist_out, expected_hist)
+        eq_func(bin_edges_out, expected_bin_edges)
+
+    def test_histogram(self):
+        shapes = (
+            (),
+            (0,),
+            (1,),
+            (1, 5),
+            (3, 5),
+            (1, 5, 1),
+            (2, 3, 5))
+
+        for contig, bins_contig, bin_ct, weighted, density, shape in \
+                product([True, False], [True, False], range(1, 10), [True, False], [True, False], shapes):
+            values = make_tensor(shape, dtype=torch.float32, device="cpu", low=-9, high=9, noncontiguous=not contig)
+            weights = make_tensor(shape, dtype=torch.float32, device="cpu", low=0, high=9, noncontiguous=not contig) if weighted else None
+
+            # Tests passing just the bin_ct
+            self._test_histogram_numpy(values, bin_ct, None, weights, density)
+
+            # Tests with caller-specified histogram range
+            bin_range = sorted((random.uniform(-9, 9), random.uniform(-9, 9)))
+            self._test_histogram_numpy(values, bin_ct, bin_range, weights, density)
+
+            # Tests with range min=max
+            bin_range[1] = bin_range[0]
+            self._test_histogram_numpy(
+                values,
+                bin_ct,
+                bin_range,
+                weights,
+                density,
+                # TODO: investigate why torch.histogram differs from numpy.histogram
+                # so strongly on this particular test.  There seems to be more
+                # differences here than the linspace issue, which is itself fairly
+                # easily patched around.  Likely, the other tests also differ
+                # significantly, but below the default threshold for assertEqual.
+                eq_func=partial(self.assertEqual, rtol=3e-5, atol=0.0),
+            )
+
+            # Tests with caller-specified bin edges
+            bin_edges = make_tensor(bin_ct + 1, dtype=torch.float32, device="cpu", low=-9, high=9).msort()
+            if not bins_contig:
+                # Necessary because msort always produces contiguous output
+                bin_edges_noncontig = make_tensor(bin_ct + 1, dtype=torch.float32, device="cpu", noncontiguous=not bins_contig)
+                bin_edges_noncontig.copy_(bin_edges)
+                bin_edges = bin_edges_noncontig
+            self.assertEqual(bin_edges.is_contiguous(), bins_contig)
+            self._test_histogram_numpy(values, bin_edges, None, weights, density)
+
+            # Tests with input tensor in which all elements are equal
+            elt = random.uniform(-9, 9)
+            values = make_tensor(shape, dtype=torch.float32, device="cpu", low=elt, high=elt, noncontiguous=not contig)
+            self._test_histogram_numpy(values, bin_ct, bin_range, weights, density)
+            self._test_histogram_numpy(values, bin_edges, None, weights, density)
+
+            # Tests with input equal to bin_edges
+            weights = (
+                make_tensor(bin_ct + 1, dtype=torch.float32, device="cpu", low=0, high=9, noncontiguous=not contig)
+                if weighted
+                else None
+            )
+            self._test_histogram_numpy(bin_edges, bin_edges, None, weights, density)
+
+        # Tests values of default args
+        for bin_ct, shape in product(range(1, 10), shapes):
+            values = make_tensor(shape, dtype=torch.float32, device="cpu", low=-9, high=9)
+            (actual_hist, actual_bin_edges) = torch.histogram(values, bin_ct)
+            (expected_hist, expected_bin_edges) = torch.histogram(
+                values, bin_ct, range=None, weight=None, density=False)
+            self.assertEqual(actual_hist, expected_hist)
+            self.assertEqual(actual_bin_edges, expected_bin_edges)
+
+
+    """
+    Runs torch.histogramdd and numpy.histogramdd on the specified input parameters
+    and asserts that their output is equal.
+    """
+    def _test_histogramdd_numpy(self, t, bins, bin_range, weights, density):
+        def to_np(t):
+            if type(t) is list:
+                return list(map(to_np, t))
+            if not torch.is_tensor(t):
+                return t
+            return t.cpu().numpy()
+
+        # Wrapper around numpy.histogram performing conversions between torch tensors and numpy arrays.
+        def reference_histogramdd(t, bins, bin_range, weights, density, dtype):
+            (np_t, np_bins, np_weights) = map(to_np, [t, bins, weights])
+
+            # numpy.histogramdd accepts only (N, D) shapes
+            D = np_t.shape[-1]
+            N = np.prod(np_t.shape[:-1])
+            reshaped_t = np.reshape(np_t, (N, D))
+            reshaped_wt = np.reshape(np_weights, (N,)) if np_weights is not None else None
+
+            # numpy.histogramdd throws an error for D=0
+            if D == 0:
+                return (torch.tensor(float('nan') if density else 0.), [])
+
+            # numpy.histogramdd expects range to be specified as a sequence of D (lower, upper) tuples
+            reshaped_range = None if not bin_range else [(bin_range[2 * i], bin_range[2 * i + 1]) for i in range(D)]
+
+            (np_hist, np_bin_edges) = np.histogramdd(reshaped_t, np_bins,
+                                                     range=reshaped_range, weights=reshaped_wt, density=density)
+
+            return (torch.from_numpy(np_hist).to(dtype), [torch.from_numpy(t).to(dtype) for t in np_bin_edges])
+
+        (actual_hist, actual_bin_edges) = torch.histogramdd(t, bins, range=bin_range, weight=weights, density=density)
+        (expected_hist, expected_bin_edges) = reference_histogramdd(t, bins, bin_range, weights, density, actual_hist.dtype)
+
+        D = len(actual_bin_edges)
+        self.assertEqual(D, len(expected_bin_edges))
+
+        """
+        Works around linspace discrepancies by passing torch's constructed bin_edges to numpy.
+        When bin edges are not explicitly defined, histogram uses the linspace operator internally
+        to construct the sequence of bin edges. In some cases, torch.linspace output differs slightly
+        from numpy.linspace output.
+        Issue: https://github.com/pytorch/pytorch/issues/58758
+        """
+        if not torch.is_tensor(bins):
+            for dim in range(D):
+                self.assertEqual(actual_bin_edges[dim], expected_bin_edges[dim], atol=1e-5, rtol=1e-5)
+            # Calls numpy.histogram again, passing torch's actual_bin_edges as the bins argument
+            (expected_hist, expected_bin_edges) = reference_histogramdd(
+                t, actual_bin_edges, bin_range, weights, density, actual_hist.dtype)
+            self.assertEqual(D, len(expected_bin_edges))
+
+        self.assertEqual(actual_hist, expected_hist)
+        for dim in range(D):
+            self.assertEqual(actual_bin_edges[dim], expected_bin_edges[dim])
+
+    @skipIfTorchDynamo("histogramdd parameter combinations exceed the recompilation limit")
+    def test_histogramdd(self):
+        shapes = (
+            (1, 5),
+            (3, 5),
+            (1, 5, 1),
+            (2, 3, 5),
+            (7, 7, 7, 7),
+            (16, 8, 4, 2),
+            (10, 10, 10),
+            (7, 0, 3),
+            (5, 0),)
+
+        for contig, bins_contig, weighted, density, shape in \
+                product([True, False], [True, False], [True, False], [True, False], shapes):
+            D = shape[-1]
+
+            values = make_tensor(shape, dtype=torch.float32, device="cpu", low=-9, high=9, noncontiguous=not contig)
+            weights = (
+                make_tensor(shape[:-1], dtype=torch.float32, device="cpu", low=0, high=9, noncontiguous=not contig)
+                if weighted
+                else None
+            )
+
+            # Tests passing a single bin count
+            bin_ct = random.randint(1, 5)
+            self._test_histogramdd_numpy(values, bin_ct, None, weights, density)
+
+            # Tests passing a bin count for each dimension
+            bin_ct = [random.randint(1, 5) for dim in range(D)]
+            self._test_histogramdd_numpy(values, bin_ct, None, weights, density)
+
+            # Tests with caller-specified histogram range
+            bin_range_tuples = [sorted((random.uniform(-9, 9), random.uniform(-9, 9))) for dim in range(D)]
+            bin_range = [elt for t in bin_range_tuples for elt in t]
+            self._test_histogramdd_numpy(values, bin_ct, bin_range, weights, density)
+
+            # Tests with range min=max
+            for dim in range(D):
+                bin_range[2 * dim + 1] = bin_range[2 * dim]
+            self._test_histogramdd_numpy(values, bin_ct, bin_range, weights, density)
+
+            # Tests with caller-specified bin edges
+            bin_edges = [make_tensor(ct + 1, dtype=torch.float32, device="cpu", low=-9, high=9).msort() for ct in bin_ct]
+            if not bins_contig:
+                # Necessary because msort always produces contiguous output
+                bin_edges_noncontig = [
+                    make_tensor(ct + 1, dtype=torch.float32, device="cpu", noncontiguous=not bins_contig)
+                    for ct in bin_ct
+                ]
+                for dim in range(D):
+                    bin_edges_noncontig[dim].copy_(bin_edges[dim])
+                bin_edges = bin_edges_noncontig
+            for dim in range(D):
+                self.assertEqual(bin_edges[dim].is_contiguous(), bins_contig)
+            self._test_histogramdd_numpy(values, bin_edges, None, weights, density)
+
+    def test_histogram_error_handling(self):
+        with self.assertRaisesRegex(RuntimeError, 'not implemented for'):
+            values = make_tensor((), dtype=torch.int32, device="cpu")
+            torch.histogram(values, 1)
+
+        inconsistent_dtype = torch.float64
+
+        with self.assertRaisesRegex(RuntimeError, 'input tensor and bins tensors should have the same dtype'):
+            values = make_tensor((), dtype=torch.float32, device="cpu")
+            bins = make_tensor((), dtype=inconsistent_dtype, device="cpu")
+            torch.histogram(values, bins)
+
+        with self.assertRaisesRegex(RuntimeError, 'input tensor and weight tensor should have the same dtype'):
+            values = make_tensor((), dtype=torch.float32, device="cpu")
+            weight = make_tensor((), dtype=inconsistent_dtype, device="cpu")
+            torch.histogram(values, 1, weight=weight)
+
+        with self.assertRaisesRegex(RuntimeError, 'input tensor and hist tensor should have the same dtype'):
+            values = make_tensor((), dtype=torch.float32, device="cpu")
+            hist = make_tensor((), dtype=inconsistent_dtype, device="cpu")
+            bin_edges = make_tensor((), dtype=torch.float32, device="cpu")
+            torch.histogram(values, 1, out=(hist, bin_edges))
+
+        with self.assertRaisesRegex(RuntimeError, 'input tensor and bin_edges tensor should have the same dtype'):
+            values = make_tensor((), dtype=torch.float32, device="cpu")
+            hist = make_tensor((), dtype=torch.float32, device="cpu")
+            bin_edges = make_tensor((), dtype=inconsistent_dtype, device="cpu")
+            torch.histogram(values, 1, out=(hist, bin_edges))
+
+        with self.assertRaisesRegex(RuntimeError, 'bins tensor should have one dimension'):
+            t = make_tensor((2, 2), dtype=torch.float32, device="cpu")
+            torch.histogram(t, t)
+
+        with self.assertRaisesRegex(RuntimeError, 'bins tensor should have at least 1 element'):
+            t = make_tensor((0), dtype=torch.float32, device="cpu")
+            torch.histogram(t, t)
+
+        with self.assertRaisesRegex(RuntimeError, 'bins must be > 0'):
+            values = make_tensor((), dtype=torch.float32, device="cpu")
+            torch.histogram(values, -1)
+
+        with self.assertRaisesRegex(RuntimeError, 'bins must be > 0'):
+            values = make_tensor((), dtype=torch.float32, device="cpu")
+            torch.histogram(values, torch.tensor([0.], dtype=torch.float32))
+
+        with self.assertRaisesRegex(RuntimeError, 'if weight tensor is provided it should have the same shape \
+as the input tensor excluding its innermost dimension'):
+            values = make_tensor((2, 2), dtype=torch.float32, device="cpu")
+            weight = make_tensor((1), dtype=torch.float32, device="cpu")
+            torch.histogram(values, 1, weight=weight)
+
+        with self.assertRaisesRegex(TypeError, 'received an invalid combination of arguments'):
+            values = make_tensor((), dtype=torch.float32, device="cpu")
+            bin_edges = make_tensor((), dtype=torch.float32, device="cpu")
+            torch.histogram(values, bin_edges, range=(0, 1))
+
+        with self.assertRaisesRegex(RuntimeError, 'min should not exceed max'):
+            values = make_tensor((), dtype=torch.float32, device="cpu")
+            torch.histogram(values, 2, range=(1, 0))
+
+        with self.assertRaisesRegex(RuntimeError, r'range \[nan, nan\] is not finite'):
+            values = torch.tensor([float("nan")], device="cpu", dtype=torch.float32)
+            torch.histogram(values, 2)
+
+    def test_histogram_meta_validation(self):
+        for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            values = torch.empty((2,), dtype=dtype, device="meta")
+            bins = torch.empty((2,), dtype=dtype, device="meta")
+            hist, edges = torch.histogram(values, bins)
+            self.assertEqual(hist.dtype, dtype)
+            self.assertEqual(edges.dtype, dtype)
+
+        integer_values = torch.empty((2,), dtype=torch.int64, device="meta")
+        integer_bins = torch.empty((2,), dtype=torch.int64, device="meta")
+        one_edge_integer_bins = torch.empty((1,), dtype=torch.int64, device="meta")
+        integer_output = torch.empty(0, dtype=torch.int64, device="meta")
+        integer_edges = torch.empty(0, dtype=torch.int64, device="meta")
+        with self.assertRaisesRegex(RuntimeError, 'bins must be > 0'):
+            torch.histogram(integer_values, one_edge_integer_bins)
+
+        for input_bins in (4, integer_bins):
+            for use_out in (False, True):
+                with self.assertRaisesRegex(
+                    NotImplementedError, "not implemented for 'Long'"
+                ):
+                    if use_out:
+                        torch.histogram(
+                            integer_values, input_bins, out=(integer_output, integer_edges)
+                        )
+                    else:
+                        torch.histogram(integer_values, input_bins)
+
+        values = torch.empty((2,), dtype=torch.float32, device="meta")
+        invalid_bins = (
+            (torch.empty((), dtype=torch.float32, device="meta"), 'bins tensor should have one dimension'),
+            (torch.empty((0,), dtype=torch.float32, device="meta"), 'bins tensor should have at least 1 element'),
+            (torch.empty((1,), dtype=torch.float32, device="meta"), 'bins must be > 0'),
+        )
+        weight = torch.empty((1,), dtype=torch.float32, device="meta")
+        with self.assertRaisesRegex(RuntimeError, 'same shape as the input tensor'):
+            torch.histogram(values, 4, weight=weight)
+
+        for bins, message in invalid_bins:
+            with self.assertRaisesRegex(RuntimeError, message):
+                torch.histogram(values, bins)
+            output = torch.empty(0, dtype=torch.float32, device="meta")
+            edges = torch.empty(0, dtype=torch.float32, device="meta")
+            with self.assertRaisesRegex(RuntimeError, message):
+                torch.histogram(values, bins, out=(output, edges))
+
+        for bin_count in (-1, 0):
+            with self.assertRaisesRegex(RuntimeError, 'bins must be > 0'):
+                torch.histogram(values, bin_count)
+
+        with self.assertRaisesRegex(RuntimeError, 'min should not exceed max'):
+            torch.histogram(values, 2, range=(1., 0.))
+
+instantiate_device_type_tests(TestReductionsDevice, globals(), allow_xpu=True, allow_mps=True)
+instantiate_device_type_tests(TestReductionsCudaOnly, globals(), only_for="cuda")
+instantiate_device_type_tests(TestReductionsCpuOnly, globals(), only_for="cpu")
 
 if __name__ == '__main__':
     run_tests()

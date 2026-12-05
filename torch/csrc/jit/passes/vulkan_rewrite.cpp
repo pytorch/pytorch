@@ -1,3 +1,4 @@
+#include <c10/util/irange.h>
 #include <torch/csrc/jit/ir/ir.h>
 #include <torch/csrc/jit/ir/subgraph_matcher.h>
 #include <torch/csrc/jit/passes/dead_code_elimination.h>
@@ -155,7 +156,7 @@ void transferInputOutputBackends(std::shared_ptr<Graph>& graph) {
 
   // Move outputs to CPU backend
   at::ArrayRef<Value*>&& outputs = graph->outputs();
-  for (size_t i = 0; i < outputs.size(); i++) {
+  for (const auto i : c10::irange(outputs.size())) {
     Value* output = outputs[i];
     NamedValue named_output = NamedValue("", output);
     if (named_output.type()->kind() == TypeKind::TensorType) {
@@ -514,7 +515,7 @@ script::Module vulkanOptimizeForMobile(
   removeDropout(cloned_module);
   vulkanRemoveMutation(cloned_module);
 
-  if (!optimization_blocklist.count(
+  if (!optimization_blocklist.contains(
           MobileOptimizerType::VULKAN_AUTOMATIC_GPU_TRANSFER)) {
     transferInputOutputBackends(cloned_module);
     cloned_module.register_attribute(

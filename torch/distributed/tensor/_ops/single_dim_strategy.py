@@ -125,7 +125,7 @@ def _insert_single_dim_replication_strategy(
         for i, meta in enumerate(output_tensor_meta):
             if meta is None and i < num_outputs:
                 replicate_rule[i] = None
-    for i in range(num_outputs):
+    for i in range(total_len):
         if single_dim_strategies_with_placeholders and all(
             strategy[i] is None for strategy in single_dim_strategies_with_placeholders
         ):
@@ -943,6 +943,12 @@ def _get_neighbor_placements(
     - Shard(d1) -> Shard(d2): all-to-all, valid if neither d1 nor d2 sharded right
     - Partial -> Replicate: allreduce, always valid
     - Partial -> Shard(d): reduce-scatter, valid if d not sharded to the right
+
+    Shard -> Partial("sum") is intentionally absent. Although explicit
+    redistribution supports it, the conversion materializes a global-shape
+    local tensor. Because the strategy cost model accounts only for communication,
+    we exclude this transition to avoid selecting it without accounting for its
+    memory and copy costs.
     """
     # Note: circular import
     from torch.distributed.tensor.placement_types import Partial

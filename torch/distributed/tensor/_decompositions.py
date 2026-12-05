@@ -158,6 +158,13 @@ class DecompShardingStrategy:
     For each candidate input placement combination, runs the decomposition on meta
     tensors under PlacementTrackingMode to determine the output placement. These
     single-dimension strategies are then expanded to the full mesh.
+
+    The op itself, not its decomposition, then runs on each local shard, so a
+    strategy is only valid if the op's kernel computes on a shard what its
+    decomposition computes on the global tensor. Kernels that use their input's
+    shape (e.g. dividing by numel for a mean reduction) see the local shard's
+    shape instead of the global one the decomposition saw, which breaks this;
+    such ops need their own strategy (e.g. pointwise_loss_single_dim_strategy).
     """
 
     def __init__(self, sharding_prop: ShardingPropagator):
@@ -165,8 +172,9 @@ class DecompShardingStrategy:
         # Cache fake meshes per device type to avoid repeated allocation.
         # A fake size-1 mesh ensures identical strategy computation across all ranks
         # during decomposition tracing, avoiding potential SPMD divergence.
-        # False negatives are avoided (all sizes % 1 == 0), while false positives
-        # are caught on expansion to the real, multi-dim device mesh.
+        # False negatives are avoided (all sizes % 1 == 0). Full-mesh strategy
+        # filters of the decomposed ops that depend on the mesh size (e.g. mean's
+        # even-sharding check) only see this size-1 mesh, so they never reject.
         self._fake_meshes: dict[str, DeviceMesh] = {}
 
     def _get_fake_mesh(self, device_type: str) -> DeviceMesh:
@@ -295,6 +303,19 @@ class DecompShardingStrategy:
 
         result = tree_map(get_placement, output)
         if isinstance(result, (tuple, list)):
+            num_tensor_returns = sum(
+                isinstance(r.type, torch.TensorType)
+                for r in op_schema.op._schema.returns
+            )
+            if (
+                len(result) == num_tensor_returns > 1
+                and isinstance(output, (tuple, list))
+                and all(p is not None or o is None for p, o in zip(result, output))
+            ):
+                # One entry per Tensor return, keeping None for an undefined
+                # (None) output, e.g. a masked-out grad of a *_backward op, so
+                # later outputs keep their positions.
+                return tuple(result)
             flat = [p for p in result if p is not None]
             return flat[0] if len(flat) == 1 else tuple(flat)
         return result
