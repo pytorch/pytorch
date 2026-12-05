@@ -20,6 +20,15 @@ logger = logging.getLogger(__name__)
 
 
 def rename_inputs(model: ir.Model, new_names: Sequence[str]) -> None:
+    empty_indices = []
+    for i, name in enumerate(new_names):
+        if not name:
+            empty_indices.append(i)
+    if empty_indices:
+        raise ValueError(
+            f"Input names cannot be empty. Found empty names at indices: {empty_indices}"
+        )
+
     unique_names = frozenset(new_names)
     if len(unique_names) != len(new_names):
         seen = set()
@@ -36,6 +45,15 @@ def rename_inputs(model: ir.Model, new_names: Sequence[str]) -> None:
 
 
 def rename_outputs(model: ir.Model, new_names: Sequence[str]) -> None:
+    empty_indices = []
+    for i, name in enumerate(new_names):
+        if not name:
+            empty_indices.append(i)
+    if empty_indices:
+        raise ValueError(
+            f"Output names cannot be empty. Found empty names at indices: {empty_indices}"
+        )
+
     unique_names = frozenset(new_names)
     if len(unique_names) != len(new_names):
         seen = set()
