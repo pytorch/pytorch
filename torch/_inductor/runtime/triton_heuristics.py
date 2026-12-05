@@ -4200,6 +4200,33 @@ def unique_configs(configs: list[Config]):
     return pruned_configs
 
 
+def _enforce_pointwise_config_xblock_range(
+    configs: list[Config],
+    size_hints: dict[str, int],
+    inductor_meta: InductorMeta,
+) -> list[Config]:
+    min_xblock = inductor_meta.get("min_xblock")
+    max_xblock = inductor_meta.get("max_xblock")
+    if min_xblock is None and max_xblock is None:
+        return configs
+    max_yblock = min(size_hints.get("y", 1), TRITON_MAX_BLOCK["Y"])
+    adjusted_configs: list[Config] = []
+    for original in configs:
+        cfg = copy.deepcopy(original)
+        xblock = cfg.kwargs.get("XBLOCK")
+        if xblock is not None:
+            new_xblock = max(xblock, min_xblock or 1)
+            new_xblock = min(new_xblock, max_xblock or new_xblock)
+            cfg.kwargs["XBLOCK"] = new_xblock
+            # Keep the block's element count by moving the change onto y.
+            if (yblock := cfg.kwargs.get("YBLOCK")) is not None:
+                cfg.kwargs["YBLOCK"] = max(
+                    1, min(yblock * xblock // new_xblock, max_yblock)
+                )
+        adjusted_configs.append(cfg)
+    return unique_configs(adjusted_configs)
+
+
 def check_config(cfg, *, xnumel=None, ynumel=None, z0_numel=None, size_hints=None):
     numels = {"x": xnumel, "y": ynumel, "z0_": z0_numel, **(size_hints or {})}
     for prefix, numel in numels.items():
@@ -5255,6 +5282,7 @@ def pointwise(
         tile_hint=tile_hint,
         inductor_meta=inductor_meta,
     )
+    configs = _enforce_pointwise_config_xblock_range(configs, size_hints, inductor_meta)
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
     if return_configs:

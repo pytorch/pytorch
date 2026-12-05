@@ -64,6 +64,7 @@ from torch._inductor.runtime.triton_helpers import math as tl_math
 from torch._inductor.runtime.triton_heuristics import (
     _check_max_grid_x,
     _enforce_native_matmul_config_min_xblock,
+    _enforce_pointwise_config_xblock_range,
     _enforce_reduction_config_block_minimums,
     _find_names,
     _get_nd_pointwise_numels,
@@ -868,6 +869,22 @@ class TestTritonHeuristics(TestCase):
                 {"x": 256, "y": 256, "r0_": 4096},
                 {"min_xblock": 16},
             )
+
+    def test_pointwise_xblock_range_preserves_tile_product(self):
+        configs = _enforce_pointwise_config_xblock_range(
+            [
+                triton.Config({"YBLOCK": 2, "XBLOCK": 512}),
+                triton.Config({"YBLOCK": 1024, "XBLOCK": 1}),
+                triton.Config({"YBLOCK": 32, "XBLOCK": 32}),
+                triton.Config({"YBLOCK": 64, "XBLOCK": 16}),
+            ],
+            {"y": 4096, "x": 128},
+            {"min_xblock": 16, "max_xblock": 64},
+        )
+        self.assertEqual(
+            [(c.kwargs["YBLOCK"], c.kwargs["XBLOCK"]) for c in configs],
+            [(16, 64), (64, 16), (32, 32)],
+        )
 
     @parametrize(
         "knob,num_load,expected",
