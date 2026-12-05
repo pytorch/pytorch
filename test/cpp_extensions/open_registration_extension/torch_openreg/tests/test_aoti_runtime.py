@@ -8,7 +8,12 @@ from pathlib import Path
 import torch
 from torch._inductor.codecache import _get_cpp_wrapper_header
 from torch._inductor.codegen.cpp_wrapper_cpu import CppWrapperCpu
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+    TestCase,
+)
 from torch.utils.cpp_extension import load_inline, TORCH_LIB_PATH
 
 
@@ -22,8 +27,9 @@ def load_libtorch_cpu():
     return ctypes.CDLL(str(Path(TORCH_LIB_PATH) / libname))
 
 
+@instantiate_parametrized_tests
 class TestAOTIShims(TestCase):
-    """New aoti_torch_* shims backed by the OpenReg-registered accelerator."""
+    """C shims backed by the OpenReg-registered accelerator."""
 
     @classmethod
     def setUpClass(cls):
@@ -31,6 +37,34 @@ class TestAOTIShims(TestCase):
 
     def test_synchronize_device(self):
         self.assertEqual(self.lib.aoti_torch_synchronize_device(0), 0)
+
+    @parametrize(
+        "shim,priority",
+        [
+            ("torch_get_new_stream", ctypes.c_int32(1)),
+            ("torch_get_stream_from_global_pool", ctypes.c_bool(True)),
+        ],
+    )
+    def test_stream_shim(self, shim, priority):
+        privateuse1 = self.lib.aoti_torch_device_type_privateuse1()
+        handle = ctypes.c_void_p()
+        self.assertEqual(
+            getattr(self.lib, shim)(privateuse1, 1, priority, ctypes.byref(handle)), 0
+        )
+        self.assertIsNotNone(handle.value)
+        try:
+            device_type = ctypes.c_int32(-1)
+            device_index = ctypes.c_int32(-1)
+            self.assertEqual(
+                self.lib.torch_stream_get_device(
+                    handle, ctypes.byref(device_type), ctypes.byref(device_index)
+                ),
+                0,
+            )
+            self.assertEqual(device_type.value, privateuse1)
+            self.assertEqual(device_index.value, 1)
+        finally:
+            self.assertEqual(self.lib.aoti_torch_delete_stream(handle), 0)
 
 
 # Drives the AOTI runtime header paths a PrivateUse1 model.so would take:
