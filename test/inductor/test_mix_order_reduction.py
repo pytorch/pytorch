@@ -1,5 +1,6 @@
 # Owner(s): ["module: inductor"]
 
+import dataclasses
 import functools
 import re
 import unittest
@@ -17,7 +18,11 @@ from torch._inductor.choices import InductorChoices
 from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen.common import BackendFeature
 from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
-from torch._inductor.codegen.triton import FixedTritonConfig, TritonScheduling
+from torch._inductor.codegen.triton import (
+    FixedTritonConfig,
+    TritonKernel,
+    TritonScheduling,
+)
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.runtime.triton_heuristics import persistent_reduction
 from torch._inductor.scheduler import BaseScheduling, MixOrderReduction
@@ -1821,6 +1826,19 @@ class ReductionRunLoadTest(TestBase):
         # 768 = 6 * 128 columns in a 1024 block need the reduction mask
         f = functools.partial(_run_scaled_sums, x_view=(6, 128), scale_view=(6, 1))
         code = self.compile(f, self.inputs(768, (32769, 6)), exact=True)
+        self.assert_gather(code, run=128)
+
+    def test_mismatched_run_shape_keeps_gather(self):
+        # load() keeps the gather when expand() cannot produce its shape.
+        run_index = TritonKernel._reduction_run_index
+
+        def mismatched(self, *args, **kwargs):
+            run = run_index(self, *args, **kwargs)
+            return run and dataclasses.replace(run, load_shape=(1, *run.load_shape))
+
+        with mock.patch.object(TritonKernel, "_reduction_run_index", mismatched):
+            args = self.inputs(1024, (32769, 8))
+            code = self.compile(_run_scaled_sums, args, exact=True)
         self.assert_gather(code, run=128)
 
     def test_masked_scale_keeps_gather(self):

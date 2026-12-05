@@ -423,6 +423,11 @@ class ReductionRunLoad:
     load_shape: Sequence[int | str]
     run_length: int
 
+    def expands_to(self, shape: Sequence[int | str]) -> bool:
+        """Whether expand() can produce ``shape``: it splits only the last dim
+        (runs * run_length, the full reduction block) into runs."""
+        return [*map(str, self.load_shape[:-1])] == [*map(str, shape[:-1])]
+
     def expand(self, value: str, shape: Sequence[int | str]) -> str:
         """Repeat each loaded run value along the last dimension."""
         runs_shape = ", ".join(map(str, [*self.load_shape, self.run_length]))
@@ -5806,7 +5811,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 else:
                     shape = TritonSymbols.get_block_shape(indexing.index)
                 index_str = indexing.index_str
-                if run_load is not None:
+                if run_load is not None and run_load.expands_to(shape):
                     index_str = run_load.index_str
                     expanded_shape, shape = shape, run_load.load_shape
                 line = f"tl.load({var} + ({index_str}), {indexing.mask_str}{ep}{other}{cachemod})"
