@@ -20,6 +20,7 @@ from ..lowering import (
 from ..select_algorithm import (
     autotune_select_algorithm,
     ExternKernelChoice,
+    NoValidChoicesError,
     SymbolicGridFn,
     TritonTemplate,
 )
@@ -931,22 +932,22 @@ def call_aten_dw(
         w_shape, dtype=out.dtype, device=x_t.device, memory_format=memory_fmt
     )
 
-    torch.ops.aten.convolution_backward.out(
-        out1=None,
-        out2=out,
-        out3=None,
-        grad_output=go_t,
-        input=x_t,
-        weight=dummy_weight,
-        bias_sizes=None,
-        stride=stride,
-        padding=padding,
-        dilation=dilation,
-        transposed=transposed,
-        output_padding=output_padding,
-        groups=groups,
-        output_mask=(False, True, False),
+    # convolution_backward.out copies every return value. Masked-off gradients
+    # are undefined, and that copy rejects them, so write only grad_weight.
+    _, grad_weight, _ = torch.ops.aten.convolution_backward(
+        go_t,
+        x_t,
+        dummy_weight,
+        None,
+        stride,
+        padding,
+        dilation,
+        transposed,
+        output_padding,
+        groups,
+        (False, True, False),
     )
+    out.copy_(grad_weight)
     return out
 
 
@@ -975,22 +976,22 @@ def call_aten_dx(
         x_shape, dtype=out.dtype, device=go_t.device, memory_format=memory_fmt
     )
 
-    torch.ops.aten.convolution_backward.out(
-        out1=out,
-        out2=None,
-        out3=None,
-        grad_output=go_t,
-        input=dummy_input,
-        weight=w_t,
-        bias_sizes=None,
-        stride=stride,
-        padding=padding,
-        dilation=dilation,
-        transposed=transposed,
-        output_padding=output_padding,
-        groups=groups,
-        output_mask=(True, False, False),
+    # Same constraint as call_aten_dw: the out overload cannot accept the
+    # undefined gradients left unset by output_mask.
+    grad_input, _, _ = torch.ops.aten.convolution_backward(
+        go_t,
+        dummy_input,
+        w_t,
+        None,
+        stride,
+        padding,
+        dilation,
+        transposed,
+        output_padding,
+        groups,
+        (True, False, False),
     )
+    out.copy_(grad_input)
     return out
 
 
@@ -1232,8 +1233,24 @@ def convolution_backward_lowering(
 
                 # TODO: backward input 3D
 
+    # call_aten_dw / call_aten_dx are Python wrappers with no C++ kernel name.
+    # Under cpp_wrapper, ExternKernelOut.codegen asserts in get_kernel_name
+    # once that choice is selected. Drop the choice there. If a requested
+    # direction then has no candidate, lower the whole op through
+    # aten.convolution_backward, which has a C shim. Skipping the choice
+    # alone is not enough when that direction's only candidate is ATen.
+    # TODO: keep these ATen choices under cpp_wrapper once they have a C++ path.
+    aten_extern_choice_ok = not V.graph.cpp_wrapper
+    dw_needs_fallback = (
+        output_mask[1] and not choices_dw and not aten_extern_choice_ok
+    )
+    dx_needs_fallback = (
+        output_mask[0] and not choices_dx and not aten_extern_choice_ok
+    )
     # Fallback when no TRITON choices available, i.e., ndim != 2, backend config = ATEN,...
-    if not has_triton_dx_choices and not has_triton_dw_choices:
+    if (
+        not has_triton_dx_choices and not has_triton_dw_choices
+    ) or dw_needs_fallback or dx_needs_fallback:
         return aten_convolution_backward_fallback(
             grad_out,
             input,
@@ -1249,7 +1266,7 @@ def convolution_backward_lowering(
         )
 
     if output_mask[1]:
-        if (
+        if aten_extern_choice_ok and (
             torch._inductor.utils._use_conv_bwd_weight_autotune_backend("ATEN")
             or not has_triton_dw_choices
         ):
@@ -1278,12 +1295,27 @@ def convolution_backward_lowering(
 
         # TODO: use_ck_conv_template for bwd conv
 
-        dw, _ = autotune_select_algorithm(
-            "convolution_bwd_weight", choices_dw, args_w, layout_dw
-        )
+        try:
+            dw, _ = autotune_select_algorithm(
+                "convolution_bwd_weight", choices_dw, args_w, layout_dw
+            )
+        except NoValidChoicesError:
+            return aten_convolution_backward_fallback(
+                grad_out,
+                input,
+                weight,
+                bias_sizes,
+                stride,
+                padding,
+                dilation,
+                transposed,
+                output_padding,
+                groups,
+                output_mask,
+            )
 
     if output_mask[0]:
-        if (
+        if aten_extern_choice_ok and (
             torch._inductor.utils._use_conv_bwd_input_autotune_backend("ATEN")
             or not has_triton_dx_choices
         ):
@@ -1312,9 +1344,24 @@ def convolution_backward_lowering(
 
         # TODO: use_ck_conv_template for bwd conv
 
-        dx, _ = autotune_select_algorithm(
-            "convolution_bwd_input", choices_dx, args_x, layout_dx
-        )
+        try:
+            dx, _ = autotune_select_algorithm(
+                "convolution_bwd_input", choices_dx, args_x, layout_dx
+            )
+        except NoValidChoicesError:
+            return aten_convolution_backward_fallback(
+                grad_out,
+                input,
+                weight,
+                bias_sizes,
+                stride,
+                padding,
+                dilation,
+                transposed,
+                output_padding,
+                groups,
+                output_mask,
+            )
 
     db = None
     if output_mask[2] and bias_sizes is not None:
