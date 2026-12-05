@@ -598,6 +598,7 @@ void pushGlobalProfilingCallbacks(
   auto recordFunctionCallback =
       at::RecordFunctionCallback(onFunctionEnterGlobal, onFunctionExitGlobal)
           .needsInputs(state_ptr->config().report_input_shapes)
+          .needsIds(state_ptr->config().with_stack)
           .scopes(scopes);
 
   // Arm the drain gate before the global callback and fire on any thread. If
@@ -615,6 +616,7 @@ void pushTLSProfilingCallbacks(
   auto recordFunctionCallback =
       at::RecordFunctionCallback(onFunctionEnterTLS, onFunctionExitTLS)
           .needsInputs(state_ptr->config().report_input_shapes)
+          .needsIds(true)
           .scopes(scopes);
   state_ptr->setCallbackHandle(
       at::addThreadLocalCallback(recordFunctionCallback));
@@ -634,6 +636,21 @@ std::shared_ptr<ProfilerStateInfo>& profilerStateInfo() {
 }
 
 } // namespace
+
+void reportRecordFunctionBody(
+    const at::RecordFunction& scope,
+    c10::approx_time_t start,
+    c10::approx_time_t end) {
+  auto* state = ProfilerStateBase::getTLS();
+  if (!state || state->profilerType() != ActiveProfilerType::KINETO ||
+      state->config().with_stack || scope.handle() == 0 || start >= end ||
+      scope.threadId() != at::RecordFunction::currentThreadId()) {
+    return;
+  }
+  static_cast<KinetoThreadLocalState*>(state)
+      ->recordQueue.getSubqueue()
+      ->reportRecordFunctionBody(scope.handle(), start, end);
+}
 
 void reportBackendEventToActiveKinetoProfiler(
     const int64_t start_time_us,

@@ -20,6 +20,7 @@ import time
 import types
 import unittest
 import warnings
+import weakref
 from decimal import Decimal
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
@@ -573,6 +574,194 @@ class TestProfilerITT(TestCase):
 @instantiate_parametrized_tests
 class TestProfiler(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    @parametrize("raises", [False, True])
+    @parametrize("scope_kind", ["base", "inherited", "overridden"])
+    def test_record_function_scope_nests_with_python_frames(self, raises, scope_kind):
+        class ScopeError(Exception):
+            pass
+
+        class InheritedScope(record_function):
+            pass
+
+        class OverriddenScope(record_function):
+            def __exit__(self, *exc):
+                super().__exit__(*exc)
+
+        inner_scope = {
+            "base": record_function,
+            "inherited": InheritedScope,
+            "overridden": OverriddenScope,
+        }[scope_kind]
+
+        def body():
+            if raises:
+                raise ScopeError
+
+        with profile(activities=[ProfilerActivity.CPU], with_stack=True) as prof:
+            try:
+                with record_function("region"):
+                    with inner_scope("region"):
+                        body()
+            except ScopeError:
+                pass
+
+        with TemporaryFileName() as path:
+            prof.export_chrome_trace(path)
+            with open(path) as trace:
+                slices = [
+                    e
+                    for e in json.load(trace, parse_float=Decimal)["traceEvents"]
+                    if e.get("ph") == "X"
+                ]
+
+        outer, inner = sorted(
+            (
+                e
+                for e in slices
+                if e.get("cat") == "user_annotation" and e["name"] == "region"
+            ),
+            key=lambda e: e["ts"],
+        )
+        outer_start, inner_start = outer["ts"], inner["ts"]
+        outer_end, inner_end = outer_start + outer["dur"], inner_start + inner["dur"]
+        self.assertLess(outer_start, inner_start)
+        self.assertLess(inner_end, outer_end)
+
+        frames = [
+            e
+            for e in slices
+            if e.get("cat") == "python_function" and e["tid"] == outer["tid"]
+        ]
+        enters = [e for e in frames if e["name"].endswith(": __enter__")]
+        exits = [e for e in frames if e["name"].endswith(": __exit__")]
+        aligned = [(outer, outer_start, outer_end)]
+        if scope_kind == "overridden":
+            self.assertTrue(
+                any(e["ts"] < inner_start < e["ts"] + e["dur"] for e in enters)
+            )
+        else:
+            aligned.append((inner, inner_start, inner_end))
+        for region, start, end in aligned:
+            [enter] = [e for e in enters if e["ts"] + e["dur"] == start]
+            [exit_frame] = [e for e in exits if e["ts"] == end]
+            self.assertLess(slices.index(enter), slices.index(region))
+            self.assertLess(slices.index(region), slices.index(exit_frame))
+
+        [body_frame] = [e for e in frames if e["name"].endswith(": body")]
+        self.assertLessEqual(inner_start, body_frame["ts"])
+        self.assertLessEqual(body_frame["ts"] + body_frame["dur"], inner_end)
+        for frame in frames:
+            start = frame["ts"]
+            end = start + frame["dur"]
+            for _, left, right in aligned:
+                self.assertFalse(
+                    start < left < end < right or left < start < right < end,
+                    f"{frame['name']} partially overlaps an annotation",
+                )
+
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    @skipIfTorchDynamo("The timing probes replace profiler ops with Python functions")
+    def test_record_function_times_body_without_stacks(self):
+        enter = torch.ops.profiler._record_function_enter_new
+        exit_packet = torch.ops.profiler._record_function_exit
+        exit_scope = exit_packet._RecordFunction
+
+        def enter_with_probe(*args):
+            scope = enter(*args)
+            torch.empty(1)
+            return scope
+
+        def exit_with_probe(scope):
+            torch.empty(1)
+            exit_scope(scope)
+
+        with (
+            patch.object(
+                torch.ops.profiler, "_record_function_enter_new", enter_with_probe
+            ),
+            patch.object(exit_packet, "_RecordFunction", exit_with_probe),
+            profile(activities=[ProfilerActivity.CPU], with_stack=False) as prof,
+        ):
+            with record_function("region"):
+                torch.empty(1)
+
+        with TemporaryFileName() as path:
+            prof.export_chrome_trace(path)
+            with open(path) as trace:
+                events = json.load(trace, parse_float=Decimal)["traceEvents"]
+        [region] = [
+            e for e in events if e.get("ph") == "X" and e.get("name") == "region"
+        ]
+        setup, body, cleanup = sorted(
+            (
+                e
+                for e in events
+                if e.get("ph") == "X"
+                and e.get("name") == "aten::empty"
+                and e["tid"] == region["tid"]
+            ),
+            key=lambda e: e["ts"],
+        )
+        self.assertLessEqual(setup["ts"] + setup["dur"], region["ts"])
+        self.assertLessEqual(region["ts"], body["ts"])
+        end = region["ts"] + region["dur"]
+        self.assertLessEqual(body["ts"] + body["dur"], end)
+        self.assertLessEqual(end, cleanup["ts"])
+        self.assertFalse(any(e.get("cat") == "python_function" for e in events))
+
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    def test_record_function_future_releases_caller_frame(self):
+        class Sentinel:
+            pass
+
+        future = torch.futures.Future()
+
+        def start_scope():
+            sentinel = Sentinel()
+            with record_function("future_scope") as scope:
+                done = scope._call_end_callbacks_on_future(future)
+            return weakref.ref(sentinel), done
+
+        with profile(activities=[ProfilerActivity.CPU], with_stack=True) as prof:
+            sentinel_ref, done = start_scope()
+            gc.collect()
+            released_before_completion = sentinel_ref() is None
+            with record_function("before_future_completion"):
+                torch.empty(1)
+            future.set_result(42)
+            self.assertEqual(done.wait(), 42)
+            self.assertTrue(released_before_completion)
+
+        with TemporaryFileName() as path:
+            prof.export_chrome_trace(path)
+            with open(path) as trace:
+                slices = {
+                    e["name"]: e
+                    for e in json.load(trace, parse_float=Decimal)["traceEvents"]
+                    if e.get("ph") == "X" and e.get("cat") == "user_annotation"
+                }
+        scope = slices["future_scope"]
+        work = slices["before_future_completion"]
+        self.assertLessEqual(scope["ts"], work["ts"])
+        self.assertLessEqual(work["ts"] + work["dur"], scope["ts"] + scope["dur"])
+
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    def test_profiler_without_stacks_preserves_existing_python_profile(self):
+        def callback(frame, event, arg):
+            return None
+
+        previous = sys.getprofile()
+        sys.setprofile(callback)
+        try:
+            with profile(activities=[ProfilerActivity.CPU], with_stack=False):
+                self.assertIs(sys.getprofile(), callback)
+                with record_function("region"):
+                    torch.empty(1)
+            self.assertIs(sys.getprofile(), callback)
+        finally:
+            sys.setprofile(previous)
 
     @unittest.skipIf(
         TEST_WITH_CROSSREF, "crossref intercepts calls and changes the callsite."

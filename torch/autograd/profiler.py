@@ -1,12 +1,13 @@
 # mypy: allow-untyped-defs
 import copy
 import logging
+import sys
 import uuid
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from time import perf_counter_ns
-from typing import Any, Optional
+from typing import Any, Optional, TYPE_CHECKING
 from typing_extensions import deprecated
 from warnings import warn
 
@@ -16,7 +17,7 @@ log = logging.getLogger(__name__)
 import torch
 import torch.cuda
 from torch._C import _get_privateuse1_backend_name
-from torch._C._profiler import _ExperimentalConfig
+from torch._C._profiler import _ExperimentalConfig, _get_approximate_time
 from torch.autograd import (
     _disable_profiler,
     _enable_profiler,
@@ -43,6 +44,10 @@ from torch.autograd.profiler_util import (
     OUT_OF_MEMORY_EVENT_NAME,
 )
 from torch.futures import Future
+
+
+if TYPE_CHECKING:
+    from types import FrameType
 
 
 __all__ = [
@@ -939,6 +944,8 @@ class record_function(_ContextDecorator):  # pyrefly: ignore [invalid-inheritanc
             None,
         )
         self._cuspy_external_id: int | None = None
+        if not torch.jit.is_scripting():
+            self._body_start: tuple[FrameType, int] | None = None
 
     def __enter__(self):
         self.record = torch.ops.profiler._record_function_enter_new(
@@ -952,10 +959,20 @@ class record_function(_ContextDecorator):  # pyrefly: ignore [invalid-inheritanc
             observer = _active_cuspy_profiler_observer
             if observer is not None:
                 self._cuspy_external_id = observer.push_annotation(self.name)
+            if _is_profiler_enabled:
+                self._body_start = (sys._getframe(1), _get_approximate_time())
         return self
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any):
         if not torch.jit.is_scripting():
+            body_start = self._body_start
+            if body_start is not None:
+                end = _get_approximate_time()
+                self._body_start = None
+                if self.run_callbacks_on_exit and body_start[0] is sys._getframe(1):
+                    torch._C._autograd._report_record_function_body(
+                        self.record, body_start[1], end
+                    )
             if self._cuspy_external_id is not None:
                 observer = _active_cuspy_profiler_observer
                 if observer is not None:
