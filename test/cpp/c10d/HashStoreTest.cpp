@@ -90,6 +90,11 @@ TEST(HashStoreTest, testGetAndSetWithPrefix) {
   testGetSet("testPrefix");
 }
 
+TEST(HashStoreTest, testReusableBarrier) {
+  auto store = c10::make_intrusive<c10d::HashStore>();
+  c10d::test::testReusableBarrier(*store);
+}
+
 TEST(HashStoreTest, testStressStore) {
   stressTestStore();
 }
