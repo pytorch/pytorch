@@ -5429,7 +5429,7 @@ class FusedMixOrderReductions(FusedSchedulerNode):
 
         other_nodes holds the opposite side, which must stay independent of
         both node1 and the joiner, except that outer reductions over row groups
-        may read forwarded tiles (MixOrderReduction.forwarded_tiles).
+        may read forwarded tiles (MixOrderReduction.can_forward_tiles).
         """
         if isinstance(node1, FusedMixOrderReductions):
             raise AssertionError("expected node1 to not be a FusedMixOrderReductions")
@@ -5449,12 +5449,27 @@ class FusedMixOrderReductions(FusedSchedulerNode):
         # over [B, G * F], such as GroupNorm's 16-bit dx, matches the (B * G, F)
         # rows only once reindexed, and in the reorder round a column reduction
         # could take it first. _can_join undoes the changes if it rejects.
-        if not self.scheduler.can_fuse(
+        fuses = self.scheduler.can_fuse(
             node1,
             node2,
             can_reorder=self.row_groups > 1,
             allow_mix_order_reduction=False,
-        ):
+        )
+        # An outer reduction that reads tiles of the row side, such as dw next
+        # to a bias gradient, may share no other data with the outer side; it
+        # joins if it could pair with the row side. It is a joiner because
+        # triton.nested_reduction scores the dependent pair below the
+        # independent one (InductorChoices.score_fusion).
+        pairs_with_row_side = (
+            not fuses
+            and node1 is self.node2
+            and self.row_groups > 1
+            and node2.is_reduction()
+            and bool(node2.ancestors & self.node1.get_operation_names())
+            and MixOrderReduction.get_row_groups(self.node1, node2) == self.row_groups
+            and self.scheduler.can_fuse(self.node1, node2)
+        )
+        if not (fuses or pairs_with_row_side):
             return False
 
         # Both sides can be contiguous, so use their roles to pick the check.
@@ -5491,7 +5506,9 @@ class FusedMixOrderReductions(FusedSchedulerNode):
                     else (other_nodes, (node1, node2))
                 )
                 # the outer side may read tiles that the row side stores
-                if MixOrderReduction.forwarded_tiles(row_nodes, outer_nodes) is None:
+                if not MixOrderReduction.can_forward_tiles(
+                    row_nodes, outer_nodes, self.row_groups
+                ):
                     return False
                 if not MixOrderReduction.reads_as_row_groups(row_nodes, outer_nodes):
                     return False
@@ -5500,7 +5517,7 @@ class FusedMixOrderReductions(FusedSchedulerNode):
             ) or (_get_ancestors(other_nodes) & _get_operation_names((node1, node2))):
                 return False
 
-        if not node2.is_reduction():
+        if not node2.is_reduction() or pairs_with_row_side:
             return True
         return (
             self.scheduler.score_fusion_memory(
