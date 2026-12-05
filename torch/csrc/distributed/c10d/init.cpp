@@ -2387,6 +2387,28 @@ Example::
     >>> # This will return immediately since world_size=1
     >>> store.barrier("my_barrier", 1)
     >>> store.barrier("my_barrier2", 1, timedelta(seconds=10))
+)")
+          .def(
+              "barrier_reusable",
+              [](::c10d::Store& store,
+                 const std::string& key,
+                 int64_t world_size,
+                 const std::optional<std::chrono::milliseconds>& timeout) {
+                store.barrierReusable(
+                    key, world_size, timeout.value_or(store.getTimeout()));
+              },
+              py::call_guard<py::gil_scoped_release>(),
+              py::arg("key"),
+              py::arg("world_size"),
+              py::arg("timeout") = py::none(),
+              R"(
+Waits for ``world_size`` arrivals in the current generation of a reusable
+barrier. A successful generation advances automatically. A timed-out call
+withdraws its arrival and raises ``DistStoreError``.
+
+All participants in a generation must use the same ``world_size``.
+The store must support atomic ``compare_set``. Omit ``timeout`` to use the
+store's default. A zero timeout waits indefinitely.
 )");
 
   intrusive_ptr_class_<::c10d::FileStore>(

@@ -134,6 +134,17 @@ class TORCH_API Store : public torch::CustomClassHolder {
     barrier(key, world_size, getTimeout());
   }
 
+  // A generation-based barrier for stores with atomic compareSet support.
+  // A timeout withdraws this call's arrival from the active generation.
+  void barrierReusable(
+      const std::string& key,
+      int64_t world_size,
+      const std::chrono::milliseconds& timeout);
+
+  void barrierReusable(const std::string& key, int64_t world_size) {
+    barrierReusable(key, world_size, getTimeout());
+  }
+
  protected:
   std::chrono::milliseconds timeout_;
 };
