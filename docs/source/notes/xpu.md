@@ -272,7 +272,7 @@ with torch.xpu.use_mem_pool(pool):
     tensor = torch.arange(1024 * 1024 * 2, device="xpu")
 ```
 
-To reclaim memory, ensure that nothing still references the pool. Once no tensors hold a reference to the pool, deleting the pool internally triggers {func}`~torch.xpu.memory.empty_cache` for that pool and returns its memory to the system:
+To reclaim memory, delete all tensors allocated from the pool, then delete the pool. Deleting the pool internally triggers {func}`~torch.xpu.memory.empty_cache` for that pool and returns its cached memory to the system; memory from tensors still alive at that point is released only by a later {func}`~torch.xpu.memory.empty_cache` call after they are freed:
 
 ```python
 del tensor, pool
@@ -302,14 +302,14 @@ with torch.xpu.use_mem_pool(pool):
 ```
 
 ```{note}
-{class}`torch.xpu.memory.MemPool` holds a `use_count` reference (`use_count() == 1`). Entering {class}`torch.xpu.use_mem_pool` increments `use_count` and releases it on exit, so `use_count()` returns to `1` as soon as the context manager exits—even while tensors allocated from the pool are still alive (live tensors are tracked separately by the pool's active allocation count). The pool's memory is returned to the system only once all live tensors from the pool are freed and the {class}`torch.xpu.memory.MemPool` object is deleted (`del pool`).
+{class}`torch.xpu.memory.MemPool` holds a `use_count` reference (`use_count() == 1`). Entering {class}`torch.xpu.use_mem_pool` increments `use_count` and releases it on exit, so `use_count()` returns to `1` as soon as the context manager exits—even while tensors allocated from the pool are still alive. Deleting the {class}`torch.xpu.memory.MemPool` object (`del pool`) returns only the pool's already-freed memory to the system; memory from tensors freed afterwards is released by a later {func}`~torch.xpu.memory.empty_cache` call.
 ```
 
 ## XPU graphs
 
 An XPU graph ({class}`torch.xpu.XPUGraph`) records a sequence of GPU operations (kernels and their arguments) submitted to an XPU stream and its dependent streams, conceptually similar to CUDA graphs. During capture, submitted operations are recorded rather than executed; each subsequent `replay()` submits the entire graph at once, **greatly reducing CPU overhead** by skipping Python, C++, and driver dispatch.
 
-Because each replay runs the same kernels with the same arguments and memory addresses, copy new input data into the captured input tensors before calling `replay()`, then read results from the captured output tensors. XPU graphs work best for CPU-bound workloads with static shapes and static control flow. For portable graph capture across accelerator backends, XPU also supports the device-agnostic {class}`torch.accelerator.Graph` interface. Note that {meth}`torch.xpu.XPUGraph.capture_begin` does not currently accept a `capture_error_mode` parameter.
+Because each replay runs the same kernels with the same arguments and memory addresses, copy new input data into the captured input tensors before calling `replay()`, then read results from the captured output tensors. XPU graphs work best for CPU-bound workloads with static shapes and static control flow. For portable graph capture across accelerator backends, XPU also supports the device-agnostic {class}`torch.accelerator.Graph` interface. Note that {meth}`torch.xpu.XPUGraph.capture_begin` does not currently accept a `capture_error_mode` parameter; {class}`torch.accelerator.Graph` accepts one, but on XPU any value other than `"default"` emits a warning and falls back to the default behavior.
 
 ### Graph capture
 
@@ -433,6 +433,7 @@ static void dlpack_deleter(DLManagedTensorVersioned* self) {
         sycl::free(self->dl_tensor.data, c10::xpu::get_device_context());
     }
     delete[] self->dl_tensor.shape;
+    delete[] self->dl_tensor.strides;
     delete self;
 }
 
@@ -468,7 +469,7 @@ py::object make_xpu_dlpack(int64_t numel, int device_index) {
     managed->dl_tensor.ndim = 1;
     managed->dl_tensor.dtype = DLDataType{kDLFloat, 32, 1};
     managed->dl_tensor.shape = new int64_t[1]{numel};
-    managed->dl_tensor.strides = nullptr;
+    managed->dl_tensor.strides = new int64_t[1]{1};
     managed->dl_tensor.byte_offset = 0;
 
     PyObject* cap =
