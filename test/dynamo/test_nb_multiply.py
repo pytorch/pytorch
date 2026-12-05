@@ -4,6 +4,7 @@
 
 import enum
 import operator
+import random
 import sys
 
 import torch
@@ -15,6 +16,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     make_dynamo_test,
 )
+from torch.testing._internal.two_tensor import TwoTensor
 
 
 class UserDefinedClassWithMul:
@@ -94,6 +96,11 @@ class _Perm(enum.IntFlag):
 class _TensorSubWithMul(torch.Tensor):
     def __mul__(self, other):
         return "_TensorSubWithMul.__mul__"
+
+
+class _TwoTensorWithMul(TwoTensor):
+    def __mul__(self, other):
+        return "_TwoTensorWithMul.__mul__"
 
 
 class _TensorBox:
@@ -725,11 +732,26 @@ class TestNbMultiply(torch._dynamo.test_case.TestCase):
         def fn(t, b):
             return t * b
 
-        t = torch.ones(3).as_subclass(_TensorSubWithMul)
-        self.assertEqual(fn(t, _TensorBox(t)), "_TensorSubWithMul.__mul__")
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        with self.assertRaises(torch._dynamo.exc.Unsupported):
-            opt_fn(t, _TensorBox(t))
+        x = torch.ones(3)
+        for t in (x.as_subclass(_TensorSubWithMul), _TwoTensorWithMul(x, x)):
+            with self.subTest(cls=type(t).__name__):
+                torch._dynamo.reset()
+                self.assertEqual(fn(t, _TensorBox(t)), f"{type(t).__name__}.__mul__")
+                opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+                with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "to proxy"):
+                    opt_fn(t, _TensorBox(t))
+
+    def test_python_float_binop_user_defined(self):
+        # Dynamo traces random.random() as a tensor; the method gets a float
+        class Box:
+            def __rmul__(self, other):
+                return isinstance(other, float)
+
+        def fn(x, b):
+            return random.random() * b, x + 1
+
+        opt_fn = torch.compile(fn, backend="eager")
+        self.assertEqual(opt_fn(torch.ones(3), Box()), fn(torch.ones(3), Box()))
 
     def test_tensor_binop_user_defined_torch_function_mode(self):
         # The arg parser rejects the box before Tensor.__mul__ reaches the mode.
@@ -749,6 +771,7 @@ class TestNbMultiply(torch._dynamo.test_case.TestCase):
         for fn in (mul, pow, floordiv):
             with self.subTest(fn=fn.__name__):
                 torch._dynamo.reset()
+                counters.clear()
                 with _RecordingMode() as eager_mode:
                     expected = fn(*args)
                 opt_fn = torch.compile(fn, backend="eager", fullgraph=fn is mul)

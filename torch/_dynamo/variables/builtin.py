@@ -318,19 +318,17 @@ def _calls_user_binop(a: VariableTracker, b: VariableTracker) -> bool:
     objects keep the graph path, so a left operand's own override, e.g.
     ``A.__mul__`` for ``A(3) * tensor`` with ``class A(int)``, is not called.
     """
-    from .torch_function import TensorWithTFOverrideVariable
-
     if isinstance(a, UserDefinedObjectVariable) and b.is_tensor():
         user, tensor = a, b
     elif isinstance(b, UserDefinedObjectVariable) and a.is_tensor():
         user, tensor = b, a
     else:
         return False
-    # A Tensor subclass may override the operator, and an ndarray builds an
-    # object array rather than deferring to the object.
-    if isinstance(
-        tensor, (TensorWithTFOverrideVariable, variables.NumpyNdarrayVariable)
-    ):
+    # Only a plain Tensor qualifies: a Tensor subclass may override the operator,
+    # an ndarray builds an object array rather than deferring to the object, and
+    # a Python number traced as a tensor must reach the method as a number.
+    plain_types = (torch.Tensor, torch.nn.Parameter)
+    if type(tensor) is not TensorVariable or tensor.python_type() not in plain_types:
         return False
     cls = user.python_type()
     return not issubclass(
