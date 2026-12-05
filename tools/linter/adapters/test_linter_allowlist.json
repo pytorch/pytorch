@@ -123,7 +123,6 @@
   "test/distributed/launcher/test_run.py",
   "test/distributed/optim/test_zero_redundancy_optimizer.py",
   "test/distributed/pipelining/test_dtensor_pp_integration.py",
-  "test/distributed/pipelining/test_dtensor_pp_unit_tests.py",
   "test/distributed/pipelining/test_schedule.py",
   "test/distributed/pipelining/test_schedule_multiproc.py",
   "test/distributed/pipelining/test_stage.py",
