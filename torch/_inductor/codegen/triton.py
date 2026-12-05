@@ -5277,11 +5277,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         ]
         if not divs:
             return None
-        run = math.gcd(*(int(e.args[1]) for e in divs))
+        # Runs tile the row, so run divides the row width and every divisor.
+        run = math.gcd(int(numel), *(int(e.args[1]) for e in divs))
         # Expanding short 16-bit runs regressed B200 kernels at run length 4.
-        runs, partial_run = divmod(int(numel), run)
-        if run == 1 or partial_run or (is_16bit_float and run < 8):
+        if run == 1 or (is_16bit_float and run < 8):
             return None
+        runs = int(numel) // run
         # For d a positive multiple of run, (run*i + lane) // d == i // (d//run)
         # throughout the run. This also preserves the quotient inside ModularIndexing.
         run_id = sympy.Dummy("run_id", integer=True, nonnegative=True)

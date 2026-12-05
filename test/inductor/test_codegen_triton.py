@@ -1229,16 +1229,19 @@ def helper(x):
                     else contextlib.nullcontext(),
                 ):
                     x, r = (tree.full_range().symbol() for tree in kernel.range_trees)
-                    run, mixed_mod, bare_r = (
+                    run, partial_div, mixed_mod, bare_r = (
                         kernel._reduction_run_index(index, (), dtype=torch.float32)
                         for index in (
                             8 * x + FloorDiv(r, 16),
+                            # 48 does not divide the width; runs of gcd(128, 48)
+                            8 * x + FloorDiv(r, 48),
                             8 * x + FloorDiv(r, 16) + ModularIndexing(r, 1, 8),
                             8 * x + FloorDiv(r, 16) + r,
                         )
                     )
                 if change:
                     self.assertIsNone(run)
+                    self.assertIsNone(partial_div)
                 else:
                     # One load lane per run of 16, at index tmp0 = arange(8).
                     self.assertEqual(
@@ -1246,6 +1249,10 @@ def helper(x):
                     )
                     self.assertIn(
                         "tmp0 = tl.arange(0, 8)[None, :]", kernel.body.getvalue()
+                    )
+                    self.assertEqual(
+                        partial_div,
+                        ReductionRunLoad("8*x0 + (tmp0 // 3)", ("XBLOCK", "8"), 16),
                     )
                     self.assertIsNone(mixed_mod)
                     self.assertIsNone(bare_r)
