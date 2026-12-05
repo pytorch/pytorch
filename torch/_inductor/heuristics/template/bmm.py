@@ -10,15 +10,19 @@ from torch._inductor.heuristics.registry import register_template_heuristic
 
 from ... import config
 from ...autows_utils import has_two_ctas, meta_ws_enabled
+from ...codegen.cuda.cuda_env import get_cuda_arch
 from ...kernel.bmm import (
     BLACKWELL_BMM_MAX_AUTOTUNE_CONFIGS,
     blackwell_ws_persistent_tma_bmm_template,
+    bmm_template,
     is_blackwell_bmm_2cta_compatible,
 )
 from ...kernel_inputs import KernelInputs, MMKernelInputs
+from ...runtime.runtime_utils import next_power_of_2
 from ...utils import can_use_tma, get_num_sms, has_free_symbols
+from ...virtualized import V
 from .base import TemplateConfigHeuristics
-from .triton import mm_allow_tf32
+from .triton import CUDAMMTemplateConfigHeuristic, mm_allow_tf32
 
 
 if TYPE_CHECKING:
@@ -181,3 +185,81 @@ class CUDABlackwellBMMTemplateConfigHeuristic(TemplateConfigHeuristics):
             raise AssertionError(f"{self.__class__.__name__} requires MMKernelInputs")
         m, n, k = kernel_inputs.mnk_symbolic()
         return {"ALLOW_TF32": mm_allow_tf32(m, n, k, kernel_inputs.device_type)}
+
+
+@register_template_heuristic(
+    bmm_template.uid, "cuda", register=torch.version.hip is None, op_name="bmm"
+)
+class CUDABMMTemplateConfigHeuristic(CUDAMMTemplateConfigHeuristic):
+    """
+    The stock CUDA configs under max-autotune. Outside max-autotune, with
+    config.bmm_small_template, one extra config for bmm of small matrices, such
+    as per-head products [B, 128, 16] @ [B, 16, 8], autotuned against aten. cuBLAS
+    runs at least one large-tile CTA per batch entry there and reaches a fraction
+    of memory bandwidth; a tile sized to the matrices runs several programs per SM.
+    """
+
+    def should_run(self, inputs: KernelInputs) -> bool:
+        return super().should_run(inputs) or config.bmm_small_template
+
+    def _get_template_configs_impl(
+        self,
+        kernel_inputs: KernelInputs,
+        op_name: str,
+        **kwargs: Any,
+    ) -> Generator[dict[str, Any], None, None]:
+        if super().should_run(kernel_inputs):
+            yield from super()._get_template_configs_impl(
+                kernel_inputs, op_name, **kwargs
+            )
+            return
+        if not isinstance(kernel_inputs, MMKernelInputs):
+            raise AssertionError(f"{self.__class__.__name__} requires MMKernelInputs")
+        # Measured on SM 10.0 (B200). Deterministic mode does not benchmark, and a
+        # pick that changed with the batch size would break batch invariance.
+        if get_cuda_arch() != "100" or config.deterministic or config.batch_invariant:
+            return
+        mat1, _ = kernel_inputs.mat1mat2()
+        dtype = mat1.get_dtype()
+        if (
+            dtype not in (torch.float16, torch.bfloat16)
+            or kernel_inputs.out_dtype() != dtype
+        ):
+            return
+        # The config is sized from M, N and K, which must be static. The batch may
+        # be dynamic.
+        mnk = kernel_inputs.mnk_symbolic()
+        if has_free_symbols(mnk):
+            return
+        m, n, k = map(int, mnk)
+        if m == 0 or n == 0:
+            return
+        # Offer the template only where it was measured to win, which also bounds
+        # the extra compile and benchmark time. One K block covers K: up to 64
+        # when M <= 32 and N <= 64, else up to 32 (more rows re-read B, more
+        # columns need a 128-wide tile). At most 12 KiB per batch entry. Not when
+        # statically known to move under 1 MiB in total, where both kernels take
+        # a few microseconds and benchmarking cannot tell them apart; a dynamic
+        # batch is benchmarked at its size hint.
+        entry_bytes = (m * k + k * n + m * n) * dtype.itemsize
+        if (
+            k > (64 if m <= 32 and n <= 64 else 32)
+            or entry_bytes > 12 * 1024
+            or V.graph.sizevars.statically_known_lt(
+                mat1.get_size()[0] * entry_bytes, 1024 * 1024
+            )
+        ):
+            return
+        block_m = min(max(next_power_of_2(m), 16), 32)
+        block_n = min(max(next_power_of_2(n), 16), 128)
+        block_k = max(next_power_of_2(k), 16)
+        tile = self.triton_config(
+            num_stages=2,
+            num_warps=2 if block_m * block_n <= 512 else 4,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+        )
+        yield self._convert_config_to_template_kwargs(
+            tile, m, n, k, kernel_inputs.out_dtype()
+        )

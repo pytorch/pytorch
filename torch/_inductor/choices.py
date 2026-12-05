@@ -53,7 +53,7 @@ if TYPE_CHECKING:
     from .codegen.common import BackendFeature, KernelTemplate
     from .codegen.simd_kernel_features import SIMDKernelFeatures
     from .codegen.triton import TritonKernel
-    from .ir import ChoiceCaller, Layout
+    from .ir import ChoiceCaller
     from .kernel_template_choice import KernelTemplateChoice
 
     from torch.utils._ordered_set import OrderedSet  # isort: skip
@@ -418,7 +418,6 @@ class InductorChoices:
             return True
         # Since the following backends are not using get_mm_configs yet through the singular call,
         if not (config.max_autotune or config.max_autotune_gemm):
-            # no danger of using other backends than ATEN
             if not config.max_autotune_allow_flexible_layouts and op_name not in [
                 # The historical implementation for mm and addmm allowed had flexible layouts in the
                 # not max-autotune world
@@ -427,7 +426,12 @@ class InductorChoices:
             ]:
                 # TODO: deprecate this by migrating users to the new behavior
                 return True
-            return False
+            # Usually only ATEN choices reach here; templates (e.g. with
+            # config.bmm_small_template) need fixed layouts.
+            return any(
+                not isinstance(ktc.template, ExternKernelChoice)
+                for ktc in adjusted_choices
+            )
 
         if not config.max_autotune_allow_flexible_layouts:
             # we always need to fix the layout
@@ -705,24 +709,6 @@ class InductorChoices:
             hint = _numel_hint(numel)
             return hint is None or hint < config.realize_modular_view_min_numel
         return True
-
-    def bmm_small_template_config(
-        self, kernel_inputs: MMKernelInputs, layout: Layout
-    ) -> dict[str, Any] | None:
-        """
-        Decide whether a large-batch bmm whose matrices are smaller than one
-        GEMM tile uses the Triton bmm template. Consulted by tuned_bmm outside
-        max-autotune, deterministic and batch-invariant modes, and when no
-        add_preprocessing_fn filter is registered. Returns the complete keyword
-        arguments of the bmm template (BLOCK_M, BLOCK_N, BLOCK_K, GROUP_M,
-        EVEN_K, ACC_TYPE, ALLOW_TF32, USE_FAST_ACCUM, num_stages, num_warps), in
-        which case that single template choice replaces the normal choices (and
-        get_template_configs) without benchmarking, or None to keep the normal
-        choices.
-        """
-        from .kernel.bmm import _small_bmm_template_config
-
-        return _small_bmm_template_config(kernel_inputs, layout)
 
     @staticmethod
     def should_use_cooperative_reduction(

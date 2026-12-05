@@ -19,8 +19,7 @@ if TYPE_CHECKING:
     from collections.abc import Generator
 
     from torch._inductor.codegen.common import KernelTemplate
-    from torch._inductor.ir import Layout
-    from torch._inductor.kernel_inputs import KernelInputs, MMKernelInputs
+    from torch._inductor.kernel_inputs import KernelInputs
     from torch._inductor.select_algorithm import ExternKernelChoice
 
 
@@ -309,19 +308,6 @@ class LookupTableChoices(InductorChoices):
                 result[template_id] = filtered_configs
 
         return result
-
-    def bmm_small_template_config(
-        self, kernel_inputs: MMKernelInputs, layout: Layout
-    ) -> dict[str, Any] | None:
-        # Any table entry for this bmm, even one whose configs are later
-        # filtered out, keeps the normal choices.
-        table = self._get_lookup_table()
-        if table and any(
-            k is not None and table.get(k)
-            for k in self.make_lookup_key_variants(kernel_inputs, "bmm")
-        ):
-            return None
-        return super().bmm_small_template_config(kernel_inputs, layout)
 
     def _finalize_template_configs(
         self,
