@@ -31,7 +31,7 @@ These variables configure the `nccl`, `nccl-lazy` and `nccl-legacy` backends. Ea
 * - ``TORCH_NCCL_CUDA_EVENT_CACHE``
   - **All NCCL backends.** Whether to reuse CUDA events through a cache instead of creating and destroying them per collective. Destroying a CUDA event while the CUDA global lock is held can hang. Default: ``1``.
 * - ``TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK``
-  - **nccl-legacy only.** If set to ``1``, register CUDA caching allocator hooks so that allocated and freed segments are registered and deregistered with all NCCL communicators. Default: ``0``.
+  - **All NCCL backends.** If set to ``1``, register CUDA caching allocator hooks so that allocated and freed segments are registered and deregistered with all NCCL communicators. Ignored when ``expandable_segments`` is enabled. ``nccl`` and ``nccl-lazy`` read it when the first communicator in the process is created, and register segments of private MemPools whether it is set or not. Default: ``0``.
 * - ``TORCH_NCCL_SHOW_EAGER_INIT_P2P_SERIALIZATION_WARNING``
   - **nccl-legacy only.** Whether to warn that point-to-point operations are serialized when the communicator is eagerly initialized. Default: ``1``.
 * - ``TORCH_NCCL_DESYNC_DEBUG``
