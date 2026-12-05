@@ -457,7 +457,7 @@ Tensor select_nested(const Tensor& self, int64_t dim, int64_t index) {
 
       int64_t dim_idx = 0;
       for (int64_t j : c10::irange(ndims)) {
-        if (j != dim - 1) {
+        if (j != positive_dim - 1) {
           size_ptr[dim_idx] = sizes[i][j];
           stride_ptr[dim_idx] = strides[i][j];
           ++dim_idx;
