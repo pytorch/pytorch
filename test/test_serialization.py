@@ -24,13 +24,13 @@ import zipfile
 from collections import namedtuple, OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass
+from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
 from unittest.mock import patch
 
 import torch
 from torch.utils.serialization import config as serialization_config
 from torch._subclasses.fake_tensor import (
-    FakeTensorConverter,
     FakeTensorMode,
     is_fake_tensor,
 )
@@ -65,6 +65,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     serialTest,
+    skipIfCppFakeTensor,
     skipIfTorchDynamo,
     TemporaryDirectoryName,
     TemporaryFileName,
@@ -283,10 +284,12 @@ class SerializationMixin:
         buf = io.BytesIO(serialized)
         utf8_bytes = b'\xc5\xbc\xc4\x85\xc4\x85\xc3\xb3\xc5\xbc\xc4\x85\xc5\xbc'
         utf8_str = utf8_bytes.decode('utf-8')
-        loaded_utf8 = torch.load(buf, weights_only=weights_only, encoding='utf-8')
+        # This is embedded legacy-format (non-zip) data and uses encoding=, so it
+        # can only be read with weights_only=False.
+        loaded_utf8 = torch.load(buf, weights_only=False, encoding='utf-8')
         self.assertEqual(loaded_utf8, [utf8_str, torch.zeros(1, dtype=torch.float), 2])
         buf.seek(0)
-        loaded_bytes = torch.load(buf, weights_only=weights_only, encoding='bytes')
+        loaded_bytes = torch.load(buf, weights_only=False, encoding='bytes')
         self.assertEqual(loaded_bytes, [utf8_bytes, torch.zeros(1, dtype=torch.float), 2])
 
     def test_serialization(self):
@@ -574,8 +577,7 @@ class SerializationMixin:
         b += [a[0].reshape(-1)[1:4].clone().storage()]
         path = download_file('https://download.pytorch.org/test_data/legacy_serialized.pt')
         if weights_only:
-            with self.assertRaisesRegex(RuntimeError,
-                                        "Cannot use ``weights_only=True`` with files saved in the legacy .tar format."):
+            with self.assertRaisesRegex(pickle.UnpicklingError, "not in the zipfile format"):
                 c = torch.load(path, weights_only=weights_only)
         c = torch.load(path, weights_only=False)
         self.assertEqual(b, c, atol=0, rtol=0)
@@ -656,7 +658,8 @@ class SerializationMixin:
         def check_map_locations(map_locations, dtype, intended_device):
             for fileobject_lambda in fileobject_lambdas:
                 for map_location in map_locations:
-                    tensor = torch.load(fileobject_lambda(), map_location=map_location)
+                    # Downloaded fixture (gpu_tensors.pt) is in the legacy (non-zip) format.
+                    tensor = torch.load(fileobject_lambda(), map_location=map_location, weights_only=False)
 
                     self.assertEqual(tensor.device, intended_device)
                     self.assertEqual(tensor.dtype, dtype)
@@ -738,7 +741,8 @@ class SerializationMixin:
 
         error_msg = r'Attempting to deserialize object on a CUDA device'
         with self.assertRaisesRegex(RuntimeError, error_msg):
-            _ = torch.load(buf)
+            # Embedded fixture is in the legacy (non-zip) format.
+            _ = torch.load(buf, weights_only=False)
 
     def test_serialization_filelike_api_requirements(self):
         filemock = FilelikeMock(b'', has_readinto=False)
@@ -855,7 +859,8 @@ class SerializationMixin:
                       b'\x00\x00\x00\x00')
 
         buf = io.BytesIO(serialized)
-        (s1, s2) = torch.load(buf)
+        # Embedded fixture is in the legacy (non-zip) format.
+        (s1, s2) = torch.load(buf, weights_only=False)
         self.assertEqual(s1[0], 0)
         self.assertEqual(s2[0], 0)
         self.assertEqual(s1.data_ptr() + 4, s2.data_ptr())
@@ -904,6 +909,7 @@ class serialization_method:
     def __init__(self, use_zip):
         self.use_zip = use_zip
         self.torch_save = torch.save
+        self.torch_load = torch.load
 
     def __enter__(self, *args, **kwargs):
         def wrapper(*args, **kwargs):
@@ -913,9 +919,18 @@ class serialization_method:
             return self.torch_save(*args, **kwargs)
 
         torch.save = wrapper
+        if not self.use_zip:
+            # The legacy (non-zip) format cannot be opened with weights_only=True,
+            # so default to weights_only=False to keep exercising the legacy path.
+            def load_wrapper(*args, **kwargs):
+                kwargs.setdefault('weights_only', False)
+                return self.torch_load(*args, **kwargs)
+
+            torch.load = load_wrapper
 
     def __exit__(self, *args, **kwargs):
         torch.save = self.torch_save
+        torch.load = self.torch_load
 
 Point = namedtuple('Point', ['x', 'y'])
 
@@ -956,16 +971,44 @@ class TestBothSerialization(TestCase):
 
             torch.save(x, f_old, _use_new_zipfile_serialization=False)
             f_old.seek(0)
-            x_old_load = torch.load(f_old, weights_only=weights_only)
-            self.assertEqual(x_old_load, x_new_load)
+            if weights_only:
+                # The legacy (non-zip) format cannot be opened with weights_only=True.
+                with self.assertRaisesRegex(pickle.UnpicklingError, "not in the zipfile format"):
+                    torch.load(f_old, weights_only=weights_only)
+            else:
+                x_old_load = torch.load(f_old, weights_only=weights_only)
+                self.assertEqual(x_old_load, x_new_load)
 
         with AlwaysWarnTypedStorageRemoval(True), warnings.catch_warnings(record=True) as w:
             with tempfile.NamedTemporaryFile() as f_new, tempfile.NamedTemporaryFile() as f_old:
                 test(f_new, f_old)
             self.assertTrue(len(w) == 0, msg=lambda msg: f"{msg}\nExpected no warnings but got {[str(x) for x in w]}")
 
+    @patch.dict(os.environ, {"TORCH_FORCE_WEIGHTS_ONLY_LOAD": "1"})
+    def test_pickle_with_force_weights_only_env_variable(self, device):
+        # Storage.__reduce__ uses the legacy format, which weights_only=True rejects
+        t = torch.randn(2, 3, device=device)
+        self.assertEqual(pickle.loads(pickle.dumps(t)), t)
+
 
 class TestOldSerialization(TestCase, SerializationMixin):
+    # weights_only=True rejects the legacy format, so the *_safe tests check that instead
+    def _assert_rejected(self, test):
+        with self.assertRaisesRegex(pickle.UnpicklingError, "not in the zipfile format"):
+            test()
+
+    def test_serialization_safe(self):
+        self._assert_rejected(super().test_serialization_safe)
+
+    def test_serialization_sparse_safe(self):
+        self._assert_rejected(super().test_serialization_sparse_safe)
+
+    def test_serialization_backwards_compat_safe(self):
+        self._assert_rejected(super().test_serialization_backwards_compat_safe)
+
+    def test_safe_load_basic_types(self):
+        self._assert_rejected(super().test_safe_load_basic_types)
+
     @parametrize("load_mode", ["default", "fake_tensor_mode", "map_location_meta"])
     def test_load_preserves_storage_sharing(self, load_mode):
         self._test_load_preserves_storage_sharing(load_mode)
@@ -1043,8 +1086,7 @@ class TestOldSerialization(TestCase, SerializationMixin):
         self.assertEqual(i, i_loaded)
         self.assertEqual(j, j_loaded)
 
-    @parametrize('weights_only', (True, False))
-    def test_serialization_offset_filelike(self, weights_only):
+    def test_serialization_offset_filelike(self):
         a = torch.randn(5, 5)
         b = torch.randn(1024, 1024, 512, dtype=torch.float32)
         i, j = 41, 43
@@ -1056,9 +1098,9 @@ class TestOldSerialization(TestCase, SerializationMixin):
             self.assertTrue(f.tell() > 2 * 1024 * 1024 * 1024)
             f.seek(0)
             i_loaded = pickle.load(f)
-            a_loaded = torch.load(f, weights_only=weights_only)
+            a_loaded = torch.load(f)
             j_loaded = pickle.load(f)
-            b_loaded = torch.load(f, weights_only=weights_only)
+            b_loaded = torch.load(f)
         self.assertTrue(torch.equal(a, a_loaded))
         self.assertTrue(torch.equal(b, b_loaded))
         self.assertEqual(i, i_loaded)
@@ -1081,7 +1123,10 @@ class TestSerialization(TestCase, SerializationMixin):
     def test_load_preserves_storage_sharing(self, load_mode):
         self._test_load_preserves_storage_sharing(load_mode)
 
+    # tempfile wrapper __getattr__ mutates state while guards are built.
+    # TODO: Re-enable NGB when gh-197322 lands.
     @parametrize('weights_only', (True, False))
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
     def test_serialization_zipfile(self, weights_only):
         data = self._test_serialization_data()
 
@@ -1107,17 +1152,36 @@ class TestSerialization(TestCase, SerializationMixin):
 
         test(io.BytesIO())
 
-    def test_serialization_zipfile_actually_jit(self):
-        with tempfile.NamedTemporaryFile() as f:
-            torch.jit.save(torch.jit.script(torch.nn.Linear(3, 4)), f)
-            f.seek(0)
-            with self.assertRaisesRegex(
-                RuntimeError,
-                re.escape("Cannot use ``weights_only=True`` with TorchScript archives passed to ``torch.load``")
-            ):
-                torch.load(f, weights_only=True)
-            f.seek(0)
-            torch.load(f, weights_only=False)
+    @parametrize('weights_only', (True, False))
+    def test_serialization_rejects_torchscript_archives(self, weights_only):
+        cu = torch.jit.CompilationUnit('def forward(x: Tensor) -> Tensor:\n    return x + 1\n')
+        archive = cu.forward.save_to_buffer()
+        with TemporaryFileName() as filename:
+            with open(filename, "wb") as f:
+                f.write(archive)
+            for source in (filename, io.BytesIO(archive)):
+                if IS_FBCODE:
+                    if weights_only:
+                        with self.assertRaisesRegex(
+                            RuntimeError,
+                            re.escape(
+                                "Cannot use ``weights_only=True`` with TorchScript archives "
+                                "passed to ``torch.load``"
+                            ),
+                        ):
+                            torch.load(source, weights_only=True)
+                    else:
+                        loaded = torch.load(source, weights_only=False)
+                        x = torch.arange(3)
+                        self.assertEqual(loaded(x), cu.forward(x))
+                else:
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        re.escape("TorchScript archives are no longer supported by torch.load")
+                    ) as cm:
+                        torch.load(source, weights_only=weights_only)
+                    self.assertIn("older PyTorch version", str(cm.exception))
+                    self.assertIn("original model to torch.export", str(cm.exception))
 
     # Ensure large zip64 serialization works properly
     @serialTest()
@@ -4529,21 +4593,23 @@ class TestSerialization(TestCase, SerializationMixin):
             self.assertTrue(id(sd_loaded['t_view'].untyped_storage()) == id(sd_loaded['t'].untyped_storage()))
             self.assertTrue(id(sd_loaded['t_slice'].untyped_storage()) == id(sd_loaded['t'].untyped_storage()))
 
-    def test_skip_data_serialization_error_cases(self):
-        def _save_load(t):
-            with BytesIOContext() as f:
-                with skip_data():
-                    torch.save(t, f)
-                f.seek(0)
-                torch.load(f, weights_only=True)
+    def _skip_data_save_load(self, t):
+        with BytesIOContext() as f:
+            with skip_data():
+                torch.save(t, f)
+            f.seek(0)
+            torch.load(f, weights_only=True)
 
+    @skipIfCppFakeTensor("no nested tensor support")
+    def test_skip_data_serialization_error_nested(self):
         nt = torch.nested.nested_tensor([torch.randn(2), torch.randn(3)])
-        t = torch.randn(2, 3, device="meta")
         with self.assertRaisesRegex(RuntimeError, "Cannot serialize nested tensor under skip_data context manager"):
-            _save_load(nt)
+            self._skip_data_save_load(nt)
 
+    def test_skip_data_serialization_error_cases(self):
+        t = torch.randn(2, 3, device="meta")
         with self.assertWarnsRegex(UserWarning, "meta device under skip_data context manager is a no-op"):
-            _save_load(t)
+            self._skip_data_save_load(t)
 
     @parametrize("force_weights_only", (True, False))
     def test_weights_only_env_variables(self, force_weights_only):
@@ -4640,6 +4706,7 @@ class TestSerialization(TestCase, SerializationMixin):
             finally:
                 torch._weights_only_unpickler._get_allowed_globals = old_get_allowed_globals
 
+    @skipIfCppFakeTensor("no nested tensor support")
     @parametrize("should_import", [False, True])
     def test_load_njt_weights_only(self, should_import):
         with TemporaryFileName() as filename:
@@ -4653,6 +4720,7 @@ class TestSerialization(TestCase, SerializationMixin):
             )
             self._attempt_load_from_subprocess(filename, import_string, err_msg)
 
+    @skipIfCppFakeTensor("no nested tensor support")
     @serialTest()
     def test_load_njt_weights_only_safe_globals(self):
         from torch.nested._internal.nested_tensor import _rebuild_njt, NestedTensor
@@ -5112,7 +5180,8 @@ class TestSerializationAccelerator(TestCase):
         def check_map_locations(map_locations, dtype, intended_device):
             for fileobject_lambda in fileobject_lambdas:
                 for map_location in map_locations:
-                    tensor = torch.load(fileobject_lambda(), map_location=map_location)
+                    # Downloaded fixture (gpu_tensors.pt) is in the legacy (non-zip) format.
+                    tensor = torch.load(fileobject_lambda(), map_location=map_location, weights_only=False)
 
                     self.assertEqual(tensor.device, intended_device)
                     self.assertEqual(tensor.dtype, dtype)
@@ -5138,7 +5207,8 @@ class TestSerializationAccelerator(TestCase):
 
         for fileobject_lambda in fileobject_lambdas:
             for map_location in map_locations:
-                tensor = torch.load(fileobject_lambda(), map_location=map_location)
+                # Downloaded fixture (gpu_tensors.pt) is in the legacy (non-zip) format.
+                tensor = torch.load(fileobject_lambda(), map_location=map_location, weights_only=False)
                 self.assertEqual(tensor.device, intended_device)
                 self.assertEqual(tensor.dtype, torch.float)
                 self.assertEqual(
@@ -5258,7 +5328,8 @@ class TestSerializationAccelerator(TestCase):
             st = torch.sparse_coo_tensor(i, v, (2, 4))
         tt = TwoTensor(torch.randn(2, device=device), torch.randn(2, device=device))
 
-        mode, converter = FakeTensorMode(), FakeTensorConverter()
+        mode = FakeTensorMode()
+        converter = mode.fake_tensor_converter
 
         def fn(t):
             return converter.from_real_tensor(mode, t) if materialize_fake else t
@@ -5410,6 +5481,17 @@ class TestEmptySubclass(torch.Tensor):
     ...
 
 
+class TestMakeSubclassWithDispatch(torch.Tensor):
+    @staticmethod
+    def __new__(cls, elem):
+        return torch.Tensor._make_subclass(cls, elem)
+
+    @classmethod
+    def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+        with torch._C._DisableTorchDispatch():
+            return func(*args, **(kwargs or {}))
+
+
 class TestSubclassSerialization(TestCase):
     def test_tensor_subclass_wrapper_serialization(self):
         wrapped_tensor = torch.rand(2)
@@ -5491,6 +5573,55 @@ class TestSubclassSerialization(TestCase):
             f.seek(0)
             with safe_globals([TestEmptySubclass]):
                 tensor2 = torch.load(f)
+
+    @parametrize("roundtrip", ["deepcopy", "torch_save", "pickle", "forking_pickler"])
+    def test_wrapper_subclass_with_storage_offset_roundtrip(self, roundtrip):
+        a, b = torch.arange(12.0), torch.arange(12.0) + 100
+        t = TwoTensor(a[4:8], b[4:8])
+        self.assertEqual(t.storage_offset(), 4)
+        if roundtrip == "deepcopy":
+            new = deepcopy(t)
+        elif roundtrip == "torch_save":
+            with BytesIOContext() as f:
+                torch.save(t, f)
+                f.seek(0)
+                with safe_globals([TwoTensor]):
+                    new = torch.load(f)
+        elif roundtrip == "pickle":
+            new = pickle.loads(pickle.dumps(t))
+        else:
+            new = ForkingPickler.loads(ForkingPickler.dumps(t))
+        self.assertIs(type(new), TwoTensor)
+        self.assertFalse(torch._C._has_storage_data(new))
+        # deepcopy clones, which resets the offset of the inner tensors.
+        if roundtrip != "deepcopy":
+            self.assertEqual(new.storage_offset(), t.storage_offset())
+        self.assertEqual(new.a, t.a)
+        self.assertEqual(new.b, t.b)
+
+    @unittest.skipIf(not torch.backends.mkldnn.is_available(), "requires MKLDNN")
+    def test_storageless_subclass_is_not_saved_as_wrapper(self):
+        # An MKLDNN tensor has no storage, unlike the placeholder storage of a
+        # wrapper subclass. Saving it must fail rather than silently drop its data.
+        t = TestMakeSubclassWithDispatch(torch.randn(4).to_mkldnn())
+        self.assertFalse(torch._C._has_storage(t))
+        with BytesIOContext() as f:
+            with self.assertRaisesRegex(NotImplementedError, "Cannot access storage"):
+                torch.save(t, f)
+
+    def test_empty_view_of_real_storage_subclass_keeps_storage(self):
+        base = torch.arange(8.0)
+        t = TestMakeSubclassWithDispatch(base[2:2])
+        self.assertEqual(t.data_ptr(), 0)
+        with BytesIOContext() as f:
+            torch.save(t, f)
+            f.seek(0)
+            with safe_globals([TestMakeSubclassWithDispatch]):
+                loaded = torch.load(f)
+        self.assertIs(type(loaded), TestMakeSubclassWithDispatch)
+        self.assertTrue(torch._C._has_storage_data(loaded))
+        self.assertEqual(loaded.storage_offset(), 2)
+        self.assertEqual(loaded.untyped_storage().nbytes(), base.untyped_storage().nbytes())
 
     @skipIfTorchDynamo("name 'SYNTHETIC_LOCAL' is not defined")
     def test_safe_globals_for_weights_only(self):

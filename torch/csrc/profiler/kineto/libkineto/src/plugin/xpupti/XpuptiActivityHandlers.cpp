@@ -482,6 +482,9 @@ std::string getStringFromSynchronizationType(
        "HOST_COMMAND_LIST"},
       {pv_st::PTI_VIEW_SYNCHRONIZATION_TYPE_HOST_COMMAND_QUEUE,
        "HOST_COMMAND_QUEUE"},
+#if PTI_VERSION_AT_LEAST(0, 18)
+      {pv_st::PTI_VIEW_SYNCHRONIZATION_TYPE_HOST_DEVICE, "HOST_DEVICE"},
+#endif
   };
 
   const auto& name_string = name_map.find(synchronization_type);
@@ -585,6 +588,9 @@ void XpuptiActivityProfilerSession::handleOverheadActivity(
   overhead_activity->addMetadata(
       XpuFields::kOverheadCount,
       static_cast<uint64_t>(activity->_overhead_count));
+  // The Level Zero call PTI made itself that incurred the overhead.
+  overhead_activity->addMetadata(
+      XpuFields::kOverheadApiId, static_cast<uint64_t>(activity->_api_id));
 
   if (!outOfRange(overhead_activity.get())) {
     overhead_activity->log(logger);

@@ -25,7 +25,7 @@
 
 namespace at::cuda::tunable {
 
-namespace {
+namespace detail {
 
 template <typename T>
 int64_t CublasltBatchCount(const GemmParams<T>* /*params*/) {
@@ -672,38 +672,28 @@ struct CublasltAlgoConfig {
 #endif
 };
 
-template <typename T>
-bool CublasltGetAlgoConfigAttribute(
-    const cublasLtMatmulAlgo_t* algo,
-    cublasLtMatmulAlgoConfigAttributes_t attr,
-    T* value) {
-  size_t written = 0;
-  return cublasLtMatmulAlgoConfigGetAttribute(
-             algo, attr, value, sizeof(T), &written) == CUBLAS_STATUS_SUCCESS;
-}
-
 inline std::optional<CublasltAlgoConfig> CublasltAlgoConfigFromAlgo(
     const cublasLtMatmulAlgo_t& algo) {
   CublasltAlgoConfig config;
   bool ok =
-      CublasltGetAlgoConfigAttribute(&algo, CUBLASLT_ALGO_CONFIG_ID, &config.id) &&
-      CublasltGetAlgoConfigAttribute(
+      at::cuda::blas::detail::CublasltGetAlgoConfigAttribute(&algo, CUBLASLT_ALGO_CONFIG_ID, &config.id) &&
+      at::cuda::blas::detail::CublasltGetAlgoConfigAttribute(
           &algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &config.tile) &&
-      CublasltGetAlgoConfigAttribute(
+      at::cuda::blas::detail::CublasltGetAlgoConfigAttribute(
           &algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &config.stages) &&
-      CublasltGetAlgoConfigAttribute(
+      at::cuda::blas::detail::CublasltGetAlgoConfigAttribute(
           &algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &config.splitk) &&
-      CublasltGetAlgoConfigAttribute(
+      at::cuda::blas::detail::CublasltGetAlgoConfigAttribute(
           &algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &config.reduction) &&
-      CublasltGetAlgoConfigAttribute(
+      at::cuda::blas::detail::CublasltGetAlgoConfigAttribute(
           &algo, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, &config.swizzle) &&
-      CublasltGetAlgoConfigAttribute(
+      at::cuda::blas::detail::CublasltGetAlgoConfigAttribute(
           &algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, &config.custom);
 #if defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 12000
   ok = ok &&
-      CublasltGetAlgoConfigAttribute(
+      at::cuda::blas::detail::CublasltGetAlgoConfigAttribute(
           &algo, CUBLASLT_ALGO_CONFIG_INNER_SHAPE_ID, &config.inner_shape) &&
-      CublasltGetAlgoConfigAttribute(
+      at::cuda::blas::detail::CublasltGetAlgoConfigAttribute(
           &algo, CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, &config.cluster_shape);
 #endif
   if (!ok) {
@@ -944,7 +934,7 @@ GetCublasltHeuristicCandidates(const ProblemT& problem) {
   return ret;
 }
 
-} // anonymous namespace
+} // namespace detail
 
 template <typename ParamsT, typename ProblemFactory>
 class CublasltMatmulTunableOp : public TunableOp<ParamsT> {
@@ -962,11 +952,11 @@ class CublasltMatmulTunableOp : public TunableOp<ParamsT> {
 
     std::vector<std::string> candidate_names{"Default"};
     auto problem = problem_factory_(params);
-    for (auto&& [name, config] : GetCublasltHeuristicCandidates(problem)) {
+    for (auto&& [name, config] : detail::GetCublasltHeuristicCandidates(problem)) {
       if (!this->HasOp(name)) {
         this->RegisterOp(
             name,
-            std::make_unique<CublasltMatmulOp<ParamsT, ProblemFactory>>(
+            std::make_unique<detail::CublasltMatmulOp<ParamsT, ProblemFactory>>(
                 name, config));
       }
       candidate_names.emplace_back(std::move(name));
@@ -991,12 +981,12 @@ class CublasltMatmulTunableOp : public TunableOp<ParamsT> {
     if (this->HasOp(name)) {
       return true;
     }
-    if (!CublasltAlgoConfigFromName(name).has_value()) {
+    if (!detail::CublasltAlgoConfigFromName(name).has_value()) {
       return false;
     }
     this->RegisterOp(
         name,
-        std::make_unique<CublasltMatmulOp<ParamsT, ProblemFactory>>(name));
+        std::make_unique<detail::CublasltMatmulOp<ParamsT, ProblemFactory>>(name));
     return true;
   }
 
@@ -1011,13 +1001,13 @@ template <typename T, typename ParamsT>
 class CublasltGemmTunableOp
     : public CublasltMatmulTunableOp<
           ParamsT,
-          CublasltStandardGemmProblemFactory<T>> {};
+          detail::CublasltStandardGemmProblemFactory<T>> {};
 
 template <typename AT, typename BT, typename CT, typename ParamsT>
 class CublasltScaledGemmTunableOp
     : public CublasltMatmulTunableOp<
           ParamsT,
-          CublasltScaledGemmProblemFactory<CT>> {};
+          detail::CublasltScaledGemmProblemFactory<CT>> {};
 
 } // namespace at::cuda::tunable
 
