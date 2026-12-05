@@ -50,7 +50,11 @@ from weakref import ReferenceType
 import torch
 import torch.overrides
 import torch.utils._device
-from torch._C._dynamo.eval_frame import code_framelocals_names
+from torch._C._dynamo.eval_frame import (
+    _invalidate_cache_entry,
+    _update_diff_guard_root_manager,
+    code_framelocals_names,
+)
 from torch._C._dynamo.guards import (
     check_obj_id,
     check_type_id,
@@ -86,13 +90,9 @@ from torch._C._functorch import (
     is_batchedtensor,
     is_functorch_wrapped_tensor,
 )
-from torch._dynamo.package import (
-    _globals_module,
-    _Missing,
-    _PRUNED_VALUE_PID,
-    FunctionPicklerBase,
-    SerializedCode,
-)
+from torch._dynamo._code_source import _globals_module
+from torch._dynamo._function_pickler import FunctionPicklerBase
+from torch._dynamo.package import _Missing, _PRUNED_VALUE_PID, SerializedCode
 from torch._dynamo.source import (
     get_global_source_name,
     get_local_source_name,
@@ -130,15 +130,19 @@ from torch._subclasses.fake_tensor import (
     _FAKE_TENSOR_CONSTRUCTOR_IGNORED_STATE_ATTRS,
     FakeTensor,
     is_fake_tensor,
+    maybe_get_fake_constant,
     maybe_get_fake_dispatch_keys,
     maybe_get_fake_pytype,
 )
 from torch._subclasses.meta_utils import safe_grad
 from torch._utils_internal import justknobs_check
+from torch.fx.experimental.sym_node import SymNode
 from torch.fx.experimental.symbolic_shapes import (
     _CppShapeGuardsHelper,
+    _get_placeholder_expr,
     _ShapeGuardsHelper,
     EqualityConstraint,
+    has_free_unbacked_symbols,
     is_symbolic,
     SYMPY_INTERP,
 )
@@ -172,6 +176,7 @@ from .source import (
     FlattenScriptObjectSource,
     FloatTensorSource,
     FSDPNNModuleSource,
+    FunctoolsPartialStateSource,
     GenericAttrSource,
     GetItemSource,
     GlobalSource,
@@ -205,7 +210,6 @@ from .source import (
 from .types import (  # noqa: F401
     CacheEntry,
     DynamoFrameType,
-    ExtraState,
     GuardedCode,
     GuardFail,
     GuardFilterEntry,
@@ -274,6 +278,8 @@ verbose_guards_log = torch._logging.getArtifactLogger(__name__, "verbose_guards"
 
 
 def _sequence_length(value: object) -> int:
+    if issubclass(type(value), dict):
+        return dict.__len__(cast(dict[Any, Any], value))
     if isinstance(value, set):
         return set.__len__(value)
     if isinstance(value, frozenset):
@@ -350,6 +356,10 @@ def _native_method_matches(value: object, expected: NativeMethodMetadata) -> boo
         and value.__self__ is expected.receiver
         and value == getattr(expected.receiver, expected.name)
     )
+
+
+def _functools_partial_state(value: Any) -> object:
+    return functools.partial.__reduce__(value)[2]
 
 
 def _mapping_proxy_mapping(value: object) -> object:
@@ -455,12 +465,14 @@ class GuardManagerWrapper:
         self.verbose_code_parts: list[str] | None = None
         self.global_scope: dict[str, Any] | None = None
         self.guard_fail_fn: Callable[[GuardFail], None] | None = None
-        self.cache_entry: CacheEntry | None = None
-        self.extra_state: ExtraState | None = None
+        # Set when the guard manager is cached, to find its cache entry.
+        self.code_ref: ReferenceType[types.CodeType] | None = None
         self.id_matched_objs: dict[str, ReferenceType[object]] = {}
         self.no_tensor_aliasing_sources: list[Source] = []
 
-        self.printed_relational_guards: set[RelationalGuard] = set()
+        # A relational guard spanning several inputs is attached to each of
+        # them, and the copies share their verbose code parts, so key on those.
+        self.printed_relational_guards: set[tuple[str, ...]] = set()
 
         self.diff_guard_sources: OrderedSet[str] = OrderedSet()
 
@@ -814,15 +826,11 @@ class GuardManagerWrapper:
     def populate_diff_guard_manager(self) -> None:
         self.diff_guard_root = self.clone_with_chosen_sources(self.diff_guard_sources)
 
-        # Ensure that C++ side points to the updated diff guard manager.
-        # When a new GuardManagerWrapper is created, it does not have a
-        # cache_entry attribute, so it relies on the CacheEntry constructor to
-        # set the diff_guard_root in C++.  But once it is saved in the Dynamo
-        # cache, C++ side adds a cache_entry attribute. On recompiles, this
-        # cache_entry is visible, so we update the C++ side to point to the
-        # update guard manager.
-        if self.cache_entry:
-            self.cache_entry.update_diff_guard_root_manager()
+        # Ensure that C++ side points to the updated diff guard manager.  A new
+        # GuardManagerWrapper is not cached yet, so this does nothing and the
+        # CacheEntry constructor reads diff_guard_root instead.  On recompiles,
+        # the guard managers already in the cache are updated in place.
+        _update_diff_guard_root_manager(self)
 
     def clone_with_chosen_sources(
         self, chosen_sources: OrderedSet[str]
@@ -870,8 +878,9 @@ class GuardManagerWrapper:
         with body.indent():
             for guard in mgr.get_leaf_guards():
                 if isinstance(guard, RelationalGuard):
-                    if guard not in self.printed_relational_guards:
-                        self.printed_relational_guards.add(guard)
+                    key = tuple(guard.verbose_code_parts())
+                    if key not in self.printed_relational_guards:
+                        self.printed_relational_guards.add(key)
 
                         body.writelines(self.get_guard_lines(guard))
                     else:
@@ -917,7 +926,7 @@ class GuardManagerWrapper:
 
     def populate_code_parts_for_debugging(self) -> None:
         # This should be called when the guard manager is fully populated
-        relational_guards_seen = set()
+        relational_guards_seen: set[tuple[str, ...]] = set()
 
         def get_code_parts(leaf_guard: LeafGuard) -> list[str]:
             code_parts = []
@@ -929,9 +938,10 @@ class GuardManagerWrapper:
         def add_code_parts(guard: LeafGuard) -> None:
             nonlocal relational_guards_seen
             if isinstance(guard, RelationalGuard):
-                if guard not in relational_guards_seen:
+                key = tuple(guard.verbose_code_parts())
+                if key not in relational_guards_seen:
                     self.code_parts.extend(get_code_parts(guard))
-                    relational_guards_seen.add(guard)
+                    relational_guards_seen.add(key)
             else:
                 self.code_parts.extend(get_code_parts(guard))
 
@@ -1126,6 +1136,8 @@ def get_verbose_code_parts(
     # add a hint explaining which closure variable is being checked.
     # This helps users understand which closure variable caused the guard failure.
     if guard is not None:
+        if guard.recompile_hint is not None:
+            recompile_hint = guard.recompile_hint
         closure_hint = _get_closure_var_hint(guard.originating_source)
         if closure_hint:
             recompile_hint = (
@@ -1170,7 +1182,15 @@ def convert_int_to_concrete_values(dim: Any) -> int | None:
     else:
         if not isinstance(dim, torch.SymInt):
             raise AssertionError(f"Expected torch.SymInt, got {type(dim)}")
-        return dim.node.maybe_as_int()
+        node = dim.node
+        if isinstance(node, SymNode) and node.shape_env is not None:
+            expr = _get_placeholder_expr(node)
+            # An unbacked input dim refined to a constant (e.g. by
+            # torch._check(x.shape[0] == 1)) stays None, so TENSOR_MATCH does not
+            # check it and the runtime assert enforces the value instead.
+            if expr.is_Symbol and has_free_unbacked_symbols(expr):
+                return None
+        return node.maybe_as_int()
 
 
 def convert_to_concrete_values(size_or_stride: Sequence[Any]) -> list[int | None]:
@@ -1933,17 +1953,17 @@ class GuardBuilder(GuardBuilderBase):
         | None,
     ) -> GuardManagerType:
         guard_manager_enum = GuardManagerType.GUARD_MANAGER
+        example_type: type[object] = type(example_value)
         if self.requires_key_order_guarding(source):
-            # Fix this if condition
-            if isinstance(example_value, dict_keys):
+            if issubclass(example_type, dict_keys):
                 guard_manager_enum = GuardManagerType.DICT_GUARD_MANAGER
-            elif isinstance(example_value, (set, frozenset)):
+            elif issubclass(example_type, (set, frozenset)):
                 # we don't need to guard on key order for set/frozenset
                 # but the if above will be true for these types as set is
                 # implemented using a dict in Dynamo
                 guard_manager_enum = GuardManagerType.GUARD_MANAGER
             else:
-                if not isinstance(example_value, dict):
+                if not issubclass(example_type, dict):
                     raise AssertionError(f"Expected dict, got {type(example_value)}")
                 guard_manager_enum = GuardManagerType.DICT_GUARD_MANAGER
         return guard_manager_enum
@@ -2310,6 +2330,15 @@ class GuardBuilder(GuardBuilderBase):
                 raise AssertionError("base_guard_manager must not be None")
             out = base_guard_manager.lambda_manager(
                 python_lambda=lambda x: x._type().qualified_name(),
+                source=source_name,
+                example_value=example_value,
+                guard_manager_enum=guard_manager_enum,
+            )
+        elif istype(source, FunctoolsPartialStateSource):
+            if not base_guard_manager:  # to make mypy happy
+                raise AssertionError("base_guard_manager must not be None")
+            out = base_guard_manager.lambda_manager(
+                python_lambda=_functools_partial_state,
                 source=source_name,
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
@@ -3433,9 +3462,10 @@ class GuardBuilder(GuardBuilderBase):
 
         def check_fn(x: object) -> bool:
             # Mirrors _constant_subclass_base_value: base_type is a union of
-            # int/float/str, none of which typecheck against an opaque arg,
+            # int/float/str/complex, none of which typecheck against an opaque arg,
             # but x is an instance of base_type by construction.
-            return base_type(x) == base_value  # pyrefly: ignore[bad-argument-type]
+            # pyrefly: ignore[bad-argument-type, no-matching-overload]
+            return base_type(x) == base_value
 
         self.get_guard_manager(guard).add_lambda_guard(
             check_fn,
@@ -3609,12 +3639,14 @@ class GuardBuilder(GuardBuilderBase):
         value = self.get(guard)
         length = _sequence_length(value)
 
-        if not isinstance(value, dict):
+        if not issubclass(type(value), dict):
             # C++ DICT_LENGTH checks for type
             self.TYPE_MATCH(guard)
 
         code = []
-        if isinstance(value, set):
+        if issubclass(type(value), dict):
+            code.append(f"dict.__len__({ref}) == {length}")
+        elif isinstance(value, set):
             code.append(f"set.__len__({ref}) == {length}")
         elif isinstance(value, frozenset):
             code.append(f"frozenset.__len__({ref}) == {length}")
@@ -3624,7 +3656,7 @@ class GuardBuilder(GuardBuilderBase):
             code.append(f"len({ref}) == {length}")
 
         self._set_guard_export_info(guard, code)
-        if isinstance(value, dict):
+        if issubclass(type(value), dict):
             self.get_guard_manager(guard).add_dict_length_check_guard(
                 length,
                 get_verbose_code_parts(code, guard),
@@ -4744,6 +4776,7 @@ _FAKE_TENSOR_OWNED_ATTRIBUTES = (
     _FAKE_TENSOR_CONSTRUCTOR_IGNORED_STATE_ATTRS
     | {
         "_fake_device",
+        "_fake_pytype",
         "fake_mode",
         "constant",
         "pytype",
@@ -4844,8 +4877,6 @@ class GuardsStatePickler(FunctionPicklerBase):
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
-        self.fake_mode = torch._subclasses.FakeTensorMode()
-        self.tensor_converter = torch._subclasses.fake_tensor.FakeTensorConverter()
         self.guard_tree_values = guard_tree_values
         # The plain tuples an EQUALS_MATCH reads whole, by id; see the Note
         # above _keep. Required, because omitting it would carry no plain
@@ -4936,14 +4967,15 @@ class GuardsStatePickler(FunctionPicklerBase):
         grad: torch.Tensor,
     ) -> torch.Tensor:
         fake_mode = torch._subclasses.FakeTensorMode()
-        tensor_converter = torch._subclasses.fake_tensor.FakeTensorConverter()
-        ret = tensor_converter.from_meta_and_device(
+        ret = fake_mode.fake_tensor_converter.from_meta_and_device(
             fake_mode,
             meta_tensor,
             device,
             pytype,
             torch._C.DispatchKeySet.from_raw_repr(dispatch_keys_raw),
         )
+        # Guard replay reads this metadata after dropping the user's attribute.
+        object.__setattr__(ret, "constant", maybe_get_fake_constant(ret))
         # A .grad the guards never read is pruned to the _Missing sentinel on
         # the way in (only a training capture has one to prune at all); it was
         # not guarded on, so the rebuilt tensor does not need it, but assigning
@@ -5443,15 +5475,13 @@ class GuardsStatePickler(FunctionPicklerBase):
             # live fake (TENSOR_MATCH, TYPE_MATCH) must not use this fallback.
             pytype = type(obj)
             is_param = isinstance(obj, torch.nn.Parameter)
-            if isinstance(  # noqa: ISINSTANCE_FAKE_TENSOR
-                obj, torch._subclasses.FakeTensor
-            ):
-                default = torch.nn.Parameter if is_param else torch.Tensor
-                pytype = obj.pytype or default
+            if torch._subclasses.fake_tensor.is_python_fake_tensor(obj):
+                pytype = torch.nn.Parameter if is_param else torch.Tensor
             elif is_fake and is_param and pytype is torch.Tensor:
                 # A C++ fake's own type is the real type, but a C++ fake
                 # Parameter can be a plain Tensor carrying the marker.
                 pytype = torch.nn.Parameter
+            pytype = maybe_get_fake_pytype(obj) or pytype
             # A fake answers empty_like with another fake (a Python fake through
             # its own __torch_dispatch__, whether or not its FakeTensorMode is
             # active), and that fake would drag the mode and its converters into
@@ -5680,7 +5710,6 @@ class GuardsStatePickler(FunctionPicklerBase):
 
         if (
             id(obj) in self.guard_tree_values
-            and hasattr(obj, "__dict__")
             and not inspect.isclass(obj)
             and not inspect.ismodule(obj)
             and not inspect.isroutine(obj)
@@ -5688,6 +5717,8 @@ class GuardsStatePickler(FunctionPicklerBase):
             and type(obj).__module__.partition(".")[0] != "torch"
             and _pickles_from_dict(type(obj))
             and not hasattr(type(obj), "__slots__")
+            # Last: on some objects (functools.partial) it creates __dict__.
+            and hasattr(obj, "__dict__")
             and id(obj) not in self._whole_compared_values
         ):
             # A guarded user object (a train pipeline, a wrapper holding a
@@ -6676,6 +6707,24 @@ class CheckFunctionManager:
             self.output_graph.aotautograd_guards if self.output_graph else []
         )
 
+        # serialize_guards keeps only the scope roots of the filtered guards,
+        # which doesn't include these, so save the roots they read as well.
+        if builder.save_guards:
+            for guard in aotautograd_guards:
+                if isinstance(guard, DuplicateInputs):
+                    sources = [guard.input_source_a, guard.input_source_b]
+                elif isinstance(guard, StorageOverlap):
+                    sources = guard.overlapping_sources + guard.non_overlapping_sources
+                elif isinstance(guard, StorageOverlapPartition):
+                    sources = guard.input_sources
+                else:
+                    continue
+                for source in sources:
+                    if name := get_local_source_name(source):
+                        self.additional_used_local_vars.add(name)
+                    if name := get_global_source_name(source):
+                        self.additional_used_global_vars.add(name)
+
         # TODO(anijain2305) - There is a duplicate logic in Dynamo to find
         # aliased input tensors. So most probably we don't need this here.
         # Revisit.
@@ -6720,11 +6769,12 @@ class CheckFunctionManager:
                 code_part = (
                     "___check_storage_overlap_partition("
                     f"[{', '.join(source.name for source in guard.input_sources)}], "
-                    f"{guard.overlapping_indices})"
+                    f"{guard.overlapping_indices}, {guard.storage_groups})"
                 )
                 install_storage_overlap_partition_guard(
                     partition_guard_managers,
                     guard.overlapping_indices,
+                    guard.storage_groups,
                     [code_part],
                     None,
                 )
@@ -6779,10 +6829,6 @@ class CheckFunctionManager:
         # Grab only G, but preserve "G" because guards access it as "G"
         self.guard_manager.global_scope = globals_for_guard_fn
         self.guard_manager.guard_fail_fn = guard_fail_fn
-        # will be populated by a non-owning reference to CacheEntry/ExtraState
-        # when the CacheEntry is constructed
-        self.guard_manager.cache_entry = None
-        self.guard_manager.extra_state = None
         self.guard_manager.no_tensor_aliasing_sources = (
             builder.no_tensor_aliasing_sources
         )
@@ -6791,22 +6837,13 @@ class CheckFunctionManager:
         # Some tests reveal that CheckFunctionManager has no attribute
         # guard_manager, but this case should not be of any concern.
         # This case doesn't seem easy to repro.
-        if (
-            hasattr(self, "guard_manager")
-            and not isinstance(self.guard_manager, DeletedGuardManagerWrapper)
-            and (cache_entry := self.guard_manager.cache_entry) is not None
-            and (extra_state := self.guard_manager.extra_state) is not None
+        if hasattr(self, "guard_manager") and not isinstance(
+            self.guard_manager, DeletedGuardManagerWrapper
         ):
-            if not isinstance(cache_entry, CacheEntry):
-                raise AssertionError(f"Expected CacheEntry, got {type(cache_entry)}")
-
-            if not isinstance(extra_state, ExtraState):
-                raise AssertionError(f"Expected ExtraState, got {type(extra_state)}")
             reason = f"Cache line invalidated because {obj_str} got deallocated"
             deleted_guard_manager = DeletedGuardManagerWrapper(reason)
-
-            extra_state.invalidate(cache_entry, deleted_guard_manager)
-            self.guard_manager = deleted_guard_manager
+            if _invalidate_cache_entry(self.guard_manager, deleted_guard_manager):
+                self.guard_manager = deleted_guard_manager
 
     def id_ref(self, obj: object, obj_str: str) -> int:
         """add a weakref, return the id"""
@@ -7144,6 +7181,7 @@ def get_guard_fail_reason_helper(
     f_locals: dict[str, object],
     compile_id: CompileId | None,
     backend: Callable[..., object] | None,
+    cache_entry_backend: Callable[..., object] | None = None,
 ) -> str:
     """
     Return the reason why `guard_manager` failed.
@@ -7158,10 +7196,6 @@ def get_guard_fail_reason_helper(
     scope = {"L": f_locals, "G": guard_manager.global_scope["G"]}
     scope.update(guard_manager.closure_vars)
     reasons: list[str] = []
-
-    cache_entry_backend = None
-    if guard_manager.cache_entry:
-        cache_entry_backend = guard_manager.cache_entry.backend
 
     no_tensor_aliasing_check_failed = False
 
@@ -7258,20 +7292,24 @@ def get_guard_fail_reason(
     compile_id: CompileId,
     backend: Callable[..., object],
     skip_logging: bool = False,
+    cache_entry_backend: Callable[..., object] | None = None,
 ) -> str:
     if isinstance(guard_manager, DeletedGuardManagerWrapper):
         return f"{compile_id}: {guard_manager.invalidation_reason}"
     reason_str = get_guard_fail_reason_helper(
-        guard_manager, f_locals, compile_id, backend
+        guard_manager, f_locals, compile_id, backend, cache_entry_backend
     )
-    if skip_logging:
+    # A reset clears orig_code_map, and can run after a compile but before its
+    # entry is cached, leaving the entry with nothing to attribute it to.
+    orig_code = orig_code_map.get(code)
+    if skip_logging or orig_code is None:
         return reason_str
-    guard_failures[orig_code_map[code]].append(reason_str)
+    guard_failures[orig_code].append(reason_str)
 
     try:
         if guard_manager.guard_fail_fn is not None:
             guard_manager.guard_fail_fn(
-                GuardFail(reason_str or "unknown reason", orig_code_map[code])
+                GuardFail(reason_str or "unknown reason", orig_code)
             )
     except Exception:
         log.exception(
@@ -7302,6 +7340,7 @@ def get_and_maybe_log_recompilation_reasons(
             cache_entry.compile_id,
             backend,
             skip_logging,
+            cache_entry.backend,
         )
         if reason:
             reasons.append(reason)
@@ -7454,13 +7493,16 @@ def install_not_in_instance_dict_guard(source: Source, name: str) -> None:
     )
 
 
-def install_guard(*guards: Guard, skip: int = 0) -> None:
+def install_guard(
+    *guards: Guard, skip: int = 0, recompile_hint: str | None = None
+) -> None:
     """
     Add dynamo guards to the current tracing context.
 
     Args:
         guards: guard(s) to add
         skip: number of stack frames to ignore for debug stack trace
+        recompile_hint: explanation to display when this guard fails
     """
     from torch._guards import TracingContext
 
@@ -7477,6 +7519,8 @@ def install_guard(*guards: Guard, skip: int = 0) -> None:
             raise AssertionError(f"Expected Guard, got {type(guard)}")
         if is_from_skip_guard_source(guard.originating_source):
             continue
+        if recompile_hint is not None:
+            guard.recompile_hint = recompile_hint
         add(guard, collect_debug_stack=collect_debug_stack, skip=skip + 1)
 
 
