@@ -2628,6 +2628,34 @@ class triton:
         os.environ.get("TORCHINDUCTOR_DECOMPOSE_SORT_OPS", "0") == "1"
     )
 
+    # Unroll factor for the innermost loop of non-persistent CUDA reductions
+    # whose static size is not a multiple of that loop's block size, applied to
+    # configs with at most 1024 elements per loop iteration and at least
+    # `factor` full blocks. Not used on HIP, for cooperative and split-as-grid
+    # reductions, for power-of-two or dynamic sizes, for loops other than the
+    # innermost one or above reduction_loop_unroll_max_loads, or with
+    # Triton < 3.3; loops that update welford accumulators use at most
+    # reduction_loop_unroll_welford_factor. Values <= 1 disable it. Unrelated
+    # to unroll_reductions_threshold, which expands small reductions into
+    # pointwise code.
+    reduction_loop_unroll_factor: int = int(
+        os.environ.get("TORCHINDUCTOR_REDUCTION_LOOP_UNROLL_FACTOR", "8")
+    )
+
+    # Reduction loops that issue more distinct loads per iteration than this,
+    # including masked and indirect ones, get no unroll hint.
+    reduction_loop_unroll_max_loads: int = int(
+        os.environ.get("TORCHINDUCTOR_REDUCTION_LOOP_UNROLL_MAX_LOADS", "3")
+    )
+
+    # Upper bound on the unroll factor for reduction loops that update welford
+    # accumulators, such as layer_norm statistics and var_mean. Such loops then
+    # need only this many full blocks for the hint. Values <= 1 disable the
+    # hint for those loops.
+    reduction_loop_unroll_welford_factor: int = int(
+        os.environ.get("TORCHINDUCTOR_REDUCTION_LOOP_UNROLL_WELFORD_FACTOR", "4")
+    )
+
     # For small output size reductions uses cross thread-block synchronization to gain more parallelism
     cooperative_reductions = (
         os.environ.get("TORCHINDUCTOR_COOPERATIVE_REDUCTIONS", "0") == "1"
