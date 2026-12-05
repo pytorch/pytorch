@@ -168,6 +168,18 @@ class Vectorized<double> {
     }
     return loadu(tmp);
   }
+  Vectorized<double> blends(
+      const Vectorized<double>& src,
+      double (*const f)(double),
+      bool (*const pred)(double)) const {
+    vls_float64_t out = values;
+    for (int64_t i = 0; i < size(); ++i) {
+      if (pred(src.values[i])) {
+        out[i] = f(src.values[i]);
+      }
+    }
+    return out;
+  }
   double reduce_add() const {
     return svaddv_f64(ptrue, values);
   }

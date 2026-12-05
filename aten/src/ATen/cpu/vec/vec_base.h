@@ -369,6 +369,21 @@ struct Vectorized {
     }
     return ret;
   }
+  // A blend whose mask and selected values are computed per lane by scalar
+  // functions: lane i is f(src[i]) where pred(src[i]), this[i] otherwise. f is
+  // called only for those lanes, so it may assume pred holds.
+  Vectorized<T> blends(
+      const Vectorized<T>& src,
+      T (*const f)(T),
+      bool (*const pred)(T)) const {
+    Vectorized<T> ret = *this;
+    for (int64_t i = 0; i != size(); i++) {
+      if (pred(src.values[i])) {
+        ret.values[i] = f(src.values[i]);
+      }
+    }
+    return ret;
+  }
   // Seeded with lane 0 rather than an identity element, so that `op` need not
   // have one.
   template <typename Op>

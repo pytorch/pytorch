@@ -159,6 +159,18 @@ class Vectorized<float> {
     }
     return loadu(tmp);
   }
+  Vectorized<float> blends(
+      const Vectorized<float>& src,
+      float (*const f)(float),
+      bool (*const pred)(float)) const {
+    __m256 out = values;
+    for (const auto i : c10::irange(size())) {
+      if (pred(src.values[i])) {
+        out[i] = f(src.values[i]);
+      }
+    }
+    return out;
+  }
   // A NaN (all bits set) where mask is true, this otherwise.
   Vectorized<float> or_nan_if(const Vectorized<float>& mask) const {
     return _mm256_or_ps(values, mask);

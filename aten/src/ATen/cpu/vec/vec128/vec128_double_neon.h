@@ -163,6 +163,18 @@ class Vectorized<double> {
     result[1] = f(values[1]);
     return result;
   }
+  Vectorized<double> blends(
+      const Vectorized<double>& src,
+      double (*const f)(double),
+      bool (*const pred)(double)) const {
+    float64x2_t out = values;
+    for (int64_t i = 0; i < size(); ++i) {
+      if (pred(src.values[i])) {
+        out[i] = f(src.values[i]);
+      }
+    }
+    return out;
+  }
   Vectorized<double> map2(
       const Vectorized<double>& second,
       double (*const f)(double, double)) const {
