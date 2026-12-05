@@ -136,7 +136,7 @@ test_failures = {
     "test_argmax_argmin_with_duplicates_dynamic_shapes": TestFailure(("mps",)),
     # Lowerings see symbolic scalars as sympy expressions, so scatter(value=)
     # with an out-of-range symbolic int is not checked yet (#205507).
-    "test_scalar_fill_overflow_dynamic_shapes": TestFailure(
+    "test_scalar_fill_overflow_scatter_dynamic_shapes": TestFailure(
         ("cpu", "cuda", "xpu", "mps")
     ),
     "test_index_propagation_abs_dynamic_shapes": TestFailure(("mps",)),

@@ -10871,7 +10871,6 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                 lambda a: a.new_full((4,), v),
                 lambda a: a.masked_fill(mask, v),
                 lambda a: a.index_fill(0, index, v),
-                lambda a: a.scatter(0, index, v),
             ]
 
         def assert_raises(a, fn):
@@ -10905,15 +10904,44 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
         a = torch.zeros(4, dtype=torch.float16, device=self.device)
         assert_matches(a, lambda a: torch.nn.functional.pad(a, (-1, 0), value=70000.0))
+        # An int pad value wraps to an unsigned dtype, as in eager.
+        a = torch.zeros(4, dtype=torch.uint8, device=self.device)
+        assert_matches(a, lambda a: torch.constant_pad_nd(a, [1, 1], -1))
 
-        if self.is_dtype_supported(torch.float8_e4m3fn):
-            a = torch.zeros(4, dtype=torch.float8_e4m3fn, device=self.device)
-            assert_raises(
-                a,
-                lambda a: torch.full(
-                    (4,), float("inf"), dtype=a.dtype, device=a.device
-                ),
-            )
+        for dtype, values in (
+            (torch.float8_e4m3fn, (float("inf"),)),
+            # Unsigned and without inf.
+            (torch.float8_e5m3fnu, (float("inf"), -1.0)),
+        ):
+            # MPS cannot allocate float8_e5m3fnu tensors.
+            if not self.is_dtype_supported(dtype) or (
+                dtype == torch.float8_e5m3fnu and self.device == "mps"
+            ):
+                continue
+            a = torch.zeros(4, dtype=dtype, device=self.device)
+            for value in values:
+                assert_raises(
+                    a,
+                    lambda a, value=value: torch.full(
+                        (4,), value, dtype=a.dtype, device=a.device
+                    ),
+                )
+
+    def test_scalar_fill_overflow_scatter(self):
+        # https://github.com/pytorch/pytorch/issues/205507
+        index = torch.tensor([0, 2], device=self.device)
+        a = torch.zeros(4, dtype=torch.int8, device=self.device)
+
+        def fn(a, v):
+            return a.scatter(0, index, v)
+
+        with self.assertRaisesRegex(RuntimeError, "without overflow"):
+            fn(a, 128)
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(RuntimeError, "without overflow"):
+            torch.compile(fn, fullgraph=True)(a, 128)
+        torch._dynamo.reset()
+        self.assertEqual(torch.compile(fn, fullgraph=True)(a, 127), fn(a, 127))
 
     def test_index1(self):
         def fn(a, b, c):
