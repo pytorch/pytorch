@@ -753,7 +753,9 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         if inductor_meta.get("mix_order_row_groups") and new_configs:
             # Narrow rows over row groups also try unpipelined steps of 8 or 16
             # rows with 2 warps, which won on some shapes and lost on others;
-            # larger tiles rarely won and could spill.
+            # larger tiles rarely won and could spill. Unlike the variants
+            # above, they are tried without max_autotune too: none of the three
+            # configs won on all such shapes.
             for row_block in (8, 16):
                 if rsplit_size % row_block == 0 and row_block * rnumel_hint <= 2048:
                     newc = copy.deepcopy(new_configs[0])
