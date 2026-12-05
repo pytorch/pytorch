@@ -5418,6 +5418,17 @@ class FusedMixOrderReductions(FusedSchedulerNode):
         if row_groups is None:
             raise AssertionError("expected a mix-order pair")
         self.row_groups = row_groups
+        # Tiles that node2 reads from node1; codegen keeps them in registers.
+        tiles = (
+            MixOrderReduction.forwarded_tiles((node1,), (node2,))
+            if row_groups > 1
+            else ()
+        )
+        if tiles is None:
+            raise AssertionError("expected node2 to read node1 only through tiles")
+        self.forwarded_buffers: OrderedSet[str] = OrderedSet(
+            match.write.name for match in tiles
+        )
 
     def sub_node_can_fuse(
         self,

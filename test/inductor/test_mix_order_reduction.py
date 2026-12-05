@@ -17,8 +17,9 @@ from torch._dynamo.utils import same
 from torch._inductor import metrics, utils
 from torch._inductor.choices import InductorChoices
 from torch._inductor.codecache import PyCodeCache
-from torch._inductor.codegen.common import BackendFeature
+from torch._inductor.codegen.common import BackendFeature, CSEProxy
 from torch._inductor.codegen.triton import FixedTritonConfig, TritonScheduling
+from torch._inductor.exc import InductorError
 from torch._inductor.runtime.hints import DeviceProperties, TRITON_MAX_MIX_ORDER_XBLOCK
 from torch._inductor.runtime.triton_heuristics import persistent_reduction
 from torch._inductor.scheduler import (
@@ -2680,6 +2681,39 @@ class MixOrderReductionRowGroupsTest(TestBase):
             out, code = self.compile_with_outer_split(f, args, 16 * 32, True)
         self.assertEqual(out, ref, atol=2e-2, rtol=2e-2, exact_dtype=False)
         self.assertEqual(len(self.kernel_outputs(code)), 1)
+
+    def test_row_groups_forwarded_tile_not_loaded(self):
+        # The kernel drops the tile's store, so codegen fails rather than load
+        # the tile if the store cache misses it.
+        from torch._inductor.codegen.simd import SIMDScheduling
+
+        def f(*args):
+            return _row_groups_rms_norm_bwd_of_cat(*args)[:2]
+
+        tiles = OrderedSet()
+        codegen = SIMDScheduling._codegen_mix_order_reduction
+        update_store_cache = CSEProxy._update_store_cache
+
+        def record_tiles(self, node1, node2, *, row_groups, forwarded):
+            tiles.update(forwarded)
+            return codegen(
+                self, node1, node2, row_groups=row_groups, forwarded=forwarded
+            )
+
+        def skip_tiles(self, name, value):
+            if name not in tiles:
+                update_store_cache(self, name, value)
+
+        with (
+            mock.patch.object(
+                SIMDScheduling, "_codegen_mix_order_reduction", record_tiles
+            ),
+            mock.patch.object(CSEProxy, "_update_store_cache", skip_tiles),
+            self.assertRaises(InductorError) as caught,
+        ):
+            torch.compile(f)(*self.cat_inputs())
+        (tile,) = tiles
+        self.assertRegex(str(caught.exception), rf"AssertionError: {tile}\b")
 
     @parametrize(
         "reason",
