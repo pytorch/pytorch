@@ -24,6 +24,7 @@ from torch.distributed.fsdp._init_utils import (
 )
 from torch.distributed.fsdp.wrap import ModuleWrapPolicy
 from torch.nn import TransformerDecoderLayer, TransformerEncoderLayer
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
     DEVICEInitMode,
@@ -33,7 +34,7 @@ from torch.testing._internal.common_fsdp import (
     TransformerWithSharedParams,
 )
 from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
+    HardwareClassification,
     run_tests,
     TEST_WITH_DEV_DBG_ASAN,
 )
@@ -49,8 +50,6 @@ if TEST_WITH_DEV_DBG_ASAN:
         file=sys.stderr,
     )
     sys.exit(0)
-
-device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
 
 
 @contextlib.contextmanager
@@ -98,6 +97,11 @@ class ShardingStrategyMode(Enum):
 
 
 class TestFSDPHybridShard(FSDPTestContinuous):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def _rank_device(self, device):
+        return torch.device(torch.device(device).type, self.rank)
+
     @property
     def world_size(self):
         return max(torch.accelerator.device_count(), 2)
@@ -107,8 +111,8 @@ class TestFSDPHybridShard(FSDPTestContinuous):
         return dist.distributed_c10d._get_default_group()
 
     @skip_if_lt_x_gpu(2)
-    def test_raises_manual_wrap_hybrid_shard_when_none_policy(self):
-        model = MyModel().to(device_type)
+    def test_raises_manual_wrap_hybrid_shard_when_none_policy(self, device):
+        model = MyModel().to(self._rank_device(device))
         err_ctx = self.assertRaisesRegex(
             ValueError,
             "requires explicit specification of process group or device_mesh.",
@@ -121,8 +125,9 @@ class TestFSDPHybridShard(FSDPTestContinuous):
             model = FSDP(model, sharding_strategy=ShardingStrategy._HYBRID_SHARD_ZERO2)
 
     @skip_if_lt_x_gpu(4)
-    def test_hsdp_save_load_state_dict(self):
-        model = MyModel().to(device_type)
+    def test_hsdp_save_load_state_dict(self, device):
+        device = self._rank_device(device)
+        model = MyModel().to(device)
         num_node_devices = torch.accelerator.device_count()
         shard_rank_lists = (
             list(range(num_node_devices // 2)),
@@ -170,7 +175,7 @@ class TestFSDPHybridShard(FSDPTestContinuous):
             msd = model.state_dict()
             osd = FSDP.optim_state_dict(model, optim)
 
-        load_model = fsdp_ctor(MyModel().to(device_type))
+        load_model = fsdp_ctor(MyModel().to(device))
         load_optim = torch.optim.AdamW(load_model.parameters())
         with FSDP.state_dict_type(load_model, StateDictType.SHARDED_STATE_DICT):
             load_model.load_state_dict(msd)
@@ -178,8 +183,8 @@ class TestFSDPHybridShard(FSDPTestContinuous):
         load_optim.load_state_dict(osd)
 
     @skip_if_lt_x_gpu(4)
-    def test_hsdp_sync_module_state(self):
-        model = MyModel().to(device_type)
+    def test_hsdp_sync_module_state(self, device):
+        model = MyModel().to(self._rank_device(device))
         num_node_devices = torch.accelerator.device_count()
         shard_rank_lists = (
             list(range(num_node_devices // 2)),
@@ -221,9 +226,9 @@ class TestFSDPHybridShard(FSDPTestContinuous):
             self.assertTrue((model.lin3.weight == 0).all())
 
     @skip_if_lt_x_gpu(2)
-    def test_invalid_pg_specification_raises(self):
+    def test_invalid_pg_specification_raises(self, device):
         pol = ModuleWrapPolicy({nn.Linear})
-        model = MyModel().to(device_type)
+        model = MyModel().to(self._rank_device(device))
         with self.assertRaisesRegex(
             ValueError, "Expected process_group to be passed in"
         ):
@@ -238,7 +243,7 @@ class TestFSDPHybridShard(FSDPTestContinuous):
     # resharded after forward.
 
     @skip_if_lt_x_gpu(2)
-    def test_fsdp_hybrid_shard_basic_setup(self):
+    def test_fsdp_hybrid_shard_basic_setup(self, device):
         """
         Tests basic functionality of HYBRID_SHARD and _HYBRID_SHARD_ZERO2:
             1. Inter and intra-node process groups are correctly setup
@@ -248,7 +253,8 @@ class TestFSDPHybridShard(FSDPTestContinuous):
         # The workers are reused for every test in this class, and each new mesh
         # adds NCCL communicators that hold /dev/shm until the workers exit, so
         # build the mesh once rather than once per subtest.
-        device_mesh = init_device_mesh(device_type, (1, self.world_size))
+        device = self._rank_device(device)
+        device_mesh = init_device_mesh(device.type, (1, self.world_size))
         self.run_subtests(
             {
                 "hsdp_sharding_strategy": [
@@ -262,11 +268,12 @@ class TestFSDPHybridShard(FSDPTestContinuous):
                 "use_orig_params": [False, True],
                 "use_device_mesh": [False, True],
             },
-            partial(self._test_fsdp_hybrid_shard_basic_setup, device_mesh),
+            partial(self._test_fsdp_hybrid_shard_basic_setup, device, device_mesh),
         )
 
     def _test_fsdp_hybrid_shard_basic_setup(
         self,
+        device: torch.device,
         device_mesh: DeviceMesh,
         hsdp_sharding_strategy: ShardingStrategy,
         sharding_strategy_mode: ShardingStrategyMode,
@@ -274,6 +281,7 @@ class TestFSDPHybridShard(FSDPTestContinuous):
         use_device_mesh: bool,
     ):
         hsdp_model = self._init_hsdp_model(
+            device,
             hsdp_sharding_strategy,
             sharding_strategy_mode,
             use_orig_params,
@@ -326,7 +334,7 @@ class TestFSDPHybridShard(FSDPTestContinuous):
             patch_allreduce(patched_allreduce),
             patch_reduce_scatter(patched_reduce_scatter),
         ):
-            inp = hsdp_model.get_input(device=torch.accelerator.current_device_index())
+            inp = hsdp_model.get_input(device=device)
             out = hsdp_model(inp[0], inp[1])
             loss = hsdp_model.get_loss(inp, out)
             loss.backward()
@@ -350,7 +358,7 @@ class TestFSDPHybridShard(FSDPTestContinuous):
                 dist.destroy_process_group(pg)
 
     @skip_if_lt_x_gpu(4)
-    def test_fsdp_hybrid_shard_parity(self):
+    def test_fsdp_hybrid_shard_parity(self, device):
         # Build the HSDP groups once rather than once per subtest; see
         # test_fsdp_hybrid_shard_basic_setup.
         global_pg = dist.distributed_c10d._get_default_group()
@@ -363,18 +371,22 @@ class TestFSDPHybridShard(FSDPTestContinuous):
                 ],
                 "use_orig_params": [False, True],
             },
-            partial(self._test_fsdp_hybrid_shard_parity, hsdp_pgs),
+            partial(
+                self._test_fsdp_hybrid_shard_parity, self._rank_device(device), hsdp_pgs
+            ),
         )
 
     def _test_fsdp_hybrid_shard_parity(
         self,
+        device: torch.device,
         hsdp_pgs: tuple[dist.ProcessGroup, dist.ProcessGroup],
         hsdp_sharding_strategy: ShardingStrategy,
         use_orig_params: bool,
     ):
-        fsdp_model = self._init_fsdp_model(use_orig_params)
+        fsdp_model = self._init_fsdp_model(device, use_orig_params)
         global_pg = dist.distributed_c10d._get_default_group()
         hsdp_model = self._init_hsdp_model(
+            device,
             hsdp_sharding_strategy,
             ShardingStrategyMode.ALL_HYBRID_SHARD,
             use_orig_params,
@@ -386,7 +398,7 @@ class TestFSDPHybridShard(FSDPTestContinuous):
         hsdp_optim = torch.optim.Adam(hsdp_model.parameters(), lr=1e-2)
         torch.manual_seed(global_pg.rank() + 1)
         for _ in range(5):
-            inp = fsdp_model.module.get_input(torch.device(device_type))
+            inp = fsdp_model.module.get_input(device)
             losses: list[torch.Tensor] = []
             for model, optim in ((fsdp_model, fsdp_optim), (hsdp_model, hsdp_optim)):
                 optim.zero_grad()
@@ -396,13 +408,15 @@ class TestFSDPHybridShard(FSDPTestContinuous):
                 optim.step()
             self.assertEqual(losses[0], losses[1])
 
-    def _init_fsdp_model(self, use_orig_params: bool) -> nn.Module:
+    def _init_fsdp_model(
+        self, device: torch.device, use_orig_params: bool
+    ) -> nn.Module:
         auto_wrap_policy = ModuleWrapPolicy(
             {TransformerEncoderLayer, TransformerDecoderLayer},
         )
         hsdp_kwargs = {
             "auto_wrap_policy": auto_wrap_policy,
-            "device_id": torch.accelerator.current_device_index(),
+            "device_id": device,
             "use_orig_params": use_orig_params,
         }
         fsdp_model = TransformerWithSharedParams.init(
@@ -416,6 +430,7 @@ class TestFSDPHybridShard(FSDPTestContinuous):
 
     def _init_hsdp_model(
         self,
+        device: torch.device,
         hsdp_sharding_strategy: ShardingStrategy,
         sharding_strategy_mode: str,
         use_orig_params: bool,
@@ -430,7 +445,7 @@ class TestFSDPHybridShard(FSDPTestContinuous):
             {TransformerEncoderLayer, TransformerDecoderLayer},
         )
         hsdp_kwargs = {
-            "device_id": torch.accelerator.current_device_index(),
+            "device_id": device,
             "auto_wrap_policy": auto_wrap_policy,
             "sharding_strategy": hsdp_sharding_strategy,
             "use_orig_params": use_orig_params,
@@ -457,7 +472,7 @@ class TestFSDPHybridShard(FSDPTestContinuous):
             # Use `FULL_SHARD` for the embedding and output projection
             hsdp_model = FSDP(
                 model,
-                device_id=torch.accelerator.current_device_index(),
+                device_id=device,
                 sharding_strategy=ShardingStrategy.FULL_SHARD,
                 use_orig_params=use_orig_params,
             )
@@ -465,6 +480,8 @@ class TestFSDPHybridShard(FSDPTestContinuous):
 
 
 class TestHSDPSyncModuleStates(FSDPTestMultiThread):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     class _ModelWithBuffer(nn.Module):
         def __init__(self, device):
             super().__init__()
@@ -479,7 +496,7 @@ class TestHSDPSyncModuleStates(FSDPTestMultiThread):
         return 4
 
     @skip_if_lt_x_gpu(1)
-    def test_hsdp_buffer_sync_from_meta_device(self):
+    def test_hsdp_buffer_sync_from_meta_device(self, device):
         """Test that HSDP sync_module_states correctly broadcasts buffers
         when only rank 0 has real weights and other ranks use meta device.
 
@@ -495,11 +512,11 @@ class TestHSDPSyncModuleStates(FSDPTestMultiThread):
         unconditionally included in every sync call. This test specifically
         targets buffers, which are the only tensors gated by FSDP_SYNCED.
         """
-        dev = torch.device(device_type)
-        mesh_2d = init_device_mesh(device_type, (2, self.world_size // 2))
+        device = torch.device(device)
+        mesh_2d = init_device_mesh(device.type, (2, self.world_size // 2))
 
         if self.rank == 0:
-            model = self._ModelWithBuffer(device=dev)
+            model = self._ModelWithBuffer(device=device)
             model.bn.running_mean.fill_(42.0)
             model.bn.running_var.fill_(7.0)
         else:
@@ -509,11 +526,12 @@ class TestHSDPSyncModuleStates(FSDPTestMultiThread):
             if any(p.is_meta for p in module.parameters(recurse=False)) or any(
                 b.is_meta for b in module.buffers(recurse=False)
             ):
-                module.to_empty(device=dev, recurse=False)
+                module.to_empty(device=device, recurse=False)
 
         model = FSDP(
             model,
             device_mesh=mesh_2d,
+            device_id=device,
             sharding_strategy=ShardingStrategy.HYBRID_SHARD,
             use_orig_params=True,
             sync_module_states=True,
@@ -527,7 +545,12 @@ class TestHSDPSyncModuleStates(FSDPTestMultiThread):
         self.assertEqual(model.bn.running_var, torch.full((10,), 7.0))
 
 
-instantiate_parametrized_tests(TestFSDPHybridShard)
+instantiate_device_type_tests(
+    TestFSDPHybridShard, globals(), except_for=("cpu",), allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestHSDPSyncModuleStates, globals(), except_for=("cpu",), allow_xpu=True
+)
 
 if __name__ == "__main__":
     run_tests()
