@@ -213,6 +213,12 @@ class TempLocalSource(Source):
 @dataclass_with_cached_hash(frozen=True)
 class SyntheticLocalSource(Source):
     local_name: str
+    # Optional source of a graph-input tensor that shares storage with this
+    # synthetic local (e.g. `data.source` for `nn.Parameter(data)`). Never itself
+    # a SyntheticLocalSource; ignored by `get_base`, `is_from_source`, and
+    # `get_local_source_name`, and used only when resolving storage-overlap
+    # guard sources.
+    backing_source: Source | None = dataclasses.field(default=None, repr=False)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.append_output(codegen.create_load(self.local_name))
