@@ -164,9 +164,11 @@ class ItertoolsVariable(VariableTracker):
                 )
             for kw in kwargs:
                 if kw != "repeat":
-                    raise_type_error(
-                        tx, f"product() got an unexpected keyword argument '{kw}'"
-                    )
+                    if sys.version_info >= (3, 13):
+                        msg = f"product() got an unexpected keyword argument '{kw}'"
+                    else:
+                        msg = f"'{kw}' is an invalid keyword argument for product()"
+                    raise_type_error(tx, msg)
 
             if "repeat" in kwargs:
                 r = kwargs["repeat"].as_python_constant()
