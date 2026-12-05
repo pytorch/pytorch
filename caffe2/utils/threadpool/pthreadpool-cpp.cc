@@ -84,7 +84,7 @@ void PThreadPool::run(
 PThreadPool* pthreadpool(size_t thread_count) {
   static auto threadpool =
     std::make_unique<PThreadPool>(thread_count);
-#if !(defined(WIN32))
+#if !defined(_WIN32)
   static std::once_flag flag;
   std::call_once(flag, []() {
     pthread_atfork(nullptr, nullptr, child_atfork);
