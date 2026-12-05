@@ -534,8 +534,13 @@ void ProcessGroupNCCL::addEphemeralTimeout(
 void ProcessGroupNCCL::enqueueWork(
     const c10::intrusive_ptr<WorkNCCL>& work,
     cudaStream_t stream) {
-  if (coalescing_batch_) {
-    coalescing_works_.push_back(work);
+  if (nccl_group_active_) {
+    // NCCL launches nothing before the group ends, so the end event just
+    // recorded is premature. endCoalescedGroup() records it again and
+    // enqueues the work once the kernels are queued.
+    work->state_->queuedInGroup = true;
+    pending_works_.push_back(work);
+    return;
   }
 
   // In graph capture mode, keep the completion state and events alive until
@@ -599,6 +604,14 @@ void ProcessGroupNCCL::drainRetiredGraphWork() {
 
 cudaStream_t ProcessGroupNCCL::getOperationStream(bool async_op) {
   c10::cuda::CUDAGuard gpuGuard(device_);
+  if (coalescing_active_ && !nccl_group_active_) {
+    NCCL_CHECK(
+        nccl_api_,
+        nccl_comm_,
+        nccl_api_->groupStart(),
+        "NCCL GroupStart failed");
+    nccl_group_active_ = true;
+  }
   auto device = device_.index();
   auto current_stream = at::cuda::getCurrentCUDAStream(device);
   if (!async_op) {

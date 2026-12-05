@@ -1215,6 +1215,7 @@ class ProcessGroupXCCL(Backend):
     def _reset_fr_recording_xccl(self) -> None: ...
 
 class ProcessGroupNCCL2(Backend):
+    def _cancel_coalescing(self) -> None: ...
     Options = ProcessGroupNCCL.Options
 
     def __init__(
