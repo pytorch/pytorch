@@ -4366,6 +4366,48 @@ TEST_F(ModulesTest, CrossMapLRN2d) {
          {3.56601700, 4.15967700, 4.75302650}}}},
       torch::kFloat32);
   ASSERT_TRUE(output.allclose(expected));
+
+  /// multi-channel recurrence, odd size (window [c - 1, c + 1])
+  auto multichannel_input =
+      torch::arange(16, torch::kFloat32).view({1, 4, 2, 2}).requires_grad_(true);
+  auto multichannel_expected = torch::tensor(
+      {{{{0.00000000, 0.99935049}, {1.99800233, 2.99565735}},
+        {{3.99201862, 4.98666661}, {5.97908538, 6.96883765}},
+        {{7.95549070, 8.93861715}, {9.91779565, 10.89261153}},
+        {{11.93797617, 12.91933796}, {13.89728640, 14.87154570}}}},
+      torch::kFloat32);
+  auto multichannel_grad_expected = torch::tensor(
+      {{{{0.99960019, 0.99905212}, {0.99820650, 0.99706484}},
+        {{0.99562907, 0.99362711}, {0.99118746, 0.98831428}},
+        {{0.98494285, 0.98119216}, {0.97701854, 0.97242811}},
+        {{0.98297996, 0.97970973}, {0.97616379, 0.97234660}}}},
+      torch::kFloat32);
+  auto multichannel_lrn = CrossMapLRN2d(3);
+  auto multichannel_output = multichannel_lrn(multichannel_input);
+  multichannel_output.sum().backward();
+  ASSERT_TRUE(multichannel_input.grad().allclose(multichannel_grad_expected));
+  ASSERT_TRUE(multichannel_output.allclose(multichannel_expected));
+
+  /// multi-channel recurrence, even size (window [c - 2, c + 1])
+  auto even_input =
+      torch::arange(16, torch::kFloat32).view({1, 4, 2, 2}).requires_grad_(true);
+  auto even_expected = torch::tensor(
+      {{{{0.00000000, 0.99951278}, {1.99850131, 2.99674163}},
+        {{3.99401048, 4.98999217}, {5.98429808, 6.97659787}},
+        {{7.96656380, 8.95370443}, {9.93745951, 10.91740463}},
+        {{11.94984570, 12.93336946}, {13.91347815, 14.88985756}}}},
+      torch::kFloat32);
+  auto even_grad_expected = torch::tensor(
+      {{{{0.99970010, 0.99895523}, {0.99791456, 0.99657993}},
+        {{0.99493389, 0.99280226}, {0.99026996, 0.98734060}},
+        {{0.98868301, 0.98584004}, {0.98263956, 0.97908590}},
+        {{0.98690800, 0.98427759}, {0.98140171, 0.97828389}}}},
+      torch::kFloat32);
+  auto even_lrn = CrossMapLRN2d(4);
+  auto even_output = even_lrn(even_input);
+  even_output.sum().backward();
+  ASSERT_TRUE(even_input.grad().allclose(even_grad_expected));
+  ASSERT_TRUE(even_output.allclose(even_expected));
 }
 
 TEST_F(ModulesTest, RNNCell) {
