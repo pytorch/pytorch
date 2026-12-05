@@ -45,6 +45,7 @@ jobs:
     with:
       runner_prefix: "mt-"
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       build-environment: linux-jammy-rocm-py3.11-rx7900
       docker-image-name: ci-image:pytorch-linux-jammy-rocm-n-py3
       rocm-arch-list: gfx1100
