@@ -58,6 +58,7 @@ def _module_call_dispatcher(mod: torch.nn.Module, *args: Any, **kwargs: Any) -> 
         return _module_call_stack[-1](mod, *args, **kwargs)
     return _orig_module_call(mod, *args, **kwargs)
 
+
 _proxyable_classes: dict[type, None] = {}
 
 _is_fx_tracing_tls = threading.local()
