@@ -234,21 +234,29 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         self.assertNotIn(dead, set(graph.nodes))
         graph.lint()
 
+    @parametrize("multi_output", [True, False])
     @parametrize(
         "sync_name,sync_args",
         [
             ("wait_stream", (2, 1)),
+            ("wait_stream", (2, 3)),
             ("synchronize_stream", (1,)),
             ("synchronize_device", ("cuda", 0)),
             ("synchronize_event", (0,)),
         ],
-        name_fn=lambda sync_name, sync_args: sync_name,
+        name_fn=lambda sync_name, sync_args: "_".join(
+            map(str, (sync_name, *sync_args[:2]))
+        ),
     )
-    def test_control_deps_expands_tuple_passthrough(self, sync_name, sync_args) -> None:
+    def test_control_deps_passthrough_across_syncs(
+        self, sync_name, sync_args, multi_output
+    ) -> None:
         # Like the backward invoke_subgraph in a joint graph, whose output tuple
         # the partitioner later shrinks: only its tensor outputs may be passed
         # through control_deps. The record_event moves mean in front of itself
         # after the later sync's deps were collected, so mean must stay valid.
+        # Either way, out must still be ordered after the later sync, including
+        # a wait_stream(2, 3) that doesn't involve the record_event's stream.
         import operator
 
         from torch._functorch._aot_autograd.streams import (
@@ -260,18 +268,24 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         graph = torch.fx.Graph()
         inp = graph.placeholder("inp")
         inp.meta["val"] = torch.ones(2)
-        var_mean = graph.call_function(torch.ops.aten.var_mean.correction, (inp,))
-        var_mean.meta["val"] = (torch.ones(()), torch.ones(()))
+        if multi_output:
+            producer = graph.call_function(torch.ops.aten.var_mean.correction, (inp,))
+            producer.meta["val"] = (torch.ones(()), torch.ones(()))
+        else:
+            producer = graph.call_function(torch.ops.aten.sin.default, (inp,))
+            producer.meta["val"] = torch.ones(2)
+        set_stream(producer, 1)
         graph.call_function(torch.ops.streams.record_event.default, (0, 1))
-        mean = graph.call_function(operator.getitem, (var_mean, 1))
-        mean.meta["val"] = torch.ones(())
+        mean = producer
+        if multi_output:
+            mean = graph.call_function(operator.getitem, (producer, 1))
+            mean.meta["val"] = torch.ones(())
+            set_stream(mean, 1)
         # Nothing runs on stream 3, so this stays unwrapped.
         graph.call_function(torch.ops.streams.record_event.default, (1, 3))
         graph.call_function(getattr(torch.ops.streams, sync_name).default, sync_args)
         out = graph.call_function(torch.ops.aten.mul.Tensor, (mean, 2))
-        out.meta["val"] = torch.ones(())
-        set_stream(var_mean, 1)
-        set_stream(mean, 1)
+        out.meta["val"] = mean.meta["val"]
         set_stream(out, 2)
         graph.output(out)
         gm = torch.fx.GraphModule({}, graph)
@@ -279,11 +293,10 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         wrap_all_sync_nodes_with_control_deps(gm)
 
         graph.lint()
-        ctrls = graph.find_nodes(op="call_function", target=control_deps)
-        record_ctrl, later_ctrl = ctrls
-        self.assertNotIn(var_mean, record_ctrl.args[2:])
-        for passthrough in record_ctrl.args[2:]:
-            self.assertIsInstance(passthrough.meta["val"], torch.Tensor)
+        record_ctrl, later_ctrl = graph.find_nodes(
+            op="call_function", target=control_deps
+        )
+        self.assertEqual(record_ctrl.args[2:], (mean,))
         self.assertIs(out.args[0].args[0], later_ctrl)
 
     def test_expand_multi_output_deps_nested_and_other_users(self) -> None:
