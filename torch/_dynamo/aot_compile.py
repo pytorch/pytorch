@@ -47,7 +47,8 @@ from .symbolic_convert import UNNAMED_SCOPE_PREFIX as _UNNAMED_SCOPE_PREFIX
 
 
 if TYPE_CHECKING:
-    from .guards import GuardManagerWrapper, GuardsState
+    from ._guard_manager_wrapper import GuardManagerWrapper
+    from .guards import GuardsState
     from .package import SourceInfo
 
 
