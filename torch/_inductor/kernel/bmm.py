@@ -284,10 +284,22 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
             return isinstance(layout, ir.FlexibleLayout)
 
         def is_preferred_layout_as_bmm_input(sizes, strides):
+            from torch.fx.experimental.symbolic_shapes import guard_or_false
+
             # contiguous on one of the last two dims
             return (
-                strides[-1] == 1 and (sizes[-2] == 1 or strides[-2] >= sizes[-1])
-            ) or (strides[-2] == 1 and (sizes[-1] == 1 or strides[-1] >= sizes[-2]))
+                guard_or_false(strides[-1] == 1)
+                and (
+                    guard_or_false(sizes[-2] == 1)
+                    or guard_or_false(strides[-2] >= sizes[-1])
+                )
+            ) or (
+                guard_or_false(strides[-2] == 1)
+                and (
+                    guard_or_false(sizes[-1] == 1)
+                    or guard_or_false(strides[-1] >= sizes[-2])
+                )
+            )
 
         # Make the input of bmm contiguous
         # if it is not contiguous on either of the last two dims,
