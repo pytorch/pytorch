@@ -1743,6 +1743,7 @@ class TestTritonHeuristics(TestCase):
                 cfgs = getattr(heuristic, name)
                 with self.subTest(name=name):
                     self.assertEqual({c.matrix_instr_nonkdim for c in cfgs}, nonkdims)
+                    # Uses a fixed default_kpack, not kpack_choices.
                     if name != "flex_attn_bwd_autotune_configs":
                         self.assertEqual({c.kpack for c in cfgs}, kpacks)
 
