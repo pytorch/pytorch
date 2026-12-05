@@ -113,6 +113,74 @@ class DTensorInplaceViewTest(DTensorContinuousTestBase):
 instantiate_device_type_tests(DTensorInplaceViewTest, globals())
 
 
+class DTensorStrictFlattenTest(DTensorContinuousTestBase):
+    world_size = 6
+
+    @skipGPUIf(torch.accelerator.device_count() < 6, "requires six devices")
+    @parametrize(
+        "mesh_shape,shape,shard_dim,out_shape,valid",
+        [
+            subtest(((2, 2), (2, 2, 3), 1, (12,), False), name="nested_2x2"),
+            subtest(((2, 3), (2, 2, 2), 1, (8,), False), name="nested_2x3"),
+            subtest(((1, 2), (3, 4), 0, (12,), False), name="size_one"),
+            subtest(((1, 3, 2), (2, 3, 2), 1, (12,), False), name="three_axes"),
+            subtest(((2, 1, 3), (2, 2, 3), 1, (12,), False), name="middle_one"),
+            subtest(((2, 3), (4, 2, 2, 3), 2, (4, 12), False), name="partial"),
+            subtest(((2, 3), (2, 6, 3), 1, (36,), True), name="even_middle"),
+            subtest(((2, 3), (6, 3), 0, (18,), True), name="even_first"),
+            subtest(((1, 2), (4, 3), 0, (12,), True), name="even_size_one"),
+            subtest(((2, 3), (2, 10), 1, (20,), True), name="uneven_last"),
+            subtest(((2, 3), (2, 2), 1, (4,), True), name="empty_local"),
+            subtest(((2, 3), (2, 8, 3), 1, (16, 3), True), name="last_in_group"),
+        ],
+    )
+    @parametrize(
+        "op",
+        [
+            subtest(torch.ops.aten.view.default, name="view"),
+            subtest(torch.ops.aten._unsafe_view.default, name="unsafe_view"),
+        ],
+    )
+    def test_flatten(self, device, mesh_shape, shape, shard_dim, out_shape, valid, op):
+        mesh = init_device_mesh(torch.device(device).type, mesh_shape)
+        inp = torch.arange(math.prod(shape), device=mesh.device_type).reshape(shape)
+        placements = [Shard(shard_dim)] * len(mesh_shape)
+        dt = distribute_tensor(inp, mesh, placements, src_data_rank=None)
+        if not valid:
+            message = "is not evenly divisible by mesh dimension"
+            with self.assertRaisesRegex(RuntimeError, message):
+                propagate_shape_and_sharding(
+                    placements,
+                    shape,
+                    view_groups(shape, out_shape),
+                    mesh_shape,
+                    strict_view=True,
+                )
+            with CommDebugMode() as comm:
+                with self.assertRaisesRegex(RuntimeError, message):
+                    op(dt, out_shape)
+            self.assertEqual(comm.get_total_counts(), 0)
+            return
+
+        with CommDebugMode() as comm:
+            result = op(dt, out_shape)
+        self.assertEqual(comm.get_total_counts(), 0)
+        expected = inp.view(out_shape)
+        self.assertEqual(result.shape, expected.shape)
+        self.assertEqual(result.stride(), expected.stride())
+        placement = Shard(0) if shard_dim == 0 else _StridedShard(0, split_factor=2)
+        self.assertEqual(result.placements, (placement,) * len(mesh_shape))
+        if mesh.get_coordinate() is not None:
+            expected_local = distribute_tensor(
+                expected, mesh, result.placements, src_data_rank=None
+            ).to_local()
+            self.assertEqual(result.to_local(), expected_local)
+            self.assertEqual(result.full_tensor(), expected)
+
+
+instantiate_device_type_tests(DTensorStrictFlattenTest, globals())
+
+
 class TestViewOps(DTensorContinuousTestBase):
     world_size = 6
 
