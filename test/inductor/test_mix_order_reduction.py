@@ -2498,6 +2498,31 @@ class MixOrderReductionRowGroupsTest(TestBase):
             with mock.patch.multiple(MixOrderReduction, **lowered):
                 self.check_row_groups(_row_groups_norm_bwd, args, 1, tol=tol)
 
+    @parametrize("full_first", (True, False))
+    @inductor_config.patch("split_reductions", False)
+    def test_row_groups_loop_free_epilogue(self, full_first):
+        # The epilogue of the unsplit full reduction has no loops. Checking the
+        # pair for row groups treats its load of s as a broadcast, with the full
+        # reduction as either node of the pair.
+        def f(x, s):
+            full, outer = x.sum() * s, x.sum(0)
+            return (full, outer) if full_first else (outer, full)
+
+        x = torch.randn(64, 128, device=GPU_TYPE)
+        s = torch.tensor(2.0, device=GPU_TYPE)
+        self.check_row_groups(f, (x, s), 0)
+
+    @inductor_config.patch("split_reductions", False)
+    def test_row_groups_norm_bwd_with_loop_free_loss(self):
+        # A scalar loss over the inputs of a row-group pair, as in a training
+        # step, leaves the pair fused.
+        def f(x, w, dy, s):
+            return (*_row_groups_norm_bwd(x, w, dy), (dy * x).sum() * s)
+
+        x, w, dy = self.norm_inputs(8192, 16, 128)
+        s = torch.tensor(2.0, device=GPU_TYPE)
+        self.check_row_groups(f, (x, w, dy, s), 1)
+
     @inductor_config.patch("triton.mix_order_reduction_row_groups", False)
     def test_row_groups_disabled(self):
         self.check_row_groups(_row_groups_norm_bwd, self.norm_inputs(8192, 16, 128), 0)

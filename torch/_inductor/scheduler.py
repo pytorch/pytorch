@@ -850,6 +850,11 @@ class MixOrderReduction:
             if not isinstance(node, SchedulerNode):
                 raise AssertionError("expected node to be a SchedulerNode")
             loop_body = node._body
+            if not loop_body.var_ranges:
+                # A node without loops, such as a scalar epilogue of a full
+                # reduction, loads every buffer at fixed elements: a broadcast,
+                # like a stride of 0 below.
+                continue
             entries = loop_body.memory_usage[MemoryUsageType.LOAD]
             index_names = [e.index_name for e in entries if e.buffer_name == buf]
 
