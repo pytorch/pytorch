@@ -53,10 +53,11 @@ from torch.nn.functional import scaled_mm, ScalingType  # type: ignore[attr-defi
 from torch.testing import FileCheck
 from torch.testing._internal.common_device_type import largeTensorTest
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
 )
-from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_CPU, HAS_GPU
+from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_CPU
 from torch.utils._triton import (
     has_datacenter_blackwell_tma_device,
     has_triton_stable_tma_api,
@@ -138,6 +139,8 @@ def _check_tma_descriptors(
 
 @instantiate_parametrized_tests
 class TestMaxAutotuneBlackwell(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
     @unittest.skipIf(
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
@@ -652,78 +655,6 @@ class TestMaxAutotuneBlackwell(TestCase):
 
         torch.testing.assert_close(c_actual, c_expected, atol=1e-2, rtol=1e-2)
 
-    def test_resolved_host_tma_descriptor_args_symbolic_block_shape(self):
-        from types import SimpleNamespace
-
-        from torch._inductor.codegen.triton import TritonKernel
-
-        # A block shape naming an autotuned kernel arg stays a name for the
-        # launcher to look up per config; anything else resolves to a value.
-        signature = [SimpleNamespace(name="XBLOCK")]
-        kernel = SimpleNamespace(
-            args=SimpleNamespace(
-                python_argdefs=lambda: ([], [], signature, []),
-                output_buffers={"buf1": "out_ptr0"},
-                inplace_buffers={},
-            ),
-            persistent_reduction=False,
-            body_fixed_blocks=lambda _sig_arg_names: {},
-            host_tma_descriptor_args={
-                "in_ptr0": SimpleNamespace(
-                    block_shape=["XBLOCK", 128, "YBLOCK"],
-                    shape=[1024, "s0"],
-                    strides=["s0", 1],
-                ),
-                "out_ptr0": SimpleNamespace(
-                    block_shape=["XBLOCK"], shape=[1024], strides=[1]
-                ),
-            },
-        )
-
-        resolved = TritonKernel.resolved_host_tma_descriptor_args(kernel)
-
-        self.assertEqual(
-            resolved["in_ptr0"],
-            {
-                "block_shape": ["XBLOCK", 128, "YBLOCK"],
-                "shape": [1024, "s0"],
-                "strides": ["s0", 1],
-            },
-        )
-        # Outputs are marked so the launcher never clones them.
-        self.assertTrue(resolved["out_ptr0"]["is_output"])
-        # An already-resolved dict passes through untouched.
-        kernel.host_tma_descriptor_args = {"in_ptr1": {"block_shape": [64]}}
-        self.assertEqual(
-            TritonKernel.resolved_host_tma_descriptor_args(kernel),
-            {"in_ptr1": {"block_shape": [64]}},
-        )
-
-    def test_host_tma_requires_launch_invariant_shape_and_strides(self):
-        from types import SimpleNamespace
-
-        import sympy
-
-        from torch._inductor.codegen.triton import TritonKernel
-
-        def materializable(shape, strides):
-            indexing = SimpleNamespace(
-                block_shape=[sympy.Symbol("XBLOCK", integer=True)],
-                shape=shape,
-                strides=strides,
-            )
-            return TritonKernel._is_host_tma_materializable(indexing, torch.float32)
-
-        s0, ps0, u0 = (sympy.Symbol(n, integer=True) for n in ("s0", "ps0", "u0"))
-        self.assertTrue(materializable([1024, s0], [s0, 1]))
-        self.assertTrue(materializable([ps0, u0], [u0, 1]))
-        # A range, loop-index or loaded value would differ per tile, so one
-        # host-built descriptor can't describe the access.
-        for name in ("x0", "r0_0", "i0", "tmp0"):
-            sym = sympy.Symbol(name, integer=True)
-            self.assertFalse(materializable([1024, 1024], [sym, 1]), name)
-            self.assertFalse(materializable([sym, 1024], [1024, 1]), name)
-
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need the stable Triton TMA API")
     def test_host_tma_keeps_dynamic_epilogue_access_in_kernel(self):
         from types import SimpleNamespace
@@ -756,20 +687,6 @@ class TestMaxAutotuneBlackwell(TestCase):
             # The launcher can't resolve s0, so a template epilogue access with
             # a dynamic dim must keep its in-kernel descriptor.
             self.assertFalse(materializable([s0], can_lift=True))
-
-    def test_host_tma_never_clones_misaligned_output(self):
-        from torch._inductor.runtime.triton_heuristics import _host_tma_aligned
-
-        storage = torch.arange(17, dtype=torch.float32)
-        view = storage[1:]
-        self.assertNotEqual(view.data_ptr() % 16, 0)
-        # An input may be cloned to an aligned copy...
-        copy = _host_tma_aligned(view, "in_ptr0")
-        self.assertEqual(copy.data_ptr() % 16, 0)
-        self.assertEqual(copy, view)
-        # ...but the kernel's writes to a cloned output would be lost.
-        with self.assertRaisesRegex(RuntimeError, "output out_ptr0 is not"):
-            _host_tma_aligned(view, "out_ptr0", is_output=True)
 
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need the stable Triton TMA API")
     def test_host_tma_launchers_raise_for_misaligned_output(self):
@@ -959,9 +876,103 @@ class TestMaxAutotuneBlackwell(TestCase):
         FileCheck().check("'arg_A': '*").run(code[0])
 
 
+class TestBlackwellHostTMALogic(TestCase):
+    """Host-side TMA descriptor logic that does not require a device."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_resolved_host_tma_descriptor_args_symbolic_block_shape(self):
+        from types import SimpleNamespace
+
+        from torch._inductor.codegen.triton import TritonKernel
+
+        # A block shape naming an autotuned kernel arg stays a name for the
+        # launcher to look up per config; anything else resolves to a value.
+        signature = [SimpleNamespace(name="XBLOCK")]
+        kernel = SimpleNamespace(
+            args=SimpleNamespace(
+                python_argdefs=lambda: ([], [], signature, []),
+                output_buffers={"buf1": "out_ptr0"},
+                inplace_buffers={},
+            ),
+            persistent_reduction=False,
+            body_fixed_blocks=lambda _sig_arg_names: {},
+            host_tma_descriptor_args={
+                "in_ptr0": SimpleNamespace(
+                    block_shape=["XBLOCK", 128, "YBLOCK"],
+                    shape=[1024, "s0"],
+                    strides=["s0", 1],
+                ),
+                "out_ptr0": SimpleNamespace(
+                    block_shape=["XBLOCK"], shape=[1024], strides=[1]
+                ),
+            },
+        )
+
+        resolved = TritonKernel.resolved_host_tma_descriptor_args(kernel)
+
+        self.assertEqual(
+            resolved["in_ptr0"],
+            {
+                "block_shape": ["XBLOCK", 128, "YBLOCK"],
+                "shape": [1024, "s0"],
+                "strides": ["s0", 1],
+            },
+        )
+        # Outputs are marked so the launcher never clones them.
+        self.assertTrue(resolved["out_ptr0"]["is_output"])
+        # An already-resolved dict passes through untouched.
+        kernel.host_tma_descriptor_args = {"in_ptr1": {"block_shape": [64]}}
+        self.assertEqual(
+            TritonKernel.resolved_host_tma_descriptor_args(kernel),
+            {"in_ptr1": {"block_shape": [64]}},
+        )
+
+    def test_host_tma_requires_launch_invariant_shape_and_strides(self):
+        from types import SimpleNamespace
+
+        import sympy
+
+        from torch._inductor.codegen.triton import TritonKernel
+
+        def materializable(shape, strides):
+            indexing = SimpleNamespace(
+                block_shape=[sympy.Symbol("XBLOCK", integer=True)],
+                shape=shape,
+                strides=strides,
+            )
+            return TritonKernel._is_host_tma_materializable(indexing, torch.float32)
+
+        s0, ps0, u0 = (sympy.Symbol(n, integer=True) for n in ("s0", "ps0", "u0"))
+        self.assertTrue(materializable([1024, s0], [s0, 1]))
+        self.assertTrue(materializable([ps0, u0], [u0, 1]))
+        # A range, loop-index or loaded value would differ per tile, so one
+        # host-built descriptor can't describe the access.
+        for name in ("x0", "r0_0", "i0", "tmp0"):
+            sym = sympy.Symbol(name, integer=True)
+            self.assertFalse(materializable([1024, 1024], [sym, 1]), name)
+            self.assertFalse(materializable([sym, 1024], [1024, 1]), name)
+
+    def test_host_tma_never_clones_misaligned_output(self):
+        from torch._inductor.runtime.triton_heuristics import _host_tma_aligned
+
+        storage = torch.arange(17, dtype=torch.float32)
+        view = storage[1:]
+        self.assertNotEqual(view.data_ptr() % 16, 0)
+        # An input may be cloned to an aligned copy...
+        copy = _host_tma_aligned(view, "in_ptr0")
+        self.assertEqual(copy.data_ptr() % 16, 0)
+        self.assertEqual(copy, view)
+        # ...but the kernel's writes to a cloned output would be lost.
+        with self.assertRaisesRegex(RuntimeError, "output out_ptr0 is not"):
+            _host_tma_aligned(view, "out_ptr0", is_output=True)
+
+
 @instantiate_parametrized_tests
 class TestBlackwellTMAStoreFusion(TestCase):
     """Tests for TMA store with fused pointwise epilogues on Blackwell."""
+
+    hw_classification = HardwareClassification.CUDA
 
     @staticmethod
     def _make_tma_store_test_config(epilogue_subtile: int) -> BlackwellGPUGemmConfig:
@@ -1108,6 +1119,8 @@ class TestBlackwellTMAStoreFusion(TestCase):
 @instantiate_parametrized_tests
 class TestBlackwellTMALoadFusion(TestCase):
     """Tests for TMA load with fused pointwise epilogues on Blackwell."""
+
+    hw_classification = HardwareClassification.CUDA
 
     @staticmethod
     def _make_tma_load_test_config(epilogue_subtile: int) -> BlackwellGPUGemmConfig:
@@ -1886,6 +1899,8 @@ class TestBlackwellTMALoadFusion(TestCase):
 class TestBlackwellExhaustiveConfigs(TestCase):
     """Tests for exhaustive config generation for Blackwell templates."""
 
+    hw_classification = HardwareClassification.GENERIC
+
     # Expected valid values for each parameter based on _generate_exhaustive_configs
     VALID_BLOCK_SIZES = {32, 64, 128, 256}
     VALID_GROUP_M = {8}
@@ -1994,6 +2009,8 @@ class TestBlackwellExhaustiveConfigs(TestCase):
 
 
 class TestBlackwellAutoWSConstraints(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_two_ctas_allows_all_pipeline_depths(self):
         kwargs = {
             "BLOCK_M": 128,
@@ -2110,6 +2127,8 @@ class TestBlackwellAutoWSConstraints(TestCase):
 class TestBlackwellAutoWSConfigs(TestCase):
     """autoWS config selection for the Blackwell persistent-TMA template."""
 
+    hw_classification = HardwareClassification.CUDA
+
     @parametrize(
         "op_name,heuristic_cls",
         (
@@ -2219,6 +2238,8 @@ class TestBlackwellAutoWSConfigs(TestCase):
 
 @instantiate_parametrized_tests
 class TestBlackwellBMMTemplate(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
     def _compile_blackwell_bmm(
         self,
         fn,
@@ -2847,8 +2868,6 @@ class TestBlackwellBMMTemplate(TestCase):
 
 
 if __name__ == "__main__":
-    from torch._inductor.utils import is_big_gpu
-
     # Set env to make it work in CI.
-    if HAS_GPU and HAS_CPU and is_big_gpu():
+    if HAS_CPU:
         run_tests()
