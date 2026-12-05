@@ -9,8 +9,12 @@ from typing import Any, TypeAlias
 
 import torch
 from torch._dynamo.utils import counters
-from torch._prims_common import is_contiguous_or_false
-from torch.fx.experimental.symbolic_shapes import free_symbols, guard_or_false
+from torch._prims_common import is_contiguous_or_false, make_contiguous_strides_for
+from torch.fx.experimental.symbolic_shapes import (
+    free_symbols,
+    guard_or_false,
+    statically_known_true,
+)
 from torch.utils._ordered_set import OrderedSet
 
 from ..pattern_matcher import (
@@ -1504,10 +1508,11 @@ def calculate_fused_tensor_size(split_node: torch.fx.Node, indices: list[int]) -
     """
     Calculate the fused tensor size in the indices
     """
+    _, split_sections, _ = _get_split_args_default(split_node)
     fused_tensor_size = 0
-    for i in range(len(split_node.args[1])):  # type: ignore[arg-type]
+    for i in range(len(split_sections)):  # type: ignore[arg-type]
         if i in indices:
-            fused_tensor_size += split_node.args[1][i]  # type: ignore[operator, assignment, index]
+            fused_tensor_size += split_sections[i]  # type: ignore[operator, assignment, index]
     # pyrefly: ignore [bad-return]
     return fused_tensor_size
 
@@ -1633,61 +1638,131 @@ def mutate_cat_node(match: Match, split_sections: list[int], dim: int):
         return
     graph = match.graph
     split_node = next(node for node in match.nodes if node.target is torch.split)
-    _split_input, _split_size, split_dim = _get_split_args_default(split_node)
-    # if the cat and split have different dims, return
-    # Find the next users (i.e. users after the getitem)
-    next_users = find_next_users(split_node)
-    for cat_user in next_users:
-        if cat_user.target is torch.cat:
-            cat_dim = get_arg_value(cat_user, 1, "dim") or 0
-            # check that all getitems in the cat_user from the same node
-            # check the input of the cat has all getitem from the split
-            if split_dim != cat_dim or not has_same_parent_node(cat_user):
-                continue
-            # find the index of getitems to be cat
-            indices, idx_to_getitem = [], {}
-            for getitem in cat_user.args[0]:  # type: ignore[union-attr]
-                indices.append(getitem.args[1])  # type: ignore[union-attr]
-                idx_to_getitem[getitem.args[1]] = getitem  # type: ignore[union-attr]
-            # the getitems to be merged must be consecutive, otherwise
-            # returned sliced tensor could be wrong
-            if not is_sorted_and_consecutive(indices):  # type: ignore[arg-type]
-                continue
-            # case 1: the cat uses all getitems from the split
-            if len(split_sections) == len(cat_user.args[0]):  # type: ignore[arg-type]
-                # replace the users of the cat node to be the input of the split node
-                cat_user.replace_all_uses_with(split_node.args[0])  # type: ignore[arg-type]
-                # remove the cat node
-                graph.erase_node(cat_user)
-                counters[backend]["mutate_cat_pass"] += 1
-            # case 2: the cat uses some getitems from the split
-            elif is_node_meta_valid(split_node.args[0]):  # type: ignore[arg-type]
-                # check the split dim, and construct the slice tuple
-                start_fused_size = calculate_fused_tensor_size(
-                    split_node,
-                    list(range(indices[0])),  # type: ignore[arg-type]
-                )
-                end_fused_size = start_fused_size + calculate_fused_tensor_size(
-                    split_node,
-                    indices,  # type: ignore[arg-type]
-                )
-                slice_list = []
-                for i in range(len(split_node.args[0].meta["example_value"].shape)):  # type: ignore[union-attr]
-                    if i != split_dim:
-                        slice_list.append(slice(None, None, None))
-                    else:
-                        slice_list.append(slice(start_fused_size, end_fused_size, None))
-                with graph.inserting_after(split_node):
-                    slice_node = graph.call_function(
-                        operator.getitem,
-                        args=(split_node.args[0], tuple(slice_list)),
-                    )
-                    cat_user.replace_all_uses_with(slice_node)
-                    slice_node.meta.update(cat_user.meta)
+    split_input, _split_size, split_dim = _get_split_args_default(split_node)
+    if (
+        split_input is None
+        or not isinstance(split_dim, int)
+        or isinstance(split_dim, bool)
+    ):
+        return
+    meta_val = split_input.meta.get("example_value")
+    if meta_val is None:
+        meta_val = split_input.meta.get("val")
+    ndim = meta_val.dim() if isinstance(meta_val, torch.Tensor) else None
+    if ndim is not None:
+        if split_dim < 0:
+            split_dim += ndim
+        if not (0 <= split_dim < ndim):
+            return
+    # Only rewrite the matched cat node so pattern matcher mutation-region
+    # checks between split_node and cat_user are never bypassed.
+    cat_user = match.output_node()
+    if cat_user.target is not torch.cat:
+        return
+    cat_dim = get_arg_value(cat_user, 1, "dim")
+    if cat_dim is None:
+        cat_dim = 0
+    if not isinstance(cat_dim, int) or isinstance(cat_dim, bool):
+        return
+    if ndim is not None and cat_dim < 0:
+        cat_dim += ndim
+    # check that all getitems in the cat_user come from this split_node
+    cat_inputs = get_arg_value(cat_user, 0, "tensors")
+    if (
+        cat_user.kwargs.get("out") is not None
+        or split_dim != cat_dim
+        or not isinstance(cat_inputs, (list, tuple))
+        or not cat_inputs
+        or not all(
+            isinstance(arg, torch.fx.Node)
+            and arg.target == operator.getitem
+            and arg.args[0] is split_node
+            for arg in cat_inputs
+        )
+    ):
+        return
+    # The replacement clone produces canonical contiguous strides, so require
+    # cat tensor metadata proving its exact strides match (e.g. skip
+    # channels-last outputs including singleton-channel tensors where
+    # is_contiguous() is True but stride(1) == 1).
+    cat_meta = cat_user.meta.get("example_value")
+    if cat_meta is None:
+        cat_meta = cat_user.meta.get("val")
+    if not isinstance(cat_meta, torch.Tensor) or cat_meta.layout != torch.strided:
+        return
+    expected_strides = make_contiguous_strides_for(cat_meta.shape)
+    if not all(
+        statically_known_true(actual == expected)
+        for actual, expected in zip(cat_meta.stride(), expected_strides)
+    ):
+        return
+    # find the index of getitems to be cat
+    num_sections = len(split_sections)
+    indices = []
+    for getitem in cat_inputs:
+        idx = getitem.args[1]  # type: ignore[union-attr]
+        if (
+            not isinstance(idx, int)
+            or isinstance(idx, bool)
+            or not (0 <= idx < num_sections)
+        ):
+            return
+        indices.append(idx)
+    # the getitems to be merged must be consecutive, otherwise
+    # returned sliced tensor could be wrong
+    if not is_sorted_and_consecutive(indices):
+        return
+    # case 1: the cat uses all getitems from the split
+    if num_sections == len(cat_inputs):
+        # clone preserves torch.cat's fresh contiguous storage so later
+        # in-place mutations on the input or cat result do not alias
+        with graph.inserting_before(cat_user):
+            clone_node = graph.call_function(
+                torch.clone,
+                args=(split_input,),
+                kwargs={"memory_format": torch.contiguous_format},
+            )
+            cat_user.replace_all_uses_with(clone_node)
+            clone_node.meta.update(cat_user.meta)
+        # remove the cat node
+        graph.erase_node(cat_user)
+        counters[backend]["mutate_cat_pass"] += 1
+    # case 2: the cat uses some getitems from the split
+    elif ndim is not None and all(
+        isinstance(s, int) and not isinstance(s, bool) and s >= 0
+        for s in split_sections
+    ):
+        # check the split dim, and construct the slice tuple
+        start_fused_size = calculate_fused_tensor_size(
+            split_node,
+            list(range(indices[0])),
+        )
+        end_fused_size = start_fused_size + calculate_fused_tensor_size(
+            split_node,
+            indices,
+        )
+        slice_list = []
+        for i in range(ndim):
+            if i != split_dim:
+                slice_list.append(slice(None, None, None))
+            else:
+                slice_list.append(slice(start_fused_size, end_fused_size, None))
+        with graph.inserting_before(cat_user):
+            slice_node = graph.call_function(
+                operator.getitem,
+                args=(split_input, tuple(slice_list)),
+            )
+            clone_node = graph.call_function(
+                torch.clone,
+                args=(slice_node,),
+                kwargs={"memory_format": torch.contiguous_format},
+            )
+            cat_user.replace_all_uses_with(clone_node)
+            clone_node.meta.update(cat_user.meta)
 
-                # remove the cat node
-                graph.erase_node(cat_user)
-                counters[backend]["mutate_cat_pass"] += 1
+        # remove the cat node
+        graph.erase_node(cat_user)
+        counters[backend]["mutate_cat_pass"] += 1
 
 
 getitem_split_aten = ListOf(
