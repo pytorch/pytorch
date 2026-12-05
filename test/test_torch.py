@@ -1791,10 +1791,11 @@ class TestTorchDeviceType(TestCase):
         res = module(input)
         grad = torch.ones_like(res)
 
+        # The CUDA backward no longer alerts; the XPU kernels live in torch-xpu-ops and still do.
         self.check_nondeterministic_alert(
             lambda: res.backward(grad, retain_graph=True),
             f'reflection_pad1d_backward_out_{device_type}',
-            device_type in NONDETERMINISTIC_ALERT_DEVICES)
+            device_type == 'xpu')
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_nondeterministic_alert_ReflectionPad3d(self, device):
@@ -1804,10 +1805,11 @@ class TestTorchDeviceType(TestCase):
         res = module(input)
         grad = torch.ones_like(res)
 
+        # The CUDA backward no longer alerts; the XPU kernels live in torch-xpu-ops and still do.
         self.check_nondeterministic_alert(
             lambda: res.backward(grad, retain_graph=True),
             f'reflection_pad3d_backward_out_{device_type}',
-            device_type in NONDETERMINISTIC_ALERT_DEVICES)
+            device_type == 'xpu')
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_nondeterministic_alert_ReplicationPad1d(self, device):
