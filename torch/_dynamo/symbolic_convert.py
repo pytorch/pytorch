@@ -6622,6 +6622,47 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         self.instruction_pointer = None
         raise ReturnValueOp
 
+    def _unnamed_scope_source_from_new_cls(self) -> Source | None:
+        # Target namedtuple's exec-built __new__(_cls, ...): skip unrealized lazies
+        # so no guards are added, and accept a path only if it resolves back to
+        # these exact globals.
+        if self.f_code.co_argcount < 1 or not self.f_code.co_varnames:
+            return None
+        cls_var = self.symbolic_locals.get(self.f_code.co_varnames[0])
+        if isinstance(cls_var, LazyVariableTracker):
+            if not cls_var.is_realized():
+                return None
+            cls_var = cls_var.realize()
+        if not isinstance(cls_var, UserDefinedClassVariable):
+            return None
+        cls = cls_var.value
+        mod_name = getattr(cls, "__module__", None)
+        qualname = getattr(cls, "__qualname__", None)
+        if (
+            not isinstance(mod_name, str)
+            or "torch_package" in mod_name
+            or not isinstance(qualname, str)
+            or "<locals>" in qualname.split(".")
+        ):
+            return None
+        mod = sys.modules.get(mod_name)
+        if not isinstance(mod, types.ModuleType):
+            return None
+        obj: Any = mod
+        try:
+            for attr in qualname.split("."):
+                obj = getattr(obj, attr)
+        except AttributeError:
+            return None
+        if obj is not cls:
+            return None
+        if getattr(getattr(cls, "__new__", None), "__globals__", None) is not self.f_globals:
+            return None
+        src: Source = self.import_source(mod_name, mod)
+        return self.output.get_chained_attr_source(
+            src, f"{qualname}.__new__.__globals__"
+        )
+
     def get_globals_source_and_value(
         self, name: str
     ) -> tuple[Any, VariableTracker, Source]:
@@ -6653,6 +6694,12 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
                 self.output.unnamed_scope_sources.setdefault(
                     globals_name, AttrSource(source, "__globals__")
                 )
+            elif (
+                self.package is not None
+                and globals_name not in self.output.unnamed_scope_sources
+                and (fallback := self._unnamed_scope_source_from_new_cls()) is not None
+            ):
+                self.output.unnamed_scope_sources[globals_name] = fallback
             globals_source = GlobalSource(globals_name)
             fglobals_value = self.f_globals  # type: ignore[assignment]
             # Don't use lazy vt because we will do a setattr afterwards
