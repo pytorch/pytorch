@@ -1032,7 +1032,8 @@ class FlopCounterMode:
             custom_mapping: dict[Any, Any] | None = None,
             skip_unsupported: bool = False) -> None:
         super().__init__()
-        self.flop_counts: dict[str, dict[Any, int]] = defaultdict(lambda: defaultdict(int))
+        # Inner map .update() replaces existing counts, matching dict.update.
+        self.flop_counts: dict[str, dict[Any, int]] = defaultdict(lambda: defaultdict(int))  # noqa: B910
         self.depth = depth
         self.display = display
         self.skip_unsupported = skip_unsupported

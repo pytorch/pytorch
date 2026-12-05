@@ -1,5 +1,5 @@
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import Any, Literal, Optional
 
@@ -375,9 +375,9 @@ class OverlapPreservingBucketer:
             and all_buckets is not None
         ):
             log_strs: list[str] = []
-            stats_num_buckets_per_key = defaultdict(int)
-            stats_num_bucketed_collectives_per_key = defaultdict(int)
-            stats_num_total_collectives_per_key = defaultdict(int)
+            stats_num_buckets_per_key = Counter()
+            stats_num_bucketed_collectives_per_key = Counter()
+            stats_num_total_collectives_per_key = Counter()
 
             def _bucket_key(node):
                 return get_full_bucket_key(node, self.bucket_mode)

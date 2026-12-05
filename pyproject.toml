@@ -546,6 +546,9 @@ external = [
     "P201",
     "P204",
     "T484",
+    # flake8-bugbear enforces B910. Ruff 0.14.4 does not implement it, so
+    # `# noqa: B910` has to be listed here for RUF100.
+    "B910",
     # Codes that are preview-only in ruff, so flake8 is still the enforcer.
     # As ruff promotes these out of preview, move them to flake8's ignore list.
     "B901",

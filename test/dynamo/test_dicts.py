@@ -1344,7 +1344,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
                 return key * 2
 
         def fn():
-            dd = defaultdict(int)
+            dd = defaultdict(int)  # noqa: B910
             return dict.__getitem__(dd, "a"), dict(dd), dict.__getitem__(Missing(), 3)
 
         self.assertEqual(fn(), torch.compile(fn, backend="eager", fullgraph=True)())
@@ -1460,7 +1460,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
         x = torch.randn(4)
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
 
-        d1, d2 = defaultdict(int), defaultdict(int)
+        d1, d2 = defaultdict(int), defaultdict(int)  # noqa: B910
 
         self.assertEqual(fn(d1, x), opt_fn(d2, x))
         self.assertEqual(d1, d2)
@@ -2796,7 +2796,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
     def test_defaultdict_inplace_union_preserves_factory(self):
         def f():
-            d = defaultdict(int, {1: 1, 2: 2})
+            d = defaultdict(int, {1: 1, 2: 2})  # noqa: B910
             d |= [(0, "zero"), (1, "one")]
             result = d.__ior__({3: "three"})
             return (
@@ -2987,7 +2987,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
         """as_python_constant should return defaultdict, not plain dict."""
 
         def f(x):
-            dd = defaultdict(int, a=1, b=2)
+            dd = defaultdict(int, a=1, b=2)  # noqa: B910
             # isinstance triggers as_python_constant internally for
             # constant folding the type check
             assert isinstance(dd, defaultdict)  # noqa: S101
@@ -3242,7 +3242,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(eager_d, compiled_d)
 
     def test_dict_union_result_type(self):
-        def_dict = defaultdict(int, {1: 1, 2: 2})
+        def_dict = defaultdict(int, {1: 1, 2: 2})  # noqa: B910
         ord_dict = OrderedDict({3: 3, 4: 4})
         base_dict = {5: 5, 6: 6}
 

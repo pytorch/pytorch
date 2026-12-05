@@ -4,7 +4,7 @@ import inspect
 import operator
 import sys
 import unittest
-from collections import defaultdict
+from collections import Counter
 from contextlib import contextmanager
 from unittest import mock
 
@@ -1073,7 +1073,7 @@ class GraphModule(torch.nn.Module):
     def test__enter__exit_autocast_function_mode(self):
         class FunctionCount(torch.overrides.TorchFunctionMode):
             def __init__(self):
-                self.counts = defaultdict(int)
+                self.counts = Counter()
 
             def __torch_function__(self, func, types, args, kwargs=None):
                 self.counts[func] += 1

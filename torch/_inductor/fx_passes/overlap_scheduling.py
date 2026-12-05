@@ -571,7 +571,7 @@ class OverlapScheduler:
         self.on_path_ready: list[tuple[object, fx.Node]] = []
         self.off_path_ready: list[tuple[object, fx.Node]] = []
         # Track potential bucket sizes for off-path collectives (for batch scheduling)
-        self.off_path_ready_potential_buckets: dict[object, int] = defaultdict(int)
+        self.off_path_ready_potential_buckets: dict[object, int] = Counter()
 
         for node in self.nodes:
             if self.in_degree[node] == 0:

@@ -3,7 +3,7 @@ import copy
 import json
 import re
 import weakref
-from collections import defaultdict
+from collections import Counter
 from typing import Any
 
 import torch
@@ -244,7 +244,7 @@ class CommDebugMode(TorchDispatchMode):
     def __init__(self):
         super().__init__()
         self.supports_higher_order_operators = True
-        self.comm_counts: dict[Any, int] = defaultdict(int)
+        self.comm_counts: dict[Any, int] = Counter()
         self.comm_module_counts = {}
         self.comm_module_operation_counts = {}
         self.comm_registry = set()
@@ -589,8 +589,8 @@ class CommDebugMode(TorchDispatchMode):
         self.comm_counts.clear()
         self.comm_module_counts.clear()
         self.comm_module_counts["Global"] = {}
-        self.comm_module_counts["Global"]["forward"] = defaultdict(int)
-        self.comm_module_counts["Global"]["backward"] = defaultdict(int)
+        self.comm_module_counts["Global"]["forward"] = Counter()
+        self.comm_module_counts["Global"]["backward"] = Counter()
 
         self.comm_module_operation_counts.clear()
 
@@ -714,10 +714,10 @@ class CommDebugMode(TorchDispatchMode):
                 self.comm_module_counts[self.advanced_module_tracker.name] = {}
                 self.comm_module_counts[self.advanced_module_tracker.name][
                     "forward"
-                ] = defaultdict(int)
+                ] = Counter()
                 self.comm_module_counts[self.advanced_module_tracker.name][
                     "backward"
-                ] = defaultdict(int)
+                ] = Counter()
             self.comm_module_counts[self.advanced_module_tracker.name][key][
                 func_packet
             ] += 1
@@ -730,8 +730,8 @@ class CommDebugMode(TorchDispatchMode):
                 if par != self.advanced_module_tracker.name:
                     if par not in self.comm_module_counts:
                         self.comm_module_counts[par] = {}
-                        self.comm_module_counts[par]["forward"] = defaultdict(int)
-                        self.comm_module_counts[par]["backward"] = defaultdict(int)
+                        self.comm_module_counts[par]["forward"] = Counter()
+                        self.comm_module_counts[par]["backward"] = Counter()
                     self.comm_module_counts[par][key][func_packet] += 1
 
         # if tensor op uses fake tensors, return

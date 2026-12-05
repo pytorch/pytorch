@@ -964,7 +964,8 @@ class FakeTensorUpdater:
         """Update FakeTensors on self.graph. We will try to do the minimum amount of work.
 
         Returns the number of nodes updated, including recursive updates on subgraphs."""
-        existing_storages: defaultdict[int, int] = defaultdict(int)
+        # Missing-key reads insert entries that later membership checks observe.
+        existing_storages: defaultdict[int, int] = defaultdict(int)  # noqa: B910
         for node in self.gm.graph.nodes:
             if storage := get_node_storage(node):
                 existing_storages[storage] += 1
