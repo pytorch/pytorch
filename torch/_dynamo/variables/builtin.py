@@ -2864,14 +2864,25 @@ class BuiltinVariable(TypeVariable):
         return variables.SuperVariable.create(a, b)
 
     def call_classmethod(
-        self, tx: "InstructionTranslatorBase", func: VariableTracker
+        self,
+        tx: "InstructionTranslatorBase",
+        *args: VariableTracker,
+        **kwargs: VariableTracker,
     ) -> VariableTracker:
-        return variables.ClassMethodVariable.create(func)
+        # cm_init: _PyArg_NoKeywords, then PyArg_UnpackTuple(args, name, 1, 1)
+        no_keywords(tx, "classmethod", kwargs)
+        check_positional(tx, "classmethod", len(args), 1, 1)
+        return variables.ClassMethodVariable.create(args[0])
 
     def call_staticmethod(
-        self, tx: "InstructionTranslatorBase", func: VariableTracker
+        self,
+        tx: "InstructionTranslatorBase",
+        *args: VariableTracker,
+        **kwargs: VariableTracker,
     ) -> VariableTracker:
-        return variables.StaticMethodVariable.create(func)
+        no_keywords(tx, "staticmethod", kwargs)
+        check_positional(tx, "staticmethod", len(args), 1, 1)
+        return variables.StaticMethodVariable.create(args[0])
 
     def call_next(
         self,
@@ -3636,8 +3647,8 @@ class HasAttrBuiltinVariable(BuiltinVariable):
             args = [
                 a.realize() if isinstance(a, LazyVariableTracker) else a for a in args
             ]
-        if len(args) != 2 or kwargs:
-            raise_observed_exception(TypeError, tx)
+        no_keywords(tx, "hasattr", kwargs)
+        check_positional(tx, "hasattr", len(args), 2, 2)
         from .object_protocol import generic_hasattr
 
         obj, attr = args
