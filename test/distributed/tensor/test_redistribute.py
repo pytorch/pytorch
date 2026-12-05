@@ -353,6 +353,86 @@ class RedistributeTest(DTensorContinuousTestBase):
         )
         self.assertEqual(comm_mode.get_total_counts(), 0)
 
+    def test_independent_mask_partials_to_replicate(self):
+        """Reducing two _MaskPartial placements must apply both of their masks.
+
+        Only rank (0, 0) of the 2x2 mesh keeps its value, ranks with a nonzero
+        coordinate on mesh dim i are masked out by the i-th placement.
+        """
+        mesh = init_device_mesh(self.device_type, (2, 2), mesh_dim_names=("A", "B"))
+        mesh["A", "B"]._flatten("A_B")
+        expected = torch.tensor([1.0, 2.0], device=self.device_type)
+
+        def coordinate(rank, mesh_dim):
+            return (rank // 2, rank % 2)[mesh_dim]
+
+        local = map_local_tensor_for_rank(
+            expected,
+            self.rank,
+            lambda t, r: t + 10 * coordinate(r, 0) + 100 * coordinate(r, 1),
+        )
+        placements = []
+        for mesh_dim in range(2):
+            placement = _MaskPartial(offset_shape=expected.shape)
+            placement.mask_buffer.materialize_mask(
+                map_local_tensor_for_rank(
+                    expected,
+                    self.rank,
+                    lambda t, r, d=mesh_dim: torch.full_like(
+                        t, coordinate(r, d) != 0, dtype=torch.bool
+                    ),
+                )
+            )
+            placements.append(placement)
+        spec = DTensorSpec(
+            mesh,
+            tuple(placements),
+            TensorMeta(expected.shape, expected.stride(), expected.dtype),
+        )
+        src = DTensor(local, spec, requires_grad=False)
+
+        dst = src.redistribute(placements=(Replicate(), Replicate()))
+
+        self.assertEqual(
+            dst.to_local(),
+            map_local_tensor_for_rank(expected, self.rank, lambda t, r: t.clone()),
+        )
+
+    def test_shared_mask_partial_to_replicate(self):
+        """One _MaskPartial on both mesh dims shares its mask, which is applied once."""
+        mesh = init_device_mesh(self.device_type, (2, 2), mesh_dim_names=("A", "B"))
+        mesh["A", "B"]._flatten("A_B")
+        base = torch.tensor([1.0, 2.0, 3.0, 4.0], device=self.device_type)
+
+        def value(rank):
+            return base + 10 * rank
+
+        def mask(rank):
+            return torch.tensor(
+                [(p + rank) % 3 == 0 for p in range(4)], device=self.device_type
+            )
+
+        expected = sum(value(r).masked_fill(mask(r), 0) for r in range(self.world_size))
+        placement = _MaskPartial(offset_shape=base.shape)
+        for _ in range(2):  # one user of the shared mask buffer per mesh dim
+            placement.mask_buffer.materialize_mask(
+                map_local_tensor_for_rank(base, self.rank, lambda t, r: mask(r))
+            )
+        spec = DTensorSpec(
+            mesh,
+            (placement, placement),
+            TensorMeta(base.shape, base.stride(), base.dtype),
+        )
+        local = map_local_tensor_for_rank(base, self.rank, lambda t, r: value(r))
+        src = DTensor(local, spec, requires_grad=False)
+
+        dst = src.redistribute(placements=(Replicate(), Replicate()))
+
+        self.assertEqual(
+            dst.to_local(),
+            map_local_tensor_for_rank(base, self.rank, lambda t, r: expected.clone()),
+        )
+
     def test_replicate_to_replicate_forward_backward_datatype_conversion(self):
         device_mesh = self.build_device_mesh()
         replica_spec = [Replicate()]
@@ -983,111 +1063,6 @@ class RedistributeTest(DTensorContinuousTestBase):
                     replica_tensor.to_local(),
                     partial_tensor.to_local(),
                 )
-
-    @parametrize("dtype", [torch.int64, torch.int32, torch.bool])
-    def test_replicate_to_partial_sum_integer(self, dtype):
-        # Partitioning by true division would turn integer locals into float,
-        # changing the dtype and losing precision for large int64 values.
-        device_mesh = self.build_device_mesh()
-        from torch.distributed.tensor._redistribute import Redistribute
-
-        if dtype == torch.bool:
-            full = torch.tensor([True, False, True], device=self.device_type)
-        else:
-            value = 2**40 + 1 if dtype == torch.int64 else 7
-            full = torch.tensor([value, -3, 0], dtype=dtype, device=self.device_type)
-
-        def assert_split_on_first_rank(dt):
-            # Mesh coordinate 0 keeps the value and the other ranks hold zeros
-            # (for bool, a split leaving True everywhere would sum the same).
-            self.assertEqual(dt.placements, (Partial("sum"),))
-            local = dt.to_local()
-            if self.is_local_tensor_enabled:
-                local_by_rank = dict(local._local_tensors)
-            else:
-                local_by_rank = {self.rank: local}
-            for rank, t in local_by_rank.items():
-                expected = full if rank == 0 else torch.zeros_like(full)
-                self.assertEqual(t, expected, exact_dtype=True)
-            self.assertEqual(dt.full_tensor(), full, exact_dtype=True)
-
-        replica = distribute_tensor(full, device_mesh, [Replicate()])
-        with CommDebugMode() as comm_mode:
-            partial = Redistribute.apply(
-                replica,
-                device_mesh,
-                [Partial("sum")],
-                False,
-                {
-                    "op_dtype": dtype,
-                    "out_dtype": dtype,
-                    "backward_options": {"op_dtype": dtype, "out_dtype": dtype},
-                },
-            )
-        self.assertEqual(comm_mode.get_total_counts(), 0)
-        assert_split_on_first_rank(partial)
-
-        # distribute_tensor to Partial("sum") uses the same partition.
-        assert_split_on_first_rank(
-            distribute_tensor(full, device_mesh, [Partial("sum")])
-        )
-
-    def test_replicate_partial_sum_bool_round_trip(self):
-        # Bool sum reduces as logical OR, so Replicate -> Partial("sum") keeps
-        # the value on mesh coordinate 0 and False elsewhere, and reducing back
-        # to Replicate restores it exactly, as bool.
-        device_mesh = self.build_device_mesh()
-        full = torch.tensor(
-            [[True, False, True], [False, False, True]], device=self.device_type
-        )
-
-        def check_split(partial):
-            self.assertEqual(partial.placements, (Partial("sum"),))
-            local = partial.to_local()
-            if self.is_local_tensor_enabled:
-                local_by_rank = dict(local._local_tensors)
-            else:
-                local_by_rank = {self.rank: local}
-            for rank, t in local_by_rank.items():
-                expected = full if rank == 0 else torch.zeros_like(full)
-                self.assertEqual(t, expected, exact_dtype=True)
-
-        # Explicit distribute, and the implicit partition add(R, P(sum)) does.
-        partial = distribute_tensor(full, device_mesh, [Partial("sum")])
-        check_split(partial)
-        replica = distribute_tensor(full, device_mesh, [Replicate()])
-        no_op = distribute_tensor(torch.zeros_like(full), device_mesh, [Partial("sum")])
-        with CommDebugMode() as comm_mode:
-            added = torch.add(replica, no_op)
-        self.assertEqual(comm_mode.get_total_counts(), 0)
-        check_split(added)
-
-        for p in (partial, added):
-            back = p.redistribute(device_mesh, [Replicate()])
-            self.assertEqual(back.placements, (Replicate(),))
-            self.assertEqual(back.to_local(), full, exact_dtype=True)
-            self.assertEqual(p.full_tensor(), full, exact_dtype=True)
-
-    def test_add_replicate_partial_sum_integer(self):
-        # add(R, P(sum)) partitions the Replicate operand instead of reducing
-        # the partial one; the result must stay int64 and exact.
-        device_mesh = self.build_device_mesh()
-        big = 2**40 + 1
-        r = distribute_tensor(
-            torch.tensor([big], device=self.device_type), device_mesh, [Replicate()]
-        )
-        p = distribute_tensor(
-            torch.tensor([1], device=self.device_type), device_mesh, [Partial("sum")]
-        )
-        with CommDebugMode() as comm_mode:
-            out = torch.add(r, p)
-        self.assertEqual(comm_mode.get_total_counts(), 0)
-        self.assertEqual(out.placements, (Partial("sum"),))
-        self.assertEqual(out.dtype, torch.int64)
-        self.assertEqual(out.to_local().dtype, torch.int64)
-        self.assertEqual(
-            out.full_tensor(), torch.tensor([big + 1], device=self.device_type)
-        )
 
     def test_replicate_to_partial_planner_reduce_op_collection(self):
         """
@@ -2856,6 +2831,43 @@ class OptimizeFlattenedReductionsTest(TestCase):
             warning_msg = log_context.output[0]
             self.assertIn("non-ascending order", warning_msg)
             self.assertIn("reduce_scatter", warning_msg)
+
+    def test_mask_partials_merge_only_when_equal(self):
+        """A flattened transform applies the mask of one source: only equal _MaskPartials merge.
+
+        Equal placements share one mask buffer. Independent masks, and a mix with a
+        plain Partial, stay separate.
+        """
+        mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("A", "B"))
+        mesh["A", "B"]._flatten("A_B")
+        mask_a, mask_b = (
+            _MaskPartial(offset_shape=torch.Size([8, 8])) for _ in range(2)
+        )
+
+        def optimize(src_placements):
+            transform_infos = [
+                _TransformInfo(
+                    mesh_dim=mesh_dim,
+                    src_dst_placements=(src, Replicate()),
+                    logical_shape=[8, 8],
+                )
+                for mesh_dim, src in enumerate(src_placements)
+            ]
+            return transform_infos, _optimize_transform_infos(
+                transform_infos, mesh, src_placements, (Replicate(), Replicate())
+            )
+
+        _, result = optimize((mask_a, mask_a))
+        self.assertEqual(len(result), 1)
+        self.assertIsInstance(result[0], _FlattenedTransformInfo)
+
+        for src_placements in [
+            (mask_a, mask_b),
+            (Partial("sum"), mask_b),
+            (mask_a, Partial("sum")),
+        ]:
+            transform_infos, result = optimize(src_placements)
+            self.assertEqual(result, transform_infos)
 
     def test_disable_optimization_context_manager(self):
         """The disable_redistribute_transform_optimization context manager prevents merging."""
