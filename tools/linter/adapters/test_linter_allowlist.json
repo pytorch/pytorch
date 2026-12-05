@@ -245,7 +245,6 @@
   "test/dynamo/test_functions.py",
   "test/dynamo/test_fx_annotate.py",
   "test/dynamo/test_guard_serialization.py",
-  "test/dynamo/test_higher_order_ops.py",
   "test/dynamo/test_interop.py",
   "test/dynamo/test_len_protocol.py",
   "test/dynamo/test_list.py",
