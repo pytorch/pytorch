@@ -17,6 +17,7 @@
 #include <ATen/BlasBackend.h>
 #include <ATen/Context.h>
 #include <ATen/OpMathType.h>
+#include <optional>
 
 namespace at::cuda::blas {
 
@@ -71,13 +72,13 @@ template <typename Dtype, typename C_Dtype, typename std::enable_if<CUDABLAS_GEM
 void gemm(CUDABLAS_GEMM_ARGTYPES_AND_C_DTYPE(Dtype, C_Dtype));
 
 template <>
-void gemm<double>(CUDABLAS_GEMM_ARGTYPES(double));
+TORCH_CUDA_CU_API void gemm<double>(CUDABLAS_GEMM_ARGTYPES(double));
 template <>
-void gemm<float>(CUDABLAS_GEMM_ARGTYPES(float));
+TORCH_CUDA_CU_API void gemm<float>(CUDABLAS_GEMM_ARGTYPES(float));
 template <>
-void gemm<c10::complex<double>>(CUDABLAS_GEMM_ARGTYPES(c10::complex<double>));
+TORCH_CUDA_CU_API void gemm<c10::complex<double>>(CUDABLAS_GEMM_ARGTYPES(c10::complex<double>));
 template <>
-void gemm<c10::complex<float>>(CUDABLAS_GEMM_ARGTYPES(c10::complex<float>));
+TORCH_CUDA_CU_API void gemm<c10::complex<float>>(CUDABLAS_GEMM_ARGTYPES(c10::complex<float>));
 template <>
 void gemm<at::Half>(CUDABLAS_GEMM_ARGTYPES(at::Half));
 template <>
@@ -136,14 +137,17 @@ bool gemm_and_bias(
     // Pass a non-null c_ptr to compute D = alpha * A @ B + beta * C with C and D
     // at distinct addresses, which avoids having to copy C into D first.
     // c_ptr and bias are mutually exclusive (asserted): a bias is applied by the
-    // epilogue with beta == 0, so there is no C operand to point elsewhere. The
+    // epilogue with beta == 0, or is itself the C operand in the Split-K
+    // workaround in CUDABlas.cpp, so there is no C operand to point elsewhere. The
     // two live in one function because everything around the operands -- the
     // reduction-scheme masks, SM carveout, alignment preferences and heuristic
     // selection -- is identical, and duplicating it drifts.
     // c_ld is the leading dimension of C, which need not match result_ld: C and
     // D are separate tensors and may be padded differently.
-    // beta is ignored when a bias is supplied, since the epilogue applies the
-    // bias and the GEMM accumulates with beta == 0.
+    // beta is ignored when a bias is supplied: the epilogue applies the bias
+    // and the GEMM accumulates with beta == 0. The one exception is the
+    // fp16/bf16 Split-K workaround, which adds the bias as a C operand scaled
+    // by beta, and is therefore only used when beta == 1.
     const C_Dtype* c_ptr = nullptr,
     int64_t c_ld = 0,
     at::opmath_type<Dtype> beta = 1);
@@ -195,6 +199,32 @@ void scaled_gemm(
     float alpha_multiplier = 1.0f,
     const Tensor* device_beta = nullptr);
 
+enum class CublasGroupedScaleLayout : uint8_t {
+  Scalar,
+  PerBatchScalar,
+  Vec128F32,
+  Block128x128F32,
+  Vec32MnK4UE8M0,
+  Vec128MnK4UE8M0,
+};
+
+inline bool cublaslt_grouped_gemm_arch_supported() {
+#if !defined(USE_ROCM) && defined(CUDA_VERSION) && CUDA_VERSION >= 13030
+  const auto major = at::cuda::getCurrentDeviceProperties()->major;
+  return major >= 9 && major <= 11;
+#else
+  return false;
+#endif
+}
+
+struct GroupedGemmScaleOptions {
+  const void* A_scale_ptr = nullptr;
+  const void* B_scale_ptr = nullptr;
+  bool use_fast_accum = false;
+  CublasGroupedScaleLayout A_layout = CublasGroupedScaleLayout::Scalar;
+  CublasGroupedScaleLayout B_layout = CublasGroupedScaleLayout::Scalar;
+};
+
 void grouped_gemm(
       char transa,
       char transb,
@@ -206,9 +236,10 @@ void grouped_gemm(
       int64_t avgK,
       const int64_t* alphaArrayDev,
       const float* alphaScalar,
-      ScalarType input_dtype,
+      ScalarType A_dtype,
       const int64_t* APtrArrayDev,
       const void* ldaArrayDev,
+      ScalarType B_dtype,
       const int64_t* BPtrArrayDev,
       const void* ldbArrayDev,
       const int64_t* betaArrayDev,
@@ -219,7 +250,8 @@ void grouped_gemm(
       int64_t* DPtrArrayDev,
       const void* lddArrayDev,
       int batchCount,
-      bool use_int64_dims);
+      bool use_int64_dims,
+      const std::optional<GroupedGemmScaleOptions>& scales = std::nullopt);
 
 #define CUDABLAS_BGEMM_ARGTYPES(Dtype)  CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(Dtype, Dtype)
 

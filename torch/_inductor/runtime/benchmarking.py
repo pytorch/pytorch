@@ -156,7 +156,7 @@ def may_distort_benchmarking_result(fn: Callable[..., Any]) -> Callable[..., Any
 
 
 def may_ban_benchmarking() -> None:
-    if torch._inductor.config.deterministic:
+    if torch._inductor.config.deterministic_mode_enabled():
         raise RuntimeError("""In the deterministic mode of Inductor, we will avoid those
         benchmarkings that would cause non-deterministic results. Only benchmarkings in the vetted
         scenarios are allowed. Examples include autotuning for triton configs of pointwise kernels.
@@ -659,12 +659,12 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         self: Self, event_pairs: list[tuple[Any, Any]]
     ) -> float:
         """Get the minimum timing, in milliseconds, for a group of event pairs."""
-        return min(
-            [
-                start_event.elapsed_time(end_event)
-                for start_event, end_event in event_pairs
-            ]
-        )
+        timings = [start.elapsed_time(end) for start, end in event_pairs]
+        if not (torch._utils.IS_WINDOWS and torch.version.hip):
+            return min(timings)
+        # HIP event timers on Windows can report non-positive elapsed times;
+        # drop them so a bogus sample cannot win an autotune ranking.
+        return min((t for t in timings if t > 0), default=float("inf"))
 
     @may_distort_benchmarking_result
     @time_and_count
@@ -749,9 +749,16 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
         _callable()
         device_interface.synchronize()
 
+        # On XPU, zeroing a last-level-cache-sized buffer can finish before the
+        # host has launched `_callable`, leaking launch latency into the event
+        # timing. A larger flush buffer keeps the device busy longer.
+        # See https://github.com/pytorch/pytorch/issues/189144
+        buffer_size_bytes = self.get_device_cache_size(device_type)
+        if device_type == "xpu":
+            buffer_size_bytes = max(buffer_size_bytes, 64 * 1024 * 1024)
         # see https://github.com/triton-lang/triton/pull/840 for why `dtype=torch.int`
         buffer = torch.empty(
-            self.get_device_cache_size(device_type) // 4,
+            buffer_size_bytes // 4,
             dtype=torch.int,
             device=device_type,
         )
