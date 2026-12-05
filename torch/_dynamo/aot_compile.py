@@ -72,7 +72,7 @@ def _picklable_unnamed_scope(scope: dict[str, Any]) -> dict[str, Any]:
     # stash there (pybind11 < 2.13 on CPython < 3.12 keeps its internals in a
     # PyCapsule), while nothing at load reads it: the artifact only subscripts
     # the dict. Send the guards pickler's stand-in, which loads as the live one.
-    from .guards import _live_builtins
+    from ._guards_pickle_support import _live_builtins
 
     if scope.get("__builtins__") is not builtins.__dict__:
         return scope
