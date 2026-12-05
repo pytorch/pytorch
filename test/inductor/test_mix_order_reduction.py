@@ -1793,6 +1793,11 @@ class ReductionRunLoadTest(TestBase):
         else:
             self.assert_run_load(code, runs=groups, run=group_size)
 
+    @inductor_config.patch("triton.mix_order_reduction_run_loads", False)
+    def test_disabled_keeps_gather(self):
+        code = self.compile(_run_scaled_sums, self.inputs(1024, (32769, 8)), exact=True)
+        self.assert_gather(code, run=128)
+
     def test_int64_index(self):
         with mock.patch.object(
             SIMDKernelFeatures, "select_index_dtype", lambda self: torch.int64

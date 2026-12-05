@@ -2864,6 +2864,13 @@ class triton:
         == "1"
     )
 
+    # In mix-order kernels, load a value that repeats over runs of consecutive
+    # reduction elements once per run and broadcast it in registers.
+    # See Note [Reduction run loads] in codegen/triton.py.
+    mix_order_reduction_run_loads = (
+        os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_RUN_LOADS", "1") == "1"
+    )
+
     # Fuse staged reduction pipelines, including block reductions and
     # lane-resolution pointwise epilogues.
     nested_reduction: bool = Config(

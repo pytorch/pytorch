@@ -5223,7 +5223,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     ) -> ReductionRunLoad | None:
         """Narrow an unmasked reduction axis to one load lane per repeated address run."""
         if (
-            not self.mix_order_reduction
+            not config.triton.mix_order_reduction_run_loads
+            or not self.mix_order_reduction
             or not self.persistent_reduction
             or not self.inside_reduction
             or self.cooperative_reduction
