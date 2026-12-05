@@ -978,6 +978,69 @@ class CondTests(TestCase):
             dynamic=True,
         )
 
+    def test_cond_branch_output_view_offset(self):
+        # A branch may return a view whose storage offset is not zero. The
+        # MultiOutput of the switch is that returned tensor itself, whose data
+        # pointer already starts at the view, so carrying the view offset into
+        # the outer layout shifts every later access twice and reads past the
+        # end of the buffer.
+        device = "cpu"
+        pred = torch.tensor(True, device=device)
+        x = torch.randn(8, 8, device=device)
+        y = torch.randn(8, 8, device=device)
+
+        def fn(pred, x, y):
+            out = torch.cond(
+                pred,
+                lambda a, b: torch.tanh(a + b)[4:],
+                lambda a, b: torch.sigmoid(a + b)[4:],
+                (x, y),
+            )
+            return out * 2
+
+        eager = fn(pred, x, y)
+        compiled = torch.compile(fn, fullgraph=True)(pred, x, y)
+        self.assertEqual(eager.shape, compiled.shape)
+        self.assertEqual(eager, compiled)
+
+        # a view with zero offset but transposed strides must stay correct too
+        def fn_t(pred, x, y):
+            out = torch.cond(
+                pred,
+                lambda a, b: (a + b).t(),
+                lambda a, b: (a - b).t(),
+                (x, y),
+            )
+            return out * 2
+
+        self.assertEqual(
+            fn_t(pred, x, y), torch.compile(fn_t, fullgraph=True)(pred, x, y)
+        )
+
+
+class InvokeSubgraphTests(TestCase):
+    def test_nested_region_output_view_offset(self):
+        # Same double offset for a nested compile region: the region returns the
+        # view, so the outer graph must not offset it again.
+        device = "cpu"
+        a = torch.randn(8, 8, device=device)
+        b = torch.randn(8, 8, device=device)
+
+        @torch.compiler.nested_compile_region
+        def region(x, y):
+            return torch.tanh(x + y)[4:]
+
+        def fn(x, y):
+            with torch.no_grad():
+                return region(x, y) * 2, region(y, x) * 3
+
+        eager = fn(a, b)
+        compiled = torch.compile(fn, fullgraph=True)(a, b)
+        self.assertEqual(len(eager), 2)
+        for exp, got in zip(eager, compiled):
+            self.assertEqual(exp.shape, got.shape)
+            self.assertEqual(exp, got)
+
 
 class WhileLoopModels:
     class Simple(torch.nn.Module):
