@@ -1922,6 +1922,24 @@ if(USE_ROCM)
   target_include_directories(torch_hip INTERFACE $<INSTALL_INTERFACE:include>)
 endif()
 
+# Test executables cannot preload the SDK HIP runtime, and the DLL search order
+# finds the display driver's older amdhip64 in System32 before PATH; copy the
+# SDK runtime next to the binaries in build/bin.
+if(WIN32 AND USE_ROCM AND BUILD_TEST)
+  file(GLOB _hip_runtime_dlls
+    "${ROCM_PATH}/bin/amdhip64_*.dll"
+    "${ROCM_PATH}/bin/amd_comgr*.dll"
+    "${ROCM_PATH}/bin/hiprtc*.dll"
+    "${ROCM_PATH}/bin/rocm_kpack.dll")
+  if(_hip_runtime_dlls)
+    add_custom_target(copy_hip_runtime_for_tests ALL
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${PROJECT_BINARY_DIR}/bin"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_hip_runtime_dlls}
+              "${PROJECT_BINARY_DIR}/bin"
+      VERBATIM)
+  endif()
+endif()
+
 if(BUILD_STATIC_RUNTIME_BENCHMARK)
   add_subdirectory(${TORCH_ROOT}/benchmarks/static_runtime ${PROJECT_BINARY_DIR}/bin)
   add_executable(static_runtime_bench "${STATIC_RUNTIME_BENCHMARK_SRCS}")
@@ -2041,6 +2059,11 @@ if(BUILD_TEST)
       if(USE_CUDNN AND ${test_name} MATCHES "cudnn")
         target_link_libraries(${test_name} torch::cudnn)
       endif()
+      if(${test_name} MATCHES "tunable")
+        # GemmCommon.h includes <fmt/printf.h>, and c10 links fmt PRIVATE, so
+        # the include dir does not reach consumers of torch_library.
+        target_link_libraries(${test_name} fmt::fmt-header-only)
+      endif()
       target_include_directories(${test_name} PRIVATE $<INSTALL_INTERFACE:include>)
       target_include_directories(${test_name} PRIVATE ${Caffe2_CPU_INCLUDE})
       add_test(NAME ${test_name} COMMAND $<TARGET_FILE:${test_name}>)
@@ -2087,6 +2110,11 @@ if(BUILD_TEST)
         add_executable(${test_name} "${test_src}")
       endif()
       target_link_libraries(${test_name} torch_library gtest_main)
+      if(${test_name} MATCHES "tunable")
+        # See the CUDA loop above: GemmCommon.h needs fmt's include dir, which
+        # torch_library does not propagate.
+        target_link_libraries(${test_name} fmt::fmt-header-only)
+      endif()
       target_include_directories(${test_name} PRIVATE $<INSTALL_INTERFACE:include>)
       target_include_directories(${test_name} PRIVATE ${Caffe2_CPU_INCLUDE} ${Caffe2_HIP_INCLUDE})
       target_compile_options(${test_name} PRIVATE ${HIP_CXX_FLAGS})
