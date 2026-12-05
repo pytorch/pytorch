@@ -55,8 +55,22 @@ template<typename T>
 inline std::tuple<dim3, dim3> getCatGridRocm(unsigned int max_elements_per_tensor,
   ptrdiff_t nTensors) {
   constexpr unsigned int threads_per_block = 256;
-  constexpr unsigned int elements_per_thread = 8;
   constexpr unsigned int max_tb_per_sm = 32;
+
+  // The grid is sized for the largest input in every one of its nTensors rows, so
+  // the launched footprint, not out.numel(), is what 4 vs 8 elements per thread
+  // trades off. A ragged cat of one large and many tiny inputs has a large
+  // footprint and must keep 8: 4 doubles the number of empty blocks.
+  constexpr unsigned int small_launch_elements_per_thread = 4;
+  constexpr unsigned int large_launch_elements_per_thread = 8;
+  constexpr uint64_t small_launch_bytes = 8ull * 1024 * 1024;
+
+  const uint64_t launch_bytes = static_cast<uint64_t>(max_elements_per_tensor) *
+      static_cast<uint64_t>(nTensors) * sizeof(T);
+  const unsigned int elements_per_thread =
+      launch_bytes <= small_launch_bytes
+          ? small_launch_elements_per_thread
+          : large_launch_elements_per_thread;
 
   unsigned int max_threads = ceil_div(max_elements_per_tensor, elements_per_thread);
   unsigned int thread_blocks = ceil_div(max_threads, threads_per_block);
@@ -333,10 +347,11 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
   // 16 Byte boundary.
 
   constexpr bool isContig = stride_size == 1;
-#ifndef USE_ROCM
-  // CatArrayBatchedCopy_contig is faster on ROCm, see #118685.
-  bool isAligned = true;
   constexpr int alignment = 16;
+#ifndef USE_ROCM
+  // CatArrayBatchedCopy_alignedK_contig is slower than CatArrayBatchedCopy_contig
+  // on ROCm, see #118685.
+  bool isAligned = true;
 #endif
 
   // Next, let's initialize the size, stride arrays for the output Tensor.
@@ -371,7 +386,6 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
   at::cuda::CUDAStream stream = at::cuda::getCurrentCUDAStream();
 
 
-#ifndef USE_ROCM
   // for channels last computing slice size correctly is much more involved, so we never send it
   // on the fully vectorized path
   // we need output stride in cat dimension to be multiple of alignment,
@@ -380,7 +394,6 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
   bool isInOutAligned = isContig && at::native::memory::get_alignment(data) >= alignment &&
                         memory_format == c10::MemoryFormat::Contiguous && (dimension == 0 ||
                         outputParam.tensorStride[dimension - 1] * sizeof(scalar_t) % alignment == 0);
-#endif
   unsigned int max_elements_per_tensor = 0;
 
   // Now we loop
@@ -396,9 +409,8 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
       // high-dimensional tensor
       if (inputs[i+batchCounter].get().numel() > 0) {
         dimSize = inputs[i+batchCounter].get().size(dimension);
-#ifndef USE_ROCM
         if (isInOutAligned) {
-          auto t = inputs[i+batchCounter].get();
+          const Tensor& t = inputs[i+batchCounter].get();
           // similarly to output stride, we cannot trust stride value to
           // determine slice size if the corresponding dimension is 1
           // we have to multiply all the subsequent sizes
@@ -407,7 +419,6 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
           slice_size *= sizeof(scalar_t);
           isInOutAligned &= (slice_size % alignment == 0);
         }
-#endif
       }
 
       catMetaData.input[batchCounter] = (scalar_t*)(inputs[i+batchCounter].get().const_data_ptr());
@@ -419,8 +430,8 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
       // If at least one of the inputs is not aligned, we can't call the
       // CatArrayBatchedCopy_alignedK_contig
       isAligned &= is_aligned_vec4(catMetaData.input[batchCounter]);
-      isInOutAligned &= at::native::memory::get_alignment(catMetaData.input[batchCounter]) >= alignment;
 #endif
+      isInOutAligned &= at::native::memory::get_alignment(catMetaData.input[batchCounter]) >= alignment;
 
       if (stride_size > 1) {
         auto strides = inputs[i+batchCounter].get().strides();
@@ -448,8 +459,9 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
 
 #ifdef USE_ROCM
     // always base grid size on max_elements_per_tensor
-    auto [catGrid, applyBlock] = getCatGridRocm<scalar_t>(
-          max_elements_per_tensor, batchCounter);
+    auto [catGrid, applyBlock] = isInOutAligned
+        ? getCatGridContig<scalar_t, alignment>(max_elements_per_tensor, batchCounter)
+        : getCatGridRocm<scalar_t>(max_elements_per_tensor, batchCounter);
 #else
     dim3 applyBlock, catGrid;
     if constexpr (isContig) {
@@ -472,7 +484,6 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
     }
 #endif
     int nDimsLocal = nDims;
-#ifndef USE_ROCM
     int32_t trailingSize = 0;
     TensorSizeStride<unsigned int, CAT_ARRAY_MAX_INPUT_DIMS> kernelOutputParam;
     if (isInOutAligned) {
@@ -497,7 +508,6 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
         kernelOutputParam.tensorStride[i] /= elems_per_vec;
       }
     }
-#endif
 
     int cat_dim = dimension;
     if (memory_format != c10::MemoryFormat::Contiguous) {
@@ -512,14 +522,21 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
       }
     }
     // Template Declarations for dim = 1, 2, 3, 4
-    // #ifdef can't nest in a macro body, so ROCm (contig/generic only) and
+    // #ifdef can't nest in a macro body, so ROCm (vectorized/contig/generic) and
     // CUDA (the full aligned/vectorized chain) get separate definitions.
 #ifdef USE_ROCM
 #define HANDLE_CASE(DIMS) \
     if constexpr (isContig) {\
-      CatArrayBatchedCopy_contig<scalar_t, unsigned int, DIMS, batch_size, stride_size><<<\
-          catGrid, applyBlock, 0, stream.stream()>>>(\
-              data, catMetaData, outputParam, cat_dim, outputParam.tensorStride[cat_dim]);\
+      if (isInOutAligned) {\
+        constexpr auto elems_per_vec = alignment / sizeof(scalar_t); \
+        CatArrayBatchedCopy_vectorized<scalar_t, unsigned int, DIMS, batch_size, stride_size, alignment, elems_per_vec><<<\
+        catGrid, applyBlock, 0, stream.stream()>>>(\
+          reinterpret_cast<char*>(data), catMetaData, kernelOutputParam, cat_dim, trailingSize);\
+      } else {\
+        CatArrayBatchedCopy_contig<scalar_t, unsigned int, DIMS, batch_size, stride_size><<<\
+            catGrid, applyBlock, 0, stream.stream()>>>(\
+                data, catMetaData, outputParam, cat_dim, outputParam.tensorStride[cat_dim]);\
+      }\
     } else {\
       CatArrayBatchedCopy<scalar_t, unsigned int, DIMS, batch_size, stride_size><<<\
           catGrid, applyBlock, 0, stream.stream()>>>(\
