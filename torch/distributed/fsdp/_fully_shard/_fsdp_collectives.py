@@ -679,6 +679,7 @@ def foreach_reduce(
     *,
     prepare_reduce_scatter_inputs: Callable = _default_reduce_scatter_input_fn,
     all_reduce_comm: AllReduce = DefaultAllReduce(),
+    sharded_grad_outputs: list[torch.Tensor] | None = None,
 ) -> tuple[
     torch.Tensor | list[torch.Tensor],
     torch.Event,
@@ -694,6 +695,15 @@ def foreach_reduce(
     with no all-reduce, no all-reduce hook, the default reduce-scatter input fn,
     and no CPU offload skips the reduce-scatter buffers. It returns a list of
     reduce-dtype gradients in place of the reduce-scatter input.
+
+    If ``sharded_grad_outputs`` is a list, the multi-rank path allocates the
+    cast or copied sharded gradients on the current stream instead of the
+    post-reduce stream and appends them to the list. It also appends the local
+    tensors of the existing ``.grad`` that this call accumulates into. The
+    post-reduce stream writes these tensors until the returned post-reduce
+    event. The caller must keep the list alive until the stream that is current
+    in this call waits on that event, so that the caching allocator does not
+    reuse their memory on that stream while the post-reduce stream writes it.
     """
 
     (predivide_factor, postdivide_factor, reduce_scatter_op, all_reduce_op) = (
@@ -769,6 +779,24 @@ def foreach_reduce(
     # that copy_in holds
     del copy_in
     unsharded_grads.clear()
+    preallocated_outputs: list[torch.Tensor | None] | None = None
+    sharded_grad_runs = None
+    if (
+        sharded_grad_outputs is not None
+        and (all_reduce_group is None or all_reduce_grads)
+        and not any(fsdp_param.offload_to_cpu for fsdp_param in fsdp_params)
+    ):
+        sharded_grad_runs = _sharded_grad_runs(
+            fsdp_params, padded_sharded_numels, reduce_dtype
+        )
+        preallocated_outputs = _allocate_sharded_grad_outputs(
+            *sharded_grad_runs, reduce_dtype, device
+        )
+        sharded_grad_outputs.extend(o for o in preallocated_outputs if o is not None)
+        for fsdp_param in fsdp_params:
+            grad = fsdp_param.sharded_param.grad
+            if isinstance(grad, DTensor):
+                sharded_grad_outputs.append(grad._local_tensor)
     reduce_scatter_stream.wait_stream(current_stream)
     all_reduce_input = None
     all_reduce_event = None
@@ -870,8 +898,12 @@ def foreach_reduce(
         # a device op that releases the memory registers an impl that records
         # the consumer stream, so the free is ordered behind that read.
         record_grad_output_stream(reduce_output, current_stream)
+        if sharded_grad_runs is None:
+            sharded_grad_runs = _sharded_grad_runs(
+                fsdp_params, padded_sharded_numels, reduce_dtype
+            )
         sharded_grads = _cast_and_view_sharded_grads(
-            reduce_output, fsdp_params, padded_sharded_numels, current_stream
+            reduce_output, *sharded_grad_runs, current_stream, preallocated_outputs
         )
 
         # Accumulate the reduced gradients in each parameter's sharded dtype.
@@ -1009,20 +1041,11 @@ def _accumulate_sharded_grad(fsdp_param: FSDPParam, grad: torch.Tensor) -> None:
         hook(sharded_param)
 
 
-def _cast_and_view_sharded_grads(
-    reduce_output: torch.Tensor,
+def _sharded_grad_runs(
     fsdp_params: list[FSDPParam],
     padded_sharded_numels: Sequence[int],
-    consumer_stream: torch.Stream,
-) -> list[torch.Tensor]:
-    # Inputs follow the sharded gradient dtype order cached at lazy init.
-    # Each contiguous region needs at most one flat cast/allocation after
-    # RS/AR; parameter gradients become views. Reduction uses one dtype.
-    # A fused heterogeneous cast kernel could combine per-dtype launches
-    # and fuse accumulation to avoid temporary buffers while preserving
-    # cast-before-add rounding.
-    sharded_grads: list[torch.Tensor] = []
-    reduce_output_numel = reduce_output.numel()
+    reduce_dtype: torch.dtype,
+) -> tuple[list[tuple[torch.dtype | None, list[tuple[FSDPParam, int]]]], bool]:
     runs = [
         (grad_dtype, list(group))
         for grad_dtype, group in groupby(
@@ -1030,24 +1053,72 @@ def _cast_and_view_sharded_grads(
             key=lambda param_and_numel: param_and_numel[0].sharded_grad_dtype,
         )
     ]
+    reduce_output_numel = sum(padded_sharded_numels)
     cast_numel = sum(
         sum(numel for _, numel in param_group)
         for grad_dtype, param_group in runs
-        if grad_dtype is not None and grad_dtype != reduce_output.dtype
+        if grad_dtype is not None and grad_dtype != reduce_dtype
     )
     # Views of an uncast run keep all of reduce_output alive, including the
     # regions of runs cast into their own buffers, so copy the uncast runs when
     # those regions are larger.
     copy_uncast = cast_numel > reduce_output_numel - cast_numel
-    flat_grad_offset = 0  # [0, reduce_output_numel - 1]
+    return runs, copy_uncast
+
+
+def _allocate_sharded_grad_outputs(
+    runs: list[tuple[torch.dtype | None, list[tuple[FSDPParam, int]]]],
+    copy_uncast: bool,
+    reduce_dtype: torch.dtype,
+    device: torch.device,
+) -> list[torch.Tensor | None]:
+    outputs: list[torch.Tensor | None] = []
     for grad_dtype, param_group in runs:
+        group_numel = sum(numel for _, numel in param_group)
+        if any(p.sharded_param.grad is not None for p, _ in param_group) or all(
+            p.needs_nonzero_dim_padding for p, _ in param_group
+        ):
+            outputs.append(None)
+        elif grad_dtype is not None and grad_dtype != reduce_dtype:
+            outputs.append(torch.empty(group_numel, dtype=grad_dtype, device=device))
+        elif copy_uncast:
+            outputs.append(torch.empty(group_numel, dtype=reduce_dtype, device=device))
+        else:
+            outputs.append(None)
+    return outputs
+
+
+def _cast_and_view_sharded_grads(
+    reduce_output: torch.Tensor,
+    runs: list[tuple[torch.dtype | None, list[tuple[FSDPParam, int]]]],
+    copy_uncast: bool,
+    consumer_stream: torch.Stream,
+    preallocated_outputs: list[torch.Tensor | None] | None = None,
+) -> list[torch.Tensor]:
+    # Inputs follow the sharded gradient dtype order cached at lazy init.
+    # Each contiguous region needs at most one flat cast/allocation, made after
+    # RS/AR or preallocated before them; parameter gradients become views.
+    # Reduction uses one dtype.
+    # A fused heterogeneous cast kernel could combine per-dtype launches
+    # and fuse accumulation to avoid temporary buffers while preserving
+    # cast-before-add rounding.
+    sharded_grads: list[torch.Tensor] = []
+    reduce_output_numel = reduce_output.numel()
+    flat_grad_offset = 0  # [0, reduce_output_numel - 1]
+    for run_idx, (grad_dtype, param_group) in enumerate(runs):
         group_numel = sum(numel for _, numel in param_group)
         group_output = reduce_output
         if group_numel != reduce_output_numel:
             group_output = group_output.narrow(0, flat_grad_offset, group_numel)
-        new_output = _to_dtype_if_needed(group_output, grad_dtype)
-        if new_output is group_output and copy_uncast:
-            new_output = group_output.clone()
+        preallocated = (
+            preallocated_outputs[run_idx] if preallocated_outputs is not None else None
+        )
+        if preallocated is not None:
+            new_output = preallocated.copy_(group_output)
+        else:
+            new_output = _to_dtype_if_needed(group_output, grad_dtype)
+            if new_output is group_output and copy_uncast:
+                new_output = group_output.clone()
         if new_output is not group_output:
             # These sharded gradients alias the new buffer instead
             record_grad_output_stream(new_output, consumer_stream)
