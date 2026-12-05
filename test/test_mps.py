@@ -13175,7 +13175,7 @@ class TestGatherScatter(TestCaseMPS):
             with torch.profiler.profile() as prof:
                 acc_mps = torch.zeros(self_shape, dtype=dtype, device="mps").scatter_add_(0, index_mps, src_mps)
             self.assertEqual(acc_cpu, acc_mps)
-            scatter_fast = fast and not torch.are_deterministic_algorithms_enabled()
+            scatter_fast = fast and not torch.are_deterministic_algorithms_enabled() and not dtype.is_complex
             self.assertEqual(any(e.name == "aten::index_add_" for e in prof.events()), scatter_fast)
 
             if dtype.is_floating_point:
@@ -13191,7 +13191,7 @@ class TestGatherScatter(TestCaseMPS):
         helper((7, 3, 4), (20, 3, 4), (20, 3, 4))               # 3-D
         helper((7, 5), (20, 5), (20, 5), idx_dtype=torch.int32)
         helper((7, 5), (20, 5), (25, 5))                        # src longer than index
-        for dtype in (torch.float16, torch.bfloat16, torch.int32):
+        for dtype in (torch.float16, torch.bfloat16, torch.int32, torch.complex64):
             helper((7, 5), (20, 5), (20, 5), dtype=dtype)
         helper((4, 5), (80, 5), (80, 5), dtype=torch.float16)   # >= 16 indices per row: index_add_ accumulates in fp32
         helper((7, 8), (20, 5), (20, 5), fast=False)            # self wider than index: old path
@@ -13213,14 +13213,23 @@ class TestGatherScatter(TestCaseMPS):
             self.assertIn("aten::index_select", names)
             self.assertIn("aten::index_add_", names)
 
+        # Complex scatter_add_ keeps the old path: index_add_ multiplies by alpha, turning (inf, 0) into (inf, nan)
+        idx = torch.tensor([0, 1, 1])
+        src = torch.full((3, 2), complex(float("inf"), 0))
+        out_cpu = torch.zeros(2, 2, dtype=torch.complex64).scatter_add_(0, idx.view(-1, 1).expand(3, 2).contiguous(), src)
+        out_mps = torch.zeros(2, 2, dtype=torch.complex64, device="mps")
+        out_mps.scatter_add_(0, idx.to("mps").view(-1, 1).expand(3, 2), src.to("mps"))
+        self.assertEqual(out_cpu, out_mps)
+
         # More dims than Metal supports keep the old path and its error
-        extra = [1] * 15
-        idx = torch.randint(0, 7, (20,), device="mps").view(-1, 1, *extra).expand(20, 5, *extra)
-        x = torch.zeros(7, 5, device="mps").view(7, 5, *extra)
-        with self.assertRaisesRegex(RuntimeError, "16"):
-            x.gather(0, idx)
-        with self.assertRaisesRegex(RuntimeError, "16"):
-            x.scatter_add_(0, idx, torch.ones(20, 5, device="mps").view(20, 5, *extra))
+        extra = (None,) * 15
+        idx = torch.randint(0, 7, (20,), device="mps").view(-1, 1).expand(20, 5)[(...,) + extra]
+        x = torch.zeros(7, 5, device="mps")[(...,) + extra]
+        out = torch.empty(5, 20, device="mps").t()[(...,) + extra]
+        with self.assertRaisesRegex(RuntimeError, "exceeds Metal max"):
+            torch.gather(x, 0, idx, out=out)
+        with self.assertRaisesRegex(RuntimeError, "exceeds Metal max"):
+            x.scatter_add_(0, idx, torch.ones(20, 5, device="mps")[(...,) + extra])
 
 
 # These tests were taken from test/test_view_ops.py

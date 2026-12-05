@@ -490,8 +490,9 @@ static void scatter_reduce_dispatch(const Tensor& self,
 }
 
 static void scatter_add_mps_kernel(const Tensor& self, int64_t dim, const Tensor& index, const Tensor& src) {
-  // index_add_ is not deterministic for floating types; keep the serial kernel in deterministic mode.
-  if (!at::globalContext().deterministicAlgorithms()) {
+  // Keep the current kernel in deterministic mode (index_add_ is not deterministic for floating types)
+  // and for complex types (index_add_ multiplies by alpha, which turns (inf, 0) into (inf, nan)).
+  if (!at::globalContext().deterministicAlgorithms() && !self.is_complex()) {
     if (auto rows = expanded_index_rows(index, dim, self, src)) {
       self.index_add_(0, *rows, src.narrow(0, 0, index.size(0)));
       return;
