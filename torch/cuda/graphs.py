@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import logging
 import threading
 import typing
 import warnings
@@ -15,6 +16,9 @@ from typing_extensions import ParamSpec, TypeVar
 import torch
 from torch import Tensor
 from torch.cuda._utils import _check_cuda_bindings
+
+
+log = logging.getLogger(__name__)
 
 
 try:
@@ -516,7 +520,8 @@ class _RetainedCallbacks:
 # code stays free of consumer knowledge and a consumer sees captures of graphs it did not build
 # (an inductor or NCCL capture); registering a hook is the opt-in. Keyed by RemovableHandle id.
 # The fan-out (_run_global_hooks) swallows per-hook errors so one consumer cannot break a graph
-# lifecycle step for another -- unlike the per-graph hooks, whose errors propagate to the owner.
+# lifecycle step for another -- unlike the per-graph hooks, whose errors propagate to the owner
+# (unless logged and suppressed while unwinding an exception in torch.cuda.graph.__exit__).
 _global_capture_start_hooks: OrderedDict[int, Callable[[CUDAGraph], None]] = (
     OrderedDict()
 )
@@ -1601,6 +1606,12 @@ class graph:
     See :ref:`CUDA Graphs <cuda-graph-semantics>` for a general introduction,
     detailed use, and constraints.
 
+    If an exception is raised inside the ``with`` block, any secondary
+    ``Exception`` from ``capture_end()`` (including ``capture_end_pre()``,
+    ``instantiate()``, or capture-end hooks) is logged on the
+    ``torch.cuda.graphs`` logger (at ``WARNING`` if ``self.capture_stream`` is
+    still capturing, otherwise ``DEBUG``) and the block's exception propagates.
+
     Arguments:
         cuda_graph (torch.cuda.CUDAGraph): Graph object used for capture.
         pool (optional): Opaque token (returned by a call to :func:`~torch.cuda.graph_pool_handle()` or
@@ -1892,11 +1903,33 @@ class graph:
             # keep_graph=True the remap is owned by the later instantiate()/replay().
             try:
                 self.cuda_graph.capture_end()
-            except BaseException:
+            except BaseException as exc:
                 # Discard the failed capture's annotations immediately.
                 if self._enable_annotations:
                     discard_capture_annotations(self.cuda_graph)
-                raise
+                # Preserve an exception raised inside the with-block rather than
+                # masking it with a secondary capture_end() Exception.
+                if isinstance(exc, Exception) and args and args[0] is not None:
+                    # If the body switched streams before raising, retry capture_end()
+                    # on self.capture_stream so CUDA capture actually terminates.
+                    try:
+                        if torch.cuda.current_stream() != self.capture_stream:
+                            with torch.cuda.stream(self.capture_stream):
+                                self.cuda_graph.capture_end()
+                    except Exception:
+                        pass
+                    try:
+                        with torch.cuda.stream(self.capture_stream):
+                            still_capturing = torch.cuda.is_current_stream_capturing()
+                        log_fn = log.warning if still_capturing else log.debug
+                        log_fn(
+                            "CUDA graph capture_end() failed while unwinding an earlier exception",
+                            exc_info=True,
+                        )
+                    except Exception:
+                        pass
+                else:
+                    raise
         finally:
             # Unwind unconditionally. The stream context has to outlive capture_end, which
             # checks the current stream is still the one capture began on, but it must not
@@ -1914,7 +1947,8 @@ class graph:
                 unregister_collective_annotation_hooks(self)
             _graph_node_callbacks.disarm()
             _set_annotations_enabled(False)
-        # returning None should propagate exceptions from either capture_end or stream_ctx.__exit__()
+        # returning None propagates the block's exception when capture_end() raises an Exception;
+        # non-Exception BaseExceptions from capture_end() and errors in finally still propagate.
 
 
 _ModuleOrCallable: TypeAlias = Union["torch.nn.Module", Callable[..., object]]
