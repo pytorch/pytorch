@@ -728,9 +728,8 @@ __device__ __forceinline__ void inner_contiguous_load_arg(
     const array_t& data,
     const offsets_t& offsets) {
   using arg_t = std::tuple_element_t<arg_index, args_t>;
-  using vec_t = memory::aligned_vector<arg_t, vec_size>;
-  const vec_t v = *reinterpret_cast<const vec_t*>(
-      data[arg_index + 1] + offsets[arg_index + 1]);
+  const auto v = memory::load_vector<vec_size>(
+      reinterpret_cast<const arg_t*>(data[arg_index + 1] + offsets[arg_index + 1]), 0);
 #pragma unroll
   for (int j = 0; j < vec_size; j++) {
     std::get<arg_index>(args[j]) = v.val[j];
@@ -747,7 +746,7 @@ __device__ __forceinline__ void inner_contiguous_load(
 }
 
 template <int vec_size, typename func_t, typename array_t, typename offset_calc_t>
-C10_LAUNCH_BOUNDS_1(256)
+C10_LAUNCH_BOUNDS_1(num_threads())
 __global__ void inner_contiguous_elementwise_kernel(
     int N,
     func_t f,
@@ -773,14 +772,24 @@ __global__ void inner_contiguous_elementwise_kernel(
   *reinterpret_cast<out_vec_t*>(data[0] + offsets[0]) = out;
 }
 
+template <typename T>
+constexpr bool inner_contiguous_float16_v =
+    std::is_same_v<std::decay_t<T>, c10::Half> || std::is_same_v<std::decay_t<T>, c10::BFloat16>;
+
 template <typename traits, size_t... I>
-constexpr bool inner_contiguous_all_16bit(std::index_sequence<I...>) {
-  return traits::arity <= 2 && sizeof(typename traits::result_type) == 2 &&
-      ((sizeof(typename traits::template arg<I>::type) == 2) && ...);
+constexpr bool inner_contiguous_eligible(std::index_sequence<I...>) {
+  return (traits::arity == 1 || traits::arity == 2) &&
+      inner_contiguous_float16_v<typename traits::result_type> &&
+      (inner_contiguous_float16_v<typename traits::template arg<I>::type> && ...);
 }
 
-// Returns false (nothing launched) unless every operand is unit-stride in the
-// innermost dim and all outer strides and pointers are 16-byte aligned.
+// Launches the vectorized kernel and returns true only for a unary or binary
+// functor whose arguments and result are all Half or BFloat16, on an iterator
+// with at least 2 dims whose first dim is unit-stride for every operand and a
+// multiple of 8 elements, and whose base pointers and outer strides are 16-byte
+// aligned. Returns false (nothing launched) otherwise. Wider types are already
+// bandwidth-bound on the generic path, and so are ops reading three or more
+// tensors; the restriction also bounds the number of extra instantiations.
 template <typename func_t, typename array_t>
 static bool try_launch_inner_contiguous_kernel(
     const TensorIteratorBase& iter,
@@ -788,49 +797,39 @@ static bool try_launch_inner_contiguous_kernel(
     const array_t& data) {
   using traits = function_traits<func_t>;
   constexpr int ntensors = traits::arity + 1;
-  // Limited to 16-bit unary and binary functors: wider types are already
-  // bandwidth-bound on the generic path, so are ops reading three or more
-  // tensors, and this bounds the number of extra kernel instantiations.
-  if constexpr (!inner_contiguous_all_16bit<traits>(
+  if constexpr (!inner_contiguous_eligible<traits>(
                     std::make_index_sequence<traits::arity>{})) {
     return false;
   } else {
     constexpr int vec_size = 8;
-    constexpr int64_t elem_size = 2;
-    constexpr int64_t vec_bytes = vec_size * elem_size;
+    constexpr int64_t vec_bytes = vec_size * sizeof(typename traits::result_type);
     const int ndim = iter.ndim();
-    if (ndim < 2 || iter.shape()[0] % vec_size != 0) {
+    if (ndim < 2 || !iter.has_contiguous_first_dim() || iter.shape()[0] % vec_size != 0) {
       return false;
     }
+    uint64_t alignment = 0;
     for (int i = 0; i < ntensors; i++) {
-      const auto strides = iter.strides(i);
-      if (strides[0] != elem_size ||
-          reinterpret_cast<uintptr_t>(data[i]) % vec_bytes != 0) {
-        return false;
-      }
+      alignment |= reinterpret_cast<uintptr_t>(data[i]);
       for (int d = 1; d < ndim; d++) {
-        if (strides[d] % vec_bytes != 0) {
-          return false;
+        if (iter.shape()[d] > 1) {
+          alignment |= iter.strides(i)[d];
         }
       }
     }
-    c10::SmallVector<int64_t, 8> sizes(iter.shape().begin(), iter.shape().end());
-    sizes[0] /= vec_size;
-    std::array<c10::SmallVector<int64_t, 8>, ntensors> strides;
-    std::array<const int64_t*, ntensors> stride_ptrs;
-    for (int i = 0; i < ntensors; i++) {
-      strides[i].assign(iter.strides(i).begin(), iter.strides(i).end());
-      strides[i][0] = vec_bytes;
-      stride_ptrs[i] = strides[i].data();
+    if (alignment % vec_bytes != 0) {
+      return false;
     }
-    const auto offset_calc = OffsetCalculator<ntensors, uint32_t>(
-        ndim, sizes.data(), stride_ptrs.data());
+    // The iterator's byte offsets, except dim 0 counts vectors instead of elements.
+    auto offset_calc = ::make_offset_calculator<ntensors>(iter);
+    offset_calc.sizes_[0] = at::cuda::detail::IntDivider<uint32_t>(iter.shape()[0] / vec_size);
+    for (int i = 0; i < ntensors; i++) {
+      offset_calc.strides_[0][i] = vec_bytes;
+    }
     const int64_t N = iter.numel() / vec_size;
-    constexpr int threads = 256;
-    const int64_t grid = (N + threads - 1) / threads;
+    const int64_t grid = (N + num_threads() - 1) / num_threads();
     auto stream = at::cuda::getCurrentCUDAStream();
     inner_contiguous_elementwise_kernel<vec_size>
-        <<<grid, threads, 0, stream>>>(N, f, data, offset_calc);
+        <<<grid, num_threads(), 0, stream>>>(N, f, data, offset_calc);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return true;
   }

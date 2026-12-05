@@ -4915,20 +4915,25 @@ class TestBinaryUfuncsCUDA(TestCase):
         # Chunk and slice views with a unit-stride inner dim. On ROCm, 16-bit
         # ops on them take a vectorized kernel when every stride and pointer is
         # 16-byte aligned; a 1-element offset must fall back.
-        x = make_tensor((128, 1032), dtype=dtype, device=device)
-        a, b = x[:, :512], x[:, 512:1024]
-        c, d = x[:, 1:513], x[:, 513:1025]
-        bias = make_tensor((512,), dtype=dtype, device=device)
+        x_cpu = make_tensor((128, 1032), dtype=dtype, device="cpu")
+        bias_cpu = make_tensor((512,), dtype=dtype, device="cpu")
+        x, bias = x_cpu.to(device), bias_cpu.to(device)
+        # Reference operands are contiguous copies made on the CPU, so the
+        # reference never runs through the strided path under test.
+        bias_ref = bias_cpu.expand(128, 512).contiguous().to(device)
         ops = {
-            "add": lambda p, q: p + q,
-            "mul": lambda p, q: p * q,
-            "bias": lambda p, q: p + bias,
-            "tanh": lambda p, q: torch.tanh(p),
-            "gelu": lambda p, q: torch.nn.functional.gelu(p),
+            "add": lambda p, q, b: p + q,
+            "mul": lambda p, q, b: p * q,
+            "bias": lambda p, q, b: p + b,
+            "tanh": lambda p, q, b: torch.tanh(p),
+            "gelu": lambda p, q, b: torch.nn.functional.gelu(p),
         }
-        for (p, q), (name, op) in product(((a, b), (c, d)), ops.items()):
+        for lo, (name, op) in product((0, 1), ops.items()):
+            p, q = x[:, lo : lo + 512], x[:, lo + 512 : lo + 1024]
+            p_ref = x_cpu[:, lo : lo + 512].contiguous().to(device)
+            q_ref = x_cpu[:, lo + 512 : lo + 1024].contiguous().to(device)
             self.assertEqual(
-                op(p, q), op(p.contiguous(), q.contiguous()), atol=0, rtol=0, msg=name
+                op(p, q, bias), op(p_ref, q_ref, bias_ref), atol=0, rtol=0, msg=name
             )
 
         if torch.version.hip is None:
@@ -4944,9 +4949,13 @@ class TestBinaryUfuncsCUDA(TestCase):
                 "inner_contiguous_elementwise_kernel" in e.name for e in prof.events()
             )
 
+        a, b = x[:, :512], x[:, 512:1024]
+        c, d = x[:, 1:513], x[:, 513:1025]
         for name, op in ops.items():
-            self.assertTrue(launches_inner_contiguous(lambda: op(a, b)), msg=name)
-            self.assertFalse(launches_inner_contiguous(lambda: op(c, d)), msg=name)
+            self.assertTrue(launches_inner_contiguous(lambda: op(a, b, bias)), msg=name)
+            self.assertFalse(
+                launches_inner_contiguous(lambda: op(c, d, bias)), msg=name
+            )
 
 
 tensor_binary_ops = [
