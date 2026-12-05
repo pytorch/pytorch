@@ -500,7 +500,12 @@ class MixOrderReduction:
         if V.graph.cpp_wrapper:
             return False
 
-        if not _is_gpu_triton_backend(node1, node2):
+        if not node1.is_gpu() or not node2.is_gpu():
+            return False
+        device = torch.device(node1.get_device().type)  # type: ignore[union-attr]
+        if device.type not in ("cuda", "xpu"):
+            return False
+        if not V.graph.has_feature(device, BackendFeature.MIX_ORDER_REDUCTION):
             return False
         if not node1.is_reduction() or not node2.is_reduction():
             return False
@@ -583,7 +588,11 @@ class MixOrderReduction:
         if MixOrderReduction.is_split_reduction(contiguous_node):
             return False
 
-        return cls.supports_noncontiguous_reductions(other_node)
+        if not cls.supports_noncontiguous_reductions(other_node):
+            return False
+
+        backend = node1.scheduler.get_backend(node1.get_device())
+        return backend.can_fuse_mix_order(node1, node2)
 
     @classmethod
     def are_mix_order_reductions(
@@ -5446,6 +5455,7 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
                     FusedStagedReduction,
                 ),
             )
+            and V.graph.has_feature(x.get_device(), BackendFeature.FOREACH)
         ]
 
         foreach_nodes = [
@@ -5486,7 +5496,7 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
             config.combo_kernels_autotune > 0
             and config.combo_kernel_per_subkernel_blocks
             and config.combo_kernel_compile_time_autotune
-            and not config.deterministic
+            and not config.deterministic_mode_enabled()
         ):
             indirect_nodes = [
                 n
@@ -6454,7 +6464,10 @@ class Scheduler:
 
         # reorder_for_compute_comm_overlap may do benchmarking to estimate
         # op runtime. Disable it for now in deterministic mode.
-        if not config.deterministic and config.reorder_for_compute_comm_overlap:
+        if (
+            not config.deterministic_mode_enabled()
+            and config.reorder_for_compute_comm_overlap
+        ):
             if not config.reorder_for_peak_memory:
                 from .memory import assign_memory_planning_info_for_scheduler_buffers
 
@@ -7633,13 +7646,18 @@ class Scheduler:
                 node.node, ir.MultiTemplateBuffer
             ):
                 multi_node = node.node
-                if (
-                    not config.test_configs.force_extern_kernel_in_multi_template
-                    and not self._has_layout_conflict_for_template(multi_node)
+                # The conflict check freezes flexible input layouts, so keep
+                # the original short-circuit past it under the force-extern
+                # flag. Unevaluated there reads as no conflict.
+                force_extern = config.test_configs.force_extern_kernel_in_multi_template
+                if not force_extern and not self._has_layout_conflict_for_template(
+                    multi_node
                 ):
+                    has_layout_conflict = False
                     # TODO (PaulZhang12): Potentially support recompilation/benchmark for new strides
                     min_node_unfused, _ = multi_node.get_min_choice()
                 else:
+                    has_layout_conflict = not force_extern
                     extern_choices = [
                         c
                         for c in multi_node.choices
@@ -7684,8 +7702,16 @@ class Scheduler:
                         node.node.finalize_as_triton_caller(min_node_unfused)
                     continue
 
+                # aten won, so widen its coverage across the dynamic dim.
+                # Unlike the select_algorithm sites this runs after finalize(),
+                # so it already sees decided layouts. Not on the conflict
+                # fallback: the rebuild reads the constraint.
                 with ir.IRNode.current_origins(multi_node.origins):
                     out_tensorbox = min_node_unfused.output_node()
+                if not has_layout_conflict:
+                    torch._inductor.select_algorithm._maybe_pretune_tunableop(
+                        min_node_unfused
+                    )
                 out_storage = out_tensorbox.data  # type: ignore[union-attr]
                 if not isinstance(out_storage, ir.StorageBox):
                     raise AssertionError("expected out_storage to be an ir.StorageBox")
@@ -13911,6 +13937,19 @@ class BaseScheduling:  # noqa: docstring_linter
     def can_fuse_reduction_pair(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> bool:
+        return True
+
+    def can_fuse_mix_order(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        """
+        Whether this backend's kernels take a pair of reductions with mixed loop
+        orders, given in the caller's order; either may be a fused node or already
+        part of a FusedMixOrderReductions. MixOrderReduction.can_fuse asks it last,
+        after its own checks pass, possibly several times for one pair, so it must
+        answer the same way each time and not mutate state. Nodes fused into the
+        pair later are vetted by FusedMixOrderReductions.can_fuse_with.
+        """
         return True
 
     def can_fuse_multi_outputs_template(
