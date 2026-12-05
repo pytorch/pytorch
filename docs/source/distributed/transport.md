@@ -125,6 +125,7 @@ captured CUDA graphs, use the storage.
 | Backend | Memory types |
 | --- | --- |
 | NIXL (storage plugin) | `"FILE"`, `"OBJ"`, `"BLOCK"`; see [storage plugins](#storage-plugins) |
+| Mooncake (`MC_USE_TENT=1` or `MC_USE_TEV1=1`) | `"FILE"` |
 
 Write a tensor to a file and read it back:
 
@@ -148,6 +149,11 @@ with NIXLTransport("cuda", plugin="GDS") as transport:
 
 `transport.write_stream(memory.to_view(), file)` instead writes after prior
 work on the current CUDA stream.
+
+With Mooncake, set `MC_USE_TENT=1` or `MC_USE_TEV1=1` and use
+`MooncakeTransport("cpu")` with a CPU tensor instead; with `O_DIRECT`, align
+the tensor. Slices address offsets:
+`transport.write(view, file.slice(offset, view.size()))`.
 
 ## NIXL backend
 
@@ -258,4 +264,28 @@ with NIXLTransport(
     memory = transport.register_memory(tensor)
     storage = transport.register_storage("OBJ", "step100/shard0", tensor.nbytes)
     transport.write(memory.to_view(), storage.to_view())
+```
+
+## Mooncake backend
+
+{class}`~torch.distributed._transport.mooncake.MooncakeTransport` uses Mooncake's
+Transfer Engine. Peers exchange metadata directly by default
+(`metadata_server="P2PHANDSHAKE"`) or through an etcd, Redis, or HTTP metadata
+server, where each endpoint publishes a segment named `segment_name`.
+
+With Mooncake's TENT engine (`MC_USE_TENT=1` or `MC_USE_TEV1=1`, set before
+constructing the transport), `register_storage("FILE", ...)` registers a local
+file. The file must already hold the registered length. TENT may open files
+with `O_DIRECT`; file offsets, lengths, and local buffers should then be
+aligned to the file system's direct I/O block size. TENT does not support
+notifications. Each FILE registration holds file descriptors until the
+transport closes, so scope a transport to a bounded set of files.
+
+```{eval-rst}
+.. autoclass:: torch.distributed._transport.mooncake.MooncakeTransport
+   :members: register_storage
+.. autoclass:: torch.distributed._transport.mooncake.MooncakeStorage
+   :members:
+.. autoclass:: torch.distributed._transport.mooncake.MooncakeStorageView
+   :members:
 ```
