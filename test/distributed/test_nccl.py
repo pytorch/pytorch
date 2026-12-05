@@ -2510,7 +2510,9 @@ class NCCLSymmetricMemoryCommLifetimeTest(MultiProcessTestCase):
                     messages = diagnostics.read()
             except OSError:
                 continue
-            print(f"Rank {rank} window cleanup diagnostics:\n{messages}", file=sys.stderr)
+            print(
+                f"Rank {rank} window cleanup diagnostics:\n{messages}", file=sys.stderr
+            )
 
     def _check_return_codes(self, fn, elapsed_time) -> None:
         try:
