@@ -47,10 +47,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE
-from torch.testing._internal.triton_utils import (
-    requires_cuda_and_triton,
-    requires_gpu_and_triton,
-)
+from torch.testing._internal.triton_utils import requires_gpu_and_triton
 
 
 try:
@@ -744,7 +741,8 @@ class TestProvenanceTracingStackTraces(TestCase):
         self.assertEqual(markers, handles)
         self.assertTrue(any(n.startswith("## Call CompiledFxGraph ") for n in names))
 
-    @requires_cuda_and_triton
+    @requires_gpu_and_triton
+    @unittest.skipIf(GPU_TYPE not in ("cuda", "xpu"), "requires CUDA or XPU profiler")
     @torch._inductor.config.patch(
         {
             "trace.provenance_tracking_level": 2,
@@ -757,7 +755,7 @@ class TestProvenanceTracingStackTraces(TestCase):
         def f(a, b, c):
             return (a @ b) @ c
 
-        inputs = [torch.randn(64, 64, device="cuda") for _ in range(3)]
+        inputs = [torch.randn(64, 64, device=GPU_TYPE) for _ in range(3)]
         torch._dynamo.reset()
         reset_inductor_kernel_provenance_debug_handle()
         payload_buffer = io.StringIO()
@@ -778,11 +776,12 @@ class TestProvenanceTracingStackTraces(TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             trace_path = os.path.join(tmp, "trace.json")
+            activity = {"cuda": ProfilerActivity.CUDA, "xpu": ProfilerActivity.XPU}
             with torch.profiler.profile(
-                activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]
+                activities=[ProfilerActivity.CPU, activity[GPU_TYPE]]
             ) as prof:
                 compiled(*inputs)
-                torch.cuda.synchronize()
+                torch.accelerator.synchronize()
             prof.export_chrome_trace(trace_path)
             with open(trace_path) as trace_file:
                 events = json.load(trace_file)["traceEvents"]
@@ -798,7 +797,7 @@ class TestProvenanceTracingStackTraces(TestCase):
         launches = {
             e["args"]["correlation"]: e
             for e in events
-            if e.get("cat") in ("cuda_runtime", "cuda_driver")
+            if e.get("cat") in (f"{GPU_TYPE}_runtime", f"{GPU_TYPE}_driver")
             and "correlation" in e.get("args", {})
         }
         kernel_launches = sorted(
