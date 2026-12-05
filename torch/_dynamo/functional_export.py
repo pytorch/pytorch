@@ -14,9 +14,9 @@ import sympy
 import torch
 import torch.fx
 import torch.utils._pytree as pytree
+from torch._dynamo._export_signature import argument_names, check_user_input_output
 from torch._dynamo.convert_frame import CaptureOutput, fullgraph_capture, get_traced_fn
 from torch._dynamo.decorators import disable as dynamo_disable
-from torch._dynamo.eval_frame import argument_names, check_user_input_output
 from torch._dynamo.exc import UserErrorType
 from torch._dynamo.source import GetItemSource
 from torch._dynamo.utils import dynamo_timed, get_metrics_context
