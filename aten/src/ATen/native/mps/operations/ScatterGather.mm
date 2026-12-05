@@ -12,7 +12,6 @@
 #include <ATen/NativeFunctions.h>
 #else
 #include <ATen/ops/gather_native.h>
-#include <ATen/ops/index_add.h>
 #include <ATen/ops/index_select.h>
 #include <ATen/ops/scatter_add_native.h>
 #include <ATen/ops/scatter_native.h>
@@ -351,6 +350,11 @@ static std::optional<Tensor> expanded_index_rows(const Tensor& index, int64_t di
     return std::nullopt;
   }
 
+  // index_add/index_select use 32-bit offsets; larger tensors keep the 64-bit strided kernels.
+  if (!mps::offsetsFitIn<uint32_t>(index, a, b)) {
+    return std::nullopt;
+  }
+
   for (const auto d : c10::irange(1, index.dim())) {
     if (index.size(d) != 1 && index.stride(d) != 0) {
       return std::nullopt;
@@ -486,6 +490,7 @@ static void scatter_reduce_dispatch(const Tensor& self,
 }
 
 static void scatter_add_mps_kernel(const Tensor& self, int64_t dim, const Tensor& index, const Tensor& src) {
+  // index_add_ is not deterministic for floating types; keep the serial kernel in deterministic mode.
   if (!at::globalContext().deterministicAlgorithms()) {
     if (auto rows = expanded_index_rows(index, dim, self, src)) {
       self.index_add_(0, *rows, src.narrow(0, 0, index.size(0)));

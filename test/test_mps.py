@@ -13154,35 +13154,57 @@ class TestGatherScatter(TestCaseMPS):
 
     def test_expanded_index(self):
         # https://github.com/pytorch/pytorch/issues/207136
-        def helper(self_shape, index_shape, src_shape, idx_dtype=torch.int64):
+        def helper(self_shape, index_shape, src_shape, dtype=torch.float32, idx_dtype=torch.int64, fast=True):
             idx = torch.randint(0, self_shape[0], (index_shape[0],), dtype=idx_dtype)
             view_shape = (-1,) + (1,) * (len(index_shape) - 1)
             index_cpu = idx.view(view_shape).expand(index_shape).contiguous()
             index_mps = idx.to("mps").view(view_shape).expand(index_shape)
-            x_cpu = torch.randn(self_shape, requires_grad=True)
-            x_mps = x_cpu.detach().to("mps").requires_grad_()
-            src_cpu = torch.randn(src_shape)
+            # Values in {-1, 0, 1} keep every sum exact, so half precision results match CPU exactly.
+            x_cpu = torch.randint(-1, 2, self_shape).to(dtype)
+            x_mps = x_cpu.to("mps")
+            src_cpu = torch.randint(-1, 2, src_shape).to(dtype)
             src_mps = src_cpu.to("mps")
 
             out_cpu = x_cpu.gather(0, index_cpu)
-            out_mps = x_mps.gather(0, index_mps)
+            with torch.profiler.profile() as prof:
+                out_mps = x_mps.gather(0, index_mps)
             self.assertEqual(out_cpu, out_mps)
-            out_cpu.sum().backward()
-            out_mps.sum().backward()
-            self.assertEqual(x_cpu.grad, x_mps.grad)
+            self.assertEqual(any(e.name == "aten::index_select" for e in prof.events()), fast)
 
-            acc_cpu = torch.zeros(self_shape).scatter_add_(0, index_cpu, src_cpu)
-            acc_mps = torch.zeros(self_shape, device="mps").scatter_add_(0, index_mps, src_mps)
+            acc_cpu = torch.zeros(self_shape, dtype=dtype).scatter_add_(0, index_cpu, src_cpu)
+            with torch.profiler.profile() as prof:
+                acc_mps = torch.zeros(self_shape, dtype=dtype, device="mps").scatter_add_(0, index_mps, src_mps)
             self.assertEqual(acc_cpu, acc_mps)
-        helper((7, 5), (20, 5), (20, 5))                    # 2-D expanded index
-        helper((7, 3, 4), (20, 3, 4), (20, 3, 4))           # 3-D
-        helper((7, 5), (20, 5), (20, 5), torch.int32)       # int32 index
-        helper((7, 5), (20, 5), (25, 5))                    # src longer than index
-        helper((7, 8), (20, 5), (20, 5))                    # self wider: old path
-        helper((7, 1), (20, 1), (20, 1))                    # F=1, contiguous index: old path
+            scatter_fast = fast and not torch.are_deterministic_algorithms_enabled()
+            self.assertEqual(any(e.name == "aten::index_add_" for e in prof.events()), scatter_fast)
+
+            if dtype.is_floating_point:
+                # gather's backward is scatter_add with the same expanded index
+                xg_cpu = x_cpu.clone().requires_grad_()
+                xg_mps = x_mps.clone().requires_grad_()
+                grad = torch.randint(-1, 2, index_shape).to(dtype)
+                xg_cpu.gather(0, index_cpu).backward(grad)
+                xg_mps.gather(0, index_mps).backward(grad.to("mps"))
+                self.assertEqual(xg_cpu.grad, xg_mps.grad)
+
+        helper((7, 5), (20, 5), (20, 5))                        # 2-D expanded index
+        helper((7, 3, 4), (20, 3, 4), (20, 3, 4))               # 3-D
+        helper((7, 5), (20, 5), (20, 5), idx_dtype=torch.int32)
+        helper((7, 5), (20, 5), (25, 5))                        # src longer than index
+        for dtype in (torch.float16, torch.bfloat16, torch.int32):
+            helper((7, 5), (20, 5), (20, 5), dtype=dtype)
+        helper((4, 5), (80, 5), (80, 5), dtype=torch.float16)   # >= 16 indices per row: index_add_ accumulates in fp32
+        helper((7, 8), (20, 5), (20, 5), fast=False)            # self wider than index: old path
+        helper((7, 1), (20, 1), (20, 1), fast=False)            # F=1, contiguous index: old path
         with DeterministicGuard(True):
             helper((7, 5), (20, 5), (20, 5))
 
+        # Out-of-bounds indices still raise on the new path
+        for bad in (7, -1):
+            idx = torch.tensor([0, bad, 2], device="mps").view(-1, 1).expand(3, 5)
+            with self.assertRaisesRegex(torch.AcceleratorError, "out of bounds"):
+                torch.zeros(7, 5, device="mps").gather(0, idx)
+                torch.mps.synchronize()
 
 # These tests were taken from test/test_view_ops.py
 # They are subset of those tests as currently only this subset is working.
