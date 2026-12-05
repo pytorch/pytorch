@@ -84,40 +84,68 @@ class OpaqueScaleFactor(CustomClassBase):
 register_custom_class(OpaqueScaleFactor, typ="constant", hoist=True)
 
 
+def common(
+    test_case,
+    fn,
+    args,
+    expected_matches,
+    expected_nodes,
+    additional_check=lambda code: None,
+    reference_in_float=False,
+):
+    counters.clear()
+    torch.manual_seed(42)
+    if reference_in_float:
+        ref_inputs = pytree.tree_map_only(
+            torch.Tensor, lambda x: x.to(torch.float32), args
+        )
+    else:
+        ref_inputs = args
+    expected = fn(*ref_inputs)
+    torch.manual_seed(42)
+    actual, codes = run_and_get_code(torch.compile(fn), *args)
+    if len(codes) == 1:
+        codes = codes[0]
+    torch.testing.assert_close(actual, expected, check_dtype=not reference_in_float)
+
+    test_case.assertEqual(
+        counters["inductor"]["pattern_matcher_count"], expected_matches
+    )
+    test_case.assertEqual(counters["inductor"]["pattern_matcher_nodes"], expected_nodes)
+    additional_check(codes)
+    counters.clear()
+
+
+def _test_mixed_impl(
+    fn,
+    args,
+    mixed_mm_expected,
+    fallback_mixed_mm_expected,
+    rtol=None,
+    atol=None,
+):
+    torch._dynamo.reset()
+    counters.clear()
+    ref = fn(*args)
+    test, (code,) = run_and_get_code(torch.compile(fn), *args)
+    torch.testing.assert_close(ref, test, rtol=rtol, atol=atol)
+
+    if mixed_mm_expected:
+        FileCheck().check("k_idx").check(".to(").check("tl.dot").run(code)
+    else:
+        if "extern_kernels.mm" not in code:
+            FileCheck().check("k_idx").check_not(".to(").check("tl.dot").run(code)
+
+    if fallback_mixed_mm_expected:
+        extern_mm = "extern_kernels.mm" in code
+        FileCheck().check("def call").check(".run").check(
+            "triton_tem" if not extern_mm else "extern_kernels.mm"
+        ).run(code)
+
+
 @instantiate_parametrized_tests
 class TestPatternMatcher(TestCase):
     device_type = GPU_TYPE
-
-    def common(
-        self,
-        fn,
-        args,
-        expected_matches,
-        expected_nodes,
-        additional_check=lambda code: None,
-        reference_in_float=False,
-    ):
-        counters.clear()
-        torch.manual_seed(42)
-        if reference_in_float:
-            ref_inputs = pytree.tree_map_only(
-                torch.Tensor, lambda x: x.to(torch.float32), args
-            )
-        else:
-            ref_inputs = args
-        expected = fn(*ref_inputs)
-        torch.manual_seed(42)
-        actual, codes = run_and_get_code(torch.compile(fn), *args)
-        if len(codes) == 1:
-            codes = codes[0]
-        torch.testing.assert_close(actual, expected, check_dtype=not reference_in_float)
-
-        self.assertEqual(
-            counters["inductor"]["pattern_matcher_count"], expected_matches
-        )
-        self.assertEqual(counters["inductor"]["pattern_matcher_nodes"], expected_nodes)
-        additional_check(codes)
-        counters.clear()
 
     @inductor_config.patch(max_autotune_gemm=True)
     def test_mm_plus_mm(self):
@@ -140,7 +168,7 @@ class TestPatternMatcher(TestCase):
             ),
         ]
         for args in fusible_args_list:
-            self.common(fn, args, 1, 3)
+            common(self, fn, args, 1, 3)
 
         # if not fusible, it can only match add(mm())
         unfusible_args_list = [
@@ -159,7 +187,7 @@ class TestPatternMatcher(TestCase):
             ),
         ]
         for args in unfusible_args_list:
-            self.common(fn, args, 1, 2)
+            common(self, fn, args, 1, 2)
 
     def _test_fused_int_mm_mul_impl(self, fn, args, fused_int_mm_mul_expected=True):
         torch._dynamo.reset()
@@ -339,33 +367,6 @@ class TestPatternMatcher(TestCase):
         )
         self._test_fused_int_mm_mul_impl(fn1, args1, True)
 
-    def _test_mixed_impl(
-        self,
-        fn,
-        args,
-        mixed_mm_expected,
-        fallback_mixed_mm_expected,
-        rtol=None,
-        atol=None,
-    ):
-        torch._dynamo.reset()
-        counters.clear()
-        ref = fn(*args)
-        test, (code,) = run_and_get_code(torch.compile(fn), *args)
-        torch.testing.assert_close(ref, test, rtol=rtol, atol=atol)
-
-        if mixed_mm_expected:
-            FileCheck().check("k_idx").check(".to(").check("tl.dot").run(code)
-        else:
-            if "extern_kernels.mm" not in code:
-                FileCheck().check("k_idx").check_not(".to(").check("tl.dot").run(code)
-
-        if fallback_mixed_mm_expected:
-            extern_mm = "extern_kernels.mm" in code
-            FileCheck().check("def call").check(".run").check(
-                "triton_tem" if not extern_mm else "extern_kernels.mm"
-            ).run(code)
-
     @skipCUDAIf(not SM80OrLater, "need sm_80")
     @inductor_config.patch(
         {
@@ -400,7 +401,7 @@ class TestPatternMatcher(TestCase):
         ]
 
         for args in args_list:
-            self._test_mixed_impl(fn, args, True, False)
+            _test_mixed_impl(fn, args, True, False)
 
     @skipCUDAIf(not SM80OrLater, "need sm_80")
     @inductor_config.patch(
@@ -424,7 +425,7 @@ class TestPatternMatcher(TestCase):
             torch.randn(256, 256, dtype=dtype_left, device=GPU_TYPE),
             torch.randint(low, high, (256, 256), dtype=dtype_right, device=GPU_TYPE),
         )
-        self._test_mixed_impl(fn, args, True, False, rtol=0.16, atol=1e-4)
+        _test_mixed_impl(fn, args, True, False, rtol=0.16, atol=1e-4)
 
     @skipCUDAIf(not SM80OrLater, "need sm_80")
     @inductor_config.patch(
@@ -456,7 +457,7 @@ class TestPatternMatcher(TestCase):
         ]
 
         for args in args_list:
-            self._test_mixed_impl(fn, args, True, False)
+            _test_mixed_impl(fn, args, True, False)
 
     @skipCUDAIf(not SM80OrLater, "need sm_80")
     @inductor_config.patch(
@@ -494,7 +495,7 @@ class TestPatternMatcher(TestCase):
         ]
 
         for args in args_list:
-            self._test_mixed_impl(fn, args, True, False)
+            _test_mixed_impl(fn, args, True, False)
 
     @skipCUDAIf(not SM80OrLater, "need sm_80")
     @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
@@ -507,7 +508,7 @@ class TestPatternMatcher(TestCase):
             torch.randint(-128, 127, (8, 8), dtype=torch.int8, device=GPU_TYPE),
         )
         # will no max autotune, will not generate fused template
-        self._test_mixed_impl(fn, args, False, True)
+        _test_mixed_impl(fn, args, False, True)
 
         with inductor_config.patch(
             {
@@ -517,17 +518,7 @@ class TestPatternMatcher(TestCase):
                 "max_autotune_gemm": True,
             }
         ):
-            self._test_mixed_impl(fn, args, True, False)
-
-    def test_mixed_mm_cpu(self):
-        def fn(a, b):
-            return torch.mm(a, b.to(a.dtype))
-
-        args = (
-            torch.randn(8, 8),
-            torch.randint(-128, 127, (8, 8), dtype=torch.int8),
-        )
-        self._test_mixed_impl(fn, args, False, False)
+            _test_mixed_impl(fn, args, True, False)
 
     @parametrize(
         "case",
@@ -577,63 +568,6 @@ class TestPatternMatcher(TestCase):
 
         self.assertEqual(compiled_fn(x), test_fn(x))
         self.assertEqual(counters["inductor"]["partial_reduction_reuse"], 1)
-
-    @inductor_config.patch(var_std_reduction_dedup=True)
-    def test_var_std_reduction_dedup(self):
-        def test_fn(x):
-            return torch.var(x, dim=-1) + torch.std(x, dim=-1)
-
-        x = torch.randn(64, 32768, dtype=torch.float16)
-        counters.clear()
-        compiled_fn = torch.compile(test_fn)
-        self.assertEqual(compiled_fn(x), test_fn(x))
-        self.assertEqual(counters["inductor"]["var_std_reduction_dedup"], 1)
-
-    @inductor_config.patch(var_std_reduction_dedup=True)
-    def test_var_std_reduction_dedup_no_match(self):
-        def test_fn(x):
-            return torch.std(x, dim=-1) + torch.var(x, dim=-1, correction=0)
-
-        x = torch.randn(64, 32768, dtype=torch.float16)
-        counters.clear()
-        compiled_fn = torch.compile(test_fn)
-        self.assertEqual(compiled_fn(x), test_fn(x))
-        self.assertEqual(counters["inductor"]["var_std_reduction_dedup"], 0)
-
-    @inductor_config.patch(var_std_reduction_dedup=True)
-    def test_var_std_reduction_dedup_keepdim(self):
-        def test_fn(x):
-            return torch.var(x, dim=-1, keepdim=True) + torch.std(
-                x, dim=-1, keepdim=True
-            )
-
-        x = torch.randn(64, 32768, dtype=torch.float16)
-        counters.clear()
-        compiled_fn = torch.compile(test_fn)
-        self.assertEqual(compiled_fn(x), test_fn(x))
-        self.assertEqual(counters["inductor"]["var_std_reduction_dedup"], 1)
-
-    @inductor_config.patch(var_std_reduction_dedup=True)
-    def test_var_std_reduction_dedup_different_dim(self):
-        def test_fn(x):
-            return torch.var(x, dim=-1), torch.std(x, dim=0)
-
-        x = torch.randn(64, 128, dtype=torch.float16)
-        counters.clear()
-        compiled_fn = torch.compile(test_fn)
-        self.assertEqual(compiled_fn(x), test_fn(x))
-        self.assertEqual(counters["inductor"]["var_std_reduction_dedup"], 0)
-
-    @inductor_config.patch(var_std_reduction_dedup=True)
-    def test_var_std_reduction_dedup_float32(self):
-        def test_fn(x):
-            return torch.var(x, dim=-1) + torch.std(x, dim=-1)
-
-        x = torch.randn(64, 128, dtype=torch.float32)
-        counters.clear()
-        compiled_fn = torch.compile(test_fn)
-        self.assertEqual(compiled_fn(x), test_fn(x))
-        self.assertEqual(counters["inductor"]["var_std_reduction_dedup"], 0)
 
     def test_addmm(self):
         def fn(a, b, c):
@@ -698,76 +632,6 @@ class TestPatternMatcher(TestCase):
         torch.testing.assert_close(a2, e2)
         # the addmm patterns don't declare alpha, so they must not match
         self.assertEqual(counters["inductor"]["pattern_matcher_count"], 0)
-
-    def test_undeclared_non_default_kwarg_blocks_match(self):
-        add, div = torch.ops.aten.add, torch.ops.aten.div
-        undeclared = CallFunction(add, KeywordArg("x"), KeywordArg("y"))
-        declared = CallFunction(add, KeywordArg("x"), KeywordArg("y"), alpha=Arg())
-        div_pattern = CallFunction(div, KeywordArg("x"), KeywordArg("y"))
-
-        def matches(pattern, op, **kwargs):
-            gm = make_fx(lambda x, y: op(x, y, **kwargs))(
-                torch.randn(2), torch.randn(2)
-            )
-            node = next(n for n in gm.graph.nodes if n.op == "call_function")
-            return bool(pattern.match(node))
-
-        self.assertTrue(matches(undeclared, add))
-        # make_fx drops kwargs equal to their default, so build alpha=1 by hand
-        graph = torch.fx.Graph()
-        x, y = graph.placeholder("x"), graph.placeholder("y")
-        explicit = graph.call_function(add.Tensor, (x, y), {"alpha": 1})
-        self.assertTrue(undeclared.match(explicit))
-        self.assertFalse(matches(undeclared, add, alpha=2))
-        self.assertTrue(matches(declared, add, alpha=2))
-        # rounding_mode is Optional with no schema default, so None is the default
-        self.assertTrue(matches(div_pattern, div, rounding_mode=None))
-        self.assertFalse(matches(div_pattern, div, rounding_mode="floor"))
-        # strided layout and unpinned memory are equivalent to their None default
-        empty_op = torch.ops.aten.empty.memory_format
-        empty = CallFunction(empty_op, Arg())
-        for k, v, ok in (
-            ("layout", torch.strided, True),
-            ("layout", torch.sparse_coo, False),
-            ("pin_memory", False, True),
-            ("pin_memory", True, False),
-        ):
-            node = graph.call_function(empty_op, ([2],), {k: v})
-            self.assertEqual(bool(empty.match(node)), ok)
-        # without a schema, any undeclared kwarg blocks the match
-        torch_add = CallFunction(torch.add, KeywordArg("x"), KeywordArg("y"))
-        self.assertTrue(torch_add.match(graph.call_function(torch.add, (x, y))))
-        node = graph.call_function(torch.add, (x, y), {"alpha": 1})
-        self.assertFalse(torch_add.match(node))
-
-    def test_failed_match_drops_traceback(self):
-        # A FailedMatch raised mid-match (here: one KeywordArg bound to two
-        # different nodes) is returned to the caller. Its traceback would hold
-        # the matcher frames and, via f_back, the whole calling stack (e.g. the
-        # real tensors of a backward that triggered compilation) in a cycle.
-        add = torch.ops.aten.add.Tensor
-        pattern = CallFunction(add, KeywordArg("x"), KeywordArg("x"))
-        graph = torch.fx.Graph()
-        x, y = graph.placeholder("x"), graph.placeholder("y")
-        m = pattern.match(graph.call_function(add, (x, y)))
-        self.assertFalse(m)
-        self.assertEqual(str(m), "kwarg mismatch: x")
-        self.assertIsNone(m.__traceback__)
-
-    def test_auto_functionalized_default_kwarg_matches(self):
-        # functionalization passes defaulted args too; patterns written against
-        # auto_functionalized usually omit them
-        lib = self.enterContext(torch.library._scoped_library("pm_af", "FRAGMENT"))
-        lib.define("quant(Tensor! result, Tensor input, int[]? group_shape=None) -> ()")
-        op = torch.ops.pm_af.quant.default
-        af = torch.ops.higher_order.auto_functionalized
-        pattern = CallFunction(af, op, result=KeywordArg("r"), input=KeywordArg("i"))
-        graph = torch.fx.Graph()
-        r, i = graph.placeholder("r"), graph.placeholder("i")
-        for group_shape, ok in ((None, True), ([1, 128], False)):
-            kwargs = {"result": r, "input": i, "group_shape": group_shape}
-            node = graph.call_function(af, (op,), kwargs)
-            self.assertEqual(bool(pattern.match(node)), ok)
 
     def test_addcdiv_fma_keeps_add_alpha(self):
         # https://github.com/pytorch/pytorch/issues/199839
@@ -907,7 +771,7 @@ class TestPatternMatcher(TestCase):
             torch.randn(2, 32, device=GPU_TYPE),
             torch.randn(2, 16, device=GPU_TYPE),
         ]
-        self.common(fn, args, 1, 3)
+        common(self, fn, args, 1, 3)
 
         args = [
             torch.randn(2, 8, device=GPU_TYPE),
@@ -934,7 +798,7 @@ class TestPatternMatcher(TestCase):
             torch.randn(2, 8, device=GPU_TYPE),
             torch.randn(2, 16, device=GPU_TYPE),
         ]
-        self.common(fn, args, 1, 3)
+        common(self, fn, args, 1, 3)
 
     # called in test_gpu_cpp_wrapper
     test_cat_slice_cat_xpu = test_cat_slice_cat_cuda
@@ -1318,117 +1182,6 @@ class TestPatternMatcher(TestCase):
 
     # Constant folding was explicitly turned off due to issue #108388
     # Turn it back on for test
-    @inductor_config.patch(joint_graph_constant_folding=True)
-    def test_pointless_cumsum(self):
-        def fn1():
-            ones = torch.full(
-                [1, 128], 1, layout=torch.strided, dtype=torch.float32
-            ).to(torch.int64)
-            return torch.cumsum(ones, 1) * ones
-
-        def fn2():
-            ones = torch.full(
-                [55, 10], 1, layout=torch.strided, dtype=torch.float32
-            ).to(torch.int64)
-            return torch.cumsum(ones, 1)
-
-        def fn3():
-            twos = torch.full([5, 4, 3], 2, dtype=torch.int64)
-            return torch.cumsum(twos, 0)
-
-        def fn4():
-            x = torch.full([100], 0.1, dtype=torch.float32)
-            return torch.cumsum(x, 0)
-
-        def fn5():
-            t1 = torch.full([2, 4], 1)
-            t2 = t1.to(dtype=torch.bool)
-            return torch.cumsum(t2, 1)
-
-        def fn6():
-            x = torch.full([10, 10], True, dtype=torch.int32)
-            return torch.cumsum(x, 1)
-
-        def fn7():
-            ones = torch.full([2, 4, 4], True, dtype=torch.bool)
-            return torch.cumsum(ones, 1, dtype=torch.bfloat16)
-
-        def fn8():
-            x = torch.full([10, 10], 2, dtype=torch.int32)
-            return torch.cumsum(x, 1, dtype=torch.float64)
-
-        def fn9():
-            x = torch.full([100], 0.1, dtype=torch.float32)
-            return torch.cumsum(x, 0, dtype=torch.float64)
-
-        def fn10():
-            x = torch.full([5000], 1.0, dtype=torch.float16)
-            return torch.cumsum(x, 0, dtype=torch.float32)
-
-        def fn11():
-            x = torch.full([10], 2.5, dtype=torch.float32)
-            return torch.cumsum(x, 0, dtype=torch.int64)
-
-        for fn in (fn1, fn2, fn3, fn4, fn5, fn6, fn7, fn8, fn9, fn10, fn11):
-            result, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True))
-            self.assertNotIn("aten.cumsum", code)
-            self.assertEqual(result, fn())
-            self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
-            counters.clear()
-
-    @parametrize(
-        "fn",
-        [
-            subtest(lambda: torch.tensor(5.0).cumsum(0), name="float"),
-            subtest(lambda: torch.tensor(5).cumsum(0), name="integer"),
-            subtest(lambda: torch.tensor(True).cumsum(0), name="boolean"),
-            subtest(lambda: torch.zeros(()).cumsum(0), name="zeros"),
-            subtest(lambda: torch.full((), 5.0).cumsum(0), name="full"),
-            subtest(lambda: torch.tensor(5.0).cumsum(-1), name="negative_dim"),
-        ],
-    )
-    def test_pointless_cumsum_scalar(self, fn):
-        expected = fn()
-        result = torch.compile(fn, fullgraph=True)()
-        self.assertEqual(result, expected)
-
-    @dynamo_config.patch(capture_scalar_outputs=True)
-    @parametrize("dtype", [torch.int64, torch.float32, torch.bool])
-    def test_pointless_cumsum_symbolic_fill(self, dtype):
-        # fill_value reaches the pattern as an fx Node either from an unbacked
-        # .item(), or - the second closure below - from a recompile of the same code
-        # object with a different constant in its cell.
-        def unbacked(x):
-            return torch.full((2,), x.item(), dtype=dtype).cumsum(0).sum()
-
-        x = torch.tensor(0)
-        result, (code,) = run_and_get_code(torch.compile(unbacked, fullgraph=True), x)
-        self.assertEqual(result, unbacked(x))
-        self.assertIn("aten.cumsum", code)
-
-        def make(fill):
-            def fn():
-                return torch.full((2,), fill, dtype=dtype).cumsum(0).sum()
-
-            return fn
-
-        for fill in (1, 2):
-            fn = make(fill)
-            self.assertEqual(torch.compile(fn, fullgraph=True)(), fn())
-
-    def test_reciprocal_sqrt_to_rsqrt(self):
-        # reciprocal(sqrt(x)) should fuse into a single rsqrt in the kernel.
-        def fn(x):
-            return torch.reciprocal(torch.sqrt(x))
-
-        x = torch.rand(64) + 1.0
-        result, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), x)
-        # A standalone sqrt (".sqrt(") must not survive; only ".rsqrt(" should.
-        self.assertIn("rsqrt", code)
-        self.assertNotIn(".sqrt(", code)
-        self.assertEqual(result, fn(x))
-        self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
-
     def test_splitwithsizes_cat(self):
         # Good case
         def fn(a):
@@ -1441,7 +1194,7 @@ class TestPatternMatcher(TestCase):
         args = [
             torch.randn(2, 32, device=GPU_TYPE),
         ]
-        self.common(fn, args, 1, 4)
+        common(self, fn, args, 1, 4)
 
         # Not all getitems are passed to cat
         def fn(a):
@@ -1455,7 +1208,7 @@ class TestPatternMatcher(TestCase):
         args = [
             torch.randn(2, 32, device=GPU_TYPE),
         ]
-        self.common(fn, args, 0, 0)
+        common(self, fn, args, 0, 0)
 
         # Different dimensions  (TODO this case should be handled by replacing with a reshape)
         def fn(a):
@@ -1468,7 +1221,7 @@ class TestPatternMatcher(TestCase):
         args = [
             torch.randn(2, 32, device=GPU_TYPE),
         ]
-        self.common(fn, args, 0, 0)
+        common(self, fn, args, 0, 0)
 
         # https://github.com/pytorch/pytorch/issues/99686.
         def fn(a):
@@ -1479,7 +1232,7 @@ class TestPatternMatcher(TestCase):
         args = [
             torch.randn(1, 8, device=GPU_TYPE),
         ]
-        self.common(fn, args, 0, 0)
+        common(self, fn, args, 0, 0)
 
     def test_cat_splitwithsizes(self):
         # good case
@@ -1495,7 +1248,7 @@ class TestPatternMatcher(TestCase):
             torch.randn(2, 3, device=GPU_TYPE),
             torch.randn(2, 5, device=GPU_TYPE),
         ]
-        self.common(fn, args, 1, 2)
+        common(self, fn, args, 1, 2)
 
         # cat node has other users
         def fn(a, b, c):
@@ -1510,7 +1263,7 @@ class TestPatternMatcher(TestCase):
             torch.randn(2, 3, device=GPU_TYPE),
             torch.randn(2, 5, device=GPU_TYPE),
         ]
-        self.common(fn, args, 0, 0)
+        common(self, fn, args, 0, 0)
 
         # cat and split dims are different
         def fn(a, b, c):
@@ -1525,7 +1278,7 @@ class TestPatternMatcher(TestCase):
             torch.randn(10, 3, device=GPU_TYPE),
             torch.randn(10, 5, device=GPU_TYPE),
         ]
-        self.common(fn, args, 0, 0)
+        common(self, fn, args, 0, 0)
 
         # cat and split lengths are different
         def fn(a, b, c):
@@ -1538,7 +1291,7 @@ class TestPatternMatcher(TestCase):
             torch.randn(2, 3, device=GPU_TYPE),
             torch.randn(2, 5, device=GPU_TYPE),
         ]
-        self.common(fn, args, 0, 0)
+        common(self, fn, args, 0, 0)
 
         # cat input sizes and split sizes are different
         def fn(a, b, c):
@@ -1553,7 +1306,7 @@ class TestPatternMatcher(TestCase):
             torch.randn(2, 3, device=GPU_TYPE),
             torch.randn(2, 5, device=GPU_TYPE),
         ]
-        self.common(fn, args, 0, 0)
+        common(self, fn, args, 0, 0)
 
     def test_cat_splitwithsizes_negative_dim(self):
         # cat on dim=1, split on dim=-1 name the same axis on a 2D input:
@@ -1570,7 +1323,7 @@ class TestPatternMatcher(TestCase):
             torch.randn(2, 3, device=GPU_TYPE),
             torch.randn(2, 5, device=GPU_TYPE),
         ]
-        self.common(fn, args, 1, 2)
+        common(self, fn, args, 1, 2)
 
         # the mirror: cat dim negative, split dim positive
         def fn(a, b, c):
@@ -1580,7 +1333,7 @@ class TestPatternMatcher(TestCase):
             )
             return [s**2 for s in split_with_sizes]
 
-        self.common(fn, args, 1, 2)
+        common(self, fn, args, 1, 2)
 
         # negative dims on both sides, on a 3D input where the normalization
         # has to use the real rank
@@ -1596,7 +1349,7 @@ class TestPatternMatcher(TestCase):
             torch.randn(2, 3, 4, device=GPU_TYPE),
             torch.randn(2, 5, 4, device=GPU_TYPE),
         ]
-        self.common(fn, args, 1, 2)
+        common(self, fn, args, 1, 2)
 
         # a true mismatch still rejects: on 3D, cat dim=-1 (axis 2) vs split
         # dim=1, with the cat input count and split sizes in agreement so the
@@ -1613,7 +1366,7 @@ class TestPatternMatcher(TestCase):
             torch.randn(4, 0, 3, device=GPU_TYPE),
             torch.randn(4, 0, 5, device=GPU_TYPE),
         ]
-        self.common(fn, args, 0, 0)
+        common(self, fn, args, 0, 0)
 
         # eager cat accepts any dim when every input is a legacy (0,) empty;
         # the out-of-range dim must not crash extra_check
@@ -1625,7 +1378,7 @@ class TestPatternMatcher(TestCase):
             torch.empty(0, device=GPU_TYPE),
             torch.empty(0, device=GPU_TYPE),
         ]
-        self.common(fn, args, 0, 0)
+        common(self, fn, args, 0, 0)
 
         # a dim left at its default shows up as None in the graph; that
         # default is 0 and must match an explicit cat(dim=0)
@@ -1638,7 +1391,7 @@ class TestPatternMatcher(TestCase):
             torch.randn(3, device=GPU_TYPE),
             torch.randn(5, device=GPU_TYPE),
         ]
-        self.common(fn, args, 1, 2)
+        common(self, fn, args, 1, 2)
 
         # a legacy 1D empty riding along in the cat inputs has a lower rank
         # than the cat output; the extra_check must decline the match instead
@@ -1651,7 +1404,7 @@ class TestPatternMatcher(TestCase):
             torch.empty(0, device=GPU_TYPE),
             torch.empty(2, 0, device=GPU_TYPE),
         ]
-        self.common(fn, args, 0, 0)
+        common(self, fn, args, 0, 0)
 
     def test_splitwithsizes_cat_negative_dim(self):
         # the sibling direction: split on dim=1, cat on dim=-1 is the same
@@ -1666,7 +1419,7 @@ class TestPatternMatcher(TestCase):
         args = [
             torch.randn(2, 32, device=GPU_TYPE),
         ]
-        self.common(fn, args, 1, 4)
+        common(self, fn, args, 1, 4)
 
         # negative dims on both sides also match
         def fn(a):
@@ -1676,7 +1429,7 @@ class TestPatternMatcher(TestCase):
             cat = torch.ops.aten.cat.default([getitem, getitem_1], -1)
             return cat**2
 
-        self.common(fn, args, 1, 4)
+        common(self, fn, args, 1, 4)
 
         # cat dim -1 vs split dim 0 is a true mismatch and must not collapse
         def fn(a):
@@ -1689,7 +1442,7 @@ class TestPatternMatcher(TestCase):
         args = [
             torch.randn(2, 32, device=GPU_TYPE),
         ]
-        self.common(fn, args, 0, 0)
+        common(self, fn, args, 0, 0)
 
         # all-legacy-empty cat keeps rank 1 while the dim stays out of range;
         # extra_check must compare raw rather than raise
@@ -1703,7 +1456,7 @@ class TestPatternMatcher(TestCase):
         args = [
             torch.empty(0, device=GPU_TYPE),
         ]
-        self.common(fn, args, 0, 0)
+        common(self, fn, args, 0, 0)
 
     def test_splitwithsizes_cat_omitted_dim(self):
         # dim defaults to 0 for both ops and aot autograd does not fill in
@@ -1719,7 +1472,7 @@ class TestPatternMatcher(TestCase):
         args = [
             torch.randn(32, 2, device=GPU_TYPE),
         ]
-        self.common(fn, args, 1, 4)
+        common(self, fn, args, 1, 4)
 
         # only the split dim omitted: the default 0 must match an explicit
         # cat(dim=0)
@@ -1730,7 +1483,7 @@ class TestPatternMatcher(TestCase):
             cat = torch.ops.aten.cat.default([getitem, getitem_1], 0)
             return cat**2
 
-        self.common(fn, args, 1, 4)
+        common(self, fn, args, 1, 4)
 
         # only the cat dim omitted
         def fn(a):
@@ -1740,7 +1493,7 @@ class TestPatternMatcher(TestCase):
             cat = torch.ops.aten.cat.default([getitem, getitem_1])
             return cat**2
 
-        self.common(fn, args, 1, 4)
+        common(self, fn, args, 1, 4)
 
         # split's default dim 0 against an explicit cat dim 1 is a true
         # mismatch and must not collapse
@@ -1754,78 +1507,7 @@ class TestPatternMatcher(TestCase):
         args = [
             torch.randn(32, 32, device=GPU_TYPE),
         ]
-        self.common(fn, args, 0, 0)
-
-    def test_symint_pattern_matching(self):
-        import torch._inductor.config as config
-        from torch._inductor.pattern_matcher import (
-            fwd_only,
-            PatternMatcherPass,
-            register_replacement,
-        )
-
-        saved_graph = None
-
-        class _CustomPass(PatternMatcherPass):
-            def __init__(self) -> None:
-                super().__init__()
-
-            def __call__(self, g: torch.fx.graph.Graph):
-                self.apply(g)
-                nonlocal saved_graph
-                saved_graph = g
-
-        with config.patch(
-            # leave custom pass only in post_grad_passes()
-            pattern_matcher=False,
-            # define pattern match as custom post grad opt pass
-            post_grad_custom_pre_pass=None,
-            post_grad_custom_post_pass=_CustomPass(),
-        ):
-
-            def add(x, y):
-                return x + y
-
-            # testing that
-            def sym_minus(x, y):
-                return (x - (-y.size(0))) - (y * -1) - y.size(0)
-
-            device = "cpu"
-            my_args = [
-                torch.empty([8, 1], device=device),
-                torch.empty([10], device=device),
-            ]
-
-            invoked = False
-
-            def extra_check(match):
-                nonlocal invoked
-                invoked = True
-                return True
-
-            register_replacement(
-                add,
-                sym_minus,
-                my_args,
-                fwd_only,
-                [config.post_grad_custom_post_pass],
-                extra_check=extra_check,
-            )
-
-            @torch.compile(dynamic=True)
-            def foo(x, y):
-                return x + y
-
-            x = torch.rand([8, 1])
-            y = torch.rand([10])
-
-            self.assertEqual(foo(x, y), x + y)
-
-            self.assertTrue(invoked)
-            # we trace out the y.sym_size in replacement
-            FileCheck().check("sym_size_int").check_same("num_users=2").check_same(
-                "target=torch.ops.aten.sym_size"
-            ).run(str(saved_graph))
+        common(self, fn, args, 0, 0)
 
     @inductor_config.patch(fx_graph_remote_cache=False)
     def test_match_with_mutation(self):
@@ -1903,238 +1585,6 @@ class TestPatternMatcher(TestCase):
                 # should not match
                 self.assertEqual(counter, int(fn is fn0))
                 torch.testing.assert_close(actual, expected)
-
-    def test_mutation_region_ids_update_after_replacement_adds_mutation(self):
-        insert_mutation_pass = PatternMatcherPass()
-
-        @register_graph_pattern(
-            CallFunction(aten.sin.default, KeywordArg("x")),
-            pass_dict=insert_mutation_pass,
-        )
-        def insert_mutation(match: Match, x):
-            def repl(a):
-                y = torch.sin(a)
-                a.copy_(a)
-                return y
-
-            match.replace_by_example(repl, [x], run_functional_passes=False)
-
-        later_pass = PatternMatcherPass()
-        later_matches = 0
-
-        @register_graph_pattern(
-            CallFunction(
-                aten.cos.default,
-                CallFunction(aten.sin.default, KeywordArg("x")),
-            ),
-            pass_dict=later_pass,
-        )
-        def match_across_mutation(match: Match, x):
-            nonlocal later_matches
-            later_matches += 1
-
-        def fn(x):
-            y = torch.sin(x)
-            return torch.cos(y)
-
-        gm = make_fx(fn)(torch.randn(4))
-        graph = gm.graph
-
-        self.assertEqual(insert_mutation_pass.apply(graph), 1)
-        self.assertEqual(later_pass.apply(graph), 0)
-        self.assertEqual(later_matches, 0)
-
-        nodes_by_target = {
-            node.target: node for node in graph.nodes if node.op == "call_function"
-        }
-        self.assertEqual(
-            nodes_by_target[aten.sin.default].meta["mutation_region_id"], 0
-        )
-        self.assertEqual(
-            nodes_by_target[aten.copy_.default].meta["mutation_region_id"], 1
-        )
-        self.assertEqual(
-            nodes_by_target[aten.cos.default].meta["mutation_region_id"], 1
-        )
-
-    def test_pure_replacement_skips_mutation_region_refresh(self):
-        pure_replacement_pass = PatternMatcherPass()
-
-        def pattern(x):
-            return torch.sin(x)
-
-        def replacement(x):
-            return torch.cos(x)
-
-        register_replacement(
-            pattern,
-            replacement,
-            [torch.randn(4)],
-            fwd_only,
-            pure_replacement_pass,
-        )
-
-        gm = make_fx(pattern)(torch.randn(4))
-        with unittest.mock.patch.object(
-            pattern_matcher,
-            "_mutation_region_refresh",
-            side_effect=AssertionError("pure replacements should not refresh"),
-        ):
-            self.assertEqual(pure_replacement_pass.apply(gm.graph), 1)
-
-    def test_pure_graph_pattern_skips_mutation_region_refresh(self):
-        pure_graph_pass = PatternMatcherPass()
-
-        @register_graph_pattern(
-            CallFunction(aten.sin.default, KeywordArg("x")),
-            pass_dict=pure_graph_pass,
-        )
-        def pure_graph_pattern(match: Match, x):
-            pass
-
-        def fn(x):
-            return torch.sin(x)
-
-        gm = make_fx(fn)(torch.randn(4))
-        pattern_matcher.compute_mutation_region_ids(gm.graph)
-        with unittest.mock.patch.object(
-            pattern_matcher,
-            "compute_mutation_region_ids",
-            side_effect=AssertionError("pure graph patterns should not refresh"),
-        ):
-            self.assertEqual(pure_graph_pass.apply(gm.graph), 1)
-
-    def test_mutating_register_replacement_refreshes_mutation_regions(self):
-        insert_mutation_pass = PatternMatcherPass()
-
-        def pattern(x):
-            return torch.sin(x)
-
-        def replacement(x):
-            y = torch.sin(x)
-            x.copy_(x)
-            return y
-
-        register_replacement(
-            pattern,
-            replacement,
-            [torch.randn(4)],
-            fwd_only,
-            insert_mutation_pass,
-        )
-
-        later_pass = PatternMatcherPass()
-        later_matches = 0
-
-        @register_graph_pattern(
-            CallFunction(
-                aten.cos.default,
-                CallFunction(aten.sin.default, KeywordArg("x")),
-            ),
-            pass_dict=later_pass,
-        )
-        def match_across_mutation(match: Match, x):
-            nonlocal later_matches
-            later_matches += 1
-
-        def fn(x):
-            y = torch.sin(x)
-            return torch.cos(y)
-
-        gm = make_fx(fn)(torch.randn(4))
-        graph = gm.graph
-
-        self.assertEqual(insert_mutation_pass.apply(graph), 1)
-        self.assertEqual(later_pass.apply(graph), 0)
-        self.assertEqual(later_matches, 0)
-
-        nodes_by_target = {
-            node.target: node for node in graph.nodes if node.op == "call_function"
-        }
-        self.assertEqual(
-            nodes_by_target[aten.sin.default].meta["mutation_region_id"], 0
-        )
-        self.assertEqual(
-            nodes_by_target[aten.copy_.default].meta["mutation_region_id"], 1
-        )
-        self.assertEqual(
-            nodes_by_target[aten.cos.default].meta["mutation_region_id"], 1
-        )
-
-    def test_graph_pattern_mutation_before_match_refreshes_full_graph(self):
-        insert_mutation_pass = PatternMatcherPass()
-
-        @register_graph_pattern(
-            CallFunction(
-                aten.relu.default,
-                CallFunction(aten.neg.default, KeywordArg("z")),
-            ),
-            pass_dict=insert_mutation_pass,
-        )
-        def insert_mutation_before_match(match: Match, z):
-            sin_node = z.args[0]
-            x = sin_node.args[0]
-            with match.graph.inserting_before(z):
-                match.graph.call_function(aten.copy_.default, (x, x))
-
-        later_pass = PatternMatcherPass()
-        later_matches = 0
-
-        @register_graph_pattern(
-            CallFunction(
-                aten.relu.default,
-                CallFunction(
-                    aten.neg.default,
-                    CallFunction(
-                        aten.cos.default,
-                        CallFunction(aten.sin.default, KeywordArg("x")),
-                    ),
-                ),
-            ),
-            pass_dict=later_pass,
-        )
-        def match_across_mutation(match: Match, x):
-            nonlocal later_matches
-            later_matches += 1
-
-        def fn(x):
-            return torch.relu(torch.neg(torch.cos(torch.sin(x))))
-
-        gm = make_fx(fn)(torch.randn(4))
-        graph = gm.graph
-
-        self.assertEqual(insert_mutation_pass.apply(graph), 1)
-        self.assertEqual(later_pass.apply(graph), 0)
-        self.assertEqual(later_matches, 0)
-
-        nodes_by_target = {
-            node.target: node for node in graph.nodes if node.op == "call_function"
-        }
-        self.assertEqual(
-            nodes_by_target[aten.sin.default].meta["mutation_region_id"], 0
-        )
-        self.assertEqual(
-            nodes_by_target[aten.copy_.default].meta["mutation_region_id"], 1
-        )
-        self.assertEqual(
-            nodes_by_target[aten.cos.default].meta["mutation_region_id"], 1
-        )
-        self.assertEqual(
-            nodes_by_target[aten.neg.default].meta["mutation_region_id"], 1
-        )
-        self.assertEqual(
-            nodes_by_target[aten.relu.default].meta["mutation_region_id"], 1
-        )
-
-    def test_remove_pointless_clones(self):
-        @torch.compile(fullgraph=True)
-        def fn(a, b):
-            return torch.mm(a, b).clone()
-
-        _, (code) = run_and_get_code(fn, torch.randn(8, 8), torch.randn(8, 8))
-        # clone would create a buf1
-        self.assertIn("return (buf0, )", code[0])
-        self.assertNotIn("async_compile.cpp", code[0])
 
     def test_unfuse_bias_addmm(self):
         args = [
@@ -2520,51 +1970,6 @@ class TestPatternMatcher(TestCase):
         _, (code) = run_and_get_code(fc_default, x, a, b)
         FileCheck().check_not("extern_kernels.addmm(").run(code[0])
 
-    def test_serialized_patterns_up_to_date(self):
-        import torch.utils._pytree as pytree
-        from torch._inductor.fx_passes import joint_graph
-        from torch._inductor.pattern_matcher import _known_precompiled_patterns
-
-        # Ensure the patterns are loaded
-        os.environ.pop("PYTORCH_GEN_PATTERNS", None)
-        joint_graph.lazy_init()
-
-        with torch._subclasses.FakeTensorMode() as mode:
-            for precompiled in _known_precompiled_patterns:
-                # Because the example_inputs were saved as fake tensors in a
-                # different FakeTensorMode we need to update them to our
-                # FakeTensorMode().
-                def remap_fake_tensor(x):
-                    if isinstance(x, torch.Tensor):
-                        return torch._subclasses.FakeTensor.from_tensor(x, mode)
-                    return x
-
-                example_inputs = pytree.tree_map(
-                    remap_fake_tensor, precompiled.example_inputs
-                )
-
-                pattern = gen_pattern(
-                    precompiled.search_fn,
-                    example_inputs,
-                    precompiled.trace_fn,
-                    precompiled.scalar_workaround,
-                )
-                pattern_pp = PatternPrettyPrinter.run(pattern)
-
-                self.assertEqual(
-                    pattern_pp,
-                    PatternPrettyPrinter.run(precompiled.search_fn_pattern),
-                    msg=lambda msg: (
-                        f"{msg}\nFound mismatched pattern {precompiled.search_fn.__name__}. Run torchgen/fuse/gen_patterns.py"
-                    ),
-                )
-
-                # Since we've already checked that the serialized patterns match
-                # lets verify the serializer by ensuring the generated patterns
-                # also match (since search_fn_pattern is the serialized version
-                # of search_fn).
-                self.assertTrue(pattern.pattern_eq(precompiled.search_fn_pattern))
-
     @xfailIfSM89
     @inductor_config.patch(
         {
@@ -2787,41 +2192,6 @@ class TestPatternMatcher(TestCase):
                 self.assertEqual(counter, 1)
                 torch.testing.assert_close(actual, expected)
 
-    def test_input_output_same(self):
-        def pattern(x, y):
-            out1 = torch.add(x, y)
-            return out1, x
-
-        def replace(x, y):
-            out1 = torch.mul(x, y)
-            out2 = torch.mul(out1, y)
-            return out1, out2
-
-        my_patterns = PatternMatcherPass()
-        inputs = (torch.ones(3, 3), torch.ones(3, 3))
-        register_replacement(pattern, replace, inputs, fwd_only, my_patterns)
-
-        def custom_pass(graph: torch.fx.Graph) -> torch.fx.Graph:
-            _ = my_patterns.apply(graph)
-            stable_topological_sort(graph)
-            graph.eliminate_dead_code()
-            return graph
-
-        @torch.compile(
-            options={
-                "post_grad_custom_post_pass": custom_pass,
-            }
-        )
-        def f(x, y):
-            res = torch.add(x, y)
-            sub = torch.sub(res, x)
-            return sub
-
-        test, (code,) = run_and_get_code(f, *(torch.ones(3, 3), torch.ones(3, 3)))
-
-        self.assertTrue("aten.add.default" not in code)
-        self.assertTrue("aten.mul.default" not in code)
-
     @inductor_config.patch(fx_graph_remote_cache=False)
     def test_match_equivalent_function_invocations3(self):
         counter = 0
@@ -2869,130 +2239,6 @@ class TestPatternMatcher(TestCase):
                 actual = torch.compile(fn)(*copy.deepcopy(args))
                 self.assertEqual(counter, 1)
                 torch.testing.assert_close(actual, expected)
-
-    def test_stable_topological_sort(self):
-        def fn1(a, b):
-            return a + b
-
-        graph = torch.fx.Graph()
-        a = graph.placeholder("x")
-        b = graph.placeholder("y")
-        c = graph.call_function(fn1, (a, b))
-        stable_topological_sort(graph)
-        self.assertEqual(list(graph.nodes), [a, b, c])
-
-        graph = torch.fx.Graph()
-        b = graph.placeholder("y")
-        a = graph.placeholder("x")
-        c = graph.call_function(fn1, (a, b))
-        stable_topological_sort(graph)
-        self.assertEqual(list(graph.nodes), [b, a, c])
-
-        graph = torch.fx.Graph()
-        a = graph.placeholder("x")
-        b = graph.placeholder("y")
-        c = graph.call_function(fn1, (b, a))
-        c.append(a)
-        stable_topological_sort(graph)
-        self.assertEqual(list(graph.nodes), [b, a, c])
-
-    def test_scaled_softmax(self):
-        def mul_softmax(a, b):
-            return F.softmax(a * b, dim=0)
-
-        def div_softmax(x, inv_scale):
-            return F.softmax(x / inv_scale, dim=0)
-
-        x = torch.randn(10, 10)
-        scale = 1e6
-        inv_scale = 1 / scale
-        self.common(mul_softmax, (x, scale), 1, 3)
-        self.common(mul_softmax, (scale, x), 1, 3)
-        self.common(div_softmax, (x, inv_scale), 1, 3)
-
-        scale = torch.randn(10) * 1e6
-        inv_scale = 1 / scale
-        self.common(mul_softmax, (x, scale), 1, 3)
-        self.common(mul_softmax, (scale, x), 1, 3)
-        self.common(div_softmax, (x, inv_scale), 1, 3)
-
-        scale = torch.randn(1, 10) * 1e6
-        inv_scale = 1 / scale
-        self.common(mul_softmax, (x, scale), 1, 3)
-        self.common(mul_softmax, (scale, x), 1, 3)
-        self.common(div_softmax, (x, inv_scale), 1, 3)
-
-        # Test matching with type promotion
-        x = torch.randn(10, 10, dtype=torch.bfloat16)
-        scale = torch.randn(10, dtype=torch.bfloat16) * 1e6
-        inv_scale = 1 / scale
-        self.common(mul_softmax, (x, scale), 1, 4, reference_in_float=True)
-        self.common(mul_softmax, (scale, x), 1, 4, reference_in_float=True)
-        self.common(div_softmax, (x, inv_scale), 1, 4, reference_in_float=True)
-
-        # No match if scale changes in softmax dim
-        scale = torch.randn(10, 10)
-        self.common(mul_softmax, (x, scale), 0, 0)
-        self.common(mul_softmax, (scale, x), 0, 0)
-        self.common(div_softmax, (x, scale), 0, 0)
-
-    @inductor_config.patch(fx_graph_cache=False)
-    def test_scaled_softmax_nonfinite_matches_eager(self):
-        def check(fn, args):
-            torch._dynamo.reset()
-            counters.clear()
-            expected = fn(*args)
-            actual, _ = run_and_get_code(torch.compile(fn), *args)
-            torch.testing.assert_close(actual[0], expected[0])
-            self.assertTrue(torch.isnan(expected[-1]).all().item())
-            self.assertTrue(torch.isnan(actual[-1]).all().item())
-            self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
-
-        def mul_softmax(x, scale):
-            for _ in range(3):
-                x = x * scale
-            return x, F.softmax(x, dim=0)
-
-        def div_softmax(x, inv_scale):
-            x = x / inv_scale
-            return x, F.softmax(x, dim=0)
-
-        def duplicated_mul_softmax(x, scale):
-            y = x
-            for _ in range(3):
-                y = y * scale
-            z = x
-            for _ in range(3):
-                z = z * scale
-            return y, F.softmax(z, dim=0)
-
-        torch.manual_seed(100)
-        check(mul_softmax, (torch.randn((1, 10)), torch.tensor([-1.7e14])))
-        check(duplicated_mul_softmax, (torch.randn((1, 10)), torch.tensor([-1.7e14])))
-        check(
-            div_softmax,
-            (
-                torch.tensor([[1.0, -1.0, 2.0, -2.0]]),
-                torch.tensor([1e-45]),
-            ),
-        )
-
-    @inductor_config.patch(fx_graph_cache=False)
-    def test_scaled_amax_sub_nonfinite_matches_eager(self):
-        def fn(x, scale):
-            y = x * scale
-            return y - torch.amax(y, dim=0, keepdim=True)
-
-        torch._dynamo.reset()
-        counters.clear()
-        x = torch.tensor([[10.0], [0.0]])
-        scale = torch.tensor([1e38])
-        expected = fn(x, scale)
-        actual, _ = run_and_get_code(torch.compile(fn), x, scale)
-        self.assertTrue(torch.isnan(expected[0, 0]).item())
-        self.assertTrue(torch.isnan(actual[0, 0]).item())
-        self.assertEqual(actual[1, 0].item(), float("-inf"))
-        self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
 
     def test_mutation_op_matching(self):
         def check(type, func_name, args, kwargs, expect=True):
@@ -3061,207 +2307,6 @@ class TestPatternMatcher(TestCase):
             {},
             expect=False,
         )
-
-    def test_multioutput_register_replacement(self):
-        @torch.library.custom_op(
-            "vllm::fused_rms_norm_quant_static", mutates_args=["result", "scale"]
-        )
-        def fused_rms_norm_quant_static(
-            result: torch.Tensor,
-            input: torch.Tensor,
-            weight: torch.Tensor,
-            scale: torch.Tensor,
-            azp: torch.Tensor,
-            epsilon: float,
-        ) -> None:
-            print("vllm::fused_rms_norm_quant_static")
-            result_rms = torch.mul(input, weight) + epsilon
-            _result = torch.mul(result_rms, scale).to(torch.int8)
-            scale.fill_(0.5)
-
-        @torch.library.custom_op("vllm::rms_norm", mutates_args=["result"])
-        def rms_norm(
-            result: torch.Tensor,
-            input: torch.Tensor,
-            weight: torch.Tensor,
-            epsilon: float,
-        ) -> None:
-            # bogus implementation doesn't matter
-            _result = torch.mul(input, weight) + epsilon
-
-        @torch.library.custom_op(
-            "vllm::static_scaled_int8_quant", mutates_args=["result", "scale"]
-        )
-        def static_scaled_int8_quant(
-            result: torch.Tensor,
-            input: torch.Tensor,
-            scale: torch.Tensor,
-            azp: torch.Tensor | None = None,
-        ) -> None:
-            # bogus implementation doesn't matter
-            _result = torch.mul(input, scale).to(torch.int8)
-            scale.fill_(0.5)
-
-        def rms_pattern_static(
-            result: torch.Tensor,
-            result_rms: torch.Tensor,
-            input: torch.Tensor,
-            weight: torch.Tensor,
-            scale: torch.Tensor,
-        ):
-            at1 = auto_functionalized(
-                torch.ops.vllm.rms_norm.default,
-                result=result_rms,
-                input=input,
-                weight=weight,
-                epsilon=1e-6,
-            )
-            at2 = auto_functionalized(
-                torch.ops.vllm.static_scaled_int8_quant.default,
-                result=result,
-                input=at1[1],
-                scale=scale,
-                azp=None,
-            )
-
-            return at2[1], at2[2]
-
-        def rms_replacement_static(
-            result: torch.Tensor,
-            result_rms: torch.Tensor,
-            input: torch.Tensor,
-            weight: torch.Tensor,
-            scale: torch.Tensor,
-        ):
-            at = auto_functionalized(
-                torch.ops.vllm.fused_rms_norm_quant_static.default,
-                result=result,
-                input=input,
-                weight=weight,
-                epsilon=1e-6,
-                scale=scale,
-                azp=None,
-            )
-            return at[1], at[2]
-
-        def empty_bf16(*args, **kwargs):
-            return torch.empty(*args, **kwargs, dtype=torch.bfloat16)
-
-        def empty_int8(*args, **kwargs):
-            return torch.empty(*args, **kwargs, dtype=torch.int8)
-
-        my_patterns = PatternMatcherPass()
-        inputs = [
-            empty_int8(5, 4),
-            empty_bf16(5, 4),
-            empty_bf16(5, 4),
-            empty_bf16(5, 1),
-            torch.empty(1, 1),
-        ]
-        register_replacement(
-            rms_pattern_static, rms_replacement_static, inputs, fwd_only, my_patterns
-        )
-
-        def custom_pass(graph: torch.fx.Graph) -> torch.fx.Graph:
-            _count = my_patterns.apply(graph)
-            # print(f"Count: {_count}")
-            graph.eliminate_dead_code()
-            # graph.print_tabular()
-            return graph
-
-        def custom_backend(
-            graph: torch.fx.GraphModule, example_inputs: list[torch.Tensor]
-        ) -> Callable:
-            from torch._inductor import config
-
-            current_config = config.shallow_copy_dict()
-            from torch._inductor.compile_fx import compile_fx
-
-            current_config["post_grad_custom_post_pass"] = custom_pass
-            return compile_fx(graph, example_inputs, config_patches=current_config)
-
-        @torch.compile(backend=custom_backend)
-        def my_func_static(x, w, epsilon):
-            quant_result = torch.empty_like(x, dtype=torch.int8)
-            result_rms = torch.empty_like(x, dtype=torch.bfloat16)
-            scale = torch.ones((1, 1))
-
-            x = x.to(torch.bfloat16)
-            w = w.to(torch.bfloat16)
-
-            quant_result, scale = rms_pattern_static(
-                result=quant_result,
-                result_rms=result_rms,
-                input=x,
-                weight=w,
-                scale=scale,
-            )
-
-            return quant_result, scale
-
-        inputs = [torch.empty((5, 4)), torch.empty((5, 1)), 1e-6]
-        # print(my_func_static(*inputs))
-        test, (code,) = run_and_get_code(my_func_static, *inputs)
-        self.assertTrue("static_scaled_int8_quant" not in code)
-
-    @parametrize("symint_layout", ["none", "flat", "nested"])
-    def test_nested_replacement_args_do_not_percolate_tags(self, symint_layout):
-        class DummyMatch:
-            def __init__(self, outputs):
-                self.nodes = outputs
-                self._outputs = outputs
-
-            def output_nodes(self):
-                return self._outputs
-
-            def erase_nodes(self):
-                pass
-
-        graph = torch.fx.Graph()
-        x = graph.placeholder("x")
-        y = graph.placeholder("y")
-        sin = graph.call_function(torch.ops.aten.sin.default, (x,))
-        old = graph.call_function(torch.ops.aten.add.Tensor, (sin, y))
-        graph.output(old)
-        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
-
-        def replacement(args, *shape):
-            a, b = args
-            return torch.mul(a, b)
-
-        replacement_gm = torch.fx.symbolic_trace(replacement)
-
-        old.meta["recompute"] = torch.utils.checkpoint.CheckpointPolicy.PREFER_RECOMPUTE
-        old.meta["ac_graph_id"] = 1
-
-        args = [(sin, y)]
-        if symint_layout != "none":
-            symint = ShapeEnv().create_unbacked_symint()
-            args.append(symint if symint_layout == "flat" else (symint,))
-
-        ReplacementPatternEntry.replace_with_graph(
-            DummyMatch([old]),
-            gm.graph,
-            replacement_gm,
-            args=args,
-        )
-
-        self.assertFalse(
-            "recompute" in sin.meta,
-            "recompute tag should not percolate past nested replacement inputs",
-        )
-        self.assertFalse(
-            "ac_graph_id" in sin.meta,
-            "ac_graph_id should not percolate past nested replacement inputs",
-        )
-        graph_str = str(gm.graph)
-        self.assertIn("torch.mul", graph_str)
-        self.assertIn("operator.getitem", graph_str)
-        gm.graph.lint()
-        for node in gm.graph.nodes:
-            if node.op == "call_function" and node is not sin:
-                self.assertEqual(node.meta["recompute"], old.meta["recompute"])
-                self.assertEqual(node.meta["ac_graph_id"], old.meta["ac_graph_id"])
 
     def test_fwd_only_generate_original_aten_meta(self):
         def f(x):
@@ -3396,73 +2441,6 @@ class TestPatternMatcher(TestCase):
             ),
         )
 
-    def test_bound_method_pattern_matcher(self):
-        class ReluSumPattern:
-            def __init__(self, e: float):
-                self.e = e
-
-            def pattern(self, x: torch.Tensor, y: torch.Tensor, z: torch.Tensor):
-                return x.pow(self.e) + y.pow(self.e) + z.pow(self.e)
-
-            def replacement(self, x: torch.Tensor, y: torch.Tensor, z: torch.Tensor):
-                return (x + y + z).pow(self.e)
-
-            def inputs(self):
-                return [
-                    torch.empty(5, 5),  # x
-                    torch.empty(5, 5),  # y
-                    torch.empty(5, 5),  # z
-                ]
-
-            def register(self, pm: PatternMatcherPass):
-                register_replacement(
-                    self.pattern, self.replacement, self.inputs(), fwd_only, pm
-                )
-
-        my_patterns = PatternMatcherPass()
-        ReluSumPattern(4).register(my_patterns)
-
-        count = 0
-
-        def custom_pass(graph: torch.fx.Graph) -> torch.fx.Graph:
-            nonlocal count
-            count = my_patterns.apply(graph)
-            graph.eliminate_dead_code()
-            return graph
-
-        def custom_backend(graph: torch.fx.GraphModule, example_inputs):
-            from torch._inductor import config
-
-            current_config = config.shallow_copy_dict()
-            from torch._inductor.compile_fx import compile_fx
-
-            current_config["post_grad_custom_post_pass"] = custom_pass
-            current_config["enable_auto_functionalized_v2"] = False
-            return compile_fx(graph, example_inputs, config_patches=current_config)
-
-        @torch.compile(fullgraph=True, backend=custom_backend)
-        def fn(x):
-            y = x.relu()
-            z = y.tanh()
-            z2 = x.pow(2) + y.pow(2) + z.pow(2)
-            z3 = x.pow(3) + y.pow(3) + z2.pow(3)
-            z4 = x.pow(4) + y.pow(4) + z3.pow(4)
-            return z4 + 5
-
-        def fn_replaced(x):
-            y = x.relu()
-            z = y.tanh()
-            z2 = x.pow(2) + y.pow(2) + z.pow(2)
-            z3 = x.pow(3) + y.pow(3) + z2.pow(3)
-            z4 = (x + y + z3).pow(4)
-            return z4 + 5
-
-        x = [torch.ones((5, 4))]
-        fn_result = fn(*x)
-        fn_replaced_result = fn_replaced(*x)
-        self.assertEqual(count, 1)
-        self.assertEqual(fn_result, fn_replaced_result)
-
     def test_empty_like_pattern_matching(self):
         def pattern(x):
             y = torch.empty(x.shape, device=x.device, dtype=x.dtype)
@@ -3505,189 +2483,6 @@ class TestPatternMatcher(TestCase):
         self.assertEqual(result, x * 3)
         self.assertEqual(count, 1)
 
-    def test_get_attr_tensor_constant_pattern_matching(self):
-        def pattern(x):
-            y = x + 1
-            fill = torch.tensor(torch.finfo(y.dtype).min)
-            return torch.maximum(y, fill)
-
-        def different_constant(x):
-            y = x + 1
-            fill = torch.tensor(0.0)
-            return torch.maximum(y, fill)
-
-        x = torch.randn(4, 4)
-        generated_pattern = gen_pattern(pattern, [x], fwd_only)
-
-        gm = fwd_only(pattern, [x])
-        maximum = next(
-            n for n in gm.graph.nodes if n.target == torch.ops.aten.maximum.default
-        )
-        self.assertTrue(generated_pattern.match(maximum))
-
-        other_gm = fwd_only(different_constant, [x])
-        other_maximum = next(
-            n
-            for n in other_gm.graph.nodes
-            if n.target == torch.ops.aten.maximum.default
-        )
-        self.assertFalse(generated_pattern.match(other_maximum))
-
-    def test_pretty_print_get_attr_tensor_constant_under_fake_mode(self):
-        def pattern(x):
-            y = x + 1
-            fill = torch.tensor(torch.finfo(y.dtype).min)
-            return torch.maximum(y, fill)
-
-        x = torch.randn(2, 2)
-        with torch._guards.tracing(None), torch._subclasses.FakeTensorMode() as mode:
-            fx = mode.from_tensor(x)
-            generated_pattern, _ = gen_pattern_and_search_gm(pattern, [fx], fwd_only)
-            pattern_str = PatternPrettyPrinter.run(generated_pattern)
-
-        self.assertIn("GetAttr(torch.tensor(", pattern_str)
-        self.assertIn("dtype=torch.float32", pattern_str)
-
-    def test_pretty_print_get_attr_nonfinite_tensor_constant_executes(self):
-        get_attr_pattern = GetAttr(
-            torch.tensor([float("inf"), -float("inf"), float("nan")])
-        )
-        pattern_str = PatternPrettyPrinter.run(get_attr_pattern)
-        namespace = {"GetAttr": GetAttr, "torch": torch}
-
-        exec(pattern_str, namespace)
-
-        self.assertIsInstance(namespace["output"], GetAttr)
-        self.assertTrue(get_attr_pattern.pattern_eq(namespace["output"]))
-        self.assertIn("float('inf')", pattern_str)
-        self.assertIn("float('nan')", pattern_str)
-
-        complex_get_attr_pattern = GetAttr(
-            torch.tensor([complex(float("nan"), 1.0), complex(2.0, float("inf"))])
-        )
-        complex_pattern_str = PatternPrettyPrinter.run(complex_get_attr_pattern)
-        namespace = {"GetAttr": GetAttr, "torch": torch}
-
-        exec(complex_pattern_str, namespace)
-
-        self.assertIsInstance(namespace["output"], GetAttr)
-        self.assertTrue(complex_get_attr_pattern.pattern_eq(namespace["output"]))
-        self.assertIn("complex(float('nan'), 1.0)", complex_pattern_str)
-        self.assertIn("complex(2.0, float('inf'))", complex_pattern_str)
-
-    def test_pretty_print_get_attr_tensor_constant_requires_contiguous(self):
-        get_attr_pattern = GetAttr(torch.arange(6)[1:5:2])
-
-        with self.assertRaisesRegex(
-            NotImplementedError, "non-contiguous get_attr tensor"
-        ):
-            PatternPrettyPrinter.run(get_attr_pattern)
-
-    def test_get_attr_nonfinite_tensor_constant_pattern_matching(self):
-        def make_attr_node(value):
-            graph = torch.fx.Graph()
-            attr = graph.get_attr("constant")
-            graph.output(attr)
-            mod = torch.nn.Module()
-            mod.constant = value
-            gm = torch.fx.GraphModule(mod, graph)
-            return next(n for n in gm.graph.nodes if n.op == "get_attr")
-
-        expected = torch.tensor([float("inf"), -float("inf"), float("nan")])
-
-        self.assertTrue(GetAttr(expected).match(make_attr_node(expected.clone())))
-        self.assertFalse(
-            GetAttr(expected).match(
-                make_attr_node(torch.tensor([float("inf"), -float("inf"), 0.0]))
-            )
-        )
-
-        complex_expected = torch.tensor([complex(float("nan"), 1.0)])
-        self.assertTrue(
-            GetAttr(complex_expected).match(make_attr_node(complex_expected.clone()))
-        )
-        self.assertFalse(
-            GetAttr(complex_expected).match(
-                make_attr_node(torch.tensor([complex(float("nan"), 2.0)]))
-            )
-        )
-
-    def test_get_attr_tensor_constant_metadata_must_match(self):
-        def make_attr_node(value):
-            graph = torch.fx.Graph()
-            attr = graph.get_attr("constant")
-            graph.output(attr)
-            mod = torch.nn.Module()
-            mod.constant = value
-            gm = torch.fx.GraphModule(mod, graph)
-            return next(n for n in gm.graph.nodes if n.op == "get_attr")
-
-        expected = torch.arange(6)[1:5:2]
-        same_metadata = torch.as_strided(torch.tensor([0, 1, 0, 3]), (2,), (2,), 1)
-        same_values_contiguous = expected.clone()
-        same_values_different_offset = torch.as_strided(
-            torch.tensor([1, 0, 3]), (2,), (2,), 0
-        )
-        same_values_requires_grad = torch.tensor([1.0, 3.0], requires_grad=True)
-
-        self.assertTrue(GetAttr(expected).match(make_attr_node(same_metadata)))
-        self.assertFalse(
-            GetAttr(expected).match(make_attr_node(same_values_contiguous))
-        )
-        self.assertFalse(
-            GetAttr(expected).match(make_attr_node(same_values_different_offset))
-        )
-        self.assertFalse(
-            GetAttr(expected.float()).match(make_attr_node(same_values_requires_grad))
-        )
-
-    def test_get_attr_fake_tensor_constant_requires_value(self):
-        def make_attr_node(value):
-            graph = torch.fx.Graph()
-            attr = graph.get_attr("constant")
-            graph.output(attr)
-            mod = torch.nn.Module()
-            mod.constant = value
-            gm = torch.fx.GraphModule(mod, graph)
-            return next(n for n in gm.graph.nodes if n.op == "get_attr")
-
-        expected = torch.tensor([1.0, 2.0])
-        unknown_source = torch.empty_like(expected)
-        with torch._subclasses.FakeTensorMode() as mode:
-            unknown_fake = mode.from_tensor(unknown_source)
-            known_fake = mode.fake_tensor_converter.from_real_tensor(
-                mode, expected, make_constant=True
-            )
-
-        self.assertFalse(GetAttr(expected).match(make_attr_node(unknown_fake)))
-        self.assertTrue(GetAttr(known_fake).match(make_attr_node(expected)))
-
-    def test_register_replacement_with_get_attr_tensor_constant(self):
-        def pattern(x):
-            y = x + 1
-            fill = torch.tensor(torch.finfo(y.dtype).min)
-            return torch.maximum(y, fill)
-
-        def replacement(x):
-            return x + 2
-
-        def fn(x):
-            y = x + 1
-            fill = torch.tensor(torch.finfo(y.dtype).min)
-            return torch.maximum(y, fill)
-
-        my_patterns = PatternMatcherPass()
-        x = torch.randn(4, 4)
-        register_replacement(pattern, replacement, [x], fwd_only, my_patterns)
-
-        gm = fwd_only(fn, [x])
-        self.assertEqual(my_patterns.apply(gm), 1)
-        gm.graph.eliminate_dead_code()
-        gm.recompile()
-
-        self.assertEqual(gm(x), replacement(x))
-        self.assertFalse(any(n.op == "get_attr" for n in gm.graph.nodes))
-
     def test_register_replacement_single_tensor_input(self):
         def pattern(x):
             return x + 1
@@ -3715,115 +2510,6 @@ class TestPatternMatcher(TestCase):
                 node.meta["nn_module_stack"] = {"test": ("m", "M")}
                 node.meta["_numeric_debug_handle"] = 42
                 node.meta["custom"] = {"test_key": "test_value"}
-
-    def test_replace_random_pass_preserves_stack_trace_on_rng_prims(self):
-        def fn(x):
-            return x + torch.randn(x.shape, device=x.device)
-
-        gm = make_fx(fn, tracing_mode="fake")(torch.randn(4))
-
-        fake_inputs = [
-            node.meta.get("val") for node in gm.graph.nodes if node.op == "placeholder"
-        ]
-        fake_mode = detect_fake_mode(fake_inputs)
-        self.assertIsNotNone(fake_mode)
-
-        stack_trace = '  File "test_replace_random.py", line 1, in fn\n'
-        source_fn_stack = [("randn", torch.randn)]
-
-        randn_node = next(
-            node
-            for node in gm.graph.nodes
-            if node.target == torch.ops.aten.randn.default
-        )
-        randn_node.meta["stack_trace"] = stack_trace
-        randn_node.meta["source_fn_stack"] = source_fn_stack
-
-        with V.set_fake_mode(fake_mode):
-            replace_random_passes(gm)
-        gm.graph.lint()
-
-        for target in (
-            torch.ops.prims.inductor_seeds.default,
-            torch.ops.prims.inductor_lookup_seed.default,
-            torch.ops.prims.inductor_random.default,
-        ):
-            node = next(node for node in gm.graph.nodes if node.target == target)
-            self.assertEqual(
-                node.meta.get("stack_trace"),
-                stack_trace,
-                msg=lambda msg: f"{msg}\n{target}: {node.meta}",
-            )
-            self.assertEqual(
-                node.meta.get("source_fn_stack"),
-                source_fn_stack,
-                msg=lambda msg: f"{msg}\n{target}: {node.meta}",
-            )
-
-        expected_metadata = {
-            torch.ops.prims.inductor_seeds.default: (torch.Size([1]), torch.int64),
-            torch.ops.prims.inductor_lookup_seed.default: (torch.Size([]), torch.int64),
-            torch.ops.prims.inductor_random.default: (torch.Size([4]), torch.float32),
-        }
-        for target, (shape, dtype) in expected_metadata.items():
-            node = next(node for node in gm.graph.nodes if node.target == target)
-            self.assertEqual(
-                node.meta["val"].shape,
-                shape,
-                msg=lambda msg: f"{msg}\n{target}: {node.meta}",
-            )
-            self.assertEqual(
-                node.meta["val"].dtype,
-                dtype,
-                msg=lambda msg: f"{msg}\n{target}: {node.meta}",
-            )
-            self.assertEqual(
-                node.meta["tensor_meta"].shape,
-                shape,
-                msg=lambda msg: f"{msg}\n{target}: {node.meta}",
-            )
-            self.assertEqual(
-                node.meta["tensor_meta"].dtype,
-                dtype,
-                msg=lambda msg: f"{msg}\n{target}: {node.meta}",
-            )
-
-    def test_meta_matches_specializes_backed_not_unbacked(self):
-        def meta_matches(shape_env, actual, expected):
-            with FakeTensorMode(shape_env=shape_env):
-                val = torch.empty(actual, 8)
-            node = torch.fx.Graph().placeholder("x")
-            node.meta["val"] = val
-            pattern = CallFunction(torch.ops.aten.mm.default, Arg(), Arg())
-            pattern.expected_meta = ((expected, 8), val.dtype, val.device)
-            num_guards = len(shape_env.guards)
-            matched = pattern._meta_matches(node)
-            return matched, shape_env.guards[num_guards:]
-
-        def backed(shape_env, hint, name):
-            return shape_env.create_unspecified_symint_and_symbol(
-                hint, ConstantSource(name), DimDynamic.DYNAMIC
-            )
-
-        # backed, equal at the hint: matches by guarding s0 == s1 + 1
-        shape_env = ShapeEnv()
-        s0, s1 = backed(shape_env, 5, "s0"), backed(shape_env, 4, "s1")
-        matched, guards = meta_matches(shape_env, s0, s1 + 1)
-        self.assertTrue(matched)
-        self.assertEqual(len(guards), 1)
-
-        # backed, not equal at the hint: rejected
-        shape_env = ShapeEnv()
-        s0, s1 = backed(shape_env, 5, "s0"), backed(shape_env, 5, "s1")
-        matched, _ = meta_matches(shape_env, s0, s1 + 1)
-        self.assertFalse(matched)
-
-        # unbacked: rejected without installing a guard
-        shape_env = ShapeEnv()
-        u0, u1 = shape_env.create_unbacked_symint(), shape_env.create_unbacked_symint()
-        matched, guards = meta_matches(shape_env, u0, u1 + 1)
-        self.assertFalse(matched)
-        self.assertEqual(guards, [])
 
     def test_metadata_propagation_register_replacement(self):
         """Verify metadata from matched nodes transfers to replacement nodes."""
@@ -4040,6 +2726,1324 @@ class TestPatternMatcher(TestCase):
         compiled_fn(x, y)
         self.assertEqual(counter, 1)
 
+
+@instantiate_parametrized_tests
+class TestPatternMatcherGeneric(TestCase):
+
+    def test_mixed_mm_cpu(self):
+        def fn(a, b):
+            return torch.mm(a, b.to(a.dtype))
+
+        args = (
+            torch.randn(8, 8),
+            torch.randint(-128, 127, (8, 8), dtype=torch.int8),
+        )
+        _test_mixed_impl(fn, args, False, False)
+
+    @inductor_config.patch(var_std_reduction_dedup=True)
+    def test_var_std_reduction_dedup(self):
+        def test_fn(x):
+            return torch.var(x, dim=-1) + torch.std(x, dim=-1)
+
+        x = torch.randn(64, 32768, dtype=torch.float16)
+        counters.clear()
+        compiled_fn = torch.compile(test_fn)
+        self.assertEqual(compiled_fn(x), test_fn(x))
+        self.assertEqual(counters["inductor"]["var_std_reduction_dedup"], 1)
+
+    @inductor_config.patch(var_std_reduction_dedup=True)
+    def test_var_std_reduction_dedup_no_match(self):
+        def test_fn(x):
+            return torch.std(x, dim=-1) + torch.var(x, dim=-1, correction=0)
+
+        x = torch.randn(64, 32768, dtype=torch.float16)
+        counters.clear()
+        compiled_fn = torch.compile(test_fn)
+        self.assertEqual(compiled_fn(x), test_fn(x))
+        self.assertEqual(counters["inductor"]["var_std_reduction_dedup"], 0)
+
+    @inductor_config.patch(var_std_reduction_dedup=True)
+    def test_var_std_reduction_dedup_keepdim(self):
+        def test_fn(x):
+            return torch.var(x, dim=-1, keepdim=True) + torch.std(
+                x, dim=-1, keepdim=True
+            )
+
+        x = torch.randn(64, 32768, dtype=torch.float16)
+        counters.clear()
+        compiled_fn = torch.compile(test_fn)
+        self.assertEqual(compiled_fn(x), test_fn(x))
+        self.assertEqual(counters["inductor"]["var_std_reduction_dedup"], 1)
+
+    @inductor_config.patch(var_std_reduction_dedup=True)
+    def test_var_std_reduction_dedup_different_dim(self):
+        def test_fn(x):
+            return torch.var(x, dim=-1), torch.std(x, dim=0)
+
+        x = torch.randn(64, 128, dtype=torch.float16)
+        counters.clear()
+        compiled_fn = torch.compile(test_fn)
+        self.assertEqual(compiled_fn(x), test_fn(x))
+        self.assertEqual(counters["inductor"]["var_std_reduction_dedup"], 0)
+
+    @inductor_config.patch(var_std_reduction_dedup=True)
+    def test_var_std_reduction_dedup_float32(self):
+        def test_fn(x):
+            return torch.var(x, dim=-1) + torch.std(x, dim=-1)
+
+        x = torch.randn(64, 128, dtype=torch.float32)
+        counters.clear()
+        compiled_fn = torch.compile(test_fn)
+        self.assertEqual(compiled_fn(x), test_fn(x))
+        self.assertEqual(counters["inductor"]["var_std_reduction_dedup"], 0)
+
+    def test_undeclared_non_default_kwarg_blocks_match(self):
+        add, div = torch.ops.aten.add, torch.ops.aten.div
+        undeclared = CallFunction(add, KeywordArg("x"), KeywordArg("y"))
+        declared = CallFunction(add, KeywordArg("x"), KeywordArg("y"), alpha=Arg())
+        div_pattern = CallFunction(div, KeywordArg("x"), KeywordArg("y"))
+
+        def matches(pattern, op, **kwargs):
+            gm = make_fx(lambda x, y: op(x, y, **kwargs))(
+                torch.randn(2), torch.randn(2)
+            )
+            node = next(n for n in gm.graph.nodes if n.op == "call_function")
+            return bool(pattern.match(node))
+
+        self.assertTrue(matches(undeclared, add))
+        # make_fx drops kwargs equal to their default, so build alpha=1 by hand
+        graph = torch.fx.Graph()
+        x, y = graph.placeholder("x"), graph.placeholder("y")
+        explicit = graph.call_function(add.Tensor, (x, y), {"alpha": 1})
+        self.assertTrue(undeclared.match(explicit))
+        self.assertFalse(matches(undeclared, add, alpha=2))
+        self.assertTrue(matches(declared, add, alpha=2))
+        # rounding_mode is Optional with no schema default, so None is the default
+        self.assertTrue(matches(div_pattern, div, rounding_mode=None))
+        self.assertFalse(matches(div_pattern, div, rounding_mode="floor"))
+        # strided layout and unpinned memory are equivalent to their None default
+        empty_op = torch.ops.aten.empty.memory_format
+        empty = CallFunction(empty_op, Arg())
+        for k, v, ok in (
+            ("layout", torch.strided, True),
+            ("layout", torch.sparse_coo, False),
+            ("pin_memory", False, True),
+            ("pin_memory", True, False),
+        ):
+            node = graph.call_function(empty_op, ([2],), {k: v})
+            self.assertEqual(bool(empty.match(node)), ok)
+        # without a schema, any undeclared kwarg blocks the match
+        torch_add = CallFunction(torch.add, KeywordArg("x"), KeywordArg("y"))
+        self.assertTrue(torch_add.match(graph.call_function(torch.add, (x, y))))
+        node = graph.call_function(torch.add, (x, y), {"alpha": 1})
+        self.assertFalse(torch_add.match(node))
+
+    def test_failed_match_drops_traceback(self):
+        # A FailedMatch raised mid-match (here: one KeywordArg bound to two
+        # different nodes) is returned to the caller. Its traceback would hold
+        # the matcher frames and, via f_back, the whole calling stack (e.g. the
+        # real tensors of a backward that triggered compilation) in a cycle.
+        add = torch.ops.aten.add.Tensor
+        pattern = CallFunction(add, KeywordArg("x"), KeywordArg("x"))
+        graph = torch.fx.Graph()
+        x, y = graph.placeholder("x"), graph.placeholder("y")
+        m = pattern.match(graph.call_function(add, (x, y)))
+        self.assertFalse(m)
+        self.assertEqual(str(m), "kwarg mismatch: x")
+        self.assertIsNone(m.__traceback__)
+
+    def test_auto_functionalized_default_kwarg_matches(self):
+        # functionalization passes defaulted args too; patterns written against
+        # auto_functionalized usually omit them
+        lib = self.enterContext(torch.library._scoped_library("pm_af", "FRAGMENT"))
+        lib.define("quant(Tensor! result, Tensor input, int[]? group_shape=None) -> ()")
+        op = torch.ops.pm_af.quant.default
+        af = torch.ops.higher_order.auto_functionalized
+        pattern = CallFunction(af, op, result=KeywordArg("r"), input=KeywordArg("i"))
+        graph = torch.fx.Graph()
+        r, i = graph.placeholder("r"), graph.placeholder("i")
+        for group_shape, ok in ((None, True), ([1, 128], False)):
+            kwargs = {"result": r, "input": i, "group_shape": group_shape}
+            node = graph.call_function(af, (op,), kwargs)
+            self.assertEqual(bool(pattern.match(node)), ok)
+
+    @inductor_config.patch(joint_graph_constant_folding=True)
+    def test_pointless_cumsum(self):
+        def fn1():
+            ones = torch.full(
+                [1, 128], 1, layout=torch.strided, dtype=torch.float32
+            ).to(torch.int64)
+            return torch.cumsum(ones, 1) * ones
+
+        def fn2():
+            ones = torch.full(
+                [55, 10], 1, layout=torch.strided, dtype=torch.float32
+            ).to(torch.int64)
+            return torch.cumsum(ones, 1)
+
+        def fn3():
+            twos = torch.full([5, 4, 3], 2, dtype=torch.int64)
+            return torch.cumsum(twos, 0)
+
+        def fn4():
+            x = torch.full([100], 0.1, dtype=torch.float32)
+            return torch.cumsum(x, 0)
+
+        def fn5():
+            t1 = torch.full([2, 4], 1)
+            t2 = t1.to(dtype=torch.bool)
+            return torch.cumsum(t2, 1)
+
+        def fn6():
+            x = torch.full([10, 10], True, dtype=torch.int32)
+            return torch.cumsum(x, 1)
+
+        def fn7():
+            ones = torch.full([2, 4, 4], True, dtype=torch.bool)
+            return torch.cumsum(ones, 1, dtype=torch.bfloat16)
+
+        def fn8():
+            x = torch.full([10, 10], 2, dtype=torch.int32)
+            return torch.cumsum(x, 1, dtype=torch.float64)
+
+        def fn9():
+            x = torch.full([100], 0.1, dtype=torch.float32)
+            return torch.cumsum(x, 0, dtype=torch.float64)
+
+        def fn10():
+            x = torch.full([5000], 1.0, dtype=torch.float16)
+            return torch.cumsum(x, 0, dtype=torch.float32)
+
+        def fn11():
+            x = torch.full([10], 2.5, dtype=torch.float32)
+            return torch.cumsum(x, 0, dtype=torch.int64)
+
+        for fn in (fn1, fn2, fn3, fn4, fn5, fn6, fn7, fn8, fn9, fn10, fn11):
+            result, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True))
+            self.assertNotIn("aten.cumsum", code)
+            self.assertEqual(result, fn())
+            self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
+            counters.clear()
+
+    @parametrize(
+        "fn",
+        [
+            subtest(lambda: torch.tensor(5.0).cumsum(0), name="float"),
+            subtest(lambda: torch.tensor(5).cumsum(0), name="integer"),
+            subtest(lambda: torch.tensor(True).cumsum(0), name="boolean"),
+            subtest(lambda: torch.zeros(()).cumsum(0), name="zeros"),
+            subtest(lambda: torch.full((), 5.0).cumsum(0), name="full"),
+            subtest(lambda: torch.tensor(5.0).cumsum(-1), name="negative_dim"),
+        ],
+    )
+    def test_pointless_cumsum_scalar(self, fn):
+        expected = fn()
+        result = torch.compile(fn, fullgraph=True)()
+        self.assertEqual(result, expected)
+
+    @dynamo_config.patch(capture_scalar_outputs=True)
+    @parametrize("dtype", [torch.int64, torch.float32, torch.bool])
+    def test_pointless_cumsum_symbolic_fill(self, dtype):
+        # fill_value reaches the pattern as an fx Node either from an unbacked
+        # .item(), or - the second closure below - from a recompile of the same code
+        # object with a different constant in its cell.
+        def unbacked(x):
+            return torch.full((2,), x.item(), dtype=dtype).cumsum(0).sum()
+
+        x = torch.tensor(0)
+        result, (code,) = run_and_get_code(torch.compile(unbacked, fullgraph=True), x)
+        self.assertEqual(result, unbacked(x))
+        self.assertIn("aten.cumsum", code)
+
+        def make(fill):
+            def fn():
+                return torch.full((2,), fill, dtype=dtype).cumsum(0).sum()
+
+            return fn
+
+        for fill in (1, 2):
+            fn = make(fill)
+            self.assertEqual(torch.compile(fn, fullgraph=True)(), fn())
+
+    def test_reciprocal_sqrt_to_rsqrt(self):
+        # reciprocal(sqrt(x)) should fuse into a single rsqrt in the kernel.
+        def fn(x):
+            return torch.reciprocal(torch.sqrt(x))
+
+        x = torch.rand(64) + 1.0
+        result, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+        # A standalone sqrt (".sqrt(") must not survive; only ".rsqrt(" should.
+        self.assertIn("rsqrt", code)
+        self.assertNotIn(".sqrt(", code)
+        self.assertEqual(result, fn(x))
+        self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
+
+    def test_symint_pattern_matching(self):
+        import torch._inductor.config as config
+        from torch._inductor.pattern_matcher import (
+            fwd_only,
+            PatternMatcherPass,
+            register_replacement,
+        )
+
+        saved_graph = None
+
+        class _CustomPass(PatternMatcherPass):
+            def __init__(self) -> None:
+                super().__init__()
+
+            def __call__(self, g: torch.fx.graph.Graph):
+                self.apply(g)
+                nonlocal saved_graph
+                saved_graph = g
+
+        with config.patch(
+            # leave custom pass only in post_grad_passes()
+            pattern_matcher=False,
+            # define pattern match as custom post grad opt pass
+            post_grad_custom_pre_pass=None,
+            post_grad_custom_post_pass=_CustomPass(),
+        ):
+
+            def add(x, y):
+                return x + y
+
+            # testing that
+            def sym_minus(x, y):
+                return (x - (-y.size(0))) - (y * -1) - y.size(0)
+
+            device = "cpu"
+            my_args = [
+                torch.empty([8, 1], device=device),
+                torch.empty([10], device=device),
+            ]
+
+            invoked = False
+
+            def extra_check(match):
+                nonlocal invoked
+                invoked = True
+                return True
+
+            register_replacement(
+                add,
+                sym_minus,
+                my_args,
+                fwd_only,
+                [config.post_grad_custom_post_pass],
+                extra_check=extra_check,
+            )
+
+            @torch.compile(dynamic=True)
+            def foo(x, y):
+                return x + y
+
+            x = torch.rand([8, 1])
+            y = torch.rand([10])
+
+            self.assertEqual(foo(x, y), x + y)
+
+            self.assertTrue(invoked)
+            # we trace out the y.sym_size in replacement
+            FileCheck().check("sym_size_int").check_same("num_users=2").check_same(
+                "target=torch.ops.aten.sym_size"
+            ).run(str(saved_graph))
+
+    def test_mutation_region_ids_update_after_replacement_adds_mutation(self):
+        insert_mutation_pass = PatternMatcherPass()
+
+        @register_graph_pattern(
+            CallFunction(aten.sin.default, KeywordArg("x")),
+            pass_dict=insert_mutation_pass,
+        )
+        def insert_mutation(match: Match, x):
+            def repl(a):
+                y = torch.sin(a)
+                a.copy_(a)
+                return y
+
+            match.replace_by_example(repl, [x], run_functional_passes=False)
+
+        later_pass = PatternMatcherPass()
+        later_matches = 0
+
+        @register_graph_pattern(
+            CallFunction(
+                aten.cos.default,
+                CallFunction(aten.sin.default, KeywordArg("x")),
+            ),
+            pass_dict=later_pass,
+        )
+        def match_across_mutation(match: Match, x):
+            nonlocal later_matches
+            later_matches += 1
+
+        def fn(x):
+            y = torch.sin(x)
+            return torch.cos(y)
+
+        gm = make_fx(fn)(torch.randn(4))
+        graph = gm.graph
+
+        self.assertEqual(insert_mutation_pass.apply(graph), 1)
+        self.assertEqual(later_pass.apply(graph), 0)
+        self.assertEqual(later_matches, 0)
+
+        nodes_by_target = {
+            node.target: node for node in graph.nodes if node.op == "call_function"
+        }
+        self.assertEqual(
+            nodes_by_target[aten.sin.default].meta["mutation_region_id"], 0
+        )
+        self.assertEqual(
+            nodes_by_target[aten.copy_.default].meta["mutation_region_id"], 1
+        )
+        self.assertEqual(
+            nodes_by_target[aten.cos.default].meta["mutation_region_id"], 1
+        )
+
+    def test_pure_replacement_skips_mutation_region_refresh(self):
+        pure_replacement_pass = PatternMatcherPass()
+
+        def pattern(x):
+            return torch.sin(x)
+
+        def replacement(x):
+            return torch.cos(x)
+
+        register_replacement(
+            pattern,
+            replacement,
+            [torch.randn(4)],
+            fwd_only,
+            pure_replacement_pass,
+        )
+
+        gm = make_fx(pattern)(torch.randn(4))
+        with unittest.mock.patch.object(
+            pattern_matcher,
+            "_mutation_region_refresh",
+            side_effect=AssertionError("pure replacements should not refresh"),
+        ):
+            self.assertEqual(pure_replacement_pass.apply(gm.graph), 1)
+
+    def test_pure_graph_pattern_skips_mutation_region_refresh(self):
+        pure_graph_pass = PatternMatcherPass()
+
+        @register_graph_pattern(
+            CallFunction(aten.sin.default, KeywordArg("x")),
+            pass_dict=pure_graph_pass,
+        )
+        def pure_graph_pattern(match: Match, x):
+            pass
+
+        def fn(x):
+            return torch.sin(x)
+
+        gm = make_fx(fn)(torch.randn(4))
+        pattern_matcher.compute_mutation_region_ids(gm.graph)
+        with unittest.mock.patch.object(
+            pattern_matcher,
+            "compute_mutation_region_ids",
+            side_effect=AssertionError("pure graph patterns should not refresh"),
+        ):
+            self.assertEqual(pure_graph_pass.apply(gm.graph), 1)
+
+    def test_mutating_register_replacement_refreshes_mutation_regions(self):
+        insert_mutation_pass = PatternMatcherPass()
+
+        def pattern(x):
+            return torch.sin(x)
+
+        def replacement(x):
+            y = torch.sin(x)
+            x.copy_(x)
+            return y
+
+        register_replacement(
+            pattern,
+            replacement,
+            [torch.randn(4)],
+            fwd_only,
+            insert_mutation_pass,
+        )
+
+        later_pass = PatternMatcherPass()
+        later_matches = 0
+
+        @register_graph_pattern(
+            CallFunction(
+                aten.cos.default,
+                CallFunction(aten.sin.default, KeywordArg("x")),
+            ),
+            pass_dict=later_pass,
+        )
+        def match_across_mutation(match: Match, x):
+            nonlocal later_matches
+            later_matches += 1
+
+        def fn(x):
+            y = torch.sin(x)
+            return torch.cos(y)
+
+        gm = make_fx(fn)(torch.randn(4))
+        graph = gm.graph
+
+        self.assertEqual(insert_mutation_pass.apply(graph), 1)
+        self.assertEqual(later_pass.apply(graph), 0)
+        self.assertEqual(later_matches, 0)
+
+        nodes_by_target = {
+            node.target: node for node in graph.nodes if node.op == "call_function"
+        }
+        self.assertEqual(
+            nodes_by_target[aten.sin.default].meta["mutation_region_id"], 0
+        )
+        self.assertEqual(
+            nodes_by_target[aten.copy_.default].meta["mutation_region_id"], 1
+        )
+        self.assertEqual(
+            nodes_by_target[aten.cos.default].meta["mutation_region_id"], 1
+        )
+
+    def test_graph_pattern_mutation_before_match_refreshes_full_graph(self):
+        insert_mutation_pass = PatternMatcherPass()
+
+        @register_graph_pattern(
+            CallFunction(
+                aten.relu.default,
+                CallFunction(aten.neg.default, KeywordArg("z")),
+            ),
+            pass_dict=insert_mutation_pass,
+        )
+        def insert_mutation_before_match(match: Match, z):
+            sin_node = z.args[0]
+            x = sin_node.args[0]
+            with match.graph.inserting_before(z):
+                match.graph.call_function(aten.copy_.default, (x, x))
+
+        later_pass = PatternMatcherPass()
+        later_matches = 0
+
+        @register_graph_pattern(
+            CallFunction(
+                aten.relu.default,
+                CallFunction(
+                    aten.neg.default,
+                    CallFunction(
+                        aten.cos.default,
+                        CallFunction(aten.sin.default, KeywordArg("x")),
+                    ),
+                ),
+            ),
+            pass_dict=later_pass,
+        )
+        def match_across_mutation(match: Match, x):
+            nonlocal later_matches
+            later_matches += 1
+
+        def fn(x):
+            return torch.relu(torch.neg(torch.cos(torch.sin(x))))
+
+        gm = make_fx(fn)(torch.randn(4))
+        graph = gm.graph
+
+        self.assertEqual(insert_mutation_pass.apply(graph), 1)
+        self.assertEqual(later_pass.apply(graph), 0)
+        self.assertEqual(later_matches, 0)
+
+        nodes_by_target = {
+            node.target: node for node in graph.nodes if node.op == "call_function"
+        }
+        self.assertEqual(
+            nodes_by_target[aten.sin.default].meta["mutation_region_id"], 0
+        )
+        self.assertEqual(
+            nodes_by_target[aten.copy_.default].meta["mutation_region_id"], 1
+        )
+        self.assertEqual(
+            nodes_by_target[aten.cos.default].meta["mutation_region_id"], 1
+        )
+        self.assertEqual(
+            nodes_by_target[aten.neg.default].meta["mutation_region_id"], 1
+        )
+        self.assertEqual(
+            nodes_by_target[aten.relu.default].meta["mutation_region_id"], 1
+        )
+
+    def test_remove_pointless_clones(self):
+        @torch.compile(fullgraph=True)
+        def fn(a, b):
+            return torch.mm(a, b).clone()
+
+        _, (code) = run_and_get_code(fn, torch.randn(8, 8), torch.randn(8, 8))
+        # clone would create a buf1
+        self.assertIn("return (buf0, )", code[0])
+        self.assertNotIn("async_compile.cpp", code[0])
+
+    def test_serialized_patterns_up_to_date(self):
+        import torch.utils._pytree as pytree
+        from torch._inductor.fx_passes import joint_graph
+        from torch._inductor.pattern_matcher import _known_precompiled_patterns
+
+        # Ensure the patterns are loaded
+        os.environ.pop("PYTORCH_GEN_PATTERNS", None)
+        joint_graph.lazy_init()
+
+        with torch._subclasses.FakeTensorMode() as mode:
+            for precompiled in _known_precompiled_patterns:
+                # Because the example_inputs were saved as fake tensors in a
+                # different FakeTensorMode we need to update them to our
+                # FakeTensorMode().
+                def remap_fake_tensor(x):
+                    if isinstance(x, torch.Tensor):
+                        return torch._subclasses.FakeTensor.from_tensor(x, mode)
+                    return x
+
+                example_inputs = pytree.tree_map(
+                    remap_fake_tensor, precompiled.example_inputs
+                )
+
+                pattern = gen_pattern(
+                    precompiled.search_fn,
+                    example_inputs,
+                    precompiled.trace_fn,
+                    precompiled.scalar_workaround,
+                )
+                pattern_pp = PatternPrettyPrinter.run(pattern)
+
+                self.assertEqual(
+                    pattern_pp,
+                    PatternPrettyPrinter.run(precompiled.search_fn_pattern),
+                    msg=lambda msg: (
+                        f"{msg}\nFound mismatched pattern {precompiled.search_fn.__name__}. Run torchgen/fuse/gen_patterns.py"
+                    ),
+                )
+
+                # Since we've already checked that the serialized patterns match
+                # lets verify the serializer by ensuring the generated patterns
+                # also match (since search_fn_pattern is the serialized version
+                # of search_fn).
+                self.assertTrue(pattern.pattern_eq(precompiled.search_fn_pattern))
+
+    def test_input_output_same(self):
+        def pattern(x, y):
+            out1 = torch.add(x, y)
+            return out1, x
+
+        def replace(x, y):
+            out1 = torch.mul(x, y)
+            out2 = torch.mul(out1, y)
+            return out1, out2
+
+        my_patterns = PatternMatcherPass()
+        inputs = (torch.ones(3, 3), torch.ones(3, 3))
+        register_replacement(pattern, replace, inputs, fwd_only, my_patterns)
+
+        def custom_pass(graph: torch.fx.Graph) -> torch.fx.Graph:
+            _ = my_patterns.apply(graph)
+            stable_topological_sort(graph)
+            graph.eliminate_dead_code()
+            return graph
+
+        @torch.compile(
+            options={
+                "post_grad_custom_post_pass": custom_pass,
+            }
+        )
+        def f(x, y):
+            res = torch.add(x, y)
+            sub = torch.sub(res, x)
+            return sub
+
+        test, (code,) = run_and_get_code(f, *(torch.ones(3, 3), torch.ones(3, 3)))
+
+        self.assertTrue("aten.add.default" not in code)
+        self.assertTrue("aten.mul.default" not in code)
+
+    def test_stable_topological_sort(self):
+        def fn1(a, b):
+            return a + b
+
+        graph = torch.fx.Graph()
+        a = graph.placeholder("x")
+        b = graph.placeholder("y")
+        c = graph.call_function(fn1, (a, b))
+        stable_topological_sort(graph)
+        self.assertEqual(list(graph.nodes), [a, b, c])
+
+        graph = torch.fx.Graph()
+        b = graph.placeholder("y")
+        a = graph.placeholder("x")
+        c = graph.call_function(fn1, (a, b))
+        stable_topological_sort(graph)
+        self.assertEqual(list(graph.nodes), [b, a, c])
+
+        graph = torch.fx.Graph()
+        a = graph.placeholder("x")
+        b = graph.placeholder("y")
+        c = graph.call_function(fn1, (b, a))
+        c.append(a)
+        stable_topological_sort(graph)
+        self.assertEqual(list(graph.nodes), [b, a, c])
+
+    def test_scaled_softmax(self):
+        def mul_softmax(a, b):
+            return F.softmax(a * b, dim=0)
+
+        def div_softmax(x, inv_scale):
+            return F.softmax(x / inv_scale, dim=0)
+
+        x = torch.randn(10, 10)
+        scale = 1e6
+        inv_scale = 1 / scale
+        common(self, mul_softmax, (x, scale), 1, 3)
+        common(self, mul_softmax, (scale, x), 1, 3)
+        common(self, div_softmax, (x, inv_scale), 1, 3)
+
+        scale = torch.randn(10) * 1e6
+        inv_scale = 1 / scale
+        common(self, mul_softmax, (x, scale), 1, 3)
+        common(self, mul_softmax, (scale, x), 1, 3)
+        common(self, div_softmax, (x, inv_scale), 1, 3)
+
+        scale = torch.randn(1, 10) * 1e6
+        inv_scale = 1 / scale
+        common(self, mul_softmax, (x, scale), 1, 3)
+        common(self, mul_softmax, (scale, x), 1, 3)
+        common(self, div_softmax, (x, inv_scale), 1, 3)
+
+        # Test matching with type promotion
+        x = torch.randn(10, 10, dtype=torch.bfloat16)
+        scale = torch.randn(10, dtype=torch.bfloat16) * 1e6
+        inv_scale = 1 / scale
+        common(self, mul_softmax, (x, scale), 1, 4, reference_in_float=True)
+        common(self, mul_softmax, (scale, x), 1, 4, reference_in_float=True)
+        common(self, div_softmax, (x, inv_scale), 1, 4, reference_in_float=True)
+
+        # No match if scale changes in softmax dim
+        scale = torch.randn(10, 10)
+        common(self, mul_softmax, (x, scale), 0, 0)
+        common(self, mul_softmax, (scale, x), 0, 0)
+        common(self, div_softmax, (x, scale), 0, 0)
+
+    @inductor_config.patch(fx_graph_cache=False)
+    def test_scaled_softmax_nonfinite_matches_eager(self):
+        def check(fn, args):
+            torch._dynamo.reset()
+            counters.clear()
+            expected = fn(*args)
+            actual, _ = run_and_get_code(torch.compile(fn), *args)
+            torch.testing.assert_close(actual[0], expected[0])
+            self.assertTrue(torch.isnan(expected[-1]).all().item())
+            self.assertTrue(torch.isnan(actual[-1]).all().item())
+            self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
+
+        def mul_softmax(x, scale):
+            for _ in range(3):
+                x = x * scale
+            return x, F.softmax(x, dim=0)
+
+        def div_softmax(x, inv_scale):
+            x = x / inv_scale
+            return x, F.softmax(x, dim=0)
+
+        def duplicated_mul_softmax(x, scale):
+            y = x
+            for _ in range(3):
+                y = y * scale
+            z = x
+            for _ in range(3):
+                z = z * scale
+            return y, F.softmax(z, dim=0)
+
+        torch.manual_seed(100)
+        check(mul_softmax, (torch.randn((1, 10)), torch.tensor([-1.7e14])))
+        check(duplicated_mul_softmax, (torch.randn((1, 10)), torch.tensor([-1.7e14])))
+        check(
+            div_softmax,
+            (
+                torch.tensor([[1.0, -1.0, 2.0, -2.0]]),
+                torch.tensor([1e-45]),
+            ),
+        )
+
+    @inductor_config.patch(fx_graph_cache=False)
+    def test_scaled_amax_sub_nonfinite_matches_eager(self):
+        def fn(x, scale):
+            y = x * scale
+            return y - torch.amax(y, dim=0, keepdim=True)
+
+        torch._dynamo.reset()
+        counters.clear()
+        x = torch.tensor([[10.0], [0.0]])
+        scale = torch.tensor([1e38])
+        expected = fn(x, scale)
+        actual, _ = run_and_get_code(torch.compile(fn), x, scale)
+        self.assertTrue(torch.isnan(expected[0, 0]).item())
+        self.assertTrue(torch.isnan(actual[0, 0]).item())
+        self.assertEqual(actual[1, 0].item(), float("-inf"))
+        self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
+
+    def test_multioutput_register_replacement(self):
+        @torch.library.custom_op(
+            "vllm::fused_rms_norm_quant_static", mutates_args=["result", "scale"]
+        )
+        def fused_rms_norm_quant_static(
+            result: torch.Tensor,
+            input: torch.Tensor,
+            weight: torch.Tensor,
+            scale: torch.Tensor,
+            azp: torch.Tensor,
+            epsilon: float,
+        ) -> None:
+            print("vllm::fused_rms_norm_quant_static")
+            result_rms = torch.mul(input, weight) + epsilon
+            _result = torch.mul(result_rms, scale).to(torch.int8)
+            scale.fill_(0.5)
+
+        @torch.library.custom_op("vllm::rms_norm", mutates_args=["result"])
+        def rms_norm(
+            result: torch.Tensor,
+            input: torch.Tensor,
+            weight: torch.Tensor,
+            epsilon: float,
+        ) -> None:
+            # bogus implementation doesn't matter
+            _result = torch.mul(input, weight) + epsilon
+
+        @torch.library.custom_op(
+            "vllm::static_scaled_int8_quant", mutates_args=["result", "scale"]
+        )
+        def static_scaled_int8_quant(
+            result: torch.Tensor,
+            input: torch.Tensor,
+            scale: torch.Tensor,
+            azp: torch.Tensor | None = None,
+        ) -> None:
+            # bogus implementation doesn't matter
+            _result = torch.mul(input, scale).to(torch.int8)
+            scale.fill_(0.5)
+
+        def rms_pattern_static(
+            result: torch.Tensor,
+            result_rms: torch.Tensor,
+            input: torch.Tensor,
+            weight: torch.Tensor,
+            scale: torch.Tensor,
+        ):
+            at1 = auto_functionalized(
+                torch.ops.vllm.rms_norm.default,
+                result=result_rms,
+                input=input,
+                weight=weight,
+                epsilon=1e-6,
+            )
+            at2 = auto_functionalized(
+                torch.ops.vllm.static_scaled_int8_quant.default,
+                result=result,
+                input=at1[1],
+                scale=scale,
+                azp=None,
+            )
+
+            return at2[1], at2[2]
+
+        def rms_replacement_static(
+            result: torch.Tensor,
+            result_rms: torch.Tensor,
+            input: torch.Tensor,
+            weight: torch.Tensor,
+            scale: torch.Tensor,
+        ):
+            at = auto_functionalized(
+                torch.ops.vllm.fused_rms_norm_quant_static.default,
+                result=result,
+                input=input,
+                weight=weight,
+                epsilon=1e-6,
+                scale=scale,
+                azp=None,
+            )
+            return at[1], at[2]
+
+        def empty_bf16(*args, **kwargs):
+            return torch.empty(*args, **kwargs, dtype=torch.bfloat16)
+
+        def empty_int8(*args, **kwargs):
+            return torch.empty(*args, **kwargs, dtype=torch.int8)
+
+        my_patterns = PatternMatcherPass()
+        inputs = [
+            empty_int8(5, 4),
+            empty_bf16(5, 4),
+            empty_bf16(5, 4),
+            empty_bf16(5, 1),
+            torch.empty(1, 1),
+        ]
+        register_replacement(
+            rms_pattern_static, rms_replacement_static, inputs, fwd_only, my_patterns
+        )
+
+        def custom_pass(graph: torch.fx.Graph) -> torch.fx.Graph:
+            _count = my_patterns.apply(graph)
+            # print(f"Count: {_count}")
+            graph.eliminate_dead_code()
+            # graph.print_tabular()
+            return graph
+
+        def custom_backend(
+            graph: torch.fx.GraphModule, example_inputs: list[torch.Tensor]
+        ) -> Callable:
+            from torch._inductor import config
+
+            current_config = config.shallow_copy_dict()
+            from torch._inductor.compile_fx import compile_fx
+
+            current_config["post_grad_custom_post_pass"] = custom_pass
+            return compile_fx(graph, example_inputs, config_patches=current_config)
+
+        @torch.compile(backend=custom_backend)
+        def my_func_static(x, w, epsilon):
+            quant_result = torch.empty_like(x, dtype=torch.int8)
+            result_rms = torch.empty_like(x, dtype=torch.bfloat16)
+            scale = torch.ones((1, 1))
+
+            x = x.to(torch.bfloat16)
+            w = w.to(torch.bfloat16)
+
+            quant_result, scale = rms_pattern_static(
+                result=quant_result,
+                result_rms=result_rms,
+                input=x,
+                weight=w,
+                scale=scale,
+            )
+
+            return quant_result, scale
+
+        inputs = [torch.empty((5, 4)), torch.empty((5, 1)), 1e-6]
+        # print(my_func_static(*inputs))
+        test, (code,) = run_and_get_code(my_func_static, *inputs)
+        self.assertTrue("static_scaled_int8_quant" not in code)
+
+    @parametrize("symint_layout", ["none", "flat", "nested"])
+    def test_nested_replacement_args_do_not_percolate_tags(self, symint_layout):
+        class DummyMatch:
+            def __init__(self, outputs):
+                self.nodes = outputs
+                self._outputs = outputs
+
+            def output_nodes(self):
+                return self._outputs
+
+            def erase_nodes(self):
+                pass
+
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        y = graph.placeholder("y")
+        sin = graph.call_function(torch.ops.aten.sin.default, (x,))
+        old = graph.call_function(torch.ops.aten.add.Tensor, (sin, y))
+        graph.output(old)
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        def replacement(args, *shape):
+            a, b = args
+            return torch.mul(a, b)
+
+        replacement_gm = torch.fx.symbolic_trace(replacement)
+
+        old.meta["recompute"] = torch.utils.checkpoint.CheckpointPolicy.PREFER_RECOMPUTE
+        old.meta["ac_graph_id"] = 1
+
+        args = [(sin, y)]
+        if symint_layout != "none":
+            symint = ShapeEnv().create_unbacked_symint()
+            args.append(symint if symint_layout == "flat" else (symint,))
+
+        ReplacementPatternEntry.replace_with_graph(
+            DummyMatch([old]),
+            gm.graph,
+            replacement_gm,
+            args=args,
+        )
+
+        self.assertFalse(
+            "recompute" in sin.meta,
+            "recompute tag should not percolate past nested replacement inputs",
+        )
+        self.assertFalse(
+            "ac_graph_id" in sin.meta,
+            "ac_graph_id should not percolate past nested replacement inputs",
+        )
+        graph_str = str(gm.graph)
+        self.assertIn("torch.mul", graph_str)
+        self.assertIn("operator.getitem", graph_str)
+        gm.graph.lint()
+        for node in gm.graph.nodes:
+            if node.op == "call_function" and node is not sin:
+                self.assertEqual(node.meta["recompute"], old.meta["recompute"])
+                self.assertEqual(node.meta["ac_graph_id"], old.meta["ac_graph_id"])
+
+    def test_bound_method_pattern_matcher(self):
+        class ReluSumPattern:
+            def __init__(self, e: float):
+                self.e = e
+
+            def pattern(self, x: torch.Tensor, y: torch.Tensor, z: torch.Tensor):
+                return x.pow(self.e) + y.pow(self.e) + z.pow(self.e)
+
+            def replacement(self, x: torch.Tensor, y: torch.Tensor, z: torch.Tensor):
+                return (x + y + z).pow(self.e)
+
+            def inputs(self):
+                return [
+                    torch.empty(5, 5),  # x
+                    torch.empty(5, 5),  # y
+                    torch.empty(5, 5),  # z
+                ]
+
+            def register(self, pm: PatternMatcherPass):
+                register_replacement(
+                    self.pattern, self.replacement, self.inputs(), fwd_only, pm
+                )
+
+        my_patterns = PatternMatcherPass()
+        ReluSumPattern(4).register(my_patterns)
+
+        count = 0
+
+        def custom_pass(graph: torch.fx.Graph) -> torch.fx.Graph:
+            nonlocal count
+            count = my_patterns.apply(graph)
+            graph.eliminate_dead_code()
+            return graph
+
+        def custom_backend(graph: torch.fx.GraphModule, example_inputs):
+            from torch._inductor import config
+
+            current_config = config.shallow_copy_dict()
+            from torch._inductor.compile_fx import compile_fx
+
+            current_config["post_grad_custom_post_pass"] = custom_pass
+            current_config["enable_auto_functionalized_v2"] = False
+            return compile_fx(graph, example_inputs, config_patches=current_config)
+
+        @torch.compile(fullgraph=True, backend=custom_backend)
+        def fn(x):
+            y = x.relu()
+            z = y.tanh()
+            z2 = x.pow(2) + y.pow(2) + z.pow(2)
+            z3 = x.pow(3) + y.pow(3) + z2.pow(3)
+            z4 = x.pow(4) + y.pow(4) + z3.pow(4)
+            return z4 + 5
+
+        def fn_replaced(x):
+            y = x.relu()
+            z = y.tanh()
+            z2 = x.pow(2) + y.pow(2) + z.pow(2)
+            z3 = x.pow(3) + y.pow(3) + z2.pow(3)
+            z4 = (x + y + z3).pow(4)
+            return z4 + 5
+
+        x = [torch.ones((5, 4))]
+        fn_result = fn(*x)
+        fn_replaced_result = fn_replaced(*x)
+        self.assertEqual(count, 1)
+        self.assertEqual(fn_result, fn_replaced_result)
+
+    def test_get_attr_tensor_constant_pattern_matching(self):
+        def pattern(x):
+            y = x + 1
+            fill = torch.tensor(torch.finfo(y.dtype).min)
+            return torch.maximum(y, fill)
+
+        def different_constant(x):
+            y = x + 1
+            fill = torch.tensor(0.0)
+            return torch.maximum(y, fill)
+
+        x = torch.randn(4, 4)
+        generated_pattern = gen_pattern(pattern, [x], fwd_only)
+
+        gm = fwd_only(pattern, [x])
+        maximum = next(
+            n for n in gm.graph.nodes if n.target == torch.ops.aten.maximum.default
+        )
+        self.assertTrue(generated_pattern.match(maximum))
+
+        other_gm = fwd_only(different_constant, [x])
+        other_maximum = next(
+            n
+            for n in other_gm.graph.nodes
+            if n.target == torch.ops.aten.maximum.default
+        )
+        self.assertFalse(generated_pattern.match(other_maximum))
+
+    def test_pretty_print_get_attr_tensor_constant_under_fake_mode(self):
+        def pattern(x):
+            y = x + 1
+            fill = torch.tensor(torch.finfo(y.dtype).min)
+            return torch.maximum(y, fill)
+
+        x = torch.randn(2, 2)
+        with torch._guards.tracing(None), torch._subclasses.FakeTensorMode() as mode:
+            fx = mode.from_tensor(x)
+            generated_pattern, _ = gen_pattern_and_search_gm(pattern, [fx], fwd_only)
+            pattern_str = PatternPrettyPrinter.run(generated_pattern)
+
+        self.assertIn("GetAttr(torch.tensor(", pattern_str)
+        self.assertIn("dtype=torch.float32", pattern_str)
+
+    def test_pretty_print_get_attr_nonfinite_tensor_constant_executes(self):
+        get_attr_pattern = GetAttr(
+            torch.tensor([float("inf"), -float("inf"), float("nan")])
+        )
+        pattern_str = PatternPrettyPrinter.run(get_attr_pattern)
+        namespace = {"GetAttr": GetAttr, "torch": torch}
+
+        exec(pattern_str, namespace)
+
+        self.assertIsInstance(namespace["output"], GetAttr)
+        self.assertTrue(get_attr_pattern.pattern_eq(namespace["output"]))
+        self.assertIn("float('inf')", pattern_str)
+        self.assertIn("float('nan')", pattern_str)
+
+        complex_get_attr_pattern = GetAttr(
+            torch.tensor([complex(float("nan"), 1.0), complex(2.0, float("inf"))])
+        )
+        complex_pattern_str = PatternPrettyPrinter.run(complex_get_attr_pattern)
+        namespace = {"GetAttr": GetAttr, "torch": torch}
+
+        exec(complex_pattern_str, namespace)
+
+        self.assertIsInstance(namespace["output"], GetAttr)
+        self.assertTrue(complex_get_attr_pattern.pattern_eq(namespace["output"]))
+        self.assertIn("complex(float('nan'), 1.0)", complex_pattern_str)
+        self.assertIn("complex(2.0, float('inf'))", complex_pattern_str)
+
+    def test_pretty_print_get_attr_tensor_constant_requires_contiguous(self):
+        get_attr_pattern = GetAttr(torch.arange(6)[1:5:2])
+
+        with self.assertRaisesRegex(
+            NotImplementedError, "non-contiguous get_attr tensor"
+        ):
+            PatternPrettyPrinter.run(get_attr_pattern)
+
+    def test_get_attr_nonfinite_tensor_constant_pattern_matching(self):
+        def make_attr_node(value):
+            graph = torch.fx.Graph()
+            attr = graph.get_attr("constant")
+            graph.output(attr)
+            mod = torch.nn.Module()
+            mod.constant = value
+            gm = torch.fx.GraphModule(mod, graph)
+            return next(n for n in gm.graph.nodes if n.op == "get_attr")
+
+        expected = torch.tensor([float("inf"), -float("inf"), float("nan")])
+
+        self.assertTrue(GetAttr(expected).match(make_attr_node(expected.clone())))
+        self.assertFalse(
+            GetAttr(expected).match(
+                make_attr_node(torch.tensor([float("inf"), -float("inf"), 0.0]))
+            )
+        )
+
+        complex_expected = torch.tensor([complex(float("nan"), 1.0)])
+        self.assertTrue(
+            GetAttr(complex_expected).match(make_attr_node(complex_expected.clone()))
+        )
+        self.assertFalse(
+            GetAttr(complex_expected).match(
+                make_attr_node(torch.tensor([complex(float("nan"), 2.0)]))
+            )
+        )
+
+    def test_get_attr_tensor_constant_metadata_must_match(self):
+        def make_attr_node(value):
+            graph = torch.fx.Graph()
+            attr = graph.get_attr("constant")
+            graph.output(attr)
+            mod = torch.nn.Module()
+            mod.constant = value
+            gm = torch.fx.GraphModule(mod, graph)
+            return next(n for n in gm.graph.nodes if n.op == "get_attr")
+
+        expected = torch.arange(6)[1:5:2]
+        same_metadata = torch.as_strided(torch.tensor([0, 1, 0, 3]), (2,), (2,), 1)
+        same_values_contiguous = expected.clone()
+        same_values_different_offset = torch.as_strided(
+            torch.tensor([1, 0, 3]), (2,), (2,), 0
+        )
+        same_values_requires_grad = torch.tensor([1.0, 3.0], requires_grad=True)
+
+        self.assertTrue(GetAttr(expected).match(make_attr_node(same_metadata)))
+        self.assertFalse(
+            GetAttr(expected).match(make_attr_node(same_values_contiguous))
+        )
+        self.assertFalse(
+            GetAttr(expected).match(make_attr_node(same_values_different_offset))
+        )
+        self.assertFalse(
+            GetAttr(expected.float()).match(make_attr_node(same_values_requires_grad))
+        )
+
+    def test_get_attr_fake_tensor_constant_requires_value(self):
+        def make_attr_node(value):
+            graph = torch.fx.Graph()
+            attr = graph.get_attr("constant")
+            graph.output(attr)
+            mod = torch.nn.Module()
+            mod.constant = value
+            gm = torch.fx.GraphModule(mod, graph)
+            return next(n for n in gm.graph.nodes if n.op == "get_attr")
+
+        expected = torch.tensor([1.0, 2.0])
+        unknown_source = torch.empty_like(expected)
+        with torch._subclasses.FakeTensorMode() as mode:
+            unknown_fake = mode.from_tensor(unknown_source)
+            known_fake = mode.fake_tensor_converter.from_real_tensor(
+                mode, expected, make_constant=True
+            )
+
+        self.assertFalse(GetAttr(expected).match(make_attr_node(unknown_fake)))
+        self.assertTrue(GetAttr(known_fake).match(make_attr_node(expected)))
+
+    def test_register_replacement_with_get_attr_tensor_constant(self):
+        def pattern(x):
+            y = x + 1
+            fill = torch.tensor(torch.finfo(y.dtype).min)
+            return torch.maximum(y, fill)
+
+        def replacement(x):
+            return x + 2
+
+        def fn(x):
+            y = x + 1
+            fill = torch.tensor(torch.finfo(y.dtype).min)
+            return torch.maximum(y, fill)
+
+        my_patterns = PatternMatcherPass()
+        x = torch.randn(4, 4)
+        register_replacement(pattern, replacement, [x], fwd_only, my_patterns)
+
+        gm = fwd_only(fn, [x])
+        self.assertEqual(my_patterns.apply(gm), 1)
+        gm.graph.eliminate_dead_code()
+        gm.recompile()
+
+        self.assertEqual(gm(x), replacement(x))
+        self.assertFalse(any(n.op == "get_attr" for n in gm.graph.nodes))
+
+    def test_replace_random_pass_preserves_stack_trace_on_rng_prims(self):
+        def fn(x):
+            return x + torch.randn(x.shape, device=x.device)
+
+        gm = make_fx(fn, tracing_mode="fake")(torch.randn(4))
+
+        fake_inputs = [
+            node.meta.get("val") for node in gm.graph.nodes if node.op == "placeholder"
+        ]
+        fake_mode = detect_fake_mode(fake_inputs)
+        self.assertIsNotNone(fake_mode)
+
+        stack_trace = '  File "test_replace_random.py", line 1, in fn\n'
+        source_fn_stack = [("randn", torch.randn)]
+
+        randn_node = next(
+            node
+            for node in gm.graph.nodes
+            if node.target == torch.ops.aten.randn.default
+        )
+        randn_node.meta["stack_trace"] = stack_trace
+        randn_node.meta["source_fn_stack"] = source_fn_stack
+
+        with V.set_fake_mode(fake_mode):
+            replace_random_passes(gm)
+        gm.graph.lint()
+
+        for target in (
+            torch.ops.prims.inductor_seeds.default,
+            torch.ops.prims.inductor_lookup_seed.default,
+            torch.ops.prims.inductor_random.default,
+        ):
+            node = next(node for node in gm.graph.nodes if node.target == target)
+            self.assertEqual(
+                node.meta.get("stack_trace"),
+                stack_trace,
+                msg=lambda msg: f"{msg}\n{target}: {node.meta}",
+            )
+            self.assertEqual(
+                node.meta.get("source_fn_stack"),
+                source_fn_stack,
+                msg=lambda msg: f"{msg}\n{target}: {node.meta}",
+            )
+
+        expected_metadata = {
+            torch.ops.prims.inductor_seeds.default: (torch.Size([1]), torch.int64),
+            torch.ops.prims.inductor_lookup_seed.default: (torch.Size([]), torch.int64),
+            torch.ops.prims.inductor_random.default: (torch.Size([4]), torch.float32),
+        }
+        for target, (shape, dtype) in expected_metadata.items():
+            node = next(node for node in gm.graph.nodes if node.target == target)
+            self.assertEqual(
+                node.meta["val"].shape,
+                shape,
+                msg=lambda msg: f"{msg}\n{target}: {node.meta}",
+            )
+            self.assertEqual(
+                node.meta["val"].dtype,
+                dtype,
+                msg=lambda msg: f"{msg}\n{target}: {node.meta}",
+            )
+            self.assertEqual(
+                node.meta["tensor_meta"].shape,
+                shape,
+                msg=lambda msg: f"{msg}\n{target}: {node.meta}",
+            )
+            self.assertEqual(
+                node.meta["tensor_meta"].dtype,
+                dtype,
+                msg=lambda msg: f"{msg}\n{target}: {node.meta}",
+            )
+
+    def test_meta_matches_specializes_backed_not_unbacked(self):
+        def meta_matches(shape_env, actual, expected):
+            with FakeTensorMode(shape_env=shape_env):
+                val = torch.empty(actual, 8)
+            node = torch.fx.Graph().placeholder("x")
+            node.meta["val"] = val
+            pattern = CallFunction(torch.ops.aten.mm.default, Arg(), Arg())
+            pattern.expected_meta = ((expected, 8), val.dtype, val.device)
+            num_guards = len(shape_env.guards)
+            matched = pattern._meta_matches(node)
+            return matched, shape_env.guards[num_guards:]
+
+        def backed(shape_env, hint, name):
+            return shape_env.create_unspecified_symint_and_symbol(
+                hint, ConstantSource(name), DimDynamic.DYNAMIC
+            )
+
+        # backed, equal at the hint: matches by guarding s0 == s1 + 1
+        shape_env = ShapeEnv()
+        s0, s1 = backed(shape_env, 5, "s0"), backed(shape_env, 4, "s1")
+        matched, guards = meta_matches(shape_env, s0, s1 + 1)
+        self.assertTrue(matched)
+        self.assertEqual(len(guards), 1)
+
+        # backed, not equal at the hint: rejected
+        shape_env = ShapeEnv()
+        s0, s1 = backed(shape_env, 5, "s0"), backed(shape_env, 5, "s1")
+        matched, _ = meta_matches(shape_env, s0, s1 + 1)
+        self.assertFalse(matched)
+
+        # unbacked: rejected without installing a guard
+        shape_env = ShapeEnv()
+        u0, u1 = shape_env.create_unbacked_symint(), shape_env.create_unbacked_symint()
+        matched, guards = meta_matches(shape_env, u0, u1 + 1)
+        self.assertFalse(matched)
+        self.assertEqual(guards, [])
 
 @inductor_config.patch(fx_graph_cache=False)
 class TestPatternMatcherLogging(LoggingTestCase):
