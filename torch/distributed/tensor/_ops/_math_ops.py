@@ -1267,8 +1267,9 @@ def pooling_single_dim_strategy(
     # S(0) for batch dim — always valid
     strategies.append([_ShardingPlaceholder(0)] * n)
 
-    # avg_pool is linear: Partial(sum) and Partial(avg) pass through unchanged.
-    if op in AVG_POOL_OPS:
+    # avg_pool is linear for floating inputs: Partial(sum) and Partial(avg)
+    # pass through unchanged. Integer avg_pool truncates, so it is not.
+    if op in AVG_POOL_OPS and input_meta.dtype.is_floating_point:
         strategies.append([Partial("sum")] * n)
         strategies.append([Partial("avg")] * n)
 
@@ -2168,38 +2169,54 @@ def linalg_cross_strategy(
 # ---------------------------------------------------------------------------
 
 
+# Nearest modes copy elements (forward) or sum gradients (backward), so
+# Partial("sum") passes through for every dtype. Partial("avg") does too for
+# the forward ops, but the backward ops sum several grad elements, and an
+# integer average truncates per rank, so it needs non-integer (floating or
+# complex) grads there.
+_UPSAMPLE_NEAREST_FORWARD_OPS = [
+    aten.upsample_nearest1d.default,
+    aten.upsample_nearest2d.default,
+    aten.upsample_nearest3d.default,
+    aten._upsample_nearest_exact1d.default,
+    aten._upsample_nearest_exact2d.default,
+    aten._upsample_nearest_exact3d.default,
+]
+_UPSAMPLE_NEAREST_BACKWARD_OPS = [
+    aten.upsample_nearest1d_backward.default,
+    aten.upsample_nearest2d_backward.default,
+    aten.upsample_nearest3d_backward.default,
+    aten._upsample_nearest_exact1d_backward.default,
+    aten._upsample_nearest_exact2d_backward.default,
+    aten._upsample_nearest_exact3d_backward.default,
+]
+_UPSAMPLE_NEAREST_OPS = _UPSAMPLE_NEAREST_FORWARD_OPS + _UPSAMPLE_NEAREST_BACKWARD_OPS
+
+# Interpolating modes weight and round, so they are linear only for floating
+# dtypes.
+_UPSAMPLE_INTERP_OPS = [
+    # Forward ops
+    aten._upsample_bilinear2d_aa.default,
+    aten._upsample_bicubic2d_aa.default,
+    aten._upsample_lanczos2d_aa.default,
+    aten._upsample_inter_area2d.default,
+    aten.upsample_bicubic2d.default,
+    aten.upsample_bilinear2d.default,
+    aten.upsample_linear1d.default,
+    aten.upsample_trilinear3d.default,
+    # Backward ops
+    aten._upsample_bilinear2d_aa_backward.default,
+    aten._upsample_bicubic2d_aa_backward.default,
+    aten._upsample_lanczos2d_aa_backward.default,
+    aten.upsample_bicubic2d_backward.default,
+    aten.upsample_bilinear2d_backward.default,
+    aten.upsample_linear1d_backward.default,
+    aten.upsample_trilinear3d_backward.default,
+]
+
+
 @register_single_dim_strategy(
-    [
-        # Forward ops
-        aten.upsample_nearest1d.default,
-        aten.upsample_nearest2d.default,
-        aten.upsample_nearest3d.default,
-        aten._upsample_nearest_exact1d.default,
-        aten._upsample_nearest_exact2d.default,
-        aten._upsample_nearest_exact3d.default,
-        aten._upsample_bilinear2d_aa.default,
-        aten._upsample_bicubic2d_aa.default,
-        aten._upsample_lanczos2d_aa.default,
-        aten._upsample_inter_area2d.default,
-        aten.upsample_bicubic2d.default,
-        aten.upsample_bilinear2d.default,
-        aten.upsample_linear1d.default,
-        aten.upsample_trilinear3d.default,
-        # Backward ops
-        aten.upsample_nearest1d_backward.default,
-        aten.upsample_nearest2d_backward.default,
-        aten.upsample_nearest3d_backward.default,
-        aten._upsample_nearest_exact1d_backward.default,
-        aten._upsample_nearest_exact2d_backward.default,
-        aten._upsample_nearest_exact3d_backward.default,
-        aten._upsample_bilinear2d_aa_backward.default,
-        aten._upsample_bicubic2d_aa_backward.default,
-        aten._upsample_lanczos2d_aa_backward.default,
-        aten.upsample_bicubic2d_backward.default,
-        aten.upsample_bilinear2d_backward.default,
-        aten.upsample_linear1d_backward.default,
-        aten.upsample_trilinear3d_backward.default,
-    ],
+    _UPSAMPLE_NEAREST_OPS + _UPSAMPLE_INTERP_OPS,
     schema_info=RuntimeSchemaInfo(1),
     full_mesh_strategy_filter=_pool_full_mesh_strategy_filter,
 )
@@ -2213,13 +2230,17 @@ def interp_upsample_1out_1in_strategy(
         [_ShardingPlaceholder(0)] * 2,
         [_ShardingPlaceholder(1)] * 2,
     ]
-    # uint8 inter-area rounds, so partial inputs must be reduced before resize.
-    if (
-        op == aten._upsample_inter_area2d.default
-        and cast(TensorMeta, args_schema[0]).dtype == torch.uint8
-    ):
-        return strategies
-    strategies.extend([[Partial("sum")] * 2, [Partial("avg")] * 2])
+    # The interpolating modes round integer (uint8) results, so partial inputs
+    # must be reduced before resizing them. See _UPSAMPLE_NEAREST_OPS for the
+    # nearest modes.
+    dtype = cast(TensorMeta, args_schema[0]).dtype
+    if dtype.is_floating_point:
+        strategies.extend([[Partial("sum")] * 2, [Partial("avg")] * 2])
+    elif op in _UPSAMPLE_NEAREST_OPS:
+        strategies.append([Partial("sum")] * 2)
+        # Only integer/bool grads truncate an average in the backward ops.
+        if op in _UPSAMPLE_NEAREST_FORWARD_OPS or dtype.is_complex:
+            strategies.append([Partial("avg")] * 2)
     return strategies
 
 
@@ -2311,12 +2332,16 @@ def interp_pool_1out_2in_strategy(
     spatial_rank = POOL_SPATIAL_RANK[op]
     if len(input_meta.shape) >= spatial_rank + 2:
         strategies.append([_ShardingPlaceholder(1)] * 3)
-    if op not in (aten.max_unpool2d.default, aten.max_unpool3d.default):
-        # The avg-pool backward ops are linear in grad_output and only read the
-        # shape of self, so P(sum/avg) pass through. max_unpool is excluded:
-        # overlapping windows give duplicate indices, and it overwrites rather
-        # than accumulates at them, so summing per-rank partial results would
-        # mix values from different duplicates.
+    if (
+        op not in (aten.max_unpool2d.default, aten.max_unpool3d.default)
+        and input_meta.dtype.is_floating_point
+    ):
+        # The avg-pool backward ops are linear in grad_output (for floating
+        # dtypes; integer division truncates, as in the forward) and only read
+        # the shape of self, so P(sum/avg) pass through. max_unpool is
+        # excluded: overlapping windows give duplicate indices, and it
+        # overwrites rather than accumulates at them, so summing per-rank
+        # partial results would mix values from different duplicates.
         for reduce_op in ("sum", "avg"):
             p = Partial(reduce_op)
             strategies.append([p, p, Replicate()])
