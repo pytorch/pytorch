@@ -3526,6 +3526,11 @@ def _coalescing_manager(
         >>>         dist.all_reduce(tensors[i])
         >>> cm.wait()
 
+    Operations issued in a device window may only launch when it closes, so
+    wait on the work the window returns rather than on theirs. If the window
+    fails, what it recorded is discarded. A backend that cannot cancel
+    operations already issued into a native group aborts its communicator.
+
     .. warning::
        :func:`_coalescing_manager` currently do not support coalescing
        all-reduces with different reduce operators, e.g.  `ReduceOp.SUM` mixed
@@ -3540,10 +3545,30 @@ def _coalescing_manager(
     if device:
         group._start_coalescing(device)
     cm = _CoalescingManager()
-    yield cm
+    try:
+        try:
+            yield cm
+        finally:
+            op_list = _world.pg_coalesce_state.pop(group, [])
+        _finish_coalescing(group, device, async_ops, cm, op_list)
+    except BaseException:
+        if device:
+            backend = group._get_backend(device)
+            while is_gloo_available() and isinstance(backend, _ProcessGroupWrapper):
+                backend = backend.wrapped_pg
+            if hasattr(backend, "_cancel_coalescing"):
+                backend._cancel_coalescing()
+        raise
 
+
+def _finish_coalescing(
+    group: ProcessGroup,
+    device: torch.device | None,
+    async_ops: bool,
+    cm: _CoalescingManager,
+    op_list: list[_CollOp],
+) -> None:
     work = None
-    op_list = _world.pg_coalesce_state.pop(group)
     if op_list:
         # Collectives supporting "Fast Path" coalescing are captured.
         # See implementation in corresponding collective APIs.
