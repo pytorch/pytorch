@@ -134,10 +134,3 @@
         {%- else %}
         {{store_output(("rm", "rn"), "acc", indent_width=8, val_shape=("BLOCK_M", "BLOCK_N"), block_indexing=True)}}
         {%- endif %}
-        {%- if TILE_BARRIER_MIN_K_STEPS | default(0) %}
-
-        # Without SLM staging nothing else keeps a work-group's warps on the same tile.
-        # Runtime sizes, so a dynamic-shape kernel still decides per call.
-        if tl.cdiv(num_tiles, NUM_SMS) * tl.cdiv(K, BLOCK_K) >= TILE_BARRIER_MIN_K_STEPS:
-            tl.debug_barrier()
-        {%- endif %}
