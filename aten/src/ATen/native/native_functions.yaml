@@ -1777,15 +1777,14 @@
   autogen: copy.out
 
 - func: _copy_from(Tensor self, Tensor dst, bool non_blocking=False) -> Tensor
-  dispatch:
-    MPS: _copy_from_mps
+  dispatch: {}
   autogen: _copy_from.out
 
 # We need this to be able to properly copy from a CPU to an XLA tensor with different sizes.
 # See https://github.com/pytorch/xla/issues/2881
 - func: _copy_from_and_resize(Tensor self, Tensor dst) -> Tensor
   dispatch:
-    MPS: _copy_from_and_resize_mps
+    CompositeExplicitAutograd: _copy_from_and_resize
   autogen: _copy_from_and_resize.out
 
 - func: cos(Tensor self) -> Tensor
