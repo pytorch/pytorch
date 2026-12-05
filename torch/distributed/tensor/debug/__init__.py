@@ -34,10 +34,12 @@ def _clear_python_sharding_prop_cache():
     Clears the cache for the Python sharding propagation cache, used for debugging purpose only.
     """
     from torch.distributed.tensor._api import DTensor
+    from torch.distributed.tensor._redistribute import clear_transform_infos_cache
 
-    return (
-        DTensor._op_dispatcher.sharding_propagator.propagate_op_sharding.cache_clear()  # type:ignore[attr-defined]
-    )
+    propagator = DTensor._op_dispatcher.sharding_propagator
+    propagator.propagate_op_sharding.cache_clear()  # type:ignore[attr-defined]
+    propagator.tensor_meta_cache_clear()
+    clear_transform_infos_cache()
 
 
 def _clear_fast_path_sharding_prop_cache():
