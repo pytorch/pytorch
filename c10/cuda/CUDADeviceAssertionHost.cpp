@@ -27,6 +27,8 @@
 
 namespace c10::cuda {
 
+std::atomic<bool> detail::dsa_buffer_allocated{false};
+
 namespace {
 
 #ifdef TORCH_USE_CUDA_DSA
@@ -277,8 +279,10 @@ DeviceAssertionsData* CUDAKernelLaunchRegistry::
   const auto device_num = dsa_get_device_id();
 
   // If we've already set up this GPU with managed memory, return a pointer to
-  // the managed memory. This is a lock-free quick-return path.
-  if (uvm_assertions.at(device_num)) {
+  // the managed memory. This is a lock-free quick-return path. Reading the flag
+  // first guarantees this thread's later C10_CUDA_CHECK loads observe it.
+  if (detail::dsa_buffer_allocated.load(std::memory_order_relaxed) &&
+      uvm_assertions.at(device_num)) {
     return uvm_assertions.at(device_num).get();
   }
 
@@ -337,6 +341,7 @@ DeviceAssertionsData* CUDAKernelLaunchRegistry::
   // Ownership and lifetime management of `uvm_assertions_ptr` now passes to the
   // uvm_assertions unique_ptr vector
   uvm_assertions.at(device_num).reset(uvm_assertions_ptr);
+  detail::dsa_buffer_allocated.store(true, std::memory_order_relaxed);
 
   return uvm_assertions_ptr;
 #else
