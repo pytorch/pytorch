@@ -2069,6 +2069,23 @@ def _row_groups_rms_norm_bwd_of_cat(parts, x, rstd, w, tile_fn=lambda p, row: p)
     return dx, tile_fn(p, row).sum(0), p
 
 
+class _JoinAfterPairing(InductorChoices):
+    """
+    Fuse two reductions only as a mix-order pair or into one, so that the
+    second outer reduction joins the formed pair.
+    """
+
+    def can_fuse(self, scheduler, node1, node2, shared_data_score):
+        if (
+            node1.is_reduction()
+            and node2.is_reduction()
+            and not MixOrderReduction.can_fuse(node1, node2)
+            and not isinstance(scheduler.get_fused_node(node1), FusedMixOrderReductions)
+        ):
+            return False
+        return super().can_fuse(scheduler, node1, node2, shared_data_score)
+
+
 def run_and_get_mix_order_kernels(fn, *args):
     """Runs fn; returns its result and the sources of its mix-order kernels."""
     result, kernels = utils.run_and_get_kernels(fn, *args)
@@ -2696,6 +2713,32 @@ class MixOrderReductionRowGroupsTest(TestBase):
             return dx, dw, dx * dw
 
         self.check_row_groups(f, self.cat_inputs(), 1, tol=2e-2)
+
+    @parametrize("side", ("row", "outer"))
+    def test_row_groups_join_through_other_kernel(self, side):
+        # A node may not join a formed pair if an mm outside the kernel would
+        # then read it and feed the outer side: y joins the row side, or the
+        # outer side gets a second reduction that reads mm(row).
+        def f(parts, x, rstd, w):
+            B, G, F = x.shape
+            dy = torch.cat(parts, 1).float()
+            xhat = x.float() * rstd
+            p = dy * xhat
+            row = (xhat * dy).sum(-1, keepdim=True)
+            dx = (xhat * row / F).to(x.dtype)
+            y = rstd * 2.0 + 1.0 if side == "row" else row
+            z = torch.mm(y.expand(B, G, F).reshape(B * G, F), w[:F]).view(B, G, F)
+            if side == "row":
+                return dx, (p * z).sum(0)
+            return dx, (p * x).sum(0), (x * z).sum(0)
+
+        parts, x, rstd, w = self.cat_inputs()
+        with (
+            V.set_choices_handler(_JoinAfterPairing())
+            if side == "outer"
+            else contextlib.nullcontext()
+        ):
+            self.check_row_groups(f, (parts, x, rstd, w / 10), 1, tol=2e-2)
 
     def test_row_groups_group_major_rows_not_fused(self):
         # Rows b * G + g of x and dy are at g * B + b in memory, so the outer

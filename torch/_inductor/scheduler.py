@@ -706,11 +706,15 @@ class MixOrderReduction:
         """
         Match outer_nodes' loads of buffers that row_nodes store with those stores;
         () if the sides are independent. None if the row side depends on the outer
-        side, the outer side depends on it only through other nodes, or a buffer
-        is not a tile: nrow * ncol elements used only by the row side and the outer
-        reductions, which read it at the stored element. row_nodes[0] must contain
-        the row reduction. See Note [Mix-order reductions over row groups].
+        side, the outer side depends on it through a node outside the kernel
+        (Scheduler.has_intermediate_node), or a buffer is not a tile: nrow *
+        ncol elements used only by the row side and the outer reductions, which
+        read it at the stored element. row_nodes[0] holds the row reduction. See
+        Note [Mix-order reductions over row groups].
         """
+        row_node = row_nodes[0]
+        if not row_node.is_reduction():
+            raise AssertionError("expected row_nodes[0] to hold the row reduction")
         row_ops = OrderedSet().union(*(n.get_operation_names() for n in row_nodes))
         outer_ops = OrderedSet().union(*(n.get_operation_names() for n in outer_nodes))
         if OrderedSet().union(*(n.ancestors for n in row_nodes)) & outer_ops:
@@ -719,18 +723,22 @@ class MixOrderReduction:
             return ()
 
         # Deps are named as in read_writes, as reduction_loads names loads.
-        scheduler = row_nodes[0].scheduler
+        scheduler = row_node.scheduler
         stored = OrderedSet().union(*(n.get_buffer_names() for n in row_nodes))
         reads: list[MemoryDep] = []
+        outside: OrderedSet[str] = OrderedSet()
         for node in outer_nodes:
             for dep in node.unmet_dependencies:
                 if dep.name not in stored:
+                    op_name = scheduler.name_to_buf[dep.name].defining_op_name()
+                    if op_name not in outer_ops:
+                        outside.add(dep.name)
                     continue
                 # e.g. a StarDep: torch.bucketize reads its boundaries at any element
                 if not isinstance(dep, MemoryDep):
                     return None
                 reads.append(dep)
-        if not reads:
+        if not reads or scheduler.has_intermediate_node(row_ops, outside):
             return None
         tiles = OrderedSet(dep.name for dep in reads)
         outer_reductions = [
@@ -742,7 +750,7 @@ class MixOrderReduction:
         # Users outside the kernel (graph outputs; outer-side pointwise nodes run
         # after it) need the tile stored, rows G apart: slower than two kernels.
         kernel_ops = row_ops | OrderedSet(n.get_name() for n in outer_reductions)
-        nrow, ncol = cls.get_numel_rnumel(row_nodes[0])
+        nrow, ncol = cls.get_numel_rnumel(row_node)
         if not all(
             V.graph.sizevars.statically_known_equals(
                 V.graph.get_buffer(name).get_numel(), nrow * ncol
@@ -12378,14 +12386,25 @@ class Scheduler:
             why("memory deps did not match")
             return False
 
-        node1_op_names = node1.get_operation_names()
-        for name in remaining_deps:
-            op_name = self.name_to_buf[name].defining_op_name()
-            if node1_op_names & self.name_to_fused_node[op_name].ancestors:
-                why("intermediate nodes between node1 & node2")
-                return False
+        if self.has_intermediate_node(node1.get_operation_names(), remaining_deps):
+            why("intermediate nodes between node1 & node2")
+            return False
 
         return True
+
+    def has_intermediate_node(
+        self, op_names: OrderedSet[str], dep_names: Iterable[str]
+    ) -> bool:
+        """
+        Whether a node outside op_names that writes one of dep_names depends on
+        op_names (through its fused node), so that op_names fused with a reader
+        of dep_names would have to run both before and after it.
+        """
+        for name in dep_names:
+            op_name = self.name_to_buf[name].defining_op_name()
+            if op_names & self.name_to_fused_node[op_name].ancestors:
+                return True
+        return False
 
     def fusable_weak_dep(
         self, weak_dep: WeakDep, node1: BaseSchedulerNode, node2: BaseSchedulerNode
