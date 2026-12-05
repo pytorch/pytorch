@@ -354,7 +354,7 @@ Operations inside a graph capture must satisfy:
 * **No host-device sync**: Avoid ops that synchronize CPU and GPU (e.g., `.item()`, `.cpu()`).
 * **Static shapes & control flow**: Tensor shapes, layouts, and execution paths must remain fixed across replays.
 * **No CPU work**: CPU-side logic is not captured and will not run on replay.
-* **Overlapping captures**: Use {meth}`~torch.xpu.XPUGraph.capture_begin` / {meth}`~torch.xpu.XPUGraph.capture_end` on distinct streams for overlapping captures; do not nest {class}`~torch.xpu.graph` contexts, as entering {class}`~torch.xpu.graph` calls `torch.xpu.synchronize()` and `torch.xpu.empty_cache()` (and shares a single default capture stream when `stream=` is omitted).
+* **Overlapping captures**: To capture multiple graphs concurrently, call {meth}`~torch.xpu.XPUGraph.capture_begin` / {meth}`~torch.xpu.XPUGraph.capture_end` directly on distinct streams, making sure each graph's `capture_begin()` and `capture_end()` run with the same current stream. Avoid entering {class}`~torch.xpu.graph` while another capture is in progress.
 * **RNG state**: Use {meth}`~torch.Generator.graphsafe_get_state` / {meth}`~torch.Generator.graphsafe_set_state` for {class}`torch.Generator` states.
 * **Multiple streams**: Any side stream used during capture must fork from and rejoin the capturing stream before capture ends.
 
