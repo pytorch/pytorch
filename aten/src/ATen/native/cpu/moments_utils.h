@@ -46,6 +46,17 @@ void AddMoments(
     int64_t& m0,
     T& m1,
     T& m2) {
+  // As in WelfordOps::combine, an empty side is skipped: merging it computes 0 * delta and
+  // delta * delta * 0, which are NaN when delta is infinite or its square overflows.
+  if (m0_add == 0) {
+    return;
+  }
+  if (m0 == 0) {
+    m0 = m0_add;
+    m1 = m1_add;
+    m2 = m2_add;
+    return;
+  }
   const int64_t n = m0 + m0_add;
   const T c = n == 0 ? static_cast<T>(0) : static_cast<T>(m0_add) / static_cast<T>(n);
   const T delta = m1_add - m1;
@@ -199,9 +210,13 @@ std::pair<acc_t, acc_t> RowwiseMomentsImpl(const T* X, int64_t N) {
       mask >>= 1;
     }
   }
+  // An empty level is skipped, as in AddMoments: merging it multiplies delta * m0 by c = 0,
+  // which is NaN once delta * m0 overflows.
   for (const auto i : c10::irange(1, depth)) {
-    AddMomentsVec(
-        m0_stk[i], m1_stk[i], m2_stk[i], m0_stk[0], m1_stk[0], m2_stk[0]);
+    if (m0_stk[i] > 0) {
+      AddMomentsVec(
+          m0_stk[i], m1_stk[i], m2_stk[i], m0_stk[0], m1_stk[0], m2_stk[0]);
+    }
   }
 
   std::array<acc_t, kAccVecSize> m1_arr{};
@@ -219,14 +234,10 @@ std::pair<acc_t, acc_t> RowwiseMomentsImpl(const T* X, int64_t N) {
     m1 += delta / static_cast<acc_t>(m0);
     m2 += delta * (x - m1);
   }
-  // Without a full vector step every lane is empty, and merging one computes
-  // 0 * delta, which is NaN for an infinite tail.
-  if (n > 0) {
-    // When T is widened to acc_t, each lane in m1_arr/m2_arr holds 2*n accumulated results
-    const int64_t m0_add{n * kVecSize / kAccVecSize};
-    for (const auto i : c10::irange(kAccVecSize)) {
-      AddMoments(m0_add, m1_arr[i], m2_arr[i], m0, m1, m2);
-    }
+  // When T is widened to acc_t, each lane in m1_arr/m2_arr holds 2*n accumulated results
+  const int64_t m0_add{n * kVecSize / kAccVecSize};
+  for (const auto i : c10::irange(kAccVecSize)) {
+    AddMoments(m0_add, m1_arr[i], m2_arr[i], m0, m1, m2);
   }
 
   return std::make_pair(m1, m2);
