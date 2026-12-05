@@ -9,6 +9,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from transport_test_utils import rdma_device
+
 import torch
 from torch.distributed._transport.nixl import NIXLTransport
 from torch.distributed._transport.nixl._memory import NIXLRemoteBuffer
@@ -16,6 +18,8 @@ from torch.testing._internal.common_utils import run_tests, TestCase
 
 
 def _worker(rank, pipe, capture=False):
+    if device := rdma_device(rank):
+        os.environ["UCX_NET_DEVICES"] = f"{device}:1"
     torch.cuda.set_device(rank)
     transport = NIXLTransport()
     stream = torch.cuda.Stream()
@@ -123,7 +127,7 @@ def _callback_worker(fail, capture=False):
     tensor = torch.zeros(8, device="cuda")
     memory = transport.register_memory(tensor)
     remote = memory.to_remote_buffer()
-    transport._peer_name = remote.agent_name
+    transport._peers.add(remote.agent_name)
     stream = torch.cuda.Stream()
     if not fail:
         native_work = SimpleNamespace(wait=lambda: True)

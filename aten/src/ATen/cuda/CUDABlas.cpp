@@ -781,16 +781,21 @@ void bgemm_internal<at::Half>(CUDABLAS_BGEMM_ARGTYPES(at::Half))
 template <>
 void bgemm_internal<at::BFloat16>(CUDABLAS_BGEMM_ARGTYPES(at::BFloat16))
 {
-  if (at::globalContext().blasPreferredBackend() == BlasBackend::Cublaslt) {
+  auto preferred = at::globalContext().blasPreferredBackend();
+#if defined(USE_ROCM) && defined(USE_ROCM_CK_GEMM)
+  if (preferred == BlasBackend::Ck) {
+    if (at::native::bgemm_internal_ck<at::BFloat16>(CUDABLAS_BGEMM_ARGS(at::BFloat16))) {
+      return;
+    }
+    // CK declined the problem: dispatch as if no BLAS backend had been requested.
+    preferred = at::globalContext().blasDefaultBackend();
+  }
+#endif
+  if (preferred == BlasBackend::Cublaslt) {
     if (!bgemm_internal_cublaslt<at::BFloat16>(CUDABLAS_BGEMM_ARGS(at::BFloat16))) {
       bgemm_internal_cublas<at::BFloat16>(CUDABLAS_BGEMM_ARGS(at::BFloat16));
     }
   }
-#if defined(USE_ROCM) && defined(USE_ROCM_CK_GEMM)
-  else if (at::globalContext().blasPreferredBackend() == BlasBackend::Ck) {
-    at::native::bgemm_internal_ck<at::BFloat16>(CUDABLAS_BGEMM_ARGS(at::BFloat16));
-  }
-#endif
   else {
     bgemm_internal_cublas<at::BFloat16>(CUDABLAS_BGEMM_ARGS(at::BFloat16));
   }
@@ -1272,6 +1277,13 @@ inline void gemm_internal_cublaslt(CUDABLAS_GEMM_ARGTYPES_AND_C_DTYPE(Dtype, C_D
 template <>
 void gemm_internal<double>(CUDABLAS_GEMM_ARGTYPES(double))
 {
+#if defined(USE_ROCM) && defined(USE_ROCM_CK_GEMM)
+  // CK has no fp64 GEMM; hipBLASLt has none either, so this is always hipBLAS.
+  if (at::globalContext().blasPreferredBackend() == BlasBackend::Ck &&
+      at::native::gemm_internal_ck<double>(CUDABLAS_GEMM_ARGS(double))) {
+    return;
+  }
+#endif
   if (at::globalContext().blasPreferredBackend() == BlasBackend::Cublaslt) {
 #ifdef USE_ROCM
     // hipblaslt does not support double gemm yet
@@ -1280,11 +1292,6 @@ void gemm_internal<double>(CUDABLAS_GEMM_ARGTYPES(double))
     gemm_internal_cublaslt<double>(CUDABLAS_GEMM_ARGS(double));
 #endif
   }
-#if defined(USE_ROCM) && defined(USE_ROCM_CK_GEMM)
-  else if (at::globalContext().blasPreferredBackend() == BlasBackend::Ck) {
-    at::native::gemm_internal_ck<double>(CUDABLAS_GEMM_ARGS(double));
-  }
-#endif
   else {
     gemm_internal_cublas<double>(CUDABLAS_GEMM_ARGS(double));
   }
@@ -1293,18 +1300,20 @@ void gemm_internal<double>(CUDABLAS_GEMM_ARGTYPES(double))
 template <>
 void gemm_internal<float>(CUDABLAS_GEMM_ARGTYPES(float))
 {
-  if (at::globalContext().blasPreferredBackend() == BlasBackend::Cublaslt) {
-    gemm_internal_cublaslt<float>(CUDABLAS_GEMM_ARGS(float));
-  }
+  auto preferred = at::globalContext().blasPreferredBackend();
 #if defined(USE_ROCM) && defined(USE_ROCM_CK_GEMM)
-  else if (at::globalContext().blasPreferredBackend() == BlasBackend::Ck) {
-    if (at::detail::getCUDAHooks().isGPUArch({"gfx11", "gfx12"})) { //no CK GEMM version
-      gemm_internal_cublaslt<float>(CUDABLAS_GEMM_ARGS(float));
-    } else{
-      at::native::gemm_internal_ck<float>(CUDABLAS_GEMM_ARGS(float));
+  if (preferred == BlasBackend::Ck) {
+    // gfx11 and gfx12 have no CK fp32 GEMM
+    if (!at::detail::getCUDAHooks().isGPUArch({"gfx11", "gfx12"}) &&
+        at::native::gemm_internal_ck<float>(CUDABLAS_GEMM_ARGS(float))) {
+      return;
     }
+    preferred = at::globalContext().blasDefaultBackend();
   }
 #endif
+  if (preferred == BlasBackend::Cublaslt) {
+    gemm_internal_cublaslt<float>(CUDABLAS_GEMM_ARGS(float));
+  }
   else {
     gemm_internal_cublas<float>(CUDABLAS_GEMM_ARGS(float));
   }
@@ -1346,6 +1355,14 @@ template <>
 void gemm_internal<at::Half>(CUDABLAS_GEMM_ARGTYPES(at::Half))
 {
   auto preferred = at::globalContext().blasPreferredBackend();
+#if defined(USE_ROCM) && defined(USE_ROCM_CK_GEMM)
+  if (preferred == BlasBackend::Ck) {
+    if (at::native::gemm_internal_ck<at::Half>(CUDABLAS_GEMM_ARGS(at::Half))) {
+      return;
+    }
+    preferred = at::globalContext().blasDefaultBackend();
+  }
+#endif
 #ifdef USE_ROCM
   // hipBLASLt has no equivalent of rocblas_gemm_flags_fp16_alt_impl on gfx90a,
   // so a backward fp16 GEMM on the hipBLASLt path silently flushes subnormals
@@ -1360,11 +1377,6 @@ void gemm_internal<at::Half>(CUDABLAS_GEMM_ARGTYPES(at::Half))
   if (preferred == BlasBackend::Cublaslt) {
     gemm_internal_cublaslt<at::Half>(CUDABLAS_GEMM_ARGS(at::Half));
   }
-#if defined(USE_ROCM) && defined(USE_ROCM_CK_GEMM)
-  else if (preferred == BlasBackend::Ck) {
-    at::native::gemm_internal_ck<at::Half>(CUDABLAS_GEMM_ARGS(at::Half));
-  }
-#endif
   else {
     gemm_internal_cublas<at::Half>(CUDABLAS_GEMM_ARGS(at::Half));
   }
@@ -1373,14 +1385,18 @@ void gemm_internal<at::Half>(CUDABLAS_GEMM_ARGTYPES(at::Half))
 template <>
 void gemm_internal<at::BFloat16>(CUDABLAS_GEMM_ARGTYPES(at::BFloat16))
 {
-  if (at::globalContext().blasPreferredBackend() == BlasBackend::Cublaslt) {
-    gemm_internal_cublaslt<at::BFloat16>(CUDABLAS_GEMM_ARGS(at::BFloat16));
-  }
+  auto preferred = at::globalContext().blasPreferredBackend();
 #if defined(USE_ROCM) && defined(USE_ROCM_CK_GEMM)
-  else if (at::globalContext().blasPreferredBackend() == BlasBackend::Ck) {
-    at::native::gemm_internal_ck<at::BFloat16>(CUDABLAS_GEMM_ARGS(at::BFloat16));
+  if (preferred == BlasBackend::Ck) {
+    if (at::native::gemm_internal_ck<at::BFloat16>(CUDABLAS_GEMM_ARGS(at::BFloat16))) {
+      return;
+    }
+    preferred = at::globalContext().blasDefaultBackend();
   }
 #endif
+  if (preferred == BlasBackend::Cublaslt) {
+    gemm_internal_cublaslt<at::BFloat16>(CUDABLAS_GEMM_ARGS(at::BFloat16));
+  }
   else {
     gemm_internal_cublas<at::BFloat16>(CUDABLAS_GEMM_ARGS(at::BFloat16));
   }
@@ -1598,8 +1614,9 @@ bool gemm_and_bias(
   }
 
   using opmath_t = at::opmath_type<Dtype>;
-  // bias is added in the epilogue, which accumulates with beta == 0
-  opmath_t beta_val = bias ? opmath_t(0) : beta;
+  // bias is added in the epilogue, which accumulates with beta == 0, except in
+  // the fp16/bf16 Split-K workaround below, which adds it as C scaled by beta.
+  opmath_t beta_val = bias ? static_cast<opmath_t>(0) : beta;
 
   const auto type_info = detail::getCublasLtTypeInfo<Dtype, C_Dtype>();
   const cudaDataType_t abType = type_info.ab_type;
@@ -1709,21 +1726,115 @@ bool gemm_and_bias(
 #endif
 
   cublasLtMatmulHeuristicResult_t heuristicResult = {};
-  int returnedResult = 0;
   cublasLtHandle_t ltHandle = at::cuda::getCurrentCUDABlasLtHandle();
-  TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
-      ltHandle,
-      computeDesc.descriptor(),
-      Adesc.descriptor(),
-      Bdesc.descriptor(),
-      Cdesc.descriptor(),
-      Ddesc_raw,
-      preference.descriptor(),
-      1,
-      &heuristicResult,
-      &returnedResult));
+  auto Cdesc_raw = Cdesc.descriptor();
+  const void* c_operand = c_ptr ? c_ptr : result_ptr;
+  std::optional<CuBlasLtMatrixLayout> BiasCdesc;
+
+  int algoCount = 0;
+  const auto query_heuristic = [&]() {
+    algoCount = 0;
+    return cublasLtMatmulAlgoGetHeuristic(
+        ltHandle,
+        computeDesc.descriptor(),
+        Adesc.descriptor(),
+        Bdesc.descriptor(),
+        Cdesc_raw,
+        Ddesc_raw,
+        preference.descriptor(),
+        1,
+        &heuristicResult,
+        &algoCount);
+  };
+
+  TORCH_CUDABLAS_CHECK(query_heuristic());
+  bool found_algo = algoCount > 0;
+#ifndef USE_ROCM
+  // With Split-K algorithms, the bias epilogue is applied after the reduced
+  // A @ B is rounded to the output dtype. For fp16 (same for bf16) this computes
+  //   f16(f32(f16(A @ B)) + f32(bias)),
+  // so A @ B can overflow or lose bits even when A @ B + bias is well within
+  // range, e.g. when a large bias cancels a large A @ B.
+  // For such algorithms we add the bias as a C operand (beta == 1, ld == 0)
+  // instead, which computes
+  //   f16(f32(A @ B) + f32(bias)),
+  // so A @ B is not rounded to the output dtype before the bias is added. Its
+  // Split-K partial sums may still be reduced in reduced precision.
+  // cuBLAS fixed this in 13.6.0.2 (CTK 13.3.1), see cublasLtNeedsSplitKBiasWorkaround.
+  // Explicit FP16 accumulation (CUBLAS_COMPUTE_16F) is excluded: it keeps its
+  // requested semantics, and its beta is passed as hbeta_val, which this path
+  // does not update.
+  // TODO: the TunableOp cuBLASLt path (tunable/GemmCublaslt.h) can still select
+  // SplitK algorithms with the bias epilogue and is not covered by this workaround,
+  // see https://github.com/pytorch/pytorch/pull/207322.
+  if constexpr (
+      std::is_same_v<Dtype, C_Dtype> &&
+      (std::is_same_v<Dtype, at::Half> || std::is_same_v<Dtype, at::BFloat16>)) {
+    // A failed query skips the workaround rather than fail the call.
+    const auto is_splitk_algo = [&]() -> bool {
+      int32_t splitk_num = 0;
+      return detail::CublasltGetAlgoConfigAttribute(&heuristicResult.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk_num) &&
+          splitk_num > 1;
+    };
+    // The bias is added unscaled by the epilogue and as beta * C otherwise, so
+    // the two are equivalent only for beta == 1. alpha == 0 is excluded: there
+    // is no A @ B to round, and with alpha == 0, beta == 1 and distinct C and D
+    // cuBLASLt may skip writing D (see the distinct-C/D path in addmm).
+    // The algo is queried last.
+    if (detail::cublasLtNeedsSplitKBiasWorkaround() && bias != nullptr &&
+        alpha_val != static_cast<opmath_t>(0) && beta == static_cast<opmath_t>(1) &&
+        computeType != CUBLAS_COMPUTE_16F && found_algo && is_splitk_algo()) {
+      const auto epilogue_result = heuristicResult;
+      computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_EPILOGUE, detail::cublasLtEpilogue(activation, nullptr));
+      computeDesc.setAttribute<const Dtype*>(CUBLASLT_MATMUL_DESC_BIAS_POINTER, nullptr);
+      BiasCdesc.emplace(abType, m, n, 0);
+      Cdesc_raw = BiasCdesc->descriptor();
+      c_operand = bias;
+      beta_val = beta;
+      const uint32_t bias_alignment = detail::getAlignment(reinterpret_cast<uintptr_t>(bias));
+      preference.setAttribute(CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, bias_alignment);
+
+      // Try to reuse the selected algorithm, and re-query the heuristic if it
+      // cannot be reused or its workspace requirement no longer fits.
+      // cublasLtMatmulAlgoCheck does not see pointers, and the algorithm was
+      // selected for C == D, so its C alignment requirement is checked against
+      // the bias separately. A failed query counts as not reusable.
+      uint32_t required_c_alignment = 0;
+      cublasLtMatmulHeuristicResult_t algoCheckResult = {};
+      const bool reusable =
+          cublasLtMatmulAlgoCapGetAttribute(
+              &heuristicResult.algo,
+              CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_C_BYTES,
+              &required_c_alignment,
+              sizeof(required_c_alignment),
+              nullptr) == CUBLAS_STATUS_SUCCESS &&
+          required_c_alignment <= bias_alignment &&
+          cublasLtMatmulAlgoCheck(
+              ltHandle,
+              computeDesc.descriptor(),
+              Adesc.descriptor(),
+              Bdesc.descriptor(),
+              Cdesc_raw,
+              Ddesc_raw,
+              &heuristicResult.algo,
+              &algoCheckResult) == CUBLAS_STATUS_SUCCESS &&
+          algoCheckResult.workspaceSize <= ltworkspace.size;
+      // Unlike the first query, an error status here does not throw: the bias
+      // epilogue is kept rather than fail a call that works without the workaround.
+      if (!reusable &&
+          (query_heuristic() != CUBLAS_STATUS_SUCCESS || algoCount == 0)) {
+        computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_EPILOGUE, epilogue);
+        computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_BIAS_POINTER, bias);
+        Cdesc_raw = Cdesc.descriptor();
+        c_operand = result_ptr;
+        beta_val = static_cast<opmath_t>(0);
+        heuristicResult = epilogue_result;
+      }
+    }
+  }
+#endif
   cublasStatus_t cublasStatus = CUBLAS_STATUS_SUCCESS;
-  if (returnedResult == 0) {
+  if (!found_algo) {
     cublasStatus = CUBLAS_STATUS_NOT_SUPPORTED;
   }
   else {
@@ -1736,8 +1847,8 @@ bool gemm_and_bias(
       mat2_ptr,
       Bdesc.descriptor(),
       beta_ptr,
-      c_ptr ? c_ptr : result_ptr,
-      Cdesc.descriptor(),
+      c_operand,
+      Cdesc_raw,
       result_ptr,
       Ddesc_raw,
       &heuristicResult.algo,
@@ -1963,6 +2074,7 @@ void scaled_gemm(
             std::vector<std::string> mx_archs{"gfx950"};
   #if ROCM_VERSION >= 71400
             mx_archs.push_back("gfx1250");
+            mx_archs.push_back("gfx1250-strict");
   #endif
             if (at::detail::getCUDAHooks().isGPUArch(mx_archs)) {
                 // TODO: add constraints based on hipblaslt internals
@@ -2330,6 +2442,40 @@ void int8_gemm(
 #endif
 }
 
+#if !defined(USE_ROCM) && defined(CUDA_VERSION) && CUDA_VERSION >= 13040
+namespace {
+
+int grouped_scale_mode(CublasGroupedScaleLayout layout, bool use_fast_accum) {
+  switch (layout) {
+    case CublasGroupedScaleLayout::Scalar:
+      return CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F;
+    case CublasGroupedScaleLayout::PerBatchScalar:
+      return CUBLASLT_MATMUL_MATRIX_SCALE_PER_BATCH_SCALAR_32F;
+    case CublasGroupedScaleLayout::Vec128F32:
+      TORCH_CHECK(!use_fast_accum, "scaled_gemm doesn't support fast accum with FP32 block scales");
+      return CUBLASLT_MATMUL_MATRIX_SCALE_VEC128_32F;
+    case CublasGroupedScaleLayout::Block128x128F32:
+      TORCH_CHECK(!use_fast_accum, "scaled_gemm doesn't support fast accum with FP32 block scales");
+      return CUBLASLT_MATMUL_MATRIX_SCALE_BLK128x128_32F;
+    case CublasGroupedScaleLayout::Vec32MnK4UE8M0:
+#if CUBLAS_VERSION >= 130801
+      return CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_MN_K4_UE8M0;
+#else
+      TORCH_CHECK_NOT_IMPLEMENTED(false, "packed MNxK4 scaling requires a build with cuBLASLt >= 13.8.1 headers");
+#endif
+    case CublasGroupedScaleLayout::Vec128MnK4UE8M0:
+#if CUBLAS_VERSION >= 130801
+      return CUBLASLT_MATMUL_MATRIX_SCALE_VEC128_MN_K4_UE8M0;
+#else
+      TORCH_CHECK_NOT_IMPLEMENTED(false, "packed MNxK4 scaling requires a build with cuBLASLt >= 13.8.1 headers");
+#endif
+  }
+  TORCH_INTERNAL_ASSERT(false, "unsupported grouped GEMM scale layout");
+}
+
+} // namespace
+#endif
+
 void grouped_gemm(
     char transa,
     char transb,
@@ -2341,9 +2487,10 @@ void grouped_gemm(
     int64_t avgK,
     const int64_t *alphaArrayDev,
     const float *alphaScalar,
-    ScalarType input_dtype,
+    ScalarType A_dtype,
     const int64_t *APtrArrayDev,
     const void *ldaArrayDev,
+    ScalarType B_dtype,
     const int64_t *BPtrArrayDev,
     const void *ldbArrayDev,
     const int64_t *betaArrayDev,
@@ -2354,11 +2501,21 @@ void grouped_gemm(
     int64_t *DPtrArrayDev,
     const void *lddArrayDev,
     int batchCount,
-    bool use_int64_dims) {
+    bool use_int64_dims,
+    const std::optional<GroupedGemmScaleOptions>& scales) {
+  const bool scaled = scales.has_value();
 #if !defined(USE_ROCM) && defined(CUDA_VERSION) && CUDA_VERSION >= 13030
+#if CUDA_VERSION < 13040
+  TORCH_CHECK(!scaled, "scaled grouped cublasLtMatmul requires CUDA >= 13.4");
+#endif
   cudaDeviceProp* prop = at::cuda::getCurrentDeviceProperties();
   const bool sm90 = prop->major == 9;
-  TORCH_CHECK(prop->major >= 9 && prop->major < 12, "grouped cublasLtMatmul requires SM 9.0-11.0");
+  TORCH_CHECK(cublaslt_grouped_gemm_arch_supported(), "grouped cublasLtMatmul requires SM9.x/SM10.x/SM11.x");
+  if (scaled) {
+    TORCH_INTERNAL_ASSERT(
+        scales->A_scale_ptr != nullptr && scales->B_scale_ptr != nullptr,
+        "scaled grouped cublasLtMatmul requires A and B scales");
+  }
 
   const auto computeType = CUBLAS_COMPUTE_32F;
   const auto scaleType = CUDA_R_32F;
@@ -2375,11 +2532,52 @@ void grouped_gemm(
   computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_POINTER_MODE, pointer_mode);
   computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_ALPHA_BATCH_STRIDE, alphaBatchStride);
   computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_BETA_BATCH_STRIDE, betaBatchStride);
+  if (scaled) {
+#if CUDA_VERSION >= 13040
+    const int a_scale_mode = grouped_scale_mode(scales->A_layout, scales->use_fast_accum);
+    const int b_scale_mode = grouped_scale_mode(scales->B_layout, scales->use_fast_accum);
+    computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, scales->A_scale_ptr);
+    computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, scales->B_scale_ptr);
+    computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_A_SCALE_MODE, a_scale_mode);
+    computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_B_SCALE_MODE, b_scale_mode);
+    // TODO: Add D scaling support
+    const int8_t fastAccuMode = scales->use_fast_accum ? 1 : 0;
+    computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_FAST_ACCUM, fastAccuMode);
+#endif
+  }
 
-  CuBlasLtGroupedMatrixLayout Adesc(ScalarTypeToCudaDataType(input_dtype), batchCount, mArrayDev, kArrayDev, ldaArrayDev, opa != CUBLAS_OP_N, use_int64_dims);
-  CuBlasLtGroupedMatrixLayout Bdesc(ScalarTypeToCudaDataType(input_dtype), batchCount, kArrayDev, nArrayDev, ldbArrayDev, opb != CUBLAS_OP_N, use_int64_dims);
-  CuBlasLtGroupedMatrixLayout Cdesc(ScalarTypeToCudaDataType(result_dtype), batchCount, mArrayDev, nArrayDev, ldcArrayDev, false, use_int64_dims);
-  CuBlasLtGroupedMatrixLayout Ddesc(ScalarTypeToCudaDataType(result_dtype), batchCount, mArrayDev, nArrayDev, lddArrayDev, false, use_int64_dims);
+  CuBlasLtGroupedMatrixLayout Adesc(
+      ScalarTypeToCudaDataType(A_dtype),
+      batchCount,
+      mArrayDev,
+      kArrayDev,
+      ldaArrayDev,
+      opa != CUBLAS_OP_N,
+      use_int64_dims);
+  CuBlasLtGroupedMatrixLayout Bdesc(
+      ScalarTypeToCudaDataType(B_dtype),
+      batchCount,
+      kArrayDev,
+      nArrayDev,
+      ldbArrayDev,
+      opb != CUBLAS_OP_N,
+      use_int64_dims);
+  CuBlasLtGroupedMatrixLayout Cdesc(
+      ScalarTypeToCudaDataType(result_dtype),
+      batchCount,
+      mArrayDev,
+      nArrayDev,
+      ldcArrayDev,
+      false,
+      use_int64_dims);
+  CuBlasLtGroupedMatrixLayout Ddesc(
+      ScalarTypeToCudaDataType(result_dtype),
+      batchCount,
+      mArrayDev,
+      nArrayDev,
+      lddArrayDev,
+      false,
+      use_int64_dims);
 
   CuBlasLtMatmulPreference preference;
   auto ltworkspace = CublasLtWorkspace();
@@ -2435,10 +2633,15 @@ void grouped_gemm(
       cublasStatus == CUBLAS_STATUS_SUCCESS,
       "CUDA error: ",
       at::cuda::blas::_cublasGetErrorEnum(cublasStatus),
-      " when calling grouped cublasLtMatmul");
+      " when calling ",
+      scaled ? "scaled grouped cublasLtMatmul" : "grouped cublasLtMatmul");
   return;
 #else
-  TORCH_CHECK(false, "grouped cublasLtMatmul requires CUDA >= 13.3 and is not supported on ROCm. Current build does not meet these requirements.");
+  TORCH_CHECK(
+      false,
+      scaled ? "scaled grouped cublasLtMatmul" : "grouped cublasLtMatmul",
+      " requires CUDA >= ", scaled ? "13.4" : "13.3",
+      " and is not supported on ROCm. Current build does not meet these requirements.");
 #endif // !defined(USE_ROCM) && defined(CUDA_VERSION) && CUDA_VERSION >= 13030
 }
 
