@@ -1,6 +1,5 @@
 # Owner(s): ["oncall: distributed"]
 
-import os
 import sys
 
 import torch
@@ -13,7 +12,7 @@ from torch.distributed.fsdp._flat_param import (
     HandleShardingStrategy,
 )
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import skip_if_lt_x_gpu, TEST_SKIPS
+from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import FSDPTestContinuous
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -35,31 +34,10 @@ if TEST_WITH_DEV_DBG_ASAN:
     sys.exit(0)
 
 
-class FlattenParamsTestBase(FSDPTestContinuous):
-    """Bind backend and ranks to the device type selected by each variant.
+class TestFlattenParams(FSDPTestContinuous):
+    """Tests parameter flattening and shard metadata logic."""
 
-    World size is clamped to 1 since these unit tests either exercise only
-    the flattening logic or check sharding subroutines directly without
-    requiring multiple ranks.
-    """
-
-    @classmethod
-    def backend_str(cls, device=None) -> str:
-        return dist.get_default_backend_for_device(
-            device or cls._resolved_device_type()
-        )
-
-    @classmethod
-    def _init_pg(cls, rank, world_size, rdvz_file):
-        os.environ["TORCH_NCCL_DESYNC_DEBUG"] = "0"
-        if cls._resolved_device_type() == "cpu":
-            super(FSDPTestContinuous, cls)._init_pg(rank, world_size, rdvz_file)
-            return
-        device_module = torch.get_device_module(cls._resolved_device_type())
-        if device_module.device_count() < world_size:
-            sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
-        device_module.set_device(rank % device_module.device_count())
-        super(FSDPTestContinuous, cls)._init_pg(rank, world_size, rdvz_file)
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @property
     def world_size(self) -> int:
@@ -67,12 +45,6 @@ class FlattenParamsTestBase(FSDPTestContinuous):
         # the flattening logic or check sharding subroutines directly without
         # requiring multiple ranks.
         return 1
-
-
-class TestFlattenParams(FlattenParamsTestBase):
-    """Tests parameter flattening and shard metadata logic."""
-
-    hw_classification = HardwareClassification.ACCELERATOR
 
     def _get_default_config(self, device):
         return {
