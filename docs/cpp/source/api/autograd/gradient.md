@@ -63,8 +63,27 @@ auto z = y.sum();
 z.backward();
 std::cout << x.grad() << std::endl;
 
-// Or use grad() for specific outputs
-auto grads = torch::autograd::grad({z}, {x});
+// Alternatively, compute a fresh output and return its gradient directly.
+auto grads = torch::autograd::grad({(x * x).sum()}, {x});
+```
+
+## Higher-order derivatives
+
+Pass `create_graph=true` to `torch::autograd::grad` when the returned gradient
+will itself be differentiated. For a scalar output, `grad_outputs` can be empty.
+For example, the second derivative of a cube at 3 is 18:
+
+```cpp
+#include <torch/torch.h>
+#include <iostream>
+
+int main() {
+    auto x = torch::tensor(3.0, torch::requires_grad());
+    auto dx = torch::autograd::grad({x.pow(3)}, {x}, /*grad_outputs=*/{},
+                                    /*retain_graph=*/std::nullopt, /*create_graph=*/true)[0];
+    auto d2x = torch::autograd::grad({dx}, {x})[0];
+    std::cout << dx.item<double>() << ", " << d2x.item<double>() << '\n'; // 27, 18
+}
 ```
 
 ## Tensor Gradient Methods
