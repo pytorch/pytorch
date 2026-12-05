@@ -14753,6 +14753,56 @@ class TestControlFlowAndRNGCUDA(TestCase):
             self.assertEqual(out.shape, x.shape)
 
 
+class TestUniqueGraphName(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_unique_graph_name_with_root_counter_and_collision(self):
+        from torch._higher_order_ops.utils import unique_graph_name_with_root
+
+        root = torch.fx.GraphModule(torch.nn.Module(), torch.fx.Graph())
+        self.assertEqual(
+            unique_graph_name_with_root(root, "scan_body"),
+            (0, "scan_body_0"),
+        )
+        self.assertEqual(
+            unique_graph_name_with_root(root, "scan_body"),
+            (1, "scan_body_1"),
+        )
+
+        root.register_module(
+            "scan_body_2", torch.fx.GraphModule(torch.nn.Module(), torch.fx.Graph())
+        )
+        self.assertEqual(
+            unique_graph_name_with_root(root, "scan_body"),
+            (3, "scan_body_3"),
+        )
+        self.assertEqual(unique_graph_name_with_root(root, "other"), (0, "other_0"))
+
+    @torch._dynamo.disable
+    def test_make_fx_many_scan_ops(self):
+        from torch._higher_order_ops.scan import scan_op
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        def combine(carry, x):
+            nxt = carry * 0.5 + x
+            return [nxt, nxt.sin()]
+
+        def f(init, xs):
+            c = init
+            for _ in range(25):
+                c, _ = scan_op(combine, [c], [xs], ())
+            return c
+
+        init = torch.randn(4)
+        xs = torch.randn(3, 4)
+        gm = make_fx(f, tracing_mode="fake")(init, xs)
+        self.assertEqual(gm(init, xs), f(init, xs))
+        submodules = {name for name, _ in gm.named_modules()}
+        self.assertTrue(
+            {f"scan_combine_graph_{i}" for i in range(25)}.issubset(submodules)
+        )
+
+
 only_for = ("cpu", "cuda", "xpu")
 
 instantiate_parametrized_tests(TestHopSchema)
