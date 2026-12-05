@@ -409,7 +409,7 @@ class TestHub(TestCase):
 
             malicious_zip = os.path.join(tmpdir, "malicious.zip")
             buf = io.BytesIO()
-            torch.save({"a": torch.zeros(2)}, buf, _use_new_zipfile_serialization=False)
+            torch.save({"a": torch.zeros(2)}, buf)
             with zipfile.ZipFile(malicious_zip, "w") as zf:
                 zf.writestr("victim.pth", buf.getvalue())
 
