@@ -1266,6 +1266,37 @@ def get_graph_output_example_values(gm: torch.fx.GraphModule) -> list[Any]:
     return [_get_example_value(n) for n in pytree.tree_flatten(output_node.args[0])[0]]
 
 
+def _iter_mutation_relevant_nodes(gm: torch.fx.GraphModule) -> Iterable[torch.fx.Node]:
+    """Yield the nodes of gm plus the nodes of every subgraph it calls into.
+
+    A control flow operator keeps its bodies behind a get_attr or a callable
+    argument, so a scan over the top level graph alone cannot see a mutation
+    that happens inside a nested cond, and reports no mutation at all.
+    """
+    seen: set[int] = set()
+
+    def walk(module: torch.fx.GraphModule) -> Iterable[torch.fx.Node]:
+        if id(module) in seen:
+            return
+        seen.add(id(module))
+        for node in module.graph.nodes:
+            yield node
+            if node.op != "call_function" or not isinstance(
+                node.target, HigherOrderOperator
+            ):
+                continue
+            values = list(node.args) + list(node.kwargs.values())
+            for value in pytree.tree_leaves(values):
+                if isinstance(value, torch.fx.GraphModule):
+                    yield from walk(value)
+                elif isinstance(value, torch.fx.Node) and value.op == "get_attr":
+                    fetched = getattr(module, value.target, None)
+                    if isinstance(fetched, torch.fx.GraphModule):
+                        yield from walk(fetched)
+
+    yield from walk(gm)
+
+
 def check_input_alias_and_mutation_return_outputs(
     gm: torch.fx.GraphModule,
 ) -> tuple[
@@ -1310,7 +1341,7 @@ def check_input_alias_and_mutation_return_outputs(
         if isinstance(inp, torch.Tensor) and _tensor_storage(inp) in out_storage_map
     }
     mutated_inputs = []
-    for node in gm.graph.nodes:
+    for node in _iter_mutation_relevant_nodes(gm):
         if node.op == "call_function" and isinstance(
             node.target, torch._ops.OpOverload
         ):
