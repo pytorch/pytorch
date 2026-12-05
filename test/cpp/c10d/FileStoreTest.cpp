@@ -6,6 +6,7 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <iostream>
 #include <thread>
 
@@ -148,6 +149,21 @@ TEST_F(FileStoreTest, testGetAndSet) {
 
 TEST_F(FileStoreTest, testGetAndSetWithPrefix) {
   testGetSet(path_, "testPrefix");
+}
+
+TEST_F(FileStoreTest, testListKeysOmitsBookkeeping) {
+  c10d::FileStore writer(path_, 2);
+  c10d::FileStore reader(path_, 2);
+  EXPECT_TRUE(reader.listKeys().empty());
+
+  c10d::test::set(writer, "refcount/", "user value");
+  c10d::test::set(writer, "/key", "another user value");
+  auto keys = reader.listKeys();
+  std::sort(keys.begin(), keys.end());
+  EXPECT_EQ(keys, (std::vector<std::string>{"/key", "refcount/"}));
+
+  c10d::test::deleteKey(writer, "/key");
+  EXPECT_EQ(reader.listKeys(), (std::vector<std::string>{"refcount/"}));
 }
 
 TEST_F(FileStoreTest, testStressStore) {
