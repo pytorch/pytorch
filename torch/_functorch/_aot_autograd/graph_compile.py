@@ -2111,6 +2111,7 @@ def _partition_joint_graph_into_fw_bw(
 
     # fx_g's primals are the unwrapped inputs, whose static positions are in
     # inner_meta.
+    fx_g._aot_config = aot_config
     fw_module, bw_module = partition_fn(
         fx_g,
         joint_inputs,
