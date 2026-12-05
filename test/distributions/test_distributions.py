@@ -4160,6 +4160,11 @@ class TestDistributionsDevice(DistributionsTestCase):
             ([3, 2, 1], [2 / 3, 1 / 3, 0]),
             ([0.5, 0.2, 0.2], [1.0, 0.0, 0.0]),
             ([1, 1, 1], [nan, nan, nan]),
+            # Regression test for https://github.com/pytorch/pytorch/issues/207024:
+            # boundary-mode cases where some concentrations are < 1 and others == 1.
+            ([0.5, 1.0], [0.0, 1.0]),
+            ([1.0, 0.5], [1.0, 0.0]),
+            ([0.5, 1.0, 1.0], [0.0, 1.0, 0.0]),
         ]
         for concentration, mode in concentrations_and_modes:
             dist = Dirichlet(torch.tensor(concentration))
