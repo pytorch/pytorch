@@ -2587,6 +2587,22 @@ class MixOrderReductionRowGroupsTest(TestBase):
     def test_row_groups_disabled(self):
         self.check_row_groups(_row_groups_norm_bwd, self.norm_inputs(8192, 16, 128), 0)
 
+    def test_row_groups_nvidia_only(self):
+        # tuned and tested only on NVIDIA GPUs
+        enabled = MixOrderReduction.row_groups_enabled
+        self.assertTrue(enabled(torch.device("cuda")))
+        self.assertFalse(enabled(torch.device("xpu")))
+        with mock.patch.object(torch.version, "hip", "7.0"):
+            self.assertFalse(enabled(torch.device("cuda")))
+        # MixOrderReduction.can_fuse asks it, so a pair fuses only if it agrees
+        with mock.patch.object(
+            MixOrderReduction, "row_groups_enabled", return_value=False
+        ) as gate:
+            self.check_row_groups(
+                _row_groups_norm_bwd, self.norm_inputs(8192, 16, 128), 0
+            )
+        gate.assert_called_with(torch.device("cuda"))
+
 
 class OverFusionTest(TestBase):
     """

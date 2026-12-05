@@ -520,6 +520,18 @@ class MixOrderReduction:
         # node2 is ignored for now
         return cls.get_numel(node1)
 
+    @staticmethod
+    def row_groups_enabled(device: torch.device) -> bool:
+        """
+        Whether config enables mix-order reductions over row groups on device:
+        NVIDIA GPUs only, where they are tuned and tested.
+        """
+        return (
+            config.triton.mix_order_reduction_row_groups
+            and device.type == "cuda"
+            and torch.version.hip is None
+        )
+
     @classmethod
     def get_row_groups(
         cls, row_node: BaseSchedulerNode, outer_node: BaseSchedulerNode
@@ -725,7 +737,7 @@ class MixOrderReduction:
 
         # check for mix reduction orders, or for row groups below
         mixed = cls.has_mix_reduction_orders(node1, node2)
-        if not (mixed or config.triton.mix_order_reduction_row_groups):
+        if not (mixed or cls.row_groups_enabled(device)):
             return False
 
         # check common buffer accesses

@@ -2856,8 +2856,9 @@ class triton:
 
     # With mix_order_reduction, also fuse a row reduction over (B * G, F) rows
     # with an outer reduction over B that keeps (G, F), i.e. over G row groups,
-    # e.g. the weight gradient of a norm with a weight row per group. Triton GPU
-    # only. See Note [Mix-order reductions over row groups] in scheduler.py.
+    # e.g. the weight gradient of a norm with a weight row per group. NVIDIA GPUs
+    # only, where it is tuned and tested; ROCm and XPU ignore it. See Note
+    # [Mix-order reductions over row groups] in scheduler.py.
     mix_order_reduction_row_groups = (
         os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_ROW_GROUPS", "0") == "1"
     )
