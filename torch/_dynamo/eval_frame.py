@@ -58,6 +58,7 @@ from torch import _guards
 # see discussion at https://github.com/pytorch/pytorch/issues/120699
 from torch._C._dynamo.eval_frame import (  # noqa: F401
     _call_disabled,
+    _get_disabled_region_run_only,
     _set_disabled_region_run_only,
     get_eval_frame_isolate_recompiles_id,
     reset_code,
@@ -208,10 +209,8 @@ class DynamoStance:
 
 
 _stance = DynamoStance()
-# _callback_from_stance(None) is False under eager_on_recompile and None under every
-# other stance. _set_stance keeps this in sync, so disable's per-call wrapper can
-# skip computing it.
-_disabled_region_run_only = False
+# Keeps _stance and eval_frame.c's copy of the disabled-region run-only flag in sync.
+_stance_lock = threading.Lock()
 _force_eager_nested_compile = threading.local()
 
 
@@ -231,7 +230,7 @@ def _is_eager_on_nested_compile() -> bool:
 
 
 def _set_stance(stance: DynamoStance) -> DynamoStance:
-    global _stance, _disabled_region_run_only
+    global _stance
 
     from torch._C._dynamo.eval_frame import get_eval_frame_callback
 
@@ -240,10 +239,10 @@ def _set_stance(stance: DynamoStance) -> DynamoStance:
     if callback is not False and callback is not None:
         raise RuntimeError("attempted to set_stance in a torch.compile region")
 
-    prior = _stance
-    _stance = stance
-    _disabled_region_run_only = stance.stance == "eager_on_recompile"
-    _set_disabled_region_run_only(_disabled_region_run_only)
+    with _stance_lock:
+        prior = _stance
+        _stance = stance
+        _set_disabled_region_run_only(stance.stance == "eager_on_recompile")
     return prior
 
 
@@ -1638,7 +1637,7 @@ class DisableContext(_TorchDynamoContext):
             prior = set_eval_frame(None)
             try:
                 # Skip the justknob-guarded _maybe_set_eval_frame unless run-only.
-                run_only = _disabled_region_run_only
+                run_only = _get_disabled_region_run_only()
                 if run_only:
                     _maybe_set_eval_frame(False)
                 try:
