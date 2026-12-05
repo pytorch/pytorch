@@ -90,13 +90,9 @@ from torch._C._functorch import (
     is_batchedtensor,
     is_functorch_wrapped_tensor,
 )
-from torch._dynamo.package import (
-    _globals_module,
-    _Missing,
-    _PRUNED_VALUE_PID,
-    FunctionPicklerBase,
-    SerializedCode,
-)
+from torch._dynamo._code_source import _globals_module
+from torch._dynamo._function_pickler import FunctionPicklerBase
+from torch._dynamo.package import _Missing, _PRUNED_VALUE_PID, SerializedCode
 from torch._dynamo.source import (
     get_global_source_name,
     get_local_source_name,
@@ -180,6 +176,7 @@ from .source import (
     FlattenScriptObjectSource,
     FloatTensorSource,
     FSDPNNModuleSource,
+    FunctoolsPartialStateSource,
     GenericAttrSource,
     GetItemSource,
     GlobalSource,
@@ -359,6 +356,10 @@ def _native_method_matches(value: object, expected: NativeMethodMetadata) -> boo
         and value.__self__ is expected.receiver
         and value == getattr(expected.receiver, expected.name)
     )
+
+
+def _functools_partial_state(value: Any) -> object:
+    return functools.partial.__reduce__(value)[2]
 
 
 def _mapping_proxy_mapping(value: object) -> object:
@@ -2329,6 +2330,15 @@ class GuardBuilder(GuardBuilderBase):
                 raise AssertionError("base_guard_manager must not be None")
             out = base_guard_manager.lambda_manager(
                 python_lambda=lambda x: x._type().qualified_name(),
+                source=source_name,
+                example_value=example_value,
+                guard_manager_enum=guard_manager_enum,
+            )
+        elif istype(source, FunctoolsPartialStateSource):
+            if not base_guard_manager:  # to make mypy happy
+                raise AssertionError("base_guard_manager must not be None")
+            out = base_guard_manager.lambda_manager(
+                python_lambda=_functools_partial_state,
                 source=source_name,
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
@@ -5465,9 +5475,7 @@ class GuardsStatePickler(FunctionPicklerBase):
             # live fake (TENSOR_MATCH, TYPE_MATCH) must not use this fallback.
             pytype = type(obj)
             is_param = isinstance(obj, torch.nn.Parameter)
-            if isinstance(  # noqa: ISINSTANCE_FAKE_TENSOR
-                obj, torch._subclasses.FakeTensor
-            ):
+            if torch._subclasses.fake_tensor.is_python_fake_tensor(obj):
                 pytype = torch.nn.Parameter if is_param else torch.Tensor
             elif is_fake and is_param and pytype is torch.Tensor:
                 # A C++ fake's own type is the real type, but a C++ fake
@@ -5702,7 +5710,6 @@ class GuardsStatePickler(FunctionPicklerBase):
 
         if (
             id(obj) in self.guard_tree_values
-            and hasattr(obj, "__dict__")
             and not inspect.isclass(obj)
             and not inspect.ismodule(obj)
             and not inspect.isroutine(obj)
@@ -5710,6 +5717,8 @@ class GuardsStatePickler(FunctionPicklerBase):
             and type(obj).__module__.partition(".")[0] != "torch"
             and _pickles_from_dict(type(obj))
             and not hasattr(type(obj), "__slots__")
+            # Last: on some objects (functools.partial) it creates __dict__.
+            and hasattr(obj, "__dict__")
             and id(obj) not in self._whole_compared_values
         ):
             # A guarded user object (a train pipeline, a wrapper holding a
