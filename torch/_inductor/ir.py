@@ -1956,6 +1956,133 @@ class Reduction(Loops):
             value_fn = inner_fn
             return fn
 
+    @staticmethod
+    def _should_unroll_strided_reduction(
+        device: torch.device,
+        dst_dtype: torch.dtype,
+        src_dtype: torch.dtype,
+        inner_fn: Callable[..., OpsValue],
+        ranges: Sequence[_IntLike],
+        reduction_ranges: Sequence[_IntLike],
+        reduction_type: ReductionType,
+        reduction_numel: int,
+    ) -> bool:
+        """Whether a small reduction is faster unrolled into a pointwise kernel.
+
+        True when bulk reads are strided or gathered along the reduced dim K and
+        read a contiguous run of >= 8 output elements. Direct (non-gathered) reads
+        stop at 64 bytes per output element (K * itemsize <= 64).
+
+        Example:
+            x[T, K, D].sum(1) (bf16, K<=32, D>=8)  True   K strided by D
+            x[T, K, 256, 4].sum(1) (bf16, K<=32)   True   contiguous run 1024 >= 8
+            x[T, K, D].sum(1) (fp32, K<=16, D>=8)  True   16 * 4 = 64 bytes
+            x[T, K, D].sum(1) (fp32, K=24, D>=8)   False  24 * 4 > 64 bytes
+            x[T, K, D].sum(1) (int64, K=16, D>=8)  False  16 * 8 > 64 bytes
+            x[T, K, 3].sum(1)                      False  contiguous run 3 < 8
+            rows[idx[T, K]].sum(1) (K<=32, D>=8)   True   K gathered
+            (x * s[T, K, None]).sum(1)             True   s ignores D: no vote
+            y[N, K].sum(-1)                        False  K contiguous
+            x.transpose(0, 2).sum(1)               False  D strided
+            y = x * 2; return y, y.sum(1)          False  y is computed in graph
+        """
+        reduction = Reduction(
+            device=device,
+            dtype=dst_dtype,
+            inner_fn=inner_fn,
+            ranges=ranges,
+            reduction_ranges=reduction_ranges,
+            reduction_type=reduction_type,
+            src_dtype=src_dtype,
+            reduction_hint=ReductionHint.DEFAULT,
+        )
+        buffer = ComputedBuffer(
+            name=None,
+            layout=FlexibleLayout(
+                device=device, dtype=dst_dtype, size=reduction.get_size()
+            ),
+            data=reduction,
+        )
+
+        # Read at the producers' current strides. No decide_layout() here: this
+        # check must not freeze a producer's layout.
+        reads = buffer.get_read_writes().reads
+        (range_vars, reduction_vars), var_ranges = dependencies.index_vars_squeeze(
+            reduction.get_size(), reduction.get_reduction_size()
+        )
+
+        # Size-1 dims come back as the constant 0.
+        range_vars = [var for var in range_vars if not isinstance(var, sympy.Number)]
+        reduction_vars = [
+            var for var in reduction_vars if not isinstance(var, sympy.Number)
+        ]
+        if not range_vars or not reduction_vars:
+            return False
+
+        innermost = range_vars[-1]
+        coalesced = False
+        has_gather = False
+        max_direct_itemsize = 0
+        for dep in reads:
+            if not isinstance(dep, dependencies.MemoryDep):
+                continue
+
+            index = V.graph.sizevars.simplify_with_ranges(dep.index, var_ranges)
+            if innermost not in index.free_symbols:
+                continue
+
+            # A gathered read varies along K only through an indirect load (stride 0).
+            strides = V.graph.sizevars.stride_hints(
+                index, reduction_vars, list(var_ranges)
+            )
+            if any(abs(stride) == 1 for stride in strides):
+                return False
+
+            if dep.is_indirect():
+                has_gather = True
+            else:
+                # Only bulk reads that move along K determine data layout;
+                # broadcast operands such as w[D] don't vote.
+                if not any(var in index.free_symbols for var in reduction_vars):
+                    continue
+
+                # A direct producer realized in this graph would fuse into the
+                # reduction kernel but stays separate next to an unrolled sum.
+                # Indirectly gathered ComputedBuffers stay separate either way.
+                buf = V.graph.try_get_buffer(dep.name)
+                if isinstance(buf, ComputedBuffer):
+                    return False
+
+                # Only full-size bulk reads count toward the per-output byte budget;
+                # small broadcast weights (e.g. w_fp32[K, D]) do not cap bf16 data.
+                if buf is not None and all(
+                    var in index.free_symbols for var in range_vars
+                ):
+                    max_direct_itemsize = max(
+                        max_direct_itemsize, buf.get_dtype().itemsize
+                    )
+
+            # Length of the contiguous output run this load reads back to back
+            # (e.g. 1024 for x[T, K, 256, 4], 3 for x[T, K, 3]).
+            run = 1
+            for var in reversed(range_vars):
+                if V.graph.sizevars.stride_hints(index, [var], list(var_ranges)) != [
+                    run
+                ]:
+                    break
+                run *= V.graph.sizevars.optimization_hint(var_ranges[var], fallback=0)
+            coalesced |= run >= 8
+
+        if not coalesced:
+            return False
+
+        # Direct reads above 64 bytes per output (bf16 K>32, fp32 K>16, int64 K>8)
+        # regressed vs persistent reductions; gathers stay unrolled up to the config cap.
+        if not has_gather and reduction_numel * max_direct_itemsize > 64:
+            return False
+
+        return True
+
     @classmethod
     # pyrefly: ignore [bad-override]
     def create(
@@ -2113,10 +2240,28 @@ class Reduction(Loops):
 
         if (
             isinstance(reduction_numel, Integer)
-            and int(reduction_numel) < config.unroll_reductions_threshold
             and (sympy_product(ranges) != 1 or is_gpu(device.type))
             and reduction_type != "dot"
             and not strict_reduction
+            and (
+                int(reduction_numel) < config.unroll_reductions_threshold
+                or (
+                    config.unroll_reductions_threshold > 1
+                    and int(reduction_numel) <= config.unroll_outer_reductions_max_numel
+                    and is_gpu(device.type)
+                    and is_triton(device)
+                    and cls._should_unroll_strided_reduction(
+                        device,
+                        dst_dtype,
+                        src_dtype,
+                        inner_fn,
+                        ranges,
+                        reduction_ranges,
+                        reduction_type,
+                        int(reduction_numel),
+                    )
+                )
+            )
         ):
             # When native matmul, don't unroll the dot reduction.
 
