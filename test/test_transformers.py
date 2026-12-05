@@ -5130,6 +5130,52 @@ class TestSDPAAccelerator(NNTestCase):
         for name, result in zip(("output", "grad_q", "grad_k", "grad_v"), (out, *grads)):
             self.assertTrue(result.isfinite().all(), f"{name} contains non-finite values")
 
+    @onlyCUDA
+    @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cuDNN attention is not supported on this system")
+    @parametrize("dtype", [torch.float16, torch.bfloat16])
+    @parametrize("mask_type", ["bool", "additive"])
+    @parametrize("seq_len_kv", [2, 127])
+    def test_cudnn_attention_short_kv_mask_grad_206817(self, device, dtype, mask_type, seq_len_kv):
+        if torch.cuda.get_device_capability(device) != (10, 0) or not _cudnn_supports_d256_attention():
+            self.skipTest("requires SM100 with cuDNN > 9.22.0")
+
+        q = torch.randn(1, 1, 129, 256, device=device, dtype=dtype, requires_grad=True)
+        k = torch.randn(1, 1, 128, 256, device=device, dtype=dtype, requires_grad=True)
+        v = torch.randn_like(k, requires_grad=True)
+        mask = torch.ones(129, 128, device=device, dtype=torch.bool)
+        mask[:, 1::2] = False
+        if mask_type == "additive":
+            mask = torch.zeros_like(mask, dtype=dtype).masked_fill(~mask, float("-inf"))
+
+        def can_use(query, key, value, attn_mask):
+            params = SDPAParams(query, key, value, attn_mask, 0.0, False, False)
+            return torch.backends.cuda.can_use_cudnn_attention(params)
+
+        short_k = k[..., :seq_len_kv, :]
+        short_v = v[..., :seq_len_kv, :]
+        short_mask = mask[:, :seq_len_kv]
+        backends = [SDPBackend.CUDNN_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
+        with sdpa_kernel(backends, set_priority=True):
+            if not can_use(q, k, v, None):
+                self.skipTest("head_dim=256 cuDNN attention requires cuDNN frontend support")
+
+            self.assertTrue(can_use(q, k, v, mask))
+            self.assertTrue(can_use(q, short_k, short_v, None))
+            self.assertTrue(can_use(q.detach(), short_k, short_v, short_mask))
+            self.assertTrue(can_use(q[..., :128], short_k[..., :128], short_v[..., :128], short_mask))
+            with torch.no_grad():
+                self.assertTrue(can_use(q, short_k, short_v, short_mask))
+
+            self.assertFalse(can_use(q, short_k, short_v, short_mask))
+            self.assertFalse(can_use(q, short_k.detach(), short_v.detach(), short_mask))
+            backend = torch._fused_sdp_choice(q, short_k, short_v, short_mask)
+            self.assertNotEqual(backend, SDPBackend.CUDNN_ATTENTION.value)
+            out = F.scaled_dot_product_attention(q, short_k, short_v, short_mask)
+            grads = torch.autograd.grad(out, (q, short_k, short_v), torch.randn_like(out))
+
+        for name, result in zip(("output", "grad_q", "grad_k", "grad_v"), (out, *grads)):
+            self.assertTrue(result.isfinite().all(), f"{name} contains non-finite values")
+
     @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cudnn Attention is not supported on this system")
     def test_cudnn_attention_mask_broken_177842(self):
         # https://github.com/pytorch/pytorch/issues/177842
