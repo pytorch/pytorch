@@ -36,9 +36,10 @@ out-of-tree backends must target a matching revision of them.
 
 from __future__ import annotations
 
+import copy
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import ClassVar, TYPE_CHECKING
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -189,7 +190,17 @@ class AllGatherLayout(ABC):
 
     comm: AllGather | None = None
     output_fn: Callable | None = None
-    supports_external_comm: ClassVar[bool] = False
+
+    def with_comm(self, comm: AllGather) -> AllGatherLayout:
+        """Return a layout using ``comm`` for FSDP's comm setters, or raise if
+        this layout manages its own collective."""
+        raise ValueError(
+            f"all-gather layout {type(self).__name__} cannot use "
+            f"{type(comm).__name__}: comms from set_custom_all_gather(), "
+            "set_symm_mem_for_comm() and "
+            "set_allocate_memory_from_process_group_for_comm() only work "
+            "with DefaultAllGatherLayout; a custom layout carries its own comm"
+        )
 
     def prepare(
         self, input_metadata: AllGatherInputMetadata
@@ -259,15 +270,16 @@ class AllGatherLayout(ABC):
             )
 
     @abstractmethod
-    def finalize_outputs(self, metadata: AllGatherFinalizeMetadata) -> AllGatherOutputs:
+    def finalize_outputs(
+        self, metadata: AllGatherFinalizeMetadata
+    ) -> AllGatherOutputs | None:
         """Fill the parameters' outputs after collective completion on the current stream.
 
         On the group's first unshard ``metadata.buffers`` is empty: allocate the
-        persistent buffers and return outputs that view them, laid out as
-        ``AllGatherOutputs`` describes. Later calls pass the group's buffers, with
-        storage re-allocated, and the outputs in ``metadata.param_metadata``,
-        which are FSDP's if the first unshard used the default layout and must
-        be refilled in place and returned, under preserved version counters.
+        persistent buffers and return ``AllGatherOutputs`` with outputs that view
+        them. Later calls pass the group's buffers, with storage re-allocated,
+        and the outputs in ``metadata.param_metadata``, which must be refilled
+        in place under preserved version counters, returning ``None``.
         """
         ...
 
@@ -298,10 +310,19 @@ class DefaultAllGatherLayout(AllGatherLayout):
             for a native implementation.
     """
 
-    supports_external_comm: ClassVar[bool] = True
-
-    def __init__(self, output_fn: Callable | None = None):
+    def __init__(
+        self,
+        output_fn: Callable | None = None,
+        *,
+        comm: AllGather | None = None,
+    ):
         self.output_fn = output_fn
+        self.comm = comm
+
+    def with_comm(self, comm: AllGather) -> DefaultAllGatherLayout:
+        layout = copy.copy(self)
+        layout.comm = comm
+        return layout
 
     def prepare(
         self, input_metadata: AllGatherInputMetadata
@@ -330,7 +351,9 @@ class DefaultAllGatherLayout(AllGatherLayout):
             rank,
         )
 
-    def finalize_outputs(self, metadata: AllGatherFinalizeMetadata) -> AllGatherOutputs:
+    def finalize_outputs(
+        self, metadata: AllGatherFinalizeMetadata
+    ) -> AllGatherOutputs | None:
         """Copy the rank-major output into per-parameter outputs for a custom layout
         that delegates to this one; FSDP's own all-gathers with it do not call it."""
         # _fsdp_collectives imports this module
@@ -341,8 +364,9 @@ class DefaultAllGatherLayout(AllGatherLayout):
             all_gather_output, metadata.param_metadata, world_size
         )
         self._copy_out(all_gather_output, plan, world_size, default_fn)
-        buffers = metadata.buffers or new_buffers
-        return AllGatherOutputs(tensors=plan.outputs, buffers=buffers)
+        if metadata.buffers:
+            return None
+        return AllGatherOutputs(tensors=plan.outputs, buffers=new_buffers)
 
 
 DEFAULT_ALL_GATHER_LAYOUT = DefaultAllGatherLayout()
@@ -441,22 +465,3 @@ def _adopt_layout_outputs(
         for buffer in result.buffers:
             buffer.record_stream(stream)
     return _PersistentBuffers.from_tensors(result.buffers)
-
-
-def _check_layout_refill(
-    fsdp_params: list[FSDPParam], result: AllGatherOutputs
-) -> None:
-    if len(fsdp_params) != len(result.tensors):
-        raise ValueError(
-            f"all-gather layout returned {len(result.tensors)} parameter outputs "
-            f"for {len(fsdp_params)} parameters"
-        )
-    for fsdp_param, outputs in zip(fsdp_params, result.tensors):
-        previous = fsdp_param.all_gather_outputs
-        if len(previous) != len(outputs) or any(
-            a is not b for a, b in zip(outputs, previous)
-        ):
-            raise ValueError(
-                "all-gather layout did not refill the outputs of "
-                f"{fsdp_param._display_name} in place"
-            )

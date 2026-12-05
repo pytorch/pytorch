@@ -4410,9 +4410,7 @@ class _ParamContiguousLayout(AllGatherLayout):
             views = _param_contiguous_views(output, params, world_size)
             for param, (view,) in zip(params, views):
                 param.outputs[0].copy_(view)
-        return AllGatherOutputs(
-            tensors=[param.outputs for param in params], buffers=buffers
-        )
+        return None
 
 
 @instantiate_parametrized_tests
@@ -4429,12 +4427,10 @@ class TestAllGatherLayouts(TestCase):
         "input_buffer": "not the collective's input or output",
         "fixed_storage": "resizable storage of their own",
         "meta_buffer": "on cpu with resizable storage",
+        "none_first_unshard": "must return AllGatherOutputs on the first unshard",
     }
     REFILL_ERRORS = {
-        "new_outputs": "did not refill",
-        "extra_param_refill": "returned 3 parameter outputs for 2 parameters",
-        "missing_output_refill": "did not refill",
-        "swapped_output_refill": "did not refill the outputs of lin.weight",
+        "returned_on_refill": "must refill existing outputs in place and return None",
     }
 
     @parametrize("case", [*PASSING, *ERRORS, *REFILL_ERRORS])
@@ -4458,21 +4454,17 @@ class TestAllGatherLayouts(TestCase):
                 if metadata.buffers:
                     test.assertGreater(metadata.buffers[0].untyped_storage().size(), 0)
                     metadata.buffers[0].copy_(output)
-                    tensors = [param.outputs for param in params]
-                    if case == "new_outputs":
-                        tensors = _param_contiguous_views(
-                            metadata.buffers[0], params, metadata.world_size
+                    if case == "returned_on_refill":
+                        return AllGatherOutputs(
+                            tensors=[param.outputs for param in params],
+                            buffers=metadata.buffers,
                         )
-                    elif case == "extra_param_refill":
-                        tensors.append([])
-                    elif case == "missing_output_refill":
-                        tensors = [[] for _ in params]
-                    elif case == "swapped_output_refill":
-                        params[0].outputs[0] = params[0].outputs[0].clone()
-                    elif case == "rebound_buffer":  # FSDP keeps its own lists
+                    if case == "rebound_buffer":  # FSDP keeps its own lists
                         for buffers in (metadata.buffers, returned_buffers[0]):
                             buffers[0] = buffers[0].clone()
-                    return AllGatherOutputs(tensors=tensors, buffers=metadata.buffers)
+                    return None
+                if case == "none_first_unshard":
+                    return None
                 # The buffer may view the middle of a larger storage
                 padded = case == "offset_buffer"
                 buffer = torch.empty(output.numel() + 8)[4:-4] if padded else output
@@ -4598,29 +4590,24 @@ class TestFullyShardAllGatherLayoutSetters(FSDPTestMultiThread):
         group = model._get_fsdp_state()._fsdp_param_group
         native = DefaultAllGatherLayout(all_gather_output_fn_with_native_copy)
         comm = _ParamContiguousAllGather()
-        # Under the default layout, neither setter replaces what the other installed
+        # Under the default layout, set_custom_all_gather composes via with_comm()
+        # without replacing output_fn or mutating the shared layout instance
         model.set_all_gather_layout(native)
         model.set_custom_all_gather(comm)
-        self.assertIs(group._all_gather_layout, native)
+        self.assertIs(group._all_gather_layout.output_fn, native.output_fn)
         self.assertIs(group._all_gather_comm, comm)
-        # Installed comms only work with the default layout: a custom layout, which
-        # carries its own comm, is rejected while one is installed and then rejects
-        # them, also from FSDP's comm setters
+        self.assertIsNone(native.comm)
+        # A custom layout owns its comm and rejects FSDP's comm setters via with_comm()
         layout = _ParamContiguousLayout("custom", _ParamContiguousAllGather())
-        rejected = "cannot use _ParamContiguousAllGather"
-        with self.assertRaisesRegex(ValueError, rejected):
-            model.set_all_gather_layout(layout)
-        self.assertIs(group._all_gather_layout, native)
-        default_comm = DefaultAllGather()
-        model.set_custom_all_gather(default_comm)
         model.set_all_gather_layout(layout)
+        rejected = "cannot use _ParamContiguousAllGather"
         with self.assertRaisesRegex(ValueError, rejected):
             model.set_custom_all_gather(comm)
         with self.assertRaisesRegex(ValueError, "cannot use ProcessGroupAlloc"):
             model.set_allocate_memory_from_process_group_for_comm(True)
         with self.assertRaisesRegex(ValueError, "cannot use SymmMemAllGather"):
             model.set_symm_mem_for_comm()
-        self.assertIs(group._all_gather_comm, default_comm)
+        self.assertIs(group._all_gather_comm, layout.comm)
         # The layout's comm keeps no per-call state, so another module's layout can
         # carry it too
         other = nn.Linear(8, 8)
@@ -4659,11 +4646,6 @@ class TestFullyShardAllGatherLayoutSetters(FSDPTestMultiThread):
         self.assertEqual([group._all_gather_layout for group in groups], [native] * 2)
         # Process-group allocation needs the default layout, even where a custom
         # layout falls back to rank-major output on every call
-        model[0].set_allocate_memory_from_process_group_for_comm(True)
-        with self.assertRaisesRegex(ValueError, "cannot use ProcessGroupAlloc"):
-            model[0].set_all_gather_layout(rank_major, recurse=False)
-        self.assertIs(groups[0]._all_gather_layout, native)
-        model[0].set_allocate_memory_from_process_group_for_comm(False)
         model[0].set_all_gather_layout(rank_major, recurse=False)
         with self.assertRaisesRegex(ValueError, "cannot use ProcessGroupAlloc"):
             model[0].set_allocate_memory_from_process_group_for_comm(True)
@@ -4676,20 +4658,20 @@ class TestFullyShardAllGatherLayoutSetters(FSDPTestMultiThread):
                 model.set_all_gather_layout(layout)
             self.assertIs(groups[0]._all_gather_layout, rank_major)
             self.assertIs(groups[1]._all_gather_layout, native)
+        model[1].reshard()
+        model[1].set_all_gather_layout(native, recurse=False)  # same layout is a no-op
         comm = DefaultAllGather()
         model[1].set_custom_all_gather(comm)
         self.assertIs(groups[1]._all_gather_comm, comm)
-        model[1].reshard()
-        model[1].set_all_gather_layout(native, recurse=False)  # same layout is a no-op
         with self.assertRaisesRegex(RuntimeError, "before the first unshard"):
             model[1].set_all_gather_layout(rank_major, recurse=False)
-        # A pending first unshard also blocks layout replacement, while the comm
-        # can still be replaced
+        # A pending first unshard also blocks layout replacement, and a custom
+        # layout still rejects set_custom_all_gather
         handle = model[0].unshard(async_op=True)
         with self.assertRaisesRegex(RuntimeError, "before the first unshard"):
             model[0].set_all_gather_layout(native, recurse=False)
-        model[0].set_custom_all_gather(comm)  # the pending all-gather keeps its comm
-        self.assertIs(groups[0]._all_gather_comm, comm)
+        with self.assertRaisesRegex(ValueError, "cannot use DefaultAllGather"):
+            model[0].set_custom_all_gather(comm)
         handle.wait()
         model[0].reshard()
         with self.assertRaisesRegex(RuntimeError, "before the first unshard"):
@@ -4719,13 +4701,16 @@ class TestFullyShardAllGatherLayoutSetters(FSDPTestMultiThread):
         model.set_all_gather_layout(DefaultAllGatherLayout())
         model(inp).sum().backward()
 
-        # A refill is rejected whether it refills the shared buffer or the
-        # parameters' own outputs after a rank-major first unshard
+        # A refill that returns a value instead of None is rejected whether it
+        # refills the shared buffer or per-output buffers after a rank-major first unshard
         class RejectedRefill(_ParamContiguousLayout):
             def finalize_outputs(self, metadata):
                 outputs = super().finalize_outputs(metadata)
-                if metadata.buffers:  # returns an output other than the one refilled
-                    outputs.tensors[0] = [outputs.tensors[0][0].clone()]
+                if metadata.buffers:
+                    return AllGatherOutputs(
+                        tensors=[p.outputs for p in metadata.param_metadata],
+                        buffers=metadata.buffers,
+                    )
                 return outputs
 
         for mode in ("custom", "alternate"):
@@ -4734,7 +4719,7 @@ class TestFullyShardAllGatherLayoutSetters(FSDPTestMultiThread):
             layout = RejectedRefill(mode, _ParamContiguousAllGather())
             model.set_all_gather_layout(layout)
             model(inp)
-            with self.assertRaisesRegex(ValueError, "did not refill"):
+            with self.assertRaisesRegex(ValueError, "return None"):
                 model(inp)
             # reset_iter_state() frees the buffers re-allocated before the rejected refill
             model.reset_iter_state()

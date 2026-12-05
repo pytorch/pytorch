@@ -81,6 +81,9 @@ reference to avoid holding onto memory after forward.
 """
 
 
+_DEFAULT_ALL_GATHER_COMM: AllGather = DefaultAllGather()
+
+
 class FSDPCommContext:
     """This has the communication state shared across FSDP states/parameter groups."""
 
@@ -275,7 +278,6 @@ class FSDPParamGroup:
         self._module_to_pre_load_state_dict_hook_handle: _ModuleToHandleDict = {}
         self._all_reduce_hook: Callable[[torch.Tensor], None] | None = None
         self._all_reduce_comm: AllReduce = DefaultAllReduce()
-        self._all_gather_comm: AllGather = DefaultAllGather()
         self._all_gather_output = torch.empty(0, device=self.device)
         self._reduce_scatter_comm: ReduceScatter = DefaultReduceScatter()
         # Optional stream to run the user-defined all-reduce hook in
@@ -420,16 +422,19 @@ class FSDPParamGroup:
         self._init_reduce_scatter_param_order()
         self._register_state_dict_hooks()
 
+    @property
+    def _all_gather_comm(self) -> AllGather:
+        return self._all_gather_layout.comm or _DEFAULT_ALL_GATHER_COMM
+
     def set_symm_mem(self, backend: Literal["NCCL"] = "NCCL") -> None:
-        self._check_layout_comm(self._all_gather_layout, SymmMemAllGather)
+        new_layout = self._all_gather_layout.with_comm(
+            SymmMemAllGather(self._all_gather_process_group, backend)
+        )
         if not isinstance(self._all_gather_comm, (DefaultAllGather | SymmMemAllGather)):
             raise AssertionError(
                 "cannot call set_symm_mem() "
                 f"when all gather comm is custom: {self._all_gather_comm.__class__.__name__}"
             )
-        self._all_gather_comm = SymmMemAllGather(
-            self._all_gather_process_group, backend
-        )
         if not isinstance(
             self._reduce_scatter_comm, (DefaultReduceScatter | SymmMemReduceScatter)
         ):
@@ -437,6 +442,7 @@ class FSDPParamGroup:
                 "cannot call set_symm_mem() "
                 f"when reduce scatter comm is custom: {self._reduce_scatter_comm.__class__.__name__}"
             )
+        self._all_gather_layout = new_layout
         if self.force_sum_reduction_for_comms:
             # As of NCCL 2.29.3, NCCL symmetric reduce-scatter only supports SUM reduction
             self._reduce_scatter_comm = SymmMemReduceScatter(
@@ -448,8 +454,11 @@ class FSDPParamGroup:
         Whether to (try to) use the ProcessGroup's allocate_tensor method for
         the staging buffers for collective comms.
         """
-        comm_type = ProcessGroupAllocAllGather if enable else DefaultAllGather
-        self._check_layout_comm(self._all_gather_layout, comm_type)
+        new_layout = self._all_gather_layout
+        if enable:
+            new_layout = self._all_gather_layout.with_comm(
+                ProcessGroupAllocAllGather(self._all_gather_process_group)
+            )
         if not isinstance(
             self._all_gather_comm, (DefaultAllGather | ProcessGroupAllocAllGather)
         ):
@@ -457,11 +466,8 @@ class FSDPParamGroup:
                 "cannot call set_allocate_memory_from_process_group() "
                 f"when all gather comm is custom: {self._all_gather_comm.__class__.__name__}"
             )
-        self._all_gather_comm = (
-            ProcessGroupAllocAllGather(self._all_gather_process_group)
-            if enable
-            else DefaultAllGather()
-        )
+        if not enable and isinstance(self._all_gather_comm, ProcessGroupAllocAllGather):
+            new_layout = self._all_gather_layout.with_comm(_DEFAULT_ALL_GATHER_COMM)
 
         if not isinstance(
             self._reduce_scatter_comm,
@@ -471,6 +477,7 @@ class FSDPParamGroup:
                 "cannot call set_allocate_memory_from_process_group() "
                 f"when reduce scatter comm is custom: {self._reduce_scatter_comm.__class__.__name__}"
             )
+        self._all_gather_layout = new_layout
         self._reduce_scatter_comm = (
             ProcessGroupAllocReduceScatter(self._reduce_scatter_process_group)
             if enable
@@ -1447,20 +1454,6 @@ class FSDPParamGroup:
                 self._with_fqn(
                     "set_all_gather_layout() must be called before the first unshard; "
                     "call reset_iter_state() to recover after a failed first unshard"
-                )
-            )
-
-    def _check_layout_comm(self, layout: AllGatherLayout, comm_type: type) -> None:
-        # Installed comms expect the default copy-in into the output they allocate,
-        # while a custom layout packs its own input and carries its own comm
-        if not layout.supports_external_comm and comm_type is not DefaultAllGather:
-            raise ValueError(
-                self._with_fqn(
-                    f"all-gather layout {type(layout).__name__} cannot use "
-                    f"{comm_type.__name__}: comms from set_custom_all_gather(), "
-                    "set_symm_mem_for_comm() and "
-                    "set_allocate_memory_from_process_group_for_comm() only work "
-                    "with DefaultAllGatherLayout; a custom layout carries its own comm"
                 )
             )
 

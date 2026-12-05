@@ -18,7 +18,6 @@ from torch.distributed.tensor import DTensor
 
 from ._all_gather_layout import (
     _adopt_layout_outputs,
-    _check_layout_refill,
     _DefaultAllGatherCopyPlan,
     _PersistentBuffers,
     AllGatherFinalizeMetadata,
@@ -419,10 +418,13 @@ def foreach_all_gather(
         )
         if output_metadata is not None:  # the layout finalizes the output
             _check_custom_layout_outputs(fsdp_params, world_size)
-        comm_kwargs = {}
-        if layout.comm is not None:  # it selects the output with the metadata
+        if layout.comm is not None:
             all_gather_comm = layout.comm
-            comm_kwargs["output_metadata"] = output_metadata
+        comm_kwargs = (
+            {"output_metadata": output_metadata}
+            if layout.comm is not None and output_metadata is not None
+            else {}
+        )
         all_gather_output = all_gather_comm.allocate(
             (all_gather_input_numel * world_size,), dtype=dtype, device=device
         )
@@ -718,10 +720,17 @@ def foreach_all_gather_copy_out(
             )
         )
     if persistent_buffers is None:
+        if outputs is None:
+            raise ValueError(
+                "all-gather layout must return AllGatherOutputs on the first unshard"
+            )
         return _adopt_layout_outputs(
             fsdp_params, outputs, all_gather_result, world_size
         )
-    _check_layout_refill(fsdp_params, outputs)
+    if outputs is not None:
+        raise ValueError(
+            "all-gather layout must refill existing outputs in place and return None"
+        )
     return persistent_buffers
 
 

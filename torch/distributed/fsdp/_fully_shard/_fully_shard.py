@@ -803,9 +803,9 @@ class FSDPModule:
                 "The custom comm would be ambiguous across groups with different meshes."
             )
         for fsdp_param_group in state._fsdp_param_groups:
-            layout = fsdp_param_group._all_gather_layout
-            fsdp_param_group._check_layout_comm(layout, type(comm))
-            fsdp_param_group._all_gather_comm = comm
+            fsdp_param_group._all_gather_layout = (
+                fsdp_param_group._all_gather_layout.with_comm(comm)
+            )
 
     def set_custom_reduce_scatter(self, comm: ReduceScatter) -> None:
         """
@@ -992,8 +992,6 @@ class FSDPModule:
             if not isinstance(module, FSDPModule):
                 continue
             for fsdp_param_group in module._get_fsdp_state()._fsdp_param_groups:
-                comm_type = type(fsdp_param_group._all_gather_comm)
-                fsdp_param_group._check_layout_comm(layout, comm_type)
                 if layout is not fsdp_param_group._all_gather_layout:
                     fsdp_param_group._check_all_gather_layout_replaceable()
                 groups.append(fsdp_param_group)
