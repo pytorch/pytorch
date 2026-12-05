@@ -1011,14 +1011,18 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
     @unittest.skipIf(
         not torch.cuda.is_available() or torch.version.hip, "CUDA-only template"
     )
+    @parametrize("aten_entry", [False, True])
     @fresh_cache()
-    def test_aten_entry_with_small_bmm_template(self):
+    def test_bmm_small_template_with_aten_entry(self, aten_entry):
         """An aten-only bmm entry keeps aten with config.bmm_small_template"""
         tensors = self.create_tensors("bmm", b=4096, m=16, n=128, k=8)
-        aten_entry = {"template_id": torch._inductor.kernel.bmm.aten_bmm.uid}
-        self.setup_lookup_table("bmm", tensors, [aten_entry])
+        entry = {"template_id": torch._inductor.kernel.bmm.aten_bmm.uid}
+        self.setup_lookup_table("bmm", tensors, [entry] if aten_entry else [])
         seen = []
-        add_preprocessing_fn(lambda choices: seen.append(choices) or choices)
+        add_preprocessing_fn(
+            lambda choices: seen.append(sorted(type(c).__name__ for c in choices))
+            or choices
+        )
         with patch(
             "torch._inductor.heuristics.template.bmm.get_cuda_arch",
             return_value="100",
@@ -1026,10 +1030,14 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
             self.run_model(
                 "bmm",
                 tensors,
-                {"bmm_small_template": True, "max_autotune_gemm": False},
+                {
+                    "bmm_small_template": True,
+                    "max_autotune": False,
+                    "max_autotune_gemm": False,
+                },
             )
-        self.assertEqual(len(seen), 1)
-        self.assertTrue(all(isinstance(c, ExternKernelCaller) for c in seen[0]))
+        triton = [] if aten_entry else ["TritonTemplateCaller"]
+        self.assertEqual(seen, [["ExternKernelCaller"] + triton])
 
     @fresh_cache()
     def test_bias_addmm_lookup_table_entry(self):

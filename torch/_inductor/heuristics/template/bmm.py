@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, TYPE_CHECKING
+from typing import Any, cast, TYPE_CHECKING
 
 import torch
 from torch._inductor.heuristics.registry import register_template_heuristic
@@ -208,7 +208,11 @@ class CUDABMMTemplateConfigHeuristic(CUDAMMTemplateConfigHeuristic):
         **kwargs: Any,
     ) -> Generator[dict[str, Any], None, None]:
         if super().should_run(kernel_inputs):
-            yield from super()._get_template_configs_impl(
+            # The shared instance that serves CUDA bmm without this registration.
+            shared = cast(
+                CUDAMMTemplateConfigHeuristic, CUDAMMTemplateConfigHeuristic()
+            )
+            yield from shared._get_template_configs_impl(
                 kernel_inputs, op_name, **kwargs
             )
             return
@@ -232,9 +236,10 @@ class CUDABMMTemplateConfigHeuristic(CUDAMMTemplateConfigHeuristic):
         m, n, k = map(int, mnk)
         if m == 0 or n == 0:
             return
-        # Where it measured faster on B200: one K block, at most 12 KiB per batch
-        # entry, and at least 1 MiB in total (below that, benchmarks cannot tell
-        # the kernels apart). A dynamic batch is benchmarked at its size hint.
+        # Where it measured faster on B200: K up to 64 when the output fits one
+        # 32 x 64 tile, else up to 32; at most 12 KiB per batch entry; and not when
+        # statically known to move under 1 MiB, where benchmarks cannot tell the
+        # kernels apart. A dynamic batch is offered and picked at its size hint.
         entry_bytes = (m * k + k * n + m * n) * dtype.itemsize
         if (
             k > (64 if m <= 32 and n <= 64 else 32)

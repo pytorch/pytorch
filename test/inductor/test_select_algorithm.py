@@ -26,6 +26,10 @@ from torch._inductor.autotune_process import (
 )
 from torch._inductor.choices import InductorChoices
 from torch._inductor.codegen.common import KernelTemplate
+from torch._inductor.heuristics.template.triton import (
+    CUDAMMTemplateConfigHeuristic,
+    GemmConfig,
+)
 from torch._inductor.ir import FixedLayout, ShapeAsConstantBuffer
 from torch._inductor.kernel_inputs import KernelInputs
 from torch._inductor.runtime.triton_compat import Config as TritonConfig
@@ -2285,6 +2289,12 @@ class TestSmallBmmTemplate(TestCase):
         torch._dynamo.mark_dynamic(a, 1, min=2, max=32)
         self._check(False, torch.bmm, a, b)
 
+    def test_dynamic_batch_under_cutoff(self):
+        a, b = self._inputs(64, 16, 128, 8)
+        torch._dynamo.mark_dynamic(a, 0, min=2, max=64)
+        torch._dynamo.mark_dynamic(b, 0, min=2, max=64)
+        self._check(False, torch.bmm, a, b)
+
     @parametrize("unbacked", (False, True))
     def test_dynamic_batch(self, unbacked):
         # Offered when first compiled small; one kernel serves every batch size,
@@ -2309,10 +2319,9 @@ class TestSmallBmmTemplate(TestCase):
         self._check(True, torch.bmm, *self._inputs(4096, 16, 128, 8))
 
     @parametrize("max_autotune", (False, True))
-    @config.patch({"test_configs.max_mm_configs": 2})
     def test_choices(self, max_autotune):
-        # aten and the small-matrix config, or under max-autotune aten and the two
-        # stock configs.
+        # aten and the small-matrix config, or under max-autotune aten and the
+        # configs of the shared CUDA mm heuristic, as without this heuristic.
         seen = []
 
         def record(choices):
@@ -2321,10 +2330,16 @@ class TestSmallBmmTemplate(TestCase):
 
         select_algorithm.clear_preprocessing_fns()
         select_algorithm.add_preprocessing_fn(record)
-        with config.patch(max_autotune=max_autotune):
+        with (
+            config.patch(max_autotune=max_autotune),
+            patch.object(
+                CUDAMMTemplateConfigHeuristic(),
+                "mm_configs",
+                [GemmConfig(32, 32, 32, 2, 4)],
+            ),
+        ):
             torch.compile(torch.bmm)(*self._inputs(4096, 16, 128, 8))
-        triton = ["TritonTemplateCaller"] * (2 if max_autotune else 1)
-        self.assertEqual(seen, [["ExternKernelCaller"] + triton])
+        self.assertEqual(seen, [["ExternKernelCaller", "TritonTemplateCaller"]])
 
 
 instantiate_parametrized_tests(TestSmallBmmTemplate)
