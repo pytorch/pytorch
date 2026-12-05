@@ -247,6 +247,35 @@ class DynamicShapesOpTests:
             x = torch.randn(n, device=self.device)
             self.assertEqual(cfn(x), fn(x))
 
+    def test_dynamic_symbolic_math_ops(self):
+        # Explicit list: torch.fx.experimental.sym_node deletes math_op_names.
+        for op_name in (
+            "sqrt",
+            "cos",
+            "cosh",
+            "sin",
+            "sinh",
+            "tan",
+            "tanh",
+            "asin",
+            "acos",
+            "atan",
+            "log2",
+        ):
+            with self.subTest(op_name=op_name):
+                torch._dynamo.reset()
+                op = getattr(math, op_name)
+
+                def fn(x):
+                    r, c = x.shape
+                    # Keep the argument in (0, 1) so sqrt/log2/asin/acos stay in domain.
+                    return x * op(r / (r + c))
+
+                cfn = torch.compile(fn, fullgraph=True, dynamic=True)
+                for r in (16, 32):
+                    x = torch.ones(r, 4, device=self.device)
+                    self.assertEqual(cfn(x), fn(x))
+
 
 if RUN_CPU:
 
