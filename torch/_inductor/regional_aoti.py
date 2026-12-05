@@ -765,13 +765,10 @@ def capture_region_inputs(
     ``forward`` are compared by name), the same tensors repeated at the same
     positions, equal non-tensor values of the same exact type (floats compared
     bit for bit), and for each tensor the same dtype, device, rank, stride
-    layout and ``requires_grad``. Sizes must be equal unless the region's
-    ``RegionConfig.dynamic_shapes`` makes the dimension dynamic, in which case
-    every call, the first included, must satisfy its bounds, shared names and
-    derived relations. On GPU, a later call must be 16-byte aligned if the
-    first is. A region that breaks this falls back (``status`` FALLBACK,
-    ``failure_stage`` CAPTURE, ``error`` says which call and input differ)
-    without affecting other regions.
+    layout, ``requires_grad`` and sizes. On GPU, a later call must be 16-byte
+    aligned if the first is. A region that breaks this falls back (``status``
+    FALLBACK, ``failure_stage`` CAPTURE, ``error`` says which call and input
+    differ) without affecting other regions.
 
     Input contract, checked on every region call (a violation raises
     ``AOTIRegionCaptureError`` naming the input):
@@ -915,251 +912,23 @@ def _leaves_with_paths(args, kwargs) -> list[tuple[str, Any]]:
     return pairs
 
 
-def _dynamic_dim_items(spec) -> list[tuple[int, Any]]:
-    if isinstance(spec, dict):
-        items = spec.items()
-    elif isinstance(spec, (tuple, list)):
-        items = enumerate(spec)
-    else:
-        return []
-    return [
-        (index, dim)
-        for index, dim in items
-        if dim is torch.export.Dim.AUTO
-        or dim is torch.export.Dim.DYNAMIC
-        or type(dim) is int
-        or (hasattr(dim, "min") and hasattr(dim, "max"))
-    ]
-
-
-def _positional_user_specs(fn, args, user) -> list[Any]:
-    specs = []
-    arg_index = 0
-    for param in inspect.signature(fn).parameters.values():
-        if param.kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD):
-            if arg_index < len(args):
-                specs.append(user.get(param.name))
-                arg_index += 1
-        elif param.kind == param.VAR_POSITIONAL:
-            variadic = user.get(param.name)
-            variadic_specs = variadic if isinstance(variadic, (tuple, list)) else ()
-            for variadic_index in range(len(args) - arg_index):
-                specs.append(
-                    variadic_specs[variadic_index]
-                    if variadic_index < len(variadic_specs)
-                    else None
-                )
-            arg_index = len(args)
-    specs.extend([None] * (len(args) - len(specs)))
-    return specs
-
-
-def _keyword_user_specs(fn, args, kwargs, user) -> dict[str, Any]:
-    signature = inspect.signature(fn)
-    bound = signature.bind_partial(*args, **kwargs)
-    non_variadic_names = {
-        param.name
-        for param in signature.parameters.values()
-        if param.kind != param.VAR_KEYWORD
-    }
-    specs: dict[str, Any] = {}
-    for param in signature.parameters.values():
-        if param.kind == param.VAR_KEYWORD:
-            values = bound.arguments.get(param.name, {})
-            variadic = user.get(param.name)
-            variadic_specs = (
-                variadic
-                if isinstance(variadic, dict)
-                and all(isinstance(name, str) for name in variadic)
-                else {}
-            )
-            for name in values:
-                if name in variadic_specs:
-                    specs[name] = variadic_specs[name]
-                elif name not in non_variadic_names:
-                    specs[name] = user.get(name)
-                else:
-                    specs[name] = None
-        elif param.name in kwargs:
-            specs[param.name] = user.get(param.name)
-    return {name: specs.get(name) for name in kwargs}
-
-
-def _mapping_children(value) -> list[tuple[Any, Any]]:
-    node_def = pytree.SUPPORTED_NODES[pytree._get_node_type(value)]
-    flatten_with_keys = node_def.flatten_with_keys_fn
-    if flatten_with_keys is None:
-        raise AOTIRegionCaptureError(
-            "Registered mapping dynamic-shape specs require key-aware pytree flattening"
-        )
-    keyed_children, _ = flatten_with_keys(value)
-    children = []
-    for key_entry, child in keyed_children:
-        if not isinstance(key_entry, pytree.MappingKey):
-            raise AOTIRegionCaptureError(
-                "Registered mapping dynamic-shape specs require mapping keys"
-            )
-        children.append((key_entry.key, child))
-    return children
-
-
-def _value_dynamic_specs(value, user_spec) -> list[dict[int, Any]]:
-    """Dynamic dims of each tensor leaf of ``value`` under its user spec."""
-    if user_spec is None:
-        return [{} for _ in pytree.tree_leaves(value, is_leaf=_is_input_leaf)]
-    if isinstance(value, torch.Tensor):
-        return [dict(_dynamic_dim_items(user_spec))]
-    if _is_input_leaf(value):
-        return [{}]
-    if isinstance(value, dict):
-        spec = user_spec if isinstance(user_spec, dict) else {}
-        return [
-            leaf_spec
-            for key, child in _mapping_children(value)
-            for leaf_spec in _value_dynamic_specs(child, spec.get(key))
-        ]
-    if type(value) in (tuple, list):
-        spec = user_spec if isinstance(user_spec, (tuple, list)) else ()
-        return [
-            leaf_spec
-            for index, child in enumerate(value)
-            for leaf_spec in _value_dynamic_specs(
-                child, spec[index] if index < len(spec) else None
-            )
-        ]
-
-    # Other pytree nodes (namedtuples, registered classes): torch.export takes
-    # their specs as a list over the node's children.
-    node_def = pytree.SUPPORTED_NODES[pytree._get_node_type(value)]
-    children, _ = node_def.flatten_fn(value)
-    if isinstance(user_spec, (tuple, list)):
-        child_specs = list(user_spec)
-    else:
-        child_specs, child_spec_tree = pytree.tree_flatten(
-            user_spec, is_leaf=lambda child: child is not user_spec
-        )
-        if child_spec_tree.is_leaf():
-            child_specs = []
-    if len(child_specs) != len(children):
-        raise AOTIRegionCaptureError(
-            "Custom-pytree dynamic-shape spec does not match its input structure"
-        )
-    return [
-        leaf_spec
-        for child, child_spec in zip(children, child_specs, strict=True)
-        for leaf_spec in _value_dynamic_specs(child, child_spec)
-    ]
-
-
-def _leaf_dynamic_specs(
-    module: nn.Module,
-    config: RegionConfig,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-) -> list[dict[int, Any]]:
-    user = config.dynamic_shapes
-    if user is _UNSET or user is None:
-        user = {}
-    arg_specs = _positional_user_specs(module.forward, args, user)
-    keyword_specs = _keyword_user_specs(module.forward, args, kwargs, user)
-    return [
-        leaf_spec
-        for value, spec in zip(args, arg_specs)
-        for leaf_spec in _value_dynamic_specs(value, spec)
-    ] + [
-        leaf_spec
-        for name, value in _contract_kwargs(module, kwargs).items()
-        for leaf_spec in _value_dynamic_specs(value, keyword_specs[name])
-    ]
-
-
 class _CallChecker:
     """Checks one captured call against the first; errors name call and input."""
 
     def __init__(self, region: RegionResult, call_index: int) -> None:
         self.region = region
         self.call_index = call_index
-        self.symbolic_values: dict[Any, int] = {}
-        self.derived: list[tuple[Any, int, str, int]] = []
 
     def fail(self, where: str, reason: str) -> NoReturn:
         raise AOTIRegionCaptureError(
             f"Region {self.region.fqn!r} call {self.call_index} input {where}: {reason}"
         )
 
-    def check_bound(self, where: str, dim: int, size: int, dim_spec) -> None:
-        minimum = getattr(dim_spec, "min", None)
-        maximum = getattr(dim_spec, "max", None)
-        if isinstance(minimum, int) and size < minimum:
-            self.fail(where, f"dimension {dim} is {size}; minimum is {minimum}")
-        if isinstance(maximum, int) and size > maximum:
-            self.fail(where, f"dimension {dim} is {size}; maximum is {maximum}")
-
-    def record_symbol(self, where: str, dim: int, size: int, dim_spec) -> None:
-        name = getattr(dim_spec, "__name__", None)
-        if name is None:
-            self.fail(
-                where,
-                f"dimension {dim} has an unsupported dynamic dimension "
-                f"specification {dim_spec!r}",
-            )
-        previous = self.symbolic_values.get(name)
-        if previous is not None and previous != size:
-            self.fail(
-                where,
-                f"dimension {dim} is {size}; shared dynamic dimension {name} "
-                f"requires {previous}",
-            )
-        self.symbolic_values[name] = size
-        if hasattr(dim_spec, "root") and hasattr(dim_spec, "fn"):
-            self.derived.append((dim_spec, size, where, dim))
-
-    def check_derived(self) -> None:
-        # Solve each affine derived dim (root * a + b) for its root first, so
-        # a root that is never passed directly still gets bounds and sharing.
-        for dim_spec, size, where, dim in self.derived:
-            offset = int(dim_spec.fn(0))
-            coefficient = int(dim_spec.fn(1)) - offset
-            if int(dim_spec.fn(2)) - int(dim_spec.fn(1)) != coefficient:
-                self.fail(
-                    where,
-                    f"dimension {dim} uses unsupported non-affine derived dynamic "
-                    f"dimension {dim_spec.__name__}",
-                )
-            delta = size - offset
-            if coefficient <= 0 or delta % coefficient:
-                self.fail(
-                    where,
-                    f"dimension {dim} cannot satisfy derived dynamic dimension "
-                    f"{dim_spec.__name__}",
-                )
-            root_value = delta // coefficient
-            self.check_bound(where, dim, root_value, dim_spec.root)
-            root_name = getattr(dim_spec.root, "__name__", dim_spec.root)
-            previous = self.symbolic_values.get(root_name)
-            if previous is not None and previous != root_value:
-                self.fail(
-                    where,
-                    f"dimension {dim} implies root value {root_value}; shared "
-                    f"dynamic dimension {root_name} requires {previous}",
-                )
-            self.symbolic_values[root_name] = root_value
-        for dim_spec, size, where, dim in self.derived:
-            root_name = getattr(dim_spec.root, "__name__", dim_spec.root)
-            root_value = self.symbolic_values.get(root_name)
-            if root_value is None or dim_spec.fn(root_value) != size:
-                self.fail(
-                    where,
-                    f"dimension {dim} violates derived dynamic dimension "
-                    f"{dim_spec.__name__}",
-                )
-
     def check_tensor(
         self,
         where: str,
         expected: torch.Tensor,
         actual: torch.Tensor,
-        dynamic: dict[int, Any],
     ) -> None:
         for attr in ("dtype", "device", "requires_grad"):
             if getattr(expected, attr) != getattr(actual, attr):
@@ -1170,11 +939,10 @@ class _CallChecker:
                 )
         if expected.dim() != actual.dim():
             self.fail(where, f"rank is {actual.dim()}; call 1 has {expected.dim()}")
-        if _stride_contract(expected) != _stride_contract(
-            actual
-        ) or _contiguous_stride_specializations(
-            expected
-        ) != _contiguous_stride_specializations(actual):
+        if _stride_contract(expected) != _stride_contract(actual) or (
+            _contiguous_stride_specializations(expected)
+            != _contiguous_stride_specializations(actual)
+        ):
             self.fail(
                 where,
                 f"strides {actual.stride()} do not match the layout of call 1 "
@@ -1193,38 +961,12 @@ class _CallChecker:
         for dim, (expected_size, actual_size) in enumerate(
             zip(expected.shape, actual.shape)
         ):
-            self.check_dim(where, dim, expected_size, actual_size, dynamic.get(dim))
-
-    def check_dim(
-        self, where: str, dim: int, expected_size: int, actual_size: int, dim_spec
-    ) -> None:
-        if dim_spec is None:
             if actual_size != expected_size:
                 self.fail(
                     where,
                     f"dimension {dim} is {actual_size}; expected static size "
                     f"{expected_size}",
                 )
-            return
-        if type(dim_spec) is int:
-            if actual_size != dim_spec:
-                self.fail(
-                    where,
-                    f"dimension {dim} is {actual_size}; expected configured size "
-                    f"{dim_spec}",
-                )
-            return
-        self.check_bound(where, dim, actual_size, dim_spec)
-        hint = getattr(getattr(dim_spec, "type", None), "name", None)
-        if hint == "STATIC":
-            if actual_size != expected_size:
-                self.fail(
-                    where,
-                    f"dimension {dim} is {actual_size}; expected static size "
-                    f"{expected_size}",
-                )
-        elif hint not in ("AUTO", "DYNAMIC"):
-            self.record_symbol(where, dim, actual_size, dim_spec)
 
 
 def _stride_contract(tensor: torch.Tensor) -> str | tuple[int, ...]:
@@ -1299,9 +1041,6 @@ def _validate_captured_calls(region: RegionResult) -> None:
         (first_args, first_contract_kwargs), is_leaf=_is_input_leaf
     )
     first_identities = _tensor_identity_pattern(first_leaves)
-    dynamic_specs = _leaf_dynamic_specs(
-        region.module, region.config, first_args, first_kwargs
-    )
     for call_index, (args, kwargs) in enumerate(region.captured_calls, 1):
         contract_kwargs = _contract_kwargs(region.module, kwargs)
         checker = _CallChecker(region, call_index)
@@ -1313,13 +1052,11 @@ def _validate_captured_calls(region: RegionResult) -> None:
                 f"Region {region.fqn!r} call {call_index} has a different argument "
                 "pytree (structure, container types or dict keys) from call 1"
             )
-        for (where, expected), actual, dynamic in zip(
-            first_pairs, leaves, dynamic_specs, strict=True
-        ):
+        for (where, expected), actual in zip(first_pairs, leaves, strict=True):
             if isinstance(expected, torch.Tensor) != isinstance(actual, torch.Tensor):
                 checker.fail(where, "changes between tensor and non-tensor")
             if isinstance(expected, torch.Tensor):
-                checker.check_tensor(where, expected, actual, dynamic)
+                checker.check_tensor(where, expected, actual)
             elif not _same_constant(expected, actual):
                 checker.fail(
                     where,
@@ -1332,4 +1069,3 @@ def _validate_captured_calls(region: RegionResult) -> None:
                 "identity relationships (which inputs are the same tensor) from "
                 "call 1"
             )
-        checker.check_derived()
