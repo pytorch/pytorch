@@ -10340,6 +10340,62 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
 
         runner.free_inactive_constant_buffer()
 
+    @skip_if_device(
+        lambda device: device not in ("cpu", "cuda"), "requires CPU or CUDA"
+    )
+    def test_free_inactive_buffer_with_runtime_constant_folding(self):
+        if self.device not in ("cpu", "cuda"):
+            raise unittest.SkipTest("requires CPU or CUDA")
+
+        # free_inactive_constant_buffer() frees the inactive set's blob and its
+        # folded constants. The next in-place update writes into that set again
+        # and must not build handles from the freed folded entries.
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.randn(64, 128, device=device))
+                self.b = torch.nn.Parameter(torch.randn(64, device=device))
+
+            def forward(self, x):
+                return x @ torch.relu(self.w.t()) + self.b
+
+        model = Model(self.device)
+        x = torch.randn(8, 128, device=self.device)
+        with config.patch(
+            {
+                "always_keep_tensor_constants": True,
+                "aot_inductor.use_runtime_constant_folding": True,
+            }
+        ):
+            so_path = AOTIRunnerUtil.legacy_compile(model, (x,))
+        if self.device == "cpu":
+            runner = torch._C._aoti.AOTIModelContainerRunnerCpu(so_path, 1)
+        else:
+            runner = torch._C._aoti.AOTIModelContainerRunnerCuda(
+                so_path, 1, self.device
+            )
+        with torch.no_grad():
+            self.assertEqual(runner.run([x])[0], model(x), atol=1e-3, rtol=1e-3)
+
+        params = {fqn: p.detach() for fqn, p in model.named_parameters()}
+        names = runner.get_constant_names_to_original_fqns()
+        self.assertTrue(
+            [name for name in names if name.startswith("_FOLDED_CONST_")],
+            msg="Expected runtime-folded constants in generated model",
+        )
+        for k in range(1, 4):
+            new_weights = {
+                name: params[fqn] + k for name, fqn in names.items() if fqn in params
+            }
+            # From the second iteration on, this writes into the freed set.
+            runner.update_constant_buffer(new_weights, True, False)
+            runner.run_const_fold(True)
+            runner.swap_constant_buffer()
+            expected = x @ torch.relu((params["w"] + k).t()) + (params["b"] + k)
+            self.assertEqual(runner.run([x])[0], expected, atol=1e-3, rtol=1e-3)
+            runner.free_inactive_constant_buffer()
+            self.assertEqual(runner.run([x])[0], expected, atol=1e-3, rtol=1e-3)
+
     def test_create_with_external_constants(self):
         # AOTInductorModelContainerCreateWithExternalConstants: a runner
         # built from caller-supplied weights must use those weights at

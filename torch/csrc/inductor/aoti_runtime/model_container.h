@@ -79,7 +79,12 @@ struct ConstantBufferSet {
     for (size_t idx = 0; idx < num_constants; idx++) {
       auto it = map->find(model->constant_name(static_cast<int64_t>(idx)));
       if (it != map->end()) {
-        array->at(idx) = ConstantHandle(it->second);
+        // free_inactive_constant_buffer() leaves the folded entries of the
+        // freed set as null handles, which ConstantHandle would dereference.
+        // Their slots stay empty until the next constant fold fills them.
+        array->at(idx) = it->second.get() != nullptr
+            ? ConstantHandle(it->second)
+            : ConstantHandle();
       }
     }
   }
