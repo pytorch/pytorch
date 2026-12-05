@@ -1339,9 +1339,9 @@ def _softmax(x: Tensor, dim: int, half_to_float: bool):
     # a contiguous tensor.
     x = x.contiguous()
     if half_to_float:
-        if x.dtype != torch.half:
+        if x.dtype not in (torch.half, torch.bfloat16):
             raise AssertionError(
-                f"half_to_float is True but x.dtype is {x.dtype}, expected torch.half"
+                f"half_to_float is True but x.dtype is {x.dtype}, expected torch.half or torch.bfloat16"
             )
     computation_dtype, result_dtype = utils.elementwise_dtypes(
         x, type_promotion_kind=utils.ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
@@ -1382,9 +1382,9 @@ def _log_softmax(x: Tensor, dim: int, half_to_float: bool):
     # returns a contiguous tensor.
     x = x.contiguous()
     if half_to_float:
-        if x.dtype != torch.half:
+        if x.dtype not in (torch.half, torch.bfloat16):
             raise AssertionError(
-                f"half_to_float is True but x.dtype is {x.dtype}, expected torch.half"
+                f"half_to_float is True but x.dtype is {x.dtype}, expected torch.half or torch.bfloat16"
             )
     computation_dtype, result_dtype = utils.elementwise_dtypes(
         x, type_promotion_kind=utils.ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
