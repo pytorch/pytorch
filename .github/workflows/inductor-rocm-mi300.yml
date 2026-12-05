@@ -2,8 +2,7 @@
 name: inductor-rocm-mi300
 
 on:
-  schedule:
-    - cron: 0 0,3,6,9,12,15,18,21 * * * # run every 3 hours for regression coverage
+  workflow_call:
   push:
     branches:
       - release/*
@@ -12,7 +11,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event_name == 'workflow_dispatch' }}-${{ github.event_name == 'schedule' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event_name == 'workflow_dispatch' }}-${{ github.event_name == 'schedule' }}-inductor-rocm-mi300
   cancel-in-progress: true
 
 permissions:
@@ -25,6 +24,8 @@ jobs:
     if: github.repository_owner == 'pytorch'
     name: before-test
     uses: ./.github/workflows/target_determination.yml
+    with:
+      artifact-suffix: -inductor-rocm-mi300
 
   get-label-type:
     name: get-label-type
@@ -37,28 +38,32 @@ jobs:
       curr_ref_type: ${{ github.ref_type }}
       opt_out_experiments: lf
 
-  linux-noble-rocm-py3_12-inductor-build:
-    name: linux-noble-rocm-py3.12-mi300
+  linux-noble-rocm-py3_11-inductor-build:
+    name: linux-noble-rocm-py3.11-mi300
     uses: ./.github/workflows/_linux-build.yml
     needs: get-label-type
     with:
       runner_prefix: "mt-"
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
-      build-environment: linux-noble-rocm-py3.12-mi300
-      docker-image-name: ci-image:pytorch-linux-noble-rocm-n-py3
+      build-environment: linux-noble-rocm-py3.11-mi300
+      docker-image-name: ci-image:pytorch-linux-noble-rocm-n-py3.11
+      rocm-arch-list: gfx942
       test-matrix: |
         { include: [
-          { config: "inductor", shard: 1, num_shards: 2, runner: "linux.rocm.gpu.mi300.1" },
-          { config: "inductor", shard: 2, num_shards: 2, runner: "linux.rocm.gpu.mi300.1" },
+          { config: "inductor", shard: 1, num_shards: 4, runner: "linux.rocm.gpu.mi300.1" },
+          { config: "inductor", shard: 2, num_shards: 4, runner: "linux.rocm.gpu.mi300.1" },
+          { config: "inductor", shard: 3, num_shards: 4, runner: "linux.rocm.gpu.mi300.1" },
+          { config: "inductor", shard: 4, num_shards: 4, runner: "linux.rocm.gpu.mi300.1" },
         ]}
     secrets: inherit
 
-  linux-noble-rocm-py3_12-inductor-test:
-    name: linux-noble-rocm-py3.12-mi300
+  linux-noble-rocm-py3_11-inductor-test:
+    name: linux-noble-rocm-py3.11-mi300
     uses: ./.github/workflows/_rocm-test.yml
-    needs: linux-noble-rocm-py3_12-inductor-build
+    needs: linux-noble-rocm-py3_11-inductor-build
     with:
-      build-environment: ${{ needs.linux-noble-rocm-py3_12-inductor-build.outputs.build-environment }}
-      docker-image: ${{ needs.linux-noble-rocm-py3_12-inductor-build.outputs.docker-image }}
-      test-matrix:  ${{ needs.linux-noble-rocm-py3_12-inductor-build.outputs.test-matrix }}
+      td-artifact-suffix: -inductor-rocm-mi300
+      build-environment: ${{ needs.linux-noble-rocm-py3_11-inductor-build.outputs.build-environment }}
+      docker-image: ${{ needs.linux-noble-rocm-py3_11-inductor-build.outputs.docker-image }}
+      test-matrix:  ${{ needs.linux-noble-rocm-py3_11-inductor-build.outputs.test-matrix }}
     secrets: inherit

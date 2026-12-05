@@ -176,7 +176,7 @@ class AttributePropagator {
     std::vector<ResolvedName> attr_infos;
     attr_infos.reserve(sub_names.size() - 1);
 
-    for (size_t i = 0; i < sub_names.size() - 1; ++i) {
+    for (const auto i : c10::irange(sub_names.size() - 1)) {
       bool found = false;
       const auto& sub_name = sub_names[i];
       for (const auto& child_module : cur_module.named_children()) {
@@ -395,11 +395,9 @@ class AttributePropagator {
           applyToForkSubgraph(
               n,
               graph,
-              // NOLINTNEXTLINE(modernize-avoid-bind)
-              std::bind(
-                  &AttributePropagator::recordMutableAttrs,
-                  *this,
-                  std::placeholders::_1));
+              // TODO: Determine if passing `this` by copy is intentional
+              // github.com/pytorch/pytorch/pull/195598#issuecomment-5497079717
+              std::bind_front(&AttributePropagator::recordMutableAttrs, *this));
         }
       }
     }
@@ -724,11 +722,10 @@ class AttributePropagator {
           applyToForkSubgraph(
               n,
               graph,
-              // NOLINTNEXTLINE(modernize-avoid-bind)
-              std::bind(
-                  &AttributePropagator::propagateAttributes,
-                  *this,
-                  std::placeholders::_1));
+              // TODO: Determine if passing `this` by copy is intentional
+              // github.com/pytorch/pytorch/pull/195598#issuecomment-5497079717
+              std::bind_front(
+                  &AttributePropagator::propagateAttributes, *this));
         }
       }
     }
@@ -851,11 +848,10 @@ class AttributePropagator {
           applyToForkSubgraph(
               n,
               graph,
-              // NOLINTNEXTLINE(modernize-avoid-bind)
-              std::bind(
-                  &AttributePropagator::recordReferencedAttrs,
-                  *this,
-                  std::placeholders::_1));
+              // TODO: Determine if passing `this` by copy is intentional
+              // github.com/pytorch/pytorch/pull/195598#issuecomment-5497079717
+              std::bind_front(
+                  &AttributePropagator::recordReferencedAttrs, *this));
         }
       }
     }
