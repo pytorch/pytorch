@@ -8,7 +8,7 @@ raised during iteration, like the C iterators.
 
 from __future__ import annotations
 
-import _string
+import _string  # pyrefly: ignore[missing-import]
 
 import sys
 from typing import TYPE_CHECKING
@@ -134,7 +134,7 @@ def _field_name_iterator(s: str, i: int) -> Iterator[tuple[bool, int | str]]:
             start = i
             while i < n and s[i] not in ".[":
                 i += 1
-            name: int | str = s[start:i]
+            name = s[start:i]
             is_attr = True
         elif c == "[":
             start = i
