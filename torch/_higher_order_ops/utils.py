@@ -16,6 +16,7 @@ from torch._guards import detect_fake_mode
 from torch._higher_order_ops.schema import HopSchema
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class
+from torch._library.utils import zip_schema
 from torch._ops import HigherOrderOperator, OperatorBase, OpOverload
 from torch._subclasses.fake_tensor import (
     _validate_and_convert_non_fake_tensors,
@@ -1314,10 +1315,14 @@ def check_input_alias_and_mutation_return_outputs(
         if node.op == "call_function" and isinstance(
             node.target, torch._ops.OpOverload
         ):
-            for arg, arg_schema in zip(node.args, node.target._schema.arguments):
+            for arg_schema, arg in zip_schema(
+                node.target._schema, node.args, node.kwargs
+            ):
                 if not arg_schema.is_write:
                     continue
                 for arg_node in pytree.tree_leaves(arg):
+                    if arg_node is None:
+                        continue
                     arg_val = _get_example_value(arg_node)
                     if not isinstance(arg_val, torch.Tensor):
                         raise AssertionError(
