@@ -3446,6 +3446,10 @@ class TMACompatibilityChecker:
                     persistent_rblock,
                 )
                 return False
+            if self._persistent_tdm_tile_exceeds_shared_memory(
+                device, block_params.block_shape
+            ):
+                return False
 
         else:
             # E.g. if the innermost block shape is Min(2, XBLOCK)
@@ -3553,6 +3557,12 @@ class TMACompatibilityChecker:
                         )
                         return False
                 else:
+                    if self._persistent_tdm_tile_exceeds_shared_memory(
+                        device,
+                        block_params.block_shape,
+                        pending_min_block_size=(block_type_str, min_block_size),
+                    ):
+                        return False
                     self.kernel._record_tma_min_block_size(
                         self.buffer_name,
                         block_type_str,
@@ -3567,7 +3577,87 @@ class TMACompatibilityChecker:
                 )
                 return False
 
+        if self._tracks_persistent_tdm_tiles(device):
+            self.kernel._record_tdm_tile(
+                self.buffer_name, block_params.block_shape, element_size
+            )
         return True
+
+    def _tracks_persistent_tdm_tiles(self, device: torch.device) -> bool:
+        # Cooperative reductions split RBLOCK by an RSPLIT that is only chosen
+        # with the configs, so their tile sizes are unknown here.
+        kernel = self.kernel
+        return (
+            kernel.persistent_reduction
+            and not kernel.cooperative_reduction
+            and self._gfx1250_capable(device)
+        )
+
+    def _persistent_tdm_tile_exceeds_shared_memory(
+        self,
+        device: torch.device,
+        block_shape: Sequence[sympy.Expr],
+        *,
+        pending_min_block_size: tuple[str, int] | None = None,
+    ) -> bool:
+        """
+        TDM stages every descriptor tile in shared memory, and a persistent
+        reduction fixes RBLOCK at compile time. If one of the kernel's tiles,
+        including this access's, cannot fit at the smallest block sizes a config
+        can take (the descriptors' minimums with `pending_min_block_size`
+        applied, and `min_xblock`), no config can launch, so this access must
+        use a regular load / store. Each tile is checked on its own, not their
+        sum, because Triton reuses shared memory between tiles that are not live
+        together. This only rejects descriptors that cannot fit; Triton needs
+        shared memory for other values too, so passing does not guarantee that a
+        config fits.
+        """
+        if not self._tracks_persistent_tdm_tiles(device):
+            return False
+        kernel = self.kernel
+        min_blocks = kernel.tma_min_block_sizes
+        if pending_min_block_size is not None:
+            block_type, size = pending_min_block_size
+            min_blocks[block_type] = max(min_blocks.get(block_type, 1), size)
+        if kernel.min_xblock is not None:
+            min_blocks["XBLOCK"] = max(min_blocks.get("XBLOCK", 1), kernel.min_xblock)
+
+        # Reduction blocks take the persistent RBLOCK of the kernel's numels,
+        # which codegen_static_numels emits, rather than that of the active
+        # range trees: a derived iteration family divides the trees' numels.
+        block_values: dict[sympy.Expr, int] = {}
+        for tree in kernel.range_trees:
+            block_size = TritonSymbols.get_block_size_symbol(tree)
+            if tree.is_reduction:
+                block_values[block_size] = kernel._get_persistent_reduction_block(
+                    kernel.numels[tree.prefix]
+                )
+            else:
+                block_values[block_size] = min_blocks.get(
+                    kernel.index_to_str(block_size), 1
+                )
+
+        limit = torch.cuda.get_device_properties(device).shared_memory_per_block
+        tiles = kernel.tdm_tiles
+        tiles.add((tuple(block_shape), self.dtype.itemsize))
+        # A tile whose size is unknown, e.g. one over a nested reduction's
+        # kernel-local block, must not stop the others from being checked.
+        for shape, itemsize in tiles:
+            tile_bytes = sympy_subs(sympy_product(shape), block_values) * itemsize
+            if V.graph.sizevars.statically_known_gt(tile_bytes, limit):
+                log.debug(
+                    "%s with this access (block shape %s), the TDM tile of block "
+                    "shape %s needs %s bytes of shared memory at block sizes %s, "
+                    "above the %d byte limit",
+                    self.failed_debug_prefix,
+                    block_shape,
+                    shape,
+                    tile_bytes,
+                    block_values,
+                    limit,
+                )
+                return True
+        return False
 
     def can_lift(self) -> bool:
         """
@@ -3657,6 +3747,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self.helper_functions = HelperFunctions()
         self.pointer_advancements: dict[str, dict[str, list[sympy.Expr]]] = {}
         self._tma_min_block_sizes_by_buffer: dict[str | None, dict[str, int]] = {}
+        # (block shape, itemsize) of the descriptors of gfx1250 persistent
+        # reductions, whose tiles TDM stages in shared memory.
+        self._tdm_tiles_by_buffer: dict[
+            str | None, OrderedSet[tuple[tuple[sympy.Expr, ...], int]]
+        ] = {}
         # TensorDescriptorOptions for pointwise/reduction kernels; template
         # kernels set a resolved {block_shape, shape, strides} dict directly
         # (see TritonTemplateKernel.tma_descriptor).
@@ -3779,11 +3874,31 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 result[block_type] = max(min_block_size, result.get(block_type, 1))
         return result
 
+    @property
+    def tdm_tiles(self) -> OrderedSet[tuple[tuple[sympy.Expr, ...], int]]:
+        active_buffers = self._active_tma_buffer_names()
+        return OrderedSet(
+            tile
+            for buffer_name, tiles in self._tdm_tiles_by_buffer.items()
+            if buffer_name is None or buffer_name in active_buffers
+            for tile in tiles
+        )
+
     def _record_tma_min_block_size(
         self, buffer_name: str | None, block_type: str, min_block_size: int
     ) -> None:
         requirements = self._tma_min_block_sizes_by_buffer.setdefault(buffer_name, {})
         requirements[block_type] = max(min_block_size, requirements.get(block_type, 1))
+
+    def _record_tdm_tile(
+        self,
+        buffer_name: str | None,
+        block_shape: Sequence[sympy.Expr],
+        itemsize: int,
+    ) -> None:
+        self._tdm_tiles_by_buffer.setdefault(buffer_name, OrderedSet()).add(
+            (tuple(block_shape), itemsize)
+        )
 
     def _discard_host_tma_descriptor(self, var: str) -> None:
         self.host_tma_descriptor_args.pop(var, None)
