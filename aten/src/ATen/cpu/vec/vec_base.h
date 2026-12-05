@@ -69,7 +69,9 @@ Windows llvm will not have this definition.
 #endif
 #define VECTOR_WIDTH 64
 #define int_vector __m512i
-#elif (defined(__aarch64__) && !defined(CPU_CAPABILITY_SVE256)) || \
+#elif (                                            \
+    (defined(__aarch64__) || defined(_M_ARM64)) && \
+    !defined(CPU_CAPABILITY_SVE256)) ||            \
     defined(CPU_CAPABILITY_ZVECTOR) // CPU_CAPABILITY_AVX512
 // SVE code expects 256-vectors; leave that set for SVE?
 #if defined(__GNUC__)
@@ -205,8 +207,15 @@ struct Vectorized {
   }
   template <
       typename... Args,
+#if defined(_M_ARM64) && !defined(__clang__)
+      // Avoid MSVC's one-lane constructor conflict with the scalar broadcast.
+      typename =
+          std::enable_if_t<(sizeof...(Args) > 1 && sizeof...(Args) == size())>>
+#else
       typename = std::enable_if_t<(sizeof...(Args) == size())>>
-  Vectorized(Args... vals) : values{vals...} {}
+#endif
+  Vectorized(Args... vals) : values{vals...} {
+  }
   Vectorized(const T (&arr)[kSize]) { // NOLINT(*-avoid-c-arrays)
     std::copy(std::begin(arr), std::end(arr), values.begin());
   }
