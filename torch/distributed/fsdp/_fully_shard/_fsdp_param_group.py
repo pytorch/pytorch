@@ -5,7 +5,7 @@ import contextlib
 import functools
 import logging
 from dataclasses import dataclass
-from typing import Any, Literal, NamedTuple, TYPE_CHECKING
+from typing import Any, Literal, NamedTuple, NoReturn, TYPE_CHECKING
 from typing_extensions import TypeVarTuple
 
 import torch
@@ -21,9 +21,13 @@ from torch.distributed.fsdp._common_utils import (
 from torch.profiler import record_function
 from torch.utils.hooks import RemovableHandle
 
+from ._all_gather_layout import (
+    _PersistentBuffers,
+    AllGatherLayout,
+    DEFAULT_ALL_GATHER_LAYOUT,
+)
 from ._fsdp_api import CPUOffloadPolicy, MixedPrecisionPolicy, OffloadPolicy
 from ._fsdp_collectives import (
-    _default_all_gather_output_fn,
     _default_reduce_scatter_input_fn,
     _wait_all_gather,
     AllGather,
@@ -52,7 +56,7 @@ from ._fsdp_common import (
     ShardPlacementFnResult,
     TrainingState,
 )
-from ._fsdp_param import alloc_storage, FSDPParam, ParamModuleInfo, ShardedState
+from ._fsdp_param import FSDPParam, ParamModuleInfo, ShardedState
 
 
 if TYPE_CHECKING:
@@ -75,6 +79,9 @@ a reference to the current all-gather's output and have the next FSDP parameter
 group free it after its copy-in. Finally, we have the last FSDP state flush the
 reference to avoid holding onto memory after forward.
 """
+
+
+_DEFAULT_ALL_GATHER_COMM: AllGather = DefaultAllGather()
 
 
 class FSDPCommContext:
@@ -271,7 +278,6 @@ class FSDPParamGroup:
         self._module_to_pre_load_state_dict_hook_handle: _ModuleToHandleDict = {}
         self._all_reduce_hook: Callable[[torch.Tensor], None] | None = None
         self._all_reduce_comm: AllReduce = DefaultAllReduce()
-        self._all_gather_comm: AllGather = DefaultAllGather()
         self._all_gather_output = torch.empty(0, device=self.device)
         self._reduce_scatter_comm: ReduceScatter = DefaultReduceScatter()
         # Optional stream to run the user-defined all-reduce hook in
@@ -281,8 +287,10 @@ class FSDPParamGroup:
 
         # - Communication and communication/computation overlap
         self.comm_ctx = FSDPCommContext()
-        # See Note [All-gather output fn] and Note [Reduce-scatter input fn]
-        self._all_gather_output_fn: Callable = _default_all_gather_output_fn
+        self._all_gather_layout: AllGatherLayout = DEFAULT_ALL_GATHER_LAYOUT
+        # FSDP-owned buffers backing the group's all-gather outputs, freed on reshard
+        self._all_gather_buffers: _PersistentBuffers | None = None
+        # See Note [Reduce-scatter input fn]
         self._prepare_reduce_scatter_inputs: Callable = _default_reduce_scatter_input_fn
         self._reduce_scatter_param_indices: list[int] = []
         self._fsdp_params_deferring_grad_upcast: list[FSDPParam] = []
@@ -414,15 +422,19 @@ class FSDPParamGroup:
         self._init_reduce_scatter_param_order()
         self._register_state_dict_hooks()
 
+    @property
+    def _all_gather_comm(self) -> AllGather:
+        return self._all_gather_layout.comm or _DEFAULT_ALL_GATHER_COMM
+
     def set_symm_mem(self, backend: Literal["NCCL"] = "NCCL") -> None:
+        new_layout = self._all_gather_layout.with_comm(
+            SymmMemAllGather(self._all_gather_process_group, backend)
+        )
         if not isinstance(self._all_gather_comm, (DefaultAllGather | SymmMemAllGather)):
             raise AssertionError(
                 "cannot call set_symm_mem() "
                 f"when all gather comm is custom: {self._all_gather_comm.__class__.__name__}"
             )
-        self._all_gather_comm = SymmMemAllGather(
-            self._all_gather_process_group, backend
-        )
         if not isinstance(
             self._reduce_scatter_comm, (DefaultReduceScatter | SymmMemReduceScatter)
         ):
@@ -430,6 +442,7 @@ class FSDPParamGroup:
                 "cannot call set_symm_mem() "
                 f"when reduce scatter comm is custom: {self._reduce_scatter_comm.__class__.__name__}"
             )
+        self._all_gather_layout = new_layout
         if self.force_sum_reduction_for_comms:
             # As of NCCL 2.29.3, NCCL symmetric reduce-scatter only supports SUM reduction
             self._reduce_scatter_comm = SymmMemReduceScatter(
@@ -441,6 +454,11 @@ class FSDPParamGroup:
         Whether to (try to) use the ProcessGroup's allocate_tensor method for
         the staging buffers for collective comms.
         """
+        new_layout = self._all_gather_layout
+        if enable:
+            new_layout = self._all_gather_layout.with_comm(
+                ProcessGroupAllocAllGather(self._all_gather_process_group)
+            )
         if not isinstance(
             self._all_gather_comm, (DefaultAllGather | ProcessGroupAllocAllGather)
         ):
@@ -448,11 +466,8 @@ class FSDPParamGroup:
                 "cannot call set_allocate_memory_from_process_group() "
                 f"when all gather comm is custom: {self._all_gather_comm.__class__.__name__}"
             )
-        self._all_gather_comm = (
-            ProcessGroupAllocAllGather(self._all_gather_process_group)
-            if enable
-            else DefaultAllGather()
-        )
+        if not enable and isinstance(self._all_gather_comm, ProcessGroupAllocAllGather):
+            new_layout = self._all_gather_layout.with_comm(_DEFAULT_ALL_GATHER_COMM)
 
         if not isinstance(
             self._reduce_scatter_comm,
@@ -462,6 +477,7 @@ class FSDPParamGroup:
                 "cannot call set_allocate_memory_from_process_group() "
                 f"when reduce scatter comm is custom: {self._reduce_scatter_comm.__class__.__name__}"
             )
+        self._all_gather_layout = new_layout
         self._reduce_scatter_comm = (
             ProcessGroupAllocReduceScatter(self._reduce_scatter_process_group)
             if enable
@@ -502,6 +518,7 @@ class FSDPParamGroup:
                 param_all_gather_input_dtypes=[],
                 param_all_gather_input_numels=[],
                 all_gather_input_split_sizes=[],
+                all_gather_input_outer_sizes=[],
             )
 
             return
@@ -514,6 +531,7 @@ class FSDPParamGroup:
                 *self.comm_ctx.get_all_gather_streams(async_op, self._training_state),
                 self.device,
                 self._all_gather_comm,
+                self._all_gather_layout,
             )
 
     @_disable_functorch_if_active
@@ -537,7 +555,8 @@ class FSDPParamGroup:
             world_size = 1
         if world_size == 1:
             # directly initialize unsharded parameters from sharded parameters
-
+            if self._all_gather_buffers is not None:
+                self._all_gather_buffers.alloc()
             for fsdp_param in self.fsdp_params:
                 local_tensor = fsdp_param._sharded_local_tensor
                 # The copy below casts a plain shard, which saves a cast kernel
@@ -563,7 +582,6 @@ class FSDPParamGroup:
                 for tensor, all_gather_input in zip(
                     fsdp_param.all_gather_outputs, all_gather_inputs, strict=True
                 ):
-                    alloc_storage(tensor)
                     with (
                         torch.autograd._unsafe_preserve_version_counter(tensor)
                         if not tensor.is_inference()
@@ -579,18 +597,22 @@ class FSDPParamGroup:
                         elif all_gather_input.dtype == torch.uint8:
                             tensor = tensor.view(torch.uint8)
                         tensor.copy_(all_gather_input)
+            if self._all_gather_buffers is None:
+                buffers = [t for p in self.fsdp_params for t in p.all_gather_outputs]
+                self._all_gather_buffers = _PersistentBuffers.from_tensors(buffers)
 
         else:
             with record_function(self._with_fqn("FSDP::all_gather_copy_out")):
-                foreach_all_gather_copy_out(
+                self._all_gather_buffers = foreach_all_gather_copy_out(
                     self._all_gather_result,
                     self.fsdp_params,
                     self._all_gather_process_group,
-                    all_gather_output_fn=self._all_gather_output_fn,
+                    self._all_gather_buffers,
                 )
 
         for fsdp_param in self.fsdp_params:
             fsdp_param.init_unsharded_param()
+        self._release_all_gather_buffers_after_post_all_gather()
 
         self._to_unsharded()
         all_gather_copy_out_event = self.device_handle.Event()
@@ -658,6 +680,9 @@ class FSDPParamGroup:
         self._post_forward_indices.clear()
         self._training_state = TrainingState.IDLE
         self._to_sharded()
+        # A rejected refill fails after persistent buffers were re-allocated while
+        # the group is still SHARDED, so _to_sharded() above is a no-op
+        self._free_all_gather_buffers()
 
     def pre_forward(
         self, module: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]
@@ -1144,15 +1169,50 @@ class FSDPParamGroup:
             for fsdp_param in self.fsdp_params:
                 fsdp_param.to_sharded()
             self._sharded_state = ShardedState.SHARDED
+            self._free_all_gather_buffers()
 
     def _to_sharded_post_forward(self):
         if not self.is_sharded_post_forward:
             # Check every parameter before resharding any
             for fsdp_param in self.fsdp_params:
                 fsdp_param.check_post_forward_reshard()
+            # Parameters copy their post-forward shards out of shared buffers
+            # before the group frees them
             for fsdp_param in self.fsdp_params:
                 fsdp_param.to_sharded_post_forward()
             self._sharded_state = ShardedState.SHARDED_POST_FORWARD
+            self._free_all_gather_buffers()
+
+    def _release_all_gather_buffers_after_post_all_gather(self) -> None:
+        if self._all_gather_buffers is None or not any(
+            fsdp_param._release_all_gather_outputs_after_post_all_gather
+            for fsdp_param in self.fsdp_params
+        ):
+            return
+        kept_storages = {
+            o.untyped_storage()._cdata
+            for fsdp_param in self.fsdp_params
+            if not fsdp_param._release_all_gather_outputs_after_post_all_gather
+            or fsdp_param.keep_unsharded_storage
+            for o in fsdp_param.all_gather_outputs
+        }
+        self._all_gather_buffers.free_unkept(kept_storages)
+
+    def _free_all_gather_buffers(self) -> None:
+        if self._all_gather_buffers is None:
+            return
+        if not any(
+            fsdp_param.keep_unsharded_storage for fsdp_param in self.fsdp_params
+        ):
+            self._all_gather_buffers.free()
+            return
+        kept_storages = {
+            o.untyped_storage()._cdata
+            for fsdp_param in self.fsdp_params
+            if fsdp_param.keep_unsharded_storage
+            for o in fsdp_param.all_gather_outputs
+        }
+        self._all_gather_buffers.free_unkept(kept_storages)
 
     def _to_unsharded(self):
         if not self.is_unsharded:
@@ -1171,6 +1231,18 @@ class FSDPParamGroup:
     @property
     def is_unsharded(self) -> bool:
         return self._sharded_state == ShardedState.UNSHARDED
+
+    def _removed_all_gather_output_fn(self, *args: Any) -> NoReturn:
+        raise AttributeError(
+            "FSDPParamGroup._all_gather_output_fn was removed; install the copy-out "
+            "function with set_all_gather_layout(DefaultAllGatherLayout(fn)), which "
+            "calls fn(output, outputs, *, split_sizes, outer_sizes, world_size)"
+        )
+
+    # 2.15's private hook, so that using it fails instead of being ignored
+    _all_gather_output_fn = property(
+        _removed_all_gather_output_fn, _removed_all_gather_output_fn
+    )
 
     @contextlib.contextmanager
     def use_training_state(self, training_state: TrainingState):
@@ -1374,6 +1446,15 @@ class FSDPParamGroup:
                 f"{self._reduce_scatter_comm.__class__.__name__}. Keep "
                 "max_input_buffers=1 with symmetric memory, or use the default "
                 "reduce-scatter comm."
+            )
+
+    def _check_all_gather_layout_replaceable(self) -> None:
+        if self._all_gather_result is not None or self._all_gather_buffers is not None:
+            raise RuntimeError(
+                self._with_fqn(
+                    "set_all_gather_layout() must be called before the first unshard; "
+                    "call reset_iter_state() to recover after a failed first unshard"
+                )
             )
 
 
