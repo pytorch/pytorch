@@ -126,7 +126,6 @@
   "test/distributed/pipelining/test_dtensor_pp_unit_tests.py",
   "test/distributed/pipelining/test_schedule.py",
   "test/distributed/pipelining/test_schedule_multiproc.py",
-  "test/distributed/pipelining/test_stage.py",
   "test/distributed/rpc/test_share_memory.py",
   "test/distributed/tensor/debug/test_comm_mode.py",
   "test/distributed/tensor/debug/test_comm_mode_features.py",
