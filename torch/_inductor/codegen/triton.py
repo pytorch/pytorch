@@ -5173,21 +5173,28 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         )
 
     def _mix_order_hoisted_indexing(
-        self, indexing: IndexingOptions, run_load: ReductionRunLoad | None
+        self,
+        name: str,
+        indexing: IndexingOptions,
+        run_load: ReductionRunLoad | None,
     ) -> IndexingOptions | None:
-        """Return the indexing that loads a value once before the row loop, or None.
+        """Return the indexing that loads name once before the row loop, or None.
 
         A row-group loop advances only the row index, so a direct load whose x
         variables are all row-invariant (e.g. the group's weight row) reads the same
-        values in every iteration, never ones the loop writes (a fused kernel reads
-        a buffer it writes only at the written index), and Triton's LICM moves no
-        load out of a loop that stores. The hoisted load drops the row mask, which
-        reductions, stores and partials keep.
+        values in every iteration, and Triton's LICM moves no load out of a loop
+        that stores. Loads of a buffer the kernel stores are served from the store
+        cache; those of a buffer it mutates or updates in place stay in the loop,
+        a defensive check (row-loop stores are row-indexed, so no such load is
+        known to occur). The hoisted load drops the row mask, which reductions,
+        stores and partials keep.
         """
         if (
             not self._mix_order_hoists_row_invariants()
             or indexing.has_indirect()
             or indexing.has_tmpmask()
+            or name in self.mutations
+            or name in self.args.inplace_buffers
         ):
             return None
         row_group = False
@@ -5813,7 +5820,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             self._record_negative_offset(name, indexing.index)
             if self._has_stride1_on_rdim(indexing.index):
                 self.has_load_with_contiguous_rdim = True
-            hoisted = self._mix_order_hoisted_indexing(indexing, run_load)
+            hoisted = self._mix_order_hoisted_indexing(name, indexing, run_load)
         # A load before the row loop keeps the in-loop masks on its result, which
         # consumers use for the masks of indirect loads and to infer block shapes.
         result_mask_vars = indexing.mask_vars
