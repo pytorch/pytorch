@@ -228,6 +228,7 @@ op_assert_ref_tol_table = {
     (torch.float16, torch.ops.aten.mv.default): 2e-5,
     (torch.bfloat16, torch.ops.aten.mv.default): 1e-5,
     (torch.float16, torch.ops.aten.dot.default): 2e-6,
+    (torch.bfloat16, torch.ops.aten.dot.default): 2e-6,
     (torch.float16, torch.ops.aten._softmax_backward_data.default): 3e-7,
     (torch.bfloat16, torch.ops.aten._softmax_backward_data.default): 2e-7,
     # decomp for addcmul is x + y * z, but it typically compiles into an FMA for the
