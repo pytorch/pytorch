@@ -88,6 +88,15 @@ std::vector<uint64_t> normalizeSplitSizes(
   return out;
 }
 
+c10::intrusive_ptr<c10::ivalue::Future> makeResultFuture() {
+  return c10::make_intrusive<c10::ivalue::Future>(c10::AnyEnumType::get());
+}
+
+c10::IValue resultValue(::c10d::WorkResult r) {
+  return c10::IValue(static_cast<uint8_t>(r));
+}
+
+// c10d::Work used for empty coalescing windows.
 class CompletedWork : public ::c10d::Work {
  public:
   bool isCompleted() override {
@@ -103,15 +112,13 @@ class CompletedWork : public ::c10d::Work {
   std::vector<at::Tensor> result() override {
     return {};
   }
+  c10::intrusive_ptr<c10::ivalue::Future> getFutureResult() override {
+    auto result = makeResultFuture();
+    result->markCompleted(resultValue(::c10d::WorkResult::SUCCESS));
+    return result;
+  }
   bool hasFutureResult() const override {
     return true;
-  }
-  c10::intrusive_ptr<c10::ivalue::Future> getFutureResult() override {
-    auto result =
-        c10::make_intrusive<c10::ivalue::Future>(c10::AnyEnumType::get());
-    result->markCompleted(
-        c10::IValue(static_cast<uint8_t>(::c10d::WorkResult::SUCCESS)));
-    return result;
   }
 };
 
@@ -254,7 +261,7 @@ float ProcessGroupNCCL::endTimeEstimate() {
   ncclSimInfo_t simInfo = NCCL_SIM_INFO_INITIALIZER;
   const auto result = nccl_api_->groupSimulateEnd(&simInfo);
   time_estimate_active_ = false;
-  coalescing_configs_.clear();
+  group_configs_.clear();
   NCCL_CHECK(nccl_api_, nccl_comm_, result, "NCCL GroupSimulateEnd failed");
   return simInfo.estimatedTime;
 #else
@@ -266,7 +273,8 @@ MaterializedCollectiveConfig ProcessGroupNCCL::materializeConfig(
     const OptionalCollectiveConfig& config) {
   auto materialized = materializeCollConfig(config);
   if ((coalescing_active_ || time_estimate_active_) && materialized.owner) {
-    coalescing_configs_.push_back(materialized.owner);
+    // NCCL reads deferred configs when the group ends.
+    group_configs_.push_back(materialized.owner);
   }
   return materialized;
 }
@@ -344,7 +352,6 @@ void ProcessGroupNCCL::shutdown() {
   // Called by destroy_process_group(). Drain in-flight work and close the comm
   // gracefully. Idempotent: finalize-on-already-finalized throws, so swallow.
   if (init_state_ != InitializationState::INITIALIZED) {
-    closeCoalescing();
     return;
   }
   try {
@@ -550,16 +557,11 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::coalesceWorks(
 c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::allreduce_coalesced(
     std::vector<at::Tensor>& tensors,
     const ::c10d::AllreduceCoalescedOptions& opts) {
+  if (!coalescing_active_ && !time_estimate_active_) {
+    return runCoalesced([&] { return allreduce_coalesced(tensors, opts); });
+  }
   const auto config = materializeConfig(opts.config);
   TORCH_CHECK(!tensors.empty(), "Tensor list must be nonempty");
-  checkInitialized();
-  // Reject malformed inputs before adding the first tensor to a native group.
-  for (const auto& tensor : tensors) {
-    ensureTensorContiguous(tensor);
-    checkTensorDevice(tensor);
-    getNcclDataType(tensor);
-  }
-  CoalescingGuard group(*this);
   ++sequence_number_;
   std::vector<c10::intrusive_ptr<WorkNCCL>> works;
   works.reserve(tensors.size());
@@ -571,7 +573,6 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::allreduce_coalesced(
         operationTimeout(opts.timeout),
         config));
   }
-  group.finish();
   return coalesceWorks(std::move(works), tensors);
 }
 
@@ -637,9 +638,17 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::allgather(
   auto staging = at::empty(
       {static_cast<int64_t>(getSize()) * input.numel()},
       input.options().memory_format(at::MemoryFormat::Contiguous));
-  auto work = allGatherSingleImpl(
-      staging, input, opts.asyncOp, timeout, config, outputList);
+  auto work =
+      allGatherSingleImpl(staging, input, opts.asyncOp, timeout, config);
   work->setOutputs(outputList);
+  auto rows = staging.view({getSize(), input.numel()});
+  work->wait();
+  for (int r = 0; r < getSize(); ++r) {
+    work->copyOutput(outputList.at(r), rows[r].view_as(outputList.at(r)));
+  }
+  if (!nccl_group_active_) {
+    work->setOutputsStream(at::cuda::getCurrentCUDAStream(device_.index()));
+  }
   return work;
 }
 
@@ -647,11 +656,15 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::allgather_coalesced(
     std::vector<std::vector<at::Tensor>>& outputTensorLists,
     std::vector<at::Tensor>& inputTensors,
     const ::c10d::AllgatherOptions& opts) {
+  if (!coalescing_active_ && !time_estimate_active_) {
+    return runCoalesced([&] {
+      return allgather_coalesced(outputTensorLists, inputTensors, opts);
+    });
+  }
   const auto config = materializeConfig(opts.config);
   TORCH_CHECK(
       !inputTensors.empty() && outputTensorLists.size() == inputTensors.size(),
       "Input and output tensor lists must have the same nonzero size");
-  CoalescingGuard group(*this);
   ++sequence_number_;
   std::vector<c10::intrusive_ptr<WorkNCCL>> works;
   std::vector<at::Tensor> outputs;
@@ -663,13 +676,11 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::allgather_coalesced(
         opts.asyncOp,
         operationTimeout(opts.timeout),
         config));
-    works.back()->setOutputs(outputTensorLists.at(i));
     outputs.insert(
         outputs.end(),
         outputTensorLists.at(i).begin(),
         outputTensorLists.at(i).end());
   }
-  group.finish();
   return coalesceWorks(std::move(works), std::move(outputs));
 }
 
@@ -678,11 +689,14 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::
         std::vector<at::Tensor>& outputs,
         std::vector<at::Tensor>& inputs,
         const ::c10d::AllgatherOptions& opts) {
+  if (!coalescing_active_ && !time_estimate_active_) {
+    return runCoalesced(
+        [&] { return allgather_into_tensor_coalesced(outputs, inputs, opts); });
+  }
   const auto config = materializeConfig(opts.config);
   TORCH_CHECK(
       !inputs.empty() && outputs.size() == inputs.size(),
       "Input and output tensor lists must have the same nonzero size");
-  CoalescingGuard group(*this);
   ++sequence_number_;
   std::vector<c10::intrusive_ptr<WorkNCCL>> works;
   works.reserve(inputs.size());
@@ -693,9 +707,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::
         opts.asyncOp,
         operationTimeout(opts.timeout),
         config));
-    works.back()->setOutputs({outputs.at(i)});
   }
-  group.finish();
   return coalesceWorks(std::move(works), outputs);
 }
 
@@ -863,11 +875,14 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::
         std::vector<at::Tensor>& outputs,
         std::vector<at::Tensor>& inputs,
         const ::c10d::ReduceScatterOptions& opts) {
+  if (!coalescing_active_ && !time_estimate_active_) {
+    return runCoalesced(
+        [&] { return reduce_scatter_tensor_coalesced(outputs, inputs, opts); });
+  }
   const auto config = materializeConfig(opts.config);
   TORCH_CHECK(
       !outputs.empty() && inputs.size() == outputs.size(),
       "Input and output tensor lists must have the same nonzero size");
-  CoalescingGuard group(*this);
   ++sequence_number_;
   std::vector<c10::intrusive_ptr<WorkNCCL>> works;
   works.reserve(outputs.size());
@@ -879,9 +894,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::
         opts.asyncOp,
         operationTimeout(opts.timeout),
         config));
-    works.back()->setOutputs({outputs.at(i)});
   }
-  group.finish();
   return coalesceWorks(std::move(works), outputs);
 }
 
@@ -1004,12 +1017,12 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::endCoalescing() {
   TORCH_CHECK(
       coalescing_active_,
       "endCoalescing called without a matching startCoalescing");
-  auto works = pending_works_;
-  endCoalescedGroup();
+  auto works = endCoalescedGroup();
   if (works.empty()) {
     return c10::make_intrusive<CompletedWork>();
   }
-  if (works.size() == 1 || works.back()->coalescedSize_ == works.size()) {
+  // A window holding a single operation returns that operation's work.
+  if (works.back()->coalescedSize_ == works.size()) {
     return works.back();
   }
 
@@ -1040,7 +1053,6 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::endCoalescing() {
   work->recordStart("coalesced");
   work->waitFor(works);
   work->recordEnd();
-  work->finishProfiling();
   enqueueWork(work, stream);
   return work;
 }

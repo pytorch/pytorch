@@ -71,7 +71,12 @@ class WorkNCCL : public c10d::Work {
       ProcessGroupNCCL* comm,
       cudaStream_t stream,
       std::chrono::milliseconds timeout_ms,
-      at::ArrayRef<at::Tensor> inputTensors);
+      const std::vector<at::Tensor>& inputTensors);
+  WorkNCCL(
+      ProcessGroupNCCL* comm,
+      cudaStream_t stream,
+      std::chrono::milliseconds timeout_ms,
+      at::Tensor inputTensor);
   ~WorkNCCL() override;
 
   WorkNCCL(const WorkNCCL&) = delete;
@@ -81,7 +86,6 @@ class WorkNCCL : public c10d::Work {
 
   // c10d::Work overrides.
   bool isCompleted() override;
-  bool isPendingCoalesced() override;
   bool isSuccess() const override;
   std::exception_ptr exception() const override;
   bool wait(std::chrono::milliseconds timeout = kNoTimeout) override;
@@ -94,8 +98,6 @@ class WorkNCCL : public c10d::Work {
   std::vector<at::Tensor> result() override;
   c10::intrusive_ptr<c10::ivalue::Future> getFuture() override;
   c10::intrusive_ptr<c10::ivalue::Future> getFutureResult() override;
-  static TORCH_API c10::intrusive_ptr<c10::ivalue::Future>
-  getPendingCoalescedFuture(::c10d::Work& work);
   bool hasFutureResult() const override {
     return true;
   }
@@ -108,6 +110,12 @@ class WorkNCCL : public c10d::Work {
   // Output tensors for result()/getFuture(). Set by the backend after issuing.
   void setOutputs(std::vector<at::Tensor> outputs) {
     outputs_ = std::move(outputs);
+  }
+  // Stream that wrote outputs_ after the collective, when not the work's own
+  // stream. getFuture() completes on it, so set it before the first call.
+  void setOutputsStream(at::cuda::CUDAStream stream) {
+    TORCH_INTERNAL_ASSERT(!future_, "setOutputsStream() after getFuture()");
+    outputsStream_ = stream;
   }
   void setChildren(std::vector<c10::intrusive_ptr<WorkNCCL>> children);
   // Makes getDuration() measure from where first's duration starts.
@@ -130,11 +138,11 @@ class WorkNCCL : public c10d::Work {
   void recordStart(
       std::string_view coll_name,
       at::ArrayRef<at::Tensor> inputs = {});
-  void finishProfiling();
   void recordEnd();
+  // Copy a result into the caller's tensor. A work queued in a coalescing
+  // group has not launched, so its copies run when the group ends.
+  void copyOutput(const at::Tensor& dst, const at::Tensor& src);
   void runOutputCopies();
-  void recordTensorStreams();
-  void failOutputCopy(const std::string& error);
 
   friend class ProcessGroupNCCL;
   friend class WorkNCCLQueue;
@@ -180,7 +188,8 @@ class WorkNCCL : public c10d::Work {
     std::chrono::milliseconds timeout;
     std::chrono::milliseconds ownedEphemeralTimeout{0};
     std::atomic<bool> ephemeralTimeoutReleased{false};
-    std::atomic<bool> endEventRecorded{false};
+    // Issued into a coalescing group that has not been submitted yet.
+    std::atomic<bool> queuedInGroup{false};
     bool timingEnabled;
     uint64_t seq{0};
     std::shared_ptr<Events> events;
@@ -208,21 +217,19 @@ class WorkNCCL : public c10d::Work {
   // Make the current stream wait on the work's end event (the c10d "wait"
   // semantics for CUDA work: order subsequent current-stream ops after this).
   void synchronizeInternal();
-  c10::intrusive_ptr<c10::ivalue::Future> getOrCreateFuture();
-  void completeFuture();
-  void finishCoalescedWork();
+  // Fail a work whose coalescing group was never submitted.
+  void failQueued();
 
   std::shared_ptr<State> state_;
   std::shared_ptr<InputTensorShelf> inputTensors_;
-  bool acceptedInGroup_ = false;
-  bool deferSyncWait_ = false;
-  size_t coalescedSize_ = 0;
-  std::atomic<bool> outputCopyFailed_{false};
-  c10::intrusive_ptr<WorkNCCL> copyErrorParent_;
   std::vector<at::Tensor> outputs_;
   std::optional<at::RecordFunction> recordFunction_;
   c10::intrusive_ptr<c10::ivalue::Future> future_;
+  std::optional<at::cuda::CUDAStream> outputsStream_;
+  // (destination, source) pairs for runOutputCopies().
   std::vector<std::pair<at::Tensor, at::Tensor>> outputCopies_;
+  // Works this one stands for, itself included; see setChildren().
+  size_t coalescedSize_ = 1;
 };
 
 class WorkNCCLQueue {

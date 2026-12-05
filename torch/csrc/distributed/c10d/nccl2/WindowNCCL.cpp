@@ -222,7 +222,8 @@ c10::intrusive_ptr<::c10d::Work> WindowNCCL::put(
   }
   pg_->waitForNcclOperation(
       nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
-  pg_->finishWork(work, stream, asyncOp);
+  work->recordEnd();
+  pg_->enqueueWork(work, stream);
   return work;
 }
 
@@ -257,7 +258,8 @@ c10::intrusive_ptr<::c10d::Work> WindowNCCL::signal(
   }
   pg_->waitForNcclOperation(
       nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
-  pg_->finishWork(work, stream, asyncOp);
+  work->recordEnd();
+  pg_->enqueueWork(work, stream);
   return work;
 }
 
@@ -292,7 +294,8 @@ c10::intrusive_ptr<::c10d::Work> WindowNCCL::wait_signal(
   }
   pg_->waitForNcclOperation(
       nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
-  pg_->finishWork(work, stream, asyncOp);
+  work->recordEnd();
+  pg_->enqueueWork(work, stream);
   return work;
 }
 

@@ -13,6 +13,8 @@
 
 #ifdef USE_C10D_NCCL
 
+#include <c10/util/FunctionRef.h>
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -265,6 +267,9 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
 #endif
   }
   void startCoalescing() override;
+  // Discard a window whose body raised. NCCL cannot remove operations from an
+  // open native group, so that group is abandoned with its communicator.
+  void cancelCoalescing() noexcept;
   c10::intrusive_ptr<::c10d::Work> endCoalescing() override;
   void startTimeEstimate() override;
   float endTimeEstimate() override;
@@ -449,29 +454,22 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   c10::intrusive_ptr<WorkNCCL> createWork(
       cudaStream_t stream,
       std::chrono::milliseconds timeout,
-      at::ArrayRef<at::Tensor> inputs = {},
-      bool retain_inputs = true);
+      const std::vector<at::Tensor>& inputTensors = {});
+  c10::intrusive_ptr<WorkNCCL> createWork(
+      cudaStream_t stream,
+      std::chrono::milliseconds timeout,
+      const at::Tensor& inputTensor);
 
  private:
-  // Standalone operations own their group. Inside a window, its caller owns it.
-  class CoalescingGuard {
-   public:
-    explicit CoalescingGuard(ProcessGroupNCCL& pg);
-    ~CoalescingGuard();
-    CoalescingGuard(const CoalescingGuard&) = delete;
-    CoalescingGuard& operator=(const CoalescingGuard&) = delete;
-    void finish();
-
-   private:
-    ProcessGroupNCCL* owner_ = nullptr;
-  };
-
-  void endCoalescedGroup();
+  // Inside a coalescing group NCCL launches nothing, so enqueueWork() only
+  // queues each work. endCoalescedGroup() submits the group, then records the
+  // works' end events and hands them to the watchdog. closeCoalescing() drops
+  // an unsubmitted group and fails its works instead.
+  std::vector<c10::intrusive_ptr<WorkNCCL>> endCoalescedGroup();
   void closeCoalescing() noexcept;
-  void finishWork(
-      const c10::intrusive_ptr<WorkNCCL>& work,
-      cudaStream_t stream,
-      bool async_op);
+  // Run a standalone *_coalesced operation in a group of its own.
+  c10::intrusive_ptr<::c10d::Work> runCoalesced(
+      c10::function_ref<c10::intrusive_ptr<::c10d::Work>()> issue);
 
   // RAII helper that cleans up NCCL premul-sum reduction ops. Built from a
   // c10d::ReduceOp (the premul factor is read from its supplement).
@@ -579,8 +577,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
       const at::Tensor& input,
       bool async_op,
       std::chrono::milliseconds timeout,
-      const MaterializedCollectiveConfig& config = {},
-      at::ArrayRef<at::Tensor> outputList = {});
+      const MaterializedCollectiveConfig& config = {});
   c10::intrusive_ptr<WorkNCCL> reduce_scatter(
       at::Tensor& output,
       const std::vector<at::Tensor>& input_list,
@@ -766,13 +763,17 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   std::unordered_map<int64_t, ::c10d::AbortHook> abortHooks_;
   std::mutex abort_hooks_mutex_;
 
-  // Issuance is serialized by the caller, as in the legacy NCCL backend.
+  // A coalescing window lasts from startCoalescing() to endCoalescing(), or
+  // for one standalone *_coalesced operation. Its native group opens with the
+  // first operation. Callers serialize issuance, as for the legacy backend.
   bool coalescing_active_ = false;
   bool nccl_group_active_ = false;
+  // Works issued into the open group, in order.
   std::vector<c10::intrusive_ptr<WorkNCCL>> pending_works_;
-  std::vector<std::shared_ptr<const void>> coalescing_configs_;
 
+  // Configs issued inside a group, which NCCL reads when the group ends.
   bool time_estimate_active_ = false;
+  std::vector<std::shared_ptr<const void>> group_configs_;
 
   std::unordered_map<
       unsigned long long,

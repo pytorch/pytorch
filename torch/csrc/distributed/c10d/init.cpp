@@ -4409,6 +4409,10 @@ supported.
       intrusive_ptr_no_gil_destructor_class_<::c10d::nccl2::ProcessGroupNCCL>(
           module, "ProcessGroupNCCL2", backend);
   processGroupNCCL2
+      .def(
+          "_cancel_coalescing",
+          &::c10d::nccl2::ProcessGroupNCCL::cancelCoalescing,
+          py::call_guard<py::gil_scoped_release>())
       .def_static(
           "get_build_nccl_version",
           [] { return std::make_tuple(NCCL_MAJOR, NCCL_MINOR, NCCL_PATCH); })
@@ -4986,7 +4990,6 @@ such as `dist.all_reduce(tensor, async_op=True)`.
 )")
           .def(py::init<>())
           .def("is_completed", &::c10d::Work::isCompleted)
-          .def("_is_pending_coalesced", &::c10d::Work::isPendingCoalesced)
           .def(
               "is_success",
               [](::c10d::Work& work) -> bool {
@@ -5111,20 +5114,6 @@ such as `dist.all_reduce(tensor, async_op=True)`.
               "get_future",
               [](::c10d::Work& work)
                   -> std::shared_ptr<jit::PythonFutureWrapper> {
-#ifdef USE_C10D_NCCL
-                // The coalesced frontends return a future while the issuing
-                // thread still owns the window that will complete it.
-                if (auto pending =
-                        ::c10d::nccl2::WorkNCCL::getPendingCoalescedFuture(
-                            work)) {
-                  auto future =
-                      std::make_shared<jit::PythonFutureWrapper>(pending);
-                  future->wait_dependencies.push_back(
-                      {c10::weak_intrusive_ptr<c10::ivalue::Future>(pending),
-                       "End the NCCL coalescing window before waiting on this future"});
-                  return future;
-                }
-#endif
                 return std::make_shared<jit::PythonFutureWrapper>(
                     work.getFuture());
               },

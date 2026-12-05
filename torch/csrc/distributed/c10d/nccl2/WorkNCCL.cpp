@@ -2,8 +2,6 @@
 
 #ifdef USE_C10D_NCCL
 
-#include <c10/cuda/CUDACachingAllocator.h>
-
 #include <torch/csrc/distributed/c10d/nccl2/WorkNCCL.hpp>
 
 #include <ATen/core/ivalue.h>
@@ -138,9 +136,18 @@ WorkNCCL::WorkNCCL(
     ProcessGroupNCCL* comm,
     cudaStream_t stream,
     std::chrono::milliseconds timeout_ms,
-    at::ArrayRef<at::Tensor> inputTensors)
+    const std::vector<at::Tensor>& inputTensors)
     : state_(std::make_shared<State>(comm, stream, timeout_ms)),
-      inputTensors_(std::make_shared<InputTensorShelf>(inputTensors.vec())) {}
+      inputTensors_(std::make_shared<InputTensorShelf>(inputTensors)) {}
+
+WorkNCCL::WorkNCCL(
+    ProcessGroupNCCL* comm,
+    cudaStream_t stream,
+    std::chrono::milliseconds timeout_ms,
+    at::Tensor inputTensor)
+    : state_(std::make_shared<State>(comm, stream, timeout_ms)),
+      inputTensors_(std::make_shared<InputTensorShelf>(
+          std::vector<at::Tensor>{std::move(inputTensor)})) {}
 
 WorkNCCL::~WorkNCCL() = default;
 
@@ -173,6 +180,22 @@ void WorkNCCL::recordStart(
     at::ArrayRef<at::Tensor> inputs) {
   recordFunctionStart(coll_name, inputs);
   state_->events->start->record(state_->stream);
+  if (state_->comm->nccl_group_active_) {
+    // A grouped launch is deferred until the group ends, so a synchronous
+    // operation has to keep its inputs alive as well.
+    std::lock_guard<std::mutex> lock(inputTensors_->mutex);
+    if (inputTensors_->tensors.empty()) {
+      inputTensors_->tensors = inputs.vec();
+    }
+  }
+}
+
+void WorkNCCL::copyOutput(const at::Tensor& dst, const at::Tensor& src) {
+  if (state_->comm->nccl_group_active_) {
+    outputCopies_.emplace_back(dst, src);
+  } else {
+    dst.copy_(src, /*non_blocking=*/true);
+  }
 }
 
 void WorkNCCL::runOutputCopies() {
@@ -180,69 +203,22 @@ void WorkNCCL::runOutputCopies() {
     return;
   }
   at::cuda::CUDAStreamGuard guard(state_->stream);
-  const auto retain = [&](const at::Tensor& tensor) {
-    if (tensor.device() == state_->stream.device()) {
+  for (auto& [dst, src] : std::exchange(outputCopies_, {})) {
+    // A staging source may be freed before this stream has run the copy.
+    if (src.device() == state_->stream.device()) {
       c10::cuda::CUDACachingAllocator::recordStream(
-          tensor.storage().data_ptr(), state_->stream);
+          src.storage().data_ptr(), state_->stream);
     }
-  };
-  // A later copy can throw after the grouped NCCL kernels have launched.
-  for (const auto& [dst, src] : outputCopies_) {
-    retain(src);
-    retain(dst);
-  }
-  try {
-    for (auto& [dst, src] : outputCopies_) {
-      dst.copy_(src, /*non_blocking=*/true);
-    }
-  } catch (const std::exception& e) {
-    failOutputCopy(e.what());
-    throw;
-  }
-  outputCopies_.clear();
-}
-
-void WorkNCCL::recordTensorStreams() {
-  // A failed handle can be dropped before the communication stream retires.
-  const auto retain = [&](const at::Tensor& t) {
-    if (t.device() == state_->stream.device()) {
-      c10::cuda::CUDACachingAllocator::recordStream(
-          t.storage().data_ptr(), state_->stream);
-    }
-  };
-  {
-    std::lock_guard lock(inputTensors_->mutex);
-    for (const auto& t : inputTensors_->tensors) {
-      retain(t);
-    }
-  }
-  for (const auto& t : outputs_) {
-    retain(t);
-  }
-  for (const auto& [dst, src] : outputCopies_) {
-    retain(dst);
-    retain(src);
-  }
-}
-
-void WorkNCCL::failOutputCopy(const std::string& error) {
-  recordTensorStreams();
-  outputCopyFailed_ = true;
-  state_->setTerminalStatus(WorkStatus::ERROR, error);
-  if (copyErrorParent_) {
-    copyErrorParent_->failOutputCopy(error);
-  }
-}
-
-void WorkNCCL::finishProfiling() {
-  if (recordFunction_ && recordFunction_->isActive()) {
-    recordFunction_->end();
+    dst.copy_(src, /*non_blocking=*/true);
   }
 }
 
 void WorkNCCL::recordEnd() {
   state_->events->end->record(state_->stream);
-  state_->endEventRecorded.store(true, std::memory_order_release);
+
+  if (recordFunction_ && recordFunction_->isActive()) {
+    recordFunction_->end();
+  }
 }
 
 bool WorkNCCL::State::setTerminalStatus(
@@ -337,10 +313,6 @@ void WorkNCCL::setChildren(std::vector<c10::intrusive_ptr<WorkNCCL>> children) {
   }
   for (const auto& child : children) {
     inputTensors_->append(*child->inputTensors_);
-    if (!child->outputCopies_.empty()) {
-      child->copyErrorParent_ =
-          c10::intrusive_ptr<WorkNCCL>::unsafe_reclaim_from_nonowning(this);
-    }
   }
 }
 
@@ -400,7 +372,7 @@ WorkNCCL::WorkStatus WorkNCCL::State::checkStatus(
     return status();
   }
 
-  if (!endEventRecorded.load(std::memory_order_acquire)) {
+  if (queuedInGroup.load(std::memory_order_acquire)) {
     return current;
   }
 
@@ -453,11 +425,6 @@ bool WorkNCCL::isCompleted() {
       current == WorkStatus::TIMEDOUT;
 }
 
-bool WorkNCCL::isPendingCoalesced() {
-  return acceptedInGroup_ && !state_->endEventRecorded.load() && isSuccess() &&
-      state_->comm->getError() == ErrorType::SUCCESS;
-}
-
 bool WorkNCCL::isSuccess() const {
   WorkStatus s = status();
   return s != WorkStatus::ERROR && s != WorkStatus::TIMEDOUT;
@@ -472,10 +439,6 @@ void WorkNCCL::synchronizeInternal() {
   if (local_state == WorkStatus::ERROR || local_state == WorkStatus::TIMEDOUT) {
     return;
   }
-
-  TORCH_CHECK(
-      state_->endEventRecorded.load(std::memory_order_acquire),
-      "End the NCCL coalescing window before synchronizing this work");
 
   TracingGuard tracingGuard(
       std::string(state_->comm->getCommName()),
@@ -513,16 +476,9 @@ void WorkNCCL::synchronizeInternal() {
 }
 
 bool WorkNCCL::wait(std::chrono::milliseconds timeout) {
-  // Synchronous Python collectives wait here inside device coalescing windows.
-  // The window's work owns their synchronization after the group is issued.
-  if (!state_->endEventRecorded.load(std::memory_order_acquire)) {
-    const auto current = checkStatus();
-    if (current == WorkStatus::ERROR || current == WorkStatus::TIMEDOUT) {
-      std::rethrow_exception(exception());
-    }
-    TORCH_CHECK(
-        deferSyncWait_ && timeout == kNoTimeout,
-        "End the NCCL coalescing window before waiting on this work");
+  if (state_->queuedInGroup.load(std::memory_order_acquire)) {
+    // NCCL launches nothing until the coalescing group ends, so there is no
+    // completion to wait for yet. Wait on the work the window returns.
     return true;
   }
   synchronize();
@@ -556,7 +512,7 @@ bool WorkNCCL::wait(std::chrono::milliseconds timeout) {
   // callbacks run inside reconfigure(), which holds reconfigure_mutex_.
   if (state_->blockingWait &&
       (current == WorkStatus::TIMEDOUT || current == WorkStatus::ERROR) &&
-      !state_->cancelledByReconfigure && !outputCopyFailed_) {
+      !state_->cancelledByReconfigure) {
     state_->comm->handleBlockingWaitFailure(current, state_->reconfigureUuid);
   }
   if (state_->blockingWait) {
@@ -591,8 +547,7 @@ float WorkNCCL::State::getDuration() {
       "getDuration only works if timing was enabled, see ProcessGroup::_enable_collectives_timing");
   TORCH_CHECK(events->start && events->end, "getDuration requires CUDA events");
   TORCH_CHECK(
-      endEventRecorded.load(std::memory_order_acquire) &&
-          events->end->isCreated() && events->end->query(),
+      !queuedInGroup && events->end->isCreated() && events->end->query(),
       "getDuration only works after the work has completed");
   std::shared_ptr<Events> start_events;
   {
@@ -606,84 +561,51 @@ uint64_t WorkNCCL::getSequencenumber() const {
   return state_->seq;
 }
 
-c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getPendingCoalescedFuture(
-    ::c10d::Work& work) {
-  auto* nccl = dynamic_cast<WorkNCCL*>(&work);
-  if (nccl && nccl->coalescedSize_ && !nccl->state_->endEventRecorded.load() &&
-      !nccl->exception()) {
-    return nccl->getOrCreateFuture();
-  }
-  return nullptr;
-}
-
-c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getOrCreateFuture() {
+c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFuture() {
   if (future_) {
     return future_;
   }
+  // The future could not complete while its caller waits inside the window.
+  TORCH_CHECK(
+      !state_->queuedInGroup.load(std::memory_order_acquire),
+      "End the NCCL coalescing window before requesting this work's future");
+
   std::vector<c10::Device> devices;
   for (const auto& tensor : outputs_) {
     if (tensor.device().type() != c10::DeviceType::CPU) {
       devices.push_back(tensor.device());
+      break;
     }
   }
   future_ = c10::make_intrusive<c10::ivalue::Future>(
       c10::ListType::create(c10::TensorType::get()), devices);
 
-  return future_;
-}
-
-c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFuture() {
-  TORCH_CHECK(
-      state_->endEventRecorded.load() || exception(),
-      "End the NCCL coalescing window before requesting a work future");
-  getOrCreateFuture();
-  completeFuture();
-  return future_;
-}
-
-void WorkNCCL::finishCoalescedWork() {
-  if (!state_->endEventRecorded.load() && !exception()) {
-    // An unissued work never reaches the watchdog queue.
-    const auto error = state_->comm->getError();
-    state_->setTerminalStatus(
-        error == ::c10d::ErrorType::TIMEOUT ? WorkStatus::TIMEDOUT
-                                            : WorkStatus::ERROR);
-  }
-  const auto current = status();
-  if (current == WorkStatus::TIMEDOUT || current == WorkStatus::ERROR) {
-    state_->releaseEphemeralTimeout();
-    state_->publishResult();
-  }
-  completeFuture();
-}
-
-void WorkNCCL::completeFuture() {
-  if (!future_ || future_->completed()) {
-    return;
-  }
-  if (auto error = exception()) {
-    future_->setError(error);
-    return;
-  }
-  try {
-    if (future_->devices().empty()) {
-      synchronize();
-    } else {
-      // Record the future's events after the collective and its output copies.
-      at::cuda::CUDAStreamGuard guard(state_->stream);
-      for (const auto& dev : future_->devices()) {
-        if (dev != state_->stream.device()) {
-          state_->events->end->block(
-              at::cuda::getCurrentCUDAStream(dev.index()));
-        }
-      }
-      future_->markCompleted(c10::IValue(outputs_));
-      return;
-    }
+  // Without a device the future records no CUDA event, so order the current
+  // stream here instead (this includes barriers, which have no outputs).
+  if (devices.empty()) {
+    synchronize();
     future_->markCompleted(c10::IValue(outputs_));
-  } catch (...) {
-    future_->setErrorIfNeeded(std::current_exception());
+    return future_;
   }
+
+  // Complete on the stream that last wrote the outputs (the collective's
+  // stream unless the backend copied them on another), so the future's events
+  // come after those writes: consumers are ordered after them when they wait
+  // on the future, and the caller's stream is not blocked here (DDP calls
+  // getFuture() right after launching each bucket's allreduce).
+  at::cuda::CUDAStreamGuard guard(outputsStream_.value_or(state_->stream));
+  future_->markCompleted(c10::IValue(outputs_));
+  return future_;
+}
+
+void WorkNCCL::failQueued() {
+  const bool timed_out = state_->comm->getError() == ErrorType::TIMEOUT;
+  state_->setTerminalStatus(
+      timed_out ? WorkStatus::TIMEDOUT : WorkStatus::ERROR,
+      "NCCL coalescing window was cancelled");
+  state_->queuedInGroup = false;
+  state_->releaseEphemeralTimeout();
+  state_->publishResult();
 }
 
 c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFutureResult() {
