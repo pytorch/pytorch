@@ -5293,7 +5293,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         )
         if free_symbol_is_type(index, TritonSymbols.reduction_types):
             return None
-        # The run axis is the last (reduction) axis, as ReductionRunLoad.expand assumes.
+        # The run axis is the last (reduction) axis, as ReductionRunLoad.expand
+        # assumes. Like the reduction range entries, the run index depends only
+        # on the reduction axis, so it goes in self.body, which mix-order
+        # kernels emit before their row loop.
         ndim = self.triton_tensor_ndim()
         run_index = self.cse.generate(
             self.body,
