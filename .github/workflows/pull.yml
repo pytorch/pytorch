@@ -276,6 +276,48 @@ jobs:
     secrets: inherit
 
   # ╠══════════════════════════════════════════════════════════════════════╣
+  # ║ linux-jammy-py3.11-gcc11-zendnn (build + test on AMD Zen)            ║
+  # ╠══════════════════════════════════════════════════════════════════════╣
+
+  linux-jammy-py3_11-gcc11-zendnn-build:
+    if: ${{ needs.job-filter.outputs.jobs == '' || contains(needs.job-filter.outputs.jobs, ' linux-jammy-py3.11-gcc11-zendnn ') }}
+    name: linux-jammy-py3.11-gcc11-zendnn
+    uses: ./.github/workflows/_linux-build.yml
+    needs:
+      - get-label-type
+      - job-filter
+    with:
+      runner_prefix: "${{ needs.get-label-type.outputs.label-type }}"
+      lf_runners: "${{ needs.get-label-type.outputs.lf-runners }}"
+      build-environment: linux-jammy-py3.11-gcc11-zendnn
+      docker-image-name: ci-image:pytorch-linux-jammy-py3.11-clang21
+      ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      test-matrix: |
+        { include: [
+          { config: "zendnn", shard: 1, num_shards: 1, runner: "${{ needs.get-label-type.outputs.label-type }}l-x86aavx512-8-64" },
+        ]}
+      python-version: "3.11"
+      compiler: gcc11
+    secrets: inherit
+
+  linux-jammy-py3_11-gcc11-zendnn-test:
+    if: ${{ needs.job-filter.outputs.jobs == '' || contains(needs.job-filter.outputs.jobs, ' linux-jammy-py3.11-gcc11-zendnn ') }}
+    name: linux-jammy-py3.11-gcc11-zendnn
+    uses: ./.github/workflows/_linux-test.yml
+    needs:
+      - linux-jammy-py3_11-gcc11-zendnn-build
+      - target-determination
+      - job-filter
+      - get-label-type
+    with:
+      build-environment: ${{ needs.linux-jammy-py3_11-gcc11-zendnn-build.outputs.build-environment }}
+      docker-image: ${{ needs.linux-jammy-py3_11-gcc11-zendnn-build.outputs.docker-image }}
+      test-matrix: ${{ needs.linux-jammy-py3_11-gcc11-zendnn-build.outputs.test-matrix }}
+      python-version: "3.11"
+      compiler: gcc11
+    secrets: inherit
+
+  # ╠══════════════════════════════════════════════════════════════════════╣
   # ║ linux-jammy-py3.11-clang21-asan (build + test)                       ║
   # ╠══════════════════════════════════════════════════════════════════════╣
 
