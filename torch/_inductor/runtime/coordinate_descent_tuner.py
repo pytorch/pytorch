@@ -180,6 +180,10 @@ class CoordescTuner:
         if isinstance(field_limits, dict) and name in field_limits:
             return val > field_limits[name]
 
+        max_xblock = self.inductor_meta.get("max_xblock")
+        if name == "XBLOCK" and max_xblock is not None and val > max_xblock:
+            return True
+
         block_suffix = "BLOCK"
         if name.endswith(block_suffix):
             prefix = block_to_prefix(name)

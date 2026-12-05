@@ -671,7 +671,19 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
 
         self.rsplit_size = 0
         self.min_xblock: int | None = None
+        self.max_xblock: int | None = None
         self.min_rblock: int | None = None
+        analysis = self.features.coalesce_analysis
+        split = analysis.suggested_split if analysis is not None else None
+        if (
+            split is not None
+            and not split.coalescing
+            and not self.inside_reduction
+            and self.tiling.get("x") == split.tiling_factor
+        ):
+            from ..tiling_utils import DIVMOD_SPLIT_XBLOCK_RANGE
+
+            self.min_xblock, self.max_xblock = DIVMOD_SPLIT_XBLOCK_RANGE
         self.saved_partial_accumulate: list[PartialAccumulate] = []
         self._index_dtype = self.features.select_index_dtype()
 
@@ -6482,6 +6494,7 @@ class SIMDScheduling(BaseScheduling):
 
             splits = []
             split_scores = []
+            divmod_split = False
             prod = 1
             prev_var_coalesced_score = 0
 
@@ -6503,7 +6516,9 @@ class SIMDScheduling(BaseScheduling):
                     remainder = FloorDiv(v_range, var_tiling.tiling_factor)
 
                     splits.append(prod * remainder)
-                    split_scores.append(var_tiling.score)
+                    # A split that only removes runtime div/mod coalesces nothing.
+                    divmod_split = not var_tiling.coalescing
+                    split_scores.append(0 if divmod_split else var_tiling.score)
 
                     splits.append(tile)
                     split_scores.append(coalesce_analysis.coalesced_by_var.get(v, 0))
@@ -6533,7 +6548,9 @@ class SIMDScheduling(BaseScheduling):
                 s = min(s, 8)
                 split_scores[i] = int(split_scores[i] * s / 8)
 
-            sub_split = _SubSplit(splits, split_scores, coalesced_memory)
+            sub_split = _SubSplit(
+                splits, split_scores, coalesced_memory, divmod_split=divmod_split
+            )
             scored_sub_split[key] = sub_split
             return sub_split
 
@@ -6592,6 +6609,7 @@ class SIMDScheduling(BaseScheduling):
             candidate = CandidateTiling(
                 cls.create_tiling(pw.splits, red.splits),
                 score=sum(pw.split_scores) + sum(red.split_scores),
+                divmod_split=pw.divmod_split or red.divmod_split,
             )
             tiling_score = cls.create_tiling(pw.split_scores, red.split_scores)
             tilings.append(
@@ -6640,8 +6658,18 @@ class SIMDScheduling(BaseScheduling):
                 ),
             )
 
+        ranked = sorted(tilings, key=score_mod)
+        # The div/mod-removing split goes right before the first tiling that
+        # coalesces no more memory than it does, so it only breaks ties.
+        if split := next((t for t in ranked if t[0].divmod_split), None):
+            ranked.remove(split)
+            pos = next(
+                (i for i, t in enumerate(ranked) if t[2] <= split[2]), len(ranked)
+            )
+            ranked.insert(pos, split)
+
         # apply penalty for longer tilings that don't increase score much
-        for cand, tiling_score, coalesced_memory in sorted(tilings, key=score_mod):
+        for cand, tiling_score, coalesced_memory in ranked:
             if (
                 cls.tiling_is_compatible(
                     node_schedule, pointwise_numel, reduction_numel, cand.tiling
@@ -7033,6 +7061,8 @@ class _SubSplit:
     split_scores: list[int]
     # Absolute coalesced memory, comparable across kernels.
     coalesced_memory: int
+    # Splits a var at a symbolic size to remove runtime div/mod, not to coalesce.
+    divmod_split: bool = False
 
 
 # Use a fixed 16x heuristic for uncoalesced memory traffic.
@@ -7069,6 +7099,7 @@ class CandidateTiling:
     tiling: dict[str, sympy.Expr]
     score: int  # higher is better
     name: str | None = None
+    divmod_split: bool = False
 
     @staticmethod
     def is_good_size(s):

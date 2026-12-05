@@ -8248,6 +8248,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             out["tiling_scores"] = self.tiling_scores
         if self.min_xblock is not None:
             out["min_xblock"] = self.min_xblock
+        if self.max_xblock is not None:
+            out["max_xblock"] = self.max_xblock
         if self.min_rblock is not None:
             out["min_rblock"] = self.min_rblock
         if self.cooperative_reduction:

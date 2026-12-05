@@ -4278,6 +4278,36 @@ def unique_configs(configs: list[Config]):
     return pruned_configs
 
 
+def _enforce_pointwise_config_xblock_range(
+    configs: list[Config],
+    size_hints: dict[str, int],
+    inductor_meta: InductorMeta,
+) -> list[Config]:
+    min_xblock = inductor_meta.get("min_xblock")
+    max_xblock = inductor_meta.get("max_xblock")
+    if min_xblock is None and max_xblock is None:
+        return configs
+    max_yblock = min(size_hints.get("y", 1), TRITON_MAX_BLOCK["Y"])
+    adjusted_configs: list[Config] = []
+    for original in configs:
+        cfg = copy.deepcopy(original)
+        xblock = cfg.kwargs.get("XBLOCK")
+        if xblock is not None:
+            new_xblock = max(xblock, min_xblock or 1)
+            new_xblock = min(new_xblock, max_xblock or new_xblock)
+            cfg.kwargs["XBLOCK"] = new_xblock
+            # Keep the block's element count by moving the change onto y.
+            if (yblock := cfg.kwargs.get("YBLOCK")) is not None:
+                new_yblock = max(1, min(yblock * xblock // new_xblock, max_yblock))
+                cfg.kwargs["YBLOCK"] = new_yblock
+                # A block capped by the y size hint needs fewer warps.
+                shrink = (xblock * yblock) // (new_xblock * new_yblock)
+                if shrink > 1:
+                    cfg.num_warps = max(1, cfg.num_warps // shrink)
+        adjusted_configs.append(cfg)
+    return unique_configs(adjusted_configs)
+
+
 def check_config(cfg, *, xnumel=None, ynumel=None, z0_numel=None, size_hints=None):
     numels = {"x": xnumel, "y": ynumel, "z0_": z0_numel, **(size_hints or {})}
     for prefix, numel in numels.items():
@@ -4933,6 +4963,7 @@ def _combo_coordesc_meta(
     for i in order:
         size_hints_i = combo_meta[f"size_hints_{i}"]
         min_block_sizes = _combo_coordesc_min_block_sizes(combo_meta, i)
+        max_xblock = combo_meta.get(f"inductor_meta_{i}", {}).get("max_xblock")
         for key in block_config:
             if key not in block_arg_names or key.rsplit("_", 1)[-1] != str(i):
                 continue
@@ -4942,6 +4973,8 @@ def _combo_coordesc_meta(
             if prefix in size_hints_i:
                 max_block = get_max_block(prefix, TRITON_MAX_BLOCK)
                 field_limits[key] = min(max_block, size_hints_i[prefix])
+            if block_key == "XBLOCK" and max_xblock is not None:
+                field_limits[key] = min(field_limits.get(key, max_xblock), max_xblock)
             if block_key in min_block_sizes:
                 field_minimums[key] = min_block_sizes[block_key]
     return field_order, field_limits, field_minimums
@@ -5336,6 +5369,7 @@ def pointwise(
         tile_hint=tile_hint,
         inductor_meta=inductor_meta,
     )
+    configs = _enforce_pointwise_config_xblock_range(configs, size_hints, inductor_meta)
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
     if return_configs:
