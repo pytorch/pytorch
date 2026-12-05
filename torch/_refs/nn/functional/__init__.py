@@ -328,9 +328,7 @@ def channel_shuffle(input: TensorLikeType, groups: int) -> TensorLikeType:
     dhw = input.shape[2:]
 
     device = device_hint(input)
-    if input.numel() == 0 or (
-        device == "cuda" and (groups == 1 or groups == c)
-    ):
+    if input.numel() == 0 or (device == "cuda" and (groups == 1 or groups == c)):
         return input.view(input.shape)
 
     out = input.reshape(n, groups, cg, *dhw).transpose(1, 2).reshape(input.shape)
