@@ -775,7 +775,7 @@ __global__ void inner_contiguous_elementwise_kernel(
 
 template <typename traits, size_t... I>
 constexpr bool inner_contiguous_all_16bit(std::index_sequence<I...>) {
-  return sizeof(typename traits::result_type) == 2 &&
+  return traits::arity <= 2 && sizeof(typename traits::result_type) == 2 &&
       ((sizeof(typename traits::template arg<I>::type) == 2) && ...);
 }
 
@@ -788,8 +788,9 @@ static bool try_launch_inner_contiguous_kernel(
     const array_t& data) {
   using traits = function_traits<func_t>;
   constexpr int ntensors = traits::arity + 1;
-  // Limited to 16-bit types: wider types are already bandwidth-bound on the
-  // generic path, and this bounds the number of extra kernel instantiations.
+  // Limited to 16-bit unary and binary functors: wider types are already
+  // bandwidth-bound on the generic path, so are ops reading three or more
+  // tensors, and this bounds the number of extra kernel instantiations.
   if constexpr (!inner_contiguous_all_16bit<traits>(
                     std::make_index_sequence<traits::arity>{})) {
     return false;

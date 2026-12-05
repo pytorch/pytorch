@@ -4910,6 +4910,44 @@ class TestBinaryUfuncsCUDA(TestCase):
             result_neg, torch.tensor([-1.0, -1.0], dtype=dtype, device=device)
         )
 
+    @dtypes(torch.float16, torch.bfloat16)
+    def test_inner_contiguous_views(self, device, dtype):
+        # Chunk and slice views with a unit-stride inner dim. On ROCm, 16-bit
+        # ops on them take a vectorized kernel when every stride and pointer is
+        # 16-byte aligned; a 1-element offset must fall back.
+        x = make_tensor((128, 1032), dtype=dtype, device=device)
+        a, b = x[:, :512], x[:, 512:1024]
+        c, d = x[:, 1:513], x[:, 513:1025]
+        bias = make_tensor((512,), dtype=dtype, device=device)
+        ops = {
+            "add": lambda p, q: p + q,
+            "mul": lambda p, q: p * q,
+            "bias": lambda p, q: p + bias,
+            "tanh": lambda p, q: torch.tanh(p),
+            "gelu": lambda p, q: torch.nn.functional.gelu(p),
+        }
+        for (p, q), (name, op) in product(((a, b), (c, d)), ops.items()):
+            self.assertEqual(
+                op(p, q), op(p.contiguous(), q.contiguous()), atol=0, rtol=0, msg=name
+            )
+
+        if torch.version.hip is None:
+            return
+
+        def launches_inner_contiguous(fn):
+            with torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CUDA]
+            ) as prof:
+                fn()
+                torch.cuda.synchronize()
+            return any(
+                "inner_contiguous_elementwise_kernel" in e.name for e in prof.events()
+            )
+
+        for name, op in ops.items():
+            self.assertTrue(launches_inner_contiguous(lambda: op(a, b)), msg=name)
+            self.assertFalse(launches_inner_contiguous(lambda: op(c, d)), msg=name)
+
 
 tensor_binary_ops = [
     "__lt__",
