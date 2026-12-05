@@ -6,6 +6,8 @@ from typing import cast
 import torch
 from torch._ops import OpOverload
 from torch._prims_common import IntLike
+from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor._api import DTensor as _DTensor
 from torch.distributed.tensor._dtensor_spec import DTensorSpec
 from torch.distributed.tensor._op_schema import (
     ArgsType,
@@ -24,21 +26,21 @@ from torch.distributed.tensor._ops.single_dim_strategy import (
 )
 from torch.distributed.tensor._ops.utils import (
     generate_redistribute_costs,
-    is_tensor_dim_sharded,
     normalize_dim,
+    partial_needs_reduce_for_dtype_cast,
     register_op_strategy,
     shift_shard_dims_after_insert,
-    shift_shard_dims_after_remove,
 )
 from torch.distributed.tensor.placement_types import (
     _is_shard_like,
     _MaskPartial,
+    _StridedShard,
     Partial,
     Placement,
     Replicate,
     Shard,
 )
-from torch.fx.experimental.symbolic_shapes import statically_known_true
+from torch.fx.experimental.symbolic_shapes import guard_or_false, statically_known_true
 
 
 aten = torch.ops.aten
@@ -54,8 +56,6 @@ _PARTIAL_PASS_THROUGH_REDUCE_OPS = ("sum", "avg", "min", "max")
         aten.detach.default,
         aten.detach_.default,
         aten.alias.default,
-        aten.fill_.Scalar,
-        aten.view.dtype,
         aten.zero_.default,
         prims.view_of.default,
     ],
@@ -81,19 +81,181 @@ def propagate_single_input_single_dim_strategy(
     return strategies
 
 
-def _partial_needs_reduce_for_dtype_cast(
-    reduce_op: str,
-    src_dtype: torch.dtype,
-    target_dtype: torch.dtype | None,
-) -> bool:
-    """Return True when reduce_op does not commute with the dtype cast."""
-    if target_dtype is None or src_dtype == target_dtype:
-        return False
-    if target_dtype == torch.bool:
-        return True
-    if reduce_op in ("max", "min"):
-        return False
-    return src_dtype.is_floating_point and not target_dtype.is_floating_point
+@register_single_dim_strategy(
+    aten.fill_.Scalar,
+    allow_unbacked_sharding=True,
+    allow_uneven_sharding=True,
+)
+def fill_single_dim_strategy(
+    op: OpOverload, args_schema: ArgsType, kwargs_schema: KwargsType
+) -> list[list[Placement | _ShardingPlaceholder]]:
+    """Every rank writes the same value, so only idempotent reductions pass through.
+
+    Valid single-dim strategies (input -> output):
+      S(d)    -> S(d)     for every dim d
+      P(avg)  -> P(avg)
+      P(min)  -> P(min)
+      P(max)  -> P(max)
+
+    P(sum) would reduce to the value times the size of the Partial mesh dims.
+    A zero fill of a P(sum) input (or any fill when those mesh dims have size
+    1) is still exact; _fill_partial_sum_handler handles it before
+    propagation, so the strategy (and the sharding cache key) does not depend
+    on the value.
+    """
+    input_meta = cast(TensorMeta, args_schema[0])
+    strategies: list[list[Placement | _ShardingPlaceholder]] = [
+        [_ShardingPlaceholder(dim), _ShardingPlaceholder(dim)]
+        for dim in range(len(input_meta.shape))
+    ]
+    for reduce_op in ("avg", "min", "max"):
+        strategies.append([Partial(reduce_op), Partial(reduce_op)])
+    return strategies
+
+
+def _fill_partial_sum_handler(
+    op_call: OpOverload, args: tuple[object, ...], kwargs: dict[str, object]
+) -> object:
+    """fill_ of a DTensor with a pending Partial("sum") reduction.
+
+    Filling with zero keeps the pending sum exact (sum of zeros), so it fills
+    the local tensors in place, like zero_. So does any fill when the
+    Partial("sum") mesh dims all have size 1. Otherwise a nonzero value cannot
+    be written in place: every rank would write it, so the sum would give the
+    value times the size of the Partial mesh dims. Other inputs dispatch as
+    usual.
+    """
+    # Runs before the sharding cache lookup on every DTensor fill_, so keep the
+    # common (no Partial("sum")) path cheap.
+    self = cast(_DTensor, args[0])
+    spec = self._spec
+    partial_sum_ranks: int | None = None
+    for mesh_dim, placement in enumerate(spec.placements):
+        if isinstance(placement, Partial) and placement.reduce_op == "sum":
+            partial_sum_ranks = (partial_sum_ranks or 1) * spec.mesh.size(mesh_dim)
+    if partial_sum_ranks is None:
+        return NotImplemented
+    value = cast(
+        int | float | bool | complex, args[1] if len(args) > 1 else kwargs["value"]
+    )
+    if partial_sum_ranks != 1 and not guard_or_false(value == 0):
+        raise RuntimeError(
+            f"{op_call}: cannot fill a DTensor with placements {spec.placements} "
+            "in place with a nonzero value. Every rank would write the value, so "
+            "the pending Partial reduction would combine them (the value times "
+            "the size of the Partial mesh dims for sum). Use "
+            "`t = torch.full_like(t, value)` instead (no communication needed), "
+            "or reduce the pending sum first by redistributing to Replicate() "
+            "and fill the result."
+        )
+    self._local_tensor.fill_(value)
+    return self
+
+
+def _view_dtype_redistribute_reason(
+    spec: DTensorSpec, dtype: torch.dtype
+) -> str | None:
+    """Why viewing ``spec`` as ``dtype`` would need a redistribution, or None.
+
+    A view must keep the input placements: redistributing first would return
+    a result that no longer aliases the input.
+    """
+    meta = spec.tensor_meta
+    if meta is None or dtype == meta.dtype:
+        return None
+    if any(p.is_partial() for p in spec.placements):
+        return (
+            "the input has a pending Partial reduction, and reinterpreting the "
+            "bits of unreduced values does not commute with the reduction"
+        )
+    ndim = len(meta.shape)
+    if dtype.itemsize == meta.dtype.itemsize or ndim == 0:
+        return None
+    # A new element size rescales each rank's last dim on its own. That only
+    # matches the global chunking when both the input and the output last dim
+    # are evenly sharded.
+    # Same count as is_tensor_evenly_shardable_on_dim: a _StridedShard's
+    # split_factor is already covered by the shards after it (e.g.
+    # (_StridedShard(d, sf=tp), Shard(d)) has dp * tp pieces), but its
+    # split_factor groups must split evenly too. guard_or_false: an unknown
+    # (symbolic) size counts as uneven rather than adding a guard.
+    num_shards = 1
+    divisors: list[int | torch.SymInt] = []
+    for mesh_dim, placement in enumerate(spec.placements):
+        if _is_shard_like(placement) and placement.dim == ndim - 1:
+            num_shards *= spec.mesh.size(mesh_dim)
+            if isinstance(placement, _StridedShard):
+                divisors.append(placement.split_factor * num_shards)
+    if num_shards == 1:
+        return None
+    divisors.append(num_shards)
+    in_size = cast(int, meta.shape[-1])
+    out_size = in_size * meta.dtype.itemsize // dtype.itemsize
+    if all(
+        guard_or_false(size % divisor == 0)
+        for size in (in_size, out_size)
+        for divisor in divisors
+    ):
+        return None
+    return (
+        f"the element size changes from {meta.dtype.itemsize} to "
+        f"{dtype.itemsize} bytes and the last dim (size {in_size} -> "
+        f"{out_size}) is not evenly sharded into {num_shards} shards, so the "
+        "local views would not match the global layout"
+    )
+
+
+@register_op_strategy(aten.view.dtype, schema_info=RuntimeSchemaInfo(1))
+def view_dtype_strategy(op_schema: OpSchema) -> StrategyType:
+    """view(dtype) keeps the input placements, or raises.
+
+    It is a view, so like the other view ops (strict_view in _view_ops.py) it
+    never redistributes its input; that would break aliasing (writes through
+    the result would not reach the input). The placements are kept when:
+      - the dtype is unchanged (any placement), or
+      - the input has no Partial placement (reinterpreting bits commutes with
+        no reduction) and, if the element size changes, the last dim is
+        evenly sharded before and after the view.
+    Otherwise this raises and asks the user to redistribute first.
+    """
+    input_strategy = cast(OpStrategy, op_schema.args_schema[0])
+    dtype = cast(torch.dtype, op_schema.args_schema[1])
+    output_strategy = OpStrategy([])
+    for input_op_spec in input_strategy.strategies:
+        input_spec = input_op_spec.output_spec
+        reason = _view_dtype_redistribute_reason(input_spec, dtype)
+        if reason is not None:
+            raise RuntimeError(
+                f"{op_schema.op}: cannot view a DTensor with placements "
+                f"{input_spec.placements} as {dtype}: {reason}. The view would "
+                "require redistributing the input, which would break aliasing "
+                "with it. Please redistribute the tensor first (e.g. to "
+                "Replicate(), or to an even sharding of the last dim)."
+            )
+        # Same placements and shard order as the input.
+        if input_spec.use_strided_shard_as_shard_order:
+            output_spec = DTensorSpec(
+                input_spec.mesh,
+                input_spec.placements,
+                use_strided_shard_as_shard_order=True,
+            )
+        else:
+            output_spec = DTensorSpec(
+                input_spec.mesh,
+                input_spec.placements,
+                shard_order=input_spec.shard_order,
+                use_strided_shard_as_shard_order=False,
+            )
+        output_strategy.strategies.append(
+            OpSpec(
+                output_specs=output_spec,
+                input_specs=(input_spec,),
+                redistribute_cost=[
+                    generate_redistribute_costs(input_strategy, input_spec)
+                ],
+            )
+        )
+    return output_strategy
 
 
 @register_single_dim_strategy(
@@ -113,9 +275,26 @@ def _to_copy_single_dim_strategy(
     for dim in range(len(input_meta.shape)):
         strategies.append([_ShardingPlaceholder(dim), _ShardingPlaceholder(dim)])
     for reduce_op in _PARTIAL_PASS_THROUGH_REDUCE_OPS:
-        if not _partial_needs_reduce_for_dtype_cast(reduce_op, src_dtype, target_dtype):
+        if not partial_needs_reduce_for_dtype_cast(reduce_op, src_dtype, target_dtype):
             strategies.append([Partial(reduce_op), Partial(reduce_op)])
     return strategies
+
+
+@register_single_dim_strategy(
+    aten.to.dtype,
+    schema_info=RuntimeSchemaInfo(1),
+    allow_unbacked_sharding=True,
+    allow_uneven_sharding=True,
+)
+def to_dtype_single_dim_strategy(
+    op: OpOverload, args_schema: ArgsType, kwargs_schema: KwargsType
+) -> list[list[Placement | _ShardingPlaceholder]]:
+    """Use _to_copy's rules for aten.to.dtype.
+
+    aten.to.dtype reaches DTensor only where it does not decompose to _to_copy
+    (e.g. under inference_mode), and must place its result the same way.
+    """
+    return _to_copy_single_dim_strategy(op, args_schema[:1], {"dtype": args_schema[1]})
 
 
 @register_single_dim_strategy(
@@ -256,15 +435,17 @@ def bucketize_single_dim_strategy(
 ) -> list[list[Placement | _ShardingPlaceholder]]:
     """Bucketize returns indices into a sorted boundary tensor.
 
-    Three families of strategies:
+    Two families of strategies:
     1. Shard the input (and output) on any dim, keep boundaries replicated.
     2. Shard boundaries on dim 0, replicate input, output is Partial("sum").
        Each rank counts how many of its local boundary values each input
        element exceeds; summing across ranks gives the correct global index.
-    3. Partial("max") or Partial("min") input with replicated boundaries.
-       Bucketize is monotonically non-decreasing in its input, so reducing
-       local bucket indices with max (or min) across ranks gives the same
-       result as bucketizing the reduced input values.
+
+    Partial("max")/Partial("min") inputs are not passed through even though
+    bucketize is non-decreasing: it maps NaN to the last bucket, and whether
+    that bucket wins the reduction depends on the backend (NCCL's all_reduce
+    MAX/MIN ignores NaN), so P(min) breaks under NaN propagation and P(max)
+    breaks on NCCL.
     """
     input_meta, _boundaries_meta = args_schema
     if not isinstance(input_meta, TensorMeta):
@@ -275,8 +456,6 @@ def bucketize_single_dim_strategy(
             [_ShardingPlaceholder(dim), _ShardingPlaceholder(dim), Replicate()]
         )
     strategies.append([Partial("sum"), Replicate(), _ShardingPlaceholder(0)])
-    for reduce_op in ("max", "min"):
-        strategies.append([Partial(reduce_op), Partial(reduce_op), Replicate()])
     return strategies
 
 
@@ -1234,47 +1413,79 @@ def split_single_dim_strategy(
     return strategies
 
 
-# TODO: fix remaining failures in xfail("unbind") in test_dtensor_ops.py
-#       and remove this xfail item
-@register_op_strategy(aten.unbind.int, schema_info=RuntimeSchemaInfo(1))
-def gen_unbind_strategy(op_schema: OpSchema) -> StrategyType:
-    """Forward all shardings except the unbind dimension."""
-    input_strategy = op_schema.args_schema[0]
-    if not isinstance(input_strategy, OpStrategy):
-        raise AssertionError(f"Expected OpStrategy, got {type(input_strategy)}")
-    input_ndim = input_strategy.ndim
-    input_shape = input_strategy.shape
+def _unbind_strategy_preserves_input_placements(
+    _mesh: DeviceMesh,
+    op_schema: OpSchema,
+    candidate_input_specs: list[DTensorSpec],
+    _output_specs: DTensorSpec | tuple[DTensorSpec | None, ...],
+) -> bool:
+    """Reject strategies that would implicitly redistribute the unbind input.
+
+    ``candidate_input_specs`` contains the placements required by a generated
+    strategy, while ``op_schema`` contains the runtime input placement. An exact
+    match ensures that this view operation cannot turn into a collective copy.
+    """
+    runtime_input_strategy = op_schema.args_schema[0]
+    if not isinstance(runtime_input_strategy, OpStrategy):
+        raise AssertionError(f"Expected OpStrategy, got {type(runtime_input_strategy)}")
+    if len(runtime_input_strategy.strategies) != 1:
+        raise AssertionError("Expected exactly one runtime input strategy")
+    # An input OpStrategy's output_spec describes the DTensor passed to this op.
+    runtime_input_spec = runtime_input_strategy.strategies[0].output_spec
     unbind_dim = (
         cast(int, op_schema.args_schema[1]) if len(op_schema.args_schema) > 1 else 0
     )
-    unbind_dim = normalize_dim(unbind_dim, input_ndim)
+    dim = normalize_dim(unbind_dim, runtime_input_spec.ndim)
+    if any(
+        _is_shard_like(placement) and placement.dim == dim
+        for placement in runtime_input_spec.placements
+    ):
+        raise RuntimeError(
+            f"Attempted to unbind along the sharded dimension {dim}. "
+            "Please redistribute the input explicitly before unbinding."
+        )
+    candidate_input_spec = candidate_input_specs[0]
+    return candidate_input_spec.placements == runtime_input_spec.placements
 
-    mesh = input_strategy.mesh
-    unbind_strategy = OpStrategy([])
-    for arg_strategy in input_strategy.strategies:
-        arg_spec = arg_strategy.output_spec
-        if is_tensor_dim_sharded(arg_spec, dim=unbind_dim):
-            raise RuntimeError(
-                f"Attempted to unbind along the sharded dimension {unbind_dim}. ",
-                "It cannot be performed without redistribution, which is disallowed "
-                "by the current operator.",
-            )
-        # Only add the strategy if the unbind dim is not sharded.
-        output_placements = shift_shard_dims_after_remove(
-            arg_spec.placements, unbind_dim
-        )
-        output_specs = tuple(
-            DTensorSpec(mesh, tuple(output_placements))
-            for _ in range(input_shape[unbind_dim])
-        )
-        unbind_strategy.strategies.append(
-            OpSpec(
-                output_specs=output_specs,
-                input_specs=(arg_spec,),
-                redistribute_cost=[[0.0] * len(input_strategy.strategies)],
-            )
-        )
-    return unbind_strategy
+
+@register_single_dim_strategy(
+    aten.unbind.int,
+    RuntimeSchemaInfo(1),
+    allow_unbacked_sharding=True,
+    allow_uneven_sharding=True,
+    full_mesh_strategy_filter=_unbind_strategy_preserves_input_placements,
+)
+def unbind_single_dim_strategy(
+    op: OpOverload, args_schema: ArgsType, kwargs_schema: KwargsType
+) -> list[list[Placement | _ShardingPlaceholder]]:
+    """Forward all shardings except the unbind dimension.
+
+    Unbinding removes unbind_dim, so a shard on input dim d moves to output
+    dim d when d is below unbind_dim and to d - 1 when d is above it.
+    Sharding the unbind_dim itself would require each output slice to know
+    global slice boundaries. Since unbind is a view, the strategy filter
+    rejects implicit redistribution and requires the caller to redistribute
+    explicitly.
+    """
+    input_meta = args_schema[0]
+    if not isinstance(input_meta, TensorMeta):
+        raise AssertionError(f"Expected TensorMeta, got {type(input_meta)}")
+    input_ndim = len(input_meta.shape)
+    unbind_dim = cast(int, args_schema[1]) if len(args_schema) > 1 else 0
+    dim = normalize_dim(unbind_dim, input_ndim)
+    num_outputs = input_meta.shape[dim]
+
+    strategies: list[list[Placement | _ShardingPlaceholder]] = []
+    for d in range(input_ndim):
+        if d != dim:
+            out_d = d if d < dim else d - 1
+            out_placement = _ShardingPlaceholder(out_d)
+            in_placement = _ShardingPlaceholder(d)
+            # pyrefly: ignore [bad-argument-type]
+            strategies.append([out_placement] * num_outputs + [in_placement])
+    for reduce_op in _PARTIAL_PASS_THROUGH_REDUCE_OPS:
+        strategies.append([Partial(reduce_op)] * (num_outputs + 1))
+    return strategies
 
 
 @register_single_dim_strategy(
@@ -1301,9 +1512,11 @@ def eye_out_single_dim_strategy(
 
 def _pass_through_partials(
     num_inputs: int = 1,
+    *,
+    reduce_ops: tuple[str, ...] = _PARTIAL_PASS_THROUGH_REDUCE_OPS,
 ) -> list[list[Placement | _ShardingPlaceholder]]:
-    """Pass-through strategies for all supported reduce ops."""
-    return [[Partial(op)] * (1 + num_inputs) for op in ("sum", "avg", "max", "min")]
+    """Pass-through strategies for reduce_ops (default: sum, avg, min and max)."""
+    return [[Partial(op)] * (1 + num_inputs) for op in reduce_ops]
 
 
 def _shard_inactive_dims(
@@ -1353,10 +1566,22 @@ def flip_single_dim_strategy(
 def fft_single_dim_strategy(
     op: OpOverload, args_schema: ArgsType, kwargs_schema: KwargsType
 ) -> list[list[Placement | _ShardingPlaceholder]]:
+    """Shard dims the FFT does not transform; pass Partial("sum"/"avg") through.
+
+    The DFT is linear, so it commutes with a pending sum or average but not
+    with a pending max or min: the DC bin sums its input, and the sum of
+    elementwise maxima is not the maximum of the per-rank sums.
+    """
     input_meta = args_schema[0]
     if not isinstance(input_meta, TensorMeta):
         raise AssertionError(f"Expected TensorMeta, got {type(input_meta)}")
     ndim = len(input_meta.shape)
     raw_dims = cast(list[int], args_schema[1])
     active_dims = {normalize_dim(d, ndim) for d in raw_dims}
-    return _shard_inactive_dims(ndim, active_dims) + _pass_through_partials()
+    linear_partials = _pass_through_partials(reduce_ops=Partial.LINEAR_REDUCE_OPS)
+    return _shard_inactive_dims(ndim, active_dims) + linear_partials
+
+
+_DTensor._op_dispatcher._custom_op_handlers[aten.fill_.Scalar] = (
+    _fill_partial_sum_handler
+)

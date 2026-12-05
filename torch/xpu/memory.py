@@ -36,6 +36,59 @@ def empty_cache() -> None:
         torch._C._xpu_emptyCache()
 
 
+def caching_allocator_alloc(
+    size: int, device: Device = None, stream: torch.Stream | int | None = None
+) -> int:
+    r"""Perform a memory allocation using the XPU memory allocator.
+
+    Memory is allocated for a given device and a stream, this
+    function is intended to be used for interoperability with other
+    frameworks. Allocated memory is released through
+    :func:`~torch.xpu.caching_allocator_delete`.
+
+    Args:
+        size (int): number of bytes to be allocated.
+        device (torch.device or int or str, optional): selected device. It uses the current device,
+            given by :func:`~torch.xpu.current_device`, if :attr:`device` is ``None`` (default).
+        stream (torch.Stream or int, optional): selected XPU stream, or an ``int`` pointer to
+            an existing SYCL queue (``sycl::queue*``). A raw queue must outlive the allocation
+            and its cached memory, i.e. until after :func:`~torch.xpu.caching_allocator_delete` and
+            :func:`~torch.xpu.empty_cache`. It uses the current stream, given by :func:`~torch.xpu.current_stream`,
+            if :attr:`stream` is ``None`` (default).
+    """
+    if device is None:
+        device = torch.xpu.current_device()
+    device = _get_device_index(device)
+    if stream is None:
+        stream = torch.xpu.current_stream(device)
+    if isinstance(stream, torch.Stream):
+        if stream.device.type != "xpu":
+            raise ValueError(f"Expected an XPU stream, but got {stream}")
+        # Plain torch.Stream has no `sycl_queue`; `native_handle` is the sycl::queue*.
+        stream = stream.native_handle
+    if not isinstance(stream, int):
+        raise TypeError(
+            "Invalid type for stream argument, must be "
+            "`torch.Stream`, `torch.xpu.Stream` or `int` representing a pointer "
+            "to an existing SYCL queue"
+        )
+    with torch.xpu.device(device):
+        return torch._C._xpu_xpuCachingAllocator_raw_alloc(size, stream)
+
+
+def caching_allocator_delete(mem_ptr: int) -> None:
+    r"""Delete memory allocated using the XPU memory allocator.
+
+    Memory allocated with :func:`~torch.xpu.caching_allocator_alloc`
+    is freed here. The associated device and stream are tracked inside
+    the allocator.
+
+    Args:
+        mem_ptr (int): memory address to be freed by the allocator.
+    """
+    torch._C._xpu_xpuCachingAllocator_raw_delete(mem_ptr)
+
+
 def reset_peak_memory_stats(device: Device = None) -> None:
     r"""Reset the "peak" stats tracked by the XPU memory allocator.
 
@@ -55,7 +108,8 @@ def reset_accumulated_memory_stats(device: Device = None) -> None:
     r"""Reset the "accumulated" (historical) stats tracked by the XPU memory allocator.
 
     See :func:`~torch.xpu.memory_stats` for details. Accumulated stats correspond to
-    the `"allocated"` and `"freed"` keys in each individual stat dict.
+    the `"allocated"` and `"freed"` keys in each individual stat dict, as well as
+    `"num_ooms"`.
 
     Args:
         device (torch.device or int or str, optional): selected device. Returns
@@ -118,6 +172,10 @@ def memory_stats(device: Device = None) -> dict[str, Any]:
     - ``peak``: maximum value of this metric.
     - ``allocated``: historical total increase in this metric.
     - ``freed``: historical total decrease in this metric.
+
+    Event counters:
+
+    - ``"num_ooms"``: number of out-of-memory errors thrown.
 
     Args:
         device (torch.device or int or str, optional): selected device. Returns
@@ -560,27 +618,26 @@ class MemPool(torch._C._XPUMemPool):
             define how memory gets allocated in the pool. If :attr:`allocator`
             is ``None`` (default), memory allocation follows the default/
             current configuration of the XPUCachingAllocator.
-        use_on_oom(bool): a bool that indicates if this pool can be used
-            as a last resort if a memory allocation outside of the pool fails due
-            to Out Of Memory. This is ``False`` by default.
+        use_on_oom(bool, optional): a bool that indicates if this pool may be used as a last
+            resort when an allocation outside the pool fails with OOM.
+            Defaults to ``False``.
+        no_split (bool, optional): if ``True``, cached segments in this pool are
+            never split to serve smaller allocations. Defaults to ``False``.
     """
 
     def __init__(
         self,
         allocator: torch._C._xpu_XPUAllocator | None = None,
         use_on_oom: bool = False,
+        no_split: bool = False,
     ):
-        super().__init__(allocator, True, use_on_oom)
+        # pyrefly: ignore [bad-argument-count]
+        super().__init__(allocator, True, use_on_oom, no_split)
 
     @property
     def id(self) -> tuple[int, int]:
         r"""Returns the ID of this pool as a tuple of two ints."""
         return super().id
-
-    @property
-    def allocator(self) -> torch._C._xpu_XPUAllocator | None:
-        r"""Returns the allocator this MemPool routes allocations to."""
-        return super().allocator
 
     def use_count(self) -> int:
         r"""Returns the reference count of this pool."""
@@ -641,13 +698,7 @@ def list_gpu_processes(device: "Device" = None) -> str:
     """
     from ctypes import byref, c_uint32
 
-    from . import (
-        _cached_zes_device_infos,
-        _get_pyzes_version,
-        _import_pyzes,
-        _zes_check,
-        _zes_ensure_device_infos,
-    )
+    from . import _get_pyzes_version, _get_zes_device_info, _import_pyzes, _zes_check
 
     pyzes = _import_pyzes()
     version = _get_pyzes_version()
@@ -656,9 +707,7 @@ def list_gpu_processes(device: "Device" = None) -> str:
             f"list_gpu_processes requires pyzes version >= 0.1.2, but found {'.'.join(map(str, version))}"
         )
     device = _get_device_index(device, optional=True)
-    _zes_ensure_device_infos(device)
-
-    info = _cached_zes_device_infos[device]
+    info = _get_zes_device_info(device)
     device_handle = info.device_handle
     proc_count = c_uint32(0)
     _zes_check(
@@ -687,6 +736,8 @@ def list_gpu_processes(device: "Device" = None) -> str:
 __all__ = [
     "MemPool",
     "XPUPluggableAllocator",
+    "caching_allocator_alloc",
+    "caching_allocator_delete",
     "change_current_allocator",
     "empty_cache",
     "get_per_process_memory_fraction",

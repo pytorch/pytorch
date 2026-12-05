@@ -250,9 +250,11 @@ c10::SymbolicShape extractListShape(
   }
   Node* list_construct = list->node();
   std::vector<std::optional<int64_t>> output_shape;
+  output_shape.reserve(list_construct->inputs().size());
   for (Value* input : list_construct->inputs()) {
-    if (symbolic_shape_values.contains(input)) {
-      output_shape.emplace_back(symbolic_shape_values[input]);
+    if (auto it = symbolic_shape_values.find(input);
+        it != symbolic_shape_values.end()) {
+      output_shape.emplace_back(it->second);
     } else {
       output_shape.push_back(constant_as<int64_t>(input));
     }
@@ -349,7 +351,7 @@ struct SymbolicShapeOpAnalyzer {
 
       TypePtr element_type =
           graph_in_var->type()->cast<ListType>()->getElementType();
-      for (size_t j = op_in_index; j < op_in_index + li_length; ++j) {
+      for (const auto j : c10::irange(op_in_index, op_in_index + li_length)) {
         auto new_inp = shape_compute_graph_->insertInput(op_in_index + j);
         new_inp->setType(element_type);
         li_inputs.push_back(new_inp);
@@ -527,8 +529,7 @@ struct SymbolicShapeOpAnalyzer {
 
     // there are ways to compute this more efficiently but typically number of
     // Values for each symbolic set is low and this is cheap to run
-    for (const auto i : c10::irange(symbolic_set.size())) {
-      Value* v = symbolic_set[i];
+    for (Value* const v : symbolic_set) {
       Value* dominating_value = v;
       for (const auto& sym_set : symbolic_set) {
         if (dominating_value->node()->isDominatedBy(sym_set->node())) {
@@ -874,14 +875,15 @@ struct SymbolicShapeGraphAnalyzer {
     std::unordered_map<Value*, int64_t> graph_output_to_symbolic_shape_dim;
     std::vector<size_t> erase_indices;
 
-    for (size_t i = 0; i < stitched_shape_compute_graph->outputs().size();
-         ++i) {
+    for (const auto i :
+         c10::irange(stitched_shape_compute_graph->outputs().size())) {
       Value* output = stitched_shape_compute_graph->outputs().at(i);
       // this Value is already contained, so the symbolic shape for i must be
       // equal to the symbolic shape at the existing index
-      if (graph_output_to_symbolic_shape_dim.contains(output)) {
+      if (auto it = graph_output_to_symbolic_shape_dim.find(output);
+          it != graph_output_to_symbolic_shape_dim.end()) {
         auto curr_sym_shape = output_index_to_symbolic_shape_[i];
-        auto existing_sym_shape = graph_output_to_symbolic_shape_dim[output];
+        auto existing_sym_shape = it->second;
         discovered_sym_shape_equalities[curr_sym_shape] = existing_sym_shape;
         erase_indices.push_back(i);
       } else {
@@ -913,7 +915,7 @@ struct SymbolicShapeGraphAnalyzer {
       std::unordered_map<int64_t, int64_t>& sym_shape_equalities) {
     for (auto it = beg_->iterator(); it != end_->iterator(); it++) {
       auto curr = *it;
-      for (size_t i = 0; i < curr->outputs().size(); ++i) {
+      for (const auto i : c10::irange(curr->outputs().size())) {
         auto output = curr->output(i);
         auto tt = output->type()->cast<TensorType>();
         if (!tt || !tt->symbolic_sizes().rank()) {
@@ -924,9 +926,10 @@ struct SymbolicShapeGraphAnalyzer {
         auto new_sizes =
             c10::fmap(std::move(shape_vec), [&](const at::ShapeSymbol& shape) {
               auto value = shape.value();
-              if (sym_shape_equalities.contains(value)) {
+              if (auto it = sym_shape_equalities.find(value);
+                  it != sym_shape_equalities.end()) {
                 changed = true;
-                return sym_shape_equalities[value];
+                return it->second;
               }
               return value;
             });
@@ -983,7 +986,7 @@ struct SymbolicShapeGraphAnalyzer {
       }
       node_inputs.push_back(curr->namedInput("dim"));
     } else {
-      for (size_t i = 0; i < partial_eval_graph->inputs().size(); ++i) {
+      for (const auto i : c10::irange(partial_eval_graph->inputs().size())) {
         node_inputs.push_back(curr->input(i));
       }
     }
@@ -1011,7 +1014,7 @@ struct SymbolicShapeGraphAnalyzer {
           continue;
         }
         auto rank = *tt->symbolic_sizes().rank();
-        for (size_t j = 0; j < rank; ++j) {
+        for (const auto j : c10::irange(rank)) {
           auto shape = tt->symbolic_sizes()[j];
           if (shape.is_static() ||
               symbolic_shape_value_to_graph_output_.contains(shape.value())) {
@@ -1159,7 +1162,7 @@ calculateSymbolicShapesOnOp(
     if (lower_bound_res.has_value() && upper_bound_res.has_value()) {
       TORCH_INTERNAL_ASSERT(lower_bound_res->size() == upper_bound_res->size());
       auto merged_res = std::vector<c10::SymbolicShape>();
-      for (size_t i = 0; i < lower_bound_res->size(); i++) {
+      for (const auto i : c10::irange(lower_bound_res->size())) {
         merged_res.push_back(
             combine_bounds(lower_bound_res->at(i), upper_bound_res->at(i)));
       }
