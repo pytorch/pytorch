@@ -278,6 +278,61 @@ class TestGradAcc(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     @parametrize("use_orig_params", [False, True])
+    def test_zero_grad(self, use_orig_params: bool):
+        """
+        Tests that ``zero_grad()`` after a ``no_sync()`` backward discards
+        the previously synced gradient, and that ``zero_grad()`` inside
+        ``summon_full_params`` does not break resharding (gh #207009).
+        """
+
+        class _SingleParam(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.p = torch.nn.Parameter(torch.zeros(8, dtype=torch.float64))
+
+            def forward(self, c):
+                return (self.p * c).sum()
+
+        device = torch.device(device_type)
+
+        def run_sequence(steps):
+            model = FSDP(
+                _SingleParam(), device_id=device, use_orig_params=use_orig_params
+            )
+            for s in steps:
+                if s == "zero":
+                    model.zero_grad()
+                elif isinstance(s, tuple):
+                    with model.no_sync():
+                        model(float(s[1])).backward()
+                else:
+                    model(float(s)).backward()
+            return set(next(model.parameters()).grad.tolist())
+
+        for steps, expected in [
+            ([1, "zero", 100], {100.0}),
+            ([1, ("no_sync", 10), 100], {111.0}),
+            (["zero", ("no_sync", 10), 100], {110.0}),
+            ([1, ("no_sync", 10), "zero", 100], {100.0}),
+        ]:
+            self.assertEqual(run_sequence(steps), expected)
+
+        # `zero_grad()` inside `summon_full_params` must not break the
+        # gradient resharding on context exit: the saved shard is restored
+        # there, so the next backward accumulates into it as before.
+        # `summon_full_params` with grads requires `use_orig_params`.
+        if use_orig_params:
+            model = FSDP(
+                _SingleParam(), device_id=device, use_orig_params=use_orig_params
+            )
+            model(1.0).backward()
+            with FSDP.summon_full_params(model, with_grads=True):
+                model.zero_grad()
+            model(100.0).backward()
+            self.assertEqual(set(next(model.parameters()).grad.tolist()), {101.0})
+
+    @skip_if_lt_x_gpu(2)
+    @parametrize("use_orig_params", [False, True])
     def test_grad_acc_cpu_offload(
         self,
         use_orig_params: bool,
