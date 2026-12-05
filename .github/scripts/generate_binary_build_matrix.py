@@ -509,10 +509,10 @@ def generate_wheels_matrix(
             ):
                 continue
 
-            # TODO: Enable Python 3.15 on linux-s390x.
             if os not in [
                 "linux",
                 "linux-aarch64",
+                "linux-s390x",
                 "windows",
                 "windows-arm64",
                 "macos-arm64",
