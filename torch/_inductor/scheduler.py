@@ -4694,7 +4694,9 @@ class SchedulerNode(BaseSchedulerNode):
         """
         The loop body cancel_reduction_split gives, without changing self; None
         unless self is the first stage of a split that it can cancel. Fusion
-        checks call this, so it rejects where cancel_reduction_split asserts.
+        checks call this, so it rejects where cancel_reduction_split asserts,
+        with the same checks. Cached, as scheduling changes neither the split
+        nor its second stage's layout.
         """
         node = self.node
         if not (
@@ -4710,7 +4712,9 @@ class SchedulerNode(BaseSchedulerNode):
         if len(users) != 1 or not isinstance(users[0].node, BaseSchedulerNode):
             return None
         layout = users[0].node.get_outputs()[0].node.get_layout()
-        if list(layout.size) != list(node._original_ranges):
+        if not V.graph.sizevars.statically_known_list_equals(
+            layout.size, node._original_ranges
+        ):
             return None
         with node.with_original_inner_fn(layout):
             return node.simplify_and_reorder()[1]
