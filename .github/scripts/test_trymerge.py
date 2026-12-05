@@ -804,7 +804,8 @@ class TestTryMerge(TestCase):
         comment = pr.get_last_comment()
         self.assertEqual(comment.author_login, "github-actions")
         self.assertIsNone(comment.editor_login)
-        self.assertTrue("You've committed this PR" in comment.body_text)
+        self.assertIsNotNone(comment.body_text)
+        self.assertIn("You've committed this PR", comment.body_text or "")
 
     def test_get_author_null(self, *args: Any) -> None:
         """Tests that PR author can be computed

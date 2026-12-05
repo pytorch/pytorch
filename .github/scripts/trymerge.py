@@ -1522,7 +1522,7 @@ class GitHubPR:
         # (This is generally done to trigger the merge right when a comment is left)
         # Check those review comments to see if one of those was the comment in question.
         for node in self.info["reviews"]["nodes"]:
-            # Review nodes carry every field but the body, so body_text is None
+            # Review nodes select no bodyText or author url, so both stay None
             comment = self._comment_from_node(node)
             if comment.database_id == database_id:
                 return comment
