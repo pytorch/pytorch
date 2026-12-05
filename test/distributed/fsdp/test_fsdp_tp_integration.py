@@ -1,8 +1,6 @@
 # Owner(s): ["oncall: distributed"]
 import copy
-import os
 import sys
-import unittest
 from collections import OrderedDict
 from typing import ClassVar
 
@@ -29,7 +27,7 @@ from torch.distributed.tensor.parallel import (
     RowwiseParallel,
 )
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import requires_world_size, TEST_SKIPS
+from torch.testing._internal.common_distributed import requires_world_size
 from torch.testing._internal.common_fsdp import FSDPTestContinuous
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -87,42 +85,14 @@ def distribute_rmsnorm(module, device_mesh):
     )
 
 
-class TPFSDPIntegrationTestBase(FSDPTestContinuous):
-    """Bind backend, ranks, and world size to the instantiated device type."""
+class TestTPFSDPIntegration(FSDPTestContinuous):
+    """Tests TP + FSDP integration."""
 
-    @classmethod
-    def backend_str(cls, device=None) -> str:
-        try:
-            resolved = device or cls._resolved_device_type()
-            return dist.get_default_backend_for_device(resolved)
-        except ValueError as e:
-            # Devices without a registered default backend (e.g. ``hpu`` unless
-            # the vendor extension registers ``hccl`` via ``register_backend``).
-            # There is no correct global fallback: ``common_fsdp``'s
-            # ``DISTRIBUTED_BACKEND`` is computed from the host's TEST_* flags at
-            # import time, so it can hand e.g. ``nccl`` to an HPU variant on a
-            # mixed host. Skip the variant instead of running collectives on the
-            # wrong transport.
-            raise unittest.SkipTest(
-                f"no default distributed backend registered for device {cls.device_type}: {e}"
-            ) from e
-
-    @classmethod
-    def _init_pg(cls, rank, world_size, rdvz_file):
-        os.environ["TORCH_NCCL_DESYNC_DEBUG"] = "0"
-        device_module = torch.get_device_module(cls._resolved_device_type())
-        if device_module.device_count() < world_size:
-            sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
-        device_module.set_device(rank % device_module.device_count())
-        super(FSDPTestContinuous, cls)._init_pg(rank, world_size, rdvz_file)
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @property
     def world_size(self) -> int:
-        return _get_device_module(self._resolved_device_type()).device_count()
-
-
-class TestTPFSDPIntegration(TPFSDPIntegrationTestBase):
-    hw_classification = HardwareClassification.ACCELERATOR
+        return _get_device_module(self.device_type).device_count()
 
     # The workers are reused for every test in this class, and each new mesh adds
     # NCCL communicators that hold /dev/shm until the workers exit, so build the
@@ -175,7 +145,7 @@ class TestTPFSDPIntegration(TPFSDPIntegrationTestBase):
         """
         # 2-D mesh is [dp, tp]
         twod_mesh = DeviceMesh(
-            device_type=self._resolved_device_type(),
+            device_type=self.device_type,
             mesh=torch.arange(0, self.world_size).view(-1, tensor_parallel_size),
         )
 
