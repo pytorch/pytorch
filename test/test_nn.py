@@ -18110,6 +18110,21 @@ class TestNNCPU(NNTestCase):
         with torch.no_grad():
             model(src, src_mask=src_mask, src_key_padding_mask=src_key_padding_mask)
 
+    # The kernels accumulate float in float. Rows alternating +-1e20 have a variance that overflows,
+    # so rstd is 0 at every length; at 8 and 16 (whole AVX2 vector steps) merging the empty scalar
+    # tail in gave NaN. The constant row of 1281 has 10 chunks of 16 vector steps, and merging its
+    # empty cascade levels in gave NaN.
+    def test_layer_norm_group_norm_rstd_of_huge_values(self, device):
+        rows = [(torch.tensor([1e20, -1e20], device=device).repeat(n)[:n], 0.0) for n in (3, 8, 9, 16)]
+        rows.append((torch.full((1281,), 1e38, device=device), 1e-5 ** -0.5))
+        for x, rstd in rows:
+            n = x.numel()
+            expected = torch.tensor([rstd], device=device)
+            _, _, rstd_ln = torch.native_layer_norm(x.view(1, n), (n,), None, None, 1e-5)
+            _, _, rstd_gn = torch.native_group_norm(x.view(1, 1, n), None, None, 1, 1, n, 1, 1e-5)
+            self.assertEqual(rstd_ln.flatten(), expected, msg=f"layer_norm n={n}")
+            self.assertEqual(rstd_gn.flatten(), expected, msg=f"group_norm n={n}")
+
 
 class TestNNCUDA(NNTestCase):
     hw_classification = HardwareClassification.CUDA
