@@ -3994,12 +3994,13 @@ def forward(self, arg0_1, arg1_1):
         self._check_merge_view_inputs_error(
             f,
             lambda: self._mixed_base_states_inputs(2, 2, 4)[1:],
-            """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have mixed autograd ._base states: ['input 0 (a)'] have ._base set, while ['input 1 (b)'] have ._base=None (and are not the synthetic base or a view within a contiguous synthetic base at storage offset 0).""",
+            """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have mixed autograd ._base states: input 1 (b) has ._base=None and cannot be rebuilt from the shared synthetic base (synthetic base has nonzero storage offset).""",
         )
 
     def test_merge_view_inputs_mixed_base_states_non_contiguous_base(self):
         # A non-contiguous ._base has holes: elements inside its min/max range
         # are not written back, so mutations of an alias there would be lost.
+        # v2 fits in x.numel() and overlaps a, so only contiguity rejects it.
         def f(a, b):
             b.mul_(2)
             return a + b[:2]
@@ -4009,13 +4010,13 @@ def forward(self, arg0_1, arg1_1):
             x = torch.empty(0)
             x.set_(st, 0, (4,), (2,))
             v2 = torch.empty(0)
-            v2.set_(st, 1, (3,), (2,))
+            v2.set_(st, 0, (4,), (1,))
             return [x[0:2], v2]
 
         self._check_merge_view_inputs_error(
             f,
             make_inputs,
-            """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have mixed autograd ._base states: ['input 1 (a)'] have ._base set, while ['input 0 (b)'] have ._base=None (and are not the synthetic base or a view within a contiguous synthetic base at storage offset 0).""",
+            """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have mixed autograd ._base states: input 0 (b) has ._base=None and cannot be rebuilt from the shared synthetic base (synthetic base is not contiguous).""",
         )
 
     def test_merge_view_inputs_mixed_base_states_outside_extent(self):
@@ -4028,8 +4029,54 @@ def forward(self, arg0_1, arg1_1):
         self._check_merge_view_inputs_error(
             f,
             lambda: self._mixed_base_states_inputs(0, 2, 8)[1:],
-            """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have mixed autograd ._base states: ['input 1 (a)'] have ._base set, while ['input 0 (b)'] have ._base=None (and are not the synthetic base or a view within a contiguous synthetic base at storage offset 0).""",
+            """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have mixed autograd ._base states: input 0 (b) has ._base=None and cannot be rebuilt from the shared synthetic base (alias extends beyond the synthetic base).""",
         )
+
+    def test_merge_view_inputs_mixed_base_states_conj(self):
+        # gen_alias_from_base's as_strided fallback drops conj/neg bits, so a
+        # conj alias with ._base=None must not be rebuilt from a plain base.
+        def f(a, b):
+            a.mul_(2)
+            return a + b
+
+        def make_inputs():
+            x = torch.arange(4.0, dtype=torch.complex64)
+            a = x[0:2]
+            b = x[0:2].conj().detach()
+            return [a, b]
+
+        self._check_merge_view_inputs_error(
+            f,
+            make_inputs,
+            """aot_autograd() does not yet handle non-differentiable view input mutations. Aliased inputs share storage but have mixed autograd ._base states: input 1 (b) has ._base=None and cannot be rebuilt from the shared synthetic base (alias and synthetic base have mismatched conj/neg bits).""",
+        )
+
+    def test_merge_view_inputs_mixed_base_states_runtime_offset_check(self):
+        # The rebuild assumptions are checked only at trace time for the first
+        # inputs; a later call whose ._base has a nonzero storage offset must
+        # fail loudly instead of returning wrong values.
+        def f(a, b):
+            out = a + b[:5]
+            a.mul_(2)
+            return out
+
+        def make_ok():
+            x = torch.arange(10.0)
+            return [x[0:5], x.detach()]
+
+        def make_bad():
+            y = torch.empty(0)
+            y.set_(torch.arange(12.0).untyped_storage(), 2, (10,), (1,))
+            return [y[0:5], y.detach()]
+
+        torch._dynamo.reset()
+        compiled = torch.compile(f, backend="aot_eager")
+        self.assertEqual(compiled(*make_ok()), f(*make_ok()))
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"mixed \._base rebuild requires a contiguous synthetic base at storage offset 0",
+        ):
+            compiled(*make_bad())
 
     def test_output_aliases_multiple_inputs_get_correct_one(self):
         # a and b are aliased, but have different shapes
