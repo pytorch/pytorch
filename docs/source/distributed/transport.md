@@ -122,6 +122,33 @@ transfers complete; later transfers using its views raise `RuntimeError`. Like
 transfers, including enqueued `read_stream`/`write_stream` transfers and
 captured CUDA graphs, use the storage.
 
+| Backend | Memory types |
+| --- | --- |
+| NIXL (storage plugin) | `"FILE"`, `"OBJ"`, `"BLOCK"`; see [storage plugins](#storage-plugins) |
+
+Write a tensor to a file and read it back:
+
+```python
+import os
+import torch
+from torch.distributed._transport.nixl import NIXLTransport
+
+tensor = torch.randn(1 << 20, device="cuda")
+fd = os.open("/mnt/nvme/shard0.bin", os.O_RDWR | os.O_CREAT | os.O_DIRECT)
+os.ftruncate(fd, tensor.nbytes)
+with NIXLTransport("cuda", plugin="GDS") as transport:
+    memory = transport.register_memory(tensor)
+    storage = transport.register_storage("FILE", fd, tensor.nbytes)
+    os.close(fd)
+    file = storage.to_view()
+    transport.write(memory.to_view(), file)  # tensor -> file offset 0
+    transport.read(memory.to_mutable_view(), file)  # file offset 0 -> tensor
+    transport.unregister_storage(storage)
+```
+
+`transport.write_stream(memory.to_view(), file)` instead writes after prior
+work on the current CUDA stream.
+
 ## NIXL backend
 
 The initial backend is NIXL, installed separately with `pip install nixl`.
@@ -183,5 +210,52 @@ cannot interrupt a blocked native call, even when it releases the GIL.
 
 ```{eval-rst}
 .. autoclass:: torch.distributed._transport.nixl.NIXLTransport
-   :members: close_async
+   :members: close_async, register_storage
+.. autoclass:: torch.distributed._transport.nixl.NIXLStorage
+   :members:
+.. autoclass:: torch.distributed._transport.nixl.NIXLStorageView
+   :members:
+```
+
+(storage-plugins)=
+### Storage plugins
+
+A transport constructed with a NIXL storage plugin supports
+{meth}`~torch.distributed._transport.Transport.register_storage` (see
+[Storage](#transport-storage)). Plugin availability depends on the NIXL build; check
+`nixl_agent.get_plugin_list()`. `GUSLI` requires a `config_file` backend option
+and `AZURE_BLOB` requires `AZURE_STORAGE_CONTAINER_NAME` with an account URL or
+connection string.
+
+| Plugin | Storage | Tensors | `register_storage` location |
+| --- | --- | --- | --- |
+| `POSIX` | Local or network files | CPU | `"FILE"`, path or file descriptor |
+| `GDS`, `GDS_MT` | Files via GPUDirect Storage (cuFile), including NVMe-oF and parallel file systems | CPU, CUDA | `"FILE"`, `O_DIRECT` file descriptor (paths open without `O_DIRECT`) |
+| `OBJ` | S3-compatible objects | CPU | `"OBJ"`, object key |
+| `AZURE_BLOB` | Azure Blob Storage | CPU | `"OBJ"`, blob name |
+| `GUSLI` | NVMe block devices | CPU | `"BLOCK"`, device id |
+
+Use `plugin="POSIX"` with CPU tensors when GPUDirect Storage is unavailable;
+`backend_options={"use_uring": "true"}` selects io_uring. With `O_DIRECT`,
+offsets, sizes, and buffers must meet the file system's alignment. Object
+plugins write whole objects: writes must start at offset 0, while reads may use
+any offset. Credentials follow the AWS SDK defaults unless `access_key` and
+`secret_key` are set in `backend_options`.
+
+Store a CPU tensor as an S3 object:
+
+```python
+tensor = torch.randn(1 << 20)
+with NIXLTransport(
+    "cpu",
+    plugin="OBJ",
+    backend_options={
+        "bucket": "checkpoints",
+        "endpoint_override": "https://s3.example.com",  # @lint-ignore
+        "region": "us-east-1",
+    },
+) as transport:
+    memory = transport.register_memory(tensor)
+    storage = transport.register_storage("OBJ", "step100/shard0", tensor.nbytes)
+    transport.write(memory.to_view(), storage.to_view())
 ```
