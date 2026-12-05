@@ -19,7 +19,12 @@ from torch._logging import getArtifactLogger
 from torch._subclasses.fake_tensor import is_fake_tensor
 from torch._subclasses.functional_tensor import FunctionalTensor
 from torch._subclasses.meta_utils import is_sparse_any
-from torch.fx.experimental.symbolic_shapes import guard_or_false, sym_eq, SymIntEqByExpr
+from torch.fx.experimental.symbolic_shapes import (
+    guard_or_false,
+    statically_known_true,
+    sym_eq,
+    SymIntEqByExpr,
+)
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.utils._python_dispatch import (
     is_traceable_wrapper_subclass,
@@ -28,6 +33,27 @@ from torch.utils._python_dispatch import (
 
 
 aot_joint_log = getArtifactLogger(__name__, "aot_joint_graph")
+
+
+def copy_mutated_input(dst: Tensor, src: Tensor) -> None:
+    """Write back a functionalized mutation to the original input."""
+    if (
+        dst.layout == torch.strided
+        and src.layout == torch.strided
+        and not dst.is_nested
+        and not src.is_nested
+        and statically_known_true(sym_eq(dst.shape, src.shape))
+    ):
+        strides = zip(dst.stride(), src.stride(), strict=True)
+        for dim, (dst_stride, src_stride) in enumerate(strides):
+            if statically_known_true(dst_stride == 0) and statically_known_true(
+                src_stride == 0
+            ):
+                # Both tensors alias the same elements along this dimension.
+                # Copy them once, without writing to an overlapping destination.
+                dst = torch.ops.aten.slice.Tensor(dst, dim, 0, 1)
+                src = torch.ops.aten.slice.Tensor(src, dim, 0, 1)
+    dst.copy_(src)
 
 
 def to_fun(t: object) -> Any:
