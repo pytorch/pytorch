@@ -3729,6 +3729,19 @@ class TestBinaryUfuncsDevice(TestCase):
             device, dtypes, "logical_or", [10, 0, 1, 0], [1, 0, 0, 10], [1, 0, 1, 1]
         )
 
+    @onlyOn(["cuda", "xpu"])
+    @parametrize("op", ["logical_and", "logical_or", "logical_xor"])
+    def test_logical_cpu_scalar_tensor(self, device, op):
+        # A 0-dim cpu tensor is accepted on either side, as for other binary ops.
+        fn = getattr(torch, op)
+        cpu_scalar = torch.tensor(2.0)
+        t = torch.tensor([True, False], device=device)
+        expected = fn(cpu_scalar.to(device), t)
+        self.assertEqual(fn(cpu_scalar, t), expected, exact_device=True)
+        self.assertEqual(fn(t, cpu_scalar), expected, exact_device=True)
+        with self.assertRaisesRegex(RuntimeError, "Expected all tensors.+"):
+            fn(torch.tensor([True, True]), t)
+
     def test_remainder_overflow(self, device):
         # Check Integer Overflows
         x = torch.tensor(23500, dtype=torch.int64, device=device)
