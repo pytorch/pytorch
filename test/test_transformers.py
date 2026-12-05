@@ -103,6 +103,8 @@ def use_deterministic_algorithims(mode: bool, warn_only: bool):
 
 # Found in torch/testing/_comparison.py
 default_atol = {torch.float16: 1e-3, torch.bfloat16: 1e-3, torch.float32: 1e-5}
+# Smallest batch size/num_heads past the grid.y/z limit: 65535 on CUDA, 65536 on ROCm gfx12+.
+LARGE_GRID_SIZE = 2**16 + (1 if TEST_WITH_ROCM else 0)
 default_rtol = {torch.float16: 1e-3, torch.bfloat16: 1.6e-2, torch.float32: 1.3e-6}
 
 isSM8XDevice = torch.cuda.is_available() and torch.cuda.get_device_capability() in [(8, 6), (8, 7), (8, 9)]
@@ -2399,8 +2401,13 @@ class TestSDPAFailureModes(NNTestCase):
 
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
-    @unittest.skipIf(not TEST_WITH_ROCM, "CUDA chunks launches without splitting the RNG state")
+    @unittest.skipIf(not TEST_WITH_ROCM or not PLATFORM_SUPPORTS_CK_SDPA,
+                     "CUDA and AOTriton chunk launches without splitting the RNG state")
+    @setSdpaBackendsToDefaultFinally
     def test_mem_eff_attention_fail_with_batch_size_geq_65536_error(self, device):
+        torch.backends.cuda.preferred_rocm_fa_library("ck")
+        if torch.backends.cuda.preferred_rocm_fa_library() != torch._C._ROCmFABackend.Ck:
+            self.skipTest("CK SDPA backend not available")
         query = torch.rand([2**16, 2, 2, 8], device=device, dtype=torch.float16)
         key = torch.rand([2**16, 2, 2, 8], device=device, dtype=torch.float16)
         value = torch.rand([2**16, 2, 2, 8], device=device, dtype=torch.float16)
@@ -2412,14 +2419,17 @@ class TestSDPAFailureModes(NNTestCase):
                                                           dropout_p=0.01)
 
     @onlyCUDA
-    @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
+    @setSdpaBackendsToDefaultFinally
     @parametrize("dtype", [torch.float32, torch.bfloat16])
     @parametrize("batch,heads,kv_heads,with_bias,dropout_p,backend", [
         (65536, 2, 2, False, 0.0, None),
         (2, 65536, 65536, False, 0.0, None),
         (65536, 1, 1, True, 0.2, SDPBackend.EFFICIENT_ATTENTION),
         (2, 65536, 65536, True, 0.2, SDPBackend.EFFICIENT_ATTENTION),
+        # gfx12+ caps grid.y/z at 65536, so these exercise its chunked dropout.
+        (65537, 1, 1, True, 0.2, SDPBackend.EFFICIENT_ATTENTION),
+        (2, 65537, 65537, True, 0.2, SDPBackend.EFFICIENT_ATTENTION),
         (1, 65538, 32769, False, 0.0, SDPBackend.EFFICIENT_ATTENTION),
         (1, 131071, 1, False, 0.0, SDPBackend.EFFICIENT_ATTENTION),
     ])
@@ -2431,6 +2441,11 @@ class TestSDPAFailureModes(NNTestCase):
     def test_sdpa_large_batch_or_heads(self, device, dtype, batch, heads, kv_heads, with_bias, dropout_p, backend):
         if dtype == torch.bfloat16 and not SM80OrLater:
             self.skipTest("bfloat16 requires SM80 or later")
+        if TEST_WITH_ROCM and dtype == torch.float32 and heads // kv_heads > 65536:
+            # Also fails on gfx942, where nothing is chunked.
+            self.skipTest("AOTriton's fp32 dK accumulation over one huge GQA group exceeds the tolerance")
+        if TEST_WITH_ROCM:
+            torch.backends.cuda.preferred_rocm_fa_library("aotriton")
         seq_len, head_dim = 4, 8
         query = torch.randn(batch, heads, seq_len, head_dim, device=device, dtype=dtype, requires_grad=True)
         key = torch.randn(batch, kv_heads, seq_len, head_dim, device=device, dtype=dtype, requires_grad=True)
@@ -2446,7 +2461,8 @@ class TestSDPAFailureModes(NNTestCase):
             # Flatten batch/heads so the test-only mask generator's grid.y fits.
             mask = torch.empty(batch * heads, 1, seq_len, seq_len, device=device)
             torch._fill_mem_eff_dropout_mask_(mask, dropout_p, 42, 0)
-            dropout_mask = (mask > dropout_p).view(batch, heads, seq_len, seq_len)
+            # On ROCm the mask holds 0.5 for kept elements and -0.5 otherwise.
+            dropout_mask = (mask > (0.0 if TEST_WITH_ROCM else dropout_p)).view(batch, heads, seq_len, seq_len)
 
         def reference(ref_dtype):
             ref_inputs = tuple(t.detach().to(ref_dtype).requires_grad_() for t in inputs)
@@ -2469,15 +2485,53 @@ class TestSDPAFailureModes(NNTestCase):
         check_out_and_grad(*zip(golden, low_precision, actual))
 
     @onlyCUDA
-    @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Does not support Flash Attention")
-    @parametrize("batch,heads", [(65536, 1), (1, 65536)])
+    @parametrize("batch,heads", [(LARGE_GRID_SIZE, 1), (1, LARGE_GRID_SIZE)])
     def test_flash_attention_rejects_large_grid(self, device, batch, heads):
+        if TEST_WITH_ROCM and torch.cuda.get_device_properties(device).major < 12:
+            self.skipTest("Only gfx12+ limits grid.y/z on ROCm")
         query = torch.randn(batch, heads, 4, 8, device=device, dtype=torch.float16)
         with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
             with self.assertWarnsRegex(UserWarning, "Flash attention does not support batch size or num_heads"):
                 with self.assertRaisesRegex(RuntimeError, "No available kernel"):
                     F.scaled_dot_product_attention(query, query, query)
+
+    @onlyCUDA
+    @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
+    @setSdpaBackendsToDefaultFinally
+    @parametrize("batch,heads", [(LARGE_GRID_SIZE, 1), (1, LARGE_GRID_SIZE)])
+    @tf32_off()
+    def test_mem_eff_attention_large_grid_dropout_cuda_graph(self, device, batch, heads):
+        if TEST_WITH_ROCM:
+            torch.backends.cuda.preferred_rocm_fa_library("aotriton")
+        seq_len, head_dim, dropout_p = 4, 8, 0.3
+        q, k, v = (torch.randn(batch, heads, seq_len, head_dim, device=device) for _ in range(3))
+
+        def run():
+            return torch.ops.aten._scaled_dot_product_efficient_attention(q, k, v, None, False, dropout_p)
+
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            run()
+        torch.cuda.current_stream().wait_stream(s)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            # Consume RNG first so attention runs at a non-zero intragraph Philox offset.
+            torch.rand(1, device=device)
+            out, _, seed, offset = run()
+        # Each replay draws fresh RNG; the reported seed/offset must reproduce every chunk's mask.
+        replay_offsets = []
+        for _ in range(2):
+            g.replay()
+            replay_offsets.append(offset.item())
+            mask = torch.empty(batch * heads, 1, seq_len, seq_len, device=device)
+            torch._fill_mem_eff_dropout_mask_(mask, dropout_p, seed.item(), offset.item())
+            dropout_mask = (mask > (0.0 if TEST_WITH_ROCM else dropout_p)).view(batch, heads, seq_len, seq_len)
+            expected = torch.ops.aten._scaled_dot_product_attention_math(
+                q, k, v, dropout_p=dropout_p, dropout_mask=dropout_mask)[0]
+            self.assertEqual(out, expected, atol=1e-4, rtol=1e-4)
+        self.assertNotEqual(replay_offsets[0], replay_offsets[1])
 
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")

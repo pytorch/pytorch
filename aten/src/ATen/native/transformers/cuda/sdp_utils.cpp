@@ -28,6 +28,7 @@
 #include <c10/core/SymBool.h>
 #include <c10/core/SymInt.h>
 #include <cstdint>
+#include <limits>
 
 #if USE_ROCM
 #if defined(USE_FLASH_ATTENTION) || defined(USE_MEM_EFF_ATTENTION)
@@ -699,10 +700,16 @@ bool check_cudnn_dropout(sdp_params const& params, bool debug) {
   return true;
 }
 
-#ifndef USE_ROCM
 bool check_flash_attention_grid_size(sdp_params const& params, bool debug) {
   // Flash forward and backward auxiliary kernels put batch/heads in grid.y/z.
+#ifdef USE_ROCM
+  if (!is_gfx12_or_later()) {
+    return true;
+  }
+  constexpr int64_t max_grid_size = kGfx12MaxGridYZ;
+#else
   constexpr int64_t max_grid_size = 65535;
+#endif
   const auto batch_size = params.query.sym_size(0);
   const auto num_heads = params.query.sym_size(1);
   if (!(TORCH_GUARD_OR_FALSE(batch_size.sym_le(max_grid_size)) &&
@@ -717,7 +724,6 @@ bool check_flash_attention_grid_size(sdp_params const& params, bool debug) {
   }
   return true;
 }
-#endif
 
 bool check_cudnn_tensor_shapes(sdp_params const& params, bool debug) {
   constexpr int64_t max_cudnn_dim_size = 65535;
@@ -1085,6 +1091,17 @@ bool check_cudnn_deterministic(const sdp_params& params, bool debug) {
 
 } // namespace
 
+#ifdef USE_ROCM
+bool is_gfx12_or_later() {
+  // On ROCm, major is the gfx major version, e.g. 9 for gfx942, 12 for gfx1201.
+  return at::cuda::getCurrentDeviceProperties()->major >= 12;
+}
+
+int64_t rocm_max_grid_yz() {
+  return is_gfx12_or_later() ? kGfx12MaxGridYZ : std::numeric_limits<int64_t>::max();
+}
+#endif
+
 // See #193893 and #194927 for reasoning
 // TODO: Remove this and all associated calls/imports when fixed
 bool is_cudnn_attention_decode_disabled() {
@@ -1228,9 +1245,7 @@ bool can_use_flash_attention(sdp_params const& params, bool debug) {
   if (has_only_dense_inputs(params)) {
     constexpr auto dense_constraints = std::to_array<bool (*)(sdp_params const&, bool)>({
         check_batch_size_and_num_heads_dense<backend_supports_grouped_query_attention, true, true /*supports_mqa*/>,
-#ifndef USE_ROCM
         check_flash_attention_grid_size,
-#endif
         check_nonzero_sequence_lengths_dense,
         check_last_dim_stride_equals_1_dense<true /*ignore_singleton_dim=*/>});
     for (auto& constraint : dense_constraints) {
