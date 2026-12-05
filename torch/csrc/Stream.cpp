@@ -191,10 +191,6 @@ static PyObject* THPStream_wait_event(PyObject* _self, PyObject* _event) {
   HANDLE_TH_ERRORS {
     TORCH_CHECK(
         THPEvent_Check(_event), "expected event to be a torch.Event object");
-    // Delegate torch.Event subclasses (e.g. torch.cuda.Event, torch.xpu.Event)
-    // to event.wait(self) since they hold separate backend events instead of
-    // the base c10::Event. Subclass wait() overrides must not call back into
-    // stream.wait_event(self).
     if (Py_TYPE(_event) != THPEventClass) {
       THPObjectPtr res(PyObject_CallMethod(_event, "wait", "O", _self));
       TORCH_CHECK_PYTHON(res);
@@ -256,10 +252,6 @@ static PyObject* THPStream_record_event(
   if (!Py_IsNone(_event)) {
     TORCH_CHECK(
         THPEvent_Check(_event), "expected event to be a torch.Event object");
-    // Delegate torch.Event subclasses (e.g. torch.cuda.Event, torch.xpu.Event)
-    // to event.record(self) and return event, since they hold separate backend
-    // events instead of the base c10::Event. Subclass record() overrides must
-    // not call back into stream.record_event(self).
     if (Py_TYPE(_event) != THPEventClass) {
       THPObjectPtr res(PyObject_CallMethod(_event, "record", "O", _self));
       TORCH_CHECK_PYTHON(res);
