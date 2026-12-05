@@ -158,6 +158,7 @@ from .eval_frame import set_guard_error_hook
 from .source import (
     AttrProxySource,
     AttrSource,
+    AutocastDtypeSource,
     CallFunctionNoArgsSource,
     CallMethodItemSource,
     CellContentsSource,
@@ -2111,6 +2112,13 @@ class GuardBuilder(GuardBuilderBase):
         elif istype(source, CurrentStreamSource):
             out = root_guard_manager.lambda_manager(
                 python_lambda=lambda _: get_current_stream(source.device),
+                source=source_name,
+                example_value=example_value,
+                guard_manager_enum=guard_manager_enum,
+            )
+        elif istype(source, AutocastDtypeSource):
+            out = root_guard_manager.lambda_manager(
+                python_lambda=lambda _: torch.get_autocast_dtype(source.device_type),
                 source=source_name,
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
