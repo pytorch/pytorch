@@ -42,6 +42,7 @@ from torch.testing._internal.common_utils import (
     TemporaryFileName,
     TestCase,
 )
+from torch.utils._import_utils import _check_module_exists
 
 
 def _isolated(test_fn):
@@ -3464,6 +3465,16 @@ def _graph_node_created_key():
     return int(CallbackDomain.RESOURCE), int(CallbackIdResource.GRAPHNODE_CREATED)
 
 
+# Check in the parent so unavailable optional dependencies produce a real skip.
+_requires_driver_history = unittest.skipUnless(
+    sys.platform == "linux"
+    and TEST_CUPTI_V13_5
+    and _check_module_exists("torch.profiler._cuspy._driver_history")
+    and _check_module_exists("cuda.bindings.driver"),
+    "requires native driver history and cuda-bindings",
+)
+
+
 @unittest.skipIf(not TEST_CUDA, "CUDA required")
 # setUp imports Cuspy, which hard-imports the build-generated _cupti_stubs, so the
 # whole class has to be gated -- a method-level gate would still let setUp error out where
@@ -3485,6 +3496,259 @@ class TestCuspyCallbackRegistryCUDA(TestCase):
         from torch.profiler._cuspy.core import Cuspy
 
         return Cuspy()
+
+    def _driver_alloc(self, size):
+        from cuda.bindings import driver
+
+        status, address = driver.cuMemAlloc(size)
+        self.assertEqual(int(status), 0)
+        self.assertEqual(int(driver.cuMemFree(address)[0]), 0)
+        return int(address)
+
+    @_requires_driver_history
+    @_isolated
+    def test_driver_allocation_memory_history(self):
+        from torch.profiler._cuspy.core import release_hes
+
+        memory = torch.cuda.memory
+        torch.empty(1, device="cuda")  # Establish the primary context.
+        self.addCleanup(memory._record_memory_history, None)
+        memory._record_memory_history(record_cuda_driver="native_stacks")
+        address = self._driver_alloc(1001)
+        # Reconfiguring the allocator must preserve the driver mode and its history.
+        memory._record_memory_history("all", max_entries=1)
+        memory._record_memory_history("state")
+        memory._record_memory_history(True)
+        self._driver_alloc(1002)
+        history = memory._snapshot()["cuda_driver_history"]
+        self.assertEqual(history["errors"], 0)
+        self.assertEqual([e["size"] for e in history["events"]], [1001, 1002])
+        self.assertEqual(history["events"][0]["addr"], address)
+        self.assertTrue(all(e["native_stack"] for e in history["events"]))
+
+        with patch.object(self._cuspy(), "_hes_enabled", True):
+            with self.assertRaisesRegex(RuntimeError, "_record_memory_history"):
+                release_hes()
+        memory._record_memory_history(record_cuda_driver="bytes", clear_history=True)
+        self._driver_alloc(1010)
+        history = memory._snapshot()["cuda_driver_history"]
+        self.assertEqual([e["size"] for e in history["events"]], [1010])
+        self.assertNotIn("native_stack", history["events"][0])
+        memory._record_memory_history(True, clear_history=True)
+        self.assertEqual(memory._snapshot()["cuda_driver_history"]["events"], [])
+        memory._record_memory_history(False)
+        self.assertNotIn("cuda_driver_history", memory._snapshot())
+
+    @_requires_driver_history
+    @_isolated
+    def test_driver_history_retains_all_requests(self):
+        memory = torch.cuda.memory
+        torch.empty(1, device="cuda")
+        self.addCleanup(memory._record_memory_history, None)
+        memory._record_memory_history(record_cuda_driver="bytes", record_cuda=False)
+        for size in range(1, 4098):
+            self._driver_alloc(size)
+        history = memory._snapshot()["cuda_driver_history"]
+        self.assertEqual(history["errors"], 0)
+        self.assertEqual([e["size"] for e in history["events"]], list(range(1, 4098)))
+        memory._record_memory_history(None)
+        self.assertNotIn("cuda_driver_history", memory._snapshot())
+
+    @_requires_driver_history
+    @_isolated
+    def test_driver_history_retries_cupti_errors(self):
+        from torch.profiler._cuspy.cupti_python import CuptiError
+
+        memory = torch.cuda.memory
+        torch.empty(1, device="cuda")
+        cuspy = self._cuspy()
+        self.addCleanup(memory._record_memory_history, None)
+        enable = cuspy._cupti.enable_callback
+        calls = 0
+        fail_rollback = False
+
+        def fail_second_enable(*args):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise CuptiError("injected enable error")
+            if fail_rollback and not args[-1]:
+                raise CuptiError("injected rollback error")
+            return enable(*args)
+
+        with patch.object(cuspy._cupti, "enable_callback", fail_second_enable):
+            with self.assertRaisesRegex(RuntimeError, "injected enable error"):
+                memory._record_memory_history(record_cuda_driver="bytes")
+        self.assertIsNone(cuspy._subscriber)
+        calls = 0
+        fail_rollback = True
+        with patch.object(cuspy._cupti, "enable_callback", fail_second_enable):
+            with self.assertRaisesRegex(CuptiError, "injected rollback error"):
+                memory._record_memory_history(record_cuda_driver="bytes")
+        memory._record_memory_history(None)
+        self.assertIsNone(cuspy._subscriber)
+        for operation in ("enable_callback", "unsubscribe"):
+            with self.subTest(operation=operation):
+                memory._record_memory_history(record_cuda_driver="bytes")
+                with patch.object(
+                    cuspy._cupti,
+                    operation,
+                    side_effect=CuptiError("injected stop error"),
+                ):
+                    with self.assertRaisesRegex(CuptiError, "injected stop error"):
+                        memory._record_memory_history(None)
+                self.assertIsNotNone(cuspy._subscriber)
+                memory._record_memory_history(None)
+                self.assertIsNone(cuspy._subscriber)
+                self.assertFalse(cuspy._native_armed)
+
+    @_requires_driver_history
+    @_isolated
+    def test_driver_history_dispatch_lifetime(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        from cuda.bindings import driver
+        from cupti import cupti
+
+        memory = torch.cuda.memory
+        torch.empty(1, device="cuda")
+        cuspy = self._cuspy()
+        key = (
+            int(cupti.CallbackDomain.DRIVER_API),
+            int(cupti.DriverApiTraceCbid.cuDriverGetVersion),
+        )
+        entered = threading.Event()
+        resume = threading.Event()
+
+        def block(*args):
+            entered.set()
+            resume.wait(10)
+
+        token = cuspy.register_callback_handler(*key, block)
+        self.addCleanup(cuspy.unregister_callback_handler, token)
+        self.addCleanup(memory._record_memory_history, None)
+        cuspy.arm_callback(*key)
+        with ThreadPoolExecutor(1) as pool:
+            version = pool.submit(driver.cuDriverGetVersion)
+            try:
+                self.assertTrue(entered.wait(10))
+                userdata = cuspy._driver_dispatch.userdata
+                trampoline = id(cuspy._callback_trampoline)
+                cuspy.unregister_callback_handler(token)
+                self.assertIsNone(cuspy._subscriber)
+                self.assertEqual(cuspy._driver_dispatch.userdata, userdata)
+                self.assertEqual(id(cuspy._callback_trampoline), trampoline)
+                memory._record_memory_history(record_cuda_driver="bytes")
+                self.assertEqual(cuspy._driver_dispatch.userdata, userdata)
+                self.assertEqual(id(cuspy._callback_trampoline), trampoline)
+            finally:
+                resume.set()
+            status, _ = version.result(timeout=10)
+            self.assertEqual(int(status), 0)
+
+    @_requires_driver_history
+    @_isolated
+    def test_driver_history_vmm_and_shared_callback(self):
+        from cuda.bindings import driver
+        from cupti import cupti
+
+        torch.empty(1, device="cuda")
+        memory = torch.cuda.memory
+        cuspy = self._cuspy()
+        key = (
+            int(cupti.CallbackDomain.DRIVER_API),
+            int(cupti.DriverApiTraceCbid.cuMemCreate),
+        )
+        with self.assertRaisesRegex(TypeError, "callable"):
+            cuspy.register_callback_handler(*key, None)
+        calls = []
+        handler = cuspy.register_callback_handler(
+            *key, lambda *args: calls.append(True)
+        )
+        self.addCleanup(cuspy.unregister_callback_handler, handler)
+        self.addCleanup(cuspy.disarm_callback, *key)
+        self.addCleanup(memory._record_memory_history, None)
+        prop = driver.CUmemAllocationProp()
+        prop.type = driver.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+        prop.location.type = driver.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+        prop.location.id = torch.cuda.current_device()
+        rc, size = driver.cuMemGetAllocationGranularity(
+            prop,
+            driver.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM,
+        )
+        self.assertEqual(int(rc), 0)
+        for i, (active, python_armed) in enumerate(
+            ((True, False), (True, True), (True, False), (False, True))
+        ):
+            if i == 2:
+                # Unregistering the last Python handler must drop its outstanding
+                # arms even while the native subscription survives.
+                cuspy.unregister_callback_handler(handler)
+                handler = cuspy.register_callback_handler(
+                    *key, lambda *args: calls.append(True)
+                )
+                self.addCleanup(cuspy.unregister_callback_handler, handler)
+            if python_armed:
+                cuspy.arm_callback(*key)
+            if active:
+                memory._record_memory_history(
+                    record_cuda_driver="bytes", clear_history=True
+                )
+            else:
+                memory._record_memory_history(None)
+            calls.clear()
+            rc, handle = driver.cuMemCreate(size, prop, 0)
+            self.assertEqual(int(rc), 0)
+            try:
+                self.assertEqual(len(calls), 2 if python_armed else 0)  # ENTER and EXIT
+                if active:
+                    (event,) = memory._snapshot()["cuda_driver_history"]["events"]
+                    self.assertEqual(event["handle"], int(handle))
+                    self.assertEqual(event["size"], size)
+                    self.assertEqual(event["device"], prop.location.id)
+                    self.assertNotIn("addr", event)
+            finally:
+                self.assertEqual(int(driver.cuMemRelease(handle)[0]), 0)
+
+    @_requires_driver_history
+    @_isolated
+    def test_driver_history_native_worker_snapshot(self):
+        import faulthandler
+        from concurrent.futures import ThreadPoolExecutor
+
+        # CUDA autograd nodes run on a native worker. Snapshot takes the allocator
+        # lock on the Python thread. Allocation callbacks must never acquire the GIL.
+        torch._C._accelerator_setAllocatorSettings("expandable_segments:True")
+        memory = torch.cuda.memory
+        x = torch.ones(8 * 1024 * 1024, requires_grad=True, device="cuda")
+        loss = x.square().sum()
+        torch.cuda.empty_cache()
+        self.addCleanup(memory._record_memory_history, None)
+        cuspy = self._cuspy()
+        # The subscriber captures this trampoline at subscribe time. Native-only
+        # driver keys must never enter Python, including on the autograd worker.
+        spy = patch.object(cuspy, "_dispatch_callback", wraps=cuspy._dispatch_callback)
+        forwarded = spy.start()
+        self.addCleanup(spy.stop)
+        faulthandler.dump_traceback_later(30, exit=True)
+        self.addCleanup(faulthandler.cancel_dump_traceback_later)
+        memory._record_memory_history(record_cuda_driver="native_stacks")
+
+        def backward():
+            loss.backward()
+            return threading.get_native_id()
+
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(backward)
+            while not future.done():
+                memory._snapshot()
+            python_threads = {threading.get_native_id(), future.result()}
+        forwarded.assert_not_called()
+        history = memory._snapshot()["cuda_driver_history"]
+        self.assertEqual(history["errors"], 0)
+        self.assertTrue(
+            any(e["thread"] not in python_threads for e in history["events"])
+        )
 
     def test_capability_flag_advertised(self):
         # Consumers (e.g. an out-of-tree CUPTI subscriber) branch on this to stop taking a
