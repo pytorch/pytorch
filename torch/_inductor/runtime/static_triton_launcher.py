@@ -23,6 +23,14 @@ def _max_tmem_columns(arch: int | str | None) -> int:
     return 576 if arch == 107 and get_triton_version() >= (3, 8) else 512
 
 
+def uses_static_amd_lds() -> bool:
+    # AMD LDS is allocated statically since Triton 3.10, so HIP launches request no
+    # dynamic shared memory: https://github.com/triton-lang/triton/pull/12715
+    # fbTriton 3.9 backports it.
+    min_static_lds_version = (3, 9) if has_fbtriton() else (3, 10)
+    return get_triton_version() >= min_static_lds_version
+
+
 @functools.lru_cache(None)
 def _tma_arg_helpers():
     """Cached (make_arg, TensorDescriptor) for host-side TMA arg expansion.
@@ -571,9 +579,7 @@ class StaticallyLaunchedCudaKernel(StaticallyLaunchedTritonKernel):
         if "hsaco" in kernel.asm:
             # pyrefly: ignore [missing-attribute]
             self.cubin_raw = kernel.asm["hsaco"]
-            # fbTriton 3.9 backports upstream Triton 3.10's static LDS.
-            min_static_lds_version = (3, 9) if has_fbtriton() else (3, 10)
-            self.uses_static_lds = get_triton_version() >= min_static_lds_version
+            self.uses_static_lds = uses_static_amd_lds()
 
         # pyrefly: ignore [missing-attribute]
         elif "cubin" in kernel.asm:
