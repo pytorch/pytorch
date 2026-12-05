@@ -1030,9 +1030,30 @@ elseif(USE_CUDA)
     target_compile_definitions(torch_cuda PRIVATE USE_NCCL_EP)
   endif()
 
+  # Compile the NVSHMEM backend on NCCL: it uses NCCL windows and the NCCL
+  # device API, so it needs neither libnvshmem nor -rdc.
+  if(USE_NVSHMEM_NCCL)
+    message(STATUS "Building the NVSHMEM backend on NCCL")
+    set(_nvshmem_nccl_dir "${TORCH_SRC_DIR}/csrc/distributed/c10d/symm_mem/nvshmem_nccl")
+    add_library(torch_nvshmem SHARED
+        "${TORCH_SRC_DIR}/csrc/distributed/c10d/cuda/utils.cpp"
+        "${_nvshmem_nccl_dir}/NCCLGroupComm.cpp"
+        "${_nvshmem_nccl_dir}/NVSHMEMSymmetricMemory.cpp"
+        "${_nvshmem_nccl_dir}/nvshmem_extension.cu"
+        "${TORCH_SRC_DIR}/csrc/distributed/c10d/symm_mem/NVSHMEMSymmetricMemoryKernels.cu"
+        "${TORCH_SRC_DIR}/csrc/distributed/c10d/symm_mem/CUDASymmetricMemoryUtils.cpp"
+    )
+    target_link_libraries(torch_nvshmem PRIVATE torch_cpu torch::cudart __caffe2_nccl)
+    target_compile_options(torch_nvshmem PRIVATE "-U__CUDA_NO_HALF_OPERATORS__")
+    target_compile_definitions(torch_cuda PUBLIC USE_NVSHMEM)
+    target_compile_definitions(torch_nvshmem PUBLIC USE_NVSHMEM)
+    target_link_libraries(torch_cuda PRIVATE torch_nvshmem)
+    install(TARGETS torch_nvshmem EXPORT Caffe2Targets DESTINATION "${TORCH_INSTALL_LIB_DIR}")
+  endif()
+
   # Compile with NVSHMEM
   # Default value of `USE_NVSHMEM` is set in CMakeLists.txt under root, to ON.
-  if(USE_NVSHMEM)
+  if(USE_NVSHMEM AND NOT USE_NVSHMEM_NCCL)
     message(STATUS "NVSHMEM_HOME set to:  '$ENV{NVSHMEM_HOME}'")
     if(NOT NVSHMEM_PY_DIR)
       set(NVSHMEM_PY_DIR "${Python_SITELIB}/nvidia/nvshmem")
@@ -1065,7 +1086,9 @@ elseif(USE_CUDA)
   endif()
 
   # If NVSHMEM_LIBRARY is found, we build torch_cuda with NVSHMEM support.
-  if(NVSHMEM_HOST_LIB AND NVSHMEM_DEVICE_LIB AND NVSHMEM_INCLUDE_DIR)
+  if(USE_NVSHMEM_NCCL)
+    # torch_nvshmem is built on NCCL above.
+  elseif(NVSHMEM_HOST_LIB AND NVSHMEM_DEVICE_LIB AND NVSHMEM_INCLUDE_DIR)
     message(STATUS "NVSHMEM found, building with NVSHMEM support")
     include_directories(${NVSHMEM_INCLUDE_DIR})
 
