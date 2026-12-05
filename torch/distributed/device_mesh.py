@@ -387,6 +387,7 @@ else:
                 self._coordinate_on_dim = self._compute_coordinate_on_dim()
 
             self._hash: int | None = None
+            self._cache_key = self._hash_key()
 
         @staticmethod
         def _compute_coordinates_from_mesh(
@@ -430,6 +431,8 @@ else:
 
         def __setstate__(self, state: dict) -> None:
             self.__dict__.update(state)
+            if "_cache_key" not in state:
+                self._cache_key = self._hash_key()
             # Reconstruct _pg_registry from _dim_group_names
             self._pg_registry = {}
             if hasattr(self, "_dim_group_names"):
@@ -1802,7 +1805,7 @@ def _device_mesh_reconstruct_fn(
 
     # Dispatch through the custom op with proxy mode active so that
     # meta["val"] is set and the result is tracked in opaque_tracker.
-    return torch.ops.device_mesh._get_submesh(ancestor_proxy, mesh_dims)
+    return torch.ops.device_mesh._get_submesh.default(ancestor_proxy, mesh_dims)
 
 
 def _register_distributed_opaque_types():

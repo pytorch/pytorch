@@ -34,10 +34,10 @@ from torch.distributed.tensor._dtensor_spec import (
 )
 from torch.distributed.tensor._redistribute import (
     _FlattenedTransformInfo,
-    _gen_transform_infos,
     _optimize_transform_infos,
     _redistribute_cost_sort_key,
     _TransformInfo,
+    clear_transform_infos_cache,
     disable_redistribute_transform_optimization,
     DTensorRedistributePlanner,
     redistribute_local_tensor,
@@ -1112,7 +1112,6 @@ class RedistributeTest(DTensorContinuousTestBase):
         to include all possible reduce op types.
         """
         from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
-        from torch.distributed.tensor._redistribute import get_redistribute_planner
 
         device_mesh = self.build_device_mesh()
         local_tensor = torch.randn(12, 3, device=self.device_type)
@@ -1134,9 +1133,7 @@ class RedistributeTest(DTensorContinuousTestBase):
             tensor_meta=tensor_meta,
         )
 
-        planner = get_redistribute_planner(device_mesh, tensor_meta)
-        # Clear any cached state from previous tests
-        planner.partial_reduce_ops_in_target.clear()
+        planner = DTensorRedistributePlanner(device_mesh, tensor_meta)
         planner.generate_graph_based_transform_infos(
             src_spec, dst_spec, tuple(local_tensor.size())
         )
@@ -1160,8 +1157,7 @@ class RedistributeTest(DTensorContinuousTestBase):
             tensor_meta=tensor_meta,
         )
 
-        planner2 = get_redistribute_planner(device_mesh, tensor_meta)
-        planner2.partial_reduce_ops_in_target.clear()
+        planner2 = DTensorRedistributePlanner(device_mesh, tensor_meta)
         planner2.generate_graph_based_transform_infos(
             src_spec2, dst_spec2, tuple(local_tensor.size())
         )
@@ -1194,8 +1190,7 @@ class RedistributeTest(DTensorContinuousTestBase):
             tensor_meta=tensor_meta_2d,
         )
 
-        planner3 = get_redistribute_planner(mesh_2d, tensor_meta_2d)
-        planner3.partial_reduce_ops_in_target.clear()
+        planner3 = DTensorRedistributePlanner(mesh_2d, tensor_meta_2d)
         planner3.generate_graph_based_transform_infos(
             src_spec3, dst_spec3, tuple(local_tensor.size())
         )
@@ -1551,7 +1546,7 @@ class DistributeWithDeviceOrderTest(DTensorContinuousTestBase):
 
             # Clear the transformation cache between iterations. Without this,
             # the second iteration would use cached paths from the first
-            _gen_transform_infos.cache_clear()
+            clear_transform_infos_cache()
 
     def test_generate_shard_orders(self):
         """Check if `generate_shard_orders` generates unique sharding combinations"""

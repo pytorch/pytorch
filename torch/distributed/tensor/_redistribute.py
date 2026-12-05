@@ -5,10 +5,8 @@ import dataclasses
 import itertools
 import logging
 import math
-import weakref
 from collections import defaultdict
 from collections.abc import Sequence
-from functools import cache
 from typing import Any, cast, TypedDict
 
 import torch
@@ -115,9 +113,9 @@ def use_min_cost_redistribution_plan(enabled: bool = True):
 
     **Cache Considerations:**
 
-    The redistribution planner caches transform info for performance via the `@cache`
-    decorator on `_gen_transform_infos`. If you need to change the algorithm selection
-    for the same input specs, clear the cache using `_gen_transform_infos.cache_clear()`
+    The redistribution planner caches transform info for performance via the `_transform_infos_cache`
+    in `_gen_transform_infos`. If you need to change the algorithm selection
+    for the same input specs, clear the cache using `clear_transform_infos_cache()`
     to ensure the new setting takes effect and doesn't reuse cached results from a
     previous run.
 
@@ -641,52 +639,12 @@ def _optimize_transform_infos(
     return result
 
 
-# Global cache for DTensorRedistributePlanner instances
-_planner_cache: dict[
-    tuple[weakref.ReferenceType[DeviceMesh], TensorMeta],
-    "DTensorRedistributePlanner",
-] = {}
-
-
-def get_redistribute_planner(
-    device_mesh: DeviceMesh,
-    dtensor_meta: TensorMeta,
-) -> "DTensorRedistributePlanner":
-    """
-    Factory function to get or create a DTensorRedistributePlanner instance.
-    This function provides transparent caching of planner instances based on
-    device mesh and dtensor meta. Multiple calls with the same parameters
-    will return the same cached instance for better performance.
-    Args:
-        device_mesh: The device mesh for the planner
-        dtensor_meta: TensorMeta of the DTensor to redistribute
-    Returns:
-        A DTensorRedistributePlanner instance (potentially cached)
-    """
-    if _are_we_tracing():
-        return DTensorRedistributePlanner(device_mesh, dtensor_meta)
-
-    cache_key = (weakref.ref(device_mesh), dtensor_meta)
-    if cache_key not in _planner_cache:
-        planner = DTensorRedistributePlanner(device_mesh, dtensor_meta)
-        _planner_cache[cache_key] = planner
-
-    return _planner_cache[cache_key]
-
-
-def clear_redistribute_planner_cache() -> None:
-    """Clear the cache of DTensorRedistributePlanner instances."""
-    _planner_cache.clear()
-
-
 class DTensorRedistributePlanner:
     """
     This class is used to plan the collective calls to transform the local shard
     of the DTensor from its current spec to the target spec.
     Suppose there are N tensor dimensions and M mesh dimensions, the total
     possible state size will be (N+2)*M*M!.
-    Note: Use get_redistribute_planner() factory function instead of direct
-    instantiation for automatic caching.
     """
 
     @dataclasses.dataclass(frozen=True, slots=True)
@@ -1649,10 +1607,7 @@ def _gen_transform_infos_non_cached(
         use_graph_based_transform = False
     if src_spec.tensor_meta is None:
         raise AssertionError
-    drp = get_redistribute_planner(
-        device_mesh,
-        src_spec.tensor_meta,
-    )
+    drp = DTensorRedistributePlanner(device_mesh, src_spec.tensor_meta)
     if use_graph_based_transform:
         # TODO(zpcore): Temporary workaround for the case where _StridedShard
         # cannot be decoded into shard order. This happens when
@@ -1677,17 +1632,36 @@ def _gen_transform_infos_non_cached(
     return transform_infos
 
 
-@cache
+_transform_infos_cache: dict[tuple[Any, ...], list[_TransformInfo]] = {}
+
+
 def _gen_transform_infos(
     src_spec: DTensorSpec,
     dst_spec: DTensorSpec,
     use_graph_based_transform: bool | None = None,
 ) -> list[_TransformInfo]:
-    return _gen_transform_infos_non_cached(
-        src_spec,
-        dst_spec,
+    if _are_we_tracing():
+        return _gen_transform_infos_non_cached(
+            src_spec, dst_spec, use_graph_based_transform
+        )
+    key = (
+        src_spec.mesh._cache_key,
+        src_spec._hash_key_no_mesh,
+        dst_spec._hash_key_no_mesh,
         use_graph_based_transform,
     )
+    infos = _transform_infos_cache.get(key)
+    if infos is None:
+        infos = _gen_transform_infos_non_cached(
+            src_spec, dst_spec, use_graph_based_transform
+        )
+        _transform_infos_cache[key] = infos
+    return infos
+
+
+def clear_transform_infos_cache() -> None:
+    """Clear the cache of generated transform infos."""
+    _transform_infos_cache.clear()
 
 
 def redistribute_local_tensor(
