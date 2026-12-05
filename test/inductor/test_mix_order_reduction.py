@@ -2227,24 +2227,35 @@ class MixOrderReductionRowGroupsTest(TestBase):
         self.assertEqual(["xmask" in load for load in loads], [True] * 3)
         self.assertRegex(inside, rf"\bx\d+ = xindex // {G}\b")
 
-    @parametrize("case", ("cat", "gather", "wide"))
+    @parametrize("case", ("cat", "gather", "wide", "off"))
     def test_row_groups_load_in_row_loop(self, case):
         # A weight row built by cat (ops.masked loads) or gathered (indirect
         # loads) stays in the row loop; the row group index still goes before
-        # it. With a tile over _MIX_ORDER_HOIST_MAX_TILE, nothing moves.
+        # it. With a tile over _MIX_ORDER_HOIST_MAX_TILE, or with
+        # triton.mix_order_reduction_hoist_row_invariants off, nothing moves.
         B, G, F = (512, 8, 9000) if case == "wide" else (8192, 16, 128)
         x, w, dy = self.norm_inputs(B, G, F)
         w1, w2 = (torch.randn(G, F // 2, device=GPU_TYPE) for _ in range(2))
         perm = torch.randperm(F, device=GPU_TYPE)
 
         def f(x, w, w1, w2, dy):
-            w = w[:, perm] if case == "gather" else torch.cat([w1, w2], 1)
+            if case == "gather":
+                w = w[:, perm]
+            elif case == "cat":
+                w = torch.cat([w1, w2], 1)
             return _row_groups_norm_bwd(x, w, dy)
 
-        (kernel,) = self.check_row_groups(f, (x, w, w1, w2, dy), 1)
+        with (
+            inductor_config.patch(
+                "triton.mix_order_reduction_hoist_row_invariants", False
+            )
+            if case == "off"
+            else contextlib.nullcontext()
+        ):
+            (kernel,) = self.check_row_groups(f, (x, w, w1, w2, dy), 1)
         self.assertIn(f"'mix_order_row_groups': {G}", kernel)
         before, inside = kernel.split("for _ in tl.range(")
-        if case == "wide":
+        if case in ("wide", "off"):
             self.assertNotIn("tl.load(", before)
             self.assertRegex(inside, rf"\bx\d+ = \(xindex % {G}\)")
             return

@@ -2863,6 +2863,14 @@ class triton:
         os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_ROW_GROUPS", "0") == "1"
     )
 
+    # In a mix-order kernel over row groups, load values that are the same on
+    # every row of a program (e.g. the group's weight row) once, before its row
+    # loop. See TritonKernel._mix_order_hoisted_indexing.
+    mix_order_reduction_hoist_row_invariants = (
+        os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_HOIST_ROW_INVARIANTS", "1")
+        == "1"
+    )
+
     # Maximum external read buffers (loads) in a mix-order reduction
     # kernel. Set to 0 to disable the check.
     mix_order_reduction_max_reads = 10

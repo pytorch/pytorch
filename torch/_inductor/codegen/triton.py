@@ -5140,7 +5140,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         its row loop: only row-group kernels (without row groups it slowed some
         LayerNorm backward shapes) whose loop tile, XBLOCK x R0_BLOCK, has at most
         ``_MIX_ORDER_HOIST_MAX_TILE`` elements (wider tiles spill more)."""
-        if self.mix_order_row_groups == 1:
+        if (
+            self.mix_order_row_groups == 1
+            or not config.triton.mix_order_reduction_hoist_row_invariants
+        ):
             return False
         rblock = self._get_persistent_reduction_block(self.numels["r0_"])
         return self._mix_order_row_loop_xblock() * rblock <= _MIX_ORDER_HOIST_MAX_TILE
