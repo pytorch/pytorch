@@ -2481,6 +2481,33 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""")
             var = -1.0
             torch.nn.functional.gaussian_nll_loss(input, target, var)
 
+    def test_gaussian_nll_loss_empty_var_nonempty_input(self):
+        # var shape (0, 1) broadcasts with input shape (1, 3) to (0, 3), which
+        # is empty.  Previously this silently returned NaN; now it must raise.
+        input = torch.ones(1, 3)
+        target = torch.ones(1, 3)
+
+        # (0, 1) broadcasts to (0, 3) -- empty result, must raise
+        var_empty = torch.ones(0, 1)
+        with self.assertRaisesRegex(ValueError, 'broadcasts with input shape.*to an empty tensor'):
+            F.gaussian_nll_loss(input, target, var_empty, reduction='mean')
+        with self.assertRaisesRegex(ValueError, 'broadcasts with input shape.*to an empty tensor'):
+            F.gaussian_nll_loss(input, target, var_empty, reduction='none')
+        with self.assertRaisesRegex(ValueError, 'broadcasts with input shape.*to an empty tensor'):
+            F.gaussian_nll_loss(input, target, var_empty, reduction='sum')
+
+        # Fully empty input + empty var is fine (numel == 0, no data to lose)
+        input_empty = torch.ones(0, 3)
+        target_empty = torch.ones(0, 3)
+        var_empty2 = torch.ones(0, 3)
+        loss = F.gaussian_nll_loss(input_empty, target_empty, var_empty2, reduction='none')
+        self.assertEqual(loss.shape, torch.Size([0, 3]))
+
+        # Normal non-empty var shapes still work
+        var_ok = torch.ones(1, 1)
+        loss_ok = F.gaussian_nll_loss(input, target, var_ok, reduction='none')
+        self.assertEqual(loss_ok.shape, torch.Size([1, 3]))
+
     def test_gaussian_nll_loss_scalar_var(self):
         input = torch.tensor([[0.5, 1.5, 2.5], [2., 4., 6.]])
         target = torch.tensor([[1., 2., 3.], [1., 2., 3.]])
