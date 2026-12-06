@@ -338,6 +338,19 @@ def _is_loop_carried_compile_error(e: Exception) -> bool:
 # (row_groups_profitable).
 
 
+@dataclasses.dataclass(frozen=True)
+class MixOrderPlan:
+    """
+    How MixOrderReduction.plan fuses two reductions: row is the contiguous
+    side, outer the side reduced across rows, and row_groups is 1 for reductions
+    in mixed order, else G (see Note [Mix-order reductions over row groups]).
+    """
+
+    row: BaseSchedulerNode
+    outer: BaseSchedulerNode
+    row_groups: int
+
+
 class MixOrderReduction:
     """
     This class contains utility functions to decide if we should fuse reductions
@@ -694,21 +707,72 @@ class MixOrderReduction:
         return ncol >= min_cols and row_groups * ncol >= cls.ROW_GROUPS_MIN_OUTPUTS
 
     @classmethod
-    def _can_fuse_row_groups(
+    def _fusible_row_groups(
         cls,
         row_node: BaseSchedulerNode,
         outer_node: BaseSchedulerNode,
         common_reads: list[str],
-    ) -> bool:
+    ) -> int | None:
         """
-        Whether reductions not in mixed order fuse as a mix-order reduction over
-        row groups; adds no guards. See Note [Mix-order reductions over row
-        groups].
+        G if reductions not in mixed order fuse as a mix-order reduction over G
+        row groups, else None. The guard-free checks come first, so that rejected
+        pairs add no guards. See Note [Mix-order reductions over row groups].
         """
+        if not cls.fits_mix_order_kernel(row_node, outer_node):
+            return None
         row_groups = cls.get_row_groups(row_node, outer_node)
-        return row_groups is not None and cls.row_groups_profitable(
+        if row_groups is None or not cls.row_groups_profitable(
             row_groups, int(cls.get_numel_rnumel(row_node)[1]), common_reads
-        )
+        ):
+            return None
+        return row_groups if cls._within_size_thresholds(row_node) else None
+
+    @classmethod
+    def _can_fuse_mixed_order(
+        cls,
+        node1: BaseSchedulerNode,
+        node2: BaseSchedulerNode,
+        row_node: BaseSchedulerNode,
+        outer_node: BaseSchedulerNode,
+        common_reads: list[str],
+    ) -> bool:
+        """Whether node1 and node2, reductions in mixed order, fuse."""
+        if not cls._within_size_thresholds(row_node):
+            return False
+
+        # Equal groups can be true square inner+outer reductions, but also
+        # same-order reductions where an unrelated read makes one node look
+        # non-contiguous. Compare only common full reads to prove mixed order.
+        if cls.get_numel_rnumel(row_node) == cls.get_numel_rnumel(
+            outer_node
+        ) and not any(
+            cls.is_contiguous_load(buf, node1) != cls.is_contiguous_load(buf, node2)
+            for buf in common_reads
+        ):
+            return False
+
+        return cls.fits_mix_order_kernel(row_node, outer_node)
+
+    @classmethod
+    def _within_size_thresholds(cls, row_node: BaseSchedulerNode) -> bool:
+        """
+        Whether the row side is large enough for a mix-order kernel to pay off;
+        always true in non-strict mode. May add guards.
+        """
+        if config.triton.mix_order_reduction_non_strict_mode:
+            return True
+        nrow, ncol = cls.get_numel_rnumel(row_node)
+        # the fused version has worse perf than non-fused version for
+        # small workload. When a workload is small enough, data can be
+        # fully cached by L2
+        size_thres = 5 * 2**20
+
+        # Don't use hint directly since hint can be non-representative.
+        # Need enough rows to split the other reduction across; too few
+        # gives insufficient parallelism to justify the fusion overhead.
+        return V.graph.sizevars.guard_or_false(
+            sympy.Ge(nrow * ncol, size_thres)
+        ) and V.graph.sizevars.guard_or_false(sympy.Ge(nrow, 4096))
 
     # TODO add a cache
     @classmethod
@@ -716,50 +780,62 @@ class MixOrderReduction:
         """
         Check whether we can fuse two reductions with mix loop orders.
         """
+        return cls.plan(node1, node2) is not None
+
+    @classmethod
+    def plan(
+        cls, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> MixOrderPlan | None:
+        """
+        How node1 and node2 fuse as a mix-order reduction, or None if they
+        don't: in mixed order, or over row groups.
+        """
         if not config.triton.mix_order_reduction:
-            return False
+            return None
         if _has_grid_split(node1) or _has_grid_split(node2):
-            return False
+            return None
 
         # TODO: Mix order reduction is not supported with cpp_wrapper yet
         if V.graph.cpp_wrapper:
-            return False
+            return None
 
         if not node1.is_gpu() or not node2.is_gpu():
-            return False
+            return None
         device = torch.device(node1.get_device().type)  # type: ignore[union-attr]
         if device.type not in ("cuda", "xpu"):
-            return False
+            return None
         if not V.graph.has_feature(device, BackendFeature.MIX_ORDER_REDUCTION):
-            return False
+            return None
         if not node1.is_reduction() or not node2.is_reduction():
-            return False
+            return None
         if node1.has_strict_reduction() or node2.has_strict_reduction():
-            return False
+            return None
 
         if (node1.ancestors & node2.get_operation_names()) or (
             node2.ancestors & node1.get_operation_names()
         ):
             # Mix-order reductions are sibling reductions, not producer-consumer.
-            return False
+            return None
 
-        # check for mix reduction orders, or for row groups below
+        # check for mix reduction orders, else for row groups
         mixed = cls.has_mix_reduction_orders(node1, node2)
         if not (mixed or cls.row_groups_enabled(device)):
-            return False
+            return None
 
         # check common buffer accesses
         common_reads = MixOrderReduction.get_common_read(node1, node2)
         if len(common_reads) == 0:
-            return False
+            return None
 
-        sides = cls.row_and_outer_sides(node1, node2)
-        if sides is None:
-            return False
-        contiguous_node, other_node = sides
+        if cls.is_contiguous_node(node1):
+            contiguous_node, other_node = node1, node2
+        elif cls.is_contiguous_node(node2):
+            contiguous_node, other_node = node2, node1
+        else:
+            return None
 
         if cls.has_dependent_outer_reduction(other_node):
-            return False
+            return None
 
         # Codegen cancels only the outer splits, so the row side must include
         # an unsplit reduction.
@@ -767,55 +843,27 @@ class MixOrderReduction:
         if cls.has_mixed_split_origins(other_node) or (
             row_origins and None not in row_origins
         ):
-            return False
+            return None
 
-        # Row-group pairs take the guard-free checks before the size checks, so
-        # that rejected pairs add no guards, and fits_mix_order_kernel before
-        # the costlier _can_fuse_row_groups.
-        if not mixed and not (
-            cls.fits_mix_order_kernel(contiguous_node, other_node)
-            and cls._can_fuse_row_groups(contiguous_node, other_node, common_reads)
-        ):
-            return False
-
-        g1 = cls.get_numel_rnumel(contiguous_node)
-        nrow, ncol = g1
-
-        # in non strict mode, we will skip the non-critical checks
-        if not config.triton.mix_order_reduction_non_strict_mode:
-            # the fused version has worse perf than non-fused version for
-            # small workload. When a workload is small enough, data can be
-            # fully cached by L2
-            size_thres = 5 * 2**20
-
-            # Don't use hint directly since hint can be non-representative.
-            if not V.graph.sizevars.guard_or_false(sympy.Ge(nrow * ncol, size_thres)):
-                return False
-
-            # Need enough rows to split the other reduction across; too few
-            # gives insufficient parallelism to justify the fusion overhead.
-            if not V.graph.sizevars.guard_or_false(sympy.Ge(nrow, 4096)):
-                return False
-
-        # Equal groups can be true square inner+outer reductions, but also
-        # same-order reductions where an unrelated read makes one node look
-        # non-contiguous. Compare only common full reads to prove mixed order.
-        g2 = cls.get_numel_rnumel(other_node)
-        if (
-            mixed
-            and g1 == g2
-            and not any(
-                cls.is_contiguous_load(buf, node1) != cls.is_contiguous_load(buf, node2)
-                for buf in common_reads
+        if mixed:
+            row_groups: int | None = (
+                1
+                if cls._can_fuse_mixed_order(
+                    node1, node2, contiguous_node, other_node, common_reads
+                )
+                else None
             )
-        ):
-            return False
-
-        if mixed and not cls.fits_mix_order_kernel(contiguous_node, other_node):
-            return False
+        else:
+            row_groups = cls._fusible_row_groups(
+                contiguous_node, other_node, common_reads
+            )
+        if row_groups is None:
+            return None
 
         backend = node1.scheduler.get_backend(node1.get_device())
-        return backend.can_fuse_mix_order(node1, node2)
+        if not backend.can_fuse_mix_order(node1, node2):
+            return None
+        return MixOrderPlan(contiguous_node, other_node, row_groups)
 
     @classmethod
     def fits_mix_order_kernel(
@@ -846,24 +894,6 @@ class MixOrderReduction:
             return False
 
         return cls.supports_noncontiguous_reductions(other_node)
-
-    @classmethod
-    def are_mix_order_reductions(
-        cls, node1: BaseSchedulerNode, node2: BaseSchedulerNode
-    ) -> bool:
-        return cls.can_fuse(node1, node2)
-
-    @classmethod
-    def row_and_outer_sides(
-        cls, node1: BaseSchedulerNode, node2: BaseSchedulerNode
-    ) -> tuple[BaseSchedulerNode, BaseSchedulerNode] | None:
-        """node1 and node2 as (row side, outer side), the first contiguous one
-        as the row side; None if neither is contiguous."""
-        if cls.is_contiguous_node(node1):
-            return node1, node2
-        if cls.is_contiguous_node(node2):
-            return node2, node1
-        return None
 
     @classmethod
     def is_contiguous_node(cls, node: BaseSchedulerNode) -> bool:
@@ -5285,8 +5315,9 @@ class FusedSchedulerNode(BaseSchedulerNode):
 class FusedMixOrderReductions(FusedSchedulerNode):
     """
     Fused node for two reductions with different iteration orders (inner + outer).
-    Callers pass the row (contiguous) side as node1 and the outer side as node2,
-    the sides that MixOrderReduction.can_fuse checked.
+    node1 is the row (contiguous) side, node2 the outer side, and row_groups
+    their row groups, as MixOrderReduction.plan chose them when the pair formed;
+    nodes fused in later keep them.
     """
 
     def __init__(
@@ -5294,7 +5325,7 @@ class FusedMixOrderReductions(FusedSchedulerNode):
         node1: BaseSchedulerNode,
         node2: BaseSchedulerNode,
         *,
-        row_groups: int | None = None,
+        row_groups: int,
     ) -> None:
         self.node1 = node1
         self.node2 = node2
@@ -5302,13 +5333,6 @@ class FusedMixOrderReductions(FusedSchedulerNode):
             node1.scheduler, list(node1.get_nodes()) + list(node2.get_nodes())
         )
         self.numel = MixOrderReduction.get_numel(self.node1)
-        # See Note [Mix-order reductions over row groups]. Decided when the pair
-        # first fuses; nodes fused in later keep it.
-        if row_groups is None:
-            mixed = MixOrderReduction.has_mix_reduction_orders(node1, node2)
-            row_groups = 1 if mixed else MixOrderReduction.get_row_groups(node1, node2)
-        if row_groups is None:
-            raise AssertionError("expected a mix-order pair")
         self.row_groups = row_groups
 
     def sub_node_can_fuse(
@@ -14556,12 +14580,10 @@ class BaseScheduling:  # noqa: docstring_linter
             if plan.nested_stage is None:
                 raise AssertionError("expected nested reduction stage")
             return FusedNestedReductions(node1, node2, plan.nested_stage)
-        elif MixOrderReduction.are_mix_order_reductions(node1, node2):
-            # the sides that MixOrderReduction.can_fuse checked
-            sides = MixOrderReduction.row_and_outer_sides(node1, node2)
-            if sides is None:
-                raise AssertionError("expected node1 or node2 to be a contiguous node")
-            return FusedMixOrderReductions(*sides)
+        elif (mix_plan := MixOrderReduction.plan(node1, node2)) is not None:
+            return FusedMixOrderReductions(
+                mix_plan.row, mix_plan.outer, row_groups=mix_plan.row_groups
+            )
         elif isinstance(node1, FusedNestedReductions):
             return node1.fuse_with(node2)
         elif isinstance(node1, ExternKernelSchedulerNode) and isinstance(
