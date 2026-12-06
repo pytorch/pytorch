@@ -14,16 +14,16 @@ from torch.distributed.fsdp.api import (
 )
 from torch.distributed.tensor import DTensor, Shard
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_fsdp import get_devtype
-from torch.testing._internal.common_utils import parametrize, run_tests
+from torch.testing._internal.common_distributed import requires_world_size
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    parametrize,
+    run_tests,
+)
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorContinuousTestBase,
-    skip_if_lt_x_gpu,
     with_comms,
 )
-
-
-device_type = torch.device(get_devtype())
 
 
 # Simple and boring model to test interface and some corner cases that do not
@@ -40,8 +40,8 @@ class TestDummyModel(torch.nn.Module):
     def forward(self, x):
         return self.net4(self.net3(self.net2(self.net1(x))))
 
-    def get_input(self):
-        return torch.rand(8, 8, device=device_type.type)
+    def get_input(self, device):
+        return torch.rand(8, 8, device=device)
 
 
 class TestDummyModelUneven(torch.nn.Module):
@@ -56,27 +56,30 @@ class TestDummyModelUneven(torch.nn.Module):
     def forward(self, x):
         return self.net4(self.net3(self.net2(self.net1(x))))
 
-    def get_input(self):
-        return torch.rand(5, 5, device=device_type.type)
+    def get_input(self, device):
+        return torch.rand(5, 5, device=device)
 
 
 class TestFSDPWithDeviceMeshAndDTensor(DTensorContinuousTestBase):
-    def _create_model(self, is_even_sharded_model, device_mesh=None):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def _create_model(self, is_even_sharded_model, device, device_mesh=None):
+        device_type = torch.device(device).type
         dummy_model = (
             TestDummyModel() if is_even_sharded_model else TestDummyModelUneven()
         )
         model = FSDP(dummy_model.to(device_type), device_mesh=device_mesh)
         optim = torch.optim.Adam(model.parameters(), lr=0.1)
-        model(model.get_input()).sum().backward()
+        model(model.get_input(device_type)).sum().backward()
         optim.step()
         return model, optim
 
     @with_comms
-    @skip_if_lt_x_gpu(2)
+    @requires_world_size(2)
     @parametrize("is_even_sharded_model", [True, False])
-    def test_fsdp_init_with_device_mesh(self, is_even_sharded_model):
-        device_mesh = init_device_mesh(device_type.type, (self.world_size,))
-        model, optim = self._create_model(is_even_sharded_model, device_mesh)
+    def test_fsdp_init_with_device_mesh(self, device, is_even_sharded_model):
+        device_mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
+        model, optim = self._create_model(is_even_sharded_model, device, device_mesh)
         FSDP.set_state_dict_type(
             model,
             StateDictType.SHARDED_STATE_DICT,
@@ -102,14 +105,14 @@ class TestFSDPWithDeviceMeshAndDTensor(DTensorContinuousTestBase):
         self.assertEqual(state_dict_type.optim_state_dict_config._use_dtensor, True)
 
     @with_comms
-    @skip_if_lt_x_gpu(2)
+    @requires_world_size(2)
     @parametrize("offload_to_cpu", [True, False])
     @parametrize("is_even_sharded_model", [True, False])
     def test_dtensor_sharded_tensor_state_dict_identical(
-        self, offload_to_cpu, is_even_sharded_model
+        self, device, offload_to_cpu, is_even_sharded_model
     ):
-        device_mesh = init_device_mesh(device_type.type, (self.world_size,))
-        model, optim = self._create_model(is_even_sharded_model, device_mesh)
+        device_mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
+        model, optim = self._create_model(is_even_sharded_model, device, device_mesh)
         FSDP.set_state_dict_type(
             model,
             StateDictType.SHARDED_STATE_DICT,
@@ -120,7 +123,7 @@ class TestFSDPWithDeviceMeshAndDTensor(DTensorContinuousTestBase):
         )
         dtensor_sd = model.state_dict()
         dtensor_osd = FSDP.optim_state_dict(model, optim)
-        ref_model, ref_optim = self._create_model(is_even_sharded_model)
+        ref_model, ref_optim = self._create_model(is_even_sharded_model, device)
         FSDP.set_state_dict_type(
             ref_model,
             StateDictType.SHARDED_STATE_DICT,
@@ -178,14 +181,14 @@ class TestFSDPWithDeviceMeshAndDTensor(DTensorContinuousTestBase):
                     self.assertEqual(v1, v2)
 
     @with_comms
-    @skip_if_lt_x_gpu(2)
+    @requires_world_size(2)
     @parametrize("offload_to_cpu", [True, False])
     @parametrize("is_even_sharded_model", [True, False])
     def test_dtensor_sharded_optim_load_state_dict(
-        self, offload_to_cpu, is_even_sharded_model
+        self, device, offload_to_cpu, is_even_sharded_model
     ):
-        device_mesh = init_device_mesh(device_type.type, (self.world_size,))
-        model, optim = self._create_model(is_even_sharded_model, device_mesh)
+        device_mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
+        model, optim = self._create_model(is_even_sharded_model, device, device_mesh)
         FSDP.set_state_dict_type(
             model,
             StateDictType.SHARDED_STATE_DICT,
@@ -198,7 +201,7 @@ class TestFSDPWithDeviceMeshAndDTensor(DTensorContinuousTestBase):
         # Deepcopy to save current optim_state_dict to compare with the optim_state_dict loaded back below.
         ref_optim_state_dict = deepcopy(FSDP.optim_state_dict(model, optim))
         # Update the parameters so FSDP.optim_state_dict() will be different from ref_optim_state_dict.
-        model(model.get_input()).sum().backward()
+        model(model.get_input(torch.device(device).type)).sum().backward()
         optim.step()
         # Load ref_optim_state_dict back.
         checkpoint.seek(0)
@@ -229,14 +232,14 @@ class TestFSDPWithDeviceMeshAndDTensor(DTensorContinuousTestBase):
                     self.assertEqual(type(v2), DTensor)
 
     @with_comms()
-    @skip_if_lt_x_gpu(2)
+    @requires_world_size(2)
     @parametrize("offload_to_cpu", [True, False])
     @parametrize("is_even_sharded_model", [True, False])
     def test_dtensor_sharded_model_load_state_dict(
-        self, offload_to_cpu, is_even_sharded_model
+        self, device, offload_to_cpu, is_even_sharded_model
     ):
-        device_mesh = init_device_mesh(device_type.type, (self.world_size,))
-        model, optim = self._create_model(is_even_sharded_model, device_mesh)
+        device_mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
+        model, optim = self._create_model(is_even_sharded_model, device, device_mesh)
         FSDP.set_state_dict_type(
             model,
             StateDictType.SHARDED_STATE_DICT,
@@ -247,7 +250,7 @@ class TestFSDPWithDeviceMeshAndDTensor(DTensorContinuousTestBase):
         # Deepcopy to save current state_dict to compare with the state_dict loaded back below.
         ref_state_dict = deepcopy(model.state_dict())
         # Update the parameters so model.state_dict() will be different from ref_dtensor_sd.
-        model(model.get_input()).sum().backward()
+        model(model.get_input(torch.device(device).type)).sum().backward()
         optim.step()
         # Load ref_state_dict back.
         checkpoint.seek(0)
@@ -264,14 +267,14 @@ class TestFSDPWithDeviceMeshAndDTensor(DTensorContinuousTestBase):
             self.assertEqual(v1, v2)
 
     @with_comms
-    @skip_if_lt_x_gpu(4)
-    def test_raises_warning_or_errors(self):
-        device_mesh = init_device_mesh(device_type.type, (self.world_size,))
+    @requires_world_size(4)
+    def test_raises_warning_or_errors(self, device):
+        device_mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         model, optim = self._create_model(
-            is_even_sharded_model=True, device_mesh=device_mesh
+            is_even_sharded_model=True, device=device, device_mesh=device_mesh
         )
         # initialize optim
-        model(model.get_input()).sum().backward()
+        model(model.get_input(torch.device(device).type)).sum().backward()
         optim.step()
         with self.assertRaisesRegex(
             RuntimeError, "DeviceMesh is not compatible with LOCAL_STATE_DICT."
@@ -285,9 +288,8 @@ class TestFSDPWithDeviceMeshAndDTensor(DTensorContinuousTestBase):
                 FSDP.optim_state_dict(model, optim)
 
 
-devices = ("cuda", "hpu", "xpu")
 instantiate_device_type_tests(
-    TestFSDPWithDeviceMeshAndDTensor, globals(), only_for=devices, allow_xpu=True
+    TestFSDPWithDeviceMeshAndDTensor, globals(), except_for="cpu", allow_xpu=True
 )
 if __name__ == "__main__":
     run_tests()
