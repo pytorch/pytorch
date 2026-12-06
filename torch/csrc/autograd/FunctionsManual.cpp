@@ -7045,12 +7045,16 @@ Tensor layer_norm_jvp(
       ? std::optional<Tensor>(
             ((input_p - mean_p) * invstd_p).to(input_p.scalar_type()))
       : std::nullopt;
-  return _affine_jvp(
+  auto output_t = _affine_jvp(
       result_p,
       result_t,
       weight_p.defined() ? weight_p.view(view_size_affine) : weight_p,
       weight_t.defined() ? weight_t.view(view_size_affine) : weight_t,
       bias_t.defined() ? bias_t.view(view_size_affine) : bias_t);
+  // On CUDA the saved mean/invstd are float for half inputs, which promotes
+  // the tangent to float, while the primal output keeps the input dtype.
+  // Cast the tangent back so it matches the primal output dtype.
+  return output_t.to(input_p.scalar_type());
 }
 
 Tensor rms_norm_jvp(
@@ -7103,12 +7107,16 @@ Tensor rms_norm_jvp(
     result_p = std::optional<Tensor>(input_p * rstd_p);
   }
 
-  return _affine_jvp(
+  auto output_t = _affine_jvp(
       result_p,
       result_t,
       weight_p.defined() ? weight_p.view(view_size_affine) : weight_p,
       weight_t.defined() ? weight_t.view(view_size_affine) : weight_t,
       Tensor());
+  // On CUDA the saved rstd is float for half inputs, which promotes the
+  // tangent to float, while the primal output keeps the input dtype.
+  // Cast the tangent back so it matches the primal output dtype.
+  return output_t.to(input_p.scalar_type());
 }
 
 Tensor rms_norm_rstd_jvp(
