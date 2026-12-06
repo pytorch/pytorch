@@ -12858,6 +12858,26 @@ class TestControlFlowTracedDevice(TestCase):
             output = torch.compile(fn)(predicate_true, data)
             self.assertEqual(output, org_data + 1)
 
+    @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
+    def test_cond_out_kwarg_input_mutation(self, device):
+        def true_fn(x, out):
+            torch.mul(x, 2.0, out=out)
+            return x + 1
+
+        def false_fn(x, out):
+            return x - 1
+
+        def fn(pred, x, out):
+            return torch.cond(pred, true_fn, false_fn, (x, out))
+
+        x = torch.randn(8, device=device)
+        pred = torch.tensor(True, device=device)
+        with torch.no_grad():
+            out = torch.zeros(8, device=device)
+            res = torch.compile(fn, backend="aot_eager", fullgraph=True)(pred, x, out)
+        self.assertEqual(res, x + 1)
+        self.assertEqual(out, x * 2)
+
 
 class TestAutoFunctionalizeControlFlow(TestCase):
     @skipIfTorchDynamo()
