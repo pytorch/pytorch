@@ -2405,6 +2405,16 @@ class triton:
     # heuristics/template/tlx.py fails cleanly otherwise).
     tlx_mode: Literal["allow", "force"] | None = tlx_mode_default()
 
+    # Use integer comparison facts from load masks to simplify load indices.
+    # Tracks lt/le/gt/ge and and_/logical_and. Constant bounds folded by index
+    # propagation carry no index expression; generic to_dtype drops it; and a
+    # potentially narrowing int64-to-int32 cast clears it.
+    mask_aware_index_simplification = False
+    # Project eligible outer-reduction loads to CTA-uniform indices. Requires
+    # max_tiles=1, a non-persistent Grid1D reduction, and a reduction-size hint
+    # of at least 4096; other kernels recover natively.
+    cta_uniform_outer_reduction_loads = False
+
     # Use cudagraphs on output code
     cudagraphs = os.environ.get("TORCHINDUCTOR_CUDAGRAPHS") == "1"
 
