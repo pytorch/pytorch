@@ -1,20 +1,97 @@
 import collections
+import dataclasses
 import functools
-import textwrap
+import itertools
+from collections.abc import Mapping
 
 import sympy
 from sympy import Expr, Symbol
 
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._sympy.functions import FloorDiv, ModularIndexing
+from torch.utils._sympy.functions import FloorDiv, ModularIndexing, safe_gcd
 
 from ..utils import sympy_dot, sympy_subs
 from ..virtualized import V
 
 
+@dataclasses.dataclass
+class BlockIndex:
+    dims: dict[Symbol, list[Expr]]
+    strides: dict[Symbol, list[Expr]]
+    offset: Expr
+
+
+@dataclasses.dataclass
+class PeriodicAccess:
+    periods: dict[Symbol, OrderedSet[Expr]]
+    blocked: OrderedSet[Symbol]
+
+
+@dataclasses.dataclass
+class BlockCoordinates:
+    ranges: dict[Symbol, Expr]
+    axes: dict[Symbol, list[Symbol]]
+    units: dict[Symbol, Expr]
+    substitutions: dict[Symbol, Expr]
+
+    def rewrite(self, index: Expr) -> Expr:
+        """Substitute ND coordinates and simplify using their bounds."""
+
+        def remove_multiples(node: Expr) -> Expr:
+            base, divisor, modulus = node.args
+            period = divisor * modulus
+            terms = sympy.Add.make_args(sympy.expand(base))
+            remaining = [
+                term for term in terms if (term / period).is_integer is not True
+            ]
+            if len(remaining) < len(terms) and all(
+                term.is_nonnegative is True for term in remaining
+            ):
+                return ModularIndexing(sympy.Add(*remaining), divisor, modulus)
+            return node
+
+        index = sympy_subs(index, self.substitutions)
+        index = index.replace(
+            lambda node: isinstance(node, ModularIndexing), remove_multiples
+        )
+        return V.graph.sizevars.simplify_with_ranges(index, dict(self.ranges))
+
+
 class BlockPatternMatcher:
-    """
-    Matches block indexing expressions.
+    """Match block indexing expressions.
+
+    The goal of tiling discovery is to solve for affine block coordinates plus
+    a residual::
+
+        index = sum(stride * coordinate) + residual
+
+    Split coordinates have constant integer strides; the residual may depend
+    only on unsplit axes.
+
+    For ((2*x) % 16) // 4 + (y % 8) // 2, with both axes of extent 32,
+    postorder traversal of the SymPy expression tree produces these summaries
+    (constant leaves omitted; braces contain axis periods)::
+
+                   Add: x:{8,2}, y:{8,2}
+                    ^                    ^
+           FloorDiv: x:{8,2}    FloorDiv: y:{8,2}
+                    ^                    ^
+     ModularIndexing: x:{8}  ModularIndexing: y:{8}
+                    ^                    ^
+                 Mul: {}             Symbol(y): {}
+                    ^
+               Symbol(x): {}
+
+    Periodic or non-affine terms can remain in the residual. For x of extent 16
+    and y of extent 12::
+
+        index = 16*(x//4) + x%4 + y%2 + y%3
+        x = 4*q + r
+        index = 16*q + r + (y%2 + y%3)
+                affine      residual
+
+    Conflicting periods leave y unsplit, yielding dimensions [4, 4, 12]. Strict
+    block matching rejects this layout because its residual depends on y.
     """
 
     _indexing_wild_signed_int = functools.partial(
@@ -87,121 +164,254 @@ class BlockPatternMatcher:
     def match_mod_div_block_expr(
         cls,
         index: Expr,
-        index_var: Symbol,
-        numel: Expr,
-        num_dims: int,
-    ) -> tuple[list[Expr], list[Expr], list[Expr]] | None:
+        ranges: Mapping[Symbol, Expr],
+    ) -> BlockIndex | None:
+        """Decompose mod/div indexing into affine block coordinates plus a residual.
+
+        Return dimensions and integer strides for each axis in ranges, with
+        residual terms on unsplit axes in offset, or None if no valid layout fits.
+        Each axis's dimensions multiply to its extent.
+
+        Inputs must not contain precomputed replacements; see
+        [Note: Precomputed replacements with BlockPatternMatch].
         """
-        Matches modular indexing expressions, converting them to implied block dimensions and strides.
-        See triton.py for more information.
-
-        Warning: this function requires that `index`, `numel` and any other sympy
-        expression does not have precomputed replacements since otherwise block
-        pattern matching may fail.
-        See [Note: Precomputed replacements with BlockPatternMatch]
-        """
-        index = cls._preprocess(index)
-
-        # Pattern match to find the strides and offset.
-        wild_unsigned_int = functools.partial(
-            cls._indexing_wild_unsigned_int, exclude=[index_var]
-        )
-        wild_signed_int = functools.partial(
-            cls._indexing_wild_signed_int, exclude=[index_var]
-        )
-        dims: list[Expr] = [
-            wild_unsigned_int(f"dim_mod{idx}") for idx in range(num_dims)
-        ]
-        strides: list[Expr] = [
-            wild_signed_int(f"stride_mod{idx}") for idx in range(num_dims)
-        ]
-
-        # The first dimension's index is computed by division.
-        # The remaining are computed by modulo.
-        slice_numels = cls.get_slice_numels(dims[:num_dims])
-        block_index_exprs = [FloorDiv(index_var, slice_numels[0])] + [
-            ModularIndexing(index_var, numel, dim)
-            for dim, numel in zip(dims[1:], slice_numels[1:])
-        ]
-
-        # Calculate a linear index from block indices.
-        match_expr = sympy_dot(strides, block_index_exprs)
-
-        # Heuristic: if the number of dimensions is high, check that the minimum requirements
-        # are met before attempting an expensive full match. see triton.py:match_mod_div_block
-        # for more details. In short, here we check that each subexpression in sympy.Add contains
-        # only FloorDiv or ModularIndexing expressions.
-        if num_dims >= 5:
-            stride = sympy.symbols("stride", cls=wild_signed_int)
-            denom, other = sympy.symbols("denominator other", cls=wild_unsigned_int)
-            mod_div_pattern = stride * ModularIndexing(index_var, denom, other)
-            floor_div_pattern = stride * FloorDiv(index_var, denom)
-            first_dim_floor_div_matched = False
-            match_failed = False
-            for arg in sympy.Add.make_args(index):
-                if arg.match(floor_div_pattern):
-                    # There should only be a single FloorDiv(index, denom) expression
-                    # corresponding to the first dimension
-                    if first_dim_floor_div_matched:
-                        match_failed = True
-                        break
-                    first_dim_floor_div_matched = True
-                elif arg.match(mod_div_pattern):
-                    continue
-                else:
-                    match_failed = True
-                    break
-
-            if match_failed:
-                return None
-
-        # Pattern match.
-        match = index.match(match_expr)
+        replacements = {
+            var: sympy.Dummy(integer=True, nonnegative=True) for var in ranges
+        }
+        ranges = {
+            replacements[var]: sympy.sympify(extent) for var, extent in ranges.items()
+        }
+        index = sympy_subs(cls._preprocess(index), replacements)
+        summary = cls._walk_tree_for_split_boundaries(index, ranges)
+        match = cls._build_and_validate_block_index(index, ranges, summary)
         if match is None:
             return None
+        return BlockIndex(
+            {var: match.dims[replacement] for var, replacement in replacements.items()},
+            {
+                var: match.strides[replacement]
+                for var, replacement in replacements.items()
+            },
+            sympy_subs(
+                match.offset, {value: key for key, value in replacements.items()}
+            ),
+        )
 
-        # Provide default values for unmatched dims and strides.
-        for dim in dims[1:]:
-            if dim not in match:
-                match[dim] = sympy.S.One
-        for stride in strides[1:]:
-            if stride not in match:
-                match[stride] = sympy.S.Zero
-
-        # Replace wildcards with matched expressions.
-        dims = [dims[0]] + [match[dim] for dim in dims[1:]]
-        strides = [match[stride] for stride in strides]
-        slice_numels = cls.get_slice_numels(dims)
-        block_index_exprs = [sympy_subs(expr, match) for expr in block_index_exprs]
-
-        sizevars = V.graph.sizevars
-
-        # The leading dimension is not directly matched in our expression.
-        # We solve for it by dividing the range tree numel by the product of
-        # all other dimensions. We quit if they are not known to be divisible.
-        if dims[0] in match:
-            raise AssertionError("Expected not to match the leading dimension!")
-        if not sizevars.statically_known_multiple_of(numel, slice_numels[0]):
-            return None
-        dims[0] = numel / slice_numels[0]
-
-        # Sanity check that we can recover the index from the matched subexpressions.
-        matched_index = sympy_dot(strides, block_index_exprs)
-        if not sizevars.statically_known_equals(
-            matched_index,
-            index,
-        ):
-            raise AssertionError(
-                textwrap.dedent(
-                    f"""
-                    Invalid match!
-                    Index: {index}
-                    Matched expression: {matched_index}
-                    """
-                )
+    @classmethod
+    def _walk_tree_for_split_boundaries(
+        cls, index: Expr, ranges: Mapping[Symbol, Expr]
+    ) -> PeriodicAccess:
+        """Walk children before parents to collect composable split boundaries."""
+        summaries: dict[Expr, PeriodicAccess] = {}
+        for node in sympy.postorder_traversal(index):
+            if node in summaries:
+                continue
+            summary = PeriodicAccess({}, OrderedSet())
+            for child in node.args:
+                summary.blocked.update(summaries[child].blocked)
+                for var, periods in summaries[child].periods.items():
+                    summary.periods.setdefault(var, OrderedSet()).update(periods)
+            iteration_vars = node.free_symbols.intersection(ranges)
+            supported = isinstance(
+                node, (Symbol, sympy.Add, sympy.Mul, FloorDiv, ModularIndexing)
             )
+            if isinstance(node, sympy.Mul):
+                supported = (
+                    sum(
+                        bool(child.free_symbols.intersection(ranges))
+                        for child in node.args
+                    )
+                    <= 1
+                )
+            if isinstance(node, (FloorDiv, ModularIndexing)):
+                supported = not any(
+                    arg.free_symbols.intersection(ranges) for arg in node.args[1:]
+                )
+            if iteration_vars and not supported:
+                summary.blocked.update(iteration_vars)
+            summary.periods = {
+                var: periods
+                for var, periods in summary.periods.items()
+                if var not in summary.blocked
+            }
+            if isinstance(node, (FloorDiv, ModularIndexing)) and supported:
+                cls._infer_mod_div_boundaries(node, ranges, summary.periods)
+                for var in summary.blocked:
+                    summary.periods.pop(var, None)
+            summaries[node] = summary
+        return summaries[index]
 
-        return dims, strides, block_index_exprs
+    @classmethod
+    def _build_and_validate_block_index(
+        cls,
+        index: Expr,
+        ranges: Mapping[Symbol, Expr],
+        summary: PeriodicAccess,
+    ) -> BlockIndex | None:
+        """Validate the merged layout, retaining only affine splits around residuals."""
+        coordinates = cls._build_nd_coordinates(ranges, summary.periods)
+        rewritten = coordinates.rewrite(index)
+        invalid_axes = cls._find_invalid_split_axes(rewritten, coordinates)
+        if invalid_axes:
+            periods = {
+                var: value
+                for var, value in summary.periods.items()
+                if var not in invalid_axes
+            }
+            coordinates = cls._build_nd_coordinates(ranges, periods)
+            rewritten = coordinates.rewrite(index)
+        residual_vars = frozenset(
+            var for var, axis in coordinates.axes.items() if axis == [var]
+        )
+        strides, residual = cls._extract_affine_strides(rewritten, coordinates.ranges)
+        if residual.free_symbols.intersection(coordinates.ranges).difference(
+            residual_vars
+        ):
+            return None
+        return BlockIndex(
+            {
+                var: [coordinates.ranges[coordinate] for coordinate in axis]
+                for var, axis in coordinates.axes.items()
+            },
+            {
+                var: [strides[coordinate] for coordinate in axis]
+                for var, axis in coordinates.axes.items()
+            },
+            residual,
+        )
+
+    @classmethod
+    def _infer_mod_div_boundaries(
+        cls,
+        node: Expr,
+        ranges: Mapping[Symbol, Expr],
+        periods: dict[Symbol, OrderedSet[Expr]],
+    ) -> None:
+        """Pull mod/div boundaries through the child's bounded affine coordinates."""
+        coordinates = cls._build_nd_coordinates(ranges, periods)
+        base, divisor = node.args[:2]
+        base = sympy.expand(coordinates.rewrite(base))
+        boundaries = [divisor]
+        if isinstance(node, ModularIndexing):
+            boundaries.append(divisor * node.args[2])
+        for var, axis in coordinates.axes.items():
+            for coordinate in axis:
+                coefficient = base.coeff(coordinate)
+                if (
+                    coefficient == 0
+                    or coefficient.is_integer is not True
+                    or coefficient.free_symbols.intersection(coordinates.ranges)
+                    or coordinate in (base - coefficient * coordinate).free_symbols
+                ):
+                    continue
+                for boundary in boundaries:
+                    if boundary.free_symbols.intersection(ranges):
+                        continue
+                    period = sympy.cancel(boundary / safe_gcd(coefficient, boundary))
+                    if period.is_integer is True and period.is_positive is True:
+                        periods.setdefault(var, OrderedSet()).add(
+                            sympy.cancel(period * coordinates.units[coordinate])
+                        )
+
+    @classmethod
+    def _build_nd_coordinates(
+        cls, ranges: Mapping[Symbol, Expr], periods: Mapping[Symbol, OrderedSet[Expr]]
+    ) -> BlockCoordinates:
+        """Construct ND coordinates from compatible periodic boundaries.
+
+        Yes—the chain describes **where to split an original coordinate**, which
+        determines the new ND coordinates and their extents.
+
+        For original extent 32 and boundaries `2 | 8`::
+
+            x = 8*q + 2*h + l
+            q has extent 32/8 = 4
+            h has extent  8/2 = 4
+            l has extent      2
+        """
+        coordinates = BlockCoordinates({}, {}, {}, {})
+        for var, extent in ranges.items():
+            boundaries = cls._compatible_boundary_chain(
+                periods.get(var, OrderedSet()), extent
+            )
+            if not boundaries:
+                coordinates.axes[var] = [var]
+                coordinates.ranges[var] = extent
+                coordinates.units[var] = sympy.S.One
+                continue
+            upper = extent
+            axis = []
+            for lower in [*boundaries, sympy.S.One]:
+                coordinate = sympy.Dummy(integer=True, nonnegative=True)
+                coordinates.ranges[coordinate] = sympy.cancel(upper / lower)
+                coordinates.units[coordinate] = lower
+                axis.append(coordinate)
+                upper = lower
+            coordinates.axes[var] = axis
+            coordinates.substitutions[var] = sympy_dot(
+                axis, [coordinates.units[coordinate] for coordinate in axis]
+            )
+        return coordinates
+
+    @staticmethod
+    def _compatible_boundary_chain(
+        periods: OrderedSet[Expr], extent: Expr
+    ) -> list[Expr]:
+        """Order legal boundaries into a divisibility chain, or retain an unsplit axis."""
+        sizevars = V.graph.sizevars
+        boundaries = [
+            period
+            for period in periods
+            if period != 1
+            and not sizevars.statically_known_equals(period, extent)
+            and sizevars.statically_known_multiple_of(extent, period)
+            and not sizevars.statically_known_gt(period, extent)
+        ]
+
+        def compare(lhs: Expr, rhs: Expr) -> int:
+            if sizevars.statically_known_multiple_of(lhs, rhs):
+                return -1
+            if sizevars.statically_known_multiple_of(rhs, lhs):
+                return 1
+            return 0
+
+        boundaries.sort(key=functools.cmp_to_key(compare))
+        if any(
+            not sizevars.statically_known_multiple_of(outer, inner)
+            for outer, inner in itertools.pairwise(boundaries)
+        ):
+            return []
+        return boundaries
+
+    @classmethod
+    def _find_invalid_split_axes(
+        cls, index: Expr, coordinates: BlockCoordinates
+    ) -> OrderedSet[Symbol]:
+        """Identify axes whose proposed splits leave nonlinear or variable strides."""
+        _, residual = cls._extract_affine_strides(index, coordinates.ranges)
+        return OrderedSet(
+            [
+                var
+                for var, axis in coordinates.axes.items()
+                if axis != [var] and residual.free_symbols.intersection(axis)
+            ]
+        )
+
+    @staticmethod
+    def _extract_affine_strides(
+        index: Expr,
+        ranges: Mapping[Symbol, Expr],
+    ) -> tuple[dict[Symbol, Expr], Expr]:
+        """Extract constant integer strides, leaving other terms in the residual."""
+        index = sympy.expand(index)
+        strides = {var: index.coeff(var) for var in ranges}
+        for var, stride in strides.items():
+            if stride.is_integer is not True or stride.free_symbols.intersection(
+                ranges
+            ):
+                strides[var] = sympy.S.Zero
+        offset = sympy.expand(index - sympy_dot(list(strides.values()), list(ranges)))
+        return strides, offset
 
     @classmethod
     def match_affine_block_expr(
