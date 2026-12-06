@@ -285,7 +285,9 @@ class PackageImporter(Importer):
                     loaded_reduces[reduce_id] = func(self, *args)
                 return loaded_reduces[reduce_id]
             else:
-                f"Unknown typename for persistent_load, expected 'storage' or 'reduce_package' but got '{typename}'"
+                raise RuntimeError(
+                    f"Unknown typename for persistent_load, expected 'storage' or 'reduce_package' but got '{typename}'"
+                )
 
         # Load the data (which may in turn use `persistent_load` to load tensors)
         data_file = io.BytesIO(self.zip_reader.get_record(pickle_file))
