@@ -4365,6 +4365,73 @@ print(json.dumps({"result": result, "frees_during": during, "frees_after": frees
         torch.cuda.empty_cache()
         self.assertEqual(torch.cuda.memory_reserved(), reserved_before)
 
+    @skipIfRocmVersionLessThan((7, 14))
+    @xfailCUDAIfSM89OrLaterOnWindows
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_capture_preserves_body_exception(self):
+        # An exception raised inside `with torch.cuda.graph(g):` that invalidates
+        # capture must propagate directly instead of being replaced by a secondary
+        # capture_end() failure, and the caller's stream must be restored.
+        caller_stream = torch.cuda.current_stream()
+        g = torch.cuda.CUDAGraph()
+        with self.assertLogs("torch.cuda.graphs", level="DEBUG") as logs:
+            with self.assertRaisesRegex(
+                torch.AcceleratorError, "(cuda|hip)ErrorStreamCaptureUnsupported"
+            ) as cm:
+                with torch.cuda.graph(g):
+                    torch.cuda.synchronize()
+        self.assertIn("capture_end() failed while unwinding", "\n".join(logs.output))
+        self.assertIsNone(cm.exception.__context__)
+        self.assertEqual(torch.cuda.current_stream(), caller_stream)
+        with torch.cuda.stream(torch.cuda.graph.default_capture_stream):
+            self.assertFalse(torch.cuda.is_current_stream_capturing())
+
+    @skipIfRocmVersionLessThan((7, 14))
+    @xfailCUDAIfSM89OrLaterOnWindows
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_capture_preserves_body_exception_after_stream_switch(self):
+        caller_stream = torch.cuda.current_stream()
+        other_stream = torch.cuda.Stream()
+        g = torch.cuda.CUDAGraph()
+        with self.assertRaisesRegex(ValueError, "boom"):
+            with torch.cuda.graph(g):
+                torch.cuda.set_stream(other_stream)
+                raise ValueError("boom")
+        self.assertEqual(torch.cuda.current_stream(), caller_stream)
+        with torch.cuda.stream(torch.cuda.graph.default_capture_stream):
+            self.assertFalse(torch.cuda.is_current_stream_capturing())
+
+        x = torch.randn(8, device="cuda")
+        buf = torch.empty_like(x)
+        g2 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g2):
+            buf.copy_(x + 1.0)
+        buf.zero_()
+        g2.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(buf, x + 1.0)
+
+    @skipIfRocmVersionLessThan((7, 14))
+    @xfailCUDAIfSM89OrLaterOnWindows
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_capture_preserves_body_exception_when_diagnostic_fails(self):
+        g = torch.cuda.CUDAGraph()
+        with patch(
+            "torch.cuda.is_current_stream_capturing",
+            side_effect=RuntimeError("diag failed"),
+        ):
+            with self.assertRaisesRegex(
+                torch.AcceleratorError, "(cuda|hip)ErrorStreamCaptureUnsupported"
+            ):
+                with torch.cuda.graph(g):
+                    torch.cuda.synchronize()
+
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
     )
