@@ -752,11 +752,15 @@ def _must_be_in_forward(node: fx.Node) -> bool:
 def _must_be_in_backward(node: fx.Node) -> bool:
     if _has_tag_must_be_in_backward(node):
         return True
-    is_mutable = (
-        isinstance(node.target, torch._ops.OpOverload)
-        and node.target._schema.is_mutable
+    is_mutable_or_side_effectful = (
+        (
+            isinstance(node.target, torch._ops.OpOverload)
+            and node.target._schema.is_mutable
+        )
+        or node.target is control_deps_hop
+        or node.target in _SYNC_OPS
     )
-    return _has_tag_is_backward(node) and is_mutable
+    return _has_tag_is_backward(node) and is_mutable_or_side_effectful
 
 
 def _iter_input_exprs_without_replacements(val: Any) -> Iterator[sympy.Basic]:
@@ -4120,11 +4124,19 @@ def classify_nodes(
             required_bw_nodes.add(node)
 
         if node in required_bw_nodes:
-            if node.op == "call_function" and node.target is control_deps_hop:
-                # control_deps mixes forward and backward deps.  Only
-                # propagate required_bw to getitem users that extract a
-                # backward-only dep.  getitem(cd, k) with k>=1 maps to
-                # deps[k-1] (args[k+1]).
+            if (
+                node.op == "call_function"
+                and node.target is control_deps_hop
+                and not _must_be_in_backward(node)
+            ):
+                # Forward/unpinned control_deps can mix forward and backward
+                # deps.  Only propagate required_bw to getitem users that
+                # extract a backward-only dep.  getitem(cd, k) with k>=1 maps
+                # to deps[k-1] (args[k+1]).
+                # Backward control_deps (_must_be_in_backward) are invalidated
+                # wholesale during forward extraction, so all of their users
+                # (including passthrough getitems of forward values) must stay
+                # in backward.
                 deps = node.args[2:]
                 for user in node.users:
                     if (
