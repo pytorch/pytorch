@@ -15,6 +15,7 @@
 #include <torch/csrc/distributed/c10d/logging.h>
 #include <torch/csrc/distributed/c10d/socket_fmt.h>
 #include <torch/csrc/distributed/c10d/store/TCPStoreBackend.hpp>
+#include <torch/csrc/distributed/c10d/store/TCPStoreLeaseTable.hpp>
 #include <torch/csrc/distributed/c10d/store/TCPStoreTLS.hpp>
 
 #ifdef TORCH_USE_LIBUV
@@ -740,6 +741,11 @@ class LibUVStoreDaemon : public BackgroundThread {
 
   void registerClient(const c10::intrusive_ptr<UvHandle>& client);
   void unregisterClient(const c10::intrusive_ptr<UvHandle>& client);
+  TCPStoreLeaseTable& leases() {
+    return leases_;
+  }
+  void scheduleLeaseExpiry();
+
   void clearClientWaitState(const c10::intrusive_ptr<UvHandle>& client);
   bool isMiscellaneousClient(const c10::intrusive_ptr<UvHandle>& client);
 
@@ -767,6 +773,11 @@ class LibUVStoreDaemon : public BackgroundThread {
   std::unordered_map<c10::intrusive_ptr<UvHandle>, size_t> keysAwaited_;
   std::unordered_set<c10::intrusive_ptr<UvHandle>> clients_;
   std::unordered_set<c10::intrusive_ptr<UvHandle>> miscellaneousClients_;
+
+  uv_timer_t leaseTimer_{};
+  bool leaseTimerInitialized_{false};
+  std::optional<TCPStoreLeaseTable::TimePoint> scheduledLeaseDeadline_;
+  TCPStoreLeaseTable leases_;
 
   // Queues
   std::unordered_map<std::string, std::deque<std::vector<uint8_t>>> queues_;
@@ -930,6 +941,10 @@ class UvClient : public UvTcpSocket {
           return;
       } else {
         switch (static_cast<QueryType>(command)) {
+          case QueryType::LEASE:
+            if (!parse_lease_command())
+              return;
+            break;
           case QueryType::PING:
             if (!parse_ping_command())
               return;
@@ -1036,8 +1051,74 @@ class UvClient : public UvTcpSocket {
     C10D_TRACE("ping nonce:{} address:{}", nonce, this->address());
 
     StreamWriter sw(iptr());
-    sw.write_value(nonce);
+    sw.write_value(
+        nonce == kLeaseCapabilityProbe ? kLeaseCapabilityReply : nonce);
     sw.send();
+    return true;
+  }
+
+  bool parse_lease_command() {
+    uint8_t operation;
+    std::string name;
+    if (!stream.read1(operation) || !stream.read_key(name)) {
+      return false;
+    }
+    TORCH_CHECK_WITH(DistStoreError, !name.empty(), "Lease name is required");
+    const auto now = TCPStoreLeaseTable::Clock::now();
+    uint64_t result = 0;
+    switch (static_cast<LeaseAction>(operation)) {
+      case LeaseAction::ACQUIRE: {
+        std::string requestId;
+        uint32_t ttl;
+        if (!stream.read_key(requestId) || !stream.read_value(ttl)) {
+          return false;
+        }
+        TORCH_CHECK_WITH(
+            DistStoreError, !requestId.empty(), "Lease request ID is required");
+        result = store->leases().acquire(
+            name, requestId, std::chrono::milliseconds(ttl), now);
+        break;
+      }
+      case LeaseAction::RENEW: {
+        uint64_t token;
+        uint32_t ttl;
+        if (!stream.read_value(token) || !stream.read_value(ttl)) {
+          return false;
+        }
+        result = store->leases().renew(
+            name, token, std::chrono::milliseconds(ttl), now);
+        break;
+      }
+      case LeaseAction::RELEASE: {
+        uint64_t token;
+        if (!stream.read_value(token)) {
+          return false;
+        }
+        result = store->leases().release(name, token, now);
+        break;
+      }
+      case LeaseAction::FENCED_SET: {
+        uint64_t token;
+        std::string key;
+        std::vector<uint8_t> value;
+        if (!stream.read_value(token) || !stream.read_key(key) ||
+            !stream.read_payload(value)) {
+          return false;
+        }
+        // Lease validation and the write share the server event loop.
+        if (store->leases().holds(name, token, TCPStoreLeaseTable::Clock::now())) {
+          store->set(key, value);
+          result = 1;
+        }
+        break;
+      }
+      default:
+        C10_THROW_ERROR(DistStoreError, "Unknown TCPStore lease action");
+    }
+    store->scheduleLeaseExpiry();
+    StreamWriter response(iptr());
+    response.write_value(result);
+    response.send();
     return true;
   }
 
@@ -1464,8 +1545,34 @@ void LibUVStoreDaemon::onConnect(int status) {
   }
 }
 
+void LibUVStoreDaemon::scheduleLeaseExpiry() {
+  const auto next = leases_.nextDeadline();
+  if (next == scheduledLeaseDeadline_) {
+    return;
+  }
+  scheduledLeaseDeadline_ = next;
+  if (!next) {
+    uv_timer_stop(&leaseTimer_);
+    return;
+  }
+  const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+      *next - TCPStoreLeaseTable::Clock::now());
+  const auto delay = static_cast<uint64_t>(std::max<int64_t>(0, remaining.count()));
+  uv_timer_start(
+      &leaseTimer_,
+      [](uv_timer_t* timer) {
+        auto* self = static_cast<LibUVStoreDaemon*>(timer->data);
+        self->scheduledLeaseDeadline_.reset();
+        self->leases_.expire(TCPStoreLeaseTable::Clock::now());
+        self->scheduleLeaseExpiry();
+      },
+      delay,
+      0);
+}
+
 void LibUVStoreDaemon::onExitRequest() {
   C10D_DEBUG("Store exit requested\n");
+  uv_close(reinterpret_cast<uv_handle_t*>(&leaseTimer_), nullptr);
   uv_close(reinterpret_cast<uv_handle_t*>(&exit_handle_), nullptr);
   uv_stop(&loop_);
 }
@@ -1498,6 +1605,12 @@ void LibUVStoreDaemon::init(const TCPStoreOptions& opts) {
       port_,
       ", expected to be bound to port ",
       opts.port);
+  TORCH_CHECK_WITH(
+      DistStoreError,
+      uv_timer_init(&loop_, &leaseTimer_) == 0,
+      "Failed to initialize TCPStore lease timer");
+  leaseTimerInitialized_ = true;
+  leaseTimer_.data = this;
 }
 
 LibUVStoreDaemon::LibUVStoreDaemon(int port) : port_(port) {
@@ -1513,6 +1626,9 @@ LibUVStoreDaemon::LibUVStoreDaemon(int port) : port_(port) {
 
 LibUVStoreDaemon::~LibUVStoreDaemon() {
   if (!is_running()) {
+    if (leaseTimerInitialized_) {
+      uv_close(reinterpret_cast<uv_handle_t*>(&leaseTimer_), nullptr);
+    }
     uv_close(reinterpret_cast<uv_handle_t*>(&exit_handle_), nullptr);
     uv_run(&loop_, UV_RUN_NOWAIT);
     if (uv_loop_close(&loop_) != 0) {
