@@ -250,6 +250,121 @@ class ModuleWithGradFunc(torch.nn.Module):
 
 
 class AutogradFunctionTests(torch._dynamo.test_case.TestCase):
+    @parametrize("partitioner_tag", ["is_backward", None])
+    @parametrize("subgraph_tag", [None, "is_forward"])
+    def test_backward_replay_metadata(self, partitioner_tag, subgraph_tag):
+        import torch.fx.traceback as fx_traceback
+        from torch._functorch.autograd_function import autograd_function_apply
+
+        observed = []
+
+        def record_metadata(x, scale):
+            observed.append(copy.deepcopy(fx_traceback.get_current_meta()))
+            return x * scale
+
+        fwd = torch.fx.Graph()
+        x_node = fwd.placeholder("x")
+        out = fwd.call_function(torch.mul, (x_node, 2))
+        fwd.output((out, []))
+
+        bwd = torch.fx.Graph()
+        grad = bwd.placeholder("grad")
+        op = bwd.call_function(record_metadata, (grad, 2))
+        op.meta["custom"] = {"stream": 2, "annotation": "keep"}
+        op.meta["stack_trace"] = "subgraph-trace"
+        if subgraph_tag is not None:
+            op.meta["partitioner_tag"] = subgraph_tag
+        source = fx_traceback.NodeSource(grad, "original")
+        op.meta["from_node"] = [source]
+        sibling = bwd.call_function(record_metadata, (op, 1))
+        sibling.meta["stack_trace"] = "sibling-trace"
+        bwd.output((sibling,))
+        original_meta = copy.deepcopy(op.meta)
+        x = torch.ones(3, requires_grad=True)
+
+        with fx_traceback.preserve_node_meta():
+            if partitioner_tag is not None:
+                fx_traceback.get_current_meta()["partitioner_tag"] = partitioner_tag
+            expected_outer = fx_traceback.get_current_meta().copy()
+            y = autograd_function_apply(
+                torch.fx.GraphModule({}, fwd),
+                torch.fx.GraphModule({}, bwd),
+                x,
+                non_differentiable_idx=[],
+                saved_for_backward_idx=[],
+            )
+            (dx,) = torch.autograd.grad(y.sum(), x)
+            self.assertEqual(fx_traceback.get_current_meta(), expected_outer)
+
+        self.assertEqual(y, x * 2)
+        self.assertEqual(dx, torch.full_like(x, 2))
+        first, second = observed
+        self.assertEqual(first.get("partitioner_tag"), partitioner_tag or subgraph_tag)
+        self.assertEqual(first["custom"], original_meta["custom"])
+        self.assertEqual(first["stack_trace"], "subgraph-trace")
+        self.assertEqual(first["from_node"][0].name, op.name)
+        self.assertEqual(first["from_node"][0].from_node[0].to_dict(), source.to_dict())
+        self.assertEqual(second.get("partitioner_tag"), partitioner_tag)
+        self.assertNotIn("custom", second)
+        self.assertEqual(second["stack_trace"], "sibling-trace")
+        self.assertEqual(op.meta.get("partitioner_tag"), subgraph_tag)
+        self.assertEqual(op.meta["from_node"][0].to_dict(), source.to_dict())
+        self.assertEqual(op.meta["custom"], original_meta["custom"])
+        self.assertNotIn("partitioner_tag", sibling.meta)
+
+        # Replay the same subgraph again without an outer tag. A previous
+        # backward replay must not leave a tag on the graph or in global metadata.
+        observed.clear()
+        with fx_traceback.preserve_node_meta():
+            fx_traceback.get_current_meta().pop("partitioner_tag", None)
+            y = autograd_function_apply(
+                torch.fx.GraphModule({}, fwd),
+                torch.fx.GraphModule({}, bwd),
+                x,
+                non_differentiable_idx=[],
+                saved_for_backward_idx=[],
+            )
+            (dx,) = torch.autograd.grad(y.sum(), x)
+            self.assertNotIn("partitioner_tag", fx_traceback.get_current_meta())
+        self.assertEqual(dx, torch.full_like(x, 2))
+        self.assertEqual(observed[0].get("partitioner_tag"), subgraph_tag)
+        self.assertNotIn("partitioner_tag", observed[1])
+        self.assertNotIn("custom", observed[1])
+
+    @parametrize("device", ["cpu", "cuda"])
+    def test_compiled_backward_partitioner_tag(self, device):
+        if device == "cuda" and not torch.cuda.is_available():
+            self.skipTest("requires CUDA")
+
+        class Scale(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx.save_for_backward(x)
+                return x * 2 + 1
+
+            @staticmethod
+            def backward(ctx, g):
+                (x,) = ctx.saved_tensors
+                return g * 2 + x * 0
+
+        x = torch.randn(4, device=device, requires_grad=True)
+        expected = Scale.apply(x)
+        (expected_grad,) = torch.autograd.grad(expected.sum(), x)
+        backend = AotEagerAndRecordGraphs()
+        actual = torch.compile(Scale.apply, backend=backend, fullgraph=True)(x)
+        (actual_grad,) = torch.autograd.grad(actual.sum(), x)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual_grad, expected_grad)
+        self.assertEqual(len(backend.bw_graphs), 1)
+        backward_ops = [
+            n for n in backend.bw_graphs[0].graph.nodes if n.op == "call_function"
+        ]
+        self.assertTrue(backward_ops)
+        for node in backward_ops:
+            self.assertEqual(node.meta.get("partitioner_tag"), "is_backward")
+            self.assertTrue(node.meta.get("stack_trace"))
+            self.assertTrue(node.meta.get("from_node"))
+
     # Sound behaviors, tested for working capture
     def test_function_ctx_does_not_instantiate_function(self):
         class Foo(torch.autograd.Function):
