@@ -46,6 +46,9 @@ _INFERENCE_ONLY_SFDP_PATTERNS = frozenset(
             "_sfdp_pattern_22",
             "_sfdp_pattern_23",
             "_sfdp_pattern_24",
+            # learned sinks/bias end up in the SDPA mask, and the fused kernels
+            # cannot backprop into the mask, so training would fall back to math
+            "_sfdp_pattern_32",
         ]
     )
 )
@@ -964,6 +967,58 @@ def _sfdp_replacement_31(query, key, value, attn_mask, scale_factor):
     )
 
 
+def _sfdp_pattern_32(query, key, value, attn_bias, attn_mask, sinks, scale_factor):
+    # for inkling2
+    # attention with a learned sink
+    attn_weight = torch.matmul(query, key.transpose(-2, -1)).mul(scale_factor)
+    attn_weight = attn_weight + attn_bias
+    attn_weight = attn_weight + attn_mask
+    attn_weight = torch.cat([attn_weight, sinks], dim=-1).float()
+    attn_weight = attn_weight.softmax(dim=-1)[..., :-1].to(query.dtype)
+    return attn_weight.matmul(value)
+
+
+def _sfdp_replacement_32(query, key, value, attn_bias, attn_mask, sinks, scale_factor):
+    counters["inductor"]["fuse_attention"] += 1
+    mask = (attn_bias + attn_mask).to(dtype=query.dtype)
+    mask = mask.expand(*sinks.shape[:-1], key.size(-2))
+    pad = sinks.new_full((*sinks.shape[:-1], 7), float("-inf"), dtype=query.dtype)
+    mask = torch.cat([mask, sinks.to(dtype=query.dtype), pad], dim=-1)
+    zero_key = key.new_zeros(*key.shape[:-2], 8, key.size(-1))
+    zero_value = value.new_zeros(*value.shape[:-2], 8, value.size(-1))
+    return _scaled_dot_product_attention(
+        query,
+        torch.cat([key, zero_key], dim=-2),
+        torch.cat([value, zero_value], dim=-2),
+        attn_mask=mask,
+        dropout_p=0.0,
+        is_causal=False,
+        scale=scale_factor,
+    )
+
+
+def _sfdp_sink_check(match):
+    # serialized patterns store cat/slice/softmax dims as Ignored(), so check
+    # here that the sink is one column appended and removed on the last dim,
+    # and that the softmax reduces over that dim
+    (cat,) = filter_nodes(match.nodes, aten.cat.default)
+    (slice_,) = filter_nodes(match.nodes, aten.slice.Tensor)
+    (amax,) = filter_nodes(match.nodes, aten.amax.default)
+    sinks = match.kwargs["sinks"].meta["val"]
+    rank = sinks.dim()
+    last = (-1, rank - 1)
+    _, slice_dim, start, end = slice_.args
+    return (
+        sinks.size(-1) == 1
+        and cat.args[1] in last
+        and slice_dim in last
+        and start in (0, None)
+        and end in (-1, cat.meta["val"].size(-1) - 1)
+        and amax.args[1] in ([-1], [rank - 1])
+        and _sfdp_extra_check(aten.mul.Tensor)(match)
+    )
+
+
 @functools.lru_cache(None)
 def _warn_tf32_disabled() -> None:
     perf_hint_log.info(
@@ -1184,6 +1239,10 @@ def _get_sfdp_patterns(device: str):
         m_bs1 = functools.partial(m_bs1_inp, dtype=dtype)
         m_bs1_float = functools.partial(m_bs1_inp, dtype=torch.float)
         m_bs1_bool = functools.partial(m_bs1_inp, dtype=torch.bool)
+        # attention sinks (one logit per batch, head and query) and a full-shape
+        # position bias, as in models that compute both from the hidden states
+        sink = functools.partial(torch.empty, (2, 4, 8, 1), device=device, dtype=dtype)
+        pb = functools.partial(torch.empty, (2, 4, 8, 8), device=device, dtype=dtype)
 
         candidates = [
             (
@@ -1479,6 +1538,14 @@ def _get_sfdp_patterns(device: str):
                 [g_bs1(), g_bs1(), g_bs1(), m_bs1(), c()],
                 {},
                 _sfdp_extra_check(aten.mul.Tensor),
+            ),
+            # no permute in this pattern, so batch_size=1 traces the same graph
+            (
+                _sfdp_pattern_32,
+                _sfdp_replacement_32,
+                [g(), g(), g(), pb(), b(), sink(), c()],
+                {},
+                _sfdp_sink_check,
             ),
         ]
         mask_fp32_patterns = ["pattern_16"]

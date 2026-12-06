@@ -2223,6 +2223,55 @@ class TestSDPAPatternRewriterTemplate(TestCase):
                     },
                 )
 
+    def _test_sdpa_rewriter_32(self):
+        def sink_attention(query, key, value, drop_first=False):
+            """Input tensors assumed to have shape (batch_size, n_head, seq_len, embed_dim)"""
+            S, L = query.size(-2), key.size(-2)
+            # per-query position bias and sink logits computed from the inputs
+            bias = query[..., :1] * key[..., :1].transpose(-2, -1)
+            sinks = query.mean(dim=-1, keepdim=True)
+            causal = torch.ones(S, L, dtype=torch.bool, device=query.device).tril()
+            attn_mask = torch.zeros(S, L, dtype=query.dtype, device=query.device)
+            attn_mask = attn_mask.masked_fill(~causal, float("-inf"))
+            # use 1/D, so a dropped scale is caught
+            scale = 1.0 / key.shape[-1]
+            attn_weight = torch.matmul(query, key.transpose(-2, -1)) * scale
+            attn_weight = attn_weight + bias
+            attn_weight = attn_weight + attn_mask
+            combined = torch.cat([attn_weight, sinks], dim=-1).float()
+            probs = combined.softmax(dim=-1)
+            # drop_first keeps the sink and drops a real key
+            probs = probs[..., 1:] if drop_first else probs[..., :-1]
+            return probs.to(query.dtype).matmul(value)
+
+        for dtype in [torch.half, torch.float]:
+            name = "_sfdp_pattern_32" + ("_half" if dtype == torch.half else "")
+            for bs in [2, 1]:
+                # without a permute, batch_size = 1 is matched by the same pattern
+                args = [
+                    torch.randn((bs, 4, 8, 16), device=self.device, dtype=dtype)
+                    for _ in range(3)
+                ]
+                # inference only: learned sinks/bias land in the SDPA mask, which
+                # the fused kernels cannot backprop into
+                self._check_common(
+                    sink_attention,
+                    args1=args,
+                    dtype=dtype,
+                    check_train=False,
+                    expected_fused_attention_patterns={False: name + "_inference"},
+                )
+
+        # reject fusion when the slice removes a real key instead of sink
+        args = [torch.randn((2, 4, 8, 16), device=self.device) for _ in range(3)]
+        self._check_common(
+            functools.partial(sink_attention, drop_first=True),
+            args1=args,
+            contains=False,
+            has_fuse_pattern=False,
+            check_train=False,
+        )
+
     def _test_sdpa_rewriter_28(self):
         def dot_prod_attention(
             qkv: torch.Tensor,
@@ -2552,6 +2601,9 @@ if HAS_XPU_AND_TRITON or (HAS_CUDA_AND_TRITON and PLATFORM_SUPPORTS_FUSED_ATTENT
         test_sdpa_rewriter_31_gpu = functools.partialmethod(
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_31
         )
+        test_sdpa_rewriter_32_gpu = functools.partialmethod(
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_32
+        )
         if HAS_XPU_AND_TRITON:
             test_sdpa_rewriter_25_gpu = functools.partialmethod(
                 TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_25
@@ -2715,6 +2767,9 @@ if RUN_CPU:
         )
         test_sdpa_rewriter_31_cpu = functools.partialmethod(
             TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_31
+        )
+        test_sdpa_rewriter_32_cpu = functools.partialmethod(
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_32
         )
 
     class SDPAPatternRewriterCpuDynamicTests(SDPAPatternRewriterCpuTests):
