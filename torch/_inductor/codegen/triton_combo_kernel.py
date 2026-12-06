@@ -938,6 +938,11 @@ class ComboKernel(Kernel):
         else:
             self.dispatch_class = ComboKernel.SequentialDispatch
 
+    def customize_triton_meta(
+        self, triton_meta: TritonMeta, signature: list[Any]
+    ) -> None:
+        """Describe runtime arguments whose contracts differ from tensor layouts."""
+
     def jit_line(
         self,
         heuristics: str,
@@ -987,6 +992,7 @@ class ComboKernel(Kernel):
                 skip_cpp_wrapper_input_tensor_alignment=True,
             )
         ]
+        self.customize_triton_meta(triton_meta, signature)
 
         mutated_args = self.get_mutated_args_sub_kernels()
         dispatch = self.dispatch_class
@@ -1695,8 +1701,13 @@ class ComboKernel(Kernel):
 
         code.splice(shared_body.body)
 
+    def codegen_additional_body(self) -> IndentedBuffer | None:
+        """Optional disjoint work sharing the subkernels' launch and arguments."""
+        return None
+
     def codegen_kernel(self, name: str | None = None) -> str:
         """Generate the triton code for a combo kernel that fuses multiple sub-kernels."""
+        additional_body = self.codegen_additional_body()
         # TODO: is it correct to use the first sub kernel's heuristics?
         heuristics_list, size_hints_list = [], []
         for subkernel in self.sub_kernels:
@@ -1809,6 +1820,8 @@ class ComboKernel(Kernel):
                 code.splice("else:")
                 with code.indent():
                     code.splice("pass")
+            if additional_body is not None:
+                code.splice(additional_body)
             if config.triton.proton_profiling:
                 code.writeline(f'pl.exit_scope("{kernel_name}")')
 
@@ -1836,16 +1849,19 @@ class ComboKernel(Kernel):
             var_names = []
             for arg_name, arg_sig in zip(call_args, signature):
                 var_name = f"arg_{next(name_cnt)}"
-                buf = V.graph.try_get_buffer(arg_name)
+                buffer_name = (
+                    arg_sig.buffer if isinstance(arg_sig, TensorArg) else arg_name
+                )
+                buf = V.graph.try_get_buffer(buffer_name)
                 if buf:
                     size = V.graph.sizevars.optimization_hints(buf.get_size())
                     stride = V.graph.sizevars.optimization_hints(buf.get_stride())
                     result.writeline(
                         f"{var_name} = rand_strided({size}, {stride}, device='{coor_device_str(buf.get_device())}', dtype={buf.get_dtype()})"
                     )
-                elif arg_name in V.graph.constants:
+                elif buffer_name in V.graph.constants:
                     # note that random seed is put in V.graph.constants
-                    const_tensor = V.graph.constants[arg_name]
+                    const_tensor = V.graph.constants[buffer_name]
                     size = V.graph.sizevars.optimization_hints(const_tensor.size())
                     stride = V.graph.sizevars.optimization_hints(const_tensor.stride())
                     result.writeline(

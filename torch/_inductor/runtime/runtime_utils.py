@@ -879,3 +879,18 @@ def pallas_make_block_spec_non_tiled(shape: tuple[int, ...]) -> Any:
         nonzero_rank_shape,
         lambda i: [jnp.int32(i)] * len(nonzero_rank_shape),
     )
+
+
+def prepare_row_scatter_storage(out, source):
+    """Allocate eager's full storage if the input view exposes extra bytes."""
+    nbytes = source.untyped_storage().nbytes()
+    offset = source.storage_offset()
+    if (
+        offset == 0
+        and nbytes == out.numel() * out.element_size()
+        and nbytes == out.untyped_storage().nbytes()
+    ):
+        return out, 0, 0
+    count = nbytes // source.element_size()
+    backing = torch.empty((count,), device=out.device, dtype=out.dtype)
+    return backing.as_strided(out.size(), out.stride(), offset), count, offset

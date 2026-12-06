@@ -3290,7 +3290,12 @@ class PythonWrapperCodegen(CodeGen):
         """
         if V.graph.cpp_wrapper:
             return
+        preserve = V.graph.scheduler.row_scatter_storage_inputs
         for name in input_names:
+            if name in preserve and name not in self._alignment_orig_saved:
+                # Row scatter reads the original backing if realignment copies a view.
+                self.writeline(f"{name}_orig = {name}")
+                self._alignment_orig_saved.add(name)
             if name in self._pending_alignment_copies:
                 self._pending_alignment_copies.discard(name)
                 self.writeline(f"{name} = copy_if_misaligned({name})")
