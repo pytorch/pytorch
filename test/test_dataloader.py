@@ -2822,6 +2822,53 @@ except RuntimeError as e:
         iterable_loader = DataLoader(IterableDataset(), batch_size=3, drop_last=True)
         self.assertEqual(len(iterable_loader), 3)
 
+    def test_iterabledataset_len_warns_for_batched_samples(self):
+        class UnderreportedDataset(CountingIterableDataset):
+            def __len__(self):
+                return 4
+
+        # The collated result is a scalar, even for a full batch.
+        loader = DataLoader(UnderreportedDataset(10), batch_size=4, collate_fn=sum)
+        self.assertEqual(len(loader), 1)
+        it = iter(loader)
+        self.assertNotWarn(lambda: self.assertEqual(next(it), 6))
+        with self.assertWarnsRegex(UserWarning, r"but 8 samples have been fetched"):
+            self.assertEqual(next(it), 22)
+        with self.assertWarnsRegex(UserWarning, r"but 10 samples have been fetched"):
+            self.assertEqual(next(it), 17)
+
+        # If the overrun is entirely in a dropped tail, only four samples reach
+        # the caller and there should be no warning.
+        loader = DataLoader(
+            UnderreportedDataset(6), batch_size=4, collate_fn=sum, drop_last=True
+        )
+        self.assertEqual(len(loader), 1)
+        self.assertNotWarn(lambda: self.assertEqual(list(loader), [6]))
+
+    def test_iterabledataset_len_with_worker_partial_batches(self):
+        # Each worker returns one partial batch. A batch-count comparison would
+        # warn even though the dataset reports the right number of samples.
+        loader = self._get_data_loader(
+            WorkerSpecificIterableDataset([2, 2]),
+            batch_size=4,
+            num_workers=2,
+            collate_fn=sum,
+        )
+        self.assertEqual(len(loader), 1)
+        self.assertNotWarn(lambda: self.assertEqual(list(loader), [1, 1]))
+
+        # Without sharding, each worker yields the entire dataset.
+        loader = self._get_data_loader(
+            CountingIterableDataset(3), batch_size=4, num_workers=2, collate_fn=sum
+        )
+        # Iterate before calling len(loader), including when workers are reused.
+        self.assertNotWarn(lambda: self.assertEqual(list(iter(loader)), [3, 3]))
+        self.assertEqual(len(loader), 1)
+        it = iter(loader)
+        self.assertNotWarn(lambda: self.assertEqual(next(it), 3))
+        with self.assertWarnsRegex(UserWarning, r"but 6 samples have been fetched"):
+            self.assertEqual(next(it), 3)
+
     @unittest.skipIf(not TEST_NUMPY, "numpy unavailable")
     def test_numpy_scalars(self):
         import numpy as np
