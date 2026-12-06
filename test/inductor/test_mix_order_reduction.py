@@ -26,13 +26,14 @@ from torch._inductor.codegen.triton import (
     TritonScheduling,
 )
 from torch._inductor.heuristics.registry import get_codegen_heuristic
-from torch._inductor.runtime.hints import (
-    DeviceProperties,
-    is_valid_mix_order_reduction_config,
-    TRITON_MAX_MIX_ORDER_XBLOCK,
-)
+from torch._inductor.runtime.hints import DeviceProperties, TRITON_MAX_MIX_ORDER_XBLOCK
 from torch._inductor.runtime.triton_compat import Config
-from torch._inductor.runtime.triton_heuristics import persistent_reduction
+from torch._inductor.runtime.triton_heuristics import (
+    CachingAutotuner,
+    generate_lookup_hash_from_source_code,
+    lookup_autotune_config,
+    persistent_reduction,
+)
 from torch._inductor.scheduler import (
     BaseScheduling,
     FusedMixOrderReductions,
@@ -2345,13 +2346,14 @@ class MixOrderReductionRowGroupsTest(TestBase):
         self.assertNotIn("tl.load(", before)
         self.assertEqual(inside.count("tl.load("), 3)
 
-    @parametrize("split_size, xblock", ((64, 0), (128, 0), (128, 1)))
-    def test_row_groups_load_tile_bound(self, split_size, xblock):
-        # Rows of 4096: the default XBLOCK, split_size // 32, gives a loop tile of
-        # 8192 elements at split size 64 and 16384 at 128, over
-        # MixOrderReduction.HOIST_MAX_TILE, where only a fixed XBLOCK of 1 loads
-        # the weight row before the loop. A kernel that does keeps every config
-        # within the bound: its XBLOCK is at most 8192 // 4096 = 2.
+    @parametrize("xblock", (0, 1))
+    def test_row_groups_load_tile_bound(self, xblock):
+        # Rows of 4096 at split size 128: the default XBLOCK, 128 // 32 = 4, gives
+        # a loop tile of 16384 elements, over MixOrderReduction.HOIST_MAX_TILE,
+        # so only a fixed XBLOCK of 1 loads the weight row before the loop. A
+        # kernel that does records the largest XBLOCK within the bound,
+        # 8192 // 4096 = 2. (At split size 64, the default XBLOCK 2 loads it
+        # there: test_row_groups_tuning_keeps_max_xblock.)
         choices = (
             V.set_choices_handler(
                 _FixedMixOrderChoices({"XBLOCK": xblock, "NUM_STAGES": 1})
@@ -2360,24 +2362,15 @@ class MixOrderReductionRowGroupsTest(TestBase):
             else contextlib.nullcontext()
         )
         with (
-            inductor_config.patch("triton.mix_order_reduction_split_size", split_size),
+            inductor_config.patch("triton.mix_order_reduction_split_size", 128),
             choices,
         ):
             (kernel,) = self.check_row_groups(
                 _row_groups_norm_bwd, self.norm_inputs(1024, 4, 4096), 1
             )
-        hoisted = split_size == 64 or xblock == 1
         before = kernel.split("for _ in tl.range(")[0]
-        self.assertEqual(before.count("tl.load("), int(hoisted))
-        self.assertEqual("'mix_order_max_xblock': 2" in kernel, hoisted)
-        meta = {"mix_order_max_xblock": 2}
-        for x in (2, 4):
-            self.assertEqual(
-                is_valid_mix_order_reduction_config(
-                    {"XBLOCK": x, "NUM_STAGES": 1}, split_size, 4096, meta
-                ),
-                x == 2,
-            )
+        self.assertEqual(before.count("tl.load("), xblock)
+        self.assertEqual("'mix_order_max_xblock': 2" in kernel, xblock == 1)
 
     def test_row_groups_configs_keep_max_xblock(self):
         # A kernel records mix_order_max_xblock only for rows over 512 elements
@@ -2402,6 +2395,46 @@ class MixOrderReductionRowGroupsTest(TestBase):
         self.assertEqual(xblocks(128, 128), [4, 8, 16])
         self.assertEqual(xblocks(4096, 64), [2])
         self.assertEqual(xblocks(4096, 64, max_autotune=True), [2, 2])
+
+    def test_row_groups_tuning_keeps_max_xblock(self):
+        # Rows of 4096 at split size 64: the default XBLOCK, 2, gives a loop tile
+        # of 8192 elements, within MixOrderReduction.HOIST_MAX_TILE, so the
+        # kernel loads the weight row before its row loop and records XBLOCK 2
+        # as its cap. Coordinate descent and autotune lookup tables keep to it:
+        # XBLOCK 4 would exceed the bound.
+        with inductor_config.patch("triton.mix_order_reduction_split_size", 64):
+            (src,) = self.check_row_groups(
+                _row_groups_norm_bwd, self.norm_inputs(1024, 4, 4096), 1
+            )
+        self.assertEqual(src.split("for _ in tl.range(")[0].count("tl.load("), 1)
+        self.assertIn("'mix_order_max_xblock': 2", src)
+        (kernel,) = (
+            k
+            for k in vars(PyCodeCache.load(src)).values()
+            if isinstance(k, CachingAutotuner)
+        )
+        config = kernel.configs[0]
+        self.assertEqual(config.kwargs["XBLOCK"], 2)
+        neighbours = kernel.coordesc_tuner.get_neighbour_configs(config, "XBLOCK")
+        self.assertEqual([c.kwargs["XBLOCK"] for c in neighbours], [1])
+        fn_hash = generate_lookup_hash_from_source_code(
+            str(kernel.size_hints), kernel.fn.src
+        )
+        for xblock in (2, 4):
+            entry = {
+                **config.kwargs,
+                "XBLOCK": xblock,
+                "num_warps": config.num_warps,
+                "num_stages": config.num_stages,
+            }
+            with inductor_config.patch(autotune_lookup_table={fn_hash: entry}):
+                found = lookup_autotune_config(
+                    kernel.size_hints,
+                    kernel.fn,
+                    kernel.inductor_meta,
+                    kernel.heuristic_type,
+                )
+            self.assertEqual(found is not None, xblock == 2)
 
     @parametrize(
         "shape, split",
