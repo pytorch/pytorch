@@ -25677,6 +25677,36 @@ def _run_and_get_stripped_kernels(
     return result, [_strip_tmp_path(code) for code in codes]
 
 
+class SymExprHashContractTests(TestCase):
+    class _FakeNode:
+        def __init__(self, expr):
+            self.expr = expr
+
+    class _FakeSym:
+        def __init__(self, expr):
+            self.node = SymExprHashContractTests._FakeNode(expr)
+
+    class FakeIntSym(_FakeSym):
+        pass
+
+    class FakeFloatSym(_FakeSym):
+        pass
+
+    def test_sym_expr_hash_eq_agrees_with_hash(self):
+        from torch._inductor.fx_passes.dedupe_symint_uses import _SymExprHash
+
+        int_a = _SymExprHash(SymExprHashContractTests.FakeIntSym("s0"))
+        int_b = _SymExprHash(SymExprHashContractTests.FakeIntSym("s0"))
+        float_a = _SymExprHash(SymExprHashContractTests.FakeFloatSym("s0"))
+        self.assertTrue(int_a == int_b)
+        self.assertEqual(hash(int_a), hash(int_b))
+        # Same sympy expression, different sym type: __hash__ already
+        # distinguishes them, so equality must too (#206429).
+        self.assertFalse(int_a == float_a)
+        self.assertEqual(len({int_a: 1, float_a: 2}), 2)
+        self.assertEqual(len({int_a: 1, int_b: 2}), 1)
+
+
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
 
