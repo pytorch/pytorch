@@ -2908,6 +2908,26 @@ class MixOrderReductionRowGroupsTest(TestBase):
         self.assertTrue(merges)
         self.assertFalse(any(merges))
 
+    def test_row_groups_join_with_tile_keeps_thresholds(self):
+        # The row side pairs with dy.sum(0), which reads no tile; (p * dy).sum(0)
+        # then joins the outer side only if forwarding p pays off, as for a
+        # first pairing. With 8 groups of 128 it does not, and p stays stored.
+        def f(parts, x, rstd, w):
+            dx, _, p = _row_groups_rms_norm_bwd_of_cat(parts, x, rstd, w)
+            dy = torch.cat(parts, 1).to(w.dtype)
+            return dx, dy.sum(0), (p * dy).sum(0)
+
+        args = self.cat_inputs(B=8192, sizes=(3, 1, 3, 1))
+        with V.set_choices_handler(_JoinAfterPairing()):
+            with self.returns("can_forward_tiles", False, self.reads_row_side):
+                (kernel,) = self.check_row_groups(f, args, 1, tol=self.dx_tol(3))
+            self.assertEqual(len(self.kernel_outputs(kernel)), 2)
+            torch._dynamo.reset()
+            metrics.reset()
+            with mock.patch.object(MixOrderReduction, "FORWARDING_MIN_ROW_GROUPS", 1):
+                (kernel,) = self.check_row_groups(f, args, 1, tol=self.dx_tol(3))
+            self.assertEqual(len(self.kernel_outputs(kernel)), 1)
+
     def test_row_groups_group_major_rows_not_fused(self):
         # Rows b * G + g of x and dy are at g * B + b in memory, so the outer
         # reduction would load them at other elements than the row reduction.
