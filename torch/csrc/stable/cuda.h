@@ -28,11 +28,11 @@ class CUDAStream {
       : stream_(std::move(stream)) {}
 
   bool operator==(const CUDAStream& other) const {
-    return unwrap() == other.unwrap();
+    return stream_ == other.stream_;
   }
 
   bool operator!=(const CUDAStream& other) const {
-    return unwrap() != other.unwrap();
+    return stream_ != other.stream_;
   }
 
   Device device() const {

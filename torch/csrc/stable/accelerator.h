@@ -1,7 +1,6 @@
 #pragma once
 
 #include <torch/csrc/stable/c/shim.h>
-#include <torch/csrc/stable/device_index.h>
 #include <torch/csrc/stable/device_struct.h>
 #include <torch/csrc/stable/device_type.h>
 #include <torch/csrc/stable/macros.h>
@@ -104,7 +103,7 @@ class Stream {
    * Build time minimum version: PyTorch 2.9.
    */
   StreamId id() const {
-    StreamId stream_id;
+    StreamId stream_id = 0;
     STABLE_TORCH_ERROR_CODE_CHECK(
         aoti_torch_stream_id(stream_.get(), &stream_id));
     return stream_id;
@@ -194,7 +193,7 @@ inline Stream getCurrentStream(DeviceIndex device_index) {
  * Minimum compatible version: PyTorch 2.9.
  */
 inline DeviceIndex getCurrentDeviceIndex() {
-  DeviceIndex device_index;
+  DeviceIndex device_index = -1;
   STABLE_TORCH_ERROR_CODE_CHECK(
       aoti_torch_get_current_device_index(&device_index));
   return device_index;

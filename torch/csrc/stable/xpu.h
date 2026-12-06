@@ -28,11 +28,11 @@ class XPUStream {
       : stream_(std::move(stream)) {}
 
   bool operator==(const XPUStream& other) const {
-    return unwrap() == other.unwrap();
+    return stream_ == other.stream_;
   }
 
   bool operator!=(const XPUStream& other) const {
-    return unwrap() != other.unwrap();
+    return stream_ != other.stream_;
   }
 
   Device device() const {
