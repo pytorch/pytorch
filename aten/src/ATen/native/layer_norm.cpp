@@ -346,30 +346,59 @@ Tensor rms_norm_symint(
     return std::get<0>(rms_norm_composite(input, IntArrayRef(reinterpret_cast<const int64_t*>(normalized_shape.data()), normalized_shape.size()), weight_opt, eps));
   }
 
-  if (weight_opt.has_value() && weight_opt.value().defined() && weight_opt.value().dtype() != input.dtype()) {
-    TORCH_WARN_ONCE(
-      "Mismatch dtype between input and weight: input dtype = ", input.dtype(),
-      ", weight dtype = ", weight_opt.value().dtype(), ", Cannot dispatch to fused implementation."
-    );
-    return std::get<0>(rms_norm_composite(input, IntArrayRef(reinterpret_cast<const int64_t*>(normalized_shape.data()), normalized_shape.size()), weight_opt, eps));
-  }
-
   #ifdef USE_MPS
-  if (input.device().type() == DeviceType::MPS && weight_opt.has_value() &&
-      weight_opt->defined()) {
-    const Tensor weight = weight_opt.value();
-    const bool any_inputs_require_grad = input.requires_grad() || weight.requires_grad();
+  if (input.device().type() == DeviceType::MPS &&
+      (!weight.defined() ||
+       (GradMode::is_enabled() &&
+        (input.requires_grad() || weight.requires_grad())))) {
+    return std::get<0>(rms_norm_composite(
+        input,
+        IntArrayRef(
+            reinterpret_cast<const int64_t*>(normalized_shape.data()),
+            normalized_shape.size()),
+        weight_opt,
+        eps));
+  }
+  #endif
 
-    if (!(GradMode::is_enabled() && any_inputs_require_grad)) {
-      return std::get<0>(at::_fused_rms_norm(input.contiguous(), IntArrayRef(reinterpret_cast<const int64_t*>(normalized_shape.data()), normalized_shape.size()), weight_opt, eps));
+  std::optional<Tensor> casted_weight;
+  const std::optional<Tensor>* weight_for_fused = &weight_opt;
+  if (weight.defined() && weight.dtype() != input.dtype()) {
+    auto in_dtype = input.scalar_type();
+    auto w_dtype = weight.scalar_type();
+    // Widening fp16/bf16 weights to fp32 is lossless, matches composite
+    // semantics, and dispatches to the vectorized fused kernel on backends
+    // that register _fused_rms_norm (nested tensors and CPU keep composite).
+    bool is_lossless_fp32_widening =
+        (input.is_cuda() || input.is_xpu() || input.is_mps()) &&
+        weight.device() == input.device() &&
+        !input.is_nested() && !weight.is_nested() &&
+        in_dtype == ScalarType::Float &&
+        (w_dtype == ScalarType::Half || w_dtype == ScalarType::BFloat16);
+    if (is_lossless_fp32_widening) {
+      casted_weight = weight.to(in_dtype);
+      weight_for_fused = &casted_weight;
+    } else {
+      TORCH_WARN_ONCE(
+        "Mismatch dtype between input and weight: input dtype = ", input.dtype(),
+        ", weight dtype = ", weight.dtype(), ", Cannot dispatch to fused implementation."
+      );
+      return std::get<0>(rms_norm_composite(input, IntArrayRef(reinterpret_cast<const int64_t*>(normalized_shape.data()), normalized_shape.size()), weight_opt, eps));
     }
   }
 
-  if (input.device().type() == DeviceType::MPS){
-    return std::get<0>(rms_norm_composite(input, IntArrayRef(reinterpret_cast<const int64_t*>(normalized_shape.data()), normalized_shape.size()), weight_opt, eps));
+  #ifdef USE_MPS
+  if (input.device().type() == DeviceType::MPS) {
+    return std::get<0>(at::_fused_rms_norm(
+        input.contiguous(),
+        IntArrayRef(
+            reinterpret_cast<const int64_t*>(normalized_shape.data()),
+            normalized_shape.size()),
+        *weight_for_fused,
+        eps));
   }
   #endif
-  return std::get<0>(at::_fused_rms_norm(input, IntArrayRef(reinterpret_cast<const int64_t*>(normalized_shape.data()), normalized_shape.size()), weight_opt, eps));
+  return std::get<0>(at::_fused_rms_norm(input, IntArrayRef(reinterpret_cast<const int64_t*>(normalized_shape.data()), normalized_shape.size()), *weight_for_fused, eps));
 }
 
 } // namespace at::native

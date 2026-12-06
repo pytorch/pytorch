@@ -8120,6 +8120,64 @@ class TestNNDeviceType(NNTestCase):
                 rms_device(x_device).backward(grad_output.to(device))
                 self.assertEqual(x.grad, x_device.grad, lambda msg: f"{msg}\ninput grad failed: {m=} {n=}", rtol=1e-5, atol=1e-4)
 
+    def test_rms_norm_fp32_input_low_prec_weight_fused(self, device):
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class _RecordOps(TorchDispatchMode):
+            def __init__(self):
+                self.ops = []
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                self.ops.append(func)
+                return func(*args, **(kwargs or {}))
+
+        dev_type = torch.device(device).type
+        for w_dtype in (torch.bfloat16, torch.float16):
+            x = torch.randn(32, 128, device=device, dtype=torch.float32, requires_grad=True)
+            w = torch.randn(128, device=device, dtype=w_dtype, requires_grad=True)
+            grad_out = torch.randn_like(x)
+
+            # Compute fp64 reference on CPU (MPS and some XPU devices lack float64).
+            x64 = x.detach().cpu().double().requires_grad_(True)
+            w64 = w.detach().cpu().double().requires_grad_(True)
+            y64 = x64 * torch.rsqrt(x64.pow(2).mean(-1, keepdim=True) + 1e-6) * w64
+            y64.float().backward(grad_out.cpu())
+
+            with _RecordOps() as rec:
+                y = F.rms_norm(x, (128,), w, 1e-6)
+                y.backward(grad_out)
+
+            if dev_type in ("cuda", "xpu"):
+                self.assertIn(torch.ops.aten._fused_rms_norm.default, rec.ops)
+                self.assertIn(torch.ops.aten._fused_rms_norm_backward.default, rec.ops)
+            self.assertEqual(y.dtype, torch.float32)
+            self.assertEqual(x.grad.dtype, torch.float32)
+            self.assertEqual(w.grad.dtype, w_dtype)
+            self.assertEqual(y.cpu(), y64.float(), rtol=1e-4, atol=1e-4)
+            self.assertEqual(x.grad.cpu(), x64.grad.float(), rtol=1e-4, atol=1e-4)
+            self.assertEqual(w.grad.cpu(), w64.grad.to(w_dtype), rtol=2e-2, atol=2e-2)
+
+            # No-grad path also covers MPS (which dispatches fused only without grad).
+            with torch.no_grad(), _RecordOps() as rec_ng:
+                y_ng = F.rms_norm(x.detach(), (128,), w.detach(), 1e-6)
+            if dev_type in ("cuda", "xpu", "mps"):
+                self.assertIn(torch.ops.aten._fused_rms_norm.default, rec_ng.ops)
+            self.assertEqual(y_ng.cpu(), y64.float(), rtol=1e-4, atol=1e-4)
+
+        # Narrowing weights and fp64 inputs keep the composite fallback on fused backends.
+        if dev_type in ("cuda", "xpu"):
+            x_lo = torch.randn(8, 64, device=device, dtype=torch.bfloat16)
+            w_hi = torch.randn(64, device=device, dtype=torch.float32)
+            with _RecordOps() as rec_lo:
+                F.rms_norm(x_lo, (64,), w_hi, 1e-6)
+            self.assertNotIn(torch.ops.aten._fused_rms_norm.default, rec_lo.ops)
+
+            if dev_type == "cuda":
+                x_f64 = torch.randn(8, 64, device=device, dtype=torch.float64)
+                with _RecordOps() as rec_f64:
+                    F.rms_norm(x_f64, (64,), w_hi, 1e-6)
+                self.assertNotIn(torch.ops.aten._fused_rms_norm.default, rec_f64.ops)
+
     @onlyAccelerator
     @largeTensorTest("40GB")
     def test_layer_norm_large_tensor(self, device):
