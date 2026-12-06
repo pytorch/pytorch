@@ -20,6 +20,7 @@ from torch._library.custom_ops import (
 )
 from torch._library.effects import EffectType
 from torch._library.infer_schema import infer_schema
+from torch._library.opaque_object import _resolve_opaque_type_names_in_schema
 from torch._library.triton import triton_op, wrap_triton
 from torch._ops import OpOverload
 from torch.types import _dtype
@@ -306,6 +307,7 @@ class Library:
             getattr(torch.ops, self.ns), packet_name
         )
 
+        schema = _resolve_opaque_type_names_in_schema(schema)
         if torch.Tag.out in tags:
             _validate_out_schema(schema)
         if torch.Tag.inplace in tags:
@@ -716,6 +718,8 @@ def define(qualname, schema, *, lib=None, tags=()):
         schema (str): The schema of the operator. E.g. "(Tensor x) -> Tensor"
             for an op that accepts one Tensor and returns one Tensor. It does
             not contain the operator name (that is passed in ``qualname``).
+            A type may name an imported subclass of a registered opaque type,
+            e.g. an ``enum.Enum`` subclass; it is parsed as the registered type.
         lib (Optional[Library]): If provided, the lifetime of this operator
             will be tied to the lifetime of the Library object.
         tags (Tag | Sequence[Tag]): one or more torch.Tag to apply to this
