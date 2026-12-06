@@ -170,6 +170,32 @@ class TestUnbackedSymints(InductorTestCase):
         torch.testing.assert_close(actual, expected)
 
     @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @dynamo_config.patch({"capture_scalar_outputs": True})
+    def test_bmm_unbacked_size_non_contiguous_input(self, device):
+        def fn(x, w, lengths):
+            seq = x.shape[0]
+            q = (x @ w).view(seq, 2, 16) * 2.0
+            k = (x @ w).view(seq, 2, 16) + 1.0
+            q = q.transpose(0, 1).unsqueeze(0)
+            k = k.transpose(0, 1).unsqueeze(0)
+            sizes = lengths.tolist()
+            return [
+                torch.matmul(qs, ks.transpose(2, 3))
+                for qs, ks in zip(
+                    torch.split(q, sizes, dim=2), torch.split(k, sizes, dim=2)
+                )
+            ]
+
+        example_inputs = (
+            torch.randn(10, 32, device=device),
+            torch.randn(32, 32, device=device),
+            torch.tensor([4, 6]),
+        )
+        actual = torch.compile(fn, fullgraph=True)(*example_inputs)
+        expected = fn(*example_inputs)
+        torch.testing.assert_close(actual, expected)
+
+    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_view_of_slice(self, device):
         # Tests View.create(slice, size_with_unbacked_symint)
