@@ -18,7 +18,6 @@
 // No GEMM is launched, but using either context queries the device,
 // so these tests skip without one. The parser tests need no device.
 
-using at::cuda::tunable::FAIL;
 using at::cuda::tunable::getTuningContext;
 using at::cuda::tunable::OK;
 using at::cuda::tunable::ResultEntry;
@@ -200,10 +199,11 @@ TEST_P(TunableInvalidResultsTest, RejectsWithoutChangingResults) {
   results.results["other_op"].emplace("new", ResultEntry("invalid_kernel", 3.0));
 
   ASSERT_EQ(
-      context_->GetTuningResultsValidator().ValidateAll(results.validators), FAIL);
+      context_->GetTuningResultsValidator().ValidateAll(results.validators),
+      at::cuda::tunable::FAIL);
   try {
     context_->LoadTuningResults(results);
-    FAIL() << "Expected tuning results validation to fail";
+    GTEST_FAIL() << "Expected tuning results validation to fail";
   } catch (const c10::Error& error) {
     EXPECT_NE(
         std::string(error.what_without_backtrace()).find(
