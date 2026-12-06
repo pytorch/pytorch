@@ -3567,8 +3567,13 @@ class OutputGraph(OutputGraphCommon):
                                         *args, **kwargs
                                     )
 
+                                # Hint with the size that selected the specialization, so a
+                                # range like `s > N` is not compiled and tuned for the generic
+                                # graph's size.
                                 with self.shape_env.patch_source_specialization(
-                                    specialization.source, specialization.check_fn
+                                    specialization.source,
+                                    specialization.check_fn,
+                                    hint=read_size(args),
                                 ):
                                     # Modify gm so AOTAutogradCache key changes per specialization
                                     gm.meta["specialization"] = specialization
