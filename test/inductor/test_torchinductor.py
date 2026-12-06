@@ -21970,6 +21970,37 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
     @xfail_if_triton_cpu
     @requires_cuda_and_triton
+    @torch._dynamo.config.patch(specialize_float=False, assume_static_by_default=False)
+    @config.patch({"emulate_precision_casts": True})
+    def test_tensorify_alpha_lerp_addcmul_fma_bitwise_equal(self):
+        """Tensorified add/sub(alpha=), lerp, and addcmul(value=) preserve eager CUDA FMA bits."""
+        from torch._dynamo.testing import CompileCounterWithBackend
+
+        atol = 1e-5 if TEST_WITH_ROCM else 0
+        rtol = 1e-5 if TEST_WITH_ROCM else 0
+        for dtype in (torch.float32, torch.bfloat16):
+            a = torch.randn(64, 64, device=GPU_TYPE, dtype=dtype)
+            b = torch.randn(64, 64, device=GPU_TYPE, dtype=dtype)
+            c = torch.randn(64, 64, device=GPU_TYPE, dtype=dtype)
+
+            for backend in ("inductor", "aot_eager"):
+                for op in (
+                    lambda x, y, z, s: torch.add(x, y, alpha=s),
+                    lambda x, y, z, s: torch.sub(x, y, alpha=s),
+                    lambda x, y, z, s: torch.addcmul(x, y, z, value=s),
+                    lambda x, y, z, s: torch.lerp(x, y, s),
+                ):
+                    torch._dynamo.reset()
+                    cnt = CompileCounterWithBackend(backend)
+                    compiled = torch.compile(op, backend=cnt)
+                    for s in (0.9, -0.7, 0.0123):
+                        self.assertEqual(
+                            compiled(a, b, c, s), op(a, b, c, s), atol=atol, rtol=rtol
+                        )
+                    self.assertEqual(cnt.frame_count, 1)
+
+    @xfail_if_triton_cpu
+    @requires_cuda_and_triton
     @config.patch({"emulate_precision_casts": True})
     def test_addcmul_fma_uses_fma_instruction(self):
         """Test that addcmul generates code using FMA instruction."""
