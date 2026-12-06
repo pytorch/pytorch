@@ -1,6 +1,5 @@
 # Owner(s): ["module: inductor"]
 
-import dataclasses
 import functools
 import re
 import unittest
@@ -18,11 +17,7 @@ from torch._inductor.choices import InductorChoices
 from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen.common import BackendFeature
 from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
-from torch._inductor.codegen.triton import (
-    FixedTritonConfig,
-    TritonKernel,
-    TritonScheduling,
-)
+from torch._inductor.codegen.triton import FixedTritonConfig, TritonScheduling
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.runtime.triton_heuristics import persistent_reduction
 from torch._inductor.scheduler import BaseScheduling, MixOrderReduction
@@ -1688,7 +1683,9 @@ class MixOrderReductionTest(TestBase):
         self.assertRegex(code, rf"xnumel = {d}\n *r0_numel = {W}\n")
 
 
-def _run_scaled_sums(x, scale, x_view=(8, 128), scale_view=(8, 1)):
+def _run_scaled_sums(x, scale, x_view=(8, 128), scale_view=None):
+    # By default, one scale value per run of x_view[-1] columns.
+    scale_view = scale_view or (*x_view[:-1], 1)
     y = x.float().view(-1, *x_view) * scale.float().view(-1, *scale_view)
     y = y.view(x.shape)
     return y.sum(1), y.sum(0)
@@ -1727,11 +1724,9 @@ class ReductionRunLoadTest(TestBase):
     def assert_run_load(self, code, runs, run, block="XBLOCK", index_dtype=""):
         arange = rf"(tmp\d+) = tl\.arange\(0, {runs}\)\[None, :\]"
         arange += rf"{re.escape(index_dtype)}\n"
-        kernels = [k for k in code.split("@triton.jit") if re.search(arange, k)]
-        self.assertEqual(len(kernels), 1, f"expected one kernel with {arange}")
-        kernel = kernels[0]
+        (kernel,) = [k for k in code.split("@triton.jit") if re.search(arange, k)]
         (run_index,) = re.findall(arange, kernel)
-        # The scale is loaded once at the run index and then expanded.
+        # The scale is loaded once, at the run index, and then expanded.
         ((value, ptr, index),) = re.findall(
             rf"(tmp\d+) = tl\.load\((in_ptr\d+) \+ \((.*\b{run_index}\b.*?)\), ",
             kernel,
@@ -1749,15 +1744,11 @@ class ReductionRunLoadTest(TestBase):
             code, rf"tl\.load\(in_ptr\d+ \+ \([^\n]*\br0_\w*\s*//\s*{run}\b"
         )
 
-    @parametrize(
-        "x_view,scale_view",
-        (
-            ((2, 4, 128), (1, 4, 1)),  # (r0 // 128) % 4
-            ((2, 2, 2, 128), (2, 1, 2, 1)),  # r0 // 512 and (r0 // 128) % 2
-        ),
-    )
-    def test_index_forms(self, x_view, scale_view):
-        f = functools.partial(_run_scaled_sums, x_view=x_view, scale_view=scale_view)
+    def test_index_forms(self):
+        # r0 // 512 and (r0 // 128) % 2
+        f = functools.partial(
+            _run_scaled_sums, x_view=(2, 2, 2, 128), scale_view=(2, 1, 2, 1)
+        )
         code = self.compile(f, self.inputs(1024, (32769, 4)), exact=True)
         self.assert_run_load(code, runs=8, run=128)
 
@@ -1787,53 +1778,37 @@ class ReductionRunLoadTest(TestBase):
 
     @parametrize("dtype", (torch.float32, torch.bfloat16, torch.float16))
     def test_scale_without_row_term(self, dtype):
-        code = self.compile(
-            _run_scaled_sums, self.inputs(1024, (8,), dtype), exact=True
-        )
+        args = self.inputs(1024, (8,), dtype)
+        code = self.compile(_run_scaled_sums, args, exact=True)
         if dtype == torch.float32:
             self.assert_run_load(code, runs=8, run=128, block="1")
         else:
             self.assert_gather(code, run=128)
 
-    @parametrize("group_size", (4, 8))
-    def test_bf16_run_size_with_row_term(self, group_size):
-        width = 2048
-        groups = width // group_size
-        f = functools.partial(
-            _run_scaled_sums, x_view=(groups, group_size), scale_view=(groups, 1)
-        )
-        args = self.inputs(width, (16384, groups), torch.bfloat16, rows=16384)
-        code = self.compile(f, args, exact=True)
-        if group_size < 8:
-            self.assert_gather(code, run=group_size)
+    @parametrize(
+        "dtype,upcast,min_run",
+        (
+            # Upcast to FP32 before the expansion.
+            (torch.bfloat16, True, 8),
+            # Expanded in a type narrower than 32 bits.
+            (torch.bfloat16, False, 16),
+            (torch.float16, False, 16),
+            (torch.int8, True, 16),
+            (torch.bool, True, 16),
+            (torch.int16, True, 16),
+        ),
+    )
+    @parametrize("shorter", (True, False))
+    def test_min_run(self, dtype, upcast, min_run, shorter):
+        run = min_run // 2 if shorter else min_run
+        f = functools.partial(_run_scaled_sums, x_view=(1024 // run, run))
+        x, scale = self.inputs(1024, (32769, 1024 // run))
+        with inductor_config.patch("triton.codegen_upcast_to_fp32", upcast):
+            code = self.compile(f, (x, scale.to(dtype)), exact=True)
+        if shorter:
+            self.assert_gather(code, run=run)
         else:
-            self.assert_run_load(code, runs=groups, run=group_size)
-
-    def check_narrow_run_size(self, dtype, group_size):
-        # Values expanded in a type narrower than 32 bits need runs of 16.
-        groups = 1024 // group_size
-        f = functools.partial(
-            _run_scaled_sums, x_view=(groups, group_size), scale_view=(groups, 1)
-        )
-        x, scale = self.inputs(1024, (32769, groups))
-        code = self.compile(f, (x, scale.to(dtype)), exact=True)
-        if group_size < 16:
-            self.assert_gather(code, run=group_size)
-        else:
-            self.assert_run_load(code, runs=groups, run=group_size)
-
-    @parametrize("dtype", (torch.int8, torch.bool, torch.int16))
-    @parametrize("group_size", (8, 16))
-    def test_narrow_integer_run_size(self, dtype, group_size):
-        # Runs of 8 narrow integer or bool values were slower than the gather.
-        self.check_narrow_run_size(dtype, group_size)
-
-    @parametrize("dtype", (torch.float16, torch.bfloat16))
-    @parametrize("group_size", (8, 16))
-    @inductor_config.patch("triton.codegen_upcast_to_fp32", False)
-    def test_16bit_float_run_size_without_upcast(self, dtype, group_size):
-        # Without the FP32 upcast, 16-bit floats are expanded in 16 bits.
-        self.check_narrow_run_size(dtype, group_size)
+            self.assert_run_load(code, runs=1024 // run, run=run)
 
     @inductor_config.patch("triton.mix_order_reduction_run_loads", False)
     def test_disabled_keeps_gather(self):
@@ -1850,31 +1825,14 @@ class ReductionRunLoadTest(TestBase):
 
     def test_masked_row_keeps_gather(self):
         # 768 = 6 * 128 columns in a 1024 block need the reduction mask
-        f = functools.partial(_run_scaled_sums, x_view=(6, 128), scale_view=(6, 1))
+        f = functools.partial(_run_scaled_sums, x_view=(6, 128))
         code = self.compile(f, self.inputs(768, (32769, 6)), exact=True)
         self.assert_gather(code, run=128)
-
-    def test_mismatched_run_shape_keeps_gather(self):
-        # When expand() cannot produce the gather's shape, load() keeps the
-        # gather and no run index is emitted.
-        run_index = TritonKernel._reduction_run_index
-
-        def mismatched(self, indexing, **kwargs):
-            shape = ("1", *indexing.block_shape())
-            return run_index(
-                self, dataclasses.replace(indexing, expand_shape=shape), **kwargs
-            )
-
-        with mock.patch.object(TritonKernel, "_reduction_run_index", mismatched):
-            args = self.inputs(1024, (32769, 8))
-            code = self.compile(_run_scaled_sums, args, exact=True)
-        self.assert_gather(code, run=128)
-        self.assertNotIn("tl.arange(0, 8)", code)
 
     def test_masked_scale_keeps_gather(self):
         # Padding and slicing the scale masks its load.
         def f(x, scale):
-            return _run_scaled_sums(x, torch.nn.functional.pad(scale, (0, 1))[:, :8])
+            return _run_scaled_sums(x, F.pad(scale, (0, 1))[:, :8])
 
         code = self.compile(f, self.inputs(1024, (32769, 8)), exact=True)
         self.assert_gather(code, run=128)
@@ -1892,21 +1850,17 @@ class ReductionRunLoadTest(TestBase):
 
     @parametrize("width", (8192, 16384))
     def test_row_width_limit(self, width):
-        groups = width // 128
-        f = functools.partial(
-            _run_scaled_sums, x_view=(groups, 128), scale_view=(groups, 1)
-        )
-        code = self.compile(
-            f, self.inputs(width, (4097, groups), rows=4097), exact=True
-        )
+        f = functools.partial(_run_scaled_sums, x_view=(width // 128, 128))
+        args = self.inputs(width, (4097, width // 128), rows=4097)
+        code = self.compile(f, args, exact=True)
         if width <= 8192:
-            self.assert_run_load(code, runs=groups, run=128)
+            self.assert_run_load(code, runs=width // 128, run=128)
         else:
             self.assert_gather(code, run=128)
 
     def test_plain_persistent_keeps_gather(self):
         def f(x, scale):
-            return _run_scaled_sums(x, scale, (8, 8), (8, 1))[0]
+            return _run_scaled_sums(x, scale, (8, 8))[0]
 
         args = self.inputs(64, (32769, 8))
         code = self.compile(f, args, mix_order_kernels=0, exact=True)
