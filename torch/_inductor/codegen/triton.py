@@ -417,6 +417,20 @@ def _reduction_start_offset() -> sympy.Expr:
 # the original IndexingOptions for masks, dependency checks and the expanded
 # result's shape. Addresses that indexing() already broadcast (expand_str is
 # set) keep the gather.
+#
+# The rewrite targets async copies, which NVIDIA GPUs have from SM80. The width
+# and run-length limits below were tuned on B200.
+_RUN_LOAD_MIN_CC = 80
+# Wider expanded tiles increased spills or slowed some kernels.
+_RUN_LOAD_MAX_WIDTH = 8192
+# Shortest run worth loading once. Expanding short runs of values narrower than
+# 32 bits regressed: runs of 4 for BF16 and FP16 values and runs of 8 for 8-bit,
+# bool and 16-bit integer values.
+_RUN_LOAD_MIN_RUN = 2
+_RUN_LOAD_MIN_RUN_16BIT_FLOAT = 8
+_RUN_LOAD_MIN_RUN_NARROW = 16
+
+
 @dataclasses.dataclass(frozen=True)
 class ReductionRunLoad:
     index_str: str
@@ -5247,7 +5261,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             device is None
             or device.type != "cuda"
             or torch.version.hip is not None
-            or DeviceProperties.create(device).cc < 80
+            or DeviceProperties.create(device).cc < _RUN_LOAD_MIN_CC
         ):
             return None
         # Expanding a row-invariant 16-bit load inside the loop can increase
@@ -5267,8 +5281,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             or self._get_persistent_reduction_block(numel) != numel
         ):
             return None
-        # Expanded tiles at width 16384 increased spills or slowed some B200 kernels.
-        if numel > 8192:
+        if numel > _RUN_LOAD_MAX_WIDTH:
             return None
         root = tree.index_sym()
         index = sympy_subs(
@@ -5286,15 +5299,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             return None
         # Runs tile the row, so run divides the row width and every divisor.
         run = math.gcd(int(numel), *(int(e.args[1]) for e in divs))
-        # Expanding short runs of values narrower than 32 bits regressed B200
-        # kernels: runs of 4 for BF16 and FP16 values, and runs of 8 for 8-bit,
-        # bool and 16-bit integer values.
         if is_16bit_float:
-            min_run = 8
+            min_run = _RUN_LOAD_MIN_RUN_16BIT_FLOAT
         elif dtype.itemsize < 4:
-            min_run = 16
+            min_run = _RUN_LOAD_MIN_RUN_NARROW
         else:
-            min_run = 2
+            min_run = _RUN_LOAD_MIN_RUN
         if run < min_run:
             return None
         runs = int(numel) // run
