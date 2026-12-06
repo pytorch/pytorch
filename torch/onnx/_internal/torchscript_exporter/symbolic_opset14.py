@@ -191,8 +191,11 @@ def scaled_dot_product_attention(
         == _type_utils.JitScalarType.BOOL
     ):
         # Turn the Boolean mask to float: attn_mask.masked_fill(not attn_mask, -float('inf'))
-        const_zero = g.op("Constant", value_t=torch.tensor([0.0]))
-        const_neg_inf = g.op("Constant", value_t=torch.tensor([-float("inf")]))
+        query_dtype = _type_utils.JitScalarType.from_value(query).dtype()
+        const_zero = g.op("Constant", value_t=torch.tensor([0.0], dtype=query_dtype))
+        const_neg_inf = g.op(
+            "Constant", value_t=torch.tensor([-float("inf")], dtype=query_dtype)
+        )
         # pyrefly: ignore [bad-argument-type]
         attn_mask = g.op("Where", attn_mask, const_zero, const_neg_inf)
         mul_qk_add = g.op("Add", mul_qk, attn_mask)
