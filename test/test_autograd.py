@@ -1214,12 +1214,15 @@ class TestAutograd(TestCase):
         out = x.clone()
         check_matches(out, x)
 
-    def test_grad_to_node_set(self):
+    @parametrize(
+        "mode", [torch.no_grad, torch.inference_mode], name_fn=lambda m: m.__name__
+    )
+    def test_grad_to_node_set(self, mode):
         x = torch.rand(2, requires_grad=True)
         x_edge = torch.autograd.graph.get_gradient_edge(x)
         out = x.clone()
 
-        with torch.no_grad():
+        with mode():
             x.set_(torch.rand_like(x))
 
         with self.assertRaisesRegex(RuntimeError, "to not have been used in the graph"):
@@ -13347,6 +13350,56 @@ class TestAutogradForwardMode(TestCase):
 # Generic device type autograd tests.
 class TestAutogradDeviceType(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    @parametrize("old_size", [0, 1])
+    @parametrize(
+        "mode", [torch.no_grad, torch.inference_mode], name_fn=lambda m: m.__name__
+    )
+    def test_grad_after_set_changes_nonleaf_shape(self, device, old_size, mode):
+        x = torch.ones(old_size, device=device, requires_grad=True)
+        y = x + 1
+        old_edge = torch.autograd.graph.get_gradient_edge(y)
+        old_loss = (y * 3).sum()
+
+        weights = torch.arange(1, 6, dtype=x.dtype, device=device)
+        with mode():
+            y.set_(weights.untyped_storage(), 0, weights.shape, weights.stride())
+
+        (grad,) = torch.autograd.grad((y * weights).sum(), y)
+        self.assertEqual(grad, weights)
+        old_grad, leaf_grad = torch.autograd.grad(old_loss, (old_edge, x))
+        self.assertEqual(old_grad, torch.full_like(x, 3))
+        self.assertEqual(leaf_grad, old_grad)
+
+    def test_grad_after_set_restores_original_storage(self, device):
+        x = torch.ones(2, device=device, requires_grad=True)
+        y = 2 * x
+        original = y.detach()
+        with torch.no_grad():
+            y.set_(x.new_ones(3))
+        middle_edge = torch.autograd.graph.get_gradient_edge(y)
+        middle_loss = (3 * y).sum()
+        with torch.no_grad():
+            y.set_(original)
+
+        weights = x.new_tensor([1, 2])
+        (grad,) = torch.autograd.grad((y * weights).sum(), x)
+        self.assertEqual(grad, 2 * weights)
+        (middle_grad,) = torch.autograd.grad(middle_loss, middle_edge)
+        self.assertEqual(middle_grad, x.new_full((3,), 3))
+
+    def test_retain_grad_after_set_changes_multioutput_shape(self, device):
+        x = torch.arange(4.0, device=device, requires_grad=True)
+        var, mean = torch.var_mean(x)
+        mean.retain_grad()
+        with torch.no_grad():
+            mean.set_(torch.ones(3, device=device))
+        weights = torch.arange(1, 4, dtype=x.dtype, device=device)
+        (grad_x,) = torch.autograd.grad((mean * weights).sum() + var, x)
+        self.assertEqual(mean.grad, weights)
+        self.assertEqual(
+            grad_x, weights.sum() / x.numel() + 2 * (x - x.mean()) / (x.numel() - 1)
+        )
 
     @parametrize("shape,dim", [((0,), None), ((3, 0), 1), ((0, 3), 0)])
     def test_mean_empty_double_backward(self, device, shape, dim):
