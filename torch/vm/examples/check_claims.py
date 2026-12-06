@@ -916,6 +916,16 @@ CLAIMS = [
         "library, layer_products: what is left a multi_linear",
     ),
     (
+        "library_decode pair_products",
+        "of 4 product launch(es) that end a block (linear_residual): 2 are one launch with the gated products behind them and 2 with the products side by side behind them (pair_products)",
+        "library, pair_products: a product that ends a block and the products behind it are one call",
+    ),
+    (
+        "library_decode pair_products",
+        "the library's operators in the region's graph: multi_linear 1, pair_products 4",
+        "library, pair_products: the two calls of each pair are gone from the graph",
+    ),
+    (
         "library_decode counters",
         "2 counter(s) advance in one launch of increment_ per 32",
         "library, counters: the counters' adds are one call",

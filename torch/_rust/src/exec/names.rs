@@ -75,6 +75,7 @@ pub fn refused() -> Option<String> {
 pub struct Deciding(());
 
 impl Deciding {
+    #[inline]
     pub fn start() -> Deciding {
         DECIDING.set(DECIDING.get() + 1);
         Deciding(())
@@ -82,6 +83,7 @@ impl Deciding {
 }
 
 impl Drop for Deciding {
+    #[inline]
     fn drop(&mut self) {
         DECIDING.set(DECIDING.get() - 1);
     }

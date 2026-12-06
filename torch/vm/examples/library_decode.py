@@ -2,10 +2,11 @@
 
     python -m torch.vm.examples.library_decode MODE
 
-MODE is a module of torch.vm.library (skinny_linear, cache_attention, attention_step, layer_products, counters,
-one_cuda_graph): its pass, behind the passes it builds on, on a small decoder with a static cache (_tinylm.py);
-or plain_lm (the plain forward of a transformers model beside the model as written) or recipe (decode_step's
-pass list on that model beside the default list).
+MODE is a module of torch.vm.library (skinny_linear, cache_attention, attention_step, layer_products,
+pair_products, counters, one_cuda_graph): its pass, behind the passes it builds on, on a small decoder with a
+static cache (_tinylm.py; for pair_products one of hidden size 512, where its kernel's sizes begin); or plain_lm
+(the plain forward of a transformers model beside the model as written) or recipe (decode_step's pass list on
+that model beside the default list).
 
 Run on the CPU, where no kernel launches: every pass is made with fallback=True, so its operator goes into the
 graph and runs the operators it stands for. What is shown is therefore what a pass matches, what it leaves and
@@ -32,8 +33,11 @@ OPERATORS = (
     "multi_linear",
     "fused_linear",
     "linear_residual",
+    "pair_products",
     "increment_",
 )
+# The decoder of a mode, where it is not the default one.
+SIZES = {"pair_products": {"hidden": 512, "middle": 1024}}
 
 
 def _rows(fn, name):
@@ -67,6 +71,7 @@ def _library_passes(mode):
         counters,
         layer_products,
         one_cuda_graph,
+        pair_products,
         skinny_linear,
     )
 
@@ -80,6 +85,11 @@ def _library_passes(mode):
             attention_step.fuse_attention_step(head_dims=(16,), fallback=True),
         ],
         "layer_products": [linear, layer_products.fuse_layer_products(fallback=True)],
+        "pair_products": [
+            linear,
+            layer_products.fuse_layer_products(fallback=True),
+            pair_products.fuse_pair_products(fallback=True),
+        ],
         "counters": [counters.fuse_counters(fallback=True)],
         "one_cuda_graph": [
             vm.passes.static_parameters,
@@ -90,7 +100,7 @@ def _library_passes(mode):
 
 def _one_pass(mode):
     torch.manual_seed(0)
-    net = TinyDecoder().eval()
+    net = TinyDecoder(**SIZES.get(mode, {})).eval()
     twin = copy.deepcopy(net)
     added = _library_passes(mode)
     fn = vm(lambda ids: net(ids), passes=(*DEEP, *added))

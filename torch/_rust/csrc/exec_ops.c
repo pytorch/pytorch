@@ -454,6 +454,13 @@ typedef struct {
   PyObject* cm_callable;
 } tr_methodobject;
 
+// What a staticmethod or a classmethod wraps (borrowed); `d` itself for
+// anything else, and for one that was not set up.
+PyObject* tr_method_wraps(PyObject* d) {
+  int method = Py_IS_TYPE(d, &PyClassMethod_Type) || Py_IS_TYPE(d, &PyStaticMethod_Type);
+  return method && ((tr_methodobject*)d)->cm_callable != NULL ? ((tr_methodobject*)d)->cm_callable : d;
+}
+
 // Whether `func` is, by identity, what the class `tp` has under a name: in
 // the namespace of one of the classes it resolves names in, a value, what a
 // property, a classmethod or a staticmethod there holds, or what the class
@@ -2753,11 +2760,29 @@ uint64_t tr_dict_version(PyObject* d) {
   return ((PyDictObject*)d)->ma_version_tag;
 }
 
-// obj's __dict__ as it is now (borrowed), or NULL if it has none. No code
-// of obj's class runs.
+// obj's __dict__ (borrowed), or NULL if it has none and keeps no attribute
+// in itself. An object that keeps its attributes in itself (CPython 3.12:
+// one made by object.__new__ whose __dict__ nobody asked for yet) is GIVEN
+// a dict here, with those attributes: _PyObject_GetDictPtr makes it. No
+// code of obj's class runs.
 PyObject* tr_instance_dict(PyObject* obj) {
   PyObject** at = _PyObject_GetDictPtr(obj);
   return at == NULL ? NULL : *at;
+}
+
+// The dict object obj has (borrowed), or NULL: it has none, and none is
+// made. (An object whose attributes are kept in itself has none either.
+// A dict made for the question stays: every load of an attribute of the
+// object looks into it from then on, and CPython's own loads of its
+// attributes take the slower way. The word: see tr_names_asks_object.)
+PyObject* tr_instance_dict_if_any(PyObject* obj) {
+  if (Py_TYPE(obj)->tp_flags & Py_TPFLAGS_MANAGED_DICT) {
+    uintptr_t word = (uintptr_t)((PyObject**)obj)[-3];
+    return (word & 1) ? NULL : (PyObject*)word;
+  }
+  // (Where the dict is not beside the object, _PyObject_GetDictPtr only
+  // says where it is.)
+  return tr_instance_dict(obj);
 }
 
 // A READ OF obj.__dict__ BY THE CLASS'S OWN DESCRIPTOR, ASKED AGAIN CHEAPLY.

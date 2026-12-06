@@ -11,6 +11,7 @@ mod backward;
 pub mod cells;
 pub mod clock;
 pub mod built;
+pub mod cold;
 pub mod calls;
 mod compilers;
 pub(crate) mod covered;
@@ -676,10 +677,11 @@ pub struct Compiled {
     // how many times its frames returned since.
     auto_optimized: AtomicBool,
     returns: AtomicU32,
-    // Whether its frames run on CPython (see _cfg_bypass_cold), and with
-    // `deep`, every frame they run too (outside the executor).
+    // Whether its frames run on CPython (see _cfg_bypass_cold), and what
+    // was seen of them since: whether every frame they run does too
+    // (outside the executor), see cold.rs.
     cold: AtomicBool,
-    deep: AtomicBool,
+    seen: cold::Seen,
     // 0 for a code's own Compiled; one more than its caller's for a clone.
     pub depth: u32,
     pub flags: u32,
@@ -750,7 +752,7 @@ impl Compiled {
             auto_optimized: AtomicBool::new(false),
             returns: AtomicU32::new(0),
             cold: AtomicBool::new(false),
-            deep: AtomicBool::new(false),
+            seen: cold::Seen::new(),
             depth: 0,
             flags: code.getattr("co_flags")?.extract()?,
             consts,
@@ -897,6 +899,21 @@ fn left_row(code: &Bound<'_, PyAny>, making: bool, why: String) {
     let name = code.getattr("co_qualname").and_then(|n| n.extract::<String>()).unwrap_or_else(|_| "?".into());
     let line = code.getattr("co_firstlineno").and_then(|n| n.extract::<i32>()).unwrap_or(0);
     left::code(name, line, making, why);
+}
+
+// The Compiled of the thread's program that `code`'s slot holds or keeps,
+// if there is one: nothing is made.
+pub(crate) unsafe fn own_compiled<'a>(code: *mut pyo3::ffi::PyObject) -> Option<&'a Compiled> {
+    let mut p: *mut c_void = std::ptr::null_mut();
+    if PyUnstable_Code_GetExtra(code, extra_index(), &mut p) < 0 {
+        pyo3::ffi::PyErr_Clear();
+        return None;
+    }
+    if p.is_null() || p == left::mark() || p == trampoline::mark() || p == compilers::mark() {
+        return None;
+    }
+    let c = program::shown(&*(p as *const Compiled));
+    program::is_current(&c.program).then_some(c)
 }
 
 // What a code's slot holds, as who_runs is to take it. None: nothing yet.
@@ -1095,6 +1112,9 @@ enum Runs<'a> {
     // frame it enters (outside the executor), else those are the
     // executor's again.
     CPython { deep: bool },
+    // As CPython { deep: false }, a frame of cold code that is watched
+    // (cold.rs).
+    Cold(&'a Compiled),
     // A hook the interpreter calls for the events it reports, entered while
     // a region's body is traced: as CPython { deep: true }, and the window
     // of the operator log is paused while it runs.
@@ -1307,7 +1327,7 @@ unsafe fn enter(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame, throwf
         throw();
     }
     // None of its instructions is told to a traced body's table of floats.
-    if matches!(runs, Runs::CPython { .. } | Runs::Hook) {
+    if matches!(runs, Runs::CPython { .. } | Runs::Cold(_) | Runs::Hook) {
         floats::unseen();
     }
     drop(deciding);
@@ -1318,6 +1338,20 @@ unsafe fn enter(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame, throwf
             prev(tstate, frame, throwflag)
         }
         Runs::CPython { deep: true } => outside_executor(|| prev(tstate, frame, throwflag)),
+        Runs::Cold(c) => {
+            // (Held: the frame's end may be the end of its code, and so of
+            // the code's own Compiled. A clone is its caller's plan's, and
+            // the caller's frame runs that.)
+            let held = if c.depth == 0 { c.code as *mut pyo3::ffi::PyObject } else { std::ptr::null_mut() };
+            pyo3::ffi::Py_XINCREF(held);
+            let before = cold::mark();
+            let _under = foreign::InFlight::unjudged();
+            // What runs under it is no effect of the instr that entered it.
+            let result = effects::unrecorded(|| prev(tstate, frame, throwflag));
+            cold::watched(c, before);
+            pyo3::ffi::Py_XDECREF(held);
+            result
+        }
         Runs::Kernel => {
             let _kernel = router::kernel(false);
             let _under = foreign::InFlight::unjudged();
@@ -1336,7 +1370,19 @@ unsafe fn enter(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame, throwf
             tr_frame_clear_and_pop(tstate, frame);
             std::ptr::null_mut()
         }
-        Runs::Executor { c, plan, start, observed } => run_frame(tstate, frame, gen_frame, c, plan, start, observed),
+        Runs::Executor { c, plan, start, observed } => {
+            if !c.cold.load(Ordering::Relaxed) {
+                cold::ran();
+                return run_frame(tstate, frame, gen_frame, c, plan, start, observed);
+            }
+            // Cold code that an audit runs here, or a trace: it is loud as a
+            // watched frame is. (Held: see Runs::Cold.)
+            let held = shared(c);
+            let before = cold::mark();
+            let result = run_frame(tstate, frame, gen_frame, c, plan, start, observed);
+            cold::watched(&held, before);
+            result
+        }
     }
 }
 
@@ -1345,6 +1391,7 @@ unsafe fn enter(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame, throwf
 // with an exception. The case nobody listed is CPython's.
 unsafe fn who_runs<'a>(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame, gen_frame: bool, own: bool, thrown: bool) -> Runs<'a> {
     let code = tr_frame_code(frame);
+    cold::asked();
     // While a region's body is traced the executor runs every frame under
     // it, cold code too, so that what the frames read is recorded (see
     // reads.rs); it neither observes nor optimizes then.
@@ -1447,7 +1494,10 @@ unsafe fn who_runs<'a>(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame,
         NEXT_CLONE.set((0, 0, 0));
     }
     let c = if cloned && !plain {
-        &*(pending.2 as *const Compiled)
+        let clone = &*(pending.2 as *const Compiled);
+        // (cold.rs: a full audit runs what the code's own plan holds.)
+        let audited = clone.cold.load(Ordering::Relaxed) && clone.program.full_auditing();
+        audited.then(|| own_compiled(code)).flatten().filter(|own| !own.cold.load(Ordering::Relaxed)).unwrap_or(clone)
     } else {
         match compiled(code) {
             Lookup::Compiled(c) => c,
@@ -1485,14 +1535,20 @@ unsafe fn who_runs<'a>(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame,
     // A cold generator's frame resumes on CPython too (the executor suspends
     // frames as CPython does).
     // Once a program's cold code is bypassed, code it first runs after (a
-    // bypassed frame's callee, run by its own Compiled) is cold too.
-    if !c.cold.load(Ordering::Relaxed) && c.program.bypassed() && !c.auto_optimized.load(Ordering::Relaxed) {
+    // bypassed frame's callee, run by its own Compiled) is looked at, and
+    // cold too once the program has no look left (cold.rs).
+    if !c.cold.load(Ordering::Relaxed) && c.program.bypassed() && !c.auto_optimized.load(Ordering::Relaxed) && !cold::look(c) {
         c.cold.store(true, Ordering::Relaxed);
     }
-    if c.cold.load(Ordering::Relaxed) && !tracing && !shadow && !(!gen_frame && covered::observes(c)) {
-        return Runs::CPython { deep: c.deep.load(Ordering::Relaxed) };
-    }
+    // The instr that entered it did enter a frame, whoever runs it.
     effects::frame_entered(frame, gen_frame);
+    // (Cold with a look owed: cold no more, the executor's from here.)
+    if c.cold.load(Ordering::Relaxed) && !tracing && !shadow && !(!gen_frame && covered::observes(c)) && !cold::owed(c) {
+        let deep = cold::deep(c);
+        if !cold::audited(c) {
+            return if deep { Runs::CPython { deep: true } } else { Runs::Cold(c) };
+        }
+    }
     if !gen_frame && c.flags & GENERATOR_FLAGS != 0 {
         // Calling a generator function runs only its prologue, up to
         // RETURN_GENERATOR, which creates the generator object (from
@@ -1543,6 +1599,9 @@ unsafe fn run_frame(
             run::Outcome::Return(v) | run::Outcome::Yield { value: v, .. } => *v,
             _ => std::ptr::null_mut(),
         });
+        if !tracing && !shadow {
+            cold::ran_traced(c);
+        }
         outcome
     };
     // The plan was replaced while the frame ran it (the function was
@@ -1601,6 +1660,7 @@ unsafe fn run_frame(
     if tracing && matches!(outcome, run::Outcome::Error) {
         raises::left(c);
     }
+    cold::frame_over(c);
     // What the frame held is dropped with no instr of the body running
     // (see reads.rs); then the caller's instr goes on.
     let result = leave(tstate, frame, gen_frame, outcome);
@@ -1915,7 +1975,9 @@ pub(crate) fn reoptimize(py: Python<'_>, of: &Arc<program::Program>) -> PyResult
 /// Run the frames of every code (and clone) the executor ran whose Cfg has no
 /// region (of a block or a span) or training version, nor any of its clones'
 /// (recursively), on CPython from now on, and of code it hadn't run yet: the
-/// executor alone runs Python slower. Returns how many there are.
+/// executor alone runs Python slower. Returns how many there are. (What is
+/// cold is seen again later, and code that was not judged is looked at:
+/// cold.rs.)
 #[pyfunction]
 pub fn _cfg_bypass_cold() -> usize {
     bypass_cold(&program::unnamed())
@@ -1925,54 +1987,8 @@ pub fn _cfg_bypass_cold() -> usize {
 // enters from now on: no code of another program goes cold by it.
 pub(crate) fn bypass_cold(of: &Arc<program::Program>) -> usize {
     of.set_bypassed();
-    fn hot(c: &Compiled, memo: &mut HashMap<usize, bool>) -> bool {
-        let key = c as *const Compiled as usize;
-        if let Some(h) = memo.get(&key) {
-            return *h;
-        }
-        memo.insert(key, false);
-        let prep = &c.plan().prep;
-        let cfg = &prep.cfg;
-        let spans = cfg.spans.iter().any(|s| !s.state.off.load(Ordering::Relaxed) && !s.state.regions.is_empty());
-        let h = !cfg.regions.is_empty() || !cfg.trainings.is_empty() || spans || prep.clones.values().any(|cl| hot(&cl.compiled, memo));
-        memo.insert(key, h);
-        h
-    }
-    // Cold, and so is every frame its frames were seen entering: each a
-    // clone's, deep too (not a callee found by code, which may be hot).
-    fn deep(c: &Compiled, hot_memo: &mut HashMap<usize, bool>, memo: &mut HashMap<usize, bool>) -> bool {
-        let key = c as *const Compiled as usize;
-        if let Some(d) = memo.get(&key) {
-            return *d;
-        }
-        memo.insert(key, true);
-        let first = c.first();
-        let clones = &c.plan().prep.clones;
-        let effects = unsafe { &*first.prep.effects.get() };
-        let d = c.flags & GENERATOR_FLAGS == 0
-            && !hot(c, hot_memo)
-            && effects.by_site().all(|(site, seqs)| {
-                seqs.iter().flat_map(|(seq, _)| seq).all(|e| match e {
-                    effects::Effect::Frame { how: effects::How::Direct, .. } => {
-                        matches!(site, Site::Instr(v) if clones.get(&v).is_some_and(|cl| deep(&cl.compiled, hot_memo, memo)))
-                    }
-                    effects::Effect::Frame { .. } => false,
-                    effects::Effect::TorchOp { .. } => true,
-                })
-            });
-        memo.insert(key, d);
-        d
-    }
-    let (mut memo, mut deep_memo) = (HashMap::new(), HashMap::new());
-    let mut n = 0;
-    for c in registered().into_iter().filter(|c| Arc::ptr_eq(&c.program, of)) {
-        if c.auto_optimized.load(Ordering::Relaxed) && !hot(&c, &mut memo) {
-            c.cold.store(true, Ordering::Relaxed);
-            c.deep.store(deep(&c, &mut memo, &mut deep_memo), Ordering::Relaxed);
-            n += 1;
-        }
-    }
-    n
+    let codes: Vec<_> = registered().into_iter().filter(|c| Arc::ptr_eq(&c.program, of)).collect();
+    cold::judge(&codes, of.enabled())
 }
 
 // A plan of a code of program `of` was made again for what a trace found:

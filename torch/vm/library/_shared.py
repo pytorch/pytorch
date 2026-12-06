@@ -21,8 +21,11 @@ A kernel goes in two checks deep.
    program's own calls.
 """
 
+import collections
+import contextlib
 import dataclasses
-from collections.abc import Callable, Sequence
+import functools
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 import torch
@@ -275,6 +278,103 @@ launches: dict[str, int] = {}
 
 def count(name: str) -> None:
     launches[name] = launches.get(name, 0) + 1
+
+
+class Recording:
+    """What a lowering records a region's code into (``graph``, a
+    ``torch.cuda.CUDAGraph``), for the kernels that are launched meanwhile:
+    ``kept`` is theirs, by a key of their own, for as long as it records."""
+
+    def __init__(self, graph: Any) -> None:
+        self.graph = graph
+        self.kept: dict[Any, Any] = {}
+
+    def hold(self, memory: torch.Tensor) -> bool:
+        """The graph holds ``memory`` until it is destroyed or reset
+        (``CUDAGraph.retain_object``), and ``HELD_ON`` holds it from then
+        until that many others came after it: True where both are set
+        up."""
+        try:
+            self.graph.retain_object(memory)
+            # (The callback names the memory and the queue, not the graph.)
+            self.graph.register_destroy_callback(
+                functools.partial(HELD_ON.append, memory)
+            )
+        except Exception:
+            return False
+        return True
+
+
+# Memory a graph held, for a while behind the graph: a graph that is let go
+# of may still be running its last replay (the device frees it when that
+# ends; the replay is not waited for, see CUDAGraph.retain_object), and
+# memory that went back to the allocator at once could be another tensor's
+# before that replay read it for the last time. The last 64 are kept: by
+# the time 64 more graphs were recorded, replayed and let go of, that
+# replay is over.
+HELD_ON: collections.deque[torch.Tensor] = collections.deque(maxlen=64)
+
+
+# The recording whose capture is live on each stream, by (device index,
+# stream), and what a kernel's module does in front of every recording,
+# for that recording (never under a capture: its launches there would be
+# part of somebody's graph). What it makes it puts into the recording's
+# ``kept``: two recordings, of two threads at the same time, share nothing.
+_recordings: dict[tuple[Any, int], Recording] = {}
+before_recording: list[Callable[[Recording], None]] = []
+
+
+def _stream() -> tuple[Any, int]:
+    stream = torch.cuda.current_stream()
+    return stream.device.index, stream.cuda_stream
+
+
+@contextlib.contextmanager
+def recording(graph: Any) -> Iterator[Recording]:
+    """For a lowering, around the capture of ``graph`` (``with
+    recording(graph), torch.cuda.graph(graph): ...``): says to the kernels
+    launched inside which graph records them. A launch that is recorded
+    bakes its addresses into the graph. Its arguments and results are the
+    graph's own or the region's, and the lowering answers for those;
+    memory of the kernel's own that every replay uses again (words its
+    blocks count in) has no holder unless the kernel hands it to the
+    graph: ``recording_now().hold(tensor)``. A kernel that finds no
+    recording under a capture has nobody to hand it to and launches what
+    needs no such memory.
+
+    The graph itself says when its capture is live and on which stream (a
+    hook of its ``capture_begin``, taken off again here): only launches on
+    that stream, between then and the end of the ``with``, find the
+    recording."""
+    made = Recording(graph)
+    for prepare in before_recording.copy():
+        with contextlib.suppress(Exception):
+            prepare(made)
+    put: list[tuple[tuple[Any, int], Recording | None]] = []
+
+    def begun(_: Any) -> None:
+        key = _stream()
+        put.append((key, _recordings.get(key)))
+        _recordings[key] = made
+
+    register = getattr(graph, "register_capture_start_hook", None)
+    handle = register(begun) if register is not None else None
+    try:
+        yield made
+    finally:
+        if handle is not None:
+            handle.remove()
+        for key, before in reversed(put):
+            if before is None:
+                _recordings.pop(key, None)
+            else:
+                _recordings[key] = before
+
+
+def recording_now() -> Recording | None:
+    """The recording whose capture is live on the current stream, where a
+    lowering said so (``recording``), or None."""
+    return _recordings.get(_stream())
 
 
 def drawn(g: torch.Generator, shape: Any, like: torch.Tensor, scale: float = 1.0):

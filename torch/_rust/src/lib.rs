@@ -105,6 +105,8 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(exec::_set_cfg_reoptimize_after, m)?)?;
     m.add_function(wrap_pyfunction!(exec::_reoptimize_all, m)?)?;
     m.add_function(wrap_pyfunction!(exec::_cfg_bypass_cold, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::cold::_cfg_cold, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::cold::_cfg_frames_asked, m)?)?;
     m.add_function(wrap_pyfunction!(exec::_cfg_skip, m)?)?;
     m.add_function(wrap_pyfunction!(exec::own::_cfg_own_frames, m)?)?;
     m.add_function(wrap_pyfunction!(exec::left::_cfg_left, m)?)?;

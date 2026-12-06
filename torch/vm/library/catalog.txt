@@ -209,7 +209,8 @@
   'knobs': {'loads': 'handed to fuse_cache_attention, fuse_attention_step',
             'threads': 'handed to fuse_cache_attention',
             'share_mask': 'handed to fuse_cache_attention',
-            'fallback': 'handed to fuse_cache_attention, fuse_skinny_linear, fuse_attention_step, fuse_layer_products, fuse_counters',
+            'fallback': 'handed to fuse_cache_attention, fuse_skinny_linear, fuse_attention_step, fuse_layer_products, fuse_pair_products, '
+                        'fuse_counters',
             'max_rows': 'handed to fuse_skinny_linear',
             'group': 'handed to fuse_skinny_linear',
             'alone_up_to': "handed to fuse_skinny_linear (the recipe's default 262144)",
@@ -221,6 +222,10 @@
             'fuse_norm': 'handed to fuse_layer_products',
             'fuse_residual': 'handed to fuse_layer_products',
             'at_once': 'handed to fuse_layer_products',
+            'pair': "handed to fuse_pair_products (the recipe's default False: the pass is then not in the list)",
+            'pair_gated': 'handed to fuse_pair_products',
+            'pair_plain': 'handed to fuse_pair_products',
+            'rounds': 'handed to fuse_pair_products',
             'at_least': 'handed to fuse_counters',
             'config': "handed to one_cuda_graph (the recipe's default {'realize_opcount_threshold': 6})",
             'sightings': 'handed to one_cuda_graph',
@@ -408,6 +413,29 @@
            "largest error at most 1.1 x the operators' on the logits and 1.5 x on a new cache row, median 0.7 (Inductor's code alone, no kernel of "
            'this package)',
   'example': 'library_decode one_cuda_graph'},
+ {'name': 'torch.vm.library.pair_products.fuse_pair_products',
+  'needs': 'kernels for a regime: two dependent products in one launch (a product that ends a block of a layer, and the products of its normalized '
+           'rows behind it)',
+  'knobs': {'pair': 'the pass itself; False: it changes nothing (default True; decode_step.passes leaves the pass out unless pair=True)',
+            'pair_gated': 'a product with silu(gate) * up of its normalized rows behind it (default True)',
+            'pair_plain': "a product with one to three products side by side behind it, the next layer's query, key and value (default True)",
+            'rounds': 'up to how many lanes of 16 output features a block of the second product computes, 1 to 6; fewer: more blocks, and all blocks '
+                      'of a launch have to be on the device at once (default 6)',
+            'fallback': 'put the operator in where the kernel does not launch too; it then runs the two launches of layer_products, and those the '
+                        'operators (default False)'},
+  'regime': 'bfloat16 on CUDA, 1 to 8 rows, a hidden size H that is a multiple of 128 from 512 to 1536, all blocks of a launch on the device at '
+            'once: behind the first product at most 16 x lanes x (multiprocessors - H / 16) output features, a gate half of that, with 6 lanes a '
+            'block up to H = 1024 and 4 above (of 132 multiprocessors: 6,528 or a gate of 3,264 at H = 1024; 3,840 or a gate of 1,920 at H = 1152; '
+            '2,304 or a gate of 1,152 at H = 1536); measured on an H100 in the decode_step recipe (28 layers, hidden size 1024, bfloat16, 8 '
+            "sequences, 128 slots): 882 us a step with pair=True and 946 us without, 841 and 902 us back to back; 55 pairs of the step's 111 product "
+            'launches are one launch each; not measured for speed at another size or device',
+  'guard': 'refuses other sizes, dtypes and devices, a second product whose weights are made or written behind the first, results the graph writes, '
+           'gradients (the two launches stay, with a row); a launch that is recorded by a lowering that did not say which graph it records '
+           '(_shared.recording; one_cuda_graph says it) records the two launches; each kernel form is launched once per combination against the '
+           "operators it stands for; measured by the recipe's check on that model (greedy decoding beside eager, 504 tokens): largest error of the "
+           "logits 1.24 x eager's own against float32 with pair=True and 1.43 x without, 504 and 502 tokens eager's; against the two launches a "
+           'result differs by at most one rounding of bfloat16',
+  'example': 'library_decode pair_products'},
  {'name': 'torch.vm.library.plain.gpt2_logits',
   'needs': "the model's forward as one region: the model as it is written is cut at its output classes and the wrappers around its forwards",
   'knobs': {'keep': 'an index tensor: the positions whose logits are wanted (None: all)'},

@@ -750,10 +750,41 @@ static bool names_are(PyObject* d, const uint8_t* want, size_t n) {
 // is stored through them), so its keys are those names still, and they
 // are not read again. Anything else is asked as before, and a dict that
 // passes is the one remembered from then on.
+//
+// AN OBJECT WITHOUT A DICT OBJECT has no name of its own: there is nothing
+// to read, and nothing to remember (a tensor is given a dict by nobody but
+// the program: the usual state of a constant). Whether it still has none
+// is the word beside the object, read at every entry: a dict it is given
+// between two entries, by the first attribute stored on it, by the
+// program asking for its `__dict__` or by a `__dict__` assigned to it, is
+// found there and asked as any dict met for the first time (its names are
+// read, an empty one has none); a dict taken away again (`del
+// obj.__dict__`) leaves no name. A tensor at the address of one that died
+// is no constant of the region (a region holds its constants), and has its
+// own word.
 static uint64_t names_remembered;
 
 extern "C" uint64_t tr_names_remembered(void) {
   return names_remembered;
+}
+
+// The dict object obj has (borrowed), or nullptr. None is made for an
+// object of a class that keeps the dict beside the object (a tensor's).
+static PyObject* dict_if_any(PyObject* obj) {
+#if PY_VERSION_HEX >= 0x030C0000 && PY_VERSION_HEX < 0x030D0000
+  if (Py_TYPE(obj)->tp_flags & Py_TPFLAGS_MANAGED_DICT) {
+    // (As csrc/exec_ops.c tr_names_asks_object reads it: the dict, or
+    // with the low bit set the attributes kept in the object, which no
+    // tensor has: object.__new__ alone makes those.)
+    const auto word = reinterpret_cast<const std::uintptr_t*>(obj)[-3];
+    if ((word & 1) == 0) {
+      // NOLINTNEXTLINE(performance-no-int-to-ptr)
+      return reinterpret_cast<PyObject*>(word);
+    }
+  }
+#endif
+  PyObject** at = _PyObject_GetDictPtr(obj);
+  return at == nullptr ? nullptr : *at;
 }
 
 bool own_names_seen(PyObject* obj, const uint8_t* want, size_t n, size_t* seen) {
@@ -762,10 +793,18 @@ bool own_names_seen(PyObject* obj, const uint8_t* want, size_t n, size_t* seen) 
   // has, under the dict's old tag.)
   seen = nullptr;
 #endif
-  // (Where the object's __dict__ is, is asked once.)
-  PyObject** at = _PyObject_GetDictPtr(obj);
-  PyObject* d = at == nullptr ? nullptr : *at;
-  if (seen == nullptr || d == nullptr || !PyDict_Check(d)) {
+  PyObject* d = dict_if_any(obj);
+  if (d == nullptr) {
+    if (n != 0) {
+      return false;
+    }
+    // (Counted with the names taken as remembered: for tests.)
+    if (seen != nullptr) {
+      names_remembered++;
+    }
+    return true;
+  }
+  if (seen == nullptr || !PyDict_Check(d)) {
     return names_are(d, want, n);
   }
   const uint64_t tag = reinterpret_cast<PyDictObject*>(d)->ma_version_tag;

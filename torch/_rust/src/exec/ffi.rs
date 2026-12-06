@@ -57,6 +57,7 @@ unsafe extern "C" {
     pub fn tr_load_global(f: *mut Frame, namei: c_int, cache: *mut GlobalCache) -> *mut PyObject;
     pub fn tr_load_method(name: *mut PyObject, owner: *mut PyObject, out: *mut *mut PyObject) -> c_int;
     pub fn tr_bound_function(callable: *mut PyObject) -> *mut PyObject;
+    pub fn tr_method_wraps(d: *mut PyObject) -> *mut PyObject;
     pub fn tr_bound_self(callable: *mut PyObject) -> *mut PyObject;
     pub fn tr_partial_is(class: *mut PyObject);
     pub fn tr_partial_func(callable: *mut PyObject) -> *mut PyObject;
@@ -64,6 +65,9 @@ unsafe extern "C" {
     pub fn tr_instr_names(operands: *const *mut PyObject, n: isize, func: *mut PyObject, generator: *mut PyObject) -> c_int;
     pub fn tr_function_placed(func: *mut PyObject, home: *mut *mut PyObject) -> c_int;
     pub static mut PyMethod_Type: pyo3::ffi::PyTypeObject;
+    // What a class of an extension has as a method (pybind11): C code that
+    // is handed the object, as a method descriptor is.
+    pub static mut PyInstanceMethod_Type: pyo3::ffi::PyTypeObject;
     // The classes of cells, of a slot wrapper bound to an object, of
     // namespaces and of ordered dicts: type objects of the interpreter's.
     pub static mut PyCell_Type: pyo3::ffi::PyTypeObject;
@@ -108,6 +112,7 @@ unsafe extern "C" {
     pub fn PyDict_AddWatcher(callback: unsafe extern "C" fn(c_int, *mut PyObject, *mut PyObject, *mut PyObject) -> c_int) -> c_int;
     pub fn PyDict_Watch(watcher: c_int, dict: *mut PyObject) -> c_int;
     pub fn tr_instance_dict(obj: *mut PyObject) -> *mut PyObject;
+    pub fn tr_instance_dict_if_any(obj: *mut PyObject) -> *mut PyObject;
     pub fn tr_dict_slots_plain() -> u64;
     pub fn tr_names_remembered() -> u64;
     pub fn tr_dict_getter(tp: *mut pyo3::ffi::PyTypeObject) -> *mut std::ffi::c_void;

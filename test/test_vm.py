@@ -3606,6 +3606,56 @@ class ReadsCached:
 ReadsPair = collections.namedtuple("ReadsPair", "factor other")
 
 
+class dotdict(dict):
+    """The config object as programs write it: its items, read and stored
+    as attributes by dict's own C code."""
+
+    __getattr__ = dict.get
+    __setattr__ = dict.__setitem__
+    __delattr__ = dict.__delitem__
+
+
+class ReadsItems(dict):
+    """As dotdict, by dict.__getitem__: what it does not hold is asked of
+    its `__missing__`."""
+
+    __getattr__ = dict.__getitem__
+
+    def __missing__(self, name):
+        return 2.0
+
+
+class ReadsItemsAsked(dict):
+    """A dict that answers for its items in Python."""
+
+    def __getattr__(self, name):
+        return self[name]
+
+
+class ReadsItemsOwn(dict):
+    """A dict that is its own `__dict__`."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.__dict__ = self
+
+
+class ReadsItemsGot(dict):
+    """A dict subscripted by dict.get, which is handed the dict itself."""
+
+    __getitem__ = dict.get
+
+
+class ReadsConfigured(torch.nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self.lin = torch.nn.Linear(8, 8)
+
+    def forward(self, y):
+        return self.lin(y) * self.cfg.scale
+
+
 class ReadsConfig:
     bias = 1.0
 
@@ -5016,6 +5066,496 @@ class TestVmReads(TestCase):
 
         self.alternating(
             device, reads_through(lambda y: y * thing.scale()), switch, new_code=True
+        )
+
+    @parametrize("store", ("attribute", "item"))
+    @isolated
+    def test_dotdict_read_in_a_modules_forward(self, device, store):
+        # `class dotdict(dict): __getattr__ = dict.get`: no frame runs for
+        # cfg.scale, and what dict.get reads is the item of cfg itself.
+        torch.manual_seed(0)
+        cfg = dotdict(scale=2.0)
+        net = ReadsConfigured(cfg).to(device)
+        switch = {
+            "attribute": lambda second: setattr(cfg, "scale", 5.0 if second else 2.0),
+            "item": lambda second: cfg.update(scale=5.0 if second else 2.0),
+        }[store]
+        self.alternating(device, lambda x: net(x.sin() + 1).tanh().cos().exp(), switch)
+
+    @parametrize("form", ("get", "getitem", "absent", "missing", "nested"))
+    @isolated
+    def test_attribute_that_the_getattr_of_a_dict_answers(self, device, form):
+        # dict.get or dict.__getitem__ as the `__getattr__` of a class of
+        # dicts: the item of the object under the name, there or not, and
+        # then what its `__missing__` gives.
+        got, held, inner = dotdict(factor=2.0), ReadsItems(factor=2.0), dotdict()
+        kept = types_module.SimpleNamespace(got=got, held=held, inner=inner)
+        fn, switch = {
+            "get": (
+                lambda y: y * kept.got.factor,
+                lambda second: got.update(factor=5.0 if second else 2.0),
+            ),
+            "getitem": (
+                lambda y: y * kept.held.factor,
+                lambda second: held.update(factor=5.0 if second else 2.0),
+            ),
+            "absent": (
+                lambda y: y * (kept.inner.factor or 2.0),
+                lambda second: inner.update(factor=5.0) if second else inner.clear(),
+            ),
+            "missing": (
+                lambda y: y * kept.held.other,
+                lambda second: held.update(other=5.0)
+                if second
+                else held.pop("other", 0),
+            ),
+            "nested": (
+                lambda y: y * kept.got.inner.factor,
+                lambda second: setattr(inner, "factor", 5.0 if second else 2.0),
+            ),
+        }[form]
+        got.inner = inner
+        self.alternating(device, reads_through(fn), switch)
+
+    @isolated
+    def test_name_of_a_dict_that_becomes_an_item_of_it(self, device):
+        # The name is the object's own when the function is first traced,
+        # and an item that dict.__getitem__ answers for from then on.
+        import torch._rust_inductor as ri
+
+        ri.COUNT = True
+        held = ReadsItems()
+        kept = types_module.SimpleNamespace(held=held)
+        fn = reads_through(lambda y: y * kept.held.other)
+        g = vm(fn, passes=EARLY)
+        changes = {
+            0: lambda: vars(held).update(other=7.0),
+            5: lambda: vars(held).update(other=5.0),
+            8: lambda: (vars(held).pop("other"), held.update(other=3.0)),
+            12: lambda: held.update(other=4.0),
+        }
+        runs = []
+        for call in range(16):
+            changes.get(call, lambda: None)()
+            x = torch.randn(4, 8, device=device)
+            before = region_runs()
+            self.assertEqual(g(x), fn(x), atol=0, rtol=0, msg=f"call {call}")
+            runs.append(region_runs() - before)
+        rows = [r for r in vm.regions(g) if r["function"].endswith("outer")]
+        self.assertEqual([r["state"] for r in rows], ["region"], msg=str(rows))
+        # (As an item too, with each of its values.)
+        self.assertGreater(runs[11], 0, msg=str(runs))
+        self.assertGreater(runs[15], 0, msg=str(runs))
+
+    @parametrize("how", ("getattr", "own", "subscript"))
+    @isolated
+    def test_attribute_of_a_dict_answered_without_c_code_of_another(self, device, how):
+        # A `__getattr__` of Python is a frame, a dict that is its own
+        # `__dict__` holds the name, and dict.get as the `__getitem__` of
+        # a class of dicts reads the dict it is handed.
+        cls, fn = {
+            "getattr": (ReadsItemsAsked, lambda y: y * kept.thing.factor),
+            "own": (ReadsItemsOwn, lambda y: y * kept.thing.factor),
+            "subscript": (ReadsItemsGot, lambda y: y * kept.thing["factor"]),
+        }[how]
+        thing = cls(factor=2.0)
+        kept = types_module.SimpleNamespace(thing=thing)
+        self.alternating(
+            device,
+            reads_through(fn),
+            lambda second: thing.update(factor=5.0 if second else 2.0),
+        )
+
+    @parametrize(
+        "where",
+        ("object", "partial", "slot", "module", "namespace", "metaclass", "tensor"),
+    )
+    @isolated
+    def test_getattr_that_is_c_code_of_another_object(self, device, where):
+        # What such a `__getattr__` reads no frame reads and no entry says:
+        # the load it answers is no part of a region.
+        table, holder = {"factor": 2.0}, types_module.SimpleNamespace(factor=2.0)
+        find = table.__getitem__
+        if where == "partial":
+            find = functools.partial(getattr, holder)
+        space = {"__getattr__": find}
+        if where == "slot":
+            thing = type("Asked", (), {"__slots__": ("factor",), **space})()
+        elif where == "module":
+            thing = type("Asked", (types_module.ModuleType,), space)("asked")
+        elif where == "namespace":
+            thing = types_module.ModuleType("asked")
+            thing.__getattr__ = find
+        elif where == "metaclass":
+            thing = type("AskedMeta", (type,), space)("Asked", (), {})
+        elif where == "tensor":
+            # (Put on torch.Tensor itself: a tensor of another class that
+            # is read from state is no part of a region.)
+            torch.Tensor.__getattr__ = find
+            self.addCleanup(delattr, torch.Tensor, "__getattr__")
+            thing = torch.ones(3, device=device)
+        else:
+            thing = type("Asked", (), space)()
+
+        def change():
+            table["factor"] = holder.factor = 5.0
+
+        kept = types_module.SimpleNamespace(thing=thing)
+        row = self.asked(device, lambda: kept.thing.factor > 3, change)
+        self.assertEqual(row["state"], "refused", msg=str(row))
+        self.assertIn("reads .factor of a ", row["why"])
+        self.assertIn("answers as __getattr__: C code whose reads no check", row["why"])
+
+    @parametrize(
+        "name",
+        (
+            "__getitem__",
+            "__len__",
+            "__contains__",
+            "__iter__",
+            "__missing__",
+            "__bool__",
+            "__call__",
+            "__class_getitem__",
+        ),
+    )
+    @isolated
+    def test_special_method_that_is_c_code_of_another_object(self, device, name):
+        # The interpreter calls it for the subscript (of a class: its own
+        # `__class_getitem__`), the length, the membership test, the loop,
+        # the truth or the call (of a class: its metaclass's): as for such
+        # a `__getattr__`.
+        table, rows, seen = {"factor": 2.0}, [1.0], []
+        method, answer = {
+            "__getitem__": (table.__getitem__, lambda: kept.thing["factor"] > 3),
+            "__len__": (rows.__len__, lambda: len(kept.thing) > 1),
+            "__contains__": (table.__contains__, lambda: "more" in kept.thing),
+            "__iter__": (
+                rows.__iter__,
+                lambda: sum([2 * row for row in kept.thing]) > 3,
+            ),
+            "__missing__": (table.__getitem__, lambda: kept.thing["factor"] > 3),
+            "__bool__": (
+                types_module.MethodType(bool, seen),
+                lambda: 1 if kept.thing else 0,
+            ),
+            "__call__": (table.get, lambda: kept.thing("factor") > 3),
+            "__class_getitem__": (table.get, lambda: kept.thing["factor"] > 3),
+        }[name]
+        base = {"__missing__": (dict,), "__call__": (type,)}.get(name, ())
+        made = type("Asked", base, {name: method})
+        thing = {
+            "__call__": lambda: made("Called", (), {}),
+            "__class_getitem__": lambda: made,
+        }.get(name, made)()
+        kept = types_module.SimpleNamespace(thing=thing)
+
+        def change():
+            table.update(factor=5.0, more=1.0)
+            rows.append(1.0)
+            seen.append(1.0)
+
+        row = self.asked(device, answer, change)
+        self.assertEqual(row["state"], "refused", msg=str(row))
+        said = {"__class_getitem__": f", whose {name} is a "}
+        self.assertIn(
+            said.get(name, f"for what the {name} of its class answers, a "), row["why"]
+        )
+        self.assertIn("C code whose reads no check covers", row["why"])
+
+    @isolated
+    def test_length_behind_a_mappingproxy_that_is_c_code_of_another_object(
+        self, device
+    ):
+        # A mappingproxy has the length of the mapping it shows: of a dict
+        # of a class of the program's, what that class says.
+        rows = [1.0]
+        shown = type("Asked", (dict,), {"__len__": rows.__len__})()
+        kept = types_module.SimpleNamespace(thing=types_module.MappingProxyType(shown))
+        row = self.asked(device, lambda: len(kept.thing) > 1, lambda: rows.append(1.0))
+        self.assertEqual(row["state"], "refused", msg=str(row))
+        self.assertIn("for what the __len__ of its class answers, a ", row["why"])
+
+    @parametrize("how", ("attribute", "called"))
+    @isolated
+    def test_missing_that_is_c_code_of_another_object(self, device, how):
+        # dict.__getitem__ asks it for a key the dict does not have, as the
+        # `__getattr__` of the class and where the program calls it.
+        table = {"factor": 2.0}
+        space = {"__missing__": table.__getitem__}
+        if how == "attribute":
+            space["__getattr__"] = dict.__getitem__
+        kept = types_module.SimpleNamespace(thing=type("Asked", (dict,), space)())
+        answer = {
+            "attribute": lambda: kept.thing.factor > 3,
+            "called": lambda: dict.__getitem__(kept.thing, "factor") > 3,
+        }[how]
+        row = self.asked(device, answer, lambda: table.update(factor=5.0))
+        self.assertEqual(row["state"], "refused", msg=str(row))
+        self.assertIn("for what the __missing__ of its class answers, a ", row["why"])
+
+    @parametrize("name", ("__contains__", "__getitem__", "__get__"))
+    @isolated
+    def test_special_method_of_c_under_another_name(self, device, name):
+        # dict.get as `__contains__` answers by the item's truth, and
+        # list.index as `__getitem__` by every item before the one it
+        # finds: neither is what the membership test or the subscript of a
+        # dict or a list records. Nor does the load of a class attribute
+        # record what dict.get as its `__get__` reads of it.
+        class Flags(dict):
+            __contains__ = dict.get
+
+        class Where(list):
+            __getitem__ = list.index
+
+        class Found(dict):
+            __get__ = dict.get
+
+        flags, where, found = Flags(fast=1), Where([5, 1, 7]), Found()
+        owner = type("Owner", (), {"found": found})()
+        found[owner] = 1
+        kept = types_module.SimpleNamespace(flags=flags, where=where, owner=owner)
+        answer = {
+            "__contains__": lambda: "fast" in kept.flags,
+            "__getitem__": lambda: kept.where[1] > 0,
+            "__get__": lambda: kept.owner.found > 0,
+        }[name]
+
+        def change():
+            flags["fast"] = found[owner] = 0
+            list.__setitem__(where, 0, 1)
+
+        row = self.asked(device, answer, change)
+        self.assertEqual(row["state"], "refused", msg=str(row))
+        self.assertIn(f"for what the {name} of its class answers, a ", row["why"])
+
+    @parametrize(
+        "route",
+        (
+            "unpack",
+            "listed",
+            "in",
+            "extend",
+            "all",
+            "format_map",
+            "operator",
+            "add",
+            "eq",
+            "index",
+            "isinstance",
+            "partial",
+            "slot",
+            "descriptor",
+        ),
+    )
+    @isolated
+    def test_special_method_of_another_object_that_c_code_calls(self, device, route):
+        # No instruction calls it: C code that is handed the object does
+        # (sum(obj) its __iter__, all([obj]) its __len__, obj + k its
+        # __add__). An object of a class that has such code under a special
+        # name, handed to C code, is no part of a region.
+        table, rows, seen = {"factor": 2.0}, [1.0], []
+
+        def unpacked():
+            first, *rest = kept.thing
+            return first > 3
+
+        class Hands:
+            # (A descriptor of Python: C code calls what its __get__ hands it.)
+            def __get__(self, obj, cls):
+                return rows.__iter__
+
+        name, method, answer = {
+            "unpack": ("__iter__", rows.__iter__, unpacked),
+            "listed": ("__iter__", rows.__iter__, lambda: sum(kept.thing) > 3),
+            "in": ("__iter__", rows.__iter__, lambda: 5.0 in kept.thing),
+            "extend": ("__iter__", rows.__iter__, lambda: [0.0, *kept.thing][1] > 3),
+            "all": ("__len__", seen.__len__, lambda: all([kept.thing])),
+            "format_map": (
+                "__missing__",
+                table.__getitem__,
+                lambda: float("{factor}".format_map(kept.thing)) > 3,
+            ),
+            "operator": (
+                "__contains__",
+                table.__contains__,
+                lambda: operator.contains(kept.thing, "more"),
+            ),
+            "add": ("__add__", table.get, lambda: kept.thing + "factor" > 3),
+            "eq": ("__eq__", rows.__eq__, lambda: kept.thing == [5.0]),
+            "index": ("__index__", seen.__len__, lambda: [1.0, 5.0][kept.thing] > 3),
+            "isinstance": (
+                "__instancecheck__",
+                table.__contains__,
+                lambda: isinstance("more", kept.thing),
+            ),
+            "partial": (
+                "__iter__",
+                functools.partial(iter, rows),
+                lambda: sum(kept.thing) > 3,
+            ),
+            "slot": ("__iter__", rows.__iter__, lambda: sum(kept.thing) > 3),
+            "descriptor": ("__iter__", Hands(), lambda: sum(kept.thing) > 3),
+        }[route]
+        base = {"format_map": (dict,), "isinstance": (type,)}.get(route, ())
+        if route == "slot":
+            # (A slot of that name: what it holds is what C code calls.)
+            thing = type("Asked", (), {"__slots__": (name,)})()
+            setattr(thing, name, method)
+        elif route == "isinstance":
+            thing = type("AskedMeta", base, {name: method})("Asked", (), {})
+        else:
+            thing = type("Asked", base, {name: method})()
+        kept = types_module.SimpleNamespace(thing=thing)
+
+        def change():
+            table.update(factor=5.0, more=1.0)
+            rows[0] = 5.0
+            seen.append(1.0)
+
+        row = self.asked(device, answer, change)
+        self.assertEqual(row["state"], "refused", msg=str(row))
+        self.assertIn("it hands C code a ", row["why"])
+        self.assertIn(f" under {name}: C code whose reads no check", row["why"])
+
+    @parametrize("what", ("none", "slot", "class"))
+    @isolated
+    def test_what_answers_before_c_code_under_a_special_name(self, device, what):
+        # None under a special name runs nothing. And of a class whose
+        # `__getattr__` is C code of another object, a slot that holds
+        # something and `__class__` answer before it is asked.
+        table = {"other": 1.0}
+
+        class NoLoop:
+            __iter__ = None
+            __contains__ = None
+
+            def __init__(self):
+                self.scale = 2.0
+
+            def __getitem__(self, i):
+                return self.scale
+
+        class Asked:
+            __slots__ = ("factor",)
+            __getattr__ = table.get
+            gain = 2.0
+
+        def looked(y):
+            try:
+                return y if "a" in kept.none else -y
+            except TypeError:
+                return y * kept.none[0]
+
+        none, asked = NoLoop(), Asked()
+        asked.factor = 2.0
+        kept = types_module.SimpleNamespace(none=none, asked=asked)
+        fn, switch = {
+            "none": (
+                looked,
+                lambda second: setattr(none, "scale", 5.0 if second else 2.0),
+            ),
+            "slot": (
+                lambda y: y * kept.asked.factor,
+                lambda second: setattr(asked, "factor", 5.0 if second else 2.0),
+            ),
+            "class": (
+                lambda y: y * kept.asked.__class__.gain,
+                lambda second: setattr(Asked, "gain", 5.0 if second else 2.0),
+            ),
+        }[what]
+        self.alternating(device, reads_through(fn), switch)
+
+    @parametrize(
+        "what",
+        ("pybind11", "typeddict", "newtype", "intenum", "proxy", "alias", "based"),
+    )
+    @isolated
+    def test_object_handed_to_c_code_whose_class_has_c_code_of_its_own(
+        self, device, what
+    ):
+        # C code under a special name that is handed the object, or what
+        # the instruction handed over, and nothing of another: the
+        # instancemethods of a pybind11 class, `__call__ = dict` of
+        # TypedDict's metaclass, `__call__ = _idfunc` of typing.NewType,
+        # `__str__ = int.__repr__` of enum.IntEnum, types.GenericAlias or
+        # list's own classmethod as the `__class_getitem__` of a class that
+        # is subscripted. And a property as `__class__` (a mock, a proxy),
+        # which C code reads a value by. Such an object stays part of a
+        # region.
+        import typing
+
+        class Cfg(typing.TypedDict):
+            scale: float
+
+        class Mode(enum.IntEnum):
+            A = 0
+            B = 1
+
+        class Proxy:
+            __class__ = property(lambda self: float)
+
+        class Box:
+            __class_getitem__ = classmethod(types_module.GenericAlias)
+
+        key, scale = torch._C.DispatchKey.CPU, typing.NewType("Scale", float)
+        proxy = Proxy()
+        self.assertEqual(type(vars(type(key))["__eq__"]).__name__, "instancemethod")
+        thing, other, answer = {
+            "pybind11": (
+                key,
+                torch._C.DispatchKey.CUDA,
+                lambda: isinstance(kept.thing, torch._C.DispatchKey)
+                and kept.thing is key,
+            ),
+            "typeddict": (Cfg, dict, lambda: kept.thing is Cfg),
+            "newtype": (scale, float, lambda: kept.thing is scale),
+            "intenum": (Mode.B, Mode.A, lambda: [1.0, 5.0][kept.thing] > 3),
+            "proxy": (proxy, None, lambda: kept.thing is proxy),
+            "alias": (
+                Box,
+                list,
+                lambda: isinstance(kept.thing[int], types_module.GenericAlias),
+            ),
+            "based": (
+                type("Listed", (list,), {}),
+                Box,
+                lambda: isinstance(kept.thing[int], types_module.GenericAlias),
+            ),
+        }[what]
+        kept = types_module.SimpleNamespace(thing=thing)
+        row = self.asked(device, answer, lambda: setattr(kept, "thing", other))
+        self.assertEqual(row["state"], "region", msg=str(row))
+        self.assertGreater(row["runs"], 0, msg=str(row))
+
+    @parametrize("name", ("__getattr__", "__getitem__", "__contains__"))
+    @isolated
+    def test_special_method_of_python_in_a_staticmethod(self, device, name):
+        # What a staticmethod or a classmethod there wraps is a function
+        # of Python: a frame, whose reads are its own.
+        table = {"factor": 2.0}
+
+        class Found:
+            __getattr__ = staticmethod(lambda name: table[name])
+
+        class Held:
+            __getitem__ = staticmethod(lambda key: table[key])
+
+        class Told:
+            @classmethod
+            def __contains__(cls, key):
+                return table[key] > 3
+
+        thing, fn = {
+            "__getattr__": (Found(), lambda y: y * kept.thing.factor),
+            "__getitem__": (Held(), lambda y: y * kept.thing["factor"]),
+            "__contains__": (Told(), lambda y: y * (1 + ("factor" in kept.thing))),
+        }[name]
+        kept = types_module.SimpleNamespace(thing=thing)
+        self.alternating(
+            device,
+            reads_through(fn),
+            lambda second: table.update(factor=5.0 if second else 2.0),
         )
 
     @isolated
@@ -14089,6 +14629,94 @@ class TestVmEntryReads(TestCase):
 
 
 instantiate_device_type_tests(TestVmEntryReads, globals())
+
+
+def has_dict(obj):
+    """Whether the tensor ``obj`` has a ``__dict__`` object now (asking for
+    ``obj.__dict__`` makes one for an object that has none). Not for an
+    object that keeps its attributes in itself: one of those that is a
+    dict would be taken for its ``__dict__``."""
+    return any(type(r) is dict for r in gc.get_referents(obj))
+
+
+@unittest.skipUnless(HAS_VM, "needs the torch._rust extension and CPython 3.12")
+class TestVmResidue(TestCase):
+    """What the engine's own work (planning a function, tracing a region)
+    leaves in the process for code that runs without it. No ``__dict__`` on a
+    tensor a trace came by: every load of an attribute or a method of a tensor
+    that has one looks into it, for as long as the tensor lives."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def runs_a_region(self, g, fn, x, *more):
+        with torch.no_grad():
+            for call in range(8):
+                got = g(x, *more)
+                self.assertEqual(got, fn(x), atol=0, rtol=0, msg=f"call {call}")
+        rows = [r for r in vm.regions(g) if r["state"] == "region"]
+        self.assertGreater(sum(r["runs"] for r in rows), 0, msg=str(vm.regions(g)))
+
+    @isolated
+    def test_trace_makes_no_dict_for_a_tensor(self):
+        net = EntryNet().eval()
+        x = torch.randn(4, 8)
+        tensors = {"the argument": x, **dict(net.named_parameters())}
+        self.assertEqual([n for n, t in tensors.items() if has_dict(t)], [])
+        self.runs_a_region(vm_early(lambda x: net(x)), net, x)
+        self.assertEqual([n for n, t in tensors.items() if has_dict(t)], [])
+
+    @isolated
+    def test_trace_makes_no_dict_for_a_tensor_it_reaches(self):
+        # The places a region's tensors come from other than a module: items
+        # of a tuple argument, an attribute of a plain object, a cell, a
+        # default.
+        held = types_module.SimpleNamespace(t=torch.randn(8))
+        pair, shift = (torch.randn(4, 8), torch.randn(4, 8)), torch.randn(8)
+
+        def body(x, pair, scale=torch.full((8,), 0.5)):
+            return ((x + pair[0]).sin() * held.t + shift - pair[1]).cos().tanh() * scale
+
+        x = torch.randn(4, 8)
+        tensors = {"the argument": x, "item 0": pair[0], "item 1": pair[1]}
+        tensors.update(attribute=held.t, cell=shift, default=body.__defaults__[0])
+        self.assertEqual([n for n, t in tensors.items() if has_dict(t)], [])
+        g = vm_early(lambda x, pair: body(x, pair))
+        self.runs_a_region(g, lambda x: body(x, pair), x, pair)
+        self.assertEqual([n for n, t in tensors.items() if has_dict(t)], [])
+
+    @isolated
+    def test_constant_without_a_dict_is_given_a_name_after_its_trace(self):
+        # A method the body calls on a constant is hidden by an attribute
+        # the constant is given once its region runs: the first dict the
+        # tensor ever has. The name deleted leaves an empty dict, and no
+        # name.
+        import torch._rust_inductor as ri
+
+        ri.COUNT = True
+        w = torch.nn.Parameter(torch.linspace(0.1, 0.8, 8))
+        held = types_module.SimpleNamespace(w=w)
+
+        def body(x):
+            return ((x * held.w).sin() + held.w.cos()).tanh().exp()
+
+        g = vm_early(lambda x: body(x))
+        steps = {
+            6: lambda: setattr(w, "cos", lambda: torch.full((8,), 3.0)),
+            8: lambda: delattr(w, "cos"),
+        }
+        runs = []
+        for call in range(10):
+            if call in steps:
+                self.assertEqual(has_dict(w), call == 8)
+                steps[call]()
+            x = torch.randn(4, 8)
+            before = region_runs()
+            with torch.no_grad():
+                self.assertEqual(g(x), body(x), atol=0, rtol=0, msg=f"call {call}")
+            runs.append(region_runs() - before)
+        self.assertGreater(runs[5], 0)
+        self.assertEqual(runs[6:], [0, 0, runs[5], runs[5]])
+        self.assertEqual(vars(w), {})
 
 
 if __name__ == "__main__":

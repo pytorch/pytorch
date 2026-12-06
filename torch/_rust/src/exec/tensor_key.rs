@@ -94,7 +94,8 @@ pub struct Keys {
     names: Vec<u8>,
     // Two words per object: the `__dict__` it had when its own names were
     // last found to be its key's, and that dict's version tag (0: none
-    // yet). See own_names_seen of csrc/tensor_ffi.cpp.
+    // yet; an object without a dict object has no name, and nothing of it
+    // is kept). See own_names_seen of csrc/tensor_ffi.cpp.
     seen: Vec<usize>,
 }
 

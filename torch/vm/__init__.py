@@ -177,6 +177,7 @@ from torch.vm._types import (
     Varies,
 )
 from torch.vm._unwritten import keep_unwritten, Unwritten
+from torch.vm._whole import NotWhole, whole
 
 
 __all__ = [
@@ -216,6 +217,7 @@ __all__ = [
     "NoSavedTensorHooks",
     "NoTorchFunctionMode",
     "NotOverlapping",
+    "NotWhole",
     "ObjectType",
     "PlainTensor",
     "Region",
@@ -273,6 +275,7 @@ __all__ = [
     "type_of",
     "versions",
     "vm",
+    "whole",
 ]
 
 # The VM's own passes: its optimizer and region formation (vm.passes.Elide

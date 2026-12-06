@@ -20,16 +20,20 @@ whole step is one region. With ``cache`` it takes ``input_ids``; without,
                                             the new key and writes the new row into the cache
     layer_products.fuse_layer_products      silu(gate) * up in the products' launch; a normalization between
                                             two products split over them
+    pair_products.fuse_pair_products        ONLY WITH pair=True: a product that ends a block and the products
+                                            of its normalized rows behind it in one launch
     counters.fuse_counters                  the cache's counters advance in one launch
     vm.passes.static_parameters
     one_cuda_graph.one_cuda_graph           Inductor's code run by ONE CUDA graph bound to the weights and
                                             to the cache
 
 Every keyword of those passes is a keyword here, handed to each pass that
-has it (``KNOBS`` names them); an unknown one raises with the list. Two
-keywords have the recipe's own default (``DEFAULTS``), the values its last
-tuning ended on: ``alone_up_to=262144`` (a product alone, the head's, goes
-to the tensor-core kernel for a few rows) and
+has it (``KNOBS`` names them); an unknown one raises with the list.
+``pair`` is the switch of ``fuse_pair_products``: without ``pair=True`` that
+pass is not in the list, which is then the list as it was before the pass
+existed. Two keywords have the recipe's own default (``DEFAULTS``), the
+values its last tuning ended on: ``alone_up_to=262144`` (a product
+alone, the head's, goes to the tensor-core kernel for a few rows) and
 ``config={"realize_opcount_threshold": 6}`` (Inductor computes once a
 pointwise expression of more than 6 operators that several nodes read:
 the rotary tables). A caller's value takes the place of the recipe's:
@@ -73,11 +77,13 @@ from typing import Any
 
 import torch
 from torch.vm.library import (
+    _shared,
     attention_step,
     cache_attention,
     counters,
     layer_products,
     one_cuda_graph,
+    pair_products,
     plain_lm,
     skinny_linear,
 )
@@ -88,6 +94,7 @@ _MAKERS = (
     skinny_linear.fuse_skinny_linear,
     attention_step.fuse_attention_step,
     layer_products.fuse_layer_products,
+    pair_products.fuse_pair_products,
     counters.fuse_counters,
     one_cuda_graph.one_cuda_graph,
 )
@@ -156,18 +163,23 @@ def passes(model: Any = None, **knobs: Any) -> tuple[Any, ...]:
     made = []
     for maker in _MAKERS:
         taken = inspect.signature(maker).parameters
+        if maker is pair_products.fuse_pair_products:
+            # Off unless it is asked for: the list is then the one without the pass.
+            if not _shared.yes_or_no("pair", knobs.get("pair", False)):
+                continue
         made.append(maker(**{k: v for k, v in knobs.items() if k in taken}))
     return (
         *torch.vm.DEFAULT_PASSES,
-        *made[:5],
+        *made[:-1],
         torch.vm.passes.static_parameters,
-        made[5],
+        made[-1],
     )
 
 
 _KNOB_LINES = {name: f"handed to {', '.join(where)}" for name, where in KNOBS.items()}
 for _name, _value in DEFAULTS.items():
     _KNOB_LINES[_name] += f" (the recipe's default {_value!r})"
+_KNOB_LINES["pair"] += " (the recipe's default False: the pass is then not in the list)"
 CATALOG = [
     {
         "name": "torch.vm.library.decode_step.passes",

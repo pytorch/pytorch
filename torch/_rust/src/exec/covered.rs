@@ -316,7 +316,8 @@ impl Drop for Watch {
 // Whether a Watch lives on this thread: no trace begins.
 #[inline]
 pub fn watching() -> bool {
-    WATCHING.get() > 0
+    // (A Watch is wanted: the thread's count is read only while one lives.)
+    WANTED.load(Ordering::Relaxed) != 0 && WATCHING.get() > 0
 }
 
 thread_local! {

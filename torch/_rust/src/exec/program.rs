@@ -45,8 +45,38 @@ use pyo3::ffi::PyObject;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
+use super::cold::{FULL, FULL_MAX, GAP, GAP_MAX, LOOKS};
 use super::locks::Once;
 use super::{Compiled, Lookup};
+
+// The calls of a program that honour no mark of one kind: the last one, the
+// call the next is due at, and the gap that led there.
+struct Round {
+    on: AtomicU64,
+    at: AtomicU64,
+    gap: AtomicU64,
+}
+
+impl Round {
+    const fn new() -> Self {
+        Round { on: AtomicU64::new(0), at: AtomicU64::new(0), gap: AtomicU64::new(0) }
+    }
+
+    // The next one is `gap` calls from call `now`.
+    fn from(&self, now: u64, gap: u64) {
+        self.gap.store(gap, Ordering::Relaxed);
+        self.at.store(now + gap, Ordering::Relaxed);
+    }
+
+    // Call `now` begins: it is one if one is due, and the next is twice the
+    // gap from it, `max` at most.
+    fn begins(&self, now: u64, max: u64) {
+        if now >= self.at.load(Ordering::Relaxed) {
+            self.on.store(now, Ordering::Relaxed);
+            self.from(now, (self.gap.load(Ordering::Relaxed) * 2).min(max));
+        }
+    }
+}
 
 pub struct Program {
     // Whether its pure blocks are traced into regions, and whether the
@@ -70,6 +100,12 @@ pub struct Program {
     // How many times it was entered from outside: what "a call" is to its
     // places.
     calls: AtomicU64,
+    // Behind a bypass (cold.rs): the calls that honour no deep mark, those
+    // that honour no cold mark either, and how many of the codes it first
+    // runs there are still looked at at once (for good: none comes back).
+    audit: Round,
+    full: Round,
+    looks: AtomicU32,
     // Whether its token is alive: no door opens for a program without one.
     alive: AtomicBool,
 }
@@ -87,6 +123,9 @@ impl Program {
             given: AtomicU64::new(0),
             again_at: AtomicU64::new(0),
             calls: AtomicU64::new(0),
+            audit: Round::new(),
+            full: Round::new(),
+            looks: AtomicU32::new(LOOKS),
             alive: AtomicBool::new(true),
         }
     }
@@ -142,6 +181,53 @@ impl Program {
         self.bypassed.store(true, Ordering::Relaxed);
         self.given.store(self.calls.load(Ordering::Relaxed) - self.since.load(Ordering::Relaxed), Ordering::Relaxed);
         self.again_at.store(0, Ordering::Relaxed);
+        // (The call that begins behind this is the first one bypassed. The
+        // gap of the full audits is the program's, not the bypass's: one
+        // taken back for what an audit found does not shorten it.)
+        self.audit.from(self.call() + 1, GAP);
+        self.full.from(self.call() + 1, self.full.gap.load(Ordering::Relaxed).max(FULL));
+    }
+
+    // Which call this is (see `calls`).
+    #[inline]
+    pub fn call(&self) -> u64 {
+        self.calls.load(Ordering::Relaxed)
+    }
+
+    // Whether this call honours no deep mark (cold.rs).
+    #[inline]
+    pub fn auditing(&self) -> bool {
+        self.audit.on.load(Ordering::Relaxed) == self.call() || self.full_auditing()
+    }
+
+    // Whether it honours no cold mark either.
+    #[inline]
+    pub fn full_auditing(&self) -> bool {
+        self.full.on.load(Ordering::Relaxed) == self.call()
+    }
+
+    // The next audit is `gap` calls from this one.
+    pub fn audit_from(&self, gap: u64) {
+        self.audit.from(self.call(), gap);
+    }
+
+    // The call after this one is an audit.
+    pub fn audit_next(&self) {
+        self.audit.at.store(self.call() + 1, Ordering::Relaxed);
+    }
+
+    // This call is a full audit from here on.
+    pub fn full_audit_now(&self) {
+        self.full.on.store(self.call(), Ordering::Relaxed);
+    }
+
+    // A look at a code first run behind the bypass, if one is left.
+    pub fn take_look(&self) -> bool {
+        let left = self.looks.load(Ordering::Relaxed);
+        if left != 0 {
+            self.looks.store(left - 1, Ordering::Relaxed);
+        }
+        left != 0
     }
 
     // A plan of one of its codes was made again for what a trace found
@@ -205,7 +291,12 @@ pub fn is_current(p: &Arc<Program>) -> bool {
 
 // A call of the thread's program begins (call_with_cfg_execution).
 pub fn next_call() {
-    current().calls.fetch_add(1, Ordering::Relaxed);
+    let program = current();
+    let now = program.calls.fetch_add(1, Ordering::Relaxed) + 1;
+    if program.bypassed() {
+        program.audit.begins(now, GAP_MAX);
+        program.full.begins(now, FULL_MAX);
+    }
 }
 
 // The thread's program, if the bypass of its cold code that `warm` put off

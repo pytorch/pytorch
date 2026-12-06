@@ -78,8 +78,7 @@ pub fn compiled(py: Python<'_>, c: &Compiled, e: PyErr) -> Option<PyErr> {
     if !of_the_code(py, &e) {
         return Some(e);
     }
-    c.cold.store(true, Ordering::Relaxed);
-    c.deep.store(false, Ordering::Relaxed);
+    super::cold::left(c);
     row(c.qualname.clone(), c.lines.first().map_or(0, |l| l.2), format!("its code could not be planned again: {e}"));
     None
 }

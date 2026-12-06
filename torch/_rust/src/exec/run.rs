@@ -1775,6 +1775,7 @@ impl Act<'_> {
     // of a place under it, so that the frames of that code are observed; the
     // next arrival is traced again. Where the frame goes on.
     unsafe fn span_watched(&mut self, sp: &Span, owed: (usize, u32)) -> Result<BlockId, Outcome> {
+        super::cold::traced(self.c.expect("a place has its code"));
         sp.state.runs.store(self.program().after() - 1, std::sync::atomic::Ordering::Relaxed);
         let _watch = super::covered::Watch::begin(owed);
         if std::env::var_os("TORCH_RUST_REGION_DEBUG").is_some() {
@@ -1795,6 +1796,7 @@ impl Act<'_> {
     // are the frame's own as they are, and however the run leaves the span
     // is where the frame goes on (Some), or None if its blocks did not run.
     unsafe fn span_trace(&mut self, sp: &Span, args: &[*mut PyObject]) -> Option<Result<BlockId, Outcome>> {
+        super::cold::traced(self.c.expect("a place has its code"));
         let mut ended: Option<Outcome> = None;
         let this = self as *mut Self;
         let mut body = |_objs: &[*mut PyObject]| -> Result<Vec<*mut PyObject>, ()> {
@@ -1860,7 +1862,11 @@ impl Act<'_> {
         // closes the place.
         let gave_up = super::trace_switch::gone() || !matches!(&ended, Some(Outcome::Stopped(x)) if Some(*x) == sp.exit && !sp.never.contains(x)) && !matches!(&ended, Some(Outcome::Return(_)) if sp.exit.is_none());
         match traced {
-            Ok(Some(t)) if !gave_up => sp.state.regions.push(t.variant),
+            Ok(Some(t)) if !gave_up => {
+                sp.state.regions.push(t.variant);
+                // (Its code may have gone cold while the trace ran.)
+                super::cold::traced(self.c.expect("a place has its code"));
+            }
             _ if gave_up => {
                 let again = super::covered::later();
                 if sp.state.gave_up.fetch_add(1, relaxed) + 1 >= super::region::MAX_GAVE_UP {
@@ -2006,6 +2012,7 @@ impl Act<'_> {
     // code are observed; the next arrival is traced again. What it returns
     // is region_trace's.
     unsafe fn region_watched(&mut self, b: BlockId, vi: usize, owed: (usize, u32)) -> Result<bool, Option<Next>> {
+        super::cold::traced(self.c.expect("a place has its code"));
         let code = &self.p.code[b.idx()][vi];
         self.p.region_runs[b.idx()].store(self.program().after() - 1, std::sync::atomic::Ordering::Relaxed);
         let _watch = super::covered::Watch::begin(owed);
@@ -2031,6 +2038,7 @@ impl Act<'_> {
     // where the frame goes on. Err(None), with an exception set: an
     // interrupt of the program's that met the tracer's code.
     unsafe fn region_trace(&mut self, b: BlockId, vi: usize) -> Result<bool, Option<Next>> {
+        super::cold::traced(self.c.expect("a place has its code"));
         let cfg = self.cfg;
         let blk = &cfg[b];
         let ver = &blk.versions[vi];
@@ -2105,7 +2113,8 @@ impl Act<'_> {
         // covered.rs); any other trace without a region closes it.
         match traced {
             Ok(Some(t)) if ran && left.is_none() => match super::add_region(c, self.p as *const Prepared as usize, b, t) {
-                Ok(true) => {}
+                // (Its code may have gone cold while the trace ran.)
+                Ok(true) => super::cold::traced(c),
                 Ok(false) => {
                     if debug {
                         eprintln!("region {name}: the CFG changed since the block ran");

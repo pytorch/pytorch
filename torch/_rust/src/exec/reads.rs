@@ -1958,7 +1958,8 @@ impl Trace {
     // instruction or the callee is not known to leave that state unread
     // (see Use), and a function of C that reads by which operand is which,
     // which the code it is handed to calls with operands no instruction
-    // shows (map, reduce).
+    // shows (map, reduce); and an object of a class that has, under one of
+    // those names, code whose reads no entry follows (see class_told).
     unsafe fn handed(&mut self, o: *mut PyObject, top: bool) {
         let tp = ffi::Py_TYPE(o);
         // (A refused trace records nothing more: an entry made now would
@@ -1985,11 +1986,7 @@ impl Trace {
                 self.refused = Some(format!("it hands C code a container that holds a {}, an object with a finalizer that takes no weak reference: whether the run made it cannot be told, and holding it would move its finalizer", type_name(o)));
                 return;
             }
-            if self.seen.insert((tp as usize, usize::MAX - 1)) {
-                for name in special::names() {
-                    self.looked(tp, *name as *mut PyObject);
-                }
-            }
+            self.class_told(tp as *mut PyObject);
         }
         let how = self.how;
         if stateful(o)
@@ -2038,14 +2035,40 @@ impl Trace {
     }
 
     // C code was handed the class `c` to work on (the class a builtin is
-    // bound to, the class a __new__ is to make an object of): what the
-    // class has under each name C code resolves (see special.rs), as for
-    // the class of an object that is handed over.
+    // bound to, the class a __new__ is to make an object of), or an object
+    // of it (see handed): what the class has under each name C code
+    // resolves (see special.rs), once per class.
+    // And what that is: C code runs it where no instruction shows the call
+    // (sum(obj) its __iter__, `a, b = obj` too, float(obj) its __float__),
+    // so it is to be code whose reads an entry follows. A function of
+    // Python, as it is or in a staticmethod or a classmethod: its frame's
+    // reads. C code that is handed the object, or the class, and nothing
+    // more: a method or a slot of C (a base's own, one of an extension, a
+    // pybind11 method); a builtin function that is bound to no object (a
+    // class's own __new__) or a class of C that cannot change, which read
+    // the operands the instruction handed over. Under the three names C
+    // code reads a value by and calls nothing (__class__ and the array
+    // interfaces): any descriptor but one that answers by other C code
+    // (tr_descr_answers). Anything else (a method of ANOTHER object in C:
+    // `__iter__ = rows.__iter__`; a partial; a slot that holds one; another
+    // descriptor, which hands C code what it calls) is refused, by name.
     unsafe fn class_told(&mut self, c: *mut PyObject) {
         let tp = c as *mut ffi::PyTypeObject;
         if ffi::PyType_Check(c) != 0 && tr_type_immutable(tp) == 0 && self.seen.insert((tp as usize, usize::MAX - 1)) {
             for name in special::names() {
-                self.looked(tp, *name as *mut PyObject);
+                let name = *name as *mut PyObject;
+                self.looked(tp, name);
+                let f = tr_type_lookup(tp, name);
+                if f.is_null() || f == ffi::Py_None() || ffi::PyFunction_Check(tr_method_wraps(f)) != 0 {
+                    continue;
+                }
+                let (me, mut by) = (tr_builtin_self(f), std::ptr::null_mut());
+                let handed = [&raw mut ffi::PyMethodDescr_Type, &raw mut ffi::PyWrapperDescr_Type, &raw mut ffi::PyClassMethodDescr_Type, &raw mut super::ffi::PyInstanceMethod_Type].contains(&ffi::Py_TYPE(f))
+                    || (ffi::PyCFunction_Check(f) != 0 && (me.is_null() || ffi::PyType_Check(me) != 0) && !unseen(f as usize))
+                    || (ffi::PyType_Check(f) != 0 && tr_type_immutable(f as *mut ffi::PyTypeObject) != 0);
+                if !handed && !(matches!(text(name).as_str(), "__class__" | "__array_interface__" | "__cuda_array_interface__") && tr_descr_answers(f, &mut by) != 2) {
+                    self.refused = Some(format!("it hands C code a {} (or that class), which has a {} under {}: C code whose reads no check covers", std::ffi::CStr::from_ptr((*tp).tp_name).to_string_lossy(), type_name(f), text(name)));
+                }
             }
         }
     }
@@ -2056,15 +2079,47 @@ impl Trace {
     // itself cannot change (`m.__class__ = Sub`), and what the interpreter
     // looks up follows the module's class: which class it is of is recorded
     // (of_class), as it is for an instance of a class that can change.
-    unsafe fn special(&mut self, obj: *mut PyObject, name: &std::ffi::CStr) {
+    // Gives what the class has there (borrowed; NULL: nothing, or a class
+    // of C that is not asked).
+    unsafe fn special(&mut self, obj: *mut PyObject, name: &std::ffi::CStr) -> *mut PyObject {
+        let mut found = std::ptr::null_mut();
         if !obj.is_null() && tr_type_heap(ffi::Py_TYPE(obj)) != 0 {
             let name = ffi::PyUnicode_InternFromString(name.as_ptr());
             if !name.is_null() {
                 self.typed(obj, name);
+                found = tr_type_lookup(ffi::Py_TYPE(obj), name);
                 ffi::Py_DECREF(name);
             }
         } else if !obj.is_null() && ffi::PyModule_Check(obj) != 0 {
             self.of_class(obj);
+        }
+        found
+    }
+
+    // As special, where an instruction of the program's has the interpreter
+    // call what obj's class has under `name` (obj[k], k in obj, a loop over
+    // obj, len(obj), its truth, a call of obj, a load that goes by obj's
+    // __get__), and the instruction's own record is of what a base's
+    // method of that name reads of obj.
+    // A function of Python, as it is or in a staticmethod or a classmethod:
+    // its frame's reads. A method or a slot of C that goes by that very
+    // name (a base's own, one of an extension): what the instruction
+    // recorded. dict.get as the __getitem__ of a dict: the item, which the
+    // subscript recorded. Anything else there reads where no entry follows
+    // it: a method of C under another name (`__contains__ = dict.get`
+    // answers by the item's truth, `__getitem__ = list.index` by every
+    // item before), a method of another object in C, a partial. Refuses,
+    // and says who. (Where C code is handed obj and calls what the class
+    // has, with no instruction for it: class_told.)
+    unsafe fn answers(&mut self, obj: *mut PyObject, name: &std::ffi::CStr) {
+        let f = self.special(obj, name);
+        if f.is_null() || f == ffi::Py_None() || ffi::PyFunction_Check(tr_method_wraps(f)) != 0 {
+            return;
+        }
+        let own = [&raw mut ffi::PyMethodDescr_Type, &raw mut ffi::PyWrapperDescr_Type].contains(&ffi::Py_TYPE(f))
+            && (text(tr_descr_name(f)) == name.to_string_lossy() || (f as usize == builtins().dict_get && name == c"__getitem__" && ffi::PyDict_Check(obj) != 0));
+        if !own {
+            self.refused = Some(format!("it asks a {} for what the {} of its class answers, a {}: C code whose reads no check covers", type_name(obj), name.to_string_lossy(), type_name(f)));
         }
     }
 
@@ -2367,12 +2422,14 @@ impl Trace {
 
     // `d` is what a class has under a name a load found there (NULL:
     // nothing). How the load hands it over is for d's own class to say: by
-    // its `__get__`, and in front of the __dict__ of the object asked
-    // where it has a `__set__` or a `__delete__`. (Not for a tensor, whose
-    // class is its key's to name and no entry's.)
+    // its `__get__` (which the interpreter calls: see answers), and in
+    // front of the __dict__ of the object asked where it has a `__set__`
+    // or a `__delete__`. (Not for a tensor, whose class is its key's to
+    // name and no entry's.)
     unsafe fn descriptor(&mut self, d: *mut PyObject) {
         if !d.is_null() && !tensor(d) {
-            for name in [c"__get__", c"__set__", c"__delete__"] {
+            self.answers(d, c"__get__");
+            for name in [c"__set__", c"__delete__"] {
                 self.special(d, name);
             }
         }
@@ -2395,9 +2452,32 @@ impl Trace {
     }
 
     // An attribute lookup on an instance of tp: which code resolves it.
-    unsafe fn resolves(&mut self, obj: *mut PyObject) {
+    // Gives the `__getattr__` the class has (see special).
+    unsafe fn resolves(&mut self, obj: *mut PyObject) -> *mut PyObject {
         self.special(obj, c"__getattribute__");
-        self.special(obj, c"__getattr__");
+        self.special(obj, c"__getattr__")
+    }
+
+    // The ordinary lookup of obj.name may not have answered (nothing under
+    // the name, an empty slot, a descriptor that raised), and then `f`
+    // does: the `__getattr__` of obj's class, or of a module's namespace
+    // (NULL: none). A function of Python, as it is or in a staticmethod
+    // or a classmethod: its frame's reads. dict.get or dict.__getitem__
+    // itself in the class of a dict (`class dotdict(dict): __getattr__ =
+    // dict.get`): the item of obj under the name, as where the program
+    // calls it (call_read). Any other is C code that reads where no entry
+    // follows it. Refuses, and says who.
+    unsafe fn fell_back(&mut self, obj: *mut PyObject, name: *mut PyObject, f: *mut PyObject) {
+        let b = builtins();
+        if f.is_null() || ffi::PyFunction_Check(tr_method_wraps(f)) != 0 {
+        } else if (f as usize == b.dict_get || f as usize == b.dict_getitem) && ffi::PyDict_Check(obj) != 0 && key_ok(name) {
+            self.dict_item(obj, name, false);
+            if f as usize == b.dict_getitem && find(obj, name).0.is_null() {
+                self.answers(obj, c"__missing__");
+            }
+        } else {
+            self.refused = Some(format!("it reads .{} of a {}, which a {} answers as __getattr__: C code whose reads no check covers", text(name), type_name(obj), type_name(f)));
+        }
     }
 
     // `generic`: the load was object.__getattribute__'s own (called on obj
@@ -2446,6 +2526,7 @@ impl Trace {
                 let tp = ffi::Py_TYPE(obj);
                 self.looked(tp, name);
                 self.descriptor(tr_type_lookup(tp, name));
+                let mut getattr = std::ptr::null_mut();
                 for special in [c"__getattribute__", c"__getattr__"] {
                     let special = ffi::PyUnicode_InternFromString(special.as_ptr());
                     if special.is_null() {
@@ -2453,8 +2534,12 @@ impl Trace {
                         self.refused = Some("a name could not be made".into());
                     } else {
                         self.looked(tp, special);
+                        getattr = tr_type_lookup(tp, special);
                         ffi::Py_DECREF(special);
                     }
+                }
+                if ran || home == 3 || tr_type_lookup(tp, name).is_null() {
+                    self.fell_back(obj, name, getattr);
                 }
             }
             return;
@@ -2470,10 +2555,15 @@ impl Trace {
             // and the instance not having it itself.
             1 => {
                 self.typed(obj, name);
-                self.resolves(obj);
+                let getattr = self.resolves(obj);
                 self.dicted(obj, dict);
                 if !dict.is_null() {
                     self.item(dict, Holder::Dict, name, Want::Absent, std::ptr::null_mut());
+                }
+                // (What the class has under the name answers, unless it
+                // is a descriptor whose frame raised.)
+                if !generic && (ran || tr_type_lookup(ffi::Py_TYPE(obj), name).is_null()) {
+                    self.fell_back(obj, name, getattr);
                 }
             }
             2 => {
@@ -2484,11 +2574,19 @@ impl Trace {
             }
             3 => {
                 self.typed(obj, name);
-                self.resolves(obj);
+                let getattr = self.resolves(obj);
                 // `__dict__` too: the items read from the dict it gave are
                 // obj's for as long as obj has that dict.
                 let slot = tr_store_attr_kind(ffi::Py_TYPE(obj), name, 1, 0) == 3;
                 let held = if slot { tr_slot_get(obj, name) } else { std::ptr::null_mut() };
+                // (A slot that holds something answers. Any other
+                // descriptor may have raised, and nothing here tells one
+                // that answered from one that raised: a property, a getset
+                // or an empty slot of a class whose `__getattr__` is other
+                // C code is refused even where the descriptor answered.)
+                if !generic && text(name) != "__class__" && !(slot && !held.is_null()) {
+                    self.fell_back(obj, name, getattr);
+                }
                 if self.answered_in_c(obj, name, tr_type_lookup(ffi::Py_TYPE(obj), name)) {
                 } else if text(name) == "__class__" || (ran && !(slot && held.is_null())) {
                     // (Code of the class answered; which class: typed. An
@@ -2530,10 +2628,10 @@ impl Trace {
                 }
                 // (Which class the module is of, `m.__class__ = Sub`, and
                 // what a class of the program's answers a load by.)
-                self.resolves(obj);
+                let by_class = self.resolves(obj);
                 self.dict_item(dict, name, false);
                 // A name the module does not have is its `__getattr__`'s
-                // to answer, if its dict has one.
+                // to answer, if its dict has one, and then its class's.
                 let getattr = ffi::PyUnicode_InternFromString(c"__getattr__".as_ptr());
                 if getattr.is_null() {
                     ffi::PyErr_Clear();
@@ -2541,6 +2639,10 @@ impl Trace {
                 } else {
                     if find(dict, name).0.is_null() {
                         self.dict_item(dict, getattr, false);
+                        if !generic && (ran || tr_type_lookup(ffi::Py_TYPE(obj), name).is_null()) {
+                            self.fell_back(obj, name, find(dict, getattr).0);
+                            self.fell_back(obj, name, by_class);
+                        }
                     }
                     ffi::Py_DECREF(getattr);
                 }
@@ -2556,6 +2658,7 @@ impl Trace {
                 // finds is handed over.
                 let (class, meta) = (obj as *mut ffi::PyTypeObject, ffi::Py_TYPE(obj));
                 self.typed(obj, name);
+                let mut getattr = std::ptr::null_mut();
                 for special in [c"__getattribute__", c"__getattr__"] {
                     let special = ffi::PyUnicode_InternFromString(special.as_ptr());
                     if special.is_null() {
@@ -2563,11 +2666,15 @@ impl Trace {
                         self.refused = Some("a name could not be made".into());
                     } else {
                         self.looked(meta, special);
+                        getattr = tr_type_lookup(meta, special);
                         ffi::Py_DECREF(special);
                     }
                 }
                 let by_meta = tr_type_lookup(meta, name);
                 self.descriptor(by_meta);
+                if !generic && (ran || (by_meta.is_null() && tr_type_lookup(class, name).is_null())) {
+                    self.fell_back(obj, name, getattr);
+                }
                 let n = text(name);
                 if by_meta.is_null() || (*ffi::Py_TYPE(by_meta)).tp_descr_get.is_none() || (*ffi::Py_TYPE(by_meta)).tp_descr_set.is_none() {
                     self.looked(class, name);
@@ -3381,7 +3488,7 @@ pub unsafe fn function(f: *mut PyObject) {
 // by what it has as __init__ (a class made in C is told in call()).
 pub unsafe fn called(obj: *mut PyObject) {
     with(|t| {
-        t.special(obj, c"__call__");
+        t.answers(obj, c"__call__");
         if ffi::PyType_Check(obj) != 0 {
             for name in [c"__new__", c"__init__"] {
                 let found = ffi::PyUnicode_InternFromString(name.as_ptr());
@@ -3431,7 +3538,7 @@ pub unsafe fn subscript(container: *mut PyObject, key: *mut PyObject, ran: bool)
             // since a frame under the lookup, is its class's `__missing__`
             // to answer.)
             if ran || find(container, key).0.is_null() {
-                t.special(container, c"__missing__");
+                t.answers(container, c"__missing__");
             }
         } else if ffi::PyList_Check(container) != 0 && ffi::Py_TYPE(key) == &raw mut ffi::PyLong_Type && !ran {
             let i = ffi::PyLong_AsSsize_t(key);
@@ -3448,20 +3555,28 @@ pub unsafe fn subscript(container: *mut PyObject, key: *mut PyObject, ran: bool)
             t.handing(Use { moves: true, ..Use::default() }, &[container]);
             t.handing(Use { compares: true, ..Use::default() }, &[key]);
             // (A class answers by its `__class_getitem__`, which C code
-            // loads from it as an attribute.)
+            // loads from it as an attribute and calls: as under a special
+            // name (see class_told), a function of Python, a classmethod
+            // of C, or types.GenericAlias, which keeps the class and the
+            // key.)
             if ffi::PyType_Check(container) != 0 {
-                let name = ffi::PyUnicode_InternFromString(c"__class_getitem__".as_ptr());
+                let (tp, name) = (container as *mut ffi::PyTypeObject, ffi::PyUnicode_InternFromString(c"__class_getitem__".as_ptr()));
                 if name.is_null() {
                     ffi::PyErr_Clear();
                     t.refused = Some("a name could not be made".into());
                 } else {
                     t.attr(container, name, std::ptr::null_mut(), ran, false);
+                    t.looked(tp, name);
+                    let f = if tr_type_immutable(tp) == 0 { tr_type_lookup(tp, name) } else { std::ptr::null_mut() };
+                    if !f.is_null() && f != ffi::Py_None() && ffi::PyFunction_Check(tr_method_wraps(f)) == 0 && ffi::Py_TYPE(f) != &raw mut ffi::PyClassMethodDescr_Type && tr_method_wraps(f) != (&raw mut ffi::Py_GenericAliasType).cast() {
+                        t.refused = Some(format!("it subscripts the class {}, whose __class_getitem__ is a {}: C code whose reads no check covers", std::ffi::CStr::from_ptr((*tp).tp_name).to_string_lossy(), type_name(f)));
+                    }
                     ffi::Py_DECREF(name);
                 }
             }
         }
         // (Also of a subclass of dict or list whose item was found above.)
-        t.special(container, c"__getitem__");
+        t.answers(container, c"__getitem__");
     });
 }
 
@@ -3487,7 +3602,7 @@ pub unsafe fn contains(container: *mut PyObject, key: *mut PyObject, ran: bool) 
             t.handing(Use { compares: true, item: true, ..Use::default() }, &[key]);
         }
         // (Also of a subclass of dict whose item was looked up above.)
-        t.special(container, c"__contains__");
+        t.answers(container, c"__contains__");
     });
 }
 
@@ -3496,7 +3611,7 @@ pub unsafe fn iterated(obj: *mut PyObject) {
     with(|t| {
         // (Its items are moved, not read.)
         t.handing(Use { moves: true, iterates: true, ..Use::default() }, &[obj]);
-        t.special(obj, c"__iter__");
+        t.answers(obj, c"__iter__");
     });
 }
 
@@ -3651,7 +3766,7 @@ pub unsafe fn truth(obj: *mut PyObject) {
         if let Some((h, kind)) = Trace::container(obj) {
             t.length(h, kind);
             if h != obj && tr_view_dict(obj).is_null() {
-                t.special(h, c"__len__");
+                t.answers(h, c"__len__");
             }
         } else if ffi::Py_TYPE(obj) == &raw mut ffi::PyDictProxy_Type {
             t.refused = Some("it measures the namespace of something that isn't a class".into());
@@ -3666,8 +3781,8 @@ pub unsafe fn truth(obj: *mut PyObject) {
         }
         // (Also of a subclass of dict or list, measured above, and of a
         // class, by what its metaclass has.)
-        t.special(obj, c"__bool__");
-        t.special(obj, c"__len__");
+        t.answers(obj, c"__bool__");
+        t.answers(obj, c"__len__");
     });
 }
 
@@ -3718,7 +3833,7 @@ unsafe fn call_read(callee: *mut PyObject, args: &[*mut PyObject], result: *mut 
             t.dict_item(all[0], all[1], f == b.dict_contains);
             // (dict.__getitem__ asks the `__missing__` of a subclass too.)
             if f == b.dict_getitem && find(all[0], all[1]).0.is_null() {
-                t.special(all[0], c"__missing__");
+                t.answers(all[0], c"__missing__");
             }
         });
     } else if (f == b.dict_get || f == b.dict_getitem || f == b.dict_contains) && all.len() >= 2 && ffi::PyDict_Check(all[0]) != 0 {
@@ -4054,8 +4169,12 @@ unsafe fn led(e: &Entries, start: Start) -> HashSet<usize> {
                 fresh.push(tr_builtin_self(o));
             } else if !all && ffi::PyFunction_Check(o) == 0 && ffi::PyList_Check(o) == 0 && ffi::PyDict_Check(o) == 0 && ffi::PyAnySet_Check(o) == 0 {
                 // Its __dict__, whose items are entries of their own (from
-                // every entry, those start the walk already).
-                fresh.push(instance_dict(o));
+                // every entry, those start the walk already). The one it
+                // has: an object without a dict object has no item an entry
+                // is of (a read of an attribute makes the dict first), and
+                // the walk makes none for it: not for a tensor or a
+                // parameter, a plain object, an exception or a class of C.
+                fresh.push(tr_instance_dict_if_any(o));
             }
             // Its class and the bases were there before it.
             let class = if ffi::PyType_Check(o) != 0 { o as *mut ffi::PyTypeObject } else { ffi::Py_TYPE(o) };
@@ -4908,7 +5027,10 @@ impl Reads {
     }
 }
 
-// obj's __dict__ (borrowed), or NULL if it has none.
+// obj's __dict__ (borrowed), which obj is GIVEN here if it can have one
+// and has none yet (writes.rs, for a store into it); NULL if it can have
+// none. The walk of the reads (led) asks tr_instance_dict_if_any instead,
+// which gives an object nothing.
 pub(super) unsafe fn instance_dict(obj: *mut PyObject) -> *mut PyObject {
     let d = ffi::PyObject_GenericGetDict(obj, std::ptr::null_mut());
     if d.is_null() {

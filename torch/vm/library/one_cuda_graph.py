@@ -83,6 +83,7 @@ that is taken back.
 
 import contextlib
 import math
+import operator
 import weakref
 from typing import Any
 
@@ -237,6 +238,10 @@ def _origin(node):
         seen.add(node)
         if node.op != "call_function":
             return node
+        if node.target is operator.getitem and isinstance(node.args[0], torch.fx.Node):
+            # One of the results of an operator that has several: where that operator has its results.
+            node = node.args[0]
+            continue
         schema = getattr(node.target, "_schema", None)
         if schema is None:
             return None
@@ -420,7 +425,8 @@ class _Bound:
         versions = [c._version for c in self.constants]
         self.fixed = [x.clone() for x in inputs]
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        # (recording: a kernel that counts in memory of its own hands it to the graph, _shared.recording.)
+        with _shared.recording(graph), torch.cuda.graph(graph):
             self.results = self.compiled(*self._arguments(self.fixed))
         self.graph = graph
         # The constants the graph writes: every replay is a write, as the compiled code's is.
@@ -433,7 +439,7 @@ class _Bound:
         shapes, strides and dtypes are the region's. None where it cannot be recorded."""
         try:
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            with _shared.recording(graph), torch.cuda.graph(graph):
                 results = self.compiled(*self._arguments(inputs))
         except Exception:
             torch.cuda.synchronize()

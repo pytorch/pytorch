@@ -1145,6 +1145,15 @@ explain: 8 kernel(s) are compared with the operators they stand for on tensors o
 explain: 15 product(s) are 9 launch(es) of multi_linear
 explain: of 9 product launch(es): 2 also compute silu(a) * b, 4 scale their rows by a normalization whose squares the product in front of it leaves (linear_residual), 0 normalize in front, 0 add a residual; 1 stay multi_linear
 the library's operators in the region's graph: multi_linear 1, fused_linear 4, linear_residual 4
+=== library_decode pair_products
+passes: DEEP, then fuse_skinny_linear(max_rows=8, group=4, alone_up_to=4096, warps=2048, fallback=True), fuse_layer_products(swiglu=True, split_norm=True, fuse_norm=False, fuse_residual=False, at_once=16, warps=2048, fallback=True), fuse_pair_products(pair=True, pair_gated=True, pair_plain=True, rounds=6, fallback=True)
+40 calls; region runs in the last call: 1
+calls whose result is further from eager than vm.tolerance: 0 of 40; the caches within it: True; the counters equal: True
+explain: 8 kernel(s) are compared with the operators they stand for on tensors of the traced shapes that the pass makes itself, and not on the traced run's own values, which cannot be computed a second time (it depends on what the input const_1 held before the graph wrote to it in place: the traced run's write is in const_1 by now); torch.vm.trial proves them on the program's calls
+explain: 15 product(s) are 9 launch(es) of multi_linear
+explain: of 9 product launch(es): 2 also compute silu(a) * b, 4 scale their rows by a normalization whose squares the product in front of it leaves (linear_residual), 0 normalize in front, 0 add a residual; 1 stay multi_linear
+explain: of 4 product launch(es) that end a block (linear_residual): 2 are one launch with the gated products behind them and 2 with the products side by side behind them (pair_products); 0 have no such products behind them
+the library's operators in the region's graph: multi_linear 1, pair_products 4
 === library_decode counters
 passes: DEEP, then fuse_counters(at_least=2, fallback=True)
 40 calls; region runs in the last call: 1
@@ -1157,20 +1166,20 @@ passes: DEEP, then static_parameters, one_cuda_graph({}, sightings=3, places=8)
 calls whose result is further from eager than vm.tolerance: 0 of 40; the caches within it: True; the counters equal: True
 explain: the region goes to vm.passes.Inductor with CUDA graphs, not to one bound CUDA graph: an input is no CUDA tensor
 === library_catalog page
-the catalogue: 46 entries under 8 needs
+the catalogue: 47 entries under 8 needs
   the model's own code as the engine can capture it: 5
   a loop on the device: 3
   a lowering: 6
-  kernels for a regime: 14
+  kernels for a regime: 15
   what to try first: 8
   a kernel nobody wrote yet: 6
   the device's constants: 2
   the host's own time: 2
-the page: 62 lines, the longest 150 wide (one screen: at most 70 by 150)
+the page: 64 lines, the longest 150 wide (one screen: at most 70 by 150)
 python -m torch.vm library prints the page of this build's entries: True
 the table that ships is what the library's modules list: True
-every name is a callable; knobs that are parameters of it, keywords it hands on or settings of its module: 157 of 157
-entries whose example is a run of python -m torch.vm.examples: 46 of 46
+every name is a callable; knobs that are parameters of it, keywords it hands on or settings of its module: 168 of 168
+entries whose example is a run of python -m torch.vm.examples: 47 of 47
 === library_catalog as_written
 as_written() = ['split', 'pin_calls', 'use_aten', 'lift_guard', 'pure_calls', 'spans', 'regions', 'bypass_cold', 'static_parameters', "Inductor({'triton.cudagraphs': True})"]
 the names of vm.FAST: True

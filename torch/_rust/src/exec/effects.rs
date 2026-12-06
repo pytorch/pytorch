@@ -10,6 +10,7 @@ use crate::exec::cells::{Borrows, ThreadCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use pyo3::ffi::{self, PyObject};
@@ -280,6 +281,9 @@ thread_local! {
     static CURRENT: Cell<*mut Recorder> = const { Cell::new(std::ptr::null_mut()) };
 }
 
+// How many threads have a recorder: while none has, none is looked for.
+static RECORDING: AtomicUsize = AtomicUsize::new(0);
+
 impl Recorder {
     // At every instr, so the common case (nothing pending) is inline.
     #[inline]
@@ -352,8 +356,15 @@ impl Drop for Scope {
 // boxed redispatch per op.
 pub fn set_current(rec: *mut Recorder) -> *mut Recorder {
     let old = CURRENT.replace(rec);
-    if old.is_null() != rec.is_null() && !super::torch_ops::printing() {
-        crate::bindings::ffi::op_hook::op_hook_pause(rec.is_null());
+    if old.is_null() != rec.is_null() {
+        if rec.is_null() {
+            RECORDING.fetch_sub(1, Ordering::Relaxed);
+        } else {
+            RECORDING.fetch_add(1, Ordering::Relaxed);
+        }
+        if !super::torch_ops::printing() {
+            crate::bindings::ffi::op_hook::op_hook_pause(rec.is_null());
+        }
     }
     old
 }
@@ -379,7 +390,15 @@ pub fn has_current() -> bool {
 }
 
 // Runs `f` with no recorder on this thread.
+#[inline(always)]
 pub fn unrecorded<R>(f: impl FnOnce() -> R) -> R {
+    if RECORDING.load(Ordering::Relaxed) == 0 {
+        return f();
+    }
+    recorded_no_more(f)
+}
+
+fn recorded_no_more<R>(f: impl FnOnce() -> R) -> R {
     struct Restore(*mut Recorder);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -391,7 +410,14 @@ pub fn unrecorded<R>(f: impl FnOnce() -> R) -> R {
 }
 
 // Before the eval-frame hook runs `frame`, holding the GIL.
+#[inline]
 pub unsafe fn frame_entered(frame: *mut Frame, resumed: bool) {
+    if RECORDING.load(Ordering::Relaxed) != 0 {
+        frame_recorded(frame, resumed);
+    }
+}
+
+unsafe fn frame_recorded(frame: *mut Frame, resumed: bool) {
     let rec = CURRENT.get();
     if rec.is_null() {
         return;

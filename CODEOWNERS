@@ -831,6 +831,7 @@
 # /test/test_vm.py
 # /test/test_vm_gate.py
 # /test/test_vm_modes.py
+# /test/test_vm_whole.py
 # /test/torch_np/
 # /test/typing/
 # /test/vm_passes/
