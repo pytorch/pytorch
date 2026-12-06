@@ -27,6 +27,7 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     parametrize,
     run_tests,
+    serialTest,
     skipIfTorchDynamo,
     slowTest,
     TEST_WITH_ROCM,
@@ -1539,6 +1540,73 @@ class TestSortAndSelectCUDA(TestCase):
                             self.assertEqual(actual, expected, msg=msg)
                         else:
                             self.assertEqual(idx.cpu(), expected_idx, msg=msg)
+
+    @dtypes(torch.bfloat16, torch.float32)
+    def test_topk_long_slices(self, device, dtype):
+        # Long slices take the multi-block radix select. Each thread counts
+        # several items per radix pass there, which on gfx1250 selects the
+        # lane-private digit counts (4 to 7 items per thread on the many-slice
+        # shapes). Few distinct values force many ties.
+        shapes = [(64, 307200, 240), (16, 81920, 20), (2000, 1024, 50), (900, 1800, 17)]
+        self._test_topk_multiblock_gather(device, dtype, shapes, (None, 1000))
+
+    def _test_topk_multiblock_gather(self, device, dtype, shapes, highs):
+        def check(actual, expected, msg):
+            self.assertEqual(actual, expected, atol=0, rtol=0, msg=msg)
+
+        for (rows, cols, k), high in product(shapes, highs):
+            if high is None:
+                x = torch.randn(rows, cols, device=device, dtype=dtype)
+            else:
+                x = torch.randint(0, high, (rows, cols), device=device).to(dtype)
+            x_cpu = x.cpu()
+            shape_msg = f"{rows=} {cols=} {k=} {high=}"
+            # The same slices with a non-unit stride, and starting one element past an aligned address.
+            layouts = {"contiguous": x}
+            if rows != 81:
+                layouts["transposed"] = x.t().contiguous()
+                flat = torch.empty(rows * cols + 1, device=device, dtype=dtype)
+                misaligned = flat[1:].view(rows, cols)
+                layouts["misaligned"] = misaligned.copy_(x)
+            for largest in (True, False):
+                expected_values = x_cpu.topk(k, largest=largest).values
+                kth = expected_values[:, -1:]
+                expected_idx = _topk_gather_order(x_cpu, kth, k, largest)
+                for sorted_, (layout, inp) in product((True, False), layouts.items()):
+                    msg = f"{shape_msg} {largest=} {sorted_=} {layout=}"
+                    kw = dict(largest=largest, sorted=sorted_)
+                    if layout == "transposed":
+                        values, idx = torch.topk(inp, k, dim=0, **kw)
+                        values, idx = values.t(), idx.t()
+                    else:
+                        values, idx = torch.topk(inp, k, **kw)
+                    check(values, x.gather(1, idx), msg)
+                    if sorted_:
+                        check(values.cpu(), expected_values, msg)
+                        actual = idx.cpu().sort().values
+                        expected = expected_idx.sort().values
+                        self.assertEqual(actual, expected, msg=msg)
+                    else:
+                        self.assertEqual(idx.cpu(), expected_idx, msg=msg)
+
+    @dtypes(torch.float16, torch.bfloat16, torch.float64)
+    def test_topk_multiblock_gather(self, device, dtype):
+        # Long slices take the multi-block radix select, whose last pass writes each block's
+        # selected items at their rank in index order. A block reads rows of BLOCK_THREADS
+        # (256) consecutive items, one item per thread per row, so on gfx1250 each wave ranks a
+        # 32-item strip of every row. Rows are cut from the [81, 1216039] k=100 and
+        # [730, 150780] k=2500 cases; (3, 100003) ends partway through a row and through a
+        # wave's strip of it. Few distinct values put more items at the k-th value than fit in k.
+        shapes = [(8, 1216039, 100), (64, 150780, 2500), (3, 100003, 777)]
+        self._test_topk_multiblock_gather(device, dtype, shapes, (None, 4))
+
+    @serialTest()
+    @largeTensorTest("4GB", "cpu")
+    @dtypes(torch.float16)
+    def test_topk_multiblock_gather_full(self, device, dtype):
+        # The full [81, 1216039] k=100 case: blocks hold the most rows a block allows
+        # (MAX_ITEMS_PER_THREAD). The CPU reference needs about 2 GB.
+        self._test_topk_multiblock_gather(device, dtype, [(81, 1216039, 100)], (None,))
 
     @dtypes(torch.bfloat16, torch.float16, torch.float32)
     def test_topk_deterministic_ties(self, device, dtype):
