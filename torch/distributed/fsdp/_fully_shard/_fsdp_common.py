@@ -24,12 +24,16 @@ _R = TypeVar("_R")
 
 def _dynamo_disable(func: Callable[_P, _R]) -> Callable[_P, _R]:
     """Disable dynamo tracing for FSDP hooks."""
+    disabled_func: Callable[_P, _R] | None = None
 
     @functools.wraps(func)
     def wrapper(*args: _P.args, **kwargs: _P.kwargs):
-        return torch._dynamo.disable(
-            func, recursive=True, reason="skipping FSDP hooks"
-        )(*args, **kwargs)
+        nonlocal disabled_func
+        if disabled_func is None:
+            disabled_func = torch._dynamo.disable(
+                func, recursive=True, reason="skipping FSDP hooks"
+            )
+        return disabled_func(*args, **kwargs)
 
     return wrapper
 
