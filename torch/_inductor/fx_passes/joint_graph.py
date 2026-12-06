@@ -2,6 +2,7 @@
 import functools
 import itertools
 import logging
+import math
 import operator
 import typing
 from collections import Counter
@@ -1280,10 +1281,8 @@ def scatter_upon_const_tensor_extra_check(m):
         dim += len(full_shape)
 
     selector_ft = selector.meta["val"]
-    if selector_ft.dim() != len(full_shape):
-        raise AssertionError(
-            f"expected selector_ft.dim() == {len(full_shape)}, got {selector_ft.dim()}"
-        )
+    if selector_ft.dim() == 0 or selector_ft.dim() != len(full_shape):
+        return False
 
     for idx, select_sz, full_sz in zip(
         itertools.count(), selector_ft.shape, full_shape
@@ -1297,7 +1296,7 @@ def scatter_upon_const_tensor_extra_check(m):
         # Skip it for now.
         if isinstance(full_sz, torch.fx.Node):
             full_sz = full_sz.meta["val"]
-        if select_sz < full_sz:
+        if not guard_or_false(select_sz >= full_sz):
             return False
 
     # Actually we can support small size larger than 1. It would be a bit
@@ -1332,8 +1331,8 @@ def scatter_upon_const_tensor(
     """
     Match the pattern of full+scatter into a pointwise operation in joint graph.
 
-    TODO: Right now the scatter value must be a scalar. But we could support it
-    when it is a tensor as well.
+    TODO: Support tensor values for aten.scatter.src as well (scatter_add into
+    zeros is handled by scatter_add_upon_zeros below).
     """
     from torch._inductor import metrics
 
@@ -1368,3 +1367,87 @@ def scatter_upon_const_tensor(
     # replace the scatter operation with pointwise equivalent
     # pyrefly: ignore [bad-argument-type]
     match.replace_by_example(repl_fn, [shape, background_val, dim, selector, val])
+
+
+def scatter_add_upon_zeros_extra_check(m):
+    background_val = m.kwargs["background_val"]
+    # Reject bool (False == 0 in Python) and -0.0 (eager keeps -0.0 at untouched slots).
+    if (
+        isinstance(background_val, bool)
+        or background_val != 0
+        or math.copysign(1.0, float(background_val)) < 0
+    ):
+        return False
+
+    src_ft = m.kwargs["src"].meta["val"]
+    selector_ft = m.kwargs["selector"].meta["val"]
+    if src_ft.dim() != selector_ft.dim() or not all(
+        statically_known_true(a == b) for a, b in zip(src_ft.shape, selector_ft.shape)
+    ):
+        return False
+
+    # The shared check guards selector sizes against the zeros tensor's sizes.
+    # Guarding a dynamic size against a static one pins it, which raises under mark_dynamic.
+    full_shape = [
+        s.meta["val"] if isinstance(s, torch.fx.Node) else s for s in m.kwargs["shape"]
+    ]
+    dim = m.kwargs["dim"]
+    if full_shape and any(
+        isinstance(select_sz, int) != isinstance(full_sz, int)
+        for idx, (select_sz, full_sz) in enumerate(zip(selector_ft.shape, full_shape))
+        if idx != dim % len(full_shape)
+    ):
+        return False
+
+    return scatter_upon_const_tensor_extra_check(m)
+
+
+@register_graph_pattern(
+    CallFunction(
+        aten.scatter_add.default,
+        CallFunction(
+            aten.full,
+            KeywordArg("shape"),
+            KeywordArg("background_val"),
+            dtype=KeywordArg("dtype"),
+            # the replacement takes its device from selector; scatter_add requires it
+            # to match the full's
+            device=Ignored(),
+        ),
+        KeywordArg("dim"),
+        KeywordArg("selector"),
+        KeywordArg("src"),
+    ),
+    # pyrefly: ignore [bad-argument-type]
+    pass_dict=patterns,
+    extra_check=scatter_add_upon_zeros_extra_check,
+)
+def scatter_add_upon_zeros(
+    match: Match, shape, background_val, dtype, dim, selector, src
+):
+    """Replace scatter_add into zeros with a one-hot where when each output gets at most one value.
+
+    Example (gather backward):
+        scatter_add(zeros[T, V], -1, index[T, 1], grad[T, 1])
+        -> where(index == arange(V), grad, 0)
+    """
+    from torch._inductor import metrics
+
+    # pyrefly: ignore  # bad-assignment
+    metrics.num_matches_for_scatter_add_upon_zeros += 1
+
+    def repl_fn(shape, selector, src):
+        length = shape[dim]
+        view_shape = [1] * len(shape)
+        view_shape[dim] = length
+        indices = torch.arange(length, device=selector.device, dtype=torch.int64).view(
+            *view_shape
+        )
+        # Gathering selector from the arange returns the same values while keeping
+        # scatter_add's out-of-bounds error check.
+        selector = torch.gather(indices.expand(shape), dim, selector)
+        # torch.where(mask, bool_src, 0) promotes to int64; cast back to self's dtype.
+        return torch.where(selector == indices, src, 0).to(dtype)
+
+    # pyrefly: ignore [bad-argument-type]
+    match.replace_by_example(repl_fn, [shape, selector, src])
