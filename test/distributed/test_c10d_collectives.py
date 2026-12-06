@@ -570,6 +570,26 @@ class AbstractCollectivesTest(CollectivesTestMixin, C10dBackendTestContinuous):
                 expected_value = rank_sum + i * self.world_size
                 self.assertEqual(output, torch.full_like(output, expected_value))
 
+    def test_coalescing_manager_exception_cleanup(self):
+        if not self.supports_coalescing:
+            self.skipTest(f"{self.backend_name} does not support coalescing")
+
+        rank_sum = self.world_size * (self.world_size - 1) // 2
+        tensor = torch.full((3,), float(self.rank), device=self.device)
+        with self.assertRaisesRegex(RuntimeError, "expected failure"):
+            with dist._coalescing_manager(device=self.device):
+                dist.all_reduce(tensor)
+                raise RuntimeError("expected failure")
+
+        # the failed block must leave no coalescing state behind: the fast
+        # path of all_reduce is not poisoned and coalescing can be reentered
+        work = dist.all_reduce(tensor, async_op=True)
+        work.wait()
+        self.assertEqual(tensor, torch.full_like(tensor, rank_sum))
+        with dist._coalescing_manager(device=self.device):
+            dist.all_reduce(tensor)
+        self.assertEqual(tensor, torch.full_like(tensor, 2 * rank_sum))
+
     def _coalescing_window(self, async_op, p2p, side, signal_peer=None):
         pg = dist.distributed_c10d._get_default_group()
         send_peer = (self.rank + 1) % self.world_size
