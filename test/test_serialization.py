@@ -49,6 +49,7 @@ from torch.testing._internal.common_device_type import (
     deviceCountAtLeast,
     instantiate_device_type_tests,
     onlyAccelerator,
+    onlyCPU,
     skipMPSIf,
 )
 from torch.testing._internal.common_dtype import all_types_and_complex_and
@@ -959,6 +960,21 @@ class ClassThatUsesBuildInstructionSomeSlots(ClassThatUsesBuildInstructionAllSlo
     c: str
 
 class TestBothSerialization(TestCase):
+    @onlyCPU
+    @parametrize(
+        'dtype',
+        (torch.float8_e5m2, torch.float8_e4m3fn, torch.complex32, torch.uint16, torch.uint32, torch.uint64),
+    )
+    @parametrize('use_zip', (True, False))
+    def test_save_typed_storage_unsupported_dtype(self, device, dtype, use_zip):
+        storage = torch.empty(2, device=device, dtype=dtype)._typed_storage()
+        with self.assertRaisesRegex(
+            RuntimeError,
+            rf"Cannot serialize TypedStorage with dtype {re.escape(str(dtype))}\. "
+            r"Save the tensor itself with the default ZIP format\.",
+        ):
+            torch.save(storage, io.BytesIO(), _use_new_zipfile_serialization=use_zip)
+
     @parametrize("weights_only", (True, False))
     def test_serialization_new_format_old_format_compat(self, device, weights_only):
         x = [torch.ones(200, 200, device=device) for i in range(30)]
