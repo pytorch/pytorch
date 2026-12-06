@@ -2623,6 +2623,80 @@ if __name__ == "__main__":
         torch.xpu.synchronize()
         self.assertEqual(output, torch.full_like(output, 2))
 
+    @serialTest()
+    def test_graph_allocator_free_after_auxiliary_capture_invalidation(self):
+        torch.xpu.empty_cache()
+        g = torch.xpu.XPUGraph()
+        pool = torch.xpu.graph_pool_handle()
+        capture_stream = torch.xpu.Stream()
+        auxiliary_stream = torch.xpu.Stream()
+
+        torch.xpu.synchronize()
+        with torch.xpu.stream(capture_stream):
+            g.capture_begin(pool=pool)
+            root = torch.ones((), device="xpu")
+            auxiliary_stream.wait_stream(capture_stream)
+            with torch.xpu.stream(auxiliary_stream):
+                temporary = root + 1
+                self.assertEqual(live_blocks(pool), 2)
+                with self.assertRaises(RuntimeError):
+                    temporary.item()
+                # Freeing after a failed sync during capture must not throw.
+                del temporary
+                self.assertEqual(live_blocks(pool), 1)
+            with self.assertRaises(RuntimeError):
+                capture_stream.synchronize()
+            # A failed sync doesn't invalidate an XPU capture (intel/torch-xpu-ops#6337);
+            # rejoin the fork, or native recording fails capture_end() on unjoined forks.
+            capture_stream.wait_stream(auxiliary_stream)
+            g.capture_end()
+        del root
+        self.assertEqual(live_blocks(pool), 0)
+        g.reset()
+
+        # Metadata from a capture with a failed sync must not poison the next capture.
+        recovery = torch.xpu.XPUGraph()
+        with torch.xpu.graph(recovery, stream=capture_stream):
+            recovered = torch.ones(1, device="xpu") + 1
+        recovery.replay()
+        torch.xpu.synchronize()
+        self.assertEqual(recovered, torch.full_like(recovered, 2))
+
+    @serialTest()
+    @parametrize("allocation_capture_ended", [False, True])
+    def test_graph_allocator_free_in_unrelated_capture(self, allocation_capture_ended):
+        torch.xpu.empty_cache()
+        allocation_graph = torch.xpu.XPUGraph()
+        free_graph = torch.xpu.XPUGraph()
+        allocation_stream = torch.xpu.Stream()
+        free_stream = torch.xpu.Stream()
+
+        torch.xpu.synchronize()
+        with torch.xpu.stream(allocation_stream):
+            allocation_graph.capture_begin()
+            temporary = torch.ones(64, device="xpu")
+            allocation_output = temporary + 1
+            if allocation_capture_ended:
+                allocation_graph.capture_end()
+
+        with torch.xpu.stream(free_stream):
+            free_graph.capture_begin()
+            # Free in a different root, either while the allocation's capture
+            # is still active or after its tracking metadata has been removed.
+            del temporary
+            free_output = torch.full((64,), 3, device="xpu")
+            free_graph.capture_end()
+
+        if not allocation_capture_ended:
+            with torch.xpu.stream(allocation_stream):
+                allocation_graph.capture_end()
+
+        allocation_graph.replay()
+        free_graph.replay()
+        torch.xpu.synchronize()
+        self.assertEqual(allocation_output, torch.full_like(allocation_output, 2))
+        self.assertEqual(free_output, torch.full_like(free_output, 3))
+
     def test_graph_memory_stats_and_use_result_after_destroy_graph(self):
         kSmallSize = 1048576
         kSmallBuffer = 2097152
