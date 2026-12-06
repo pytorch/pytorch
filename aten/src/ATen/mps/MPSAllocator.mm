@@ -762,7 +762,7 @@ bool MPSHeapAllocatorImpl::recordEvents(c10::ArrayRef<const void*> buffers) {
         buffer_block->event = m_event_pool->acquireEvent(false, buffer_block->stream);
         TORCH_INTERNAL_ASSERT_DEBUG_ONLY(buffer_block->event);
       }
-      buffer_block->event->record(/*needsLock*/ false);
+      buffer_block->event->record(/*needsLock*/ false, /*syncEvent*/ false, getCurrentMPSStream());
       recordedEvent = true;
     }
   }

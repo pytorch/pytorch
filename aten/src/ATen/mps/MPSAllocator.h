@@ -349,6 +349,7 @@ class MPSHeapAllocatorImpl {
   // not MPS-allocated or not shared-storage.
   c10::Storage getHostAliasStorage(const c10::Storage& mps_storage);
   // records events for allocator data pointers (list is used to lock the mutex once)
+  // on the current stream, so it must be called from a block on that stream's queue
   // returns true if records any event (given if passed buffers exist and are shared-storage)
   bool recordEvents(c10::ArrayRef<const void*> buffers);
   // waits for the event to signal the completion of GPU execution

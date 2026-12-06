@@ -15,12 +15,13 @@
 @end
 
 @interface MPSStreamCommandBuffer : MPSCommandBuffer
-@property(nonatomic) std::function<void()> willCommitAndContinue;
+@property(nonatomic) std::function<bool()> willCommitAndContinue;
 @end
 @implementation MPSStreamCommandBuffer
 - (void)commitAndContinue {
-  _willCommitAndContinue();
-  [super commitAndContinue];
+  if (_willCommitAndContinue()) {
+    [super commitAndContinue];
+  }
 }
 @end
 
@@ -82,9 +83,10 @@ MPSStream::~MPSStream() {
 }
 
 MPSCommandBuffer* MPSStream::commandBuffer() {
+  dispatch_assert_queue_debug(_serialQueue);
   if (!_commandBuffer) {
     auto cb = [[MPSStreamCommandBuffer alloc] initWithCommandBuffer:[_commandQueue commandBuffer]];
-    cb.willCommitAndContinue = [this] { addErrorHandler(); };
+    cb.willCommitAndContinue = [this] { return willCommit(); };
     _commandBuffer = cb;
   }
   return _commandBuffer;
@@ -95,6 +97,7 @@ id<MTLDevice> MPSStream::device() const {
 }
 
 id<MTLComputeCommandEncoder> MPSStream::commandEncoder() {
+  dispatch_assert_queue_debug(_serialQueue);
   if (!_commandEncoder) {
     _commandEncoder = [commandBuffer() computeCommandEncoder].retain;
   }
@@ -110,7 +113,6 @@ void MPSStream::commitIfNeeded() {
   // stall the caller, so skip the commit while kMaxCommandBuffersInFlight of the stream's own commits are in
   // flight (MPSGraph's are not counted).
   constexpr uint32_t kKernelsPerCommit = 16; // See https://github.com/pytorch/pytorch/pull/200181 for the sweep
-  constexpr uint32_t kMaxCommandBuffersInFlight = 32;
   if (_enableCommitAndContinue && _kernelsSinceCommit >= kKernelsPerCommit &&
       _commandBuffersInFlight < kMaxCommandBuffersInFlight) {
     synchronize(SyncType::COMMIT);
@@ -152,6 +154,29 @@ void MPSStream::commit() {
   }
 }
 
+bool MPSStream::willCommit() {
+  // Nothing committed behind an unsignalled host wait completes, and the caller may be the thread that has to signal,
+  // so such commits must stay well below the 64 at which Metal blocks the caller. A completion handler retries.
+  const auto mustDefer = [this] {
+    return _hostWaitsInFlight > 0 && _commandBuffersInFlight >= kMaxCommandBuffersInFlight;
+  };
+  if (!std::exchange(_commitReserved, false) && mustDefer()) {
+    _commitDeferred = true;
+    // A handler that ran before the flag was set does not retry, so check again
+    if (mustDefer()) {
+      return false;
+    }
+  }
+  _commitDeferred = false;
+  addErrorHandler();
+  return true;
+}
+
+bool MPSStream::reserveCommit() {
+  _commitReserved = _commandBuffersBehindHostWait < kMaxCommandBuffersBehindHostWait;
+  return _commitReserved;
+}
+
 void MPSStream::commitAndWait() {
   _kernelsSinceCommit = 0;
   if (_prevCommandBuffer) {
@@ -169,6 +194,8 @@ void MPSStream::commitAndWait() {
 
   if (_commandBuffer) {
     [_commandBuffer commit];
+    _hasHostWait = false;
+    _commitDeferred = false;
     [_commandBuffer waitUntilCompleted];
     // check the status directly, as the completed handlers may not have run yet
     CommandBufferError error;
@@ -189,6 +216,7 @@ void MPSStream::commitAndContinue() {
 }
 
 void MPSStream::endKernelCoalescing() {
+  dispatch_assert_queue_debug(_serialQueue);
   if (_commandEncoder) {
     [_commandEncoder endEncoding];
     [_commandEncoder release];
@@ -197,8 +225,7 @@ void MPSStream::endKernelCoalescing() {
 }
 
 void MPSStream::flush() {
-  if (_commandBuffer) {
-    addErrorHandler();
+  if (_commandBuffer && willCommit()) {
     [_commandBuffer commit];
     // if commitAndContinue is disabled (e.g., for Profiler), we keep the command
     // buffer so we could wait on it later, if required.
@@ -218,8 +245,31 @@ void MPSStream::addErrorHandler() {
   // so that checkLastError() raises it at the next synchronization point, rather than
   // silently returning garbage, similar to how CUDA reports asynchronous errors.
   ++_commandBuffersInFlight;
+  const bool hasHostWait = std::exchange(_hasHostWait, false);
+  if (hasHostWait) {
+    ++_hostWaitsInFlight;
+  }
+  const bool behindHostWait = _hostWaitsInFlight > 0;
+  if (behindHostWait) {
+    ++_commandBuffersBehindHostWait;
+  }
   [commandBuffer() addCompletedHandler:^(id<MTLCommandBuffer> cb) {
     --_commandBuffersInFlight;
+    if (hasHostWait) {
+      --_hostWaitsInFlight;
+    }
+    if (behindHostWait) {
+      --_commandBuffersBehindHostWait;
+    }
+    if (_commitDeferred) {
+      dispatch_async(_serialQueue, ^() {
+        @autoreleasepool {
+          if (_commitDeferred) {
+            synchronize(SyncType::COMMIT);
+          }
+        }
+      });
+    }
     CommandBufferError error;
     if (commandBufferFailed(cb, error.is_oom, error.code, error.message)) {
       recordCommandBufferError(std::move(error));

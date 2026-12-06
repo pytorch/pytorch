@@ -258,8 +258,8 @@ void MPSProfiler::beginProfileExecution(BaseInfo& info, MPSStream* stream, bool 
     if ((m_profile_options & ProfileOptions::INCLUDE_SCHEDULE_INTERVAL) || cpuExecution) {
       beginSignpostInterval(signpostType, info.intervalSignpostId, info.toString());
       info.completed = false;
-      // for graphs, we add the scheduleHandler in beginProfileGPUInterval()
-    } else if (info.type == BaseInfo::Type::KERNEL || info.type == BaseInfo::Type::COPY) {
+      // for graphs, we add the scheduleHandler in beginProfileGPUInterval(), and for copies in endProfileCopy()
+    } else if (info.type == BaseInfo::Type::KERNEL) {
       addProfilerScheduledHandler(info, stream);
     }
   }
@@ -457,6 +457,9 @@ void MPSProfiler::endProfileCopy(uint64_t profileId, SyncType syncType, MPSStrea
   TORCH_INTERNAL_ASSERT_DEBUG_ONLY(m_copy_info_list.count(profileId), "Failed to get copy information!");
   auto& copyInfo = *m_copy_info_list[profileId];
   if (copyInfo.usesBlitter) {
+    if (copyInfo.intervalSignpostId && !(m_profile_options & ProfileOptions::INCLUDE_SCHEDULE_INTERVAL)) {
+      addProfilerScheduledHandler(copyInfo, stream);
+    }
     addProfilerCompletedHandler(copyInfo, syncType, stream);
   } else {
     double cpuTime = double(BaseInfo::getTime() - copyInfo.startTime) * 1e-6;
