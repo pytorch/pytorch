@@ -146,55 +146,6 @@ inline void _exp_reduce_sum_fusion_kernel(
   val = tmp_sum;
 }
 
-// 1) out = a * scale
-// 2) max = max(out)
-template <typename scalar_t>
-inline void _mul_reduce_max_fusion_kernel(
-    const scalar_t* a,
-    const scalar_t& scale,
-    const int& size,
-    scalar_t* out,
-    scalar_t& max) {
-  using Vec = vec::Vectorized<scalar_t>;
-  using VecN = vec::VectorizedN<scalar_t, 2>;
-  constexpr auto vec_size = Vec::size();
-  constexpr auto vec_size_n = VecN::size();
-  auto vec_scale = VecN(scale);
-  scalar_t tmp_max = -std::numeric_limits<scalar_t>::infinity();
-  auto vec_tmp_max = VecN(tmp_max);
-  auto vec_tmp_max_tail = Vec(tmp_max);
-  const long vec_end_n = vec_size_n * (size / vec_size_n);
-  const long vec_end = vec_size * (size / vec_size);
-  long i = 0;
-  for (; i < vec_end_n; i += vec_size_n) {
-    auto tmp0 = VecN::loadu(a + i);
-    auto tmp1 = tmp0 * vec_scale;
-    vec_tmp_max = vec::maximum(vec_tmp_max, tmp1);
-    tmp1.store(out + i);
-  }
-  for (; i < vec_end; i += vec_size) {
-    auto tmp0 = Vec::loadu(a + i);
-    auto tmp1 = tmp0 * Vec(scale);
-    vec_tmp_max_tail = vec::maximum(vec_tmp_max_tail, tmp1);
-    _store(out + i, tmp1);
-  }
-  vec_tmp_max[0] = vec::maximum(vec_tmp_max[0], vec_tmp_max_tail);
-  for (; i < size; i++) {
-    auto tmp0 = a[i];
-    auto tmp1 = tmp0 * scale;
-    tmp_max = std::max(tmp_max, tmp1);
-    out[i] = tmp1;
-  }
-  auto reduced_tmp_max = vec::vec_reduce_all<scalar_t>(
-      [](vec::Vectorized<scalar_t>& x, vec::Vectorized<scalar_t>& y) {
-        return vec::maximum(x, y);
-      },
-      vec_tmp_max);
-  // Guard against Q*K^T being NaN
-  max = std::isnan(reduced_tmp_max) ? std::numeric_limits<scalar_t>::quiet_NaN()
-                                    : std::max(tmp_max, reduced_tmp_max);
-}
-
 template <typename scalar_t>
 inline scalar_t* conditional_data_ptr(scalar_t* ptr, scalar_t* ptr2) {
   TORCH_CHECK(ptr2 == nullptr);
@@ -630,16 +581,6 @@ void cpu_flash_attention(
             qk_data,
             kvBlockSize);
         }
-        // Apply causal mask, fill unused with -inf
-        if (is_causal && num_keys - n <= kvSplitSize) {
-          for (const auto row : c10::irange(qBlockSize)) {
-            int64_t last_col = m + row - n;
-            accum_t* row_ptr = qk_data + row * kvBlockSize;
-            fill_stub(row_ptr + last_col + 1,
-                -std::numeric_limits<accum_t>::infinity(),
-                kvBlockSize - last_col - 1);
-          }
-        }
         // Update attention weights with attention mask
         // And apply scaling factor
         // qk <- qk * scaling + attn_mask
@@ -674,25 +615,39 @@ void cpu_flash_attention(
               }
 #endif
           }
+        } else {
+          // qk <- qk * scaling. The row max is taken after the causal
+          // fill below: scaling -inf first would produce NaN for
+          // scale == 0 (-inf * 0) and +inf for scale < 0.
+          for (int64_t row = 0; row < qBlockSize; ++row) {
+            vec::map<accum_t>(
+                [scaling_factor](Vec x) { return x * Vec(scaling_factor); },
+                qk_data + row * kvBlockSize,
+                qk_data + row * kvBlockSize,
+                kvBlockSize);
+          }
+        }
+        // Apply causal mask, fill unused with -inf.
+        // This must run after scaling: filling before scaling lets the
+        // -inf be scaled (-inf * 0 is NaN, -inf * negative is +inf),
+        // which poisons the row max and the softmax for scale <= 0.
+        if (is_causal && num_keys - n <= kvSplitSize) {
+          for (const auto row : c10::irange(qBlockSize)) {
+            int64_t last_col = m + row - n;
+            accum_t* row_ptr = qk_data + row * kvBlockSize;
+            fill_stub(row_ptr + last_col + 1,
+                -std::numeric_limits<accum_t>::infinity(),
+                kvBlockSize - last_col - 1);
+          }
         }
         // Update coefficients with Softmax
         accum_t tmp_max = 0, tmp_sum = 0, exp_tmp = 0;
         for (int64_t row = 0; row < qBlockSize; ++row) {
-          if (has_attn_mask) {
-            // max per row
-            tmp_max = at::vec::reduce_all<accum_t>(
-                [](Vec& x, Vec& y) { return at::vec::maximum(x, y); },
-                qk_data + row * kvBlockSize,
-                kvBlockSize);
-          } else {
-            // apply scaling factor and max per row in fusion
-            _mul_reduce_max_fusion_kernel(
-                qk_data + row * kvBlockSize,
-                scaling_factor,
-                kvBlockSize,
-                qk_data + row * kvBlockSize,
-                tmp_max);
-          }
+          // max per row, over the scaled and causally masked scores
+          tmp_max = at::vec::reduce_all<accum_t>(
+              [](Vec& x, Vec& y) { return at::vec::maximum(x, y); },
+              qk_data + row * kvBlockSize,
+              kvBlockSize);
           tmp_max = qk_max_data[row] > tmp_max ? qk_max_data[row] : tmp_max;
           if (tmp_max == -std::numeric_limits<accum_t>::infinity()) {
             // to avoid `nan = exp2f(-inf - (-inf))`
