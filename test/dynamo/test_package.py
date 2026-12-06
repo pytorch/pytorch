@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import types
+import typing
 import unittest
 from unittest.mock import patch
 
@@ -291,6 +292,16 @@ torch._dynamo.mark_dynamic(PKG_DYN_ROWS, 0)
 
 # namedtuple builds __new__ with exec into a namespace no module owns.
 PkgRecord = collections.namedtuple("PkgRecord", ("value", "weight"))
+
+
+class PkgTypingRecord(typing.NamedTuple):
+    value: typing.Any
+    weight: int
+
+
+class PkgRecordHolder:
+    def __init__(self, cls):
+        self.cls = cls
 
 PKG_LOG_SCOPE = {"log": []}
 exec("def scale(self, x):\n    log.append(1)\n    return x * 3\n", PKG_LOG_SCOPE)
@@ -1393,7 +1404,9 @@ print(eval(f"bbmod.{name}.{path}") is code)
             ).output_graph.unnamed_scope_sources.items()
         }
 
-    def _install_unnamed_scope_package(self, ctx, fn, names):
+    def _install_unnamed_scope_package(
+        self, ctx, fn, names, *, pop_import_sources=False
+    ):
         # Drop the keys the save bound, as a fresh process would not have them.
         torch._dynamo.reset()
         scope = fn.__globals__
@@ -1401,6 +1414,10 @@ print(eval(f"bbmod.{name}.{path}") is code)
             scope.pop(name, None)
         self.addCleanup(lambda: [scope.pop(name, None) for name in names])
         package, backends = ctx.load_package(fn, self.path())
+        if pop_import_sources:
+            for entry in package.cache_entry().codes:
+                for alias in entry.import_sources:
+                    scope.pop(alias, None)
         compiled_fn = torch._dynamo.optimize(package=package)(fn)
         package.install(backends)
         self.addCleanup(package.uninstall)
@@ -1593,6 +1610,55 @@ print(eval(f"bbmod.{name}.{path}") is code)
             with self.assertRaisesRegex(RuntimeError, "fail_on_recompile"):
                 compiled_fn(PKG_SCALER, x)
         self.assertEqual(compiled_fn(PKG_SCALER, x), x.sin() * 3)
+
+    @parametrize("case", ["local_arg", "attr", "closure", "typing_namedtuple"])
+    def test_install_seeds_unnamed_scope_for_non_global_namedtuple(self, case):
+        # NamedTuple classes reached via a local argument, attribute, or closure
+        # record an import-rooted source to cls.__new__.__globals__ so install()
+        # seeds both the __import_* alias and ___unnamed_scope_* key.
+        def make_closure_fn(cls):
+            def closure_fn(x):
+                record = cls(x.sin(), 2)
+                return record.value * record.weight
+
+            return closure_fn
+
+        def local_arg_fn(cls, x):
+            record = cls(x.sin(), 2)
+            return record.value * record.weight
+
+        def attr_fn(holder, x):
+            record = holder.cls(x.sin(), 2)
+            return record.value * record.weight
+
+        if case == "local_arg":
+            fn, record_cls, extra_args = local_arg_fn, PkgRecord, (PkgRecord,)
+        elif case == "attr":
+            fn, record_cls, extra_args = attr_fn, PkgRecord, (PkgRecordHolder(PkgRecord),)
+        elif case == "closure":
+            fn, record_cls, extra_args = make_closure_fn(PkgRecord), PkgRecord, ()
+        else:
+            fn, record_cls, extra_args = (
+                local_arg_fn,
+                PkgTypingRecord,
+                (PkgTypingRecord,),
+            )
+
+        ctx = DiskDynamoStore()
+        x = torch.randn(4)
+        fn, names = self._save_unnamed_scope_package(ctx, fn, *extra_args, x)
+        package, _, compiled_fn = self._install_unnamed_scope_package(
+            ctx, fn, names, pop_import_sources=True
+        )
+        sources = self._recorded_unnamed_scope_sources(package)
+        self.assertEqual(sources.keys(), names)
+        for name in names:
+            self.assertIs(fn.__globals__[name], record_cls.__new__.__globals__)
+        x2 = torch.randn(4)
+        with torch.compiler.set_stance("fail_on_recompile"):
+            self.assertEqual(compiled_fn(*extra_args, x2), fn(*extra_args, x2))
+        package.uninstall()
+        self.assertFalse(names & fn.__globals__.keys())
 
     def test_install_records_no_source_rooted_at_an_unnamed_scope_key(self):
         # scale is reached through the frame's argument and helper through
