@@ -2561,7 +2561,7 @@ class InstructionTranslatorBase(
         if self.exec_recorder:
             if name in self.f_globals:
                 self.exec_recorder.add_global_var(name, self.f_globals[name])
-            else:
+            elif name not in self.symbolic_globals:
                 if name not in self.f_builtins:
                     raise AssertionError("expected name in self.f_builtins to be true")
                 self.exec_recorder.builtins[name] = self.f_builtins[name]
@@ -6673,9 +6673,23 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
             # If the global scope matches that of the root frame, use handler in
             # root frame instruction translator, to enforce consistency.
             super()._load_global(inst)
-        elif name not in self.f_globals:
-            self.load_builtin(inst)
         else:
+            if name not in self.f_globals:
+                registered_module = _registered_module_for_globals(
+                    self.f_globals.get("__name__"), self.f_globals
+                )
+                if registered_module is None:
+                    return self.load_builtin(inst)
+
+                _, module = registered_module
+                side_effects = self.output.side_effects
+                if module in side_effects:
+                    fglobals_vt = side_effects[module]
+                    if side_effects.has_pending_mutation_of_attr(fglobals_vt, name):
+                        self.push(side_effects.load_attr(fglobals_vt, name))
+                        return
+                return self.load_builtin(inst)
+
             _, fglobals_vt, global_source = self.get_globals_source_and_value(name)
             if self._global_deleted_in_trace(fglobals_vt, name):
                 return self.load_builtin(inst)
