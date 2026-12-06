@@ -540,7 +540,9 @@ class MixOrderReduction:
         G if row_node and outer_node are a mix-order reduction over G > 1 row
         groups, else None; adds no guards. row_node must reduce (B * G, F) rows
         and outer_node must be a (G * F, B) reduction that tiles and reads as row
-        groups. See Note [Mix-order reductions over row groups].
+        groups. The sizes and tiles_as_row_groups are needed for correctness,
+        reads_as_row_groups only for speed. See Note [Mix-order reductions over
+        row groups].
         """
         g1 = cls.get_numel_rnumel(row_node)
         g2 = cls.get_numel_rnumel(outer_node)
@@ -583,7 +585,8 @@ class MixOrderReduction:
     ) -> bool:
         """
         Whether the output loops of node's reductions tile as (row_groups, ncol),
-        the order a mix-order kernel over row groups visits them in.
+        the order a mix-order kernel over row groups visits them in. A legality
+        check: codegen can split only such loops into the kernel's ranges.
         """
         from .codegen.simd import SIMDKernel
 
@@ -630,12 +633,15 @@ class MixOrderReduction:
         """
         Whether the outer reductions of a row-group pair read every input they
         share with its row side at the element that the row side reads in the
-        same iteration of the (B * G, F) loops, so the kernel loads it once. A
-        same-order reduction reads it along rows instead, i.e. at other elements.
-        Such a fused pair would still be correct, only slower: each side indexes
-        its loads from its own loop body, and the sibling and ancestor checks
-        keep out of the kernel any node that writes an input the other side
-        reads, as an in-place write depends on the reads before it.
+        same iteration of the (B * G, F) loops, so the kernel loads it once.
+
+        A profitability check, and the one that turns away same-order pairs
+        whose sizes match: those read shared inputs along rows, at other
+        elements. Fusing such a pair would still be correct, only slower: each
+        side indexes its loads from its own loop body, and the sibling and
+        ancestor checks keep out of the kernel any node that writes an input
+        the other side reads, as an in-place write depends on the reads before
+        it.
         """
         # equal normalized deps access the same element in each iteration
         row_reads = OrderedSet(
