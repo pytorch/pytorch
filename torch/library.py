@@ -1192,6 +1192,13 @@ def register_fake(
     (and may not directly access the storage or data of any input or
     intermediate Tensors).
 
+    To express a shape requirement in a fake implementation, use
+    ``torch._check`` on a condition derived from input metadata, such as
+    ``torch._check(x.shape[1] == weight.shape[1])``. This lets tracing
+    account for the constraint when input dimensions are symbolic. A check
+    in the real kernel (for example, ``TORCH_CHECK`` in C++) runs when that
+    kernel executes and is not visible to tracing through the fake kernel.
+
     This API may be used as a decorator (see examples).
 
     For a detailed guide on custom ops, please see
