@@ -1602,9 +1602,8 @@ def aot_export_module(
     (4) Any input mutations will be converted into additional outputs in the graph,
         meaning whoever calls this graph is responsible for applying the mutations
         back to the original inputs.
-    (5) If is_joint is provided the graph will return parameter gradients in addition to user outputs.
-        The graph output will look like:
-        graph_outputs = (*updated_inputs, *user_outputs, *param_gradients)
+    (5) A joint graph returns gradients for parameters and user inputs that receive one:
+        graph_outputs = (*updated_inputs, *user_outputs, *gradients)
 
     There are also several restrictions on what modules can use this API. In particular:
     (1) If trace_joint is specified, we expect the loss function to be **fused**
@@ -1720,10 +1719,12 @@ We require the output marked as the loss (at index {output_loss_index}) to be a 
         )
 
     # TODO: subsume this path with the aot_stage2_graph_capture path
+    grad_input_indices: list[int] | None = None
     if trace_joint:
 
         @wraps(functional_call)
         def flattened_joint(*args: Any) -> Any:
+            nonlocal grad_input_indices
             # The idea here is that the joint graph that AOTAutograd creates has some strict properties:
             # (1) It accepts two arguments (primals, tangents), and pytree_flattens them
             # (2) It returns a tuple of (fw_outs, gradients)
@@ -1735,11 +1736,8 @@ We require the output marked as the loss (at index {output_loss_index}) to be a 
             # (2) We are guaranteed in the aot_export_module case that the forward outputs a loss,
             #     and there are therefore no tangents that are needed to run the joint graph.
             # (3) AOTAutograd creates a grad_input for every input in the forward,
-            #     including None's for inputs that are not grad-requiring tensors.
-            #     we don't want these in our export graph.
-            #     and there are therefore no tangents that are needed to run the joint graph.
-            # This function "fixes" both of the above by removing any tangent inputs,
-            # and removing pytrees from the original FX graph.
+            #     including None for inputs disconnected from the loss. Omit those
+            #     outputs, but keep their positions accounted for in the signature.
             fake_tangents = [
                 None
                 for _ in range(
@@ -1751,26 +1749,23 @@ We require the output marked as the loss (at index {output_loss_index}) to be a 
                 raise AssertionError(
                     f"len(gradients)={len(gradients)} != len(args)={len(args)}"
                 )
+            grad_input_indices = []
             output_gradients = []
-            for a, grad in zip(args, gradients):
-                if isinstance(a, torch.Tensor) and a.requires_grad:
-                    if grad is None:
-                        raise AssertionError("""\
-Found a parameter that did not receive a gradient.
-"This is most likely a bug, but if this needs to be supported please comment on this Github issue:
-https://github.com/pytorch/pytorch/issues/101192
-""")
-                    output_gradients.append(grad)
-                else:
-                    if grad is not None:
-                        raise AssertionError(
-                            f"expected grad to be None for non-tensor or non-requires_grad input, got {type(grad)}"
-                        )
+            for i, (arg, grad) in enumerate(zip(args, gradients)):
+                if grad is None:
+                    continue
+                if not (isinstance(arg, torch.Tensor) and arg.requires_grad):
+                    raise AssertionError(
+                        f"expected grad to be None for non-tensor or non-requires_grad input, got {type(grad)}"
+                    )
+                grad_input_indices.append(i)
+                output_gradients.append(grad)
             return *fw_outs, *output_gradients
 
         fx_g = make_fx(flattened_joint, record_module_stack=True)(*full_args)
+        if grad_input_indices is None:
+            raise AssertionError("Expected joint tracing to record gradient inputs")
 
-    user_args_flat = pytree.arg_tree_leaves(*args, **kwargs)
     if out_spec is None:
         raise AssertionError("out_spec must not be None")
     return fx_g, create_graph_signature(
@@ -1779,11 +1774,9 @@ https://github.com/pytorch/pytorch/issues/101192
         metadata,
         in_spec,
         out_spec,
-        user_args_flat=user_args_flat,
-        params_and_buffers_flat=list(params_and_buffers_flat),
         param_names=list(named_parameters.keys()),
         buffer_names=list(named_buffers.keys()),
-        trace_joint=trace_joint,
+        grad_input_indices=grad_input_indices,
         num_user_fw_outs=num_fw_outs,
         loss_index=output_loss_index,
     )

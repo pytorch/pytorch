@@ -7593,7 +7593,7 @@ class <lambda>(torch.nn.Module):
             str(signature.backward_signature.gradients_to_user_inputs), """{}"""
         )
         self.assertExpectedInline(
-            str(signature.backward_signature.loss_output), """getitem_3"""
+            str(signature.backward_signature.loss_output), """sum_1"""
         )
 
         # Also check the inference graph
@@ -7640,6 +7640,71 @@ class <lambda>(torch.nn.Module):
         # Some important characteristics of the exported graph below:
         # 8 arguments: 2 params from conv, 2 params from batchnorm, 2 buffers from 1 batchnorm, 1 user input
         # 9 outputs: 2 mutated buffers (from batchnorm), 2 user outputs and 4 gradients (since there were 4 parameters)
+
+    def test_aot_export_joint_unused_user_input(self):
+        class M(nn.Module):
+            def forward(self, unused, used):
+                return ((unused.detach() + used * 0).sum(),)
+
+        mod = M()
+        unused = torch.randn(3, requires_grad=True)
+        used = torch.randn(3, requires_grad=True)
+        (loss,) = mod(unused, used)
+        unused_grad, used_grad = torch.autograd.grad(
+            loss, (unused, used), allow_unused=True
+        )
+        self.assertIsNone(unused_grad)
+        self.assertEqual(used_grad, torch.zeros_like(used))
+
+        gm, sig = aot_export_module(
+            mod, (unused, used), trace_joint=True, output_loss_index=0
+        )
+        loss_node, grad_node = gm.graph.output_node().args[0]
+        self.assertEqual(sig.backward_signature.loss_output, loss_node.name)
+        self.assertEqual(sig.backward_signature.gradients_to_parameters, {})
+        self.assertEqual(
+            sig.backward_signature.gradients_to_user_inputs,
+            {grad_node.name: sig.user_inputs[1]},
+        )
+        self.assertEqual(gm(unused, used), (loss, used_grad))
+
+    def test_aot_export_joint_unused_parameter_with_buffer_mutation(self):
+        class M(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.scale = nn.Parameter(torch.tensor(2.0))
+                self.weight = nn.Parameter(torch.tensor(3.0))
+                self.register_buffer("total", torch.tensor(0.0))
+
+            def forward(self, x):
+                self.total.add_(x.detach().sum())
+                product = self.scale.detach() * self.weight * x
+                return product.detach(), product.sum()
+
+        mod = M()
+        x = torch.tensor([1.0, 4.0], requires_grad=True)
+        gm, sig = aot_export_module(mod, (x,), trace_joint=True, output_loss_index=1)
+        mutated, aux, loss, dw, dx = gm.graph.output_node().args[0]
+        self.assertEqual(sig.buffers_to_mutate, {mutated.name: "total"})
+        self.assertEqual(sig.user_outputs, [aux.name, loss.name])
+        self.assertEqual(sig.backward_signature.loss_output, loss.name)
+        self.assertEqual(
+            sig.backward_signature.gradients_to_parameters, {dw.name: "weight"}
+        )
+        self.assertEqual(
+            sig.backward_signature.gradients_to_user_inputs,
+            {dx.name: sig.user_inputs[0]},
+        )
+
+        actual = gm(mod.scale, mod.weight, mod.total.clone(), x)
+        aux_value, loss_value = mod(x)
+        scale_grad, weight_grad, x_grad = torch.autograd.grad(
+            loss_value, (mod.scale, mod.weight, x), allow_unused=True
+        )
+        self.assertIsNone(scale_grad)
+        self.assertEqual(
+            actual, (mod.total, aux_value, loss_value, weight_grad, x_grad)
+        )
 
     def test_aot_export_simplified_basic(self):
         def f(x, y):
