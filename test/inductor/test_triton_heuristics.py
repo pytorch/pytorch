@@ -1052,6 +1052,57 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(scalar_tiled_products[0], 4096)
         self.assertIn(baseline_rblock, scalar_tiled_products)
 
+    def test_scalar_accumulator_large_batch_low_warp_configs(self):
+        from torch._inductor.runtime.triton_heuristics import (
+            filter_reduction_configs_for_determinism,
+        )
+
+        cuda_dev = self._fake_cuda_device_properties()._replace(major=10, cc=103)
+
+        def get_cfgs(size_hints):
+            return _reduction_configs(
+                size_hints=size_hints,
+                inductor_meta={
+                    "autotune_hints": {AutotuneHint.SCALAR_ACCUMULATORS},
+                    "reduction_hint": ReductionHint.INNER,
+                },
+                triton_meta={"device": cuda_dev},
+            )
+
+        def to_tuples(configs):
+            return [
+                (c.kwargs["XBLOCK"], c.kwargs["R0_BLOCK"], c.num_warps, c.num_stages)
+                for c in configs
+            ]
+
+        large = to_tuples(get_cfgs({"x": 16384, "r0_": 65536}))
+        self.assertIn((1, 2048, 2, 1), large)
+        self.assertIn((1, 2048, 4, 1), large)
+
+        for name, hints in (
+            ("small_x", {"x": 512, "r0_": 65536}),
+            ("rnumel_4096_boundary", {"x": 16384, "r0_": 4096}),
+        ):
+            with self.subTest(case=name):
+                config_tuples = to_tuples(get_cfgs(hints))
+                self.assertNotIn((1, 2048, 2, 1), config_tuples)
+                self.assertNotIn((1, 2048, 4, 1), config_tuples)
+
+        # Deterministic / batch-invariant selection must stay independent of xnumel.
+        for r0 in (8192, 32768, 65536):
+            with self.subTest(det_r0=r0):
+                small_pick = to_tuples(
+                    filter_reduction_configs_for_determinism(
+                        {"deterministic": True}, get_cfgs({"x": 128, "r0_": r0})
+                    )
+                )
+                large_pick = to_tuples(
+                    filter_reduction_configs_for_determinism(
+                        {"deterministic": True}, get_cfgs({"x": 16384, "r0_": r0})
+                    )
+                )
+                self.assertEqual(small_pick, large_pick)
+
     def test_inner_reduction_no_split_threshold_is_nvidia_only(self):
         from torch._inductor.choices import InductorChoices
 

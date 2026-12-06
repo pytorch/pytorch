@@ -363,6 +363,17 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                 make_config(1, min(rnumel, 8192), num_warps=4),
                 make_config(1, min(rnumel, 16384), num_warps=8),
             ]
+            # For large-batch looped online-softmax reductions (x >= 1024 gives every
+            # SM several programs), low-warp R0_BLOCK=2048 configs measured 14-30%
+            # faster on GB300 cross-entropy kernels. Match use_scalar_accumulators
+            # (rnumel > 4096) so deterministic/batch-invariant picks stay unchanged.
+            if size_hints["x"] >= 1024 and rnumel > 4096:
+                scalar_acc_configs.extend(
+                    [
+                        make_config(1, 2048, num_warps=2),
+                        make_config(1, 2048, num_warps=4),
+                    ]
+                )
 
         configs: list[Config] = []
 
