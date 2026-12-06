@@ -5471,7 +5471,10 @@ class FusedMixOrderReductions(FusedSchedulerNode):
         # to a bias gradient, may share no other data with the outer side; it
         # joins if it could pair with the row side. It is a joiner because
         # triton.nested_reduction scores the dependent pair below the
-        # independent one (InductorChoices.score_fusion).
+        # independent one (InductorChoices.score_fusion). The choices hook
+        # still decides whether it shares the outer side's kernel, scored by the
+        # data it shares with the row side: it may share none with the outer
+        # side, a score the default hook refuses.
         pairs_with_row_side = (
             not fuses
             and node1 is self.node2
@@ -5480,6 +5483,12 @@ class FusedMixOrderReductions(FusedSchedulerNode):
             and bool(node2.ancestors & self.node1.get_operation_names())
             and MixOrderReduction.get_row_groups(self.node1, node2) == self.row_groups
             and self.scheduler.can_fuse(self.node1, node2)
+            and V.choices.can_fuse(
+                self.scheduler,
+                node1,
+                node2,
+                self.scheduler._score_fusion_memory_for_can_fuse(self.node1, node2),
+            )
         )
         if not (fuses or pairs_with_row_side):
             return False

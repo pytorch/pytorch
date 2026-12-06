@@ -2835,6 +2835,29 @@ class MixOrderReductionRowGroupsTest(TestBase):
         )
         self.assertEqual(len(self.kernel_outputs(kernel)), 1 if forwarded else 2)
 
+    def test_row_groups_bias_grad_join_asks_choices(self):
+        # dw joins the outer side next to db only if the choices hook lets the
+        # two share a kernel; if it does not, the pair stores the tile for dw.
+        class NoOuterReductionFusion(InductorChoices):
+            def can_fuse(self, scheduler, node1, node2, shared_data_score):
+                if (
+                    node1.is_reduction()
+                    and node2.is_reduction()
+                    and MixOrderReduction.get_numel_rnumel(node1)
+                    == MixOrderReduction.get_numel_rnumel(node2)
+                ):
+                    return False
+                return super().can_fuse(scheduler, node1, node2, shared_data_score)
+
+        with V.set_choices_handler(NoOuterReductionFusion()):
+            (kernel,) = self.check_row_groups(
+                _row_groups_rms_norm_bwd_with_bias,
+                self.cat_inputs(),
+                1,
+                tol=self.dx_tol(3),
+            )
+        self.assertEqual(len(self.kernel_outputs(kernel)), 2)
+
     @inductor_config.patch({"triton.mix_order_reduction_max_reads": 9})
     def test_row_groups_forwarded_tile_not_counted_as_read(self):
         # The pair of the row side and db reads 9 buffers; dw joins it reading
