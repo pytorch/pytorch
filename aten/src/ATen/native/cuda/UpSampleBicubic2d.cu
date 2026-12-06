@@ -1,4 +1,6 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+#include <cmath>
+#include <limits>
 #include <ATen/core/Tensor.h>
 #include <ATen/AccumulateType.h>
 #include <ATen/ceil_div.h>
@@ -13,6 +15,7 @@
 #include <ATen/Functions.h>
 #include <ATen/NativeFunctions.h>
 #else
+#include <ATen/ops/empty.h>
 #include <ATen/ops/upsample_bicubic2d_native.h>
 #include <ATen/ops/upsample_bicubic2d_backward_native.h>
 #endif
@@ -168,6 +171,402 @@ __global__ void upsample_bicubic2d_out_frame_parallel(
         t_y));
   }
 }
+
+#ifndef USE_ROCM
+constexpr int kBicubicGatherChTile = 4;
+constexpr int kBicubicGatherMaxCachedW = 16;
+
+// Output coordinate range [min_output, max_output] whose 4-tap clamped cubic
+// footprint can include input_pos. Uses accscalar_t for normal sizes (< 2^22)
+// and double with widened padding above 2^22; filtered below by exact taps.
+template <typename accscalar_t>
+__device__ __forceinline__ void compute_bicubic_output_range(
+    const int input_pos,
+    const int input_size,
+    const accscalar_t scale,
+    const int output_size,
+    const bool align_corners,
+    int& min_output,
+    int& max_output) {
+  if (input_size == 1) {
+    min_output = 0;
+    max_output = output_size - 1;
+    return;
+  }
+  if (!::isfinite(scale) || scale <= static_cast<accscalar_t>(0)) {
+    const bool scan = !::isfinite(scale) || input_pos <= 2;
+    min_output = scan ? 0 : 1;
+    max_output = scan ? output_size - 1 : 0;
+    return;
+  }
+
+  // Use accscalar_t (float32) for normal output sizes (< 2^22), where the +/-1
+  // pad always has >=1 spare pixel and avoids slow FP64 division on GPU.
+  if (output_size < (1 << 22)) {
+    if (input_pos == 0) {
+      min_output = 0;
+    } else {
+      const accscalar_t lo_real = static_cast<accscalar_t>(input_pos - 2);
+      const accscalar_t lo = align_corners
+          ? lo_real / scale
+          : (lo_real + static_cast<accscalar_t>(0.5)) / scale -
+              static_cast<accscalar_t>(0.5);
+      if (lo <= static_cast<accscalar_t>(1)) {
+        min_output = 0;
+      } else if (lo >= static_cast<accscalar_t>(output_size)) {
+        min_output = output_size;
+      } else {
+        min_output = static_cast<int>(std::floor(lo)) - 1;
+      }
+    }
+    if (input_pos == input_size - 1) {
+      max_output = output_size - 1;
+    } else {
+      const accscalar_t hi_real = static_cast<accscalar_t>(input_pos + 2);
+      const accscalar_t hi = align_corners
+          ? hi_real / scale
+          : (hi_real + static_cast<accscalar_t>(0.5)) / scale -
+              static_cast<accscalar_t>(0.5);
+      if (hi < static_cast<accscalar_t>(-1)) {
+        max_output = -1;
+      } else if (hi >= static_cast<accscalar_t>(output_size - 2)) {
+        max_output = output_size - 1;
+      } else {
+        max_output = static_cast<int>(std::ceil(hi)) + 1;
+      }
+    }
+    return;
+  }
+
+  const double dscale = static_cast<double>(scale);
+  const int pad = 1 + (output_size >> 23);
+  if (input_pos == 0) {
+    min_output = 0;
+  } else {
+    const double lo_real = static_cast<double>(input_pos - 2);
+    const double lo = align_corners
+        ? lo_real / dscale
+        : (lo_real + 0.5) / dscale - 0.5;
+    if (lo <= static_cast<double>(pad)) {
+      min_output = 0;
+    } else if (lo >= static_cast<double>(output_size)) {
+      min_output = output_size;
+    } else {
+      min_output = static_cast<int>(std::floor(lo)) - pad;
+    }
+  }
+  if (input_pos == input_size - 1) {
+    max_output = output_size - 1;
+  } else {
+    const double hi_real = static_cast<double>(input_pos + 2);
+    const double hi = align_corners
+        ? hi_real / dscale
+        : (hi_real + 0.5) / dscale - 0.5;
+    if (hi < -static_cast<double>(pad)) {
+      max_output = -1;
+    } else if (hi >= static_cast<double>(output_size - 1 - pad)) {
+      max_output = output_size - 1;
+    } else {
+      max_output = static_cast<int>(std::ceil(hi)) + pad;
+    }
+  }
+}
+
+template <typename accscalar_t>
+__device__ __forceinline__ accscalar_t compute_bicubic_interior_weight(
+    const int input_pos,
+    const accscalar_t scale,
+    const int output_pos,
+    const bool align_corners,
+    bool& participates) {
+  const accscalar_t real_pos = area_pixel_compute_source_index<accscalar_t>(
+      scale, output_pos, align_corners, /*cubic=*/true);
+  if (!::isfinite(real_pos)) {
+    participates = false;
+    return static_cast<accscalar_t>(0);
+  }
+  const accscalar_t floored = std::floor(real_pos);
+  if (floored < static_cast<accscalar_t>(input_pos - 2) ||
+      floored > static_cast<accscalar_t>(input_pos + 1)) {
+    participates = false;
+    return static_cast<accscalar_t>(0);
+  }
+  const int base = static_cast<int>(floored);
+  const int k = input_pos - base + 1;
+  if (k < 0 || k > 3) {
+    participates = false;
+    return static_cast<accscalar_t>(0);
+  }
+  participates = true;
+  accscalar_t coeffs[4];
+  get_cubic_upsampling_coefficients<accscalar_t>(coeffs, real_pos - floored);
+  return coeffs[k];
+}
+
+// Clamp floor(real_pos) safely into int64_t so base - 1 and base + 2 never
+// overflow signed int even for huge scales (tiny scales_h/scales_w).
+template <typename accscalar_t>
+__device__ __forceinline__ int compute_bicubic_border_taps(
+    const int input_pos,
+    const int input_size,
+    const accscalar_t scale,
+    const int output_pos,
+    const bool align_corners,
+    accscalar_t tap_weights[4]) {
+  const accscalar_t real_pos = area_pixel_compute_source_index<accscalar_t>(
+      scale, output_pos, align_corners, /*cubic=*/true);
+  if (!::isfinite(real_pos)) {
+    if (real_pos > static_cast<accscalar_t>(0)) {
+      if (input_pos == input_size - 1) {
+        tap_weights[0] = tap_weights[1] = tap_weights[2] = tap_weights[3] =
+            std::numeric_limits<accscalar_t>::quiet_NaN();
+        return 4;
+      }
+      return 0;
+    }
+    if (input_pos == 0) {
+      tap_weights[0] = tap_weights[1] = tap_weights[2] = tap_weights[3] =
+          std::numeric_limits<accscalar_t>::quiet_NaN();
+      return 4;
+    }
+    return 0;
+  }
+  const accscalar_t floored = std::floor(real_pos);
+  int64_t base;
+  if (floored > static_cast<accscalar_t>(input_size + 1)) {
+    base = static_cast<int64_t>(input_size) + 2;
+  } else if (floored < static_cast<accscalar_t>(-3)) {
+    base = -3;
+  } else {
+    base = static_cast<int64_t>(floored);
+  }
+  const int64_t max_idx = static_cast<int64_t>(input_size - 1);
+  const int64_t lo_tap = max(min(base - 1, max_idx), int64_t{0});
+  const int64_t hi_tap = max(min(base + 2, max_idx), int64_t{0});
+  if (input_pos < lo_tap || input_pos > hi_tap) {
+    return 0;
+  }
+  accscalar_t coeffs[4];
+  get_cubic_upsampling_coefficients<accscalar_t>(coeffs, real_pos - floored);
+  int count = 0;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const int64_t clamped = max(min(base - 1 + k, max_idx), int64_t{0});
+    if (clamped == input_pos) {
+      tap_weights[count++] = coeffs[k];
+    }
+  }
+  return count;
+}
+
+template <typename scalar_t, typename accscalar_t>
+C10_LAUNCH_BOUNDS_1(256)
+__global__ void upsample_bicubic2d_backward_gather_out_frame(
+    const size_t nc,
+    const int input_height,
+    const int input_width,
+    const int output_height,
+    const int output_width,
+    const accscalar_t rheight,
+    const accscalar_t rwidth,
+    const bool align_corners,
+    scalar_t* __restrict__ idata,
+    const scalar_t* __restrict__ odata) {
+  const size_t input_plane = static_cast<size_t>(input_height) * input_width;
+  const size_t output_plane = static_cast<size_t>(output_height) * output_width;
+  const size_t nc_tiles =
+      (nc + kBicubicGatherChTile - 1) / kBicubicGatherChTile;
+  const size_t total_work = nc_tiles * input_plane;
+
+  for (size_t index = static_cast<size_t>(blockDim.x) * blockIdx.x + threadIdx.x;
+       index < total_work;
+       index += static_cast<size_t>(blockDim.x) * gridDim.x) {
+    const size_t spatial = index % input_plane;
+    const size_t nc_base = (index / input_plane) * kBicubicGatherChTile;
+    const int iw = spatial % input_width;
+    const int ih = spatial / input_width;
+
+    int h2_min, h2_max, w2_min, w2_max;
+    compute_bicubic_output_range<accscalar_t>(
+        ih, input_height, rheight, output_height, align_corners, h2_min, h2_max);
+    compute_bicubic_output_range<accscalar_t>(
+        iw, input_width, rwidth, output_width, align_corners, w2_min, w2_max);
+
+    const int n_ch = static_cast<int>(
+        min(static_cast<size_t>(kBicubicGatherChTile), nc - nc_base));
+    accscalar_t grad_sum[kBicubicGatherChTile] = {};
+
+    // Interior pixels have at most one tap per axis; border pixels can have
+    // multiple clamped taps, which must be added separately to preserve
+    // IEEE-754 non-finite (Inf * 0 = NaN) behavior matching CPU/scatter.
+    const bool is_interior =
+        (ih > 0 && ih < input_height - 1 && iw > 0 && iw < input_width - 1);
+    const bool cache_w =
+        is_interior && (w2_max - w2_min + 1) <= kBicubicGatherMaxCachedW;
+
+    int w2_idx[kBicubicGatherMaxCachedW];
+    accscalar_t wx_cache[kBicubicGatherMaxCachedW];
+    int n_w = 0;
+    if (cache_w) {
+      // wx depends only on (iw, w2): compute it once per thread (interior fast path).
+      for (int w2 = w2_min; w2 <= w2_max; ++w2) {
+        bool x_part = false;
+        const accscalar_t wx = compute_bicubic_interior_weight<accscalar_t>(
+            iw, rwidth, w2, align_corners, x_part);
+        if (x_part) {
+          w2_idx[n_w] = w2;
+          wx_cache[n_w] = wx;
+          ++n_w;
+        }
+      }
+      if (n_w > 0) {
+        for (int h2 = h2_min; h2 <= h2_max; ++h2) {
+          bool y_part = false;
+          const accscalar_t wy = compute_bicubic_interior_weight<accscalar_t>(
+              ih, rheight, h2, align_corners, y_part);
+          if (!y_part) {
+            continue;
+          }
+          const size_t row_off = static_cast<size_t>(h2) * output_width;
+          for (int wi = 0; wi < n_w; ++wi) {
+            const accscalar_t weight = wy * wx_cache[wi];
+            const size_t out_off =
+                nc_base * output_plane + row_off + w2_idx[wi];
+            if (n_ch == kBicubicGatherChTile) {
+#pragma unroll
+              for (int c = 0; c < kBicubicGatherChTile; ++c) {
+                grad_sum[c] += weight *
+                    static_cast<accscalar_t>(odata[out_off + c * output_plane]);
+              }
+            } else {
+              for (int c = 0; c < n_ch; ++c) {
+                grad_sum[c] += weight *
+                    static_cast<accscalar_t>(odata[out_off + c * output_plane]);
+              }
+            }
+          }
+        }
+      }
+    } else {
+      for (int h2 = h2_min; h2 <= h2_max; ++h2) {
+        accscalar_t wy_taps[4];
+        const int ny = compute_bicubic_border_taps<accscalar_t>(
+            ih, input_height, rheight, h2, align_corners, wy_taps);
+        if (ny == 0) {
+          continue;
+        }
+        const size_t row_off = static_cast<size_t>(h2) * output_width;
+        for (int w2 = w2_min; w2 <= w2_max; ++w2) {
+          accscalar_t wx_taps[4];
+          const int nx = compute_bicubic_border_taps<accscalar_t>(
+              iw, input_width, rwidth, w2, align_corners, wx_taps);
+          if (nx == 0) {
+            continue;
+          }
+          const size_t out_off = nc_base * output_plane + row_off + w2;
+          if (ny == 1 && nx == 1) {
+            const accscalar_t weight = wy_taps[0] * wx_taps[0];
+            for (int c = 0; c < n_ch; ++c) {
+              grad_sum[c] += weight *
+                  static_cast<accscalar_t>(odata[out_off + c * output_plane]);
+            }
+          } else {
+            for (int c = 0; c < n_ch; ++c) {
+              const accscalar_t out_val =
+                  static_cast<accscalar_t>(odata[out_off + c * output_plane]);
+              for (int iy = 0; iy < ny; ++iy) {
+                for (int ix = 0; ix < nx; ++ix) {
+                  grad_sum[c] += (out_val * wy_taps[iy]) * wx_taps[ix];
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const size_t in_off = nc_base * input_plane + spatial;
+    for (int c = 0; c < n_ch; ++c) {
+      idata[in_off + c * input_plane] = static_cast<scalar_t>(grad_sum[c]);
+    }
+  }
+}
+
+static void upsample_bicubic2d_backward_out_cuda_template_gather(
+    const Tensor& grad_input,
+    const Tensor& grad_output_,
+    IntArrayRef output_size,
+    IntArrayRef input_size,
+    bool align_corners,
+    std::optional<double> scales_h,
+    std::optional<double> scales_w) {
+  TensorArg grad_input_arg{grad_input, "grad_input", 1},
+      grad_output_arg{grad_output_, "grad_output_", 2};
+  checkAllSameGPU(__func__, {grad_output_arg, grad_input_arg});
+
+  const int output_height = output_size[0];
+  const int output_width = output_size[1];
+  const int nbatch = input_size[0];
+  const int channels = input_size[1];
+  const int input_height = input_size[2];
+  const int input_width = input_size[3];
+
+  if (grad_input.numel() == 0) {
+    return;
+  }
+
+  if (grad_output_.sizes() == grad_input.sizes()) {
+    grad_input.copy_(grad_output_);
+    return;
+  }
+
+  const auto* properties = at::cuda::getCurrentDeviceProperties();
+  const int num_threads = std::min(properties->maxThreadsPerBlock, 256);
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::ScalarType::Half, at::ScalarType::BFloat16,
+      grad_output_.scalar_type(), "upsample_bicubic2d_backward_gather", [&] {
+        using accscalar_t = at::acc_type<scalar_t, true>;
+
+        const accscalar_t rheight = area_pixel_compute_scale<accscalar_t>(
+            input_height, output_height, align_corners, scales_h);
+        const accscalar_t rwidth = area_pixel_compute_scale<accscalar_t>(
+            input_width, output_width, align_corners, scales_w);
+
+        Tensor grad_input_c = grad_input.is_contiguous()
+            ? grad_input
+            : at::empty(grad_input.sizes(), grad_input.options());
+        Tensor grad_output = grad_output_.contiguous();
+
+        const size_t nc = static_cast<size_t>(nbatch) * channels;
+        const size_t nc_tiles =
+            ceil_div(nc, static_cast<size_t>(kBicubicGatherChTile));
+        const size_t work_items =
+            nc_tiles * static_cast<size_t>(input_height) * input_width;
+        const size_t num_blocks = std::min(
+            ceil_div(work_items, static_cast<size_t>(num_threads)),
+            static_cast<size_t>(properties->maxGridSize[0]));
+        upsample_bicubic2d_backward_gather_out_frame<scalar_t, accscalar_t>
+            <<<num_blocks, num_threads, 0, stream>>>(
+                nc,
+                input_height,
+                input_width,
+                output_height,
+                output_width,
+                rheight,
+                rwidth,
+                align_corners,
+                grad_input_c.mutable_data_ptr<scalar_t>(),
+                grad_output.const_data_ptr<scalar_t>());
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        if (!grad_input.is_contiguous()) {
+          grad_input.copy_(grad_input_c);
+        }
+      });
+}
+#endif
 
 // Backward (adjoint) operation 1 <- 2 (accumulates)
 template <typename scalar_t, typename accscalar_t>
@@ -384,11 +783,33 @@ TORCH_IMPL_FUNC(upsample_bicubic2d_backward_out_cuda) (
     std::optional<double> scales_h,
     std::optional<double> scales_w,
     const Tensor& grad_input) {
+#ifdef USE_ROCM
   // See Note [Writing Nondeterministic Operations]
   // Nondeterministic because of atomicAdd usage
   globalContext().alertNotDeterministic("upsample_bicubic2d_backward_out_cuda");
   upsample_bicubic2d_backward_out_cuda_template(
       grad_input, grad_output, output_size, input_size, align_corners, scales_h, scales_w);
+#else
+  // Gather backward is deterministic (zero atomics) and parallelizes across
+  // N*C*H_in*W_in. Always use it in deterministic mode; in default mode, use
+  // it when per-thread gather work is bounded and half/bf16 CAS atomics or
+  // multi-channel parallelism favor gather over scatter.
+  const double area_ratio =
+      (static_cast<double>(output_size[0]) * output_size[1]) /
+      std::max(1.0, static_cast<double>(input_size[2]) * input_size[3]);
+  const int64_t nc = input_size[0] * input_size[1];
+  const bool is_low_prec = grad_output.scalar_type() == at::ScalarType::Half ||
+      grad_output.scalar_type() == at::ScalarType::BFloat16;
+  const bool use_gather = globalContext().deterministicAlgorithms() ||
+      (is_low_prec ? area_ratio <= 16.0 : (area_ratio <= 4.0 && nc >= 8));
+  if (use_gather) {
+    upsample_bicubic2d_backward_out_cuda_template_gather(
+        grad_input, grad_output, output_size, input_size, align_corners, scales_h, scales_w);
+  } else {
+    upsample_bicubic2d_backward_out_cuda_template(
+        grad_input, grad_output, output_size, input_size, align_corners, scales_h, scales_w);
+  }
+#endif
 }
 
 } // namespace at::native

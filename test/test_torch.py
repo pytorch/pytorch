@@ -1745,10 +1745,155 @@ class TestTorchDeviceType(TestCase):
             align_corners=False)
         grad = torch.ones_like(res)
 
+        should_alert = (
+            device_type in NONDETERMINISTIC_ALERT_DEVICES
+            and not (device_type == "cuda" and not TEST_WITH_ROCM)
+        )
         self.check_nondeterministic_alert(
             lambda: res.backward(grad),
             f'upsample_bicubic2d_backward_out_{device_type}',
-            device_type in NONDETERMINISTIC_ALERT_DEVICES)
+            should_alert)
+
+    @onlyCUDA
+    @skipIfRocm
+    @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
+    @parametrize("case", [
+        {"name": "nchw_fp32_up", "shape": (2, 8, 4, 5), "size": (9, 12),
+         "dtype": torch.float32, "align_corners": False, "channels_last": False},
+        {"name": "nchw_fp32_align", "shape": (2, 8, 4, 5), "size": (9, 12),
+         "dtype": torch.float32, "align_corners": True, "channels_last": False},
+        {"name": "nchw_fp32_down", "shape": (1, 16, 12, 10), "size": (5, 7),
+         "dtype": torch.float32, "align_corners": False, "channels_last": False},
+        {"name": "nchw_fp16_cl_in", "shape": (1, 8, 4, 5), "size": (8, 10),
+         "dtype": torch.float16, "align_corners": False, "channels_last": True},
+        {"name": "nchw_bf16_cl_in", "shape": (1, 8, 4, 5), "size": (8, 10),
+         "dtype": torch.bfloat16, "align_corners": False, "channels_last": True},
+        {"name": "nchw_fp64", "shape": (1, 8, 4, 5), "size": (8, 10),
+         "dtype": torch.float64, "align_corners": False, "channels_last": False},
+        {"name": "nchw_uncached_w_up7x", "shape": (1, 5, 4, 4), "size": (28, 28),
+         "dtype": torch.float32, "align_corners": False, "channels_last": False},
+        {"name": "scale_factor_recompute_true", "shape": (1, 3, 4, 5),
+         "scale_factor": (1.7, 2.0), "dtype": torch.float32,
+         "align_corners": False, "recompute_scale_factor": True},
+        {"name": "scale_factor_recompute_false", "shape": (1, 3, 4, 5),
+         "scale_factor": (1.7, 2.3), "dtype": torch.float32,
+         "align_corners": False, "recompute_scale_factor": False},
+        {"name": "input_1x1", "shape": (1, 4, 1, 1), "size": (5, 6),
+         "dtype": torch.float32, "align_corners": False, "channels_last": False},
+        {"name": "output_1x1_align", "shape": (1, 4, 5, 6), "size": (1, 1),
+         "dtype": torch.float32, "align_corners": True, "channels_last": False},
+    ], name_fn=lambda case: case["name"])
+    def test_deterministic_interpolate_bicubic_gather(self, device, case):
+        from torch._decomp import decompositions
+
+        dtype = case["dtype"]
+        atol, rtol = {
+            torch.float16: (1e-2, 1e-2),
+            torch.bfloat16: (5e-2, 5e-2),
+            torch.float32: (1e-5, 1e-5),
+            torch.float64: (1e-10, 1e-10),
+        }[dtype]
+        channels_last = case.get("channels_last", False)
+        memory_format = (
+            torch.channels_last if channels_last else torch.contiguous_format
+        )
+        n, c = case["shape"][0], case["shape"][1]
+        interp_kwargs = {"mode": "bicubic", "align_corners": case["align_corners"]}
+        if "size" in case:
+            interp_kwargs["size"] = case["size"]
+            output_spatial = case["size"]
+        else:
+            interp_kwargs["scale_factor"] = case["scale_factor"]
+            interp_kwargs["recompute_scale_factor"] = case["recompute_scale_factor"]
+            _, _, h, w = case["shape"]
+            sh, sw = case["scale_factor"]
+            output_spatial = (int(h * sh), int(w * sw))
+
+        input = torch.randn(
+            *case["shape"], device=device, dtype=dtype
+        ).contiguous(memory_format=memory_format).requires_grad_()
+        output_grad = torch.randn(
+            n, c, *output_spatial, device=device, dtype=dtype
+        ).contiguous(memory_format=memory_format)
+
+        grad = None
+        with DeterministicGuard(True), unittest.mock.patch.object(
+            decompositions,
+            "upsample_bicubic2d_vec",
+            side_effect=AssertionError("CUDA should use the native deterministic kernel"),
+        ):
+            for _ in range(3):
+                input.grad = None
+                output = torch.nn.functional.interpolate(input, **interp_kwargs)
+                output.backward(output_grad)
+                if grad is None:
+                    grad = input.grad.detach().clone()
+                else:
+                    self.assertEqual(grad, input.grad, atol=0, rtol=0)
+
+        ref_in = input.detach().cpu().contiguous().requires_grad_()
+        ref_out = torch.nn.functional.interpolate(ref_in, **interp_kwargs)
+        ref_out.backward(output_grad.cpu().contiguous())
+        self.assertEqual(grad.cpu(), ref_in.grad, atol=atol, rtol=rtol)
+
+    @onlyCUDA
+    @skipIfRocm
+    @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
+    def test_interpolate_bicubic_backward_edge_cases(self, device):
+        # 1. Default mode (non-deterministic): gather (ratio <= 4) and scatter fallback (> 4 fp32).
+        for in_sz, out_sz, dt in (
+            ((1, 8, 6, 7), (10, 11), torch.bfloat16),
+            ((1, 3, 2, 2), (24, 24), torch.float32),
+        ):
+            x = torch.randn(*in_sz, device=device, dtype=dt, requires_grad=True)
+            dy = torch.randn(in_sz[0], in_sz[1], *out_sz, device=device, dtype=dt)
+            torch.nn.functional.interpolate(x, size=out_sz, mode="bicubic", align_corners=False).backward(dy)
+            xr = x.detach().cpu().requires_grad_()
+            torch.nn.functional.interpolate(xr, size=out_sz, mode="bicubic", align_corners=False).backward(dy.cpu())
+            tol = 5e-2 if dt == torch.bfloat16 else 1e-4
+            self.assertEqual(x.grad.cpu(), xr.grad, atol=tol, rtol=tol)
+
+        # 2. Non-contiguous grad_input via .grad_input out overload.
+        go = torch.randn(1, 8, 9, 11, device=device, dtype=torch.float32)
+        gi_buf = torch.empty(1, 8, 5, 14, device=device, dtype=torch.float32)[:, :, :, ::2]
+        with DeterministicGuard(True):
+            torch.ops.aten.upsample_bicubic2d_backward.grad_input(
+                go, (9, 11), (1, 8, 5, 7), False, None, None, grad_input=gi_buf
+            )
+        ref = torch.ops.aten.upsample_bicubic2d_backward(
+            go.cpu(), (9, 11), (1, 8, 5, 7), False, None, None
+        )
+        self.assertEqual(gi_buf.cpu(), ref, atol=1e-5, rtol=1e-5)
+
+        # 3. Border Inf gradient preserves IEEE-754 NaN/Inf pattern matching CPU.
+        for align in (False, True):
+            x = torch.randn(1, 2, 4, 4, device=device, dtype=torch.float32, requires_grad=True)
+            dy = torch.zeros(1, 2, 8, 8, device=device, dtype=torch.float32)
+            dy[0, 0, 0, 0] = float("inf")
+            dy[0, 1, 7, 7] = float("-inf")
+            with DeterministicGuard(True):
+                torch.nn.functional.interpolate(
+                    x, size=(8, 8), mode="bicubic", align_corners=align
+                ).backward(dy)
+            xr = x.detach().cpu().requires_grad_()
+            torch.nn.functional.interpolate(
+                xr, size=(8, 8), mode="bicubic", align_corners=align
+            ).backward(dy.cpu())
+            self.assertEqual(x.grad.cpu().isnan(), xr.grad.isnan())
+            self.assertEqual(x.grad.cpu().isinf(), xr.grad.isinf())
+
+        # 4. Tiny positive scales_h/scales_w with unequal sizes (avoids same-size copy)
+        # must not overflow int base + 2 inside compute_bicubic_border_taps.
+        go_tiny = torch.ones(1, 2, 5, 6, device=device, dtype=torch.float32)
+        with DeterministicGuard(True):
+            gi_tiny = torch.ops.aten.upsample_bicubic2d_backward(
+                go_tiny, (5, 6), (1, 2, 4, 4), False, 1e-10, 1e-10
+            )
+        ref_tiny = torch.ops.aten.upsample_bicubic2d_backward(
+            go_tiny.cpu(), (5, 6), (1, 2, 4, 4), False, 1e-10, 1e-10
+        )
+        self.assertEqual(gi_tiny.cpu(), ref_tiny, atol=1e-4, rtol=1e-4)
+        self.assertEqual(gi_tiny[0, 0, 3, 3].item(), 30.0)
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_deterministic_interpolate_bicubic(self, device):

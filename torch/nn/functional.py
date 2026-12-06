@@ -5422,9 +5422,11 @@ def interpolate(  # noqa: F811
         # deterministic-algorithms query or the dynamic import below.
         if not torch.jit.is_scripting():
             # Select the decomposition during forward so autograd records its
-            # deterministic backward. The native CPU backward is deterministic.
+            # deterministic backward. Native CPU, MPS, and non-HIP CUDA
+            # backwards are deterministic.
             if (
                 input.device.type not in ("cpu", "mps")
+                and not (input.is_cuda and torch.version.hip is None)
             ) and torch.are_deterministic_algorithms_enabled():
                 # The decomposition accumulates through deterministic index_put.
                 # Import it lazily: a top-level import creates a cycle, while a
