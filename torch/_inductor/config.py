@@ -2534,7 +2534,6 @@ class triton:
     #   - max_tiles > 3 is experimental and may have bugs
 
     #  We use a max of 3 if coalesce_tiling_analysis is True, and 2 otherwise.
-    #  Note - coalesce_tiling_analysis does not yet apply to dynamic shapes.
     max_tiles: int | None = None
 
     # Prefer higher dimensional tilings. This simplifies indexing expressions, making
