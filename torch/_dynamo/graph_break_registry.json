@@ -6768,6 +6768,16 @@
       ]
     }
   ],
+  "GB9051": [
+    {
+      "Gb_type": "Unsupported Tensor._base access on view graph input",
+      "Context": "tp_getattro_impl {owner or self} _base",
+      "Explanation": "Reading `._base` on a view graph input (or a view derived from one) cannot be traced into the FX graph when the owning input is ambiguous or lacks subguards.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB9182": [
     {
       "Gb_type": "setattr() on Parameter.data with different shape",

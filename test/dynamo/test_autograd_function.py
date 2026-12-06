@@ -3699,6 +3699,200 @@ class GraphModule(torch.nn.Module):
         res = opt_fn(x)
         self.assertEqual(res, ref)
 
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_view_input_base_attr_autograd_fn(self, backend):
+        """Reading ._base on a view graph input in autograd.Function must not crash AOTAutograd."""
+
+        class InspectBaseFn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, w):
+                param = w if w._base is None else w._base
+                if not param.is_leaf or not param.requires_grad:
+                    raise ValueError("expected leaf parameter")
+                ctx.grad_dtype = param.grad_dtype
+                return x * 2
+
+            @staticmethod
+            def backward(ctx, g):
+                return g * 2, None
+
+        class Mod(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.randn(2, 3, 4))
+
+            def forward(self, x):
+                return InspectBaseFn.apply(x, self.w.flatten(0, 1)) + 1
+
+        mod = Mod()
+        x = torch.randn(6, 4, requires_grad=True)
+        torch._dynamo.reset()
+        compiled_mod = torch.compile(mod, backend=backend)
+        self.assertEqual(compiled_mod(x), x * 2 + 1)
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_view_input_base_attr_guards_and_aliasing(self, backend):
+        """._base on direct graph inputs guards leaf vs view in both orders and preserves aliasing."""
+
+        def branch_on_base(w):
+            w2 = w.contiguous()
+            if w2._base is None:
+                return w2.sum()
+            return w2.sum() + w2._base.sum() * 3
+
+        # Same shape [6, 4], same Tensor type, so only the ._base guard distinguishes leaf vs view.
+        base1 = torch.randn(2, 3, 4)
+        base2 = torch.randn(2, 3, 4)
+        view1 = base1.flatten(0, 1)
+        view2 = base2.flatten(0, 1)
+        leaf = torch.randn(6, 4)
+
+        # Order 1: leaf -> view -> view (2 frames: repeat view must not recompile).
+        torch._dynamo.reset()
+        cnt = torch._dynamo.testing.CompileCounterWithBackend(backend)
+        cfn = torch.compile(branch_on_base, fullgraph=True, backend=cnt)
+        self.assertEqual(cfn(leaf), branch_on_base(leaf))
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertEqual(cfn(view1), branch_on_base(view1))
+        self.assertEqual(cnt.frame_count, 2)
+        self.assertEqual(cfn(view2), branch_on_base(view2))
+        self.assertEqual(cnt.frame_count, 2)
+
+        # Order 2: view -> leaf -> view (2 frames).
+        torch._dynamo.reset()
+        cnt2 = torch._dynamo.testing.CompileCounterWithBackend(backend)
+        cfn2 = torch.compile(branch_on_base, fullgraph=True, backend=cnt2)
+        self.assertEqual(cfn2(view1), branch_on_base(view1))
+        self.assertEqual(cnt2.frame_count, 1)
+        self.assertEqual(cfn2(leaf), branch_on_base(leaf))
+        self.assertEqual(cnt2.frame_count, 2)
+        self.assertEqual(cfn2(view2), branch_on_base(view2))
+        self.assertEqual(cnt2.frame_count, 2)
+
+        # In-place mutation through ._base and through the view both preserve aliasing.
+        def mutate_base(w):
+            w._base.add_(1.0)
+            return w * 2
+
+        def mutate_view(w):
+            w.mul_(2.0)
+            return w._base.sum()
+
+        b_e = torch.ones(4, 6)
+        b_c = b_e.clone()
+        self.assertEqual(
+            torch.compile(mutate_base, fullgraph=True, backend=backend)(b_c[1:3]),
+            mutate_base(b_e[1:3]),
+        )
+        self.assertEqual(b_c, b_e)
+
+        b_e2 = torch.ones(4, 6)
+        b_c2 = b_e2.clone()
+        self.assertEqual(
+            torch.compile(mutate_view, fullgraph=True, backend=backend)(b_c2[1:3]),
+            mutate_view(b_e2[1:3]),
+        )
+        self.assertEqual(b_c2, b_e2)
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    def test_view_input_base_attr_derived_views_and_synthetic_inputs(self, backend):
+        """Derived in-graph views guard leaf->view, disambiguate bases, and keep from_numpy/Parameter working."""
+        import numpy as np
+
+        # 1. Derived view leaf -> view of identical shape/stride/offset must recompile (2 frames).
+        def derived_view_base(w):
+            return w.view(-1)._base.sum()
+
+        torch._dynamo.reset()
+        cnt = torch._dynamo.testing.CompileCounterWithBackend(backend)
+        cdv = torch.compile(derived_view_base, fullgraph=True, backend=cnt)
+        true_leaf = torch.ones(2, 6)
+        b_sub = torch.arange(24, dtype=torch.float32).reshape(4, 6).clone()
+        self.assertEqual(cdv(true_leaf), derived_view_base(true_leaf))
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertEqual(cdv(b_sub[0:2]), derived_view_base(b_sub[0:2]))
+        self.assertEqual(cnt.frame_count, 2)
+
+        # 2. Both the base tensor and its view passed as graph inputs, with base used first.
+        def base_and_view(base, w):
+            s = base.sum()
+            return s + w.view(-1)._base.sum() * 3
+
+        torch._dynamo.reset()
+        cbv = torch.compile(base_and_view, fullgraph=True, backend=backend)
+        self.assertEqual(cbv(b_sub, b_sub[1:3]), base_and_view(b_sub, b_sub[1:3]))
+
+        # 3. Two view inputs sharing a base on call 1, then coming from two distinct bases on call 2
+        # (including multi-input view ops like meshgrid and keyword reshape).
+        def two_views(a, b):
+            return a.view(-1)._base.sum() + b.view(-1)._base.sum() * 3
+
+        torch._dynamo.reset()
+        ctv = torch.compile(two_views, fullgraph=True, backend=backend)
+        b_other = (torch.arange(24, dtype=torch.float32) + 100.0).reshape(4, 6).clone()
+        self.assertEqual(ctv(b_sub[0:2], b_sub[2:4]), two_views(b_sub[0:2], b_sub[2:4]))
+        self.assertEqual(
+            ctv(b_sub[0:2], b_other[2:4]), two_views(b_sub[0:2], b_other[2:4])
+        )
+
+        def meshgrid_views(a, b):
+            x, y = torch.meshgrid(a, b, indexing="ij")
+            return y._base.sum() * 3 + x._base.sum()
+
+        torch._dynamo.reset()
+        cnt_mg = torch._dynamo.testing.CompileCounterWithBackend(backend)
+        cmg = torch.compile(meshgrid_views, fullgraph=True, backend=cnt_mg)
+        self.assertEqual(
+            cmg(b_sub[0, :3], b_sub[1, :3]), meshgrid_views(b_sub[0, :3], b_sub[1, :3])
+        )
+        self.assertEqual(
+            cmg(b_sub[0, :3], b_other[1, :3]),
+            meshgrid_views(b_sub[0, :3], b_other[1, :3]),
+        )
+        self.assertEqual(cnt_mg.frame_count, 2)
+
+        # Keyword reshape leaf -> same-shape view must recompile (2 frames).
+        def kw_reshape_base(w):
+            return torch.reshape(input=w, shape=(-1,))._base.sum()
+
+        torch._dynamo.reset()
+        cnt_kw = torch._dynamo.testing.CompileCounterWithBackend(backend)
+        ckw = torch.compile(kw_reshape_base, fullgraph=True, backend=cnt_kw)
+        self.assertEqual(ckw(true_leaf), kw_reshape_base(true_leaf))
+        self.assertEqual(ckw(b_sub[0:2]), kw_reshape_base(b_sub[0:2]))
+        self.assertEqual(cnt_kw.frame_count, 2)
+
+        # Dynamic SymInt tracked_fake alongside an in-graph view must not crash.
+        def symint_and_view(x, n):
+            z = torch.zeros(n)
+            v = torch.zeros(4, 6)[0:2]
+            return x.sum() + z.sum() + (1.0 if v._base is not None else 0.0)
+
+        torch._dynamo.reset()
+        csym = torch.compile(symint_and_view, fullgraph=True, backend=backend)
+        self.assertEqual(csym(torch.ones(2), 3), symint_and_view(torch.ones(2), 3))
+        self.assertEqual(csym(torch.ones(2), 4), symint_and_view(torch.ones(2), 4))
+
+        # 4. Non-view synthetic graph inputs (nn.Parameter) and from_numpy keep working fullgraph.
+        def from_numpy_base(a):
+            t = torch.from_numpy(a)
+            return t * 2 if t._base is None else t * 3
+
+        arr = np.ones((6, 4), dtype=np.float32)
+        self.assertEqual(
+            torch.compile(from_numpy_base, fullgraph=True, backend=backend)(arr),
+            from_numpy_base(arr),
+        )
+
+        def nn_param_base(t):
+            p = torch.nn.Parameter(t)
+            return p * 2 if p._base is None else p * 3
+
+        self.assertEqual(
+            torch.compile(nn_param_base, fullgraph=True, backend=backend)(true_leaf),
+            nn_param_base(true_leaf),
+        )
+
 
 class SinWithZeroJvp(torch.autograd.Function):
     """Custom rules deliberately return zeros so that dropping one is visible."""

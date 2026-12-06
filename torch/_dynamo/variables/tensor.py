@@ -911,6 +911,75 @@ class TensorVariable(VariableTracker):
         else:
             return variables.ConstantVariable.create(None)
 
+    def method_attr__base(
+        self, tx: "InstructionTranslatorBase"
+    ) -> VariableTracker | None:
+        # AOTAutograd strips ._base on graph-input views, so tracing getattr(t, "_base")
+        # into the FX graph evaluates to None on view graph inputs (crashing AOTAutograd)
+        # or to the input view instead of its real base on derived in-graph views.
+        owner: TensorVariable | None = None
+        ambiguous_view = False
+        if self.source is not None:
+            if type(self) is TensorVariable:
+                owner = self
+        else:
+            alias = self._sourced_alias(tx)
+            if (
+                alias is not None
+                and type(alias) is TensorVariable
+                and alias.source is not None
+            ):
+                owner = alias
+
+        fake_val = get_fake_value(self.as_proxy().node, tx)
+        is_view = isinstance(fake_val, torch.Tensor) and fake_val._is_view()
+
+        if owner is None and is_view and fake_val._base is not None:
+            # In-graph view derived from graph input(s): realize ._base on any
+            # leaf input matching fake_val._base (installing NONE_MATCH so a later
+            # same-shape view recompiles) and on every view input sharing the same
+            # fake base (installing identity/aliasing guards so later distinct bases
+            # recompile).
+            view_owners: list[TensorVariable] = []
+            for tf in tx.output.tracked_fakes:
+                cand = tx.output.input_source_to_var.get(tf.source)
+                if type(cand) is not TensorVariable or not isinstance(
+                    tf.fake, torch.Tensor
+                ):
+                    continue
+                if tf.fake is fake_val._base and cand.source.subguards_allowed():
+                    cand.dynamic_getattr(tx, "_base").realize()
+                elif tf.fake._base is fake_val._base:
+                    view_owners.append(cand)
+            if view_owners:
+                if all(o.source.subguards_allowed() for o in view_owners):
+                    lifted = [
+                        o.dynamic_getattr(tx, "_base").realize() for o in view_owners
+                    ]
+                    return lifted[0]
+                ambiguous_view = True
+
+        if owner is not None:
+            if owner.source.subguards_allowed():
+                return owner.dynamic_getattr(tx, "_base")
+            if not is_view:
+                return None
+            ambiguous_view = True
+
+        if ambiguous_view:
+            unimplemented(
+                gb_type="Unsupported Tensor._base access on view graph input",
+                context=f"tp_getattro_impl {owner or self} _base",
+                explanation=(
+                    "Reading `._base` on a view graph input (or a view derived from one) "
+                    "cannot be traced into the FX graph when the owning input is "
+                    "ambiguous or lacks subguards."
+                ),
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
+
+        return None
+
     def method_attr__version(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         from ..tensor_version_op import _tensor_version
 
