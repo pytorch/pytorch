@@ -937,6 +937,11 @@ class FileSystemReader(StorageReader):
                         target_tensor = self._resolve_item(req, tensor, planner)
                         target_tensor.copy_(tensor)
                         planner.commit_tensor(req, target_tensor)
+                        del tensor, target_tensor
+                    # Free the decoded item before the next one is read. Left to
+                    # the next iteration, it stays alive while that item is
+                    # decoded, adding the size of an item to the load's peak.
+                    del item
 
         fut: Future = Future()
         fut.set_result(None)

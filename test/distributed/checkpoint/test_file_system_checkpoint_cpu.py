@@ -4,6 +4,7 @@ import io
 import os
 import sys
 import tempfile
+import weakref
 from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any, IO
@@ -157,6 +158,41 @@ class TestDistributedStateDictSaveLoad(TestCase):
             )
 
             assert_state_dict_equal(self, state_dict_to_load_to, state_dict_to_save)
+
+
+class _DecodedItemTrackingReader(FileSystemReader):
+    """Records, as each item is read, whether the last decoded tensor is alive."""
+
+    def __init__(self, path: str) -> None:
+        super().__init__(path=path)
+        self.last_decoded: weakref.ref | None = None
+        self.last_alive_at_next_read: list[bool] = []
+
+    def _load_item(self, req, stream):
+        if self.last_decoded is not None:
+            self.last_alive_at_next_read.append(self.last_decoded() is not None)
+        item = super()._load_item(req, stream)
+        if isinstance(item, torch.Tensor):
+            self.last_decoded = weakref.ref(item)
+        return item
+
+
+class TestFileSystemReaderFreesDecodedItems(TestCase):
+    def test_read_data_frees_decoded_tensor_before_next_read(self) -> None:
+        """read_data copies each decoded tensor into its destination; it must
+        free the tensor before decoding the next item, or the load holds two
+        decoded items at once."""
+        with tempfile.TemporaryDirectory() as path:
+            state_dict = {f"w{i}": torch.randn(64, 64) for i in range(3)}
+            save(state_dict, checkpoint_id=path, no_dist=True)
+            state_dict_to_load_to = {
+                k: torch.zeros_like(v) for k, v in state_dict.items()
+            }
+            reader = _DecodedItemTrackingReader(path)
+            load(state_dict_to_load_to, storage_reader=reader, no_dist=True)
+
+            self.assertEqual(reader.last_alive_at_next_read, [False, False])
+            assert_state_dict_equal(self, state_dict_to_load_to, state_dict)
 
 
 class TestDistributedStateDictSaveLoadRot13(TestCase):
