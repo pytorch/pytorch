@@ -707,6 +707,9 @@ class LoopOrderingTest(TestCase):
         actual = torch.compile(f)(x.clone())
         self.assertEqual(expect, actual)
         self.assertEqual(2, metrics.generated_kernel_count)
+        # The reorder is still tried, and counted, before the fusion is refused;
+        # can_fuse then rolls it back.
+        self.assertGreaterEqual(metrics.num_loop_reordering, 1)
 
     def test_pruned_weak_dep_after_reorder_for_other_node(self):
         """
@@ -727,9 +730,11 @@ class LoopOrderingTest(TestCase):
         actual, (code,) = run_and_get_code(torch.compile(f), x.clone())
         self.assertEqual(expect, actual)
         self.assertEqual(2, metrics.generated_kernel_count)
+        self.assertGreaterEqual(metrics.num_loop_reordering, 1)
         # Whether the race shows in the values depends on the schedule of the
-        # blocks: check that no kernel reads x while writing it.
-        FileCheck().check_not("(arg0_1, arg0_1,").run(code)
+        # blocks: check that the kernel that writes x reads the transpose from
+        # a buffer of its own, with x only as its output.
+        FileCheck().check_regex(r"\.run\(buf\d+, arg0_1, \d").run(code)
 
     def test_keep_fake_dep(self):
         """
