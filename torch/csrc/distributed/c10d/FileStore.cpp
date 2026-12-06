@@ -15,8 +15,11 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <limits>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -262,10 +265,16 @@ class File {
   int fd_;
 };
 
-off_t refresh(
+// Internal record keys cannot collide with user keys, which begin with '/'.
+constexpr std::string_view kQueuePushPrefix = "queue_push/";
+constexpr std::string_view kQueuePopPrefix = "queue_pop/";
+constexpr auto kFilePollInterval = std::chrono::milliseconds(10);
+
+void refresh(
     File& file,
-    off_t pos,
+    off_t& pos,
     std::unordered_map<std::string, std::vector<uint8_t>>& cache,
+    std::unordered_map<std::string, std::deque<std::vector<uint8_t>>>& queues,
     const std::string& deletePrefix) {
   auto size = file.size();
   if (size != pos) {
@@ -277,6 +286,19 @@ off_t refresh(
       file.read(tmpValue);
       if (tmpKey.starts_with(deletePrefix)) {
         cache.erase(tmpKey.substr(deletePrefix.size()));
+      } else if (tmpKey.starts_with(kQueuePushPrefix)) {
+        queues[tmpKey.substr(kQueuePushPrefix.size())].push_back(
+            std::move(tmpValue));
+      } else if (tmpKey.starts_with(kQueuePopPrefix)) {
+        auto it = queues.find(tmpKey.substr(kQueuePopPrefix.size()));
+        TORCH_CHECK_WITH(
+            DistStoreError,
+            it != queues.end() && !it->second.empty(),
+            "Invalid FileStore queue pop record");
+        it->second.pop_front();
+        if (it->second.empty()) {
+          queues.erase(it);
+        }
       } else {
         cache[tmpKey] = std::move(tmpValue);
       }
@@ -284,7 +306,6 @@ off_t refresh(
     }
   }
   file.seek(0, SEEK_SET);
-  return pos;
 }
 
 } // namespace
@@ -355,7 +376,7 @@ std::vector<uint8_t> FileStore::compareSet(
   auto lock = file.lockExclusive();
   // Always refresh since even though the key exists in the cache,
   // it might be outdated
-  pos_ = refresh(file, pos_, cache_, deletePrefix_);
+  refresh(file, pos_, cache_, queues_, deletePrefix_);
   const auto it = cache_.find(regKey);
   if ((it == cache_.end() && expectedValue.empty()) ||
       (it != cache_.end() && it->second == expectedValue)) {
@@ -401,7 +422,7 @@ std::vector<uint8_t> FileStore::get(const std::string& key) {
     }
     // Always refresh since even though the key exists in the cache,
     // it might be outdated
-    pos_ = refresh(file, pos_, cache_, deletePrefix_);
+    refresh(file, pos_, cache_, queues_, deletePrefix_);
     if (auto it = cache_.find(regKey); it != cache_.end()) {
       return it->second;
     }
@@ -412,7 +433,7 @@ int64_t FileStore::addHelper(const std::string& key, int64_t i) {
   std::unique_lock<std::mutex> l(activeFileOpLock_);
   File file(path_, O_RDWR | O_CREAT, timeout_);
   auto lock = file.lockExclusive();
-  pos_ = refresh(file, pos_, cache_, deletePrefix_);
+  refresh(file, pos_, cache_, queues_, deletePrefix_);
 
   const auto& value = cache_[key];
   int64_t ti = i;
@@ -439,7 +460,7 @@ int64_t FileStore::getNumKeys() {
   std::unique_lock<std::mutex> l(activeFileOpLock_);
   File file(path_, O_RDONLY, timeout_);
   auto lock = file.lockShared();
-  pos_ = refresh(file, pos_, cache_, deletePrefix_);
+  refresh(file, pos_, cache_, queues_, deletePrefix_);
   return static_cast<int64_t>(cache_.size());
 }
 
@@ -458,11 +479,13 @@ bool FileStore::check(const std::vector<std::string>& keys) {
   std::unique_lock<std::mutex> l(activeFileOpLock_);
   File file(path_, O_RDONLY, timeout_);
   auto lock = file.lockShared();
-  pos_ = refresh(file, pos_, cache_, deletePrefix_);
+  refresh(file, pos_, cache_, queues_, deletePrefix_);
 
   for (const auto& key : keys) {
     std::string regKey = regularPrefix_ + key;
-    if (!cache_.contains(regKey)) {
+    const auto queue = queues_.find(key);
+    if (!cache_.contains(regKey) &&
+        (queue == queues_.end() || queue->second.empty())) {
       return false;
     }
   }
@@ -496,13 +519,80 @@ std::vector<std::string> FileStore::listKeys() {
   std::unique_lock<std::mutex> l(activeFileOpLock_);
   File file(path_, O_RDONLY, timeout_);
   auto lock = file.lockShared();
-  pos_ = refresh(file, pos_, cache_, deletePrefix_);
+  refresh(file, pos_, cache_, queues_, deletePrefix_);
   std::vector<std::string> keys;
   keys.reserve(cache_.size());
   for (const auto& kv : cache_) {
     keys.push_back(kv.first.substr(regularPrefix_.size()));
   }
   return keys;
+}
+
+void FileStore::queuePush(
+    const std::string& key,
+    const std::vector<uint8_t>& value) {
+  constexpr size_t kMaxFieldSize = std::numeric_limits<uint32_t>::max();
+  TORCH_CHECK_WITH(
+      DistStoreError,
+      key.size() <= kMaxFieldSize - kQueuePushPrefix.size() &&
+          value.size() <= kMaxFieldSize,
+      "FileStore queue key or value exceeds the file format limit");
+  std::unique_lock<std::mutex> guard(activeFileOpLock_);
+  File file(path_, O_RDWR | O_CREAT, timeout_);
+  auto lock = file.lockExclusive();
+  file.seek(0, SEEK_END);
+  file.write(std::string(kQueuePushPrefix) + key);
+  file.write(value);
+}
+
+std::optional<std::vector<uint8_t>> FileStore::tryQueuePop(
+    const std::string& key) {
+  std::unique_lock<std::mutex> guard(activeFileOpLock_);
+  File file(path_, O_RDWR, timeout_);
+  auto lock = file.lockExclusive();
+  refresh(file, pos_, cache_, queues_, deletePrefix_);
+  const auto it = queues_.find(key);
+  if (it == queues_.end() || it->second.empty()) {
+    return std::nullopt;
+  }
+
+  // Append the pop while the lock still protects our observation of the head.
+  auto value = it->second.front();
+  file.seek(0, SEEK_END);
+  file.write(std::string(kQueuePopPrefix) + key);
+  file.write(std::vector<uint8_t>{});
+  return value;
+}
+
+std::vector<uint8_t> FileStore::queuePop(const std::string& key, bool block) {
+  const auto timeout = timeout_;
+  const auto start = std::chrono::steady_clock::now();
+  while (true) {
+    if (auto value = tryQueuePop(key)) {
+      return std::move(*value);
+    }
+    TORCH_CHECK_WITH(DistQueueEmptyError, block, "queue is empty");
+    if (timeout == kNoTimeout) {
+      std::this_thread::sleep_for(kFilePollInterval);
+      continue;
+    }
+    const auto remaining = start + timeout - std::chrono::steady_clock::now();
+    TORCH_CHECK_WITH(
+        DistStoreError, remaining > decltype(remaining)::zero(), "Wait timeout");
+    std::this_thread::sleep_for(std::min(
+        remaining,
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            kFilePollInterval)));
+  }
+}
+
+int64_t FileStore::queueLen(const std::string& key) {
+  std::unique_lock<std::mutex> guard(activeFileOpLock_);
+  File file(path_, O_RDONLY, timeout_);
+  auto lock = file.lockShared();
+  refresh(file, pos_, cache_, queues_, deletePrefix_);
+  const auto it = queues_.find(key);
+  return it == queues_.end() ? 0 : static_cast<int64_t>(it->second.size());
 }
 
 } // namespace c10d
