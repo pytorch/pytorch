@@ -1744,7 +1744,6 @@ class TestSDPAFailureModes(NNTestCase):
                                    lambda: torch.nn.functional.scaled_dot_product_attention(q, k, v))
 
     @onlyAccelerator
-    @skipIfXpu(msg="torch-xpu-ops/issues/4915")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FUSED_ATTENTION, "Does not support fused scaled dot product attention")
     @parametrize(
         "kernel",
@@ -1935,7 +1934,6 @@ class TestSDPAFailureModes(NNTestCase):
         "kernel",
         PLATFORM_SPECIFIC_SDPA,
     )
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/3128")
     def test_invalid_fused_inputs_invalid_dtype(self, device, kernel: SDPBackend):
         with sdpa_kernel(backends=[kernel]):
             # Invalid dtype for both Flash Attention and Mem Efficient Attention
@@ -6728,7 +6726,6 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
     @parametrize("enable_gqa,n_heads", [(True, [16, 8]), (True, [10, 2]), (False, [4, 4])])
     @parametrize("sdpa_backend", ["aotriton", "ck"] if PLATFORM_SUPPORTS_CK_SDPA else ["aotriton"])
     @tf32_enabled()
-    @skipIfXpu(msg="Flash backend variants (aotriton/ck) and head_dim>=192 paths not supported on XPU; tracked in torch-xpu-ops")
     @decorateIf(
         unittest.skip('Flash attention on SM86-SM89 and SM120-SM121 for head_dim > 192 is currently disabled'),
         lambda p: not TEST_WITH_ROCM and (isSM8XDevice or isSM120Device) and (p['head_dim'] in range(193, 256 + 1)),
@@ -6914,10 +6911,6 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         unittest.skip('Flash V2 does not accept is_casual when seq_len_q != seq_len_k'),
         lambda p: p['fused_kernel'] == SDPBackend.FLASH_ATTENTION and p['is_causal'] and (p['seq_len_q'] != p['seq_len_k']),
     )
-    @decorateIf(
-        unittest.skip('XPU flash kernel limits (head_dim/dropout/graph-capture) not supported'),
-        lambda p: torch.device(p['device']).type == 'xpu' and p['fused_kernel'] == SDPBackend.FLASH_ATTENTION,
-    )
     def test_fused_attention_vs_math_ref_grads_cudagraph(self, device, batch_size: int,
                                                          seq_len_q: int, seq_len_k: int,
                                                          head_dim: int,
@@ -6956,11 +6949,6 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
 
         if fused_kernel == SDPBackend.FLASH_ATTENTION and is_causal and seq_len_q != seq_len_k:
             self.skipTest("Flash V2 does not accept is_casual when seq_len_q != seq_len_k")
-
-        if torch.device(device).type == "xpu" and fused_kernel == SDPBackend.FLASH_ATTENTION:
-            # XPU flash kernel: head_dim restricted to {64,96,128,192}, dropout > 0 unsupported,
-            # and work_group_scratch_memory unavailable under SYCL Graph extension (XPUGraph).
-            self.skipTest("XPU flash kernel limits (head_dim/dropout/graph-capture) not supported")
 
         seed = 42
         n_heads = 4
