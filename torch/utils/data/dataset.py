@@ -366,7 +366,7 @@ class ChainDataset(IterableDataset):
 
     def __init__(self, datasets: Iterable[Dataset]) -> None:
         super().__init__()
-        self.datasets = datasets
+        self.datasets = list(datasets)
 
     def __iter__(self):
         for d in self.datasets:
