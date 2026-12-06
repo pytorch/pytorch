@@ -2062,15 +2062,16 @@ def run_and_get_mix_order_kernels(fn, *args):
     return result, [kernel for kernel in kernels if "ws_ptr" in kernel]
 
 
-@inductor_config.patch(
-    {
-        "triton.cooperative_reductions": False,
-        "triton.force_cooperative_reductions": False,
-        "triton.mix_order_reduction": True,
-        "triton.mix_order_reduction_row_groups": True,
-        "force_disable_caches": True,
-    }
-)
+_ROW_GROUPS_CONFIG = {
+    "triton.cooperative_reductions": False,
+    "triton.force_cooperative_reductions": False,
+    "triton.mix_order_reduction": True,
+    "triton.mix_order_reduction_row_groups": True,
+    "force_disable_caches": True,
+}
+
+
+@inductor_config.patch(_ROW_GROUPS_CONFIG)
 @unittest.skipIf(
     GPU_TYPE != "cuda" or torch.version.hip is not None,
     "row-group kernels are tested only on NVIDIA GPUs",
@@ -2673,21 +2674,34 @@ class MixOrderReductionRowGroupsTest(TestBase):
     def test_row_groups_disabled(self):
         self.check_row_groups(_row_groups_norm_bwd, self.norm_inputs(8192, 16, 128), 0)
 
+
+@inductor_config.patch(_ROW_GROUPS_CONFIG)
+class MixOrderReductionRowGroupsGateTest(TestBase):
+    """MixOrderReduction.row_groups_enabled keeps row groups to NVIDIA GPUs."""
+
     def test_row_groups_nvidia_only(self):
-        # tuned and tested only on NVIDIA GPUs
         enabled = MixOrderReduction.row_groups_enabled
-        self.assertTrue(enabled(torch.device("cuda")))
-        self.assertFalse(enabled(torch.device("xpu")))
+        with mock.patch.object(torch.version, "hip", None):
+            self.assertTrue(enabled(torch.device("cuda")))
+            self.assertFalse(enabled(torch.device("xpu")))
+            with inductor_config.patch("triton.mix_order_reduction_row_groups", False):
+                self.assertFalse(enabled(torch.device("cuda")))
         with mock.patch.object(torch.version, "hip", "7.0"):
             self.assertFalse(enabled(torch.device("cuda")))
-        # MixOrderReduction.can_fuse asks it, so a pair fuses only if it agrees
+
+    def test_row_groups_fuse_only_where_enabled(self):
+        # MixOrderReduction.can_fuse asks the gate for this device
+        enabled = MixOrderReduction.row_groups_enabled
+        x, dy = (torch.randn(8192, 16, 128, device=GPU_TYPE) for _ in range(2))
+        w = torch.randn(16, 128, device=GPU_TYPE)
         with mock.patch.object(
-            MixOrderReduction, "row_groups_enabled", return_value=False
+            MixOrderReduction, "row_groups_enabled", wraps=enabled
         ) as gate:
-            self.check_row_groups(
-                _row_groups_norm_bwd, self.norm_inputs(8192, 16, 128), 0
-            )
-        gate.assert_called_with(torch.device("cuda"))
+            self.check_numeric(_row_groups_norm_bwd, (x, w, dy))
+        gate.assert_called_with(torch.device(GPU_TYPE))
+        self.assertEqual(
+            metrics.codegen_mix_order_reduction, int(enabled(torch.device(GPU_TYPE)))
+        )
 
 
 class OverFusionTest(TestBase):
