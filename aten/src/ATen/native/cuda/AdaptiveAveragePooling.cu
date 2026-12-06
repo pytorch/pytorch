@@ -8,6 +8,7 @@
 #include <ATen/OpMathType.h>
 #include <ATen/Utils.h>
 #include <c10/util/Exception.h>
+#include <c10/util/IntegerDivider.h>
 #include <ATen/native/cuda/LaunchUtils.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -17,7 +18,7 @@
 #include <ATen/ops/_adaptive_avg_pool2d_backward_native.h>
 #include <ATen/ops/_adaptive_avg_pool2d_native.h>
 #include <ATen/ops/empty.h>
-#include <ATen/ops/zeros_like.h>
+#include <ATen/ops/empty_like.h>
 #endif
 
 #include <ATen/native/AdaptivePooling.h>
@@ -26,6 +27,8 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 
 #define START_IND(a,b,c) ((int64_t)((a / b) * c + ((a % b) * c) / b))
 #define END_IND(a,b,c) (1 + ((int64_t)(a + 1) * c - 1) / b)
@@ -107,55 +110,153 @@ namespace {
 
   /*
    * Description:
-   *    this function computes the gradInput from gradOutput
+   *    Fast 2D-tiled deterministic gather kernel. Each thread processes one
+   *    (ih, iw) coordinate across up to kPlanes consecutive planes, sharing
+   *    window-bound arithmetic (using c10::IntDivider<uint32_t>, guarded on
+   *    dividends <= INT32_MAX) across planes while keeping stores coalesced
+   *    along iw.
    */
-   template <typename T, typename index_t>
-  __global__ void adaptive_average_gradinput(
-    T *gradInput, const T *gradOutput,
-    index_t isizeH, index_t isizeW, index_t osizeH, index_t osizeW
-  )
-  {
-    // iterators on input pixels
-    index_t ih, iw;
+  template <typename T, int kPlanes = 4>
+  C10_LAUNCH_BOUNDS_1(256)
+  __global__ void adaptive_average_gradinput_fast(
+      T* __restrict__ gradInput,
+      const T* __restrict__ gradOutput,
+      const int64_t nc,
+      const uint32_t isizeH,
+      const uint32_t isizeW,
+      const uint32_t osizeH,
+      const uint32_t osizeW,
+      const c10::IntDivider<uint32_t> div_isizeH,
+      const c10::IntDivider<uint32_t> div_isizeW,
+      const c10::IntDivider<uint32_t> div_osizeH,
+      const c10::IntDivider<uint32_t> div_osizeW) {
+    using opmath_t = at::opmath_type<T>;
+    const uint32_t iw = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t ih = blockIdx.y * blockDim.y + threadIdx.y;
+    if (iw >= isizeW || ih >= isizeH) {
+      return;
+    }
 
-    // select input/output plane based on thread/block ID
-    const index_t plane = blockIdx.x;
+    const uint32_t ostartH = div_isizeH.div(ih * osizeH);
+    const uint32_t oendH = 1 + div_isizeH.div((ih + 1) * osizeH - 1);
+    const uint32_t ostartW = div_isizeW.div(iw * osizeW);
+    const uint32_t oendW = 1 + div_isizeW.div((iw + 1) * osizeW - 1);
 
-    gradOutput = gradOutput + plane*osizeH*osizeW;
-    gradInput = gradInput + plane*isizeH*isizeW;
+    const int64_t in_plane = static_cast<int64_t>(isizeH) * isizeW;
+    const int64_t out_plane = static_cast<int64_t>(osizeH) * osizeW;
+    const int64_t in_offset = static_cast<int64_t>(ih) * isizeW + iw;
 
-    index_t istartH = blockDim.y*blockIdx.y + threadIdx.y;
-    index_t iendH = isizeH;
-    index_t istepH = blockDim.y*gridDim.y;
+    for (int64_t p0 = static_cast<int64_t>(blockIdx.z) * kPlanes;
+         p0 < nc;
+         p0 += static_cast<int64_t>(gridDim.z) * kPlanes) {
+      const int n_p =
+          (nc - p0 < kPlanes) ? static_cast<int>(nc - p0) : kPlanes;
+      opmath_t acc[kPlanes];
+      #pragma unroll
+      for (int p = 0; p < kPlanes; ++p) {
+        acc[p] = static_cast<opmath_t>(0);
+      }
 
-    index_t istartW = threadIdx.x;
-    index_t iendW = isizeW;
-    index_t istepW = blockDim.x;
+      for (uint32_t oh = ostartH; oh < oendH; ++oh) {
+        const uint32_t kH =
+            1 + div_osizeH.div((oh + 1) * isizeH - 1) - div_osizeH.div(oh * isizeH);
+        const int64_t row_base = static_cast<int64_t>(oh) * osizeW;
+        const opmath_t f_kH = static_cast<opmath_t>(kH);
 
-    // compute gradInput
-    for(ih = istartH; ih < iendH; ih += istepH) {
-
-      index_t ostartH = START_IND(ih, isizeH, osizeH);
-      index_t oendH   = END_IND(ih, isizeH, osizeH);
-
-      for(iw = istartW; iw < iendW; iw += istepW) {
-
-        index_t ostartW = START_IND(iw, isizeW, osizeW);
-        index_t oendW   = END_IND(iw, isizeW, osizeW);
-
-        // Compute the gradients over corresponding output pixels
-        T *ptr_gradInput = gradInput + ih*isizeW + iw;
-
-        index_t oh, ow;
-        for(oh = ostartH; oh < oendH; ++oh) {
-          index_t kH = START_IND(oh, osizeH, isizeH) - END_IND(oh, osizeH, isizeH);
-          for(ow = ostartW; ow < oendW; ++ow) {
-            index_t kW = START_IND(ow, osizeW, isizeW) - END_IND(ow, osizeW, isizeW);
-            T grad_delta = gradOutput[ow + oh*osizeW] / kH / kW;
-            *ptr_gradInput += grad_delta;
+        if (n_p == kPlanes) {
+          for (uint32_t ow = ostartW; ow < oendW; ++ow) {
+            const uint32_t kW = 1 + div_osizeW.div((ow + 1) * isizeW - 1) -
+                div_osizeW.div(ow * isizeW);
+            const opmath_t weight =
+                static_cast<opmath_t>(1) / (f_kH * static_cast<opmath_t>(kW));
+            const int64_t go_off = row_base + ow;
+            #pragma unroll
+            for (int p = 0; p < kPlanes; ++p) {
+              acc[p] += static_cast<opmath_t>(
+                            gradOutput[(p0 + p) * out_plane + go_off]) *
+                  weight;
+            }
+          }
+        } else {
+          for (uint32_t ow = ostartW; ow < oendW; ++ow) {
+            const uint32_t kW = 1 + div_osizeW.div((ow + 1) * isizeW - 1) -
+                div_osizeW.div(ow * isizeW);
+            const opmath_t weight =
+                static_cast<opmath_t>(1) / (f_kH * static_cast<opmath_t>(kW));
+            const int64_t go_off = row_base + ow;
+            for (int p = 0; p < n_p; ++p) {
+              acc[p] += static_cast<opmath_t>(
+                            gradOutput[(p0 + p) * out_plane + go_off]) *
+                  weight;
+            }
           }
         }
       }
+
+      if (n_p == kPlanes) {
+        #pragma unroll
+        for (int p = 0; p < kPlanes; ++p) {
+          gradInput[(p0 + p) * in_plane + in_offset] = static_cast<T>(acc[p]);
+        }
+      } else {
+        for (int p = 0; p < n_p; ++p) {
+          gradInput[(p0 + p) * in_plane + in_offset] = static_cast<T>(acc[p]);
+        }
+      }
+    }
+  }
+
+  /*
+   * Description:
+   *    64-bit fallback deterministic gather kernel for shapes where
+   *    isize * osize exceeds INT32_MAX or grid dimensions exceed maxGridSize.
+   */
+  template <typename T>
+  C10_LAUNCH_BOUNDS_1(256)
+  __global__ void adaptive_average_gradinput_64bit(
+      T* __restrict__ gradInput,
+      const T* __restrict__ gradOutput,
+      int64_t nc,
+      int64_t isizeH,
+      int64_t isizeW,
+      int64_t osizeH,
+      int64_t osizeW) {
+    using opmath_t = at::opmath_type<T>;
+    const int64_t in_plane = isizeH * isizeW;
+    const int64_t out_plane = osizeH * osizeW;
+    const int64_t numel = nc * in_plane;
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+
+    for (int64_t idx =
+             static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < numel;
+         idx += stride) {
+      const int64_t plane = idx / in_plane;
+      const int64_t rem = idx % in_plane;
+      const int64_t ih = rem / isizeW;
+      const int64_t iw = rem % isizeW;
+
+      const int64_t ostartH = START_IND(ih, isizeH, osizeH);
+      const int64_t oendH = END_IND(ih, isizeH, osizeH);
+      const int64_t ostartW = START_IND(iw, isizeW, osizeW);
+      const int64_t oendW = END_IND(iw, isizeW, osizeW);
+
+      const T* const plane_go = gradOutput + plane * out_plane;
+      opmath_t sum = static_cast<opmath_t>(0);
+      for (int64_t oh = ostartH; oh < oendH; ++oh) {
+        const int64_t kH =
+            END_IND(oh, osizeH, isizeH) - START_IND(oh, osizeH, isizeH);
+        const opmath_t f_kH = static_cast<opmath_t>(kH);
+        const T* const row_go = plane_go + oh * osizeW;
+        for (int64_t ow = ostartW; ow < oendW; ++ow) {
+          const int64_t kW =
+              END_IND(ow, osizeW, isizeW) - START_IND(ow, osizeW, isizeW);
+          const opmath_t weight =
+              static_cast<opmath_t>(1) / (f_kH * static_cast<opmath_t>(kW));
+          sum += static_cast<opmath_t>(row_go[ow]) * weight;
+        }
+      }
+      gradInput[idx] = static_cast<T>(sum);
     }
   }
 
@@ -709,8 +810,6 @@ namespace {
         break;
       }
       case at::MemoryFormat::Contiguous: {
-        bool atomic = true; // suboptimal, but without atomic it doesn't pass the tests
-
         Tensor gradOutput = gradOutput_.contiguous();
 
         int64_t sizeD  = input.size(-3);
@@ -720,48 +819,107 @@ namespace {
         int64_t osizeH = gradOutput.size(-2);
         int64_t osizeW = gradOutput.size(-1);
 
-        int64_t grid_x = sizeD;
-        if (input.ndimension() == 4) grid_x *= input.size(-4);
+        int64_t nc = sizeD;
+        if (input.ndimension() == 4) {
+          nc *= input.size(-4);
+        }
 
-          //bool atomic = (isizeW%osizeW != 0) || (isizeH%osizeH != 0);
-        const auto index_type =
-            canUse32BitIndexMath(input) && canUse32BitIndexMath(gradInput) &&
-                canUse32BitIndexMath(gradOutput)
-            ? ScalarType::Int
-            : ScalarType::Long;
-        AT_DISPATCH_FLOATING_TYPES_AND2(kHalf, kBFloat16,
-            input.scalar_type(), "adaptive_avg_pool2d_backward_cuda", [&] {
-              const scalar_t *gradOutput_data = gradOutput.const_data_ptr<scalar_t>();
-              scalar_t *gradInput_data = gradInput.mutable_data_ptr<scalar_t>();
+        const int64_t numel = nc * isizeH * isizeW;
+        const auto* props = at::cuda::getCurrentDeviceProperties();
+        const bool is_deterministic =
+            globalContext().deterministicAlgorithms();
+        const bool is_low_prec =
+            input.scalar_type() == kHalf || input.scalar_type() == kBFloat16;
+        // Extreme upsampling (>64x output/input area) in non-deterministic
+        // fp32/fp64 mode keeps the scatter atomic kernel so a single input
+        // pixel does not loop serially over many output pixels.
+        const bool use_atomic_extreme_up = !is_deterministic && !is_low_prec &&
+            nc <= props->maxGridSize[0] &&
+            static_cast<double>(osizeH) * osizeW >
+                64.0 * static_cast<double>(isizeH) * isizeW;
 
-              // cuda blocks & threads:
-              int blocksH = std::max((int)(16L / sizeD), 1);
-              dim3 blocks(grid_x, blocksH);
-              dim3 threads(32, 8);
-
-              AT_DISPATCH_INDEX_TYPES(
-                  index_type, "adaptive_avg_pool2d_backward_cuda_index", [&] {
-                    if(atomic)
-                    {
-                      // run updateGradInput kernel, accumulate gradients atomically
+        if (use_atomic_extreme_up) {
+          gradInput.zero_();
+          const auto index_type =
+              canUse32BitIndexMath(input) && canUse32BitIndexMath(gradInput) &&
+                  canUse32BitIndexMath(gradOutput)
+              ? ScalarType::Int
+              : ScalarType::Long;
+          AT_DISPATCH_FLOATING_TYPES(
+              input.scalar_type(), "adaptive_avg_pool2d_backward_cuda", [&] {
+                const scalar_t *gradOutput_data = gradOutput.const_data_ptr<scalar_t>();
+                scalar_t *gradInput_data = gradInput.mutable_data_ptr<scalar_t>();
+                int blocksH = std::max((int)(16L / sizeD), 1);
+                dim3 blocks(nc, blocksH);
+                dim3 threads(32, 8);
+                AT_DISPATCH_INDEX_TYPES(
+                    index_type, "adaptive_avg_pool2d_backward_cuda_index", [&] {
                       atomic_adaptive_average_gradinput<scalar_t, index_t>
                           <<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
                               gradInput_data, gradOutput_data,
                               isizeH, isizeW, osizeH, osizeW);
                       C10_CUDA_KERNEL_LAUNCH_CHECK();
-                    }
-                    else
-                    {
-                      // run updateGradInput kernel
-                      adaptive_average_gradinput<scalar_t, index_t>
-                          <<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
-                              gradInput_data, gradOutput_data,
-                              isizeH, isizeW, osizeH, osizeW);
-                      C10_CUDA_KERNEL_LAUNCH_CHECK();
-                    }
-                  });
-            }
-          );
+                    });
+              });
+        } else {
+          constexpr int64_t kInt32Max = std::numeric_limits<int32_t>::max();
+          const int64_t tx = isizeW <= 16 ? 16 : 32;
+          const int64_t ty = 256 / tx;
+          const int64_t gx = (isizeW + tx - 1) / tx;
+          const int64_t gy = (isizeH + ty - 1) / ty;
+          // c10::IntDivider<uint32_t> requires both divisor and dividend <= INT32_MAX.
+          const bool use_fast_2d =
+              isizeH <= kInt32Max && isizeW <= kInt32Max &&
+              osizeH <= kInt32Max && osizeW <= kInt32Max &&
+              static_cast<uint64_t>(isizeH) * static_cast<uint64_t>(osizeH) <=
+                  static_cast<uint64_t>(kInt32Max) &&
+              static_cast<uint64_t>(isizeW) * static_cast<uint64_t>(osizeW) <=
+                  static_cast<uint64_t>(kInt32Max) &&
+              gx <= props->maxGridSize[0] && gy <= props->maxGridSize[1];
+
+          AT_DISPATCH_FLOATING_TYPES_AND2(kHalf, kBFloat16,
+              input.scalar_type(), "adaptive_avg_pool2d_backward_cuda", [&] {
+                const scalar_t *gradOutput_data = gradOutput.const_data_ptr<scalar_t>();
+                scalar_t *gradInput_data = gradInput.mutable_data_ptr<scalar_t>();
+
+                if (use_fast_2d) {
+                  constexpr int kPlanes = 4;
+                  const uint32_t gz = static_cast<uint32_t>(std::min<int64_t>(
+                      (nc + kPlanes - 1) / kPlanes, props->maxGridSize[2]));
+                  dim3 grid(
+                      static_cast<uint32_t>(gx), static_cast<uint32_t>(gy), gz);
+                  dim3 block(
+                      static_cast<uint32_t>(tx), static_cast<uint32_t>(ty), 1);
+                  adaptive_average_gradinput_fast<scalar_t, kPlanes>
+                      <<<grid, block, 0, at::cuda::getCurrentCUDAStream()>>>(
+                          gradInput_data,
+                          gradOutput_data,
+                          nc,
+                          static_cast<uint32_t>(isizeH),
+                          static_cast<uint32_t>(isizeW),
+                          static_cast<uint32_t>(osizeH),
+                          static_cast<uint32_t>(osizeW),
+                          c10::IntDivider<uint32_t>(static_cast<uint32_t>(isizeH)),
+                          c10::IntDivider<uint32_t>(static_cast<uint32_t>(isizeW)),
+                          c10::IntDivider<uint32_t>(static_cast<uint32_t>(osizeH)),
+                          c10::IntDivider<uint32_t>(static_cast<uint32_t>(osizeW)));
+                } else {
+                  const int64_t threads = 256;
+                  const uint32_t blocks = static_cast<uint32_t>(std::min<int64_t>(
+                      (numel + threads - 1) / threads, props->maxGridSize[0]));
+                  adaptive_average_gradinput_64bit<scalar_t>
+                      <<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+                          gradInput_data,
+                          gradOutput_data,
+                          nc,
+                          isizeH,
+                          isizeW,
+                          osizeH,
+                          osizeW);
+                }
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
+              });
+        }
         break;
       }
       default:
@@ -799,9 +957,6 @@ namespace {
     const Tensor& gradOutput,
     const Tensor& input)
   {
-    // See Note [Writing Nondeterministic Operations]
-    // Nondeterministic because of atomicAdd usage
-    globalContext().alertNotDeterministic("adaptive_avg_pool2d_backward_out_cuda");
     gradInput.resize_as_(input);
     if (gradInput.numel() != 0) {
       adaptive_avg_pool2d_backward_out_cuda_template(
@@ -814,10 +969,7 @@ namespace {
     const Tensor& gradOutput,
     const Tensor& input)
   {
-    // See Note [Writing Nondeterministic Operations]
-    // Nondeterministic because of atomicAdd usage
-    globalContext().alertNotDeterministic("adaptive_avg_pool2d_backward_cuda");
-    auto gradInput = at::zeros_like(input, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
+    auto gradInput = at::empty_like(input, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
     if (gradInput.numel() != 0) {
       adaptive_avg_pool2d_backward_out_cuda_template(
         gradInput, gradOutput, input);

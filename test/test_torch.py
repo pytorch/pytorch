@@ -1444,7 +1444,62 @@ class TestTorchDeviceType(TestCase):
         self.check_nondeterministic_alert(
             lambda: res.backward(grad, retain_graph=True),
             f'adaptive_avg_pool2d_backward_{device_type}',
-            device_type in NONDETERMINISTIC_ALERT_DEVICES)
+            device_type == 'xpu')
+
+    @onlyCUDA
+    def test_deterministic_AdaptiveAvgPool2d(self, device):
+        torch.manual_seed(0)
+        for dtype, atol, rtol in (
+            (torch.bfloat16, 2e-2, 2e-2),
+            (torch.float16, 1e-2, 1e-2),
+            (torch.float32, 1e-5, 1e-5),
+            (torch.float64, 1e-10, 1e-10),
+        ):
+            # Covers tx=16 & tx=32, nc % 4 != 0 tail (2*5=10), GAP, non-divisible
+            # downsampling, upsampling (>64x), NHWC, and 3D inputs.
+            for shape, out_size, channels_last in (
+                ((2, 8, 7, 7), (1, 1), False),
+                ((2, 5, 24, 24), (7, 7), False),
+                ((2, 8, 17, 13), (5, 4), False),
+                ((2, 4, 4, 5), (11, 9), False),
+                ((1, 4, 2, 2), (32, 32), False),
+                ((2, 8, 17, 13), (5, 4), True),
+                ((3, 11, 9), (3, 4), False),
+            ):
+                x = torch.randn(shape, device=device, dtype=dtype)
+                if channels_last:
+                    x = x.contiguous(memory_format=torch.channels_last)
+                go = torch.randn(*shape[:-2], *out_size, device=device, dtype=dtype)
+                if channels_last:
+                    go = go.contiguous(memory_format=torch.channels_last)
+                with DeterministicGuard(True):
+                    gi1 = torch.ops.aten._adaptive_avg_pool2d_backward(go, x)
+                    gi2 = torch.ops.aten._adaptive_avg_pool2d_backward(go, x)
+                self.assertEqual(gi1, gi2, atol=0, rtol=0)
+                ref = torch.ops.aten._adaptive_avg_pool2d_backward(
+                    go.cpu().double(), x.cpu().double()
+                ).to(dtype)
+                self.assertEqual(gi1.cpu(), ref, atol=atol, rtol=rtol)
+
+        # Non-deterministic >64x fp32 upsampling exercises the atomic fallback.
+        x_up = torch.randn(1, 2, 1, 1, device=device, dtype=torch.float32)
+        go_up = torch.randn(1, 2, 32, 32, device=device, dtype=torch.float32)
+        with DeterministicGuard(False):
+            gi_up = torch.ops.aten._adaptive_avg_pool2d_backward(go_up, x_up)
+        ref_up = torch.ops.aten._adaptive_avg_pool2d_backward(go_up.cpu(), x_up.cpu())
+        self.assertEqual(gi_up.cpu(), ref_up, atol=1e-4, rtol=1e-4)
+
+        # INT32_MAX < isize * osize <= UINT32_MAX must take the 64-bit fallback
+        # (c10::IntDivider<uint32_t> only supports dividends <= INT32_MAX).
+        for in_hw, out_hw in (((32769, 2), (65537, 2)), ((1, 70000), (1, 33000))):
+            x_big = torch.randn(1, 1, *in_hw, device=device, dtype=torch.float32)
+            go_big = torch.randn(1, 1, *out_hw, device=device, dtype=torch.float32)
+            with DeterministicGuard(True):
+                gi_big = torch.ops.aten._adaptive_avg_pool2d_backward(go_big, x_big)
+            ref_big = torch.ops.aten._adaptive_avg_pool2d_backward(
+                go_big.cpu(), x_big.cpu()
+            )
+            self.assertEqual(gi_big.cpu(), ref_big, atol=1e-5, rtol=1e-5)
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_nondeterministic_alert_AdaptiveAvgPool3d(self, device):
