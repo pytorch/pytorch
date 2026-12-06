@@ -524,7 +524,7 @@ class MixOrderReduction:
     def row_groups_enabled(device: torch.device) -> bool:
         """
         Whether config enables mix-order reductions over row groups on device:
-        NVIDIA GPUs only, where they are tuned and tested.
+        NVIDIA GPUs only, with thresholds tuned on B200 (row_groups_profitable).
         """
         return (
             config.triton.mix_order_reduction_row_groups
@@ -670,13 +670,15 @@ class MixOrderReduction:
     ) -> bool:
         """
         Whether a pair over row_groups groups of ncol-element rows is worth
-        fusing, as tuned on B200. Fewer than ROW_GROUPS_MIN_OUTPUTS outer outputs
-        (G * F) do not pay for the workspace finish. Rows narrower than
-        ROW_GROUPS_MIN_COLS_32BIT, and 16-bit rows of 16 or 32 elements, were
-        often slower; ROW_GROUPS_MIN_COLS, for pairs with a 16-bit common read,
-        also excludes rows of 48, which mostly won but sometimes lost.
+        fusing, as tuned on B200 with 2048 and 8192 rows per group. There, fewer
+        than ROW_GROUPS_MIN_OUTPUTS outer outputs (G * F) did not pay for the
+        workspace finish; with many more rows per group they can. Rows narrower
+        than ROW_GROUPS_MIN_COLS_32BIT, and 16-bit rows of 16 or 32 elements,
+        were often slower; ROW_GROUPS_MIN_COLS, for pairs with a 16-bit common
+        read, also excludes rows of 48, which mostly won but sometimes lost.
         """
-        # the narrowest common full read; 16-bit if there is none
+        # the narrowest common full read. can_fuse always passes one; the 16-bit
+        # default stays for pairs that share only forwarded tiles (#208308).
         itemsize = min(
             (V.graph.get_dtype(buf).itemsize for buf in common_reads), default=2
         )
