@@ -2966,6 +2966,8 @@ class TestNoWorkflowSetsAnUnmodelledEnvironmentName(unittest.TestCase):
             # Stage A's appended system prompt, read by base-action.
             "INPUT_APPEND_SYSTEM_PROMPT",
             "IS_FORK",
+            # GITHUB_TOKEN, for post_review.py's edits of GitHub Actions' reviews.
+            "LEGACY_GH_TOKEN",
             "MAX_CHANGED_FILES",
             "MAX_DIFF_BYTES",
             "MERGE_BASE_SHA",
@@ -5276,20 +5278,28 @@ class TestPublishMovesNoLabels(unittest.TestCase):
         self.assertNotIn("Labelable", source)
 
 
-class TestAnnounceHoldsOnlyTheToken(unittest.TestCase):
-    """`announce` touches only automated reviews, with GITHUB_TOKEN and nothing else.
+# The run of the step that warns when a job falls back to GITHUB_TOKEN.
+FALLBACK_RUN = (
+    'echo "::warning::Could not mint the PR review app token; '
+    'this job posts with GITHUB_TOKEN."'
+)
 
-    It runs beside the review job, so it must not become a second publisher: no
-    environment (the publisher role trusts the `bedrock` one), no AWS step, no
-    direct API call, and only post_review.py's `--mark-pending` mode, or its
-    `--too-large` mode on a run `review` and `publish` sit out.
+
+class TestAnnounceHoldsOnlyTheTokens(unittest.TestCase):
+    """`announce` touches only automated reviews, with its tokens and nothing else.
+
+    It runs beside the review job, so it must not become a second publisher:
+    `bedrock` only for the App's key, no AWS step and no OIDC token (the
+    publisher role trusts that environment), no direct API call, and only
+    post_review.py's `--mark-pending` mode, or its `--too-large` mode on a run
+    `review` and `publish` sit out.
     """
 
     def setUp(self):
         self.job = strip_comments(job_block(STAGE2.read_text(), "announce"))
 
-    def test_it_names_no_environment_and_assumes_no_role(self):
-        self.assertNotIn("environment:", self.job)
+    def test_it_assumes_no_role(self):
+        self.assertEqual(env_values(self.job, "environment"), ["bedrock"])
         self.assertNotIn("configure-aws-credentials", self.job)
         self.assertNotIn("id-token", self.job)
 
@@ -5298,6 +5308,7 @@ class TestAnnounceHoldsOnlyTheToken(unittest.TestCase):
         self.assertEqual(
             runs,
             [
+                FALLBACK_RUN,
                 "python3 scripts/pr_review/post_review.py --mark-pending",
                 "python3 scripts/pr_review/post_review.py --too-large",
             ],
@@ -5350,25 +5361,29 @@ class TestAnnounceHoldsOnlyTheToken(unittest.TestCase):
         self.assertIn("post_review.py --restore-pending", step)
 
 
-class TestWithdrawHoldsOnlyTheToken(unittest.TestCase):
-    """`withdraw` dismisses change requests with GITHUB_TOKEN and nothing else.
+class TestWithdrawHoldsOnlyTheTokens(unittest.TestCase):
+    """`withdraw` dismisses change requests with its tokens and nothing else.
 
-    Same shape as `announce`: no environment, no AWS step, no direct API
-    call, and only post_review.py's `--withdraw-opted-out` mode.
+    Same shape as `announce`: `bedrock` only for the App's key, no AWS step,
+    no direct API call, and only post_review.py's `--withdraw-opted-out` mode.
     """
 
     def setUp(self):
         self.job = strip_comments(job_block(STAGE2.read_text(), "withdraw"))
 
-    def test_it_names_no_environment_and_assumes_no_role(self):
-        self.assertNotIn("environment:", self.job)
+    def test_it_assumes_no_role(self):
+        self.assertEqual(env_values(self.job, "environment"), ["bedrock"])
         self.assertNotIn("configure-aws-credentials", self.job)
         self.assertNotIn("id-token", self.job)
 
     def test_it_only_withdraws(self):
         runs = re.findall(r"(?m)^\s*run:\s*(.*)$", self.job)
         self.assertEqual(
-            runs, ["python3 scripts/pr_review/post_review.py --withdraw-opted-out"]
+            runs,
+            [
+                FALLBACK_RUN,
+                "python3 scripts/pr_review/post_review.py --withdraw-opted-out",
+            ],
         )
         for needle in ("gh api", "gh pr", "/labels"):
             self.assertNotIn(needle, self.job)
@@ -5381,7 +5396,9 @@ class TestWithdrawHoldsOnlyTheToken(unittest.TestCase):
         self.assertEqual(
             env_values(step, "OPT_OUT_LABEL"), ["${{ env.OPT_OUT_LABEL }}"]
         )
-        self.assertEqual(env_values(step, "GH_TOKEN"), ["${{ secrets.GITHUB_TOKEN }}"])
+        self.assertEqual(
+            env_values(step, "GH_TOKEN"), [TestPrepareReadsWithTheAppToken.APP_TOKEN]
+        )
 
 
 class TestPrepareReadsWithTheAppToken(unittest.TestCase):
@@ -5389,8 +5406,8 @@ class TestPrepareReadsWithTheAppToken(unittest.TestCase):
 
     GITHUB_TOKEN shares one hourly API budget with every workflow in the
     repository; when it runs out, `prepare` fails before the review starts.
-    The App's key may reach only `prepare`: it runs no pull-request code, and
-    its `bedrock` environment is one the review job never declares.
+    The App's key never reaches the review job, the one that holds
+    pull-request code, which never declares the `bedrock` environment.
     """
 
     APP_TOKEN = "${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}"
@@ -5402,15 +5419,19 @@ class TestPrepareReadsWithTheAppToken(unittest.TestCase):
         self.assertEqual(len(mints), 1, "prepare must mint the App token once")
         self.mint = mints[0]
 
-    def test_only_prepare_names_the_app_key(self):
+    def test_the_app_key_never_reaches_the_review_job(self):
         after = self.text.split("\njobs:", 1)[1]
         jobs = re.findall(rf"(?m)^  (\S.*?):{HEADER_TAIL}", after)
         for job in jobs:
             with self.subTest(job=job):
-                named = "PR_REVIEW_APP_" in job_block(self.text, job)
-                self.assertEqual(named, job == "prepare")
+                block = job_block(self.text, job)
+                named = "PR_REVIEW_APP_" in block
+                self.assertEqual(
+                    named, job in ("prepare", "announce", "publish", "withdraw")
+                )
+                if named:
+                    self.assertEqual(env_values(block, "environment"), ["bedrock"])
         self.assertNotIn("PR_REVIEW_APP_", self.text.split("\njobs:", 1)[0])
-        self.assertEqual(env_values(self.prepare, "environment"), ["bedrock"])
 
     def test_the_mint_is_read_only_and_cannot_fail_the_job(self):
         inputs = mapping_items(with_block(self.mint))
@@ -5436,6 +5457,82 @@ class TestPrepareReadsWithTheAppToken(unittest.TestCase):
         self.assertEqual(tokens, [self.APP_TOKEN] * 3)
         first_read = self.prepare.index("GH_TOKEN:")
         self.assertLess(self.prepare.index(self.mint.strip()), first_read)
+
+
+class TestReviewWritesUseTheAppToken(unittest.TestCase):
+    """`announce`, `publish` and `withdraw` post through the PR review App.
+
+    GITHUB_TOKEN's budget is shared with every workflow in the repository.
+    Each job mints the App token with pull-request write and falls back to
+    GITHUB_TOKEN; GITHUB_TOKEN also goes in as LEGACY_GH_TOKEN,
+    since only it may edit the reviews GitHub Actions posted.
+    """
+
+    APP_TOKEN = TestPrepareReadsWithTheAppToken.APP_TOKEN
+    JOBS = ("announce", "publish", "withdraw")
+
+    def setUp(self):
+        self.text = strip_comments(STAGE2.read_text())
+
+    def test_each_job_mints_a_write_token_that_cannot_fail_it(self):
+        for job in self.JOBS:
+            with self.subTest(job=job):
+                mints = steps_using(
+                    job_block(self.text, job), "actions/create-github-app-token"
+                )
+                self.assertEqual(len(mints), 1)
+                inputs = mapping_items(with_block(mints[0]))
+                perms = {k: v for k, v in inputs.items() if k.startswith("permission-")}
+                self.assertEqual(
+                    perms,
+                    {
+                        "permission-contents": "read",
+                        "permission-pull-requests": "write",
+                    },
+                )
+                self.assertEqual(env_values(mints[0], "continue-on-error"), ["true"])
+                self.assertEqual(env_values(mints[0], "id"), ["app-token"])
+
+    def test_every_post_review_step_gets_both_tokens_after_the_mint(self):
+        for job in self.JOBS:
+            block = job_block(self.text, job)
+            mint = steps_using(block, "actions/create-github-app-token")[0]
+            steps = [s for s in re.split(r"\n      - ", block) if "post_review.py" in s]
+            self.assertTrue(steps)
+            for step in steps:
+                with self.subTest(job=job, step=step.split("\n", 1)[0]):
+                    self.assertEqual(env_values(step, "GH_TOKEN"), [self.APP_TOKEN])
+                    self.assertEqual(
+                        env_values(step, "LEGACY_GH_TOKEN"),
+                        ["${{ secrets.GITHUB_TOKEN }}"],
+                    )
+                    self.assertLess(block.index(mint.strip()), block.index(step))
+
+    def test_publish_mints_before_any_step_that_can_fail(self):
+        """The put-back runs `always()`; minted after a failing step, it would
+        get no App token and could not put back the App's review."""
+        block = job_block(self.text, "publish")
+        names = re.findall(r"(?m)^      - (?:name|uses): (.*)$", block)
+        self.assertEqual(
+            names[:3],
+            [
+                "actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4",
+                "Mint the PR review app token",
+                "Fall back to GITHUB_TOKEN",
+            ],
+        )
+
+    def test_a_fallback_is_announced(self):
+        for job in self.JOBS:
+            with self.subTest(job=job):
+                block = job_block(self.text, job)
+                step = block.split("- name: Fall back to GITHUB_TOKEN", 1)[1]
+                step = re.split(r"\n      - ", step, maxsplit=1)[0]
+                self.assertEqual(
+                    re.findall(r"(?m)^\s*if:\s*(.*)$", step),
+                    ["steps.app-token.outcome != 'success'"],
+                )
+                self.assertIn(FALLBACK_RUN, step)
 
 
 class TestSymlinkScrubIsNulSafe(unittest.TestCase):
