@@ -8510,8 +8510,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     self._mix_order_hoisted_loads
                     and max_xblock < TRITON_MAX_MIX_ORDER_XBLOCK
                 ):
-                    # autotuning, coordinate descent and lookup tables keep the
-                    # tile of loads before the row loop within its bound
+                    # coordinate descent and autotune lookup tables keep to it;
+                    # the generated configs do anyway (their default XBLOCK is
+                    # the one checked, and XBLOCK 8 and 16 are only for rows of
+                    # at most 256 elements)
                     out["mix_order_max_xblock"] = max_xblock
         if (
             config.triton.sm100_outer_reduction_r0_block_8

@@ -18,7 +18,6 @@ from torch._inductor.heuristics.registry import (
 from torch._inductor.runtime.hints import (
     AutotuneHint,
     mix_order_reduction_max_num_stages,
-    mix_order_reduction_max_xblock,
     mix_order_reduction_xblock,
     ReductionHint,
     TRITON_MAX_BLOCK,
@@ -703,11 +702,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             required_x_block = max(
                 required_x_block, tma_min_block_sizes.get("XBLOCK", 1)
             )
-        max_x_block = mix_order_reduction_max_xblock(inductor_meta)
-        x_block = min(
-            mix_order_reduction_xblock(rsplit_size, rnumel_hint, required_x_block),
-            max_x_block,
-        )
+        x_block = mix_order_reduction_xblock(rsplit_size, rnumel_hint, required_x_block)
         if x_block < required_x_block:
             raise ValueError(
                 f"RSPLIT_SIZE={rsplit_size} is incompatible with the required "
@@ -752,11 +747,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             # above, they are tried without max_autotune too: none of the three
             # configs won on all such shapes.
             for row_block in (8, 16):
-                if (
-                    rsplit_size % row_block == 0
-                    and row_block * rnumel_hint <= 2048
-                    and row_block <= max_x_block
-                ):
+                if rsplit_size % row_block == 0 and row_block * rnumel_hint <= 2048:
                     newc = copy.deepcopy(new_configs[0])
                     newc.kwargs["XBLOCK"] = row_block  # type: ignore[union-attr]
                     newc.kwargs["NUM_STAGES"] = 1  # type: ignore[union-attr]
