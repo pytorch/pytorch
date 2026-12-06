@@ -2079,6 +2079,17 @@
       ]
     }
   ],
+  "GB1688": [
+    {
+      "Gb_type": "torch.scan: unguardable NaN carry metadata with caching_precompile",
+      "Context": "sourced NaN aliases={aliased_names}",
+      "Explanation": "Dynamo cannot preserve the ID_MATCH guards needed to tie sourced NaN aliases to an unguarded NaN in scan carry metadata when caching_precompile=True strips ID_MATCH guards.",
+      "Hints": [
+        "Disable torch._dynamo.config.caching_precompile or avoid NaN values in torch.scan carry metadata.",
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB1576": [
     {
       "Gb_type": "COW tensor check on Python tensor subclass",
@@ -3197,6 +3208,16 @@
       "Explanation": "Dynamo doesn't support writing to immutable/sourceless cell variables.",
       "Hints": [
         "This graph break may be difficult to debug. Please report an issue to PyTorch for assistance."
+      ]
+    }
+  ],
+  "GB1406": [
+    {
+      "Gb_type": "torch.scan: mismatched carry pytree structure",
+      "Context": "spec_diff",
+      "Explanation": "Expected the next_carry of combine_fn to have the same pytree structure as init ({spec_diff}).",
+      "Hints": [
+        "Your code may result in an error when running in eager. Please double check that your code doesn't contain a similar error when actually running eager/uncompiled. You can do this by removing the `torch.compile` call, or by using `torch.compiler.set_stance(\"force_eager\")`. "
       ]
     }
   ],
@@ -6729,6 +6750,14 @@
     }
   ],
   "GB0343": [
+    {
+      "Gb_type": "torch.scan: improper combine_fn number of returns",
+      "Context": "got={got_desc}",
+      "Explanation": "Expect combine_fn to return a 2-element sequence (next_carry, y), but got {got_desc}.",
+      "Hints": [
+        "Your code may result in an error when running in eager. Please double check that your code doesn't contain a similar error when actually running eager/uncompiled. You can do this by removing the `torch.compile` call, or by using `torch.compiler.set_stance(\"force_eager\")`. "
+      ]
+    },
     {
       "Gb_type": "torch.scan: improper combine_fn number of returns",
       "Context": "str(combine_result_vars)",

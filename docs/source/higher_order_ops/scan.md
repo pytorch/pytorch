@@ -84,7 +84,7 @@ Notice that the combine function becomes a sub-graph attribute of the top-level 
 
 ## Restrictions
 
-- `combine_fn` must return tensors with the same metadata (shape, dtype) for `next_carry` as `init`.
+- `combine_fn` must return `(next_carry, y)` (as a 2-element `tuple`, `list`, or `namedtuple`) with the same pytree structure (`list` and `tuple` are interchangeable at any depth; custom classes must be registered via `register_dataclass` or `register_pytree_node`), non-tensor pytree context (matched with an object-identity `is` shortcut—including shared NaNs and tensor tags compared by identity—then container/object equality for dict key order, `defaultdict` factory, and custom node context, while rejecting unguardable aliased NaN metadata under `caching_precompile`), and tensor metadata (shape, dtype) for `next_carry` as `init`.
 
 - `combine_fn` must not in-place mutate its inputs. A clone before mutation is required.
 

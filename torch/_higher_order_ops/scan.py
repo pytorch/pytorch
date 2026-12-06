@@ -1,8 +1,10 @@
 # mypy: allow-untyped-defs
+import collections
 import enum
 import functools
 import itertools
 import logging
+import types
 from collections.abc import Callable
 from typing import Any
 
@@ -62,6 +64,18 @@ logger: logging.Logger = logging.getLogger(__name__)
 aten = torch._ops.ops.aten
 
 
+def _normalize_scan_combine_return(res: Any) -> Any:
+    if isinstance(res, tuple):
+        return tuple(tuple.__iter__(res))
+    if isinstance(res, list):
+        return tuple(list.__iter__(res))
+    return res
+
+
+def _normalize_scan_outer_pair(*args: Any, _scan_combine_fn: Any) -> Any:
+    return _normalize_scan_combine_return(_scan_combine_fn(*args))
+
+
 def wrap_combine_fn_flat(
     *args, combine_fn, spec_init, spec_xs, num_init_leaves, num_inp_leaves
 ):
@@ -71,11 +85,75 @@ def wrap_combine_fn_flat(
         )
     carry = pytree.tree_unflatten(args[:num_init_leaves], spec_init)
     xs = pytree.tree_unflatten(args[num_init_leaves:], spec_xs)
-    return combine_fn(carry, xs)
+    return _normalize_scan_combine_return(combine_fn(carry, xs))
 
 
 def _extract_carry_and_out(flat_out: list[Any], num_carry: int):
     return split_into_chunks(flat_out, [num_carry, len(flat_out) - num_carry])
+
+
+def _treespec_num_leaves(spec: pytree.TreeSpec) -> int:
+    # Reading num_leaves from a traced TreeSpec can turn into a SymNodeVariable
+    # under Dynamo; walking children() keeps the leaf count a Python int constant.
+    if spec.type is None:
+        return 1
+    return sum(_treespec_num_leaves(child) for child in spec.children())
+
+
+def _pytree_node_type_name(node_type: Any) -> str:
+    if node_type is None:
+        return "leaf"
+    if node_type is collections.namedtuple:
+        return "namedtuple"
+    return getattr(node_type, "__name__", str(node_type))
+
+
+def _unpack_scan_treespec_pair(
+    a: pytree.TreeSpec, b: pytree.TreeSpec
+) -> tuple[Any, Any, list[pytree.TreeSpec], Any, Any, list[pytree.TreeSpec]]:
+    return (a.type, a.context, a.children(), b.type, b.context, b.children())
+
+
+def _raw_dict_items(d: dict) -> Any:
+    return (
+        collections.OrderedDict.items(d)
+        if isinstance(d, collections.OrderedDict)
+        else dict.items(d)
+    )
+
+
+def _same_scan_leaf_context(
+    ca: Any,
+    cb: Any,
+    nan_operands: list[Any] | None = None,
+) -> bool:
+    if isinstance(ca, range) and isinstance(cb, range):
+        return bool(ca == cb)
+    if type(ca) in (int, bool) and type(cb) in (int, bool):
+        return bool(ca == cb)
+    if type(ca) is float and type(cb) is float and ca == cb:
+        return True
+    if ca is cb:
+        if nan_operands is not None:
+            for v in (ca, cb):
+                if type(v) in (float, complex) and v != v:
+                    nan_operands.append(v)
+        return True
+    if isinstance(ca, torch.Tensor) or isinstance(cb, torch.Tensor):
+        return False
+    if isinstance(ca, types.MethodType) or isinstance(cb, types.MethodType):
+        return (
+            isinstance(ca, types.MethodType)
+            and isinstance(cb, types.MethodType)
+            and ca.__func__ is cb.__func__
+            and ca.__self__ is cb.__self__
+        )
+    eq = bool(ca == cb)
+    if eq and nan_operands is not None:
+        for v in (ca, cb):
+            if type(v) in (float, complex) and v != v:
+                nan_operands.append(v)
+    return eq
 
 
 # We also do a clone with contiguous_format. This is to be consistent with
@@ -90,7 +168,7 @@ def stack_y(y: torch.Tensor, scan_length: int) -> torch.Tensor:
 
 
 def call_operator(operator, *args):
-    return pytree.tree_leaves(operator(*args))
+    return pytree.tree_leaves(_normalize_scan_combine_return(operator(*args)))
 
 
 def _build_empty_output_for_length_zero(
@@ -106,7 +184,7 @@ def _build_empty_output_for_length_zero(
             else t,
             init,
         )
-        _, sample_y = combine_fn(fake_init, None)
+        _, sample_y = _normalize_scan_combine_return(combine_fn(fake_init, None))
 
     def _empty_or_passthrough(l):
         if isinstance(l, torch.Tensor):
@@ -147,9 +225,10 @@ def scan(
             and the second output  of ``combine_fn`` represents a slice of the output.
             This function must be pure, i.e., no lifted arguments are supported at the moment
             and may not have any side effects.
-        init (torch.Tensor or pytree with tensor leaves): The initial scan carry, a tensor, or nested pytree of tensors.
-            The ``init`` is expected to have the same pytree structure as the first output element (i.e. carry)
-            of ``combine_fn``.
+        init (torch.Tensor or pytree with tensor leaves): The initial scan carry, a tensor, or nested pytree of tensors
+            (including custom types registered with ``register_dataclass`` or ``register_pytree_node``).
+            ``init`` must have the same pytree structure as ``next_carry`` returned by ``combine_fn``
+            (``list`` and ``tuple`` are interchangeable at any depth).
         xs (torch.Tensor or pytree with tensor leaves or None): The input tensor, or nested pytree of tensors.
             May be ``None`` when ``length`` is provided, in which case ``combine_fn`` receives ``None`` as ``x``
             each step (counter-loop mode).
@@ -167,12 +246,16 @@ def scan(
 
     Returns:
         final_carry (torch.Tensor or pytree with tensor leaves),
-            the final carry of the scan operation with same pytree structure as init.
+            the final carry of the scan operation, with the pytree structure of ``next_carry``
+            (or ``init`` unchanged on the early returns when ``xs`` has no tensor leaves and ``length`` is ``0`` or ``None``).
         out (torch.Tensor or pytree with tensor leaves),
-            each tensor leaf is a stacked output along first dim, where each slice is the output of a scan iteration.
-            If the scan dimension has size 0, ``final_carry`` equals ``init`` unchanged and each output leaf has
-            size 0 along ``dim``. The gradient of ``final_carry`` with respect to ``init`` is the identity
-            (not zero), since the body is never called and the carry passes through untouched.
+            each tensor leaf is a stacked output along first dim, where each slice is the output of a scan iteration
+            (or ``[]`` when ``xs`` has no tensor leaves and ``length`` is ``None``).
+            If the scan dimension has size 0, ``final_carry`` preserves ``init``'s leaf values (rebuilt with
+            ``next_carry``'s pytree structure when ``xs`` has tensor leaves, or ``init`` unchanged on ``length=0``
+            when ``xs`` has none) and each output leaf has size 0 along ``dim``. The gradient of ``final_carry``
+            with respect to ``init`` is the identity (not zero), since the body is never called and the carry passes
+            through untouched.
 
     Restrictions:
         - The combine_fn shouldn't have any aliasing between input-output and output-output. E.g. return a view
@@ -182,7 +265,12 @@ def scan(
         - The combine_fn shouldn't mutate any inputs. We'll remove the mutation restriction for inference soon. Please file an issue
             if you input mutation support for training is needed.
 
-        - The combine_fn's init carry should match the next_carry in pytree structure and in tensor metadata.
+        - ``init`` and ``next_carry`` must match in pytree structure (``list`` and ``tuple`` are interchangeable,
+            custom classes must be registered pytrees), non-tensor pytree metadata context (matched with an
+            object-identity ``is`` shortcut—including shared NaNs and tensor tags compared by identity—then
+            container/object equality for dict key order, ``defaultdict`` factory, and custom node context; unguardable
+            aliased NaN metadata under ``caching_precompile`` graph-breaks), and tensor metadata; mismatches raise an error.
+            ``combine_fn`` may return ``(next_carry, y)`` as a 2-element ``tuple``, ``list``, or ``namedtuple``.
 
     Example::
 
