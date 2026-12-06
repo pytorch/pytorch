@@ -750,6 +750,19 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                     newc = copy.deepcopy(c)
                     newc.num_warps *= 2  # type: ignore[union-attr]
                     new_configs.append(newc)
+        if inductor_meta.get("mix_order_row_groups") and new_configs:
+            # Narrow rows over row groups also try unpipelined steps of 8 or 16
+            # rows with 2 warps, which won on some shapes and lost on others;
+            # larger tiles rarely won and could spill. Unlike the variants
+            # above, they are tried without max_autotune too: none of the three
+            # configs won on all such shapes.
+            for row_block in (8, 16):
+                if rsplit_size % row_block == 0 and row_block * rnumel_hint <= 2048:
+                    newc = copy.deepcopy(new_configs[0])
+                    newc.kwargs["XBLOCK"] = row_block  # type: ignore[union-attr]
+                    newc.kwargs["NUM_STAGES"] = 1  # type: ignore[union-attr]
+                    newc.num_warps = 2  # type: ignore[union-attr]
+                    new_configs.append(newc)
         return unique_configs(new_configs)
 
     def _max_warps_limit(self) -> int:

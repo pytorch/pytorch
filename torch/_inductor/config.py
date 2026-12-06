@@ -2854,6 +2854,15 @@ class triton:
     # this could be helpful to avoid recompilations in some cases
     mix_order_reduction_non_strict_mode = False
 
+    # With mix_order_reduction, also fuse a row reduction over (B * G, F) rows
+    # with an outer reduction over B that keeps (G, F), i.e. over G row groups,
+    # e.g. the weight gradient of a norm with a weight row per group. NVIDIA GPUs
+    # only, with thresholds tuned on B200; ROCm and XPU ignore it. See Note
+    # [Mix-order reductions over row groups] in scheduler.py.
+    mix_order_reduction_row_groups = (
+        os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_ROW_GROUPS", "0") == "1"
+    )
+
     # Maximum external read buffers (loads) in a mix-order reduction
     # kernel. Set to 0 to disable the check.
     mix_order_reduction_max_reads = 10
