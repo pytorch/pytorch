@@ -2320,6 +2320,31 @@ class MixOrderReductionRowGroupsTest(TestBase):
         before = kernel.split("for _ in tl.range(")[0]
         self.assertEqual(before.count("tl.load("), 2)
 
+    @parametrize("access", ("mutated", "inplace"))
+    def test_row_groups_load_of_mutated_buffer(self, access):
+        # No graph is known to load a row-invariant value from a buffer the
+        # kernel mutates or updates in place, so mark each loaded buffer as one:
+        # the weight row stays in the row loop.
+        hoisted_indexing = TritonKernel._mix_order_hoisted_indexing
+
+        def as_mutated(kernel, name, *args, **kwargs):
+            if access == "mutated":
+                marked = mock.patch.object(
+                    kernel, "mutations", OrderedSet([*kernel.mutations, name])
+                )
+            else:
+                marked = mock.patch.dict(kernel.args.inplace_buffers, {name: None})
+            with marked:
+                return hoisted_indexing(kernel, name, *args, **kwargs)
+
+        with mock.patch.object(TritonKernel, "_mix_order_hoisted_indexing", as_mutated):
+            (kernel,) = self.check_row_groups(
+                _row_groups_norm_bwd, self.norm_inputs(8192, 16, 128), 1
+            )
+        before, inside = kernel.split("for _ in tl.range(")
+        self.assertNotIn("tl.load(", before)
+        self.assertEqual(inside.count("tl.load("), 3)
+
     @parametrize("split_size, xblock", ((64, 0), (128, 0), (128, 1)))
     def test_row_groups_load_tile_bound(self, split_size, xblock):
         # Rows of 4096: the default XBLOCK, split_size // 32, gives a loop tile of

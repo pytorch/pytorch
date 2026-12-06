@@ -5183,15 +5183,17 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         variables are all row-invariant (e.g. the group's weight row) reads the same
         values in every iteration, and Triton's LICM moves no load out of a loop
         that stores. Loads of a buffer the kernel stores are served from the store
-        cache; those of a buffer it mutates or updates in place stay in the loop,
-        a defensive check (row-loop stores are row-indexed, so no such load is
-        known to occur). The hoisted load drops the row mask, which reductions,
-        stores and partials keep.
+        cache. The hoisted load drops the row mask, which reductions, stores and
+        partials keep.
         """
         if (
             not self._mix_order_hoists_row_invariants()
             or indexing.has_indirect()
             or indexing.has_tmpmask()
+            # Unreachable today: the scheduler fuses a mutation, or reuses a
+            # buffer in place, only with reads at the written index, and every
+            # store in the row loop depends on the row. Kept so that a value the
+            # loop overwrites is never loaded once before it.
             or name in self.mutations
             or name in self.args.inplace_buffers
         ):
