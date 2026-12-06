@@ -32,6 +32,7 @@ from torch.distributed.tensor.parallel.input_reshard import input_reshard
 from torch.testing._internal.common_device_type import skipXPUIf
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
@@ -64,6 +65,8 @@ class ExpCommCounts(NamedTuple):
 
 
 class DistTensorParallelExampleTest(DTensorContinuousTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     world_size = NUM_DEVICES
 
     def _check_module(self, m1, m2, check_grad=False):
@@ -869,11 +872,11 @@ class DistTensorParallelExampleTest(DTensorContinuousTestBase):
 
 
 instantiate_parametrized_tests(DistTensorParallelExampleTest)
-
 DistTensorParallelExampleTestWithLocalTensor = create_local_tensor_test_class(
     DistTensorParallelExampleTest,
     base_class=LocalDTensorContinuousTestBase,
 )
+
 
 if __name__ == "__main__":
     run_tests()
