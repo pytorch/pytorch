@@ -3762,6 +3762,81 @@ class TestPrecompileNumerics(TestCase):
     # Numeric-correctness tests run device-generically so the same coverage
     # exercises the CUDA lowering, not just CPU.
 
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
+    def test_autocast_alias_fresh_process(self, device):
+        device_type = torch.device(device).type
+        if device_type == "cuda" and not torch.cuda.is_bf16_supported():
+            self.skipTest("requires bfloat16 support")
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        package_name = f"precompile_autocast_{uuid.uuid4().hex}"
+        package = pathlib.Path(directory) / package_name
+        package.mkdir()
+        (package / "__init__.py").write_text("")
+        (package / "provider.py").write_text(
+            textwrap.dedent(
+                f"""
+                import torch
+
+                ROOT_CTX = torch.autocast({device_type!r}, dtype=torch.bfloat16, cache_enabled=False)
+                with ROOT_CTX:
+                    pass
+
+                @torch.compiler.assume_constant_result
+                def get_context():
+                    return ROOT_CTX
+
+                def standalone(box, value):
+                    primed = get_context()
+                    dtype = primed.fast_dtype
+                    return value.sin().to(box.ctx.fast_dtype), primed, box.ctx
+                """
+            )
+        )
+        sys.path.insert(0, directory)
+        name = package_name + ".provider"
+        self.addCleanup(sys.path.remove, directory)
+        self.addCleanup(sys.modules.pop, name, None)
+        self.addCleanup(sys.modules.pop, package_name, None)
+        module = importlib.import_module(name)
+        self.assertIs(module.get_context.__globals__, vars(module))
+        holder = types.SimpleNamespace(ctx=module.ROOT_CTX)
+        value = torch.arange(1, 7, device=device, dtype=torch.float32).reshape(2, 3)
+        value = (value / 7).requires_grad_()
+        reference = value.detach().double().requires_grad_(True)
+        expected = reference.sin().to(torch.bfloat16)
+        gradient = torch.autograd.grad(expected.sum(), reference)[0].to(value)
+        before = vars(module.ROOT_CTX).copy()
+        artifact = pathlib.Path(directory) / "artifact.py"
+        cache = pathlib.Path(directory) / "artifact.cache"
+        with capture(
+            module.standalone, artifact_path=artifact, cache_path=cache, backend="eager"
+        ) as cap:
+            for _ in range(2):
+                actual, primed, ctx = cap(holder, value)
+                self.assertEqual(actual, expected)
+                self.assertEqual(torch.autograd.grad(actual.sum(), value)[0], gradient)
+                self.assertIs(primed, module.ROOT_CTX)
+                self.assertIs(ctx, holder.ctx)
+        self.assertEqual(vars(module.ROOT_CTX), before)
+        out = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                _AUTOCAST_ALIAS_LOADER,
+                directory,
+                name,
+                str(artifact),
+                str(cache),
+                device,
+                str(os.getpid()),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=900,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("served autocast alias", out.stdout)
+
     def test_plain_function(self, device):
         def f(x, y):
             return (x @ y).sin(), x + y
@@ -4377,6 +4452,67 @@ class TestPrecompileNumerics(TestCase):
                 out.zero_()
                 loaded.run(*args, **kwargs)
                 self.assertEqual(out, expected)
+
+
+_AUTOCAST_ALIAS_LOADER = """
+import importlib
+import os
+import sys
+from types import SimpleNamespace
+
+import torch
+from torch._precompile import PrecompileError
+from torch.testing._internal.common_utils import TestCase
+
+directory, name, artifact, cache, device, capture_pid = sys.argv[1:]
+sys.path.insert(0, directory)
+module = importlib.import_module(name)
+case = TestCase()
+case.assertNotEqual(os.getpid(), int(capture_pid))
+case.assertEqual(torch._dynamo.eval_frame._debug_get_cache_entry_list(module.standalone.__code__), [])
+with torch._dynamo.config.patch(nested_graph_breaks=False):
+    loaded = torch.compiler.precompile.load(artifact, cache)
+    case.assertFalse(loaded.installed)
+    holder = SimpleNamespace(ctx=module.ROOT_CTX)
+    value = torch.arange(1, 7, device=device, dtype=torch.float32).reshape(2, 3)
+    value = (value / 7).requires_grad_()
+    reference = value.detach().double().requires_grad_(True)
+    expected = reference.sin().to(torch.bfloat16)
+    gradient = torch.autograd.grad(expected.sum(), reference)[0].to(value)
+    device_type = torch.device(device).type
+    ambient = (torch.is_autocast_enabled(device_type), torch.get_autocast_dtype(device_type),
+               torch.is_autocast_cache_enabled())
+    original = module.ROOT_CTX
+    before = vars(original).copy()
+
+    def serve():
+        actual, primed, ctx = loaded(holder, value)
+        case.assertEqual(actual, expected)
+        case.assertEqual(torch.autograd.grad(actual.sum(), value)[0], gradient)
+        case.assertIs(primed, module.ROOT_CTX)
+        case.assertIs(ctx, holder.ctx)
+        case.assertEqual(vars(module.ROOT_CTX), before)
+        case.assertEqual((torch.is_autocast_enabled(device_type), torch.get_autocast_dtype(device_type),
+                          torch.is_autocast_cache_enabled()), ambient)
+
+    with torch.compiler.set_stance("fail_on_recompile"):
+        serve()
+        serve()
+        replacement = torch.autocast(device_type, dtype=torch.bfloat16, cache_enabled=False)
+        with replacement:
+            pass
+        case.assertEqual(vars(replacement), before)
+        holder.ctx = replacement
+        with case.assertRaises(PrecompileError):
+            loaded(holder, value)
+        holder.ctx = original
+        module.ROOT_CTX = replacement
+        with case.assertRaises(PrecompileError):
+            loaded(holder, value)
+        holder.ctx = replacement
+        serve()
+print("served autocast alias", flush=True)
+"""
 
 
 instantiate_device_type_tests(TestPrecompileNumerics, globals())
