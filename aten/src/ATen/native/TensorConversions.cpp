@@ -1,6 +1,7 @@
 // #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/ATen.h>
 #include <ATen/Dispatch.h>
+#include <ATen/FuncTorchTLS.h>
 #include <ATen/Parallel.h>
 #include <ATen/TensorOperators.h>
 #include <ATen/core/Tensor.h>
@@ -412,11 +413,23 @@ bool to_will_alias(
     std::optional<c10::MemoryFormat> optional_memory_format) {
   auto memory_format = optional_memory_format.value_or(MemoryFormat::Preserve);
 
+  // suggest_memory_format() also matches non-dense strides, and
+  // is_contiguous() alone is ambiguous for shapes that are contiguous in
+  // several formats (e.g. C == 1), so require both. memory_format is ignored
+  // for any layout other than strided. The is_contiguous() check is also
+  // skipped for channels-last formats while any functorch transform is
+  // active: under vmap it throws for them and _to_copy can't produce them,
+  // and neither the TLS dispatch keys nor the tensor's keys (wrappers hide
+  // FuncTorchBatched) tell whether vmap is active.
   return is_null_or_equal_to(dtype, self.dtype().toScalarType()) &&
       is_null_or_equal_to(layout, self.layout()) &&
       is_null_or_equal_to(device, self.device()) && !copy &&
       (memory_format == MemoryFormat::Preserve ||
-       self.suggest_memory_format() == memory_format);
+       (self.suggest_memory_format() == memory_format &&
+        (self.layout() != kStrided ||
+         (memory_format != MemoryFormat::Contiguous &&
+          at::functorch::are_functorch_transforms_active()) ||
+         self.is_contiguous_or_false(memory_format))));
 }
 
 static inline Tensor to_impl(
