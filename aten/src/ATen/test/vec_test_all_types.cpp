@@ -1,4 +1,5 @@
 #include <ATen/test/vec_test_all_types.h>
+#include <c10/util/MathConstants.h>
 #include <c10/util/irange.h>
 namespace {
 #if GTEST_HAS_TYPED_TEST
@@ -845,14 +846,39 @@ namespace {
         UVT tolerance = getDefaultTolerance<UVT>();
         // double: 2e+305  float: 4e+36 (https://sleef.org/purec.xhtml#eg)
         UVT maxCorrect = std::is_same_v<UVT, float> ? (UVT)4e+36 : (UVT)2e+305;
-        TestingCase<vec> testCase = TestingCase<vec>::getBuilder()
+        auto builder = TestingCase<vec>::getBuilder();
+#if defined(CPU_CAPABILITY_AVX2) || defined(CPU_CAPABILITY_AVX512)
+        // Windows scalar lgamma can lose accuracy just above large negative
+        // integers. These inputs are two examples from the random test. Check
+        // SLEEF against mpmath's log(abs(gamma(x))) at 90 digits.
+        if constexpr (std::is_same_v<UVT, float>) {
+            builder.addCustom({{std::nextafter(-53.0f, 0.0f)}, -147.85446f});
+        } else {
+            builder.addCustom({{std::nextafter(-100.0, 0.0)}, -331.85460524980596});
+        }
+#endif
+        TestingCase<vec> testCase = builder
             .addDomain(CheckWithinDomains<UVT>{ { {(UVT)-100, (UVT)0}}, true, tolerance})
             .addDomain(CheckWithinDomains<UVT>{ { {(UVT)0, (UVT)1000 }}, true, tolerance})
             .addDomain(CheckWithinDomains<UVT>{ { {(UVT)1000, maxCorrect }}, true, tolerance})
             .setTestSeed(TestSeed());
         test_unary<vec>(
             NAME_INFO(lgamma),
-            RESOLVE_OVERLOAD(std::lgamma),
+            [](UVT x) -> UVT {
+#if defined(_WIN32) && (defined(CPU_CAPABILITY_AVX2) || defined(CPU_CAPABILITY_AVX512))
+                // Just above a large negative integer, UCRT's reflection formula
+                // takes the sine of an angle near -pi. Reduce around the nearest
+                // integer instead to keep the angle near zero.
+                // https://developercommunity.visualstudio.com/t/UCRT-lgammadouble-loses-accuracy-one-U/11190697
+                if (x < -1 && x != std::trunc(x)) {
+                    constexpr double pi = c10::pi<double>;
+                    const double r = std::remainder(static_cast<double>(x), 1.0);
+                    return static_cast<UVT>(std::log(pi / std::abs(std::sin(pi * r))) -
+                                            std::lgamma(1.0 - x));
+                }
+#endif
+                return std::lgamma(x);
+            },
             [](vec v) { return v.lgamma(); },
             testCase);
     }
