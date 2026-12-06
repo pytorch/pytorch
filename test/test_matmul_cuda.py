@@ -4,15 +4,17 @@ import contextlib
 import json
 import math
 import os
+import subprocess
+import sys
 import unittest
 import warnings
-from itertools import product
-from functools import partial
 from collections.abc import Callable
+from functools import partial, wraps
+from itertools import product
 
 import torch
 import torch.nn.functional as F
-from torch.profiler import profile, ProfilerActivity
+from torch.profiler import profile, ProfilerActivity, supported_activities
 
 from torch.quantization._quantized_conversions import (
     pack_int4_to_int8,
@@ -22,21 +24,23 @@ from torch.quantization._quantized_conversions import (
 from torch.testing import make_tensor
 from torch.testing._internal.common_cuda import (
     _get_torch_rocm_version,
-    _get_torch_cuda_version,
     BF16X9_API_SUPPORTED,
     BF16X9_SUPPORTED,
     blas_library_context,
     IS_SM90,
     PLATFORM_SUPPORTS_BF16,
+    PLATFORM_SUPPORTS_CUBLASLT_GROUPED_GEMM,
     SM90OrLater,
     SM100OrLater,
-    SM120OrLater,
 )
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
     onlyCUDA,
+    preserves_device_selection,
+    onlyOn,
     skipCUDAIfNotRocm,
+    skipXPU,
     tol as xtol,
     toleranceOverride,
 )
@@ -47,12 +51,17 @@ from torch.testing._internal.common_utils import (
     IS_JETSON,
     IS_WINDOWS,
     MI200_ARCH,
+    MI300_ARCH,
+    MI350_ARCH,
+    NAVI3_5_ARCH,
+    NAVI3_ARCH,
     NAVI_ARCH,
     getRocmVersion,
     isRocmArchAnyOf,
     parametrize,
     random_matrix_with_scaled_reduction_dim,
     run_tests,
+    runOnRocmArch,
     serialTest,
     skipIfRocm,
     skipIfRocmArch,
@@ -89,8 +98,7 @@ def xfailIfSM100OrLaterNonRTXAndCondition(condition_fn):
 
 
 @contextlib.contextmanager
-def rocm_group_gemm_ck_env(value):
-    var = "ROCM_ALLOW_GROUP_GEMM_CK"
+def rocm_group_gemm_ck_env(value, var="ROCM_ALLOW_GROUP_GEMM_CK"):
     old = os.environ.get(var, None)
     try:
         if value is None:
@@ -124,7 +132,73 @@ def sm_carveout(value: int | None):
         torch._C._set_sm_carveout_experimental(None)
 
 
+def _isolated_gfx942_tf32_rounding(value: bool | None):
+    def decorator(test_fn):
+        @wraps(test_fn)
+        def wrapper(self, *args, **kwargs):
+            child = "PYTORCH_GFX942_TF32_ROUNDING_TEST_CHILD"
+            if os.environ.get(child) == "1":
+                return test_fn(self, *args, **kwargs)
+
+            env = {**os.environ, child: "1"}
+            flag = "TORCH_GFX942_ENABLE_RN"
+            if value is None:
+                env.pop(flag, None)
+            else:
+                env[flag] = "1" if value else "0"
+            test_id = f"{type(self).__name__}.{self._testMethodName}"
+            proc = subprocess.run(
+                [sys.executable, __file__, test_id],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            self.assertEqual(
+                0,
+                proc.returncode,
+                f"isolated subprocess for {test_id} failed\n"
+                f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
+            )
+
+        return wrapper
+
+    return decorator
+
+
+def _tf32_rounding_outputs(a, identity):
+    size = a.shape[-1]
+    bias = torch.zeros((size, size), device=a.device, dtype=a.dtype)
+    batch_a = a.unsqueeze(0)
+    batch_identity = identity.unsqueeze(0)
+    batch_bias = bias.unsqueeze(0)
+    expanded_batch_a = batch_a.expand(3, -1, -1)
+    expanded_batch_identity = batch_identity.expand(3, -1, -1)
+    return {
+        "mm": torch.mm(a, identity),
+        "addmm": torch.addmm(bias, a, identity),
+        "linear": F.linear(a, identity, torch.zeros(size, device=a.device)),
+        "bmm": torch.bmm(batch_a, batch_identity).squeeze(0),
+        "bmm_expanded": torch.bmm(
+            expanded_batch_a, expanded_batch_identity
+        ),
+        "baddbmm": torch.baddbmm(
+            batch_bias, batch_a, batch_identity
+        ).squeeze(0),
+    }
+
+
+def _float32_matrix_from_bits(bits, device):
+    signed_bits = bits if bits < 2**31 else bits - 2**32
+    return torch.tensor(
+        [[signed_bits]], dtype=torch.int32, device=device
+    ).view(torch.float32)
+
+
 class TestMatmulCuda(InductorTestCase):
+    setUpClass = classmethod(preserves_device_selection(InductorTestCase.setUpClass.__func__))
+
+    @preserves_device_selection
     def setUp(self):
         super().setUp()
         # allow_tf32 writes both the legacy Float32MatmulPrecision enum and the
@@ -397,7 +471,169 @@ class TestMatmulCuda(InductorTestCase):
                 "extern_kernels.mm(",
             )
 
+    @onlyCUDA
+    @skipCUDAIfNotRocm
+    @runOnRocmArch(["gfx942"])
+    @serialTest()
+    @_isolated_gfx942_tf32_rounding(True)
+    def test_gfx942_tf32_rounding_to_nearest(self, device):
+        size = 128
+        input_value = 1.0 + 3.0 * 2.0**-12
+        rounded_value = 1.0 + 2.0**-10
+        a = torch.full((size, size), input_value, device=device).t()
+        identity = torch.eye(size, device=device)
+
+        torch.backends.cuda.matmul.allow_tf32 = True
+        with blas_library_context("cublaslt"):
+            rounded_outputs = _tf32_rounding_outputs(a, identity)
+            os.environ["TORCH_GFX942_ENABLE_RN"] = "0"
+            cached_outputs = _tf32_rounding_outputs(a, identity)
+
+        expected_rounded = torch.full_like(a, rounded_value)
+        for name, output in rounded_outputs.items():
+            with self.subTest(operation=name):
+                rounded_for_output = expected_rounded.expand_as(output)
+                self.assertEqual(output, rounded_for_output, atol=0, rtol=0)
+                self.assertEqual(
+                    cached_outputs[name], rounded_for_output, atol=0, rtol=0
+                )
+
+        torch.backends.cuda.matmul.allow_tf32 = False
+        self.assertEqual(torch.mm(a, identity), a, atol=0, rtol=0)
+
+    @onlyCUDA
+    @skipCUDAIfNotRocm
+    @runOnRocmArch(["gfx942"])
+    @serialTest()
+    @_isolated_gfx942_tf32_rounding(None)
+    def test_gfx942_tf32_rounding_disabled_by_default(self, device):
+        size = 128
+        input_value = 1.0 + 3.0 * 2.0**-12
+        a = torch.full((size, size), input_value, device=device).t()
+        identity = torch.eye(size, device=device)
+
+        torch.backends.cuda.matmul.allow_tf32 = True
+        with blas_library_context("cublaslt"):
+            output = torch.mm(a, identity)
+        self.assertEqual(output, torch.ones_like(a), atol=0, rtol=0)
+
+    @onlyCUDA
+    @skipCUDAIfNotRocm
+    @runOnRocmArch(["gfx942"])
+    @serialTest()
+    @_isolated_gfx942_tf32_rounding(True)
+    def test_gfx942_tf32_rounding_edge_cases(self, device):
+        finite_cases = {
+            "below_halfway": (0x3F800FFF, 0x3F800000),
+            "halfway_to_even_down": (0x3F801000, 0x3F800000),
+            "above_halfway": (0x3F801001, 0x3F802000),
+            "halfway_to_even_up": (0x3F803000, 0x3F804000),
+            "negative_above_halfway": (0xBF801001, 0xBF802000),
+            "subnormal_halfway_to_zero": (0x00001000, 0x00000000),
+            "finite_overflow_to_infinity": (0x7F7FF000, 0x7F800000),
+            "positive_infinity": (0x7F800000, 0x7F800000),
+            "negative_infinity": (0xFF800000, 0xFF800000),
+        }
+
+        torch.backends.cuda.matmul.allow_tf32 = True
+        one = torch.ones((1, 1), device=device)
+        with blas_library_context("cublaslt"):
+            for name, (input_bits, expected_bits) in finite_cases.items():
+                with self.subTest(case=name):
+                    output = torch.mm(
+                        _float32_matrix_from_bits(input_bits, device), one
+                    )
+                    output_bits = output.view(torch.int32).item() & 0xFFFFFFFF
+                    self.assertEqual(output_bits, expected_bits)
+
+            # A NaN whose payload is entirely in the discarded low 13 bits
+            # must remain a NaN instead of being rounded into infinity.
+            nan_output = torch.mm(
+                _float32_matrix_from_bits(0x7F800001, device), one
+            )
+            self.assertTrue(torch.isnan(nan_output).item())
+
+    @onlyCUDA
+    @skipCUDAIfNotRocm
+    @runOnRocmArch(["gfx942"])
+    @parametrize(
+        "a_shape,b_shape",
+        [((0, 1024), (1024, 1024)), ((1024, 1024), (1024, 0))],
+    )
+    @serialTest()
+    @_isolated_gfx942_tf32_rounding(True)
+    def test_gfx942_tf32_rounding_skips_empty_output(
+        self, device, a_shape, b_shape
+    ):
+        a = torch.empty(a_shape, device=device)
+        b = torch.empty(b_shape, device=device)
+        torch.backends.cuda.matmul.allow_tf32 = True
+
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        allocated_before = torch.cuda.memory_allocated()
+        output = torch.mm(a, b)
+        torch.cuda.synchronize()
+        peak_delta = torch.cuda.max_memory_allocated() - allocated_before
+
+        self.assertEqual(output.shape, (a_shape[0], b_shape[1]))
+        self.assertLess(peak_delta, a.nbytes + b.nbytes)
+
+    @onlyCUDA
+    @skipCUDAIfNotRocm
+    @runOnRocmArch(["gfx950"])
+    @serialTest()
+    @_isolated_gfx942_tf32_rounding(True)
+    def test_gfx942_tf32_rounding_is_noop_on_gfx950(self, device):
+        size = 128
+        input_value = 1.0 + 3.0 * 2.0**-12
+        a = torch.full((size, size), input_value, device=device).t()
+        identity = torch.eye(size, device=device)
+        torch.backends.cuda.matmul.allow_tf32 = True
+        with blas_library_context("cublaslt"):
+            output = torch.mm(a, identity)
+        self.assertEqual(output, a, atol=0, rtol=0)
+
+    @onlyCUDA
+    @skipCUDAIfNotRocm
+    @runOnRocmArch(["gfx942"])
+    @serialTest()
+    @_isolated_gfx942_tf32_rounding(True)
+    def test_gfx942_tf32_rounding_with_fp32_precision_api(self, device):
+        size = 128
+        input_value = 1.0 + 3.0 * 2.0**-12
+        rounded_value = 1.0 + 2.0**-10
+        a = torch.full((size, size), input_value, device=device).t()
+        identity = torch.eye(size, device=device)
+
+        torch.backends.cuda.matmul.fp32_precision = "tf32"
+        with blas_library_context("cublaslt"):
+            outputs = _tf32_rounding_outputs(a, identity)
+
+        expected = torch.full_like(a, rounded_value)
+        for name, output in outputs.items():
+            with self.subTest(operation=name):
+                self.assertEqual(output, expected.expand_as(output), atol=0, rtol=0)
+
+    @onlyCUDA
+    @skipCUDAIfNotRocm
+    @serialTest()
+    @_isolated_gfx942_tf32_rounding(None)
+    def test_tf32_fp32_precision_api_with_rounding_disabled(self, device):
+        size = 128
+        input_value = 1.0 + 3.0 * 2.0**-12
+        a = torch.full((size, size), input_value, device=device).t()
+        identity = torch.eye(size, device=device)
+
+        torch.backends.cuda.matmul.fp32_precision = "tf32"
+        outputs = _tf32_rounding_outputs(a, identity)
+
+        for name, output in outputs.items():
+            with self.subTest(operation=name):
+                self.assertEqual(output, a.expand_as(output), atol=1e-3, rtol=0)
+
     @unittest.skipIf(not SM90OrLater, "sm89 kernel isn't opted into carveout yet")
+    @unittest.skipIf(torch.version.cuda is None or not IS_SM90, "cublasSetSmCountTarget requires CUDA and sm90")
     def test_legacy_cublas_honors_sm_carveout(self, device):
         if torch.version.cuda is None or not IS_SM90:
             raise unittest.SkipTest("cublasSetSmCountTarget requires CUDA and sm90")
@@ -440,6 +676,7 @@ class TestMatmulCuda(InductorTestCase):
         self.assertEqual(no_carveout, no_carveout_again)
 
     @unittest.skipIf(not SM90OrLater, "sm89 kernel isn't opted into carveout yet")
+    @unittest.skipIf(torch.version.cuda is None or not IS_SM90, "cublasSetSmCountTarget requires CUDA and sm90")
     def test_sm_carveout_invalid_value_throws(self, device):
         if torch.version.cuda is None or not IS_SM90:
             raise unittest.SkipTest("cublasSetSmCountTarget requires CUDA and sm90")
@@ -596,6 +833,62 @@ class TestMatmulCuda(InductorTestCase):
 
 
     @onlyCUDA
+    @skipIfRocm(msg="the Split-K bias workaround is cuBLASLt-only")
+    @dtypes(torch.float16, torch.bfloat16)
+    # On sm90, n % 8 != 0 rules out the sm90 kernels, whose bias epilogue is not
+    # affected, and selects pre-sm90 Split-K kernels instead. A single row is where
+    # some cuBLASLt algorithms skip writing D for alpha == 0, beta == 1 and distinct
+    # C and D; with alpha == 1 they still write it.
+    @parametrize("shape", [(16, 16, 1 << 16), (8, 8, 1 << 17), (64, 64, 1 << 15), (2, 12, 10000), (4, 5, 1 << 15), (1, 5, 1 << 15)])
+    @parametrize("misaligned_bias", [False, True])
+    def test_cublaslt_bias_splitk_intermediate_rounding(self, dtype, shape, misaligned_bias):
+        # https://github.com/pytorch/pytorch/pull/206908 works around a cuBLASLt behavior:
+        # with Split-K algorithms, the bias epilogue rounds A @ B to the output dtype
+        # before adding the bias. On cuBLASLt >= 13.6.1, which no longer does this, the
+        # workaround is off (see cublasLtNeedsSplitKBiasWorkaround) and the test checks
+        # cuBLASLt itself. The data is built so that only this intermediate rounding can
+        # show up:
+        # - fp16: A @ B = 81920 overflows to inf, while A @ B + bias = 16416 is finite;
+        # - bf16: A @ B = 32896 rounds to 32768, so the result would be 0 instead of 128.
+        # The two nonzero weights are placed at the first and the last k index so that
+        # they land in different splits, whatever the number of splits is. Each split
+        # then produces a partial sum that is a single exact value. If both were in
+        # the same split, that partial (81920 or 32896) would not be representable
+        # and, with a reduced precision workspace (allowed by default), would be
+        # rounded or overflow before the bias is involved, with or without the fix.
+        # The bias plus either partial is exact too, so an in-place reduction in the
+        # output dtype gives the exact result in whichever order it adds them.
+        m, n, k = shape
+        x = torch.ones(m, k, device="cuda", dtype=dtype)
+        w = torch.zeros(n, k, device="cuda", dtype=dtype)
+        if dtype == torch.float16:
+            w[:, 0], w[:, -1] = 40960.0, 40960.0
+            bias_val = -65504.0
+        else:
+            w[:, 0], w[:, -1] = 16384.0, 16512.0
+            bias_val = -32768.0
+        # A bias at an odd element offset is only 2-byte aligned, and the workaround
+        # passes it as the C operand to an algorithm selected for an aligned C.
+        offset = 1 if misaligned_bias else 0
+        bias = torch.full((n + offset,), bias_val, device="cuda", dtype=dtype)[offset:]
+        with blas_library_context("cublaslt"), warnings.catch_warnings(record=True) as ws:
+            warnings.simplefilter("always")
+            # Both outputs start from a sentinel, so an unwritten D cannot pass. addmm with
+            # a 1-D bias and a distinct output takes the same cuBLASLt bias path as linear.
+            out = torch.full((m, n), 1.0, device="cuda", dtype=dtype)
+            torch.addmm(bias, x, w.t(), out=out)
+            # All inputs and the result are exact in fp32, so this is the exact answer.
+            expected = torch.nn.functional.linear(x.float(), w.float(), bias.float()).to(dtype)
+            # mat2 is zeroed so that an overflowing fp16 A @ B cannot become 0 * inf = nan.
+            out_alpha0 = torch.full_like(out, 1.0)
+            torch.addmm(bias, x, torch.zeros_like(w).t(), alpha=0, out=out_alpha0)
+        # A cuBLASLt launch that rejects its operands warns and falls back to cuBLAS,
+        # which still produces the right values, so also require that it did not warn.
+        self.assertEqual([str(w.message) for w in ws if "gemm_and_bias error" in str(w.message)], [])
+        self.assertEqual(out, expected, atol=0, rtol=0)
+        self.assertEqual(out_alpha0, bias.expand(m, n), atol=0, rtol=0)
+
+    @onlyCUDA
     # imported 'tol' as 'xtol' to avoid aliasing in code above
     @toleranceOverride({torch.float16: xtol(atol=1e-4, rtol=1e-4),
                         torch.bfloat16: xtol(atol=1e-4, rtol=1e-4),
@@ -614,8 +907,11 @@ class TestMatmulCuda(InductorTestCase):
 
 
     @onlyCUDA
-    # Fails with triton 3.7
-    @skipIfRocmArch(NAVI_ARCH)
+    # Fails with triton 3.7 on RDNA3/RDNA3.5 with the cublaslt backend
+    @decorateIf(
+        skipIfRocmArch(NAVI3_ARCH + NAVI3_5_ARCH),
+        lambda params: params["backend"] == "cublaslt",
+    )
     @dtypes(torch.float16)
     # m == 4 chooses OUTPUT_TYPE reduction on H200
     # m == 8 chooses OUTPUT_TYPE reduction on A100
@@ -820,13 +1116,15 @@ class TestMatmulCuda(InductorTestCase):
         torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = orig_fp16
 
     # TODO(future PR): enable compile for torch.nn.functional.grouped_mm fallback path
-    @unittest.skipIf(not SM90OrLater, "Grouped gemm with compile supported on SM90")
+    @onlyOn(["cuda", "xpu"])
+    @unittest.skipIf(TEST_CUDA and not SM90OrLater, "Grouped gemm with compile supported on SM90")
     @parametrize("op", ["2d/2d", "2d/3d", "3d/2d", "3d/3d"])
     @parametrize("a_row_major", [False, True])
     @parametrize("b_row_major", [False, True])
     @parametrize("max_autotune", [False, True])
-    def test_grouped_gemm_compiled(self, op, a_row_major, b_row_major, max_autotune):
-        device = "cuda"
+    def test_grouped_gemm_compiled(self, device, op, a_row_major, b_row_major, max_autotune):
+        if max_autotune and torch.device(device).type == "xpu":
+            self.skipTest("XPU has no Triton grouped_mm template, only the ATEN kernel")
         dtype_AB = torch.bfloat16
         dtype_offset = torch.int32
 
@@ -1065,9 +1363,7 @@ class TestMatmulCuda(InductorTestCase):
             return torch.cat(outputs, dim=1)
         return torch.stack([torch.mm(a, b) for a, b in zip(A, B)])
 
-    @unittest.skipIf(TEST_WITH_ROCM, "ROCm doesn't support cuBLASLt grouped GEMM")
-    @unittest.skipIf(TEST_CUDA and _get_torch_cuda_version() < (13, 3), "cublaslt grouped gemm requires CUDA Toolkit >= 13.3")
-    @unittest.skipIf(not SM90OrLater or SM120OrLater, "cublaslt grouped gemm requires SM 9.0-11.0")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_CUBLASLT_GROUPED_GEMM, "requires CUDA >= 13.3 and SM9.x-SM11.x")
     @parametrize("op", ["2d/2d", "2d/3d", "3d/2d", "3d/3d"])
     @parametrize("jagged_size", [31, 32])
     @parametrize("a_row_major", [False, True])
@@ -1080,9 +1376,7 @@ class TestMatmulCuda(InductorTestCase):
             C = torch._grouped_mm(A, B, offs=offs)
         self.assertEqual(C, C_ref)
 
-    @unittest.skipIf(TEST_WITH_ROCM, "ROCm doesn't support cuBLASLt grouped GEMM")
-    @unittest.skipIf(TEST_CUDA and _get_torch_cuda_version() < (13, 3), "cublaslt grouped gemm requires CUDA Toolkit >= 13.3")
-    @unittest.skipIf(not SM90OrLater or SM120OrLater, "cublaslt grouped gemm requires SM 9.0-11.0")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_CUBLASLT_GROUPED_GEMM, "requires CUDA >= 13.3 and SM9.x-SM11.x")
     @parametrize("op", ["2d/2d", "2d/3d", "3d/2d", "3d/3d"])
     @parametrize("jagged_size", [31, 32])
     @parametrize("a_row_major", [False, True])
@@ -1100,10 +1394,9 @@ class TestMatmulCuda(InductorTestCase):
             C = f(A, B, offs)
         self.assertEqual(C, C_ref)
 
-    def test_grouped_gemm_doubly_non_contiguous(self):
+    def test_grouped_gemm_doubly_non_contiguous(self, device):
         # Verify that doubly-non-contiguous inputs (neither stride is 1)
         # are rejected by _grouped_mm_validate_inputs.
-        device = "cuda"
         dtype = torch.bfloat16
         k = 32
         ngroups = 5
@@ -1118,9 +1411,7 @@ class TestMatmulCuda(InductorTestCase):
         with self.assertRaisesRegex(RuntimeError, "Invalid strides/sizes"):
             torch._grouped_mm(A, B, offs=offs)
 
-    @unittest.skipIf(TEST_WITH_ROCM, "ROCm doesn't support cuBLASLt grouped GEMM")
-    @unittest.skipIf(TEST_CUDA and _get_torch_cuda_version() < (13, 3), "cublaslt grouped gemm requires CUDA Toolkit >= 13.3")
-    @unittest.skipIf(not SM90OrLater or SM120OrLater, "cublaslt grouped gemm requires SM 9.0-11.0")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_CUBLASLT_GROUPED_GEMM, "requires CUDA >= 13.3 and SM9.x-SM11.x")
     @parametrize("op", ["2d/2d", "2d/3d", "3d/3d"])
     def test_grouped_gemm_cublaslt_int64_indexing(self, op):
         # Verify that the int64 indexing path works correctly when a
@@ -1183,10 +1474,23 @@ class TestMatmulCuda(InductorTestCase):
         self.assertEqual(C, C_ref)
 
     @skipCUDAIfNotRocm
+    @skipXPU
     # Fails with triton 3.7
-    def test_grouped_gemm_rocm_ck_flag(self):
-        CK_EQUAL_K_HINT = "kernel_grouped_gemm_xdl_splitk"
-        CK_UNEQUAL_K_HINT = "kernel_grouped_gemm_xdl_splitk"
+    @parametrize("backend", ["ck", "ck_tile"])
+    def test_grouped_gemm_rocm_ck_flag(self, backend):
+        if ProfilerActivity.CUDA not in supported_activities():
+            self.skipTest("CUDA profiling is not supported")
+
+        # env var that enables the backend, and a substring of its kernel name for both equal and unequal K
+        env_var, CK_EQUAL_K_HINT, CK_UNEQUAL_K_HINT = {
+            "ck": ("ROCM_ALLOW_GROUP_GEMM_CK", "kernel_grouped_gemm_xdl_splitk", "kernel_grouped_gemm_xdl_splitk"),
+            # matches ck_tile::GroupedGemmKernel and the StreamingGroupedGemmKernel built on it
+            "ck_tile": ("ROCM_ALLOW_GROUP_GEMM_CK_TILE", "GroupedGemmKernel", "GroupedGemmKernel"),
+        }[backend]
+        # ck_tile is on by default and is tried before ck, so the other backend is turned off
+        other_env_var = {"ck": "ROCM_ALLOW_GROUP_GEMM_CK_TILE", "ck_tile": "ROCM_ALLOW_GROUP_GEMM_CK"}[backend]
+        if backend == "ck_tile" and not isRocmArchAnyOf(MI300_ARCH + MI350_ARCH):
+            raise unittest.SkipTest("ck_tile grouped gemm is only dispatched on gfx942 and gfx950")
         HIPBLASLT_HINT = "Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs"
 
         def has_ck_kernel(kernels: set[str], hint: str) -> bool:
@@ -1195,12 +1499,12 @@ class TestMatmulCuda(InductorTestCase):
         def uses_hipblaslt(kernels: set[str]) -> bool:
             return any(HIPBLASLT_HINT in k for k in kernels)
 
-        def run_grouped_mm(equal_k: bool):
+        def run_grouped_mm(equal_k: bool, size=(4, 16, 32, 64)):
             device = "cuda"
             dtype = torch.bfloat16
             if equal_k:
                 # 3d-3d grouped GEMM with identical K for all groups
-                G, M, N, K = 4, 16, 32, 64
+                G, M, N, K = size
                 a = torch.randn(G, M, K, device=device, dtype=dtype)
                 b = torch.randn(G, N, K, device=device, dtype=dtype)
                 return F.grouped_mm(a, b.transpose(-2, -1), out_dtype=dtype)
@@ -1213,26 +1517,52 @@ class TestMatmulCuda(InductorTestCase):
             b = torch.randn(N, K_total, device=device, dtype=dtype)
             return F.grouped_mm(a, b.transpose(-2, -1), offs=offs, out_dtype=dtype)
 
-        def collect_kernel_names(equal_k: bool):
+        def collect_kernel_names(equal_k: bool, size=(4, 16, 32, 64)):
             kernels = set()
             with profile(
                 activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
                 record_shapes=False,
                 with_stack=False,
             ) as prof:
-                run_grouped_mm(equal_k=equal_k)
+                run_grouped_mm(equal_k=equal_k, size=size)
             for evt in prof.key_averages(group_by_input_shape=False):
                 kernels.add(evt.key)
             return kernels
 
-        with rocm_group_gemm_ck_env(None):
+        with rocm_group_gemm_ck_env("0", var=other_env_var), rocm_group_gemm_ck_env("0", var=env_var):
             self.assertTrue(uses_hipblaslt(collect_kernel_names(equal_k=True)))
-        with rocm_group_gemm_ck_env("1"):
+        with rocm_group_gemm_ck_env("0", var=other_env_var), rocm_group_gemm_ck_env("1", var=env_var):
             ck_equal_kernels = collect_kernel_names(equal_k=True)
             self.assertTrue(has_ck_kernel(ck_equal_kernels, CK_EQUAL_K_HINT))
 
             ck_unequal_kernels = collect_kernel_names(equal_k=False)
             self.assertTrue(has_ck_kernel(ck_unequal_kernels, CK_UNEQUAL_K_HINT))
+
+        # Unset, the heuristic picks ck_tile for a small GEMM and hipBLASLt for one above every GPU's threshold
+        if backend == "ck_tile":
+            with rocm_group_gemm_ck_env("0", var=other_env_var), rocm_group_gemm_ck_env(None, var=env_var):
+                self.assertTrue(has_ck_kernel(collect_kernel_names(equal_k=True), CK_EQUAL_K_HINT))
+                large_kernels = collect_kernel_names(equal_k=True, size=(2, 4096, 4096, 4096))
+                self.assertFalse(has_ck_kernel(large_kernels, CK_EQUAL_K_HINT))
+                self.assertTrue(uses_hipblaslt(large_kernels))
+
+    @skipCUDAIfNotRocm
+    @skipXPU
+    def test_grouped_gemm_ck_tile_bf16_rounding(self):
+        if not isRocmArchAnyOf(MI300_ARCH + MI350_ARCH):
+            raise unittest.SkipTest("ck_tile grouped gemm is only dispatched on gfx942 and gfx950")
+        # Truncating float to bf16 stays within the default bf16 tolerance, so check the direction of the rounding
+        # error instead: truncation always rounds toward zero, round-to-nearest only about half the time.
+        G, M, N, K = 4, 64, 128, 256
+        a = torch.randn(G * M, K, device="cuda", dtype=torch.bfloat16)
+        b = torch.randn(G, N, K, device="cuda", dtype=torch.bfloat16)
+        offs = torch.arange(1, G + 1, device="cuda", dtype=torch.int32) * M
+        with rocm_group_gemm_ck_env("1", var="ROCM_ALLOW_GROUP_GEMM_CK_TILE"):
+            out = F.grouped_mm(a, b.transpose(-2, -1), offs=offs, out_dtype=torch.bfloat16)
+        ref = torch.cat([a[g * M:(g + 1) * M].double() @ b[g].double().t() for g in range(G)])
+        diff = out.double() != ref
+        toward_zero = (out.double().abs() < ref.abs())[diff].float().mean().item()
+        self.assertLess(toward_zero, 0.6)  # round-to-nearest gives about 0.5, truncation about 1.0
 
     @onlyCUDA
     @parametrize("input_dtype", [torch.float32, torch.float16, torch.bfloat16])
@@ -1310,7 +1640,7 @@ class TestMatmulCuda(InductorTestCase):
     @parametrize("backend", ["cublas", "cublaslt"])
     def test_addmm_baddmm_dtype_overload(self, input_dtype, M, N, K, batch_size, broadcast_self, high_precision_self, backend):
         if torch.version.hip and (
-            _get_torch_rocm_version() < (7, 2, 1) or isRocmArchAnyOf(MI200_ARCH)
+            _get_torch_rocm_version() < (7, 2, 1)
         ):
             msg = "accuracy regression in hipblas and hipblaslt in ROCm 7.0 for certain shapes"
             if input_dtype == torch.bfloat16 and N == 1 and K == 32 and batch_size:
@@ -1596,8 +1926,8 @@ class TestMixedDtypesLinearCuda(TestCase):
                 atol,
             )
 
-instantiate_device_type_tests(TestMatmulCuda, globals(), except_for="cpu")
-instantiate_device_type_tests(TestMixedDtypesLinearCuda, globals(), except_for="cpu")
+instantiate_device_type_tests(TestMatmulCuda, globals(), except_for="cpu", allow_xpu=True)
+instantiate_device_type_tests(TestMixedDtypesLinearCuda, globals(), except_for="cpu", allow_xpu=True)
 
 if __name__ == '__main__':
     TestCase._default_dtype_check_enabled = True

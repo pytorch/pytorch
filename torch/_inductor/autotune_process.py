@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
 import contextvars
 import ctypes
 import dataclasses
@@ -20,7 +21,7 @@ import warnings
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from ctypes import byref, c_size_t, c_void_p, CDLL
-from typing import Any, IO, TYPE_CHECKING
+from typing import Any, cast, IO, ParamSpec, TYPE_CHECKING, TypeVar
 from typing_extensions import override
 
 import torch
@@ -38,6 +39,7 @@ from torch._inductor.codecache import (
     XPUCodeCache,
 )
 from torch._inductor.compile_worker.timer import Timer
+from torch._inductor.compile_worker.utils import popen_pass_fds
 from torch._inductor.utils import (
     apply_subprocess_env,
     clear_caches,
@@ -49,6 +51,7 @@ from torch._inductor.utils import (
     python_subprocess_env,
 )
 from torch._logging import getArtifactLogger
+from torch._utils import IS_WINDOWS
 from torch.utils._ordered_set import OrderedSet
 
 
@@ -180,6 +183,23 @@ class TuningProcess:
     def recv(read_pipe: IO[bytes]) -> Any:
         return pickle.load(read_pipe)
 
+    @staticmethod
+    def read_results(
+        read_pipe: IO[bytes], results: queue.Queue[tuple[Any, Exception | None]]
+    ) -> None:
+        """
+        Reader thread for Windows, where select() only supports sockets. It owns
+        read_pipe and exits on EOF, i.e. once the subprocess is gone.
+        """
+        with read_pipe:
+            while True:
+                try:
+                    result, _ = TuningProcess.recv(read_pipe)
+                except Exception as e:
+                    results.put((None, e))
+                    return
+                results.put((result, None))
+
     def __init__(self, device: int | None):
         self.device = device
         self.start()
@@ -196,14 +216,23 @@ class TuningProcess:
         self.read_pipe = os.fdopen(read_fd, "rb")
 
         self.selector = selectors.DefaultSelector()
-        self.selector.register(self.read_pipe, selectors.EVENT_READ)
+        self.results: queue.Queue[tuple[Any, Exception | None]] = queue.Queue()
+        if IS_WINDOWS:
+            threading.Thread(
+                target=TuningProcess.read_results,
+                args=(self.read_pipe, self.results),
+                daemon=True,
+            ).start()
+        else:
+            self.selector.register(self.read_pipe, selectors.EVENT_READ)
 
+        child_fds, popen_kwargs = popen_pass_fds((subproc_read_fd, subproc_write_fd))
         cmd = [
             sys.executable,
             entry,
             f"--parent={os.getpid()}",
-            f"--read-fd={str(subproc_read_fd)}",
-            f"--write-fd={str(subproc_write_fd)}",
+            f"--read-fd={str(child_fds[0])}",
+            f"--write-fd={str(child_fds[1])}",
         ]
         env = {
             **python_subprocess_env(),
@@ -213,16 +242,16 @@ class TuningProcess:
             # Some internal usages need a modified LD_LIBRARY_PATH.
             "LD_LIBRARY_PATH": get_ld_library_path(),
             # This will cause the subprocs to profile using the profiler.
-            "TORCHINDUCTOR_PROFILE_WITH_DO_BENCH_USING_PROFILING": "1"
-            if config.profile_bandwidth_with_do_bench_using_profiling
-            else "0",
+            "TORCHINDUCTOR_PROFILE_WITH_DO_BENCH_USING_PROFILING": (
+                "1" if config.profile_bandwidth_with_do_bench_using_profiling else "0"
+            ),
         }
         if self.device is not None:
             env[get_visible_devices_env_var()] = str(self.device)
         self.process = subprocess.Popen(
             cmd,
             env=env,
-            pass_fds=(subproc_read_fd, subproc_write_fd),
+            **popen_kwargs,
         )
         os.close(subproc_read_fd)
         os.close(subproc_write_fd)
@@ -249,9 +278,21 @@ class TuningProcess:
         raises EOFError if the subprocess crashes.
         """
         try:
-            if not self.selector.select(timeout):
-                raise TimeoutError(f"Timeout in autotune subprocess {self.process.pid}")
-            result, _ = TuningProcess.recv(self.read_pipe)
+            if IS_WINDOWS:
+                try:
+                    result, error = self.results.get(timeout=timeout)
+                except queue.Empty:
+                    raise TimeoutError(
+                        f"Timeout in autotune subprocess {self.process.pid}"
+                    ) from None
+                if error is not None:
+                    raise error
+            else:
+                if not self.selector.select(timeout):
+                    raise TimeoutError(
+                        f"Timeout in autotune subprocess {self.process.pid}"
+                    )
+                result, _ = TuningProcess.recv(self.read_pipe)
         except TimeoutError:
             self.kill()
             raise
@@ -292,7 +333,10 @@ class TuningProcess:
         Close resources.
         """
         self.selector.close()
-        self.read_pipe.close()
+        if not IS_WINDOWS:
+            # On Windows the reader thread closes it; closing here would block
+            # until its pending read returns.
+            self.read_pipe.close()
         self.write_pipe.close()
         self.running = False
 
@@ -316,6 +360,30 @@ class TuningProcess:
         self.start()
 
 
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+class _AutotuneThreadPoolExecutor(ThreadPoolExecutor):
+    @override
+    def submit(
+        self, fn: Callable[_P, _R], /, *args: _P.args, **kwargs: _P.kwargs
+    ) -> Future[_R]:
+        # Workers need the submitting thread's config settings (ContextVars) and
+        # deterministic algorithms setting (ATen thread-local state).
+        ctx = contextvars.copy_context()
+        deterministic_algorithms = (
+            torch.are_deterministic_algorithms_enabled(),
+            torch.is_deterministic_algorithms_warn_only_enabled(),
+        )
+
+        def run() -> _R:
+            with torch._deterministic_algorithms_override(deterministic_algorithms):
+                return ctx.run(fn, *args, **kwargs)
+
+        return super().submit(run)
+
+
 class TuningPoolBase:
     """
     Base class for pools that benchmark kernels in parallel across devices.
@@ -327,7 +395,9 @@ class TuningPoolBase:
     accordingly.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self, executor_cls: type[ThreadPoolExecutor] = ThreadPoolExecutor
+    ) -> None:
         self.devices = self.get_device_list()
         autotuning_log.debug(
             "%s autotune device list: %s", type(self).__name__, self.devices
@@ -335,7 +405,7 @@ class TuningPoolBase:
 
         # Threads block on an available per-device resource, so match the
         # number of threads to the number of devices.
-        self.executor = ThreadPoolExecutor(max_workers=len(self.devices))
+        self.executor = executor_cls(max_workers=len(self.devices))
 
     @staticmethod
     def get_device_list() -> Sequence[int | None]:
@@ -476,7 +546,7 @@ class TuningThreadPool(TuningPoolBase):
         """
         Initialize the thread pool with per-device locks.
         """
-        super().__init__()
+        super().__init__(_AutotuneThreadPoolExecutor)
 
         # Create locks for thread-safe device access
         self.device_locks = {device: threading.Lock() for device in self.devices}
@@ -602,6 +672,8 @@ class BenchmarkRequest:
         input_tensor_meta: TensorMeta | list[TensorMeta],
         output_tensor_meta: TensorMeta | list[TensorMeta],
         extra_args: Iterable[Any],
+        *,
+        benchmark_device_type: str | None = None,
     ) -> None:
         # the kernel name defined in the module
         self.kernel_name = kernel_name
@@ -630,6 +702,39 @@ class BenchmarkRequest:
 
         self.extra_args = extra_args
         self.benchmark_with_cudagraphs = False
+        # Benchmark requests may execute in a long-lived subprocess whose
+        # process-global Inductor config does not match the graph compiler.
+        # Snapshot the effective policy so every candidate uses the same mode.
+        self.config_max_autotune = config.max_autotune
+        if benchmark_device_type is None:
+            benchmark_device_type = next(
+                (
+                    tensor_meta.device.type
+                    for tensor_meta in [
+                        *(self.input_tensor_meta or []),
+                        self.output_tensor_meta,
+                    ]
+                    if isinstance(tensor_meta, TensorMeta)
+                    and is_gpu(tensor_meta.device.type)
+                ),
+                None,
+            )
+        self.config_cudagraph_benchmarking = (
+            benchmark_device_type == "cuda"
+            and config.autotune_cudagraph_benchmarking
+            and config.max_autotune
+        )
+        self.cudagraph_unroll = max(1, config.autotune_cudagraph_benchmarking_iters)
+        self.cudagraph_cold_cache_input_indices: tuple[int, ...] = ()
+
+    @contextlib.contextmanager
+    def apply_benchmark_config(self):
+        """Restore the parent process's benchmark policy around this request."""
+        with config.patch(
+            max_autotune=self.config_max_autotune,
+            autotune_cudagraph_benchmarking=self.config_cudagraph_benchmarking,
+        ):
+            yield
 
     def make_run_fn(
         self, *input_tensors: torch.Tensor, out: torch.Tensor
@@ -646,6 +751,28 @@ class BenchmarkRequest:
         out: torch.Tensor | None = None,
     ) -> float:
         raise NotImplementedError
+
+    def do_bench_with_cudagraphs(
+        self,
+        fn,
+        *input_tensors: torch.Tensor,
+        out: torch.Tensor | None = None,
+    ) -> float:
+        raise NotImplementedError
+
+    def benchmark_run_fn(
+        self,
+        fn,
+        *input_tensors: torch.Tensor,
+        out: torch.Tensor | None = None,
+    ) -> float:
+        use_cudagraphs = (
+            self.benchmark_with_cudagraphs or self.config_cudagraph_benchmarking
+        )
+        with self.apply_benchmark_config():
+            if use_cudagraphs:
+                return self.do_bench_with_cudagraphs(fn, *input_tensors, out=out)
+            return self.do_bench(fn, *input_tensors, out=out)
 
     def benchmark(
         self,
@@ -686,10 +813,7 @@ class BenchmarkRequest:
                 load_elapse = time.time() - start_ts  # type: ignore[possibly-undefined]
                 start_ts = time.time()
 
-            if self.benchmark_with_cudagraphs:
-                res = benchmarker.benchmark_gpu_with_cuda_graph(fn)
-            else:
-                res = self.do_bench(fn, *input_tensors, out)
+            res = self.benchmark_run_fn(fn, *input_tensors, out=out)
 
             if debug:
                 bench_elapse = time.time() - start_ts  # type: ignore[possibly-undefined]
@@ -703,6 +827,43 @@ class BenchmarkRequest:
             return res
         finally:
             self.cleanup_run_fn()
+
+
+class _TestTunableOpJob:
+    """Supports unit testing. Runs a TunableOp BenchmarkJob with torch.cuda stubbed.
+
+    Defined here, not in the test file, for the same reason as
+    _TestBenchmarkRequest: the TuningProcess child has only torch on its path.
+    Stubbing matters because the job drives real TunableOp entry points --
+    set_device, the enable flags, the snapshotted setters -- and those need a
+    GPU, which the generic worker tests do not have.
+    """
+
+    def __init__(self, job: Any, record_path: str | None = None) -> None:
+        self.job = job
+        self.record_path = record_path
+
+    @property
+    def bmreq(self) -> Any:
+        # submit() reads the request to pick the device.
+        return self.job.bmreq
+
+    def __call__(self, device: int, filename: str, settings: dict[str, Any]) -> float:
+        import json
+        from unittest import mock
+
+        tunable = mock.MagicMock()
+        with (
+            mock.patch("torch.cuda.set_device"),
+            mock.patch("torch.cuda.tunable", tunable),
+            mock.patch("torch.cuda.empty_cache"),
+        ):
+            result = self.job(device, filename, settings)
+        if self.record_path is not None:
+            calls = [[n, list(a), k] for n, a, k in tunable.mock_calls]
+            with open(self.record_path, "w") as f:
+                json.dump(calls, f, default=repr)
+        return result
 
 
 class _TestBenchmarkRequest(BenchmarkRequest):
@@ -742,6 +903,28 @@ class _TestBenchmarkRequest(BenchmarkRequest):
         if self.crash:
             sys.exit(1)
         return self.result
+
+
+class _TestTunableMatmulRequest(_TestBenchmarkRequest):
+    """Runs a real small matmul so the child's TunableOp manager tunes/records.
+
+    Defined here (not the test file) so the TuningProcess child can unpickle
+    it. Lets a GPU test submit a real BenchmarkJob through a real worker and
+    assert on the results file both processes share.
+    """
+
+    def benchmark(
+        self, *input_tensors: torch.Tensor, out: torch.Tensor | None = None
+    ) -> float:
+        a = torch.randn(64, 64, device="cuda")
+        b = torch.randn(64, 64, device="cuda")
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        # Result deliberately unused: the point is that the op runs, so the
+        # child's TunableOp manager tunes and records it.
+        torch.matmul(a, b)
+        torch.cuda.synchronize()
+        return (time.perf_counter() - start) * 1000.0
 
 
 class _TestEnvBenchmarkRequest:
@@ -785,12 +968,13 @@ class _TestCodeCacheBenchmarkRequest:
 
 
 class GPUDeviceBenchmarkMixin:
-    def do_bench(
+    """GPU timing helpers shared by benchmark-request implementations."""
+
+    def _get_benchmark_device(
         self,
-        fn,
         *input_tensors: torch.Tensor,
         out: torch.Tensor | None = None,
-    ) -> float:
+    ) -> tuple[Any, str, int]:
         device_idx_set = OrderedSet(
             tensor.device.index
             for tensor in [*input_tensors, out]
@@ -803,8 +987,8 @@ class GPUDeviceBenchmarkMixin:
         device_type = next(
             (
                 tensor.device.type
-                for tensor in input_tensors
-                if is_gpu(tensor.device.type)
+                for tensor in [*input_tensors, out]
+                if isinstance(tensor, torch.Tensor) and is_gpu(tensor.device.type)
             ),
             "cuda",
         )
@@ -813,8 +997,85 @@ class GPUDeviceBenchmarkMixin:
             device_idx = next(iter(device_idx_set))
         else:
             device_idx = device_interface.current_device()
+        return device_interface, device_type, device_idx
+
+    def do_bench(
+        self,
+        fn,
+        *input_tensors: torch.Tensor,
+        out: torch.Tensor | None = None,
+    ) -> float:
+        device_interface, device_type, device_idx = self._get_benchmark_device(
+            *input_tensors, out=out
+        )
         with device_interface.device(device_idx):  # type: ignore[attr-defined]
             res = benchmarker.benchmark(fn, device=device_type)
+            device_interface.synchronize()  # shake out any CUDA errors
+
+        return res
+
+    def do_bench_with_cudagraphs(
+        self,
+        fn,
+        *input_tensors: torch.Tensor,
+        out: torch.Tensor | None = None,
+    ) -> float:
+        device_interface, device_type, device_idx = self._get_benchmark_device(
+            *input_tensors, out=out
+        )
+        if out is None:
+            raise AssertionError("out must be provided for CUDA graph benchmarking")
+        request = cast(BenchmarkRequest, self)
+        with device_interface.device(device_idx):  # type: ignore[attr-defined]
+            run_fns = [fn]
+            outputs = [out]
+            indices = request.cudagraph_cold_cache_input_indices
+            if indices and request.cudagraph_unroll > 1:
+                weight_bytes = sum(input_tensors[index].nbytes for index in indices)
+                props = device_interface.get_device_properties(device_idx)
+                cache_size = next(
+                    (
+                        getattr(props, attr)
+                        for attr in ("L2_cache_size", "last_level_cache_size")
+                        if getattr(props, attr, None)
+                    ),
+                    256 * 1024 * 1024,
+                )
+                pool_size = request.cudagraph_unroll
+                for candidate_size in range(2, request.cudagraph_unroll + 1):
+                    if (
+                        request.cudagraph_unroll % candidate_size == 0
+                        and candidate_size * weight_bytes >= 2 * cache_size
+                    ):
+                        pool_size = candidate_size
+                        break
+
+                for _ in range(pool_size - 1):
+                    rotated = list(input_tensors)
+                    for index in indices:
+                        rotated[index] = input_tensors[index].clone(
+                            memory_format=torch.preserve_format
+                        )
+                    rotated_out = torch.empty_like(
+                        out, memory_format=torch.preserve_format
+                    )
+                    outputs.append(rotated_out)
+                    run_fns.append(request.make_run_fn(*rotated, out=rotated_out))
+
+                next_fn = 0
+
+                def run_rotating_inputs():
+                    nonlocal next_fn
+                    run_fns[next_fn]()
+                    next_fn = (next_fn + 1) % pool_size
+
+                fn = run_rotating_inputs
+
+            res = benchmarker.benchmark_gpu_with_cuda_graph(
+                fn,
+                device_type=device_type,
+                cudagraph_unroll=request.cudagraph_unroll,
+            )
             device_interface.synchronize()  # shake out any CUDA errors
 
         return res
@@ -1045,11 +1306,23 @@ class ExternKernelBenchmarkRequest(BenchmarkRequest):
         callable_path: str,  # Module path to the callable (e.g., "extern_kernels.mm")
         kwargs: dict[str, Any] | None = None,
         has_out_variant: bool = True,
+        benchmark_device_type: str | None = None,
+        cudagraph_unroll: int | None = None,
+        cudagraph_cold_cache_input_indices: tuple[int, ...] = (),
     ) -> None:
-        super().__init__(kernel_name, input_tensor_meta, output_tensor_meta, extra_args)
+        super().__init__(
+            kernel_name,
+            input_tensor_meta,
+            output_tensor_meta,
+            extra_args,
+            benchmark_device_type=benchmark_device_type,
+        )
         self.callable_path = callable_path
         self.kwargs = kwargs or {}
         self.has_out_variant = has_out_variant
+        if cudagraph_unroll is not None:
+            self.cudagraph_unroll = cudagraph_unroll
+        self.cudagraph_cold_cache_input_indices = cudagraph_cold_cache_input_indices
 
     def make_run_fn(
         self, *input_tensors: torch.Tensor, out: torch.Tensor
@@ -1076,13 +1349,17 @@ class ExternKernelBenchmarkRequest(BenchmarkRequest):
                     out_new, tuple(out.size()), tuple(out.stride())
                 )
                 out.copy_(out_new)  # for correctness checking
-            if self.benchmark_with_cudagraphs:
-                return benchmarker.benchmark_gpu_with_cuda_graph(
-                    lambda: algo(*input_tensors)
-                )
-            if config.profile_bandwidth_with_do_bench_using_profiling:
+            use_cudagraphs = (
+                self.benchmark_with_cudagraphs or self.config_cudagraph_benchmarking
+            )
+            if (
+                config.profile_bandwidth_with_do_bench_using_profiling
+                and not use_cudagraphs
+            ):
                 return do_bench_using_profiling(lambda: algo(*input_tensors))
-            return benchmarker.benchmark(algo, input_tensors, {})
+            return self.benchmark_run_fn(
+                lambda: algo(*input_tensors), *input_tensors, out=out
+            )
 
     def precompile(self) -> None:
         # Extern kernels don't need precompilation - they're already compiled
@@ -1229,9 +1506,6 @@ class CUTLASSBenchmarkRequest(GPUDeviceBenchmarkMixin, BenchmarkRequest):
             args,
             self.extra_args,
         )
-        stream_ptr = c_void_p(
-            self.device_interface.get_raw_stream(self.device_interface.current_device())
-        )
         run_method = getattr(self.DLL, self.kernel_name)
         workspace_ptr = c_void_p(0)
         if self.workspace_size > 0:
@@ -1242,19 +1516,26 @@ class CUTLASSBenchmarkRequest(GPUDeviceBenchmarkMixin, BenchmarkRequest):
             )
             workspace_ptr = c_void_p(self.workspace.data_ptr())
 
-        # Generate partial function.
-        ret = functools.partial(
-            run_method,
-            *args,
-            *self.extra_args,
-            None,  # null workspace size ptr
-            workspace_ptr,  # set workspace ptr,
-            stream_ptr,
-        )
+        # Resolve the stream at invocation time so CUDA graph capture can run
+        # the kernel on the capture stream rather than the stream that happened
+        # to be current while the benchmark closure was created.
+        def run_fn() -> None:
+            stream_ptr = c_void_p(
+                self.device_interface.get_raw_stream(
+                    self.device_interface.current_device()
+                )
+            )
+            run_method(
+                *args,
+                *self.extra_args,
+                None,  # null workspace size ptr
+                workspace_ptr,
+                stream_ptr,
+            )
 
         # sanity check to make sure we cleanup run fn properly
         try:
-            ret()
+            run_fn()
         except RuntimeError as e:
             err_msg = str(e)
 
@@ -1264,7 +1545,7 @@ class CUTLASSBenchmarkRequest(GPUDeviceBenchmarkMixin, BenchmarkRequest):
             self.cleanup_run_fn()
             return raise_runtime_error
 
-        return ret
+        return run_fn
 
     def update_workspace_size(self) -> None:
         if self._workspace_size_updated:
@@ -1610,8 +1891,10 @@ class AutotuneProcessPool:
         from torch._inductor.utils import should_use_thread_workers
 
         if should_use_thread_workers():
-            pool: ProcessPoolExecutor | ThreadPoolExecutor = ThreadPoolExecutor(
-                max_workers=1,
+            pool: ProcessPoolExecutor | ThreadPoolExecutor = (
+                _AutotuneThreadPoolExecutor(
+                    max_workers=1,
+                )
             )
             autotuning_log.info("AutotuneProcessPool created (thread mode)")
         else:
@@ -1765,7 +2048,7 @@ class PrecompileThreadPool:
     _lock = threading.Lock()
 
     def __init__(self, max_workers: int = 4):
-        self._executor = ThreadPoolExecutor(max_workers=max_workers)
+        self._executor = _AutotuneThreadPoolExecutor(max_workers=max_workers)
 
     @classmethod
     def get_instance(cls) -> PrecompileThreadPool:
@@ -1778,9 +2061,6 @@ class PrecompileThreadPool:
         return cls._instance
 
     def submit(self, fn, *args, **kwargs):
-        ctx = contextvars.copy_context()
-        # Need to copy context so workers have access to the correct config settings
-        fn = functools.partial(ctx.run, fn)
         return self._executor.submit(fn, *args, **kwargs)
 
     def _shutdown(self, wait: bool = False):

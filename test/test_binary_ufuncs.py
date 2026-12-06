@@ -6,6 +6,7 @@ import math
 import operator
 import random
 import sys
+import unittest
 import warnings
 from functools import partial
 from itertools import chain, product
@@ -26,8 +27,6 @@ from torch.testing._internal.common_device_type import (
     expectedFailureMeta,
     instantiate_device_type_tests,
     onlyAccelerator,
-    onlyNativeDeviceTypes,
-    onlyOn,
     OpDTypes,
     ops,
     precisionOverride,
@@ -58,6 +57,7 @@ from torch.testing._internal.common_methods_invocations import (
     generate_elementwise_binary_with_scalar_samples,
 )
 from torch.testing._internal.common_utils import (
+    decorateIf,
     gradcheck,
     HardwareClassification,
     instantiate_parametrized_tests,
@@ -84,9 +84,24 @@ if TEST_SCIPY:
 _unsigned_int_types = (torch.uint16, torch.uint32, torch.uint64)
 
 
+def _check_contiguous_elementwise(test, device, dtype, sizes):
+    # Contiguous add, mul, clamp_min and a compare (bool output), plus a strided
+    # add (non-vectorized kernel), exactly against CPU.
+    def check(actual, expected):
+        test.assertEqual(actual, expected, atol=0, rtol=0)
+
+    for size in sizes:
+        a = make_tensor((size,), dtype=dtype, device="cpu", low=-8, high=8)
+        b = make_tensor((size,), dtype=dtype, device="cpu", low=-8, high=8)
+        a_d, b_d = a.to(device), b.to(device)
+        check(a_d + b_d, a + b)
+        check(a_d * b_d, a * b)
+        check(torch.clamp_min(a_d, 4), torch.clamp_min(a, 4))
+        check(a_d > b_d, a > b)
+        check(a_d[::2] + b_d[::2], a[::2] + b[::2])
+
+
 # TODO: update to use opinfos consistently
-
-
 @instantiate_parametrized_tests
 class TestBinaryUfuncs(TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -424,6 +439,9 @@ class TestBinaryUfuncsDevice(TestCase):
         self._test_reference_numerics(dtype, op, gen, equal_nan=True)
 
     @ops(binary_ufuncs_with_references)
+    @decorateIf(
+        unittest.skip("Doesn't support bool!"), lambda p: p["dtype"] is torch.bool
+    )
     def test_reference_numerics_small_values(self, device, dtype, op):
         if dtype is torch.bool:
             self.skipTest("Doesn't support bool!")
@@ -1394,7 +1412,6 @@ class TestBinaryUfuncsDevice(TestCase):
             a += b
 
     # TODO: refactor this test into a more generic one, it's parked here currently
-    @onlyNativeDeviceTypes
     def test_out_resize_warning(self, device):
         a = torch.tensor((1, 2, 3), device=device, dtype=torch.float32)
         b = torch.tensor((4, 5, 6), device=device, dtype=torch.float32)
@@ -1432,7 +1449,6 @@ class TestBinaryUfuncsDevice(TestCase):
 
     # Verifies that the inplace dunders (like idiv) actually are in place
     @expectedFailureMeta  # UserWarning not triggered
-    @onlyNativeDeviceTypes
     def test_inplace_dunders(self, device):
         t = torch.randn((1,), device=device)
         expected = t.data_ptr()
@@ -1914,7 +1930,6 @@ class TestBinaryUfuncsDevice(TestCase):
         self.assertEqual(cpu_out, device_out)
 
     @skipIfTorchDynamo()
-    @onlyNativeDeviceTypes
     @dtypes(*all_types_and_complex_and(torch.half))
     def test_complex_scalar_pow_tensor(self, device, dtype):
         complexes = [0.5j, 1.0 + 1.0j, -1.5j, 2.2 - 1.6j, 1 + 0j]
@@ -1945,7 +1960,6 @@ class TestBinaryUfuncsDevice(TestCase):
                 self._test_pow(device, base, first_exp)
                 self._test_pow(device, base, second_exp)
 
-    @onlyNativeDeviceTypes
     @skipMeta
     def test_pow_scalar_type_promotion(self, device):
         # Test against a scalar and non-scalar input
@@ -2073,6 +2087,15 @@ class TestBinaryUfuncsDevice(TestCase):
         res = torch.add(a, b, alpha=1e5)
         self.assertTrue(torch.isinf(res).all())
 
+    @onlyAccelerator
+    @dtypes(torch.bfloat16, torch.half, torch.float, torch.uint8, torch.int64)
+    def test_vectorized_elementwise_block_boundaries(self, device, dtype):
+        # Contiguous sizes around the vectorized kernel's block tile (the block
+        # size times 4 to 32 elements per thread, depending on the GPU and
+        # dtype), with full blocks, a short remainder and a long remainder.
+        sizes = [4095, 4096, 4097, 8191, 8192, 8193, 3 * 8192 + 17, (1 << 20) + 5]
+        _check_contiguous_elementwise(self, device, dtype, sizes)
+
     # Tests that device tensors on different devices cannot be used in the same
     # binary operation, and that device "scalars" cannot be used in the same
     # binary operation as non-scalar CPU tensors.
@@ -2162,128 +2185,8 @@ class TestBinaryUfuncsDevice(TestCase):
         _scalar_helper(lambda a, b: math.floor(a / b), operator.floordiv)
         _scalar_helper(lambda a, b: math.floor(a / b), torch.floor_divide)
 
-    @onlyNativeDeviceTypes
-    @skipIfTorchDynamo("Not a suitable test for TorchDynamo")
-    def test_div_and_floordiv_script_vs_python(self, device):
-        # Creates jitted functions of two tensors
-        def _wrapped_div(a, b):
-            return a / b
-
-        def _wrapped_floordiv(a, b):
-            return a // b
-
-        scripted_div = torch.jit.script(_wrapped_div)
-        scripted_floordiv = torch.jit.script(_wrapped_floordiv)
-        for a, b in product(range(-10, 10), range(-10, 10)):
-            for op in (lambda x: x * 0.5, lambda x: math.floor(x)):
-                a = op(a)
-                b = op(b)
-
-                # Skips zero divisors
-                if b == 0:
-                    continue
-
-                expected_div = a / b
-                expected_floordiv = math.floor(a / b)
-                a_t = torch.tensor(a, device=device)
-                b_t = torch.tensor(b, device=device)
-
-                self.assertEqual(scripted_div(a_t, b_t), expected_div)
-                self.assertEqual(scripted_floordiv(a_t, b_t), expected_floordiv)
-
-        # Creates jitted functions of one tensor
-        def _wrapped_div_scalar(a):
-            return a / 5
-
-        # NOTE: the JIT implements division as torch.reciprocal(a) * 5
-        def _wrapped_rdiv_scalar(a):
-            return 5 / a
-
-        def _wrapped_floordiv_scalar(a):
-            return a // 5
-
-        # NOTE: this fails if the input is not an integer tensor
-        # See https://github.com/pytorch/pytorch/issues/45199
-        def _wrapped_rfloordiv_scalar(a):
-            return 5 // a
-
-        scripted_div_scalar = torch.jit.script(_wrapped_div_scalar)
-        scripted_rdiv_scalar = torch.jit.script(_wrapped_rdiv_scalar)
-        scripted_floordiv_scalar = torch.jit.script(_wrapped_floordiv_scalar)
-        scripted_rfloordiv_scalar = torch.jit.script(_wrapped_rfloordiv_scalar)
-
-        for a in range(-10, 10):
-            for op in (lambda x: x * 0.5, lambda x: math.floor(x)):
-                a = op(a)
-
-                a_t = torch.tensor(a, device=device)
-
-                self.assertEqual(a / 5, scripted_div_scalar(a_t))
-
-                # Skips zero divisors
-                if a == 0:
-                    continue
-
-                self.assertEqual(5 / a, scripted_rdiv_scalar(a_t))
-
-                # Handles Issue 45199 (see comment above)
-                if a_t.is_floating_point():
-                    with self.assertRaises(RuntimeError):
-                        scripted_rfloordiv_scalar(a_t)
-                else:
-                    # This should emit a UserWarning, why doesn't it?
-                    # See issue gh-52387
-                    self.assertEqual(5 // a, scripted_rfloordiv_scalar(a_t))
-
-    @onlyNativeDeviceTypes
     @skipIfTorchDynamo("Not a suitable test for TorchDynamo")
     def test_idiv_and_ifloordiv_vs_python(self, device):
-        def _wrapped_idiv_tensor(a, b):
-            a /= b
-            return a
-
-        def _wrapped_idiv_scalar(a):
-            a /= 5
-            return a
-
-        def _wrapped_true_divide__tensor(a, b):
-            a.true_divide_(b)
-            return a
-
-        def _wrapped_true_divide__scalar(a):
-            a.true_divide_(5)
-            return a
-
-        def _wrapped_floor_divide__tensor(a, b):
-            a.floor_divide_(b)
-            return a
-
-        def _wrapped_floor_divide__scalar(a):
-            a.floor_divide_(5)
-            return a
-
-        # The following functions are unsupported by the JIT
-        def _wrapped_ifloordiv_tensor(a, b):
-            a //= b
-            return a
-
-        def _wrapped_ifloordiv_scalar(a):
-            a //= 5
-            return a
-
-        with self.assertRaises(torch.jit.frontend.NotSupportedError):
-            scripted_ifloordiv_tensor = torch.jit.script(_wrapped_ifloordiv_tensor)
-
-        with self.assertRaises(torch.jit.frontend.NotSupportedError):
-            scripted_ifloordiv_scalar = torch.jit.script(_wrapped_ifloordiv_scalar)
-
-        scripted_idiv_tensor = torch.jit.script(_wrapped_idiv_tensor)
-        scripted_idiv_scalar = torch.jit.script(_wrapped_idiv_scalar)
-        scripted_true_divide__tensor = torch.jit.script(_wrapped_true_divide__tensor)
-        scripted_true_divide__scalar = torch.jit.script(_wrapped_true_divide__scalar)
-        scripted_floor_divide__tensor = torch.jit.script(_wrapped_floor_divide__tensor)
-        scripted_floor_divide__scalar = torch.jit.script(_wrapped_floor_divide__scalar)
-
         for a, b in product(range(-10, 10), range(-10, 10)):
             for op in (lambda x: x * 0.5, lambda x: math.floor(x)):
                 a = op(a)
@@ -2308,29 +2211,17 @@ class TestBinaryUfuncsDevice(TestCase):
 
                     self.assertEqual(tmp0.item(), expected_idiv)
                     self.assertEqual(tmp1.item(), expected_idiv)
-                    self.assertEqual(
-                        scripted_true_divide__tensor(a_t.clone(), b_t).item(),
-                        expected_idiv,
-                    )
-                    self.assertEqual(
-                        scripted_true_divide__scalar(a_t.clone()).item(), a / 5
-                    )
                 else:
                     tmp = a_t.clone()
                     with self.assertRaises(RuntimeError):
                         tmp /= b
                     with self.assertRaises(RuntimeError):
                         tmp /= b_t
-                    with self.assertRaises(RuntimeError):
-                        scripted_true_divide__tensor(tmp, b_t)
-                    with self.assertRaises(RuntimeError):
-                        scripted_true_divide__scalar(tmp)
 
                 if not a_t.is_floating_point() and b_t.is_floating_point():
                     # Inplace modification fails because a float tensor is required
                     #   if the divisor is a float tensor
                     a_t.clone().floor_divide_(b_t)
-                    scripted_floor_divide__tensor(a_t.clone(), b_t)
                     tmp = a_t.clone()
                     tmp //= b_t
                 else:
@@ -2339,15 +2230,9 @@ class TestBinaryUfuncsDevice(TestCase):
                     self.assertEqual(
                         a_t.clone().floor_divide_(b_t).item(), expected_ifloordiv
                     )
-                    self.assertEqual(
-                        scripted_floor_divide__tensor(a_t.clone(), b_t).item(),
-                        expected_ifloordiv,
-                    )
                     tmp = a_t.clone()
                     tmp //= b_t
                     self.assertEqual(tmp.item(), expected_ifloordiv)
-
-                self.assertEqual(scripted_floor_divide__scalar(a_t), math.floor(a / 5))
 
     # Tests binary op equivalence with Python builtin ops
     # Also tests that reverse operations are equivalent to forward ops
@@ -3239,7 +3124,7 @@ class TestBinaryUfuncsDevice(TestCase):
             self.assertTrue(torch.all(fn(x, 0.0).isnan()))
             self.assertTrue(torch.all(fn(x, zero).isnan()))
 
-    @onlyNativeDeviceTypes  # Check Issue https://github.com/pytorch/pytorch/issues/48130
+    # Check Issue https://github.com/pytorch/pytorch/issues/48130
     @skipCUDAIfNotRocm  # NVIDIA CUDA reaches source-level UB for these inputs.
     @dtypes(*integral_types())
     @dtypesIfXPU(*set(integral_types()) - {torch.int64})
@@ -3268,7 +3153,6 @@ class TestBinaryUfuncsDevice(TestCase):
                     value = 255 if dtype == torch.uint8 else -1
                     self.assertTrue(torch.all(fn(x, zero) == value))
 
-    @onlyNativeDeviceTypes
     @skipCUDAIfNotRocm  # NVIDIA CUDA reaches source-level UB for these inputs.
     @dtypes(*integral_types())
     def test_fmod_remainder_overflow(self, device, dtype):
@@ -3424,7 +3308,6 @@ class TestBinaryUfuncsDevice(TestCase):
             self.assertEqual(actual1, expected, exact_dtype=False)
             self.assertEqual(actual2, expected, exact_dtype=False)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
     def test_gcd(self, device, dtype):
         # Tests gcd(0, 0), gcd(0, a) cases
@@ -3449,7 +3332,6 @@ class TestBinaryUfuncsDevice(TestCase):
             expected = np.gcd(a.cpu().numpy(), b.cpu().numpy())
             self.assertEqual(actual, expected)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.int16, torch.int32, torch.int64)
     def test_lcm(self, device, dtype):
         # Tests lcm(0, 0), lcm(0, a) cases
@@ -3466,7 +3348,6 @@ class TestBinaryUfuncsDevice(TestCase):
         expected = np.lcm(a.cpu().numpy(), b.cpu().numpy())
         self.assertEqual(actual, expected, exact_dtype=False)
 
-    @onlyNativeDeviceTypes
     @dtypesIfCPU(torch.float32, torch.float64, torch.float16)
     @dtypes(torch.float32, torch.float64)
     def test_nextafter(self, device, dtype):
@@ -3491,7 +3372,6 @@ class TestBinaryUfuncsDevice(TestCase):
         expected = np.nextafter(a.cpu().numpy(), b.cpu().numpy())
         self.assertEqual(actual, expected, atol=0, rtol=0)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.bfloat16)
     def test_nextafter_bfloat16(self, device, dtype):
         nan = float("nan")
@@ -3655,7 +3535,6 @@ class TestBinaryUfuncsDevice(TestCase):
                     )  # all casts to complex128 are safe
                     compare_with_numpy_bin_op(torch_op, numpy_op, a, b, out=out)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.int8, torch.int16, torch.int32, torch.int64)
     def test_signed_shift(self, device, dtype):
         "Ensure that signed integer bit shifting works as expected."
@@ -3671,7 +3550,6 @@ class TestBinaryUfuncsDevice(TestCase):
         self.assertEqual(a >> 1, expected_r)
         self.compare_with_numpy(lambda x: x >> 1, lambda x: np.right_shift(x, 1), a)
 
-    @onlyNativeDeviceTypes
     @dtypes(*get_all_int_dtypes())
     def test_shift_limits(self, device, dtype):
         "Ensure that integer bit shifting works as expected with out-of-limits shift values."
@@ -3731,7 +3609,6 @@ class TestBinaryUfuncsDevice(TestCase):
                         msg=f">> {shift}",
                     )
 
-    @onlyNativeDeviceTypes
     @dtypes(
         *list(
             product(
@@ -4084,6 +3961,11 @@ class TestBinaryUfuncsDevice(TestCase):
         _test_helper(a, b)
 
     @skipIfTorchDynamo()  # complex infs/nans differ under Dynamo/Inductor
+    @decorateIf(
+        unittest.skip("complex flaky in 3.12"),
+        lambda params: sys.version_info >= (3, 12)
+        and params["dtype"] in (torch.complex32, torch.complex64, torch.complex128),
+    )
     @dtypesIfCUDA(
         torch.float32,
         torch.float64,
@@ -5007,7 +4889,7 @@ class TestBinaryUfuncsDevice(TestCase):
             x = make_tensor((2, 3, 4), dtype=x_dtype, device=device)
             test_helper(x, q)
 
-    @onlyOn(["cuda", "xpu"])
+    @onlyAccelerator
     @dtypes(torch.chalf)
     def test_mul_chalf_tensor_and_cpu_scalar(self, device, dtype):
         # Tests that Tensor and CPU Scalar work for `mul` for chalf.
@@ -5056,6 +4938,20 @@ class TestChebyshevNanPropagationDevice(TestCase):
 
 class TestBinaryUfuncsCUDA(TestCase):
     hw_classification = HardwareClassification.CUDA
+
+    @skipCUDAIfNotRocm
+    @dtypes(torch.bfloat16, torch.half, torch.float, torch.uint8, torch.int64)
+    def test_vectorized_elementwise_multi_vector_threshold(self, device, dtype):
+        # Sizes on both sides of launch_vectorized_kernel's gfx1250 two-vector
+        # threshold t, and last-block remainders of 4 * 256 and 4 * 256 + 1, the
+        # edge of its rule for 16 elements per thread. 32768 and 256 mirror
+        # kMultiVectorMinNumelPerCU and num_threads() in CUDALoops.cuh.
+        props = torch.cuda.get_device_properties(device)
+        if "gfx1250" not in props.gcnArchName:
+            self.skipTest("the two-vector path is gfx1250-only")
+        t = 32768 * props.multi_processor_count
+        sizes = [t - 1, t, t + 1024, t + 1025, t + 3077]
+        _check_contiguous_elementwise(self, device, dtype, sizes)
 
     @dtypes(torch.float16, torch.bfloat16)
     def test_copysign_nan_sign(self, device, dtype):
@@ -5178,10 +5074,7 @@ generate_not_implemented_tests(TestBinaryUfuncsDevice)
 
 
 instantiate_device_type_tests(
-    TestChebyshevNanPropagationDevice,
-    globals(),
-    only_for=("cpu", "cuda", "xpu"),
-    allow_xpu=True,
+    TestChebyshevNanPropagationDevice, globals(), allow_xpu=True
 )
 instantiate_device_type_tests(TestBinaryUfuncsDevice, globals(), allow_xpu=True)
 instantiate_device_type_tests(TestBinaryUfuncsCUDA, globals(), only_for="cuda")

@@ -40,24 +40,26 @@ class SessionState {
 
   C10_ALWAYS_INLINE /* producersRemaining == 0 */ bool decrementProducers(
       const Node* node) {
-    return producers_.at(node).atomicRef().fetch_sub(1) == 1;
+    return producers_.at(node).fetch_sub(1) == 1;
   }
 
  private:
   // FBCODE uses folly::F14FastMap which requires values to be moveable.
-  // This prevents us from using std::atomic<uint32_t> in c10::FastMap.
-  struct AtomicRefableInt {
-    using AtomicRef = std::atomic_ref<uint32_t>;
-    alignas(AtomicRef::required_alignment) AtomicRef::value_type value;
-    AtomicRef atomicRef() {
-      return AtomicRef(value);
+  // This prevents us from using std::atomic_uint32_t in c10::FastMap.
+  struct CopyableAtomic {
+    std::atomic_uint32_t value;
+    explicit CopyableAtomic(uint32_t x) noexcept : value(x) {}
+    CopyableAtomic(const CopyableAtomic& other) noexcept
+        : value(other.value.load()) {}
+    uint32_t fetch_sub(uint32_t x) {
+      return value.fetch_sub(x);
     }
   };
 
   std::atomic_uint32_t workOutstanding_{0};
   std::condition_variable cv_;
   std::mutex mutex_;
-  c10::FastMap<const Node*, AtomicRefableInt> producers_;
+  c10::FastMap<const Node*, CopyableAtomic> producers_;
 
   ExecutionFrame& frame_;
 };

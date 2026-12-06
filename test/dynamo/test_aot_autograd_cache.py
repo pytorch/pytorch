@@ -10,6 +10,7 @@ import os
 import pickle
 import random
 import shutil
+import tempfile
 import unittest
 from collections.abc import Sequence
 from typing import Literal
@@ -49,6 +50,8 @@ from torch._inductor.runtime.runtime_utils import cache_dir
 from torch._inductor.runtime.triton_compat import tl, triton
 from torch._inductor.standalone_compile import (
     autograd_cache_key as standalone_compile_autograd_cache_key,
+    CompiledArtifact,
+    standalone_compile,
 )
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import fresh_cache, InputType
@@ -504,6 +507,43 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch({"enable_autograd_cache": True})
+    def test_nested_invoke_subgraph(self):
+        """
+        A subgraph HOP nested inside another subgraph must not defeat the cache.
+
+        Loading a cached GraphModule re-traces it symbolically, which calls
+        invoke_subgraph with Proxy operands; rejecting those makes every load
+        fail, so the entry is saved on every run and never hit.
+        """
+        from torch.compiler import nested_compile_region
+
+        @nested_compile_region
+        def inner(x, y):
+            return torch.sigmoid(torch.matmul(x, y))
+
+        @nested_compile_region
+        def outer(x, y):
+            return inner(x, y) + inner(y, x)
+
+        def fn(x, y):
+            return outer(x, y) + outer(y, x)
+
+        x = torch.randn(8, 8, requires_grad=True)
+        y = torch.randn(8, 8, requires_grad=True)
+        compiled_fn = torch.compile(fn, backend="inductor", fullgraph=True)
+
+        compiled_fn(x, y).sum().backward()
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
+
+        self._clear_dynamo_and_codecache()
+        compiled_fn(x, y).sum().backward()
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 1)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
     def test_basic(self):
         """
         Verify the interactions between FXGraphCache and AOTAutogradCache.
@@ -531,6 +571,79 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
         self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
         self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
         self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 1)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
+    def test_compiled_graph_wrapper_skips_lookup_and_saves(self):
+        """
+        An active hook skips lookup while preserving saves and subsequent hits.
+        """
+        hook_calls: list[str] = []
+
+        def hook(compiled, graph_name, *, graph_role):
+            hook_calls.append(graph_role)
+            return compiled
+
+        def fn(x):
+            return x.sin() * 2
+
+        a = torch.rand(8)
+        compiled_fn = torch.compile(fn, backend="inductor")
+        self.assertEqual(fn(a), compiled_fn(a))
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 1)
+
+        with functorch_config.patch(compiled_graph_wrapper=hook):
+            for _ in range(2):
+                self._clear_dynamo_and_codecache()
+                self.assertEqual(fn(a), compiled_fn(a))
+        self.assertEqual(hook_calls, ["inference", "inference"])
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 3)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 3)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_bypass"], 0)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
+
+        self._clear_dynamo_and_codecache()
+        self.assertEqual(fn(a), compiled_fn(a))
+        self.assertEqual(hook_calls, ["inference", "inference"])
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch(enable_autograd_cache=True, compiled_graph_wrapper=None)
+    @parametrize("warm_cache", [False, True])
+    def test_late_compiled_graph_wrapper_only_wraps_uncached_backward(self, warm_cache):
+        hook_calls: list[str] = []
+
+        def hook(compiled, graph_name, *, graph_role):
+            hook_calls.append(graph_role)
+            return compiled
+
+        def fn(x):
+            return x.sin() * 2
+
+        compiled_fn = torch.compile(fn, backend="inductor", dynamic=False)
+        if warm_cache:
+            seed = torch.randn(8, requires_grad=True)
+            compiled_fn(seed).sum().backward()
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 1)
+            self._clear_dynamo_and_codecache()
+            counters.clear()
+
+        inp = torch.randn(8, requires_grad=True)
+        output = compiled_fn(inp)
+        self.assertEqual(output, fn(inp))
+        self.assertEqual(
+            counters["aot_autograd"]["autograd_cache_hit"], int(warm_cache)
+        )
+        self.assertEqual(
+            counters["aot_autograd"]["autograd_cache_miss"], int(not warm_cache)
+        )
+        with functorch_config.patch(compiled_graph_wrapper=hook):
+            output.sum().backward()
+
+        self.assertEqual(inp.grad, inp.detach().cos() * 2)
+        self.assertEqual(hook_calls, [] if warm_cache else ["backward"])
 
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
@@ -3729,6 +3842,36 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
             self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
             self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 2)
 
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
+    def test_annotation_value_causes_cache_miss(self):
+        """Dynamo recompiles a frame entered under a different annotation; the
+        resulting graphs differ only in node.meta, so the annotation must be in
+        the cache key for joint passes that read it."""
+
+        def fn(x):
+            return (x + 1).relu()
+
+        with fresh_cache():
+            compiled = torch.compile(fn, backend="inductor")
+            for stage in (0, 1, 0):
+                with torch.fx.traceback.annotate({"stage": stage}):
+                    compiled(torch.randn(10, 10, requires_grad=True)).sum().backward()
+
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
+
+            self._clear_dynamo_and_codecache()
+
+            with torch.fx.traceback.annotate({"stage": 1}):
+                torch.compile(fn, backend="inductor")(
+                    torch.randn(10, 10, requires_grad=True)
+                ).sum().backward()
+
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
 
 @functorch_config.patch({"bundled_autograd_cache": True})
 class AOTAutogradCacheBundledTests(AOTAutogradCacheTests):
@@ -3747,6 +3890,7 @@ class _MockEntryForPickleTest:
 
 
 @inductor_config.patch("fx_graph_cache", True)
+@instantiate_parametrized_tests
 class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
     @property
     def device_type(self) -> str:
@@ -3806,6 +3950,74 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
                     act_input_paths=act_input_paths,
                 )
 
+    @parametrize("strict_mode", ["autograd_cache", "precompile"])
+    def test_compiled_graph_wrapper_skips_lookup_in_strict_mode(self, strict_mode):
+        def hook(compiled, graph_name, *, graph_role):
+            return compiled
+
+        _, graph, inputs = self._get_dynamo_output(lambda x: x.sin(), torch.ones(3))
+        config = self.default_config()
+        context = TracingContext(FakeTensorMode(shape_env=ShapeEnv()))
+        with (
+            fresh_cache(),
+            torch._guards.tracing(context),
+            functorch_config.patch(
+                compiled_graph_wrapper=hook,
+                strict_autograd_cache=strict_mode == "autograd_cache",
+            ),
+            dynamo_config.patch(strict_precompile=strict_mode == "precompile"),
+        ):
+            keys = []
+            for _ in range(2):
+                compiled, updated_config = AOTAutogradCache.try_load(
+                    graph, inputs, config, None, local=True, remote=False
+                )
+                self.assertIsNone(compiled)
+                self.assertIsNotNone(updated_config.cache_info)
+                keys.append(updated_config.cache_info.cache_key)
+            self.assertEqual(keys[0], keys[1])
+            self.assertIsNone(config.cache_info)
+
+    @parametrize("aot", [False, True])
+    def test_standalone_wrapper_preserves_save_and_reload(self, aot):
+        invocations = []
+
+        def hook(compiled, graph_name, *, graph_role):
+            @functools.wraps(compiled)
+            def replacement(*args):
+                invocations.append(graph_role)
+                return compiled(*args)
+
+            replacement._boxed_call = getattr(compiled, "_boxed_call", False)
+            return replacement
+
+        graph = torch.fx.symbolic_trace(lambda x: (torch.sin(x) * 2,))
+        inp = torch.randn(8)
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "artifact")
+            with fresh_cache(), functorch_config.patch(compiled_graph_wrapper=hook):
+                key, _ = standalone_compile_autograd_cache_key(
+                    graph, [inp], dynamic_shapes="from_example_inputs", aot=aot
+                )
+                self.assertIsInstance(key, str)
+                compiled = standalone_compile(
+                    graph,
+                    [inp],
+                    dynamic_shapes="from_example_inputs",
+                    options={},
+                    aot=aot,
+                )
+                self.assertEqual(compiled(inp), graph(inp))
+                self.assertEqual(invocations, ["inference"])
+                if not aot:
+                    self.assertTrue(compiled.is_saveable())
+                compiled.save(path=path)
+            invocations.clear()
+            with fresh_cache():
+                loaded = CompiledArtifact.load(path=path)
+                self.assertEqual(loaded(inp), graph(inp))
+            self.assertEqual(invocations, [])
+
     @functorch_config.patch({"bypass_autograd_cache_key": True})
     def test_fallback_nonce_cache_dirs_are_unique(self):
         def fn(x):
@@ -3858,6 +4070,21 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
         low_again = self.gen_cache_key(make_fn(0.2), config)
         self.assertNotEqual(low, high)
         self.assertEqual(low, low_again)
+
+    def test_constant_annotation_cache_key(self):
+        def make_fn(value):
+            def fn(x):
+                with torch.fx.traceback.annotate({"knob": value}):
+                    return x.sin()
+
+            return fn
+
+        config = self.default_config()
+        keys = [
+            self.gen_cache_key(make_fn(v), config)[0] for v in (0, 1, True, 1.0, "a")
+        ]
+        self.assertEqual(len(set(keys)), len(keys))
+        self.assertEqual(keys[0], self.gen_cache_key(make_fn(0), config)[0])
 
     def test_region_activation_memory_budget_coverage_config_cache_key(self):
         def fn(x):

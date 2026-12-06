@@ -1,20 +1,34 @@
 # Owner(s): ["module: dsl-native-ops"]
-"""Tests for the native-AOT runtime layer in torch/_native: coverage checks
-(aot_manifest.covers/get_coverage), the Context switch and its interaction with
-python_native.<dsl>.disabled(), and _native_aot_embedded() with its env opt-out.
+"""Tests for native-AOT runtime support in torch._native: manifest coverage and
+routing, embedded-architecture availability, the AOT Context switch and its
+interaction with python_native.<dsl>.disabled(), and _native_aot_embedded() with
+its environment opt-out.
 
-None of these need the AOT kernel library or a GPU.
+These tests do not require the AOT kernel library. Most run without an accelerator;
+the lazy-import check is accelerator-gated and verifies that importing torch does
+not initialize the device.
 """
 
 import os
 import subprocess
 import sys
 import tempfile
+import types
 import unittest.mock as mock
 
 import torch
 from torch._native import aot_manifest
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
+)
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+    TestCase,
+)
 
 
 # A minimal declaration module (contract: tools/native_aot/decl.py). covered_axes()
@@ -23,6 +37,7 @@ DECLARATION = """\
 ATEN_OP = "fakeop"
 DISPATCH_KEY = "CUDA"
 KERNEL_MODULE = "kernel.py"
+ARCHS = ("sm_90",)
 
 
 def kernel_precompile_grid():
@@ -67,11 +82,16 @@ class ManifestFixture:
             f.write(self.body)
         self._patch = mock.patch.object(aot_manifest, "_OPS_DIR", self._dir.name)
         self._patch.start()
+        self._available = mock.patch.object(
+            aot_manifest._Coverage, "is_available", return_value=True
+        )
+        self._available.start()
         aot_manifest._load_coverage.cache_clear()
         return self
 
     def __exit__(self, *exc):
         self._patch.stop()
+        self._available.stop()
         aot_manifest._load_coverage.cache_clear()
         self._dir.cleanup()
 
@@ -144,6 +164,19 @@ class TestCovers(TestCase):
             # Too few args to bind at all:
             self.assertFalse(aot_manifest.covers("fakeop", "CUDA", (), {}))
 
+    def test_availability_failure_is_uncovered(self):
+        with (
+            ManifestFixture(),
+            mock.patch.object(
+                aot_manifest._Coverage,
+                "is_available",
+                side_effect=RuntimeError("device query failed"),
+            ),
+        ):
+            self.assertFalse(
+                aot_manifest.covers("fakeop", "CUDA", (self._covered_tensor(), 8), {})
+            )
+
 
 class TestGetCoverage(TestCase):
     def test_declared_op_has_coverage(self):
@@ -211,6 +244,86 @@ class TestGetCoverage(TestCase):
         src = inspect.getsource(registry._register_overrides_from_graph)
         self.assertIn("get_coverage", src)
         self.assertIn("coverage.covers(args, kwargs)", src)
+
+
+class TestEmbeddedCoverage(TestCase):
+    @parametrize("other_op_embedded", [False, True])
+    def test_missing_op_does_not_claim_python_coverage(self, other_op_embedded):
+        axes = mock.Mock(return_value={"covered": True})
+        coverage = aot_manifest._Coverage("bmm", axes, [{"covered": True}])
+        namespace = types.SimpleNamespace()
+        if other_op_embedded:
+            namespace = types.SimpleNamespace(archs_topk=lambda: [100])
+        with mock.patch.object(torch.ops, "_native_aot", namespace):
+            self.assertFalse(coverage.covers((torch.empty(1),), {}))
+            self.assertFalse(coverage.is_available(torch.device("cuda")))
+        axes.assert_not_called()
+
+    @parametrize("capability,expected", [((9, 0), True), ((10, 0), False)])
+    def test_availability_uses_embedded_archs_and_requested_device(
+        self, capability, expected
+    ):
+        coverage = aot_manifest._Coverage("bmm", lambda *args: {}, [])
+        namespace = types.SimpleNamespace(archs_bmm=lambda: [90])
+        device = torch.device("cuda:1")
+        with (
+            mock.patch.object(torch.ops, "_native_aot", namespace),
+            mock.patch.object(torch.version, "hip", None),
+            mock.patch.object(
+                torch.cuda, "get_device_capability", return_value=capability
+            ) as get_capability,
+        ):
+            self.assertEqual(coverage.is_available(device), expected)
+            self.assertEqual(coverage.is_available(device), expected)
+            get_capability.assert_called_once_with(device.index)
+
+    def test_availability_cache_tracks_current_device(self):
+        coverage = aot_manifest._Coverage("bmm", lambda *args: {}, [])
+        namespace = types.SimpleNamespace(archs_bmm=lambda: [90])
+        device = torch.device("cuda")
+        with (
+            mock.patch.object(torch.ops, "_native_aot", namespace),
+            mock.patch.object(torch.version, "hip", None),
+            mock.patch.object(torch.cuda, "current_device", side_effect=[0, 1, 0, 1]),
+            mock.patch.object(
+                torch.cuda, "get_device_capability", side_effect=[(9, 0), (10, 0)]
+            ) as get_capability,
+        ):
+            self.assertTrue(coverage.is_available(device))
+            self.assertFalse(coverage.is_available(device))
+            self.assertTrue(coverage.is_available(device))
+            self.assertFalse(coverage.is_available(device))
+            queried_devices = [call.args[0] for call in get_capability.call_args_list]
+            self.assertEqual(queried_devices, [0, 1])
+
+    def test_availability_retries_failed_device_query(self):
+        coverage = aot_manifest._Coverage("bmm", lambda *args: {}, [])
+        namespace = types.SimpleNamespace(archs_bmm=lambda: [90])
+        device = torch.device("cuda:0")
+        with (
+            mock.patch.object(torch.ops, "_native_aot", namespace),
+            mock.patch.object(torch.version, "hip", None),
+            mock.patch.object(
+                torch.cuda,
+                "get_device_capability",
+                side_effect=[RuntimeError("device query failed"), (9, 0)],
+            ) as get_capability,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "device query failed"):
+                coverage.is_available(device)
+            self.assertTrue(coverage.is_available(device))
+            self.assertTrue(coverage.is_available(device))
+            self.assertEqual(get_capability.call_count, 2)
+
+    @parametrize("device,hip", [("cpu", None), ("meta", None), ("cuda", "7.0")])
+    def test_unavailable_backend_does_not_probe_cuda(self, device, hip):
+        coverage = aot_manifest._Coverage("bmm", lambda *args: {}, [])
+        with (
+            mock.patch.object(torch.version, "hip", hip),
+            mock.patch.object(torch.cuda, "get_device_capability") as get_capability,
+        ):
+            self.assertFalse(coverage.is_available(torch.device(device)))
+            get_capability.assert_not_called()
 
 
 class TestAotContextSwitch(TestCase):
@@ -283,11 +396,17 @@ class TestEmbedDetection(TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("OPT_OUT_OK", proc.stdout)
 
-    def test_import_does_not_initialize_cuda(self):
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA required")
+
+class TestEmbedDetectionDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @onlyAccelerator
+    def test_import_does_not_initialize(self, device):
+        device_type = torch.device(device).type
         code = (
-            "import torch\nassert not torch.cuda.is_initialized()\nprint('LAZY_OK')\n"
+            "import torch\n"
+            f"assert not torch.{device_type}.is_initialized()\n"
+            "print('LAZY_OK')\n"
         )
         proc = subprocess.run(
             [sys.executable, "-c", code], capture_output=True, text=True, timeout=600
@@ -295,6 +414,9 @@ class TestEmbedDetection(TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("LAZY_OK", proc.stdout)
 
+
+instantiate_parametrized_tests(TestEmbeddedCoverage)
+instantiate_device_type_tests(TestEmbedDetectionDevice, globals(), allow_xpu=True)
 
 if __name__ == "__main__":
     run_tests()
