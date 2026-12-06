@@ -231,6 +231,24 @@ class TestDeviceDramBandwidth(_TestDeviceInfoTestCase):
                     )
                     fallback.assert_called_once_with(expected_index)
 
+    def test_lookup_device_info_ignores_shared_memory_suffix(self):
+        from torch._inductor.analysis.device_info import lookup_device_info
+
+        expected = lookup_device_info("Intel(R) Arc(TM) 140V GPU")
+        self.assertIsNotNone(expected)
+        for size in (8, 16, 32):
+            with self.subTest(size=size):
+                self.assertIs(
+                    lookup_device_info(f"Intel(R) Arc(TM) 140V GPU ({size}GB)"),
+                    expected,
+                )
+        self.assertIs(
+            lookup_device_info("Intel(R) Arc(TM) 130V GPU (8GB)"),
+            lookup_device_info("Intel(R) Arc(TM) 130V GPU"),
+        )
+        self.assertIsNotNone(lookup_device_info("Intel(R) Arc(TM) 130V GPU"))
+        self.assertIsNone(lookup_device_info("Unknown GPU (16GB)"))
+
     def test_get_gpu_dram_gbps_is_cached(self):
         with mock.patch(
             "torch._inductor.utils.datasheet_dram_bw_gbs",
