@@ -1583,6 +1583,7 @@ def expand(x, sizes, *, implicit=False, graph_fanout=False):
         raise AssertionError("expected: isinstance(x, TensorBox)")
     if not (isinstance(sizes, (list, tuple))):
         raise AssertionError("expected: isinstance(sizes, (list, tuple))")
+    sizes = ExpandView._normalize_size(x, tuple(sizes))
     if tuple(x.get_size()) == tuple(sizes):
         return x
 
@@ -1603,10 +1604,13 @@ def expand(x, sizes, *, implicit=False, graph_fanout=False):
             # into its own index space and so reloads x at every position.
             # In deterministic modes, preserve the old materialization boundary
             # since fusing through expanded inputs can change reduction numerics.
+            expanded_numel = int(
+                V.graph.sizevars.guarding_hint_or_throw(sympy_product(sizes))
+            )
             x.mark_reuse(
-                int(V.graph.sizevars.guarding_hint_or_throw(sympy_product(sizes)))
-                // x_size_product,
+                expanded_numel // x_size_product,
                 graph_reuse=graph_fanout or config.deterministic_mode_enabled(),
+                expanded_numel=expanded_numel,
             )
     return TensorBox(ExpandView.create(x.data, tuple(sizes)))
 

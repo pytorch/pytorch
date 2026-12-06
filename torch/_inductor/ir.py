@@ -947,7 +947,13 @@ class IRNode:
     def has_large_inner_fn(self, threshold: int | None = None) -> bool:
         return False
 
-    def mark_reuse(self, users: int, *, graph_reuse: bool = True) -> None:
+    def mark_reuse(
+        self,
+        users: int,
+        *,
+        graph_reuse: bool = True,
+        expanded_numel: int | None = None,
+    ) -> None:
         """
         Hint that this node's value will be reused.
 
@@ -4124,8 +4130,16 @@ class BaseView(IRNode):
     def get_pointwise_size(self) -> Sequence[Expr]:
         return self.get_size()
 
-    def mark_reuse(self, users: int, *, graph_reuse: bool = True) -> None:
-        return self.data.mark_reuse(users, graph_reuse=graph_reuse)
+    def mark_reuse(
+        self,
+        users: int,
+        *,
+        graph_reuse: bool = True,
+        expanded_numel: int | None = None,
+    ) -> None:
+        return self.data.mark_reuse(
+            users, graph_reuse=graph_reuse, expanded_numel=expanded_numel
+        )
 
     def has_exceeded_max_reads(self) -> bool:
         return self.data.has_exceeded_max_reads()
@@ -6350,6 +6364,30 @@ class ExtraIndexingConstraints:
     exprs: list[sympy.Expr]
 
 
+_HEAVY_TRANSCENDENTAL_OPS = frozenset(
+    (
+        "pow",
+        "sin",
+        "cos",
+        "exp",
+        "log",
+        "log10",
+        "log1p",
+        "log2",
+        "erf",
+    )
+)
+
+
+def _is_heavy_transcendental_pointwise(node: IRNode) -> bool:
+    if not isinstance(node, Pointwise):
+        return False
+    opcount = node.inner_fn_opcount()
+    return opcount.num_ops >= config.realize_heavy_broadcast_opcount_threshold and bool(
+        opcount.used_ops & _HEAVY_TRANSCENDENTAL_OPS
+    )
+
+
 @ir_dataclass(frozen=False)
 class ComputedBuffer(OperationBuffer):
     """
@@ -6500,6 +6538,7 @@ class ComputedBuffer(OperationBuffer):
             and self.name not in V.graph.mutated_buffers
             and self.num_reads() == 0
             and not self._force_realize
+            and not _is_heavy_transcendental_pointwise(self.data)
         ):
             # inline this op rather than generating ops.load()
             return self.data.make_loader()
@@ -11789,8 +11828,16 @@ class MutableBox(IRNode):
     def has_large_inner_fn(self, threshold: int | None = None) -> bool:
         return self.data.has_large_inner_fn(threshold)
 
-    def mark_reuse(self, users: int, *, graph_reuse: bool = True) -> None:
-        return self.data.mark_reuse(users, graph_reuse=graph_reuse)
+    def mark_reuse(
+        self,
+        users: int,
+        *,
+        graph_reuse: bool = True,
+        expanded_numel: int | None = None,
+    ) -> None:
+        return self.data.mark_reuse(
+            users, graph_reuse=graph_reuse, expanded_numel=expanded_numel
+        )
 
     def realize_hint(self) -> None:
         return self.data.realize_hint()
@@ -12028,7 +12075,13 @@ class StorageBox(MutableBox):
             )
         )
 
-    def should_realize_on_reuse(self, users: int, *, graph_reuse: bool = True) -> bool:
+    def should_realize_on_reuse(
+        self,
+        users: int,
+        *,
+        graph_reuse: bool = True,
+        expanded_numel: int | None = None,
+    ) -> bool:
         """
         A heuristic to decide if we should realize a tensor
         that is used multiple times.
@@ -12060,14 +12113,31 @@ class StorageBox(MutableBox):
                     return True
             if self.has_large_inner_fn():
                 return True
+            if (
+                not is_cpu(self.data)
+                and not graph_reuse
+                and expanded_numel is not None
+                and expanded_numel >= config.realize_heavy_broadcast_min_numel
+                and users >= config.realize_heavy_broadcast_reuse_threshold
+                and _is_heavy_transcendental_pointwise(self.data)
+            ):
+                return True
             broadcast_reuse = users >= config.realize_broadcast_reuse_threshold
             return (graph_reuse or broadcast_reuse) and (
                 self.num_reads() > config.realize_reads_threshold
             )
         return False
 
-    def mark_reuse(self, users: int, *, graph_reuse: bool = True) -> None:
-        if self.should_realize_on_reuse(users, graph_reuse=graph_reuse):
+    def mark_reuse(
+        self,
+        users: int,
+        *,
+        graph_reuse: bool = True,
+        expanded_numel: int | None = None,
+    ) -> None:
+        if self.should_realize_on_reuse(
+            users, graph_reuse=graph_reuse, expanded_numel=expanded_numel
+        ):
             self.realize()
 
     def num_reads(self) -> int:

@@ -1140,6 +1140,15 @@ realize_reads_threshold = 4
 # Broadcasts at least this wide also apply realize_reads_threshold to the
 # broadcast producer, which is otherwise recomputed for every broadcast element
 realize_broadcast_reuse_threshold = 64
+# Realize GPU broadcast producers containing expensive transcendental ops
+# (pow/sin/cos/exp/log/erf) when they have at least this many ops, broadcast
+# factor, and expanded output elements (avoiding launch overhead on small
+# decode tensors and cheap sigmoid/tanh gates).
+# realize_heavy_broadcast_opcount_threshold also gates ComputedBuffer.make_loader
+# so realized zero-read heavy transcendental buffers are not re-inlined on CPU/GPU.
+realize_heavy_broadcast_opcount_threshold = 10
+realize_heavy_broadcast_reuse_threshold = 16
+realize_heavy_broadcast_min_numel = 2_500_000
 _realize_opcount_threshold_default = 30
 realize_opcount_threshold: int | None = None
 realize_opusers_threshold = 5

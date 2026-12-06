@@ -10334,6 +10334,134 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                 codes.append(re.sub(r"# AOT ID: .*", "", code))
             self.assertEqual(codes[0], codes[1], fn.__name__)
 
+    def test_expand_neg1_matches_explicit_mark_reuse(self):
+        # expand(-1, ...) must normalize -1 before computing mark_reuse, so it
+        # triggers the same realization as passing explicit sizes (CPU & Triton GPU).
+        if self.device == "mps":
+            raise unittest.SkipTest("Triton/CPU kernel count check")
+
+        def fn_neg1(a, b, c, d, e):
+            s = (a + b + c + d + e).unsqueeze(-1)
+            return s.expand(-1, -1, 64) * 2.0
+
+        def fn_explicit(a, b, c, d, e):
+            s = (a + b + c + d + e).unsqueeze(-1)
+            return s.expand(64, 32, 64) * 2.0
+
+        args = tuple(torch.randn(64, 32, device=self.device) for _ in range(5))
+        out_neg1, codes_neg1 = run_and_get_code(
+            torch.compile(fn_neg1, fullgraph=True), *args
+        )
+        out_exp, codes_exp = run_and_get_code(
+            torch.compile(fn_explicit, fullgraph=True), *args
+        )
+        self.assertEqual(out_neg1, out_exp)
+        marker = "def triton_" if self.device != "cpu" else "empty_strided_cpu("
+        self.assertEqual(
+            codes_neg1[0].count(marker),
+            codes_exp[0].count(marker),
+        )
+
+    def test_zero_read_heavy_transcendental_not_reinlined(self):
+        # Realized zero-read heavy transcendental Pointwise buffers (e.g.
+        # positional-encoding pow/sin/cos tables) must not be re-inlined by
+        # ComputedBuffer.make_loader into downstream consumers (CPU & Triton GPU).
+        if self.device == "mps":
+            raise unittest.SkipTest("Triton/CPU codegen check")
+
+        def fn_cpu():
+            pos = torch.arange(1024, device=self.device, dtype=torch.float32)
+            t = torch.sin(pos * 0.01) * torch.cos(pos * 0.02) + torch.exp(pos * -1e-3)
+            return t, t * 2.0
+
+        def fn_gpu():
+            pos = torch.arange(512, -512, -1, device=self.device, dtype=torch.float32)[
+                :, None
+            ]
+            inv_freq = 1.0 / (
+                10000.0
+                ** (
+                    torch.arange(0, 1024, 2, device=self.device, dtype=torch.float32)
+                    / 1024.0
+                )
+            )
+            sinusoid = pos * inv_freq[None, :]
+            table = torch.cat([sinusoid.sin(), sinusoid.cos()], dim=-1)
+            expanded = table.unsqueeze(1).expand(-1, 16, -1).clone()
+            return tuple(expanded.to(torch.bfloat16) for _ in range(4))
+
+        fn = fn_cpu if self.device == "cpu" else fn_gpu
+        out, codes = run_and_get_code(torch.compile(fn, fullgraph=True))
+        ref = fn()
+        for got, exp in zip(out, ref):
+            self.assertEqual(got, exp, atol=1e-2, rtol=1e-2)
+        code = "\n".join(codes)
+        if self.device == "cpu":
+            # Matches both scalar (`std::sin(`) and vectorized AVX/NEON (`.sin()`): 2 on base -> 1 here.
+            self.assertEqual(code.count("std::sin(") + code.count(".sin()"), 1)
+        else:
+            # Final bf16 copy kernel reads the realized table; must not compute sin/pow.
+            last_kernel = code.split("def triton_")[-1]
+            self.assertNotIn("sin(", last_kernel)
+            self.assertNotIn("pow(", last_kernel)
+
+    @skip_if_not_triton
+    @config.patch(fx_graph_cache=False)
+    def test_realize_heavy_broadcast_crossover(self):
+        # Dynamic padded softmax broadcast over D=7168 realizes probs for large
+        # T (expanded >= 2.5M) and stays fused for decode T <= 256 (expanded < 2.5M).
+        def padded_softmax_weighted_sum(scores, stack):
+            n = stack.size(1)
+            probs = torch.nn.functional.pad(torch.softmax(scores, dim=-1), (0, 8 - n))
+            acc = probs[:, 0:1] * stack[:, 0].float()
+            for i in range(1, 8):
+                acc = (
+                    acc
+                    + probs[:, i : i + 1]
+                    * stack.select(1, torch.sym_min(i, n - 1)).float()
+                )
+            return acc.to(stack.dtype)
+
+        # Large prefill T=512 (expanded 512*7168 = 3.67M >= 2.5M) -> realizes probs.
+        torch._dynamo.reset()
+        scores_big = torch.randn(512, 7, device=self.device)
+        stack_big = torch.randn(512, 7, 7168, device=self.device, dtype=torch.bfloat16)
+        torch._dynamo.mark_dynamic(scores_big, 1)
+        torch._dynamo.mark_dynamic(stack_big, 1)
+        with torch.no_grad():
+            out_b, codes_b = run_and_get_code(
+                torch.compile(padded_softmax_weighted_sum, fullgraph=True),
+                scores_big,
+                stack_big,
+            )
+            self.assertEqual(
+                out_b,
+                padded_softmax_weighted_sum(scores_big, stack_big),
+                atol=1e-2,
+                rtol=1e-2,
+            )
+        self.assertNotIn("exp(", "\n".join(codes_b).split("def triton_")[-1])
+
+        # Decode T=64 (expanded 64*7168 = 458k < 2.5M) -> stays fused (no extra launch).
+        torch._dynamo.reset()
+        scores_sm = torch.randn(64, 7, device=self.device)
+        stack_sm = torch.randn(64, 7, 7168, device=self.device, dtype=torch.bfloat16)
+        torch._dynamo.mark_dynamic(scores_sm, 1)
+        torch._dynamo.mark_dynamic(stack_sm, 1)
+        with torch.no_grad():
+            out_s, codes_s = run_and_get_code(
+                torch.compile(padded_softmax_weighted_sum, fullgraph=True),
+                scores_sm,
+                stack_sm,
+            )
+            self.assertEqual(
+                out_s,
+                padded_softmax_weighted_sum(scores_sm, stack_sm),
+                atol=1e-2,
+                rtol=1e-2,
+            )
+        self.assertIn("exp(", "\n".join(codes_s).split("def triton_")[-1])
+
     @skip_if_device(
         lambda device: device == "cpu", "cat always uses ConcatKernel on CPU"
     )
