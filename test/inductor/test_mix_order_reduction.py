@@ -1806,10 +1806,12 @@ class MixOrderReductionTest(TestBase):
             t = x * dy
             return t.sum((1, 2)), (t.sum(0) + 1) @ w
 
-        args = [_small_ints((4096, 4, 1100)) for _ in range(2)]
-        act, code = self.compile_with_outer_split(f, args, 4400, True)
+        # Reduction.num_splits splits no outer reduction with num_sm * 64 or
+        # more outputs; 2200 stays below that on the CI GPUs (L4 has 58 SMs).
+        args = [_small_ints((4096, 2, 1100)) for _ in range(2)]
+        act, code = self.compile_with_outer_split(f, args, 2200, True)
         self.assertEqual(act, f(*args))
-        self.assertRegex(code, r"empty_strided_\w+\(\(4, 1100\), \(1120, 1\),")
+        self.assertRegex(code, r"empty_strided_\w+\(\(2, 1100\), \(1120, 1\),")
 
     def test_split_outer_reduction_input_overwritten(self):
         # The in-place write adds a weak user of the first split stage.
