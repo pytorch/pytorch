@@ -163,13 +163,16 @@ _PINNED_CONFIG_ERRORS = (
 def _should_enable_triton_debug_asserts(inductor_meta: InductorMeta) -> bool:
     """
     Enable Triton debug asserts whenever indirect indexing asserts are on,
-    except on HIP where older Triton releases lack the required support.
+    unless config.triton.debug_asserts is False, and except on HIP where older
+    Triton releases lack the required support.
 
     Triton 3.7 is the first release that includes the upstream debug-assert
     support needed by ROCm, so HIP kernels must keep this disabled below that
     version to remain compatible.
     """
     if not inductor_meta.get("assert_indirect_indexing", True):
+        return False
+    if not inductor_meta.get("triton_debug_asserts", True):
         return False
     if not inductor_meta.get("is_hip", False):
         return True
