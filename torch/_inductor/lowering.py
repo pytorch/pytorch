@@ -71,7 +71,7 @@ from torch.utils._triton import has_triton_reduction_ordering
 from .._dynamo.utils import import_submodule
 from . import config, inductor_prims, ir, test_operators  # NOQA: F401
 from .decomposition import decompositions, get_decompositions
-from .fx_utils import get_mutated_schema_args
+from .fx_utils import get_mutated_schema_args, get_node_storage
 from .ir import (
     BaseView,
     DtypeView,
@@ -95,6 +95,7 @@ from .utils import (
     ceildiv,
     convert_symint_to_expr,
     decode_device,
+    device_supports_fp64,
     get_current_backend,
     is_dynamic,
     is_gpu,
@@ -1263,12 +1264,250 @@ def to_dtype_bitcast(x: TensorBox, dtype: torch.dtype, *, copy=False):
         return TensorBox(DtypeView.create(x, dtype))
 
 
+_SIGNED_INT_BY_BITWIDTH = {
+    8: torch.int8,
+    16: torch.int16,
+    32: torch.int32,
+    64: torch.int64,
+}
+
+# Dtypes a Triton pointwise kernel can load, store, and bitcast. Excludes bool
+# and unsupported float8 variants (float8_e5m3fnu, float8_e4m3fnuz, float8_e5m2fnuz).
+_DIFFERING_BITWIDTH_BITCAST_DTYPES = (
+    torch.int8,
+    torch.uint8,
+    torch.int16,
+    torch.uint16,
+    torch.int32,
+    torch.uint32,
+    torch.int64,
+    torch.uint64,
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.float64,
+    torch.float8_e4m3fn,
+    torch.float8_e5m2,
+    torch.float8_e8m0fnu,
+    torch.float4_e2m1fn_x2,
+)
+
+# Cheap pointwise ops safe to recompute once per narrow lane when unpacking.
+# Heavy ops (e.g. sin, cos, exp, pow) stay realized so they do not run factor x.
+_UNPACK_INLINE_OPS = (
+    "load",
+    "constant",
+    "index_expr",
+    "to_dtype",
+    "to_dtype_bitcast",
+    "add",
+    "sub",
+    "mul",
+    "neg",
+    "abs",
+    "bitwise_and",
+    "bitwise_or",
+    "bitwise_xor",
+    "bitwise_not",
+    "bitwise_left_shift",
+    "bitwise_right_shift",
+    "where",
+    "eq",
+    "ne",
+    "lt",
+    "le",
+    "gt",
+    "ge",
+    "minimum",
+    "maximum",
+    "logical_and",
+    "logical_or",
+    "logical_xor",
+    "logical_not",
+)
+
+
+def _maybe_lower_differing_bitwidth_bitcast(
+    x: TensorBox,
+    dst_dtype: torch.dtype,
+) -> TensorBox | None:
+    """Lower a view.dtype that changes element width to a fusible Pointwise, or return None.
+
+    Example (little-endian lanes on the last dim):
+        pack    bf16  [a0, a1, a2, a3] -> int32 [a0 | (a1 << 16), a2 | (a3 << 16)]
+        unpack  int32 [b0]             -> uint8 [b0 & 0xFF, (b0 >> 8) & 0xFF, ...]
+
+    Returns None (keeping the eager aten.view.dtype metadata view) when:
+    - host is big-endian or device is not a Triton GPU backend,
+    - either dtype is unsupported by Triton (bool, unsupported fp8, fp64 on non-fp64 GPU),
+    - x is already a contiguous realized buffer (metadata view is free),
+    - any user is non-pointwise (graph output, reduction, mm) or storage is mutated,
+    - pack has non-multiple last dim or high read fanout, or unpack has heavy producer ops.
+    """
+    src_dtype = x.get_dtype()
+    if (
+        src_dtype not in _DIFFERING_BITWIDTH_BITCAST_DTYPES
+        or dst_dtype not in _DIFFERING_BITWIDTH_BITCAST_DTYPES
+    ):
+        return None
+    src_bits = src_dtype.itemsize * 8
+    dst_bits = dst_dtype.itemsize * 8
+    if src_bits == dst_bits:
+        return None
+
+    if sys.byteorder != "little":
+        return None
+    # TODO: measure CPU C++ codegen before enabling non-Triton backends.
+    device = x.get_device()
+    if (
+        device is None
+        or not is_gpu(device.type)
+        or get_current_backend(device.type) != "triton"
+    ):
+        return None
+
+    if (
+        src_dtype == torch.float64 or dst_dtype == torch.float64
+    ) and not device_supports_fp64(device):
+        return None
+    if not (
+        is_triton_fp8_dtype_supported(src_dtype, device)
+        and is_triton_fp8_dtype_supported(dst_dtype, device)
+    ):
+        return None
+
+    # Only fuse when all consumers are pointwise (avoid hurting terminal/output
+    # views, reductions, or mm) and the view's storage is never mutated in place.
+    node = V.graph.current_node
+    if (
+        node is None
+        or not node.users
+        or not all(is_pointwise_use(use) for use in node.users)
+    ):
+        return None
+    if V.graph.mutated_storages and get_node_storage(node) in V.graph.mutated_storages:
+        return None
+
+    # Contiguous realized input: the metadata view is free.
+    if ir.is_contiguous_storage_and_layout(x.data):
+        return None
+
+    x_size = x.get_size()
+    int_src = _SIGNED_INT_BY_BITWIDTH[src_bits]
+    int_dst = _SIGNED_INT_BY_BITWIDTH[dst_bits]
+
+    # Walk through intermediate views (e.g. reshape, slice, same-width dtype view)
+    # to inspect the underlying producer Pointwise node.
+    producer: ir.IRNode = x
+    while isinstance(producer, (ir.MutableBox, BaseView)) and not isinstance(
+        producer, ir.ReinterpretView
+    ):
+        producer = producer.data
+
+    if dst_bits > src_bits:
+        factor = dst_bits // src_bits
+        if not V.graph.sizevars.statically_known_multiple_of(x_size[-1], factor):
+            return None
+        # Avoid unrolling heavy producers or multi-input 8-bit lane packs.
+        if producer.has_large_inner_fn() or (src_bits == 8 and x.num_reads() > 1):
+            return None
+        read_limit = (
+            config.realize_acc_reads_threshold
+            if config.realize_acc_reads_threshold is not None
+            else config._realize_acc_reads_threshold_default
+        )
+        if x.num_reads() * factor > read_limit:
+            return None
+        out_size = [*x_size[:-1], FloorDiv(x_size[-1], factor)]
+        loader = x.make_loader()
+        lane_mask = (1 << src_bits) - 1
+
+        def pack_fn(idx):
+            prefix = idx[:-1]
+            base = idx[-1] * factor
+            acc = None
+            for i in range(factor):
+                val = loader([*prefix, base + i])
+                bits = (
+                    ops.to_dtype_bitcast(val, int_src, src_dtype)
+                    if src_dtype != int_src
+                    else val
+                )
+                widened = ops.to_dtype(bits, int_dst, src_dtype=int_src)
+                widened = ops.bitwise_and(widened, ops.constant(lane_mask, int_dst))
+                if i > 0:
+                    widened = ops.bitwise_left_shift(
+                        widened, ops.constant(i * src_bits, int_dst)
+                    )
+                acc = widened if acc is None else ops.bitwise_or(acc, widened)
+            return (
+                ops.to_dtype_bitcast(acc, dst_dtype, int_dst)
+                if dst_dtype != int_dst
+                else acc
+            )
+
+        return Pointwise.create(
+            device=device,
+            dtype=dst_dtype,
+            inner_fn=pack_fn,
+            ranges=out_size,
+        )
+
+    # Unpacking to 8-bit lanes over a realized non-contiguous slice forces
+    # per-byte modular division on non-power-of-two widths; keep the copy path.
+    if dst_bits == 8 and ir.is_storage_and_layout(x.data):
+        return None
+
+    # Unpacking recomputes the producer once per narrow lane; skip heavy ops
+    # (e.g. sin, cos, exp, pow) even behind views so they do not run factor x.
+    if isinstance(producer, Pointwise) and any(
+        op not in _UNPACK_INLINE_OPS for op in producer.inner_fn_opcount().used_ops
+    ):
+        return None
+
+    factor = src_bits // dst_bits
+    # Loop-level reuse inside one kernel (not graph fanout); bail out if x was realized.
+    x.mark_reuse(factor, graph_reuse=False)
+    if ir.is_contiguous_storage_and_layout(x.data):
+        return None
+    out_size = [*x_size[:-1], x_size[-1] * factor]
+    loader = x.make_loader()
+
+    def unpack_fn(idx):
+        prefix = idx[:-1]
+        last = idx[-1]
+        wide = loader([*prefix, FloorDiv(last, factor)])
+        bits = (
+            ops.to_dtype_bitcast(wide, int_src, src_dtype)
+            if src_dtype != int_src
+            else wide
+        )
+        lane = ops.index_expr(ModularIndexing(last, 1, factor), int_src)
+        shift = ops.mul(lane, ops.constant(dst_bits, int_src))
+        shifted = ops.bitwise_right_shift(bits, shift)
+        narrow = ops.to_dtype(shifted, int_dst, src_dtype=int_src)
+        return (
+            ops.to_dtype_bitcast(narrow, dst_dtype, int_dst)
+            if dst_dtype != int_dst
+            else narrow
+        )
+
+    return Pointwise.create(
+        device=device,
+        dtype=dst_dtype,
+        inner_fn=unpack_fn,
+        ranges=out_size,
+    )
+
+
 @register_lowering(aten.view.dtype, type_promotion_kind=None)
 def _view_dtype(x: TensorBox, dtype: torch.dtype):
     if dtype.is_complex or x.get_dtype().is_complex:
         return TensorBox.create(
             ir.ComplexView.create(torch.ops.aten.view.dtype, x, dtype)
         )
+    if (pointwise_res := _maybe_lower_differing_bitwidth_bitcast(x, dtype)) is not None:
+        return pointwise_res
     return to_dtype_bitcast(x, dtype)
 
 
