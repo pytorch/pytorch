@@ -5948,6 +5948,27 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 "Bucketize only supports indexing with int32 and int64"
             )
 
+        masks = self._combine_masks(values, boundary_indices, sorter_indices)
+        mask_vars: OrderedSet[str | TritonCSEVariable] = (
+            OrderedSet(masks) if masks is not None else OrderedSet()
+        )
+        if self._load_mask is not None:
+            mask_vars.add(self._load_mask)
+        self.filter_masks(mask_vars)
+        mask_str = " & ".join(sorted(map(str, mask_vars))) if mask_vars else "None"
+
+        result_shape = values.shape
+        for elem in (boundary_indices, sorter_indices):
+            if isinstance(elem, CSEVariable) and elem.shape is not None:
+                result_shape = get_broadcasted_shape(result_shape, elem.shape)
+        resolved_masks: OrderedSet[str | TritonCSEVariable] = OrderedSet(
+            self.cse.varname_map.get(m, m) if isinstance(m, str) else m
+            for m in mask_vars
+        )
+        broadcast_shape = self._broadcast_shape_with_masks(result_shape, resolved_masks)
+        if broadcast_shape is not None:
+            result_shape = broadcast_shape
+
         self._handle_pdl_before_access(
             self.compute, boundaries[0], *([sorter[0]] if sorter else [])
         )
@@ -5960,13 +5981,18 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             f"{right}, "
             f"{sorter_ptr}, {sorter_stride}, "
             f"{sorter_indices}, "
+            f"mask={mask_str}, "
             ")",
             dtype=indexing_dtype,  # type: ignore[attr-defined]
-            shape=values.shape,
+            shape=result_shape,
         )
         self._handle_pdl_after_load(self.compute, result)
 
-        masks = self._combine_masks(values, boundary_indices, sorter_indices)
+        if self._load_mask is not None:
+            if masks is None:
+                masks = OrderedSet([self._load_mask])
+            else:
+                masks = masks | OrderedSet([self._load_mask])
         result.mask_vars = masks  # type: ignore[attr-defined]
 
         return result
@@ -9027,7 +9053,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             raise AssertionError(f"expected xtree prefix 'x', got {xtree.prefix!r}")
         return self._has_constant_mask(xtree)
 
-    def filter_masks(self, mask_vars: OrderedSet[str]) -> None:
+    def filter_masks(
+        self, mask_vars: OrderedSet[str] | OrderedSet[str | TritonCSEVariable]
+    ) -> None:
         for tree in self.range_trees:
             if self._has_constant_mask(tree):
                 mask_vars.discard(tree.mask_name())
