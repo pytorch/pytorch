@@ -415,9 +415,6 @@ GRADIENT_IMPLEMENTED_FOR_SPARSE_COMPLEX = {
 
 GRADIENT_IMPLEMENTED_FOR_COMPLEX.update(GRADIENT_IMPLEMENTED_FOR_SPARSE_COMPLEX)
 
-# Some operators invalidate the grad_accumulator. Let's reset it.
-RESET_GRAD_ACCUMULATOR = {"set_", "resize_"}
-
 # NOTE [ TensorImpl and Storage Pointer Sanity Checks ]
 #
 # We check the following properties:
@@ -988,7 +985,6 @@ def gen_variable_type_func(
 
         if (
             fn.info is None
-            and str(f.func.name.name) not in RESET_GRAD_ACCUMULATOR
             and get_base_name(f) not in DONT_REQUIRE_DERIVATIVE
             and len(gen_differentiable_outputs(fn)) > 0
             and cpp.name(f.func) not in DONT_ENFORCE_SAME_TENSOR_IMPL_OR_STORAGE
@@ -1003,14 +999,11 @@ def gen_variable_type_func(
             # TODO: it would be nice to not have these special cases
             #
             # There are several cases where still let codegen handle it:
-            # 1) ops that need to reset grad accumulator (we let codegen handle this case
-            #     because) the list is (currently) only accessible in Python.
-            # 2) User explicitly specifies DONT_REQUIRE_DERIVATIVE. This basically makes
+            # 1) User explicitly specifies DONT_REQUIRE_DERIVATIVE. This basically makes
             #    autograd a fallthrough with NDEBUG checks. This can be useful for when all
             #    outputs are integral.
-            # 3) When there are no differentiable outputs. This is similar to (2).
-            # 4) There are certain ops where we skip certain NDEBUG checks. this is similar
-            #    to (1).
+            # 2) When there are no differentiable outputs. This is similar to (1).
+            # 3) There are certain ops where we skip certain NDEBUG checks.
             type_definition = ""
             wrapper_registration = AUTOGRAD_NOT_IMPLEMENTED_REGISTRATION.substitute(
                 unqual_operator_name_with_overload=f.func.name
@@ -2300,16 +2293,6 @@ def emit_body(
         # including saved outputs above.
         body.append(emit_fire_creation_hooks())
 
-    if str(f.func.name.name) in RESET_GRAD_ACCUMULATOR:
-        # `inplace` implies that there is exactly one output named `self`,
-        # so we can keep the generated code easy. If you need to
-        # `reset_grad_accumulator` in an operator that's not `inplace`, you can
-        # remove this check but the code generation will get more elaborate
-        if not inplace:
-            raise AssertionError(
-                f"expected inplace=True for {f.func.name.name} which is in RESET_GRAD_ACCUMULATOR"
-            )
-        body.append("reset_grad_accumulator(self);")
     if not returns_void:
         body.append(f"return {get_return_value(f)};")
     return body
