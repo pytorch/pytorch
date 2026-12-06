@@ -267,9 +267,14 @@ def collate_tensor_fn(
             "please provide a custom collate_fn to handle them appropriately."
         )
     if torch.utils.data.get_worker_info() is not None:
-        # If we're in a background process, concatenate directly into a
-        # shared memory tensor to avoid an extra copy
-        numel = sum(x.numel() for x in batch)
+        dtype = elem.dtype
+        numel = 0
+        for tensor in batch:
+            if tensor.dtype != dtype:
+                # Let stack promote mixed dtypes instead of casting to elem.dtype.
+                return torch.stack(batch, 0)
+            numel += tensor.numel()
+        # Stack directly into shared memory to avoid an extra copy.
         storage = elem._typed_storage()._new_shared(numel, device=elem.device)
         out = elem.new(storage).resize_(len(batch), *list(elem.size()))
     return torch.stack(batch, 0, out=out)
