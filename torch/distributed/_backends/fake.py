@@ -692,9 +692,15 @@ def _create_fake_pg(common_opts, backend_opts):
 
 
 def _register_fake_backend() -> None:
+    devices = ["cpu", "cuda", "hpu", "xpu"]
     dist.Backend.register_backend(
         dist.Backend.FAKE,
         _create_fake_pg,
         extended_api=True,
-        devices=["cpu", "cuda", "hpu", "xpu"],
+        devices=devices,
     )
+
+    # Advertise fake support without making fake the device's default backend.
+    privateuse1 = torch._C._get_privateuse1_backend_name()
+    if privateuse1 not in devices and hasattr(torch, privateuse1):
+        dist.Backend.backend_capability[dist.Backend.FAKE].append(privateuse1)
