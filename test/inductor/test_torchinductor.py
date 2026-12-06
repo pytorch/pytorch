@@ -8570,6 +8570,47 @@ for dtype in (torch.int32, torch.int64):
 
         self.common(foo, (inp, weight), check_lowp=False)
 
+    @torch._functorch.config.patch("donated_buffer", True)
+    @parametrize("split_mode", ("split_with_sizes", "unbind"))
+    def test_donated_buffer_aliased_saved_tensors(self, split_mode):
+        from torch._inductor.utils import fresh_inductor_cache
+
+        torch.manual_seed(0)
+        lin_h = torch.nn.Linear(64, 64, device=self.device)
+        lin_g = torch.nn.Linear(32, 2, device=self.device)
+        idx = torch.arange(32, device=self.device)
+
+        def fn(x, w_h, b_h, w_g, b_g):
+            h = torch.nn.functional.linear(x, w_h, b_h)
+            g = torch.sigmoid(torch.nn.functional.linear(x[:, idx], w_g, b_g))
+            if split_mode == "split_with_sizes":
+                w1, w2 = torch.split(g, [1, 1], dim=-1)
+            else:
+                u1, u2 = torch.unbind(g, dim=-1)
+                w1, w2 = u1.unsqueeze(-1), u2.unsqueeze(-1)
+            return h * x * w1 + x * w2
+
+        x_ref = torch.randn(16, 64, device=self.device, requires_grad=True)
+        args_ref = (
+            x_ref,
+            lin_h.weight,
+            lin_h.bias,
+            lin_g.weight,
+            lin_g.bias,
+        )
+        args_opt = tuple(t.detach().clone().requires_grad_(True) for t in args_ref)
+
+        ref_out = fn(*args_ref)
+        ref_out.sum().backward()
+
+        with fresh_inductor_cache():
+            opt_out = torch.compile(fn)(*args_opt)
+            opt_out.sum().backward()
+
+        self.assertEqual(ref_out, opt_out)
+        for t_ref, t_opt in zip(args_ref, args_opt, strict=True):
+            self.assertEqual(t_ref.grad, t_opt.grad)
+
     def test_transpose_add(self):
         def fn(a, b):
             return a.t() + b
