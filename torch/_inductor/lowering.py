@@ -2714,8 +2714,57 @@ def cat(inputs, dim=0):
 
         has_multi_consumers = any_input_has_multi_consumers()
 
+        def has_slice_of_unrealized_pointwise(x) -> bool:
+            cur = x
+            while isinstance(cur, (TensorBox, ir.StorageBox)):
+                cur = cur.data
+            if not isinstance(cur, ir.SliceView):
+                return False
+            while isinstance(cur, (TensorBox, ir.StorageBox, ir.BaseView)):
+                cur = cur.data
+            return isinstance(cur, ir.Pointwise)
+
+        def has_reduction_consumer() -> bool:
+            def _leads_to_reduction(node: torch.fx.Node, depth: int = 0) -> bool:
+                if node.op != "call_function" or not isinstance(
+                    node.target, torch._ops.OpOverload
+                ):
+                    return False
+                if torch.Tag.reduction in node.target.tags:
+                    return True
+                if depth < 2 and (is_view(node.target) or is_pointwise_use(node)):
+                    return any(_leads_to_reduction(u, depth + 1) for u in node.users)
+                return False
+
+            return any(_leads_to_reduction(u) for u in V.current_node.users)
+
+        def is_heavy_horizontal_cat() -> bool:
+            # Horizontally fusing heavy Pointwise inputs into a masked pointwise_cat
+            # forces every element of the output to pay the complex branch's masked
+            # loads and register pressure (e.g. partial RoPE cat([nope, rotate(rope)])).
+            # Skip horizontal fusion on large outputs when no input slices an
+            # unrealized Pointwise producer (e.g. training q_norm -> split -> cat
+            # where rsqrt is saved for backward, so recombined is None and splitting
+            # causes both slices to re-read q_norm's inputs) and no consumer is a
+            # reduction (including through view/cast ops).
+            MIN_HEAVY_INPUT_OP_COUNT = 16
+            MIN_SPLIT_CAT_NUMEL = 2_000_000
+            total_numel = functools.reduce(
+                operator.add, (inp.get_numel() for inp in inputs)
+            )
+            return (
+                not recombined
+                and V.graph.sizevars.optimization_hint(total_numel, fallback=0)
+                >= MIN_SPLIT_CAT_NUMEL
+                and not has_reduction_consumer()
+                and not any(has_slice_of_unrealized_pointwise(inp) for inp in inputs)
+                and any(op_count(inp) >= MIN_HEAVY_INPUT_OP_COUNT for inp in inputs)
+            )
+
         horizontal_fuse_cat = (
-            all(should_lower_cat_input(inp) for inp in inputs) and not fusable_reduction
+            all(should_lower_cat_input(inp) for inp in inputs)
+            and not fusable_reduction
+            and (fuse_pointwise_use or not is_heavy_horizontal_cat())
         )
 
         if not has_multi_consumers and (fuse_pointwise_use or horizontal_fuse_cat):

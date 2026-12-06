@@ -10337,6 +10337,87 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
     @skip_if_device(
         lambda device: device == "cpu", "cat always uses ConcatKernel on CPU"
     )
+    @config.patch(avoid_modular_indexing=False, fx_graph_cache=False)
+    def test_heavy_horizontal_cat_uses_concat_kernel(self):
+        # Large horizontal cat with a heavy Pointwise branch (e.g. partial RoPE)
+        # uses ConcatKernel instead of a single masked pointwise_cat, while small
+        # outputs, training q_norm -> split -> cat (SliceView of unrealized
+        # Pointwise where recombined is None), and cats feeding a reduction
+        # (direct or through a view) stay fused via pointwise_cat.
+        def rotate(x, cos, sin):
+            p = x.float().unflatten(-1, (-1, 2))
+            a, b = p[..., 0], p[..., 1]
+            return (
+                torch.stack((a * cos - b * sin, a * sin + b * cos), -1)
+                .flatten(-2)
+                .type_as(x)
+            )
+
+        def partial_rope(o, cos, sin):
+            nope, rope = torch.split(o, [448, 64], dim=-1)
+            return torch.cat([nope, rotate(rope, cos, sin)], dim=-1)
+
+        def q_norm_rope(q, cos, sin):
+            q = q * torch.rsqrt(q.square().mean(-1, keepdim=True) + 1e-6)
+            nope, rope = torch.split(q, [448, 64], dim=-1)
+            return torch.cat([nope, rotate(rope, cos, sin)], dim=-1)
+
+        def partial_rope_with_mean(o, cos, sin):
+            cat = partial_rope(o, cos, sin)
+            return cat, cat.mean(dim=-1, keepdim=True)
+
+        def partial_rope_with_view_sum(o, cos, sin):
+            cat = partial_rope(o, cos, sin)
+            return cat, cat.flatten(0, 1).sum(dim=-1)
+
+        def count_kernels(fn, *args, run_bwd=False):
+            torch._dynamo.reset()
+            cfn = torch.compile(fn, fullgraph=True)
+            if run_bwd:
+                out, codes = run_and_get_code(
+                    lambda *a: cfn(*a).sum().backward(), *args
+                )
+            else:
+                out, codes = run_and_get_code(cfn, *args)
+                self.assertEqual(out, fn(*args), atol=1e-4, rtol=1e-4)
+            return sum(
+                1
+                for code in codes
+                for line in code.splitlines()
+                if line.strip().startswith("def triton_")
+            )
+
+        # 1. Large partial RoPE (numel = 2,097,152 >= 2M) -> ConcatKernel (2 kernels).
+        o_big = torch.randn(64, 64, 512, device=self.device, dtype=torch.float32)
+        cos_big = torch.randn(64, 1, 32, device=self.device)
+        sin_big = torch.randn(64, 1, 32, device=self.device)
+        self.assertEqual(count_kernels(partial_rope, o_big, cos_big, sin_big), 2)
+
+        # 2. Training q_norm_rope (requires_grad=True so rsqrt is saved for bwd
+        # and recombined is None): SliceView guard keeps fwd+bwd fused (2 kernels,
+        # not 4).
+        q_grad = o_big.clone().requires_grad_(True)
+        self.assertEqual(
+            count_kernels(q_norm_rope, q_grad, cos_big, sin_big, run_bwd=True), 2
+        )
+
+        # 3. Cat feeding a reduction (direct mean OR through flatten/view) stays fused (1 kernel).
+        self.assertEqual(
+            count_kernels(partial_rope_with_mean, o_big, cos_big, sin_big), 1
+        )
+        self.assertEqual(
+            count_kernels(partial_rope_with_view_sum, o_big, cos_big, sin_big), 1
+        )
+
+        # 4. Small partial RoPE (numel = 32,768 < 2M) -> stays fused pointwise_cat (1 kernel).
+        o_small = torch.randn(8, 8, 512, device=self.device, dtype=torch.float32)
+        cos_small = torch.randn(8, 1, 32, device=self.device)
+        sin_small = torch.randn(8, 1, 32, device=self.device)
+        self.assertEqual(count_kernels(partial_rope, o_small, cos_small, sin_small), 1)
+
+    @skip_if_device(
+        lambda device: device == "cpu", "cat always uses ConcatKernel on CPU"
+    )
     @config.patch(cat_fuse_computed_input_copies=True)
     def test_stack_pad_cheap_inputs(self):
         # Stacks of cheap pointwise inputs stay one pointwise cat kernel.
