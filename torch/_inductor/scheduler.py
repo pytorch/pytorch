@@ -5324,7 +5324,7 @@ class FusedMixOrderReductions(FusedSchedulerNode):
         # the joining node reorder or reindex its loops in every round: a node
         # over [B, G * F], such as GroupNorm's 16-bit dx, matches the (B * G, F)
         # rows only once reindexed, and in the reorder round a column reduction
-        # could take it first. joinable_side undoes the changes if it rejects.
+        # could take it first. _can_join undoes the changes if it rejects.
         if not self.scheduler.can_fuse(
             node1,
             node2,
@@ -5382,31 +5382,17 @@ class FusedMixOrderReductions(FusedSchedulerNode):
             >= self.numel
         )
 
-    def joinable_side(self, other: BaseSchedulerNode) -> BaseSchedulerNode | None:
-        """
-        The side (node1 or node2) that other, not a FusedMixOrderReductions, can
-        join: the row side if it can, else the outer side, else None. Checking a
-        side can reorder or reindex other's loops (sub_node_can_fuse); a side
-        that rejects other undoes that, so the outer side sees the loops as they
-        were. fuse_with asks again instead of keeping can_fuse_with's answer: a
-        side that accepted other accepts the loops it left, and either side's
-        checks suffice for other to join it.
-        """
-        if self._can_join(self.node1, other, self.node2):
-            return self.node1
-        if not MixOrderReduction.has_dependent_outer_reduction(
-            self.node2, other
-        ) and self._can_join(self.node2, other, self.node1):
-            return self.node2
-        return None
-
     def _can_join(
         self,
         side: BaseSchedulerNode,
         other: BaseSchedulerNode,
         opposite: BaseSchedulerNode,
     ) -> bool:
-        """sub_node_can_fuse, undoing its loop changes if it rejects other."""
+        """
+        sub_node_can_fuse, undoing its loop changes if it rejects other. Checking
+        a side can reorder or reindex other's loops; after a rejection, the
+        other side sees them as they were.
+        """
         trackers = self.scheduler._loop_mutation_trackers
         tracker = _LoopMutationTracker(tuple(OrderedSet((side, other))))
         trackers.append(tracker)
@@ -5434,7 +5420,10 @@ class FusedMixOrderReductions(FusedSchedulerNode):
                 metrics.rejected_mix_order_reduction_fusion += 1
                 return False
         if not isinstance(other, FusedMixOrderReductions):
-            return self.joinable_side(other) is not None
+            return self._can_join(self.node1, other, self.node2) or (
+                not MixOrderReduction.has_dependent_outer_reduction(self.node2, other)
+                and self._can_join(self.node2, other, self.node1)
+            )
         elif other.row_groups != self.row_groups:
             return False
         else:
@@ -5463,10 +5452,9 @@ class FusedMixOrderReductions(FusedSchedulerNode):
                 fused_node1, fused_node2, row_groups=self.row_groups
             )
         else:
-            side = self.joinable_side(other)
-            if side is None:
-                raise AssertionError("expected other to join a side")
-            if side is self.node1:
+            # the row side if it accepts other, else the outer side, which
+            # can_fuse_with accepted
+            if self._can_join(self.node1, other, self.node2):
                 fused_node = backend.fuse(self.node1, other)
                 return FusedMixOrderReductions(
                     fused_node, self.node2, row_groups=self.row_groups
