@@ -8247,6 +8247,14 @@ def mutate_to(changed, val, unsafe_alias=False, share_value=True):
         if empty is not None or not IRNode.is_realized_node(target):
             swing = changed_data
 
+    if swing is None:
+        # The copy below takes val's loader, which inlines what isn't realized
+        # of val. Realize the readers of changed first, as realize_into does
+        # before it builds on src: a view of a computation that reads changed
+        # at other positions would be inlined into the kernel that writes it.
+        changed_data.realize()
+        V.graph.mark_buffer_mutated(changed_data.get_name())
+
     # Introduce a copy to handle views, and on the fast path to lay the value
     # out as the empty buffer is, or when val is another tensor's (the copy_
     # lowerings pass share_value=False): if changed took its buffer, an
