@@ -277,6 +277,54 @@ BUILTIN_TO_TENSOR_FN_MAP: dict[Callable[..., Any], Callable[..., Any]] = {}
 # if not, we swap the args and use the r* version of the op.
 BUILTIN_TO_TENSOR_RFN_MAP: dict[Callable[..., Any], Callable[..., Any]] = {}
 
+# operator function -> base name of its dunders, e.g. operator.isub -> "sub"
+_USER_BINOP_NAMES: dict[Callable[..., Any], str] = {
+    getattr(operator, f"__{prefix}{name}__"): name
+    for name in ("add", "sub", "mul", "matmul", "truediv", "floordiv", "mod", "pow")
+    + ("lshift", "rshift", "and", "or", "xor")
+    for prefix in ("", "i")
+}
+
+
+# Tensor operators written in Python, e.g. Tensor.__pow__, dispatch to an active
+# torch function mode before they reject a user-defined operand.
+_PY_TENSOR_BINOPS = {
+    fn
+    for fn, name in _USER_BINOP_NAMES.items()
+    if any(
+        inspect.isfunction(getattr(torch.Tensor, f"__{prefix}{name}__", None))
+        for prefix in ("", "r", "i")
+    )
+}
+
+
+def _calls_user_binop(a: VariableTracker, b: VariableTracker) -> bool:
+    """Whether a binary operator on ``a`` and ``b`` should run the user-defined
+    object's operator method when the other operand is a Tensor, e.g.
+    ``Box.__rmul__`` for ``tensor * box``.
+
+    Only plain objects qualify. Number subclasses and ``__torch_function__``
+    objects keep the graph path, so a left operand's own override, e.g.
+    ``A.__mul__`` for ``A(3) * tensor`` with ``class A(int)``, is not called.
+    """
+    if isinstance(a, UserDefinedObjectVariable) and b.is_tensor():
+        user, tensor = a, b
+    elif isinstance(b, UserDefinedObjectVariable) and a.is_tensor():
+        user, tensor = b, a
+    else:
+        return False
+    # Only a plain Tensor qualifies: a Tensor subclass may override the operator,
+    # an ndarray builds an object array rather than deferring to the object, and
+    # a Python number traced as a tensor must reach the method as a number.
+    plain_types = (torch.Tensor, torch.nn.Parameter)
+    if type(tensor) is not TensorVariable or tensor.python_type() not in plain_types:
+        return False
+    cls = user.python_type()
+    return not issubclass(
+        cls, (torch.Tensor, int, float, complex)
+    ) and not has_torch_function(user)
+
+
 # Sentinel for `inspect.getattr_static` lookups that must distinguish
 # "attribute absent" from "attribute is None" (e.g. `__reversed__ = None`
 # opt-out).
@@ -1511,6 +1559,30 @@ class BuiltinVariable(TypeVariable):
             )
         ):
             if obj.tensor_args_type(arg_types):
+                if (
+                    fn in _USER_BINOP_NAMES
+                    and len(arg_types) == 2
+                    and not has_kwargs
+                    and any(issubclass(t, UserDefinedObjectVariable) for t in arg_types)
+                ):
+                    # every operator in _USER_BINOP_NAMES has a call_<op> handler
+                    user_binop_handler = getattr(obj, f"call_{fn.__name__}")
+
+                    def handle_user_binop(
+                        tx: "InstructionTranslatorBase",
+                        args: list[VariableTracker],
+                        kwargs: dict[str, VariableTracker],
+                    ) -> VariableTracker | None:
+                        from .torch_function import can_dispatch_torch_function
+
+                        if _calls_user_binop(*args) and not (
+                            fn in _PY_TENSOR_BINOPS
+                            and can_dispatch_torch_function(tx, args, kwargs)
+                        ):
+                            return user_binop_handler(tx, *args)
+                        return obj._handle_insert_op_in_graph(tx, args, kwargs)
+
+                    return handle_user_binop
                 return obj._handle_insert_op_in_graph
             elif has_kwargs:
                 # need runtime check for kwargs
