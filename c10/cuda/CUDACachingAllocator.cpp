@@ -547,8 +547,28 @@ struct ExpandableSegment {
     }
     C10_CUDA_CHECK(reserve_err);
 #else
+    // The requested address argument of cuMemAddressReserve() is a
+    // lower bound. The return address is guaranteed not to be less
+    // than it. On a GB300 GPU, we have 288 GiB of memory, so each
+    // expandable segment occupies 288*(9/8)=324 GiB of VA. By
+    // allocating four expandable segments (this is easy to do if you
+    // use private pools and multiple streams) with a requested
+    // address of 0, we can easily occupy the bottom 1 TiB of VA
+    // space. Due to an implementation quirk, cudaGraphInstantiate()
+    // must allocate some memory in the bottom 40 bits. Thus, usage of
+    // expandable segments can cause future cudaGraphInstantiate()
+    // calls to fail with CUDA_ERROR_OUT_OF_MEMORY, even though plenty
+    // of physical memory is available. The simple workaround is to
+    // make all expandable segment allocation requests above the
+    // bottom 40 bits of VA. This does not meaningfully reduce
+    // available VA space to expandable segments.
+    constexpr CUdeviceptr minimal_address = 1ULL << 40; // 1 TiB (40 bits)
     CUresult reserve_err = DriverAPI::get()->cuMemAddressReserve_(
-        &ptr_, reserve_bytes, 0ULL, requested_addr.value_or(0), 0ULL);
+        &ptr_,
+        reserve_bytes,
+        0ULL,
+        requested_addr.value_or(minimal_address),
+        0ULL);
     if (reserve_err != CUDA_SUCCESS) [[unlikely]] {
       const char* err_str = nullptr;
       DriverAPI::get()->cuGetErrorString_(reserve_err, &err_str);
