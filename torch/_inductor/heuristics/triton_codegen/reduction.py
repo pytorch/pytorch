@@ -323,7 +323,12 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             triton_meta["device"].cc == 103  # B300/GB300
             and reduction_hint == ReductionHint.INNER
             and rnumel >= 2048
-            and not register_intensive
+            and (
+                not register_intensive
+                # Keep deterministic config lists unchanged and skip short rows
+                # where (1, 2048, nw=4) loses to base on register-intensive kernels.
+                or (rnumel >= 32768 and not inductor_meta.get("deterministic"))
+            )
         )
         sm103_config = None
         if sm103_inner:
@@ -336,7 +341,9 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             # During testing we found 16 elm/thread (from 4 elm/thread) and 4096 R0
             # (from 1024) recovers HBM util and brings GB300 to ~70% HBM BW utilization
             # and on par or better performance with B200 for inductor reduction kernels.
-            sm103_r0 = min(rnumel, 4096)
+            # Register-intensive kernels use R0_BLOCK=2048 at 4 warps (still 16 elm/thread):
+            # faster than (4096, 8 warps) on GB300, and dynamic_scale_rblock can still halve it to 1024.
+            sm103_r0 = min(rnumel, 2048 if register_intensive else 4096)
             sm103_config = make_config(
                 1, sm103_r0, num_warps=max(sm103_r0 // (warp_size * 16), 1)
             )
