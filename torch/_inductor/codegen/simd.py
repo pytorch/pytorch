@@ -3885,14 +3885,10 @@ class SIMDScheduling(BaseScheduling):
 
     @staticmethod
     def _mix_order_split_size(numel_hint: int, num_sm: int, row_groups: int) -> int:
-        """
-        Rows per split of a mix-order kernel over numel_hint rows: about 8
-        programs per SM, in [16, 128].
-        """
+        """Rows per split of numel_hint rows: about 8 programs per SM, in [16, 128]."""
         split_size = max(last_power_of_2(numel_hint // (num_sm * 8)), 16)
         if row_groups > 1:
-            # The wrapper's sum over each row group's splits slows down with
-            # many splits; keep at most 128 where the 128-row cap allows.
+            # the host's sum over many splits per group is slow: keep at most 128
             rows_per_group = numel_hint // row_groups
             split_size = max(split_size, next_power_of_2((rows_per_group + 127) // 128))
         return min(split_size, 128)

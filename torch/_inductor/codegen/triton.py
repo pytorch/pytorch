@@ -9009,9 +9009,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         if tree.is_reduction and self.cooperative_reduction:
             max_block = max_block * self.max_rsplit()
         if tree.prefix == "x" and self.mix_order_row_groups > 1:
-            # A program steps over XBLOCK rows of one row group, G apart, so
-            # every step is in bounds only if XBLOCK divides the rows per group.
-            # XBLOCK is at most TRITON_MAX_MIX_ORDER_XBLOCK unless fixed.
+            # each step of XBLOCK rows, G apart, is in bounds only if XBLOCK
+            # (at most TRITON_MAX_MIX_ORDER_XBLOCK unless fixed) divides B
             fixed = "XBLOCK" in (self.fixed_config or {})
             xblock = max_block if fixed else TRITON_MAX_MIX_ORDER_XBLOCK
             max_block = xblock * self.mix_order_row_groups
