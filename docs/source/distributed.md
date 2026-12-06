@@ -892,6 +892,15 @@ if rank == 0:
 
 Functional collectives return new tensors instead of mutating their inputs and are traceable by `torch.compile`. See {doc}`distributed/functional_collectives`.
 
+### Strided tensors with Gloo on CPU
+
+Gloo CPU supports strided inputs and writable, non-overlapping outputs for
+`all_gather_into_tensor`, `reduce_scatter_tensor`, and `all_to_all_single`.
+Ranks can use different physical strides for the same logical shape. Gloo
+packs inputs in logical element order when needed and copies completed
+results into the supplied output views. For asynchronous calls, keep the
+input and output storage unchanged until the work completes.
+
 ## Distributed Key-Value Store
 
 The distributed package comes with a distributed key-value store, which can be
