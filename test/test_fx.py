@@ -2488,6 +2488,73 @@ assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
         self.assertEqual(targets, ["child", "child"])
         self.assertIs(torch.nn.Module.__call__, _orig_module_call)
 
+    def test_nested_trace_does_not_repatch_nn_module(self):
+        from torch.fx._symbolic_trace import (
+            _module_call_stack,
+            _module_getattr_stack,
+            _orig_module_call,
+            _orig_module_getattr,
+        )
+
+        test_self = self
+        observed = []
+
+        class Inner(torch.nn.Module):
+            def forward(self, x):
+                observed.append(
+                    (
+                        "inner",
+                        torch.nn.Module.__getattr__,
+                        torch.nn.Module.__call__,
+                        len(_module_getattr_stack),
+                        len(_module_call_stack),
+                    )
+                )
+                return x * 2
+
+        class FailingInner(torch.nn.Module):
+            def forward(self, x):
+                raise RuntimeError("boom")
+
+        class Outer(torch.nn.Module):
+            def forward(self, x):
+                observed.append(
+                    (
+                        "outer_before",
+                        torch.nn.Module.__getattr__,
+                        torch.nn.Module.__call__,
+                        len(_module_getattr_stack),
+                        len(_module_call_stack),
+                    )
+                )
+                torch.fx.symbolic_trace(Inner())
+                with test_self.assertRaisesRegex(RuntimeError, "boom"):
+                    torch.fx.symbolic_trace(FailingInner())
+                observed.append(
+                    (
+                        "outer_after",
+                        torch.nn.Module.__getattr__,
+                        torch.nn.Module.__call__,
+                        len(_module_getattr_stack),
+                        len(_module_call_stack),
+                    )
+                )
+                return x + 1
+
+        torch.fx.symbolic_trace(Outer())
+        self.assertEqual(len(observed), 3)
+        outer_getattr = observed[0][1]
+        outer_call = observed[0][2]
+        self.assertIs(observed[1][1], outer_getattr)
+        self.assertIs(observed[1][2], outer_call)
+        self.assertIs(observed[2][1], outer_getattr)
+        self.assertIs(observed[2][2], outer_call)
+        self.assertEqual([row[3:] for row in observed], [(1, 1), (2, 2), (1, 1)])
+        self.assertEqual(_module_getattr_stack, [])
+        self.assertEqual(_module_call_stack, [])
+        self.assertIs(torch.nn.Module.__getattr__, _orig_module_getattr)
+        self.assertIs(torch.nn.Module.__call__, _orig_module_call)
+
     def _builtin_patch(self, patcher):
         # What torch.fx.wrap("len") makes: a patch deleted, not restored, on revert.
         frame_dict = {"__builtins__": builtins}

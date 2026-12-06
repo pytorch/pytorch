@@ -1,6 +1,7 @@
 # mypy: allow-untyped-defs
 import contextlib
 import functools
+import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass
@@ -683,19 +684,23 @@ def unique_graph_id(proxy_mode, prefix):
     return unique_graph_name_with_root(proxy_mode.tracer.root, prefix)
 
 
+_GRAPH_NAME_COUNTERS: weakref.WeakKeyDictionary[torch.nn.Module, dict[str, int]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
 def unique_graph_name_with_root(
     root: torch.fx.GraphModule, prefix: str
 ) -> tuple[int, str]:
-    next_name = None
-    i = 0
-    # pyrefly: ignore [bad-assignment]
-    while not next_name:
-        candidate = f"{prefix}_{i}"
-        if hasattr(root, candidate):
-            i += 1
-        else:
-            next_name = candidate
-    return i, next_name
+    try:
+        counters = _GRAPH_NAME_COUNTERS.setdefault(root, {})
+    except TypeError:
+        counters = {}
+    i = counters.get(prefix, 0)
+    while hasattr(root, f"{prefix}_{i}"):
+        i += 1
+    counters[prefix] = i + 1
+    return i, f"{prefix}_{i}"
 
 
 def _from_fun(t):
