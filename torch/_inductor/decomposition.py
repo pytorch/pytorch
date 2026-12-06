@@ -1552,6 +1552,18 @@ def max_pool3d_with_indices(
     )
 
 
+def _wrapped_scalar_tensor(
+    scalar: torch.types.Number, like: torch.Tensor
+) -> torch.Tensor:
+    # Eager's searchsorted_scalar_tensor stores a Python float as float64 and
+    # promotes it against `like` with wrapped-number rules (torch.result_type).
+    # torch.tensor([scalar]) uses the default dtype instead, so the value is
+    # truncated to float32 before that promotion and can cross a float64 boundary.
+    return torch.tensor(
+        [scalar], dtype=torch.result_type(like, scalar), device=like.device
+    )
+
+
 @register_decomposition(aten.searchsorted.Scalar)
 def searchsorted_scalar(
     sorted_sequence: torch.Tensor,
@@ -1564,7 +1576,7 @@ def searchsorted_scalar(
 ) -> torch.Tensor:
     return aten.searchsorted(
         sorted_sequence,
-        torch.tensor([self], device=sorted_sequence.device),
+        _wrapped_scalar_tensor(self, sorted_sequence),
         out_int32=out_int32,
         right=right,
         side=side,
@@ -1581,7 +1593,7 @@ def bucketize_scalar(
     right: bool = False,
 ) -> torch.Tensor:
     return aten.bucketize(
-        torch.tensor([self], device=boundaries.device),
+        _wrapped_scalar_tensor(self, boundaries),
         boundaries,
         out_int32=out_int32,
         right=right,
