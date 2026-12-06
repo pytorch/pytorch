@@ -1734,6 +1734,58 @@ class TestTorchDeviceType(TestCase):
         reference_output.backward(output_grad.cpu().contiguous())
         self.assertEqual(grad.cpu(), reference_input.grad, atol=atol, rtol=rtol)
 
+    @onlyCUDA
+    def test_upsample_bilinear2d_batch1_permuted_channels_last_and_small_plane(self, device):
+        # Batch-1 permuted NHWC views (pos.permute(2, 0, 1).unsqueeze(0)) have
+        # suggest_memory_format() == Contiguous yet are channels_last contiguous;
+        # small-plane NCHW also takes the per-element CUDA path. Both must match
+        # CPU numerically and preserve output strides.
+        torch.manual_seed(0)
+        for dtype, atol, rtol in (
+            (torch.bfloat16, 2e-2, 2e-2),
+            (torch.float16, 1e-2, 1e-2),
+            (torch.float32, 1e-5, 1e-5),
+            (torch.float64, 1e-10, 1e-10),
+        ):
+            # Test both C=32 (small-plane per-element) and C=128 (batch-1 NHWC fast path).
+            for c in (32, 128):
+                pos = torch.randn(16, 16, c, device=device, dtype=dtype)
+                x_perm = pos.permute(2, 0, 1).unsqueeze(0)
+                x_nchw = x_perm.contiguous()
+                x_nhwc = pos.unsqueeze(0).permute(0, 3, 1, 2)
+                for align_corners in (False, True):
+                    for out_size in ((12, 12), (24, 24), (13, 19)):
+                        for x in (x_perm, x_nchw, x_nhwc):
+                            ref = torch.nn.functional.interpolate(
+                                x.cpu(),
+                                size=out_size,
+                                mode="bilinear",
+                                align_corners=align_corners,
+                            )
+                            out = torch.nn.functional.interpolate(
+                                x,
+                                size=out_size,
+                                mode="bilinear",
+                                align_corners=align_corners,
+                            )
+                            self.assertEqual(out.stride(), ref.stride())
+                            self.assertEqual(out.cpu(), ref, atol=atol, rtol=rtol)
+
+        # Non-contiguous out= buffers with both batch-1 permuted NHWC (C=128) and NCHW inputs.
+        pos = torch.randn(16, 16, 128, device=device, dtype=torch.float32)
+        x_perm = pos.permute(2, 0, 1).unsqueeze(0)
+        for x in (x_perm, x_perm.contiguous()):
+            out_buf = torch.empty(1, 128, 12, 24, device=device, dtype=torch.float32)[
+                :, :, :, ::2
+            ]
+            torch.ops.aten.upsample_bilinear2d.out(
+                x, (12, 12), False, None, None, out=out_buf
+            )
+            ref = torch.nn.functional.interpolate(
+                x.cpu(), size=(12, 12), mode="bilinear", align_corners=False
+            )
+            self.assertEqual(out_buf.cpu(), ref, atol=1e-5, rtol=1e-5)
+
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_nondeterministic_alert_interpolate_bicubic(self, device):
         device_type = torch.device(device).type
