@@ -25,6 +25,7 @@
 #include <ATen/NativeFunctions.h>
 #else
 #include <ATen/ops/_copy_from.h>
+#include <ATen/ops/_copy_from_and_resize_native.h>
 #include <ATen/ops/_propagate_xla_data.h>
 #include <ATen/ops/_propagate_xla_data_native.h>
 #include <ATen/ops/copy.h>
@@ -419,6 +420,13 @@ Tensor& copy_(Tensor& self, const Tensor& src, bool non_blocking) {
     copy_impl(self, src, non_blocking);
   }
   return self;
+}
+
+// Used by cpu_fallback to write CPU results back into mutated arguments.
+// Backends that need special handling (e.g. XLA) register their own kernel.
+Tensor _copy_from_and_resize(const Tensor& self, const Tensor& dst) {
+  const_cast<Tensor&>(dst).resize_as_(self);
+  return const_cast<Tensor&>(dst).copy_(self);
 }
 
 void copy_ignoring_overlaps(const TensorBase &dst, const TensorBase &src) {
