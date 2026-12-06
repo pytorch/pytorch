@@ -25,6 +25,28 @@ from torch.testing._internal.logging_utils import logs_to_string
 class AutoFunctionalizeTests(torch._inductor.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    @inductor_config.patch(enable_auto_functionalized_v2=True)
+    def test_mutable_list_with_optional_tensor_elements(self):
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define("update_optional(Tensor(a!)?[] xs) -> ()")
+
+            def update_optional(xs):
+                for i, x in enumerate(xs):
+                    if x is not None:
+                        x.add_(i)
+
+            lib.impl("update_optional", update_optional, "CPU")
+
+            def f(x, y):
+                torch.ops.mylib.update_optional([None, x, None, y])
+
+            x, y = torch.zeros(3), torch.zeros(3)
+            expected_x, expected_y = x.clone(), y.clone()
+            f(expected_x, expected_y)
+            torch.compile(f, backend="aot_eager", fullgraph=True)(x, y)
+            self.assertEqual(x, expected_x)
+            self.assertEqual(y, expected_y)
+
     def test_auto_functionalize_can_with_default(self):
         with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
             torch.library.define(
