@@ -22,7 +22,7 @@ from torch._C import FileCheck
 from torch._dynamo.utils import same
 from torch._inductor import config
 from torch._inductor.test_case import run_tests, TestCase
-from torch._inductor.utils import run_and_get_cpp_code
+from torch._inductor.utils import run_and_get_code, run_and_get_cpp_code
 from torch.export import Dim
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -39,6 +39,24 @@ except ImportError:
     from test_aot_inductor import (  # @manual=fbcode//caffe2/test/inductor:test_aot_inductor-library
         AOTIRunnerUtil,
     )
+
+
+device_module = torch.get_device_module(GPU_TYPE)
+
+
+def _planner_pools_by_stream(code):
+    """Map each stream context to the memory planning pools allocated from in it."""
+    stream, buf_to_pool, pools = None, {}, {}
+    for line in map(str.strip, code.splitlines()):
+        if m := re.match(r"with (default_stream|stream\d+):", line):
+            stream = m[1]
+        elif m := re.match(r"(\w+) = alloc_from_pool\((pool\d+),", line):
+            buf_to_pool[m[1]] = m[2]
+            pools.setdefault(stream, set()).add(m[2])
+        elif m := re.match(r"(\w+) = (\w+)\s+# alloc", line):
+            buf_to_pool[m[1]] = buf_to_pool[m[2]]
+            pools.setdefault(stream, set()).add(buf_to_pool[m[1]])
+    return pools
 
 
 class TestMemoryPlanningOutputGroups(TestCase):
@@ -476,6 +494,181 @@ class TestMemoryPlanning(TestCase):
             rf"RAIIAtenTensorHandle\({pool0_alloc.group('handle')}\);",
             pool0_alloc.end(),
         )
+
+
+@requires_gpu()
+@config.patch(memory_planning=True)
+class TestMemoryPlanningStreams(TestCase):
+    def _compile(self, fn, *args, **options):
+        torch._dynamo.reset()
+        options = {"reorder_for_locality": False, **options}
+        with torch.no_grad(), config.patch(options):
+            compiled_fn = torch.compile(fn, fullgraph=True)
+            result, (code,) = run_and_get_code(compiled_fn, *args)
+        return compiled_fn, result, code
+
+    def _assert_streams_use_separate_pools(self, code):
+        pools = _planner_pools_by_stream(code)
+        self.assertEqual(set(pools), {"default_stream", "stream1"})
+        self.assertEqual(pools["default_stream"] & pools["stream1"], set())
+
+    def test_separates_streams(self):
+        # https://github.com/pytorch/pytorch/issues/205705
+        side = device_module.Stream()
+
+        def fn(x, y, w):
+            start = device_module.current_stream().record_event()
+            with device_module.stream(side):
+                side.wait_event(start)
+                a = (x @ w).sum(1)
+                done = side.record_event()
+            b = (y @ w).sum(1)
+            device_module.current_stream().wait_event(done)
+            return a, b
+
+        args = [torch.randn(64, 64, device=GPU_TYPE) for _ in range(3)]
+        for memory_pool in ("none", "intermediates", "outputs", "combined"):
+            with self.subTest(memory_pool=memory_pool):
+                _, result, code = self._compile(fn, *args, memory_pool=memory_pool)
+                self._assert_streams_use_separate_pools(code)
+                self.assertEqual(result, fn(*args))
+
+    def test_uses_allocation_stream(self):
+        side = device_module.Stream()
+
+        def fn(x, y, w):
+            start = device_module.current_stream().record_event()
+            with device_module.stream(side):
+                side.wait_event(start)
+                # The wait on `done` renames t to a default stream buffer.
+                t = x @ w
+                done = side.record_event()
+            device_module.current_stream().wait_event(done)
+            h = y @ y
+            h = h @ y
+            return (t + h.mean()).sum(1)
+
+        args = [torch.randn(64, 64, device=GPU_TYPE) for _ in range(3)]
+        _, result, code = self._compile(fn, *args)
+        self._assert_streams_use_separate_pools(code)
+        self.assertEqual(result, fn(*args), atol=1e-2, rtol=1e-4)
+
+    def test_separates_workspaces(self):
+        side = device_module.Stream()
+
+        def fn(x, y):
+            start = device_module.current_stream().record_event()
+            with device_module.stream(side):
+                side.wait_event(start)
+                a = x.cumsum(0) * 2
+                done = side.record_event()
+            b = y.cumsum(0) * 3
+            device_module.current_stream().wait_event(done)
+            return a, b
+
+        args = [torch.randn(1 << 20, device=GPU_TYPE) for _ in range(2)]
+        _, _, code = self._compile(fn, *args)
+        self.assertIn("workspace_0 = alloc_from_pool", code)
+        self._assert_streams_use_separate_pools(code)
+
+    @staticmethod
+    def _slow_mean(h, w):
+        for _ in range(12):
+            h = h @ w
+        return h.mean()
+
+    def _check_matches_eager(self, fn, *shapes):
+        # Each fn queues a slow read of a buffer, then allocates independent memory.
+        args = [torch.randn(*shape, device=GPU_TYPE) for shape in shapes]
+        args[-1] /= 45
+        with torch.no_grad():
+            expected = fn(*args)
+        device_module.synchronize()
+        compiled_fn, _, _ = self._compile(fn, *args)
+        for _ in range(3):
+            device_module.synchronize()
+            with torch.no_grad():
+                result = compiled_fn(*args)
+            self.assertEqual(result, expected, atol=1e-1, rtol=1e-4)
+
+    def test_pending_side_stream_read(self):
+        side = device_module.Stream()
+
+        def fn(x, y, w):
+            start = device_module.current_stream().record_event()
+            with device_module.stream(side):
+                side.wait_event(start)
+                t = x @ w
+                a = (t + self._slow_mean(w, w)).sum(1)
+                done = side.record_event()
+            b = (y @ w).sum(1)
+            device_module.current_stream().wait_event(done)
+            return a, b
+
+        self._check_matches_eager(fn, (4096, 2048), (4096, 2048), (2048, 2048))
+
+    def test_pending_read_of_view_on_other_stream(self):
+        side = device_module.Stream()
+
+        def fn(x, y, w):
+            start = device_module.current_stream().record_event()
+            with device_module.stream(side):
+                side.wait_event(start)
+                t = x @ w
+                ready = side.record_event()
+            device_module.current_stream().wait_event(ready)
+            a = (t[1024:3072] + self._slow_mean(w, w)).sum(1)
+            with device_module.stream(side):
+                b = (y @ w).sum(1)
+                done = side.record_event()
+            device_module.current_stream().wait_event(done)
+            return a, b
+
+        self._check_matches_eager(fn, (4096, 2048), (4096, 2048), (2048, 2048))
+
+    def test_cat_written_by_two_streams(self):
+        side = device_module.Stream()
+
+        def fn(x, y, z, w):
+            start = device_module.current_stream().record_event()
+            with device_module.stream(side):
+                side.wait_event(start)
+                t = x @ w
+                a = (t + self._slow_mean(w, w)).sum(1)
+                b = (y @ w).relu()
+                done = side.record_event()
+            # Written into the cat's memory, without waiting for side.
+            c = (z @ w).relu()
+            device_module.current_stream().wait_event(done)
+            return a, torch.cat([b, c]).sum(1)
+
+        shapes = (4096, 2048), (2048, 2048), (2048, 2048), (2048, 2048)
+        self._check_matches_eager(fn, *shapes)
+
+    def test_pools_are_kept_until_return(self):
+        # If t's pool were freed after a's kernel is launched, work on side could
+        # reuse its memory before that kernel has read it.
+        side = device_module.Stream()
+
+        def fn(x, y, w):
+            start = device_module.current_stream().record_event()
+            with device_module.stream(side):
+                side.wait_event(start)
+                t = x @ w
+                ready = side.record_event()
+            device_module.current_stream().wait_event(ready)
+            a = (t + (y @ w).mean()).sum(1)
+            with device_module.stream(side):
+                b = y @ w
+                done = side.record_event()
+            device_module.current_stream().wait_event(done)
+            return a, b
+
+        args = [torch.randn(64, 64, device=GPU_TYPE) for _ in range(3)]
+        _, result, code = self._compile(fn, *args)
+        self.assertIn("alloc_from_pool", code)
+        self.assertNotRegex(code, r"del pool\d")
+        self.assertEqual(result, fn(*args), atol=1e-2, rtol=1e-4)
 
 
 if __name__ == "__main__":

@@ -40,12 +40,22 @@ class MemoryPlanningPoolsTest(TestCase):
         def make_allocation(self):
             pass
 
-    def make_group(self, name, size, is_output):
+    def make_group(
+        self,
+        name,
+        size,
+        is_output,
+        live_range=LiveRange(0, 10),
+        stream_idx=0,
+        private=False,
+    ):
         allocation = Allocation(
             self.FakeBuffer(name),
-            LiveRange(0, 10),
+            live_range,
             size_hint=size,
             symbolic_size=size,
+            stream_idx=stream_idx,
+            private=private,
         )
         return self.FakeBufferGroup(allocation, is_output)
 
@@ -79,6 +89,45 @@ class MemoryPlanningPoolsTest(TestCase):
                     for group in groups
                 )
                 self.assertEqual(expected_pool_pattern, actual_pool_pattern)
+
+    def test_streams_do_not_share_pools(self):
+        for memory_pool in ("none", "intermediates", "outputs", "combined"):
+            with self.subTest(memory_pool=memory_pool):
+                # Without streams, a, b, and c could all use the same memory.
+                a = self.make_group("a", 64, False, LiveRange(0, 1), stream_idx=1)
+                b = self.make_group("b", 64, False, LiveRange(2, 3), stream_idx=0)
+                c = self.make_group("c", 64, False, LiveRange(4, 5), stream_idx=1)
+                out = self.make_group("out", 64, True, LiveRange(6, 7), stream_idx=0)
+                planner = MemoryPlanner(wrapper=None)
+                planner.buffer_groups = [a, b, c, out]
+                with config.patch(memory_pool=memory_pool):
+                    planner.allocate_groups()
+
+                self.assertIs(a.allocation.pool, c.allocation.pool)
+                self.assertEqual(a.allocation.offset, c.allocation.offset)
+                for group in (b, out):
+                    self.assertIsNot(group.allocation.pool, a.allocation.pool)
+
+    def test_private_buffers_do_not_share_pools(self):
+        for memory_pool in ("none", "intermediates", "outputs", "combined"):
+            with self.subTest(memory_pool=memory_pool):
+                ranges = [LiveRange(2 * i, 2 * i + 1) for i in range(4)]
+                private = [
+                    self.make_group(f"p{i}", 64, False, ranges[i], private=True)
+                    for i in range(2)
+                ]
+                shared = self.make_group("shared", 64, False, ranges[2])
+                out = self.make_group("out", 64, True, ranges[3])
+                groups = [*private, shared, out]
+                planner = MemoryPlanner(wrapper=None)
+                planner.buffer_groups = groups
+                with config.patch(memory_pool=memory_pool):
+                    planner.allocate_groups()
+
+                for group in private:
+                    pool = group.allocation.pool
+                    users = [g for g in groups if g.allocation.pool is pool]
+                    self.assertEqual(users, [group])
 
 
 class PoolAlignmentTest(TestCase):
