@@ -696,11 +696,8 @@ class MixOrderReduction:
         were often slower; ROW_GROUPS_MIN_COLS, for pairs with a 16-bit common
         read, also excludes rows of 48, which mostly won but sometimes lost.
         """
-        # the narrowest common full read. can_fuse always passes one; the 16-bit
-        # default stays for pairs that share only forwarded tiles (#208308).
-        itemsize = min(
-            (V.graph.get_dtype(buf).itemsize for buf in common_reads), default=2
-        )
+        # the narrowest common full read
+        itemsize = min(V.graph.get_dtype(buf).itemsize for buf in common_reads)
         min_cols = (
             cls.ROW_GROUPS_MIN_COLS if itemsize <= 2 else cls.ROW_GROUPS_MIN_COLS_32BIT
         )
