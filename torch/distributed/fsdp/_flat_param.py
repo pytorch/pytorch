@@ -1708,6 +1708,17 @@ class FlatParamHandle:
                 flat_param.grad = flat_param._saved_grad_shard  # type: ignore[attr-defined]
                 if flat_param.grad is not None:
                     cast_grad_to_param_dtype_if_needed(flat_param)
+            elif (
+                flat_param.grad is None
+                and flat_param._saved_grad_shard is not None
+            ):
+                # The pre-backward saved the previous iteration's gradient
+                # into `_saved_grad_shard` and cleared `.grad`, but the
+                # post-backward did not run (e.g. the parameter was not used
+                # in this backward), so restore the saved gradient instead
+                # of dropping it.
+                flat_param.grad = flat_param._saved_grad_shard  # type: ignore[attr-defined]
+                cast_grad_to_param_dtype_if_needed(flat_param)
         else:
             _p_assert(
                 not self.uses_sharded_strategy or not flat_param._post_backward_called,  # type: ignore[attr-defined]
