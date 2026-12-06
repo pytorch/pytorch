@@ -25,6 +25,7 @@ from torch._dynamo.source import (
     GlobalSource,
     is_from_global_source,
     is_from_local_source,
+    SyntheticLocalSource,
 )
 from torch._environment import is_fbcode
 from torch._functorch._aot_autograd.schemas import PlainTensorMeta
@@ -554,6 +555,11 @@ def _constant_to_global(s: Source) -> Source:
 
 
 def _guardable_source(s: Source) -> Source:
+    # SyntheticLocalSource for nn.Parameter(data) wraps a graph-input tensor
+    # whose storage comes from backing_source, so guard on backing_source
+    # instead (recursing to also map ConstantSource backing through G).
+    if isinstance(s, SyntheticLocalSource) and s.backing_source is not None:
+        return _guardable_source(s.backing_source)
     # Dynamo installs assume_constant_result values as frame globals under their
     # ConstantSource name, so guard on them through G. Clone only those sources:
     # cloning rebuilds every link of the chain.
@@ -581,24 +587,25 @@ def add_input_mutation_storage_overlap_partition_guard(
     tensor_indices: list[int] = []
     selected_sources: list[Source] = []
     seen_sources: set[Source] = set()
+    any_mutated = False
     for i, inpt in enumerate(fwd_inputs):
         source = sources[i]
         if (
             not isinstance(inpt, Tensor)
             or source is None
-            or source in seen_sources
             # Guards only see the frame's locals and globals, not values Dynamo
-            # creates, such as nn.Parameter(x) built in the frame or
-            # random.random() results.
+            # creates, such as unbacked SyntheticLocalSource (e.g.
+            # synthetic_graph_input) or random.random() results.
             or not (is_from_local_source(source) or is_from_global_source(source))
         ):
+            continue
+        any_mutated = any_mutated or input_info[i].mutates_data
+        if source in seen_sources:
             continue
         tensor_indices.append(i)
         selected_sources.append(source)
         seen_sources.add(source)
-    if len(tensor_indices) <= 1:
-        return
-    if not any(input_info[i].mutates_data for i in tensor_indices):
+    if len(tensor_indices) <= 1 or not any_mutated:
         return
 
     selected_inputs = [fwd_inputs[i] for i in tensor_indices]
