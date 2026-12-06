@@ -6164,13 +6164,17 @@ class TestGuardSerialization(TestGuardSerializationBase):
         self.assertEqual(source, restored)
 
 
-@torch._dynamo.config.patch({"strict_precompile": True})
-class TestGuardSerializationCUDA(TestGuardSerializationBase):
-    hw_classification = HardwareClassification.CUDA
+class TestGuardSerializationAccelerator(TestGuardSerializationBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+    setUp = preserves_device_selection(TestGuardSerializationBase.setUp)
+    setUpClass = classmethod(
+        preserves_device_selection(TestGuardSerializationBase.setUpClass.__func__)
+    )
 
-    @unittest.skipIf(not torch.cuda.is_available(), "requires CUDA")
+    @onlyAccelerator
+    @torch._dynamo.config.patch({"strict_precompile": True})
     @torch.compiler.config.patch(compile_on_one_rank=True)
-    def test_tensor_match_current_device(self):
+    def test_tensor_match_current_device(self, device):
         # The relative-device decision must survive a load on a rank whose current
         # device differs from the saving one. The derivation ignores the saved
         # tensor's index -- the one piece of the artifact that is rank-specific --
@@ -6182,9 +6186,10 @@ class TestGuardSerializationCUDA(TestGuardSerializationBase):
         def f(x: torch.Tensor):
             return x + 1
 
-        with torch.cuda.device(0):
+        device = torch.device(device).type
+        with torch.accelerator.device_index(0):
             ref, _ = self._test_serialization(
-                "TENSOR_MATCH", f, torch.randn(4, device="cuda:0")
+                "TENSOR_MATCH", f, torch.randn(4, device=device)
             )
 
         with mock.patch("torch.accelerator.current_device_index", return_value=1):
@@ -6193,12 +6198,13 @@ class TestGuardSerializationCUDA(TestGuardSerializationBase):
 
         self.assertIn("device=current", "\n".join(loaded.code_parts))
 
-        with torch.cuda.device(0):
-            inputs = {"x": torch.randn(4, device="cuda:0")}
+        with torch.accelerator.device_index(0):
+            inputs = {"x": torch.randn(4, device=device)}
             self._test_check_fn(ref, loaded, inputs, True)
 
-    @unittest.skipIf(not torch.cuda.is_available(), "requires CUDA")
-    def test_tensor_match_current_device_survives_config_change_on_load(self):
+    @onlyAccelerator
+    @torch._dynamo.config.patch({"strict_precompile": True})
+    def test_tensor_match_current_device_survives_config_change_on_load(self, device):
         # Whether the index is pinned or relative belongs to the saved guard, not to
         # the loading process. Rebuilding from the loader's own compile_on_one_rank
         # would flip the guard either way: a relaxed one reloaded without CooR would
@@ -6210,14 +6216,15 @@ class TestGuardSerializationCUDA(TestGuardSerializationBase):
         def f(x: torch.Tensor):
             return x + 1
 
+        device = torch.device(device).type
         for saved_with_coor in (True, False):
             with (
                 torch.compiler.config.patch(compile_on_one_rank=saved_with_coor),
-                torch.cuda.device(0),
+                torch.accelerator.device_index(0),
             ):
                 torch._dynamo.reset()
                 self._test_serialization(
-                    "TENSOR_MATCH", f, torch.randn(4, device="cuda:0")
+                    "TENSOR_MATCH", f, torch.randn(4, device=device)
                 )
                 saved_state = self._cached_guards_state
                 saved_code = self._cached_f_code
@@ -6232,14 +6239,6 @@ class TestGuardSerializationCUDA(TestGuardSerializationBase):
                 self.assertIn("device=current", code)
             else:
                 self.assertNotIn("device=current", code)
-
-
-class TestGuardSerializationAccelerator(TestGuardSerializationBase):
-    hw_classification = HardwareClassification.ACCELERATOR
-    setUp = preserves_device_selection(TestGuardSerializationBase.setUp)
-    setUpClass = classmethod(
-        preserves_device_selection(TestGuardSerializationBase.setUpClass.__func__)
-    )
 
     @onlyAccelerator
     @torch._dynamo.config.patch({"strict_precompile": True})
