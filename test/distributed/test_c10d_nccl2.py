@@ -412,6 +412,7 @@ def _wait_done(fut: torch.futures.Future, timeout: float = 60.0):
     return fut.value()
 
 
+@instantiate_parametrized_tests
 class ProcessGroupNCCL2Test(MultiProcContinuousTest):
     @classmethod
     def backend_str(cls, device) -> str:
@@ -750,6 +751,74 @@ class ProcessGroupNCCL2Test(MultiProcContinuousTest):
                 self.assertEqual(
                     outputs[r], torch.full((s,), float(r), device=self.device)
                 )
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    @parametrize("mode", ["sync_barrier", "async_default_wait", "async_timed_wait"])
+    def test_barrier_wait_blocks_host(self, mode) -> None:
+        store = dist.PrefixStore(
+            f"barrier_host_wait_{mode}", dist.distributed_c10d._get_default_store()
+        )
+        # Initialize the communicator and barrier buffer before holding a peer.
+        dist.barrier(device_ids=[self.rank])
+        if self.rank == 0:
+            store.set("entering", "1")
+            work = dist.barrier(async_op=mode != "sync_barrier", device_ids=[self.rank])
+            if work is not None:
+                if mode == "async_timed_wait":
+                    work.wait(timedelta(seconds=30))
+                else:
+                    work.wait()
+            peer_released = store.check(["peer_released"])
+            if work is not None:
+                completed = work.is_completed()
+            # Sample before signalling the peer. The peer also proceeds after
+            # its two-second deadline.
+            store.set("returned", "1")
+            if work is not None:
+                work.wait(timedelta(seconds=30))
+        else:
+            store.wait(["entering"], timedelta(seconds=30))
+            try:
+                store.wait(["returned"], timedelta(seconds=2))
+            except RuntimeError as error:
+                self.assertRegex(str(error), r"[Tt]ime.?out|[Tt]imed out")
+            store.set("peer_released", "1")
+            dist.barrier(device_ids=[self.rank])
+        # Complete cleanup on every rank before reporting a regression.
+        dist.barrier(device_ids=[self.rank])
+        if self.rank == 0:
+            self.assertTrue(peer_released)
+            if work is not None:
+                self.assertTrue(completed)
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    @parametrize("async_op", [False, True])
+    def test_barrier_capture_and_replay(self, async_op) -> None:
+        tensor = torch.ones(4, device=self.device)
+        stream = torch.cuda.Stream(device=self.device)
+        stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(stream):
+            dist.all_reduce(tensor)
+            dist.barrier(device_ids=[self.rank])
+        torch.cuda.synchronize(self.device)
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.graph(graph, stream=stream):
+                work = dist.barrier(async_op=async_op, device_ids=[self.rank])
+                if work is not None:
+                    work.wait()
+                dist.all_reduce(tensor)
+            for offset in range(3):
+                tensor.fill_(self.rank + 1 + offset)
+                graph.replay()
+                torch.cuda.synchronize(self.device)
+                expected = self.world_size * (self.world_size + 1) // 2
+                expected += self.world_size * offset
+                self.assertEqual(tensor, torch.full_like(tensor, expected))
+        finally:
+            graph.reset()
 
     @requires_nccl()
     @skip_if_lt_x_gpu(2)
@@ -2112,7 +2181,41 @@ class ProcessGroupNCCL2AbortTest(_ProcessGroupNCCL2SubgroupTest):
         self._check_all_reduce()
 
 
+@instantiate_parametrized_tests
 class ProcessGroupNCCL2WatchdogNoTearDownTest(_ProcessGroupNCCL2SubgroupTest):
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    @parametrize("explicit_timeout", [False, True])
+    def test_barrier_wait_honors_timeout(self, explicit_timeout) -> None:
+        with mock.patch.dict(os.environ, {"TORCH_NCCL_ASYNC_ERROR_HANDLING": "0"}):
+            pg = self._new_subgroup(timeout=timedelta(seconds=5))
+        self._check_all_reduce(pg)
+        error = None
+        if self.rank == 0:
+            dist.set_timeout(timedelta(seconds=30 if explicit_timeout else 1), group=pg)
+            work = dist.barrier(group=pg, async_op=True, device_ids=[self.rank])
+            start = time.monotonic()
+            try:
+                if explicit_timeout:
+                    work.wait(timedelta(milliseconds=200))
+                else:
+                    work.wait()
+            except RuntimeError as exception:
+                error = str(exception)
+            elapsed = time.monotonic() - start
+        # The peer never enters the barrier. Abort together even when the
+        # old implementation incorrectly returns without an exception.
+        self._wait_for_rank_zero(pg)
+        self._abort_timed_out_group(pg)
+        self._check_all_reduce()
+        if self.rank == 0:
+            if explicit_timeout:
+                self.assertLess(
+                    elapsed, 10, "explicit wait exceeded the 10s test bound"
+                )
+            self.assertIsNotNone(error)
+            self.assertRegex(error, r"[Tt]ime.?out|[Tt]imed out")
+
     @requires_nccl()
     @skip_if_lt_x_gpu(2)
     def test_timeout_without_process_abort(self) -> None:
