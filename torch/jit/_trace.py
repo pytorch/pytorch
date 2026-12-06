@@ -515,6 +515,18 @@ def _check_trace(
                 )
 
         def compare_outputs(original, reference, match_what):
+            if len(original) != len(reference):
+                warnings.warn(
+                    "Number of outputs of the traced function does not match "
+                    "the number of outputs of the "
+                    + match_what
+                    + f". Traced function returned {len(original)} output(s), "
+                    + match_what
+                    + f" returned {len(reference)} output(s).",
+                    category=TracerWarning,
+                    stacklevel=4,
+                )
+                return False
             all_ok = True
             for i, (orig, ref) in enumerate(zip(original, reference)):
                 try:
