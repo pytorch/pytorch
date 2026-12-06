@@ -3220,14 +3220,14 @@ def get_rank(group: ProcessGroup | None = None) -> int:
 
     Rank is a unique identifier assigned to each process within a distributed
     process group. They are always consecutive integers ranging from 0 to
-    ``world_size``.
+    ``world_size - 1``.
 
     Args:
         group (ProcessGroup, optional): The process group to work on. If None,
             the default process group will be used.
 
     Returns:
-        The rank of the process group
+        The rank of the current process in the process group
         -1, if not part of the group
 
     """

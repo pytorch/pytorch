@@ -47,7 +47,8 @@ logger = logging.getLogger(__name__)
 
 
 if TYPE_CHECKING:
-    from .guards import GuardManagerWrapper, GuardsState
+    from ._guard_manager_wrapper import GuardManagerWrapper
+    from .guards import GuardsState
 
 
 _CODE_CACHE = WeakIdKeyDictionary()
