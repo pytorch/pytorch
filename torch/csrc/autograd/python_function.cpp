@@ -1855,6 +1855,7 @@ PyObject* THPFunction_apply(
 
   // Initialize backward function (and ctx)
   bool is_executable = input_info.is_executable;
+  ctx->needs_grad = is_executable;
   cdata->set_next_edges(std::move(input_info.next_edges));
   Py_CLEAR(ctx->needs_input_grad);
   ctx->needs_input_grad_bits.emplace(std::move(input_info.needs_input_grad));
@@ -2259,6 +2260,11 @@ PyObject* getRequiresGrad(PyObject* obj, void* _unused) {
 
 // NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays,cppcoreguidelines-avoid-non-const-global-variables)
 static struct PyGetSetDef THPFunction_properties[] = {
+    {"_autograd_function_needs_grad",
+     &getMember<bool, &THPFunction::needs_grad, PyBool_FromLong>,
+     nullptr,
+     nullptr,
+     nullptr},
     {"saved_tensors",
      (getter)THPFunction_saved_tensors,
      nullptr,

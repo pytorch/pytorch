@@ -2333,6 +2333,55 @@ class TestAutograd(TestCase):
         sum(rx, ry).sum().backward()
         self.assertTrue(was_called[0])
 
+    @parametrize("grad_enabled", [True, False])
+    @parametrize("requires_grad", [True, False])
+    def test_custom_function_needs_grad(self, grad_enabled, requires_grad):
+        needs_grad = grad_enabled and requires_grad
+
+        class Scale(Function):
+            @staticmethod
+            def forward(ctx, scale, x):
+                self.assertEqual(ctx.needs_input_grad, (False, requires_grad))
+                self.assertIs(ctx.needs_grad, needs_grad)
+                if ctx.needs_grad:
+                    ctx.save_for_backward(scale)
+                return scale * x
+
+            @staticmethod
+            def backward(ctx, grad):
+                (scale,) = ctx.saved_tensors
+                return None, grad * scale
+
+        scale = torch.tensor(3.0)
+        x = torch.tensor(2.0, requires_grad=requires_grad)
+        with torch.set_grad_enabled(grad_enabled):
+            out = Scale.apply(scale, x)
+        self.assertEqual(out, scale * x)
+        self.assertEqual(out.grad_fn is not None, needs_grad)
+        if needs_grad:
+            out.backward()
+            self.assertEqual(x.grad, scale)
+
+    def test_custom_function_needs_grad_override(self):
+        class Identity(Function):
+            @staticmethod
+            def forward(ctx, x):
+                vars(ctx)["needs_grad"] = "custom state"
+                return x.clone()
+
+            @staticmethod
+            def backward(ctx, grad):
+                self.assertEqual(ctx.needs_grad, "custom state")
+                ctx.needs_grad = None
+                self.assertIsNone(vars(ctx)["needs_grad"])
+                del ctx.needs_grad
+                self.assertIs(ctx.needs_grad, True)
+                return grad
+
+        x = torch.ones((), requires_grad=True)
+        Identity.apply(x).backward()
+        self.assertEqual(x.grad, torch.ones_like(x))
+
     @parametrize("num_inputs", [2, 25])
     def test_needs_input_grad_setter_roundtrip(self, num_inputs):
         sentinel = ([False, True],)
