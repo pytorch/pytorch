@@ -5135,7 +5135,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
     def _mix_order_hoist_max_xblock(self) -> int:
         """The largest XBLOCK whose loop tile, XBLOCK x R0_BLOCK, has at most
-        ``MixOrderReduction.HOIST_MAX_TILE`` elements (wider tiles spill more)."""
+        ``MixOrderReduction.HOIST_MAX_TILE`` elements."""
         rblock = self._get_persistent_reduction_block(self.numels["r0_"])
         return MixOrderReduction.HOIST_MAX_TILE // rblock
 

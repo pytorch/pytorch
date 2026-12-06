@@ -349,7 +349,11 @@ class MixOrderReduction:
     ROW_GROUPS_MIN_COLS_32BIT = 32
     ROW_GROUPS_MIN_OUTPUTS = 1024
 
-    # see TritonKernel._mix_order_hoists_row_invariants
+    # A row-group kernel loads row-invariant values before its row loop only if
+    # its loop tile, XBLOCK x R0_BLOCK, has at most this many elements: a
+    # per-kernel proxy for register pressure, tuned on B200, not a bound on what
+    # those loads hold (it counts neither how many values move nor their shape).
+    # See TritonKernel._mix_order_hoists_row_invariants.
     HOIST_MAX_TILE = 8192
 
     @staticmethod
