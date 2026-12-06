@@ -11871,6 +11871,85 @@ def forward(self, primals_1, tangents_1):
         sg_ops = [n for n in sg_mod.graph.nodes if n.op == "call_function"]
         self.assertEqual(len(sg_ops), 1)
 
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    def test_classify_nodes_bwd_control_deps_propagates_to_passthrough(self):
+        """Backward control_deps (must_be_in_backward and is_backward) are
+        invalidated wholesale during forward extraction, so classify_nodes
+        must propagate required_bw_nodes to all users, including passthrough
+        getitems over forward values."""
+        import torch.fx as fx
+        from torch._functorch._aot_autograd.streams import _SYNC_OPS
+        from torch._functorch.partitioners import classify_nodes
+        from torch._inductor.fx_passes.control_dependencies import (
+            control_deps as cd_hop,
+        )
+
+        for tag in ("must_be_in_backward", "is_backward"):
+            g = fx.Graph()
+            mod = torch.nn.Module()
+            t2d = torch.randn(8, 16)
+            t_mean = torch.randn(16)
+            t_unsq = torch.randn(1, 16)
+
+            p = g.placeholder("primals_0")
+            p.meta = {"val": t2d}
+            tang = g.placeholder("tangents_0")
+            tang.meta = {"val": t2d}
+
+            # Saving sub (8x16) looks cheaper to min-cut than saving both
+            # fwd_act (8x16) and mean_act (16) unless sub is classified as
+            # required_bw through the backward control_deps passthrough.
+            fwd_act = g.call_function(torch.ops.aten.relu.default, (p,))
+            fwd_act.meta = {"val": t2d}
+            mean_act = g.call_function(torch.ops.aten.mean.dim, (fwd_act, [0]))
+            mean_act.meta = {"val": t_mean}
+            fwd_out = g.call_function(torch.ops.aten.sin.default, (fwd_act,))
+            fwd_out.meta = {"val": t2d}
+
+            unsq = g.call_function(torch.ops.aten.unsqueeze.default, (mean_act, 0))
+            unsq.meta = {"val": t_unsq}
+
+            sg = fx.Graph()
+            sg_d0 = sg.placeholder("d0")
+            sg_sync = sg.call_function(_SYNC_OPS[0], (0, 0))
+            sg.output((sg_sync, sg_d0))
+            mod._test_bwd_cd_sg = fx.GraphModule(torch.nn.Module(), sg)
+            g.owning_module = mod
+
+            sg_attr = g.get_attr("_test_bwd_cd_sg")
+            sg_attr.meta = {}
+            cd = g.call_function(cd_hop, args=((), sg_attr, unsq))
+            cd.meta = {"val": (None, t_unsq), "partitioner_tag": tag}
+            gi1 = g.call_function(operator.getitem, (cd, 1))
+            gi1.meta = {"val": t_unsq}
+
+            sub = g.call_function(torch.ops.aten.sub.Tensor, (fwd_act, gi1))
+            sub.meta = {"val": t2d}
+            bw_mul = g.call_function(torch.ops.aten.mul.Tensor, (sub, tang))
+            bw_mul.meta = {"val": t2d}
+            g.output((fwd_out, bw_mul))
+
+            gm = fx.GraphModule(mod, g)
+            node_info = classify_nodes(gm, [], 1)
+            self.assertIn(cd, node_info.required_bw_nodes)
+            self.assertIn(gi1, node_info.required_bw_nodes)
+            self.assertIn(sub, node_info.required_bw_nodes)
+            self.assertNotIn(unsq, node_info.required_bw_nodes)
+
+            fw_mod, bw_mod = min_cut_rematerialization_partition(
+                gm, [t2d, t2d], num_fwd_outputs=1
+            )
+            fw_mod.graph.lint()
+            bw_mod.graph.lint()
+            self.assertFalse(
+                any(n.target is cd_hop for n in fw_mod.graph.nodes),
+                f"{tag}: backward control_deps leaked into fw_module",
+            )
+            self.assertTrue(
+                any(n.target is cd_hop for n in bw_mod.graph.nodes),
+                f"{tag}: backward control_deps missing from bw_module",
+            )
+
 
 class TestPartitioningDevice(AOTTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
@@ -11911,6 +11990,79 @@ class TestPartitioningDevice(AOTTestCase):
         compiled = torch.compile(fn, backend="aot_eager")
         out = compiled(x, w)
         out.sum().backward()
+
+    @onlyAccelerator
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    def test_min_cut_batch_norm_training_in_stream(self, device):
+        """Regression test for https://github.com/pytorch/pytorch/issues/205833."""
+        from torch._dynamo.backends.common import aot_autograd
+        from torch._inductor.decomposition import select_decomp_table
+        from torch._inductor.fx_passes.control_dependencies import (
+            control_deps as cd_hop,
+        )
+
+        device_type = torch.device(device).type
+        device_mod = torch.get_device_module(device_type)
+        s1 = device_mod.Stream()
+
+        def base_fn(x, w1, b1, bn_w, bn_b, w2, b2):
+            h = F.linear(x, w1, b1)
+            h = F.batch_norm(h, None, None, bn_w, bn_b, training=True)
+            h = F.relu(h)
+            return F.linear(h, w2, b2)
+
+        def fn(x, w1, b1, bn_w, bn_b, w2, b2):
+            a = base_fn(x, w1, b1, bn_w, bn_b, w2, b2)
+            ev = device_mod.Event()
+            ev.record()
+            with device_mod.stream(s1):
+                s1.wait_event(ev)
+                b = base_fn(x, w1, b1, bn_w, bn_b, w2, b2)
+                ev2 = device_mod.Event()
+                ev2.record()
+            device_mod.current_stream().wait_event(ev2)
+            return (a + b).sum()
+
+        torch.manual_seed(0)
+        args_ref = (
+            torch.randn(8, 16, device=device, requires_grad=True),
+            (torch.randn(16, 16, device=device) * 0.2).detach().requires_grad_(True),
+            (torch.randn(16, device=device) * 0.2).detach().requires_grad_(True),
+            torch.ones(16, device=device, requires_grad=True),
+            torch.zeros(16, device=device, requires_grad=True),
+            (torch.randn(4, 16, device=device) * 0.2).detach().requires_grad_(True),
+            (torch.randn(4, device=device) * 0.2).detach().requires_grad_(True),
+        )
+        out_ref = fn(*args_ref)
+        out_ref.backward()
+        grads_ref = [t.grad.detach().clone() for t in args_ref]
+
+        bw_graphs = []
+
+        def capture_bw(gm, _):
+            bw_graphs.append(gm)
+            return gm
+
+        args_test = tuple(t.detach().clone().requires_grad_(True) for t in args_ref)
+        backend = aot_autograd(
+            fw_compiler=make_boxed_compiler(lambda gm, _: gm),
+            bw_compiler=make_boxed_compiler(capture_bw),
+            decompositions=select_decomp_table(),
+            partition_fn=min_cut_rematerialization_partition,
+        )
+        torch._dynamo.reset()
+        out_test = torch.compile(fn, backend=backend, fullgraph=True)(*args_test)
+        out_test.backward()
+        device_mod.synchronize()
+
+        self.assertEqual(len(bw_graphs), 1)
+        self.assertTrue(
+            any(n.target is cd_hop for n in bw_graphs[0].graph.nodes),
+            "expected backward graph to retain control_deps around stream sync",
+        )
+        self.assertEqual(out_test, out_ref, atol=1e-4, rtol=1e-4)
+        for ref_g, test_arg in zip(grads_ref, args_test):
+            self.assertEqual(test_arg.grad, ref_g, atol=1e-4, rtol=1e-4)
 
     @onlyAccelerator
     @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="all")
