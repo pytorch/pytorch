@@ -2437,6 +2437,71 @@ class ProcessGroupNCCL2ExpandableSegmentsTest(MultiProcContinuousTest):
             self.assertEqual(chunk, torch.full_like(chunk, rank))
 
 
+class ProcessGroupNCCL2DefaultPoolRegistrationTest(MultiProcContinuousTest):
+    register_default_pool = False
+
+    @classmethod
+    def backend_str(cls, device) -> str:
+        return "nccl"
+
+    @property
+    def device_type(self) -> str:
+        return "cuda"
+
+    @property
+    def device(self) -> torch.device:
+        return torch.device("cuda", self.rank)
+
+    @classmethod
+    def _init_pg(cls, rank, world_size, rdvz_file) -> None:
+        # NCCL logs each ncclCommRegister under NCCL_DEBUG_SUBSYS=REG.
+        cls.nccl_debug_file = f"{rdvz_file}.nccl_debug.{rank}"
+        os.environ["NCCL_DEBUG"] = "INFO"
+        os.environ["NCCL_DEBUG_SUBSYS"] = "REG"
+        os.environ["NCCL_DEBUG_FILE"] = cls.nccl_debug_file
+        if cls.register_default_pool:
+            os.environ["TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK"] = "1"
+        torch.cuda.set_device(rank)
+        super()._init_pg(rank, world_size, rdvz_file)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        try:
+            super().tearDownClass()
+        finally:
+            if cls.rdvz_file is not None:
+                for path in glob.glob(f"{cls.rdvz_file}.nccl_debug.*"):
+                    os.remove(path)
+
+    def _is_registered(self, tensor: torch.Tensor) -> bool:
+        ptr = tensor.data_ptr()
+        (segment,) = (
+            s
+            for s in torch.cuda.memory_snapshot()
+            if s["address"] <= ptr < s["address"] + s["total_size"]
+        )
+        with open(self.nccl_debug_file) as f:
+            return f"buffer {hex(segment['address'])} size" in f.read()
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_segment_registration(self) -> None:
+        dist.all_reduce(torch.ones(1, device=self.device))
+        default = torch.empty(64 << 20, dtype=torch.uint8, device=self.device)
+        pool = torch.cuda.MemPool()
+        with torch.cuda.use_mem_pool(pool):
+            private = torch.empty(64 << 20, dtype=torch.uint8, device=self.device)
+        self.assertEqual(self._is_registered(default), self.register_default_pool)
+        self.assertTrue(self._is_registered(private))
+        del private, pool
+
+
+class ProcessGroupNCCL2DefaultPoolRegistrationOptInTest(
+    ProcessGroupNCCL2DefaultPoolRegistrationTest
+):
+    register_default_pool = True
+
+
 class ProcessGroupNCCL2MemPoolTest(MultiProcContinuousTest):
     """register_mem_pool / deregister_mem_pool: the NCCL user-buffer path that
     Megatron's nccl_allocator drives (megatron/core/nccl_allocator.py)."""
