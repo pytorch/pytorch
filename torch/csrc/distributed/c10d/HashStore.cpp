@@ -57,6 +57,29 @@ std::vector<uint8_t> HashStore::get(const std::string& key) {
   return map_[key];
 }
 
+int64_t HashStore::waitAny(
+    const std::vector<std::string>& keys,
+    const std::chrono::milliseconds& timeout) {
+  TORCH_CHECK(!keys.empty(), "wait_any requires at least one key");
+  TORCH_CHECK(timeout.count() >= 0, "wait_any timeout cannot be negative");
+  std::unique_lock<std::mutex> lock(m_);
+  size_t index = 0;
+  auto ready = [&] {
+    for (index = 0; index < keys.size(); ++index) {
+      if (map_.contains(keys[index])) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (timeout == kNoTimeout) {
+    cv_.wait(lock, ready);
+  } else if (!cv_.wait_for(lock, timeout, ready)) {
+    C10_THROW_ERROR(DistStoreError, "wait_any timeout");
+  }
+  return static_cast<int64_t>(index);
+}
+
 void HashStore::wait(
     const std::vector<std::string>& keys,
     const std::chrono::milliseconds& timeout) {
@@ -93,6 +116,7 @@ int64_t HashStore::add(const std::string& key, int64_t i) {
   auto str = std::to_string(ti);
   const uint8_t* strB = reinterpret_cast<const uint8_t*>(str.c_str());
   map_[key] = std::vector<uint8_t>(strB, strB + str.size());
+  cv_.notify_all();
   return ti;
 }
 

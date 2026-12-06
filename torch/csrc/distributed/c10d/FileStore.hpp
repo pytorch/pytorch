@@ -48,6 +48,9 @@ class TORCH_API FileStore : public Store {
   std::vector<std::string> listKeys() override;
 
  protected:
+  std::optional<int64_t> findAnyKey(
+      const std::vector<std::string>& keys) override;
+
   int64_t addHelper(const std::string& key, int64_t i);
 
   std::string path_;

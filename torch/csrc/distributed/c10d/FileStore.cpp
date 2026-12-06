@@ -454,6 +454,20 @@ bool FileStore::deleteKey(const std::string& key) {
   return true;
 }
 
+std::optional<int64_t> FileStore::findAnyKey(
+    const std::vector<std::string>& keys) {
+  std::unique_lock<std::mutex> l(activeFileOpLock_);
+  File file(path_, O_RDONLY, timeout_);
+  auto lock = file.lockShared();
+  pos_ = refresh(file, pos_, cache_, deletePrefix_);
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (cache_.contains(regularPrefix_ + keys[i])) {
+      return static_cast<int64_t>(i);
+    }
+  }
+  return std::nullopt;
+}
+
 bool FileStore::check(const std::vector<std::string>& keys) {
   std::unique_lock<std::mutex> l(activeFileOpLock_);
   File file(path_, O_RDONLY, timeout_);
