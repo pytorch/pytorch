@@ -8184,6 +8184,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             inductor_meta["is_hip"] = True
         if config.is_fbcode():
             inductor_meta["is_fbcode"] = True
+        if config.triton.benchmark_driven_extended_triton_autotune:
+            inductor_meta["benchmark_driven_extended_triton_autotune"] = True
         if config.profile_bandwidth:
             inductor_meta["profile_bandwidth"] = config.profile_bandwidth
             inductor_meta["profile_bandwidth_regex"] = config.profile_bandwidth_regex

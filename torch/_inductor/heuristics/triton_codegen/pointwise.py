@@ -42,20 +42,41 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
         hinted_configs: list[Any],
         tile_hint: TileHint | None = None,
         inductor_meta: dict[str, Any] | None = None,
+        triton_meta: dict[str, Any] | None = None,
     ) -> list[Any]:
         inductor_meta = inductor_meta or {}
         n = len(size_hints)
+        sm100_103_configs = []
+        if (
+            inductor_meta.get("benchmark_driven_extended_triton_autotune")
+            and triton_meta is not None
+            and triton_meta["device"].cc in (100, 103)  # B200/GB200, B300/GB300
+            and n <= 2
+            and inductor_meta.get("autotune_pointwise", True)
+        ):
+            # Autotuning configs derived from comprehensively benchmarking inductor
+            # kernels in 13 top ads models on GB300
+            if n == 1:
+                blocks = [(2048, 4), (4096, 4), (128, 4), (512, 4)]
+            elif tile_hint == TileHint.SQUARE:
+                blocks = [(256, 32, 8), (32, 16, 16), (64, 64, 8), (64, 32, 16)]
+            else:
+                blocks = [(16, 128, 16), (64, 64, 4), (32, 64, 4), (64, 16, 4)]
+            sm100_103_configs = [
+                triton_config_fn(size_hints, *b, num_warps=w) for *b, w in blocks
+            ]
         if n == 1:
             if inductor_meta.get("tma_variant"):
                 # 1D bulk TMA copies prefer a wider block with 2 warps on sm90+ (#187175);
                 # triton_config raises blocks of 128+ elements to 4 warps (#97950).
                 xblock = min(2 * bs, size_hints["x"])
                 return [Config({"XBLOCK": xblock}, num_warps=2, num_stages=1)]
-            return self._configs_1d(
+            configs = self._configs_1d(
                 size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
             )
+            return configs + sm100_103_configs
         if n == 2:
-            return self._configs_2d(
+            configs = self._configs_2d(
                 size_hints,
                 bs,
                 hinted_configs,
@@ -63,6 +84,7 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
                 tile_hint,
                 inductor_meta,
             )
+            return configs + sm100_103_configs
         if n >= 3:
             return self._configs_3d(
                 size_hints, bs, hinted_configs, triton_config_fn, inductor_meta

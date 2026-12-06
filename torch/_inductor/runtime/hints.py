@@ -358,6 +358,7 @@ class InductorMeta(typing.TypedDict, total=False):
     is_hip: bool | None
     sm100_outer_reduction_r0_block_8: bool
     is_fbcode: bool
+    benchmark_driven_extended_triton_autotune: bool
     profile_bandwidth: bool
     profile_bandwidth_regex: str
     profile_bandwidth_output: str
