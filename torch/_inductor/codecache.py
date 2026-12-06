@@ -1611,6 +1611,29 @@ class FxGraphHashDetails:
             flags.append((device_type, bool(allow_tf32(iface))))
         return tuple(flags)
 
+    @staticmethod
+    def _custom_op_tags(
+        gm: torch.fx.GraphModule | None,
+    ) -> list[tuple[str, list[str]]]:
+        if gm is None:
+            return []
+        tags: dict[str, list[str]] = {}
+        for module in gm.modules():
+            if not isinstance(module, torch.fx.GraphModule):
+                continue
+            for node in module.graph.nodes:
+                for op in (node.target, *node.args):
+                    if isinstance(op, torch._ops.OpOverloadPacket):
+                        overloads = [getattr(op, name) for name in op.overloads()]
+                    elif isinstance(op, torch._ops.OpOverload):
+                        overloads = [op]
+                    else:
+                        continue
+                    for overload in overloads:
+                        if not torch._library.utils.is_builtin(overload):
+                            tags[str(overload)] = sorted(map(str, overload.tags))
+        return sorted(tags.items())
+
     def __init__(
         self,
         gm: torch.fx.GraphModule | None,
@@ -1638,6 +1661,7 @@ class FxGraphHashDetails:
             if gm is not None
             else ()
         )
+        self.custom_op_tags = self._custom_op_tags(gm)
 
         # Order kwargs so hashing is stable to changes in kwarg order. Although
         # it's technically a _CompileFxKwargs we don't actually need it typed as
