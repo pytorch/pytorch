@@ -66,6 +66,7 @@ from torch._inductor.aoti_eager import (
 )
 from torch._inductor.codegen.common import DataTypePropagation, OptimizationContext
 from torch._inductor.graph import GraphLowering
+from torch._inductor.lowering import unsupported_output_tensor
 from torch._inductor.test_case import maybe_fresh_cache, TestCase as InductorTestCase
 from torch._inductor.utils import (
     add_scheduler_init_hook,
@@ -9374,6 +9375,205 @@ for dtype in (torch.int32, torch.int64):
             fn,
             (torch.randn([16, 16]),),
         )
+
+    # The dynamic-shapes copies of this template run with
+    # assume_static_by_default=False, which would dynamize the int fill
+    # values into backed SymInts and bypass the guard; specialize_int keeps
+    # the test deterministic across classes.
+    @torch._dynamo.config.patch(specialize_int=True)
+    def test_full_scalar_checked_conversion(self):
+        # Out-of-range scalar fills raise in eager (c10::Scalar::to) and must
+        # raise after lowering too. joint_graph_constant_folding is off for
+        # the out-of-range and CPU-only sections so the compiled assertions
+        # exercise the lowering guard instead of the folder's eager call.
+        out_of_range = [
+            (torch.float16, 70000.0),
+            (torch.float16, -70000.0),
+            (torch.float16, 70000),
+            (torch.float32, 1e39),
+            (torch.float8_e4m3fn, 449.0),
+            (torch.float8_e4m3fn, float("inf")),
+            (torch.float8_e5m3fnu, -1.0),
+            (torch.float8_e5m3fnu, -200000),
+            # float 0.0 is rejected for e8m0fnu while integral 0 is accepted
+            # (unsigned dtypes get the two's complement wrap window instead
+            # of comparing against lowest()). e8m0fnu full/fill_ nodes lower
+            # through the eager fallback, so this pins compiled/eager parity.
+            (torch.float8_e8m0fnu, 0.0),
+            (torch.int8, 128),
+            (torch.int8, 128.0),
+            (torch.int8, float("nan")),
+            (torch.uint8, 256),
+            (torch.uint8, 256.0),
+            (torch.uint8, -256),
+            (torch.uint8, -1.0),
+        ]
+        # float8 dtypes whose eager fill converts scalars per device,
+        # mirroring CUDA/MPS/XPU_FLOAT8_DTYPES in
+        # test/quantization/core/experimental/test_floatx.py: MPS rejects
+        # other float8 dtypes in scalarToMetalTypeString, and torch-xpu-ops
+        # has no float8_e5m3fnu kernel. Other devices keep all float8 rows.
+        all_float8 = (
+            torch.float8_e5m2,
+            torch.float8_e5m2fnuz,
+            torch.float8_e4m3fn,
+            torch.float8_e4m3fnuz,
+            torch.float8_e8m0fnu,
+            torch.float8_e5m3fnu,
+        )
+        float8_supported = {
+            "cuda": (
+                torch.float8_e5m2,
+                torch.float8_e4m3fn,
+                torch.float8_e8m0fnu,
+                torch.float8_e5m3fnu,
+            ),
+            "mps": (torch.float8_e4m3fn, torch.float8_e8m0fnu),
+            "xpu": tuple(d for d in all_float8 if d is not torch.float8_e5m3fnu),
+        }
+        supported = float8_supported.get(self.device, all_float8)
+        # Halide CPU codegen has no float8 entries in _halide_type
+        # (torch/_inductor/codegen/halide.py), so skip the rows that would
+        # codegen a float8 buffer; the others raise at lowering or take the
+        # eager fallback before reaching that lookup.
+        skip_codegen_float8 = is_halide_backend(self.device)
+        with config.patch(joint_graph_constant_folding=False):
+            for dtype, value in out_of_range:
+                if dtype in all_float8 and dtype not in supported:
+                    continue
+                # aten.full for dtypes Inductor cannot codegen takes the eager
+                # fallback before the lowering guard runs. Under cpp_wrapper
+                # the fallback is dispatched through the compiled module's
+                # proxy executor, which re-raises the c10 error without its
+                # message, so those rows pin that compiled raises but not the
+                # wording.
+                eager_fallback = config.cpp_wrapper and unsupported_output_tensor(
+                    torch.empty(4, dtype=dtype, device=self.device)
+                )
+                with self.subTest(dtype=dtype, value=value):
+
+                    def fn(dtype=dtype, value=value):
+                        return torch.full((4,), value, dtype=dtype, device=self.device)
+
+                    with self.assertRaisesRegex(RuntimeError, "without overflow"):
+                        fn()
+                    # the shared code object across subtests would otherwise hit
+                    # the dynamo recompile limit
+                    torch._dynamo.reset()
+                    compiled = torch.compile(fn, fullgraph=True)
+                    if eager_fallback:
+                        with self.assertRaises(RuntimeError):
+                            compiled()
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "without overflow"):
+                            compiled()
+
+            # fill_ with an out-of-range int Scalar (#205507 repro)
+            with self.subTest(value="fill_ int scalar"):
+
+                def fn():
+                    t = torch.zeros(4, dtype=torch.float16, device=self.device)
+                    return t.fill_(70000)
+
+                with self.assertRaisesRegex(RuntimeError, "without overflow"):
+                    fn()
+                torch._dynamo.reset()
+                with self.assertRaisesRegex(RuntimeError, "without overflow"):
+                    torch.compile(fn, fullgraph=True)()
+
+            # Scatter converts a scalar src with eager's checked
+            # value.to<scalar_t>() at any self size, so the one-element fill
+            # relaxation must not apply and an empty index stays a no-op.
+            # Graph-input self keeps the probe off the
+            # scatter_upon_const_tensor rewrite.
+            if self.device in ("cpu", "cuda"):
+                with self.subTest(value="scatter one-element"):
+
+                    def fn(x):
+                        idx = torch.zeros(1, dtype=torch.int64, device=x.device)
+                        return x.scatter(0, idx, 70000.0)
+
+                    x = torch.zeros(1, dtype=torch.float16, device=self.device)
+                    with self.assertRaisesRegex(RuntimeError, "without overflow"):
+                        fn(x)
+                    torch._dynamo.reset()
+                    with self.assertRaisesRegex(RuntimeError, "without overflow"):
+                        torch.compile(fn, fullgraph=True)(x)
+
+                with self.subTest(value="scatter empty index"):
+
+                    def fn(x):
+                        idx = torch.empty(0, dtype=torch.int64, device=x.device)
+                        return x.scatter(0, idx, 70000.0)
+
+                    x = torch.ones(4, dtype=torch.float16, device=self.device)
+                    ref = fn(x)
+                    torch._dynamo.reset()
+                    self.assertEqual(ref, torch.compile(fn, fullgraph=True)(x))
+
+        in_range = [
+            (torch.float16, 65504.0),
+            (torch.float16, float("inf")),
+            (torch.float16, float("nan")),
+            (torch.float8_e5m2, float("inf")),
+            (torch.int8, 1.5),
+            (torch.int8, 127.5),
+            (torch.uint8, 255.5),
+            (torch.uint8, -1),
+            (torch.uint8, -255),
+            (torch.bool, 2),
+        ]
+        for dtype, value in in_range:
+            if dtype in all_float8 and dtype not in supported:
+                continue
+            if skip_codegen_float8 and dtype in all_float8:
+                continue
+            with self.subTest(dtype=dtype, value=value):
+
+                def fn(dtype=dtype, value=value):
+                    t = torch.zeros(4, dtype=dtype, device=self.device)
+                    return t.fill_(value)
+
+                ref = fn()
+                torch._dynamo.reset()
+                # assertEqual defaults to equal_nan=True (and checks dtype
+                # and shape), so the nan row needs no special case
+                self.assertEqual(ref, torch.compile(fn, fullgraph=True)())
+
+        if self.device == "cpu":
+            # one-element CPU fills take eager's relaxed scalar_fill cast
+            # (inf or saturation, no error); 1e39 is beyond the range of all
+            # three dtypes.
+            with config.patch(joint_graph_constant_folding=False):
+                for dtype in (torch.float16, torch.bfloat16, torch.float8_e4m3fn):
+                    if skip_codegen_float8 and dtype in all_float8:
+                        continue
+                    with self.subTest(dtype=dtype):
+
+                        def fn(dtype=dtype):
+                            return torch.full((), 1e39, dtype=dtype)
+
+                        ref = fn()
+                        torch._dynamo.reset()
+                        self.assertEqual(ref, torch.compile(fn, fullgraph=True)())
+
+                # integral and bool fills into float8_e8m0fnu are accepted
+                # by eager through the two's complement window; compiled
+                # takes them via the eager fallback. No e5m3fnu accept row:
+                # its CPU codegen table entry is missing.
+                for dtype, value in (
+                    (torch.float8_e8m0fnu, 0),
+                    (torch.float8_e8m0fnu, False),
+                ):
+                    with self.subTest(dtype=dtype, value=value):
+
+                        def fn(dtype=dtype, value=value):
+                            t = torch.zeros(4, dtype=dtype)
+                            return t.fill_(value)
+
+                        ref = fn()
+                        torch._dynamo.reset()
+                        self.assertEqual(ref, torch.compile(fn, fullgraph=True)())
 
     def test_pow1(self):
         def fn(x):

@@ -37,6 +37,7 @@ from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class_obj
 from torch._library.utils import get_layout_constraint_tag
 from torch._prims_common import (
+    _uncastable_shell_dtypes,
     canonicalize_dim,
     canonicalize_dims,
     check,
@@ -4807,18 +4808,96 @@ def _assert_tensor_metadata(
     return None
 
 
+# Dtypes whose c10 numeric_limits report has_infinity
+# (torch/headeronly/util/*); only these accept an inf fill, as eager does.
+_DTYPES_WITH_INF = (
+    torch.bfloat16,
+    torch.float16,
+    torch.float32,
+    torch.float64,
+    torch.float8_e5m2,
+)
+
+
+def _check_fill_scalar_range(value, dtype):
+    # Bounds mirror eager's c10::Scalar::to<scalar_t>, which picks the rule
+    # by the value's kind (torch/headeronly/util/overflows.h): bool converts
+    # to every dtype unchecked; integral values use [min, max] for signed
+    # dtypes and the two's-complement wrap window [-max, max] for unsigned.
+    if isinstance(value, bool):
+        return
+    if dtype.is_floating_point and dtype not in _uncastable_shell_dtypes:
+        # finfo only describes non-shell float dtypes
+        info = torch.finfo(dtype)
+        if isinstance(value, int) and not dtype.is_signed:
+            # unsigned float8 (e8m0fnu, e5m3fnu): integral fills wrap
+            out_of_range = value < -int(info.max) or value > info.max
+        elif isinstance(value, float) and math.isnan(value):
+            return
+        elif isinstance(value, float) and math.isinf(value):
+            out_of_range = dtype not in _DTYPES_WITH_INF
+        else:
+            out_of_range = value < info.min or value > info.max
+    elif is_integer_dtype(dtype):
+        # standard integer dtypes only: shell dtypes (uint1..uint7, bits*)
+        # have no iinfo and fall through to the skip below
+        info = torch.iinfo(dtype)
+        if isinstance(value, int):
+            lower = info.min if dtype.is_signed else -info.max
+            out_of_range = not (lower <= value <= info.max)
+        else:
+            # fractional fills into ints use eager's exclusive upper bound
+            upper = info.max + 1
+            out_of_range = math.isnan(value) or value < info.min or value >= upper
+    else:
+        # bool dtype, complex dtypes, and sub-byte shells have no finfo/iinfo
+        # entry to check against
+        return
+    torch._check(
+        not out_of_range,
+        lambda: f"value cannot be converted to type {dtype} without overflow",
+    )
+
+
+# CPU eager fills a one-element tensor through scalar_fill's "relaxed float
+# cast" (aten/src/ATen/ScalarOps.cpp), which saturates or writes inf instead
+# of rejecting; these are the dtypes that take that unchecked path.
+_SCALAR_FILL_RELAXED_DTYPES = (
+    torch.float16,
+    torch.bfloat16,
+    torch.float8_e4m3fn,
+    torch.float8_e4m3fnuz,
+    torch.float8_e5m2,
+    torch.float8_e5m2fnuz,
+    torch.float8_e8m0fnu,
+    torch.float8_e5m3fnu,
+)
+
+
 def _full(fill_value, device, dtype, size):
     value = fill_value
     if not isinstance(fill_value, (int, float)) and hasattr(value, "value"):
         value = value.value
 
     if isinstance(value, (int, float)):
+        # Eager's one-element CPU scalar_fill converts unchecked (inf or
+        # saturation); sizevars extends that to symbolic sizes known to be
+        # one. Scatter checks at its own call site: eager converts checked.
+        relaxed_one = (
+            device.type == "cpu"
+            and dtype in _SCALAR_FILL_RELAXED_DTYPES
+            and all(V.graph.sizevars.statically_known_equals(s, 1) for s in size)
+        )
+        if not relaxed_one:
+            _check_fill_scalar_range(value, dtype)
 
         def inner_fn(index):
             return ops.constant(value, dtype)
 
     elif isinstance(value, sympy.Basic):
-
+        # Symbolic fill values are not range-checked: the guard above only
+        # sees python scalars, so a symbolic int fill into a float dtype
+        # writes inf instead of raising like eager's conversion does.
         def inner_fn(index):
             if dtype in (torch.int32, torch.int64):
                 return ops.index_expr(value, dtype)
@@ -5618,6 +5697,21 @@ def scatter_reduce(x, dim: int, index, src, reduction_type, **kwargs):
 
 @register_lowering(aten.scatter_reduce_, type_promotion_kind=None)
 def scatter_reduce_(self, dim: int, index, src, reduce, *, include_self: bool = True):
+    """Lower aten.scatter_reduce_, mutating self in place along dim.
+
+    index selects, along dim, the positions of self that are updated
+    from src, a tensor or a scalar. Only the write mode (reduce=None)
+    and the "sum" reduction (emitted as atomic_add) are generated as
+    inductor IR; other reductions, and sum over self dtypes or devices
+    where atomic add is unavailable or nondeterministic, run eagerly
+    through ScatterFallback. A scalar src is range-checked against
+    self's dtype, matching the checked value.to<scalar_t> of the eager
+    kernels, then expanded with full_like. When the index is statically
+    known to be empty, self is returned before any of that, as eager
+    scatter_impl does. include_self=False prepends a Scatter of zeros
+    at the indexed positions so the reduction combines only src values.
+    Returns the mutated self tensor.
+    """
     if reduce not in (None, "sum", "prod", "mean", "amax", "amin"):
         raise AssertionError(
             'expected: reduce in (None, "sum", "prod", "mean", "amax", "amin")'
@@ -5630,7 +5724,17 @@ def scatter_reduce_(self, dim: int, index, src, reduce, *, include_self: bool = 
             "aten.scatter_reduce_.two is not the unique overload of aten.scatter_reduce_"
         )
 
+    # Eager scatter_impl returns before converting a scalar src when the
+    # index is empty (aten/src/ATen/native/TensorAdvancedIndexing.cpp).
+    # An unbacked size is never provably empty, so a runtime-empty index
+    # with an out-of-range scalar raises here instead of no-ops like eager.
+    if V.graph.sizevars.statically_known_equals(index.get_numel(), 0):
+        return self
+
     if isinstance(src, Number):
+        # Eager scatter kernels convert src with the checked value.to<scalar_t>()
+        # at any size of self (cpu and cuda ScatterGatherKernel), unlike fill.
+        _check_fill_scalar_range(src, self.get_dtype())
         src = full_like(self, src)
 
     fallback_result = scatter_fallback(
