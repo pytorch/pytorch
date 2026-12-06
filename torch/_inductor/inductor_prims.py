@@ -85,6 +85,46 @@ def eager_prepare_softmax(x: Tensor, dim: int) -> tuple[Tensor, Tensor]:
     return amax, torch.sum(torch.exp(x - amax), dim, keepdim=True)
 
 
+
+def _checked_batch_norm_anchor_reference(x: Tensor) -> Tensor:
+    dims = (0, *range(2, x.ndim))
+    if x.ndim == 2:
+        first = x.narrow(0, 0, 1)
+        middle = x.narrow(0, x.shape[0] // 2, 1)
+        last = x.narrow(0, x.shape[0] - 1, 1)
+        h0 = 0.5 * first + 0.5 * middle
+        h1 = 0.5 * middle + 0.5 * last
+        spread = 0.5 * (first - middle).abs() + 0.5 * (middle - last).abs()
+    else:
+        first, last = x, x
+        for dim in dims[:-1]:
+            first = first.narrow(dim, 0, 1)
+            last = last.narrow(dim, x.shape[dim] - 1, 1)
+        width = x.shape[-1]
+        p00, p01 = first.narrow(-1, 0, 1), first.narrow(-1, width - 1, 1)
+        p10, p11 = last.narrow(-1, 0, 1), last.narrow(-1, width - 1, 1)
+        h0 = 0.5 * p00 + 0.5 * p01
+        h1 = 0.5 * p10 + 0.5 * p11
+        spread = 0.5 * (p00 - p01).abs() + 0.5 * (p10 - p11).abs()
+    anchor = 0.5 * h0 + 0.5 * h1
+    magnitude = anchor.abs()
+    sample_ok = (magnitude > 0) & (magnitude <= 2**32) & (
+        magnitude >= 1.5 * (spread + (h0 - h1).abs())
+    )
+    a, b = 0.75 * anchor, 1.25 * anchor
+    range_ok = ((x >= torch.minimum(a, b)) & (x <= torch.maximum(a, b))).all(
+        dim=dims, keepdim=True
+    )
+    return torch.where(sample_ok & range_ok, anchor, 0.0)
+
+
+checked_batch_norm_anchor = make_prim(
+    "inductor_checked_batch_norm_anchor(Tensor input) -> Tensor",
+    _checked_batch_norm_anchor_reference,
+    doc="Select a CPU BatchNorm shift only after sampling and a full channel check.",
+)
+
+
 # Custom prims used for handling randomness
 seed = make_prim(
     "inductor_seed(Device device) -> Tensor",
