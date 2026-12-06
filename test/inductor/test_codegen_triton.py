@@ -22,6 +22,7 @@ from torch._inductor.codegen.simd import IterationRangesRoot
 from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
 from torch._inductor.codegen.triton import (
     _materialize_trunc_to_float_expr,
+    _use_row_reciprocal_division,
     BlockParameters,
     FixedTritonConfig,
     get_triton_reduction_function,
@@ -2753,6 +2754,55 @@ def helper(x):
         self.assertEqual(fn(x), res)
         # Verify generated code doesn't contain invalid Enum repr like <Mode.ADD: 1>
         self.assertNotIn("<Mode.", code[0])
+
+    def test_gfx1250_row_reciprocal_division(self):
+        def var(name, dtype, shape):
+            return TritonCSEVariable(name, ValueRanges.unknown(), dtype, shape=shape)
+
+        tile = ("XBLOCK", "R0_BLOCK")
+        row = ("XBLOCK", "1")
+        f32, bf16, f16, i64 = torch.float32, torch.bfloat16, torch.float16, torch.int64
+
+        def operands(x_dtype, y_dtype, x_shape=tile, y_shape=row):
+            return var("a", x_dtype, x_shape), var("b", y_dtype, y_shape)
+
+        cases = [
+            ("fp32 row divisor", *operands(f32, f32), "gfx1250", True),
+            ("bf16 row divisor", *operands(bf16, bf16), "gfx1250", True),
+            ("fp16 / fp32 row divisor", *operands(f16, f32), "gfx1250", True),
+            ("feature-suffixed arch", *operands(f32, f32), "gfx1250:xnack-", True),
+            ("int64 row divisor", *operands(i64, i64), "gfx1250", False),
+            ("same-shape divisor", *operands(f32, f32, tile, tile), "gfx1250", False),
+            ("literal divisor", var("a", f32, tile), 2.0, "gfx1250", False),
+            ("wider divisor", *operands(f32, f32, row, tile), "gfx1250", False),
+            ("gfx950", *operands(f32, f32), "gfx950", False),
+            ("gfx942", *operands(f32, f32), "gfx942", False),
+        ]
+        self._stack.enter_context(self._graph.set_current_device(torch.device("cuda")))
+        self._stack.enter_context(patch.object(torch.version, "hip", "7.0.0"))
+        for name, x, y, arch, expected in cases:
+            with (
+                self.subTest(name),
+                patch(
+                    "torch._inductor.codegen.triton.triton_meta_device_props",
+                    return_value=SimpleNamespace(cc=arch),
+                ),
+            ):
+                self.assertEqual(_use_row_reciprocal_division(x, y), expected)
+
+        x, y = var("a", f32, tile), var("b", f32, row)
+        with patch(
+            "torch._inductor.codegen.triton.triton_meta_device_props",
+            return_value=SimpleNamespace(cc="gfx1250"),
+        ):
+            self.assertEqual(TritonKernelOverrides.truediv(x, y), "(a * (1.0 / b))")
+            with inductor_config.patch({"eager_numerics.division_rounding": True}):
+                self.assertEqual(
+                    TritonKernelOverrides.truediv(x, y), "triton.language.div_rn(a, b)"
+                )
+        with patch.object(torch.version, "hip", None):
+            self.assertFalse(_use_row_reciprocal_division(x, y))
+            self.assertEqual(TritonKernelOverrides.truediv(x, y), "(a / b)")
 
     def test_autotune_hints_meta_is_ordered(self):
         # inductor_meta is rendered into the kernel source, so the hints must
