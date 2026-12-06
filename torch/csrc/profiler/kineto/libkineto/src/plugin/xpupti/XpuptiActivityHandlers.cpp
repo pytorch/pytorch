@@ -317,16 +317,14 @@ void XpuptiActivityProfilerSession::handleRuntimeKernelMemcpyMemsetActivities(
         XpuFields::kSyclQueue, static_cast<uint64_t>(activity->_sycl_queue_id));
     trace_activity->addMetadataQuoted(
         "l0 queue", handleToHexString(activity->_queue_handle));
-    if constexpr (kReportsEngineIds) {
-      // Hardware engine the operation ran on: the ordinal identifies the engine
-      // group (compute, copy, ...), the index the engine within that group.
-      trace_activity->addMetadata(
-          XpuFields::kEngineOrdinal,
-          static_cast<uint64_t>(activity->_engine_ordinal));
-      trace_activity->addMetadata(
-          XpuFields::kEngineIndex,
-          static_cast<uint64_t>(activity->_engine_index));
-    }
+    // Hardware engine the operation ran on: the ordinal identifies the engine
+    // group (compute, copy, ...), the index the engine within that group.
+    trace_activity->addMetadata(
+        XpuFields::kEngineOrdinal,
+        static_cast<uint64_t>(activity->_engine_ordinal));
+    trace_activity->addMetadata(
+        XpuFields::kEngineIndex,
+        static_cast<uint64_t>(activity->_engine_index));
   }
 
   if constexpr (handleKernelActivities) {
@@ -482,9 +480,7 @@ std::string getStringFromSynchronizationType(
        "HOST_COMMAND_LIST"},
       {pv_st::PTI_VIEW_SYNCHRONIZATION_TYPE_HOST_COMMAND_QUEUE,
        "HOST_COMMAND_QUEUE"},
-#if PTI_VERSION_AT_LEAST(0, 18)
       {pv_st::PTI_VIEW_SYNCHRONIZATION_TYPE_HOST_DEVICE, "HOST_DEVICE"},
-#endif
   };
 
   const auto& name_string = name_map.find(synchronization_type);
