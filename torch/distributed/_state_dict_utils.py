@@ -2,14 +2,16 @@
 import copy
 import io
 import math
+import mmap
 import weakref
 from collections.abc import Callable, Mapping, MutableMapping
 from typing import Any, cast, NamedTuple, TYPE_CHECKING
 
 import torch
-import torch.cuda._pin_memory_utils as pin_memory_utils
+import torch.cuda._pin_memory_utils as cuda_pin_memory_utils
 import torch.distributed as dist
 import torch.nn.functional as F
+import torch.xpu._pin_memory_utils as xpu_pin_memory_utils
 from torch.distributed._functional_collectives import AsyncCollectiveTensor
 
 
@@ -388,6 +390,26 @@ def _copy_state_dict(
     )
 
 
+def _pin_shared_memory(t: torch.Tensor) -> None:
+    """Pin the ``share_memory_()`` storage of ``t``; it is unpinned when ``t`` is collected."""
+    start, nbytes = t.data_ptr(), t.numel() * t.element_size()
+    accelerator = torch.accelerator.current_accelerator()
+    if accelerator is not None and accelerator.type == "xpu":
+        # XPU can only pin whole pages. Widening the range is safe because ``t`` owns its mmap segment.
+        s = t.untyped_storage()
+        if not s.is_shared() or t.storage_offset() != 0 or s.nbytes() != nbytes:
+            raise AssertionError("expected a fresh share_memory_() tensor")
+        page = mmap.PAGESIZE
+        end = start + nbytes
+        start -= start % page
+        size = (end - start + page - 1) // page * page
+        xpu_pin_memory_utils.pin_memory(start, size)
+        weakref.finalize(t, xpu_pin_memory_utils.unpin_memory, start)
+    else:
+        cuda_pin_memory_utils.pin_memory(start, nbytes)
+        weakref.finalize(t, cuda_pin_memory_utils.unpin_memory, start)
+
+
 @torch.no_grad()
 def _create_cpu_state_dict(
     state_dict: dict[str, Any], pin_memory: bool = False, share_memory: bool = False
@@ -432,8 +454,7 @@ def _create_cpu_state_dict(
             t = torch.empty(*tuple(obj.size()), dtype=obj.dtype)
             t = t.share_memory_()
             if pin_memory:
-                pin_memory_utils.pin_memory(t.data_ptr(), t.numel() * t.element_size())
-                weakref.finalize(t, pin_memory_utils.unpin_memory, t.data_ptr())
+                _pin_shared_memory(t)
 
             return t
         elif pin_memory:
