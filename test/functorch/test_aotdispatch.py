@@ -13790,6 +13790,50 @@ Expected a .* tangent but got a plain Tensor.""",
 
         FileCheck().check(expected_msg).run("\n".join(captured.output))
 
+    @torch._functorch.config.patch(donated_buffer=True)
+    def test_donated_buffer_aliased_saved_tensors(self):
+        from torch._functorch._aot_autograd.graph_compile import (
+            collect_fw_donated_buffer_idxs,
+        )
+
+        with FakeTensorMode():
+            g = torch.randn(4, 2)
+            w1, w2 = g.split_with_sizes([1, 1], dim=-1)
+            u1, u2 = torch.unbind(g, dim=-1)
+            indep = torch.randn(4, 4)
+
+            self.assertEqual(
+                collect_fw_donated_buffer_idxs([], [], [], [g, w1, w2, indep]),
+                [3],
+            )
+            self.assertEqual(
+                collect_fw_donated_buffer_idxs([], [], [], [g, u1, u2, indep]),
+                [3],
+            )
+            self.assertEqual(
+                collect_fw_donated_buffer_idxs([], [], [], [g, g, indep]),
+                [2],
+            )
+
+        logger_name = "torch._functorch._aot_autograd.graph_compile"
+
+        def fn(x, w_g):
+            g = torch.sigmoid(x @ w_g)
+            w1, w2 = torch.split(g, [1, 1], dim=-1)
+            return x[:, :1] * w1 + x[:, 1:2] * w2
+
+        x = torch.randn(8, 4, requires_grad=True)
+        w_g = torch.randn(4, 2, requires_grad=True)
+        with self.assertLogs(logger_name, level="INFO") as captured:
+            out = torch.compile(fn, backend="aot_eager", fullgraph=True, dynamic=False)(
+                x, w_g
+            )
+            out.sum().backward()
+
+        # All saved intermediates are x (fw_in) or g / w1 / w2 (mutually aliased),
+        # so none of them may be marked as donated buffers.
+        FileCheck().check("bw_donated_idxs=[]").run("\n".join(captured.output))
+
 
 class TestAOTModuleSimplifiedDevice(AOTTestCase):
     hw_classification = HardwareClassification.ACCELERATOR

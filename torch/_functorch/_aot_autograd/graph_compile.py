@@ -17,7 +17,7 @@ import operator
 import threading
 import time
 import traceback
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
 from typing import Any
@@ -594,7 +594,8 @@ def collect_fw_donated_buffer_idxs(
 ) -> list[int]:
     """
     Checks if the saved tensors are donated buffers, which means a saved tensor is not
-    an alias of any tensors in fw_ins, user_fw_outs, and bw_outs.
+    an alias of any tensors in fw_ins, user_fw_outs, and bw_outs, and does not share
+    storage with any other saved tensor.
     """
 
     storage_refs = set()
@@ -604,17 +605,21 @@ def collect_fw_donated_buffer_idxs(
         if t is not None and is_fake_tensor(t) and not is_sparse_any(t):
             storage_refs.add(StorageWeakRef(t.untyped_storage()))
 
-    num_saved_tensor = len(saved_tensors)
+    saved_storage_counts: Counter[StorageWeakRef] = Counter(
+        StorageWeakRef(t.untyped_storage())
+        for t in saved_tensors
+        if t is not None and is_fake_tensor(t) and not is_sparse_any(t)
+    )
+
     donated_buffer_idxs = []
-    for i in range(num_saved_tensor):
-        t = saved_tensors[i]
-        if (
-            t is not None
-            and is_fake_tensor(t)
-            and not is_sparse_any(t)
-            and StorageWeakRef(t.untyped_storage()) not in storage_refs
-        ):
-            donated_buffer_idxs.append(i)
+    for i, t in enumerate(saved_tensors):
+        if t is not None and is_fake_tensor(t) and not is_sparse_any(t):
+            storage_ref = StorageWeakRef(t.untyped_storage())
+            if (
+                storage_ref not in storage_refs
+                and saved_storage_counts[storage_ref] == 1
+            ):
+                donated_buffer_idxs.append(i)
 
     return donated_buffer_idxs
 
