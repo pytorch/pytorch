@@ -1988,6 +1988,13 @@ class DeviceCachingAllocator {
           block_found = alloc_block(params, false, context, lock);
         }
 
+        if (!block_found && params.is_expandable_segments_active &&
+            CUDAAllocatorConfig::expandable_segments_release_size() > 0 &&
+            C10_LIKELY(!is_capture_context()) &&
+            release_largest_expandable_blocks(params, context)) {
+          block_found = alloc_block(params, true, context, lock);
+        }
+
         // Free all non-split cached blocks and retry alloc. Only skip this
         // during actual graph capture; user mempools should be able to reclaim
         // cached memory.
@@ -4636,6 +4643,38 @@ class DeviceCachingAllocator {
       release_block(*it, context);
     }
     return true;
+  }
+
+  bool release_largest_expandable_blocks(
+      const AllocParams& p,
+      const std::shared_ptr<GatheredContext>& context) {
+    size_t needed = p.alloc_size;
+    if (allowed_memory_maximum.has_value() &&
+        total_allocated_memory + p.alloc_size >
+            allowed_memory_maximum.value()) {
+      needed = total_allocated_memory + p.alloc_size -
+          allowed_memory_maximum.value();
+    }
+    const size_t target = std::max(
+        needed, CUDAAllocatorConfig::expandable_segments_release_size());
+    const size_t page = AcceleratorAllocatorConfig::large_segment_size();
+    std::vector<Block*> candidates;
+    for (Block* block : large_blocks.blocks) {
+      if (block->expandable_segment_ && block->size >= page) {
+        candidates.push_back(block);
+      }
+    }
+    std::sort(candidates.begin(), candidates.end(), [](Block* a, Block* b) {
+      return a->size > b->size;
+    });
+    const size_t before = total_allocated_memory;
+    for (Block* block : candidates) {
+      if (before - total_allocated_memory >= target) {
+        break;
+      }
+      unmap_block(block, context);
+    }
+    return before - total_allocated_memory >= needed;
   }
 
   /**

@@ -169,6 +169,10 @@ class C10_CUDA_API CUDAAllocatorConfig {
     return instance().m_pinned_reserve_segment_size_mb;
   }
 
+  static size_t expandable_segments_release_size() {
+    return instance().m_expandable_segments_release_mb * 1024 * 1024;
+  }
+
   static size_t pinned_max_register_threads() {
     // Based on the benchmark results, we see better allocation performance
     // with 8 threads. However on future systems, we may need more threads
@@ -249,7 +253,8 @@ class C10_CUDA_API CUDAAllocatorConfig {
         "pinned_free_catch_all",
         "throw_on_cudamalloc_oom",
         "expandable_segments_reserve",
-        "expandable_segments_reserve_by_class"};
+        "expandable_segments_reserve_by_class",
+        "expandable_segments_release_mb"};
     return keys;
   }
 
@@ -283,6 +288,9 @@ class C10_CUDA_API CUDAAllocatorConfig {
   size_t parseThrowOnCudaMallocOom(
       const c10::CachingAllocator::ConfigTokenizer& tokenizer,
       size_t i);
+  size_t parseExpandableSegmentsReleaseMb(
+      const c10::CachingAllocator::ConfigTokenizer& tokenizer,
+      size_t i);
   size_t parseExpandableSegmentsReserve(
       const c10::CachingAllocator::ConfigTokenizer& tokenizer,
       size_t i);
@@ -297,6 +305,7 @@ class C10_CUDA_API CUDAAllocatorConfig {
 
   std::atomic<size_t> m_pinned_num_register_threads{1};
   std::atomic<size_t> m_pinned_reserve_segment_size_mb{0};
+  std::atomic<size_t> m_expandable_segments_release_mb{0};
   std::atomic<bool> m_release_lock_on_cudamalloc{false};
   std::atomic<bool> m_pinned_use_cuda_host_register{false};
   std::atomic<bool> m_graph_capture_record_stream_reuse{false};
