@@ -1892,6 +1892,105 @@ class TestTritonHeuristics(TestCase):
             self.assertEqual(compiled(x), fn(x))
             self.assertEqual(len(benchmark_calls), 1)
 
+    def test_filter_reduction_configs_for_determinism_two_way_ties(self):
+        from torch._inductor.heuristics.triton_codegen.reduction import (
+            ReductionHeuristic,
+        )
+        from torch._inductor.runtime.triton_compat import Config
+        from torch._inductor.runtime.triton_heuristics import (
+            filter_reduction_configs_for_determinism,
+        )
+
+        # 2D persistent reduction: after num_warps steps down from 8 -> 2,
+        # {XBLOCK=1, XBLOCK=4} must keep XBLOCK=4 instead of collapsing to 1.
+        configs_2d = [
+            Config({"XBLOCK": 1, "YBLOCK": 1}, num_warps=2, num_stages=1),
+            Config({"XBLOCK": 4, "YBLOCK": 2}, num_warps=2, num_stages=1),
+            Config({"XBLOCK": 8, "YBLOCK": 4}, num_warps=8, num_stages=1),
+        ]
+        picked_2d = filter_reduction_configs_for_determinism(
+            {"deterministic": True, "has_loadstore_with_contiguous_rdim": True},
+            configs_2d,
+        )
+        self.assertEqual(len(picked_2d), 1)
+        self.assertEqual(picked_2d[0].kwargs["XBLOCK"], 4)
+        self.assertEqual(picked_2d[0].kwargs["YBLOCK"], 2)
+
+        # 3-way XBLOCK tie still picks second-largest to avoid spills on heavy kernels.
+        configs_3x = [
+            Config({"XBLOCK": 1}, num_warps=2, num_stages=1),
+            Config({"XBLOCK": 8}, num_warps=2, num_stages=1),
+            Config({"XBLOCK": 32}, num_warps=2, num_stages=1),
+        ]
+        picked_3x = filter_reduction_configs_for_determinism(
+            {"deterministic": True, "has_loadstore_with_contiguous_rdim": True},
+            configs_3x,
+        )
+        self.assertEqual(picked_3x[0].kwargs["XBLOCK"], 8)
+
+        # Real ReductionHeuristic on sm_103 low-load INNER deterministic picks sm103_config
+        # (R0_BLOCK=4096), high-load keeps 1024, and sm_90 with add_persistent_rblock stays 2048.
+        heuristic = ReductionHeuristic()
+        dev_103 = DeviceProperties(
+            type="cuda",
+            index=0,
+            multi_processor_count=152,
+            cc=103,
+            major=10,
+            regs_per_multiprocessor=65536,
+            max_threads_per_multi_processor=2048,
+            max_threads_per_block=1024,
+            warp_size=32,
+        )
+        dev_90 = DeviceProperties(
+            type="cuda",
+            index=0,
+            multi_processor_count=132,
+            cc=90,
+            major=9,
+            regs_per_multiprocessor=65536,
+            max_threads_per_multi_processor=2048,
+            max_threads_per_block=1024,
+            warp_size=32,
+        )
+        meta_low = {
+            "deterministic": True,
+            "reduction_hint": ReductionHint.INNER,
+            "num_load": 1,
+            "num_reduction": 2,
+        }
+        cfgs_103_low = heuristic.get_configs(
+            size_hints={"x": 4096, "r0_": 131072},
+            inductor_meta=meta_low,
+            triton_meta={"device": dev_103},
+        )
+        picked_103_low = filter_reduction_configs_for_determinism(
+            meta_low, cfgs_103_low
+        )
+        self.assertEqual(picked_103_low[0].kwargs["R0_BLOCK"], 4096)
+
+        meta_high = {**meta_low, "num_load": 7, "num_reduction": 1}
+        cfgs_103_high = heuristic.get_configs(
+            size_hints={"x": 4096, "r0_": 131072},
+            inductor_meta=meta_high,
+            triton_meta={"device": dev_103},
+        )
+        picked_103_high = filter_reduction_configs_for_determinism(
+            meta_high, cfgs_103_high
+        )
+        self.assertEqual(picked_103_high[0].kwargs["R0_BLOCK"], 1024)
+
+        meta_90_pers = {**meta_low, "add_persistent_rblock": True}
+        cfgs_90_pers = heuristic.get_configs(
+            size_hints={"x": 4096, "r0_": 32768},
+            inductor_meta=meta_90_pers,
+            triton_meta={"device": dev_90},
+        )
+        picked_90_pers = filter_reduction_configs_for_determinism(
+            meta_90_pers, cfgs_90_pers
+        )
+        self.assertEqual(picked_90_pers[0].kwargs["R0_BLOCK"], 2048)
+
 
 _PLUGIN_FACTORY_PATH = (
     "torch._inductor.runtime.triton_heuristics.get_caching_autotuner_plugins"

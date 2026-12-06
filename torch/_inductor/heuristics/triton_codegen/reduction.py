@@ -431,8 +431,19 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             )
             inner_configs = scalar_acc_configs or [contiguous_config]
             if sm103_config is not None:
-                # Adding B300/GB300 config as autotuning option
-                inner_configs.append(sm103_config)
+                if (
+                    inductor_meta.get("deterministic")
+                    and not scalar_acc_configs
+                    and not configs
+                    and loads_and_red <= 4
+                ):
+                    # In deterministic mode, avoid discarding sm_103's 16-elm/thread
+                    # config on a 2-way {1024, 4096} tie for low-load INNER reductions
+                    # (e.g. large-vocab logsumexp/softmax).
+                    inner_configs = [sm103_config]
+                else:
+                    # Adding B300/GB300 config as autotuning option
+                    inner_configs.append(sm103_config)
             return configs + inner_configs
         elif reduction_hint == ReductionHint.OUTER:
             return configs + [outer_config]

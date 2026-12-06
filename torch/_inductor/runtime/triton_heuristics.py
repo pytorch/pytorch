@@ -5445,7 +5445,8 @@ def filter_reduction_configs_for_determinism(
     - skip reduction configs with XBLOCK==1 if we are confident it will not perform well
     - if there is a tie, pick the config with second largest RBLOCK
     - if there is still a tie, pick the config with second largest num_warps
-    - if there is still a tie, pick the config with second largest XBLOCK
+    - if there is still a tie, pick the config with second largest XBLOCK; when
+      only two XBLOCK values {1, k} remain, keep k instead of collapsing to 1
     """
     configs = unique_configs(configs)
     if len(configs) == 0:
@@ -5527,8 +5528,12 @@ def filter_reduction_configs_for_determinism(
         if len(configs) == 1:
             return configs[0]
 
-        # break tie by XBLOCK
-        configs = _pick_second_largest(_xblock)
+        # break tie by XBLOCK (avoid collapsing a 2-way tie {1, k} down to XBLOCK=1)
+        x_vals = sorted(dict.fromkeys(_xblock(c) for c in configs))
+        if len(x_vals) == 2 and x_vals[0] == 1:
+            configs = [c for c in configs if _xblock(c) == x_vals[-1]]
+        else:
+            configs = _pick_second_largest(_xblock)
 
         # there is still a tie, pick the first one
         return configs[0]
