@@ -951,6 +951,67 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
                 )
 
     @requires_gloo()
+    def test_strided_cpu_tensor_collectives(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            "gloo", store=store, rank=self.rank, world_size=self.world_size
+        )
+        try:
+            rank = self.rank
+            world = self.world_size
+
+            def strided(tensor):
+                # Select every other element so the logical tensor has holes.
+                backing = torch.full((*tensor.shape, 2), -1, dtype=tensor.dtype)
+                view = backing[..., 0]
+                view.copy_(tensor)
+                return view, backing[..., 1]
+
+            rows = torch.arange(6).reshape(2, 3)
+            # Mix layouts across ranks. All ranks still use the same wire order.
+            source = rows + rank * 100
+            if rank % 2 == 0:
+                source, _ = strided(source)
+            gathered, holes = strided(torch.zeros((world * 2, 3), dtype=rows.dtype))
+            dist.all_gather_into_tensor(gathered, source, async_op=True).wait()
+            self.assertEqual(gathered, torch.cat([rows + r * 100 for r in range(world)]))
+            self.assertEqual(holes, torch.full_like(holes, -1))
+
+            # Uneven split sizes vary by sender and receiver. The pairwise
+            # count matrix is the transpose of the receive count matrix.
+            counts = [1 + (rank + r) % 3 for r in range(world)]
+            data = [
+                torch.full((count, 3), rank * 100 + peer)
+                for peer, count in enumerate(counts)
+            ]
+            send, _ = strided(torch.cat(data))
+            recv, holes = strided(torch.zeros_like(send))
+            dist.all_to_all_single(
+                recv, send, counts, counts, async_op=True
+            ).wait()
+            self.assertEqual(
+                recv,
+                torch.cat(
+                    [torch.full((count, 3), peer * 100 + rank)
+                     for peer, count in enumerate(counts)]
+                ),
+            )
+            self.assertEqual(holes, torch.full_like(holes, -1))
+
+            total = torch.arange(world * 6).reshape(world * 2, 3)
+            reduce_input, _ = strided(total + rank)
+            reduce_output, holes = strided(torch.zeros_like(rows))
+            dist.reduce_scatter_tensor(
+                reduce_output, reduce_input, async_op=True
+            ).wait()
+            expected = total[rank * 2 : rank * 2 + 2] * world
+            expected += world * (world - 1) // 2
+            self.assertEqual(reduce_output, expected)
+            self.assertEqual(holes, torch.full_like(holes, -1))
+        finally:
+            dist.destroy_process_group()
+
+    @requires_gloo()
     def test_reduce_scatter_tensor(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         dist.init_process_group(

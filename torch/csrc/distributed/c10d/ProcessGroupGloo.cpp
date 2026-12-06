@@ -4,10 +4,12 @@
 
 #ifdef USE_C10D_GLOO
 
+#include <ATen/MemoryOverlap.h>
 #include <ATen/core/functional.h>
 #include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
 #include <torch/csrc/distributed/c10d/Utils.hpp>
 #include <torch/csrc/distributed/c10d/gloo/GlooDeviceFactory.hpp>
+#include <torch/csrc/distributed/c10d/gloo/GlooTensorPacking.hpp>
 #include <torch/csrc/distributed/c10d/gloo/ProcessGroupGlooDetail.hpp>
 #include <algorithm>
 #include <chrono>
@@ -1450,7 +1452,9 @@ class AsyncAllgatherWork : public ProcessGroupGloo::AsyncWork {
     opts.setTimeout(getTimeout());
 
     // Use single flattened input tensor.
-    at::Tensor flatInputTensor = flattenDenseTensors(inputs);
+    at::Tensor flatInputTensor = inputs[0].device().is_cpu()
+        ? detail::packGlooTensorList(inputs)
+        : flattenDenseTensors(inputs);
     GENERATE_ALL_TYPES(scalarType, setInput, opts, flatInputTensor);
 
     // Use single flat output tensor.
@@ -1628,14 +1632,24 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter_single_coalesced(
   const auto worldSize = getSize();
   std::vector<at::Tensor> buffers;
   for (const auto i : c10::irange(inputTensors.size())) {
-    auto inputShape = inputTensors[i].sizes().vec();
-    auto outputShape = outputTensors[i].sizes().vec();
+    const auto inputShape = inputTensors[i].sizes();
+    const auto outputShape = outputTensors[i].sizes();
+    TORCH_CHECK(
+        !inputShape.empty() && inputShape.size() == outputShape.size(),
+        "Gloo reduce_scatter_single requires matching non-scalar ranks");
+    TORCH_CHECK_EQ(outputTensors[i].device(), inputTensors[i].device());
     TORCH_CHECK_EQ(outputTensors[i].dtype(), inputTensors[i].dtype());
-    TORCH_CHECK_EQ(outputShape[0] * worldSize, inputShape[0]);
+    TORCH_CHECK_EQ(inputShape[0] % worldSize, 0);
+    TORCH_CHECK_EQ(outputShape[0], inputShape[0] / worldSize);
     for (const auto i : c10::irange(1, outputShape.size())) {
       TORCH_CHECK_EQ(outputShape[i], inputShape[i]);
     }
-    buffers.push_back(inputTensors[i].clone());
+    if (inputTensors[i].device().is_cpu()) {
+      at::assert_no_internal_overlap(outputTensors[i]);
+      buffers.push_back(detail::packGlooInput(inputTensors[i], /*forceCopy=*/true));
+    } else {
+      buffers.push_back(inputTensors[i].clone());
+    }
   }
   AllreduceOptions arOpts;
   arOpts.reduceOp = opts.reduceOp;
@@ -1648,7 +1662,8 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter_single_coalesced(
   auto fn = [rank, worldSize, buffers, outputTensors, works]() {
     for (const auto i : c10::irange(outputTensors.size())) {
       works[i]->wait();
-      outputTensors[i].copy_(buffers[i].chunk(worldSize)[rank]);
+      const auto rows = outputTensors[i].size(0);
+      outputTensors[i].copy_(buffers[i].narrow(0, rank * rows, rows));
     }
   };
   return c10::make_intrusive<LambdaWork>(std::move(fn), works);
@@ -1658,7 +1673,24 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::all_gather_single(
     at::Tensor& output_tensor,
     at::Tensor& input_tensor,
     const AllgatherOptions& opts) {
-  auto tensor_list = at::chunk(output_tensor, this->getSize(), 0);
+  std::vector<at::Tensor> tensor_list;
+  if (input_tensor.device().is_cpu()) {
+    TORCH_CHECK(
+        input_tensor.dim() > 0 && input_tensor.dim() == output_tensor.dim(),
+        "Gloo all_gather_single requires matching non-scalar ranks");
+    const auto size = getSize();
+    const auto rows = output_tensor.size(0);
+    TORCH_CHECK_EQ(rows % size, 0);
+    TORCH_CHECK_EQ(rows / size, input_tensor.size(0));
+    at::assert_no_internal_overlap(output_tensor);
+    tensor_list.reserve(size);
+    for (int64_t rank = 0; rank < size; ++rank) {
+      tensor_list.push_back(
+          output_tensor.narrow(0, rank * input_tensor.size(0), input_tensor.size(0)));
+    }
+  } else {
+    tensor_list = at::chunk(output_tensor, getSize(), 0);
+  }
   std::vector<std::vector<at::Tensor>> outputs = {tensor_list};
   std::vector<at::Tensor> inputs = {input_tensor};
   return this->allgather(outputs, inputs, opts);
@@ -1701,6 +1733,11 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::allgather(
   assertTypeAndSizesMatch(invalidArgument, inputs, options, sizes);
   for (const auto& output : outputs) {
     assertTypeAndSizesMatch(invalidArgument, output, options, sizes);
+    if (inputs[0].device().is_cpu()) {
+      for (const auto& tensor : output) {
+        at::assert_no_internal_overlap(tensor);
+      }
+    }
   }
 
   const auto& device = inputs[0].device();
@@ -1770,7 +1807,7 @@ class AsyncAllgatherCoalescedWork : public ProcessGroupGloo::AsyncWork {
     opts.setTimeout(getTimeout());
 
     // Use single flattened input tensor.
-    at::Tensor flatInputTensor = flattenDenseTensors(input_list);
+    at::Tensor flatInputTensor = detail::packGlooTensorList(input_list);
     GENERATE_ALL_TYPES(scalarType, setInput, opts, flatInputTensor);
 
     // Compute total number of elements we need to allocate for all tensors
@@ -2407,7 +2444,11 @@ class AsyncAlltoallWork : public ProcessGroupGloo::AsyncWork {
   }
 
   void run() override {
-    alltoall(outputTensor, inputTensor);
+    detail::GlooPackedOutput output(outputTensor);
+    auto input =
+        detail::packGlooInput(inputTensor, inputTensor.is_alias_of(outputTensor));
+    alltoall(output.buffer(), input);
+    output.finish();
   }
 };
 
@@ -2492,7 +2533,13 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::all_to_all_single(
   assertDense(invalidArgument, {outputTensor});
   assertDense(invalidArgument, {inputTensor});
 
-  if (!inputTensor.is_contiguous(inputTensor.suggest_memory_format())) {
+  if (inputTensor.device().is_cpu()) {
+    TORCH_CHECK(
+        inputTensor.dim() > 0 && outputTensor.dim() > 0,
+        "Gloo all_to_all_single requires non-scalar tensors");
+    TORCH_CHECK_EQ(inputTensor.scalar_type(), outputTensor.scalar_type());
+    at::assert_no_internal_overlap(outputTensor);
+  } else if (!inputTensor.is_contiguous(inputTensor.suggest_memory_format())) {
     C10_THROW_ERROR(ValueError, "Tensors must be contiguous");
   }
 
