@@ -21,6 +21,7 @@ from torch._inductor.fx_passes.reduced_atomic_contention import (
 from torch._inductor.runtime.benchmarking import benchmarker
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import (
+    fresh_cache,
     needs_fallback_due_to_atomic_add_limitations,
     run_and_get_code,
 )
@@ -251,6 +252,175 @@ class TestScatterOpt(TestCase):
             ms = benchmarker.benchmark_gpu(lambda: opt_f(opt_model, x, label))
             peak_mem = torch.accelerator.max_memory_allocated() / 10**9
             print(f"{ms=:.3f}, {peak_mem=:.3f} GB")
+
+    def test_gather_backward(self):
+        T, V = 64, 1000
+
+        def f(x, label):
+            return x.gather(-1, label.unsqueeze(-1)).sum()
+
+        for dtype in (torch.float32, torch.bfloat16):
+            for dynamic in (False, True):
+                with self.subTest(dtype=dtype, dynamic=dynamic), fresh_cache():
+                    torch._dynamo.reset()
+                    metrics.reset()
+                    x = torch.randn(T, V, dtype=dtype, requires_grad=True)
+                    label = torch.randint(0, V, (T,))
+                    x_ref = x.detach().clone().requires_grad_()
+
+                    torch.compile(f, dynamic=dynamic)(x, label).backward()
+                    f(x_ref, label).backward()
+
+                    self.assertEqual(x.grad, x_ref.grad)
+                    self.assertEqual(x.grad.dtype, dtype)
+                    self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 1)
+
+    def test_gather_backward_wide_index_not_matched(self):
+        T, V = 64, 1000
+
+        def f(x, label):
+            return x.gather(-1, label).sum()
+
+        x = torch.randn(T, V, requires_grad=True)
+        # Multiple indices per row can repeat and accumulate, so must not match.
+        label = torch.randint(0, V, (T, 4))
+        x_ref = x.detach().clone().requires_grad_()
+
+        torch.compile(f)(x, label).backward()
+        f(x_ref, label).backward()
+
+        self.assertEqual(x.grad, x_ref.grad)
+        self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 0)
+
+    def test_scatter_add_nonzero_background_not_matched(self):
+        def f(idx, src):
+            return torch.full((64, 128), 1.0).scatter_add(-1, idx, src)
+
+        idx = torch.randint(0, 128, (64, 1))
+        src = torch.randn(64, 1)
+        self.assertEqual(torch.compile(f)(idx, src), f(idx, src))
+        self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 0)
+
+    def test_0d_selector_not_matched(self):
+        for idx in (torch.tensor(0), torch.tensor([0])):
+            with self.subTest(op="gather_bwd", idx_dim=idx.dim()), fresh_cache():
+                torch._dynamo.reset()
+                metrics.reset()
+
+                def f(x, idx):
+                    return (x.gather(0, idx) * 3).sum()
+
+                x = torch.randn((), requires_grad=True)
+                x_ref = x.detach().clone().requires_grad_()
+
+                torch.compile(f)(x, idx).backward()
+                f(x_ref, idx).backward()
+
+                self.assertEqual(x.grad, x_ref.grad)
+                self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 0)
+
+            with self.subTest(op="scatter_value", idx_dim=idx.dim()), fresh_cache():
+                torch._dynamo.reset()
+                metrics.reset()
+
+                def g(idx):
+                    return torch.zeros(()).scatter(0, idx, 2.0)
+
+                self.assertEqual(torch.compile(g)(idx), g(idx))
+                self.assertEqual(metrics.num_matches_for_scatter_upon_const_tensor, 0)
+
+    def test_scatter_add_edge_cases(self):
+        with self.subTest(case="bool_dtype"), fresh_cache():
+            torch._dynamo.reset()
+            metrics.reset()
+
+            def f_bool(idx, src):
+                return torch.full((4, 5), 0, dtype=torch.bool).scatter_add(1, idx, src)
+
+            idx = torch.randint(0, 5, (4, 1))
+            src = torch.tensor([[True], [False], [True], [True]])
+            out = torch.compile(f_bool)(idx, src)
+            ref = f_bool(idx, src)
+            self.assertEqual(out.dtype, torch.bool)
+            self.assertEqual(out, ref)
+            self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 1)
+
+        with self.subTest(case="neg_zero_background"), fresh_cache():
+            torch._dynamo.reset()
+            metrics.reset()
+
+            def f_neg0(idx, src):
+                return torch.full((4, 5), -0.0).scatter_add(1, idx, src)
+
+            idx = torch.randint(0, 5, (4, 1))
+            src = torch.ones(4, 1)
+            out = torch.compile(f_neg0)(idx, src)
+            ref = f_neg0(idx, src)
+            self.assertEqual(torch.signbit(out), torch.signbit(ref))
+            self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 0)
+
+        with self.subTest(case="backed_dynamic_distinct_symbols"), fresh_cache():
+            torch._dynamo.reset()
+            metrics.reset()
+
+            def f_dyn(x, idx):
+                flat = x.reshape(-1, x.shape[-1])
+                return flat.gather(-1, idx).sum()
+
+            x = torch.randn(2, 4, 16, requires_grad=True)
+            x_ref = x.detach().clone().requires_grad_()
+            idx = torch.randint(0, 16, (8, 1))
+            torch.compile(f_dyn, dynamic=True)(x, idx).backward()
+            f_dyn(x_ref, idx).backward()
+            self.assertEqual(x.grad, x_ref.grad)
+            self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 1)
+
+        for mark_side in ("x", "label"):
+            with self.subTest(case=f"mark_dynamic_one_side_{mark_side}"), fresh_cache():
+                torch._dynamo.reset()
+                metrics.reset()
+
+                def f_one_side(x, label):
+                    return x.gather(-1, label.unsqueeze(-1)).sum()
+
+                x = torch.randn(4, 8, requires_grad=True)
+                x_ref = x.detach().clone().requires_grad_()
+                label = torch.randint(0, 8, (4,))
+                torch._dynamo.mark_dynamic(x if mark_side == "x" else label, 0)
+                torch.compile(f_one_side)(x, label).backward()
+                f_one_side(x_ref, label).backward()
+                self.assertEqual(x.grad, x_ref.grad)
+                self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 0)
+
+        with self.subTest(case="out_of_bounds_raises"), fresh_cache():
+            torch._dynamo.reset()
+            metrics.reset()
+
+            def f_oob(idx, src):
+                return torch.zeros(4, 8, device="cpu").scatter_add(1, idx, src)
+
+            bad_idx = torch.full((4, 1), 99, dtype=torch.int64, device="cpu")
+            src = torch.ones(4, 1, device="cpu")
+            with self.assertRaisesRegex(RuntimeError, "out of bounds"):
+                torch.compile(f_oob)(bad_idx, src)
+            self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 1)
+
+    def test_scatter_add_unbacked_rows_not_matched(self):
+        def f_add(x, mask):
+            idx = x[mask].view(-1, 1)
+            return torch.zeros(8, 16).scatter_add(1, idx, torch.ones(idx.shape))
+
+        def f_val(x, mask):
+            idx = x[mask].view(-1, 1)
+            return torch.zeros(8, 16).scatter(1, idx, 1.0)
+
+        x = torch.randint(0, 16, (8,))
+        mask = torch.tensor([True, False, True, True, False, False, True, False])
+        with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
+            self.assertEqual(torch.compile(f_add)(x, mask), f_add(x, mask))
+            self.assertEqual(metrics.num_matches_for_scatter_add_upon_zeros, 0)
+            self.assertEqual(torch.compile(f_val)(x, mask), f_val(x, mask))
+            self.assertEqual(metrics.num_matches_for_scatter_upon_const_tensor, 0)
 
 
 class TestPartitionedScatterOpt(TestCase):
