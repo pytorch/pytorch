@@ -1157,7 +1157,31 @@ std::optional<c10::ScalarType> out_dtype) {
     mat_b.dtype() == at::kBFloat16 &&
     out_dtype.value_or(at::kBFloat16) == at::kBFloat16
   );
-  if (scaled_mm_arch_allowed(/*sm90_only=*/true, /*sm100_only=*/true) && a_b_and_out_are_bf16) {
+  bool cutlass_arch_allowed = scaled_mm_arch_allowed(/*sm90_only=*/true, /*sm100_only=*/true);
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 12080
+  const auto* device_properties = at::cuda::getCurrentDeviceProperties();
+  if (device_properties->major == 12) {
+    constexpr int64_t tile_size = 64;
+    const auto group_count = offs.has_value() ? offs->size(0) : mat_a.size(0);
+    const auto max_problem_size = std::numeric_limits<int32_t>::max() - 2 * tile_size;
+    const int64_t sm_count =
+        static_cast<int64_t>(device_properties->multiProcessorCount) -
+        at::globalContext()._SMCarveout_EXPERIMENTAL().value_or(0);
+    const auto max_tile_count = std::numeric_limits<int32_t>::max() - 2 * sm_count;
+    const bool problem_sizes_fit =
+        mat_a.size(-2) <= max_problem_size &&
+        mat_a.size(-1) <= max_problem_size &&
+        mat_b.size(-2) <= max_problem_size &&
+        mat_b.size(-1) <= max_problem_size;
+    cutlass_arch_allowed =
+        group_count < 1024 && problem_sizes_fit && sm_count > 0 &&
+        ((mat_a.size(-2) + tile_size - 1) / tile_size) *
+                ((mat_b.size(-1) + tile_size - 1) / tile_size) *
+                group_count <=
+            max_tile_count;
+  }
+#endif
+  if (cutlass_arch_allowed && a_b_and_out_are_bf16) {
     return GroupedMMKernel::Cutlass;
   }
 #elif defined(USE_ROCM_CK_GEMM)
