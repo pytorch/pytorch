@@ -50,6 +50,17 @@ import torch._dynamo.test_case
 # for some reason importing functional collectives after dynamo breaks collectives handling!
 
 
+def _fixed_collective_runtime(node, _):
+    from torch._inductor.fx_passes.bucketing import _get_collective_node_from_wait
+    from torch._inductor.fx_passes.overlap_scheduling import estimate_roofline_runtime_ms
+
+    if any(_get_collective_node_from_wait(user) is node for user in node.users):
+        return 0.01
+    if node.op == "call_function":
+        return estimate_roofline_runtime_ms(node) or None
+    return None
+
+
 @requires_accelerator_dist_backend(["nccl", "xccl"])
 def build_collective_info(graph, hiding_annotations):
     """
@@ -1488,7 +1499,7 @@ class TestFusibleNodeOverlap(InductorTestCase):
             insert_overlap_deps=False,
             compute_overlap_multipler=1.0,
             max_coll_distance=200,
-            custom_runtime_estimation=None,
+            custom_runtime_estimation=_fixed_collective_runtime,
             collective_estimator="analytical",
         )
         scheduler.run()
@@ -1539,7 +1550,7 @@ class TestFusibleNodeOverlap(InductorTestCase):
             insert_overlap_deps=False,
             compute_overlap_multipler=1.0,
             max_coll_distance=200,
-            custom_runtime_estimation=None,
+            custom_runtime_estimation=_fixed_collective_runtime,
             collective_estimator="analytical",
             enable_fusion_regions=True,
         )
@@ -1586,6 +1597,7 @@ class TestFusibleNodeOverlap(InductorTestCase):
 
         estimations = gather_node_runtime_estimations(
             traced,
+            custom_runtime_estimation=_fixed_collective_runtime,
             collective_estimator="analytical",
             enable_fusion_regions=enable_fusion_regions,
         )
@@ -1659,6 +1671,7 @@ class TestOverlapSchedulingNoMemoryLimit(InductorTestCase):
         ):
             schedule_overlap_bucketing(
                 gm,
+                custom_runtime_estimation=_fixed_collective_runtime,
                 max_memory_increase_gb=None,
                 max_memory_increase_ratio=None,
             )
@@ -1699,7 +1712,7 @@ class TestOverlapSchedulingNoMemoryLimit(InductorTestCase):
                 insert_overlap_deps=False,
                 compute_overlap_multipler=1.0,
                 max_coll_distance=200,
-                custom_runtime_estimation=None,
+                custom_runtime_estimation=_fixed_collective_runtime,
                 collective_estimator="analytical",
                 max_memory_increase_gb=None,
                 max_memory_increase_ratio=None,
@@ -1717,6 +1730,93 @@ class TestOverlapSchedulingNoMemoryLimit(InductorTestCase):
         self.assertGreater(scheduler.compute_index_domination[ag], 0)
         # The collective is actually prefetched across the compute gap.
         self.assertTrue(scheduler.collective_info[ag].hiding_nodes)
+
+
+class TestOverlapEstimatorAvailability(InductorTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_prebucketing_runs_without_collective_cost_model(self):
+        from torch._inductor.fx_passes import fsdp, overlap_scheduling
+
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        start = graph.call_function(
+            torch.ops._c10d_functional.all_gather_into_tensor.default, (x, 2, "0")
+        )
+        start.meta["val"] = torch.empty(4)
+        graph.output(
+            graph.call_function(torch.ops._c10d_functional.wait_tensor.default, (start,))
+        )
+        gm = fx.GraphModule({}, graph)
+        with (
+            patch.object(fsdp, "pre_bucket_fsdp_collectives") as pre_bucket,
+            patch.object(overlap_scheduling, "has_collective_cost_model", return_value=False),
+            patch.object(overlap_scheduling, "OverlapScheduler") as scheduler,
+        ):
+            result = overlap_scheduling.schedule_overlap_bucketing(
+                gm, pre_bucketing_fsdp_collectives_bucket_cap_mb=32
+            )
+            self.assertIs(result, gm)
+        pre_bucket.assert_called_once_with(gm, mode=None, bucket_cap_mb=32)
+        scheduler.assert_not_called()
+
+    def test_unregistered_collective_benchmark(self):
+        from torch._inductor import config
+        from torch._inductor.fx_passes import node_runtime_estimation as estimation
+        from torch._inductor.fx_passes import overlap_scheduling
+        from torch._inductor.fx_passes.overlap_scheduling import (
+            schedule_overlap_bucketing,
+        )
+        from torch.testing._internal.distributed.fake_pg import FakeStore
+
+        dist.init_process_group(backend="fake", rank=0, world_size=4, store=FakeStore())
+        self.addCleanup(dist.destroy_process_group)
+        group_name = dist.distributed_c10d._get_default_group().group_name
+
+        def func(x):
+            result = torch.ops._c10d_functional.all_gather_into_tensor(x, 4, group_name)
+            return torch.ops._c10d_functional.wait_tensor(result)
+
+        gm = make_fx(func, tracing_mode="fake")(torch.ones(8))
+        before = str(gm.graph)
+        options = dict(
+            collective_estimator="benchmark",
+            compute_estimator="analytical",
+            pre_bucketing_fsdp_collectives=False,
+        )
+        counter = "overlap_scheduling_exposed"
+        with (
+            config.patch(deterministic=False),
+            patch("torch.utils._runtime_estimation.get_transfer_time", return_value=0.0),
+            patch.object(estimation, "benchmark_collective_with_cuda_events") as bench,
+        ):
+            previous = counters["inductor"][counter]
+            # The fake process group cannot be timed.
+            schedule_overlap_bucketing(gm, **options)
+            bench.assert_not_called()
+            self.assertEqual(str(gm.graph), before)
+            self.assertEqual(counters["inductor"][counter], previous)
+
+            with patch.object(estimation, "can_benchmark_collective", return_value=True):
+                with (
+                    config.patch(deterministic=True),
+                    patch.object(overlap_scheduling, "OverlapScheduler") as scheduler,
+                ):
+                    schedule_overlap_bucketing(gm, **options)
+                    scheduler.assert_not_called()
+                bench.assert_not_called()
+
+                bench.return_value = (None, "")
+                schedule_overlap_bucketing(gm, **options)
+                self.assertEqual(str(gm.graph), before)
+                self.assertEqual(counters["inductor"][counter], previous)
+                bench.assert_called_once()
+                bench.reset_mock()
+
+                bench.return_value = (0.1, "benchmark")
+                schedule_overlap_bucketing(gm, **options)
+                bench.assert_called()
+                self.assertEqual(counters["inductor"][counter], previous + 1)
 
 
 @requires_accelerator_dist_backend(["nccl", "xccl"])
@@ -1887,7 +1987,7 @@ class TestOverlapSchedulingFixes(InductorTestCase):
             insert_overlap_deps=True,
             compute_overlap_multipler=1.0,
             max_coll_distance=200,
-            custom_runtime_estimation=None,
+            custom_runtime_estimation=_fixed_collective_runtime,
             collective_estimator="analytical",
             enable_fusion_regions=False,
         )
@@ -1962,7 +2062,7 @@ class TestOverlapSchedulingFixes(InductorTestCase):
             insert_overlap_deps=True,
             compute_overlap_multipler=1.0,
             max_coll_distance=200,
-            custom_runtime_estimation=None,
+            custom_runtime_estimation=_fixed_collective_runtime,
             collective_estimator="analytical",
             enable_fusion_regions=True,
         )
