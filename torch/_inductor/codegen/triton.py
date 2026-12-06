@@ -436,19 +436,16 @@ class ReductionRunLoad:
     index_str: str
     load_shape: Sequence[int | str]
     run_length: int
+    # the gather's shape, which expand() produces
+    shape: Sequence[int | str]
 
-    def expands_to(self, shape: Sequence[int | str]) -> bool:
-        """Whether expand() can produce ``shape``: it splits only the last dim
-        (runs * run_length, the full reduction block) into runs."""
-        return [*map(str, self.load_shape[:-1])] == [*map(str, shape[:-1])]
-
-    def expand(self, value: str, shape: Sequence[int | str]) -> str:
+    def expand(self, value: str) -> str:
         """Repeat each loaded run value along the last dimension."""
         runs_shape = ", ".join(map(str, [*self.load_shape, self.run_length]))
         new_axis = ", ".join([":"] * len(self.load_shape) + ["None"])
         return (
             f"tl.reshape(tl.broadcast_to({value}[{new_axis}], [{runs_shape}]), "
-            f"[{', '.join(map(str, shape))}])"
+            f"[{', '.join(map(str, self.shape))}])"
         )
 
 
@@ -473,6 +470,14 @@ class IndexingOptions:
 
     def has_tmpmask(self) -> bool:
         return any(str(mask).startswith("tmp") for mask in self.mask_vars)
+
+    def block_shape(self) -> Sequence[int | str]:
+        """Block shape of a tl.load at index_str."""
+        # The block shape of tl.load depends on the indexing expression.
+        # Inferring shape solely from the mask may miss cases where the mask is constant.
+        # Inferring from expand_shape alone may also fail when dense indexing is absent,
+        # so iterate over variables in the index to accurately infer the block shape.
+        return self.expand_shape or TritonSymbols.get_block_shape(self.index)
 
     def has_rmask(self) -> bool:
         # Outside the reduction loop we ignore reduction-tree masks, matching
@@ -5236,13 +5241,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         return tuple(shape)
 
     def _reduction_run_index(
-        self,
-        index: sympy.Expr,
-        mask_vars: Iterable[str | TritonCSEVariable],
-        *,
-        dtype: torch.dtype,
+        self, indexing: IndexingOptions, *, dtype: torch.dtype
     ) -> ReductionRunLoad | None:
-        """Narrow an unmasked reduction axis to one load lane per repeated address run."""
+        """Narrow an unmasked reduction axis to one load lane per repeated address
+        run. Emits the run index into self.body only when it returns a run load."""
+        index = indexing.index
         if (
             not config.triton.mix_order_reduction_run_loads
             or not self.mix_order_reduction
@@ -5251,6 +5254,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             or self.cooperative_reduction
             or config.triton.dense_indexing
             or self._load_mask is not None
+            or not indexing.has_rindex()
+            or indexing.expand_str is not None
             or free_symbol_is_type(index, SymT.TMP)
         ):
             return None
@@ -5277,7 +5282,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         if (
             not isinstance(numel, sympy.Integer)
             or tree.has_custom_codegen_header()
-            or tree.mask_name() in mask_vars
+            or tree.mask_name() in indexing.mask_vars
             or self._get_persistent_reduction_block(numel) != numel
         ):
             return None
@@ -5316,11 +5321,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         )
         if free_symbol_is_type(index, TritonSymbols.reduction_types):
             return None
-        # The run axis is the last (reduction) axis, as ReductionRunLoad.expand
-        # assumes. Like the reduction range entries, the run index depends only
-        # on the reduction axis, so it goes in self.body, which mix-order
-        # kernels emit before their row loop.
+        # The run axis is the last (reduction) axis. ReductionRunLoad.expand
+        # splits only that dim into runs, so the other dims must match the
+        # gather's. A block shape depends only on the free symbols.
         ndim = self.triton_tensor_ndim()
+        other_symbols = [s for s in index.free_symbols if s != run_id]
+        lead = TritonSymbols.get_block_shape(sympy.Add(*other_symbols))[:-1]
+        load_shape = (*map(str, lead or ("1",) * (ndim - 1)), str(runs))
+        shape = indexing.block_shape()
+        if load_shape[:-1] != tuple(map(str, shape[:-1])):
+            return None
+        # Like the reduction range entries, the run index depends only on the
+        # reduction axis, so it goes in self.body, which mix-order kernels emit
+        # before their row loop.
         run_index = self.cse.generate(
             self.body,
             f"tl.arange(0, {runs}){self.indexing_size_str(ndim - 1)}"
@@ -5329,9 +5342,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             shape=("1",) * (ndim - 1) + (str(runs),),
         )
         index = index.xreplace({run_id: sympy_index_symbol(str(run_index))})
-        return ReductionRunLoad(
-            self.index_to_str(index), TritonSymbols.get_block_shape(index), run
-        )
+        return ReductionRunLoad(self.index_to_str(index), load_shape, run, shape)
 
     GDC_WAIT = "tl.extra.cuda.gdc_wait()"
     GDC_LAUNCH = "tl.extra.cuda.gdc_launch_dependents()"
@@ -5697,10 +5708,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         run_load = None
         if isinstance(indexing, IndexingOptions):
             # See Note [Reduction run loads]
-            if indexing.has_rindex() and indexing.expand_str is None:
-                run_load = self._reduction_run_index(
-                    indexing.index, indexing.mask_vars, dtype=dtype
-                )
+            run_load = self._reduction_run_index(indexing, dtype=dtype)
             self._record_negative_offset(name, indexing.index)
             if self._has_stride1_on_rdim(indexing.index):
                 self.has_load_with_contiguous_rdim = True
@@ -5780,7 +5788,6 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         append_broadcast = None
         shape: BlockShapeType = None
-        expanded_shape: BlockShapeType = None
 
         if should_unwrap_unspec_arg(name):
             line = var
@@ -5820,18 +5827,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 self._reject_if_template_host_tma(var)
                 self._host_tma_non_materializable.add(var)
                 self._discard_host_tma_descriptor(var)
-                # The block shape of tl.load depends on the indexing expression.
-                # Inferring shape solely from the mask may miss cases where the mask is constant.
-                # Inferring from indexing.expand_shape alone may also fail when dense indexing is absent.
-                # so, iterate over variables in the indexexpr to accurately infer the block shape.
-                if indexing.expand_shape:
-                    shape = indexing.expand_shape
+                if run_load is not None:
+                    index_str, shape = run_load.index_str, run_load.load_shape
                 else:
-                    shape = TritonSymbols.get_block_shape(indexing.index)
-                index_str = indexing.index_str
-                if run_load is not None and run_load.expands_to(shape):
-                    index_str = run_load.index_str
-                    expanded_shape, shape = shape, run_load.load_shape
+                    index_str, shape = indexing.index_str, indexing.block_shape()
                 line = f"tl.load({var} + ({index_str}), {indexing.mask_str}{ep}{other}{cachemod})"
 
             if (
@@ -5868,12 +5867,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             raise AssertionError(f"expected TritonCSEVariable, got {type(result_var)}")
         result_var.mask_vars = indexing.mask_vars  # type: ignore[assignment]
 
-        if run_load is not None and expanded_shape is not None:
+        if run_load is not None:
             result_var = self.cse.generate(
                 load_buffer,
-                run_load.expand(str(result_var), expanded_shape),
+                run_load.expand(str(result_var)),
                 dtype=dtype,
-                shape=expanded_shape,
+                shape=run_load.shape,
             )
             result_var.mask_vars = indexing.mask_vars  # type: ignore[assignment]
 

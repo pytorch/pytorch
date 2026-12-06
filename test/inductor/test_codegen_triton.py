@@ -1190,6 +1190,18 @@ def helper(x):
         eligible = dict(
             cc=80, persistent=True, width=128, cooperative=False, dense_indexing=False
         )
+
+        def run_load(kernel, index, expand_str=None):
+            options = IndexingOptions(
+                index_str="",
+                mask_vars=OrderedSet(),
+                expand_str=expand_str,
+                _has_rindex=True,
+                index=index,
+                expand_shape=None,
+            )
+            return kernel._reduction_run_index(options, dtype=torch.float32)
+
         # The first setup is eligible; each other one changes a single condition.
         for change in (
             {},
@@ -1229,33 +1241,39 @@ def helper(x):
                     else contextlib.nullcontext(),
                 ):
                     x, r = (tree.full_range().symbol() for tree in kernel.range_trees)
-                    run, partial_div, mixed_mod, bare_r = (
-                        kernel._reduction_run_index(index, (), dtype=torch.float32)
-                        for index in (
-                            8 * x + FloorDiv(r, 16),
-                            # 48 does not divide the width; runs of gcd(128, 48)
-                            8 * x + FloorDiv(r, 48),
-                            8 * x + FloorDiv(r, 16) + ModularIndexing(r, 1, 8),
-                            8 * x + FloorDiv(r, 16) + r,
-                        )
+                    run = run_load(kernel, 8 * x + FloorDiv(r, 16))
+                    # 48 does not divide the width; runs of gcd(128, 48)
+                    partial_div = run_load(kernel, 8 * x + FloorDiv(r, 48))
+                    mixed_mod = run_load(
+                        kernel, 8 * x + FloorDiv(r, 16) + ModularIndexing(r, 1, 8)
+                    )
+                    bare_r = run_load(kernel, 8 * x + FloorDiv(r, 16) + r)
+                    # An address indexing() already broadcast keeps the gather.
+                    broadcast = run_load(
+                        kernel, 8 * x + FloorDiv(r, 16), expand_str="[XBLOCK, R0_BLOCK]"
                     )
                 if change:
                     self.assertIsNone(run)
                     self.assertIsNone(partial_div)
                 else:
                     # One load lane per run of 16, at index tmp0 = arange(8).
+                    block = ("XBLOCK", "R0_BLOCK")
                     self.assertEqual(
-                        run, ReductionRunLoad("tmp0 + 8*x0", ("XBLOCK", "8"), 16)
+                        run,
+                        ReductionRunLoad("tmp0 + 8*x0", ("XBLOCK", "8"), 16, block),
                     )
                     self.assertIn(
                         "tmp0 = tl.arange(0, 8)[None, :]", kernel.body.getvalue()
                     )
                     self.assertEqual(
                         partial_div,
-                        ReductionRunLoad("8*x0 + (tmp0 // 3)", ("XBLOCK", "8"), 16),
+                        ReductionRunLoad(
+                            "8*x0 + (tmp0 // 3)", ("XBLOCK", "8"), 16, block
+                        ),
                     )
                     self.assertIsNone(mixed_mod)
                     self.assertIsNone(bare_r)
+                    self.assertIsNone(broadcast)
 
     def test_reduction_invariant_load_indexing_unknown_mask(self):
         self._stack.enter_context(self._graph.set_current_device(torch.device("cuda")))

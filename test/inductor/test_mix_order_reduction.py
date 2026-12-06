@@ -1855,17 +1855,21 @@ class ReductionRunLoadTest(TestBase):
         self.assert_gather(code, run=128)
 
     def test_mismatched_run_shape_keeps_gather(self):
-        # load() keeps the gather when expand() cannot produce its shape.
+        # When expand() cannot produce the gather's shape, load() keeps the
+        # gather and no run index is emitted.
         run_index = TritonKernel._reduction_run_index
 
-        def mismatched(self, *args, **kwargs):
-            run = run_index(self, *args, **kwargs)
-            return run and dataclasses.replace(run, load_shape=(1, *run.load_shape))
+        def mismatched(self, indexing, **kwargs):
+            shape = ("1", *indexing.block_shape())
+            return run_index(
+                self, dataclasses.replace(indexing, expand_shape=shape), **kwargs
+            )
 
         with mock.patch.object(TritonKernel, "_reduction_run_index", mismatched):
             args = self.inputs(1024, (32769, 8))
             code = self.compile(_run_scaled_sums, args, exact=True)
         self.assert_gather(code, run=128)
+        self.assertNotIn("tl.arange(0, 8)", code)
 
     def test_masked_scale_keeps_gather(self):
         # Padding and slicing the scale masks its load.
