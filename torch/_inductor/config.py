@@ -2737,7 +2737,7 @@ class triton:
             "must be one of ('off', 'auto', 'all')"
         )
 
-    # Whether FlexAttention forward/decode may select AMD TDM descriptors on
+    # Whether FlexAttention forward/decode/backward may select AMD TDM descriptors on
     # gfx1250/gfx1250-strict. Defaults on: selection is capability-driven, so
     # this is a kill switch for callers that do not own the flex_attention()
     # call site and therefore cannot pass USE_TMA. It does not affect NVIDIA,
