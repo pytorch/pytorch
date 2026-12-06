@@ -321,6 +321,33 @@ struct XPUGuardImpl final : public c10::impl::DeviceGuardImplInterface {
     return xpu_stream.is_capturing();
   }
 
+  // The ID of the SYCL graph the stream is recording into; 0 when not
+  // capturing. SYCL graph IDs start at 1.
+  uint64_t getStreamCaptureId(const Stream& stream) const override {
+    const XPUStream xpu_stream{stream};
+    if (!xpu_stream.is_capturing()) {
+      return 0;
+    }
+    const uint64_t id = xpu_stream.queue().ext_oneapi_get_graph().get_id();
+    TORCH_INTERNAL_ASSERT(id != 0);
+    return id;
+  }
+
+  void waitStream(const Stream& waiter, const Stream& source) const override {
+    const XPUStream xpu_waiter{waiter};
+    const XPUStream xpu_source{source};
+    TORCH_CHECK(xpu_waiter.device() == xpu_source.device());
+    if (xpu_waiter.queue() == xpu_source.queue()) {
+      return;
+    }
+    TORCH_CHECK(
+        getStreamCaptureId(source) == getStreamCaptureId(waiter),
+        "Cannot establish a stream dependency across XPU graph capture "
+        "boundaries; order the operation outside capture first");
+    xpu_waiter.queue().ext_oneapi_submit_barrier(
+        {xpu_source.queue().ext_oneapi_submit_barrier()});
+  }
+
   void synchronizeEvent(void* event) const override {
     if (!event)
       return;

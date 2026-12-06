@@ -68,7 +68,7 @@ void check_cow_read(const StorageImpl* storage) {
 }
 
 void record_done(StorageImpl& storage) {
-  if (!storage.device().is_cuda()) {
+  if (!storage.device().is_cuda() && !storage.device().is_xpu()) {
     return;
   }
   if (auto* ref = storage.data_ptr_.cast_context<COWReference>(cow_deleter)) {
@@ -96,10 +96,12 @@ c10::intrusive_ptr<StorageImpl> lazy_clone_storage(StorageImpl& storage) {
   std::optional<Stream> stream;
   uint64_t capture_id = 0;
   c10::OptionalDeviceGuard device_guard;
-  if (data_ptr.device().is_cuda()) {
+  if (data_ptr.device().is_cuda() || data_ptr.device().is_xpu()) {
     TORCH_CHECK(
         storage.allocator() != nullptr,
-        "Cannot copy CUDA COW storage without an allocator");
+        "Cannot copy ",
+        data_ptr.device().type(),
+        " COW storage without an allocator");
     device_guard.reset_device(data_ptr.device());
     // Do not accumulate an allocation history on a long-lived storage.
     if (storage.extra_meta_ && storage.extra_meta_->cow_retired_data) {
