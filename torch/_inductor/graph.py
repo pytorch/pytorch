@@ -565,6 +565,7 @@ class GraphLowering(torch.fx.Interpreter):
         )
 
         self.current_node: torch.fx.Node = None  # type: ignore[assignment]
+        self.inherited_mempool: tuple[int, int] | None = None
         self.lists: dict[str, list[str]] = {}
         self.mutated_inputs: OrderedSet[str] = OrderedSet()
         self.mutated_input_idxs: list[int] = []
@@ -3371,6 +3372,17 @@ class SubgraphLowering(GraphLowering):
     def __init__(self, parent: GraphLowering, *args: Any, **kwargs: Any) -> None:
         self.parent = parent
         super().__init__(*args, **kwargs)
+        # Note [CUDA MemPool inheritance in subgraphs]
+        # The caller wraps the HOP in the pool active at that call site. An
+        # operation tagged with the body's captured ambient pool inherits the
+        # caller's pool. Other pool annotations still select their own pools.
+        # The AOT retrace records the captured pool on the FX output, outside
+        # any scopes entered by the body. AOTAutograd preserves that annotation
+        # when partitioning invoke_subgraph. Reused bodies can outlive the
+        # original call site, so prefer it over the current caller's annotation.
+        self.inherited_mempool = self._get_node_mempool(self.graph.output_node())
+        if self.inherited_mempool is None and parent.current_node is not None:
+            self.inherited_mempool = self._get_node_mempool(parent.current_node)
         # Donation indices use the parent graph's placeholder ordering, not ours.
         self.bw_donated_idxs = None
 
