@@ -18,6 +18,7 @@
 #include <c10/core/SymFloat.h>
 #include <cmath>
 #include <cstdint>
+#include <numeric>
 #include <string_view>
 
 namespace sdp {
@@ -106,21 +107,32 @@ inline bool is_aligned_for_sdpa(
     const at::Tensor& tensor,
     int64_t alignment_bytes,
     bool check_strides) {
+  const int64_t alignment_elements =
+      alignment_bytes / std::gcd(alignment_bytes, tensor.element_size());
+  if (alignment_elements <= 1) {
+    return true;
+  }
   // Empty tensors need no alignment. For symbolic offsets and strides
   // (FakeTensors), assume aligned so tracing does not regress; the eager
   // runtime call re-checks.
   if (TORCH_GUARD_OR_FALSE(tensor.sym_numel().sym_eq(0))) {
     return true;
   }
+  const auto sym_is_aligned = [&](const c10::SymInt& elements) {
+    return (elements % alignment_elements).sym_eq(0);
+  };
   const auto is_aligned = [&](const c10::SymInt& elements) {
-    return TORCH_GUARD_OR_TRUE(
-        (elements * tensor.element_size() % alignment_bytes).sym_eq(0));
+    return TORCH_GUARD_OR_TRUE(sym_is_aligned(elements));
   };
   if (!is_aligned(tensor.sym_storage_offset())) {
     return false;
   }
   // Every row, not just the first, must start at an aligned address.
   for (int64_t dim = 0; check_strides && dim < tensor.dim() - 1; ++dim) {
+    if (TORCH_STATICALLY_KNOWN_TRUE(tensor.sym_size(dim).sym_le(1)) ||
+        TORCH_STATICALLY_KNOWN_TRUE(sym_is_aligned(tensor.sym_stride(dim)))) {
+      continue;
+    }
     if (TORCH_GUARD_OR_FALSE(tensor.sym_size(dim).sym_gt(1)) &&
         !is_aligned(tensor.sym_stride(dim))) {
       return false;
