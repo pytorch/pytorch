@@ -792,6 +792,27 @@ class SleepDataset(Dataset):
         return self.size
 
 
+class StuckDataset(Dataset):
+    def __init__(self, size, stuck_event):
+        self.size = size
+        self.stuck_event = stuck_event
+
+    def __getitem__(self, idx):
+        if idx == 0:
+            self.stuck_event.set()
+            # Like a hung read. Bounded so that a failing test cannot leak the worker.
+            time.sleep(2 * JOIN_TIMEOUT)
+        return idx
+
+    def __len__(self):
+        return self.size
+
+
+def _ignore_sigterm_worker_init_fn(worker_id):
+    # Replaces the SIGTERM handler that DataLoader installs in its workers.
+    signal.signal(signal.SIGTERM, lambda signum, frame: None)
+
+
 class SeedDataset(Dataset):
     def __init__(self, size):
         self.size = size
@@ -888,6 +909,33 @@ def _test_timeout_pin_memory(persistent_workers):
         persistent_workers=persistent_workers,
     )
     _ = next(iter(dataloader))
+
+
+def _test_timeout_with_stuck_worker_ignoring_sigterm(persistent_workers):
+    # See https://github.com/pytorch/pytorch/issues/207712. Unless the
+    # DataLoader kills the stuck worker, multiprocessing joins it without a
+    # timeout when this process exits.
+    stuck_event = torch.multiprocessing.Event()
+    dataloader = DataLoader(
+        StuckDataset(10, stuck_event),
+        num_workers=2,
+        timeout=1,
+        worker_init_fn=_ignore_sigterm_worker_init_fn,
+        persistent_workers=persistent_workers,
+    )
+    it = iter(dataloader)
+    if not stuck_event.wait(JOIN_TIMEOUT):
+        raise AssertionError("Expected a worker to block in __getitem__")
+    try:
+        next(it)
+    except RuntimeError as e:
+        if "DataLoader timed out" not in str(e):
+            raise
+    else:
+        raise AssertionError("Expected the DataLoader to time out")
+    # Shortens the joins in `_shutdown_workers`; workers are unaffected.
+    with mock.patch.object(_utils, "MP_STATUS_CHECK_INTERVAL", 1.0):
+        del it, dataloader
 
 
 def _test_large_sampler_indices(persistent_workers):
@@ -1519,6 +1567,20 @@ except RuntimeError as e:
                 )
             finally:
                 p.terminate()
+
+    def test_timeout_with_stuck_worker_ignoring_sigterm(self):
+        p = ErrorTrackingProcess(
+            target=_test_timeout_with_stuck_worker_ignoring_sigterm,
+            args=(self.persistent_workers,),
+        )
+        p.start()
+        p.join(JOIN_TIMEOUT)
+        try:
+            self.assertFalse(p.is_alive())
+            self.assertIsNone(p.exception)
+            self.assertEqual(p.exitcode, 0)
+        finally:
+            p.terminate()
 
     def test_large_sampler_indices(self):
         # Test that the data loader cleanly exit when the process errors
@@ -3602,6 +3664,64 @@ class TestDataLoaderMultiProcessing(TestCase):
             next(loader2_it)
             del loader1_it
             del loader2_it
+
+    @parametrize("ignore_sigterm", [False, True])
+    @parametrize(
+        "context", [c for c in supported_multiprocessing_contexts if c is not None]
+    )
+    @unittest.skipIf(IS_WINDOWS, "terminate() cannot be caught on Windows")
+    def test_shutdown_stuck_worker(self, context, ignore_sigterm):
+        # A worker that survives terminate() must be killed, otherwise
+        # multiprocessing joins it without a timeout at interpreter exit.
+        stuck_event = mp.get_context(context).Event()
+        loader = DataLoader(
+            StuckDataset(4, stuck_event),
+            num_workers=1,
+            worker_init_fn=_ignore_sigterm_worker_init_fn if ignore_sigterm else None,
+            multiprocessing_context=context,
+        )
+        it = iter(loader)
+        (worker,) = it._workers
+        try:
+            self.assertTrue(stuck_event.wait(JOIN_TIMEOUT))
+            # Shut down explicitly; the test should not depend on when the
+            # iterator's last reference is released.
+            with mock.patch.object(_utils, "MP_STATUS_CHECK_INTERVAL", 1.0):
+                it._shutdown_workers()
+            worker.join(JOIN_TIMEOUT)
+            self.assertFalse(worker.is_alive())
+            if ignore_sigterm:
+                self.assertEqual(worker.exitcode, -signal.SIGKILL)
+            else:
+                # The worker's SIGTERM handler exits cleanly only if the parent
+                # sent the signal, and a forkserver worker's parent is the server.
+                self.assertIn(worker.exitcode, (0, -signal.SIGTERM))
+        finally:
+            if worker.is_alive():
+                worker.kill()
+                worker.join(JOIN_TIMEOUT)
+
+    @parametrize("early_exit", [False, True])
+    @parametrize("persistent_workers", [False, True])
+    def test_shutdown_graceful_workers(self, persistent_workers, early_exit):
+        loader = DataLoader(
+            self.dataset,
+            batch_size=2,
+            num_workers=2,
+            worker_init_fn=_ignore_sigterm_worker_init_fn,
+            persistent_workers=persistent_workers,
+        )
+        it = iter(loader)
+        workers = it._workers
+        try:
+            for i, _ in enumerate(it):
+                if early_exit and i == 2:
+                    break
+        finally:
+            del it, loader
+        for w in workers:
+            w.join(JOIN_TIMEOUT)
+            self.assertEqual(w.exitcode, 0)
 
     def _test_multiprocessing_iterdatapipe(self, with_dill, persistent_workers):
         # Testing to make sure that function from global scope (e.g. imported from library) can be serialized
