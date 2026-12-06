@@ -872,7 +872,6 @@ static Tensor _mps_convolution_impl(const Tensor& input_t,
   CheckedFrom c = "mps_convolution";
   TensorArg input{input_t, "input", 1}, weight{weight_t, "weight", 2};
   checkAllSameType(c, {input, weight});
-  checkAllSameGPU(c, {input, weight});
 
   if (!output_t.defined()) {
     output_t = at::empty(input_shape.has_value()
@@ -1068,7 +1067,6 @@ static Tensor mps_convolution_backward_input(IntArrayRef input_size,
   CheckedFrom c = "mps_convolution_backward_input";
   TensorArg grad_output{grad_output_t, "grad_output", 1}, weight{weight_t, "weight", 2};
   checkAllSameType(c, {grad_output, weight});
-  checkAllSameGPU(c, {grad_output, weight});
   constexpr auto kChannelsLast = at::MemoryFormat::ChannelsLast;
   constexpr auto kChannelsLast3d = at::MemoryFormat::ChannelsLast3d;
   constexpr auto kContiguous = at::MemoryFormat::Contiguous;
@@ -1289,7 +1287,6 @@ static Tensor mps_convolution_backward_weights(IntArrayRef weight_size,
   TensorArg input{input_t, "input", 2};
 
   checkAllSameType(c, {grad_output, input});
-  checkAllSameGPU(c, {grad_output, input});
 
   auto grad_weight_t = at::empty(
       weight_size, grad_output_t.options(), allocate_grad_weight_cl ? std::optional(kChannelsLast) : std::nullopt);
