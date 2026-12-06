@@ -134,6 +134,8 @@ jobs:
     if: github.repository_owner == 'pytorch'
     strategy:
       fail-fast: false
+      matrix:
+        config: [default, openreg]
     runs-on: "windows-11-arm64-preview"
     needs: build
     steps:
@@ -181,6 +183,7 @@ jobs:
         id: test
         shell: cmd
         env:
+          TEST_CONFIG: ${{ matrix.config }}
           USE_CUDA: '0'
           INSTALL_WINDOWS_SDK: 1
           PYTHON_VERSION: "3.12"

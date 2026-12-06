@@ -4,6 +4,8 @@ cd %PYTORCH_ROOT%
 :: activate visual studio
 for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -find VC\Auxiliary\Build\vcvarsall.bat`) do call "%%i" arm64
 where cl.exe
+if errorlevel 1 exit /b 1
+set "DISTUTILS_USE_SDK=1"
 
 :: create virtual environment
 if not defined DESIRED_PYTHON_EXE set DESIRED_PYTHON_EXE=python
