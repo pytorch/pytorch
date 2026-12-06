@@ -70,6 +70,7 @@ from ..utils import (
     expr_fits_within_32bit,
     get_dtype_size,
     IndentedBuffer,
+    is_affine_indexing,
     Placeholder,
     prefix_is_reduction,
     sympy_index_symbol,
@@ -606,6 +607,7 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         override_cooperative_reduction: bool | None = None,
         tiling_scores: dict[str, sympy.Expr] | None = None,
         mix_order_reduction: bool = False,
+        mix_order_row_groups: int = 1,
         split_as_grid_reduction: int | None = None,
     ) -> None:
         if pid_cache is None:
@@ -635,6 +637,15 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
             else self.should_use_persistent_reduction()
         )
         self.mix_order_reduction: bool = mix_order_reduction
+        # see Note [Mix-order reductions over row groups] in scheduler.py
+        if mix_order_row_groups < 1 or (
+            mix_order_row_groups > 1 and not mix_order_reduction
+        ):
+            raise AssertionError(
+                f"mix_order_row_groups={mix_order_row_groups} must be 1, or "
+                "greater than 1 with mix_order_reduction"
+            )
+        self.mix_order_row_groups: int = mix_order_row_groups
         self.split_as_grid_reduction = split_as_grid_reduction
         if split_as_grid_reduction is not None:
             if self.cooperative_reduction:
@@ -761,6 +772,11 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
     @property
     def index_dtype(self) -> str:
         return self.dtype_to_str(self.get_index_dtype_as_torch_dtype())
+
+    def mix_order_splits(self) -> sympy.Expr:
+        """Splits of RSPLIT_SIZE rows per row group in a mix-order reduction."""
+        rows = self.rsplit_size * self.mix_order_row_groups
+        return (self.numels["x"] + rows - 1) // rows
 
     def want_no_x_dim(self) -> bool:
         return False
@@ -3729,7 +3745,38 @@ class SIMDScheduling(BaseScheduling):
         if scheduler.MixOrderReduction.has_mixed_split_origins(node2):
             raise AssertionError("the reductions in node2 must not mix split origins")
 
-        self._codegen_mix_order_reduction(node1, node2)
+        self._codegen_mix_order_reduction(node1, node2, row_groups=node.row_groups)
+
+    @staticmethod
+    def _mix_order_partial_layout(
+        node: scheduler.SchedulerNode,
+    ) -> tuple[Sequence[sympy.Expr], list[sympy.Expr], sympy.Expr]:
+        """Return loop sizes and store strides and offset relative to the output view.
+
+        Cancel any split first so the store targets the final output.
+        Read the store before extract_pw_from_reduction() replaces it.
+        """
+        if not isinstance(node.node, ir.ComputedBuffer):
+            raise AssertionError("expected node.node to be an ir.ComputedBuffer")
+        body = node._body
+        sizevars = V.graph.sizevars
+        index = sizevars.simplify_with_ranges(
+            body.get_write_expr(node.node.get_name()), body.var_ranges
+        )
+        # Not reachable, as the store index is affine by construction: a
+        # strided layout stores at offset + sum(index_i * stride_i), and up to
+        # here a reduction's loops are only permuted or merged; merging
+        # substitutes 0 for one index and the merged index for the other.
+        # Fusion's loop reindexing, which can add FloorDiv/ModularIndexing on
+        # Triton, rewrites pointwise nodes and never a reduction that reads
+        # along its reduction loops.
+        if not is_affine_indexing(index):
+            raise AssertionError(f"expected an affine store index, got {index}")
+        return (
+            body.sizes[0],
+            sizevars.stride_vars(index, body.iter_vars),
+            sizevars.offset_var(index, body.iter_vars),
+        )
 
     def _split_mix_order_reduction_epilogue(self, node):
         # TODO: do more validation here
@@ -3744,7 +3791,7 @@ class SIMDScheduling(BaseScheduling):
         return reductions, epilogues
 
     def _create_kernel_for_mix_order_reduction(
-        self, kernel_features, split_size
+        self, kernel_features, split_size, *, row_groups: int = 1
     ) -> TritonKernel:
         numel, rnumel = kernel_features.numel, kernel_features.reduction_numel
         kernel = cast(
@@ -3757,6 +3804,7 @@ class SIMDScheduling(BaseScheduling):
                     "tiling_scores": None,
                     "mix_order_reduction": True,
                     "override_persistent_reduction": True,
+                    "mix_order_row_groups": row_groups,
                 },
             )[0],
         )
@@ -3801,7 +3849,8 @@ class SIMDScheduling(BaseScheduling):
         _, ws_name, ws_off = kernel.args.workspace(
             len(kernel.saved_partial_accumulate)
             * kernel.numels["r0_"]
-            * ((kernel.numels["x"] + kernel.rsplit_size - 1) // kernel.rsplit_size),
+            * kernel.mix_order_row_groups
+            * kernel.mix_order_splits(),
             False,
             dtype=torch.float,
         )
@@ -3834,7 +3883,21 @@ class SIMDScheduling(BaseScheduling):
     ) -> tuple[float, str]:
         raise NotImplementedError
 
-    def _codegen_mix_order_reduction(self, node1, node2):
+    @staticmethod
+    def _mix_order_split_size(numel_hint: int, num_sm: int, row_groups: int) -> int:
+        """
+        Rows per split of a mix-order kernel over numel_hint rows: about 8
+        programs per SM, in [16, 128].
+        """
+        split_size = max(last_power_of_2(numel_hint // (num_sm * 8)), 16)
+        if row_groups > 1:
+            # The wrapper's sum over each row group's splits slows down with
+            # many splits; keep at most 128 where the 128-row cap allows.
+            rows_per_group = numel_hint // row_groups
+            split_size = max(split_size, next_power_of_2((rows_per_group + 127) // 128))
+        return min(split_size, 128)
+
+    def _codegen_mix_order_reduction(self, node1, node2, *, row_groups: int = 1):
         numel, rnumel = scheduler.MixOrderReduction.get_numel_rnumel(node1)
 
         def _pick_split_size():
@@ -3844,16 +3907,14 @@ class SIMDScheduling(BaseScheduling):
 
             # heuristics based on number of SMs
             device_prop = DeviceProperties.create(node1.get_device())
-            num_sm = device_prop.multi_processor_count
-            estimated_num_splits = num_sm * 8
-
             # split_size is decided based on hint.
             # optimization_hint is fine here: the result is clamped to [16, 128],
             # so any fallback value still produces a valid split size.
-            numel_hint = V.graph.sizevars.optimization_hint(numel)
-            split_size = max(last_power_of_2(numel_hint // estimated_num_splits), 16)
-            split_size = min(split_size, 128)
-            return split_size
+            return self._mix_order_split_size(
+                V.graph.sizevars.optimization_hint(numel),
+                device_prop.multi_processor_count,
+                row_groups,
+            )
 
         initial_split_size = _pick_split_size()
 
@@ -3865,22 +3926,6 @@ class SIMDScheduling(BaseScheduling):
             node2
         )
 
-        # Read before the loop below changes the groups of node2's reductions.
-        fused_group = node2.group[1]
-        converted_nodes = []
-        for subnode in node2_reductions:
-            subnode.cancel_reduction_split()
-            converted = subnode.extract_pw_from_reduction()
-            converted.swap_pw_red_dimension()
-            converted_nodes.append(converted)
-        node_schedule = self.generate_node_schedule(
-            node1.get_nodes() + converted_nodes, numel, rnumel
-        )
-        kernel_features = SIMDKernelFeatures(node_schedule, numel, rnumel)
-        kernel = self._create_kernel_for_mix_order_reduction(
-            kernel_features, initial_split_size
-        )
-
         # rename intermediate reduction output to final reduction
         # output
         is_split_reduction = bool(node2_reductions[0].node._split_size)
@@ -3888,13 +3933,31 @@ class SIMDScheduling(BaseScheduling):
         if is_split_reduction:
             for subnode in node2_reductions:
                 bufname = subnode.get_outputs()[0].node.get_name()
-                username = (
-                    subnode.get_outputs()[0]
-                    .users[0]
-                    .node.get_outputs()[0]
-                    .node.get_name()
-                )
-                rename[bufname] = username
+                rename[bufname] = subnode.split_second_stage_buffer().get_name()
+
+        # Read before the loop below changes the groups of node2's reductions.
+        fused_group = node2.group[1]
+        converted_nodes = []
+        partial_layouts = {}
+        for subnode in node2_reductions:
+            subnode.cancel_reduction_split()
+            bufname = subnode.node.get_name()
+            partial_layouts[rename.get(bufname, bufname)] = (
+                self._mix_order_partial_layout(subnode)
+            )
+            converted = subnode.extract_pw_from_reduction()
+            converted.swap_pw_red_dimension()
+            if row_groups > 1:
+                # the outer reduction visits the (B * G, F) rows of the row side
+                converted.group = (converted.group[0], (numel, rnumel))
+            converted_nodes.append(converted)
+        node_schedule = self.generate_node_schedule(
+            node1.get_nodes() + converted_nodes, numel, rnumel
+        )
+        kernel_features = SIMDKernelFeatures(node_schedule, numel, rnumel)
+        kernel = self._create_kernel_for_mix_order_reduction(
+            kernel_features, initial_split_size, row_groups=row_groups
+        )
 
         # The autotuning is skipped in deterministic mode
         if (
@@ -3910,7 +3973,7 @@ class SIMDScheduling(BaseScheduling):
 
             def _bench(candidate_split_size):
                 candidate_kernel = self._create_kernel_for_mix_order_reduction(
-                    kernel_features, candidate_split_size
+                    kernel_features, candidate_split_size, row_groups=row_groups
                 )
                 candidate_kernel.mix_order_benchmark_rename = rename
                 _, src_code = self._generate_kernel_code_for_mix_order_reduction(
@@ -3937,7 +4000,7 @@ class SIMDScheduling(BaseScheduling):
                 if not self.scheduler:
                     raise AssertionError("expected self.scheduler to be set")
                 self.scheduler.removed_ops.add(
-                    subnode.get_outputs()[0].users[0].node.get_name()
+                    subnode.split_second_stage_buffer().get_operation_name()
                 )
                 V.graph.removed_buffers.add(subnode.get_outputs()[0].node.get_name())
 
@@ -3967,44 +4030,21 @@ class SIMDScheduling(BaseScheduling):
                 f"len(kernel.saved_partial_accumulate), got "
                 f"{len(converted_nodes)} and {len(kernel.saved_partial_accumulate)}"
             )
-        nsplit = V.graph.wrapper_code.codegen_python_sizevar(
-            (numel + kernel.rsplit_size - 1) // kernel.rsplit_size
-        )
+        wrapper = V.graph.wrapper_code
+
+        def sizevar_list(exprs: Sequence[sympy.Expr]) -> str:
+            return f"[{', '.join(map(wrapper.codegen_python_sizevar, exprs))}]"
+
+        nsplit = wrapper.codegen_python_sizevar(kernel.mix_order_splits())
         for buffer_name, reduced in kernel.mix_order_partial_finishes(
-            ws_name, nsplit, str(rnumel), rename
+            ws_name, nsplit, str(row_groups * rnumel), rename
         ):
             buffer = V.graph.get_buffer(buffer_name)
             if not isinstance(buffer, ir.Buffer):
                 raise AssertionError(type(buffer))
-
-            # Restore the exact original shape via .view() to handle keepdim
-            # and multi-dimensional reductions correctly.
-            final_shape = [
-                V.graph.wrapper_code.codegen_python_sizevar(s)
-                for s in buffer.get_layout().size
-            ]
-            reduced += f".view([{', '.join(final_shape)}])"
-
             spec = buffer.get_output_spec()
-            if isinstance(spec, ir.NonOwningLayout):
-                # The buffer is a view into another buffer's storage (e.g. a
-                # cat destination). Rebinding the name would leave the
-                # underlying region never written; write through the view
-                # instead. copy_() also handles any dtype conversion from the
-                # torch.float workspace.
-                # See https://github.com/pytorch/pytorch/issues/193061
-                V.graph.wrapper_code.codegen_allocation(buffer)
-                V.graph.wrapper_code.writeline(f"{buffer_name}.copy_({reduced})")
-            elif type(spec) in (ir.FixedLayout, ir.FlexibleLayout):
-                # The workspace tensor is in torch.float, need a cast if the
-                # buffer is not.
-                if (buffer_dtype := V.graph.get_dtype(buffer_name)) != torch.float:
-                    reduced += f".to({buffer_dtype})"
-                V.graph.wrapper_code.writeline(f"{buffer_name} = {reduced}")
-                # mark the buffer as allocated, so we don't try to allocate
-                # it again when it's later used
-                V.graph.wrapper_code.allocated.add(buffer_name)
-            else:
+            owning = type(spec) in (ir.FixedLayout, ir.FlexibleLayout)
+            if not owning and not isinstance(spec, ir.NonOwningLayout):
                 # Rebinding the name silently drops the write for any spec
                 # that must be written through rather than bound (e.g.
                 # MutationLayoutSHOULDREMOVE, CommBufferLayout). Fail loudly
@@ -4013,6 +4053,44 @@ class SIMDScheduling(BaseScheduling):
                     f"unsupported mix-order reduction output spec "
                     f"{type(spec).__name__} for {buffer_name}"
                 )
+
+            # The partials are dense in the loop order of the outer reduction,
+            # which need not be the memory order of its buffer.
+            sizes, strides, offset = partial_layouts[buffer_name]
+            layout = buffer.get_layout()
+            in_memory_order = offset == 0 and ir.is_contiguous_strides_for_shape(
+                strides, sizes
+            )
+            if in_memory_order:
+                # The partials are in the buffer's memory order.
+                shape = sizevar_list(layout.size)
+                if layout.is_contiguous():
+                    reduced += f".view({shape})"
+                else:
+                    reduced += f".as_strided({shape}, {sizevar_list(layout.stride)})"
+                if owning:
+                    # The workspace tensor is in torch.float, need a cast if
+                    # the buffer is not.
+                    if (buffer_dtype := V.graph.get_dtype(buffer_name)) != torch.float:
+                        reduced += f".to({buffer_dtype})"
+                    wrapper.writeline(f"{buffer_name} = {reduced}")
+                    # mark the buffer as allocated, so we don't try to allocate
+                    # it again when it's later used
+                    wrapper.allocated.add(buffer_name)
+                    continue
+
+            # Write through the buffer, which may be a view into another
+            # buffer's storage (e.g. a cat destination, see
+            # https://github.com/pytorch/pytorch/issues/193061). copy_() also
+            # handles any dtype conversion from the torch.float workspace.
+            wrapper.codegen_allocation(buffer)
+            target = buffer_name
+            if not in_memory_order:
+                reduced += f".view({sizevar_list(sizes)})"
+                target = wrapper.codegen_reinterpret_view(
+                    buffer, list(sizes), list(strides), offset, wrapper.writeline
+                )
+            wrapper.writeline(f"{target}.copy_({reduced})")
 
         kernel.deallocate_workspaces()
 

@@ -2854,6 +2854,23 @@ class triton:
     # this could be helpful to avoid recompilations in some cases
     mix_order_reduction_non_strict_mode = False
 
+    # With mix_order_reduction, also fuse a row reduction over (B * G, F) rows
+    # with an outer reduction over B that keeps (G, F), i.e. over G row groups,
+    # e.g. the weight gradient of a norm with a weight row per group. NVIDIA GPUs
+    # only, with thresholds tuned on B200; ROCm and XPU ignore it. See Note
+    # [Mix-order reductions over row groups] in scheduler.py.
+    mix_order_reduction_row_groups = (
+        os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_ROW_GROUPS", "0") == "1"
+    )
+
+    # In a mix-order kernel over row groups, load values that are the same on
+    # every row of a program (e.g. the group's weight row) once, before its row
+    # loop. See TritonKernel._mix_order_hoisted_indexing.
+    mix_order_reduction_hoist_row_invariants = (
+        os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_HOIST_ROW_INVARIANTS", "1")
+        == "1"
+    )
+
     # Maximum external read buffers (loads) in a mix-order reduction
     # kernel. Set to 0 to disable the check.
     mix_order_reduction_max_reads = 10
@@ -2862,6 +2879,13 @@ class triton:
     mix_order_reduction_allow_multi_stages = (
         os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_ALLOW_MULTI_STAGES", "1")
         == "1"
+    )
+
+    # In mix-order kernels, load a value that repeats over runs of consecutive
+    # reduction elements once per run and broadcast it in registers.
+    # See Note [Reduction run loads] in codegen/triton.py.
+    mix_order_reduction_run_loads = (
+        os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_RUN_LOADS", "1") == "1"
     )
 
     # Fuse staged reduction pipelines, including block reductions and
