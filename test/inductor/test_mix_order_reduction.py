@@ -2876,6 +2876,38 @@ class MixOrderReductionRowGroupsTest(TestBase):
                 f, (parts, x, rstd, w / 10), 1, tol=self.dx_tol(outputs)
             )
 
+    def test_row_groups_merge_through_other_kernel(self):
+        # Two pairs over the rows of x may not merge if an mm outside the
+        # kernel reads the first row side and feeds the second outer side.
+        def f(parts, parts2, x, w):
+            B, G, F = x.shape
+            p = torch.cat(parts, 1).float() * x
+            p2 = torch.cat(parts2, 1).float() * x
+            row = p.sum(-1, keepdim=True)
+            z = torch.mm(row.expand(B, G, F).reshape(B * G, F), w).view(B, G, F)
+            dx = (x * row).to(x.dtype)
+            dx2 = (x * p2.sum(-1, keepdim=True)).to(x.dtype)
+            return dx, dx2, (p * x).sum(0), (p2 * z * x).sum(0)
+
+        merges = []
+        can_fuse_with = FusedMixOrderReductions.can_fuse_with
+
+        def spy(self, other):
+            result = can_fuse_with(self, other)
+            if isinstance(other, FusedMixOrderReductions):
+                merges.append(result)
+            return result
+
+        parts, x, _, w = self.cat_inputs()
+        args = (parts, [torch.randn_like(p) for p in parts], x, w[:128] / 10)
+        with (
+            V.set_choices_handler(_JoinAfterPairing(merge=True)),
+            mock.patch.object(FusedMixOrderReductions, "can_fuse_with", spy),
+        ):
+            self.check_row_groups(f, args, 2, tol=(2e-2, 2e-2, 1e-3, 1e-3))
+        self.assertTrue(merges)
+        self.assertFalse(any(merges))
+
     def test_row_groups_group_major_rows_not_fused(self):
         # Rows b * G + g of x and dy are at g * B + b in memory, so the outer
         # reduction would load them at other elements than the row reduction.
