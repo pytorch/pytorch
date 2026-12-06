@@ -533,7 +533,7 @@ class DataLoader(Generic[_T_co]):
             # a `__len__`).
             #
             # To provide a further warning, we track if `__len__` was called on the
-            # `DataLoader`, save the returned value in `self._len_called`, and warn
+            # `DataLoader`, save the reported dataset length, and warn
             # if the iterator ends up yielding more than this number of samples.
 
             # Cannot statically verify that dataset is Sized
@@ -639,6 +639,7 @@ class _BaseDataLoaderIter:
         self._dataset_kind = loader._dataset_kind
         self._IterableDataset_len_called = loader._IterableDataset_len_called
         self._auto_collation = loader._auto_collation
+        self._batch_size = loader.batch_size
         self._drop_last = loader.drop_last
         self._index_sampler = loader._index_sampler
         self._num_workers = loader.num_workers
@@ -693,6 +694,7 @@ class _BaseDataLoaderIter:
         )
         self._persistent_workers = loader.persistent_workers
         self._num_yielded = 0
+        self._num_samples_yielded = 0
         self._profile_name = f"enumerate(DataLoader)#{self.__class__.__name__}.__next__"
 
     def __iter__(self) -> Self:
@@ -701,6 +703,7 @@ class _BaseDataLoaderIter:
     def _reset(self, loader, first_iter=False) -> None:
         self._sampler_iter = iter(self._index_sampler)
         self._num_yielded = 0
+        self._num_samples_yielded = 0
         self._IterableDataset_len_called = loader._IterableDataset_len_called
         if isinstance(self._dataset, IterDataPipe):
             self._shared_seed = _share_dist_seed(loader.generator, self._pg)
@@ -723,14 +726,18 @@ class _BaseDataLoaderIter:
                 self._reset()  # type: ignore[call-arg]
             data = self._next_data()
             self._num_yielded += 1
-            if (
-                self._dataset_kind == _DatasetKind.Iterable
-                and self._IterableDataset_len_called is not None
-                and self._num_yielded > self._IterableDataset_len_called
+            if self._dataset_kind == _DatasetKind.Iterable:
+                if isinstance(data, _utils.fetch._PartialIterableBatch):
+                    num_samples, data = data
+                else:
+                    num_samples = self._batch_size or 1
+                self._num_samples_yielded += num_samples
+            if self._IterableDataset_len_called is not None and (
+                self._num_samples_yielded > self._IterableDataset_len_called
             ):
                 warn_msg = (
-                    f"Length of IterableDataset {self._dataset} was reported to be {self._IterableDataset_len_called}"
-                    f"(when accessing len(dataloader)), but {self._num_yielded} samples have been fetched. "
+                    f"Length of IterableDataset {self._dataset} was reported to be {self._IterableDataset_len_called} "
+                    f"(when accessing len(dataloader)), but {self._num_samples_yielded} samples have been fetched. "
                 )
                 if self._num_workers > 0:
                     warn_msg += (
@@ -781,7 +788,7 @@ class _SingleProcessDataLoaderIter(_BaseDataLoaderIter):
 
     def _next_data(self):
         index = self._next_index()  # may raise StopIteration
-        data = self._dataset_fetcher.fetch(index)  # may raise StopIteration
+        data = self._dataset_fetcher.fetch(index, report_partial_batch=True)
         if self._pin_memory:
             data = _utils.pin_memory.pin_memory(data, self._pin_memory_device)
         return data
