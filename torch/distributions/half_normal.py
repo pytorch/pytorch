@@ -78,7 +78,7 @@ class HalfNormal(TransformedDistribution):
         return 2 * self.base_dist.cdf(value) - 1
 
     def icdf(self, prob):
-        return self.base_dist.icdf((prob + 1) / 2)
+        return self.scale * torch.erfinv(prob) * math.sqrt(2)
 
     def entropy(self):
         return self.base_dist.entropy() - math.log(2)
