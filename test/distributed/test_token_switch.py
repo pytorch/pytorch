@@ -292,6 +292,8 @@ class _TokenSwitchContractTests:
     top-k CONTRACT_TOP_K, flat layout).
     """
 
+    hw_classification = HardwareClassification.GENERIC
+
     def _contract_inputs(self, seed):
         # Every rank builds every rank's inputs, so it knows exactly what it receives.
         K, epr = CONTRACT_TOP_K, CONTRACT_EXPERTS_PER_RANK
@@ -475,6 +477,8 @@ class _TokenSwitchContractTests:
 class TokenSwitchReferenceTest(_TokenSwitchContractTests, MultiProcContinuousTest):
     """Runs the contract tests on the gloo reference backend (no GPU, no EP library)."""
 
+    hw_classification = HardwareClassification.CPU
+
     world_size = 2
     contract_dtype = torch.float32
     _cached_contract_token_switch: _ReferenceTokenSwitch | None = None
@@ -570,6 +574,8 @@ class _TokenSwitchFlatTests:
     (world_size experts, top-k TOP_K) and ``get_weight_grad_token_switch(capacity)``
     (two experts per rank, top-k 3).
     """
+
+    hw_classification = HardwareClassification.CUDA
 
     def _weight_grad_inputs(self):
         token = torch.arange(NUM_TOKENS, device=self.device)
@@ -1025,6 +1031,8 @@ class _TokenSwitchFlatTests:
 class _TokenSwitchExpertMajorTests:
     """Expert-major layout tests, shared by the backends that support it."""
 
+    hw_classification = HardwareClassification.CUDA
+
     @skip_if_lt_x_gpu(2)
     def test_dispatch_expert_major(self):
         """Expert-major layout: out_topk_weights is 1-D, out_topk_idx is absent."""
@@ -1120,6 +1128,8 @@ class _TokenSwitchExpertMajorTests:
 @instantiate_parametrized_tests
 class _TokenSwitchNCCLSymmMemTests:
     """NCCL-only symm_mem window tests; the host class is TokenSwitchNCCLTest."""
+
+    hw_classification = HardwareClassification.CUDA
 
     @skip_if_lt_x_gpu(2)
     @parametrize("explicit_rendezvous", [True, False])
@@ -1299,6 +1309,8 @@ class TokenSwitchNCCLTest(
     _TokenSwitchContractTests,
     MultiProcContinuousTest,
 ):
+    hw_classification = HardwareClassification.CUDA
+
     _cached_token_switch: TokenSwitchNCCL | None = None
     _cached_contract_token_switch: TokenSwitchNCCL | None = None
     contract_dtype = torch.bfloat16
@@ -1435,6 +1447,8 @@ class TokenSwitchNCCL2Test(TokenSwitchNCCLTest):
 
 @requires_nccl_ep()
 class TokenSwitchRoutingDtypeTest(MultiProcContinuousTest):
+    hw_classification = HardwareClassification.CUDA
+
     _cached_token_switch: TokenSwitchNCCL | None = None
 
     @classmethod
@@ -1533,6 +1547,8 @@ instantiate_device_type_tests(TokenSwitchRoutingDtypeTest, globals(), only_for="
 class _TokenSwitchMoRIOnlyTests:
     """MoRI-only tests; the host class is TokenSwitchMoRITest."""
 
+    hw_classification = HardwareClassification.CUDA
+
     @skip_if_lt_x_gpu(2)
     @parametrize(
         "layout,output_index",
@@ -1593,6 +1609,8 @@ class TokenSwitchMoRITest(
     _TokenSwitchContractTests,
     MultiProcContinuousTest,
 ):
+    hw_classification = HardwareClassification.CUDA
+
     _cached_token_switch: TokenSwitchMoRI | None = None
     _cached_contract_token_switch: TokenSwitchMoRI | None = None
     _cached_weight_grad_token_switch: TokenSwitchMoRI | None = None
