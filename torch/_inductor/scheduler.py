@@ -712,8 +712,8 @@ class MixOrderReduction:
     ) -> int | None:
         """
         G if reductions not in mixed order fuse as a mix-order reduction over G
-        row groups, else None. The guard-free checks come first, so that rejected
-        pairs add no guards. See Note [Mix-order reductions over row groups].
+        row groups, else None. The guard-free checks come first, so that pairs
+        they reject add no guards. See Note [Mix-order reductions over row groups].
         """
         if not cls.fits_mix_order_kernel(row_node, outer_node):
             return None
@@ -4753,7 +4753,8 @@ class SchedulerNode(BaseSchedulerNode):
     def cancelled_split_body(self) -> LoopBody | None:
         """
         The loop body cancel_reduction_split gives, without changing self; None
-        where cancel_reduction_split would raise. Fusion checks call this.
+        unless cancel_reduction_split would cancel a split. Fusion checks call
+        this.
         Cached, as scheduling changes neither the split nor its second stage's
         layout.
         """
