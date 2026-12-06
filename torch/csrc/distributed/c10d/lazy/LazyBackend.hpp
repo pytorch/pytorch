@@ -238,6 +238,16 @@ class LazyBackend : public Backend {
   std::shared_ptr<c10::Allocator> getMemAllocator() override {
     return primary_->getMemAllocator();
   }
+  void attachWindowAllocator(
+      const std::shared_ptr<WindowAllocator>& allocator) override {
+    primary_->attachWindowAllocator(allocator);
+  }
+  void registerWindow(void* ptr, size_t size) override {
+    primary_->registerWindow(ptr, size);
+  }
+  void deregisterWindow(void* ptr) override {
+    primary_->deregisterWindow(ptr);
+  }
   at::Tensor allocateTensor(long size, at::TensorOptions options) override {
     return primary_->allocateTensor(size, options);
   }

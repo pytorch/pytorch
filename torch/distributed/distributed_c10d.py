@@ -8213,3 +8213,45 @@ def _new_window(
     """
     pg = group or _get_default_group()
     return pg.new_window(tensor)
+
+
+def _new_mem_pool(
+    groups: list[ProcessGroup],
+    *,
+    device: torch.device | str | int | None = None,
+    allocator: "torch._C._cuda_CUDAAllocator | None" = None,
+    symmetric: bool = False,
+) -> "torch.cuda.MemPool":
+    """
+    Create a ``torch.cuda.MemPool`` whose segments the backends of ``groups``
+    can use for communication.
+
+    With ``symmetric=True``, each segment gets a symmetric window on each group
+    when it is allocated. That is collective: every rank of every group must
+    create the pools in the same order and allocate from each the same sizes
+    in the same order. Freeing a segment removes its windows, which is local to
+    the rank. Do not use ``record_stream`` on the pool's tensors.
+
+    ``groups`` is fixed for the life of the pool. ``register_mem_pool`` and
+    ``deregister_mem_pool`` do nothing for the pool's groups; ``register_mem_pool``
+    on another group raises.
+
+    Args:
+        groups (list[ProcessGroup]): The groups whose backends use the pool.
+        device (torch.device, optional): The CUDA device of the pool. If
+            ``None``, the current device is used.
+        allocator (torch._C._cuda_CUDAAllocator, optional): The allocator of
+            the pool's segments, as for ``torch.cuda.MemPool``. If ``None``,
+            the memory allocator that the groups' backends share is used, for
+            example ``ncclMemAlloc`` for NCCL.
+        symmetric (bool, optional): Whether each segment gets a symmetric
+            window on each group. Default: ``False``.
+    """
+    index = torch.cuda._utils._get_device_index(device, optional=True)
+    cuda = torch.device("cuda", index)
+    backends = [get_backend_impl(group, cuda) for group in groups]
+    window_allocator = torch._C._distributed_c10d._new_window_allocator(
+        backends, index, allocator, symmetric
+    )
+    with torch.cuda.device(index):
+        return torch.cuda.MemPool(window_allocator)

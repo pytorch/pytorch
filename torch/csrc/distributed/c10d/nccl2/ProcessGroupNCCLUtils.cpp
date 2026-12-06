@@ -10,6 +10,7 @@
 #include <c10/util/flat_hash_map.h>
 #include <c10/util/hash.h>
 #include <nccl.h>
+#include <torch/csrc/distributed/c10d/cuda/WindowAllocator.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/Logging.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/NCCLCachingAllocatorHook.hpp>
 #include <algorithm>
@@ -664,10 +665,151 @@ void ProcessGroupNCCL::enableCollectivesTiming() {
 
 void ProcessGroupNCCL::attachMemoryHook() {
   NCCLCachingAllocatorHook::getInstance().registerComm(this);
+  std::lock_guard<std::mutex> lock(window_allocators_mutex_);
+  for (const auto& weak : windowAllocators_) {
+    auto allocator = weak.lock();
+    if (!allocator) {
+      continue;
+    }
+    TORCH_CHECK(
+        allocator->device() == device_.index(),
+        "A MemPool of process group ",
+        name_,
+        " is on cuda:",
+        static_cast<int>(allocator->device()),
+        " but the communicator was created on ",
+        device_);
+    allocator->attach(*this);
+  }
 }
 
 void ProcessGroupNCCL::detachMemoryHook() {
   NCCLCachingAllocatorHook::getInstance().deregisterComm(this);
+  // Left: WindowAllocator windows, and every handle if the communicator is
+  // gone, since NCCL freed them with it.
+  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+  if (nccl_comm_ != nullptr) {
+    for (const auto& [addr, handle] : memoryRegistrationHandles_) {
+      if (handle.winHandle != nullptr) {
+        NCCL_CHECK_IGNORE(
+            nccl_api_,
+            nccl_api_->commWindowDeregister(nccl_comm_, handle.winHandle),
+            "ncclCommWindowDeregister failed for segment");
+      }
+      if (handle.regHandle != nullptr) {
+        NCCL_CHECK_IGNORE(
+            nccl_api_,
+            nccl_api_->commDeregister(nccl_comm_, handle.regHandle),
+            "ncclCommDeregister failed for segment");
+      }
+    }
+  }
+  memoryRegistrationHandles_.clear();
+}
+
+void ProcessGroupNCCL::abortCommAndDetachMemory(
+    std::chrono::milliseconds timeout,
+    std::string_view operation,
+    bool ignoreErrors) {
+  // Abort first, so that detaching makes no NCCL calls. The registration
+  // functions check nccl_comm_ under memory_registration_mutex_, and the abort
+  // holds it, so none of them uses the communicator after the abort frees it.
+  // A window registration that waits for peers also holds it, so the abort
+  // waits for the registration to return.
+  try {
+    std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+    if (nccl_comm_ != nullptr) {
+      if (ignoreErrors) {
+        abortCommIgnoringErrors(*nccl_api_, nccl_comm_, timeout, operation);
+      } else {
+        waitForNcclCompletion(
+            *nccl_api_,
+            nccl_comm_,
+            nccl_api_->commAbort(nccl_comm_),
+            timeout,
+            operation);
+      }
+      nccl_comm_ = nullptr;
+    }
+  } catch (...) {
+    detachMemoryHook();
+    throw;
+  }
+  detachMemoryHook();
+}
+
+bool ProcessGroupNCCL::hasLiveSymmetricSegments() {
+  std::lock_guard<std::mutex> lock(window_allocators_mutex_);
+  return std::ranges::any_of(windowAllocators_, [](const auto& weak) {
+    auto allocator = weak.lock();
+    return allocator && allocator->symmetric() && allocator->hasLiveSegments();
+  });
+}
+
+void ProcessGroupNCCL::attachWindowAllocator(
+    const std::shared_ptr<::c10d::WindowAllocator>& allocator) {
+  const auto device = expectedDevice();
+  TORCH_CHECK(
+      !device.has_value() || device->index() == allocator->device(),
+      "The MemPool is on cuda:",
+      static_cast<int>(allocator->device()),
+      " but process group ",
+      name_,
+      " is bound to ",
+      *device);
+  std::lock_guard<std::mutex> lock(window_allocators_mutex_);
+  std::erase_if(
+      windowAllocators_, [](const auto& weak) { return weak.expired(); });
+  windowAllocators_.emplace_back(allocator);
+}
+
+void ProcessGroupNCCL::registerWindow(void* ptr, size_t size) {
+  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+  // Without a communicator, attachMemoryHook gives the segment its window.
+  if (nccl_comm_ == nullptr) {
+    return;
+  }
+  auto [it, inserted] = memoryRegistrationHandles_.try_emplace(
+      ptr, RegistrationHandle{nullptr, nullptr, size});
+  auto rc = ensureSymmetricWindow(it);
+  if (rc != ncclSuccess && inserted) {
+    memoryRegistrationHandles_.erase(it);
+  }
+  TORCH_CHECK(
+      rc != ncclInvalidUsage,
+      "Cannot give segment ",
+      ptr,
+      " a symmetric window on process group ",
+      name_,
+      ": the communicator does not support symmetric memory (no "
+      "symmetric-capable transport, or NCCL_WIN_ENABLE=0)");
+  TORCH_CHECK(
+      rc == ncclSuccess,
+      "Failed to register segment ",
+      ptr,
+      " as an NCCL symmetric window: ",
+      nccl_api_->getErrorString(rc));
+  it->second.allocatorOwned = true;
+}
+
+void ProcessGroupNCCL::deregisterWindow(void* ptr) {
+  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+  auto it = memoryRegistrationHandles_.find(ptr);
+  if (it == memoryRegistrationHandles_.end() || !it->second.allocatorOwned) {
+    return;
+  }
+  if (nccl_comm_ != nullptr) {
+    NCCL_CHECK_IGNORE(
+        nccl_api_,
+        nccl_api_->commWindowDeregister(nccl_comm_, it->second.winHandle),
+        "ncclCommWindowDeregister failed for segment");
+  }
+  if (it->second.regHandle == nullptr) {
+    memoryRegistrationHandles_.erase(it);
+  } else {
+    it->second.winHandle = nullptr;
+    it->second.allocatorOwned = false;
+  }
 }
 
 void ProcessGroupNCCL::registerAddressLocked(void* addr, size_t len) {
@@ -679,20 +821,25 @@ void ProcessGroupNCCL::registerAddressLocked(void* addr, size_t len) {
       "Failed to register memory with NCCL");
   // The collective NCCL_WIN_COLL_SYMMETRIC upgrade, if any, happens in
   // ensureSymmetricWindow(), keyed by the base recorded here.
-  memoryRegistrationHandles_.emplace(
+  auto [it, inserted] = memoryRegistrationHandles_.try_emplace(
       addr, RegistrationHandle{handle, nullptr, len});
+  if (!inserted) {
+    it->second.regHandle = handle;
+  }
 }
 
 void ProcessGroupNCCL::register_address(
     void* addr,
     size_t len,
     const std::optional<c10::MempoolId_t>& pool) {
+  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
   if (nccl_comm_ == nullptr) {
     return;
   }
-  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+  auto existing = memoryRegistrationHandles_.find(addr);
   TORCH_CHECK(
-      !memoryRegistrationHandles_.count(addr),
+      existing == memoryRegistrationHandles_.end() ||
+          existing->second.regHandle == nullptr,
       "Memory already registered with NCCL");
   registerAddressLocked(addr, len);
   if (!pool) {
@@ -724,42 +871,36 @@ void ProcessGroupNCCL::register_address(
       nccl_api_->getErrorString(rc));
 }
 
-void ProcessGroupNCCL::deregister_address(
-    void* addr,
-    bool from_allocator_hook) {
+void ProcessGroupNCCL::deregister_address(void* addr) {
+  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
   if (nccl_comm_ == nullptr) {
     return;
   }
-  std::lock_guard<std::mutex> lock(memory_registration_mutex_);
   auto it = memoryRegistrationHandles_.find(addr);
   if (it == memoryRegistrationHandles_.end()) {
     return;
   }
-  if (it->second.winHandle != nullptr) {
-    // Tearing the window down is still the least bad option -- the allocator is
-    // about to hand this address range back, and a later allocation reusing it
-    // would silently resolve to the stale window -- but say so loudly: on NCCL
-    // builds where ncclCommWindowDeregister barriers, a rank-divergent free
-    // hangs here, on an allocator thread, holding the allocator's mutex.
-    if (from_allocator_hook) {
-      TORCH_WARN_ONCE(
-          "A symmetric-window segment was freed without deregister_mem_pool() "
-          "being called first, so its NCCL window is being torn down from the "
-          "CUDA allocator hook. That is only safe if every rank frees the same "
-          "segment in the same order; call deregister_mem_pool() from every "
-          "rank before freeing.");
-    }
+  auto& handle = it->second;
+  // ncclCommWindowDeregister is local to the rank, so ranks may free the
+  // segment at different times.
+  if (handle.winHandle != nullptr && !handle.allocatorOwned) {
     NCCL_CHECK_IGNORE(
         nccl_api_,
-        nccl_api_->commWindowDeregister(nccl_comm_, it->second.winHandle),
+        nccl_api_->commWindowDeregister(nccl_comm_, handle.winHandle),
         "ncclCommWindowDeregister failed for segment");
   }
-  NCCL_CHECK(
-      nccl_api_,
-      nccl_comm_,
-      nccl_api_->commDeregister(nccl_comm_, it->second.regHandle),
-      "Failed to deregister memory with NCCL");
-  memoryRegistrationHandles_.erase(it);
+  if (handle.regHandle != nullptr) {
+    NCCL_CHECK(
+        nccl_api_,
+        nccl_comm_,
+        nccl_api_->commDeregister(nccl_comm_, handle.regHandle),
+        "Failed to deregister memory with NCCL");
+  }
+  if (handle.allocatorOwned) {
+    handle.regHandle = nullptr;
+  } else {
+    memoryRegistrationHandles_.erase(it);
+  }
 }
 
 ProcessGroupNCCL::RegistrationMap::iterator ProcessGroupNCCL::
@@ -871,6 +1012,21 @@ constexpr const char* kUninitializedCommError =
 } // namespace
 
 void ProcessGroupNCCL::registerMemPool(at::cuda::MemPool* pool, bool symm) {
+  if (auto allocator = std::dynamic_pointer_cast<::c10d::WindowAllocator>(
+          pool->allocator())) {
+    std::lock_guard<std::mutex> lock(window_allocators_mutex_);
+    TORCH_CHECK(
+        std::ranges::any_of(
+            windowAllocators_,
+            [&](const auto& weak) { return weak.lock() == allocator; }),
+        "The MemPool from dist._new_mem_pool is not on process group ",
+        name_,
+        "; its groups are fixed when it is created");
+    TORCH_CHECK(
+        !symm || allocator->symmetric(),
+        "The MemPool was created by dist._new_mem_pool with symmetric=False");
+    return;
+  }
   if (nccl_comm_ == nullptr) {
     C10_THROW_ERROR(DistBackendError, kUninitializedCommError);
   }
@@ -958,6 +1114,9 @@ void ProcessGroupNCCL::registerMemPool(at::cuda::MemPool* pool, bool symm) {
 }
 
 void ProcessGroupNCCL::deregisterMemPool(at::cuda::MemPool* pool) {
+  if (std::dynamic_pointer_cast<::c10d::WindowAllocator>(pool->allocator())) {
+    return;
+  }
   if (nccl_comm_ == nullptr) {
     C10_THROW_ERROR(DistBackendError, kUninitializedCommError);
   }

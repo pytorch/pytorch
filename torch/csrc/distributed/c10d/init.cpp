@@ -38,6 +38,7 @@
 #ifdef USE_C10D_NCCL
 #include <torch/csrc/distributed/c10d/NCCLCommon.hpp>
 #include <torch/csrc/distributed/c10d/NCCLUtils.hpp>
+#include <torch/csrc/distributed/c10d/cuda/WindowAllocator.hpp>
 #include <torch/csrc/distributed/c10d/nccl/NCCLXStub.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/ProcessGroupNCCL.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/ProcessGroupNCCLLazy.hpp>
@@ -1931,6 +1932,24 @@ instead.)")
       py::arg("group_name"),
       py::arg("device"));
 #endif // NCCL_HAS_SYMMEM_DEVICE_SUPPORT
+
+  module.def(
+      "_new_window_allocator",
+      [](std::vector<c10::intrusive_ptr<::c10d::Backend>> backends,
+         c10::DeviceIndex device,
+         std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator>
+             allocator,
+         bool symmetric)
+          -> std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator> {
+        return ::c10d::WindowAllocator::create(
+            std::move(backends), device, std::move(allocator), symmetric);
+      },
+      py::arg("backends"),
+      py::arg("device"),
+      py::arg("allocator"),
+      py::arg("symmetric"),
+      py::call_guard<py::gil_scoped_release>(),
+      R"(The allocator behind ``torch.distributed._new_mem_pool``.)");
 #endif // USE_C10D_NCCL
 
   auto store =
@@ -4794,6 +4813,14 @@ Returns:
           py::arg("pool"),
           R"(Deregister ``pool`` from this communicator and tear down its segment windows.)")
       .def(
+          "_segment_has_window",
+          [](::c10d::nccl2::ProcessGroupNCCL& self, uintptr_t ptr) {
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            return self.lookupSegmentWindow(reinterpret_cast<void*>(ptr))
+                       .first != nullptr;
+          },
+          py::arg("ptr"))
+      .def(
           "perform_nocolor_split",
           &::c10d::nccl2::ProcessGroupNCCL::performNocolorSplit)
       .def("_comm_ptr", &::c10d::nccl2::ProcessGroupNCCL::getCommPtr)
@@ -4868,6 +4895,15 @@ Returns:
           [](::c10d::nccl2::ProcessGroupNCCLLazy& self, at::Device device) {
             self.getPrimary()->performNocolorSplit(device);
           })
+      .def(
+          "_segment_has_window",
+          [](::c10d::nccl2::ProcessGroupNCCLLazy& self, uintptr_t ptr) {
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            return self.getPrimary()
+                       ->lookupSegmentWindow(reinterpret_cast<void*>(ptr))
+                       .first != nullptr;
+          },
+          py::arg("ptr"))
       .def(
           "register_mem_pool",
           [](::c10d::nccl2::ProcessGroupNCCLLazy& self,

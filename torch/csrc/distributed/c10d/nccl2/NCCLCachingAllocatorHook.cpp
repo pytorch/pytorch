@@ -28,9 +28,9 @@ void ncclCachingAllocatorHookFn(
 }
 
 // registeredComms_ is ordered by pointer, which differs between ranks. Any NCCL
-// call these hooks make that waits on peers (deregister_address tearing down a
-// symmetric window does so on NCCL builds that barrier there) must be issued in
-// the same order everywhere, so order by the group name instead.
+// call these hooks make that waits on peers (register_address giving a segment
+// of a register_mem_pool(symm=True) pool its window) must be issued in the same
+// order everywhere, so order by the group name instead.
 std::vector<ProcessGroupNCCL*> commsForDevice(
     const std::set<ProcessGroupNCCL*>& comms,
     c10::DeviceIndex device) {
@@ -117,7 +117,7 @@ void NCCLCachingAllocatorHook::regDeregMem(
         registeredMemMap_.count(addr), "Memory not registered with NCCL");
     registeredMemMap_.erase(addr);
     for (auto* comm : commsForDevice(registeredComms_, te.device_)) {
-      comm->deregister_address(addr, /*from_allocator_hook=*/true);
+      comm->deregister_address(addr);
     }
   }
 }
