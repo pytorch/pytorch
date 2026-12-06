@@ -632,6 +632,22 @@ class MixOrderReduction:
         ]
 
     @classmethod
+    def loads_stored_elements(
+        cls, snode: BaseSchedulerNode, stores: dict[str, MemoryDep]
+    ) -> bool:
+        """
+        Whether reduction snode, in a mix-order kernel, loads each buffer in
+        stores (normalized deps of the stores in the kernel) only at the element
+        stored in the same iteration: the store cache, keyed by buffer name,
+        can serve only that element.
+        """
+        # cancels any split, as codegen does before the loads
+        loads = cls.reduction_loads(snode)
+        return loads is not None and all(
+            dep.normalize() == stores[dep.name] for dep in loads if dep.name in stores
+        )
+
+    @classmethod
     def reads_as_row_groups(
         cls,
         row_nodes: tuple[BaseSchedulerNode, ...],
@@ -768,16 +784,12 @@ class MixOrderReduction:
             if dep.name in tiles and isinstance(dep, MemoryDep)
         }
         stores = {name: dep.normalize() for name, dep in writes.items()}
-        for snode in outer_reductions:
-            if not snode.used_buffer_names() & tiles:
-                continue
-            # cancels any split, as codegen does before the loads
-            loads = cls.reduction_loads(snode)
-            if loads is None or any(
-                dep.name in tiles and dep.normalize() != stores.get(dep.name)
-                for dep in loads
-            ):
-                return None
+        if len(stores) != len(tiles) or not all(
+            cls.loads_stored_elements(snode, stores)
+            for snode in outer_reductions
+            if snode.used_buffer_names() & tiles
+        ):
+            return None
         return tuple(MemoryDepMatch(writes[dep.name], dep) for dep in reads)
 
     @classmethod
