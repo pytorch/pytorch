@@ -40,12 +40,15 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -582,11 +585,37 @@ struct ExpandableSegment {
   ExpandableSegment operator=(const ExpandableSegment&) = delete;
   ExpandableSegment operator=(ExpandableSegment&&) = delete;
 
+  // Physical pages that were unmapped but not released, so a later map() on
+  // the same device can reuse them instead of paying for release + create.
+  // cuMemRelease and cuMemCreate take a host-wide driver lock, which makes
+  // them the dominant cost of moving pages when every rank on a host does it.
+  struct SparePage {
+    CUmemGenericAllocationHandle handle;
+    size_t size;
+  };
+  using SparePages = std::vector<SparePage>;
+
+  static void releaseSpare(SparePages& spare) {
+    // Runs from a scope guard, so it must not throw.
+    for (const auto& page : spare) {
+#ifdef USE_ROCM
+      C10_CUDA_CHECK_WARN(hipMemRelease(page.handle));
+#else
+      const auto status = DriverAPI::get()->cuMemRelease_(page.handle);
+      if (status != CUDA_SUCCESS) {
+        LOG(ERROR) << "expandable_segments: cuMemRelease of a recycled page "
+                   << "failed with " << status << "; the page leaks.";
+      }
+#endif
+    }
+    spare.clear();
+  }
+
   // begin must be aligned to segment_size_.
   // returns the actual range mapped, which may be
   // greater than requested if size is not aligned to segment_size_.
   // return size of 0 indicates OOM
-  SegmentRange map(SegmentRange range) {
+  SegmentRange map(SegmentRange range, SparePages* spare = nullptr) {
     auto begin = segmentLeft(range.ptr);
     auto end = segmentRight(range.ptr + range.size);
     TORCH_INTERNAL_ASSERT(ptr() + begin * segment_size_ == range.ptr);
@@ -599,6 +628,11 @@ struct ExpandableSegment {
     }
     for (auto i : c10::irange(begin, end)) {
       TORCH_INTERNAL_ASSERT(!handles_.at(i));
+      if (spare && !spare->empty() && spare->back().size == segment_size_) {
+        handles_.at(i) = Handle{.handle = spare->back().handle};
+        spare->pop_back();
+        continue;
+      }
       CUmemGenericAllocationHandle handle = 0;
       CUmemAllocationProp prop = {};
       prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -691,6 +725,51 @@ struct ExpandableSegment {
     unmapHandles(begin, end);
     mapped_size_ -= (end - begin) * segment_size_;
     return rangeFromHandles(begin, end);
+  }
+
+  // Like unmap, but hands the pages to spare while their old addresses stay
+  // mapped, so kernels still queued against them keep working. The range
+  // stays reserved until releaseAliases unmaps it.
+  SegmentRange detach(SegmentRange range, size_t max_size, SparePages* spare) {
+    TORCH_INTERNAL_ASSERT(!ipcEnabled());
+    auto begin = segmentRight(range.ptr);
+    auto end = segmentLeft(range.ptr + range.size);
+    if (begin >= end) {
+      return SegmentRange{range.ptr, 0};
+    }
+    if (max_size < (end - begin) * segment_size_) {
+      begin = end - numSegments(max_size);
+      if (begin == end) {
+        return SegmentRange{range.ptr, 0};
+      }
+    }
+    for (auto i : c10::irange(begin, end)) {
+      auto& h = handles_.at(i);
+      TORCH_INTERNAL_ASSERT(
+          h.has_value() && h->mapped && !h->aliased && !h->shareable_handle);
+      spare->push_back(SparePage{.handle = h->handle, .size = segment_size_});
+      h->aliased = true;
+    }
+    mapped_size_ -= (end - begin) * segment_size_;
+    return rangeFromHandles(begin, end);
+  }
+
+  // Unmaps a range from detach. The caller must know the GPU is done with it.
+  void releaseAliases(SegmentRange range) {
+    auto begin = segmentLeft(range.ptr);
+    auto end = segmentRight(range.ptr + range.size);
+    for (auto i : c10::irange(begin, end)) {
+      TORCH_INTERNAL_ASSERT(handles_.at(i) && handles_.at(i)->aliased);
+      handles_.at(i) = std::nullopt;
+    }
+    cuda::CUDAGuard device_guard(device_);
+#ifdef USE_ROCM
+    C10_CUDA_CHECK(hipMemUnmap(range.ptr, range.size));
+#else
+    C10_CUDA_DRIVER_CHECK(DriverAPI::get()->cuMemUnmap_(
+        reinterpret_cast<CUdeviceptr>(range.ptr), range.size));
+#endif
+    trimHandles();
   }
 
   // Setup IPC sharing for range.
@@ -1065,6 +1144,7 @@ struct ExpandableSegment {
       auto& maybe_handle = handles_.at(i);
       TORCH_INTERNAL_ASSERT(maybe_handle.has_value());
       Handle h = *maybe_handle;
+      TORCH_INTERNAL_ASSERT(!h.aliased);
       maybe_handle = std::nullopt;
       if (h.mapped) {
 #ifdef USE_ROCM
@@ -1136,6 +1216,9 @@ struct ExpandableSegment {
     // False for handles imported via fromShared but not yet cuMemMap'd, so
     // unmapHandles can skip cuMemUnmap on ranges that were never mapped.
     bool mapped = false;
+    // Set by detach: the address is still mapped, but the handle now belongs
+    // to another mapping and must not be released from here.
+    bool aliased = false;
   };
   struct ShareHeader {
     // Explicit padding preserves the v3 layout and stable byte-string keys.
@@ -1167,12 +1250,26 @@ struct ExpandableSegment {
   static bool ipcEnabled() {
     return false;
   }
-  SegmentRange map(SegmentRange range) {
+  struct SparePage {
+    size_t size;
+  };
+  using SparePages = std::vector<SparePage>;
+  static void releaseSpare(SparePages& /*spare*/) {}
+  SegmentRange map(
+      SegmentRange /*range*/,
+      SparePages* /*spare*/ = nullptr) {
     return SegmentRange(nullptr, 0);
   }
   SegmentRange unmap(SegmentRange range) {
     return SegmentRange(nullptr, 0);
   }
+  SegmentRange detach(
+      SegmentRange /*range*/,
+      size_t /*max_size*/,
+      SparePages* /*spare*/) {
+    return SegmentRange(nullptr, 0);
+  }
+  void releaseAliases(SegmentRange /*range*/) {}
   SegmentRange share(SegmentRange range, std::ostream& ss) {
     return SegmentRange(nullptr, 0);
   }
@@ -1652,6 +1749,29 @@ class DeviceCachingAllocator {
 
   // record used memory.
   size_t total_allocated_memory = 0;
+
+  // Pages unmapped by the recycler, waiting for the mapping that follows it.
+  // Empty outside try_allocate_expandable_block.
+  ExpandableSegment::SparePages recycled_pages_;
+
+  // Blocks whose pages were handed to a new mapping by alias_block while
+  // their own addresses stay mapped. Each is allocated, so nothing merges into
+  // or maps over it, until its fence, recorded on its stream when its pages
+  // were taken, completes and the address is unmapped.
+  struct AliasedBlock {
+    Block* block;
+    EventPool::Event fence;
+  };
+  std::vector<AliasedBlock> aliased_blocks_;
+  // Lifetime high-water of allocated bytes. Unlike stats.allocated_bytes peak,
+  // resetPeakStats() does not touch it, since telemetry calls that every
+  // reporting interval.
+  size_t allocated_high_water_{0};
+  // Same, for the large pool only: the budget leaves the small pool out.
+  size_t large_allocated_high_water_{0};
+  // Last cudaMemGetInfo sample, for the headroom check.
+  size_t headroom_device_total_{0};
+  size_t headroom_other_used_{0};
 
   cudaDeviceProp device_prop{};
 
@@ -2450,6 +2570,9 @@ class DeviceCachingAllocator {
     });
     if (block->size >= AcceleratorAllocatorConfig::max_split_size())
       stats.oversize_allocations.increase(1);
+    allocated_high_water_ = std::max(allocated_high_water_, current_allocated());
+    large_allocated_high_water_ = std::max(
+        large_allocated_high_water_, large_pool_stat(stats.allocated_bytes));
 
     auto allocated_bytes_gauge =
         STATIC_GAUGE(pytorch.CUDACachingAllocator.allocated_bytes);
@@ -3874,12 +3997,73 @@ class DeviceCachingAllocator {
   // may be composed of free and unmapped segments
   // returns nullptr if no segment can ever be large enough to fit size, i.e.
   // size exceeds the per-stream expandable-segment reserve
+  // Of the free/unmapped runs that can hold size, the one that needs the
+  // fewest newly mapped bytes. Sets map_bytes to those bytes, or to the whole
+  // rounded request when no run fits, and fills window with the run's blocks.
+  // NOLINTNEXTLINE(facebook-hte-NullableReturn)
+  Block* best_expandable_window(
+      c10::DeviceIndex device,
+      cudaStream_t stream,
+      BlockPool* pool,
+      size_t size,
+      size_t* map_bytes,
+      c10::SmallVector<Block*, 8>* window) {
+    Block key(device, stream, 0);
+    const size_t page = pool->is_small
+        ? kSmallBuffer
+        : AcceleratorAllocatorConfig::large_segment_size();
+    auto allocatable = [](Block* b) {
+      return b && !b->allocated && b->event_count == 0 &&
+          b->stream_uses.empty();
+    };
+    Block* best = nullptr;
+    size_t best_bytes = std::numeric_limits<size_t>::max();
+    for (auto it = pool->unmapped.lower_bound(&key);
+         it != pool->unmapped.end() && (*it)->stream == stream;
+         ++it) {
+      Block* c = *it;
+      if (allocatable(c->prev)) {
+        c = c->prev;
+      }
+      size_t bytes = 0;
+      size_t lacking = 0;
+      for (Block* b = c; bytes < size && allocatable(b); b = b->next) {
+        if (!b->mapped) {
+          const size_t take = std::min(b->size, size - bytes);
+          lacking += (take + page - 1) / page * page;
+        }
+        bytes += b->size;
+      }
+      if (bytes >= size && lacking < best_bytes) {
+        best = c;
+        best_bytes = lacking;
+      }
+    }
+    if (best && window) {
+      size_t bytes = 0;
+      for (Block* b = best; bytes < size; b = b->next) {
+        window->push_back(b);
+        bytes += b->size;
+      }
+    }
+    if (map_bytes) {
+      *map_bytes = best ? best_bytes : (size + page - 1) / page * page;
+    }
+    return best;
+  }
+
   Block* find_expandable_block(
       c10::DeviceIndex device,
       cudaStream_t stream,
       BlockPool* pool,
       size_t size) {
     Block key(device, stream, 0);
+    if (recycle_enabled() && !pool->owner_PrivatePool) {
+      if (Block* best = best_expandable_window(
+              device, stream, pool, size, nullptr, nullptr)) {
+        return best;
+      }
+    }
 
     auto allocatable = [](Block* b) {
       return b && !b->allocated && b->event_count == 0 &&
@@ -3942,8 +4126,8 @@ class DeviceCachingAllocator {
     TORCH_INTERNAL_ASSERT(
         !to_map->context_when_allocated); // unmapped blocks should not keep
                                           // history
-    auto mapped_range =
-        to_map->expandable_segment_->map(SegmentRange{to_map->ptr, size});
+    auto mapped_range = to_map->expandable_segment_->map(
+        SegmentRange{to_map->ptr, size}, &recycled_pages_);
     // failed to map the memory
     if (mapped_range.size == 0) {
       return false;
@@ -4034,18 +4218,333 @@ class DeviceCachingAllocator {
     return tail;
   }
 
+  // Reads a non-negative MiB count from the environment. Unset or malformed
+  // values read as 0 (disabled) rather than throwing from inside malloc.
+  static size_t env_mib(const char* name) {
+    const auto val = c10::utils::get_env(name);
+    if (!val.has_value() || val->empty()) {
+      return 0;
+    }
+    size_t mib = 0;
+    const char* last = val->data() + val->size();
+    const auto [ptr, ec] = std::from_chars(val->data(), last, mib);
+    if (ec != std::errc() || ptr != last ||
+        mib > (std::numeric_limits<size_t>::max() >> 20)) {
+      LOG(WARNING) << name << "=" << *val
+                   << " is not a non-negative integer; treating it as 0.";
+      return 0;
+    }
+    return mib << 20;
+  }
+
+  // Reserved bytes allowed above the allocated high-water before the
+  // allocator recycles free pages instead of growing. 0 disables recycling.
+  static size_t recycle_budget() {
+    static const size_t budget = env_mib("PYTORCH_CUDA_RECYCLE_BUDGET_MB");
+    return budget;
+  }
+
+  // Device memory to keep free. Growth that would cut into it recycles idle
+  // pages instead, so recycling costs nothing until the device is nearly
+  // full. 0 disables.
+  static size_t recycle_headroom() {
+    static const size_t headroom = env_mib("PYTORCH_CUDA_RECYCLE_HEADROOM_MB");
+    return headroom;
+  }
+
+  // Recycled pages keep their handles, which are created without IPC handle
+  // types, so recycling is off when segments export them.
+  static bool recycle_enabled() {
+    return (recycle_budget() > 0 || recycle_headroom() > 0) &&
+        !ExpandableSegment::ipcEnabled();
+  }
+
+  // Bytes of a `bytes`-byte mapping that would come out of the headroom.
+  // Asks the driver only once the last sample of memory used outside this
+  // allocator puts the mapping within twice the headroom of capacity.
+  size_t headroom_shortfall(size_t bytes) {
+    const size_t headroom = recycle_headroom();
+    if (headroom_device_total_ != 0 &&
+        total_allocated_memory + bytes + headroom_other_used_ + 2 * headroom <=
+            headroom_device_total_) {
+      return 0;
+    }
+    size_t free = 0;
+    size_t total = 0;
+    {
+      c10::cuda::CUDAGuard device_guard(device_id);
+      C10_CUDA_CHECK(cudaMemGetInfo(&free, &total));
+    }
+    headroom_device_total_ = total;
+    const size_t used = total - free;
+    headroom_other_used_ =
+        used > total_allocated_memory ? used - total_allocated_memory : 0;
+    return bytes + headroom > free ? std::min(bytes, bytes + headroom - free)
+                                   : 0;
+  }
+
+  size_t current_allocated() const {
+    return static_cast<size_t>(
+        stats.allocated_bytes[static_cast<size_t>(StatType::AGGREGATE)]
+            .current);
+  }
+
+  template <typename StatArray>
+  static size_t large_pool_stat(const StatArray& stat) {
+    return static_cast<size_t>(
+        stat[static_cast<size_t>(StatType::LARGE_POOL)].current);
+  }
+
+  // Large-pool reserved size that a mapping for `request` more allocated
+  // bytes may not push past without recycling first. The small pool does not
+  // count against the budget.
+  size_t recycle_limit(size_t request) const {
+    return std::max(
+               large_allocated_high_water_,
+               large_pool_stat(stats.allocated_bytes) + request) +
+        recycle_budget();
+  }
+
+  // Bytes of a mapped_size-byte mapping for a size-byte request that would
+  // push reserved past its budget or cut into the headroom.
+  size_t recycle_shortfall(size_t size, size_t mapped_size) {
+    size_t needed = 0;
+    if (recycle_budget() > 0) {
+      const size_t limit = recycle_limit(size);
+      const size_t reserved = large_pool_stat(stats.reserved_bytes);
+      if (reserved + mapped_size > limit) {
+        needed = reserved + mapped_size - limit;
+      }
+    }
+    if (recycle_headroom() > 0 && mapped_size > 0) {
+      needed = std::max(needed, headroom_shortfall(mapped_size));
+    }
+    return needed;
+  }
+
+  /**
+   * Unmap free-but-mapped pages so they can be re-mapped where they are
+   * actually needed, instead of growing reserved memory.
+   *
+   * An expandable segment decouples physical pages from address space, and a
+   * free block holds no live data, so moving its pages costs only page-table
+   * work -- no copying. Without this the allocator grows the segment even when
+   * tens of GiB sit free in the same pool, and because reserved is a
+   * high-water mark that is only released by emptyCache(), that growth is
+   * permanent.
+   *
+   * Only the bytes that would push reserved past its budget or cut into the
+   * headroom are unmapped, or with whole_mapping every page the mapping
+   * lacks, and the physical pages are kept in recycled_pages_ for the mapping
+   * that follows. Page moves take a host-wide driver lock, so their volume is
+   * the whole cost of this policy.
+   *
+   * Returns bytes unmapped. Recycling strictly reduces mapped memory, so
+   * failing to find enough simply falls through to normal growth: this can
+   * never turn an allocation that would have succeeded into an OOM.
+   */
+  size_t recycle_free_mapped_pages(
+      BlockPool& pool,
+      cudaStream_t stream,
+      size_t size,
+      const std::shared_ptr<GatheredContext>& ctx,
+      bool whole_mapping = false) {
+    // CUDA graph pools keep their memory at fixed addresses for replay, and
+    // their accounting assumes pages only leave through release, not reuse.
+    // While any graph is capturing, recording or waiting on events can
+    // invalidate the capture, so nothing is recycled, the same way malloc
+    // skips process_events then.
+    if (!recycle_enabled() || pool.owner_PrivatePool ||
+        capture_tracker_.hasActiveCaptures()) {
+      return 0;
+    }
+    // The small pool's 2 MiB pages cost as much to move as large ones for a
+    // sliver of the memory, so it only recycles to stay off a flush.
+    if (pool.is_small && !whole_mapping) {
+      return 0;
+    }
+    // Reserved is a ratchet, so only a mapping that pushes it past its limit
+    // changes the peak; below that the pages are already paid for. The range
+    // the mapping lands in often starts with free pages that are already
+    // mapped, so only the whole pages it lacks count, and none of its own
+    // pages may be taken to fill it.
+    size_t mapped_size = 0;
+    c10::SmallVector<Block*, 8> window;
+    best_expandable_window(
+        device_id, stream, &pool, size, &mapped_size, &window);
+    const size_t needed =
+        whole_mapping ? mapped_size : recycle_shortfall(size, mapped_size);
+    if (needed == 0) {
+      return 0;
+    }
+    std::vector<Block*> candidates = idle_mapped_blocks(pool);
+    for (Block* block : window) {
+      auto it = std::find(candidates.begin(), candidates.end(), block);
+      if (it != candidates.end()) {
+        candidates.erase(it);
+      }
+    }
+    // Same stream first, since stream order already puts the new owner's
+    // kernels after the old ones. Then largest-first, to touch as few blocks
+    // as possible.
+    std::sort(
+        candidates.begin(), candidates.end(), [stream](Block* a, Block* b) {
+          if ((a->stream == stream) != (b->stream == stream)) {
+            return a->stream == stream;
+          }
+          return a->size > b->size;
+        });
+    const size_t mapped_before = total_allocated_memory;
+    for (Block* block : candidates) {
+      const size_t unmapped = mapped_before - total_allocated_memory;
+      if (unmapped >= needed) {
+        break;
+      }
+      // The fence alias_block records on another stream follows every kernel
+      // queued there before the free, so waiting on it orders the new owner
+      // after them on the GPU.
+      if (alias_block(block, ctx, needed - unmapped) > 0 &&
+          block->stream != stream) {
+        C10_CUDA_CHECK(
+            cudaStreamWaitEvent(stream, *aliased_blocks_.back().fence, 0));
+      }
+    }
+    return mapped_before - total_allocated_memory;
+  }
+
+  std::vector<Block*> idle_mapped_blocks(BlockPool& pool) {
+    std::vector<Block*> blocks;
+    for (Block* block : pool.blocks) {
+      if (block->expandable_segment_ && block->mapped && !block->allocated &&
+          block->event_count == 0 && block->stream_uses.empty()) {
+        blocks.push_back(block);
+      }
+    }
+    return blocks;
+  }
+
+  // Moves the last pages of a free block, up to max_size, to recycled_pages_
+  // without waiting for its stream, and parks the block until a fence
+  // recorded on its stream now completes. Returns bytes moved. The caller
+  // must order the stream that maps the pages after that fence.
+  size_t alias_block(
+      Block* block,
+      const std::shared_ptr<GatheredContext>& context,
+      size_t max_size) {
+    auto range = block->expandable_segment_->detach(
+        SegmentRange{block->ptr, block->size}, max_size, &recycled_pages_);
+    if (range.size == 0) {
+      return 0;
+    }
+    block->pool->erase_from_blocks(block);
+    split_off_range(block, range);
+    block->allocated = true;
+    block->mapped = false;
+    block->requested_size = 0;
+    auto fence = create_event_internal(device_id);
+    C10_CUDA_CHECK(cudaEventRecord(*fence, block->stream));
+    aliased_blocks_.push_back({block, std::move(fence)});
+    record_unmap(block, context);
+    return range.size;
+  }
+
+  // Returns an aliased block whose old address is unmapped to the pool.
+  void finish_alias_release(Block* block) {
+    block->allocated = false;
+    try_merge_blocks(block, block->prev, *block->pool);
+    try_merge_blocks(block, block->next, *block->pool);
+    block->pool->unmapped.insert(block);
+  }
+
+  // Unmaps the old addresses of aliased blocks whose fence completed, or all
+  // of them after waiting when wait is set.
+  void release_aliased_blocks(bool wait) {
+    // Fences on one stream complete in order, so once one is pending the
+    // later ones on that stream need no query.
+    c10::SmallVector<cudaStream_t, 4> pending;
+    auto done = std::remove_if(
+        aliased_blocks_.begin(), aliased_blocks_.end(), [&](AliasedBlock& a) {
+          if (wait) {
+            C10_CUDA_CHECK(cudaEventSynchronize(*a.fence));
+          } else {
+            if (std::find(pending.begin(), pending.end(), a.block->stream) !=
+                pending.end()) {
+              return false;
+            }
+            cudaError_t err = C10_CUDA_ERROR_HANDLED(cudaEventQuery(*a.fence));
+            if (err == cudaErrorNotReady) {
+              (void)cudaGetLastError();
+              pending.push_back(a.block->stream);
+              return false;
+            }
+            C10_CUDA_CHECK(err);
+          }
+          a.block->expandable_segment_->releaseAliases(
+              SegmentRange{a.block->ptr, a.block->size});
+          finish_alias_release(a.block);
+          return true;
+        });
+    aliased_blocks_.erase(done, aliased_blocks_.end());
+  }
+
   Block* try_allocate_expandable_block(
       c10::DeviceIndex device,
       cudaStream_t stream,
       BlockPool* pool,
       size_t size,
       const std::shared_ptr<GatheredContext>& ctx) {
+    // Aliased blocks hold no memory, only addresses, so they are returned to
+    // the pool only when a mapping might want those addresses.
+    if (!aliased_blocks_.empty() && !capture_tracker_.hasActiveCaptures()) {
+      release_aliased_blocks(/*wait=*/false);
+    }
+    // Recycle before growing. Must run before find_expandable_block, since
+    // recycling mutates the pool and would invalidate its returned candidate.
+    recycle_free_mapped_pages(*pool, stream, size, ctx);
+    // Pages the mapping below did not take, including on failure, must not
+    // outlive this call: they are not counted in reserved memory.
+    auto release_spare = c10::make_scope_exit(
+        [this]() { ExpandableSegment::releaseSpare(recycled_pages_); });
+
     Block* candidate = find_expandable_block(device, stream, pool, size);
     if (!candidate) {
       // No segment can ever be large enough for this allocation; fail the same
       // way an exhausted device does so the caller runs the normal OOM path.
       return nullptr;
     }
+    if (Block* block = map_expandable_range(candidate, size, ctx)) {
+      return block;
+    }
+    if (!empty_cache_lite(*pool, stream, size, ctx)) {
+      return nullptr;
+    }
+    candidate = find_expandable_block(device, stream, pool, size);
+    return candidate ? map_expandable_range(candidate, size, ctx) : nullptr;
+  }
+
+  // A lighter emptyCache() for a mapping the device has no room for, tried
+  // before the caller falls back to release_cached_blocks. That waits on every
+  // stream and unmaps every free page, which the job then maps back. This
+  // takes only the pages the mapping lacks from idle blocks in its pool,
+  // aliasing busy ones instead of syncing, and keeps them in
+  // recycled_pages_ for the mapping. Returns whether it took any.
+  bool empty_cache_lite(
+      BlockPool& pool,
+      cudaStream_t stream,
+      size_t size,
+      const std::shared_ptr<GatheredContext>& ctx) {
+    return recycle_free_mapped_pages(
+               pool, stream, size, ctx, /*whole_mapping=*/true) > 0;
+  }
+
+  // Maps the unmapped blocks of the run starting at candidate until it holds
+  // size bytes, and takes the result out of the pool. Returns nullptr if the
+  // device runs out of memory.
+  // NOLINTNEXTLINE(facebook-hte-NullableReturn)
+  Block* map_expandable_range(
+      Block* candidate,
+      size_t size,
+      const std::shared_ptr<GatheredContext>& ctx) {
     // Candidate is now a list free/unmapped blocks with at least size room:
     // unmapped -> null
     // unmapped -> free -> *
@@ -4068,7 +4567,7 @@ class DeviceCachingAllocator {
       }
       candidate = new_candidate;
     }
-    pool->erase_from_blocks(candidate);
+    candidate->pool->erase_from_blocks(candidate);
     return candidate;
   }
 
@@ -4658,6 +5157,7 @@ class DeviceCachingAllocator {
       // First ensure that all blocks that can't currently be allocated due to
       // outstanding events are returned to the pool.
       synchronize_and_free_events(context);
+      release_aliased_blocks(/*wait=*/true);
 
       // Free all non-split cached blocks to system allocator
       release_blocks(large_blocks, context);
@@ -4772,8 +5272,19 @@ class DeviceCachingAllocator {
       return;
     }
     block->pool->erase_from_blocks(block);
+    split_off_range(block, unmapped);
+    block->mapped = false;
+    record_unmap(block, context);
 
-    ptrdiff_t before_size = unmapped.ptr - static_cast<char*>(block->ptr);
+    try_merge_blocks(block, block->prev, *block->pool);
+    try_merge_blocks(block, block->next, *block->pool);
+    block->pool->unmapped.insert(block);
+  }
+
+  // Shrinks a free block, already out of its pool, to range, returning the
+  // pages on either side to the pool as free blocks.
+  void split_off_range(Block* block, SegmentRange range) {
+    ptrdiff_t before_size = range.ptr - static_cast<char*>(block->ptr);
     if (before_size > 0) {
       // prev? -> before_free -> block
       Block* before_free = new Block(
@@ -4784,7 +5295,7 @@ class DeviceCachingAllocator {
       block->pool->insert_into_blocks(before_free);
     }
 
-    auto after_size = block->size - (before_size + unmapped.size);
+    auto after_size = block->size - (before_size + range.size);
     if (after_size > 0) {
       // block -> after_free -> next?
       Block* after_free = new Block(
@@ -4792,30 +5303,30 @@ class DeviceCachingAllocator {
           block->stream,
           after_size,
           block->pool,
-          unmapped.ptr + unmapped.size);
+          range.ptr + range.size);
       after_free->expandable_segment_ = block->expandable_segment_;
       after_free->registration_counter = block->registration_counter;
       after_free->splice(block, block->next);
       block->pool->insert_into_blocks(after_free);
     }
 
-    block->ptr = unmapped.ptr;
-    block->size = unmapped.size;
-    block->mapped = false;
+    block->ptr = range.ptr;
+    block->size = range.size;
+  }
 
-    try_merge_blocks(block, block->prev, *block->pool);
-    try_merge_blocks(block, block->next, *block->pool);
-    block->pool->unmapped.insert(block);
-
+  // Accounts for block's pages leaving reserved memory.
+  void record_unmap(
+      Block* block,
+      const std::shared_ptr<GatheredContext>& context) {
     // update statistics
-    total_allocated_memory -= unmapped.size;
+    total_allocated_memory -= block->size;
     StatTypes stat_types = get_stat_types_for_pool(*block->pool);
     for_each_selected_stat_type(stat_types, [&](size_t stat_type) {
-      stats.reserved_bytes[stat_type].decrease(unmapped.size);
+      stats.reserved_bytes[stat_type].decrease(block->size);
       if (block->pool->owner_PrivatePool) {
         auto _mempool_id = block->pool->owner_MempoolId();
         stats.reserved_bytes_by_private_pools[_mempool_id][stat_type].decrease(
-            unmapped.size);
+            block->size);
       }
     });
     auto reserved_bytes_gauge =
@@ -4834,8 +5345,8 @@ class DeviceCachingAllocator {
     stats.num_device_free++;
     record_trace(
         TraceEntry::SEGMENT_UNMAP,
-        int64_t(unmapped.ptr),
-        unmapped.size,
+        int64_t(block->ptr),
+        block->size,
         block->stream,
         block->device,
         block->pool->owner_MempoolId(),
