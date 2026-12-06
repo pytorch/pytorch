@@ -598,7 +598,7 @@ class ComboKernelTests(TestCase):
             self.assertEqual(torch.compile(fn)(*inps), fn(*inps))
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 3)
 
-    @requires_cuda_and_triton
+    @requires_gpu_and_triton
     @parametrize("bias_kind", ("causal", "alibi"))
     def test_source_independent_masks_stay_local(self, bias_kind):
         def make_bias(q):
@@ -2108,7 +2108,6 @@ class ComboKernelDynamicShapesTests(TestCase):
         self.assertEqual(out_eager, out_compiled)
         self.assertTrue(4 < torch._inductor.metrics.generated_kernel_count <= 10)
 
-    @skipIfXpu(msg="https://github.com/pytorch/pytorch/issues/181863")
     @requires_gpu_and_triton
     def test_dynamic_shapes_mutated(self):
         # combo kernel dispatch strategy: round robin
