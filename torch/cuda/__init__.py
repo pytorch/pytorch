@@ -41,6 +41,7 @@ from .graphs import (
     make_graphed_callables,
 )
 from .green_contexts import GreenContext
+from .localized_tensor import localize
 from .streams import Event, execute_on_streams, ExternalStream, Stream
 
 
@@ -2263,6 +2264,7 @@ __all__ = [
     "is_tf32_supported",
     "jiterator",
     "list_gpu_processes",
+    "localize",
     "make_graphed_callables",
     "manual_seed",
     "manual_seed_all",
