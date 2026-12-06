@@ -418,8 +418,14 @@ def _reduction_start_offset() -> sympy.Expr:
 # result's shape. Addresses that indexing() already broadcast (expand_str is
 # set) keep the gather.
 #
-# The rewrite targets async copies, which NVIDIA GPUs have from SM80. The width
-# and run-length limits below were tuned on B200.
+# Triton keeps every lane of such a gather: nothing removes the repeated
+# addresses, so the software pipeliner stages one async copy per element
+# through a full-tile shared-memory buffer. Triton leaves this narrowing to the
+# code generator; a compiler pass for loads invariant along a whole dimension
+# (triton-lang/triton#11530) was declined.
+#
+# The rewrite is enabled from SM80, the oldest NVIDIA architecture it was
+# measured on (A100). The width and run-length limits below were tuned on B200.
 _RUN_LOAD_MIN_CC = 80
 # Wider expanded tiles increased spills or slowed some kernels.
 _RUN_LOAD_MAX_WIDTH = 8192
@@ -5259,8 +5265,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             or free_symbol_is_type(index, SymT.TMP)
         ):
             return None
-        # NVIDIA only (async copies from SM80); XPU and ROCm keep the gather
-        # until measured.
+        # NVIDIA only, from SM80 (measured on A100, H100 and B200); XPU and
+        # ROCm keep the gather until measured.
         device = V.graph.current_device
         if (
             device is None
