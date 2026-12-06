@@ -10,10 +10,14 @@
 #include <torch/csrc/autograd/utils/error_messages.h>
 
 #include <ATen/ATen.h>
+#include <ATen/FakeTensor.h>
 #include <ATen/FuncTorchTLS.h>
 #include <ATen/FunctionalTensorWrapper.h>
 #include <ATen/MemoryOverlap.h>
+#include <c10/core/impl/FakeTensorModeTLS.h>
+#include <c10/core/impl/LocalDispatchKeySet.h>
 #include <c10/util/Exception.h>
+#include <c10/util/ScopeExit.h>
 
 #include <memory>
 #include <mutex>
@@ -49,6 +53,7 @@ DifferentiableViewMeta::DifferentiableViewMeta(
       creation_meta_(creation_meta) {
   is_view_ = true;
   if (backward_info_.has_value()) {
+    view_chain_override_ = at::getDeterministicAlgorithmsOverride();
     self_impl->set_version_counter(
         impl::version_counter(backward_info_.value().base_));
     attr_version_ = self_impl->version_counter().current_version();
@@ -471,10 +476,30 @@ struct MultiOutputViewMarkerRegisterer {
 };
 MultiOutputViewMarkerRegisterer registerMultiOutputViewMarker;
 
+namespace {
+
+c10::intrusive_ptr<at::TensorImpl> shallow_copy_for_data(
+    const at::TensorBase& self,
+    const c10::VariableVersion& version_counter,
+    bool allow_tensor_metadata_change) {
+  if (self.is_fake() &&
+      !c10::impl::tls_is_dispatch_key_excluded(c10::DispatchKey::Fake) &&
+      !c10::impl::FakeTensorModeTLS::in_kernel_invocation()) {
+    return at::impl::fake_tensor_data(
+               at::Tensor(self), version_counter, allow_tensor_metadata_change)
+        .getIntrusivePtr();
+  }
+  return self.unsafeGetTensorImpl()->shallow_copy_and_detach(
+      version_counter, allow_tensor_metadata_change);
+}
+
+} // namespace
+
 at::TensorBase VariableHooks::variable_data(const at::TensorBase& self) const {
   TORCH_CHECK(
       self.defined(), "cannot call variable_data() on undefined tensor");
-  auto self_impl_copy = self.unsafeGetTensorImpl()->shallow_copy_and_detach(
+  auto self_impl_copy = shallow_copy_for_data(
+      self,
       /*version_counter=*/0,
       /*allow_tensor_metadata_change=*/false);
   self_impl_copy->set_autograd_meta(nullptr);
@@ -483,7 +508,8 @@ at::TensorBase VariableHooks::variable_data(const at::TensorBase& self) const {
 
 at::TensorBase VariableHooks::tensor_data(const at::TensorBase& self) const {
   TORCH_CHECK(self.defined(), "cannot call tensor_data() on undefined tensor");
-  auto self_impl_copy = self.unsafeGetTensorImpl()->shallow_copy_and_detach(
+  auto self_impl_copy = shallow_copy_for_data(
+      self,
       /*version_counter=*/self.unsafeGetTensorImpl()->version_counter(),
       /*allow_tensor_metadata_change=*/
       self.unsafeGetTensorImpl()->allow_tensor_metadata_change());
@@ -729,6 +755,19 @@ const c10::intrusive_ptr<torch::autograd::Node>& VariableHooks::grad_fn(
       // TODO: Potentially the following logic can be replaced by special logic
       // in VariableType_x.cpp
       //       that would provide a way to recreate the grad_fn chain.
+      //
+      // The rebuilt node represents the original view chain on the mutated
+      // base. Neither the policy at this read nor a prior rebuild belongs to
+      // it. See Note [Scoped deterministic algorithms].
+      const auto& base_grad_fn = view_info.base_.grad_fn();
+      const auto previous_override = at::getDeterministicAlgorithmsOverride();
+      at::setDeterministicAlgorithmsOverride(at::stricterDeterministicOverride(
+          diff_view_meta->view_chain_override(),
+          base_grad_fn ? base_grad_fn->deterministic_algorithms_override()
+                       : std::nullopt));
+      auto restore_override = c10::make_scope_exit([&previous_override]() {
+        at::setDeterministicAlgorithmsOverride(previous_override);
+      });
       if (view_info.has_view_fn()) {
         auto& view_fn = view_info.view_fn();
         Tensor diff_view;

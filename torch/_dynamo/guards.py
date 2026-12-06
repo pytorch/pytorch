@@ -50,7 +50,11 @@ from weakref import ReferenceType
 import torch
 import torch.overrides
 import torch.utils._device
-from torch._C._dynamo.eval_frame import code_framelocals_names
+from torch._C._dynamo.eval_frame import (
+    _invalidate_cache_entry,
+    _update_diff_guard_root_manager,
+    code_framelocals_names,
+)
 from torch._C._dynamo.guards import (
     check_obj_id,
     check_type_id,
@@ -86,13 +90,39 @@ from torch._C._functorch import (
     is_batchedtensor,
     is_functorch_wrapped_tensor,
 )
-from torch._dynamo.package import (
-    _globals_module,
-    _Missing,
-    _PRUNED_VALUE_PID,
-    FunctionPicklerBase,
-    SerializedCode,
+from torch._dynamo._code_source import _globals_module
+from torch._dynamo._function_pickler import FunctionPicklerBase
+from torch._dynamo._guard_check_specs import (
+    _constant_subclass_base_value,
+    _guard_create_fn_keyword,
+    _validate_default_subclass_metadata_guard,
+    check_closure,
+    check_dtensor_spec,
+    check_opaque_obj,
+    check_subclass_metadata,
+    extract_closure,
+    extract_dtensor_spec,
+    extract_opaque_obj,
+    extract_subclass_metadata,
+    extract_tensor_metadata,
+    GuardCheckSpec,
+    register_guard_check_spec,
+    skip_guard_check_spec,
+    unsupported_guard_check_spec,
 )
+from torch._dynamo._guard_source_lookup import (
+    _GuardSourceLookupError,
+    _raise_if_unavailable_guard_source,
+)
+from torch._dynamo._guards_pickle_support import (
+    _FAKE_TENSOR_OWNED_ATTRIBUTES,
+    _get_unsupported_types,
+    _is_shared_constant,
+    _live_builtins,
+    _NN_MODULE_STATE_ATTRS,
+    _pickles_from_dict,
+)
+from torch._dynamo.package import _Missing, _PRUNED_VALUE_PID, SerializedCode
 from torch._dynamo.source import (
     get_global_source_name,
     get_local_source_name,
@@ -124,21 +154,23 @@ from torch._guards import (
 )
 from torch._library.custom_ops import CustomOpDef, OPDEFS
 from torch._library.fake_class_registry import FakeScriptObject
-from torch._library.opaque_object import get_opaque_obj_info, is_opaque_constant_type
+from torch._library.opaque_object import is_opaque_constant_type
 from torch._logging import structured
 from torch._subclasses.fake_tensor import (
-    _FAKE_TENSOR_CONSTRUCTOR_IGNORED_STATE_ATTRS,
-    FakeTensor,
     is_fake_tensor,
+    maybe_get_fake_constant,
     maybe_get_fake_dispatch_keys,
     maybe_get_fake_pytype,
 )
 from torch._subclasses.meta_utils import safe_grad
 from torch._utils_internal import justknobs_check
+from torch.fx.experimental.sym_node import SymNode
 from torch.fx.experimental.symbolic_shapes import (
     _CppShapeGuardsHelper,
+    _get_placeholder_expr,
     _ShapeGuardsHelper,
     EqualityConstraint,
+    has_free_unbacked_symbols,
     is_symbolic,
     SYMPY_INTERP,
 )
@@ -172,6 +204,7 @@ from .source import (
     FlattenScriptObjectSource,
     FloatTensorSource,
     FSDPNNModuleSource,
+    FunctoolsPartialStateSource,
     GenericAttrSource,
     GetItemSource,
     GlobalSource,
@@ -205,7 +238,6 @@ from .source import (
 from .types import (  # noqa: F401
     CacheEntry,
     DynamoFrameType,
-    ExtraState,
     GuardedCode,
     GuardFail,
     GuardFilterEntry,
@@ -241,9 +273,6 @@ from .utils import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    GuardCheckGetMetadataFn = Callable[[Guard, Any], Any]
-    GuardCheckEvalFn = Callable[[Any, Any], bool]
-
 
 guard_manager_testing_hook_fn: Callable[[Any, Any, Any], Any] | None = None
 _COUNT_ITERATOR_TYPE = type(itertools.count())
@@ -261,7 +290,6 @@ if TYPE_CHECKING:
 
     from torch._C import DispatchKeySet
     from torch._dynamo.output_graph import OutputGraphCommon, OutputGraphGuardsState
-    from torch.utils._python_dispatch import TraceableWrapperSubclass
 
 T = TypeVar("T")
 log = logging.getLogger(__name__)
@@ -352,6 +380,10 @@ def _native_method_matches(value: object, expected: NativeMethodMetadata) -> boo
         and value.__self__ is expected.receiver
         and value == getattr(expected.receiver, expected.name)
     )
+
+
+def _functools_partial_state(value: Any) -> object:
+    return functools.partial.__reduce__(value)[2]
 
 
 def _mapping_proxy_mapping(value: object) -> object:
@@ -457,12 +489,14 @@ class GuardManagerWrapper:
         self.verbose_code_parts: list[str] | None = None
         self.global_scope: dict[str, Any] | None = None
         self.guard_fail_fn: Callable[[GuardFail], None] | None = None
-        self.cache_entry: CacheEntry | None = None
-        self.extra_state: ExtraState | None = None
+        # Set when the guard manager is cached, to find its cache entry.
+        self.code_ref: ReferenceType[types.CodeType] | None = None
         self.id_matched_objs: dict[str, ReferenceType[object]] = {}
         self.no_tensor_aliasing_sources: list[Source] = []
 
-        self.printed_relational_guards: set[RelationalGuard] = set()
+        # A relational guard spanning several inputs is attached to each of
+        # them, and the copies share their verbose code parts, so key on those.
+        self.printed_relational_guards: set[tuple[str, ...]] = set()
 
         self.diff_guard_sources: OrderedSet[str] = OrderedSet()
 
@@ -816,15 +850,11 @@ class GuardManagerWrapper:
     def populate_diff_guard_manager(self) -> None:
         self.diff_guard_root = self.clone_with_chosen_sources(self.diff_guard_sources)
 
-        # Ensure that C++ side points to the updated diff guard manager.
-        # When a new GuardManagerWrapper is created, it does not have a
-        # cache_entry attribute, so it relies on the CacheEntry constructor to
-        # set the diff_guard_root in C++.  But once it is saved in the Dynamo
-        # cache, C++ side adds a cache_entry attribute. On recompiles, this
-        # cache_entry is visible, so we update the C++ side to point to the
-        # update guard manager.
-        if self.cache_entry:
-            self.cache_entry.update_diff_guard_root_manager()
+        # Ensure that C++ side points to the updated diff guard manager.  A new
+        # GuardManagerWrapper is not cached yet, so this does nothing and the
+        # CacheEntry constructor reads diff_guard_root instead.  On recompiles,
+        # the guard managers already in the cache are updated in place.
+        _update_diff_guard_root_manager(self)
 
     def clone_with_chosen_sources(
         self, chosen_sources: OrderedSet[str]
@@ -872,8 +902,9 @@ class GuardManagerWrapper:
         with body.indent():
             for guard in mgr.get_leaf_guards():
                 if isinstance(guard, RelationalGuard):
-                    if guard not in self.printed_relational_guards:
-                        self.printed_relational_guards.add(guard)
+                    key = tuple(guard.verbose_code_parts())
+                    if key not in self.printed_relational_guards:
+                        self.printed_relational_guards.add(key)
 
                         body.writelines(self.get_guard_lines(guard))
                     else:
@@ -919,7 +950,7 @@ class GuardManagerWrapper:
 
     def populate_code_parts_for_debugging(self) -> None:
         # This should be called when the guard manager is fully populated
-        relational_guards_seen = set()
+        relational_guards_seen: set[tuple[str, ...]] = set()
 
         def get_code_parts(leaf_guard: LeafGuard) -> list[str]:
             code_parts = []
@@ -931,9 +962,10 @@ class GuardManagerWrapper:
         def add_code_parts(guard: LeafGuard) -> None:
             nonlocal relational_guards_seen
             if isinstance(guard, RelationalGuard):
-                if guard not in relational_guards_seen:
+                key = tuple(guard.verbose_code_parts())
+                if key not in relational_guards_seen:
                     self.code_parts.extend(get_code_parts(guard))
-                    relational_guards_seen.add(guard)
+                    relational_guards_seen.add(key)
             else:
                 self.code_parts.extend(get_code_parts(guard))
 
@@ -1128,6 +1160,8 @@ def get_verbose_code_parts(
     # add a hint explaining which closure variable is being checked.
     # This helps users understand which closure variable caused the guard failure.
     if guard is not None:
+        if guard.recompile_hint is not None:
+            recompile_hint = guard.recompile_hint
         closure_hint = _get_closure_var_hint(guard.originating_source)
         if closure_hint:
             recompile_hint = (
@@ -1172,7 +1206,15 @@ def convert_int_to_concrete_values(dim: Any) -> int | None:
     else:
         if not isinstance(dim, torch.SymInt):
             raise AssertionError(f"Expected torch.SymInt, got {type(dim)}")
-        return dim.node.maybe_as_int()
+        node = dim.node
+        if isinstance(node, SymNode) and node.shape_env is not None:
+            expr = _get_placeholder_expr(node)
+            # An unbacked input dim refined to a constant (e.g. by
+            # torch._check(x.shape[0] == 1)) stays None, so TENSOR_MATCH does not
+            # check it and the runtime assert enforces the value instead.
+            if expr.is_Symbol and has_free_unbacked_symbols(expr):
+                return None
+        return node.maybe_as_int()
 
 
 def convert_to_concrete_values(size_or_stride: Sequence[Any]) -> list[int | None]:
@@ -1364,208 +1406,6 @@ class GuardManagerType(enum.Enum):
 @functools.cache
 def code_framelocals_names_reversed_cached(code: types.CodeType) -> list[str]:
     return list(reversed(code_framelocals_names(code)))
-
-
-class GuardCheckSpec(NamedTuple):
-    """Lightweight guard evaluation for subgraph reuse during tracing.
-
-    WHY IS THIS NEEDED?
-    Normal guards are collected during tracing, installed via GuardBuilder, and
-    evaluated in C++ at runtime. GuardCheckSpec serves a different purpose: we
-    want to evaluate a guard *during tracing* to check whether a previously
-    traced partial subgraph can be reused. The guard is collected during the
-    first trace of subgraph and then evaluated with a new source value before we
-    begin tracing the second subgraph.
-
-    Existing C++ guards don't satisfy this need because they're designed for
-    runtime evaluation, not mid-trace comparisons with different source values.
-
-    NB - This separate spec table *increases maintenance burden*, but each
-    handler is small and the number of guard types is finite, so it's tractable.
-
-    get_metadata_fn: (guard, value) -> metadata  — captures the minimum
-        information from the guarded value at build time.
-    eval_fn: (value, metadata) -> bool  — re-evaluates the guard at lookup
-        time using a fresh value and the previously saved metadata.
-    """
-
-    get_metadata_fn: GuardCheckGetMetadataFn
-    eval_fn: GuardCheckEvalFn
-
-
-SKIP_GUARD = object()
-
-
-# Used by TENSOR_MATCH guard check spec
-def extract_tensor_metadata(t: torch.Tensor) -> tuple[Any, ...]:
-    return (t.shape, t.stride(), t.dtype, t.device, t.requires_grad)
-
-
-def _subclass_metadata_contains_tensor(metadata: Any) -> bool:
-    if isinstance(metadata, torch.Tensor):
-        return True
-
-    node_type = pytree._get_node_type(metadata)
-    if node_type not in pytree.SUPPORTED_NODES:
-        return False
-
-    if isinstance(metadata, collections.abc.Mapping):
-        for key in metadata:
-            if _subclass_metadata_contains_tensor(key):
-                return True
-
-    children, _ = pytree.SUPPORTED_NODES[node_type].flatten_fn(metadata)
-    for child in children:
-        if _subclass_metadata_contains_tensor(child):
-            return True
-    return False
-
-
-def _validate_default_subclass_metadata_guard(metadata: Any, cls: type[Any]) -> None:
-    if not _subclass_metadata_contains_tensor(metadata):
-        return
-
-    raise exc.InternalTorchDynamoError(
-        f"Tensor subclass {cls.__module__}.{cls.__qualname__} returned Tensor "
-        "metadata from __tensor_flatten__() but does not define "
-        "__metadata_guard__. Dynamo's default tensor subclass metadata guard "
-        "uses Python equality, which is not valid for Tensor metadata. Move "
-        "tensor values to the inner tensor names returned by "
-        "__tensor_flatten__(), or define a classmethod __metadata_guard__"
-        "(original_metadata, current_metadata) to compare tensor metadata "
-        "explicitly."
-    )
-
-
-# Used by TENSOR_SUBCLASS_METADATA_MATCH guard check spec.
-# Unlike check_dtensor_spec below, this pair is only reached at trace time:
-# TENSOR_SUBCLASS_METADATA_MATCH has its own inlined metadata_checker closure
-# for the C++ path, so narrowing with a typing.cast is free here.
-def extract_subclass_metadata(guard: Any, value: object) -> tuple[Any, ...]:
-    cls = type(value)
-    has_custom_guard = hasattr(value, "__metadata_guard__")
-    metadata = cast("TraceableWrapperSubclass", value).__tensor_flatten__()[1]
-    if not has_custom_guard:
-        _validate_default_subclass_metadata_guard(metadata, cls)
-    metadata = deepcopy(metadata)
-    return (metadata, cls, has_custom_guard)
-
-
-# Used by TENSOR_SUBCLASS_METADATA_MATCH guard check spec
-def check_subclass_metadata(value: object, metadata: tuple[Any, ...]) -> bool:
-    saved_metadata, cls, has_custom_guard = metadata
-    subclass_metadata = cast("TraceableWrapperSubclass", value).__tensor_flatten__()[1]
-    if has_custom_guard:
-        return cls.__metadata_guard__(saved_metadata, subclass_metadata)
-    return subclass_metadata == saved_metadata
-
-
-# Used by DTENSOR_SPEC_MATCH guard check spec
-def extract_dtensor_spec(guard: Any, value: object) -> Any:
-    return deepcopy(value)
-
-
-# Used by DTENSOR_SPEC_MATCH guard check spec
-def check_dtensor_spec(value: object, metadata: Any) -> bool:
-    # DTENSOR_SPEC_MATCH's lambda guard calls this on every guard evaluation,
-    # so narrow with a suppression rather than a typing.cast, which would be a
-    # real call on the check path.
-    # pyrefly: ignore[missing-attribute]
-    return value._check_equals(metadata, skip_shapes=True)
-
-
-# Used by OPAQUE_OBJ_GUARD_FN_MATCH guard check spec
-def extract_opaque_obj(guard: Any, value: object) -> Any:
-    opaque_info = get_opaque_obj_info(type(value))
-    if not opaque_info or not opaque_info.guard_fn:
-        return None
-    return deepcopy(opaque_info.guard_fn(value))
-
-
-# Used by OPAQUE_OBJ_GUARD_FN_MATCH guard check spec
-def check_opaque_obj(value: object, metadata: Any) -> bool:
-    if metadata is None:
-        return True
-    opaque_info = get_opaque_obj_info(type(value))
-    if not opaque_info or not opaque_info.guard_fn:
-        return metadata is None
-    return opaque_info.guard_fn(value) == metadata
-
-
-# Used by CLOSURE_MATCH guard check spec
-def extract_closure(guard: Any, value: object) -> Any:
-    if type(value) is types.FunctionType and hasattr(value, "__code__"):
-        return value.__code__
-    return id(value)
-
-
-# Used by CLOSURE_MATCH guard check spec
-def check_closure(value: object, metadata: Any) -> bool:
-    if type(value) is types.FunctionType and hasattr(value, "__code__"):
-        return value.__code__ is metadata
-    return id(value) == metadata
-
-
-def _constant_subclass_base_value(value: object) -> Any:
-    """Extract the base constant value from a constant subclass instance."""
-    from .variables.user_defined import _CONSTANT_BASE_TYPES
-
-    for t in _CONSTANT_BASE_TYPES:
-        if isinstance(value, t):
-            return t(value)  # pyrefly: ignore[bad-argument-type]
-    raise TypeError(f"Not a constant subclass: {type(value)}")
-
-
-def _guard_create_fn_keyword(guard: Guard, name: str) -> Any:
-    """Read a keyword bound into a guard's create_fn functools.partial."""
-    create_fn = guard.create_fn
-    if not isinstance(create_fn, functools.partial):
-        raise TypeError(f"Guard create_fn is not a functools.partial: {create_fn}")
-    return create_fn.keywords[name]
-
-
-def register_guard_check_spec(
-    get_metadata_fn: GuardCheckGetMetadataFn,
-    eval_fn: GuardCheckEvalFn,
-):
-    """Attach a GuardCheckSpec to a guard method for auto-dispatch."""
-    handler = GuardCheckSpec(get_metadata_fn=get_metadata_fn, eval_fn=eval_fn)
-
-    def decorator(fn):
-        fn.guard_check_spec = handler
-        return fn
-
-    return decorator
-
-
-def skip_guard_check_spec(fn):
-    """Mark a guard method as skipped during auto-cache dispatch."""
-    fn.guard_check_spec = SKIP_GUARD
-    return fn
-
-
-class UnsupportedGuardCheckSpec:
-    """Sentinel for guards with no check spec yet.
-
-    Raises NotImplementedError if get_metadata_fn/eval_fn are accidentally called.
-    """
-
-    def __init__(self, name: str) -> None:
-        self._name = name
-
-    @property
-    def get_metadata_fn(self):
-        raise NotImplementedError(f"Guard check spec not implemented for {self._name}")
-
-    @property
-    def eval_fn(self):
-        raise NotImplementedError(f"Guard check spec not implemented for {self._name}")
-
-
-def unsupported_guard_check_spec(fn):
-    """Mark a guard method as unsupported for auto-cache dispatch."""
-    fn.guard_check_spec = UnsupportedGuardCheckSpec(fn.__name__)
-    return fn
 
 
 def _ordered_dict_order(value: object) -> tuple[int, ...] | None:
@@ -2312,6 +2152,15 @@ class GuardBuilder(GuardBuilderBase):
                 raise AssertionError("base_guard_manager must not be None")
             out = base_guard_manager.lambda_manager(
                 python_lambda=lambda x: x._type().qualified_name(),
+                source=source_name,
+                example_value=example_value,
+                guard_manager_enum=guard_manager_enum,
+            )
+        elif istype(source, FunctoolsPartialStateSource):
+            if not base_guard_manager:  # to make mypy happy
+                raise AssertionError("base_guard_manager must not be None")
+            out = base_guard_manager.lambda_manager(
+                python_lambda=_functools_partial_state,
                 source=source_name,
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
@@ -3435,9 +3284,10 @@ class GuardBuilder(GuardBuilderBase):
 
         def check_fn(x: object) -> bool:
             # Mirrors _constant_subclass_base_value: base_type is a union of
-            # int/float/str, none of which typecheck against an opaque arg,
+            # int/float/str/complex, none of which typecheck against an opaque arg,
             # but x is an instance of base_type by construction.
-            return base_type(x) == base_value  # pyrefly: ignore[bad-argument-type]
+            # pyrefly: ignore[bad-argument-type, no-matching-overload]
+            return base_type(x) == base_value
 
         self.get_guard_manager(guard).add_lambda_guard(
             check_fn,
@@ -4728,115 +4578,6 @@ class GuardsState:
     local_state: Any | None = None
 
 
-class _LiveBuiltins:
-    """Stands in a snapshot for builtins.__dict__: resolves to the loading
-    process's own, by reference, rather than a copy of the saving one's."""
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return vars, (builtins,)
-
-
-# One instance, so a scope binding the dict twice (__builtins__ and Dynamo's
-# __builtins_dict___N alias) carries the reduce once and a memo get for the rest.
-_live_builtins = _LiveBuiltins()
-
-
-# FakeTensor state held in __dict__, and the setters on FakeTensor that write
-# it (fake_device, the memo descriptors); never carried off a fake. _is_param
-# is not here: FakeTensor sets it only when asked, so restoring it is correct.
-_FAKE_TENSOR_OWNED_ATTRIBUTES = (
-    _FAKE_TENSOR_CONSTRUCTOR_IGNORED_STATE_ATTRS
-    | {
-        "_fake_device",
-        "fake_mode",
-        "constant",
-        "pytype",
-        "dispatch_keys",
-        "real_tensor",
-    }
-    | {
-        name
-        for name, attr in vars(FakeTensor).items()
-        if hasattr(attr, "__set__") and not hasattr(torch.Tensor, name)
-    }
-)
-
-
-@functools.cache
-def _get_unsupported_types() -> tuple[type, ...]:
-    # We only do ID_MATCH on C objects which is already banned from guards serialization.
-    ret: tuple[type, ...] = (
-        torch._C.Stream,
-        weakref.ReferenceType,
-    )
-    try:
-        # A concrete C++ backend such as ProcessGroupNCCL is bound as
-        # a subclass of Backend, NOT of ProcessGroup, so listing ProcessGroup
-        # alone let an unguarded one fail the whole frame with "cannot pickle".
-        # The C++ Backend is also the Python backend extension point (a Python
-        # class subclasses it through its pybind trampoline), so a subclass
-        # carrying instance state is covered too, deliberately: it cannot be
-        # pickled either, and nothing rebuilds it at load.
-        ret += (
-            torch._C._distributed_c10d.ProcessGroup,
-            torch._C._distributed_c10d.Backend,
-        )
-    except AttributeError:
-        pass
-    return ret
-
-
-def _pickles_from_dict(cls: type) -> bool:
-    """Whether pickle rebuilds an instance of cls by restoring its ``__dict__``,
-    with no hook that could read a pruned attribute (an Enum member's
-    ``__reduce_ex__`` passes ``_value_`` to the class, for one)."""
-    object_getstate = getattr(object, "__getstate__", None)
-    return (
-        cls not in copyreg.dispatch_table
-        and cls.__reduce_ex__ is object.__reduce_ex__
-        and cls.__reduce__ is object.__reduce__
-        and getattr(cls, "__getstate__", None) is object_getstate
-        and not hasattr(cls, "__setstate__")
-        and not hasattr(cls, "__getnewargs_ex__")
-        and not hasattr(cls, "__getnewargs__")
-    )
-
-
-def _is_shared_constant(value: Any) -> bool:
-    """Whether pruning ``value`` by id would poison unrelated references to it.
-
-    Pruning is keyed by ``id()``, and a literal such as ``torch.float32`` or
-    ``Ellipsis`` is one object process-wide, so registering an unguarded
-    reference as missing would turn EVERY other reference -- the dtype inside
-    every tensor's reducer payload, a code object's constant -- into the
-    sentinel. FunctionPicklerBase._is_literal names exactly those values (by
-    exact type, so an IntEnum member or a str subclass is still pruned). The
-    empty tuple is the one container CPython shares the same way (an empty
-    frozenset is not); it matters for the module attribute loop, since a pytree
-    leaf is never a tuple. A class is one object too (torch.Tensor is the pytype
-    of every tensor payload); that matters for the local-scope leaf loop, since
-    the module loop skips every callable. A class that pickle cannot find by
-    name (a <locals> class) stays prunable: pickling it by reference would fail
-    the dump, and the artifact would import its module at load.
-    """
-    if type(value) is tuple and not value:
-        return True
-    if inspect.isclass(value) and FunctionPicklerBase._fqn_resolves(value):
-        return True
-    return FunctionPicklerBase._is_literal(value)
-
-
-# What a loaded nn.Module reads on ORDINARY attribute access, so pruning it
-# breaks the module itself: __getattr__ indexes the three dicts for every name
-# outside __dict__, and __setattr__/__delattr__ index all four on any
-# assignment. The hook OrderedDicts are pruned deliberately, unless a guard
-# reads them: state_dict()/load_state_dict() on a loaded module then raise, the
-# accepted cost of keeping a module with a local-lambda hook serializable.
-_NN_MODULE_STATE_ATTRS = frozenset(
-    {"_parameters", "_buffers", "_modules", "_non_persistent_buffers_set"}
-)
-
-
 class GuardsStatePickler(FunctionPicklerBase):
     def __init__(
         self,
@@ -4848,8 +4589,6 @@ class GuardsStatePickler(FunctionPicklerBase):
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
-        self.fake_mode = torch._subclasses.FakeTensorMode()
-        self.tensor_converter = torch._subclasses.fake_tensor.FakeTensorConverter()
         self.guard_tree_values = guard_tree_values
         # The plain tuples an EQUALS_MATCH reads whole, by id; see the Note
         # above _keep. Required, because omitting it would carry no plain
@@ -4940,14 +4679,15 @@ class GuardsStatePickler(FunctionPicklerBase):
         grad: torch.Tensor,
     ) -> torch.Tensor:
         fake_mode = torch._subclasses.FakeTensorMode()
-        tensor_converter = torch._subclasses.fake_tensor.FakeTensorConverter()
-        ret = tensor_converter.from_meta_and_device(
+        ret = fake_mode.fake_tensor_converter.from_meta_and_device(
             fake_mode,
             meta_tensor,
             device,
             pytype,
             torch._C.DispatchKeySet.from_raw_repr(dispatch_keys_raw),
         )
+        # Guard replay reads this metadata after dropping the user's attribute.
+        object.__setattr__(ret, "constant", maybe_get_fake_constant(ret))
         # A .grad the guards never read is pruned to the _Missing sentinel on
         # the way in (only a training capture has one to prune at all); it was
         # not guarded on, so the rebuilt tensor does not need it, but assigning
@@ -5447,15 +5187,13 @@ class GuardsStatePickler(FunctionPicklerBase):
             # live fake (TENSOR_MATCH, TYPE_MATCH) must not use this fallback.
             pytype = type(obj)
             is_param = isinstance(obj, torch.nn.Parameter)
-            if isinstance(  # noqa: ISINSTANCE_FAKE_TENSOR
-                obj, torch._subclasses.FakeTensor
-            ):
-                default = torch.nn.Parameter if is_param else torch.Tensor
-                pytype = obj.pytype or default
+            if torch._subclasses.fake_tensor.is_python_fake_tensor(obj):
+                pytype = torch.nn.Parameter if is_param else torch.Tensor
             elif is_fake and is_param and pytype is torch.Tensor:
                 # A C++ fake's own type is the real type, but a C++ fake
                 # Parameter can be a plain Tensor carrying the marker.
                 pytype = torch.nn.Parameter
+            pytype = maybe_get_fake_pytype(obj) or pytype
             # A fake answers empty_like with another fake (a Python fake through
             # its own __torch_dispatch__, whether or not its FakeTensorMode is
             # active), and that fake would drag the mode and its converters into
@@ -5684,7 +5422,6 @@ class GuardsStatePickler(FunctionPicklerBase):
 
         if (
             id(obj) in self.guard_tree_values
-            and hasattr(obj, "__dict__")
             and not inspect.isclass(obj)
             and not inspect.ismodule(obj)
             and not inspect.isroutine(obj)
@@ -5692,6 +5429,8 @@ class GuardsStatePickler(FunctionPicklerBase):
             and type(obj).__module__.partition(".")[0] != "torch"
             and _pickles_from_dict(type(obj))
             and not hasattr(type(obj), "__slots__")
+            # Last: on some objects (functools.partial) it creates __dict__.
+            and hasattr(obj, "__dict__")
             and id(obj) not in self._whole_compared_values
         ):
             # A guarded user object (a train pipeline, a wrapper holding a
@@ -6680,6 +6419,24 @@ class CheckFunctionManager:
             self.output_graph.aotautograd_guards if self.output_graph else []
         )
 
+        # serialize_guards keeps only the scope roots of the filtered guards,
+        # which doesn't include these, so save the roots they read as well.
+        if builder.save_guards:
+            for guard in aotautograd_guards:
+                if isinstance(guard, DuplicateInputs):
+                    sources = [guard.input_source_a, guard.input_source_b]
+                elif isinstance(guard, StorageOverlap):
+                    sources = guard.overlapping_sources + guard.non_overlapping_sources
+                elif isinstance(guard, StorageOverlapPartition):
+                    sources = guard.input_sources
+                else:
+                    continue
+                for source in sources:
+                    if name := get_local_source_name(source):
+                        self.additional_used_local_vars.add(name)
+                    if name := get_global_source_name(source):
+                        self.additional_used_global_vars.add(name)
+
         # TODO(anijain2305) - There is a duplicate logic in Dynamo to find
         # aliased input tensors. So most probably we don't need this here.
         # Revisit.
@@ -6724,11 +6481,12 @@ class CheckFunctionManager:
                 code_part = (
                     "___check_storage_overlap_partition("
                     f"[{', '.join(source.name for source in guard.input_sources)}], "
-                    f"{guard.overlapping_indices})"
+                    f"{guard.overlapping_indices}, {guard.storage_groups})"
                 )
                 install_storage_overlap_partition_guard(
                     partition_guard_managers,
                     guard.overlapping_indices,
+                    guard.storage_groups,
                     [code_part],
                     None,
                 )
@@ -6783,10 +6541,6 @@ class CheckFunctionManager:
         # Grab only G, but preserve "G" because guards access it as "G"
         self.guard_manager.global_scope = globals_for_guard_fn
         self.guard_manager.guard_fail_fn = guard_fail_fn
-        # will be populated by a non-owning reference to CacheEntry/ExtraState
-        # when the CacheEntry is constructed
-        self.guard_manager.cache_entry = None
-        self.guard_manager.extra_state = None
         self.guard_manager.no_tensor_aliasing_sources = (
             builder.no_tensor_aliasing_sources
         )
@@ -6795,22 +6549,13 @@ class CheckFunctionManager:
         # Some tests reveal that CheckFunctionManager has no attribute
         # guard_manager, but this case should not be of any concern.
         # This case doesn't seem easy to repro.
-        if (
-            hasattr(self, "guard_manager")
-            and not isinstance(self.guard_manager, DeletedGuardManagerWrapper)
-            and (cache_entry := self.guard_manager.cache_entry) is not None
-            and (extra_state := self.guard_manager.extra_state) is not None
+        if hasattr(self, "guard_manager") and not isinstance(
+            self.guard_manager, DeletedGuardManagerWrapper
         ):
-            if not isinstance(cache_entry, CacheEntry):
-                raise AssertionError(f"Expected CacheEntry, got {type(cache_entry)}")
-
-            if not isinstance(extra_state, ExtraState):
-                raise AssertionError(f"Expected ExtraState, got {type(extra_state)}")
             reason = f"Cache line invalidated because {obj_str} got deallocated"
             deleted_guard_manager = DeletedGuardManagerWrapper(reason)
-
-            extra_state.invalidate(cache_entry, deleted_guard_manager)
-            self.guard_manager = deleted_guard_manager
+            if _invalidate_cache_entry(self.guard_manager, deleted_guard_manager):
+                self.guard_manager = deleted_guard_manager
 
     def id_ref(self, obj: object, obj_str: str) -> int:
         """add a weakref, return the id"""
@@ -6908,111 +6653,6 @@ def make_torch_function_mode_stack_guard(
 
 
 Scope = TypeAliasType("Scope", dict[str, object])
-_MISSING_SOURCE_MEMBER = object()
-_BUILTIN_GETITEM_METHODS = (
-    bytearray.__getitem__,
-    bytes.__getitem__,
-    collections.deque.__getitem__,
-    collections.OrderedDict.__getitem__,
-    dict.__getitem__,
-    list.__getitem__,
-    range.__getitem__,
-    str.__getitem__,
-    tuple.__getitem__,
-)
-_TUPLE_ITERATOR_TYPE = type(iter(()))
-
-
-class _GuardSourceLookupError(Exception):
-    def __init__(self, error: Exception) -> None:
-        super().__init__(str(error))
-        self.error = error
-
-
-def _has_builtin_getitem(value: Any) -> bool:
-    getitem = inspect.getattr_static(type(value), "__getitem__", None)
-    if not any(getitem is method for method in _BUILTIN_GETITEM_METHODS):
-        return False
-    return not (
-        isinstance(value, dict)
-        and inspect.getattr_static(type(value), "__missing__", None) is not None
-    )
-
-
-def _is_unavailable_getitem_error(value: Any, error: Exception) -> bool:
-    return isinstance(error, (LookupError, TypeError)) and (
-        _has_builtin_getitem(value)
-        or (
-            isinstance(error, TypeError)
-            and inspect.getattr_static(type(value), "__getitem__", None) is None
-        )
-    )
-
-
-def _is_statically_missing_attribute(value: Any, member: str) -> bool:
-    return (
-        inspect.getattr_static(value, member, _MISSING_SOURCE_MEMBER)
-        is _MISSING_SOURCE_MEMBER
-        and inspect.getattr_static(type(value), "__getattr__", None) is None
-        and inspect.getattr_static(
-            type(value), "__getattribute__", object.__getattribute__
-        )
-        is object.__getattribute__
-    )
-
-
-def _raise_if_unavailable_guard_source(
-    source: Source,
-    base_value: Any,
-    error: Exception,
-) -> None:
-    unavailable = False
-    if isinstance(source, (GlobalSource, LocalSource)) and isinstance(error, KeyError):
-        unavailable = True
-    elif isinstance(source, AttrSource) and isinstance(error, AttributeError):
-        unavailable = _is_statically_missing_attribute(base_value, source.member)
-    elif isinstance(source, DefaultsSource):
-        if isinstance(error, AttributeError):
-            unavailable = _is_statically_missing_attribute(base_value, source.field)
-        else:
-            unavailable = isinstance(error, (LookupError, TypeError)) and (
-                base_value is None or _has_builtin_getitem(base_value)
-            )
-    elif isinstance(source, (ConstDictKeySource, ListGetItemSource)):
-        unavailable = isinstance(error, (LookupError, TypeError))
-    elif isinstance(source, NonSerializableSetGetItemSource):
-        unavailable = isinstance(error, (LookupError, TypeError)) and (
-            isinstance(base_value, (frozenset, set))
-            or (
-                isinstance(error, TypeError)
-                and inspect.getattr_static(type(base_value), "__iter__", None) is None
-            )
-        )
-    elif isinstance(source, TupleIteratorGetItemSource):
-        unavailable = isinstance(error, (LookupError, TypeError)) and isinstance(
-            base_value, _TUPLE_ITERATOR_TYPE
-        )
-    elif isinstance(source, DictSubclassGetItemSource):
-        if isinstance(source.index, Source):
-            unavailable = isinstance(error, TypeError) and not isinstance(
-                base_value, dict
-            )
-        else:
-            unavailable = _is_unavailable_getitem_error(base_value, error)
-    elif isinstance(source, DictGetItemSource):
-        if isinstance(source.index, Source):
-            unavailable = (
-                isinstance(error, TypeError)
-                and inspect.getattr_static(type(base_value), "__getitem__", None)
-                is None
-            )
-        else:
-            unavailable = _is_unavailable_getitem_error(base_value, error)
-    elif isinstance(source, GetItemSource):
-        unavailable = _is_unavailable_getitem_error(base_value, error)
-
-    if unavailable:
-        raise _GuardSourceLookupError(error) from error
 
 
 def recompilation_reason_for_no_tensor_aliasing_guard(
@@ -7148,6 +6788,7 @@ def get_guard_fail_reason_helper(
     f_locals: dict[str, object],
     compile_id: CompileId | None,
     backend: Callable[..., object] | None,
+    cache_entry_backend: Callable[..., object] | None = None,
 ) -> str:
     """
     Return the reason why `guard_manager` failed.
@@ -7162,10 +6803,6 @@ def get_guard_fail_reason_helper(
     scope = {"L": f_locals, "G": guard_manager.global_scope["G"]}
     scope.update(guard_manager.closure_vars)
     reasons: list[str] = []
-
-    cache_entry_backend = None
-    if guard_manager.cache_entry:
-        cache_entry_backend = guard_manager.cache_entry.backend
 
     no_tensor_aliasing_check_failed = False
 
@@ -7262,20 +6899,24 @@ def get_guard_fail_reason(
     compile_id: CompileId,
     backend: Callable[..., object],
     skip_logging: bool = False,
+    cache_entry_backend: Callable[..., object] | None = None,
 ) -> str:
     if isinstance(guard_manager, DeletedGuardManagerWrapper):
         return f"{compile_id}: {guard_manager.invalidation_reason}"
     reason_str = get_guard_fail_reason_helper(
-        guard_manager, f_locals, compile_id, backend
+        guard_manager, f_locals, compile_id, backend, cache_entry_backend
     )
-    if skip_logging:
+    # A reset clears orig_code_map, and can run after a compile but before its
+    # entry is cached, leaving the entry with nothing to attribute it to.
+    orig_code = orig_code_map.get(code)
+    if skip_logging or orig_code is None:
         return reason_str
-    guard_failures[orig_code_map[code]].append(reason_str)
+    guard_failures[orig_code].append(reason_str)
 
     try:
         if guard_manager.guard_fail_fn is not None:
             guard_manager.guard_fail_fn(
-                GuardFail(reason_str or "unknown reason", orig_code_map[code])
+                GuardFail(reason_str or "unknown reason", orig_code)
             )
     except Exception:
         log.exception(
@@ -7306,6 +6947,7 @@ def get_and_maybe_log_recompilation_reasons(
             cache_entry.compile_id,
             backend,
             skip_logging,
+            cache_entry.backend,
         )
         if reason:
             reasons.append(reason)
@@ -7458,13 +7100,16 @@ def install_not_in_instance_dict_guard(source: Source, name: str) -> None:
     )
 
 
-def install_guard(*guards: Guard, skip: int = 0) -> None:
+def install_guard(
+    *guards: Guard, skip: int = 0, recompile_hint: str | None = None
+) -> None:
     """
     Add dynamo guards to the current tracing context.
 
     Args:
         guards: guard(s) to add
         skip: number of stack frames to ignore for debug stack trace
+        recompile_hint: explanation to display when this guard fails
     """
     from torch._guards import TracingContext
 
@@ -7481,6 +7126,8 @@ def install_guard(*guards: Guard, skip: int = 0) -> None:
             raise AssertionError(f"Expected Guard, got {type(guard)}")
         if is_from_skip_guard_source(guard.originating_source):
             continue
+        if recompile_hint is not None:
+            guard.recompile_hint = recompile_hint
         add(guard, collect_debug_stack=collect_debug_stack, skip=skip + 1)
 
 
