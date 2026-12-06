@@ -423,9 +423,9 @@ def _reduction_start_offset() -> sympy.Expr:
 _RUN_LOAD_MIN_CC = 80
 # Wider expanded tiles increased spills or slowed some kernels.
 _RUN_LOAD_MAX_WIDTH = 8192
-# Shortest run worth loading once. Expanding short runs of values narrower than
-# 32 bits regressed: runs of 4 for BF16 and FP16 values and runs of 8 for 8-bit,
-# bool and 16-bit integer values.
+# Shortest run worth loading once. Values narrower than 32 bits are expanded in
+# their own type, and runs of 8 of them regressed. BF16 and FP16 values that
+# codegen_upcast_to_fp32 converts to FP32 first regressed only in runs of 4.
 _RUN_LOAD_MIN_RUN = 2
 _RUN_LOAD_MIN_RUN_16BIT_FLOAT = 8
 _RUN_LOAD_MIN_RUN_NARROW = 16
@@ -5299,7 +5299,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             return None
         # Runs tile the row, so run divides the row width and every divisor.
         run = math.gcd(int(numel), *(int(e.args[1]) for e in divs))
-        if is_16bit_float:
+        if is_16bit_float and config.triton.codegen_upcast_to_fp32:
             min_run = _RUN_LOAD_MIN_RUN_16BIT_FLOAT
         elif dtype.itemsize < 4:
             min_run = _RUN_LOAD_MIN_RUN_NARROW

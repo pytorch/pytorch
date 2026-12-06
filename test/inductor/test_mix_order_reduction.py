@@ -1809,10 +1809,8 @@ class ReductionRunLoadTest(TestBase):
         else:
             self.assert_run_load(code, runs=groups, run=group_size)
 
-    @parametrize("dtype", (torch.int8, torch.bool, torch.int16))
-    @parametrize("group_size", (8, 16))
-    def test_narrow_integer_run_size(self, dtype, group_size):
-        # Runs of 8 narrow integer or bool values were slower than the gather.
+    def check_narrow_run_size(self, dtype, group_size):
+        # Values expanded in a type narrower than 32 bits need runs of 16.
         groups = 1024 // group_size
         f = functools.partial(
             _run_scaled_sums, x_view=(groups, group_size), scale_view=(groups, 1)
@@ -1823,6 +1821,19 @@ class ReductionRunLoadTest(TestBase):
             self.assert_gather(code, run=group_size)
         else:
             self.assert_run_load(code, runs=groups, run=group_size)
+
+    @parametrize("dtype", (torch.int8, torch.bool, torch.int16))
+    @parametrize("group_size", (8, 16))
+    def test_narrow_integer_run_size(self, dtype, group_size):
+        # Runs of 8 narrow integer or bool values were slower than the gather.
+        self.check_narrow_run_size(dtype, group_size)
+
+    @parametrize("dtype", (torch.float16, torch.bfloat16))
+    @parametrize("group_size", (8, 16))
+    @inductor_config.patch("triton.codegen_upcast_to_fp32", False)
+    def test_16bit_float_run_size_without_upcast(self, dtype, group_size):
+        # Without the FP32 upcast, 16-bit floats are expanded in 16 bits.
+        self.check_narrow_run_size(dtype, group_size)
 
     @inductor_config.patch("triton.mix_order_reduction_run_loads", False)
     def test_disabled_keeps_gather(self):
