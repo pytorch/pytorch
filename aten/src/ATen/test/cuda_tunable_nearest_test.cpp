@@ -15,7 +15,7 @@
 // Coverage for tuning-result validation and LookupNearest / RecordBorrowed.
 // Validation tests use isolated local contexts. Manager tests use
 // getTuningContext() and save/restore the global flags they touch.
-// No GEMM is launched, but constructing either context queries the device,
+// No GEMM is launched, but using either context queries the device,
 // so these tests skip without one. The parser tests need no device.
 
 using at::cuda::tunable::FAIL;
@@ -111,8 +111,8 @@ void SeedDonor(TuningResultsManager& mgr) {
 
 } // namespace
 
-// Constructing the TuningContext builds the results validator, which queries
-// the current device. Without a usable one that is a segfault inside
+// Using the TuningContext's results validator queries the current device.
+// Without a usable one that is a segfault inside
 // c10::cuda::get_cuda_error_help rather than a clean error, so skip instead of
 // crashing the binary. Tests using a local or global TuningContext share
 // this guard; the TunableNearestParse suite needs no context and stays unguarded.
@@ -208,7 +208,8 @@ TEST_P(TunableInvalidResultsTest, RejectsWithoutChangingResults) {
     EXPECT_NE(
         std::string(error.what_without_backtrace()).find(
             "TunableOp: tuning results failed validation"),
-        std::string::npos);
+        std::string::npos)
+        << error.what_without_backtrace();
   }
 
   const auto loaded = context_->GetTuningResults();
@@ -226,9 +227,17 @@ INSTANTIATE_TEST_SUITE_P(
         InvalidValidators::Unknown,
         InvalidValidators::MissingDevice),
     ([](const ::testing::TestParamInfo<InvalidValidators>& info) {
-      const char* names[] = {
-          "Mismatched", "MissingMandatory", "Unknown", "MissingDevice"};
-      return names[static_cast<int>(info.param)];
+      switch (info.param) {
+        case InvalidValidators::Mismatched:
+          return "Mismatched";
+        case InvalidValidators::MissingMandatory:
+          return "MissingMandatory";
+        case InvalidValidators::Unknown:
+          return "Unknown";
+        case InvalidValidators::MissingDevice:
+          return "MissingDevice";
+      }
+      return "Invalid";
     }));
 
 TEST_F(TunableNearestTest, LookupNearestIgnoresPolicyFlags) {
