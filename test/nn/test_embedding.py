@@ -1134,7 +1134,6 @@ class TestEmbeddingNNDeviceType(NNTestCase):
             torch.empty(20, 0, device=device), torch.arange(3, device=device), 1.0, 2.0
         )
 
-    @onlyAccelerator
     def test_embedding_renorm_negative_general_norm_type(self, device):
         # p-norm is (sum |x_i|^p)^(1/p). Odd p must not drop abs on negatives.
         rows = (
@@ -1143,14 +1142,16 @@ class TestEmbeddingNNDeviceType(NNTestCase):
             [-2.0, 3.0],
             [-2.0, -3.0, 1.0],
         )
+        max_norm = 1.0
         for row in rows:
-            weight_cpu = torch.tensor([row], dtype=torch.float32)
-            weight_device = weight_cpu.to(device)
-            index_cpu = torch.zeros(1, dtype=torch.long)
-            index_device = index_cpu.to(device)
-            torch.embedding_renorm_(weight_cpu, index_cpu, 1.0, 3.0)
-            torch.embedding_renorm_(weight_device, index_device, 1.0, 3.0)
-            self.assertEqual(weight_device.cpu(), weight_cpu)
+            weight = torch.tensor([row], device=device)
+            index = torch.zeros(1, dtype=torch.long, device=device)
+            expected = torch.tensor([row], dtype=torch.float64)
+            norm = torch.linalg.vector_norm(expected, ord=3)
+            if norm > max_norm:
+                expected = expected * (max_norm / (norm + 1e-7))
+            torch.embedding_renorm_(weight, index, max_norm, 3.0)
+            self.assertEqual(weight, expected.to(weight.dtype))
 
     @onlyAccelerator
     @dtypes(
