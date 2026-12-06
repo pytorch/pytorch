@@ -520,6 +520,18 @@ PyObject* THPAutograd_initExtension(PyObject* _unused, PyObject* unused) {
     python_record->record.end();
   });
 
+  m.def(
+      "_report_record_function_body",
+      [](const py::object& obj,
+         c10::approx_time_t start,
+         c10::approx_time_t end) {
+        using torch::autograd::profiler::PythonRecordFunction;
+        reportRecordFunctionBody(
+            torch::jit::toCustomClass<PythonRecordFunction>(obj)->record,
+            start,
+            end);
+      });
+
   m.def("_supported_activities", []() {
     auto activities =
         torch::profiler::impl::kineto::supportedDeviceActivities();

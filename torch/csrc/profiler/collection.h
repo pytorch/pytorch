@@ -540,6 +540,13 @@ class TORCH_API ThreadLocalSubqueue {
 
   std::unique_ptr<KinetoObserverContext> begin_op(const at::RecordFunction& fn);
 
+  void reportRecordFunctionBody(
+      at::RecordFunctionHandle handle,
+      c10::approx_time_t start,
+      c10::approx_time_t end) {
+    torch_ops_.record_function_bodies_.try_emplace(handle, start, end);
+  }
+
   template <class... Args>
   void emplace_backend_event(Args&&... args) {
     backend_events_.emplace_back(std::forward<Args>(args)...);
@@ -593,6 +600,11 @@ class TORCH_API ThreadLocalSubqueue {
   static constexpr size_t BlockSize = 512;
 
   struct TorchOpStorage {
+    std::unordered_map<
+        at::RecordFunctionHandle,
+        std::pair<c10::approx_time_t, c10::approx_time_t>>
+        record_function_bodies_;
+
     // NB: This is a destructive operation.
     void materialize(
         std::vector<std::shared_ptr<Result>>& out,
