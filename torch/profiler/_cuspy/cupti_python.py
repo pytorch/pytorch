@@ -508,7 +508,12 @@ class _PyLibCupti:
 
     # --- user-defined-records (subscription API) ---------------------------
 
-    def subscribe(self, allow_multiple: bool = True, callback: Any = None) -> int:
+    def subscribe(
+        self,
+        allow_multiple: bool = True,
+        callback: Any = None,
+        userdata: int | None = None,
+    ) -> int:
         """cuptiSubscribe_v2 -> opaque subscriber handle (the v2 activity API is
         subscription-scoped). ``allow_multiple`` requests coexistence with another CUPTI
         subscriber (e.g. Kineto); CUPTI returns
@@ -532,7 +537,7 @@ class _PyLibCupti:
             self._lib.cuptiSubscribe_v2(
                 ctypes.byref(sub),
                 _NOOP_CB if callback is None else callback,
-                None,
+                userdata,
                 ctypes.byref(params),
             ),
             "cuptiSubscribe_v2",
