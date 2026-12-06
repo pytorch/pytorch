@@ -4160,6 +4160,10 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
         )
         self.assertNotEqual(base, self.gen_cache_key(fn, config_with_backend))
 
+        config_with_ca = self.default_config()
+        config_with_ca = dataclasses.replace(config_with_ca, is_compiled_autograd=True)
+        self.assertNotEqual(base, self.gen_cache_key(fn, config_with_ca))
+
     def test_different_act_input_paths(self):
         def fn(x):
             return x.sin().cos()

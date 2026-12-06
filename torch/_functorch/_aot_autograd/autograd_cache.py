@@ -942,6 +942,7 @@ class AOTAutogradCachePickler(FxGraphCachePickler):
                 cacheable.enable_log,
                 cacheable.pre_dispatch,
                 cacheable.precompile_backend_id,
+                cacheable.is_compiled_autograd,
             ),
         )
 
