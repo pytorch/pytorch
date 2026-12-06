@@ -2165,12 +2165,12 @@ class TestMPS(TestCaseMPS):
                                        torch.randint(-10, 10, size, dtype=torch.int8, device='mps'))
 
         # Weights on wrong device
-        with self.assertRaisesRegex(RuntimeError, "argument weight is on cpu but expected on mps"):
+        with self.assertRaisesRegex(RuntimeError, "Expected all tensors to be on the same device"):
             torch.nn.functional.linear(torch.rand(size, device='mps'),
                                        torch.rand(size, device='cpu'))
 
         # Input on wrong device
-        with self.assertRaisesRegex(RuntimeError, "argument input is on cpu but expected on mps"):
+        with self.assertRaisesRegex(RuntimeError, "Expected all tensors to be on the same device"):
             torch.nn.functional.linear(torch.rand(size, device='cpu'),
                                        torch.rand(size, device='mps'))
 
@@ -10740,7 +10740,7 @@ class TestLogical(TestCaseMPS):
     def test_isin_asserts(self):
         C = torch.randn(size=[1, 4], device='mps', dtype=torch.float32)
         D = torch.randn(size=[1, 4], device='cpu', dtype=torch.float32)
-        with self.assertRaisesRegex(RuntimeError, 'Expected elements.is_mps()*'):
+        with self.assertRaisesRegex(RuntimeError, 'Expected all tensors to be on the same device'):
             out = torch.isin(C, D)
 
     @parametrize("dtype", [torch.int32, torch.int64, torch.int16, torch.int8, torch.uint8, torch.bool])
