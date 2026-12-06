@@ -11,6 +11,7 @@ C10_DIAGNOSTIC_PUSH_AND_IGNORED_IF_DEFINED("-Wsuggest-override")
 C10_DIAGNOSTIC_POP()
 
 #include <ATen/core/Tensor.h>
+#include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/Exceptions.h>
 #include <ATen/cudnn/Handle.h>
 #include <ATen/native/ConvUtils.h>
@@ -726,6 +727,36 @@ bool plan_errata_exception(
   if (cudnn_frontend::check_errata(
           hardcoded_errata_json_handle_188288, executionPlanTag, handle, []() {
             return true;
+          })) {
+    return true;
+  }
+  // cuDNN 9.1-9.5 engines 62 and 67 can return permuted (silently wrong)
+  // outputs for fp16/bf16 strided convolutions with a short 1D kernel (9-17
+  // taps) on sm_90, e.g. Conv1d(1, 768, 16, stride=16) (#207628). cuDNN 9.6
+  // stops offering these engines for such problems. The version is checked at
+  // runtime because check_errata's version fields compare the compile-time
+  // CUDNN_VERSION, and the cuDNN that is loaded can be older than that.
+  static auto hardcoded_errata_json_handle_207628 = nlohmann::json::parse(R"(
+            { "version" : 1,
+              "rules"   :
+                [
+                    { "rule_id"   : "207628_engine_62",
+                      "operation" : "ConvFwd",
+                      "engine"    : 62
+                    },
+                    { "rule_id"   : "207628_engine_67",
+                      "operation" : "ConvFwd",
+                      "engine"    : 67
+                    }
+                ]
+            })");
+  if (cudnn_frontend::check_errata(
+          hardcoded_errata_json_handle_207628,
+          executionPlanTag,
+          handle,
+          []() {
+            return cudnnGetVersion() < 90600 &&
+                at::cuda::getCurrentDeviceProperties()->major == 9;
           })) {
     return true;
   }

@@ -4708,6 +4708,31 @@ class TestConvolutionNNCUDA(NNTestCase):
         else:
             self.assertEqual(yref, y)
 
+    @skipCUDAIfNoCudnn
+    @dtypes(torch.half, torch.bfloat16)
+    @parametrize_test("in_channels,kernel_size", [(1, 16), (7, 16), (48, 12)])
+    def test_conv1d_cudnn_strided_short_kernel(
+        self, device, dtype, in_channels, kernel_size
+    ):
+        # Some cuDNN versions (9.1-9.5 on sm_90) return permuted outputs for
+        # strided 1D convs with a 9-17 tap kernel, e.g. a patch embedding (#207628).
+        x = torch.randn(4, in_channels, 7680, dtype=dtype, device=device)
+        m = torch.nn.Conv1d(
+            in_channels,
+            768,
+            kernel_size=kernel_size,
+            stride=kernel_size,
+            dtype=dtype,
+            device=device,
+        )
+        with torch.backends.cudnn.flags(enabled=False):
+            yref = m(x)
+        y = m(x)
+        # Correct kernels differ by 1-2 ulp here (max 0.016 in bf16, 0.002 in
+        # fp16); the broken ones are off by the size of the outputs (~1).
+        atol, rtol = (5e-2, 1.6e-2) if dtype == torch.bfloat16 else (5e-3, 1e-3)
+        self.assertEqual(yref, y, atol=atol, rtol=rtol)
+
     @skipCUDAIfNoMiopen
     @dtypes(torch.float, torch.half, torch.bfloat16)
     @parametrize_test("transposed", [False, True])
