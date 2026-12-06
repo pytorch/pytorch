@@ -121,20 +121,17 @@ inline bool is_aligned_for_sdpa(
   const auto sym_is_aligned = [&](const c10::SymInt& elements) {
     return (elements % alignment_elements).sym_eq(0);
   };
-  const auto is_aligned = [&](const c10::SymInt& elements) {
-    return TORCH_GUARD_OR_TRUE(sym_is_aligned(elements));
-  };
-  if (!is_aligned(tensor.sym_storage_offset())) {
+  if (!TORCH_GUARD_OR_TRUE(sym_is_aligned(tensor.sym_storage_offset()))) {
     return false;
   }
   // Every row, not just the first, must start at an aligned address.
   for (int64_t dim = 0; check_strides && dim < tensor.dim() - 1; ++dim) {
-    if (TORCH_STATICALLY_KNOWN_TRUE(tensor.sym_size(dim).sym_le(1)) ||
-        TORCH_STATICALLY_KNOWN_TRUE(sym_is_aligned(tensor.sym_stride(dim)))) {
+    const auto stride_aligned = sym_is_aligned(tensor.sym_stride(dim));
+    if (TORCH_STATICALLY_KNOWN_TRUE(stride_aligned)) {
       continue;
     }
     if (TORCH_GUARD_OR_FALSE(tensor.sym_size(dim).sym_gt(1)) &&
-        !is_aligned(tensor.sym_stride(dim))) {
+        !TORCH_GUARD_OR_TRUE(stride_aligned)) {
       return false;
     }
   }

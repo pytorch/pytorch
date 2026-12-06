@@ -2169,8 +2169,13 @@ class TestSDPAFailureModes(NNTestCase):
 
     @onlyCUDA
     @skipIfTorchDynamo("This function already calls torch.compile.")
-    @unittest.skipIf(TEST_WITH_ROCM or not PLATFORM_SUPPORTS_FUSED_ATTENTION, "Requires CUDA fused SDPA")
-    @parametrize("backend", PLATFORM_SPECIFIC_SDPA)
+    @unittest.skipIf(
+        TEST_WITH_ROCM
+        or not PLATFORM_SUPPORTS_FLASH_ATTENTION
+        or not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
+        "Requires CUDA SM80+ Flash and Efficient SDPA",
+    )
+    @parametrize("backend", [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION])
     @parametrize("seq_lens", [(1, 2, 4, 8), (4, 2, 1, 8)])
     def test_sdpa_aligned_dynamic_kv_slice_no_size_one_recompile(self, device, backend, seq_lens):
         B, H, cap, D = 2, 4, 32, 64
