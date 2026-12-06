@@ -250,6 +250,36 @@ using detail::CuBlasLtGroupedMatrixLayout;
     CUDABLAS_NONNEGINT_CHECK(bgemm<Dtype>, num_batches);  \
   } while (0)
 
+#ifndef USE_ROCM
+static inline bool is_sm120_skinny_bf16_gemm(
+    cublasOperation_t opa,
+    cublasOperation_t opb,
+    int64_t m,
+    int64_t n,
+    int64_t k) {
+  if (opa != CUBLAS_OP_T || opb != CUBLAS_OP_N) {
+    return false;
+  }
+  if (n < 2 || n > 7 || m <= 0 || k <= 0 || k > 8192) {
+    return false;
+  }
+  if (m % 8 != 0 || k % 8 != 0) {
+    return false;
+  }
+  constexpr int64_t kMinMK = int64_t{1} << 18;
+  constexpr int64_t kMaxMNK = int64_t{1} << 21;
+  if (m >= kMaxMNK) {
+    return false;
+  }
+  const int64_t mk = m * k;
+  if (mk < kMinMK || mk * n >= kMaxMNK) {
+    return false;
+  }
+  const auto* prop = at::cuda::getCurrentDeviceProperties();
+  return prop->major == 12 && prop->minor == 0;
+}
+#endif
+
 template <typename Dtype, typename C_Dtype = Dtype>
 static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(Dtype, C_Dtype)) {
 #if defined(USE_ROCM) && ROCM_VERSION == 60400
@@ -405,17 +435,66 @@ static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(D
         &heuristicResult,
         &returnedResult));
   } else {
-    TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
-        ltHandle,
-        computeDesc.descriptor(),
-        Adesc.descriptor(),
-        Bdesc.descriptor(),
-        Cdesc.descriptor(),
-        Cdesc.descriptor(),
-        preference.descriptor(),
-        1,
-        &heuristicResult,
-        &returnedResult));
+#ifndef USE_ROCM
+    if constexpr (
+        std::is_same_v<Dtype, at::BFloat16> &&
+        std::is_same_v<C_Dtype, at::BFloat16>) {
+      // On SM120, cuBLASLt falls back to a split-K=1 WMMA kernel when
+      // m * n * k < 2^21. Query with fake_n = 8 so m * fake_n * k >= 2^21
+      // and validate the algorithm against the real descriptors.
+      if (num_batches <= 1 && mask != CUBLASLT_REDUCTION_SCHEME_NONE &&
+          is_sm120_skinny_bf16_gemm(opa, opb, m, n, k)) {
+        constexpr int64_t fake_n = 8;
+        CuBlasLtMatrixLayout FakeBdesc(abType, k, fake_n, ldb, /*t=*/false);
+        CuBlasLtMatrixLayout FakeCdesc(cType, m, fake_n, ldc);
+        cublasLtMatmulHeuristicResult_t paddedResult = {};
+        int paddedReturnedResult = 0;
+        const auto paddedStatus = cublasLtMatmulAlgoGetHeuristic(
+            ltHandle,
+            computeDesc.descriptor(),
+            Adesc.descriptor(),
+            FakeBdesc.descriptor(),
+            FakeCdesc.descriptor(),
+            FakeCdesc.descriptor(),
+            preference.descriptor(),
+            1,
+            &paddedResult,
+            &paddedReturnedResult);
+        if (paddedStatus == CUBLAS_STATUS_SUCCESS &&
+            paddedReturnedResult == 1) {
+          cublasLtMatmulHeuristicResult_t checkResult = {};
+          const auto checkStatus = cublasLtMatmulAlgoCheck(
+              ltHandle,
+              computeDesc.descriptor(),
+              Adesc.descriptor(),
+              Bdesc.descriptor(),
+              Cdesc.descriptor(),
+              Cdesc.descriptor(),
+              &paddedResult.algo,
+              &checkResult);
+          if (checkStatus == CUBLAS_STATUS_SUCCESS &&
+              checkResult.state == CUBLAS_STATUS_SUCCESS &&
+              checkResult.workspaceSize <= ltworkspace.size) {
+            heuristicResult = paddedResult;
+            returnedResult = 1;
+          }
+        }
+      }
+    }
+#endif
+    if (returnedResult == 0) {
+      TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
+          ltHandle,
+          computeDesc.descriptor(),
+          Adesc.descriptor(),
+          Bdesc.descriptor(),
+          Cdesc.descriptor(),
+          Cdesc.descriptor(),
+          preference.descriptor(),
+          1,
+          &heuristicResult,
+          &returnedResult));
+    }
   }
   if (returnedResult == 0) {
     cublasStatus = CUBLAS_STATUS_NOT_SUPPORTED;
@@ -1392,6 +1471,19 @@ void gemm_internal<at::BFloat16>(CUDABLAS_GEMM_ARGTYPES(at::BFloat16))
       return;
     }
     preferred = at::globalContext().blasDefaultBackend();
+  }
+#endif
+#ifndef USE_ROCM
+  if (preferred == BlasBackend::Cublas &&
+      at::globalContext().allowBF16ReductionCuBLAS() !=
+          at::CuBLASReductionOption::DisallowReducedPrecisionDisallowSplitK &&
+      is_sm120_skinny_bf16_gemm(
+          detail::cublasOpFromChar(transa),
+          detail::cublasOpFromChar(transb),
+          m,
+          n,
+          k)) {
+    preferred = BlasBackend::Cublaslt;
   }
 #endif
   if (preferred == BlasBackend::Cublaslt) {

@@ -210,6 +210,32 @@ class TestMatmulCuda(InductorTestCase):
         _restore_fp32_precision(self._prev_fp32_state)
         super().tearDown()
 
+    @onlyCUDA
+    @skipIfRocm
+    @serialTest()
+    def test_sm120_skinny_bf16_matmul(self, device):
+        if torch.cuda.get_device_capability() != (12, 0):
+            self.skipTest("requires SM120")
+
+        torch.manual_seed(0)
+        shapes = (
+            (2, 96, 5119),
+            (2, 96, 5120),
+            (4, 96, 5120),
+            (2, 192, 5120),
+            (7, 64, 5120),
+            (2, 32, 8192),
+        )
+        for backend in ("cublas", "cublaslt"):
+            with blas_library_context(backend):
+                for m, n, k in shapes:
+                    with self.subTest(backend=backend, m=m, n=n, k=k):
+                        a = torch.randn(m, k, device=device, dtype=torch.bfloat16)
+                        b = torch.randn(n, k, device=device, dtype=torch.bfloat16)
+                        actual = torch.mm(a, b.t()).float()
+                        expected = torch.mm(a.float(), b.float().t())
+                        self.assertEqual(actual, expected, atol=2.0, rtol=2e-2)
+
     @unittest.skipUnless(
         BF16X9_SUPPORTED, "requires CUDA 12.9+ and compute capability 10.0 or 10.3"
     )
