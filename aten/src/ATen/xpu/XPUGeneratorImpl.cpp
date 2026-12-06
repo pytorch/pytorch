@@ -373,6 +373,39 @@ PhiloxXpuState XPUGeneratorImpl::philox_xpu_state(uint64_t increment) {
   }
 }
 
+/*
+ * Reserves `increment` Philox outputs, mirroring philox_xpu_state: outside
+ * capture, seed and offset are CPU tensors holding the current values; during
+ * capture, they are XPU aliases of the extragraph state that replay_prologue
+ * refills on every replay.
+ *
+ * See Note [Acquire lock when using random generators]
+ */
+void XPUGeneratorImpl::philox_state(
+    uint64_t increment,
+    at::Tensor& seed,
+    at::Tensor& offset,
+    at::Tensor& intragraph_offset) {
+  const auto cpu_opts = at::TensorOptions().dtype(at::kLong).device(at::kCPU);
+  auto capture_id = at::xpu::currentStreamCaptureId();
+  if (capture_id.has_value()) {
+    auto* capture_state = state_->get_capture_state(*capture_id, true);
+    uint64_t intragraph = capture_state->offset_intragraph_;
+    state_->increase(increment);
+    seed = at::Tensor(capture_state->seed_extragraph_).alias();
+    offset = at::Tensor(capture_state->offset_extragraph_).alias();
+    intragraph_offset =
+        at::full({1}, static_cast<int64_t>(intragraph), cpu_opts);
+    return;
+  }
+  std::lock_guard<std::mutex> lock(state_->mutex_);
+  uint64_t current_offset = state_->philox_offset_per_thread_;
+  state_->increase(increment);
+  seed = at::full({1}, static_cast<int64_t>(state_->seed_), cpu_opts);
+  offset = at::full({1}, static_cast<int64_t>(current_offset), cpu_opts);
+  intragraph_offset = at::zeros({1}, cpu_opts);
+}
+
 std::pair<uint64_t, uint64_t> XPUGeneratorImpl::philox_engine_inputs(
     uint64_t increment) {
   at::xpu::assertNotCapturing(
