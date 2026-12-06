@@ -44,9 +44,9 @@ NOTE [Why we need both fwd and bwd chunking metadata propagation?]
 The starting point of chunking is we found an op that creates much larger outputs
 than the inputs size. We attach chunking metadata upon the op and propagate it forward.
 
-But for backward rules like NLLLossBackward, we do a scatter upon a zero matrix. That
-zero matrix is created by torch.full. We will only know we should chunk that tensor
-by propagating chunking metadata backward.
+But for backward rules like NLLLossBackward (which builds a one-hot select from a
+zero scalar and a class-range iota) or scatter-upon-zero ops, we only know how to
+chunk those tensors by propagating chunking metadata backward.
 """
 
 """

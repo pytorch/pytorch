@@ -2,6 +2,7 @@
 import functools
 import itertools
 import logging
+import math
 import operator
 import typing
 from collections import Counter
@@ -1368,3 +1369,184 @@ def scatter_upon_const_tensor(
     # replace the scatter operation with pointwise equivalent
     # pyrefly: ignore [bad-argument-type]
     match.replace_by_example(repl_fn, [shape, background_val, dim, selector, val])
+
+
+def _right_aligned_shape(node, ndim):
+    val = node.meta.get("val") if isinstance(node, torch.fx.Node) else None
+    if not isinstance(val, torch.Tensor) or val.dim() > ndim:
+        return None
+    return [1] * (ndim - val.dim()) + list(val.shape)
+
+
+def _fits_index_dtype(dtype: torch.dtype, length) -> bool:
+    """True if dtype is int32/int64 and every index in [0, length) fits without wrapping."""
+    if dtype == torch.int64:
+        return True
+    if dtype == torch.int32:
+        return statically_known_true(length <= torch.iinfo(torch.int32).max)
+    return False
+
+
+def _is_arange_in_dim(node, dim, ndim, length):
+    """True if ``node`` is ``iota(length)`` viewed to size ``length`` at ``dim``
+    and 1 elsewhere, with an int32/int64 dtype wide enough to represent
+    ``[0, length)`` without wrapping. ``node`` must have ``dim`` itself, not
+    just broadcast to it."""
+    shape = _right_aligned_shape(node, ndim)
+    if (
+        shape is None
+        or node.meta["val"].dim() < ndim - dim
+        or not all(
+            statically_known_true(sz == (length if d == dim else 1))
+            for d, sz in enumerate(shape)
+        )
+    ):
+        return False
+    if not _fits_index_dtype(node.meta["val"].dtype, length):
+        return False
+    while node.target in (aten.view.default, aten.unsqueeze.default):
+        node = node.args[0]
+    return (
+        node.target is prims.iota.default
+        and node.kwargs.get("start") == 0
+        and node.kwargs.get("step") == 1
+    )
+
+
+def _one_hot_and_sum_dtype(match):
+    """The matched where node and the dtype the sum reduces in. The sum may
+    read the where through an upcast, as in log_softmax_backward for
+    low-precision inputs."""
+    sum_input = match.output_node().args[0]
+    one_hot = (
+        sum_input.args[0]
+        if sum_input.target is prims.convert_element_type.default
+        else sum_input
+    )
+    return one_hot, sum_input.meta["val"].dtype
+
+
+def _one_hot_sum_selector(match):
+    """Returns (selector, classes) if the match sums, over ``dim``,
+    ``where(selector == classes, val, 0)`` where classes is arange along
+    ``dim``, selector is an integer tensor of full rank and selector and val
+    are broadcast along ``dim``; otherwise None."""
+    if not config.optimize_one_hot_sum:
+        return None
+    dims = match.kwargs["dim"]
+    one_hot, sum_dtype = _one_hot_and_sum_dtype(match)
+    one_hot_val = one_hot.meta.get("val")
+    if (
+        not sum_dtype.is_floating_point
+        or not isinstance(dims, (list, tuple))
+        or len(dims) != 1
+        or not isinstance(one_hot_val, torch.Tensor)
+        or one_hot_val.dim() == 0
+        or not _is_lossless_fp_widening_cast(one_hot_val.dtype, sum_dtype)
+    ):
+        return None
+    ndim = one_hot_val.dim()
+    dim = dims[0] % ndim
+    length = one_hot_val.shape[dim]
+
+    def is_broadcast(node):
+        shape = _right_aligned_shape(node, ndim)
+        return shape is not None and statically_known_true(shape[dim] == 1)
+
+    background = match.kwargs["background"]
+    bg_val = (
+        background.args[1]
+        if isinstance(background, torch.fx.Node)
+        and background.target is aten.full.default
+        and len(background.args) >= 2
+        and background.args[0] == []
+        else None
+    )
+    if not (
+        bg_val is not None
+        and not isinstance(bg_val, bool)
+        and bg_val == 0
+        and math.copysign(1.0, float(bg_val)) > 0
+        and is_broadcast(match.kwargs["val"])
+    ):
+        return None
+    for selector, classes in (
+        (match.kwargs["lhs"], match.kwargs["rhs"]),
+        (match.kwargs["rhs"], match.kwargs["lhs"]),
+    ):
+        # Require an int32/int64 selector wide enough for ``length``: a float
+        # selector can fall between classes, and narrow integers (e.g. int8 or
+        # uint8) wrap ``selector < length`` when ``length`` exceeds iinfo.max.
+        selector_val = selector.meta.get("val")
+        if (
+            isinstance(selector_val, torch.Tensor)
+            and _fits_index_dtype(selector_val.dtype, length)
+            and selector_val.dim() == ndim
+            and is_broadcast(selector)
+            and _is_arange_in_dim(classes, dim, ndim, length)
+        ):
+            return selector, classes
+    return None
+
+
+def one_hot_sum(match: Match, *, lhs, rhs, val, background, dim):
+    """
+    Replace ``sum(where(selector == arange(N), val, 0), dim, keepdim=True)`` by
+    the single selected term, avoiding a reduction over ``dim``. Exactly one
+    class can match, and only if selector is in [0, N). Casting ``val`` first
+    to ``one_hot_dtype`` preserves the ``where`` rounding (e.g. int64 -> fp32
+    before upcasting to fp64), and checking ``!= 0`` keeps the sum's +0 for
+    ``-0.0``.
+
+    This arises in the cross-entropy backward, where log_softmax_backward sums
+    the one-hot gradient from nll_loss_backward over the class dim.
+    """
+    from torch._inductor import metrics
+
+    selector, classes = _one_hot_sum_selector(match)
+    one_hot, sum_dtype = _one_hot_and_sum_dtype(match)
+    one_hot_dtype = one_hot.meta["val"].dtype
+    ndim = one_hot.meta["val"].dim()
+    reduced_dim = dim[0] % ndim
+
+    # Sizes are read from the inputs inside repl so that they stay symbolic
+    # under dynamic shapes.
+    def repl(selector, val, classes):
+        length = classes.shape[reduced_dim - ndim]
+        val_in_sum_dtype = val.to(one_hot_dtype).to(sum_dtype)
+        selected = (selector >= 0) & (selector < length) & (val_in_sum_dtype != 0)
+        return torch.where(selected, val_in_sum_dtype, 0)
+
+    # pyrefly: ignore [bad-argument-type]
+    match.replace_by_example(repl, [selector, val, classes])
+    metrics.num_matches_for_one_hot_sum += 1
+
+
+def _one_hot_pattern():
+    return CallFunction(
+        aten.where.self,
+        CallFunction(aten.eq.Tensor, KeywordArg("lhs"), KeywordArg("rhs")),
+        KeywordArg("val"),
+        KeywordArg("background"),
+        _users=MULTIPLE,
+    )
+
+
+# keepdim=True as in log_softmax_backward; with a full-rank selector the
+# replacement then has the sum's shape. The second form has the opmath upcast
+# that log_softmax_backward applies to low-precision gradients.
+for _sum_input in (
+    _one_hot_pattern(),
+    CallFunction(
+        prims.convert_element_type.default,
+        _one_hot_pattern(),
+        Ignored(),
+        _users=MULTIPLE,
+    ),
+):
+    register_graph_pattern(
+        CallFunction(aten.sum.dim_IntList, _sum_input, KeywordArg("dim"), True),
+        # pyrefly: ignore [bad-argument-type]
+        pass_dict=patterns,
+        extra_check=lambda m: _one_hot_sum_selector(m) is not None,
+    )(one_hot_sum)
