@@ -5138,10 +5138,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         if not self.inside_reduction or load_mask is None:
             return None
 
-        # Lane-shape changes are currently qualified only on CUDA and ROCm.
+        # Lane-shape changes are currently qualified only on CUDA, ROCm, and XPU.
         # Other Triton backends retain dense indexing until they are covered.
         device = V.graph.current_device
-        if device is None or device.type != "cuda":
+        if device is None or device.type not in ("cuda", "xpu"):
             return None
 
         # These schedules introduce coordinate scopes outside the block shape
