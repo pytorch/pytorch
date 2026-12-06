@@ -12834,11 +12834,6 @@ op_db: list[OpInfo] = [
                    dtypes=(torch.complex64, torch.complex128)),
                DecorateInfo(toleranceOverride({torch.float16: tol(atol=1e-3, rtol=2e-3)}),
                             "TestConsistency", "test_output_grad_match", device_type="mps"),
-                # torch-xpu-ops/issues/4932
-                DecorateInfo(unittest.expectedFailure, 'TestDecomp', 'test_quick', device_type='xpu',
-                    dtypes=(torch.int8, )),
-                DecorateInfo(unittest.expectedFailure, 'TestDecomp', 'test_comprehensive', device_type='xpu',
-                    dtypes=(torch.uint8, torch.int8)),
             )),
     OpInfo('addmm',
            # When alpha=beta=1 as compile-time constants, JIT will decompose addmm into mm and add.
@@ -12884,11 +12879,6 @@ op_db: list[OpInfo] = [
                             "TestConsistency", "test_output_match", device_type="mps"),
                DecorateInfo(toleranceOverride({torch.float32: tol(atol=2e-5, rtol=3e-6)}),
                             "TestConsistency", "test_output_grad_match", device_type="mps"),
-               # torch-xpu-ops/issues/4932
-               DecorateInfo(unittest.expectedFailure, 'TestDecomp', 'test_quick', device_type='xpu',
-                            dtypes=(torch.uint8, torch.int8)),
-               DecorateInfo(unittest.expectedFailure, 'TestDecomp', 'test_comprehensive', device_type='xpu',
-                            dtypes=(torch.uint8, torch.int8)),
            ],
            error_inputs_func=error_inputs_bool_matmul,
            sample_inputs_func=sample_inputs_addmv),
@@ -13066,11 +13056,6 @@ op_db: list[OpInfo] = [
                    "test_dtensor_op_db",
                    dtypes=(torch.float32,),
                ),
-               # torch-xpu-ops/issues/4932
-               DecorateInfo(unittest.expectedFailure, 'TestDecomp', 'test_quick', device_type='xpu',
-                            dtypes=(torch.uint8, )),
-               DecorateInfo(unittest.expectedFailure, 'TestDecomp', 'test_comprehensive', device_type='xpu',
-                            dtypes=(torch.uint8, torch.int8)),
            ],
            error_inputs_func=error_inputs_bool_matmul,
            sample_inputs_func=sample_inputs_mv),
