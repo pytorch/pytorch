@@ -1064,10 +1064,7 @@ class InductorChoices:
         ):
             # Dependent reductions of different sizes get the lower nested
             # score, including a mix-order pair whose outer side reads row-side
-            # tiles. With a bias gradient, the row side then pairs first with db,
-            # which reads only inputs, and dw joins that pair
-            # (FusedMixOrderReductions.sub_node_can_fuse). Without
-            # nested_reduction, dw pairs first and db stays a separate kernel.
+            # tiles (see FusedMixOrderReductions.sub_node_can_fuse).
             _, (_, rnumel1) = node1.group
             _, (_, rnumel2) = node2.group
             if not V.graph.sizevars.statically_known_equals(rnumel1, rnumel2):

@@ -2835,6 +2835,26 @@ class MixOrderReductionRowGroupsTest(TestBase):
         )
         self.assertEqual(len(self.kernel_outputs(kernel)), 1 if forwarded else 2)
 
+    @parametrize(
+        "shape, nested",
+        (
+            subtest(((1024, 144, 128), False), name="no_nested_reduction"),
+            subtest(((8192, 16, 128), True), name="split"),
+        ),
+    )
+    def test_row_groups_bias_grad_dw_pairs_first(self, shape, nested):
+        # Without nested_reduction, or when dw's split reduces as many elements
+        # as a row, dw pairs with the row side first; db, which reads only
+        # inputs, then joins as another partner of the row side.
+        B, G, F = shape
+        args = self.cat_inputs(B=B, F=F, sizes=(G // 2 - 4, 4, G // 2 - 4, 4))
+        with inductor_config.patch({"triton.nested_reduction": nested}):
+            (kernel,) = self.check_row_groups(
+                _row_groups_rms_norm_bwd_with_bias, args, 1, tol=self.dx_tol(3)
+            )
+        self.assertEqual(metrics.generated_kernel_count, 1)
+        self.assertEqual(len(self.kernel_outputs(kernel)), 1)
+
     def test_row_groups_bias_grad_join_asks_choices(self):
         # dw joins the outer side next to db only if the choices hook lets the
         # two share a kernel; if it does not, the pair stores the tile for dw.

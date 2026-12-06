@@ -5479,20 +5479,22 @@ class FusedMixOrderReductions(FusedSchedulerNode):
             can_reorder=self.row_groups > 1,
             allow_mix_order_reduction=False,
         )
-        # An outer reduction that reads tiles of the row side, such as dw next
-        # to a bias gradient, may share no other data with the outer side; it
-        # joins if it could pair with the row side. It is a joiner because
-        # triton.nested_reduction scores the dependent pair below the
-        # independent one (InductorChoices.score_fusion). The choices hook
-        # still decides whether it shares the outer side's kernel, scored by the
-        # data it shares with the row side: it may share none with the outer
+        # An outer reduction that could pair with the row side joins as another
+        # partner if it reads row-side tiles or the pair forwards some, even if
+        # it shares no data with the outer side: with a bias gradient, dw reads
+        # only a tile and db only inputs, and either may pair first. The choices
+        # hook still decides whether it shares the outer side's kernel, scored by
+        # the data it shares with the row side: it may share none with the outer
         # side, a score the default hook refuses.
         pairs_with_row_side = (
             not fuses
             and node1 is self.node2
             and self.row_groups > 1
             and node2.is_reduction()
-            and bool(node2.ancestors & self.node1.get_operation_names())
+            and (
+                bool(self.forwarded_buffers)
+                or bool(node2.ancestors & self.node1.get_operation_names())
+            )
             and MixOrderReduction.get_row_groups(self.node1, node2) == self.row_groups
             and self.scheduler.can_fuse(self.node1, node2)
             and V.choices.can_fuse(
