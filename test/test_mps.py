@@ -4373,6 +4373,31 @@ class TestMPS(TestCaseMPS):
             scalar_int = cpu_ints[i]
             self.assertEqual((mps_ints + scalar_int).cpu(), torch.full((3,), 1 + (i + 1) * 10, dtype=torch.int32))
 
+    @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    @parametrize("scalar", [1e39, -1e39, 3.4028235e38])
+    def test_binary_op_with_scalar_out_of_float_range(self, dtype, scalar):
+        # Like CPU, a double scalar out of float range becomes inf (or the largest float) instead of raising
+        cpu_x = torch.tensor([[0.0, 1.0, -2.5, 3.4028234663852886e38], [math.inf, -math.inf, math.nan, -1.0]]).to(dtype)
+        mps_x = cpu_x.to('mps')
+        cpu_s = torch.tensor(scalar, dtype=torch.float64)
+        for op in [torch.add, torch.sub, torch.lt, torch.eq]:
+            self.assertEqual(op(mps_x, scalar), op(cpu_x, scalar))
+            self.assertEqual(op(cpu_s, mps_x), op(cpu_s, cpu_x))
+            self.assertEqual(op(mps_x.t(), scalar), op(cpu_x.t(), scalar))
+            self.assertEqual(op(mps_x[0, :1], scalar), op(cpu_x[0, :1], scalar))
+
+    @parametrize("scalar", [complex(1e39, 0), complex(0, -1e39)])
+    def test_binary_op_with_complex_scalar_out_of_float_range(self, scalar):
+        cpu_z = torch.tensor([[0.0, 1.0, -2.5, 3.4028234663852886e38], [math.inf, -math.inf, math.nan, -1.0]]).to(torch.complex64)
+        mps_z = cpu_z.to('mps')
+        cpu_s = torch.tensor(scalar, dtype=torch.complex128)
+        for op in [torch.mul, torch.eq]:
+            self.assertEqual(op(mps_z, scalar), op(cpu_z, scalar))
+            self.assertEqual(op(cpu_s, mps_z), op(cpu_s, cpu_z))
+            # contiguous operands take a host copy of the scalar; these read the narrowed value itself
+            self.assertEqual(op(mps_z.t(), scalar), op(cpu_z.t(), scalar))
+            self.assertEqual(op(mps_z[0, :1], scalar), op(cpu_z[0, :1], scalar))
+
     def test_slice_contiguous_view(self):
         # https://github.com/pytorch/pytorch/issues/77750
 
