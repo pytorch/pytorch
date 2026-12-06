@@ -3001,7 +3001,7 @@ class BenchmarkRunner:
                     finally:
                         self.optimizer = None
                         del eager_model
-                        if current_device in ("cuda", "xpu", "mps"):
+                        if current_device in ("cuda", "mps"):
                             empty_gpu_cache(current_device)
 
             # Use a fresh model for the compiled pass. In particular, generate()
