@@ -435,7 +435,22 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                 inner_configs.append(sm103_config)
             return configs + inner_configs
         elif reduction_hint == ReductionHint.OUTER:
-            return configs + [outer_config]
+            outer_configs = [outer_config]
+            if (
+                triton_meta["device"].cc == 103
+                and num_dynamic == 0
+                and size_hints["x"] >= 16384
+                and rnumel >= 512
+                and not inductor_meta.get("deterministic")
+                and not inductor_meta.get("force_filter_reduction_configs")
+            ):
+                # Add sm_103 outer reduction candidates (4 warps): (8, 128) covers
+                # tall-R shapes (and dynamic_scale_rblock can halve to (8, 64));
+                # (128, 16) covers wide-X shapes with shorter R.
+                outer_configs.append(make_config(8, 128, num_warps=4))
+                if size_hints["x"] >= 131072 and rnumel <= 1024:
+                    outer_configs.append(make_config(128, 16, num_warps=4))
+            return configs + outer_configs
         elif reduction_hint == ReductionHint.OUTER_TINY:
             return configs + [tiny_config]
 

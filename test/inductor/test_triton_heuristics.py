@@ -1052,6 +1052,72 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(scalar_tiled_products[0], 4096)
         self.assertIn(baseline_rblock, scalar_tiled_products)
 
+    def test_sm103_outer_reduction_extra_configs(self):
+        """Static large outer reductions on sm_103 add (8, 128, nw=4) and, for wide-X, (128, 16, nw=4)."""
+        cuda_dev = self._fake_cuda_device_properties()
+
+        def config_values(cc, size_hints, num_dynamic=0, **meta_overrides):
+            device = cuda_dev._replace(major=cc // 10, cc=cc)
+            meta = {
+                "reduction_hint": ReductionHint.OUTER,
+                "num_load": 2,
+                "num_reduction": 1,
+                **meta_overrides,
+            }
+            configs = _reduction_configs(
+                size_hints=size_hints,
+                inductor_meta=meta,
+                triton_meta={"device": device},
+                num_dynamic=num_dynamic,
+            )
+            return [
+                (
+                    config.kwargs.get("XBLOCK"),
+                    config.kwargs.get("R0_BLOCK"),
+                    config.num_warps,
+                )
+                for config in configs
+            ]
+
+        # Tall-R / medium-X gets (8, 128, 4) only (no slow (128, 16, 4)).
+        self.assertEqual(
+            config_values(103, {"x": 16384, "r0_": 512}),
+            [(16, 32, 4), (8, 128, 4)],
+        )
+        self.assertEqual(
+            config_values(103, {"x": 131072, "r0_": 2048}),
+            [(64, 8, 4), (8, 128, 4)],
+        )
+        # Wide-X with r0_ <= 1024 gets both (8, 128, 4) and (128, 16, 4).
+        self.assertEqual(
+            config_values(103, {"x": 131072, "r0_": 1024}),
+            [(64, 8, 4), (8, 128, 4), (128, 16, 4)],
+        )
+
+        for name, cc, hints, num_dynamic, extra in (
+            ("small_x", 103, {"x": 8192, "r0_": 1024}, 0, {}),
+            ("small_r", 103, {"x": 65536, "r0_": 256}, 0, {}),
+            ("dynamic", 103, {"x": 65536, "r0_": 1024}, 1, {}),
+            ("sm90", 90, {"x": 65536, "r0_": 1024}, 0, {}),
+            ("sm100", 100, {"x": 65536, "r0_": 1024}, 0, {}),
+            (
+                "deterministic",
+                103,
+                {"x": 65536, "r0_": 1024},
+                0,
+                {"deterministic": True},
+            ),
+            (
+                "force_filter",
+                103,
+                {"x": 65536, "r0_": 1024},
+                0,
+                {"force_filter_reduction_configs": True},
+            ),
+        ):
+            with self.subTest(case=name):
+                self.assertEqual(len(config_values(cc, hints, num_dynamic, **extra)), 1)
+
     def test_inner_reduction_no_split_threshold_is_nvidia_only(self):
         from torch._inductor.choices import InductorChoices
 
