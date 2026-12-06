@@ -3987,6 +3987,87 @@ class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
 
         graph.lint()
 
+    @staticmethod
+    def _side_alloc_default_read(side, then_side_work):
+        # t is allocated on `side` and last read on the current stream. When
+        # `then_side_work`, an independent `side` block follows that read.
+        def fn(x, big, w):
+            e0 = torch.cuda.Event()
+            e0.record()
+            with torch.cuda.stream(side):
+                side.wait_event(e0)
+                t = x * 2.0
+                e1 = torch.cuda.Event()
+                e1.record()
+            torch.cuda.current_stream().wait_event(e1)
+            h = big @ big
+            h = h @ big
+            s = t + h.mean()
+            if not then_side_work:
+                return s
+            with torch.cuda.stream(side):
+                u = (x.view(1024, 1024) @ w).view(-1)
+                e2 = torch.cuda.Event()
+                e2.record()
+            torch.cuda.current_stream().wait_event(e2)
+            return s, u
+
+        return fn
+
+    def test_forward_cross_stream_last_use_syncs_dealloc(self) -> None:
+        def count_sync_dealloc(fn, *args):
+            _, _, fw_graphs, _ = extract_graph(fn, *args)
+            op = torch.ops.streams.sync_dealloc.default
+            return sum(
+                len(g.graph.find_nodes(op="call_function", target=op))
+                for g in fw_graphs
+            )
+
+        side = torch.cuda.Stream()
+        x = torch.randn(1 << 20, device="cuda")
+        big = torch.randn(64, 64, device="cuda")
+        w = torch.randn(1024, 1024, device="cuda")
+        # Later work on t's stream could be handed t's memory early.
+        self.assertEqual(
+            count_sync_dealloc(self._side_alloc_default_read(side, True), x, big, w), 1
+        )
+        # Nothing runs on t's stream afterwards: t dies at the end, as in eager.
+        self.assertEqual(
+            count_sync_dealloc(self._side_alloc_default_read(side, False), x, big, w), 0
+        )
+        self.assertEqual(count_sync_dealloc(lambda x: x * 2 + 1, x), 0)
+
+    def test_forward_cross_stream_dealloc_not_reused_early(self) -> None:
+        import torch._inductor.config as inductor_config
+
+        # Without a sync_dealloc, Inductor frees t right after launching its read on
+        # the current stream, which is queued behind the matmuls, and the side
+        # stream's next allocation of the same size gets t's memory and overwrites
+        # it before that read runs.
+        side = torch.cuda.Stream()
+        fn = self._side_alloc_default_read(side, True)
+        x0 = torch.randn(1 << 20, device="cuda")
+        big = torch.randn(2048, 2048, device="cuda") / 2048**0.5
+        w0 = torch.randn(1024, 1024, device="cuda") / 32
+        for requires_grad in (False, True):
+            with self.subTest(requires_grad=requires_grad):
+                torch._dynamo.reset()
+                compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+
+                def run(f):
+                    x = x0.clone().requires_grad_(requires_grad)
+                    w = w0.clone().requires_grad_(requires_grad)
+                    s, u = f(x, big, w)
+                    if requires_grad:
+                        (s.sum() + u.sum()).backward()
+                    torch.cuda.synchronize()
+                    return s.detach(), u.detach(), x.grad, w.grad
+
+                expected = run(fn)
+                with inductor_config.patch(reorder_for_locality=False):
+                    for _ in range(3):
+                        self.assertEqual(run(compiled), expected)
+
     def test_cross_stream_event_rerecord_without_work(self) -> None:
         def fn(x) -> torch.Tensor:
             s1 = torch.cuda.Stream()
