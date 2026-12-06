@@ -784,6 +784,10 @@ class AOTAutogradCachePickler(FxGraphCachePickler):
     def _format_global_for_cache_key(name: str, obj: object) -> str:
         if (numpy_key := numpy_wrapper_cache_key(obj)) is not None:
             return f"# cache_key_numpy_wrapper {name}: {numpy_key!r}"
+        if isinstance(obj, str):
+            # Forward-reference string annotations are globals in generated
+            # code, as in torch.fx.graph_module._format_import_block.
+            return f"{name} = {obj!r}"
 
         from torch.fx.graph_module import _format_import_statement
         from torch.package import sys_importer
