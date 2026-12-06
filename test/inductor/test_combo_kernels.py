@@ -19,7 +19,7 @@ from torch._dynamo.utils import counters
 from torch._inductor.async_compile import AsyncCompile, shutdown_compile_workers
 from torch._inductor.codecache import LambdaFuture
 from torch._inductor.codegen.common import BackendFeature, get_backend_features
-from torch._inductor.codegen.simd import NodeInfo
+from torch._inductor.codegen.simd import NodeInfo, SIMDScheduling
 from torch._inductor.codegen.triton_combo_kernel import (
     _default_custom_combo_kernel_horizontal_partition,
     _log_partition_separation_once,
@@ -284,6 +284,39 @@ class ComboKernelBenchmarkCompileErrorTests(TestCase):
 
 
 class ComboKernelPartitionLoggingTests(TestCase):
+    def test_codegen_provenance_uses_partition_leaves(self):
+        leaves = [object(), object(), object()]
+        fused_nodes = [
+            SimpleNamespace(get_nodes=lambda: leaves[:2]),
+            SimpleNamespace(get_nodes=lambda: leaves[2:]),
+        ]
+        combo = SimpleNamespace(
+            get_subkernel_nodes=lambda: fused_nodes,
+            use_custom_partition_algo=True,
+            enable_autotune=False,
+            per_subkernel_blocks=False,
+            snodes=fused_nodes,
+        )
+        kernel = SimpleNamespace(call_kernel=lambda name: None)
+        recorded = []
+        scheduler = SimpleNamespace(
+            generate_combo_kernel_code=lambda *args, **kwargs: [
+                ("first", kernel, fused_nodes[:1]),
+                ("second", kernel, fused_nodes[1:]),
+            ],
+            define_kernel=lambda source, nodes, kernel: source,
+            codegen_comment=lambda nodes, name: recorded.append((name, nodes)),
+            free_buffers_in_scheduler=lambda: None,
+        )
+        graph = SimpleNamespace(
+            wrapper_code=SimpleNamespace(
+                kernel_profile_scope=lambda *args: contextlib.nullcontext()
+            )
+        )
+        with V.set_graph_handler(graph):
+            SIMDScheduling.codegen_combo_kernel(scheduler, combo)
+        self.assertEqual(recorded, [("first", leaves[:2]), ("second", leaves[2:])])
+
     def test_large_pointwise_separation_debug_log_uses_companion_context(self):
         large_x = int(LARGE_NUMELS) + 1
         large_node = _PartitionLoggingNode()

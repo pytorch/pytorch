@@ -1983,7 +1983,7 @@ class _InProcessFxCompile(FxCompile):
                             torch._inductor.debug.dump_inductor_provenance_info()
                         )
                         inductor_kernel_stack_trace_str = json.dumps(
-                            torch._inductor.debug._inductor_kernel_stack_trace
+                            torch._inductor.debug.get_kernel_stack_traces()
                         )
                         trace_structured(
                             "artifact",
