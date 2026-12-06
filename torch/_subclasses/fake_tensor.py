@@ -1458,14 +1458,19 @@ class FakeTensorConverter:
                     constant=constant,
                 )
 
-        out = self.meta_converter(
-            t,
-            shape_env=shape_env,
-            callback=mk_fake_tensor,
-            source=source,
-            symbolic_context=symbolic_context,
-            trace=trace,
-        )
+        # Converting a tensor to meta must not run a subclass's
+        # __torch_function__: the converter reads attributes like `_base`, and
+        # an implementation that post-processes results would otherwise run
+        # real ops while a FakeTensorMode is active (gh-205666).
+        with torch._C.DisableTorchFunctionSubclass():
+            out = self.meta_converter(
+                t,
+                shape_env=shape_env,
+                callback=mk_fake_tensor,
+                source=source,
+                symbolic_context=symbolic_context,
+                trace=trace,
+            )
         if out is NotImplemented:
             raise UnsupportedFakeTensorException("meta converter nyi")
         if t.is_mkldnn:

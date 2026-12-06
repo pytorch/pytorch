@@ -622,6 +622,35 @@ class SubclassTests(_SubclassCompileCheckMixin, torch._dynamo.test_case.TestCase
             f(njt1)
             f(njt2)
 
+    def test_torch_function_computed_return_with_aot_autograd(self):
+        # gh-205666: converting a subclass input to a fake tensor must not
+        # dispatch its __torch_function__; the extra op would run under
+        # FakeTensorMode and leave a real tensor in the graph.
+        class Plus1Outside(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                with torch._C.DisableTorchFunctionSubclass():
+                    out = func(*args, **(kwargs or {}))
+                return out + 1.0 if torch.is_tensor(out) else out
+
+        class Plus1Inside(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                with torch._C.DisableTorchFunctionSubclass():
+                    out = func(*args, **(kwargs or {}))
+                    return out + 1.0 if torch.is_tensor(out) else out
+
+        def fn(x):
+            return x.sin().sum()
+
+        for cls in (Plus1Outside, Plus1Inside):
+            with self.subTest(cls=cls.__name__):
+                x = torch.tensor([1.0, 2.0], dtype=torch.float64).as_subclass(cls)
+                torch._dynamo.reset()
+                expected = fn(x)
+                actual = torch.compile(fn, backend="aot_eager", fullgraph=True)(x)
+                self.assertEqual(actual, expected)
+
     def test_base_torch_function_tracing(self):
         def fn(x):
             return torch.add(x, 1)
