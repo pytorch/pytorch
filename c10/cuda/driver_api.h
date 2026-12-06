@@ -127,6 +127,7 @@
   _(cuMemRetainAllocationHandle, 12000)            \
   _(cuMemGetAllocationPropertiesFromHandle, 12000) \
   _(cuMemsetD32Async, 12000)                       \
+  _(cuModuleGetGlobal, 12000)                      \
   _(cuStreamWriteValue32, 12000)                   \
   _(cuGetErrorString, 12000)
 
