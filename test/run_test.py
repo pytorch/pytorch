@@ -2376,6 +2376,10 @@ def load_test_times_from_file(file: str) -> dict[str, Any]:
         # The nightly rocm-preview jobs never land on the commits the test-infra
         # stats queries sample, so use the times of the matching ROCm build env.
         job_name = job_name.replace("-rocm-preview-", "-rocm-")
+    if job_name not in test_times_file and build_env in test_times_file:
+        # Jobs of a called workflow are named "<caller job> / <build env> / test (...)"
+        # and have no entry until the stats pick that name up, so use the build env's.
+        job_name = build_env
     test_config = os.environ.get("TEST_CONFIG")
     print_to_stderr(f"JOB_NAME={raw_job_name}")
     print_to_stderr(f"BUILD_ENVIRONMENT={build_env}")
