@@ -1713,6 +1713,108 @@ class CPUReproTests(TestCase):
             self.assertEqual(actual, fn(x), atol=1e-6, rtol=1e-5)
 
     @requires_vectorization
+    def test_vertical_reduction_num_vectors(self):
+        # Vertical reduction: sum over k, vectorized along c.
+        def fn(p, v):
+            return (p.unsqueeze(-1) * v).sum(dim=-2)
+
+        def compile_code(f, args, num_vectors, dynamic=False, extra=None):
+            # One thread unless `extra` says otherwise: only kernels that run
+            # on one thread are widened.
+            settings = {
+                "cpp.vertical_reduction_num_vectors": num_vectors,
+                "cpp.threads": 1,
+                **(extra or {}),
+            }
+            with config.patch(settings):
+                torch._dynamo.reset()
+                actual, code = run_and_get_cpp_code(
+                    torch.compile(f, dynamic=dynamic), *args
+                )
+            self.assertEqual(actual, f(*args), atol=1e-3, rtol=1e-4)
+            # Only the C++ kernels: the wrapper names the graph and the cache path.
+            kernels = "".join(re.findall(r"'''(.*?)'''", code, re.DOTALL))
+            self.assertIn('extern "C"', kernels)
+            return kernels
+
+        def max_vectors(code):
+            return max(
+                (int(n) for n in re.findall(r"VectorizedN<float,(\d+)>", code)),
+                default=1,
+            )
+
+        vec_len = cpu_vec_isa.pick_vec_isa().nelements()
+        p = torch.randn(4, 24)
+        v = torch.randn(4, 24, 16 * vec_len)
+        # 12.5 vectors wide: 6 vectors (two tiles) plus a half-vector tail.
+        v_tail = torch.randn(4, 24, 12 * vec_len + vec_len // 2)
+
+        def col_sum(x):
+            return x.sum(dim=0)
+
+        def col_amax_amin_prod(x):
+            return x.amax(dim=-2), x.amin(dim=-2), x.prod(dim=-2)
+
+        widened = {
+            "num_vectors=1": (fn, (p, v), 1, 1),
+            # 3 vectors leave a full vector over, so 2 are used.
+            "num_vectors=3": (fn, (p, v), 3, 2),
+            "num_vectors=8": (fn, (p, v), 8, 8),
+            "tail": (fn, (p, v_tail), 8, 6),
+            # Three reductions in one kernel share the 8 vectors: 2 each.
+            "amax/amin/prod tail": (col_amax_amin_prod, (v_tail,), 8, 2),
+            # K > 4096 uses the cascade sum.
+            "cascade sum": (col_sum, (torch.randn(5000, 8 * vec_len),), 8, 8),
+        }
+        for name, (f, args, num_vectors, expected) in widened.items():
+            with self.subTest(name):
+                code = compile_code(f, args, num_vectors)
+                self.assertEqual(max_vectors(code), expected)
+
+        def col_var(x):
+            return x.var(dim=-2)
+
+        def row_sum(x):
+            return x.sum(dim=-1)
+
+        def col_amax_amin(x):
+            return x.amax(dim=-2), x.amin(dim=-2)
+
+        # Not widened: the code matches num_vectors=1.
+        not_widened = {
+            "dynamic": (fn, (p, v), True, None),
+            "float64": (fn, (p.double(), v.double()), False, None),
+            # int32 reductions (prod would upcast to int64).
+            "int32": (
+                col_amax_amin,
+                (torch.randint(-100, 100, (4, 24, 16 * vec_len), dtype=torch.int32),),
+                False,
+                None,
+            ),
+            # Threshold 0 keeps Welford instead of the two-step form.
+            "welford": (
+                col_var,
+                (v,),
+                False,
+                {"cpp.use_two_step_variance_threshold": 0},
+            ),
+            "horizontal": (row_sum, (torch.randn(4, 128),), False, None),
+            # Enough work per thread to run in parallel.
+            "multi-threaded": (
+                col_sum,
+                (torch.randn(4096, 512),),
+                False,
+                {"cpp.threads": 8},
+            ),
+        }
+        for name, (f, args, dynamic, extra) in not_widened.items():
+            with self.subTest(name):
+                self.assertEqual(
+                    compile_code(f, args, 8, dynamic, extra),
+                    compile_code(f, args, 1, dynamic, extra),
+                )
+
+    @requires_vectorization
     def test_max_parallel_depth_sub_vector_width_loop(self):
         # Fix issue: https://github.com/pytorch/pytorch/issues/190757
         # A vectorized loop smaller than the vector width runs 1 iteration, not
