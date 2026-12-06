@@ -424,6 +424,19 @@ class TCPStoreTest(TestCase, StoreTestBase):
     def _create_store_with_ws(self, addr, world_size):
         return create_tcp_store(addr, world_size, wait_for_workers=False)
 
+    def test_wait_any_independent_connections(self):
+        store = self._create_store()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            waiting = pool.submit(
+                store.wait_any, ["long", "release", "release"], timedelta(seconds=5)
+            )
+            with self.assertRaisesRegex(DistStoreError, "wait_any timeout"):
+                store.wait_any(["short"], timedelta(milliseconds=10))
+            store.set("release", b"x")
+            self.assertEqual(waiting.result(), 1)
+        store.set("short", b"")
+        self.assertEqual(store.wait_any(["short", "release"]), 0)
+
     def test_address_already_in_use(self):
         addr = DEFAULT_HOSTNAME
         port = common.find_free_port()
