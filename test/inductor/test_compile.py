@@ -668,16 +668,28 @@ class TestStandaloneInductor(TestCase):
         from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 
         shared = 135040
-        for device_type, asm, version, expected in [
-            ("hip", {"hsaco": b"hsaco", "amdgcn": "amdgcn"}, (3, 10), 0),
-            ("hip", {"hsaco": b"hsaco", "amdgcn": "amdgcn"}, (3, 9), shared),
-            ("cuda", {"cubin": b"cubin", "ptx": "ptx"}, (3, 10), shared),
+        hip_asm = {"hsaco": b"hsaco", "amdgcn": "amdgcn"}
+        cuda_asm = {"cubin": b"cubin", "ptx": "ptx"}
+        for device_type, asm, version, is_fbtriton, expected in [
+            ("hip", hip_asm, (3, 10), False, 0),
+            ("hip", hip_asm, (3, 9), False, shared),
+            # fbTriton 3.9 backports static LDS.
+            ("hip", hip_asm, (3, 9), True, 0),
+            ("hip", hip_asm, (3, 8), True, shared),
+            ("cuda", cuda_asm, (3, 10), False, shared),
+            ("cuda", cuda_asm, (3, 9), True, shared),
         ]:
             with (
-                self.subTest(device_type=device_type, version=version),
+                self.subTest(
+                    device_type=device_type, version=version, is_fbtriton=is_fbtriton
+                ),
                 mock.patch(
-                    "torch._inductor.runtime.triton_heuristics.get_triton_version",
+                    "torch._inductor.runtime.static_triton_launcher.get_triton_version",
                     return_value=version,
+                ),
+                mock.patch(
+                    "torch._inductor.runtime.static_triton_launcher.has_fbtriton",
+                    return_value=is_fbtriton,
                 ),
                 mock.patch(
                     "torch._inductor.codecache.CudaKernelParamCache.set"
