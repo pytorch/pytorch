@@ -1062,8 +1062,9 @@ class InductorChoices:
             and node2.is_reduction()
             and node1.get_operation_names() & node2.ancestors
         ):
-            # Mix-order reductions are sibling reductions. Only dependent
-            # cross-reduction-size reductions get the lower nested score here.
+            # Dependent reductions of different sizes get the lower nested
+            # score, including a mix-order pair whose outer side reads row-side
+            # tiles (see FusedMixOrderReductions.sub_node_can_fuse).
             _, (_, rnumel1) = node1.group
             _, (_, rnumel2) = node2.group
             if not V.graph.sizevars.statically_known_equals(rnumel1, rnumel2):
