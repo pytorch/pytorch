@@ -751,7 +751,11 @@ fake_tensor_cache_crosscheck_enabled = (
 fake_tensor_disable_inference_mode = True
 
 # Construct CppFakeTensorMode from FakeTensorMode when enabled.
-use_cpp_fake_tensor = os.environ.get("CPP_FAKETENSOR", "0") == "1"
+use_cpp_fake_tensor: bool = Config(
+    default=False,
+    justknob="pytorch/compiler:use_cpp_fake_tensor",
+    env_name_default="CPP_FAKETENSOR",
+)
 
 # Experimental feature for running automatic caching precompile.
 # Enables automatic DynamoCache save/load
