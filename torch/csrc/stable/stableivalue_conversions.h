@@ -3,6 +3,7 @@
 #include <torch/csrc/inductor/aoti_torch/c/shim.h>
 #include <torch/csrc/stable/c/shim.h>
 #include <torch/csrc/stable/device_struct.h>
+#include <torch/csrc/stable/device_type.h>
 #include <torch/csrc/stable/generator_struct.h>
 #include <torch/csrc/stable/macros.h>
 #include <torch/csrc/stable/tensor_struct.h>
@@ -620,30 +621,7 @@ struct ToImpl<DeviceType> {
       StableIValue val,
       [[maybe_unused]] uint64_t extension_build_version,
       [[maybe_unused]] bool is_internal) {
-    int32_t shim_devicetype = torch::stable::detail::to<int32_t>(val);
-    if (shim_devicetype == aoti_torch_device_type_cpu()) {
-      return DeviceType::CPU;
-    } else if (shim_devicetype == aoti_torch_device_type_cuda()) {
-      return DeviceType::CUDA;
-    } else if (shim_devicetype == aoti_torch_device_type_meta()) {
-      return DeviceType::Meta;
-    } else if (shim_devicetype == aoti_torch_device_type_xpu()) {
-      return DeviceType::XPU;
-    } else if (shim_devicetype == aoti_torch_device_type_mps()) {
-      return DeviceType::MPS;
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
-    } else if (shim_devicetype == aoti_torch_device_type_mtia()) {
-      return DeviceType::MTIA;
-#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
-    } else if (shim_devicetype == aoti_torch_device_type_privateuse1()) {
-      return DeviceType::PrivateUse1;
-    } else {
-      STD_TORCH_CHECK(
-          false,
-          "Not yet supported DeviceType ",
-          std::to_string(shim_devicetype),
-          ", please file an issue describing your use case.");
-    }
+    return device_type_from_shim(torch::stable::detail::to<int32_t>(val));
   }
 };
 

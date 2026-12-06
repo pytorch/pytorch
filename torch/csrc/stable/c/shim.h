@@ -628,6 +628,37 @@ AOTI_TORCH_EXPORT bool torch_is_inference_mode_enabled();
 
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 
+/**
+ * The beginning of all shims added in 2.17.0 onwards.
+ */
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
+
+// Borrows stream and writes its device type (aoti_torch_device_type_*()) and
+// index.
+AOTI_TORCH_EXPORT AOTITorchError torch_stream_get_device(
+    StreamHandle stream,
+    int32_t* ret_device_type,
+    int32_t* ret_device_index);
+
+// Both shims dispatch to the guard for device_type
+// (aoti_torch_device_type_*()). On success, release the returned handle with
+// aoti_torch_delete_stream or transfer it to
+// torch::stable::accelerator::Stream. The backend manages the native stream's
+// lifetime.
+AOTI_TORCH_EXPORT AOTITorchError torch_get_stream_from_global_pool(
+    int32_t device_type,
+    int32_t device_index,
+    bool is_high_priority,
+    StreamHandle* ret_stream);
+
+AOTI_TORCH_EXPORT AOTITorchError torch_get_new_stream(
+    int32_t device_type,
+    int32_t device_index,
+    int32_t priority,
+    StreamHandle* ret_stream);
+
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
+
 #ifdef __cplusplus
 } // extern "C"
 #endif
