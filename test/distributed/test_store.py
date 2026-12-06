@@ -154,6 +154,21 @@ class StoreTestBase:
     def test_simple_wait(self):
         self._test_simple_wait(self._create_store())
 
+    def test_wait_any(self):
+        store = self._create_store()
+        with self.assertRaisesRegex(RuntimeError, "at least one key"):
+            store.wait_any([])
+        with self.assertRaisesRegex(dist.DistStoreError, "wait_any timeout"):
+            store.wait_any(["missing", "later"], timedelta(milliseconds=5))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(
+                store.wait_any, ["missing", "later", "later"], timedelta(seconds=5)
+            )
+            store.set("later", b"")
+            self.assertEqual(result.result(), 1)
+        store.set("missing", b"value")
+        self.assertEqual(store.wait_any(["missing", "later"]), 0)
+
     def _test_append(self, store):
         if not store.has_extended_api():
             # Just return for stores that don't support extended APIs.
@@ -409,6 +424,19 @@ class TCPStoreTest(TestCase, StoreTestBase):
 
     def _create_store_with_ws(self, addr, world_size):
         return create_tcp_store(addr, world_size, wait_for_workers=False)
+
+    def test_wait_any_independent_connections(self):
+        store = self._create_store()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            waiting = pool.submit(
+                store.wait_any, ["long", "release", "release"], timedelta(seconds=5)
+            )
+            with self.assertRaisesRegex(DistStoreError, "wait_any timeout"):
+                store.wait_any(["short"], timedelta(milliseconds=10))
+            store.set("release", b"x")
+            self.assertEqual(waiting.result(), 1)
+        store.set("short", b"")
+        self.assertEqual(store.wait_any(["short", "release"]), 0)
 
     def test_address_already_in_use(self):
         addr = DEFAULT_HOSTNAME
