@@ -2460,10 +2460,28 @@ def _use_template_for_gpu(
     )
 
 
-def _use_autotune_backend(backend: str) -> bool:
-    return backend.upper() in [
-        x.strip() for x in config.max_autotune_gemm_backends.upper().split(",")
-    ]
+def _use_autotune_backend(backend: str, device: torch.device | None = None) -> bool:
+    backend = backend.upper()
+    backends = [x.strip() for x in config.max_autotune_gemm_backends.upper().split(",")]
+    if backend in backends:
+        return True
+    if "AUTO" not in backends:
+        return False
+    if backend in ("ATEN", "TRITON", "CPP"):
+        return True
+    if (
+        backend != "NVGEMM"
+        or device is None
+        or device.type != "cuda"
+        or torch.version.hip
+    ):
+        return False
+    from .virtualized import V
+
+    if V.aot_compilation or config.cpp_wrapper or config.fx_wrapper:
+        return False
+    major, _ = torch.cuda.get_device_capability(device)
+    return major == 10
 
 
 def _is_only_autotune_backend(backend: str) -> bool:
@@ -3468,7 +3486,7 @@ def use_nv_universal_gemm_template(
         2. cutlass.operators is available
         3. We are on a NVIDIA GPU
         4. Max autotune or max autotune gemm is enabled
-        5. Not in AOT Inductor mode (requires runtime JIT compilation)
+        5. Python wrapper only (no AOTInductor, C++ or FX wrapper)
         6. Base pointers are 16-byte aligned
 
     Note:
@@ -3486,18 +3504,17 @@ def use_nv_universal_gemm_template(
     if not ensure_nv_universal_gemm_available():
         return False
 
-    if not _use_autotune_backend("NVGEMM"):
-        return False
-
     from .virtualized import V
 
-    if V.aot_compilation:
+    if V.aot_compilation or V.graph.cpp_wrapper or V.graph.fx_wrapper:
         return False
 
     if layout.device.type != "cuda" or torch.version.hip:
         return False
 
     if not (config.max_autotune or config.max_autotune_gemm):
+        return False
+    if not _use_autotune_backend("NVGEMM", layout.device):
         return False
 
     # Base pointer must be 16-byte aligned. cutlass.operators can't check this at

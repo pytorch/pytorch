@@ -762,6 +762,8 @@ multi_kernel_hints: list[int] = []
 
 
 # Specify candidate backends for gemm autotune.
+# AUTO keeps ATen, Triton and CPP, adding NVGEMM on datacenter Blackwell (SM10.x).
+# Hardware and dependency checks happen during lowering, without initializing CUDA here.
 # Possible choices are combinations of: ATen, Triton, CUTLASS, CUTEDSL, FLYDSL, NVGEMM, CK, CKTILE, CPP.
 # ATen: default Pytorch ATen kernels.
 # Triton: Triton templates defined in torch inductor (AMD and NVidia GPUs).
@@ -773,7 +775,7 @@ multi_kernel_hints: list[int] = []
 # CKTILE: Composable Kernel templates and kernels, new API (AMD Instinct GPUs only).
 # CPP: CPP templates and kernels for CPU.
 max_autotune_gemm_backends = os.environ.get(
-    "TORCHINDUCTOR_MAX_AUTOTUNE_GEMM_BACKENDS", "ATEN,TRITON,CPP"
+    "TORCHINDUCTOR_MAX_AUTOTUNE_GEMM_BACKENDS", "AUTO"
 ).upper()
 
 # Opt-in for the shared-A bmm template (see kernel/bmm.py), off by default. The

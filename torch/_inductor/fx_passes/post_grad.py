@@ -424,7 +424,7 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
         if (
             config.cpp.enable_grouped_gemm_template
             and config.max_autotune
-            and "CPP" in config.max_autotune_gemm_backends
+            and _use_autotune_backend("CPP")
         ):
             from .mkldnn_fusion import grouped_gemm_pass
 
@@ -3123,9 +3123,6 @@ def _can_fold_scaled_mm_output_scale(match: Match) -> bool:
     # until scheduler finalization, after this graph rewrite is irreversible.
     if config.pipeline_max_autotune_gemm:
         return False
-    if not _use_autotune_backend("NVGEMM"):
-        return False
-
     normalized = _normalized_scaled_mm(match)
     if normalized is None:
         return False
@@ -3156,6 +3153,8 @@ def _can_fold_scaled_mm_output_scale(match: Match) -> bool:
         and scale_val.dtype == torch.float32
         and scale_val.dim() == 0
     ):
+        return False
+    if not _use_autotune_backend("NVGEMM", scale_val.device):
         return False
 
     # Leave a fully lowerable pointwise chain to scheduler epilogue fusion.
