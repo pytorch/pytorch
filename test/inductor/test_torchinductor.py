@@ -22090,6 +22090,26 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         result = torch.compile(fn)(x_base.clone()[:, 2:, :], index, source)
         self.assertEqual(result, expected)
 
+    def test_index_reduce_source_rank_validation(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/202938
+        def fn(x, index, source):
+            return x.index_reduce(0, index, source, "mean")
+
+        x = torch.rand(())
+        index = torch.tensor([0])
+        source = torch.rand(1)
+        with self.assertRaises(RuntimeError):
+            torch.compile(fn)(x, index, source)
+
+        # valid shapes keep working under inductor
+        x2 = torch.randn(4)
+        index2 = torch.randint(0, 4, (2,))
+        source2 = torch.randn(2)
+        self.assertEqual(
+            torch.compile(fn, fullgraph=True)(x2.clone(), index2, source2),
+            fn(x2.clone(), index2, source2),
+        )
+
     def test_pad_after_gelu(self):
         # Regression test for Voxtral compilation on MPS
         for dtype in [torch.float32, torch.float16, torch.bfloat16]:
