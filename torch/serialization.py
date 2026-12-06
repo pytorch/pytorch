@@ -969,6 +969,8 @@ def save(
            os.PathLike object containing a file name
         pickle_module: module used for pickling metadata and objects
         pickle_protocol: can be specified to override the default protocol
+        _use_new_zipfile_serialization (bool): use the zipfile-based format
+            (default). Set to ``False`` to write the legacy format.
 
     .. note::
         A common PyTorch convention is to save tensors using .pt file extension.
