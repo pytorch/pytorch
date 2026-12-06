@@ -2,7 +2,7 @@
 import io
 import itertools
 from bisect import bisect_right, insort
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any, cast
 
 import torch
@@ -299,9 +299,72 @@ def create_read_items_for_chunk_list(
     Returns:
         A list of ``ReadItem`` that will satisfy all input chunks.
     """
-    read_items: list[ReadItem] = []
     saved_chunks = checkpoint_md.chunks
+    # The native index avoids scanning one-dimensional candidates when a
+    # checkpoint is tiled along several axes. Keep tiny plans in Python to
+    # avoid converting their metadata across the binding.
+    if local_chunks and len(saved_chunks) >= 64 and (
+        len(local_chunks) >= 8 or len(saved_chunks) >= 512
+    ):
+        native = getattr(
+            getattr(torch._C, "_distributed_c10d", None),
+            "_plan_checkpoint_tensor_reads",
+            None,
+        )
+        if native is not None:
+            cursor = native(
+                [(chunk.offsets, chunk.sizes) for chunk in saved_chunks],
+                [(chunk.offsets, chunk.sizes) for chunk in local_chunks],
+            )
+            if cursor is not None:
+                return _decode_native_read_items(
+                    fqn, saved_chunks, local_chunks,
+                    iter(lambda: cursor.next_batch(4096), []),
+                )
+    return _create_read_items_for_chunk_list_python(fqn, saved_chunks, local_chunks)
 
+
+def _decode_native_read_items(
+    fqn: str,
+    saved_chunks: list[ChunkStorageMetadata],
+    local_chunks: list[ChunkStorageMetadata],
+    batches: Iterable[list[int]],
+) -> list[ReadItem]:
+    dims = len(local_chunks[0].offsets)
+    width = 2 + dims * 3
+    destination_indexes: dict[int, MetadataIndex] = {}
+    storage_indexes: dict[int, MetadataIndex] = {}
+    items = []
+    for packed in batches:
+        for row in range(0, len(packed), width):
+            local, saved = packed[row], packed[row + 1]
+            if local not in destination_indexes:
+                destination_indexes[local] = MetadataIndex(
+                    fqn, local_chunks[local].offsets, local
+                )
+            if saved not in storage_indexes:
+                storage_indexes[saved] = MetadataIndex(
+                    fqn, saved_chunks[saved].offsets, saved
+                )
+            coords = row + 2
+            items.append(
+                _create_read_item_for_tensor(
+                    dest_index=destination_indexes[local],
+                    dest_offsets=packed[coords : coords + dims],
+                    storage_index=storage_indexes[saved],
+                    storage_offsets=packed[coords + dims : coords + 2 * dims],
+                    lengths=packed[coords + 2 * dims : row + width],
+                )
+            )
+    return items
+
+
+def _create_read_items_for_chunk_list_python(
+    fqn: str,
+    saved_chunks: list[ChunkStorageMetadata],
+    local_chunks: list[ChunkStorageMetadata],
+) -> list[ReadItem]:
+    read_items: list[ReadItem] = []
     if not local_chunks or not saved_chunks:
         return read_items
 
