@@ -2188,6 +2188,26 @@ class ScanModels:
 
 
 class ScanTests(TestCase):
+    @parametrize("device", ["cpu"] + ([GPU_TYPE] if HAS_GPU else []))
+    @torch._dynamo.config.patch("capture_scalar_outputs", False)
+    @torch.no_grad()
+    def test_scan_without_scalar_capture(self, device):
+        def fn(init, xs, weight):
+            def combine(carry, elem):
+                next_carry = (carry @ weight + elem).sin()
+                return next_carry, next_carry + elem
+
+            return scan(combine, init, xs)
+
+        init = torch.randn(4, 4, device=device)
+        xs = torch.randn(3, 4, 4, device=device)
+        weight = torch.randn(4, 4, device=device)
+        # fullgraph=True would implicitly enable scalar capture.
+        counter = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+        actual = torch.compile(fn, backend=counter)(init, xs, weight)
+        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(actual, fn(init, xs, weight))
+
     def _run_test(
         self,
         model,
@@ -2563,6 +2583,21 @@ class MapModels:
 
 
 class MapTests(TestCase):
+    @parametrize("device", ["cpu"] + ([GPU_TYPE] if HAS_GPU else []))
+    @torch._dynamo.config.patch("capture_scalar_outputs", False)
+    @torch.no_grad()
+    def test_map_without_scalar_capture(self, device):
+        def fn(xs, weight):
+            return torch._higher_order_ops.map(lambda x, w: (x @ w).sin(), xs, weight)
+
+        xs = torch.randn(3, 4, 4, device=device)
+        weight = torch.randn(4, 4, device=device)
+        # fullgraph=True would implicitly enable scalar capture.
+        counter = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+        actual = torch.compile(fn, backend=counter)(xs, weight)
+        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(actual, fn(xs, weight))
+
     def _run_test(
         self,
         model,
