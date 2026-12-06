@@ -1202,6 +1202,60 @@ class FSDPModule:
                 for fsdp_param_group in state._fsdp_param_groups:
                     fsdp_param_group.unshard_async_op = unshard_in_current_stream
 
+    def set_sharded_grads_in_current_stream(
+        self, enable: bool, *, recurse: bool = True
+    ) -> None:
+        """
+        Sets whether FSDP allocates the sharded gradients that it casts or
+        copies out of the reduce-scatter (or all-reduce) output on the current
+        stream instead of on the reduce-scatter or all-reduce stream. The
+        reduce-scatter or all-reduce stream still writes them. The current
+        stream is the stream that is current in post-backward, as for
+        :meth:`set_unshard_in_current_stream`. Defaults to ``False``.
+
+        Setting this to ``True`` avoids inter-stream memory fragmentation: the
+        sharded gradients live until the optimizer step, and the CUDA caching
+        allocator does not reuse memory freed on one stream for allocations on
+        another. The gradient values do not change.
+
+        FSDP applies this per run of parameters with the same sharded gradient
+        dtype. It has no effect:
+
+        - under :class:`CPUOffloadPolicy`,
+        - on a microbatch that does not all-reduce (see
+          :meth:`set_requires_all_reduce`),
+        - on the single-rank path that reduces without reduce-scatter buffers,
+        - for a run that needs no cast when no copy is needed (its gradients
+          are views of the reduce-scatter or all-reduce output),
+        - for a run whose parameters are all padded on a nonzero shard dim,
+        - for a run whose gradients accumulate into an existing ``.grad``.
+
+        FSDP keeps these gradients, and the existing ``.grad`` that it
+        accumulates into, alive until the current stream waits on the
+        reduce-scatter or all-reduce stream. This occurs at the group's next
+        post-backward, at the end of backward, or when FSDP resets its
+        iteration state. With ``set_is_last_backward(False)``, this can be in
+        the next microbatch. If a post-accumulate-grad hook drops ``.grad``
+        during backward, the memory stays allocated until then, which adds a
+        peak of about the size of the cast sharded gradients. This option is
+        not meant for optimizer-in-backward. Do not change this setting in the
+        middle of gradient accumulation: FSDP keeps the existing ``.grad``
+        alive only while this setting is ``True``.
+
+        Args:
+            enable (bool): Whether to allocate the sharded gradients on the
+                current stream.
+            recurse (bool): Whether to set for all FSDP submodules or just the
+                passed-in module.
+        """
+        self_module = cast(nn.Module, self)
+        modules = list(self_module.modules()) if recurse else [self_module]
+        for module in modules:
+            if isinstance(module, FSDPModule):
+                state = module._get_fsdp_state()
+                for fsdp_param_group in state._fsdp_param_groups:
+                    fsdp_param_group.sharded_grads_in_current_stream = enable
+
     def get_all_gather_copy_in_stream(self) -> torch.Stream:
         """
         Returns the stream FSDP issues its all-gather copy-ins on. A copy-in

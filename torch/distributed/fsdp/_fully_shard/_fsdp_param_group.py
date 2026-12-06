@@ -221,6 +221,12 @@ class AllReduceState(NamedTuple):
     event: torch.Event | None  # all-reduce event
 
 
+class ShardedGradOutputState(NamedTuple):
+    sharded_grad_outputs: list[torch.Tensor]
+    post_reduce_event: torch.Event | None
+    allocation_stream: torch.Stream
+
+
 class FSDPParamGroup:
     """This class represents a parameter group to communicate together."""
 
@@ -316,6 +322,7 @@ class FSDPParamGroup:
         # Whether reduce-scatter and all-reduce should be issued using only
         # summations, potentially with separate pre-/post-scaling.
         self.force_sum_reduction_for_comms: bool = False
+        self.sharded_grads_in_current_stream: bool = False
         # `async_op` arg used for pre-forward/pre-backward unshard; can be
         # overridden to only do explicit prefetching and avoid inter-stream
         # fragmentation from using separate unshard streams
@@ -331,6 +338,7 @@ class FSDPParamGroup:
         # the group's post-backward (e.g. reduce-scatter, all-reduce and div), which
         # should be waited on at the end of backward
         self._post_reduce_event: torch.Event | None = None
+        self._sharded_grad_output_state: ShardedGradOutputState | None = None
         # Holds the reshard-after-forward CUDA event when resharding to a
         # different world size, which should be waited on in the next unshard
         self._reshard_after_forward_event: torch.Event | None = None
@@ -635,6 +643,7 @@ class FSDPParamGroup:
         if self._post_reduce_event is not None:
             current_stream.wait_event(self._post_reduce_event)
             self._post_reduce_event = None
+        self._release_sharded_grad_output_state()
         if (
             self._all_reduce_state is not None
             and self._all_reduce_state.event is not None
@@ -825,41 +834,64 @@ class FSDPParamGroup:
                         partial_input = self._prepare_partial_reduce_output(
                             fsdp_params_with_grad, partial_sizes, reduce_dtype
                         )
-                (
-                    reduce_scatter_input,
-                    reduce_scatter_event,
-                    post_reduce_stream,
-                    self._post_reduce_event,
-                    all_reduce_input,
-                    all_reduce_event,
-                    self._partial_reduce_output,
-                ) = foreach_reduce(
-                    fsdp_params_with_grad,
-                    unsharded_grads,
-                    (
-                        # pyrefly: ignore [bad-argument-type]
-                        self._reduce_scatter_process_group
-                        if isinstance(self.mesh_info, FSDPMeshInfo)
-                        else None  # pyre-fixme[6]
-                    ),
-                    self.comm_ctx.reduce_scatter_stream,
-                    self._reduce_scatter_comm,
-                    reduce_dtype,
-                    self.device,
-                    self.gradient_divide_factor,
-                    (
-                        self._all_reduce_process_group
-                        if isinstance(self.mesh_info, DDPMeshInfo)
-                        else None
-                    ),
-                    all_reduce_stream,
-                    self.all_reduce_grads,
-                    partial_input,
-                    self._all_reduce_hook,
-                    self.force_sum_reduction_for_comms,
-                    prepare_reduce_scatter_inputs=self._prepare_reduce_scatter_inputs,
-                    all_reduce_comm=self._all_reduce_comm,
+                sharded_grad_outputs: list[torch.Tensor] | None = (
+                    [] if self.sharded_grads_in_current_stream else None
                 )
+                reduce_fn = (
+                    foreach_reduce
+                    if sharded_grad_outputs is None
+                    else functools.partial(
+                        foreach_reduce, sharded_grad_outputs=sharded_grad_outputs
+                    )
+                )
+                try:
+                    (
+                        reduce_scatter_input,
+                        reduce_scatter_event,
+                        post_reduce_stream,
+                        self._post_reduce_event,
+                        all_reduce_input,
+                        all_reduce_event,
+                        self._partial_reduce_output,
+                    ) = reduce_fn(
+                        fsdp_params_with_grad,
+                        unsharded_grads,
+                        (
+                            # pyrefly: ignore [bad-argument-type]
+                            self._reduce_scatter_process_group
+                            if isinstance(self.mesh_info, FSDPMeshInfo)
+                            else None  # pyre-fixme[6]
+                        ),
+                        self.comm_ctx.reduce_scatter_stream,
+                        self._reduce_scatter_comm,
+                        reduce_dtype,
+                        self.device,
+                        self.gradient_divide_factor,
+                        (
+                            self._all_reduce_process_group
+                            if isinstance(self.mesh_info, DDPMeshInfo)
+                            else None
+                        ),
+                        all_reduce_stream,
+                        self.all_reduce_grads,
+                        partial_input,
+                        self._all_reduce_hook,
+                        self.force_sum_reduction_for_comms,
+                        prepare_reduce_scatter_inputs=self._prepare_reduce_scatter_inputs,
+                        all_reduce_comm=self._all_reduce_comm,
+                    )
+                except BaseException:
+                    if sharded_grad_outputs:
+                        current_stream = self.device_handle.current_stream()
+                        current_stream.wait_stream(self.comm_ctx.reduce_scatter_stream)
+                        current_stream.wait_stream(all_reduce_stream)
+                    raise
+                if sharded_grad_outputs:
+                    self._sharded_grad_output_state = ShardedGradOutputState(
+                        sharded_grad_outputs,
+                        self._post_reduce_event,
+                        self.device_handle.current_stream(),
+                    )
                 self.comm_ctx._last_post_reduce_events[post_reduce_stream] = (
                     self._post_reduce_event
                 )
@@ -917,6 +949,7 @@ class FSDPParamGroup:
                     )
 
     def finalize_backward(self):
+        self._release_sharded_grad_output_state()
         self._post_reduce_event = None
         self._all_reduce_state = None
         for fsdp_param in self.fsdp_params:
@@ -1084,12 +1117,19 @@ class FSDPParamGroup:
         if self._post_reduce_event is not None:
             self.device_handle.current_stream().wait_event(self._post_reduce_event)
             self._post_reduce_event = None
+        self._release_sharded_grad_output_state()
         if (
             self._all_reduce_state is not None
             and self._all_reduce_state.event is not None
         ):
             self.device_handle.current_stream().wait_event(self._all_reduce_state.event)
         self._all_reduce_state = None
+
+    def _release_sharded_grad_output_state(self) -> None:
+        state = self._sharded_grad_output_state
+        if state is not None and state.post_reduce_event is not None:
+            state.allocation_stream.wait_event(state.post_reduce_event)
+        self._sharded_grad_output_state = None
 
     def _backward_prefetch(self) -> None:
         if self._training_state != TrainingState.PRE_BACKWARD:
