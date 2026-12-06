@@ -1291,6 +1291,59 @@ static PyObject* THPModule_setDeterministicAlgorithms(
   END_HANDLE_TH_ERRORS
 }
 
+static PyObject* packDeterministicAlgorithmsSetting(
+    bool enabled,
+    bool warn_only) {
+  return Py_BuildValue(
+      "(NN)", PyBool_FromLong(enabled), PyBool_FromLong(warn_only));
+}
+
+static PyObject* THPModule_deterministicAlgorithmsDefault(
+    PyObject* _unused,
+    PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  auto& ctx = at::globalContext();
+  return packDeterministicAlgorithmsSetting(
+      ctx.deterministicAlgorithmsDefault(),
+      ctx.deterministicAlgorithmsWarnOnlyDefault());
+  END_HANDLE_TH_ERRORS
+}
+
+static PyObject* THPModule_deterministicAlgorithmsOverride(
+    PyObject* _unused,
+    PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  auto setting = at::getDeterministicAlgorithmsOverride();
+  if (!setting) {
+    Py_RETURN_NONE;
+  }
+  return packDeterministicAlgorithmsSetting(
+      setting->enabled, setting->warn_only);
+  END_HANDLE_TH_ERRORS
+}
+
+static PyObject* THPModule_setDeterministicAlgorithmsOverride(
+    PyObject* _unused,
+    PyObject* arg) {
+  HANDLE_TH_ERRORS
+  if (arg == Py_None) {
+    at::setDeterministicAlgorithmsOverride(std::nullopt);
+    Py_RETURN_NONE;
+  }
+  TORCH_CHECK(
+      PyTuple_Check(arg) && PyTuple_GET_SIZE(arg) == 2 &&
+          PyBool_Check(PyTuple_GET_ITEM(arg, 0)) &&
+          PyBool_Check(PyTuple_GET_ITEM(arg, 1)),
+      "_set_deterministic_algorithms_override expects None or a "
+      "(mode, warn_only) tuple of bools, but got ",
+      THPUtils_typename(arg));
+  at::setDeterministicAlgorithmsOverride(at::DeterministicAlgorithmsSetting{
+      Py_IsTrue(PyTuple_GET_ITEM(arg, 0)),
+      Py_IsTrue(PyTuple_GET_ITEM(arg, 1))});
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
 static PyObject* THPModule_setAllowTF32OneDNN(
     PyObject* _unsued,
     PyObject* arg) {
@@ -2211,6 +2264,18 @@ static std::initializer_list<PyMethodDef> TorchMethods = {
      castPyCFunctionWithKeywords(THPModule_setDeterministicAlgorithms),
      METH_VARARGS | METH_KEYWORDS,
      nullptr},
+    {"_get_deterministic_algorithms_default",
+     THPModule_deterministicAlgorithmsDefault,
+     METH_NOARGS,
+     nullptr},
+    {"_get_deterministic_algorithms_override",
+     THPModule_deterministicAlgorithmsOverride,
+     METH_NOARGS,
+     nullptr},
+    {"_set_deterministic_algorithms_override",
+     THPModule_setDeterministicAlgorithmsOverride,
+     METH_O,
+     nullptr},
     {"_get_deterministic_fill_uninitialized_memory",
      THPModule_deterministicFillUninitializedMemory,
      METH_NOARGS,
@@ -3106,9 +3171,7 @@ Call this whenever a new thread is created in order to propagate values from
   // RuntimeError, where Python raises AssertionError. Unlike Python's, it also
   // rejects every tensor subclass with __torch_dispatch__ (Python's accepts one
   // whose dispatched detach returns a plain tensor) and functional and
-  // functorch wrappers, and it takes device as a torch.device, not a string. It
-  // also does not initialize a CUDA or XPU context for such a device, as
-  // Python's FakeTensor.__new__ does (init_gpu_context).
+  // functorch wrappers, and it takes device as a torch.device, not a string.
   py_module.def(
       "_from_meta_and_device",
       [](const at::Tensor& meta,
@@ -3650,24 +3713,44 @@ Call this whenever a new thread is created in order to propagate values from
             at::DataPtr(reinterpret_cast<void*>(data_ptr), device));
       });
 
+  // raw=True reads and writes the setting as stored, before inheritance is
+  // resolved: "none", or "default" for the initial state of cuda conv/rnn,
+  // where it inherits. It lets code save and restore a setting exactly;
+  // writing back a resolved value would pin a setting that was inheriting.
   py_module.def(
       "_get_fp32_precision_getter",
-      [](const std::string& backend, const std::string& op) {
-        return at::precision2str(at::globalContext().float32Precision(
-            at::str2backend(backend), at::str2op(op)));
-      });
+      [](const std::string& backend, const std::string& op, bool raw) {
+        auto& ctx = at::globalContext();
+        const auto b = at::str2backend(backend);
+        const auto o = at::str2op(op);
+        if (!raw) {
+          return at::precision2str(ctx.float32Precision(b, o));
+        }
+        const auto p = ctx.rawFloat32Precision(b, o);
+        return p == at::Float32Precision::DEFAULT ? std::string("default")
+                                                  : at::precision2str(p);
+      },
+      py::arg("backend"),
+      py::arg("op"),
+      py::arg("raw") = false);
 
   py_module.def(
       "_set_fp32_precision_setter",
       [](const std::string& backend,
          const std::string& op,
-         const std::string& precision) {
+         const std::string& precision,
+         bool raw) {
         at::globalContext().setFloat32Precision(
             at::str2backend(backend),
             at::str2op(op),
-            at::str2precision(precision));
+            raw && precision == "default" ? at::Float32Precision::DEFAULT
+                                          : at::str2precision(precision));
         return precision;
-      });
+      },
+      py::arg("backend"),
+      py::arg("op"),
+      py::arg("precision"),
+      py::arg("raw") = false);
 
   py_module.def(
       "_stash_obj_in_tls", [](const std::string& key, py::handle arg) {
