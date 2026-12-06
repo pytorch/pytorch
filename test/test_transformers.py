@@ -5602,6 +5602,18 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         ):
             self.assertEqual(actual, expected)
 
+    @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
+    @skipIfTorchDynamo("This function already calls torch.compile.")
+    def test_mem_eff_attention_bias_grad_dynamic_no_recompile(self, device):
+        cnts = CompileCounterWithBackend("inductor")
+        compiled_sdpa = torch.compile(F.scaled_dot_product_attention, backend=cnts, dynamic=True)
+        for seq_len in (32, 40):
+            q, k, v = (torch.randn(2, 4, seq_len, 64, device=device, requires_grad=True) for _ in range(3))
+            attn_mask = torch.randn(1, 4, seq_len, seq_len, device=device, requires_grad=True)
+            with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+                compiled_sdpa(q, k, v, attn_mask=attn_mask).sum().backward()
+        self.assertEqual(cnts.frame_count, 1, "Compiled graph should have 1 frame!")
+
     @skipIfXpu(msg="Not target, torch-xpu-ops/issues/4117")
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Fused SDPA was not built for this system")
