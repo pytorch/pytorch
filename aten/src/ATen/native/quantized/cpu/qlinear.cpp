@@ -640,7 +640,8 @@ at::Tensor PackedLinearWeightsQnnp::apply_impl(
   auto input_scale = input_contig.q_scale();
 
   if (!this->input_scale.has_value() ||
-      this->input_scale.value() != input_scale) {
+      this->input_scale.value() != input_scale ||
+      requantization_scales.empty()) {
     // Get the original weight and adjust it to uint8 from int8
     auto weight_contig = orig_weight;
     auto bias_fp32 = bias_;

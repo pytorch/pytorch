@@ -15,6 +15,7 @@
 #include <ATen/ops/empty.h>
 #endif
 
+#include <memory>
 #include <utility>
 inline int kPaddingChannels = 8;
 struct QnnpackOperatorDeleter {
@@ -53,7 +54,7 @@ struct PackedLinearWeightsQnnp : public LinearPackedParamsBase {
     weight_sizes = this->orig_weight.sizes().vec();
   }
 
-  std::unique_ptr<qnnpack::PackBMatrix> w;
+  std::shared_ptr<qnnpack::PackBMatrix> w;
   at::Tensor orig_weight;
   at::Tensor bias_;
   bool per_channel_;
@@ -91,6 +92,8 @@ struct PackedLinearWeightsQnnp : public LinearPackedParamsBase {
   }
 
  private:
+  // Dynamic QNNPACK: guards one-time packing and borrowing/returning scales with input_scale.
+  // Static: guards input_scale and QNNPACK weights/scales or the XNNPACK operator through execution.
   std::mutex qnnp_mutex_;
 
 #ifdef USE_XNNPACK
@@ -426,7 +429,7 @@ Tensor qnnpack_avg_pool2d(
 } // namespace at::native::qnnp_avgpool_helper
 
 namespace {
-[[maybe_unused]] std::vector<float> generate_requantization_scales(
+[[maybe_unused]] void generate_requantization_scales(
     const at::Tensor& weight_scales,
     const float input_scale,
     const float output_scale,
@@ -447,7 +450,6 @@ namespace {
         requant_scales[i],
         ": requantization scale must be finite and positive");
   }
-  return requant_scales;
 }
 
 [[maybe_unused]] std::pair<std::vector<uint8_t>, at::Tensor>
