@@ -260,6 +260,7 @@ def signature_to_meta(
     is_template: bool = False,
     use_fp64_for_python_float: bool = True,
     equal_to_1_exclusions: tuple[int, ...] = (),
+    ks_fit_int32: bool = False,
 ) -> dict[str, str]:
     if indices is None:
         indices = list(range(len(signature)))
@@ -275,11 +276,13 @@ def signature_to_meta(
         # hand-written block pointers, so they also stay on 32-bit ks indexing.
         #
         # assume_32bit_indexing already asserts (and guards) that every ks* symbol
-        # fits in int32.
+        # fits in int32; ks_fit_int32 is set by the caller when symbolic bounds
+        # prove all ks* symbols and every kernel sub-expression fit in int32.
         if (
             not is_template
             and not use_block_ptr_enabled()
             and not config.assume_32bit_indexing
+            and not ks_fit_int32
             and isinstance(arg, SizeArg)
             and arg.name.startswith("ks")
         ):

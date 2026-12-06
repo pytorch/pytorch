@@ -519,7 +519,7 @@ class TestCase(InductorTestCase):
     @config.patch("test_configs.runtime_triton_shape_assert", True)
     def test_index_expr_ks_arg_dtype_int(self):
         """
-        ks* kernel args are always int64 in the Triton signature (per
+        Unbounded ks* kernel args stay int64 in the Triton signature (per
         _decide_tl_dtype), even when the kernel's index_dtype is int32.
         Verify that index_expr emits an explicit final cast to index_dtype.
         """
@@ -536,6 +536,170 @@ class TestCase(InductorTestCase):
         self.assertEqual(result, torch.add(a, b, alpha=2))
         self.assertIn("'ks0': 'i64'", code)
         self.assertIn(".to(tl.int32)", code)
+
+    @requires_gpu()
+    @config.patch("test_configs.runtime_triton_dtype_assert", True)
+    @config.patch("test_configs.runtime_triton_shape_assert", True)
+    def test_bounded_ks_arg_uses_int32(self):
+        """Bounded ks* args stay int32 when all kernel sub-expressions fit in int32."""
+
+        def fn_bounded(x):
+            torch._check(x.size(1) <= 8)
+            return (x * 2).sum(dim=1)
+
+        x = torch.randn(1024, 4, 64, device=GPU_TYPE)
+        torch._dynamo.mark_dynamic(x, 1)
+        out, codes = run_and_get_code(torch.compile(fn_bounded, fullgraph=True), x)
+        self.assertEqual(out, fn_bounded(x))
+        self.assertIn("'ks0': 'i32'", "\n".join(codes))
+
+    @requires_gpu()
+    @config.patch("test_configs.runtime_triton_dtype_assert", True)
+    @config.patch("test_configs.runtime_triton_shape_assert", True)
+    def test_bounded_ks_arg_two_dims_mean(self):
+        """Two bounded dynamic dims multiplied in mean stay int32 only when product fits."""
+
+        def fn_small(x):
+            torch._check(x.size(1) <= 8)
+            torch._check(x.size(2) <= 8)
+            return x.mean(dim=(1, 2))
+
+        x = torch.randn(16, 4, 6, device=GPU_TYPE)
+        torch._dynamo.mark_dynamic(x, 1)
+        torch._dynamo.mark_dynamic(x, 2)
+        out, codes = run_and_get_code(torch.compile(fn_small, fullgraph=True), x)
+        self.assertEqual(out, fn_small(x))
+        code = "\n".join(codes)
+        self.assertIn("'ks0': 'i32'", code)
+        self.assertIn("'ks1': 'i32'", code)
+
+    @requires_gpu()
+    @config.patch("test_configs.runtime_triton_dtype_assert", True)
+    @config.patch("test_configs.runtime_triton_shape_assert", True)
+    def test_unbounded_and_large_ks_arg_stay_int64(self):
+        """Unbounded or potentially-overflowing ks* dims stay int64."""
+        x = torch.randn(1024, 4, 64, device=GPU_TYPE)
+        torch._dynamo.mark_dynamic(x, 1)
+        _, codes = run_and_get_code(
+            torch.compile(lambda t: (t * 2).sum(dim=1), fullgraph=True), x
+        )
+        self.assertIn("'ks0': 'i64'", "\n".join(codes))
+
+        def fn_too_large(t):
+            torch._check(t.size(1) <= 100000)
+            return (t * 2).sum(dim=1)
+
+        torch._dynamo.reset()
+        _, codes = run_and_get_code(torch.compile(fn_too_large, fullgraph=True), x)
+        self.assertIn("'ks0': 'i64'", "\n".join(codes))
+
+    @requires_gpu()
+    @torch._dynamo.config.patch("capture_scalar_outputs", True)
+    @config.patch("test_configs.runtime_triton_dtype_assert", True)
+    @config.patch("test_configs.runtime_triton_shape_assert", True)
+    def test_bounded_ks_arg_intermediate_overflow_stays_int64(self):
+        """Intermediate sub-expression overflow or >int32 literals force ks* to int64,
+        while same-shape bounded twins stay int32."""
+
+        # 1. Mixed FloorDiv: (arange(n) + n * 100000) // 7 reaches the kernel (not ps*-hoisted).
+        # At n <= 30000 numerator overflows int32 -> i64; twin at n <= 20000 fits -> i32.
+        def fn_mixed_div_i64(t):
+            n = t.size(0)
+            torch._check(n <= 30000)
+            return (
+                torch.arange(n, device=t.device, dtype=torch.int64) + n * 100000
+            ) // 7
+
+        def fn_mixed_div_i32(t):
+            n = t.size(0)
+            torch._check(n <= 20000)
+            return (
+                torch.arange(n, device=t.device, dtype=torch.int64) + n * 100000
+            ) // 7
+
+        for fn, n_val, expected_sig in (
+            (fn_mixed_div_i64, 25000, "'ks0': 'i64'"),
+            (fn_mixed_div_i32, 10000, "'ks0': 'i32'"),
+        ):
+            torch._dynamo.reset()
+            t = torch.empty(n_val, device=GPU_TYPE, dtype=torch.int64)
+            torch._dynamo.mark_dynamic(t, 0)
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), t)
+            self.assertEqual(out, fn(t))
+            self.assertIn(expected_sig, "\n".join(codes))
+
+        # 2. Modulo overflow: remainder fits [0, 6], but 1_000_000_000 * n overflows int32 -> i64;
+        # same-shape twin with small multiplier 100 fits -> i32.
+        def fn_mod_i64(t):
+            n = t.size(1)
+            torch._check(n <= 8)
+            return t.sum(dim=1, dtype=torch.int64) + (n * 1_000_000_000) % 7
+
+        def fn_mod_i32(t):
+            n = t.size(1)
+            torch._check(n <= 8)
+            return t.sum(dim=1, dtype=torch.int64) + (n * 100) % 7
+
+        for fn, expected_sig in (
+            (fn_mod_i64, "'ks0': 'i64'"),
+            (fn_mod_i32, "'ks0': 'i32'"),
+        ):
+            torch._dynamo.reset()
+            xi = torch.ones(16, 4, 8, device=GPU_TYPE, dtype=torch.int64)
+            torch._dynamo.mark_dynamic(xi, 1)
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), xi)
+            self.assertEqual(out, fn(xi))
+            self.assertIn(expected_sig, "\n".join(codes))
+
+        # 3. Unbacked >int32 literal in FloorDiv reaches kernel (unbacked avoids ps* hoisting).
+        # Literal 3_000_000_001 exceeds int32 -> i64; twin with 1000 // 7 fits -> i32.
+        def fn_unbacked_lit_i64(x, nt):
+            u = nt.item()
+            torch._check(u >= 0)
+            torch._check(u <= 8)
+            return x + (u * 3_000_000_001) // 4_000_000_000
+
+        def fn_unbacked_lit_i32(x, nt):
+            u = nt.item()
+            torch._check(u >= 0)
+            torch._check(u <= 8)
+            return x + (u * 1000) // 7
+
+        for fn, expected_sig in (
+            (fn_unbacked_lit_i64, "'ks0': 'i64'"),
+            (fn_unbacked_lit_i32, "'ks0': 'i32'"),
+        ):
+            torch._dynamo.reset()
+            x = torch.ones(64, device=GPU_TYPE, dtype=torch.int64)
+            nt = torch.tensor(4, device=GPU_TYPE, dtype=torch.int64)
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x, nt)
+            self.assertEqual(out, fn(x, nt))
+            self.assertIn(expected_sig, "\n".join(codes))
+
+    @requires_gpu()
+    @config.patch("triton.force_cooperative_reductions", True)
+    def test_bounded_ks_arg_cooperative_workspace_overflow_stays_int64(self):
+        """Cooperative reduction workspace byte offset overflow keeps ks0 in int64,
+        while a small-bound twin gets int32."""
+
+        def fn_overflow(x):
+            torch._check(x.size(0) <= 16_000_000)
+            return x.sum(1), x.amax(1)
+
+        def fn_small(x):
+            torch._check(x.size(0) <= 1000)
+            return x.sum(1), x.amax(1)
+
+        for fn, expected_sig in (
+            (fn_overflow, "'ks0': 'i64'"),
+            (fn_small, "'ks0': 'i32'"),
+        ):
+            torch._dynamo.reset()
+            x = torch.randn(32, 128, device=GPU_TYPE)
+            torch._dynamo.mark_dynamic(x, 0)
+            out, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x)
+            self.assertEqual(out, fn(x))
+            self.assertIn(expected_sig, "\n".join(codes))
 
     @requires_gpu()
     @config.patch("test_configs.runtime_triton_dtype_assert", True)

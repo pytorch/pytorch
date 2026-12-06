@@ -3710,6 +3710,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # Derived families share constants emitted in the function prologue.
         self._named_constants: dict[str, str] = {}
         self._named_constant_defs: IndentedBuffer = IndentedBuffer()
+        # Simplified symbolic expressions lowered through rename_indexing (still in
+        # s*/u*/ps* symbols, deduped) so _can_use_32bit_ks_args can prove every
+        # sub-expression fits in int32.
+        self._symbolic_size_exprs: OrderedSet[sympy.Expr] = OrderedSet()
         self.outside_loop_vars = OrderedSet[Any]()
         self.min_elem_per_thread = min_elem_per_thread
         self.block_ptr_id = itertools.count()
@@ -8601,6 +8605,156 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             return ()
         return None
 
+    def rename_indexing(
+        self, index: list[sympy.Expr] | tuple[sympy.Expr, ...] | sympy.Expr
+    ) -> sympy.Expr:
+        if isinstance(index, (list, tuple)):
+            return [self.rename_indexing(x) for x in index]
+        simplified = V.graph.sizevars.simplify(index)
+        if any(
+            symbol_is_type(
+                sym,
+                (
+                    SymT.UNBACKED_INT,
+                    SymT.SIZE,
+                    SymT.PRECOMPUTED_SIZE,
+                    SymT.UNBACKED_FLOAT,
+                ),
+            )
+            for sym in simplified.free_symbols
+        ):
+            self._symbolic_size_exprs.add(simplified)
+        return super().rename_indexing(simplified)
+
+    def _can_use_32bit_ks_args(self, signature: list[Any]) -> bool:
+        """Return True if symbolic bounds prove every ks* arg and sub-expression fits in int32.
+
+        Every printed expression using ks* symbols passes through rename_indexing (which
+        records it in self._symbolic_size_exprs). Bounding every sub-expression (including
+        intermediate partial sums/products and integer literals) guarantees int32 arithmetic
+        cannot overflow or fail Triton literal range checks when ks* args stay tl.int32.
+        Note: called before codegen_body(); any later rename_indexing calls only print
+        range-tree/block expressions already bounded by range_trees numels.
+        """
+        if (
+            self.index_dtype != "tl.int32"
+            or config.assume_32bit_indexing
+            or self.uses_tma
+        ):
+            return False
+        ks_args = [
+            arg
+            for arg in signature
+            if isinstance(arg, SizeArg)
+            and arg.name.startswith("ks")
+            and arg.expr.is_integer
+        ]
+        if not ks_args:
+            return False
+
+        var_to_range = V.graph.sizevars.shape_env.var_to_range
+        int32_min = -(2**31)
+        int32_max = 2**31 - 1
+
+        def _bound_int32(expr: Any, ranges: dict[Any, Any]) -> ValueRanges[Any] | None:
+            if not isinstance(expr, sympy.Expr):
+                if isinstance(expr, int) and int32_min <= expr <= int32_max:
+                    return ValueRanges(expr, expr)
+                return None
+            # Reject symbols missing from ranges (e.g. ps*, indirect*, unbacked floats).
+            # TODO: substitute ps* via inv_precomputed_replacements to cover precomputed sizes.
+            if any(sym not in ranges for sym in expr.free_symbols):
+                return None
+            try:
+                value_range = bound_sympy(expr, ranges)
+            except (
+                TypeError,
+                ValueError,
+                ZeroDivisionError,
+                KeyError,
+                AttributeError,
+                NotImplementedError,
+            ):
+                return None
+            if not (
+                isinstance(value_range.lower, sympy.Expr)
+                and value_range.lower.is_number
+                and isinstance(value_range.upper, sympy.Expr)
+                and value_range.upper.is_number
+            ):
+                return None
+            if value_range.lower < int32_min or value_range.upper > int32_max:
+                return None
+            return value_range
+
+        def _all_subexprs_fit_int32(expr: Any, ranges: dict[Any, Any]) -> bool:
+            if not isinstance(expr, sympy.Expr):
+                return _bound_int32(expr, ranges) is not None
+            if any(sym not in ranges for sym in expr.free_symbols):
+                return False
+            for sub in sympy.preorder_traversal(expr):
+                if isinstance(sub, sympy.Integer):
+                    if not (int32_min <= int(sub) <= int32_max):
+                        return False
+                    continue
+                if _bound_int32(sub, ranges) is None:
+                    return False
+                # Bound partial sums/products; Triton emits wrapping two's-complement
+                # add/mul, so order differences cannot change a bounded final result.
+                if isinstance(sub, (sympy.Add, sympy.Mul)) and len(sub.args) > 2:
+                    acc = sub.args[0]
+                    for term in sub.args[1:]:
+                        acc = acc + term if isinstance(sub, sympy.Add) else acc * term
+                        if _bound_int32(acc, ranges) is None:
+                            return False
+            return True
+
+        for arg in ks_args:
+            value_range = _bound_int32(arg.expr, var_to_range)
+            if value_range is None or value_range.lower < 0:
+                return False
+
+        for arg in signature:
+            if isinstance(arg, WorkspaceArg):
+                if not _all_subexprs_fit_int32(arg.count, var_to_range):
+                    return False
+
+        kernel_ranges = dict(var_to_range)
+        for tree in self.range_trees:
+            tree_range = _bound_int32(tree.numel, var_to_range)
+            if tree_range is None or tree_range.lower < 0:
+                return False
+            tree_upper = int(tree_range.upper)
+            kernel_ranges[tree.symbol()] = ValueRanges(0, max(tree_upper - 1, 0))
+            kernel_ranges[TritonSymbols.get_block_offset(tree)] = ValueRanges(
+                0, max(tree_upper - 1, 0)
+            )
+            for sym, length in tree.var_ranges.items():
+                len_range = _bound_int32(length, var_to_range)
+                if len_range is None or len_range.lower < 0:
+                    return False
+                kernel_ranges[sym] = ValueRanges(0, max(int(len_range.upper) - 1, 0))
+
+        for sym, node in self.range_tree_nodes.items():
+            if sym not in kernel_ranges:
+                len_range = _bound_int32(node.length, var_to_range)
+                if len_range is None or len_range.lower < 0:
+                    return False
+                kernel_ranges[sym] = ValueRanges(0, max(int(len_range.upper) - 1, 0))
+
+        for size in SIMDScheduling.indexing_sizes(
+            self.features._index_dtype_numel(),
+            self.features._index_dtype_buffers(),
+        ):
+            if not _all_subexprs_fit_int32(size, var_to_range):
+                return False
+
+        for expr in self._symbolic_size_exprs:
+            if not _all_subexprs_fit_int32(expr, kernel_ranges):
+                return False
+
+        return True
+
     def codegen_kernel(self, name=None) -> str:
         """
         Convert the TritonKernel from Inductor SIMD IR to triton code, including inductor triton heuristics, imports,
@@ -8712,7 +8866,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             add_constexpr_arg("NUM_STAGES")
 
         triton_meta_signature = signature_to_meta(
-            signature, size_dtype=self.index_dtype, argdefs=argdefs
+            signature,
+            size_dtype=self.index_dtype,
+            argdefs=argdefs,
+            ks_fit_int32=self._can_use_32bit_ks_args(signature),
         )
         triton_meta: TritonMeta = cast(
             TritonMeta,
