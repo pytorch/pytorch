@@ -48,6 +48,33 @@ topk_configs_warp_sort = op_bench.config_list(
 )
 
 
+# Many short slices with a small k on CUDA, at recommendation models' shapes, plus
+# slices with a larger k, which keep the warp sort, single-block or multi-block paths.
+topk_configs_wave_select = op_bench.config_list(
+    attr_names=["shape", "k", "dim", "dtype", "sorted"],
+    attrs=[
+        [(17750, 512), 2, 1, torch.float, False],
+        [(12500, 512), 2, 1, torch.float, False],
+        [(7500, 512), 2, 1, torch.float, False],
+        [(17750, 416), 2, 1, torch.float, False],
+        [(17750, 512), 16, 1, torch.float, True],
+        [(17750, 512), 2, 1, torch.bfloat16, False],
+        [(17750, 384), 2, 1, torch.float, False],
+        [(17750, 256), 2, 1, torch.float, False],
+        [(17750, 1024), 2, 1, torch.float, False],
+        [(1000, 512), 2, 1, torch.float, False],
+        [(8000, 4096), 16, 1, torch.float, False],
+        [(1280, 1280), 10, 1, torch.bfloat16, True],
+        [(65536, 64), 4, 1, torch.float, True],
+        [(65536, 128), 8, 1, torch.float, True],
+        [(100000, 32), 16, 1, torch.float, True],
+        [(65536, 64), 16, 1, torch.float, True],
+    ],
+    cross_product_configs={"device": ["cuda"]},
+    tags=["wave_select"],
+)
+
+
 class TopkBenchmark(op_bench.TorchBenchmarkBase):
     def init(self, shape, k, dim, dtype, device, sorted=True):
         self.inputs = {
@@ -64,7 +91,10 @@ class TopkBenchmark(op_bench.TorchBenchmarkBase):
 
 
 op_bench.generate_pt_test(
-    topk_configs_short + topk_configs_long + topk_configs_warp_sort,
+    topk_configs_short
+    + topk_configs_long
+    + topk_configs_warp_sort
+    + topk_configs_wave_select,
     TopkBenchmark,
 )
 
