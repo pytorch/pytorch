@@ -747,6 +747,9 @@ class Proxy:
             "module scope"
         )
 
+    def __setitem__(self, key: Any, value: Any) -> None:
+        self.tracer.create_proxy("call_function", operator.setitem, (self, key, value), {})
+
     @classmethod
     def __torch_function__(
         cls,
