@@ -1,5 +1,5 @@
 import csv
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 import yaml
 
@@ -54,7 +54,7 @@ def gen_data(special_op_lists, analysis_name):
         uniq_ops.append(op)
 
     def annotate_ops(ops, is_unique):
-        categorization = defaultdict(int)
+        categorization = Counter()
         for op in ops:
             if op["name"][-1] == "_":
                 categorization["inplace"] += 1
@@ -147,7 +147,7 @@ if True:
         opinfo_ops = [remove_suffix(i.strip(), ".default") for i in f]
     with open("count_ops.txt") as f:
         opinfo_counts = [i.strip() for i in f]
-        opinfo_counts = defaultdict(int, dict(zip(opinfo_ops, opinfo_counts)))
+        opinfo_counts = Counter(dict(zip(opinfo_ops, opinfo_counts)))
 
     def count_fn(x):
         return opinfo_counts[x["full_name"]]

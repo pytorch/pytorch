@@ -19,7 +19,7 @@ import functools
 import itertools
 import operator
 import time
-from collections import Counter, defaultdict
+from collections import Counter
 from collections.abc import Callable, Generator, Sequence
 from typing import Any, cast, Literal, Protocol, TYPE_CHECKING
 
@@ -385,7 +385,7 @@ class AutogradCompilerInstance:
     ) -> tuple[str, list[torch.Tensor], list[IntLikeType], list[FloatLikeType]]:
         counters["compiled_autograd"]["captures"] += 1
         self.id = next(COMPILE_COUNTER)
-        self.aot_id_counter: dict[int, int] = defaultdict(int)
+        self.aot_id_counter: dict[int, int] = Counter()
         self.compile_context = make_compile_context(self.id)
         self.compile_context.__enter__()
         self.nan_checker = NaNChecker(accumulate_grad) if check_nans else None

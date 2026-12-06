@@ -2060,14 +2060,17 @@ class TestFakeTensorUpdater(TestCase):
             alias = aten.alias.default(value)
             first = aten.slice.Tensor(value, 0, 0, 2)
             shifted = aten.slice.Tensor(value, 0, 1, 3)
-        storages = defaultdict(int, {get_storage(value): 2})
+        # _is_fake_tensor_same treats a missing storage read as an inserted 0.
+        storages = defaultdict(int, {get_storage(value): 2})  # noqa: B910
         self.assertTrue(_is_fake_tensor_same(value, alias, storages))
         self.assertFalse(_is_fake_tensor_same(first, shifted, storages))
         with mode:
             fresh = value.clone()
         self.assertFalse(
             _is_fake_tensor_same(
-                value, fresh, defaultdict(int, {get_storage(value): 1})
+                value,
+                fresh,
+                defaultdict(int, {get_storage(value): 1}),  # noqa: B910
             )
         )
 
@@ -2090,7 +2093,7 @@ class TestFakeTensorUpdater(TestCase):
                 _is_fake_tensor_same(
                     fresh,
                     value.meta["val"],
-                    defaultdict(int, {get_node_storage(value): 1}),
+                    defaultdict(int, {get_node_storage(value): 1}),  # noqa: B910
                     node=value,
                 ),
                 not aliases_output,

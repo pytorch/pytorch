@@ -5,7 +5,7 @@ import copy
 import functools
 import itertools
 import unittest
-from collections import defaultdict
+from collections import Counter
 from collections.abc import Iterable
 
 import torch
@@ -956,7 +956,7 @@ class TestReplicateGradientAccumulation(FSDPTestContinuous):
                     comm_count_list.append(comm_mode.get_comm_counts())
                 self.assertEqual(losses[0], losses[1])
 
-            comm_counts = defaultdict(int)
+            comm_counts = Counter()
             for comm_count_dict in comm_count_list:
                 for collective, count in comm_count_dict.items():
                     comm_counts[collective] += count
