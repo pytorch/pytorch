@@ -3,6 +3,7 @@
 import importlib
 import json
 import os
+import unittest
 
 import torch
 import torch.distributed.checkpoint as dist_cp
@@ -16,7 +17,10 @@ from torch.distributed.checkpoint.quantized_hf_storage import (
 from torch.distributed.checkpoint.state_dict_loader import _load_state_dict_from_keys
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import distribute_tensor, DTensor, Replicate, Shard, zeros
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
@@ -25,8 +29,6 @@ from torch.testing._internal.common_utils import (
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorContinuousTestBase,
     DTensorTestBase,
-    NUM_DEVICES,
-    skip_if_lt_x_gpu,
     with_comms,
 )
 from torch.testing._internal.distributed.checkpoint_utils import (
@@ -49,6 +51,8 @@ class MyTestModule(torch.nn.Module):
 
 @instantiate_parametrized_tests
 class TestSingleRankSaveLoad(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @with_temp_dir
     def test_save(self) -> None:
         try:
@@ -567,10 +571,43 @@ class TestSingleRankSaveLoad(TestCase):
         )
 
 
+def _checkpoint_world_size(device_type, world_sizes):
+    if device_type == "cpu":
+        return 4
+    count = torch.get_device_module(device_type).device_count()
+    for size in world_sizes:
+        if count >= size:
+            return size
+    raise unittest.SkipTest(f"requires at least two {device_type} devices")
+
+
+class _DistributedCheckpointTest(DTensorContinuousTestBase):
+    @classmethod
+    def _get_world_size(cls, device_type):
+        # The meshes are rectangular and consolidation partitions four rows evenly.
+        return _checkpoint_world_size(device_type, (4, 2))
+
+
 class TestCompressedTensorsMXFP4ShardedLoad(DTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+    # 160 columns also split mid-group with three ranks.
+    _world_sizes = (4, 3, 2)
+
+    def setUp(self):
+        # Check resources before MultiProcessTestCase creates the rendezvous file.
+        _checkpoint_world_size(self.device_type, self._world_sizes)
+        backend = dist.get_default_backend_for_device(self.device_type)
+        if not dist.is_backend_available(backend):
+            raise unittest.SkipTest(f"Backend '{backend}' is not available")
+        super().setUp()
+
+    @property
+    def world_size(self):
+        return _checkpoint_world_size(self.device_type, self._world_sizes)
+
     @with_comms
     @with_temp_dir
-    def test_shard_starts_mid_group(self) -> None:
+    def test_shard_starts_mid_group(self, device) -> None:
         """Each rank's Shard(1) slice starts partway into a 32-value group."""
         try:
             import safetensors  # noqa: F401
@@ -591,10 +628,12 @@ class TestCompressedTensorsMXFP4ShardedLoad(DTensorTestBase):
             )
         dist.barrier()
 
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         state_dict = {
             fqn: distribute_tensor(
-                torch.zeros(rows, cols, device=self.device_type), mesh, [Shard(1)]
+                torch.zeros(rows, cols, device=torch.device(device).type),
+                mesh,
+                [Shard(1)],
             )
         }
         dist_cp.load(
@@ -604,11 +643,12 @@ class TestCompressedTensorsMXFP4ShardedLoad(DTensorTestBase):
         torch.testing.assert_close(state_dict[fqn].full_tensor().cpu(), expected)
 
 
-class TestDistributedHFSafetensorsConsolidation(DTensorTestBase):
-    @with_comms
+class TestDistributedHFSafetensorsConsolidation(_DistributedCheckpointTest):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @with_temp_dir
     @skip_if_lt_x_gpu(2)
-    def test_consolidate_to_one_file(self) -> None:
+    def test_consolidate_to_one_file(self, device) -> None:
         if importlib.util.find_spec("safetensors") is None:
             print("safetensors not installed")
             return
@@ -617,7 +657,7 @@ class TestDistributedHFSafetensorsConsolidation(DTensorTestBase):
 
         global_tensor = torch.arange(16, dtype=torch.float).view(4, 4)
         mesh_shape = (self.world_size,)
-        mesh_1d = init_device_mesh(self.device_type, mesh_shape)
+        mesh_1d = init_device_mesh(torch.device(device).type, mesh_shape)
 
         # Create local tensor with row-wise sharding
         rows_per_rank = global_tensor.shape[0] // self.world_size
@@ -680,18 +720,16 @@ for p1 in TWO_D_PLACEMENTS:
             TWO_D_TO_TWO_D_PLACEMENTS.append((p1, p2))
 
 
-@instantiate_parametrized_tests
-class TestDTensorReshardPlacementChange(DTensorContinuousTestBase):
+class TestDTensorReshardPlacementChange(_DistributedCheckpointTest):
     """
     Test DCP reshard for DTensor with placements changes and without world_size change and mesh_tensor change.
     """
 
-    world_size = NUM_DEVICES
+    hw_classification = HardwareClassification.ACCELERATOR
 
-    @with_comms
     @skip_if_lt_x_gpu(2)
     @with_temp_dir
-    def test_1d_to_1d_reshard_placement_change(self) -> None:
+    def test_1d_to_1d_reshard_placement_change(self, device) -> None:
         if importlib.util.find_spec("safetensors") is None:
             print("safetensors not installed")
             return
@@ -703,7 +741,7 @@ class TestDTensorReshardPlacementChange(DTensorContinuousTestBase):
 
             global_tensor = torch.arange(16, dtype=torch.float).view(4, 4)
             mesh_shape = (self.world_size,)
-            device_mesh = init_device_mesh(self.device_type, mesh_shape)
+            device_mesh = init_device_mesh(torch.device(device).type, mesh_shape)
             dtensor = distribute_tensor(
                 global_tensor, device_mesh, placements=original_placement
             )
@@ -746,10 +784,9 @@ class TestDTensorReshardPlacementChange(DTensorContinuousTestBase):
                 state_dict_to_load["dtensor"].to_local(),
             )
 
-    @with_comms
     @skip_if_lt_x_gpu(4)
     @with_temp_dir
-    def test_2d_to_2d_reshard_placement_change(self) -> None:
+    def test_2d_to_2d_reshard_placement_change(self, device) -> None:
         if importlib.util.find_spec("safetensors") is None:
             print("safetensors not installed")
             return
@@ -760,7 +797,7 @@ class TestDTensorReshardPlacementChange(DTensorContinuousTestBase):
 
             global_tensor = torch.arange(16, dtype=torch.float).view(4, 4)
             mesh_shape = (2, self.world_size // 2)
-            mesh_2d = init_device_mesh(self.device_type, mesh_shape)
+            mesh_2d = init_device_mesh(torch.device(device).type, mesh_shape)
             dtensor = distribute_tensor(
                 global_tensor,
                 mesh_2d,
@@ -800,17 +837,16 @@ class TestDTensorReshardPlacementChange(DTensorContinuousTestBase):
             )
 
 
-class TestDTensorReshardMeshChange(DTensorContinuousTestBase):
+class TestDTensorReshardMeshChange(_DistributedCheckpointTest):
     """
     Test DCP reshard for DTensor with placements changes and mesh_tensor change.
     """
 
-    world_size = NUM_DEVICES
+    hw_classification = HardwareClassification.ACCELERATOR
 
-    @with_comms
     @with_temp_dir
     @skip_if_lt_x_gpu(2)
-    def test_1d_to_2d_reshard_mesh_change(self) -> None:
+    def test_1d_to_2d_reshard_mesh_change(self, device) -> None:
         if importlib.util.find_spec("safetensors") is None:
             print("safetensors not installed")
             return
@@ -819,7 +855,7 @@ class TestDTensorReshardMeshChange(DTensorContinuousTestBase):
         for placements_1d in ONE_D_PLACEMENTS:
             global_tensor = torch.arange(16, dtype=torch.float).view(4, 4)
             mesh_shape = (self.world_size,)
-            mesh_1d = init_device_mesh(self.device_type, mesh_shape)
+            mesh_1d = init_device_mesh(torch.device(device).type, mesh_shape)
             dtensor = distribute_tensor(
                 global_tensor, mesh_1d, placements=placements_1d
             )
@@ -834,7 +870,7 @@ class TestDTensorReshardMeshChange(DTensorContinuousTestBase):
 
             for placements_2d in TWO_D_PLACEMENTS:
                 mesh_shape = (2, self.world_size // 2)
-                mesh_2d = init_device_mesh(self.device_type, mesh_shape)
+                mesh_2d = init_device_mesh(torch.device(device).type, mesh_shape)
 
                 zero_dtensor = zeros(
                     [4, 4], device_mesh=mesh_2d, placements=placements_2d
@@ -858,10 +894,9 @@ class TestDTensorReshardMeshChange(DTensorContinuousTestBase):
                     global_tensor, state_dict_to_load["dtensor"].to_local()
                 )
 
-    @with_comms
     @with_temp_dir
     @skip_if_lt_x_gpu(4)
-    def test_2d_to_1d_reshard_mesh_change(self) -> None:
+    def test_2d_to_1d_reshard_mesh_change(self, device) -> None:
         if importlib.util.find_spec("safetensors") is None:
             print("safetensors not installed")
             return
@@ -870,7 +905,7 @@ class TestDTensorReshardMeshChange(DTensorContinuousTestBase):
         for placements_2d in TWO_D_PLACEMENTS:
             global_tensor = torch.arange(16, dtype=torch.float).view(4, 4)
             mesh_shape = (2, self.world_size // 2)
-            mesh_2d = init_device_mesh(self.device_type, mesh_shape)
+            mesh_2d = init_device_mesh(torch.device(device).type, mesh_shape)
             dtensor = distribute_tensor(
                 global_tensor, mesh_2d, placements=placements_2d
             )
@@ -886,7 +921,7 @@ class TestDTensorReshardMeshChange(DTensorContinuousTestBase):
 
             for placements_1d in ONE_D_PLACEMENTS:
                 mesh_shape = (self.world_size,)
-                mesh_1d = init_device_mesh(self.device_type, mesh_shape)
+                mesh_1d = init_device_mesh(torch.device(device).type, mesh_shape)
 
                 zero_dtensor = zeros(
                     [4, 4], device_mesh=mesh_1d, placements=placements_1d
@@ -910,10 +945,9 @@ class TestDTensorReshardMeshChange(DTensorContinuousTestBase):
                     global_tensor, state_dict_to_load["dtensor"].to_local()
                 )
 
-    @with_comms
     @with_temp_dir
     @skip_if_lt_x_gpu(2)
-    def test_dtensor_checkpoint_resharding_with_empty_shard(self):
+    def test_dtensor_checkpoint_resharding_with_empty_shard(self, device):
         """
         Test dtensor checkpoint resharding with dtensor containing empty shards.
         """
@@ -921,8 +955,8 @@ class TestDTensorReshardMeshChange(DTensorContinuousTestBase):
             print("safetensors not installed")
             return
 
-        tensor = torch.rand(1).to(self.device_type)
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        tensor = torch.rand(1).to(torch.device(device).type)
+        mesh = init_device_mesh(torch.device(device).type, (self.world_size,))
         dtensor = distribute_tensor(tensor, mesh, [Shard(0)])
         ref_state_dict = {"dtensor": dtensor}
 
@@ -933,14 +967,32 @@ class TestDTensorReshardMeshChange(DTensorContinuousTestBase):
             ),
         )
 
-        tensor = torch.rand(1).to(self.device_type)
-        mesh_2 = init_device_mesh(self.device_type, (2, self.world_size // 2))
+        tensor = torch.rand(1).to(torch.device(device).type)
+        mesh_2 = init_device_mesh(torch.device(device).type, (2, self.world_size // 2))
         dtensor = distribute_tensor(tensor, mesh_2, [Shard(0), Shard(0)])
         state_dict = {"dtensor": dtensor}
         dist_cp.load(
             state_dict=state_dict,
             storage_reader=dist_cp.HuggingFaceStorageReader(self.temp_dir),
         )
+
+
+# Keep the four-rank CPU/Gloo variant alongside accelerator variants.
+instantiate_device_type_tests(
+    TestCompressedTensorsMXFP4ShardedLoad, globals(), allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestDistributedHFSafetensorsConsolidation,
+    globals(),
+    except_for=("cpu",),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestDTensorReshardPlacementChange, globals(), except_for=("cpu",), allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestDTensorReshardMeshChange, globals(), except_for=("cpu",), allow_xpu=True
+)
 
 
 if __name__ == "__main__":
