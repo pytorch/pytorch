@@ -1,5 +1,12 @@
 // Templated conv3d kernels. conv3d_mpp bakes popular geometries into bundled
 // entry points; catalog misses use conv3d_simd.
+#include <ATen/native/mps/kernels/Conv2dDepthwise.h>
+#include <ATen/native/mps/kernels/Conv2dGemv.h>
+#include <ATen/native/mps/kernels/Conv2dGeneral.h>
+#include <ATen/native/mps/kernels/Conv2dMma.h>
+#include <ATen/native/mps/kernels/Conv2dReduce.h>
+#include <ATen/native/mps/kernels/Conv2dStem.h>
+#include <ATen/native/mps/kernels/Conv2dWinograd.h>
 #include <ATen/native/mps/kernels/Convolution.h>
 #include <c10/metal/utils.h>
 #include <metal_simdgroup_matrix>
@@ -358,7 +365,62 @@ INSTANTIATE_CONV1D_DEPTHWISE(float, nlc, true)
 INSTANTIATE_CONV1D_DEPTHWISE(half, nlc, true)
 INSTANTIATE_CONV1D_DEPTHWISE(bfloat, nlc, true)
 
+INSTANTIATE_CONV2D_WINOGRAD_ALL(float)
+INSTANTIATE_CONV2D_WINOGRAD_ALL(half)
+INSTANTIATE_CONV2D_WINOGRAD_ALL(bfloat)
+INSTANTIATE_CONV2D_WINOGRAD_IK_ALL(half)
+INSTANTIATE_CONV2D_WINOGRAD_IK_ALL(bfloat)
+INSTANTIATE_CONV2D_WINOGRAD_IK_PACKED_ALL(bfloat)
+INSTANTIATE_CONV2D_WINOGRAD_IK_OIHW(false, "")
+INSTANTIATE_CONV2D_WINOGRAD_IK_OIHW(true, "_tile_first")
+
+// Pixel by channel fragments, layout, unguarded loads, channel blocks per
+// step: keep in sync with plan_conv2d_mma.
+INSTANTIATE_CONV2D_MMA(2, 2, 0, false, 1, "")
+INSTANTIATE_CONV2D_MMA(2, 2, 0, true, 1, "_u")
+INSTANTIATE_CONV2D_MMA(2, 2, 0, true, 2, "_u2")
+INSTANTIATE_CONV2D_MMA(2, 2, 1, false, 1, "")
+INSTANTIATE_CONV2D_MMA(2, 2, 1, true, 1, "_u")
+INSTANTIATE_CONV2D_MMA(2, 4, 0, false, 1, "")
+INSTANTIATE_CONV2D_MMA(2, 4, 0, true, 1, "_u")
+INSTANTIATE_CONV2D_MMA(2, 4, 1, false, 1, "")
+INSTANTIATE_CONV2D_MMA(2, 4, 1, true, 1, "_u")
+INSTANTIATE_CONV2D_MMA(4, 4, 0, false, 1, "")
+INSTANTIATE_CONV2D_MMA(4, 4, 0, true, 1, "_u")
+INSTANTIATE_CONV2D_MMA(4, 4, 0, true, 2, "_u2")
+INSTANTIATE_CONV2D_MMA(4, 4, 1, false, 1, "")
+INSTANTIATE_CONV2D_MMA(4, 4, 1, true, 1, "_u")
+INSTANTIATE_CONV2D_MMA_FOLDED(2, 0)
+INSTANTIATE_CONV2D_MMA_FOLDED(2, 1)
+INSTANTIATE_CONV2D_MMA_FOLDED(4, 0)
+INSTANTIATE_CONV2D_MMA_FOLDED(4, 1)
+INSTANTIATE_CONV2D_MMA_PACK(bfloat)
+INSTANTIATE_CONV2D_POINTWISE_REDUCE(bfloat)
+
+INSTANTIATE_CONV2D_STEM(bfloat, 0)
+INSTANTIATE_CONV2D_STEM(bfloat, 1)
+INSTANTIATE_CONV2D_STEM_WIDE(bfloat, 3, 3, 1, 1)
+INSTANTIATE_CONV2D_STEM_WIDE(bfloat, 3, 3, 2, 0)
+INSTANTIATE_CONV2D_STEM_WIDE_WEIGHTS(bfloat)
+
+INSTANTIATE_CONV2D_GEMV_LANES(bfloat, 1)
+INSTANTIATE_CONV2D_GEMV_LANES(bfloat, 4)
+
+INSTANTIATE_CONV2D_DEPTHWISE_ALL(float)
+INSTANTIATE_CONV2D_DEPTHWISE_ALL(half)
+INSTANTIATE_CONV2D_DEPTHWISE_ALL(bfloat)
+INSTANTIATE_CONV2D_DEPTHWISE_16BIT(half)
+INSTANTIATE_CONV2D_DEPTHWISE_16BIT(bfloat)
+// M1 Pro and M2: 2-column tiles, and the M2's 4-column vector strips on 3x3
+// stride 2.
+INSTANTIATE_CONV2D_DEPTHWISE_ROWS(bfloat, 3, 2, 2, 1)
+INSTANTIATE_CONV2D_DEPTHWISE_ROWS(bfloat, 3, 2, 2, 2)
+INSTANTIATE_CONV2D_DEPTHWISE_ROWS(bfloat, 5, 1, 2, 2)
+INSTANTIATE_CONV2D_DEPTHWISE_ROWS(bfloat, 5, 2, 2, 1)
+INSTANTIATE_CONV2D_DEPTHWISE_VEC(bfloat, 3, 2, 4, 1)
+
 #if C10_METAL_HAS_MPP
+#include <ATen/native/mps/kernels/Conv2dGemm.h>
 #include <metal_cooperative_tensor>
 #include <metal_simdgroup>
 
@@ -983,95 +1045,28 @@ INSTANTIATE_CONV1D_MPP_ALL(float)
 INSTANTIATE_CONV1D_MPP_ALL(half)
 INSTANTIATE_CONV1D_MPP_ALL(bfloat)
 
+// 16x16 fragments for 16-bit operands on Apple10, 8x8 fragments elsewhere.
+INSTANTIATE_CONV2D_GEMM_LAYOUT(half, Fragment16Layout, 16x16)
+INSTANTIATE_CONV2D_GEMM_LAYOUT(bfloat, Fragment16Layout, 16x16)
+INSTANTIATE_CONV2D_GEMM_LAYOUT(half, Fragment8Layout, 8x8)
+INSTANTIATE_CONV2D_GEMM_LAYOUT(bfloat, Fragment8Layout, 8x8)
+INSTANTIATE_CONV2D_GEMM_LAYOUT(float, Fragment8Layout, 8x8)
+INSTANTIATE_CONV2D_GEMM_FOLDED_LAYOUT(half, Fragment16Layout, 16x16)
+INSTANTIATE_CONV2D_GEMM_FOLDED_LAYOUT(bfloat, Fragment16Layout, 16x16)
+INSTANTIATE_CONV2D_GEMM_FOLDED_LAYOUT(half, Fragment8Layout, 8x8)
+INSTANTIATE_CONV2D_GEMM_FOLDED_LAYOUT(bfloat, Fragment8Layout, 8x8)
+INSTANTIATE_CONV2D_GEMM_FOLDED(half, Fragment8Layout, 8x8, true, "_direct")
+INSTANTIATE_CONV2D_GEMM_FOLDED(bfloat, Fragment8Layout, 8x8, true, "_direct")
+INSTANTIATE_CONV2D_GEMM_NARROW(half)
+INSTANTIATE_CONV2D_GEMM_NARROW(bfloat)
+INSTANTIATE_CONV2D_GEMM_NARROW8(half)
+INSTANTIATE_CONV2D_GEMM_NARROW8(bfloat)
+INSTANTIATE_CONV2D_GEMM_POINTWISE(half)
+INSTANTIATE_CONV2D_GEMM_POINTWISE(bfloat)
+
 #endif // C10_METAL_HAS_MPP
 
-// Direct NCHW conv fallback for filter dims >= 256 (MPSGraph miscomputes); each
-// thread does R consecutive ow outputs. I is int when all numels fit in int32.
-template <typename T, typename I, int R>
-kernel void conv2d(
-    device const T* input [[buffer(0)]],
-    device const T* weight [[buffer(1)]],
-    device const T* bias [[buffer(2)]],
-    device T* output [[buffer(3)]],
-    constant Conv2DParams& p [[buffer(4)]],
-    uint tid [[thread_position_in_grid]]) {
-  using acc_t = ::c10::metal::accum_t<T>;
-
-  const uint owBlocks = (uint(p.outW) + R - 1) / R;
-  uint rem = tid;
-  const int ow0 = int(rem % owBlocks) * R;
-  rem /= owBlocks;
-  const int oh = int(rem % uint(p.outH));
-  rem /= uint(p.outH);
-  const int co = int(rem % uint(p.C_out));
-  const int n = int(rem / uint(p.C_out));
-
-  const int cin_base = (co / p.C_out_per_group) * p.C_in_per_group;
-  const int ih0 = oh * p.sH - p.padH;
-  const int iw_base = ow0 * p.sW - p.padW;
-  // Full unit-stride block: loads need no per-lane bounds checks and merge.
-  const bool full = (ow0 + R <= p.outW) && (p.sW == 1);
-
-  const acc_t b = p.has_bias ? static_cast<acc_t>(bias[co]) : acc_t(0);
-  acc_t acc[R];
-  for (int r = 0; r < R; ++r) {
-    acc[r] = b;
-  }
-
-  const I in_n_off = static_cast<I>(n) * p.C_in * p.H * p.W;
-  const I w_co_off = static_cast<I>(co) * p.C_in_per_group * p.kH * p.kW;
-  for (int ci = 0; ci < p.C_in_per_group; ++ci) {
-    const I in_c_off = in_n_off + static_cast<I>(cin_base + ci) * p.H * p.W;
-    const I w_c_off = w_co_off + static_cast<I>(ci) * p.kH * p.kW;
-    for (int kh = 0; kh < p.kH; ++kh) {
-      const int ih = ih0 + kh * p.dH;
-      if (ih < 0 || ih >= p.H) {
-        continue;
-      }
-      const I in_row = in_c_off + static_cast<I>(ih) * p.W;
-      const I w_row = w_c_off + static_cast<I>(kh) * p.kW;
-      for (int kw = 0; kw < p.kW; ++kw) {
-        const int iw = iw_base + kw * p.dW;
-        const acc_t wv = static_cast<acc_t>(weight[w_row + kw]);
-        if (full && iw >= 0 && iw + R <= p.W) {
-          for (int r = 0; r < R; ++r) {
-            acc[r] += static_cast<acc_t>(input[in_row + iw + r]) * wv;
-          }
-        } else {
-          for (int r = 0; r < R; ++r) {
-            const int iwr = iw + r * p.sW;
-            if (ow0 + r < p.outW && iwr >= 0 && iwr < p.W) {
-              acc[r] += static_cast<acc_t>(input[in_row + iwr]) * wv;
-            }
-          }
-        }
-      }
-    }
-  }
-  const I out_row = ((static_cast<I>(n) * p.C_out + co) * p.outH + oh) * p.outW;
-  for (int r = 0; r < R; ++r) {
-    if (ow0 + r < p.outW) {
-      output[out_row + ow0 + r] = static_cast<T>(acc[r]);
-    }
-  }
-}
-
-#define REGISTER_CONV2D_OP(DTYPE, ITYPE, INAME, R)                       \
-  template [[host_name("conv2d_r" #R "_" INAME "_" #DTYPE)]] kernel void \
-  conv2d<DTYPE, ITYPE, R>(                                               \
-      device const DTYPE* input [[buffer(0)]],                           \
-      device const DTYPE* weight [[buffer(1)]],                          \
-      device const DTYPE* bias [[buffer(2)]],                            \
-      device DTYPE* output [[buffer(3)]],                                \
-      constant Conv2DParams& p [[buffer(4)]],                            \
-      uint tid [[thread_position_in_grid]]);
-
-#define REGISTER_CONV2D_DTYPE(DTYPE)         \
-  REGISTER_CONV2D_OP(DTYPE, int, "i32", 1);  \
-  REGISTER_CONV2D_OP(DTYPE, int, "i32", 4);  \
-  REGISTER_CONV2D_OP(DTYPE, long, "i64", 1); \
-  REGISTER_CONV2D_OP(DTYPE, long, "i64", 4);
-
-REGISTER_CONV2D_DTYPE(float);
-REGISTER_CONV2D_DTYPE(half);
-REGISTER_CONV2D_DTYPE(bfloat);
+INSTANTIATE_CONV2D_GENERAL(float)
+INSTANTIATE_CONV2D_GENERAL(half)
+INSTANTIATE_CONV2D_GENERAL(bfloat)
+INSTANTIATE_CONV2D_WINOGRAD_IK32_NCHW_VEC(bfloat)
