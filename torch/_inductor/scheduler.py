@@ -5266,7 +5266,11 @@ class FusedSchedulerNode(BaseSchedulerNode):
 
 
 class FusedMixOrderReductions(FusedSchedulerNode):
-    """Fused node for two reductions with different iteration orders (inner + outer)."""
+    """
+    Fused node for two reductions with different iteration orders (inner + outer).
+    Callers pass the row (contiguous) side as node1 and the outer side as node2,
+    the sides that MixOrderReduction.can_fuse checked.
+    """
 
     def __init__(
         self,
@@ -5275,12 +5279,6 @@ class FusedMixOrderReductions(FusedSchedulerNode):
         *,
         row_groups: int | None = None,
     ) -> None:
-        # the sides that MixOrderReduction.can_fuse checked
-        sides = MixOrderReduction.row_and_outer_sides(node1, node2)
-        if sides is None:
-            raise AssertionError("expected node1 or node2 to be a contiguous node")
-        node1, node2 = sides
-
         self.node1 = node1
         self.node2 = node2
         super().__init__(
@@ -14542,7 +14540,11 @@ class BaseScheduling:  # noqa: docstring_linter
                 raise AssertionError("expected nested reduction stage")
             return FusedNestedReductions(node1, node2, plan.nested_stage)
         elif MixOrderReduction.are_mix_order_reductions(node1, node2):
-            return FusedMixOrderReductions(node1, node2)
+            # the sides that MixOrderReduction.can_fuse checked
+            sides = MixOrderReduction.row_and_outer_sides(node1, node2)
+            if sides is None:
+                raise AssertionError("expected node1 or node2 to be a contiguous node")
+            return FusedMixOrderReductions(*sides)
         elif isinstance(node1, FusedNestedReductions):
             return node1.fuse_with(node2)
         elif isinstance(node1, ExternKernelSchedulerNode) and isinstance(
