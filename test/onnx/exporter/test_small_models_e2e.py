@@ -1241,6 +1241,374 @@ class DynamoExporterTest(common_utils.TestCase, _WithExport):
             ["QuantizeLinear"], [node.op_type for node in onnx_program.model.graph]
         )
 
+    @common_utils.parametrize("label_smoothing", [0.0, 0.1, 0.5, 1.0])
+    @common_utils.parametrize("reduction", ["none", "mean", "sum"])
+    @common_utils.parametrize("weighted", [False, True])
+    def test_cross_entropy_label_smoothing(
+        self, label_smoothing: float, reduction: str, weighted: bool
+    ):
+        weight = torch.tensor([1.0, 2.0, 3.0]) if weighted else None
+
+        class FunctionalModel(torch.nn.Module):
+            def forward(self, x, target):
+                return torch.nn.functional.cross_entropy(
+                    x,
+                    target,
+                    weight=weight,
+                    reduction=reduction,
+                    label_smoothing=label_smoothing,
+                )
+
+        logits = torch.tensor(
+            [[2.0, -1.0, 0.5], [0.1, 0.2, 0.3], [0.0, 0.0, 0.0]],
+            dtype=torch.float32,
+        )
+        target = torch.tensor([0, 2, 1], dtype=torch.long)
+
+        onnx_program = self.export(FunctionalModel(), (logits, target))
+        onnx.checker.check_model(onnx_program.model_proto, full_check=True)
+        onnx_testing.assert_onnx_program(onnx_program)
+
+        if label_smoothing == 0.0:
+            op_types = [node.op_type for node in onnx_program.model.graph]
+            self.assertEqual(op_types, ["SoftmaxCrossEntropyLoss"])
+
+    def test_cross_entropy_label_smoothing_module_and_opsets(self):
+        logits = torch.tensor(
+            [[2.0, -1.0, 0.5], [0.1, 0.2, 0.3], [0.0, 0.0, 0.0]],
+            dtype=torch.float32,
+        )
+        target = torch.tensor([0, 2, 1], dtype=torch.long)
+        weight = torch.tensor([1.0, 2.0, 3.0])
+
+        class ModuleModel(torch.nn.Module):
+            def __init__(self, loss_fn):
+                super().__init__()
+                self.loss_fn = loss_fn
+
+            def forward(self, x, y):
+                return self.loss_fn(x, y)
+
+        for opset in (18, 20):
+            with self.subTest(opset=opset):
+                loss = torch.nn.CrossEntropyLoss(weight=weight, label_smoothing=0.5)
+                onnx_program = self.export(
+                    ModuleModel(loss), (logits, target), opset_version=opset
+                )
+                onnx.checker.check_model(onnx_program.model_proto, full_check=True)
+                onnx_testing.assert_onnx_program(onnx_program)
+
+        with self.subTest(optimize=False):
+            loss = torch.nn.CrossEntropyLoss(weight=weight, label_smoothing=0.5)
+            onnx_program = self.export(
+                ModuleModel(loss), (logits, target), optimize=False
+            )
+            onnx.checker.check_model(onnx_program.model_proto, full_check=True)
+            onnx_testing.assert_onnx_program(onnx_program)
+
+    def test_cross_entropy_label_smoothing_ignore_index_and_shapes(self):
+        class Model(torch.nn.Module):
+            def __init__(self, **kwargs):
+                super().__init__()
+                self.kwargs = kwargs
+
+            def forward(self, x, target):
+                return torch.nn.functional.cross_entropy(x, target, **self.kwargs)
+
+        logits_2d = torch.tensor(
+            [[2.0, -1.0, 0.5], [0.1, 0.2, 0.3], [-0.5, 1.5, 0.0]],
+            dtype=torch.float32,
+        )
+        weight_3 = torch.tensor([1.0, 2.0, 3.0])
+
+        # Partial ignore_index, all-ignored targets, NaN in ignored row, zero weight sum
+        cases = [
+            (
+                "partial_ignore_mean",
+                logits_2d,
+                torch.tensor([0, -100, 1]),
+                {"reduction": "mean", "label_smoothing": 0.5},
+            ),
+            (
+                "partial_ignore_weighted_mean",
+                logits_2d,
+                torch.tensor([0, -100, 1]),
+                {
+                    "weight": weight_3,
+                    "reduction": "mean",
+                    "label_smoothing": 0.5,
+                },
+            ),
+            (
+                "partial_ignore_weighted_sum",
+                logits_2d,
+                torch.tensor([0, -100, 1]),
+                {
+                    "weight": weight_3,
+                    "reduction": "sum",
+                    "label_smoothing": 0.5,
+                },
+            ),
+            (
+                "partial_ignore_weighted_none",
+                logits_2d,
+                torch.tensor([0, -100, 1]),
+                {
+                    "weight": weight_3,
+                    "reduction": "none",
+                    "label_smoothing": 0.5,
+                },
+            ),
+            (
+                "custom_ignore_index_0",
+                logits_2d,
+                torch.tensor([0, 2, 1]),
+                {
+                    "ignore_index": 0,
+                    "reduction": "mean",
+                    "label_smoothing": 0.25,
+                },
+            ),
+            (
+                "all_ignored_mean",
+                logits_2d,
+                torch.tensor([-100, -100, -100]),
+                {"reduction": "mean", "label_smoothing": 0.5},
+            ),
+            (
+                "all_ignored_mean_ls1",
+                logits_2d,
+                torch.tensor([-100, -100, -100]),
+                {"reduction": "mean", "label_smoothing": 1.0},
+            ),
+            (
+                "all_ignored_sum",
+                logits_2d,
+                torch.tensor([-100, -100, -100]),
+                {"reduction": "sum", "label_smoothing": 0.5},
+            ),
+            (
+                "all_ignored_none",
+                logits_2d,
+                torch.tensor([-100, -100, -100]),
+                {"reduction": "none", "label_smoothing": 0.5},
+            ),
+            (
+                "nan_in_ignored_row",
+                torch.tensor(
+                    [[2.0, -1.0, 0.5], [float("nan"), 0.0, 0.0]],
+                    dtype=torch.float32,
+                ),
+                torch.tensor([0, -100]),
+                {"reduction": "mean", "label_smoothing": 0.5},
+            ),
+            (
+                "zero_weight_sum_mean",
+                logits_2d[:2],
+                torch.tensor([0, 1]),
+                {
+                    "weight": torch.tensor([0.0, 0.0, 1.0]),
+                    "reduction": "mean",
+                    "label_smoothing": 0.5,
+                },
+            ),
+            (
+                "1d_mean",
+                torch.tensor([2.0, -1.0, 0.5]),
+                torch.tensor(0),
+                {"reduction": "mean", "label_smoothing": 0.5},
+            ),
+            (
+                "1d_none_ignored",
+                torch.tensor([2.0, -1.0, 0.5]),
+                torch.tensor(-100),
+                {"reduction": "none", "label_smoothing": 0.5},
+            ),
+            (
+                "3d_weighted_mean",
+                torch.randn(2, 4, 3),
+                torch.tensor([[0, -100, 2], [3, 1, 0]]),
+                {
+                    "weight": torch.tensor([1.0, 1.5, 2.0, 0.5]),
+                    "reduction": "mean",
+                    "label_smoothing": 0.2,
+                },
+            ),
+            (
+                "4d_weighted_none",
+                torch.randn(2, 3, 2, 2),
+                torch.tensor([[[0, 1], [2, -100]], [[1, 0], [0, 2]]]),
+                {
+                    "weight": weight_3,
+                    "reduction": "none",
+                    "label_smoothing": 0.3,
+                },
+            ),
+            (
+                "fp16_weighted",
+                logits_2d.to(torch.float16),
+                torch.tensor([0, 2, 1]),
+                {
+                    "weight": weight_3.to(torch.float16),
+                    "reduction": "mean",
+                    "label_smoothing": 0.3,
+                },
+            ),
+            (
+                "fp64_weighted",
+                logits_2d.to(torch.float64),
+                torch.tensor([0, 2, 1]),
+                {
+                    "weight": weight_3.to(torch.float64),
+                    "reduction": "mean",
+                    "label_smoothing": 0.123456789012345,
+                },
+            ),
+            (
+                "nan_label_smoothing",
+                logits_2d[:1],
+                torch.tensor([0]),
+                {"label_smoothing": float("nan")},
+            ),
+        ]
+        for name, x, target, kwargs in cases:
+            with self.subTest(case=name):
+                onnx_program = self.export(Model(**kwargs), (x, target))
+                onnx.checker.check_model(onnx_program.model_proto, full_check=True)
+                onnx_testing.assert_onnx_program(onnx_program)
+
+        # Dynamic batch & class dimensions
+        with self.subTest(case="dynamic_shapes"):
+            batch = torch.export.Dim("batch", min=1, max=16)
+            classes = torch.export.Dim("classes", min=2, max=16)
+            onnx_program = self.export(
+                Model(reduction="mean", label_smoothing=0.3),
+                (logits_2d, torch.tensor([0, 2, 1])),
+                dynamic_shapes={"x": {0: batch, 1: classes}, "target": {0: batch}},
+            )
+            onnx.checker.check_model(onnx_program.model_proto, full_check=True)
+            onnx_testing.assert_onnx_program(
+                onnx_program,
+                args=(
+                    torch.randn(5, 6),
+                    torch.tensor([0, 5, -100, 2, 3]),
+                ),
+            )
+
+        # Dynamic SymInt ignore_index
+        with self.subTest(case="dynamic_ignore_index"):
+
+            class DynIgnoreModel(torch.nn.Module):
+                def forward(self, x, y):
+                    return torch.nn.functional.cross_entropy(
+                        x, y, ignore_index=x.shape[0], label_smoothing=0.5
+                    )
+
+            n = torch.export.Dim("n", min=2, max=8)
+            onnx_program = self.export(
+                DynIgnoreModel(),
+                (torch.zeros(2, 4), torch.ones(2, dtype=torch.long)),
+                dynamic_shapes=({0: n}, {0: n}),
+            )
+            onnx.checker.check_model(onnx_program.model_proto, full_check=True)
+            onnx_testing.assert_onnx_program(
+                onnx_program,
+                args=(torch.randn(5, 4), torch.tensor([0, 1, 2, 5, 3])),
+            )
+
+    def test_cross_entropy_prob_targets(self):
+        class Model(torch.nn.Module):
+            def __init__(self, **kwargs):
+                super().__init__()
+                self.kwargs = kwargs
+
+            def forward(self, x, target):
+                return torch.nn.functional.cross_entropy(x, target, **self.kwargs)
+
+        logits_2d = torch.tensor(
+            [[2.0, -1.0, 0.5], [0.1, 0.2, 0.3], [-0.5, 1.5, 0.0]],
+            dtype=torch.float32,
+        )
+        probs_2d = torch.softmax(
+            torch.tensor([[1.0, 0.5, 0.0], [0.2, 0.8, 0.1], [0.0, 0.0, 1.0]]),
+            dim=-1,
+        )
+        weight_3 = torch.tensor([1.0, 2.0, 3.0])
+
+        cases = [
+            (
+                "2d_ls0_mean",
+                logits_2d,
+                probs_2d,
+                {"reduction": "mean", "label_smoothing": 0.0},
+            ),
+            (
+                "2d_ls05_mean",
+                logits_2d,
+                probs_2d,
+                {"reduction": "mean", "label_smoothing": 0.5},
+            ),
+            (
+                "2d_ls05_sum_w",
+                logits_2d,
+                probs_2d,
+                {"weight": weight_3, "reduction": "sum", "label_smoothing": 0.5},
+            ),
+            (
+                "2d_ls05_none_w",
+                logits_2d,
+                probs_2d,
+                {"weight": weight_3, "reduction": "none", "label_smoothing": 0.5},
+            ),
+            (
+                "1d_ls05_mean",
+                logits_2d[0],
+                probs_2d[0],
+                {"reduction": "mean", "label_smoothing": 0.5},
+            ),
+            (
+                "3d_ls02_mean_w",
+                torch.randn(2, 3, 4),
+                torch.softmax(torch.randn(2, 3, 4), dim=1),
+                {"weight": weight_3, "reduction": "mean", "label_smoothing": 0.2},
+            ),
+            (
+                "mixed_fp32_fp64",
+                logits_2d,
+                probs_2d.to(torch.float64),
+                {"reduction": "mean", "label_smoothing": 0.25},
+            ),
+            (
+                "empty_classes_mean",
+                torch.empty(2, 0),
+                torch.empty(2, 0),
+                {"reduction": "mean", "label_smoothing": 0.5},
+            ),
+        ]
+        for name, x, target, kwargs in cases:
+            with self.subTest(case=name):
+                onnx_program = self.export(Model(**kwargs), (x, target))
+                onnx.checker.check_model(onnx_program.model_proto, full_check=True)
+                onnx_testing.assert_onnx_program(onnx_program)
+
+        # Two-stage dtype promotion: (log_probs * target) in fp16 before multiplying by fp32 weight
+        with self.subTest(case="two_stage_promotion_reference"):
+            x = torch.tensor([[0.0, -14.0]], dtype=torch.float16)
+            t = torch.tensor([[1 / 64, 63 / 64]], dtype=torch.float16)
+            w = torch.tensor([1e8, 0.0], dtype=torch.float32)
+            for ls in (0.0, 0.1):
+                onnx_program = self.export(Model(weight=w, label_smoothing=ls), (x, t))
+                onnx.checker.check_model(onnx_program.model_proto, full_check=True)
+                onnx_testing.assert_onnx_program(onnx_program, backend="reference")
+
+        # Large C with fp16 probability target: dividing label_smoothing / C in fp64 avoids 1 / Inf = 0
+        with self.subTest(case="large_c_fp16_smoothing"):
+            x = torch.zeros(1, 65536, dtype=torch.float32)
+            t = torch.nn.functional.one_hot(torch.tensor([0]), 65536).half()
+            onnx_program = self.export(Model(label_smoothing=1.0), (x, t))
+            onnx.checker.check_model(onnx_program.model_proto, full_check=True)
+            onnx_testing.assert_onnx_program(onnx_program, rtol=1e-3, atol=1e-3)
+
 
 @common_utils.instantiate_parametrized_tests
 class DynamoExporterNewOpsetsTest(common_utils.TestCase, _WithExport):
