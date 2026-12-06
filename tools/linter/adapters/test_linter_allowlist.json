@@ -326,7 +326,6 @@
   "test/inductor/test_comm_analysis.py",
   "test/inductor/test_compile.py",
   "test/inductor/test_compile_options.py",
-  "test/inductor/test_compile_subprocess.py",
   "test/inductor/test_compile_to_python.py",
   "test/inductor/test_compile_worker.py",
   "test/inductor/test_compiled_autograd.py",
