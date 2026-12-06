@@ -12,7 +12,7 @@ namespace {
 
 bool isIndexedDeviceType(c10::DeviceType type) {
   return type == kCUDA || type == kHIP || type == kHPU || type == kXPU ||
-      type == kMPS || type == kMTIA || type == kPrivateUse1;
+      type == kMPS || type == kMTIA || type == kMAIA || type == kPrivateUse1;
 }
 
 c10::Device normalizeFakeDevice(c10::Device device) {
@@ -21,6 +21,10 @@ c10::Device normalizeFakeDevice(c10::Device device) {
   }
 
   const auto type = device.type();
+  // Maia has no hooks exposed through Context's accelerator interface.
+  if (type == kMAIA) {
+    return c10::Device(type, 0);
+  }
   auto& context = globalContext();
   const auto& hooks = context.getAcceleratorHooksInterface(type);
   if (type == kMPS || !hooks.isBuilt()) {
