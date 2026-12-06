@@ -10617,6 +10617,19 @@ tensor([[[1.+1.j, 1.+1.j, 1.+1.j,  ..., 1.+1.j, 1.+1.j, 1.+1.j],
         self.assertEqual(x.__repr__(), str(x))
         self.assertExpectedInline(str(x), '''tensor([1.0000e+00, 1.0100e+03])''')
 
+    def test_set_printoptions_profile_validation(self) -> None:
+        # An unsupported profile must raise, not silently keep prior options
+        # (torch.set_printoptions previously ignored unknown profile values).
+        torch.set_printoptions(profile="short", precision=6)
+        with self.assertRaisesRegex(ValueError, "invalid profile"):
+            torch.set_printoptions(profile="bogus")
+        with self.assertRaisesRegex(ValueError, "invalid profile"):
+            torch.set_printoptions(profile=12345)
+        # The rejected call left the earlier valid settings intact.
+        self.assertEqual(torch._tensor_str.PRINT_OPTS.edgeitems, 2)
+        self.assertEqual(torch._tensor_str.PRINT_OPTS.precision, 6)
+        torch.set_printoptions(profile="default")
+
     def test_sizeof(self) -> None:
         sizeof_empty = torch.randn(0).storage().__sizeof__()
         sizeof_10 = torch.randn(10).storage().__sizeof__()
