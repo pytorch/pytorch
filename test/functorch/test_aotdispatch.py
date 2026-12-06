@@ -13790,6 +13790,205 @@ Expected a .* tangent but got a plain Tensor.""",
 
         FileCheck().check(expected_msg).run("\n".join(captured.output))
 
+    @torch._functorch.config.patch(donated_buffer=True)
+    def test_donated_buffer_aliased_saved_tensors(self):
+        from collections import Counter
+
+        from torch._functorch._aot_autograd import graph_compile
+        from torch._functorch._aot_autograd.graph_compile import (
+            _get_fake_storage_ref,
+            collect_fw_donated_buffer_idxs,
+        )
+
+        with FakeTensorMode():
+            g = torch.randn(4, 2)
+            w1, w2 = g.split_with_sizes([1, 1], dim=-1)
+            u1, u2 = torch.unbind(g, dim=-1)
+            indep = torch.randn(4, 4)
+            fw_in = torch.randn(4, 2)
+            fw_in_v1, fw_in_v2 = fw_in.split_with_sizes([1, 1], dim=-1)
+
+            self.assertEqual(
+                collect_fw_donated_buffer_idxs([], [], [], [g, w1, w2, indep]),
+                [3],
+            )
+            self.assertEqual(
+                collect_fw_donated_buffer_idxs([], [], [], [w1, w2, indep]),
+                [2],
+            )
+            self.assertEqual(
+                collect_fw_donated_buffer_idxs([], [], [], [g, u1, u2, indep]),
+                [3],
+            )
+            self.assertEqual(
+                collect_fw_donated_buffer_idxs([], [], [], [g, g, indep]),
+                [2],
+            )
+            self.assertEqual(
+                collect_fw_donated_buffer_idxs(
+                    [], [], [], [g, w1, w2, indep], allow_aliased_saved_tensors=True
+                ),
+                [0, 1, 2, 3],
+            )
+            self.assertEqual(
+                collect_fw_donated_buffer_idxs(
+                    [], [], [], [w1, w2, indep], allow_aliased_saved_tensors=True
+                ),
+                [0, 1, 2],
+            )
+            self.assertEqual(
+                collect_fw_donated_buffer_idxs(
+                    [fw_in],
+                    [],
+                    [],
+                    [fw_in_v1, fw_in_v2, w1, w2, indep],
+                    allow_aliased_saved_tensors=True,
+                ),
+                [2, 3, 4],
+            )
+
+        def fn(x):
+            g = x.sigmoid()
+            w1, w2 = g.split([1, 1], dim=-1)
+            return w1 * w2 + x[:, :1].tanh()
+
+        def backend(gm, example_inputs):
+            return aot_module_simplified(
+                gm,
+                example_inputs,
+                fw_compiler=make_boxed_compiler(lambda g, _: g),
+                bw_compiler=make_boxed_compiler(lambda g, _: g),
+                partition_fn=default_partition,
+            )
+
+        captured = []
+        orig_collect = graph_compile.collect_fw_donated_buffer_idxs
+
+        def spy_collect(
+            fw_ins,
+            user_fw_outs,
+            bw_outs,
+            saved_tensors,
+            *,
+            allow_aliased_saved_tensors=False,
+        ):
+            donated = orig_collect(
+                fw_ins,
+                user_fw_outs,
+                bw_outs,
+                saved_tensors,
+                allow_aliased_saved_tensors=allow_aliased_saved_tensors,
+            )
+            if not allow_aliased_saved_tensors:
+                external_refs = {
+                    ref
+                    for t in itertools.chain(fw_ins, user_fw_outs, bw_outs)
+                    if (ref := _get_fake_storage_ref(t)) is not None
+                }
+                saved_refs = [_get_fake_storage_ref(t) for t in saved_tensors]
+                counts = Counter(ref for ref in saved_refs if ref is not None)
+                aliased = {
+                    i
+                    for i, ref in enumerate(saved_refs)
+                    if ref is not None and ref not in external_refs and counts[ref] > 1
+                }
+                indep_saved = {
+                    i
+                    for i, ref in enumerate(saved_refs)
+                    if ref is not None and ref not in external_refs and counts[ref] == 1
+                }
+                captured.append((aliased, indep_saved, set(donated)))
+            return donated
+
+        ref_x = torch.randn(8, 2, requires_grad=True)
+        ref_out = fn(ref_x)
+        ref_out.sum().backward()
+
+        torch._dynamo.reset()
+        x = ref_x.detach().clone().requires_grad_(True)
+        with patch.object(
+            graph_compile, "collect_fw_donated_buffer_idxs", side_effect=spy_collect
+        ):
+            out = torch.compile(fn, backend=backend, fullgraph=True, dynamic=False)(x)
+            out.sum().backward()
+
+        self.assertEqual(out, ref_out)
+        self.assertEqual(x.grad, ref_x.grad)
+        self.assertEqual(len(captured), 1)
+        aliased_idxs, indep_idxs, donated_idxs = captured[0]
+        self.assertGreater(len(aliased_idxs), 1)
+        self.assertGreater(len(indep_idxs), 0)
+        self.assertTrue(donated_idxs.isdisjoint(aliased_idxs))
+        self.assertEqual(donated_idxs, indep_idxs)
+
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="donated")
+    @parametrize("donated_buffer", (True, False))
+    def test_saved_tensors_hooks_aliased_intermediates_donated_mode(
+        self, donated_buffer
+    ):
+        def fn(x):
+            g = x.sigmoid()
+            w1, w2 = g.split([1, 1], dim=-1)
+            return w1 * w2
+
+        def pack(t):
+            return t * 2
+
+        def unpack(t):
+            return t / 2
+
+        graphs = {"fw": [], "bw": []}
+
+        def capture(key):
+            def compile_fn(gm, example_inputs):
+                graphs[key].append(gm.graph)
+                return gm
+
+            return make_boxed_compiler(compile_fn)
+
+        def backend(gm, example_inputs):
+            return aot_module_simplified(
+                gm,
+                example_inputs,
+                fw_compiler=capture("fw"),
+                bw_compiler=capture("bw"),
+                partition_fn=default_partition,
+            )
+
+        ref_x = torch.randn(8, 2, requires_grad=True)
+        ref_out = fn(ref_x)
+        ref_out.sum().backward()
+
+        torch._dynamo.reset()
+        x = ref_x.detach().clone().requires_grad_(True)
+        pack_gm, unpack_gm = saved_tensors_hooks_to_gm(
+            pack, unpack, "pack_hash", "unpack_hash"
+        )
+        with (
+            torch._functorch.config.patch(donated_buffer=donated_buffer),
+            torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm),
+        ):
+            out = torch.compile(fn, backend=backend, fullgraph=True, dynamic=False)(x)
+            out.sum().backward()
+
+        self.assertEqual(out, ref_out)
+        self.assertEqual(x.grad, ref_x.grad)
+
+        (fw_g,) = graphs["fw"]
+        (bw_g,) = graphs["bw"]
+        packs = [
+            n
+            for n in fw_g.nodes
+            if n.target is torch.ops.aten.mul.Tensor and n.args[1] == 2
+        ]
+        unpacks = [
+            n
+            for n in bw_g.nodes
+            if n.target is torch.ops.aten.div.Tensor and n.args[1] == 2
+        ]
+        self.assertGreater(len(packs), 0)
+        self.assertEqual(len(packs), len(unpacks))
+
 
 class TestAOTModuleSimplifiedDevice(AOTTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
