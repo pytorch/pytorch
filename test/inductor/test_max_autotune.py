@@ -194,6 +194,38 @@ class TestMaxAutotune(TestCase):
         b = make_matrix(K, N, *batch_dims, reduction_dim=-2)
         return a, b
 
+    @parametrize("op", ("mm", "addmm", "bmm", "mm_one_view"))
+    @parametrize(
+        "storage_dtype,view_dtype",
+        ((torch.float16, torch.bfloat16), (torch.bfloat16, torch.float16)),
+    )
+    def test_max_autotune_dtype_view_input(self, op, storage_dtype, view_dtype):
+        # Template inputs that reinterpret their storage's dtype must be loaded
+        # as the view dtype: https://github.com/pytorch/pytorch/issues/206896
+        a = torch.randn(64, 32, device=GPU_TYPE, dtype=storage_dtype)
+        b = torch.randn(32, 48, device=GPU_TYPE, dtype=storage_dtype)
+        bias = torch.randn(48, device=GPU_TYPE, dtype=storage_dtype)
+
+        def fn(a, b, bias):
+            a = a.view(view_dtype)
+            if op == "mm_one_view":
+                return a @ b.to(view_dtype)
+            b, bias = b.view(view_dtype), bias.view(view_dtype)
+            if op == "addmm":
+                return torch.addmm(bias, a, b)
+            if op == "bmm":
+                return torch.bmm(a.unsqueeze(0), b.unsqueeze(0))
+            return a @ b
+
+        with config.patch(
+            {"max_autotune": True, "max_autotune_gemm_backends": "TRITON"}
+        ):
+            out, code = run_and_get_code(torch.compile(fn), a, b, bias)
+        FileCheck().check("triton_tem_").run(code[0])
+        # Loose enough for bf16 rounding in the fused addmm epilogue; dropping
+        # the view's dtype changes the result entirely.
+        self.assertEqual(out, fn(a, b, bias), atol=1e-1, rtol=5e-2)
+
     @parametrize("dynamic", (False, True))
     @parametrize("search_space", ("DEFAULT", "EXHAUSTIVE"))
     def test_max_autotune_mm_plus_mm_zero_size_input(self, dynamic, search_space):
