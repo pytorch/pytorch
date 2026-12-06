@@ -1070,7 +1070,7 @@ TuningResults TuningContext::GetTuningResults() {
 }
 
 TuningStatus TuningContext::LoadTuningResults(const TuningResults& tr) {
-  TORCH_CHECK(GetTuningResultsValidator().ValidateAll(tr.validators));
+  TORCH_CHECK(GetTuningResultsValidator().ValidateAll(tr.validators) != FAIL);
   GetTuningResultsManager().Load(tr.results);
   return OK;
 }
