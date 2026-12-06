@@ -4782,6 +4782,20 @@ with warnings.catch_warnings(record=True) as w:
         except subprocess.CalledProcessError as e:
             self.fail(e.output.decode("utf-8"))
 
+    def test_mutated_unknown_with_explicit_schema(self):
+        def f(x: Tensor) -> None:
+            x.add_(1)
+
+        with self.assertRaisesRegex(
+            ValueError, 'mutates_args="unknown" with an explicit schema'
+        ):
+            torch.library.custom_op(
+                "_torch_testing::explicit_mutation",
+                f,
+                mutates_args="unknown",
+                schema="(Tensor(a!) x) -> ()",
+            )
+
     def test_mutated_unknown(self):
         @torch.library.custom_op(
             "_torch_testing::f", mutates_args="unknown", device_types="cpu"
