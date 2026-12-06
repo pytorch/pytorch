@@ -3,6 +3,7 @@
 
 import random
 
+from torch.distributed.tensor import Replicate, Shard
 from torch.distributed.tensor._dtensor_spec import DTensorSpec
 from torch.distributed.tensor._op_schema import OpSchema, RuntimeSchemaInfo
 from torch.testing._internal.common_utils import run_tests, TestCase
@@ -129,6 +130,78 @@ class TestOpSchema(TestCase):
         OpSchema(op=None, args_schema=(dts,), kwargs_schema={})
         del dts
         self.assertIsNone(ref(), "DTensorSpec leaked via OpSchema._comparison_key")
+
+    def test_tensor_kwargs_always_in_comparison_key(self):
+        """Tensor kwargs are hashed even if schema_info does not name them."""
+        dts = DTensorSpec(mesh=None, placements=tuple(), tensor_meta=None)
+        shard = DTensorSpec(mesh=None, placements=(Shard(0),), tensor_meta=None)
+        replicate = DTensorSpec(mesh=None, placements=(Replicate(),), tensor_meta=None)
+        for schema_info in (
+            None,
+            RuntimeSchemaInfo(),
+            RuntimeSchemaInfo(static_kwargkey=["dtype"]),
+            RuntimeSchemaInfo(static_kwargkey=["bias"]),
+        ):
+
+            def make(**kwargs):
+                return OpSchema(
+                    op=None,
+                    args_schema=(dts,),
+                    kwargs_schema=kwargs,
+                    schema_info=schema_info,
+                )
+
+            self.assertEqual(make(bias=shard), make(bias=shard))
+            self.assertEqual(hash(make(bias=shard)), hash(make(bias=shard)))
+            self.assertNotEqual(make(bias=shard), make(bias=replicate))
+            self.assertNotEqual(hash(make(bias=shard)), hash(make(bias=replicate)))
+            # The kwarg name matters, not only its spec.
+            self.assertNotEqual(make(bias=shard), make(other=shard))
+            self.assertNotEqual(make(bias=shard), make())
+            # Non-tensor kwargs that schema_info does not name stay out of the key.
+            self.assertEqual(make(bias=shard, scale=1.0), make(bias=shard, scale=2.0))
+
+    def test_tensor_kwargs_with_static_kwargkey(self):
+        """A tensor kwarg is hashed next to the named non-tensor kwargs."""
+        dts = DTensorSpec(mesh=None, placements=tuple(), tensor_meta=None)
+        shard = DTensorSpec(mesh=None, placements=(Shard(0),), tensor_meta=None)
+        replicate = DTensorSpec(mesh=None, placements=(Replicate(),), tensor_meta=None)
+        schema_info = RuntimeSchemaInfo(static_kwargkey=["dtype", "sizes"])
+
+        def make(**kwargs):
+            return OpSchema(
+                op=None,
+                args_schema=(dts,),
+                kwargs_schema=kwargs,
+                schema_info=schema_info,
+            )
+
+        self.assertEqual(make(dtype=1, out=shard), make(dtype=1, out=shard))
+        self.assertNotEqual(make(dtype=1, out=shard), make(dtype=2, out=shard))
+        self.assertNotEqual(make(dtype=1, out=shard), make(dtype=1, out=replicate))
+        # A static kwarg that is not passed hashes as None.
+        self.assertEqual(make(), make(dtype=None))
+        self.assertNotEqual(make(), make(dtype=1))
+        # A list value is hashable.
+        self.assertEqual(hash(make(sizes=[1, 2])), hash(make(sizes=[1, 2])))
+        self.assertNotEqual(make(sizes=[1, 2]), make(sizes=[2, 1]))
+
+    def test_no_dtensor_spec_leak_with_tensor_kwargs(self):
+        """Tensor kwargs in the comparison key must not leak references."""
+        import weakref
+
+        dts = DTensorSpec(mesh=None, placements=tuple(), tensor_meta=None)
+        out = DTensorSpec(mesh=None, placements=(Replicate(),), tensor_meta=None)
+        refs = [weakref.ref(dts), weakref.ref(out)]
+        for schema_info in (None, RuntimeSchemaInfo(static_kwargkey=["dtype"])):
+            OpSchema(
+                op=None,
+                args_schema=(dts,),
+                kwargs_schema={"dtype": 1, "out": out},
+                schema_info=schema_info,
+            )
+        del dts, out
+        self.assertEqual([ref() for ref in refs], [None, None])
 
 
 if __name__ == "__main__":
