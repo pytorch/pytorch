@@ -2320,6 +2320,49 @@ class TestIndexingDevice(TestCase):
         self.assertEqual(0, x.index_fill(0, index, -1).dim())
         self.assertEqual(0, x.index_fill_(0, index, -1).dim())
 
+        # Contiguous 2D/3D row fills (aligned, unaligned fallback, padded slice
+        # tail that stays 16B-row-aligned, transposed dim=1, and strided indices).
+        def make_t(shape):
+            if dtype == torch.bool:
+                return torch.randint(0, 2, shape, dtype=dtype, device=device)
+            if dtype.is_complex or dtype.is_floating_point:
+                return torch.randn(shape, dtype=dtype, device=device)
+            return torch.randint(0, 10, shape, dtype=dtype, device=device)
+
+        if dtype == torch.bool:
+            val = True
+        elif dtype.is_complex:
+            val = 1.5 - 2.5j
+        elif dtype.is_floating_point:
+            val = -3.25
+        else:
+            val = 7
+
+        idx = torch.tensor([0, 3, -1, 3], dtype=torch.int64, device=device)
+        idx_s = torch.tensor([0, 9, 3, 9, -1, 9], dtype=torch.int64, device=device)[::2]
+        for shape in ((16, 32), (16, 35), (8, 4, 16)):
+            t = make_t(shape)
+            for ix in (idx, idx_s):
+                got = t.clone().index_fill_(0, ix, val)
+                ref = t.cpu().clone().index_fill_(0, ix.cpu(), val)
+                self.assertEqual(got.cpu(), ref)
+
+        # Padded slice: row stride is 16B-aligned (48 elements) while row_size=35
+        # is not a multiple of vec_size, exercising the kernel's scalar tail branch
+        # and verifying columns past 35 remain untouched.
+        base = make_t((16, 48))
+        base_cpu = base.cpu().clone()
+        base[:, :35].index_fill_(0, idx, val)
+        base_cpu[:, :35].index_fill_(0, idx.cpu(), val)
+        self.assertEqual(base.cpu(), base_cpu)
+
+        # Transposed dim=1: exercises the inner_d == 1 branch of TensorIterator.
+        tr = make_t((32, 16)).t()
+        tr_cpu = tr.cpu().clone()
+        tr.index_fill_(1, idx, val)
+        tr_cpu.index_fill_(1, idx.cpu(), val)
+        self.assertEqual(tr.cpu(), tr_cpu)
+
     # The test fails for zero-dimensional tensors on XLA
     @dtypes(
         *all_types_complex_float8_and(
