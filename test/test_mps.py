@@ -681,6 +681,37 @@ class MatmulTest(TestCaseMPS):
         self.assertEqual(lin_cpu.weight.grad, lin_mps.weight.grad.cpu(), atol=1e-3, rtol=1e-4)
         self.assertEqual(x_cpu.grad, x_mps.grad.cpu(), atol=1e-3, rtol=1e-4)
 
+    # #207015: K > 2^15 on M1/M2 is split into K-chunks; check mm/addmm semantics across chunk boundaries
+    @parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+    @parametrize("K", [32769, 70000])
+    def test_mm_large_K(self, dtype, K):
+        M, N = 40, 24
+        a, b = torch.randn(M, K) / K ** 0.5, torch.randn(K, N)
+        bias = torch.randn(M, N)
+        atol, rtol = (1e-4, 1e-4) if dtype == torch.float32 else (2e-2, 2e-2)
+
+        def ref(t):
+            return t.to(dtype).double()
+
+        def mps(t):
+            return t.to(dtype).to("mps")
+
+        expected = ref(a) @ ref(b)
+        self.assertEqual(torch.mm(mps(a), mps(b)).cpu().double(), expected, atol=atol, rtol=rtol)
+        # Transposed operands, as in an LM-head input gradient (grad_output @ weight)
+        b_t = mps(b.t().contiguous()).t()
+        self.assertEqual(torch.mm(mps(a), b_t).cpu().double(), expected, atol=atol, rtol=rtol)
+        self.assertEqual(torch.addmm(mps(bias), mps(a), mps(b), beta=0.5, alpha=2.0).cpu().double(),
+                         0.5 * ref(bias) + 2.0 * expected, atol=2 * atol, rtol=rtol)
+        self.assertEqual(torch.addmm(mps(bias[0]), mps(a), mps(b)).cpu().double(),
+                         ref(bias[0]) + expected, atol=atol, rtol=rtol)
+        nan_bias = torch.full((M, N), float("nan"), dtype=dtype, device="mps")
+        self.assertEqual(torch.addmm(nan_bias, mps(a), mps(b), beta=0).cpu().double(),
+                         expected, atol=atol, rtol=rtol)
+        out = mps(bias)
+        out.addmm_(mps(a), mps(b), alpha=-1.0)
+        self.assertEqual(out.cpu().double(), ref(bias) - expected, atol=atol, rtol=rtol)
+
 class MPSLeakyReluTest(TestCaseMPS):
     def _testLeakyRelu(self, shape, dtype, negative_slope, contiguous):
         cpu_x = torch.randn(shape, device='cpu', dtype=dtype)
