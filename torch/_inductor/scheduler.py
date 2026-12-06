@@ -4665,40 +4665,29 @@ class SchedulerNode(BaseSchedulerNode):
         self._body = self._body.extract_pw_from_reduction()
         return self
 
-    def split_second_stage_buffer(self) -> ir.Buffer:
-        """Return the second-stage output of this split reduction's first stage.
+    def _split_second_stage(self) -> BaseSchedulerNode | None:
+        """The one second stage of this split reduction's first stage, or None.
 
         Weak users, such as in-place writes to inputs, only impose ordering.
         """
         users = [user for user in self.get_outputs()[0].users if not user.is_weak]
-        if len(users) != 1:
+        if len(users) != 1 or not isinstance(users[0].node, BaseSchedulerNode):
+            return None
+        return users[0].node
+
+    def split_second_stage_buffer(self) -> ir.Buffer:
+        """Return the second-stage output of this split reduction's first stage."""
+        second_stage = self._split_second_stage()
+        if second_stage is None:
             raise AssertionError(
-                f"expected one user of split reduction {self.get_name()}, "
-                f"got {len(users)}"
+                f"expected one second stage of split reduction {self.get_name()}"
             )
-        second_stage = users[0].node
-        if not isinstance(second_stage, BaseSchedulerNode):
-            raise AssertionError("expected second_stage to be a BaseSchedulerNode")
         return second_stage.get_outputs()[0].node
 
-    def cancel_reduction_split(self) -> None:
-        if not MixOrderReduction.is_split_reduction(self):
-            return
-        if not isinstance(self.node, ir.ComputedBuffer):
-            raise AssertionError("expected self.node to be an ir.ComputedBuffer")
-        with self.node.with_original_inner_fn(
-            self.split_second_stage_buffer().get_layout()
-        ):
-            self._compute_attrs()
-
-    @cache_on_self
-    def cancelled_split_body(self) -> LoopBody | None:
+    def _cancelled_split_layout(self) -> ir.Layout | None:
         """
-        The loop body cancel_reduction_split gives, without changing self; None
-        unless self is the first stage of a split that it can cancel. Fusion
-        checks call this, so it rejects where cancel_reduction_split asserts,
-        with the same checks. Cached, as scheduling changes neither the split
-        nor its second stage's layout.
+        The layout that cancel_reduction_split gives self, its second stage's;
+        None unless self is the first stage of a split that it can cancel.
         """
         node = self.node
         if not (
@@ -4708,18 +4697,38 @@ class SchedulerNode(BaseSchedulerNode):
             and node._original_inner_fn is not None
             and node._original_ranges is not None
             and node._original_reduction_ranges is not None
+            and (second_stage := self._split_second_stage()) is not None
         ):
             return None
-        users = [user for user in self.get_outputs()[0].users if not user.is_weak]
-        if len(users) != 1 or not isinstance(users[0].node, BaseSchedulerNode):
-            return None
-        layout = users[0].node.get_outputs()[0].node.get_layout()
+        layout = second_stage.get_outputs()[0].node.get_layout()
         if not V.graph.sizevars.statically_known_list_equals(
             layout.size, node._original_ranges
         ):
             return None
-        with node.with_original_inner_fn(layout):
-            return node.simplify_and_reorder()[1]
+        return layout
+
+    def cancel_reduction_split(self) -> None:
+        if not MixOrderReduction.is_split_reduction(self):
+            return
+        layout = self._cancelled_split_layout()
+        if layout is None or not isinstance(self.node, ir.ComputedBuffer):
+            raise AssertionError(f"cannot cancel the split of {self.get_name()}")
+        with self.node.with_original_inner_fn(layout):
+            self._compute_attrs()
+
+    @cache_on_self
+    def cancelled_split_body(self) -> LoopBody | None:
+        """
+        The loop body cancel_reduction_split gives, without changing self; None
+        where cancel_reduction_split would raise. Fusion checks call this.
+        Cached, as scheduling changes neither the split nor its second stage's
+        layout.
+        """
+        layout = self._cancelled_split_layout()
+        if layout is None or not isinstance(self.node, ir.ComputedBuffer):
+            return None
+        with self.node.with_original_inner_fn(layout):
+            return self.node.simplify_and_reorder()[1]
 
     def expand_dimension_for_pointwise_node(
         self, dimension: int, new_range: int
