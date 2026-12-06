@@ -56,7 +56,7 @@ from functorch.compile import (
 )
 from functorch.experimental import control_flow
 from torch._decomp import decomposition_table
-from torch._dynamo.testing import normalize_gm
+from torch._dynamo.testing import CompileCounterWithBackend, normalize_gm
 from torch._dynamo.utils import counters
 from torch._functorch import config as functorch_config
 from torch._functorch._aot_autograd.utils import (
@@ -892,12 +892,31 @@ def _alloc_unbacked_symint(t):
 
 
 _packed_shapes: list[tuple[int, ...]] = []
+# Whether each packed tensor is a marked input. Tests that read it clear it
+# together with _packed_shapes.
+_packed_marked: list[bool] = []
 
 
 @torch.fx.wrap
 def _record_packed_shape(t):
     _packed_shapes.append(tuple(t.shape))
+    ctx = torch._functorch._aot_autograd.graph_compile._get_saved_tensor_hook_context()
+    _packed_marked.append(
+        ctx is not None and ctx["_node"].meta.get("saved_tensors_hooks_input", False)
+    )
     return t
+
+
+# Defined once: redefining an op per test lets a stale Library's finalizer
+# drop it from torch.library._defs, depending on when gc runs.
+@torch.library.custom_op("test::effectful_marked_input", mutates_args=())
+def _effectful_marked_input(x: torch.Tensor) -> None:
+    pass
+
+
+@_effectful_marked_input.register_fake
+def _(x):
+    pass
 
 
 # `type(c) is`, not isinstance: immutable_list / immutable_dict subclass
@@ -5830,6 +5849,459 @@ def forward(self, tangents_1):
         self.assertFalse(_uses_streams(graph()))
         self.assertTrue(_uses_streams(graph(stream=1)))
         self.assertTrue(_uses_streams(graph(sync=True)))
+
+    @parametrize("with_effect", [False, True])
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="donated")
+    def test_saved_tensors_hooks_marked_input(self, with_effect):
+        # In "donated" mode the hooks see the saved intermediates (without the
+        # effect, the exp output, of shape (3,)) and no inputs, unless an input
+        # is marked for them: then they see that input, flagged in its node
+        # meta, and no other. The subclass input and the effect token shift
+        # the marked input's placeholder. With the effect, "donated" mode
+        # already hands the saved `y` to the hooks without any mark, so `y` is
+        # only checked without it.
+        from torch._higher_order_ops.effects import _register_effectful_op
+        from torch._library.effects import EffectType
+
+        def fn(w, x, y):
+            if with_effect:
+                _effectful_marked_input(y)
+            out = (w * 2).sum() + x.sin().sum() + y.cos().sum()
+            return out if with_effect else out + y.sum(0).exp().sum()
+
+        pack_gm, unpack_gm = self._marked_input_hooks()
+
+        def run(mark):
+            w = TwoTensor(torch.randn(3), torch.randn(3)).requires_grad_()
+            x = torch.randn(4, 3, requires_grad=True)
+            y = torch.randn(5, 3, requires_grad=True)
+            if mark:
+                torch._dynamo.mark_saved_tensors_hooks_input(x, "test")
+            torch._dynamo.reset()
+            _packed_shapes.clear()
+            _packed_marked.clear()
+            with torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm):
+                torch.compile(fn, backend="aot_eager", fullgraph=True)(
+                    w, x, y
+                ).backward()
+            self.assertEqual(x.grad, x.detach().cos())
+            y_ = y.detach()
+            y_grad = -y_.sin()
+            if not with_effect:
+                y_grad = y_grad + y_.sum(0).exp().expand_as(y_)
+            self.assertEqual(y.grad, y_grad)
+            return list(zip(_packed_shapes, _packed_marked))
+
+        handle = _register_effectful_op(_effectful_marked_input, EffectType.ORDERED)
+        try:
+            unmarked = run(mark=False)
+            shapes = [shape for shape, _ in unmarked]
+            self.assertEqual((3,) in shapes, not with_effect)
+            self.assertNotIn((4, 3), shapes)
+            marked = run(mark=True)
+            shapes = [shape for shape, _ in marked]
+            self.assertEqual((3,) in shapes, not with_effect)
+            self.assertEqual(shapes.count((4, 3)), 1)
+            self.assertIn(((4, 3), True), marked)
+            if not with_effect:
+                self.assertIn(((3,), False), marked)
+                self.assertNotIn((5, 3), shapes)
+        finally:
+            handle.destroy()
+            torch._dynamo.reset()
+
+    @parametrize("backend", ["aot_eager", "aot_eager_default_partitioner"])
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="donated")
+    def test_saved_tensors_hooks_marked_input_with_impure_op(self, backend):
+        # The default partitioner rejects a recompute tag in a graph with this
+        # impure op, so views of the marked input are not tagged there (it
+        # saves `x` for `x @ w` anyway); min-cut accepts the tag.
+        def fn(x, w):
+            torch.ops.aten._assert_tensor_metadata.default(x, dtype=torch.float32)
+            return (x @ w).sum()
+
+        pack_gm, unpack_gm = self._marked_input_hooks()
+        x = torch.randn(4, 3, requires_grad=True)
+        w = torch.randn(3, 2, requires_grad=True)
+        torch._dynamo.mark_saved_tensors_hooks_input(x, "test")
+        torch._dynamo.reset()
+        _packed_shapes.clear()
+        try:
+            with torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm):
+                torch.compile(fn, backend=backend, fullgraph=True)(x, w).backward()
+        finally:
+            torch._dynamo.reset()
+        self.assertEqual(w.grad, x.detach().t() @ torch.ones(4, 2))
+        self.assertEqual(_packed_shapes, [(4, 3)])
+
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="donated")
+    def test_saved_tensors_hooks_marked_input_view_as_gradient(self):
+        # Backward returns the saved view of the marked input as a gradient,
+        # with no backward op in between.
+        class SavesTranspose(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, w):
+                ctx.save_for_backward(x.t())
+                return w.clone()
+
+            @staticmethod
+            def backward(ctx, grad):
+                (xt,) = ctx.saved_tensors
+                return None, xt
+
+        pack_gm, unpack_gm = self._marked_input_hooks()
+        x = torch.randn(4, 3)
+        w = torch.randn(3, 4, requires_grad=True)
+        torch._dynamo.mark_saved_tensors_hooks_input(x, "test")
+        torch._dynamo.reset()
+        _packed_shapes.clear()
+        try:
+            with torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm):
+                torch.compile(
+                    lambda x, w: SavesTranspose.apply(x, w).sum(),
+                    backend="aot_eager_default_partitioner",
+                    fullgraph=True,
+                )(x, w).backward()
+        finally:
+            torch._dynamo.reset()
+        self.assertEqual(w.grad, x.t())
+        self.assertEqual(_packed_shapes, [(4, 3)])
+
+    @parametrize("backend", ["aot_eager", "aot_eager_default_partitioner"])
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="donated")
+    def test_saved_tensors_hooks_marked_input_with_buffer_mutation(self, backend):
+        # A buffer update in the graph (an impure `copy_`) comes after the
+        # forward nodes the default partitioner checks, so neither partitioner
+        # rejects the recompute of the 2D view `linear` saves of the marked
+        # input.
+        buf = torch.zeros(3)
+
+        def fn(x, w):
+            buf.add_(1)
+            return F.linear(x, w).sum()
+
+        pack_gm, unpack_gm = self._marked_input_hooks()
+        x = torch.randn(2, 4, 3, requires_grad=True)
+        w = torch.randn(2, 3, requires_grad=True)
+        torch._dynamo.mark_saved_tensors_hooks_input(x, "test")
+        torch._dynamo.reset()
+        _packed_shapes.clear()
+        try:
+            with torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm):
+                torch.compile(fn, backend=backend, fullgraph=True)(x, w).backward()
+        finally:
+            torch._dynamo.reset()
+        self.assertEqual(buf, torch.ones(3))
+        self.assertEqual(_packed_shapes, [(2, 4, 3)])
+
+    def _marked_input_hooks(self, keys=("test",)):
+        def pack(x):
+            return _record_packed_shape(x)
+
+        def unpack(x):
+            return x
+
+        pack_gm, unpack_gm = saved_tensors_hooks_to_gm(
+            pack, unpack, "pack_hash", "unpack_hash"
+        )
+        pack_gm.meta["saved_tensors_hooks_input_keys"] = keys
+        return pack_gm, unpack_gm
+
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="donated")
+    def test_saved_tensors_hooks_marked_input_other_key(self):
+        # Hooks that do not claim the mark's key are not handed the input.
+        pack_gm, unpack_gm = self._marked_input_hooks(keys=("other",))
+        x = torch.randn(4, 3, requires_grad=True)
+        w = torch.randn(3, 2, requires_grad=True)
+        torch._dynamo.mark_saved_tensors_hooks_input(x, "test")
+        torch._dynamo.reset()
+        _packed_shapes.clear()
+        try:
+            with torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm):
+                torch.compile(lambda x, w: (x @ w).sum(), backend="aot_eager")(
+                    x, w
+                ).backward()
+        finally:
+            torch._dynamo.reset()
+        self.assertEqual(_packed_shapes, [])
+
+    @parametrize("dim_marked", [False, True])
+    @parametrize("first_marked", [False, True])
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="donated")
+    def test_saved_tensors_hooks_mark_change_recompiles(self, first_marked, dim_marked):
+        # The graph traced for one mark hands the hooks the inputs of that mark,
+        # so a call with another mark (or none) compiles again, also for a
+        # tensor that has a dimension marking.
+        cnt = CompileCounterWithBackend("aot_eager")
+        pack_gm, unpack_gm = self._marked_input_hooks()
+        fn = torch.compile(lambda x, w: (x @ w).sum(), backend=cnt)
+        w = torch.randn(3, 2, requires_grad=True)
+
+        def call(mark):
+            x = torch.randn(4, 3, requires_grad=True)
+            if dim_marked:
+                torch._dynamo.maybe_mark_dynamic(x, 0)
+            if mark is not None:
+                torch._dynamo.mark_saved_tensors_hooks_input(x, mark)
+            fn(x, w).backward()
+
+        torch._dynamo.reset()
+        _packed_shapes.clear()
+        try:
+            with torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm):
+                call("test" if first_marked else None)
+                self.assertEqual(cnt.frame_count, 1)
+                self.assertEqual(_packed_shapes, [(4, 3)] if first_marked else [])
+                call(None if first_marked else "test")
+                self.assertEqual(cnt.frame_count, 2)
+                self.assertEqual(_packed_shapes, [(4, 3)])
+                call("other")
+                self.assertEqual(cnt.frame_count, 3)
+                call("test")
+                call(None)
+                self.assertEqual(cnt.frame_count, 3)
+        finally:
+            torch._dynamo.reset()
+
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="donated")
+    def test_saved_tensors_hooks_mark_unguarded_without_claims(self):
+        # Hooks that claim no keys ignore the mark, so it adds no guard.
+        cnt = CompileCounterWithBackend("aot_eager")
+        pack_gm, unpack_gm = self._marked_input_hooks(keys=())
+        fn = torch.compile(lambda x, w: (x @ w).sum(), backend=cnt)
+        w = torch.randn(3, 2, requires_grad=True)
+        torch._dynamo.reset()
+        try:
+            with torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm):
+                for mark in (None, "test", None):
+                    x = torch.randn(4, 3, requires_grad=True)
+                    if mark is not None:
+                        torch._dynamo.mark_saved_tensors_hooks_input(x, mark)
+                    fn(x, w).backward()
+        finally:
+            torch._dynamo.reset()
+        self.assertEqual(cnt.frame_count, 1)
+
+    def test_saved_tensors_hooks_claimed_keys_must_be_a_collection(self):
+        pack_gm, unpack_gm = self._marked_input_hooks(keys="test")
+        x = torch.randn(4, 3, requires_grad=True)
+        torch._dynamo.mark_saved_tensors_hooks_input(x, "test")
+        torch._dynamo.reset()
+        try:
+            with (
+                torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm),
+                self.assertRaisesRegex(
+                    torch._dynamo.exc.InternalTorchDynamoError,
+                    "TypeError: .*must be a tuple, list or set",
+                ),
+            ):
+                torch.compile(lambda x: x.sin().sum(), backend="aot_eager")(x)
+        finally:
+            torch._dynamo.reset()
+
+    def test_mark_saved_tensors_hooks_input_validates_arguments(self):
+        with self.assertRaisesRegex(TypeError, "expects a tensor"):
+            torch._dynamo.mark_saved_tensors_hooks_input([1.0], "test")
+        x = torch.randn(2)
+        for key in (None, 1):
+            with self.assertRaisesRegex(TypeError, "key must be a string"):
+                torch._dynamo.mark_saved_tensors_hooks_input(x, key)
+        with self.assertRaisesRegex(ValueError, "non-empty string"):
+            torch._dynamo.mark_saved_tensors_hooks_input(x, "")
+        self.assertFalse(hasattr(x, "_saved_tensors_hooks_input"))
+        torch._dynamo.mark_saved_tensors_hooks_input(x, "test")
+        self.assertEqual(x._saved_tensors_hooks_input, "test")
+
+    @parametrize("partitioner", ["default", "min_cut"])
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="donated")
+    def test_saved_tensors_hooks_marked_input_wrapped_partitioner(self, partitioner):
+        # The partitioner itself decides on the view replay, behind a wrapper
+        # too: the default one skips it in a graph with this impure op, min-cut
+        # replays the 2D view `linear` saves.
+        from torch._dynamo.backends.common import aot_autograd
+        from torch._dynamo.backends.debugging import boxed_nop
+        from torch._functorch.partitioners import (
+            default_partition,
+            min_cut_rematerialization_partition,
+        )
+
+        inner = (
+            default_partition
+            if partitioner == "default"
+            else min_cut_rematerialization_partition
+        )
+
+        def partition(*args, **kwargs):
+            return inner(*args, **kwargs)
+
+        def fn(x, w):
+            torch.ops.aten._assert_tensor_metadata.default(x, dtype=torch.float32)
+            return F.linear(x, w).sum()
+
+        backend = aot_autograd(
+            fw_compiler=boxed_nop, bw_compiler=boxed_nop, partition_fn=partition
+        )
+        pack_gm, unpack_gm = self._marked_input_hooks()
+        x = torch.randn(2, 4, 3, requires_grad=True)
+        w = torch.randn(2, 3, requires_grad=True)
+        torch._dynamo.mark_saved_tensors_hooks_input(x, "test")
+        torch._dynamo.reset()
+        _packed_shapes.clear()
+        try:
+            with torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm):
+                torch.compile(fn, backend=backend, fullgraph=True)(x, w).backward()
+        finally:
+            torch._dynamo.reset()
+        self.assertEqual(w.grad, torch.ones(8, 2).t() @ x.detach().reshape(8, 3))
+        expected = [] if partitioner == "default" else [(2, 4, 3)]
+        self.assertEqual(_packed_shapes, expected)
+
+    @parametrize("op", ["as_strided", "view_as_complex", "view_as_real"])
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="donated")
+    def test_saved_tensors_hooks_marked_input_unlisted_view(self, op):
+        # These views depend on more than the input's size and strides: the
+        # first two on its storage offset, which this pack hook moves, and
+        # `view_as_real` on its conjugate bit, which this hook pair leaves set.
+        # So they are not replayed from the input.
+        if op == "view_as_real":
+
+            def pack(x):
+                return x.conj().clone()
+
+            def unpack(x):
+                return x.conj()
+
+        else:
+
+            def pack(x):
+                return torch.cat((x.new_zeros(1), x.flatten()))[1:].view_as(x)
+
+            def unpack(x):
+                return x
+
+        pack_gm, unpack_gm = saved_tensors_hooks_to_gm(
+            pack, unpack, f"{op}_pack_hash", f"{op}_unpack_hash"
+        )
+        pack_gm.meta["saved_tensors_hooks_input_keys"] = ("test",)
+        fns = {
+            "as_strided": lambda x, w: (x.as_strided((1,), (1,), 1) * w).sum(),
+            "view_as_complex": lambda x, w: (torch.view_as_complex(x) * w).real.sum(),
+            "view_as_real": lambda x, w: (torch.view_as_real(x) * w).sum(),
+        }
+        x, w = {
+            "as_strided": (torch.randn(2, 2), torch.randn(1)),
+            "view_as_complex": (
+                torch.randn(2, 2),
+                torch.randn(2, dtype=torch.complex64),
+            ),
+            "view_as_real": (torch.randn(2, dtype=torch.complex64), torch.randn(2, 2)),
+        }[op]
+        w_ref = w.clone().requires_grad_()
+        fns[op](x, w_ref).backward()
+        w.requires_grad_()
+        torch._dynamo.mark_saved_tensors_hooks_input(x, "test")
+        torch._dynamo.reset()
+        try:
+            with torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm):
+                torch.compile(
+                    fns[op], backend="aot_eager_default_partitioner", fullgraph=True
+                )(x, w).backward()
+        finally:
+            torch._dynamo.reset()
+        self.assertEqual(w.grad, w_ref.grad)
+
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="donated")
+    def test_saved_tensors_hooks_marked_input_view_survives_cse(self):
+        # The forward computes `x.t()` too; min-cut's CSE must not merge the
+        # tagged backward transpose into it and drop the tag.
+        pack_gm, unpack_gm = self._marked_input_hooks()
+        x = torch.randn(4, 3, requires_grad=True)
+        w = torch.randn(3, 2, requires_grad=True)
+        v = torch.randn(4, 2, requires_grad=True)
+        torch._dynamo.mark_saved_tensors_hooks_input(x, "test")
+        torch._dynamo.reset()
+        _packed_shapes.clear()
+        _packed_marked.clear()
+        try:
+            with torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm):
+                torch.compile(
+                    lambda x, w, v: (x @ w).sum() + ((x.t() * 2) @ v).sum(),
+                    backend="aot_eager",
+                    fullgraph=True,
+                )(x, w, v).backward()
+        finally:
+            torch._dynamo.reset()
+        self.assertIn(((4, 3), True), list(zip(_packed_shapes, _packed_marked)))
+
+    @parametrize(
+        "backend",
+        ["aot_eager", "aot_eager_decomp_partition", "aot_eager_default_partitioner"],
+    )
+    @parametrize("op", ["mm", "linear_3d", "reshape_mm", "chunk_mm", "slice_sin"])
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="donated")
+    def test_saved_tensors_hooks_marked_input_saved_as_view(self, op, backend):
+        # Backward of mm and linear saves a view of the input (its transpose, a
+        # 2D reshape, or a chunk); the hooks are handed the marked input itself.
+        fns = {
+            "mm": lambda x, w: (x @ w).sum(),
+            "linear_3d": lambda x, w: F.linear(x, w).sum(),
+            "reshape_mm": lambda x, w: (x.reshape(4, 3) @ w).sum(),
+            "chunk_mm": lambda x, w: (x.chunk(2)[0] @ w).sum(),
+            # Backward computes cos(x[:, :2]) from the view alone, then
+            # multiplies it by the gradient.
+            "slice_sin": lambda x, w: x[:, :2].sin().sum() + w.sum(),
+        }
+        shapes = {
+            "mm": (4, 3),
+            "linear_3d": (2, 4, 3),
+            "reshape_mm": (2, 2, 3),
+            "chunk_mm": (4, 3),
+            "slice_sin": (4, 3),
+        }
+        w_shape = (2, 3) if op == "linear_3d" else (3, 2)
+        pack_gm, unpack_gm = self._marked_input_hooks()
+        x = torch.randn(shapes[op], requires_grad=True)
+        w = torch.randn(w_shape, requires_grad=True)
+        x_ref = x.detach().clone().requires_grad_()
+        w_ref = w.detach().clone().requires_grad_()
+        fns[op](x_ref, w_ref).backward()
+        torch._dynamo.mark_saved_tensors_hooks_input(x, "test")
+        torch._dynamo.reset()
+        _packed_shapes.clear()
+        try:
+            with torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm):
+                torch.compile(fns[op], backend=backend, fullgraph=True)(x, w).backward()
+        finally:
+            torch._dynamo.reset()
+        self.assertEqual(_packed_shapes, [shapes[op]])
+        self.assertEqual(x.grad, x_ref.grad)
+        self.assertEqual(w.grad, w_ref.grad)
+
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="donated")
+    def test_saved_tensors_hooks_marked_input_mutated_in_graph(self):
+        # Backward uses y, not the view of the marked input y is computed from,
+        # so the view is not recomputed and the input is not saved in place of
+        # y: the graph mutates the input, and recomputing y in backward would
+        # read the mutated data.
+        def fn(x, w):
+            y = x[:, 0] * 2
+            out = (y * w).sum()
+            x.add_(1)
+            return out
+
+        pack_gm, unpack_gm = self._marked_input_hooks()
+        x = torch.randn(4, 3)
+        w = torch.randn(4, requires_grad=True)
+        x_ref = x.clone()
+        torch._dynamo.mark_saved_tensors_hooks_input(x, "test")
+        torch._dynamo.reset()
+        try:
+            with torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm):
+                torch.compile(fn, backend="aot_eager", fullgraph=True)(x, w).backward()
+        finally:
+            torch._dynamo.reset()
+        self.assertEqual(x, x_ref + 1)
+        self.assertEqual(w.grad, x_ref[:, 0] * 2)
 
     @skipIfCppFakeTensor("no nested tensor support")
     def test_mark_activations_dynamic_with_nested(self):

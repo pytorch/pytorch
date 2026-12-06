@@ -1495,6 +1495,40 @@ def mark_static_address(t: Any, guard: bool = False) -> None:
         t._dynamo_static_input_type = "unguarded"  # type: ignore[attr-defined]
 
 
+@forbid_in_graph
+def mark_saved_tensors_hooks_input(t: Any, key: str) -> None:
+    """
+    Marks an input tensor of a compiled graph for the inlined saved tensors
+    hooks that claim ``key``: hooks whose pack GraphModule lists ``key`` in
+    ``meta["saved_tensors_hooks_input_keys"]`` (a tuple, list or set of
+    strings) are handed this input when backward saves it, in every
+    ``saved_tensors_hooks_filtering_mode``. Other hooks see it as before.
+    While the inlined hooks claim keys, a graph compiled for a marked tensor is
+    reused only for tensors with the same mark, and one compiled for an
+    unmarked tensor is not reused for a marked one.
+
+    The claimed keys are part of the hook pair, like its graphs: set them
+    before installing the hooks and do not change them afterwards, since
+    compiled graphs are reused for the same hook objects.
+
+    The hooks must hand the input back with its size and strides: views of it
+    that backward uses are replayed on what the unpack hook returns.
+
+    Only inputs that reach AOTAutograd as plain user inputs are covered, not
+    separately lifted parameters and buffers, tensor subclass inputs,
+    synthetic bases, export or compiled autograd.
+    """
+    if not isinstance(t, torch.Tensor):
+        raise TypeError(
+            f"mark_saved_tensors_hooks_input expects a tensor but received {type(t)}"
+        )
+    if not isinstance(key, str):
+        raise TypeError(f"key must be a string, got {type(key)}")
+    if not key:
+        raise ValueError("key must be a non-empty string")
+    t._saved_tensors_hooks_input = key  # type: ignore[attr-defined]
+
+
 def _patch_einops_symint_compat(einops_mod: Any) -> None:
     """Backport the SymInt lru_cache fix from einops 0.7.0 into einops <= 0.6.1."""
     for name in ("_reconstruct_from_shape", "_prepare_transformation_recipe"):

@@ -3815,6 +3815,30 @@ class VariableBuilder:
                     VariableBuilder(self.tx, inner_source)(inner_value)
                 )
 
+        hooks = torch._functorch._aot_autograd.utils.top_saved_tensors_hooks()
+        if (
+            not torch._dynamo.compiled_autograd.in_compiled_autograd_region
+            and torch._functorch._aot_autograd.utils.saved_tensors_hooks_are_inlineable(
+                hooks
+            )
+            and torch._functorch._aot_autograd.utils.saved_tensors_hooks_input_keys(
+                hooks[0]
+            )
+        ):
+            # The inlined hooks claim keys, so an input's mark (see
+            # `mark_saved_tensors_hooks_input`) decides whether they see it:
+            # guard on its presence and value. Without such hooks (or under
+            # compiled autograd, which does not inline them) the mark has no
+            # effect and needs no guard.
+            mark = "_saved_tensors_hooks_input"
+            install_guard(
+                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=mark))
+            )
+            if hasattr(value, mark):
+                install_guard(
+                    AttrSource(source, mark).make_guard(GuardBuilder.EQUALS_MATCH)
+                )
+
         self.tx.output.input_source_to_var[source] = tensor_variable
         if "tensor_dict" in tensor_proxy.node.meta:
             raise AssertionError("tensor_dict already exists in tensor_proxy node meta")

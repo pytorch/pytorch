@@ -463,6 +463,22 @@ _sync_cache_decision_cross_ranks = False
 # "no_static" - applied to all saved but not "static"
 # (this includes parameters and user marked as static)
 # "all" - no filtering, everything saved for backward.
+# In every mode, a graph input marked with
+# `torch._dynamo.mark_saved_tensors_hooks_input(t, key)` is also passed to hooks
+# whose pack GraphModule lists `key` in meta["saved_tensors_hooks_input_keys"]
+# when it is saved for backward, with node.meta["saved_tensors_hooks_input"] =
+# True. This covers inputs that Dynamo passes to AOTAutograd as plain inputs
+# (with inlined nn modules this includes parameters), not tensor subclass
+# inputs, synthetic bases or export. Views of such an input that backward uses
+# are tagged to be recomputed in backward, so the partitioner can save the input
+# itself (min-cut may still save a tensor computed from the view), unless the
+# graph mutates the input, the view already has a recompute policy or depends
+# on more than the input's size and strides (`as_strided`, `view_as_complex`,
+# `view_as_real`, `view.dtype`), or, with the default partitioner, the graph has
+# an impure op that it rejects when it recomputes. Since views are replayed on
+# what the unpack hook returns, the hooks must hand back the input with its
+# size and strides. Like the hooks' graphs, their claimed keys must not change
+# after the hooks are installed.
 saved_tensors_hooks_filtering_mode = "donated"
 
 
