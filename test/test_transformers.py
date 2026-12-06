@@ -2167,6 +2167,32 @@ class TestSDPAFailureModes(NNTestCase):
         expected = torch.autograd.grad(out, (q, k, v), grad_out.contiguous().clone())
         self.assertEqual(actual, expected, atol=2e-3, rtol=2e-3)
 
+    @onlyCUDA
+    @skipIfTorchDynamo("This function already calls torch.compile.")
+    @unittest.skipIf(TEST_WITH_ROCM or not PLATFORM_SUPPORTS_FUSED_ATTENTION, "Requires CUDA fused SDPA")
+    @parametrize("backend", PLATFORM_SPECIFIC_SDPA)
+    @parametrize("seq_lens", [(1, 2, 4, 8), (4, 2, 1, 8)])
+    def test_sdpa_aligned_dynamic_kv_slice_no_size_one_recompile(self, device, backend, seq_lens):
+        B, H, cap, D = 2, 4, 32, 64
+        q = torch.randn(B, H, 1, D, dtype=torch.float16, device=device)
+        k_buf = torch.randn(B, H, cap, D, dtype=torch.float16, device=device)
+        v_buf = torch.randn(B, H, cap, D, dtype=torch.float16, device=device)
+
+        torch._dynamo.reset()
+        cnt = CompileCounterWithBackend("eager")
+
+        @torch.compile(backend=cnt, fullgraph=True, dynamic=True)
+        def fn(q, k_buf, v_buf, p):
+            with sdpa_kernel(backends=[backend]):
+                return scaled_dot_product_attention(q, k_buf[:, :, :p], v_buf[:, :, :p])
+
+        for p in seq_lens:
+            out = fn(q, k_buf, v_buf, p)
+            with sdpa_kernel(backends=[backend]):
+                expected = scaled_dot_product_attention(q, k_buf[:, :, :p], v_buf[:, :, :p])
+            self.assertEqual(out, expected)
+        self.assertEqual(cnt.frame_count, 1)
+
     @onlyAccelerator
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Does not support fused SDPA or pre-SM80 hardware")
