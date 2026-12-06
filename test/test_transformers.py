@@ -81,7 +81,9 @@ from torch.testing._internal.common_cuda import (
     tf32_on_and_off,
     tf32_enabled,
 )
-from torch.testing._internal.common_xpu import PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU
+from torch.testing._internal.common_xpu import (
+    PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU,
+)
 
 SdpaShape = namedtuple('Sdpa_Shape', ['batch', 'num_heads', 'seq_len', 'head_dim'])
 Tolerances = namedtuple('Tolerances', ['atol', 'rtol'])
@@ -5866,7 +5868,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         lambda p: p["type"] == "nested",
     )
     @unittest.skipIf(not PLATFORM_SUPPORTS_FUSED_ATTENTION, "Platform does not support fused SDPA")
-    @skipIfXpu(msg="XPU backend choice / NestedTensorXPU dispatch not aligned; tracked in torch-xpu-ops")
+    @skipIfXpu(msg="NestedTensorXPU choice keeps requires_grad and float32-EFFICIENT cases on math")
     @parametrize("type", ["dense", "nested"])
     def test_fused_sdp_choice(self, device, type: str):
         batch_size, seq_len, num_heads, head_dim = 2, 128, 8, 64
@@ -7153,7 +7155,6 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
     @parametrize("expand_q_num_heads", [True, False])
     @parametrize("expand_k_num_heads", [True, False])
     @parametrize("expand_v_num_heads", [True, False])
-    @skipIfXpu(msg="XPU SDPA dispatch lacks nested broadcasting kernels; tracked in torch-xpu-ops")
     def test_fused_kernels_nested_broadcasting(
         self,
         device,
@@ -7235,7 +7236,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
 
     @skipIfCppFakeTensor("no nested tensor support")
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
-    @skipIfXpu(msg="XPU SDPA dispatch lacks nested broadcasting kernels; tracked in torch-xpu-ops")
+    @skipIfXpu(msg="XPU mem-efficient attention is not supported")
     def test_fused_kernels_nested_broadcasting_query_dense(self, device):
         rand_nested_tensor = partial(rand_sdpa_tensor, type="nested", device=device, dtype=torch.float32)
         batch, num_heads, head_dim, head_dim_v = 32, 16, 64, 96
@@ -7413,6 +7414,53 @@ class TestSDPAXpuOnly(NNTestCase):
             expected.value,
             f"expected {expected.name} backend",
         )
+
+    @skipIfTorchDynamo()
+    @parametrize("dropout", [0.0, 0.7])
+    @parametrize("is_causal", [False, True])
+    def test_fused_sdp_choice_nested_xpu(self, device, dropout: float, is_causal: bool):
+        # Strided nested inputs run on the XPU nested flash fallback only for
+        # forward-only, non-causal, dropout-free inputs; anything else must
+        # stay on math, as it did before the nested registrations existed.
+        make_tensor = partial(rand_sdpa_tensor, type="nested", device=device, dtype=torch.half)
+        size = SdpaShape(2, 8, [64, 96], 64)
+        q = make_tensor(size).transpose(1, 2)
+        k = make_tensor(size).transpose(1, 2)
+        v = make_tensor(size).transpose(1, 2)
+        # The nested flash fallback is BMG-only
+        # (check_nested_attention_hardware_support), matching
+        # PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU.
+        flash_xpu = PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU
+        if dropout == 0.0 and not is_causal and flash_xpu:
+            expected = SDPBackend.FLASH_ATTENTION
+        else:
+            expected = SDPBackend.MATH
+        self.assertEqual(
+            torch._fused_sdp_choice(q, k, v, dropout_p=dropout, is_causal=is_causal),
+            expected.value,
+            f"expected {expected.name} backend",
+        )
+
+    @skipIfTorchDynamo()
+    def test_nested_fallback_rejects_causal_and_dropout_xpu(self, device):
+        # The XPU nested flash and mem-efficient fallbacks reject causal and
+        # dropout inputs: the gates must steer them to math, or raise when
+        # math is disabled, never into the per-constituent fallbacks.
+        make_tensor = partial(rand_sdpa_tensor, type="nested", device=device, dtype=torch.half)
+        size = SdpaShape(2, 8, [64, 96], 64)
+        q = make_tensor(size).transpose(1, 2)
+        k = make_tensor(size).transpose(1, 2)
+        v = make_tensor(size).transpose(1, 2)
+        with sdpa_kernel(backends=[SDPBackend.FLASH_ATTENTION]):
+            with self.assertRaisesRegex(RuntimeError, "No available kernel"):
+                F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.7, is_causal=False)
+            with self.assertRaisesRegex(RuntimeError, "No available kernel"):
+                F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=True)
+        with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION]):
+            with self.assertRaisesRegex(RuntimeError, "No available kernel"):
+                F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.7, is_causal=False)
+            with self.assertRaisesRegex(RuntimeError, "No available kernel"):
+                F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=True)
 
     def test_fused_inputs_dim_3_xpu(self, device):
         size = (2, 3, 8)
