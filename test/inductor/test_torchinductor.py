@@ -9900,6 +9900,46 @@ for dtype in (torch.int32, torch.int64):
             ),
         )
 
+    @config.patch(fx_graph_cache=False)
+    def test_remove_noop_self_copyback(self):
+        def fn(x):
+            x.copy_(x)
+
+        x = torch.arange(32, dtype=torch.float32, device=self.device)
+        original = x.clone()
+        version = x._version
+        torch._inductor.metrics.reset()
+        compiled = torch.compile(fn, fullgraph=True)
+        compiled(x)
+        self.assertEqual(x, original)
+        self.assertEqual(x._version, version + 1)
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 0)
+
+    @config.patch(fx_graph_cache=False)
+    def test_remove_noop_self_copyback_training(self):
+        def fn(x, weight):
+            loss = weight.square().sum()
+            x.copy_(x)
+            return loss
+
+        x = torch.arange(32, dtype=torch.float32, device=self.device)
+        weight = torch.ones_like(x, requires_grad=True)
+        original = x.clone()
+        saved_loss = (x * weight).sum()
+        version = x._version
+
+        torch._inductor.metrics.reset()
+        loss = torch.compile(fn, fullgraph=True)(x, weight)
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
+        self.assertEqual(loss, weight.square().sum())
+        self.assertEqual(x, original)
+        self.assertEqual(x._version, version + 1)
+
+        loss.backward()
+        self.assertEqual(weight.grad, 2 * weight)
+        with self.assertRaisesRegex(RuntimeError, "modified by an inplace operation"):
+            saved_loss.backward()
+
     def test_remove_noop_clone(self):
         def fn(x):
             y = x.clone().reshape(-1, 4)

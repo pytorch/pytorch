@@ -1932,10 +1932,38 @@ def _aliased_by_writing_op(node: torch.fx.Node, srcs: Sequence[torch.fx.Node]) -
     return False
 
 
+def _remove_trivial_self_copybacks(graph: torch.fx.Graph) -> None:
+    """Elide adjacent, unused AOT input self-copy pairs in post-grad graphs."""
+    for writeback in list(
+        graph.find_nodes(op="call_function", target=aten.copy_.default)
+    ):
+        if len(writeback.args) < 2:
+            continue
+        dst, src = writeback.args[:2]
+        if (
+            writeback.users
+            or not isinstance(dst, torch.fx.Node)
+            or dst.op != "placeholder"
+            or not isinstance(src, torch.fx.Node)
+            or src.op != "call_function"
+            or src.target is not aten.copy.default
+            or src.args[:2] != (dst, dst)
+            or len(src.users) != 1
+            or writeback.prev is not src
+        ):
+            continue
+        # AOTAutograd already captured the input mutation for its version update.
+        # Adjacency rules out writes that could make the saved value observable.
+        graph.erase_node(writeback)
+        graph.erase_node(src)
+
+
 def remove_noop_ops(graph: torch.fx.Graph):
     """
     Removes both operations that are essentially aten.clone and operations that are essentially aten.alias from the graph.
     """
+    _remove_trivial_self_copybacks(graph)
+
     inputs = OrderedSet[torch.fx.Node]()
     input_storages = OrderedSet[int | None]()
     output_storages = OrderedSet[int | None]()
