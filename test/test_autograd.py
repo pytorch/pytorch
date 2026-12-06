@@ -15033,6 +15033,53 @@ class TestAutogradDeviceType(TestCase):
             ):
                 out.sum().backward()
 
+    @skipIfTorchDynamo("GraphExecGroup does not support compile")
+    def test_checkpoint_graph_exec_group_clears_unused_recomputed(self, device):
+        recomputed_refs = []
+        calls = [0]
+
+        def inner_fn(h, w2):
+            return h @ w2
+
+        def fn(x, w1, w2):
+            calls[0] += 1
+            h = x @ w1
+            if calls[0] > 1:
+                recomputed_refs.append(weakref.ref(h))
+            return checkpoint(inner_fn, h, w2, use_reentrant=False)
+
+        x = torch.randn(4, 8, device=device, requires_grad=True)
+        w1 = torch.randn(8, 8, device=device, requires_grad=True)
+        w2 = torch.randn(8, 8, device=device, requires_grad=True)
+
+        x_ref = x.detach().clone().requires_grad_(True)
+        w1_ref = w1.detach().clone().requires_grad_(True)
+        w2_ref = w2.detach().clone().requires_grad_(True)
+        ((x_ref @ w1_ref) @ w2_ref).sum().backward()
+
+        out = checkpoint(fn, x, w1, w2, use_reentrant=False)
+        loss = out.sum()
+
+        # Partial backward for dX with retain_graph=True never unpacks `h`
+        # (which is only needed for dW2). Exiting GraphExecGroup must release
+        # the recomputed `h` instead of keeping it pinned on the frame.
+        with torch.utils.checkpoint.GraphExecGroup():
+            (dx,) = torch.autograd.grad(loss, (x,), retain_graph=True)
+        gc.collect()
+        self.assertEqual(len(recomputed_refs), 1)
+        self.assertIsNone(recomputed_refs[0]())
+        self.assertEqual(dx, x_ref.grad)
+
+        # A subsequent backward in a fresh GraphExecGroup recomputes cleanly
+        # and also releases its temporary state on exit.
+        with torch.utils.checkpoint.GraphExecGroup():
+            dw1, dw2 = torch.autograd.grad(loss, (w1, w2))
+        gc.collect()
+        self.assertEqual(len(recomputed_refs), 2)
+        self.assertIsNone(recomputed_refs[1]())
+        self.assertEqual(dw1, w1_ref.grad)
+        self.assertEqual(dw2, w2_ref.grad)
+
 
 class TestAllowMutationOnSaved(TestCase):
     hw_classification = HardwareClassification.GENERIC
