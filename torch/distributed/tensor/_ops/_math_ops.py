@@ -149,7 +149,14 @@ def _infer_reduction_dims(
     if dims_arg is None:
         return None
     dims = cast(list[int], as_list(dims_arg))
-    if not dims and op.namespace != "prims" and op not in NON_LINEAR_BOOL_REDUCTION_OPS:
+    if not dims and op not in NON_LINEAR_BOOL_REDUCTION_OPS:
+        if op.namespace == "prims" and ndim > 0:
+            # Using meta functions to deduce semantic of empty dims:
+            # sum,amax,amin,var - reduce all dims
+            # prod - none
+            inp = torch.empty((1,) * ndim, device="meta")
+            if op(inp, []).ndim == ndim:
+                return dims
         return None
     dims = cast(list[int], normalize_dims(dims, ndim))
     if ndim == 0 and dims_arg in ([0], [-1]):

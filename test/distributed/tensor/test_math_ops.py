@@ -770,6 +770,40 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             self.assertEqual(out.full_tensor(), getattr(tensor, op_str)(dim=[]))
 
     @with_comms
+    @parametrize(
+        "op,dtype",
+        [(op, torch.float32) for op in ("amax", "amin", "sum", "prod", "var")]
+        + [
+            (op, dtype)
+            for op in ("amax", "amin", "prod")
+            for dtype in (torch.int32, torch.bool)
+        ]
+        + [("var", torch.complex64)],
+    )
+    def test_prims_empty_dims_matches_eager(self, op, dtype):
+        mesh = self.build_device_mesh()
+        tensor = torch.arange(40, device=self.device_type).reshape(8, 5).to(dtype)
+        dtensor = distribute_tensor(tensor, mesh, [Shard(0)])
+        prim = getattr(torch.ops.prims, op).default
+        expected = prim(tensor, [])
+        with CommDebugMode() as comm:
+            result = prim(dtensor, [])
+        self.assertEqual(comm.get_total_counts(), 1 if op == "var" else 0)
+        self.assertEqual(result.full_tensor(), expected)
+        self.assertEqual(result.shape, expected.shape)
+        self.assertEqual(result.dtype, expected.dtype)
+        if op == "prod":
+            self.assertEqual(result.placements, (Shard(0),))
+            self.assertEqual(result.to_local().shape, dtensor.to_local().shape)
+        elif op == "var":
+            self.assertEqual(result.placements, (Replicate(),))
+            self.assertEqual(result.to_local().shape, ())
+        else:
+            reduce_op = {"amax": "max", "amin": "min", "sum": "sum"}[op]
+            self.assertEqual(result.placements, (Partial(reduce_op),))
+            self.assertEqual(result.to_local().shape, ())
+
+    @with_comms
     def test_prims_amax_amin(self):
         device_mesh = self.build_device_mesh()
         tensor = torch.randn(12, 8, 8, device=self.device_type)
