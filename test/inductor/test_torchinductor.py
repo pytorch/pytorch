@@ -511,8 +511,18 @@ def _conv_bwd_uses_triton_templates(
     # The lowering owns this predicate (NVIDIA CUDA disable, TRITON_TEMPLATES,
     # is_big_gpu). Look it up on each call so the tests cannot drift.
     from torch._inductor.kernel import conv as conv_kernel
+    from torch._inductor.utils import is_big_gpu
 
-    return conv_kernel._conv_bwd_uses_triton_templates(device, dtype)
+    uses_triton = conv_kernel._conv_bwd_uses_triton_templates(device, dtype)
+    # Independent of that predicate. On a big ROCm GPU the e2e tests must take
+    # the Triton branch; the other branch only checks numerics and would pass
+    # without ever compiling a Triton conv backward.
+    if torch.version.hip and is_big_gpu():
+        if not uses_triton:
+            raise AssertionError(
+                "expected Triton conv backward templates on a big ROCm GPU"
+            )
+    return uses_triton
 
 
 def _collect_conv2d_grads(fn, x, weight, bias):
@@ -6762,7 +6772,10 @@ for dtype in (torch.int32, torch.int64):
                 lambda: _collect_conv2d_grads(compiled, x, weight, bias)
             )
             self.assertEqual(actual, _collect_conv2d_grads(fn, x, weight, bias))
-            self.assertIn("call_aten_dw", "\n".join(codes))
+            # A process-wide cpp_wrapper drops the Python ATen choice, so
+            # call_aten_dw is only present for the default wrapper.
+            if not config.cpp_wrapper:
+                self.assertIn("call_aten_dw", "\n".join(codes))
         else:
             self.assertEqual(
                 _collect_conv2d_grads(compiled, x, weight, bias),

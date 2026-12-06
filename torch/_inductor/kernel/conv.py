@@ -458,6 +458,14 @@ def convert_1x1_conv_to_mm(x, weight, bias):
     return L[aten.permute](result, result_permute)
 
 
+def _nvidia_cuda_disables_triton_conv_bwd(device_type: str) -> bool:
+    # Triton conv2d backward miscompiles on NVIDIA (wrong results on sm90,
+    # ptxas illegal memory access on sm100) and shows no perf win, so NVIDIA
+    # CUDA is disabled. ROCm and XPU keep the templates. See
+    # https://github.com/pytorch/pytorch/issues/187081.
+    return device_type == "cuda" and torch.version.hip is None
+
+
 @register_lowering(aten.convolution)
 def convolution(
     x: TensorBox,
@@ -725,18 +733,14 @@ def convolution(
                     num_warps=num_warps,
                     **cfg.kwargs,
                 )
-    # The Triton conv2d backward-input kernels miscompile on CUDA (wrong results
-    # on sm90, ptxas illegal memory access on sm100) with no perf win, so keep
-    # them on ROCm and fall back to ATEN on CUDA. Same rationale as the
-    # convolution_backward lowering. See
-    # https://github.com/pytorch/pytorch/issues/187081.
-    disable_triton_conv_bwd = device_type == "cuda" and not torch.version.hip
+    # Transposed conv2d reuses the backward-input Triton template. NVIDIA CUDA
+    # is disabled before use_triton_template, which calls is_big_gpu last.
     if (
-        torch._inductor.utils._use_conv_autotune_backend("TRITON")
+        not _nvidia_cuda_disables_triton_conv_bwd(device_type)
+        and torch._inductor.utils._use_conv_autotune_backend("TRITON")
         and use_triton_template(layout)
         and transposed
         and ndim == 2
-        and not disable_triton_conv_bwd
     ):
         # ConvTranspose2d is mathematically identical to conv_backward_input:
         # the input plays the role of grad_output and the same weight layout
@@ -1034,27 +1038,35 @@ conv2d_bwd_input_template = TritonTemplate(
 aten_convolution_backward_fallback = fallback_handler(aten.convolution_backward.default)
 
 
-def _nvidia_cuda_disables_triton_conv_bwd(device_type: str) -> bool:
-    # Triton conv2d backward hits a ptxas miscompile on NVIDIA sm100 and shows
-    # no perf win on CUDA, so it stays on ROCm only. See
-    # https://github.com/pytorch/pytorch/issues/187081.
-    return device_type == "cuda" and torch.version.hip is None
-
-
 def _conv_bwd_uses_triton_templates(
-    device: torch.device | str,
+    device: torch.device | str | None = None,
     dtype: torch.dtype = torch.float32,
+    *,
+    layout: ir.Layout | None = None,
 ) -> bool:
     """Whether conv2d backward may append Triton template choices.
 
     NVIDIA CUDA is force-disabled. Other devices go through use_triton_template,
     which requires BackendFeature.TRITON_TEMPLATES, a supported dtype, and
     is_big_gpu on GPUs. MPS has no TRITON_TEMPLATES, so this is false there.
+
+    Lowering passes layout_dw / layout_dx so is_big_gpu sees that output's
+    device index. Building a layout from only the device type drops the index:
+    is_big_gpu then reads the current GPU and caches the result under an
+    index-less key, which is wrong on mixed-GPU hosts. Callers check the
+    conv-backward TRITON backend first so that is_big_gpu runs only when a
+    Triton template is actually in play.
     """
-    device_type = device.type if isinstance(device, torch.device) else device
-    if _nvidia_cuda_disables_triton_conv_bwd(device_type):
+    if layout is None:
+        if isinstance(device, torch.device):
+            torch_device = device
+        elif isinstance(device, str):
+            torch_device = torch.device(device)
+        else:
+            raise AssertionError("expected a device or a layout")
+        layout = ir.FixedLayout(torch_device, dtype, [], [])
+    if _nvidia_cuda_disables_triton_conv_bwd(layout.device.type):
         return False
-    layout = ir.FixedLayout(torch.device(device_type), dtype, [], [])
     return use_triton_template(layout)
 
 
@@ -1162,8 +1174,8 @@ def convolution_backward_lowering(
         args_w = [input, grad_out]
 
         if (
-            _conv_bwd_uses_triton_templates(device_type, input.get_dtype())
-            and torch._inductor.utils._use_conv_bwd_weight_autotune_backend("TRITON")
+            torch._inductor.utils._use_conv_bwd_weight_autotune_backend("TRITON")
+            and _conv_bwd_uses_triton_templates(layout=layout_dw)
             and not transposed
             and is_zeros(output_padding)
         ):
@@ -1216,8 +1228,8 @@ def convolution_backward_lowering(
         args_x = [grad_out, weight]
 
         if (
-            _conv_bwd_uses_triton_templates(device_type, input.get_dtype())
-            and torch._inductor.utils._use_conv_bwd_input_autotune_backend("TRITON")
+            torch._inductor.utils._use_conv_bwd_input_autotune_backend("TRITON")
+            and _conv_bwd_uses_triton_templates(layout=layout_dx)
             and not transposed
             and is_zeros(output_padding)
         ):
@@ -1252,8 +1264,9 @@ def convolution_backward_lowering(
                 # TODO: backward input 3D
 
     # call_aten_dw / call_aten_dx are Python wrappers with no C++ kernel name.
-    # Under cpp_wrapper, ExternKernelOut.codegen asserts in get_kernel_name
-    # once that choice is selected. Drop the choice there. If a requested
+    # Under cpp_wrapper, the raise is in ExternKernelOutLine.codegen
+    # (torch/_inductor/codegen/wrapper.py) via get_kernel_name once that
+    # choice is selected. Drop the choice there. If a requested
     # direction then has no candidate, lower the whole op through
     # aten.convolution_backward, which has a C shim. Skipping the choice
     # alone is not enough when that direction's only candidate is ATen.
