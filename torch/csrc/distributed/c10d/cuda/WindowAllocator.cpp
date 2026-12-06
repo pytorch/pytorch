@@ -114,18 +114,24 @@ void WindowAllocator::freeSegment(void* ptr) {
   inner_->raw_delete(ptr);
 }
 
-bool WindowAllocator::hasLiveSegments() const {
+std::vector<size_t> WindowAllocator::liveSegmentSizes() const {
   std::lock_guard<std::mutex> lock(mutex_);
-  return !segments_.empty();
+  std::vector<size_t> sizes;
+  sizes.reserve(segments_.size());
+  for (const auto& segment : segments_) {
+    sizes.push_back(segment.size);
+  }
+  return sizes;
 }
 
-void WindowAllocator::attach(Backend& backend) {
+void WindowAllocator::attach(
+    const std::function<void(void*, size_t)>& registerWindow) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!symmetric_) {
     return;
   }
   for (const auto& segment : segments_) {
-    backend.registerWindow(segment.ptr, segment.size);
+    registerWindow(segment.ptr, segment.size);
   }
 }
 
