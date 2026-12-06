@@ -139,14 +139,48 @@ or `TORCHDYNAMO_CAPTURE_SCALAR_OUTPUTS=1`.
 
 ## Printing and logging
 
-Printing/logging/issuing warnings will result in a graph break.
-You can try working around this by using `torch._dynamo.config.reorderable_logging_functions`.
-This config is used to reorder logging functions so that they are called at the end of the
-traced function, thus avoiding a graph break.
-However, the logged contents may differ if, for example, a mutation occurs.
+Printing, logging, and issuing warnings can cause graph breaks. If selected calls can safely
+run at the end of the compiled region, register them together with
+`torch._dynamo.config.reorderable_logging_functions`. Apply the policy with
+`torch._dynamo.config.patch` at the workload entry point and keep the context active when
+calling the compiled function, since tracing can happen on the first call or on a later call
+that triggers recompilation.
 
-Note: `reorderable_logging_functions` has restrictions, these functions must return `None`, and their arguments must be limited to tensors, constants, or format strings.
+For example, this policy defers calls to `print` and to Transformers' `warning_once` method
+across loggers that use that method. The method still controls whether the warning has
+already been emitted.
 
-If you do not need to run the printing or logging function, then consider using
-`torch.compiler.is_compiling()` or `torch._dyanmo.config.ignore_logging_functions` to skip the function
-entirely. See [this page for more details](programming_model.fullgraph_true.skipping_functions).
+```python
+import logging
+
+import torch
+from transformers.utils import logging as transformers_logging
+
+logger = transformers_logging.get_logger(__name__)
+
+
+def workload(x):
+    y = x + 1
+    logger.warning_once("Running the compiled workload")
+    print("Computed", y)
+    return y * 2
+
+
+with torch._dynamo.config.patch(
+    reorderable_logging_functions={print, logging.Logger.warning_once},
+):
+    compiled_workload = torch.compile(workload, backend="eager", fullgraph=True)
+    compiled_workload(torch.ones(4))
+```
+
+Create the logger outside the compiled function and register the method that the workload
+calls directly. Register a bound method such as `logger.warning_once` to scope the policy to
+one logger, or register the method on its class to cover all loggers using that implementation.
+Reorderable calls must return `None`, take only positional arguments, and use tensors,
+constants, or format strings as arguments. Keep calls that depend on their original timing
+out of the policy. For example, if a tensor is mutated later in the compiled region, the
+deferred call may see its updated value.
+
+If a call can be skipped entirely, use `torch.compiler.is_compiling()` or
+`torch._dynamo.config.ignore_logging_functions`. See
+[skipping functions](programming_model.fullgraph_true.skipping_functions) for details.

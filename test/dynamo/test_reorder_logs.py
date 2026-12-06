@@ -2,6 +2,7 @@
 import io
 import logging
 import warnings
+from functools import cache
 from unittest.mock import patch
 
 import torch
@@ -248,6 +249,40 @@ class ReorderLogsTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(len(captured.output), 1)
             self.assertIn("moo tensor(6.)", captured.output[0])
             self.assertTrue(same(opt_out, torch.full((3,), 4.0)))
+
+    def test_reorder_logger_warning_once(self):
+        class WarningOnceLogger(logging.Logger):
+            @cache
+            def warning_once(self, message):
+                self.warning(message)
+
+        warning_logger = WarningOnceLogger(f"{__name__}.warning_once")
+
+        def workload(x):
+            y = x + 1
+            warning_logger.warning_once("running workload")
+            print("computed")
+            return y * 2
+
+        counter = torch._dynamo.testing.CompileCounter()
+        x = torch.ones(4)
+        with (
+            torch._dynamo.config.patch(
+                reorderable_logging_functions={print, WarningOnceLogger.warning_once}
+            ),
+            self.assertLogs(warning_logger, logging.WARNING) as captured,
+            patch("sys.stdout", new_callable=io.StringIO) as stdout,
+        ):
+            compiled = torch.compile(workload, backend=counter, fullgraph=True)
+            for _ in range(2):
+                self.assertEqual(compiled(x), torch.full_like(x, 4))
+
+        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(counter.op_count, 2)
+        self.assertEqual(
+            [record.getMessage() for record in captured.records], ["running workload"]
+        )
+        self.assertEqual(stdout.getvalue().splitlines(), ["computed", "computed"])
 
     def test_reorder_callable_logger_method(self):
         class RegisteredLog:
