@@ -955,6 +955,41 @@ class MixOrderReductionTest(TestBase):
             metrics.codegen_mix_order_reduction,
         )
 
+    def test_layer_norm_bwd_frees_dead_inputs_before_final_reduction(self):
+        def f(x, w, b):
+            return F.layer_norm(x, x.shape[-1:], w, b)
+
+        def fwd_bwd(f):
+            x.grad = None
+            w.grad = None
+            b.grad = None
+            f(x, w, b).backward(dy)
+            return x.grad, w.grad, b.grad
+
+        M, N = 32768, 768
+        x = torch.randn(M, N, device=GPU_TYPE, requires_grad=True)
+        w = torch.randn(N, device=GPU_TYPE, requires_grad=True)
+        b = torch.randn(N, device=GPU_TYPE, requires_grad=True)
+        dy = torch.randn_like(x)
+
+        ref = fwd_bwd(f)
+        act, (_, bwd_wrapper) = utils.run_and_get_code(fwd_bwd, torch.compile(f))
+
+        self.assertTrue(
+            same(ref, act, tol=1e-2), lambda msg: f"{msg}\nref:\n{ref}\nact:\n{act}"
+        )
+        self.assertEqual(
+            inductor_config.triton.mix_order_reduction,
+            metrics.codegen_mix_order_reduction,
+        )
+        if inductor_config.triton.mix_order_reduction:
+            # The incoming gradient is last read by the mix-order kernel, so it is
+            # freed before the workspace's final reduction, whose temporaries can
+            # then reuse its memory.
+            FileCheck().check("workspace_0 = ").check(".run(").check(
+                "del tangents_1"
+            ).check(".sum(dim=0)").run(bwd_wrapper)
+
     @parametrize("split_reductions", (False, True))
     @parametrize("dtype", [torch.bfloat16, torch.float])
     def test_rms_norm_sharing_weights(self, split_reductions, dtype):
