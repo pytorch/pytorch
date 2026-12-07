@@ -166,6 +166,22 @@ class MixOrderReductionTest(TestBase):
             metrics.codegen_mix_order_reduction,
         )
 
+    @inductor_config.patch(benchmark_fusion=True)
+    def test_benchmark_fusion(self):
+        # Generic benchmark codegen cannot represent a mix-order kernel, so the
+        # fusion is taken unbenchmarked.
+        def f(x, w, dy):
+            t = dy * x
+            return dy * w - x * (t * w).sum(-1, keepdim=True), t.sum(0)
+
+        x = torch.randn(32768, 768, device=GPU_TYPE)
+        args = (x, torch.randn(768, device=GPU_TYPE), torch.randn_like(x))
+        self.check_numeric(f, args)
+        self.assertEqual(
+            inductor_config.triton.mix_order_reduction,
+            metrics.codegen_mix_order_reduction,
+        )
+
     @parametrize("shape", ((4096, 8192), (4096, 16384), (8192, 16384)))
     def test_wide_reduction_fuses_in_strict_mode(self, shape):
         if not inductor_config.triton.mix_order_reduction:

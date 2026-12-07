@@ -8182,9 +8182,16 @@ class Scheduler:
         nested = NestedReduction._is_dependent_reduction_pair(
             node1, node2
         ) and NestedReduction.can_fuse(node1, node2)
+        # Generic benchmark codegen cannot represent mix-order reductions either.
+        mix_order = (
+            isinstance(node1, FusedMixOrderReductions)
+            or isinstance(node2, FusedMixOrderReductions)
+            or MixOrderReduction.can_fuse(node1, node2)
+        )
         if (
             staged
             or nested
+            or mix_order
             or (
                 device is not None
                 and self.get_backend(device).has_sub_parent_epilogue(fused_nodes)
