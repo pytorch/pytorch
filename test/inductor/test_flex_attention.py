@@ -634,6 +634,35 @@ def _tdm_operand(name, stride, size=(2, 4, 128, 64), offset=0, dtype=torch.float
 # Host-side gate logic. Device capability is mocked, so these are not ROCm-only:
 # running them on CUDA and XPU builds is what keeps the gate honest there too.
 class TestFlexAttentionROCmOptions(InductorTestCase):
+    @common_utils.parametrize(
+        "options,expected",
+        (
+            ({}, {}),
+            (
+                {"num_warps": 4, "bwd_num_warps": 8, "fwd_BLOCK_M": 64},
+                {"num_warps": 8},
+            ),
+            (
+                {"bwd_ROCM_D96_PANEL_DOTS": True, "fwd_ROCM_D96_PANEL_DOTS": False},
+                {"ROCM_D96_PANEL_DOTS": True},
+            ),
+        ),
+    )
+    def test_backward_options_non_gfx950(self, options, expected):
+        from torch._inductor.kernel.flex.flex_rocm_backward import (
+            _get_rocm_backward_config_options,
+            _normalize_rocm_backward_options,
+            _RocmBackwardRequests,
+        )
+
+        original = options.copy()
+        requests = _normalize_rocm_backward_options(options, is_gfx950=False)
+        self.assertEqual(requests, _RocmBackwardRequests())
+        self.assertEqual(options, original)
+        current = _get_rocm_backward_config_options(options, is_gfx950=False)
+        self.assertEqual(current, expected)
+        self.assertEqual(options, original)
+
     @common_utils.parametrize("is_gfx950", (False, True))
     @common_utils.parametrize("enabled", (False, True))
     @common_utils.parametrize(
@@ -10117,7 +10146,7 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
             original_count = len(choices)
             result = original_append(*args, **kwargs)
             for choice in choices[original_count:]:
-                choice_phases[id(choice)] = kwargs["ROCM_BWD_PHASE"]
+                choice_phases[id(choice)] = kwargs.get("ROCM_BWD_PHASE", 0)
             return result
 
         def select_algorithm(*args, **kwargs):
@@ -10141,12 +10170,12 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
             )
         self.assertTrue(selections.call_args_list)
         self.assertEqual(
-            [call.kwargs["ROCM_BWD_PHASE"] for call in choices.call_args_list],
+            [call.kwargs.get("ROCM_BWD_PHASE", 0) for call in choices.call_args_list],
             [0] if fallback else [0, 1, 2],
         )
         self.assertEqual(selected_phases, [0] if fallback else [1, 2])
         for call in choices.call_args_list:
-            self.assertEqual(call.kwargs["ROCM_GQA_SPLITS"], 1)
+            self.assertEqual(call.kwargs.get("ROCM_GQA_SPLITS", 1), 1)
             self.assertEqual(
                 call.kwargs["ROCM_EARLY_DP"], fallback != "architecture" and early_dp
             )
@@ -13068,10 +13097,12 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
             return torch.autograd.grad(out.sum(), (q, k, v))
 
         remap_by_default = False
+        is_gfx950 = False
         xcc_count = None
         if torch.version.hip is not None and torch.device(device).type == "cuda":
             props = torch.cuda.get_device_properties(device)
             remap_by_default = props.gcnArchName.split(":")[0] in ("gfx942", "gfx950")
+            is_gfx950 = props.gcnArchName.split(":")[0] == "gfx950"
             xcc_count = props.xcc_count
 
         # A stubbed count shows the default is read from the device, not assumed.
@@ -13085,7 +13116,10 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
             with fresh_cache(), patched:
                 _, code = run_and_get_code(fwd_bwd)
             self.assertEqual(len(code), 2)
-            for c in code:
+            for index, c in enumerate(code):
+                if index == 0 or not is_gfx950:
+                    self.assertNotIn("ROCM_", c)
+                    self.assertNotIn("XCD_REMAP", c)
                 if remap_by_default and count is not None and count > 1:
                     _assert_xcc_remapped(c, count)
                 else:

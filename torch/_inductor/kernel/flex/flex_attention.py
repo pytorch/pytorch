@@ -662,7 +662,6 @@ def flex_attention(
                 cur_kernel_options[k[4:]] = v
             if k.startswith("bwd_"):
                 cur_kernel_options.pop(k)
-        cur_kernel_options["ROCM_D128_DV_VIEW_CARRY_SPLIT64"] = False
         cur_kernel_options.setdefault("num_stages", conf.num_stages)
         cur_kernel_options.setdefault("num_warps", conf.num_warps)
         if cur_kernel_options.get("num_consumer_groups", False):
@@ -1097,7 +1096,15 @@ def flex_attention_backward(*args, **kwargs):
 
     kernel_options, backend = _sanitize_kernel_options_for_triton(kernel_options)
     user_kernel_options = kernel_options.copy()
-    rocm_requests = rocm_backward._normalize_rocm_backward_options(kernel_options)
+    is_gfx950 = (
+        bool(torch.version.hip)
+        and device.type == "cuda"
+        and torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0]
+        == "gfx950"
+    )
+    rocm_requests = rocm_backward._normalize_rocm_backward_options(
+        kernel_options, is_gfx950=is_gfx950
+    )
     if backend == "FLASH":
         _check_flash_supported_scalar_captures(
             score_mod_other_buffers, mask_mod_other_buffers, backward=True
@@ -1381,14 +1388,6 @@ def flex_attention_backward(*args, **kwargs):
         *joint_outputs.mutated_grads,
     ]
 
-    is_gfx950 = (
-        bool(torch.version.hip)
-        and query.get_device().type == "cuda"
-        and torch.cuda.get_device_properties(query.get_device()).gcnArchName.split(
-            ":", 1
-        )[0]
-        == "gfx950"
-    )
     for conf in configs:
         # Performance tuning
         # Triton heuristics
@@ -1410,15 +1409,16 @@ def flex_attention_backward(*args, **kwargs):
         if cur_kernel_options["USE_TMA"] and not can_use_tma(query, key, value):
             cur_kernel_options["USE_TMA"] = False
 
-        cur_kernel_options["ROCM_D256_PANEL_DOTS"] = (
-            rocm_backward._use_rocm_d256_panel_dots(
-                is_gfx950,
-                dtype,
-                head_dim,
-                V.graph.sizevars.guard_int(v_head_dim),
-                cur_kernel_options,
+        if is_gfx950:
+            cur_kernel_options["ROCM_D256_PANEL_DOTS"] = (
+                rocm_backward._use_rocm_d256_panel_dots(
+                    is_gfx950,
+                    dtype,
+                    head_dim,
+                    V.graph.sizevars.guard_int(v_head_dim),
+                    cur_kernel_options,
+                )
             )
-        )
 
         # Shrink default tiles to fit smaller pow2 sparse block sizes;
         # user-pinned tiles and non-pow2 sparse sizes still error out below.
@@ -1488,18 +1488,21 @@ def flex_attention_backward(*args, **kwargs):
                 else:
                     cur_kernel_options[attrib] = getattr(conf, attrib)
 
-        cur_kernel_options["ROCM_XCD_SNAKE"] = len(
-            configs
-        ) == 1 and rocm_backward._use_rocm_xcd_snake(
-            is_gfx950,
-            query,
-            key,
-            value,
-            cur_kernel_options,
-            is_trivial_score_graph(fw_graph.graph_module),
-            rocm_backward._is_rocm_simple_causal_mask_graph(mask_graph.graph_module),
-            bool(score_mod_other_buffers or mask_mod_other_buffers),
-        )
+        if is_gfx950:
+            cur_kernel_options["ROCM_XCD_SNAKE"] = len(
+                configs
+            ) == 1 and rocm_backward._use_rocm_xcd_snake(
+                is_gfx950,
+                query,
+                key,
+                value,
+                cur_kernel_options,
+                is_trivial_score_graph(fw_graph.graph_module),
+                rocm_backward._is_rocm_simple_causal_mask_graph(
+                    mask_graph.graph_module
+                ),
+                bool(score_mod_other_buffers or mask_mod_other_buffers),
+            )
 
         backward_template = (
             rocm_backward.flex_attention_backward_template
@@ -1644,6 +1647,7 @@ def flex_attention_backward(*args, **kwargs):
         )
         autotune_name = "flex_attention_backward_rocm_autotune"
 
+    # Custom input generators disable deferred selection, as required by split choices.
     broadcasted_grad_key, backward_choice = autotune_select_algorithm(
         autotune_name,
         choices,

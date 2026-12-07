@@ -42,8 +42,10 @@ def _strip_rocm_query_tile_outer_options(options):
         options.pop(prefix + "ROCM_D128_GQA_QUERY_TILE_OUTER", None)
 
 
-def _normalize_rocm_backward_options(kernel_options):
+def _normalize_rocm_backward_options(kernel_options, *, is_gfx950=True):
     """Remove user aliases and retain backward requests before prefix normalization."""
+    if not is_gfx950:
+        return _RocmBackwardRequests()
     _strip_rocm_query_tile_outer_options(kernel_options)
     fp32_balanced64_coverage_requested = kernel_options.pop(
         "bwd_ROCM_D128_FP32_BALANCED64_COVERAGE", False
@@ -191,16 +193,17 @@ def _normalize_rocm_backward_options(kernel_options):
 def _get_rocm_backward_config_options(options, *, is_gfx950):
     """Return a fresh config with backward prefixes and disabled phase controls."""
     cur_kernel_options = options.copy()
-    cur_kernel_options["ROCM_BWD_PHASE"] = 0
-    cur_kernel_options["ROCM_GQA_SPLITS"] = 1
-    cur_kernel_options["ROCM_EARLY_PROBABILITY_COMPACT"] = False
-    cur_kernel_options["ROCM_D192_PANEL_DOTS"] = False
-    cur_kernel_options["ROCM_D192_DQ_EARLY_DP"] = False
-    cur_kernel_options["ROCM_D96_PANEL_DOTS"] = False
-    cur_kernel_options["ROCM_D96_DQ_EARLY_DP"] = False
-    cur_kernel_options["ROCM_D96_DQ_UNROLL2"] = False
-    cur_kernel_options["ROCM_D128_REVERSE_DQ_ROWS"] = False
-    cur_kernel_options["ROCM_D128_DV_VIEW_CARRY_SPLIT64"] = False
+    if is_gfx950:
+        cur_kernel_options["ROCM_BWD_PHASE"] = 0
+        cur_kernel_options["ROCM_GQA_SPLITS"] = 1
+        cur_kernel_options["ROCM_EARLY_PROBABILITY_COMPACT"] = False
+        cur_kernel_options["ROCM_D192_PANEL_DOTS"] = False
+        cur_kernel_options["ROCM_D192_DQ_EARLY_DP"] = False
+        cur_kernel_options["ROCM_D96_PANEL_DOTS"] = False
+        cur_kernel_options["ROCM_D96_DQ_EARLY_DP"] = False
+        cur_kernel_options["ROCM_D96_DQ_UNROLL2"] = False
+        cur_kernel_options["ROCM_D128_REVERSE_DQ_ROWS"] = False
+        cur_kernel_options["ROCM_D128_DV_VIEW_CARRY_SPLIT64"] = False
     # Remove prefix for backward kernels options and delete forward kernel options.
     for k in list(cur_kernel_options.keys()):
         if k.startswith("bwd_"):
@@ -209,8 +212,9 @@ def _get_rocm_backward_config_options(options, *, is_gfx950):
         if k.startswith("fwd_"):
             cur_kernel_options.pop(k)
     for option in ("ROCM_EARLY_DP", "XCD_REMAP"):
-        enabled = cur_kernel_options.get(option, False)
-        cur_kernel_options[option] = is_gfx950 and enabled
+        if is_gfx950 or option in cur_kernel_options:
+            enabled = cur_kernel_options.get(option, False)
+            cur_kernel_options[option] = is_gfx950 and enabled
     return cur_kernel_options
 
 
