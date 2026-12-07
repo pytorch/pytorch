@@ -1830,6 +1830,13 @@ class ReductionRunLoadTest(TestBase):
             code = self.compile(_run_scaled_sums, args, exact=True)
         self.assert_run_load(code, runs=8, run=128, index_dtype=".to(tl.int64)")
 
+    def test_dynamic_rows(self):
+        x, scale = self.inputs(1024, (8193, 8), rows=8193)
+        torch._dynamo.mark_dynamic(x, 0)
+        torch._dynamo.mark_dynamic(scale, 0)
+        code = self.compile(_run_scaled_sums, (x, scale), exact=True)
+        self.assert_run_load(code, runs=8, run=128)
+
     def test_masked_row_keeps_gather(self):
         # A 768-wide row fills part of a 1024 block, so loads need the reduction mask.
         f = functools.partial(_run_scaled_sums, x_view=(6, 128))
