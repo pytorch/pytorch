@@ -4878,8 +4878,8 @@ class CreateTMADescriptorStableVariable(VariableTracker):
                     f"Dynamo traced {descriptor_module}.{descriptor_class}.from_tensor "
                     f"with {name!r} equal to its default. The compiled descriptor is "
                     "reconstructed by calling from_tensor with only the tensor and "
-                    "block shape, so that default must stay the same. Changing it can "
-                    f"recompile even when this call explicitly supplies {name!r}."
+                    "block shape, so that default must stay the same. Changing it  "
+                    f"recompiles even when this call explicitly supplies {name!r}."
                 ),
             )
         return TMADescriptorStableVariable(  # noqa: RVT001
