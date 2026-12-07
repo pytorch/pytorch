@@ -742,6 +742,7 @@
 
 - name: Dynamo
   patterns:
+  - benchmarks/dynamo/**
   - torch/_dynamo/**
   - torch/csrc/dynamo/**
   - torch/_C/_dynamo/**
