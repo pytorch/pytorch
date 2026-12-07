@@ -39,6 +39,7 @@ from torch.distributed.tensor._redistribute import (
     _redistribute_cost_sort_key,
     _TransformInfo,
     disable_redistribute_transform_optimization,
+    DTensorRedistributePlanner,
     redistribute_local_tensor,
     use_min_cost_redistribution_plan,
 )
@@ -1063,6 +1064,45 @@ class RedistributeTest(DTensorContinuousTestBase):
                     partial_tensor.to_local(),
                 )
 
+    def test_planner_search_does_not_depend_on_earlier_searches(self):
+        # The planner is cached per (mesh, tensor meta). Its search must only
+        # use the _StridedShard targets and Partial reduce ops of the current
+        # (src, dst), not ones collected by earlier searches.
+        from torch.distributed.tensor._redistribute import (
+            _gen_transform_infos_non_cached,
+            clear_redistribute_planner_cache,
+        )
+
+        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size).reshape(2, 2))
+        x = torch.empty(6, 4, 6)
+        meta = TensorMeta(x.shape, x.stride(), x.dtype)
+
+        def plan(src, dst):
+            infos = _gen_transform_infos_non_cached(
+                DTensorSpec(mesh, src, meta, use_strided_shard_as_shard_order=False),
+                DTensorSpec(mesh, dst, meta, use_strided_shard_as_shard_order=False),
+                use_graph_based_transform=True,
+            )
+            return [(t.mesh_dim, t.src_dst_placements) for t in infos]
+
+        src, dst = (Replicate(), Shard(0)), (Replicate(), Shard(2))
+        clear_redistribute_planner_cache()
+        cold = plan(src, dst)
+        self.assertEqual(
+            cold,
+            [
+                (1, (Shard(0), Replicate())),
+                (1, (Replicate(), Shard(2))),
+            ],
+        )
+        clear_redistribute_planner_cache()
+        # Searches whose targets hold a _StridedShard or a Partial("max").
+        plan(
+            (Replicate(), Replicate()), (Replicate(), _StridedShard(2, split_factor=3))
+        )
+        plan((Replicate(), Replicate()), (Partial("max"), Replicate()))
+        self.assertEqual(plan(src, dst), cold)
+
     def test_replicate_to_partial_planner_reduce_op_collection(self):
         """
         Test that the redistribution planner correctly collects reduce ops from
@@ -1917,6 +1957,44 @@ class DistributeWithStridedShardTest(DTensorContinuousTestBase):
             return trace_str
         else:
             return ""
+
+    def test_debug_mode_trace_non_shard_order_source(self):
+        # DebugMode stringifies the redistribute plan. For a source whose
+        # _StridedShard is not a shard order (or a greedy plan that undoes mesh
+        # dims in another order) the trace builder used to raise, although the
+        # redistribution itself runs; it now shows the raw placements.
+        mesh = init_device_mesh(self.device_type, (4, 2))
+        x = torch.randn(16, 4, device=self.device_type)
+        sf2 = _StridedShard(0, split_factor=2)
+        for src, dst, expected_trace in (
+            ((Replicate(), sf2), (Replicate(), Replicate()), "R_S(0, 2)->RR"),
+            ((Replicate(), sf2), (Shard(1), Replicate()), "R_S(0, 2)->RR->S(1)R"),
+            (
+                (Shard(0), sf2),
+                (Replicate(), Replicate()),
+                "S(0)[0]_S(0, 2)[1]->S(0)R->RR",
+            ),
+        ):
+            dt = distribute_tensor(x, mesh, src)
+            with DebugMode(record_torchfunction=False) as debug_mode:
+                out = dt.redistribute(mesh, dst)
+            self.assertEqual(out.placements, dst)
+            self.assertEqual(out.full_tensor(), x)
+            trace = self._extract_redistribute_trace_from_debug_mode(
+                debug_mode.debug_string()
+            )
+            self.assertEqual(trace, expected_trace)
+
+        # Only sources/targets that are not shard orders get the raw trace; a
+        # plan that does not match its source (a planner bug) still raises.
+        bad_plan = [_TransformInfo(0, (Shard(0), Replicate()), [16, 4])]
+        with self.assertRaisesRegex(ValueError, "Invalid shard_order update"):
+            DTensorRedistributePlanner.stringify_transform_infos(
+                mesh,
+                bad_plan,
+                (Replicate(), Replicate()),
+                use_strided_shard_as_shard_order=True,
+            )
 
     def test_strided_shard_redistribution(self):
         torch.manual_seed(21)
