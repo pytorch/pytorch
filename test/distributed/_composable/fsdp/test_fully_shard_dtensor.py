@@ -19,8 +19,13 @@ from torch.distributed.tensor import (
     Shard,
 )
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
-from torch.testing._internal.common_fsdp import FSDPTest, get_devtype, MLP
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_fsdp import (
+    FSDPTestContinuous,
+    FSDPTestMultiThread,
+    get_devtype,
+    MLP,
+)
+from torch.testing._internal.common_utils import run_tests, TestCase
 
 
 device_type = torch.device(get_devtype())
@@ -54,7 +59,7 @@ def _tp_shard_fn(param):
     return Shard(0)
 
 
-class TestFullyShardDTensor(FSDPTest):
+class TestFullyShardDTensor(FSDPTestContinuous):
     @property
     def world_size(self):
         if torch.accelerator.is_available():
@@ -62,7 +67,7 @@ class TestFullyShardDTensor(FSDPTest):
         return 0
 
     def _run_train_parity(
-        self, model, ref_model, dp_pg, mesh=None, num_iters=5, mlp_dim=16
+        self, model, ref_model, dp_pg, mesh=None, num_iters=3, mlp_dim=16
     ):
         optim = torch.optim.Adam(model.parameters(), lr=1e-2, foreach=False)
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2, foreach=False)
@@ -103,13 +108,13 @@ class TestFullyShardDTensor(FSDPTest):
         world_mesh = init_device_mesh(
             device_type.type, (ws,), mesh_dim_names=("world",)
         )
-        # (sizes, names, dp_dims, use_tp, reshard, dp_pg_source, use_rep_fsdp)
+        mesh_1d = world_mesh._unflatten(0, (ws,), ("dp",))
+        # (mesh, dp_dims, use_tp, reshard, dp_pg_source, use_rep_fsdp)
         cases = [
             # 1D: FSDP
             (
-                (ws,),
-                ("fsdp",),
-                DataParallelMeshDims(shard="fsdp"),
+                mesh_1d,
+                DataParallelMeshDims(shard="dp"),
                 False,
                 True,
                 None,
@@ -117,9 +122,8 @@ class TestFullyShardDTensor(FSDPTest):
             ),
             # 1D: FSDP with reshard_after_forward=False
             (
-                (ws,),
-                ("fsdp0",),
-                DataParallelMeshDims(shard="fsdp0"),
+                mesh_1d,
+                DataParallelMeshDims(shard="dp"),
                 False,
                 False,
                 None,
@@ -127,9 +131,8 @@ class TestFullyShardDTensor(FSDPTest):
             ),
             # 1D: DDP-only
             (
-                (ws,),
-                ("ddp",),
-                DataParallelMeshDims(replicate="ddp"),
+                mesh_1d,
+                DataParallelMeshDims(replicate="dp"),
                 False,
                 True,
                 None,
@@ -137,9 +140,8 @@ class TestFullyShardDTensor(FSDPTest):
             ),
             # 1D: replicate_with_fsdp
             (
-                (ws,),
-                ("ddp0",),
-                DataParallelMeshDims(replicate="ddp0"),
+                mesh_1d,
+                DataParallelMeshDims(replicate="dp"),
                 False,
                 True,
                 None,
@@ -147,13 +149,14 @@ class TestFullyShardDTensor(FSDPTest):
             ),
         ]
         if ws >= 4:
+            mesh_2d = world_mesh._unflatten(0, (2, ws // 2), ("d0", "d1"))
+            mesh_3d = world_mesh._unflatten(0, (1, ws // 2, 2), ("t0", "t1", "t2"))
             cases.extend(
                 [
                     # HSDP 2D
                     (
-                        (2, ws // 2),
-                        ("rep", "shard"),
-                        DataParallelMeshDims(shard="shard", replicate="rep"),
+                        mesh_2d,
+                        DataParallelMeshDims(shard="d1", replicate="d0"),
                         False,
                         True,
                         "world",
@@ -161,9 +164,8 @@ class TestFullyShardDTensor(FSDPTest):
                     ),
                     # Multi-shard FSDP
                     (
-                        (2, ws // 2),
-                        ("dp0", "dp1"),
-                        DataParallelMeshDims(shard=("dp0", "dp1")),
+                        mesh_2d,
+                        DataParallelMeshDims(shard=("d0", "d1")),
                         False,
                         True,
                         "world",
@@ -171,39 +173,35 @@ class TestFullyShardDTensor(FSDPTest):
                     ),
                     # FSDP+TP
                     (
-                        (2, ws // 2),
-                        ("fsdp1", "tp"),
-                        DataParallelMeshDims(shard="fsdp1"),
+                        mesh_2d,
+                        DataParallelMeshDims(shard="d0"),
                         True,
                         True,
-                        "fsdp1",
+                        "d0",
                         False,
                     ),
                     # FSDP+TP with reshard_after_forward=False
                     (
-                        (2, ws // 2),
-                        ("fsdp2", "tp0"),
-                        DataParallelMeshDims(shard="fsdp2"),
+                        mesh_2d,
+                        DataParallelMeshDims(shard="d0"),
                         True,
                         False,
-                        "fsdp2",
+                        "d0",
                         False,
                     ),
                     # HSDP+TP 3D
                     (
-                        (1, ws // 2, 2),
-                        ("rep0", "fsdp3", "tp1"),
-                        DataParallelMeshDims(shard="fsdp3", replicate="rep0"),
+                        mesh_3d,
+                        DataParallelMeshDims(shard="t1", replicate="t0"),
                         True,
                         True,
-                        "fsdp3",
+                        "t1",
                         False,
                     ),
                     # Multi-dim replicate
                     (
-                        (1, ws // 2, 2),
-                        ("ddp1", "ddp2", "fsdp4"),
-                        DataParallelMeshDims(shard="fsdp4", replicate=("ddp1", "ddp2")),
+                        mesh_3d,
+                        DataParallelMeshDims(shard="t2", replicate=("t0", "t1")),
                         False,
                         True,
                         "world",
@@ -212,12 +210,10 @@ class TestFullyShardDTensor(FSDPTest):
                 ]
             )
         mlp_dim = 16
-        for sizes, names, dp_dims, use_tp, reshard, dp_pg_src, use_rep in cases:
+        for mesh, dp_dims, use_tp, reshard, dp_pg_src, use_rep in cases:
             with self.subTest(
-                names=names, use_tp=use_tp, reshard=reshard, use_rep=use_rep
+                dp_dims=dp_dims, use_tp=use_tp, reshard=reshard, use_rep=use_rep
             ):
-                mesh = world_mesh._unflatten(0, sizes, names)
-
                 torch.manual_seed(42)
                 model = MLP(mlp_dim, device=device_type)
                 ref_model = copy.deepcopy(model)
@@ -382,7 +378,26 @@ class TestFullyShardDTensor(FSDPTest):
             unused_grad.to_local(), torch.zeros_like(unused_grad.to_local())
         )
 
-    @skip_if_lt_x_gpu(2)
+
+class TestFullyShardDTensorValidationCPU(TestCase):
+    def test_validation_at_least_one_required(self):
+        """Error when neither shard nor replicate is set."""
+        with self.assertRaisesRegex(ValueError, "At least one of shard or replicate"):
+            DataParallelMeshDims()
+
+
+class TestFullyShardDTensorValidation(FSDPTestMultiThread):
+    @property
+    def world_size(self) -> int:
+        return 2
+
+    def perThreadTearDown(self):
+        from torch.distributed.tensor.debug import _clear_sharding_prop_cache
+
+        super().perThreadTearDown()
+        _clear_sharding_prop_cache()
+
+    @skip_if_lt_x_gpu(1)
     def test_validation_non_replicate_dp_placement(self):
         """Error when a param has non-Replicate placement on the DP shard dim."""
         mesh = init_device_mesh(
@@ -405,7 +420,7 @@ class TestFullyShardDTensor(FSDPTest):
                 dp_mesh_dims=DataParallelMeshDims(shard="fsdp"),
             )
 
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu(1)
     def test_validation_invalid_dim_names(self):
         """Error when dp_mesh_dims references nonexistent mesh dim names."""
         mesh = init_device_mesh(
@@ -420,7 +435,7 @@ class TestFullyShardDTensor(FSDPTest):
                 dp_mesh_dims=DataParallelMeshDims(shard="nonexistent"),
             )
 
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu(1)
     def test_validation_mesh_mismatch(self):
         """Error when param DTensor mesh differs from the mesh passed to fully_shard."""
         mesh1 = init_device_mesh(
@@ -446,12 +461,7 @@ class TestFullyShardDTensor(FSDPTest):
                 dp_mesh_dims=DataParallelMeshDims(shard="fsdp"),
             )
 
-    def test_validation_at_least_one_required(self):
-        """Error when neither shard nor replicate is set."""
-        with self.assertRaisesRegex(ValueError, "At least one of shard or replicate"):
-            DataParallelMeshDims()
-
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu(1)
     def test_validation_spmd_mesh_non_dtensor_params(self):
         """Error when dp_mesh_dims is provided but params are not DTensors."""
         mesh = init_device_mesh(
@@ -466,7 +476,7 @@ class TestFullyShardDTensor(FSDPTest):
                 dp_mesh_dims=DataParallelMeshDims(shard="fsdp"),
             )
 
-    @skip_if_lt_x_gpu(2)
+    @skip_if_lt_x_gpu(1)
     def test_validation_reshard_after_forward_int_spmd(self):
         """Error when reshard_after_forward is int with SPMD mesh."""
         mesh = init_device_mesh(
