@@ -672,6 +672,12 @@ class TestMXFPReferenceNumerics(TestCase):
                 swizzle_type=SwizzleType.SWIZZLE_32_4_4,
             )
             qdata, scales = outputs[:2]
+            if quantize_fn is F.quantize_tensor_dual:
+                reference_reverse = _quantize_mxfp_reference_nd(
+                    source, dim[::-1], False, True, qdata_dtype=torch.float4_e2m1fn_x2
+                )
+                for actual, expected in zip(outputs[2:], reference_reverse, strict=True):
+                    _assert_bitwise_eq(actual, expected)
         self.assertEqual(qdata.dtype, torch.float4_e2m1fn_x2)
         self.assertEqual(scales.dtype, torch.float8_e8m0fnu)
         if transposed:
