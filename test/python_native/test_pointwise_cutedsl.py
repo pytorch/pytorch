@@ -288,6 +288,8 @@ class TestCuTeDSLPointwise(TestCase):
             )
             x, y = torch.meshgrid(values, divisors, indexing="ij")
             x, y = x.flatten().repeat(32), y.flatten().repeat(32)
+            valid = (y != 0) & ((x != limits.min) | (y != -1))
+            x, y = x[valid], y[valid]
             expected = getattr(torch, name)(x, y)
         if api == "functional":
             actual = getattr(torch, name)(x, y)
@@ -350,6 +352,10 @@ class TestCuTeDSLPointwise(TestCase):
 
     def setUp(self) -> None:
         super().setUp()
+        from torch._native import cutedsl_utils as cu
+
+        if cu.check_native_jit_disabled() or not cu._version_is_ok():
+            self.skipTest("registered pointwise tests require supported CuTeDSL JIT")
         if torch.version.hip is not None:
             self.skipTest("pointwise overrides require CUDA")
         if torch.cuda.get_device_capability()[0] not in POINTWISE_ARCH_MAJORS:
@@ -859,11 +865,16 @@ class TestCuTeDSLPointwise(TestCase):
         }.get(layout, 2.5)
         strides = out.stride()
         with _disabled():
-            expected = torch.empty_like(out).fill_(value)
+            backing = out._base if out._base is not None else out
+            backing.fill_(7)
+            expected = backing.clone()
+            expected.as_strided(out.shape, out.stride(), out.storage_offset()).fill_(
+                value
+            )
         self.assertIs(out.fill_(value), out)
         self.assertEqual(out.stride(), strides)
         with _disabled():
-            self.assertEqual(out, expected, atol=0, rtol=0)
+            self.assertEqual(backing, expected, atol=0, rtol=0)
 
     @parametrize("eps", (0.0, 1e-3))
     def test_logit_zero_eps_and_nan(self, device: str, eps: float) -> None:

@@ -125,7 +125,7 @@ def _require_cuda_bindings() -> None:
 # Opt-in capture-end hook (rewrite_small_memsets): rewrite small memset nodes into
 # fill-kernel nodes.
 #
-# A cudaMemsetAsync recorded into a CUDA graph (e.g. zero_() on a dense tensor)
+# A cudaMemsetAsync recorded into a CUDA graph (e.g. native zero_() on a dense tensor)
 # becomes a memset node. The replacement node is torch's own fill_ kernel. For
 # each distinct (device, nbytes, value, dst % 16) the kernel is side-captured
 # once, on the destination's device, on a tensor that aliases the memset
@@ -408,13 +408,15 @@ def _rewrite_small_memset_nodes(graph: CUDAGraph, max_bytes: int) -> int:
 
 def rewrite_small_memsets(*, max_bytes: int = 8192) -> Callable[[CUDAGraph], None]:
     r"""Return a capture-end hook that replaces the memset nodes of at most
-    ``max_bytes`` bytes in the captured graph (what ``zero_()`` on a small dense tensor
-    records) with fill-kernel nodes, keeping their dependencies, edge data and
-    ``mark_kernels`` annotations. The memory a replay writes is unchanged. What graph
-    inspection reports is not: node types, counts and handles from
+    ``max_bytes`` bytes in the captured graph with fill-kernel nodes, keeping their
+    dependencies, edge data and ``mark_kernels`` annotations. The memory a replay
+    writes is unchanged. Graph inspection reports different node types, counts and handles from
     :meth:`CUDAGraph.raw_cuda_graph`, the output of ``get_graph_data`` and
     :func:`export_dot`, and profiler traces, where those ``Memset`` events become fill
     kernels.
+
+    Native ``zero_()`` on a small dense tensor records a memset; eligible CuTeDSL
+    overrides record a kernel instead, which this hook leaves unchanged.
 
     Nothing registers this hook by default. Register it on the graphs that should be
     rewritten with :meth:`CUDAGraph.register_capture_end_hook`, or for every graph of

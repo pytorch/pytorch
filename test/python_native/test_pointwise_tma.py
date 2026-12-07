@@ -170,6 +170,10 @@ class TestPointwiseTma(TestCase):
     @onlyCUDA
     @skipIfNoCuteDSL
     def test_registered_padded_input_values(self, device: str) -> None:
+        from torch._native import cutedsl_utils as cu
+
+        if cu.check_native_jit_disabled() or not cu._version_is_ok():
+            self.skipTest("registered TMA tests require supported CuTeDSL JIT")
         rows, cols, x_pitch, y_pitch = 4096, 4096, 4128, 4160
         x = torch.randn(rows, x_pitch, device=device)[:, :cols]
         y = torch.randn(rows, y_pitch, device=device)[:, :cols]
