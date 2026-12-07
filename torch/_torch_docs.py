@@ -14581,8 +14581,7 @@ protocol. Outside capture (``HostState``), ``seed`` and ``offset`` are CPU
 tensors holding the current values; ``.item()`` is cheap and does not
 synchronize, so callers pass the values as scalar kernel arguments. During
 capture (``DevState``, under :class:`torch.accelerator.Graph` or
-built-in CUDA random kernels use (``PhiloxCudaState`` in C++), so kernels
-built on it draw from the same stream as, and compose with, the built-in
+:class:`torch.cuda.CUDAGraph`), ``seed`` and ``offset`` are CUDA tensors
 aliasing generator state that each replay refills with the values current at
 replay time, so kernels must load them from device memory at run time.
 ``intragraph_offset`` is always a CPU tensor: 0 outside capture, and this
