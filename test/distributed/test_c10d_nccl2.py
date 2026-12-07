@@ -2416,6 +2416,133 @@ class ProcessGroupNCCL2ExpandableSegmentsTest(MultiProcContinuousTest):
             self.assertEqual(chunk, torch.full_like(chunk, rank))
 
 
+class ProcessGroupNCCL2DefaultPoolRegistrationTest(MultiProcContinuousTest):
+    register_default_pool = False
+
+    @classmethod
+    def backend_str(cls, device) -> str:
+        return "nccl"
+
+    @property
+    def device_type(self) -> str:
+        return "cuda"
+
+    @property
+    def device(self) -> torch.device:
+        return torch.device("cuda", self.rank)
+
+    @classmethod
+    def _init_pg(cls, rank, world_size, rdvz_file) -> None:
+        # NCCL logs each ncclCommRegister under NCCL_DEBUG_SUBSYS=REG.
+        cls.nccl_debug_file = f"{rdvz_file}.nccl_debug.{rank}"
+        os.environ["NCCL_DEBUG"] = "INFO"
+        os.environ["NCCL_DEBUG_SUBSYS"] = "REG"
+        os.environ["NCCL_DEBUG_FILE"] = cls.nccl_debug_file
+        os.environ.pop("TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK", None)
+        os.environ.pop("NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK", None)
+        if cls.register_default_pool:
+            os.environ["TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK"] = "1"
+        torch._C._accelerator_setAllocatorSettings("expandable_segments:False")
+        torch.cuda.set_device(rank)
+        super()._init_pg(rank, world_size, rdvz_file)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        try:
+            super().tearDownClass()
+        finally:
+            if cls.rdvz_file is not None:
+                for path in glob.glob(f"{cls.rdvz_file}.nccl_debug.*"):
+                    os.remove(path)
+
+    def _is_registered(self, tensor: torch.Tensor) -> bool:
+        ptr = tensor.data_ptr()
+        (segment,) = (
+            s
+            for s in torch.cuda.memory_snapshot()
+            if s["address"] <= ptr < s["address"] + s["total_size"]
+        )
+        with open(self.nccl_debug_file) as f:
+            return f"buffer {hex(segment['address'])} size" in f.read()
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_segment_registration(self) -> None:
+        dist.all_reduce(torch.ones(1, device=self.device))
+        default = torch.empty(64 << 20, dtype=torch.uint8, device=self.device)
+        pool = torch.cuda.MemPool()
+        with torch.cuda.use_mem_pool(pool):
+            private = torch.empty(64 << 20, dtype=torch.uint8, device=self.device)
+        self.assertEqual(self._is_registered(default), self.register_default_pool)
+        self.assertTrue(self._is_registered(private))
+        del private, pool
+
+
+class ProcessGroupNCCL2DefaultPoolRegistrationOptInTest(
+    ProcessGroupNCCL2DefaultPoolRegistrationTest
+):
+    register_default_pool = True
+
+
+@instantiate_parametrized_tests
+class ProcessGroupNCCL2InvalidAllocatorHookFlagTest(TestCase):
+    @unittest.skipIf(IS_FBCODE or IS_SANDCASTLE, "subprocess test fails in fbcode")
+    @requires_nccl()
+    @skip_if_lt_x_gpu(1)
+    @parametrize(
+        "env_var",
+        [
+            "TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK",
+            "NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK",
+        ],
+    )
+    @parametrize("value", [subtest("", name="empty"), subtest("on", name="invalid")])
+    @parametrize("mode", ["eager", "lazy", "uninitialized"])
+    def test_invalid_flag(self, env_var, value, mode) -> None:
+        child_env = os.environ.copy()
+        child_env.pop("TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK", None)
+        child_env.pop("NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK", None)
+        child_env[env_var] = value
+        child_env["TORCH_CPP_LOG_LEVEL"] = "WARNING"
+        child_env["PYTORCH_ALLOC_CONF"] = "expandable_segments:False"
+        script = """
+import sys
+import torch
+import torch.distributed as dist
+
+mode = sys.argv[1]
+if mode == "uninitialized":
+    opts = dist.ProcessGroupNCCL.Options()
+    opts.lazy_init = True
+    pg = dist.ProcessGroupNCCL(dist.HashStore(), 0, 1, opts)
+    del pg
+else:
+    dist.init_process_group(
+        "nccl" if mode == "eager" else "nccl-lazy",
+        store=dist.HashStore(),
+        rank=0,
+        world_size=1,
+        device_id=torch.device("cuda:0"),
+    )
+    dist.barrier()
+    dist.destroy_process_group()
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script, mode],
+            env=child_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        error = f"Invalid value for environment variable: {env_var}"
+        self.assertIn(error, result.stdout)
+        self.assertIn(
+            "default-pool NCCL memory registration is disabled", result.stdout
+        )
+
+
 class ProcessGroupNCCL2MemPoolTest(MultiProcContinuousTest):
     """register_mem_pool / deregister_mem_pool: the NCCL user-buffer path that
     Megatron's nccl_allocator drives (megatron/core/nccl_allocator.py)."""
