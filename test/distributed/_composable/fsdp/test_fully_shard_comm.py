@@ -130,12 +130,6 @@ c10d_ops = torch.ops.c10d
 # For recording FSDP events like unshard or post-backward
 EventType = tuple[str, str, TrainingState]
 
-from torch.testing._internal.common_fsdp import get_devtype
-
-
-device = torch.device(get_devtype())
-device_module = torch.get_device_module(device)
-
 
 class TestFSDPCommContext(TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -1428,7 +1422,9 @@ class TestFullyShardCollectiveCopies(FSDPTestMultiThread):
         )
         for module in (model[0], model):
             fully_shard(
-                module, mesh=self._mesh(device), shard_placement_fn=lambda param: Shard(1)
+                module,
+                mesh=self._mesh(device),
+                shard_placement_fn=lambda param: Shard(1),
             )
         inp = torch.randn((2, 8), device=device)
 
@@ -4002,6 +3998,8 @@ class TestFullyShardUnshardMultiThread(FSDPTestMultiThread):
 
 
 class TestFullyShardAllocFromPG(FSDPTest):
+    hw_classification = HardwareClassification.CUDA
+
     # The messages might change when we move to a different NCCL version.
     # Please update this test if it starts failing.
     MEMORY_REGISTER_RE = (
@@ -4037,7 +4035,7 @@ class TestFullyShardAllocFromPG(FSDPTest):
         fully_shard(model)
 
         torch.manual_seed(42 + self.rank)
-        inp = torch.randint(0, model_args.vocab_size, (2, 16), device=device)
+        inp = torch.randint(0, model_args.vocab_size, (2, 16), device="cuda")
 
         loss = model(inp)
         loss.sum().backward()
@@ -4094,6 +4092,8 @@ class TestFullyShardAllocFromPGValidation(FSDPTestMultiThread):
 @requires_nccl_version((2, 28), "Need NCCL 2.28+ for CE collectives")
 @skipCUDAIf(not PLATFORM_SUPPORTS_FSDP_SYMM_MEM, "requires sm90+")
 class TestFullyShardSymmMem(MultiProcContinuousTest):
+    hw_classification = HardwareClassification.CUDA
+
     @classmethod
     def backend_str(cls, device) -> str | None:
         return "nccl"
@@ -4145,10 +4145,12 @@ instantiate_parametrized_tests(TestFullyShardSymmMem)
 
 
 class TestFullyShardForceSumReduction(FSDPTestContinuous):
+    hw_classification = HardwareClassification.CUDA
+
     # The messages might change when we move to a different NCCL version.
     # Please update this test if it starts failing.
 
-    world_size = min(4, device_module.device_count())
+    world_size = min(4, torch.cuda.device_count())
 
     if TEST_WITH_ROCM and torch.cuda.nccl.version()[:2] >= (2, 27):
         COLLECTIVE_RE = (
@@ -4228,7 +4230,7 @@ class TestFullyShardForceSumReduction(FSDPTestContinuous):
         )
 
         torch.manual_seed(42 + self.rank)
-        inp = torch.randint(0, model_args.vocab_size, (2, 16), device=device)
+        inp = torch.randint(0, model_args.vocab_size, (2, 16), device="cuda")
 
         loss = model(inp)
         loss.sum().backward()
@@ -4266,7 +4268,7 @@ class TestFullyShardForceSumReduction(FSDPTestContinuous):
         log_path = self._nccl_log_path()
         log_offset = os.path.getsize(log_path) if os.path.exists(log_path) else 0
         mesh = init_device_mesh(
-            device.type, (2, self.world_size // 2), mesh_dim_names=("ddp", "fsdp")
+            "cuda", (2, self.world_size // 2), mesh_dim_names=("ddp", "fsdp")
         )
 
         torch.manual_seed(42)
@@ -4294,7 +4296,7 @@ class TestFullyShardForceSumReduction(FSDPTestContinuous):
         )
 
         torch.manual_seed(42 + self.rank)
-        inp = torch.randint(0, model_args.vocab_size, (2, 16), device=device)
+        inp = torch.randint(0, model_args.vocab_size, (2, 16), device="cuda")
 
         loss = model(inp)
         loss.sum().backward()
@@ -4326,14 +4328,17 @@ class TestFullyShardForceSumReduction(FSDPTestContinuous):
         self.assertRegex(logs, all_reduce_sum_re)
 
 
-@instantiate_parametrized_tests
 class TestFullyShardReduceOpWorldSize1(FSDPTestContinuous):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return 1
 
+    @onlyAccelerator
     @parametrize("divide_factor", [None, 1.0, 2.0])
-    def test_singleton_reduce_reuses_input(self, divide_factor):
+    def test_singleton_reduce_reuses_input(self, device, divide_factor):
+        device_type = torch.device(device).type
         ops = []
 
         class RecordOps(TorchDispatchMode):
@@ -4341,11 +4346,11 @@ class TestFullyShardReduceOpWorldSize1(FSDPTestContinuous):
                 ops.append(func)
                 return func(*args, **(kwargs or {}))
 
-        model = nn.Linear(8, 4, bias=False, device=device)
-        fully_shard(model, mesh=init_device_mesh(device.type, (1,)))
+        model = nn.Linear(8, 4, bias=False, device=device_type)
+        fully_shard(model, mesh=init_device_mesh(device_type, (1,)))
         if divide_factor is not None:
             model.set_gradient_divide_factor(divide_factor)
-        inp = torch.ones(3, 8, device=device)
+        inp = torch.ones(3, 8, device=device_type)
         loss = model(inp).sum()
         allocate = DefaultReduceScatter.allocate
         with (
@@ -4364,27 +4369,31 @@ class TestFullyShardReduceOpWorldSize1(FSDPTestContinuous):
         expected = torch.full_like(inp[:1].expand(4, -1), 3 / (divide_factor or 1))
         self.assertEqual(model.weight.grad.to_local(), expected)
 
-    @unittest.skipIf(not hasattr(device_module, "_sleep"), "requires device sleep")
+    @onlyAccelerator
     @parametrize("hsdp", [False, True])
-    def test_singleton_reduce_accumulation_with_delayed_post_reduce(self, hsdp):
+    def test_singleton_reduce_accumulation_with_delayed_post_reduce(self, device, hsdp):
+        device_type = torch.device(device).type
+        device_module = torch.get_device_module(device)
+        if not hasattr(device_module, "_sleep"):
+            self.skipTest("requires device sleep")
         # Delay reduce-scatter stream work so that reading a buffer released
         # too early would race with the next module's backward reusing it. The
         # sleep only widens that window; nothing relies on it for ordering.
         # hsdp=True checks that partial accumulation keeps a separate output.
-        sleep_cycles = int(15 * get_cycles_per_ms(device.type))
+        sleep_cycles = int(15 * get_cycles_per_ms(device_type))
 
         def delayed_div_if_needed(tensor, div_factor):
-            device_sleep(device.type, sleep_cycles)
+            device_sleep(device_type, sleep_cycles)
             _div_if_needed(tensor, div_factor)
 
         torch.manual_seed(42)
         dim, num_layers, num_microbatches = 2048, 8, 3
         layers = [nn.Linear(dim, dim, bias=False) for _ in range(num_layers)]
-        ref_model = nn.Sequential(*layers).to(device)
+        ref_model = nn.Sequential(*layers).to(device_type)
         model = copy.deepcopy(ref_model)
         shape = (1, 1) if hsdp else (1,)
         names = ("replicate", "shard") if hsdp else None
-        mesh = init_device_mesh(device.type, shape, mesh_dim_names=names)
+        mesh = init_device_mesh(device_type, shape, mesh_dim_names=names)
         for layer in model:
             fully_shard(layer, mesh=mesh)
         fully_shard(model, mesh=mesh)
@@ -4394,14 +4403,17 @@ class TestFullyShardReduceOpWorldSize1(FSDPTestContinuous):
                 is_last_microbatch = microbatch_idx == num_microbatches - 1
                 if hsdp:
                     model.set_requires_all_reduce(is_last_microbatch)
-                inp = torch.randn(512, dim, device=device)
+                inp = torch.randn(512, dim, device=device_type)
                 ref_model(inp).square().mean().backward()
                 model(inp).square().mean().backward()
         for ref_param, param in zip(ref_model.parameters(), model.parameters()):
             self.assertEqual(param.grad.to_local(), ref_param.grad)
 
+    @onlyAccelerator
     @parametrize("hsdp", [False, True])
-    def test_singleton_reduce_custom_comm_persistent_input(self, hsdp):
+    def test_singleton_reduce_custom_comm_persistent_input(self, device, hsdp):
+        device_type = torch.device(device).type
+
         class PersistentInputReduceScatter(DefaultReduceScatter):
             # Comm allows reusing a persistent buffer for the input
             def __init__(self):
@@ -4419,17 +4431,17 @@ class TestFullyShardReduceOpWorldSize1(FSDPTestContinuous):
 
         torch.manual_seed(42)
         layers = [nn.Linear(16, 16, bias=False) for _ in range(4)]
-        ref_model = nn.Sequential(*layers).to(device)
+        ref_model = nn.Sequential(*layers).to(device_type)
         model = copy.deepcopy(ref_model)
         shape = (1, 1) if hsdp else (1,)
         names = ("replicate", "shard") if hsdp else None
-        mesh = init_device_mesh(device.type, shape, mesh_dim_names=names)
+        mesh = init_device_mesh(device_type, shape, mesh_dim_names=names)
         comm = PersistentInputReduceScatter()
         for layer in model:
             fully_shard(layer, mesh=mesh)
             layer.set_custom_reduce_scatter(comm)
         fully_shard(model, mesh=mesh)
-        inp = torch.randn(8, 16, device=device)
+        inp = torch.randn(8, 16, device=device_type)
         ref_model(inp).square().mean().backward()
         model(inp).square().mean().backward()
         # No reduce-scatter runs, so the comm is never asked for a buffer
@@ -4437,39 +4449,43 @@ class TestFullyShardReduceOpWorldSize1(FSDPTestContinuous):
         for ref_param, param in zip(ref_model.parameters(), model.parameters()):
             self.assertEqual(param.grad.to_local(), ref_param.grad)
 
+    @onlyAccelerator
     @parametrize("hsdp", [False, True])
     @parametrize("split_by", ["fp16_reduce", "force_sum"])
-    def test_singleton_split_divide_factor(self, split_by, hsdp):
+    def test_singleton_split_divide_factor(self, device, split_by, hsdp):
         # fp16 and forced-sum reductions split the divide factor into pre/post
         # factors, so the singleton path must not divide by it again
-        model = nn.Linear(8, 4, bias=False, device=device)
+        device_type = torch.device(device).type
+        model = nn.Linear(8, 4, bias=False, device=device_type)
         shape = (1, 1) if hsdp else (1,)
         names = ("replicate", "shard") if hsdp else None
-        mesh = init_device_mesh(device.type, shape, mesh_dim_names=names)
+        mesh = init_device_mesh(device_type, shape, mesh_dim_names=names)
         reduce_dtype = torch.float16 if split_by == "fp16_reduce" else None
         mp_policy = MixedPrecisionPolicy(reduce_dtype=reduce_dtype)
         fully_shard(model, mesh=mesh, mp_policy=mp_policy)
         model.set_gradient_divide_factor(4.0)
         model.set_force_sum_reduction_for_comms(split_by == "force_sum")
-        inp = torch.ones(3, 8, device=device)
+        inp = torch.ones(3, 8, device=device_type)
         model(inp).sum().backward()
         expected = torch.full_like(inp[:1].expand(4, -1), 3 / 4)
         self.assertEqual(model.weight.grad.to_local(), expected)
 
-    def test_size1_reduceop(self):
+    @onlyAccelerator
+    def test_size1_reduceop(self, device):
+        device_type = torch.device(device).type
         from torch.distributed.distributed_c10d import ReduceOp
 
         model = nn.Linear(1024, 1025)
-        ref_model = copy.deepcopy(model).to(device)
+        ref_model = copy.deepcopy(model).to(device_type)
         ref_optim = torch.optim.Adam(ref_model.parameters())
         fully_shard(
             model,
-            mesh=init_device_mesh(device.type, (1,)),
+            mesh=init_device_mesh(device_type, (1,)),
             reshard_after_forward=False,
         )
         optim = torch.optim.Adam(model.parameters())
 
-        inp = torch.randn(1025, 1024, device=device.type)
+        inp = torch.randn(1025, 1024, device=device_type)
         for _ in range(3):
             ref_optim.zero_grad()
             ref_loss = ref_model(inp).sum()
@@ -4501,6 +4517,8 @@ class TestFullyShardReduceOpWorldSize1(FSDPTestContinuous):
 
 
 class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     class GroupedAllGather(AllGather):
         """Gathers each input with its own all_gather_into_tensor, coalesced into one
         group, into its slice of the output, which makes the output parameter-major."""
@@ -4543,7 +4561,9 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
     def world_size(self) -> int:
         return 2
 
-    def _models(self, shard_dim: int, mp_policy=None, reshard_after_forward=True):
+    def _models(
+        self, device, shard_dim: int, mp_policy=None, reshard_after_forward=True
+    ):
         torch.manual_seed(42)
         dim = 13  # uneven across 2 ranks
         ref_model = nn.Sequential(
@@ -4619,7 +4639,9 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
         model.set_custom_all_gather(SlotAllGather(2))
         return tensors, holders
 
-    def _assert_parity(self, ref_model, model, dim, num_iters=3, unshard_async=False):
+    def _assert_parity(
+        self, device, ref_model, model, dim, num_iters=3, unshard_async=False
+    ):
         ref_optim = torch.optim.SGD(ref_model.parameters(), lr=1e-2)
         optim = torch.optim.SGD(model.parameters(), lr=1e-2)
         torch.manual_seed(42 + self.rank)
@@ -4640,21 +4662,22 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
                 ref_param.full_tensor(), param.full_tensor(), atol=0, rtol=0
             )
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     @parametrize("shard_dim", [0, 1])
     @parametrize("reshard_after_forward", [True, False])
     @parametrize("mixed_precision", [False, True])
-    def test_parity(self, shard_dim, reshard_after_forward, mixed_precision):
+    def test_parity(self, shard_dim, reshard_after_forward, mixed_precision, device):
         mp_policy = (
             MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
             if mixed_precision
             else None
         )
         ref_model, model, dim = self._models(
-            shard_dim, mp_policy, reshard_after_forward
+            device, shard_dim, mp_policy, reshard_after_forward
         )
         comms = self._set_comms(model)
-        self._assert_parity(ref_model, model, dim)
+        self._assert_parity(device, ref_model, model, dim)
         for module in [*list(model)[:3], model]:
             group = fully_shard.state(module)._fsdp_param_group
             output = group._parameter_major_output
@@ -4672,28 +4695,30 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
         self.assertEqual([c.num_releases for c in comms], num_calls)
         self.assertEqual(all(n > 0 for n in num_calls), shard_dim == 0)
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_explicit_async_unshard(self):
-        ref_model, model, dim = self._models(shard_dim=0)
+    def test_explicit_async_unshard(self, device):
+        ref_model, model, dim = self._models(device, shard_dim=0)
         self._set_comms(model)
-        self._assert_parity(ref_model, model, dim, unshard_async=True)
+        self._assert_parity(device, ref_model, model, dim, unshard_async=True)
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
     @parametrize("mixed_precision", [False, True])
     @parametrize("checkpoint_blocks", [False, True])
-    def test_shared_output_slots(self, mixed_precision, checkpoint_blocks):
+    def test_shared_output_slots(self, mixed_precision, checkpoint_blocks, device):
         mp_policy = (
             MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
             if mixed_precision
             else None
         )
-        ref_model, model, dim = self._models(shard_dim=0, mp_policy=mp_policy)
+        ref_model, model, dim = self._models(device, shard_dim=0, mp_policy=mp_policy)
         if checkpoint_blocks:
             for m in (ref_model, model):
                 for block in list(m)[:3]:
                     checkpoint(block)
         tensors, holders = self._set_slot_comms(model)
-        self._assert_parity(ref_model, model, dim)
+        self._assert_parity(device, ref_model, model, dim)
         # Blocks 0 and 2 view slot 0, through every unshard
         for module, index in zip([*list(model)[:3], model], (0, 1, 0, 2)):
             group = fully_shard.state(module)._fsdp_param_group
@@ -4704,55 +4729,59 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
                 )
         self.assertEqual(holders, [None] * 3)
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_overlapping_groups_cannot_share_a_slot(self):
+    def test_overlapping_groups_cannot_share_a_slot(self, device):
         # Without resharding after forward, block 0 still holds slot 0 when block 2
         # all-gathers
-        _, model, dim = self._models(shard_dim=0, reshard_after_forward=False)
+        _, model, dim = self._models(device, shard_dim=0, reshard_after_forward=False)
         self._set_slot_comms(model)
         with self.assertRaisesRegex(RuntimeError, "leased by another group"):
             model(torch.randn(4, dim, device=device))
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_rank_major_group_on_slot_comm(self):
+    def test_rank_major_group_on_slot_comm(self, device):
         # Block 2 keeps the rank-major layout it chose before getting slot 0's
         # comm, so its all-gather buffers must not alias the slot that block 0's
         # unsharded parameters, saved for backward, view
-        ref_model, model, dim = self._models(shard_dim=0)
+        ref_model, model, dim = self._models(device, shard_dim=0)
         model[2].unshard()
         model[2].reshard()
         self._set_slot_comms(model)
-        self._assert_parity(ref_model, model, dim, num_iters=2)
+        self._assert_parity(device, ref_model, model, dim, num_iters=2)
         group = fully_shard.state(model[2])._fsdp_param_group
         self.assertIsNone(group._parameter_major_output)
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_set_comm_after_lazy_init(self):
+    def test_set_comm_after_lazy_init(self, device):
         # Groups keep the layout chosen at lazy init: a parameter-major comm set
         # later gets rank-major calls, also through an explicit unshard that
         # re-runs lazy init after the unsharded parameters exist
-        ref_model, model, dim = self._models(shard_dim=0)
-        self._assert_parity(ref_model, model, dim, num_iters=1)
+        ref_model, model, dim = self._models(device, shard_dim=0)
+        self._assert_parity(device, ref_model, model, dim, num_iters=1)
         comms = self._set_comms(model)
         model.unshard()
         model.reshard()
-        self._assert_parity(ref_model, model, dim, num_iters=1)
+        self._assert_parity(device, ref_model, model, dim, num_iters=1)
         self.assertEqual([c.num_parameter_major_calls for c in comms], [0] * 4)
         # ... or while an explicit unshard of the root is pending
-        ref_model, model, dim = self._models(shard_dim=0)
+        ref_model, model, dim = self._models(device, shard_dim=0)
         handle = model.unshard(async_op=True)
         comms = self._set_comms(model)
         model.unshard()
         handle.wait()
         model.reshard()
-        self._assert_parity(ref_model, model, dim, num_iters=1)
+        self._assert_parity(device, ref_model, model, dim, num_iters=1)
         num_calls = [c.num_parameter_major_calls for c in comms]
         self.assertEqual(num_calls[-1], 0)
         self.assertTrue(all(n > 0 for n in num_calls[:-1]))
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_noncontiguous_output_raises(self):
-        _, model, dim = self._models(shard_dim=0)
+    def test_noncontiguous_output_raises(self, device):
+        _, model, dim = self._models(device, shard_dim=0)
 
         class StridedAllGather(self.GroupedAllGather):
             def allocate(self, size, *, dtype, device, parameter_major=False):
@@ -4762,8 +4791,9 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
         with self.assertRaisesRegex(ValueError, "must be a contiguous"):
             model(torch.randn(4, dim, device=device))
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_comm_without_all_gather_base_class(self):
+    def test_comm_without_all_gather_base_class(self, device):
         class PlainAllGather:
             def allocate(self, size, *, dtype, device):
                 return torch.empty(*size, dtype=dtype, device=device)
@@ -4773,24 +4803,30 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
                     output_tensor, input_tensor, group=group, async_op=async_op
                 )
 
-        ref_model, model, dim = self._models(shard_dim=0)
+        ref_model, model, dim = self._models(device, shard_dim=0)
         comm: Any = PlainAllGather()
         model.set_custom_all_gather(comm)
-        self._assert_parity(ref_model, model, dim, num_iters=1)
+        self._assert_parity(device, ref_model, model, dim, num_iters=1)
 
+    @onlyAccelerator
     @skip_if_lt_x_gpu(2)
-    def test_dropped_all_gather_releases_output(self):
-        ref_model, model, dim = self._models(shard_dim=0)
+    def test_dropped_all_gather_releases_output(self, device):
+        ref_model, model, dim = self._models(device, shard_dim=0)
         _, holders = self._set_slot_comms(model)
-        self._assert_parity(ref_model, model, dim, num_iters=1)
+        self._assert_parity(device, ref_model, model, dim, num_iters=1)
         # A prefetch that backward never waits for leaves its group sharded
         model[0].unshard(async_op=True)
         fully_shard.state(model[0])._fsdp_param_group.finalize_backward()
         self.assertIsNone(holders[0])
-        self._assert_parity(ref_model, model, dim, num_iters=2)
+        self._assert_parity(device, ref_model, model, dim, num_iters=2)
 
 
-instantiate_parametrized_tests(TestFullyShardParameterMajorAllGather)
+instantiate_device_type_tests(
+    TestFullyShardParameterMajorAllGather, globals(), allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestFullyShardReduceOpWorldSize1, globals(), allow_xpu=True
+)
 
 
 if __name__ == "__main__":
