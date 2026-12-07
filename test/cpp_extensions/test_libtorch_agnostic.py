@@ -313,9 +313,7 @@ class TestLibtorchAgnostic(TestCase):
         [
             subtest(
                 False,
-                decorators=[
-                    skipIfTorchDynamo("Checks the eager C++ error message")
-                ],
+                decorators=[skipIfTorchDynamo("Checks the eager C++ error message")],
             ),
             True,
         ],
