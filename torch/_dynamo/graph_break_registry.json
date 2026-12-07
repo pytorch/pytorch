@@ -1444,6 +1444,16 @@
       ]
     }
   ],
+  "GB0381": [
+    {
+      "Gb_type": "OrderedDict keys changed during stored hash capture",
+      "Context": "OrderedDict input snapshot",
+      "Explanation": "Dynamo cannot match the captured keys to their stored hashes.",
+      "Hints": [
+        "Keep the input OrderedDict stable during tracing."
+      ]
+    }
+  ],
   "GB9193": [
     {
       "Gb_type": "Call to a time function",
@@ -2433,8 +2443,8 @@
   "GB6295": [
     {
       "Gb_type": "OrderedDict mutation with user-defined hash or equality",
-      "Context": "OrderedDict.move_to_end",
-      "Explanation": "Dynamo cannot replay input OrderedDict moves without repeating user hash or equality callbacks.",
+      "Context": "OrderedDict mutation replay",
+      "Explanation": "Dynamo cannot replay these OrderedDict edits without repeating user hash or equality callbacks.",
       "Hints": [
         "Construct the OrderedDict inside the compiled function."
       ]
@@ -2491,6 +2501,16 @@
       "Explanation": "Expected attribute to be one of {','.join(fields)} but got {name}",
       "Hints": [
         "Your code may result in an error when running in eager. Please double check that your code doesn't contain a similar error when actually running eager/uncompiled. You can do this by removing the `torch.compile` call, or by using `torch.compiler.set_stance(\"force_eager\")`. "
+      ]
+    }
+  ],
+  "GB2697": [
+    {
+      "Gb_type": "Unsupported OrderedDict lookup layout",
+      "Context": "OrderedDict input snapshot",
+      "Explanation": "Dynamo cannot replay the input OrderedDict's key comparisons using its reconstructed lookup table.",
+      "Hints": [
+        "Construct the OrderedDict inside the compiled function."
       ]
     }
   ],
@@ -3377,15 +3397,6 @@
     }
   ],
   "GB1551": [
-    {
-      "Gb_type": "Operation requires stable Python identity",
-      "Context": "context",
-      "Explanation": "Dynamo cannot preserve the object identity required by this operation.",
-      "Hints": [
-        "Pass the computed result as an input to the compiled function.",
-        "Pass the receiver and bind the method inside the compiled function."
-      ]
-    },
     {
       "Gb_type": "Operation requires stable Python identity",
       "Context": "context",
@@ -5763,6 +5774,16 @@
       ]
     }
   ],
+  "GB5747": [
+    {
+      "Gb_type": "functools.partial instance dictionary",
+      "Context": "partial.__dict__",
+      "Explanation": "Accessing functools.partial.__dict__ can create the instance dictionary, which torch.compile cannot replay.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB0291": [
     {
       "Gb_type": "logging.Logger method not supported for non-export cases",
@@ -7706,14 +7727,24 @@
       ]
     }
   ],
+  "GB4143": [
+    {
+      "Gb_type": "Reverse dictionary iteration after key deletion",
+      "Context": "reverse iterator over input dictionary storage",
+      "Explanation": "Dynamo cannot preserve this iterator's position after a key deletion.",
+      "Hints": [
+        "Perform the dictionary mutation outside the compiled region."
+      ]
+    }
+  ],
   "GB9366": [
     {
       "Gb_type": "Unsupported OrderedDict instance state",
       "Context": "operation",
       "Explanation": "Dynamo cannot preserve the instance namespace for {operation} ({detail}).",
       "Hints": [
-        "Run the attribute lookup outside the compiled region.",
-        "For builtin behavior, call `OrderedDict.{operation}(mapping)`.",
+        "Run this OrderedDict operation outside the compiled region.",
+        "For builtin view or reverse iteration behavior, call `OrderedDict.{operation}(mapping)`.",
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }

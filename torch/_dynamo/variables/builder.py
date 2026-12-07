@@ -40,7 +40,7 @@ import sys
 import time
 import types
 import weakref
-from collections.abc import Callable, MutableMapping
+from collections.abc import Callable
 from types import ModuleType
 from typing import Any, cast, NamedTuple, NoReturn, overload, TYPE_CHECKING, Union
 
@@ -140,11 +140,13 @@ from ..source import (
     CallMethodItemSource,
     ChainedSource,
     ConstDictKeySource,
+    ConstDictValueSource,
     ConvertIntSource,
     DictGetItemSource,
     DictSubclassGetItemSource,
     DynamicScalarSource,
     FloatTensorSource,
+    FunctoolsPartialStateSource,
     GetItemSource,
     GlobalSource,
     GradSource,
@@ -281,6 +283,7 @@ from .functions import (
     UserFunctionVariable,
     WrapperUserFunctionVariable,
 )
+from .hashable import _pure_tuple_key_hash, HashableTracker, ordered_key_iteration
 from .higher_order_ops import (
     BaseHOPVariable,
     LocalMapWrappedHigherOrderVariable,
@@ -374,7 +377,6 @@ from .user_defined import (
     is_generic_ctx_manager_cls,
     is_reconstructable_decorator_ctx_manager_clone,
     KeyedJaggedTensorVariable,
-    MutableMappingVariable,
     SimpleNamespaceVariable,
     SourcelessGraphModuleVariable,
     UserDefinedClassVariable,
@@ -976,10 +978,13 @@ def _dict_input_snapshot(value: dict[Any, Any]) -> list[tuple[int, Any, Any]]:
         )
 
 
-def _safe_ordered_dict_key(key: object) -> bool:
+def _safe_ordered_dict_key(key: object, *, allow_mutable_identity: bool = True) -> bool:
     kind = type(key)
     if type(key) is tuple or type(key) is frozenset or type(key) is torch.Size:
-        return all(_safe_ordered_dict_key(item) for item in key)
+        return all(
+            _safe_ordered_dict_key(item, allow_mutable_identity=allow_mutable_identity)
+            for item in key
+        )
     if any(
         kind is t
         for t in (
@@ -998,7 +1003,8 @@ def _safe_ordered_dict_key(key: object) -> bool:
     ):
         return True
     return kind is torch.Tensor or (
-        type(kind) is type
+        allow_mutable_identity
+        and type(kind) is type
         and next(iter_mro_static_attrs(kind, "__hash__"), None) is object.__hash__
         and next(iter_mro_static_attrs(kind, "__eq__"), None) is object.__eq__
     )
@@ -1006,27 +1012,64 @@ def _safe_ordered_dict_key(key: object) -> bool:
 
 def _dict_items_and_order(
     value: dict[Any, Any], source: Source
-) -> tuple[list[tuple[int, Any, Any]], bool]:
+) -> tuple[list[tuple[int, Any, Any]], bool, dict[int, int]]:
     snapshot = _dict_input_snapshot(value)
     value_type: type[Any] = type(value)
     if not issubclass(value_type, collections.OrderedDict):
-        return snapshot, False
+        return snapshot, False, {}
     reordered = any(i != position for i, (position, _, _) in enumerate(snapshot))
-    if not all(_safe_ordered_dict_key(key) for _, key, _ in snapshot):
-        if reordered:
-            # Rebuilding storage can change the order and number of key callbacks.
-            # Leave the entire frame eager before any keys are wrapped or hashed.
-            unimplemented(
-                gb_type="Reordered OrderedDict input with callback-sensitive keys",
-                context="OrderedDict input snapshot",
-                explanation="Dynamo cannot restore an OrderedDict's storage order without potentially invoking user key hashing or equality.",
-                hints=["Construct the OrderedDict inside the compiled function."],
-                skip_frame=True,
-                apply_to_code=False,
+    sensitive_keys = {
+        id(key) for _, key, _ in snapshot if not _safe_ordered_dict_key(key)
+    }
+    if not sensitive_keys:
+        return snapshot, reordered, {}
+    if reordered:
+        # Leave the entire frame eager before any keys are wrapped or hashed.
+        unimplemented(
+            gb_type="Reordered OrderedDict input with callback-sensitive keys",
+            context="OrderedDict input snapshot",
+            explanation="Dynamo cannot restore an OrderedDict's storage order without potentially invoking user key hashing or equality.",
+            hints=["Construct the OrderedDict inside the compiled function."],
+            skip_frame=True,
+            apply_to_code=False,
+        )
+    if is_constant_source(source):
+        source = source.clone(OrderedDictVariable._namespace_guard_source)
+    install_guard(source.make_guard(GuardBuilder.ORDERED_DICT_ORDER_MATCH))
+    pairs = torch._C._dynamo.guards.ordered_dict_key_hashes(value)
+    if (
+        pairs is None
+        or len(pairs) != len(snapshot)
+        or any(key is not entry[1] for (key, _), entry in zip(pairs, snapshot))
+    ):
+        unimplemented(
+            gb_type="OrderedDict keys changed during stored hash capture",
+            context="OrderedDict input snapshot",
+            explanation="Dynamo cannot match the captured keys to their stored hashes.",
+            hints=["Keep the input OrderedDict stable during tracing."],
+            skip_frame=True,
+            apply_to_code=False,
+        )
+    hashes = tuple(h for _, h in pairs)
+    layout = torch._C._dynamo.dict_lookup_layout(value)
+    install_guard(
+        source.make_guard(
+            functools.partial(
+                GuardBuilder.ORDERED_DICT_STORED_HASHES, expected=(hashes, layout)
             )
-        if not is_constant_source(source):
-            install_guard(source.make_guard(GuardBuilder.ORDERED_DICT_ORDER_MATCH))
-    return snapshot, reordered
+        )
+    )
+    return snapshot, reordered, {id(k): h for k, h in pairs if id(k) in sensitive_keys}
+
+
+def _check_ordered_dict_layout(value: object, mapping: ConstDictVariable) -> None:
+    # Deletion can leave two tables with identical entries but different collision probes.
+    layout = torch._C._dynamo.dict_lookup_layout(value)
+    if layout is None or layout != torch._C._dynamo.dict_lookup_layout(mapping.items):
+        if not isinstance(mapping, OrderedDictVariable):
+            raise AssertionError("expected an OrderedDict tracker")
+        mapping.storage_only_items = mapping.items
+        del mapping.items
 
 
 def _build_dict_items(
@@ -1034,9 +1077,15 @@ def _build_dict_items(
     build_key_value: Callable[[int, object, object], tuple[T, VariableTracker]],
     *,
     reordered: bool,
+    stored_hashes: dict[int, int],
 ) -> dict[T, VariableTracker]:
     if not reordered:
-        return dict(build_key_value(i, key, item) for i, key, item in snapshot)
+        with (
+            ordered_key_iteration("identity")
+            if stored_hashes
+            else contextlib.nullcontext()
+        ):
+            return dict(build_key_value(i, key, item) for i, key, item in snapshot)
     entries = [
         (position, *build_key_value(position, key, item))
         for position, key, item in snapshot
@@ -1218,6 +1267,8 @@ class VariableBuilder:
 
     def _call_impl(self, value: object) -> VariableTracker:
         self.tx.output.current_tracer.traced_sources.add(self.source)
+        if type(value) is tuple and isinstance(self.source, ConstDictKeySource):
+            self.tx.output.guard_on_key_order.add(self.source.base)
         if (result := self._reuse_tracked_variable(value)) is not None:
             return result
 
@@ -1627,7 +1678,9 @@ class VariableBuilder:
                 == hook_api.__name__
             ):
                 self.install_guards(GuardBuilder.TYPE_MATCH)
-            snapshot, reordered = _dict_items_and_order(value, self.get_source())
+            snapshot, reordered, stored_hashes = _dict_items_and_order(
+                value, self.get_source()
+            )
             all_const = all(ConstantVariable.is_literal(k) for _, k, _ in snapshot)
 
             # For all_const, we don't have to guard on anything yet. We guard on
@@ -1659,22 +1712,43 @@ class VariableBuilder:
             # HashableTracker class in hashable.py
             def build_key_value(
                 i: int, k: object, v: object
-            ) -> tuple[VariableTracker, VariableTracker]:
+            ) -> tuple[VariableTracker | HashableTracker, VariableTracker]:
                 base = self.get_source()
                 if all_const:
-                    # Preserve key identity for OrderedDict replay, but read values by name.
-                    key_source = ConstDictKeySource(base, i) if ordered else None
-                    key = ConstantVariable.create(k, source=key_source)
                     source_key = k
+                    if (
+                        type(k) is tuple
+                        and (key_hash := _pure_tuple_key_hash(k, {})) is not None
+                    ):
+                        # Literal tuple keys need no child trackers until user code reads them.
+                        key_vt = LazyVariableTracker.create(
+                            k, ConstDictKeySource(base, i), tx=self.tx
+                        )
+                        key = HashableTracker(key_vt, _literal_key=(k, key_hash))
+                    else:
+                        # OrderedDict replay uses the actual key, while value reads use its name.
+                        key_source = ConstDictKeySource(base, i) if ordered else None
+                        key = ConstantVariable.create(k, source=key_source)
                 else:
                     source_key = ConstDictKeySource(base, i)
                     key = LazyVariableTracker.create(k, source_key, tx=self.tx)
-                source_value = DictGetItemSource(base, source_key)
-                res_value = LazyVariableTracker.create(v, source_value, tx=self.tx)
+                    if id(k) in stored_hashes:
+                        key = HashableTracker.from_stored_hash(
+                            key, stored_hashes[id(k)]
+                        )
+                source_value = (
+                    ConstDictValueSource(base, i)
+                    if stored_hashes
+                    else DictGetItemSource(base, source_key)
+                )
+                return key, LazyVariableTracker.create(v, source_value, tx=self.tx)
 
-                return key, res_value
-
-            result = _build_dict_items(snapshot, build_key_value, reordered=reordered)
+            result = _build_dict_items(
+                snapshot,
+                build_key_value,
+                reordered=reordered,
+                stored_hashes=stored_hashes,
+            )
 
             if global_hooks:
                 flags_cls = (
@@ -1709,6 +1783,8 @@ class VariableBuilder:
                     source=self.source,
                 )
 
+            if stored_hashes:
+                _check_ordered_dict_layout(value, result)
             return self.tx.output.side_effects.track_mutable(value, result)
         elif isinstance(value, torch.nn.Module):
             return self.wrap_module(value)
@@ -1774,11 +1850,11 @@ class VariableBuilder:
                     and x.__module__ == "torch"
                 )
                 or
-                # Another commonly used frozenset of types.
-                x in torch.utils._pytree.BUILTIN_TYPES
+                # Recognize pytree types without hashing arbitrary set members.
+                any(x is typ for typ in torch.utils._pytree.BUILTIN_TYPES)
                 or
                 # For activation checkpointing, we could get a frozenset of torch ops.
-                isinstance(x, (OpOverload, OpOverloadPacket))
+                issubclass(type(x), (OpOverload, OpOverloadPacket))
             )
             for x in value
         ):
@@ -1849,8 +1925,48 @@ class VariableBuilder:
             )
             # Preserve cache_hash for SAC context_fn caching
             original_cache_hash = getattr(value, "cache_hash", None)
+            # CPython's partial_new unwraps value in partial(value, ...) only if
+            # value's instance dict was never created. Subclasses qualify too,
+            # before 3.13 only if they keep partial's __call__. Reading
+            # value.__dict__ would create the dict, so read the state from
+            # partial's own __reduce__, whose dict slot is None while it is
+            # unset. CPython merges the native fields, so subclasses that
+            # override func, args or keywords are not flattened.
+            flattenable = False
+            dict_state_source = None
+            native_fields = None
+            value_type = type(value)
+            if all(
+                getattr(value_type, name) is getattr(functools.partial, name)
+                for name in ("func", "args", "keywords")
+            ) and (
+                sys.version_info >= (3, 13)
+                or value_type.__call__ is functools.partial.__call__
+            ):
+                state = functools.partial.__reduce__(value)[2]
+                state_source = FunctoolsPartialStateSource(self.get_source())
+                flattenable = state[3] is None
+                dict_state_source = GetItemSource(state_source, 3)
+                native_keywords = VariableBuilder(
+                    self.tx, GetItemSource(state_source, 2)
+                )(state[2])
+                if not isinstance(native_keywords, ConstDictVariable):
+                    raise AssertionError("Expected dict for partial's native keywords")
+                native_fields = (
+                    VariableBuilder(self.tx, GetItemSource(state_source, 0))(state[0]),
+                    VariableBuilder(self.tx, GetItemSource(state_source, 1))(
+                        state[1]
+                    ).unpack_var_sequence(self.tx),
+                    native_keywords.keys_as_python_constant(),
+                )
             return FunctoolsPartialVariable(
-                func_obj, args, keywords, original_cache_hash=original_cache_hash
+                func_obj,
+                args,
+                keywords,
+                original_cache_hash=original_cache_hash,
+                flattenable=flattenable,
+                dict_state_source=dict_state_source,
+                native_fields=native_fields,
             )
         elif is_typing(value):
             # typing.List, typing.Mapping, etc.
@@ -2693,7 +2809,7 @@ class VariableBuilder:
                 source=self.source,
                 tx=self.tx,
             )
-        elif issubclass(type(value), dict):
+        elif isinstance(value, dict):
             if issubclass(type(value), collections.OrderedDict) and is_constant_source(
                 self.source
             ):
@@ -2711,18 +2827,31 @@ class VariableBuilder:
             # HashableTracker class in hashable.py
             def build_key_value(
                 i: int, k: object, v: object
-            ) -> tuple[VariableTracker, VariableTracker]:
+            ) -> tuple[VariableTracker | HashableTracker, VariableTracker]:
                 base = self.get_source()
                 source_key = ConstDictKeySource(base, i)
-                key = LazyVariableTracker.create(k, source_key, tx=self.tx)
+                key_vt = LazyVariableTracker.create(k, source_key, tx=self.tx)
+                key = (
+                    HashableTracker.from_stored_hash(key_vt, stored_hashes[id(k)])
+                    if id(k) in stored_hashes
+                    else key_vt
+                )
+                source_value = (
+                    ConstDictValueSource(base, i)
+                    if stored_hashes
+                    else DictSubclassGetItemSource(base, source_key)
+                )
+                return key, LazyVariableTracker.create(v, source_value, tx=self.tx)
 
-                source_value = DictSubclassGetItemSource(base, source_key)
-                res_value = LazyVariableTracker.create(v, source_value, tx=self.tx)
-
-                return key, res_value
-
-            snapshot, reordered = _dict_items_and_order(value, self.get_source())
-            kv_items = _build_dict_items(snapshot, build_key_value, reordered=reordered)
+            snapshot, reordered, stored_hashes = _dict_items_and_order(
+                value, self.get_source()
+            )
+            kv_items = _build_dict_items(
+                snapshot,
+                build_key_value,
+                reordered=reordered,
+                stored_hashes=stored_hashes,
+            )
 
             if issubclass(type(value), collections.defaultdict):
                 factory_source = AttrSource(self.source, "default_factory")
@@ -2741,6 +2870,8 @@ class VariableBuilder:
                     else UserDefinedDictVariable
                 )
                 result = udf_cls(value, items=kv_items, source=self.source)
+                if stored_hashes:
+                    _check_ordered_dict_layout(value, result)
             return self.tx.output.side_effects.track_object_existing(
                 value, result, mutation_type_cls=ValueAndAttributeMutationExisting
             )
@@ -2833,15 +2964,11 @@ class VariableBuilder:
                 if not isinstance(value, frozenset):
                     raise AssertionError(f"Expected frozenset, got {type(value)}")
                 result = UserDefinedFrozensetVariable(
-                    value, items=output, source=self.source
+                    value, input_members=output, source=self.source
                 )
             return self.tx.output.side_effects.track_object_existing(
                 value, result, mutation_type_cls=ValueAndAttributeMutationExisting
             )
-        elif issubclass(type(value), MutableMapping):
-            self.install_guards(GuardBuilder.TYPE_MATCH)
-            result = MutableMappingVariable(value, source=self.source)
-            return self.tx.output.side_effects.track_object_existing(value, result)
         elif is_frozen_dataclass(value):
             self.install_guards(GuardBuilder.TYPE_MATCH)
             result = FrozenDataClassVariable(value, source=self.source)
@@ -6321,10 +6448,7 @@ class SourcelessUserDefinedObjectBuilder:
         if options.get("source") is not None:
             raise AssertionError("SourcelessUserDefinedObjectBuilder got a source")
         options["mutation_type"] = ValueMutationNew()
-        value_type = type(value)
-        if issubclass(value_type, MutableMapping):
-            return MutableMappingVariable(value, **options)
-        elif isinstance(value, torch.nn.Module):
+        if isinstance(value, torch.nn.Module):
             return UnspecializedNNModuleVariable(value, **options)
         else:
             return UserDefinedObjectVariable(value, **options)
