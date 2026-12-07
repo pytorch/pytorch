@@ -1593,6 +1593,37 @@ class TestInductorDynamic(DynamicShapesTestCase):
         self.assertIn("ComboKernelGrid", code)
 
     @onlyAccelerator
+    @config.patch(
+        {
+            "combo_kernels": True,
+            "combo_kernel_max_num_args": 2,
+            "triton.cooperative_reductions": True,
+            "split_reductions": False,
+        }
+    )
+    def test_dual_index_dtype_combo_standalone_cooperative(self, device):
+        """A combo partition of a single node is built as a regular kernel. Its int32
+        version can be a cooperative reduction, which uses a workspace, and its int64
+        version, built with hints past int32, not; both must use one merged
+        workspace."""
+
+        def fn(a, b):
+            return a.sum(1), b * 2
+
+        a = torch.randn(4, 2**18, device=device)
+        b = torch.randn(4, 64, device=device)
+        torch._dynamo.mark_dynamic(a, 0)
+        torch._dynamo.mark_dynamic(b, 0)
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter)
+        with config.patch(dual_index_dtype_kernels=True):
+            actual, (code, *_) = run_and_get_code(compiled, a, b)
+        self.assertEqual(actual, fn(a, b), atol=1e-2, rtol=1e-3)
+        self.assertEqual(counter.frame_count, 1)
+        self.assertIn("2147483647", code)
+        self.assertIn("RSPLIT", code)
+
+    @onlyAccelerator
     @serialTest()
     @largeTensorTest("6GB")
     @parametrize("dual", [False, True])
@@ -1625,6 +1656,8 @@ class TestInductorDynamic(DynamicShapesTestCase):
         self.assertEqual(counter.frame_count, 1)
 
     @onlyAccelerator
+    @serialTest()
+    @largeTensorTest("5GB")
     @parametrize("dual", [False, True])
     def test_dual_index_dtype_foreach_past_int32(self, device, dual):
         """test_dual_index_dtype_past_int32 for a foreach combo kernel: a concat of
