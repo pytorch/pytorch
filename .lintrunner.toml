@@ -2197,7 +2197,7 @@ command = [
 code = 'TEST_LINTER'
 include_patterns = [
     'test/**/*.py',
-    'tools/linter/adapters/test_linter_allowlist.json',
+    'tools/linter/adapters/test_linter_allowlist.yaml',
 ]
 command = [
     'python3',
