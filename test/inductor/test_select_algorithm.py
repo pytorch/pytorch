@@ -56,7 +56,6 @@ from torch.profiler import kineto_available
 from torch.testing import FileCheck
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
-    IS_LINUX,
     MI300_ARCH,
     parametrize,
     skipIfRocmArch,
