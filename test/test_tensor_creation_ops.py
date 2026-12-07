@@ -43,7 +43,7 @@ from torch.testing._internal.common_utils import (
 from torch.testing._internal.common_device_type import (
     expectedFailureMeta, instantiate_device_type_tests, deviceCountAtLeast,
     largeTensorTest, precisionOverride, dtypes, skipCPUIf, skipCUDAIf, skipXPU, dtypesIfCUDA,
-    dtypesIfCPU, dtypesIfXPU, skipMeta, onlyAccelerator, expectedFailureXLA, onlyCPU
+    dtypesIfCPU, skipMeta, onlyAccelerator, expectedFailureXLA
 )
 from torch.testing._internal.common_dtype import (
     all_types_and_complex, all_types_and_complex_and, all_types_and, floating_and_complex_types, complex_types,
@@ -1062,9 +1062,6 @@ class TestTensorCreation(TestCase):
     # errors with UBSAN. These casts are deliberate in PyTorch, however, and
     # NumPy may have the same behavior.
     @unittest.skipIf(IS_PPC, "Test is broken on PowerPC, see https://github.com/pytorch/pytorch/issues/39671")
-    # XPU float->int finite conversion differs for int32/int64; see:
-    # https://github.com/intel/torch-xpu-ops/issues/5054
-    @dtypesIfXPU(torch.bool, torch.uint8, torch.int8, torch.int16)
     @dtypes(torch.bool, torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
     def test_float_to_int_conversion_finite(self, device, dtype):
         min = torch.finfo(torch.float).min
@@ -1089,6 +1086,10 @@ class TestTensorCreation(TestCase):
                 vals = (-2, -1.5, -.5, 0, .5, 1.5, 2)
             else:
                 vals = (min, -2, -1.5, -.5, 0, .5, 1.5, 2)
+        elif self.device_type == 'xpu' and dtype in (torch.int32, torch.int64):
+            # out-of-range float->int is UB
+            # note: "min" passes but is also UB
+            vals = (-2, -1.5, -.5, 0, .5, 1.5, 2)
         elif dtype == torch.uint8:
             # Note: CPU max float -> uint8 conversion is divergent
             vals = (min, -2, -1.5, -.5, 0, .5, 1.5, 2)
@@ -1268,39 +1269,6 @@ class TestTensorCreation(TestCase):
                 self.assertEqual(res_out.select(dim, 0), x, atol=0, rtol=0)
                 self.assertEqual(res_out.select(dim, 1), y, atol=0, rtol=0)
                 self.assertEqual(res_out.select(dim, 2), z, atol=0, rtol=0)
-
-    # [1, 1] column views of a [1, N] row have strides [N, 1] and count as
-    # contiguous, so _stack uses the native serial kernel on CPU. The inputs and
-    # the output sit inside larger buffers, so a wrong copy length stays in
-    # bounds and shows up as wrong values.
-    @onlyCPU
-    @dtypes(torch.float, torch.double)
-    def test__stack_size_one_dim_strided_inputs(self, device, dtype):
-        width = 566
-        base = torch.arange(4 * width, device=device, dtype=dtype).view(4, width)
-        a = base[0:1, width - 1:width]
-        b = base[2:3, 7:8]
-        self.assertTrue(a.is_contiguous())
-        self.assertEqual(a.stride(), b.stride())
-
-        buffer = torch.full((4 * width,), -1, device=device, dtype=dtype)
-        out = buffer[:2].view(2, 1, 1)
-        torch._stack((a, b), 0, out=out)
-
-        self.assertEqual(out, torch.stack((a, b), 0), atol=0, rtol=0)
-        self.assertEqual(buffer[2:], torch.full_like(buffer[2:], -1), atol=0, rtol=0)
-
-    # A size-1 stack dim may carry any stride and still be contiguous.
-    @onlyCPU
-    @dtypes(torch.float, torch.double)
-    def test__stack_out_size_one_dim_strided(self, device, dtype):
-        a = torch.full((1, 1), 3, device=device, dtype=dtype)
-        out = torch.zeros(1000, device=device, dtype=dtype).as_strided((1, 1, 1), (999, 1, 1))
-        self.assertTrue(out.is_contiguous())
-
-        torch._stack((a,), 0, out=out)
-
-        self.assertEqual(out, torch.stack((a,), 0), atol=0, rtol=0)
 
     def test_repeat_interleave(self, device):
         x = torch.tensor([0, 1, 2, 3], device=device)
@@ -2462,7 +2430,6 @@ class TestTensorCreation(TestCase):
             self.assertEqual(t[steps - 1], a[steps - 1])
 
     @onlyAccelerator
-    @skipXPU
     @largeTensorTest('16GB')
     def test_range_factories_64bit_indexing(self, device):
         bigint = 2 ** 31 + 1
@@ -2485,7 +2452,8 @@ class TestTensorCreation(TestCase):
         # values wrap mod 2**32. N = 2**32 + 3 is used so that the expected
         # tail [0, 1, 2] differs from unwritten (zero) memory.
         for bigint in (2 ** 32 + 3, 2 ** 33 + 1):
-            free, _ = torch.cuda.mem_get_info(device)
+            torch.accelerator.empty_cache()
+            free, _ = torch.accelerator.get_memory_info(device)
             if free < bigint * 4 + (3 << 30):
                 continue
             t = torch.arange(bigint, dtype=torch.int32, device=device)
@@ -3015,6 +2983,55 @@ class TestTensorCreation(TestCase):
         self.assertNotEqual(torch.tensor(n, device=device), n_astensor)
 
 
+class TestTensorCreationCpuOnly(TestCase):
+    hw_classification = HardwareClassification.CPU
+    exact_dtype = True
+
+    # [1, 1] column views of a [1, N] row have strides [N, 1] and count as
+    # contiguous, so _stack uses the native serial kernel on CPU. The inputs and
+    # the output sit inside larger buffers, so a wrong copy length stays in
+    # bounds and shows up as wrong values.
+    @dtypes(torch.float, torch.double)
+    def test__stack_size_one_dim_strided_inputs(self, device, dtype):
+        width = 566
+        base = torch.arange(4 * width, device=device, dtype=dtype).view(4, width)
+        a = base[0:1, width - 1:width]
+        b = base[2:3, 7:8]
+        self.assertTrue(a.is_contiguous())
+        self.assertEqual(a.stride(), b.stride())
+
+        buffer = torch.full((4 * width,), -1, device=device, dtype=dtype)
+        out = buffer[:2].view(2, 1, 1)
+        torch._stack((a, b), 0, out=out)
+
+        self.assertEqual(out, torch.stack((a, b), 0), atol=0, rtol=0)
+        self.assertEqual(buffer[2:], torch.full_like(buffer[2:], -1), atol=0, rtol=0)
+
+    # A size-1 stack dim may carry any stride and still be contiguous.
+    @dtypes(torch.float, torch.double)
+    def test__stack_out_size_one_dim_strided(self, device, dtype):
+        a = torch.full((1, 1), 3, device=device, dtype=dtype)
+        out = torch.zeros(1000, device=device, dtype=dtype).as_strided((1, 1, 1), (999, 1, 1))
+        self.assertTrue(out.is_contiguous())
+
+        torch._stack((a,), 0, out=out)
+
+        self.assertEqual(out, torch.stack((a,), 0), atol=0, rtol=0)
+
+    # The serial stack kernel ignores strides, so it can only use contiguous tensors.
+    @dtypes(torch.float, torch.double)
+    def test__stack_noncontiguous(self, device, dtype):
+        x = torch.arange(12, device=device, dtype=dtype).view(4, 3)
+        transposed = x.t()
+        expanded = x[:1].expand(4, 3)
+        for inputs in ((transposed,), (transposed, transposed), (expanded,)):
+            self.assertEqual(torch._stack(inputs, 0), torch.stack(inputs, 0), atol=0, rtol=0)
+
+        out = torch.empty(1, 3, 4, device=device, dtype=dtype).transpose(1, 2)
+        torch._stack((x,), 0, out=out)
+        self.assertEqual(out, torch.stack((x,), 0), atol=0, rtol=0)
+
+
 @instantiate_parametrized_tests
 class TestTensorCreationGeneric(TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -3321,6 +3338,47 @@ class TestTensorCreationGeneric(TestCase):
         self.assertEqual(torch.tensor(n, dtype=torch.float64), n_astensor)
         n_astensor[0][1] = 250.8
         self.assertNotEqual(torch.tensor(n, dtype=torch.float64), n_astensor)
+
+    @parametrize("dtype", [torch.uint8, torch.uint16, torch.uint32])
+    def test_unsigned_scalar_ingestion_wrapping(self, dtype):
+        maximum = torch.iinfo(dtype).max
+        for value, wrapped in ((-1, maximum), (-maximum, 1), (0, 0), (maximum, maximum)):
+            expected = torch.tensor([wrapped], dtype=dtype)
+            self.assertEqual(torch.tensor([value], dtype=dtype), expected)
+            assigned = torch.zeros(1, dtype=dtype)
+            assigned[0] = value
+            self.assertEqual(assigned, expected)
+            self.assertEqual(torch.full((1,), value, dtype=dtype), expected)
+
+    @parametrize("dtype", [torch.uint8, torch.uint16, torch.uint32])
+    @parametrize("negative", [False, True])
+    def test_unsigned_scalar_ingestion_overflow(self, dtype, negative):
+        value = torch.iinfo(dtype).max + 1
+        if negative:
+            value = -value
+        with self.assertRaisesRegex(RuntimeError, "overflow"):
+            torch.tensor([value], dtype=dtype)
+        assigned = torch.zeros(1, dtype=dtype)
+        with self.assertRaisesRegex(RuntimeError, "overflow"):
+            assigned[0] = value
+        with self.assertRaisesRegex(RuntimeError, "overflow"):
+            torch.full((1,), value, dtype=dtype)
+
+    def test_uint64_scalar_assignment_rejects_negative(self):
+        assigned = torch.zeros(1, dtype=torch.uint64)
+        with self.assertRaisesRegex(OverflowError, "negative.*unsigned"):
+            assigned[0] = -1
+        self.assertEqual(assigned, torch.zeros_like(assigned))
+
+    def test_uint64_scalar_full_preserves_wrapping(self):
+        expected = torch.tensor(
+            [torch.iinfo(torch.uint64).max], dtype=torch.uint64)
+        self.assertEqual(
+            torch.full((1,), -1, dtype=torch.uint64), expected)
+
+    def test_uint64_scalar_constructor_rejects_negative(self):
+        with self.assertRaisesRegex(OverflowError, "negative.*unsigned"):
+            torch.tensor([-1], dtype=torch.uint64)
 
 class TestTensorCreationCudaOnly(TestCase):
     hw_classification = HardwareClassification.CUDA
@@ -4735,6 +4793,7 @@ class TestAsArrayCpuOnly(_TestAsArrayBase):
 
 
 instantiate_device_type_tests(TestTensorCreation, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestTensorCreationCpuOnly, globals(), only_for="cpu")
 instantiate_device_type_tests(TestTensorCreationCudaOnly, globals(), only_for="cuda")
 instantiate_device_type_tests(TestRandomTensorCreation, globals(), allow_xpu=True)
 instantiate_device_type_tests(TestRandomTensorCreationCpuOnly, globals(), only_for="cpu")
