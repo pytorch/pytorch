@@ -2314,8 +2314,15 @@ for warning in w:
         self.assertEqual(shape, expected)
 
     @skipIfTorchVersionLessThan(2, 10)
-    def test_my_sum(self, device):
-        import libtorch_agn_2_10 as libtorch_agnostic
+    @parametrize(
+        "target",
+        [
+            subtest("2_10"),
+            subtest("2_16", decorators=[skipIfTorchVersionLessThan(2, 16)]),
+        ],
+    )
+    def test_my_sum(self, device, target):
+        libtorch_agnostic = importlib.import_module(f"libtorch_agn_{target}")
 
         t = torch.randn(3, 4, 5, device=device)
 

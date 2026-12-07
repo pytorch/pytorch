@@ -3990,7 +3990,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(out, "direct")
 
     def test_mutable_mapping_dict_update(self):
-        """Test that MutableMappingVariable handles __dict__ updates correctly."""
+        """Test that MutableMapping subclasses handle __dict__ updates correctly."""
         from collections import OrderedDict
 
         class CustomMapping(OrderedDict):
@@ -7144,6 +7144,29 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         res = opt_fn(x)
         self.assertTrue(same(ref, res))
         self.assertEqual(cnts.frame_count, 1)
+
+    def test_typing_typevar_construct(self):
+        def fn(x):
+            T = typing.TypeVar("T")
+            B = typing.TypeVar("B", bound=int, covariant=True)
+            C = typing.TypeVar("C", int, str)
+            try:
+                typing.TypeVar("E", int)
+            except TypeError:
+                x = x + 1
+            return x + 1, T, B, C, list[T]
+
+        x = torch.randn(3)
+        ref = fn(x)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(ref[0], res[0])
+        _, T, B, C, alias = res
+        self.assertEqual(T.__name__, "T")
+        self.assertEqual(T.__module__, __name__)
+        self.assertIs(B.__bound__, int)
+        self.assertTrue(B.__covariant__)
+        self.assertEqual(C.__constraints__, (int, str))
+        self.assertIs(alias.__parameters__[0], T)
 
     def test_typing_union_and_optional(self):
         def fn(x):
@@ -11996,7 +12019,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         def fn(x):
             return x + 1
 
-        guard_manager = torch._dynamo.guards.RootGuardManager()
+        guard_manager = torch._C._dynamo.guards.RootGuardManager()
         guard_manager.add_lambda_guard(lambda L: isinstance(L["x"], int), [], None)
 
         def injected(x):
@@ -12021,7 +12044,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         def fn(x):
             return x + 1
 
-        guard_manager_bool = torch._dynamo.guards.RootGuardManager()
+        guard_manager_bool = torch._C._dynamo.guards.RootGuardManager()
         guard_manager_bool.add_lambda_guard(
             lambda L: isinstance(L["x"], bool), [], None
         )
@@ -12029,13 +12052,13 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         def injected_bool(x: bool):
             return x + 102
 
-        guard_manager_int = torch._dynamo.guards.RootGuardManager()
+        guard_manager_int = torch._C._dynamo.guards.RootGuardManager()
         guard_manager_int.add_lambda_guard(lambda L: isinstance(L["x"], int), [], None)
 
         def injected_int(x: int):
             return x + 42
 
-        guard_manager_tensor = torch._dynamo.guards.RootGuardManager()
+        guard_manager_tensor = torch._C._dynamo.guards.RootGuardManager()
         guard_manager_tensor.add_lambda_guard(
             lambda L: isinstance(L["x"], torch.Tensor), [], None
         )
@@ -12043,7 +12066,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         def injected_tensor(x: torch.Tensor):
             return x + 100
 
-        guard_manager_str = torch._dynamo.guards.RootGuardManager()
+        guard_manager_str = torch._C._dynamo.guards.RootGuardManager()
         guard_manager_str.add_lambda_guard(lambda L: isinstance(L["x"], str), [], None)
 
         def injected_str(x: str):
@@ -12119,7 +12142,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         def fn(x):
             return x + 1
 
-        guard_manager_bool = torch._dynamo.guards.RootGuardManager()
+        guard_manager_bool = torch._C._dynamo.guards.RootGuardManager()
         guard_manager_bool.add_lambda_guard(
             lambda L: isinstance(L["x"], bool), ["isinstance(L['x'], bool)"], None
         )
@@ -14310,10 +14333,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             torch.use_deterministic_algorithms(prior, warn_only=prior_warn_only)
 
     def _restore_deterministic_state(self):
-        # torch.use_deterministic_algorithms would also overwrite Inductor's
-        # flag, so restore the two separately.
-        prior = torch.are_deterministic_algorithms_enabled()
-        prior_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+        prior, prior_warn_only = torch._C._get_deterministic_algorithms_default()
         prior_inductor = torch._inductor.config.deterministic
 
         def restore():
@@ -14353,14 +14373,13 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertGreaterEqual(len(seen), 2)  # forward and backward
         self.assertTrue(all(seen), seen)
 
-    def test_set_deterministic_debug_mode_sets_inductor_flag(self):
-        # An alternative interface to torch.use_deterministic_algorithms, which
-        # also sets Inductor's flag.
+    def test_set_deterministic_debug_mode_controls_inductor_mode(self):
         self._restore_deterministic_state()
-        torch.set_deterministic_debug_mode("warn")
-        self.assertTrue(torch._inductor.config.deterministic)
-        torch.set_deterministic_debug_mode("default")
-        self.assertFalse(torch._inductor.config.deterministic)
+        with torch._inductor.config.patch(deterministic=False):
+            torch.set_deterministic_debug_mode("warn")
+            self.assertTrue(torch._inductor.config.deterministic_mode_enabled())
+            torch.set_deterministic_debug_mode("default")
+            self.assertFalse(torch._inductor.config.deterministic_mode_enabled())
 
     def test_deterministic_algorithms_warn_only_compile_time_value(self):
         prior = torch.are_deterministic_algorithms_enabled()
@@ -14713,7 +14732,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         expected: typing.Optional[str] = None
 
     def test_guards_cse_pass_single(self):
-        from torch._dynamo.guards import PyExprCSEPass
+        from torch._dynamo._guard_codegen import PyExprCSEPass
 
         testcase = self.CSETestCase
         testcases = [
@@ -14757,7 +14776,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             self.assertEqual(expr, expected)
 
     def test_guards_cse_pass_multiple(self):
-        from torch._dynamo.guards import PyExprCSEPass
+        from torch._dynamo._guard_codegen import PyExprCSEPass
 
         testcase = self.CSETestCase
         testcases = [
@@ -14793,7 +14812,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             self.assertEqual(expr, expected)
 
     def test_guard_function_builder_with_cse(self):
-        from torch._dynamo.guards import build_guard_function
+        from torch._dynamo._guard_codegen import build_guard_function
 
         exprs = [
             "x[0].a < x[1].a * (3 - x[2].a)",
