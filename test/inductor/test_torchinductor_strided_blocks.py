@@ -64,17 +64,34 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._triton import has_triton_stable_tma_api
 
 
-try:
-    from . import test_torchinductor
-except ImportError:
-    import test_torchinductor
-
-
 skip_windows_ci(__name__, __file__)
 
 importlib.import_module("filelock")
 
 max_block: int = TRITON_MAX_BLOCK["X"]
+
+
+def skip_if_triton_cpu(fn):
+    reason = "Triton CPU not supported"
+
+    def decorator(fn):
+        @functools.wraps(fn)
+        def wrapper(self, device, *args, **kwargs):
+            if torch.device(device).type == "cpu" and config.cpu_backend == "triton":
+                raise unittest.SkipTest(reason)
+            return fn(self, device, *args, **kwargs)
+
+        return wrapper
+
+    if callable(fn):
+        return decorator(fn)
+    reason = fn
+    return decorator
+
+
+def xfail_if_triton_cpu(fn):
+    fn._expected_failure_triton_cpu = True
+    return fn
 
 
 def _get_no_split_threshold(device) -> int:
@@ -556,7 +573,7 @@ class TritonBlockPointerTest(BlockDescriptorTestBase):
             subtest(
                 arg_values=((2, 4 * max_block), (2, 3 * max_block), None, None, True),
                 decorators=[
-                    test_torchinductor.skip_if_triton_cpu("Triton CPU: slow test"),
+                    skip_if_triton_cpu("Triton CPU: slow test"),
                 ],
             ),  # Inner dim multiple of max_block
         ],
@@ -831,9 +848,7 @@ class TritonBlockPointerTest(BlockDescriptorTestBase):
                 (3 * max_block, 2),
                 3,
                 2,
-                extra_decorators=[
-                    test_torchinductor.skip_if_triton_cpu("Triton CPU: slow test")
-                ],
+                extra_decorators=[skip_if_triton_cpu("Triton CPU: slow test")],
             ),
             ((2, 3 * max_block), 2, 2),  # Multiple of max block. Uses loops.
             # 2-kernel split xfails TMA; on SM100+ uses single persistent kernel and passes.
@@ -1073,9 +1088,7 @@ class TritonBlockPointerTest(BlockDescriptorTestBase):
                     3,
                     2,
                 ),
-                decorators=[
-                    test_torchinductor.skip_if_triton_cpu("Triton CPU: slow test")
-                ],
+                decorators=[skip_if_triton_cpu("Triton CPU: slow test")],
             ),  # 4D tensor with 1 discontiguous dim (1).
             (
                 (3, 11, 13, 7),
@@ -1268,7 +1281,7 @@ class TritonBlockPointerTest(BlockDescriptorTestBase):
         # Check for 2 reduction dimensions.
         self._assert_reduction_ndims(code, 2)
 
-    @test_torchinductor.skip_if_triton_cpu("Triton CPU: slow test")
+    @skip_if_triton_cpu("Triton CPU: slow test")
     def test_welford_non_block_pointer(
         self,
         device,
@@ -1375,7 +1388,7 @@ class TritonBlockPointerTest(BlockDescriptorTestBase):
             for i in range(ndims):
                 self.assertIn(f"for r{i}_offset in tl.range(0, r{i}_numel", code)
 
-    @test_torchinductor.skip_if_triton_cpu  # Illegal instruction  File; cannot xfail because it crashes process
+    @skip_if_triton_cpu  # Illegal instruction  File; cannot xfail because it crashes process
     def test_2d_reduction_multi_kernel(self, device):
         """
         Test a 2D reduction in multi kernel mode.
@@ -1507,7 +1520,7 @@ class TritonBlockPointerTest(BlockDescriptorTestBase):
         self._assert_reduction_ndims(code, 2 if tile_reductions else 1)
 
     # FIXME: fails for Triton CPU. Tiling does not contain YBLOCK.
-    @test_torchinductor.xfail_if_triton_cpu
+    @xfail_if_triton_cpu
     @xfail_if_tensor_descriptor
     def test_reduction_padded_output_tiling(self, device):
         """
@@ -1743,7 +1756,7 @@ class TritonBlockPointerTest(BlockDescriptorTestBase):
     # so an output buffer is not needed to store the immediate result of the
     # bernoulli operation
     # TODO: fails for triton CPU "Failed to convert to LLVM IR"
-    @test_torchinductor.xfail_if_triton_cpu
+    @xfail_if_triton_cpu
     @xfail_if_cpu_tensor_descriptor
     # Disable split_reductions on this test for now due to the interaction with LOAF
     @config.patch(split_reductions=False)
@@ -1970,9 +1983,7 @@ class TritonBlockPointerTest(BlockDescriptorTestBase):
             [True, True, False],
             # Boundary check in all dimensions
             # skip triton_cpu very slow test > 1000s
-            subtest(
-                [False, False, True], decorators=[test_torchinductor.skip_if_triton_cpu]
-            ),
+            subtest([False, False, True], decorators=[skip_if_triton_cpu]),
         ],
     )
     @xfail_if_tensor_descriptor
