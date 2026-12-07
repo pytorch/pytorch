@@ -1812,6 +1812,11 @@ class MixOrderReductionTest(TestBase):
     def test_padded_outer_reduction_feeds_mm(self):
         if not inductor_config.triton.mix_order_reduction:
             self.skipTest("Mix order reduction not enabled")
+        # Reduction.num_splits splits no outer reduction with num_sm * 64 or
+        # more outputs.
+        num_sm = DeviceProperties.create(torch.device(GPU_TYPE)).multi_processor_count
+        if 2200 >= num_sm * 64:
+            self.skipTest("Too few SMs to split the outer reduction")
 
         w = _small_ints((1100, 8))
 
@@ -1819,8 +1824,6 @@ class MixOrderReductionTest(TestBase):
             t = x * dy
             return t.sum((1, 2)), (t.sum(0) + 1) @ w
 
-        # Reduction.num_splits splits no outer reduction with num_sm * 64 or
-        # more outputs; 2200 stays below that on the CI GPUs (L4 has 58 SMs).
         args = [_small_ints((4096, 2, 1100)) for _ in range(2)]
         act, code = self.compile_with_outer_split(f, args, 2200, True)
         self.assertEqual(act, f(*args))
