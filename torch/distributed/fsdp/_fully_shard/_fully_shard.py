@@ -795,6 +795,11 @@ class FSDPModule:
                 "The custom comm would be ambiguous across groups with different meshes."
             )
         for fsdp_param_group in state._fsdp_param_groups:
+            if fsdp_param_group._parameter_major_output is not None:
+                raise RuntimeError(
+                    "Unsharded parameters view the output of the parameter-major "
+                    "all-gather comm, so it cannot be replaced after the first unshard"
+                )
             fsdp_param_group._all_gather_comm = comm
 
     def set_custom_reduce_scatter(self, comm: ReduceScatter) -> None:

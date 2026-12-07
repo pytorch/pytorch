@@ -161,24 +161,17 @@ class AllGather(Comm):
     back, fill the ``r``-th of ``group.size()`` equal chunks, and FSDP gathers in
     place and copies each parameter out of the output.
 
-    A comm whose collective can write each input's shards contiguously sets
-    ``writes_parameter_major_output``. FSDP then calls it out of place with
-    ``input_split_sizes`` and expects the output to hold, for each input in
-    order, its shards from rank 0 to the last rank, back to back. For a
-    ``Shard(0)`` parameter that is its unsharded data, so the unsharded
-    parameter views the output instead of being copied out of it, and the
-    output becomes the group's unsharded storage.
-
-    FSDP owns that storage by default: it calls ``allocate`` once and frees and
-    re-allocates the storage on reshard and unshard, so ``allocate`` must return
-    a contiguous tensor with resizable storage. A comm that keeps owning the
-    memory, e.g. memory registered with its peers, sets ``owns_output``:
-    ``allocate`` must then return the same memory on every unshard of the
-    group, and FSDP calls ``release_output`` on reshard instead of freeing it.
+    A comm that sets ``writes_parameter_major_output`` instead writes, for each
+    input in order, its shards from rank 0 to the last rank, back to back. For a
+    group whose parameters are all ``Shard(0)`` without all-gather extensions and
+    share one all-gather dtype, FSDP calls ``allocate`` once, and the unsharded
+    parameters view that output, which stays the comm's memory: FSDP passes it,
+    with ``input_split_sizes``, to every all-gather of the group, gathering out
+    of place, and calls ``release_output`` on reshard. Other groups use the
+    rank-major call. One such comm instance serves one group.
     """
 
     writes_parameter_major_output: bool = False
-    owns_output: bool = False
 
     @abstractmethod
     def __call__(
@@ -187,13 +180,15 @@ class AllGather(Comm):
         input_tensor: torch.Tensor,
         group: dist.ProcessGroup,
         async_op: bool = False,
+        *,
+        input_split_sizes: list[int] | None = None,
     ) -> dist.Work | None: ...
 
     def release_output(self, output_tensor: torch.Tensor) -> None:
         """
-        For a comm that ``owns_output``: FSDP no longer reads ``output_tensor``
-        once the current stream reaches this call, so the comm may reuse its
-        memory after that point.
+        For a parameter-major output: FSDP no longer reads ``output_tensor`` once
+        the current stream reaches this call, so the comm may reuse its memory
+        after that point until the group's next all-gather into it.
         """
 
 

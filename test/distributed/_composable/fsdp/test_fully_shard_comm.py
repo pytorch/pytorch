@@ -4279,15 +4279,26 @@ class _GroupedPerParameterAllGather(AllGather):
     writes_parameter_major_output = True
 
     def __init__(self) -> None:
-        self.num_calls = 0
+        self.num_parameter_major_calls = 0
+        self.num_releases = 0
 
     def allocate(self, size, *, dtype, device):
         return torch.empty(*size, dtype=dtype, device=device)
 
     def __call__(
-        self, output_tensor, input_tensor, group, async_op=False, *, input_split_sizes
+        self,
+        output_tensor,
+        input_tensor,
+        group,
+        async_op=False,
+        *,
+        input_split_sizes=None,
     ):
-        self.num_calls += 1
+        if input_split_sizes is None:
+            return dist.all_gather_into_tensor(
+                output_tensor, input_tensor, group=group, async_op=async_op
+            )
+        self.num_parameter_major_calls += 1
         world_size = group.size()
         outputs = torch.split(
             output_tensor, [n * world_size for n in input_split_sizes]
@@ -4299,25 +4310,7 @@ class _GroupedPerParameterAllGather(AllGather):
         work.wait()
         return None
 
-
-class _OwnedOutputAllGather(_GroupedPerParameterAllGather):
-    """Keeps one output buffer, as a comm that registers its memory with its peers."""
-
-    owns_output = True
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.buffer: torch.Tensor | None = None
-        self.num_releases = 0
-
-    def allocate(self, size, *, dtype, device):
-        if self.buffer is None:
-            self.buffer = torch.empty(*size, dtype=dtype, device=device)
-        return self.buffer
-
     def release_output(self, output_tensor):
-        if output_tensor.data_ptr() != self.buffer.data_ptr():
-            raise AssertionError("FSDP released memory this comm does not own")
         self.num_releases += 1
 
 
@@ -4349,6 +4342,12 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
             fully_shard(m, **kwargs)
         return ref_model, model, dim
 
+    def _set_comms(self, model) -> list[_GroupedPerParameterAllGather]:
+        comms = [_GroupedPerParameterAllGather() for _ in range(4)]
+        for module, comm in zip([*list(model)[:3], model], comms):
+            module.set_custom_all_gather(comm)
+        return comms
+
     def _assert_parity(self, ref_model, model, dim, num_iters=3, unshard_async=False):
         ref_optim = torch.optim.SGD(ref_model.parameters(), lr=1e-2)
         optim = torch.optim.SGD(model.parameters(), lr=1e-2)
@@ -4371,13 +4370,10 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
             )
 
     @skip_if_lt_x_gpu(2)
-    @parametrize("owns_output", [False, True])
     @parametrize("shard_dim", [0, 1])
     @parametrize("reshard_after_forward", [True, False])
     @parametrize("mixed_precision", [False, True])
-    def test_parity(
-        self, owns_output, shard_dim, reshard_after_forward, mixed_precision
-    ):
+    def test_parity(self, shard_dim, reshard_after_forward, mixed_precision):
         mp_policy = (
             MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
             if mixed_precision
@@ -4386,48 +4382,31 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
         ref_model, model, dim = self._models(
             shard_dim, mp_policy, reshard_after_forward
         )
-        comm_cls = (
-            _OwnedOutputAllGather if owns_output else _GroupedPerParameterAllGather
-        )
-        comms = [comm_cls() for _ in range(4)]
-        for module, comm in zip([*list(model)[:3], model], comms):
-            module.set_custom_all_gather(comm)
-        storage_ptrs: list[tuple[bool, bool]] = []
-
-        def check_views(module, args, output):
-            group = fully_shard.state(module)._fsdp_param_group
-            pm_output = group._parameter_major_all_gather_output.tensor
-            for fsdp_param in group.fsdp_params:
-                views = fsdp_param.all_gather_outputs_view_group_output
-                same_storage = (
-                    fsdp_param.unsharded_param.untyped_storage().data_ptr()
-                    == pm_output.untyped_storage().data_ptr()
-                )
-                storage_ptrs.append((views, same_storage))
-
-        model[0].register_forward_hook(check_views)
+        comms = self._set_comms(model)
         self._assert_parity(ref_model, model, dim)
-        self.assertTrue(all(c.num_calls > 0 for c in comms))
-        # Every Shard(0) parameter views the output; Shard(1) weights copy theirs
-        self.assertEqual(
-            {views for views, _ in storage_ptrs},
-            {True} if shard_dim == 0 else {True, False},
-        )
-        self.assertTrue(all(same for views, same in storage_ptrs if views))
-        output = fully_shard.state(
-            model[0]
-        )._fsdp_param_group._parameter_major_all_gather_output
-        if owns_output:
-            self.assertGreater(comms[0].num_releases, 0)
-        elif reshard_after_forward:
-            # FSDP frees the storage that the unsharded parameters view on reshard
-            self.assertEqual(output.tensor.untyped_storage().size(), 0)
+        for module in [*list(model)[:3], model]:
+            group = fully_shard.state(module)._fsdp_param_group
+            output = group._parameter_major_output
+            if shard_dim == 1:
+                # Shard(1) weights make the whole group use the rank-major all-gather
+                self.assertIsNone(output)
+                continue
+            for fsdp_param in group.fsdp_params:
+                self.assertEqual(
+                    fsdp_param.unsharded_param.untyped_storage().data_ptr(),
+                    output.untyped_storage().data_ptr(),
+                )
+        num_calls = [c.num_parameter_major_calls for c in comms]
+        num_releases = [c.num_releases for c in comms]
+        if shard_dim == 1:
+            self.assertEqual(num_calls + num_releases, [0] * 8)
+        else:
+            self.assertTrue(all(n > 0 for n in num_calls + num_releases))
 
     @skip_if_lt_x_gpu(2)
     def test_explicit_async_unshard(self):
         ref_model, model, dim = self._models(shard_dim=0)
-        for module in [*list(model)[:3], model]:
-            module.set_custom_all_gather(_GroupedPerParameterAllGather())
+        self._set_comms(model)
         self._assert_parity(ref_model, model, dim, unshard_async=True)
 
     @skip_if_lt_x_gpu(2)
@@ -4436,35 +4415,16 @@ class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
         for m in (ref_model, model):
             for block in list(m)[:3]:
                 checkpoint(block)
-        for module in [*list(model)[:3], model]:
-            module.set_custom_all_gather(_GroupedPerParameterAllGather())
+        self._set_comms(model)
         self._assert_parity(ref_model, model, dim)
-
-    @skip_if_lt_x_gpu(2)
-    def test_owned_output_must_stay(self):
-        _, model, dim = self._models(shard_dim=0)
-
-        class MovingOutputAllGather(_OwnedOutputAllGather):
-            def allocate(self, size, *, dtype, device):
-                return torch.empty(*size, dtype=dtype, device=device)
-
-            def release_output(self, output_tensor):
-                pass
-
-        model.set_custom_all_gather(MovingOutputAllGather())
-        loss = model(torch.randn(4, dim, device=device)).sum()
-        # Backward unshards the root again, into memory the comm moved
-        with self.assertRaisesRegex(RuntimeError, "must return the same memory"):
-            loss.backward()
 
     @skip_if_lt_x_gpu(2)
     def test_replacing_comm_after_unshard_raises(self):
         _, model, dim = self._models(shard_dim=0)
         model.set_custom_all_gather(_GroupedPerParameterAllGather())
         model(torch.randn(4, dim, device=device)).sum().backward()
-        model.set_custom_all_gather(_GroupedPerParameterAllGather())
         with self.assertRaisesRegex(RuntimeError, "cannot be replaced"):
-            model(torch.randn(4, dim, device=device))
+            model.set_custom_all_gather(_GroupedPerParameterAllGather())
 
 
 instantiate_parametrized_tests(TestFullyShardParameterMajorAllGather)
