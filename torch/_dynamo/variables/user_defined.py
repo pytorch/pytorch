@@ -12,7 +12,6 @@ The key classes are:
   - UserDefinedTupleVariable: For tuple subclasses
   - UserDefinedExceptionObjectVariable: For exception subclasses
   - FrozenDataClassVariable: Special handling of frozen dataclasses
-  - MutableMappingVariable: For collections.abc.MutableMapping subclasses
 
 Dynamo specializes to VariableTracker subclasses like FrozenDataClassVariable if available; if no
 subclass qualifies, it falls back to UserDefinedObjectVariable.
@@ -66,6 +65,7 @@ from ..guards import (
     install_guard,
     install_not_in_instance_dict_guard,
     is_portable_function_guard,
+    strip_local_scope,
 )
 from ..source import (
     AttrSource,
@@ -138,7 +138,7 @@ from .constant import (
     IntConstantVariable,
     StrConstantVariable,
 )
-from .dicts import ConstDictVariable, OrderedDictVariable, pydict_check
+from .dicts import ConstDictVariable, OrderedDictVariable
 from .exception import ExceptionVariable
 from .hashable import HashableTracker
 from .lists import DequeVariable, ListVariable, TupleVariable
@@ -147,8 +147,10 @@ from .object_protocol import (
     generic_is_true,
     guard_mro_absent,
     is_nb_not_implemented,
+    mappingproxy_check_mapping,
     mro_attr_source,
     mro_lookup,
+    pydict_check,
     pynumber_as_ssize_t,
     pynumber_index,
     repr_guard,
@@ -1671,7 +1673,16 @@ class UserDefinedClassVariable(UserDefinedVariable):
             # Constant-folded constructors can consume mapping insertion order.
             for arg in [*args, *kwargs.values()]:
                 if isinstance(arg, variables.ConstDictVariable):
-                    arg.install_dict_order_guard(tx)
+                    name = strip_local_scope(arg.source.name) if arg.source else "dict"
+                    arg.install_dict_order_guard(
+                        tx,
+                        recompile_hint=(
+                            f"`Dynamo specialized on the result of the "
+                            f"`{self.value.__qualname__}(...)` call evaluated with `{name}`. "
+                            f"`{name}` must keep the same keys in the same order for that "
+                            "specialization to apply."
+                        ),
+                    )
             # constant fold
             return VariableTracker.build(
                 tx,
@@ -1816,10 +1827,47 @@ class UserDefinedClassVariable(UserDefinedVariable):
             # The first arg, a callable (the ctor below will assert on types)
             fn = args[0]
             rest_args = args[1:]
+            if isinstance(fn, variables.functions.FunctoolsPartialVariable):
+                inner_func, inner_args, inner_keywords = fn.native_fields or (
+                    fn.func,
+                    fn.args,
+                    fn.keywords,
+                )
+                if fn.dict_state_source is not None:
+                    # Guard the flatten decision both ways: the dict state is
+                    # None while the instance dict is unset, a dict once set.
+                    tx.output.current_tracer.traced_sources.add(fn.dict_state_source)
+                    install_guard(
+                        fn.dict_state_source.make_guard(GuardBuilder.TYPE_MATCH)
+                    )
+                # CPython fills an inner partial's functools.Placeholder slots
+                # (3.14+) with the outer args. Dynamo does not model that, so
+                # such partials are left wrapped.
+                placeholder = getattr(functools, "Placeholder", None)
+                if (
+                    fn.flattenable
+                    and not tx.output.side_effects.is_attribute_mutation(fn)
+                    and not (
+                        placeholder is not None
+                        and any(
+                            isinstance(v := arg.realize(), UserDefinedObjectVariable)
+                            and v.value is placeholder
+                            for arg in inner_args
+                        )
+                    )
+                ):
+                    # Like CPython's partial_new, merge a nested partial into
+                    # the new one instead of wrapping it.
+                    rest_args = inner_args + rest_args
+                    kwargs = {**inner_keywords, **kwargs}
+                    fn = inner_func
             # guards for the produced FunctoolsPartialVariable are installed in FunctoolsPartialVariable ctor from the
             # args and keywords
+            # A partial created while tracing has no instance dict unless
+            # setattr is traced on it, which the is_attribute_mutation check
+            # above sees, so it is not flattened.
             return variables.functions.FunctoolsPartialVariable(  # noqa: RVT001
-                fn, args=rest_args, keywords=kwargs
+                fn, args=rest_args, keywords=kwargs, flattenable=True
             )
         elif self.value is warnings.catch_warnings and not args:
             return variables.CatchWarningsCtxManagerVariable.create(tx, kwargs)
@@ -2198,12 +2246,12 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 seed = None
             random_object = random.Random(seed)
             return SourcelessUserDefinedObjectBuilder.create(tx, random_object)
-        elif self.value is types.MappingProxyType and len(args) == 1:
-            # types.MappingProxyType is a read-only proxy of the dict. If the
-            # original dict changes, the changes are reflected in proxy as well.
-            dict_arg = args[0]
-            if isinstance(dict_arg, ConstDictVariable):
-                return variables.MappingProxyVariable(dict_arg)
+        elif self.value is types.MappingProxyType and len(args) == 1 and not kwargs:
+            # mappingproxy_new: a read-only view of any mapping, so changes to
+            # the mapping show through the proxy.
+            # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/descrobject.c (mappingproxy_new)
+            mappingproxy_check_mapping(tx, args[0])
+            return variables.MappingProxyVariable(args[0])
         elif SideEffects.cls_supports_mutation_side_effects(self.value) and (
             self.source or torch._dynamo.config.enable_trace_load_build_class
         ):
@@ -6113,36 +6161,6 @@ class StructSequenceVariable(UserDefinedTupleVariable):
             tx,
             f"{self.tuple_cls.__module__}.{self.tuple_cls.__qualname__}({items})",
         )
-
-
-class MutableMappingVariable(UserDefinedObjectVariable):
-    def __init__(self, value: object, **kwargs: Any) -> None:
-        super().__init__(value, **kwargs)
-
-    def _get(self, tx: "InstructionTranslatorBase") -> "VariableTracker | None":
-        # `.get` backed by the stdlib Mapping/dict implementation resolves to a
-        # traceable polyfill; anything else declines to the generic getattro.
-        if type(self.value).get in (  # type: ignore[attr-defined]
-            collections.abc.Mapping.get,
-            dict.get,
-        ):
-            from .builder import SourcelessBuilder
-
-            fn_vt = SourcelessBuilder.create_internal_user_function(
-                polyfills.mapping_get
-            )
-            return variables.UserMethodVariable(
-                fn_vt,
-                self,
-            )
-        return None
-
-    tp_getset = {"get": GetSet(_get, readonly_setter)}
-
-    def mp_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        if self._maybe_get_baseclass_method("__len__") in dict_methods:
-            return VariableTracker.build(tx, len(self.value))  # type: ignore[bad-argument-type]
-        return super().mp_length_impl(tx)
 
 
 class SimpleNamespaceVariable(UserDefinedObjectVariable):
