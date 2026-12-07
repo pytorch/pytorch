@@ -7,7 +7,7 @@ import json
 import logging
 from abc import abstractmethod
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
@@ -111,6 +111,19 @@ class PrecompileContext:
             )
 
     @classmethod
+    def record_artifacts(cls, artifacts: Iterable[Any]) -> None:
+        """
+        Records each backend artifact of a loaded cache entry, in order, and
+        raises on the first one that is not a BackendCacheArtifact.
+        """
+        for artifact in artifacts:
+            if not isinstance(artifact, BackendCacheArtifact):
+                raise AssertionError(
+                    f"Expected BackendCacheArtifact, got {type(artifact)}"
+                )
+            cls.record_artifact(artifact)
+
+    @classmethod
     def record_dynamo_cache_entry(
         cls, cache_entry: _DynamoCacheEntry, key: str
     ) -> None:
@@ -132,6 +145,29 @@ class PrecompileContext:
         Return the backend cache artifact with the associated key
         """
         return cls._backend_artifacts_by_key.get(_BackendId(key))
+
+    @classmethod
+    def backend_artifacts_for(
+        cls, cache_entry: _DynamoCacheEntry
+    ) -> dict[_BackendId, BackendCacheArtifact[Any]]:
+        """
+        Return the recorded artifact of every backend cache_entry names. Unlike
+        create_cache_entries, which bypasses an entry whose backend is missing,
+        this raises.
+        """
+        artifacts: dict[_BackendId, BackendCacheArtifact[Any]] = {}
+        for backend_id in cache_entry.backend_ids:
+            artifact = cls.serialize_artifact_by_key(backend_id)
+            if artifact is None:
+                raise RuntimeError(
+                    f"Backend {backend_id} is not found in the given backends"
+                )
+            if not isinstance(artifact, BackendCacheArtifact):
+                raise AssertionError(
+                    f"Expected BackendCacheArtifact, got {type(artifact)}"
+                )
+            artifacts[backend_id] = artifact
+        return artifacts
 
     @classmethod
     def take_artifact(cls, key: str) -> BackendCacheArtifact[Any] | None:
