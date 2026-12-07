@@ -266,18 +266,20 @@ class AliasOfInputHandler:
         self.requires_grad = info.requires_grad
         self.view_meta_sequence = info.view_meta_sequence
         self.replay_views = config.view_replay_for_aliased_outputs
+        self.set_onto_input = info.set_onto_input
 
     def __call__(
         self, orig_inputs: dict[int, Tensor], fw_outs: list[Any], out: Any
     ) -> torch.Tensor:
         aliased_base_tensor = orig_inputs[self.base_idx]
-        return gen_alias_from_base(
+        regenerated = gen_alias_from_base(
             aliased_base_tensor,
             self.unwrap_out(out),
             self.requires_grad,
             self.view_meta_sequence,
             replay_views=self.replay_views,
         )
+        return regenerated.detach() if self.set_onto_input else regenerated
 
 
 class IsInputHandler:
@@ -1047,11 +1049,12 @@ def _create_runtime_wrapper(
                         if trace_joint
                         else f"fw_outs[{i}]"
                     )
+                    detach = ".detach()" if handler.set_onto_input else ""
                     buf.writeline(
                         f"ret_outs.append(gen_alias_from_base("
                         f"orig_inputs[{handler.base_idx}], {out_expr}, "
                         f"{handler.requires_grad!r}, {vms_name}, "
-                        f"replay_views={handler.replay_views!r}))"
+                        f"replay_views={handler.replay_views!r}){detach})"
                     )
                 elif isinstance(handler, AliasOfIntermediateHandler):
                     vms_name = buf.bind_value("_vms", handler.view_meta_sequence)
