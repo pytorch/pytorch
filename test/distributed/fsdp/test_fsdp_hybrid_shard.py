@@ -2,6 +2,7 @@
 
 import contextlib
 import sys
+import unittest
 from collections import Counter
 from enum import auto, Enum
 from functools import partial
@@ -98,6 +99,16 @@ class ShardingStrategyMode(Enum):
 
 class TestFSDPHybridShard(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    @classmethod
+    def setUpClass(cls):
+        accelerator = torch.accelerator.current_accelerator()
+        if torch.device(cls.device_type) != accelerator:
+            raise unittest.SkipTest(
+                f"FSDP workers use the current accelerator ({accelerator}), "
+                f"but this test targets {cls.device_type}"
+            )
+        super().setUpClass()
 
     def _rank_device(self, device):
         return torch.device(torch.device(device).type, self.rank)
