@@ -704,11 +704,19 @@ AOTI_TORCH_EXPORT AOTITorchError torch_symint_guard_int(
     int64_t line,
     int64_t* ret_value);
 
+// Borrows a valid SymInt word without consuming it, even on error. On success,
+// sets ret_has_value and writes ret_value only if the integer is known without
+// adding a guard. The owner must keep word alive for the call.
+AOTI_TORCH_EXPORT AOTITorchError torch_symint_maybe_as_int(
+    int64_t word,
+    int64_t* ret_value,
+    bool* ret_has_value);
+
 // Acquires one reference for an opaque word; no-op for inline integers.
-AOTI_TORCH_EXPORT AOTITorchError torch_symint_incref(int64_t word);
+AOTI_TORCH_EXPORT AOTITorchError torch_incref_symint(int64_t word);
 
 // Releases one owned reference; no-op for inline integers.
-AOTI_TORCH_EXPORT AOTITorchError torch_symint_decref(int64_t word);
+AOTI_TORCH_EXPORT AOTITorchError torch_decref_symint(int64_t word);
 
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 

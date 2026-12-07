@@ -262,10 +262,12 @@ class TestLibtorchAgnostic(TestCase):
     @onlyCPU
     @skipIfTorchVersionLessThan(2, 16)
     @parametrize("value", [7, -(2**63)])  # Inline and heap-backed integers.
-    def test_symint_guard_int(self, device, value):
+    def test_symint_concrete_extraction(self, device, value):
         import libtorch_agn_2_16 as libtorch_agnostic
 
-        self.assertEqual(libtorch_agnostic.ops.symint_guard_int(value), value)
+        ops = libtorch_agnostic.ops
+        self.assertEqual(ops.symint_maybe_as_int(value), value)
+        self.assertEqual(ops.symint_guard_int(value), value)
 
     @onlyCPU
     @skipIfTorchVersionLessThan(2, 16)
@@ -282,8 +284,11 @@ class TestLibtorchAgnostic(TestCase):
         expr = shape_env.create_symbol(7, source)
         size = shape_env.create_symintnode(expr, hint=7, source=source)
         self.assertIsInstance(size, torch.SymInt)
+        ops = libtorch_agnostic.ops
         guards_before = len(shape_env.guards)
-        self.assertEqual(libtorch_agnostic.ops.symint_guard_int(size), 7)
+        self.assertIsNone(ops.symint_maybe_as_int(size))
+        self.assertEqual(len(shape_env.guards), guards_before)
+        self.assertEqual(ops.symint_guard_int(size), 7)
         self.assertIn(
             sympy.Eq(expr, 7),
             [guard.expr for guard in shape_env.guards[guards_before:]],

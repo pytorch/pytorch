@@ -6,6 +6,7 @@
 #include <torch/headeronly/util/shim_utils.h>
 
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 HIDDEN_NAMESPACE_BEGIN(torch, stable)
@@ -20,14 +21,15 @@ HIDDEN_NAMESPACE_BEGIN(torch, stable)
 /// Build time minimum version: PyTorch 2.16.
 ///
 /// Use guard_int(__FILE__, __LINE__) to extract a concrete value explicitly.
-/// get() returns raw encoded bits borrowing the owned reference, not an integer
-/// value. release() transfers ownership of the encoded word to the caller.
+/// raw_word() returns raw encoded bits borrowing the owned reference, not an
+/// integer value. release() transfers ownership of the encoded word to the
+/// caller.
 ///
-/// Box with from(sym), not from(sym.get()): boxing borrowed bits as an integer
-/// does not acquire a reference. SymInt(other.get()) also interprets the word
-/// as a numeric input, not as an existing node. Copy other to share ownership,
-/// or use reclaim() only for a word whose reference has been transferred to
-/// you.
+/// Box with from(sym), not from(sym.raw_word()): boxing borrowed bits as an
+/// integer does not acquire a reference. SymInt(other.raw_word()) also
+/// interprets the word as a numeric input, not as an existing node. Copy other
+/// to share ownership, or use reclaim() only for a word whose reference has
+/// been transferred to you.
 class SymInt {
  public:
   /// Constructs inline zero, with no reference to own.
@@ -44,7 +46,7 @@ class SymInt {
   /// Shares other's node, acquiring another reference if heap allocated.
   SymInt(const SymInt& other) : data_(other.data_) {
     if (is_heap_allocated()) {
-      STABLE_TORCH_ERROR_CODE_CHECK(torch_symint_incref(data_));
+      STABLE_TORCH_ERROR_CODE_CHECK(torch_incref_symint(data_));
     }
   }
 
@@ -68,8 +70,25 @@ class SymInt {
   /// Releases the owned reference, if any.
   ~SymInt() {
     if (is_heap_allocated()) {
-      STABLE_TORCH_ERROR_CODE_CHECK(torch_symint_decref(data_));
+      // Destructors must not throw; ignore the error code.
+      (void)torch_decref_symint(data_);
     }
+  }
+
+  /// Returns the integer if known without adding a guard, or std::nullopt
+  /// otherwise. A runtime hint alone does not make a symbolic value concrete.
+  std::optional<int64_t> maybe_as_int() const {
+    if (!is_heap_allocated()) {
+      return data_;
+    }
+    int64_t value = 0;
+    bool has_value = false;
+    STABLE_TORCH_ERROR_CODE_CHECK(
+        torch_symint_maybe_as_int(data_, &value, &has_value));
+    if (has_value) {
+      return value;
+    }
+    return std::nullopt;
   }
 
   /// Returns the concrete value, guarding a symbolic value if possible and
@@ -85,13 +104,13 @@ class SymInt {
   }
 
   /// Borrows the word; copying it does not acquire another reference.
-  int64_t get() const {
+  int64_t raw_word() const {
     return data_;
   }
 
   /// Returns the encoded word and resets this value to zero.
   /// If the word owns a heap reference, adopt it with reclaim() or release it
-  /// with torch_symint_decref(); discarding the word leaks that reference.
+  /// with torch_decref_symint(); discarding the word leaks that reference.
   [[nodiscard]] int64_t release() {
     return std::exchange(data_, 0);
   }

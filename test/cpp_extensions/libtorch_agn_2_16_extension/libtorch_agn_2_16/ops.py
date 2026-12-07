@@ -146,6 +146,10 @@ def symint_guard_int(value: int | torch.SymInt) -> int:
     return torch.ops.libtorch_agn_2_16.symint_guard_int.default(value)
 
 
+def symint_maybe_as_int(value: int | torch.SymInt) -> int | None:
+    return torch.ops.libtorch_agn_2_16.symint_maybe_as_int.default(value)
+
+
 @torch.library.register_fake("libtorch_agn_2_16::my_narrow_symint")
 def _my_narrow_symint_fake(t, dim, start, length):
     return torch.narrow(t, dim, start, length).clone()

@@ -45,6 +45,10 @@ int64_t symint_guard_int(SymInt value) {
   return value.guard_int(__FILE__, __LINE__);
 }
 
+std::optional<int64_t> symint_maybe_as_int(const SymInt& value) {
+  return value.maybe_as_int();
+}
+
 } // namespace
 
 STABLE_TORCH_LIBRARY_FRAGMENT(STABLE_LIB_NAME, m) {
@@ -53,6 +57,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(STABLE_LIB_NAME, m) {
       "symint_slice(Tensor(a) self, int dim, SymInt? start, SymInt? end, SymInt step) -> Tensor(a)");
   m.def("symint_size(Tensor self, int dim) -> SymInt");
   m.def("symint_guard_int(SymInt value) -> int");
+  m.def("symint_maybe_as_int(SymInt value) -> int?");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(STABLE_LIB_NAME, CompositeImplicitAutograd, m) {
@@ -60,4 +65,5 @@ STABLE_TORCH_LIBRARY_IMPL(STABLE_LIB_NAME, CompositeImplicitAutograd, m) {
   m.impl("symint_slice", TORCH_BOX(&symint_slice));
   m.impl("symint_size", TORCH_BOX(&symint_size));
   m.impl("symint_guard_int", TORCH_BOX(&symint_guard_int));
+  m.impl("symint_maybe_as_int", TORCH_BOX(&symint_maybe_as_int));
 }

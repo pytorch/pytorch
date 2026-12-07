@@ -331,10 +331,16 @@ The above is relevant in two places:
     }
     ```
 
-    If a kernel needs a concrete integer, call `value.guard_int(__FILE__, __LINE__)`
-    explicitly. Resolving a symbolic value may specialize a compiled graph to
-    that integer, and fails if the value cannot be resolved. Leave the value as
-    a `SymInt` to preserve symbolic behavior.
+    Use `value.maybe_as_int()` to check whether a `SymInt` is already concrete
+    without adding a guard. It returns `std::nullopt` when the value is still
+    symbolic. `value.raw_word()` borrows the ABI encoding; it does not extract
+    the integer.
+
+    If a kernel must materialize a symbolic integer, call
+    `value.guard_int(__FILE__, __LINE__)` explicitly. Resolving a symbolic value
+    may specialize a compiled graph to that integer, and fails if the value
+    cannot be resolved. Leave the value as a `SymInt` to preserve symbolic
+    behavior.
 
     Lower targets and raw legacy C registrations keep integer-typed callbacks.
 

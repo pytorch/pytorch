@@ -1369,22 +1369,38 @@ AOTITorchError torch_symint_from_int(int64_t value, int64_t* ret_word) {
       { *ret_word = symint_to_word(c10::SymInt(value)); });
 }
 
+// Turn a borrowed word into a temporary owner before calling into the node.
+static c10::SymInt copy_symint_from_word(int64_t word) {
+  auto value = c10::SymInt(c10::SymInt::UNCHECKED, word);
+  if (value.is_heap_allocated()) {
+    c10::raw::intrusive_ptr::incref(value.toSymNodeImplUnowned());
+  }
+  return value;
+}
+
 AOTITorchError torch_symint_guard_int(
     int64_t word,
     const char* file,
     int64_t line,
     int64_t* ret_value) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
+      { *ret_value = copy_symint_from_word(word).guard_int(file, line); });
+}
+
+AOTITorchError torch_symint_maybe_as_int(
+    int64_t word,
+    int64_t* ret_value,
+    bool* ret_has_value) {
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
-    auto value = c10::SymInt(c10::SymInt::UNCHECKED, word);
-    if (value.is_heap_allocated()) {
-      // Give the local SymInt its own reference before guard_int can throw.
-      c10::raw::intrusive_ptr::incref(value.toSymNodeImplUnowned());
+    const auto value = copy_symint_from_word(word).maybe_as_int();
+    if (value) {
+      *ret_value = *value;
     }
-    *ret_value = value.guard_int(file, line);
+    *ret_has_value = value.has_value();
   });
 }
 
-AOTITorchError torch_symint_incref(int64_t word) {
+AOTITorchError torch_incref_symint(int64_t word) {
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     auto value = c10::SymInt(c10::SymInt::UNCHECKED, word);
     if (value.is_heap_allocated()) {
@@ -1393,7 +1409,7 @@ AOTITorchError torch_symint_incref(int64_t word) {
   });
 }
 
-AOTITorchError torch_symint_decref(int64_t word) {
+AOTITorchError torch_decref_symint(int64_t word) {
   // The local SymInt adopts the word; its destructor releases the owned
   // reference. Update this shim if the native adoption or destruction behavior
   // changes.

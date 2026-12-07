@@ -117,7 +117,7 @@ TEST(TorchSymInt, InlineRepresentation) {
        {INT64_C(0), INT64_C(1), INT64_C(-1), -(INT64_C(1) << 62), INT64_MAX}) {
     SCOPED_TRACE(value);
     auto stable = stable_from_native(c10::SymInt(value));
-    EXPECT_EQ(stable.get(), value);
+    EXPECT_EQ(stable.raw_word(), value);
   }
 }
 
@@ -127,7 +127,7 @@ TEST(TorchSymInt, HeapRepresentation) {
   const auto address =
       static_cast<uint64_t>(reinterpret_cast<uintptr_t>(node.get()));
   EXPECT_EQ(
-      static_cast<uint64_t>(stable.get()),
+      static_cast<uint64_t>(stable.raw_word()),
       address | UINT64_C(0xa000000000000000));
 }
 
@@ -152,7 +152,7 @@ TEST(TorchSymInt, HeapAllocatedIntegers) {
     const auto address = static_cast<uint64_t>(
         reinterpret_cast<uintptr_t>(native.toSymNodeImplUnowned()));
     EXPECT_EQ(
-        static_cast<uint64_t>(stable.get()),
+        static_cast<uint64_t>(stable.raw_word()),
         address | UINT64_C(0xa000000000000000));
   }
 }
@@ -165,14 +165,14 @@ TEST(TorchSymInt, Ownership) {
     auto copy = stable;
     EXPECT_EQ(node.use_count(), 3);
     auto moved = std::move(copy);
-    EXPECT_EQ(copy.get(), 0);
+    EXPECT_EQ(copy.raw_word(), 0);
     EXPECT_EQ(node.use_count(), 3);
 
     SymInt assigned;
     assigned = stable;
     EXPECT_EQ(node.use_count(), 4);
     assigned = std::move(moved);
-    EXPECT_EQ(moved.get(), 0);
+    EXPECT_EQ(moved.raw_word(), 0);
     EXPECT_EQ(node.use_count(), 3);
 
     const auto word = from(stable);
@@ -399,9 +399,9 @@ TEST(TorchSymInt, RegisteredSharedListOwnership) {
     auto right = to<std::vector<SymInt>>(stack[1]);
     ASSERT_EQ(left.size(), 2);
     ASSERT_EQ(right.size(), 2);
-    EXPECT_EQ(left[0].get(), right[0].get());
-    EXPECT_EQ(left[1].get(), 3);
-    EXPECT_EQ(right[1].get(), 3);
+    EXPECT_EQ(left[0].raw_word(), right[0].raw_word());
+    EXPECT_EQ(left[1].raw_word(), 3);
+    EXPECT_EQ(right[1].raw_word(), 3);
   };
   ASSERT_EQ(
       torch_library_impl_v2(
@@ -447,8 +447,8 @@ TEST(TorchSymInt, DispatcherContainerOwnership) {
         AOTI_TORCH_SUCCESS);
     auto result = to<std::vector<SymInt>>(list[0]);
     ASSERT_EQ(result.size(), 2);
-    EXPECT_EQ(result[0].get(), stable.get());
-    EXPECT_EQ(result[1].get(), 3);
+    EXPECT_EQ(result[0].raw_word(), stable.raw_word());
+    EXPECT_EQ(result[1].raw_word(), 3);
     EXPECT_EQ(node.use_count(), 3);
 
     for (bool present : {false, true}) {
@@ -465,7 +465,7 @@ TEST(TorchSymInt, DispatcherContainerOwnership) {
       auto returned = to<std::optional<SymInt>>(optional[0]);
       ASSERT_EQ(returned.has_value(), present);
       if (present) {
-        EXPECT_EQ(returned->get(), stable.get());
+        EXPECT_EQ(returned->raw_word(), stable.raw_word());
       }
       EXPECT_EQ(node.use_count(), present ? 5 : 3);
     }
