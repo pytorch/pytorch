@@ -5,9 +5,11 @@ This linter enforces test case requirements, including hardware classification
 declaration, test instantiation patterns, test method signatures, and
 supported decorators.
 
-A JSON allowlist tracks test files that are not yet migrated to this linter's
-requirements. Files in the allowlist are skipped silently. Files not in the
-allowlist must satisfy the test case requirements defined below.
+A YAML allowlist tracks test files that are exempt from this linter's
+requirements: ``refactor_required`` holds files that still violate the rules and
+must be migrated (rewritten by ``--regenerate``), ``skip_refactoring`` holds
+files that will intentionally never be migrated. Files in either section are
+skipped silently; all other files must satisfy the requirements defined below.
 
 Passing the allowlist file as an argument re-checks every test file, exactly
 like passing no filenames: a change to the allowlist can change which files are
@@ -54,9 +56,9 @@ Usage:
     python tools/linter/adapters/test_linter.py [filenames ...]
 
     # Re-check every test file; what lintrunner passes when the allowlist changes
-    python tools/linter/adapters/test_linter.py test_linter_allowlist.json
+    python tools/linter/adapters/test_linter.py test_linter_allowlist.yaml
 
-    # Regenerate the allowlist from the linter's own results
+    # Regenerate refactor_required from the linter's own results
     python tools/linter/adapters/test_linter.py --regenerate
 """
 
@@ -75,6 +77,8 @@ from functools import partial
 from pathlib import Path
 from typing import NamedTuple, TYPE_CHECKING
 
+import yaml
+
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -86,9 +90,12 @@ INSTANTIATE_FN_NAME = "instantiate_device_type_tests"
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
-# Files in this allowlist are temporarily excluded from test linter checks
-ALLOWLIST_PATH = Path(__file__).resolve().parent / "test_linter_allowlist.json"
+# Test files listed in this allowlist are exempt from test linter checks
+ALLOWLIST_PATH = Path(__file__).resolve().parent / "test_linter_allowlist.yaml"
 ALLOWLIST_REL_PATH = os.path.relpath(ALLOWLIST_PATH, REPO_ROOT)
+
+REFACTOR_REQUIRED = "refactor_required"
+SKIP_REFACTORING = "skip_refactoring"
 
 TEST_DIR = "test"
 FILE_NAME_PATTERNS = ("test_*.py", "*_test.py")
@@ -139,14 +146,28 @@ lint_msg = partial(
 )
 
 
-def _load_allowlist() -> set[str]:
-    if ALLOWLIST_PATH.exists():
-        with open(ALLOWLIST_PATH) as f:
-            return set(json.load(f))
-    return set()
+@dataclass(frozen=True)
+class Allowlist:
+    """Test files exempt from the linter, split by migration intent."""
+
+    refactor_required: frozenset[str] = frozenset()
+    skip_refactoring: frozenset[str] = frozenset()
+
+    def __contains__(self, rel_path: str) -> bool:
+        return rel_path in self.refactor_required or rel_path in self.skip_refactoring
 
 
-_allowlist: set[str] = _load_allowlist()
+def _load_allowlist() -> Allowlist:
+    if not ALLOWLIST_PATH.exists():
+        return Allowlist()
+    data = yaml.safe_load(ALLOWLIST_PATH.read_text(encoding="utf-8")) or {}
+    return Allowlist(
+        refactor_required=frozenset(data.get(REFACTOR_REQUIRED) or ()),
+        skip_refactoring=frozenset(data.get(SKIP_REFACTORING) or ()),
+    )
+
+
+_allowlist: Allowlist = _load_allowlist()
 
 
 def _is_test_file(filename: str) -> bool:
@@ -819,14 +840,34 @@ def check_file(filename: str) -> list[LintMessage]:
     return messages
 
 
-def regenerate_allowlist() -> None:
-    """Regenerate the allowlist from the linter's results on all test files."""
+def _save_allowlist(allowlist: Allowlist) -> None:
+    ALLOWLIST_PATH.write_text(
+        yaml.safe_dump(
+            {
+                REFACTOR_REQUIRED: sorted(allowlist.refactor_required),
+                SKIP_REFACTORING: sorted(allowlist.skip_refactoring),
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
 
-    # check_file() returns nothing for files already in the allowlist, which
-    # would drop every existing entry; clear it so the list is rebuilt from the
-    # linter's real output rather than from its current contents.
+
+def regenerate_allowlist() -> None:
+    """Regenerate refactor_required from the linter's results on all test files.
+
+    skip_refactoring is preserved verbatim: those files are skipped, so the
+    linter cannot rediscover them, and the section records a hand-maintained
+    decision rather than debt.
+    """
+
+    # check_file() returns nothing for allowlisted files, which would drop every
+    # existing entry; clear refactor_required so it is rebuilt from the linter's
+    # real output rather than from its current contents.
     global _allowlist
-    _allowlist = set()
+    skip_refactoring = _allowlist.skip_refactoring
+    previous = _allowlist.refactor_required
+    _allowlist = Allowlist(skip_refactoring=skip_refactoring)
 
     files = _discover_files()
     entries: list[str] = []
@@ -840,16 +881,18 @@ def regenerate_allowlist() -> None:
         elif messages:
             entries.append(rel_path)
 
-    old_content = (
-        ALLOWLIST_PATH.read_text(encoding="utf-8") if ALLOWLIST_PATH.exists() else ""
+    new = Allowlist(
+        refactor_required=frozenset(entries), skip_refactoring=skip_refactoring
     )
-    old: list[str] = json.loads(old_content) if old_content else []
+    added = sorted(new.refactor_required - previous)
+    removed = sorted(previous - new.refactor_required)
 
-    added = sorted(set(entries) - set(old))
-    removed = sorted(set(old) - set(entries))
-
-    print(f"Checked {len(files)} test files; {len(entries)} require allowlisting.")
-    print(f"Allowlist changes: {len(added)} added, {len(removed)} removed.")
+    print(
+        f"Checked {len(files)} test files; "
+        f"{len(new.refactor_required)} require refactoring, "
+        f"{len(new.skip_refactoring)} skipped as not-to-refactor."
+    )
+    print(f"{REFACTOR_REQUIRED}: {len(added)} added, {len(removed)} removed.")
 
     for prefix, paths in (("+", added), ("-", removed)):
         for path in paths:
@@ -858,8 +901,9 @@ def regenerate_allowlist() -> None:
     for path in unparsable:
         print(f"  ! {path}: does not parse, not allowlisted")
 
-    ALLOWLIST_PATH.write_text(json.dumps(entries, indent=2) + "\n", encoding="utf-8")
-    print(f"wrote {len(entries)} entries to {ALLOWLIST_REL_PATH}")
+    _allowlist = new
+    _save_allowlist(new)
+    print(f"wrote {len(new.refactor_required)} entries to {ALLOWLIST_REL_PATH}")
 
 
 def main() -> None:
