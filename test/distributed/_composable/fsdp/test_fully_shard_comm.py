@@ -4276,7 +4276,7 @@ class _GroupedPerParameterAllGather(AllGather):
     """Gathers each input with its own all_gather_into_tensor, coalesced into one
     group, into its slice of the output, which makes the output parameter-major."""
 
-    writes_parameter_major_output = True
+    supports_parameter_major_output = True
 
     def __init__(self) -> None:
         self.num_parameter_major_calls = 0

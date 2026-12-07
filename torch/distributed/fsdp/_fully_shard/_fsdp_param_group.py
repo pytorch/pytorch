@@ -527,7 +527,7 @@ class FSDPParamGroup:
         # The collective writes the unsharded data only of plain Shard(0)
         # parameters, and a uint8-packed output cannot be viewed
         if (
-            not self._all_gather_comm.writes_parameter_major_output
+            not self._all_gather_comm.supports_parameter_major_output
             or self._use_post_forward_mesh
             or len({p.param_dtype or p.orig_dtype for p in fsdp_params}) != 1
             or any(
@@ -545,8 +545,7 @@ class FSDPParamGroup:
             (sum(numels),), dtype=dtype, device=self.device
         )
         for fsdp_param, view in zip(fsdp_params, torch.split(output, numels)):
-            fsdp_param.all_gather_outputs = [view]
-            fsdp_param.all_gather_outputs_owned_by_comm = True
+            fsdp_param.init_comm_owned_all_gather_output(view)
         self._parameter_major_output = output
         return output
 

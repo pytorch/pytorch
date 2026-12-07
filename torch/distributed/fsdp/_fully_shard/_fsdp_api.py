@@ -161,17 +161,21 @@ class AllGather(Comm):
     back, fill the ``r``-th of ``group.size()`` equal chunks, and FSDP gathers in
     place and copies each parameter out of the output.
 
-    A comm that sets ``writes_parameter_major_output`` instead writes, for each
-    input in order, its shards from rank 0 to the last rank, back to back. For a
-    group whose parameters are all ``Shard(0)`` without all-gather extensions and
-    share one all-gather dtype, FSDP calls ``allocate`` once, and the unsharded
-    parameters view that output, which stays the comm's memory: FSDP passes it,
-    with ``input_split_sizes``, to every all-gather of the group, gathering out
-    of place, and calls ``release_output`` on reshard. Other groups use the
-    rank-major call. One such comm instance serves one group.
+    A comm that sets ``supports_parameter_major_output`` can also write a
+    parameter-major output: for each input in order, its shards from rank 0 to
+    the last rank, back to back. FSDP asks for it, by passing
+    ``input_split_sizes``, for a group whose parameters are all ``Shard(0)``
+    without all-gather extensions and share one all-gather dtype, unless the
+    group reshards after forward to a smaller mesh (``reshard_after_forward`` as
+    an int). For such a group, FSDP calls ``allocate`` once, and the unsharded
+    parameters view that output, which stays the comm's memory: FSDP passes it
+    to every all-gather of the group, gathering out of place, and calls
+    ``release_output`` on reshard unless the unsharded storage is kept (see
+    ``set_keep_unsharded_storage``). Other groups get the rank-major call,
+    without ``input_split_sizes``. One such comm instance serves one group.
     """
 
-    writes_parameter_major_output: bool = False
+    supports_parameter_major_output: bool = False
 
     @abstractmethod
     def __call__(

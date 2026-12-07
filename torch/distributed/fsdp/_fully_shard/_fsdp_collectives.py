@@ -397,11 +397,6 @@ def foreach_all_gather(
                 rank,
             )
         else:
-            if parameter_major_output.numel() != all_gather_input_numel * world_size:
-                raise AssertionError(
-                    f"Expected {all_gather_input_numel * world_size} elements in the "
-                    f"parameter-major output, got {parameter_major_output.numel()}"
-                )
             # Rank r's shards are not contiguous in a parameter-major output
             all_gather_output = parameter_major_output
             all_gather_input = torch.cat(all_gather_inputs)
