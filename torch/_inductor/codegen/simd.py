@@ -3886,8 +3886,9 @@ class SIMDScheduling(BaseScheduling):
 
     @staticmethod
     def _mix_order_split_size(numel_hint: int, num_sm: int, row_groups: int) -> int:
-        """Return the rows per split of numel_hint rows, for about 8 programs per SM and
-        at most 128 splits per row group, clamped to [16, 128]."""
+        """Return the rows per split of numel_hint rows, for about 8 programs per SM,
+        clamped to [16, 128]. With row groups, it grows so a group has at most 128
+        splits, within the same cap."""
         programs_per_sm, min_split, max_split, max_group_splits = 8, 16, 128, 128
         split_size = max(
             last_power_of_2(numel_hint // (num_sm * programs_per_sm)), min_split

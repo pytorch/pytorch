@@ -4702,7 +4702,7 @@ class SchedulerNode(BaseSchedulerNode):
     def cancelled_split_body(self) -> LoopBody | None:
         """
         Return the loop body that cancel_reduction_split gives, without changing self,
-        or None. The split and its layout do not change, so the result is cached.
+        or None. Cached: callers read only its sizes and loads, which do not change.
         """
         layout = self._cancelled_split_layout()
         if layout is None or not isinstance(self.node, ir.ComputedBuffer):
@@ -5369,7 +5369,8 @@ class FusedMixOrderReductions(FusedSchedulerNode):
         opposite: BaseSchedulerNode,
     ) -> bool:
         """Return whether other can join side, by sub_node_can_fuse. A rejected join to
-        a row-group pair rolls back the loop changes it made."""
+        a row-group pair rolls back the loop changes it made. Ordinary pairs keep
+        main's behavior and do not roll back."""
         if self.row_groups == 1:
             return self.sub_node_can_fuse(side, other, (opposite,))
         trackers = self.scheduler._loop_mutation_trackers
@@ -5437,8 +5438,8 @@ class FusedMixOrderReductions(FusedSchedulerNode):
                     fused_node, self.node2, row_groups=self.row_groups
                 )
             else:
-                # Since can_fuse_with accepted other, the outer side accepts what the
-                # row side rejects. Checking again would only cost compile time.
+                # The row side rejected other, so can_fuse_with accepted it for the
+                # outer side. Checking again would only cost compile time.
                 fused_node = backend.fuse(self.node2, other)
                 return FusedMixOrderReductions(
                     self.node1, fused_node, row_groups=self.row_groups
@@ -14467,8 +14468,8 @@ class BaseScheduling:  # noqa: docstring_linter
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> bool:
         """
-        Whether this backend's kernels take a pair of reductions with mixed loop
-        orders, given in the caller's order; either may be a fused node or already
+        Whether this backend's kernels take a mix-order pair of reductions (mixed
+        loop orders or row groups), given in the caller's order; either may be a fused node or already
         part of a FusedMixOrderReductions. MixOrderReduction.can_fuse asks it last,
         after its own checks pass, possibly several times for one pair, so it must
         answer the same way each time and not mutate state. Nodes fused into the
