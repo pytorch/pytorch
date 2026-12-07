@@ -400,9 +400,12 @@ static ReductionPlan select_reduction_plan(const Tensor& input, const Tensor& ou
       if (auto layout = outer_reduction_layout(input, reduced_dim); layout && layout->strides[0] == 1) {
         auto inner = select_inner_reduction(*layout, is_arg, input.numel());
         // reduction_generic gives each row a threadgroup of up to 1024 threads, which measures faster than splitting
-        // few long rows into segments, and for arg reductions than fewer than 64 rows of 1K to 16K elements
+        // few long rows into segments, and for arg reductions than fewer than 64 split rows of 2K to 16K elements or
+        // unsplit rows of 768 or more elements that are over 16 times as long as there are rows
         const auto rows = layout->outer_size, row_len = layout->dim_size;
-        const bool generic_faster = is_arg ? rows < 64 && row_len >= 1024 && row_len < 16384 : inner.num_segments > 1;
+        const bool split = inner.num_segments > 1;
+        const bool generic_faster =
+            !is_arg ? split : row_len >= 768 && (split ? rows < 64 && row_len < 16384 : row_len > 16 * rows);
         if (!generic_faster) {
           return inner;
         }
