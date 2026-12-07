@@ -5258,7 +5258,7 @@ class FusedSchedulerNode(BaseSchedulerNode):
 
 
 class FusedMixOrderReductions(FusedSchedulerNode):
-    """Fused node for two reductions with different iteration orders (inner + outer)."""
+    """Fused node for a row reduction (node1) and an outer reduction (node2)."""
 
     def __init__(
         self,
