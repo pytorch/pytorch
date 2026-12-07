@@ -66,8 +66,15 @@ class TestHwClassificationLinter(unittest.TestCase):
 
     # --- allowlist ---
 
+    def _load(self, content: str) -> test_linter.Allowlist:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "test_linter_allowlist.json"
+            _write(path, content)
+            with mock.patch.object(test_linter, "ALLOWLIST_PATH", path):
+                return test_linter._load_allowlist()
+
     def test_allowlisted_file_skipped(self) -> None:
-        """Files in the allowlist are skipped silently."""
+        """Files in either allowlist section are skipped silently."""
         src = """\
             from torch.testing._internal.common_utils import TestCase
             class TestFoo(TestCase):
@@ -78,11 +85,64 @@ class TestHwClassificationLinter(unittest.TestCase):
             test_file = root / "test_sample.py"
             _write(test_file, textwrap.dedent(src))
             rel_path = os.path.relpath(test_file, REPO_ROOT).replace("\\", "/")
-            test_linter._allowlist.add(rel_path)
-            try:
-                self.assertEqual(check_file(str(test_file)), [])
-            finally:
-                test_linter._allowlist.discard(rel_path)
+            for allowlist in (
+                test_linter.Allowlist(refactor_required=frozenset({rel_path})),
+                test_linter.Allowlist(refactor_exempt=frozenset({rel_path})),
+            ):
+                with mock.patch.object(test_linter, "_allowlist", allowlist):
+                    self.assertEqual(check_file(str(test_file)), [])
+
+    def test_load_allowlist_sections(self) -> None:
+        """Each section keeps its files and its description."""
+        allowlist = self._load(
+            json.dumps(
+                {
+                    "refactor_required": {
+                        "description": "debt",
+                        "files": ["test/a_test.py"],
+                    },
+                    "refactor_exempt": {
+                        "description": "never",
+                        "files": ["test/b_test.py"],
+                    },
+                }
+            )
+        )
+        self.assertEqual(allowlist.refactor_required, frozenset({"test/a_test.py"}))
+        self.assertEqual(allowlist.refactor_exempt, frozenset({"test/b_test.py"}))
+        self.assertEqual(
+            allowlist.descriptions,
+            {"refactor_required": "debt", "refactor_exempt": "never"},
+        )
+        self.assertIn("test/a_test.py", allowlist)
+        self.assertIn("test/b_test.py", allowlist)
+        self.assertNotIn("test/c_test.py", allowlist)
+
+    def test_load_allowlist_rejects_malformed_file(self) -> None:
+        """A typo must not silently empty a section and exempt nothing."""
+        cases = {
+            "misspelled section": json.dumps(
+                {
+                    "refactor_required": {"files": []},
+                    "refactor_exempts": {"files": []},
+                }
+            ),
+            "files is not a list": json.dumps(
+                {
+                    "refactor_required": {"files": "test/a_test.py"},
+                    "refactor_exempt": {"files": []},
+                }
+            ),
+            "file in both sections": json.dumps(
+                {
+                    "refactor_required": {"files": ["test/a_test.py"]},
+                    "refactor_exempt": {"files": ["test/a_test.py"]},
+                }
+            ),
+        }
+        for name, content in cases.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                self._load(content)
 
     # --- missing / invalid hw_classification ---
 
@@ -670,45 +730,76 @@ class TestHwClassificationLinter(unittest.TestCase):
             )
 
     def test_regenerate_writes_only_failing_files(self) -> None:
-        """regenerate_allowlist rebuilds the file from actual lint results.
+        """regenerate_allowlist rebuilds refactor_required from actual results.
 
-        It clears the module-global _allowlist and writes ALLOWLIST_PATH, so
-        both are patched: otherwise the real allowlist file gets overwritten
-        and the global stays empty for the rest of the run.
+        It clears refactor_required and writes ALLOWLIST_PATH, so both are
+        patched: otherwise the real allowlist file gets overwritten and the
+        global stays stale for the rest of the run.
         """
         with tempfile.TemporaryDirectory(dir=str(REPO_ROOT / "test")) as td:
             root = Path(td)
             passing = root / "test_regenerate_passing.py"
             failing = root / "test_regenerate_failing.py"
+            exempted = root / "test_regenerate_exempted.py"
             # Only the AST is inspected, so the source needs no imports.
             _write(
                 passing,
-                textwrap.dedent(
-                    """\
-                    class TestPassing:
-                        hw_classification = HardwareClassification.GENERIC
-                        def test_x(self): pass
-                    """
-                ),
+                "class TestPassing:\n"
+                "    hw_classification = HardwareClassification.GENERIC\n"
+                "    def test_x(self): pass\n",
             )
             _write(failing, "class TestFailing:\n    def test_x(self): pass\n")
+            _write(exempted, "class TestExempted:\n    def test_x(self): pass\n")
 
-            allowlist_path = root / "allowlist.json"
+            exempt_rel = exempted.relative_to(REPO_ROOT).as_posix()
+            failing_rel = failing.relative_to(REPO_ROOT).as_posix()
+            allowlist_path = root / "test_linter_allowlist.json"
             with (
                 mock.patch.object(test_linter, "ALLOWLIST_PATH", allowlist_path),
                 mock.patch.object(
-                    test_linter, "_discover_files", return_value=[passing, failing]
+                    test_linter,
+                    "_discover_files",
+                    return_value=[passing, failing, exempted],
                 ),
-                mock.patch.object(test_linter, "_allowlist", {"test/stale.py"}),
+                mock.patch.object(
+                    test_linter,
+                    "_allowlist",
+                    test_linter.Allowlist(
+                        refactor_required=frozenset({"test/stale.py"}),
+                        refactor_exempt=frozenset({exempt_rel, "test/deleted.py"}),
+                        descriptions={
+                            "refactor_required": "debt",
+                            "refactor_exempt": "never",
+                        },
+                    ),
+                ),
                 mock.patch("builtins.print"),
             ):
                 test_linter.regenerate_allowlist()
 
-            # The passing file is excluded, the failing one is listed, and the
-            # pre-existing stale entry is not carried over.
+                # The module global is updated, not just the file on disk.
+                self.assertEqual(
+                    test_linter._allowlist.refactor_required, frozenset({failing_rel})
+                )
+                self.assertEqual(
+                    test_linter._allowlist.refactor_exempt, frozenset({exempt_rel})
+                )
+
+            # An exempted file stays out of refactor_required even though it
+            # fails, a stale debt entry is dropped, a deleted exempt entry is
+            # dropped, and the descriptions survive the rewrite.
             self.assertEqual(
                 json.loads(allowlist_path.read_text(encoding="utf-8")),
-                [failing.relative_to(REPO_ROOT).as_posix()],
+                {
+                    "refactor_required": {
+                        "description": "debt",
+                        "files": [failing_rel],
+                    },
+                    "refactor_exempt": {
+                        "description": "never",
+                        "files": [exempt_rel],
+                    },
+                },
             )
 
     def test_regenerate_rejects_filenames(self) -> None:
@@ -725,8 +816,8 @@ class TestHwClassificationLinter(unittest.TestCase):
     def test_expand_filenames_allowlist_arg(self) -> None:
         """Passing the allowlist file re-checks every test file, like no args."""
         with tempfile.TemporaryDirectory(dir=str(REPO_ROOT / "test")) as td:
-            allowlist_path = Path(td) / "allowlist.json"
-            allowlist_path.write_text("[]\n", encoding="utf-8")
+            allowlist_path = Path(td) / "test_linter_allowlist.yaml"
+            allowlist_path.write_text("refactor_required: []\n", encoding="utf-8")
             with mock.patch.object(test_linter, "ALLOWLIST_PATH", allowlist_path):
                 # Other arguments are irrelevant once the allowlist is passed.
                 expanded = test_linter._expand_filenames(
