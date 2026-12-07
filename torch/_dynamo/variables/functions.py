@@ -3337,9 +3337,8 @@ class _WrappedSkipFunctionMethodDescriptorCommonVariable(ContextWrappedFunctionM
                     "such as torch.no_grad() creates a wrapper, it can copy "
                     "attributes from the callable being wrapped. Dynamo checks "
                     "that the callable lacks this attribute because adding it "
-                    "could make the next wrapper expose it. This can recompile "
-                    "even if the wrapper is never called or the compiled result "
-                    "stays the same."
+                    "could make the next wrapper expose it. This recompiles "
+                    "even if the wrapper is never called."
                 ),
             )
         msg = f"'{self.python_type_name()}' object has no attribute '{name}'"
