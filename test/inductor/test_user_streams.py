@@ -3071,6 +3071,42 @@ class TestAOTIUserStreams(InductorTestCase):
 class TestStreamCudagraphInteraction(InductorTestCase):
     """Tests for user streams under cudagraph capture (reduce-overhead mode)."""
 
+    @unittest.skipUnless(TEST_CUDA, "requires CUDA")
+    def test_partition_stream_scope(self):
+        stream = torch.cuda.Stream()
+        pool = torch.cuda.MemPool()
+
+        def fn(x, w):
+            with torch.cuda.use_mem_pool(pool):
+                event = torch.cuda.Event()
+                event.record()
+                with torch.cuda.stream(stream):
+                    stream.wait_event(event)
+                    b = torch.cond(
+                        x.sum() > 0,
+                        lambda a, p: torch.nn.functional.silu(a @ p),
+                        lambda a, p: torch.nn.functional.gelu(a @ p),
+                        (x, w),
+                    )
+                    done = torch.cuda.Event()
+                    done.record()
+                a = torch.sin(x @ w) + 0.1
+                torch.cuda.current_stream().wait_event(done)
+                b.record_stream(torch.cuda.current_stream())
+                return a + b
+
+        x = torch.randn(16, 32, device="cuda", requires_grad=True)
+        w = torch.randn(32, 32, device="cuda", requires_grad=True)
+        expected = fn(x, w)
+        actual = torch.compile(fn, mode="reduce-overhead")(x, w)
+        self.assertEqual(actual, expected, atol=1e-4, rtol=1e-4)
+        self.assertEqual(
+            torch.autograd.grad(actual.sum(), (x, w)),
+            torch.autograd.grad(expected.sum(), (x, w)),
+            atol=1e-4,
+            rtol=1e-4,
+        )
+
     def test_implicit_current_stream_with_cudagraphs(self):
         """Event record/wait with implicit current stream must work under cudagraph capture.
 
