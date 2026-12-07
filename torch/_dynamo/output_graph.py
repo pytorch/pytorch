@@ -208,6 +208,7 @@ if TYPE_CHECKING:
     from torch._dynamo.package import CompilePackage
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
     from torch._dynamo.variables.functions import LocalGeneratorObjectVariable
+    from torch._dynamo.variables.iter import DictReverseIterator
     from torch._inductor import _CudagraphAnnotation
     from torch.multiprocessing.reductions import StorageWeakRef
 
@@ -789,6 +790,9 @@ class OutputGraph(OutputGraphCommon):
         self.input_source_to_var: dict[Source, VariableTracker] = {}
         self.ordered_dict_namespaces: dict[Source, tuple[object, VariableTracker]] = {}
         self.dict_alias_sources: dict[VariableTracker, set[Source]] = {}
+        self.cleared_ordered_dict_iterators: collections.defaultdict[
+            VariableTracker, OrderedSet[DictReverseIterator]
+        ] = collections.defaultdict(OrderedSet)
         self.builtin_method_keys = BuiltinMethodKeyTracker()
         # List of TensorVariables that are leaf tensors created in-graph
         # (e.g., nn.Parameter via tracable_create_parameter). These need to be
@@ -2608,6 +2612,10 @@ class OutputGraph(OutputGraphCommon):
             )
             self.codegen_suffix(tx, stack_values_flat, pass2, True)
 
+            # Generator cleanup and suffix tracing can add writes. The fast path has none.
+            if self.ordered_dict_namespaces:
+                variables.OrderedDictVariable.guard_namespace_mutations(tx)
+
             if (
                 torch._dynamo.config.log_graph_in_out_metadata
                 and stack_values_flat
@@ -2834,8 +2842,6 @@ class OutputGraph(OutputGraphCommon):
             self.side_effects.prune_dead_object_new(tx)
         self.raise_pending_event_record_violations_if_escaping(tx, all_stack_values)
 
-        if self.ordered_dict_namespaces:
-            variables.OrderedDictVariable.guard_namespace_mutations(tx)
         self.builtin_method_keys.install_alias_guard()
         return all_stack_locals_metas
 
@@ -4009,6 +4015,7 @@ class OutputGraph(OutputGraphCommon):
         self.tracing_context.clear()
         self.input_source_to_var.clear()
         self.ordered_dict_namespaces.clear()
+        self.cleared_ordered_dict_iterators.clear()
         self.dict_alias_sources.clear()
         self.builtin_method_keys.clear()
         self.leaf_var_creation_order.clear()

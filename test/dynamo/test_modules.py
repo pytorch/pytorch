@@ -3056,6 +3056,80 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
         x = torch.randn(10)
         self.assertEqual(f(x), opt_f(x))
 
+    def test_specialized_module_instance_dict_lookup(self):
+        class Storage(dict):
+            def get(self, name, default=None):
+                return 29 if name == "scale" else super().get(name, default)
+
+            def __contains__(self, name):
+                if name == "scale":
+                    raise AssertionError("attribute lookup called __contains__")
+                return super().__contains__(name)
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x + self.scale
+
+        model = Model()
+        model.scale = 7
+        model.torchdynamo_force_dynamic = False
+        model.__dict__ = Storage(vars(model))
+        x = torch.ones(1)
+        self.assertEqual(
+            torch.compile(model, backend="eager", fullgraph=True)(x), model(x)
+        )
+        self.assertEqual(torch._dynamo.export(model)(x).graph_module(x), model(x))
+
+    def test_specialized_module_overridden_getattr_on_registered_parameter(self):
+        class Mod(torch.nn.Module):
+            def __getattr__(self, name):
+                if name == "weight":
+                    return 17
+                return super().__getattr__(name)
+
+            def forward(self, x):
+                return x + self.weight + self.bias
+
+        mod = Mod()
+        mod._parameters["weight"] = torch.nn.Parameter(torch.tensor(3.0))
+        mod.bias = torch.nn.Parameter(torch.tensor(5.0))
+        mod.torchdynamo_force_dynamic = False
+        opt = torch.compile(mod, backend="eager", fullgraph=True)
+        x = torch.ones(1)
+        self.assertEqual(opt(x), mod(x))
+        self.assertEqual(opt(x), mod(x))
+
+    @parametrize("dynamic", [False, True])
+    def test_module_pending_getattr_on_registered_parameter(self, dynamic):
+        class Mod(torch.nn.Module):
+            def __getattr__(self, name):
+                if name == "weight":
+                    return 17
+                return super().__getattr__(name)
+
+        def replacement(self, name):
+            if name == "weight":
+                return 29
+            return torch.nn.Module.__getattr__(self, name)
+
+        def fn(x, mod):
+            type(mod).__getattr__ = replacement
+            return x + mod.weight
+
+        mod = Mod()
+        mod.torchdynamo_force_dynamic = dynamic
+        mod._parameters["weight"] = torch.nn.Parameter(torch.tensor(3.0))
+        original = Mod.__getattr__
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        expected = fn(x, mod)
+        for _ in range(2):
+            Mod.__getattr__ = original
+            self.assertEqual(compiled(x, mod), expected)
+            self.assertIs(Mod.__getattr__, replacement)
+        self.assertEqual(counter.frame_count, 1)
+
     def test_specialized_module_partial_staticmethod(self):
         def get_value(mod, scale):
             return mod.weight * scale

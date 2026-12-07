@@ -452,6 +452,8 @@ void _register_functions(PyObject* mod) {
           PYC_FN(_get_type_tp_name),
           METH_FASTCALL,
           nullptr},
+      PyMethodDef{
+          "dict_lookup_layout", THP_PyDict_LookupLayout, METH_O, nullptr},
       PyMethodDef{nullptr, nullptr, 0, nullptr},
   });
   PyModule_AddFunctions(mod, fns.data());

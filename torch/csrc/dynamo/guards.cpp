@@ -14,6 +14,7 @@
 #include <c10/util/Synchronized.h>
 #include <c10/util/flat_hash_map.h>
 #include <fmt/format.h>
+#include <pybind11/critical_section.h>
 #include <torch/csrc/Device.h>
 #include <torch/csrc/DynamicTypes.h>
 #include <torch/csrc/autograd/grad_mode.h>
@@ -56,6 +57,7 @@
 #include <optional>
 #include <sstream>
 #include <tuple>
+#include <type_traits>
 #include <typeinfo>
 #include <unordered_map>
 #include <utility>
@@ -769,6 +771,11 @@ struct GlobalStateGuard {
     _torch_function_all_disabled = at::impl::torch_function_all_disabled();
     _deterministic_algorithms = ctx.deterministicAlgorithms();
     _deterministic_algorithms_warn_only = ctx.deterministicAlgorithmsWarnOnly();
+    // Under an override, the global setter does not change the resolved
+    // setting, so a traced setter-then-getter is only valid for the same
+    // override state.
+    _deterministic_algorithms_override_set =
+        at::getDeterministicAlgorithmsOverride().has_value();
     _cuda_matmul_precision =
         ctx.float32Precision(at::Float32Backend::CUDA, at::Float32Op::MATMUL);
     _uses_legacy_allow_tf32 = false;
@@ -798,6 +805,8 @@ struct GlobalStateGuard {
             _deterministic_algorithms == ctx.deterministicAlgorithms() &&
             _deterministic_algorithms_warn_only ==
                 ctx.deterministicAlgorithmsWarnOnly() &&
+            _deterministic_algorithms_override_set ==
+                at::getDeterministicAlgorithmsOverride().has_value() &&
             cudaMatmulPrecisionMatches(ctx) &&
             _allow_fp16_reduce == ctx.allowFP16ReductionCuBLAS() &&
             _allow_bf16_reduce == ctx.allowBF16ReductionCuBLAS() &&
@@ -819,6 +828,9 @@ struct GlobalStateGuard {
     if (_deterministic_algorithms_warn_only !=
         ctx.deterministicAlgorithmsWarnOnly())
       os << "deterministic_algorithms_warn_only ";
+    if (_deterministic_algorithms_override_set !=
+        at::getDeterministicAlgorithmsOverride().has_value())
+      os << "deterministic_algorithms_override ";
     if (!cudaMatmulPrecisionMatches(ctx))
       os << "cuda_matmul_precision ";
     if (_allow_fp16_reduce != ctx.allowFP16ReductionCuBLAS())
@@ -841,6 +853,8 @@ struct GlobalStateGuard {
     json_j["deterministic_algorithms"] = json_t._deterministic_algorithms;
     json_j["deterministic_algorithms_warn_only"] =
         json_t._deterministic_algorithms_warn_only;
+    json_j["deterministic_algorithms_override_set"] =
+        json_t._deterministic_algorithms_override_set;
     if (json_t._uses_legacy_allow_tf32) {
       json_j["allow_tf32"] =
           json_t._cuda_matmul_precision == at::Float32Precision::TF32;
@@ -872,6 +886,9 @@ struct GlobalStateGuard {
     json_t._deterministic_algorithms = json_j.at("deterministic_algorithms");
     json_t._deterministic_algorithms_warn_only =
         json_j.at("deterministic_algorithms_warn_only");
+    json_t._deterministic_algorithms_override_set =
+        json_j.contains("deterministic_algorithms_override_set") &&
+        json_j.at("deterministic_algorithms_override_set").template get<bool>();
     if (json_j.contains("cuda_matmul_precision")) {
       json_t._cuda_matmul_precision = static_cast<at::Float32Precision>(
           static_cast<int64_t>(json_j.at("cuda_matmul_precision")));
@@ -897,6 +914,7 @@ struct GlobalStateGuard {
   bool _torch_function_all_disabled;
   bool _deterministic_algorithms;
   bool _deterministic_algorithms_warn_only;
+  bool _deterministic_algorithms_override_set;
   at::Float32Precision _cuda_matmul_precision;
   bool _uses_legacy_allow_tf32;
   at::CuBLASReductionOption _allow_fp16_reduce;
@@ -2382,14 +2400,15 @@ struct OrderedDictObjectPrefix {
   OrderedDictNodePrefix* first;
 };
 
-static std::optional<std::vector<py::object>> ordered_dict_keys(
+template <typename Item>
+static std::optional<std::vector<Item>> ordered_dict_snapshot(
     py::handle value,
     bool empty_only) {
   TORCH_CHECK_TYPE(PyODict_Check(value.ptr()), "expected an OrderedDict");
-  std::optional<std::vector<py::object>> result;
+  std::optional<std::vector<Item>> result;
   const auto size =
       empty_only ? 0 : static_cast<size_t>(PyDict_Size(value.ptr()));
-  std::vector<py::object> keys;
+  std::vector<Item> keys;
   // Allocate outside the critical section: an exception must not bypass its
   // end.
   keys.reserve(size);
@@ -2397,7 +2416,12 @@ static std::optional<std::vector<py::object>> ordered_dict_keys(
   if (static_cast<size_t>(PyDict_GET_SIZE(value.ptr())) == size) {
     auto* node = reinterpret_cast<OrderedDictObjectPrefix*>(value.ptr())->first;
     while (node != nullptr && keys.size() < size) {
-      keys.push_back(py::reinterpret_borrow<py::object>(node->key));
+      if constexpr (std::is_same_v<Item, py::object>) {
+        keys.emplace_back(py::reinterpret_borrow<py::object>(node->key));
+      } else {
+        keys.emplace_back(
+            py::reinterpret_borrow<py::object>(node->key), node->hash);
+      }
       node = node->next;
     }
     if (node == nullptr && keys.size() == size) {
@@ -2409,7 +2433,8 @@ static std::optional<std::vector<py::object>> ordered_dict_keys(
 }
 
 #else
-static std::optional<std::vector<py::object>> ordered_dict_keys(
+template <typename Item>
+static std::optional<std::vector<Item>> ordered_dict_snapshot(
     py::handle value,
     bool) {
   TORCH_CHECK(false, "Python 3.16+ OrderedDict snapshots are not supported");
@@ -3285,11 +3310,7 @@ class RelationalGuard : public LeafGuard {
   // Reset per-check state after success, rejection, or an exception.
   virtual void reset_state() = 0;
 
-  // Stateful guards can opt into clone-local state without changing explicit
-  // filters.
-  virtual std::shared_ptr<RelationalGuard> clone(RootGuardManager* root) {
-    return nullptr;
-  }
+  virtual std::shared_ptr<RelationalGuard> clone(RootGuardManager* root) = 0;
 
   virtual const void* group_identity() const {
     return this;
@@ -3298,28 +3319,42 @@ class RelationalGuard : public LeafGuard {
 
 // Shared state for one ordered receiver-alias pattern.
 struct ObjectAliasPatternState {
-  ObjectAliasPatternState(size_t size, bool disjoint)
-      : representatives(size), disjoint(disjoint) {
-    classes.reserve(size);
+  using Peers = std::vector<std::unordered_set<size_t>>;
+  ObjectAliasPatternState(size_t size, std::shared_ptr<const Peers> peers)
+      : representatives(size), peers(std::move(peers)) {
+    if (this->peers) {
+      observations.reserve(size);
+    } else {
+      classes.reserve(size);
+    }
   }
 
   bool check(PyObject* value, size_t alias) {
     dirty = true;
-    if (!disjoint && representatives[alias]) {
+    if (peers) {
+      // Only labels that observed the same object can violate an inequality.
+      auto& [object, labels] = observations[value];
+      if (!object) {
+        object = py::reinterpret_borrow<py::object>(value);
+      }
+      for (size_t other : labels) {
+        if (alias == other) {
+          return true;
+        }
+        if ((*peers)[alias].count(other)) {
+          return false;
+        }
+      }
+      labels.push_back(alias);
+      return true;
+    }
+    if (representatives[alias]) {
       return representatives[alias].ptr() == value;
     }
-    auto [it, inserted] = classes.emplace(value, alias);
-    if (!inserted) {
-      return disjoint && it->second == alias;
+    if (!classes.emplace(value, alias).second) {
+      return false;
     }
     // Accessors can return temporary objects; keep them alive until reset.
-    if (disjoint) {
-      alias = classes.size() - 1;
-      // Individual leaves can also be called directly without a root reset.
-      if (alias == representatives.size()) {
-        representatives.emplace_back();
-      }
-    }
     representatives[alias] = py::reinterpret_borrow<py::object>(value);
     return true;
   }
@@ -3328,17 +3363,24 @@ struct ObjectAliasPatternState {
     if (!dirty) {
       return;
     }
-    classes.clear();
-    for (auto& value : representatives) {
-      value = py::object();
+    if (peers) {
+      observations.clear();
+    } else {
+      classes.clear();
+      for (auto& value : representatives) {
+        value = py::object();
+      }
     }
     dirty = false;
   }
 
   std::vector<py::object> representatives;
   ska::flat_hash_map<PyObject*, size_t> classes;
-  // Disjoint groups permit both repeated and distinct objects within a group.
-  const bool disjoint;
+  std::shared_ptr<const Peers> peers;
+  ska::flat_hash_map<
+      PyObject*,
+      std::pair<py::object, c10::SmallVector<size_t, 2>>>
+      observations;
   bool dirty = false;
 };
 
@@ -3740,6 +3782,11 @@ class StorageOverlapPartitionChecker {
     }
   }
 
+  std::shared_ptr<StorageOverlapPartitionChecker> clone() const {
+    return std::make_shared<StorageOverlapPartitionChecker>(
+        _inputs.size(), _expected_partition, _expected_storage_groups);
+  }
+
   void add(PyObject* obj, size_t input_index) {
     TORCH_CHECK(input_index < _inputs.size());
     TORCH_CHECK(_inputs[input_index] == nullptr);
@@ -3976,6 +4023,12 @@ class STORAGE_OVERLAP_PARTITION : public RelationalGuard {
   void reset_state() final {
     _checker->reset(_input_index);
   }
+
+  const void* group_identity() const override {
+    return _checker.get();
+  }
+
+  std::shared_ptr<RelationalGuard> clone(RootGuardManager* root) override;
 
  private:
   size_t _input_index;
@@ -4649,6 +4702,9 @@ class GuardAccessor {
  * entries.
  */
 
+class DictGetItemGuardAccessor;
+class FrameLocalsGuardAccessor;
+
 // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions)
 class GuardManager {
  public:
@@ -4821,30 +4877,17 @@ class GuardManager {
       RootGuardManager* cloned_root,
       GuardManager* cloned_mgr,
       const py::function& clone_filter_fn) {
+    cloned_mgr->_uses_dict_tag = _uses_dict_tag;
     for (const auto& guard : _leaf_guards) {
       auto cloned_guard = guard;
       if (auto relational = std::dynamic_pointer_cast<RelationalGuard>(guard)) {
-        if (auto copy = relational->clone(cloned_root)) {
-          cloned_guard = std::move(copy);
-        }
+        cloned_guard = relational->clone(cloned_root);
       }
       cloned_mgr->_leaf_guards.emplace_back(cloned_guard);
-      if (std::dynamic_pointer_cast<ORDERED_DICT_ORDER_MATCH>(cloned_guard)) {
-        cloned_mgr->add_dict_tag_replay_guard(cloned_guard);
-      }
-      if (std::shared_ptr<RelationalGuard> relational_guard =
+      // Clones do not own the root's dedicated tensor-alias replay guard.
+      cloned_mgr->record_leaf_guard_properties(cloned_guard, /*is_clone=*/true);
+      if (auto relational_guard =
               std::dynamic_pointer_cast<RelationalGuard>(cloned_guard)) {
-        // Cloned roots do not own the dedicated NO_TENSOR_ALIASING replay
-        // guard. Preserve only the classification needed to prevent ordinary
-        // dict-tag skips from omitting an unoptimized relational guard.
-        if (std::dynamic_pointer_cast<NN_MODULE_HOOK_MEMBERSHIP>(
-                relational_guard)) {
-          cloned_mgr->add_dict_tag_replay_guard(relational_guard);
-        } else if (
-            std::dynamic_pointer_cast<NO_TENSOR_ALIASING>(relational_guard) ==
-            nullptr) {
-          cloned_mgr->_has_unoptimized_relational_guard = true;
-        }
         add_relational_guard_resetter_to_cloned_root(
             cloned_root, relational_guard);
       }
@@ -4899,6 +4942,12 @@ class GuardManager {
       }
     }
 
+    // Only dictionary item and frame-local lookups consume matches_dict_tag.
+    if constexpr (
+        std::is_same_v<GuardAccessorT, DictGetItemGuardAccessor> ||
+        std::is_same_v<GuardAccessorT, FrameLocalsGuardAccessor>) {
+      _uses_dict_tag = _is_dict;
+    }
     // Construct a new guard accessor
     _accessors.emplace_back(std::make_unique<GuardAccessorT>(
         _root,
@@ -5307,7 +5356,7 @@ class GuardManager {
     bool matches_dict_tag = false;
     uint64_t new_tag = 0;
     if constexpr (std::is_same_v<T, PyObject>) {
-      if (_is_dict) {
+      if (_uses_dict_tag) {
         // Check if the dict tag matches. If it does, propagate to the child
         // accessors. This will pass to the child manager via
         // DictGetItemGuardManager.
@@ -5355,7 +5404,7 @@ class GuardManager {
           });
     }
 
-    if (_is_dict && result) {
+    if (_uses_dict_tag && result) {
       // If result is true, reset the _dict_tag. This is useful if there is a
       // mutation on the dict but it does not change the attr values (like
       // swapping).
@@ -5490,7 +5539,8 @@ class GuardManager {
   }
 
   void record_leaf_guard_properties(
-      const std::shared_ptr<LeafGuard>& leaf_guard) {
+      const std::shared_ptr<LeafGuard>& leaf_guard,
+      bool is_clone = false) {
     if (std::dynamic_pointer_cast<ORDERED_DICT_ORDER_MATCH>(leaf_guard)) {
       add_dict_tag_replay_guard(leaf_guard);
     }
@@ -5500,8 +5550,9 @@ class GuardManager {
       return;
     }
 
-    if (std::dynamic_pointer_cast<OBJECT_ALIASING>(relational_guard) !=
-        nullptr) {
+    if (!is_clone &&
+        std::dynamic_pointer_cast<OBJECT_ALIASING>(relational_guard) !=
+            nullptr) {
       _has_object_aliasing_guard = true;
     }
     if (std::dynamic_pointer_cast<NN_MODULE_HOOK_MEMBERSHIP>(
@@ -5510,7 +5561,7 @@ class GuardManager {
     } else if (
         std::dynamic_pointer_cast<NO_TENSOR_ALIASING>(relational_guard) !=
         nullptr) {
-      _has_no_tensor_aliasing_guard = true;
+      _has_no_tensor_aliasing_guard = !is_clone;
     } else {
       _has_unoptimized_relational_guard = true;
     }
@@ -5557,6 +5608,7 @@ class GuardManager {
   bool _has_unoptimized_relational_guard = false;
 
   bool _is_dict = false;
+  bool _uses_dict_tag = false;
   bool _is_immutable = false;
   uint64_t _dict_tag{0};
   uint64_t _max_saved_pointers_for_recursive_dict_tags_check = 0;
@@ -5612,7 +5664,7 @@ GuardAccessor::GuardAccessor(GuardManager* guard_manager, GuardAccessor* from)
  for GuardAccessor and GuardManagers. So, any state required for the accessors
  and managers is copied over using constructors and clone_visitor functions.
  Leaf guards normally share ownership with cloned managers. A relational guard
- may override clone() to keep its mutable state local to the cloned root; all
+ clones its mutable state for each new root. All
  participants of that guard share the same new state. The root's temporary
  construction map is cleared before the clone is returned.
 */
@@ -6134,6 +6186,9 @@ class DictGuardManager : public GuardManager {
     }
 
     if (PyDict_Size(obj) != _size) {
+      if (_length_failure) {
+        return *_length_failure;
+      }
       return GuardDebugInfo(
           false, "len(" + get_source() + ") != " + std::to_string(_size), 0);
     }
@@ -6196,18 +6251,22 @@ class DictGuardManager : public GuardManager {
     return GuardDebugInfo(true, num_guards_executed);
   }
 
+  // Type and length are checked inline. Keep the length guard's diagnostic
+  // so switching to positional key access preserves its recompilation hint.
+  void record_length_check(
+      Py_ssize_t,
+      py::list verbose_code_parts,
+      py::object user_stack) {
+    if (!_length_failure && !verbose_code_parts.empty()) {
+      _length_failure = std::make_shared<GuardDebugInfo>(
+          false, std::move(verbose_code_parts), 0, std::move(user_stack));
+    }
+  }
+
   void skip_adding_guard(
       const py::object& a,
       const py::object& b,
-      const py::object& c) {
-    // The `add_leaf_guard` method in `DictGuardManager` is overridden to block
-    // the addition of leaf guards. However, this is too strict. Python side of
-    // guard management frequently adds TYPE_MATCH and DICT_LENGTH on
-    // DictGuardManager. We could refactor Python side to never call these
-    // guards on dict objects, but that results in messy code. Instead, we just
-    // override these two guards to not go through add_leaf_guard code path and
-    // skip adding guards. This makes the python side easy.
-  }
+      const py::object& c) {}
 
   void fail_on_get_child_manager(
       const py::object& a,
@@ -6279,6 +6338,7 @@ class DictGuardManager : public GuardManager {
         _is_exact_dict_type,
         _indices,
         _weak_type);
+    cloned_mgr->_length_failure = _length_failure;
     if (is_tag_safe()) {
       cloned_mgr->mark_tag_safe();
       if (is_tag_safe_root()) {
@@ -6341,6 +6401,7 @@ class DictGuardManager : public GuardManager {
   }
 
  protected:
+  std::shared_ptr<GuardDebugInfo> _length_failure;
   Py_ssize_t _size;
   // DictGuardManager supports both exact dict type and non-exact dict type.
   // Therefore, we have to compare the type to early exit.
@@ -6361,7 +6422,7 @@ std::shared_ptr<RelationalGuard> OBJECT_ALIAS_PATTERN::clone(
     RootGuardManager* root) {
   auto state = root->clone_relational_state(_state.get(), [&] {
     return std::make_shared<ObjectAliasPatternState>(
-        _state->representatives.size(), _state->disjoint);
+        _state->representatives.size(), _state->peers);
   });
   return root->clone_relational_state(this, [&] {
     return std::make_shared<OBJECT_ALIAS_PATTERN>(
@@ -6393,6 +6454,17 @@ std::shared_ptr<RelationalGuard> STORAGE_OVERLAPPING::clone(
     return std::make_shared<STORAGE_OVERLAPPING>(
         root, _overlapping, checker, verbose_code_parts(), get_user_stack());
   });
+}
+
+std::shared_ptr<RelationalGuard> STORAGE_OVERLAP_PARTITION::clone(
+    RootGuardManager* root) {
+  return std::make_shared<STORAGE_OVERLAP_PARTITION>(
+      root,
+      _input_index,
+      root->clone_relational_state(
+          _checker.get(), [&] { return _checker->clone(); }),
+      verbose_code_parts(),
+      get_user_stack());
 }
 
 std::shared_ptr<RelationalGuard> SYMBOLIC_SHAPE_GUARD::clone(
@@ -8777,10 +8849,13 @@ void install_object_alias_pattern_guard(
     const std::vector<size_t>& aliases,
     py::object verbose_code_parts,
     py::object user_stack,
-    bool disjoint) {
+    const std::vector<std::pair<size_t, size_t>>& distinct) {
   TORCH_CHECK(
       !managers.empty() && managers.size() == aliases.size(),
       "Alias guard managers and labels must be nonempty and have the same length");
+  TORCH_CHECK(
+      std::find(managers.begin(), managers.end(), nullptr) == managers.end(),
+      "Alias guard managers must not be None");
   auto* root = managers[0]->get_root();
   // Validate the complete pattern before attaching any participant.
   for (size_t i = 0; i < managers.size(); ++i) {
@@ -8791,8 +8866,20 @@ void install_object_alias_pattern_guard(
         aliases[i] <= i && aliases[aliases[i]] == aliases[i],
         "Alias guard labels must identify each class's first participant");
   }
+  std::shared_ptr<ObjectAliasPatternState::Peers> peers;
+  if (!distinct.empty()) {
+    peers = std::make_shared<ObjectAliasPatternState::Peers>(managers.size());
+    for (auto [a, b] : distinct) {
+      TORCH_CHECK(
+          a < aliases.size() && b < aliases.size() && a != b &&
+              aliases[a] == a && aliases[b] == b,
+          "Distinct pairs must name two different alias labels");
+      (*peers)[a].insert(b);
+      (*peers)[b].insert(a);
+    }
+  }
   auto state =
-      std::make_shared<ObjectAliasPatternState>(managers.size(), disjoint);
+      std::make_shared<ObjectAliasPatternState>(managers.size(), peers);
   std::vector<std::shared_ptr<OBJECT_ALIAS_PATTERN>> guards(managers.size());
   for (size_t i = 0; i < managers.size(); ++i) {
     auto& guard = guards[aliases[i]];
@@ -8811,6 +8898,9 @@ void install_nn_module_hook_membership_guard(
     std::vector<bool> expected,
     py::object verbose_code_parts,
     py::object user_stack) {
+  TORCH_CHECK(
+      hooks != nullptr && flags != nullptr,
+      "Hook membership guard managers must not be None");
   TORCH_CHECK(
       hooks->get_root() == flags->get_root(),
       "Hook membership guard managers must share a root");
@@ -9285,10 +9375,62 @@ PyObject* torch_c_dynamo_guards_init() {
       .def("__call__", &ORDERED_DICT_ORDER_MATCH::check);
   py_m.def(
       "ordered_dict_keys",
-      ordered_dict_keys,
+      ordered_dict_snapshot<py::object>,
       py::arg("value"),
       py::kw_only(),
       py::arg("empty_only") = false);
+  py_m.def("frozenset_member_hashes", [](py::handle value) {
+    TORCH_CHECK_TYPE(PyFrozenSet_Check(value.ptr()), "expected a frozenset");
+    py::scoped_critical_section lock(value);
+    // Its entries never mutate. Visit them in the same order as
+    // frozenset.__iter__.
+    auto* set = reinterpret_cast<PySetObject*>(value.ptr());
+    std::vector<Py_hash_t> hashes;
+    hashes.reserve(set->used);
+    for (Py_ssize_t pos = 0; pos <= set->mask; ++pos) {
+      const auto& entry = set->table[pos];
+      if (entry.key != nullptr && entry.hash != -1) {
+        hashes.push_back(entry.hash);
+      }
+    }
+    return hashes;
+  });
+  py_m.def("frozenset_probe_indices", [](py::handle value, Py_hash_t hash) {
+    TORCH_CHECK_TYPE(PyFrozenSet_Check(value.ptr()), "expected a frozenset");
+    auto* set = reinterpret_cast<PySetObject*>(value.ptr());
+    py::scoped_critical_section lock(value);
+    const auto mask = static_cast<size_t>(set->mask);
+    std::vector<Py_ssize_t> indices(mask + 1);
+    Py_ssize_t index = 0;
+    for (size_t i = 0; i <= mask; ++i) {
+      if (set->table[i].key != nullptr && set->table[i].hash != -1) {
+        indices[i] = index++;
+      }
+    }
+    // Match CPython's set_lookkey probe order without running user comparisons.
+    constexpr size_t linear_probes = 9;
+    size_t perturb = static_cast<size_t>(hash);
+    size_t i = perturb & mask;
+    std::vector<Py_ssize_t> result;
+    for (;;) {
+      size_t end = i + linear_probes <= mask ? i + linear_probes : i;
+      for (size_t pos = i; pos <= end; ++pos) {
+        const auto& entry = set->table[pos];
+        if (entry.key == nullptr) {
+          return result;
+        }
+        if (entry.hash == hash) {
+          result.push_back(indices[pos]);
+        }
+      }
+      perturb >>= 5;
+      i = (i * 5 + 1 + perturb) & mask;
+    }
+  });
+  py_m.def("ordered_dict_key_hashes", [](py::handle value) {
+    return ordered_dict_snapshot<std::pair<py::object, Py_hash_t>>(
+        value, false);
+  });
   py::class_<TYPE_MATCH, LeafGuard, std::shared_ptr<TYPE_MATCH>>(
       py_m, "TYPE_MATCH")
       .def(py::init<RootGuardManager*, py::object, py::list, py::object>())
@@ -10522,7 +10664,8 @@ PyObject* torch_c_dynamo_guards_init() {
           py::return_value_policy::reference)
       // Skipped leaf guards
       .def("add_type_match_guard", &DictGuardManager::skip_adding_guard)
-      .def("add_dict_length_check_guard", &DictGuardManager::skip_adding_guard)
+      .def(
+          "add_dict_length_check_guard", &DictGuardManager::record_length_check)
       // Permitted leaf guards
       .def(
           "add_ordered_dict_order_guard",
@@ -10626,7 +10769,7 @@ PyObject* torch_c_dynamo_guards_init() {
       py::arg("verbose_code_parts"),
       py::arg("user_stack"),
       py::kw_only(),
-      py::arg("disjoint") = false);
+      py::arg("distinct") = std::vector<std::pair<size_t, size_t>>{});
   py_m.def(
       "install_nn_module_hook_membership_guard",
       install_nn_module_hook_membership_guard);

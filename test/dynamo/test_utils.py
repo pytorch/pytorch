@@ -42,6 +42,22 @@ _IS_WINDOWS = sys.platform == "win32"
 class TestUtils(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_is_function_ignores_instance_class_property(self):
+        class ClassHook:
+            @property
+            def __class__(self):
+                raise AssertionError("is_function should use the object's actual type")
+
+        self.assertFalse(utils.is_function(ClassHook()))
+
+    @parametrize(
+        "fn",
+        (lambda: None, len, str.strip, object.__str__),
+        name_fn=lambda fn: type(fn).__name__,
+    )
+    def test_is_function_recognizes_function_types(self, fn):
+        self.assertTrue(utils.is_function(fn))
+
     def test_preserve_rng_state_explicit_accelerator(self):
         device_state = torch.tensor([1], dtype=torch.uint8)
         device_module = mock.Mock()
