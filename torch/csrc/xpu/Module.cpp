@@ -600,6 +600,21 @@ static void bindGetDeviceProperties(PyObject* module) {
 
 static void initXpuMethodBindings(PyObject* module) {
   auto m = py::handle(module).cast<py::module>();
+  m.def(
+      "_xpu_xpuCachingAllocator_raw_alloc",
+      [](int64_t size, uintptr_t queue_ptr) {
+        TORCH_CHECK_VALUE(
+            size >= 0,
+            "Invalid memory size: ",
+            size,
+            ". caching_allocator_alloc requires a non-negative size.");
+        py::gil_scoped_release no_gil;
+        return reinterpret_cast<uintptr_t>(
+            c10::xpu::XPUCachingAllocator::raw_alloc_with_stream(
+                static_cast<size_t>(size),
+                // NOLINTNEXTLINE(performance-no-int-to-ptr)
+                reinterpret_cast<sycl::queue*>(queue_ptr)));
+      });
   m.def("_xpu_xpuCachingAllocator_raw_delete", [](uintptr_t mem_ptr) {
     py::gil_scoped_release no_gil;
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
