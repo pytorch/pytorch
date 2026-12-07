@@ -2672,7 +2672,7 @@ def xfailOn(
 
     Example::
 
-        @xfailOn("xpu", "mps", msg="https://github.com/org/repo/issues/123")
+        @xfailOn("xpu", "mps", msg="<issue_url>")
         def test_foo(self, device): ...
 
 
@@ -2683,9 +2683,13 @@ def xfailOn(
 
     def expected_failure(fn):
         @wraps(fn)
-        def efail_fn(*args, **kwargs):
+        def efail_fn(self, *args, **kwargs):
+            # The device comes from the instantiated test class rather than the
+            # test's params, which hold no device for tests that take none.
+            if self.device_type not in device_types:
+                return fn(self, *args, **kwargs)
             try:
-                fn(*args, **kwargs)
+                fn(self, *args, **kwargs)
             except unittest.SkipTest:
                 raise
             except Exception as e:
@@ -2700,8 +2704,7 @@ def xfailOn(
 
     return decorateIf(
         expected_failure,
-        lambda params: torch.device(params["device"]).type in device_types
-        and (condition is None or condition(params)),
+        lambda params: condition is None or condition(params),
     )
 
 
