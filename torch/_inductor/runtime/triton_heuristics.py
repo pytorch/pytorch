@@ -5295,26 +5295,36 @@ def pointwise(
     from torch._inductor.heuristics.registry import get_codegen_heuristic
 
     pointwise_heuristic = get_codegen_heuristic("pointwise", triton_meta["device"].type)
-    configs = pointwise_heuristic.get_configs(
-        size_hints,
-        bs,
-        triton_config_with_settings,
-        hinted_configs,
-        tile_hint=tile_hint,
-        inductor_meta=inductor_meta,
-    )
-    if inductor_meta.get("max_xblock") is not None and not (
-        inductor_meta.get("max_autotune") or inductor_meta.get("max_autotune_pointwise")
+    if (
+        len(size_hints) == 2
+        and inductor_meta.get("min_xblock") is not None
+        and inductor_meta.get("max_xblock") is not None
+        and inductor_meta.get("autotune_pointwise", True)
+        and not (
+            inductor_meta.get("max_autotune")
+            or inductor_meta.get("max_autotune_pointwise")
+        )
     ):
-        # A config whose tile already exceeds bs gets clamped down to one that
-        # duplicates a smaller candidate once max_xblock applies, so drop it
-        # up front instead of paying its compile+autotune cost for nothing.
-        oversized_dropped = [
-            c
-            for c in configs
-            if (c.kwargs.get("XBLOCK") or 1) * (c.kwargs.get("YBLOCK") or 1) <= bs
+        # y is never coalesced in this regime, so _configs_2d's (32, 32)
+        # compromise tile and its other candidates all get clamped down to
+        # one of the two XBLOCK extremes anyway; emit just those two
+        # endpoints up front (matching 1D's 2-config autotune) instead of
+        # paying compile+autotune cost for configs that never win.
+        min_xb, max_xb = inductor_meta["min_xblock"], inductor_meta["max_xblock"]
+        configs = [
+            triton_config_with_settings(size_hints, max_xb, max(1, bs // max_xb)),
+            triton_config_with_settings(size_hints, min_xb, max(1, bs // min_xb)),
+            *hinted_configs,
         ]
-        configs = oversized_dropped or configs
+    else:
+        configs = pointwise_heuristic.get_configs(
+            size_hints,
+            bs,
+            triton_config_with_settings,
+            hinted_configs,
+            tile_hint=tile_hint,
+            inductor_meta=inductor_meta,
+        )
     configs = _enforce_pointwise_config_xblock_range(configs, size_hints, inductor_meta)
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
