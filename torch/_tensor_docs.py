@@ -1087,6 +1087,44 @@ In-place version of :meth:`~Tensor.clamp`
 )
 
 add_docstr_all(
+    "clamp_max",
+    r"""
+clamp_max(max) -> Tensor
+
+See :func:`torch.clamp_max`.
+""",
+)
+
+add_docstr_all(
+    "clamp_max_",
+    r"""
+clamp_max_(max) -> Tensor
+
+In-place version of :meth:`~Tensor.clamp_max`.
+Broadcasting must not change the shape of the tensor being modified.
+""",
+)
+
+add_docstr_all(
+    "clamp_min",
+    r"""
+clamp_min(min) -> Tensor
+
+See :func:`torch.clamp_min`.
+""",
+)
+
+add_docstr_all(
+    "clamp_min_",
+    r"""
+clamp_min_(min) -> Tensor
+
+In-place version of :meth:`~Tensor.clamp_min`.
+Broadcasting must not change the shape of the tensor being modified.
+""",
+)
+
+add_docstr_all(
     "clip",
     r"""
 clip(min=None, max=None) -> Tensor
@@ -1154,6 +1192,9 @@ Copies the elements from :attr:`src` into :attr:`self` tensor and returns
 The :attr:`src` tensor must be :ref:`broadcastable <broadcasting-semantics>`
 with the :attr:`self` tensor. It may be of a different data type or reside on a
 different device.
+
+See :ref:`cuda-device-to-host-copies` for guidance on repeated CUDA-to-CPU
+transfers and reusing CPU buffers.
 
 Args:
     src (Tensor): the source tensor to copy from
@@ -1278,6 +1319,9 @@ Returns a copy of this object in CPU memory.
 
 If this object is already in CPU memory,
 then no copy is performed and the original object is returned.
+
+See :ref:`cuda-device-to-host-copies` for guidance on repeated CUDA-to-CPU
+transfers and reusing CPU buffers.
 
 Args:
     {memory_format}
@@ -2362,7 +2406,7 @@ Note:
 
 Args:
     dim (int): dimension along which to index
-    index (Tensor): indices of ``source`` to select from,
+    index (Tensor): indices of :attr:`self` to add to,
             should have dtype either `torch.int64` or `torch.int32`
     source (Tensor): the tensor containing values to add
 
@@ -5122,6 +5166,9 @@ to(*args, **kwargs) -> Tensor
 Performs Tensor dtype and/or device conversion. A :class:`torch.dtype` and :class:`torch.device` are
 inferred from the arguments of ``self.to(*args, **kwargs)``.
 
+See :ref:`cuda-device-to-host-copies` for guidance on repeated CUDA-to-CPU
+transfers and reusing CPU buffers.
+
 .. note::
 
     If the ``self`` Tensor already
@@ -6128,6 +6175,17 @@ If any of the above conditions are not met, an error is thrown.
     This overload is not supported by TorchScript, and using it in a Torchscript
     program will cause undefined behavior.
 
+.. warning::
+
+    Viewing a tensor as ``torch.bool`` reinterprets its bytes without
+    converting them. A ``torch.bool`` tensor must only contain the byte values
+    ``0`` (``False``) and ``1`` (``True``). If any byte of the viewed data has
+    another value, the behavior of operations on the returned tensor is
+    undefined: depending on the operation, device and memory layout, such bytes
+    may be preserved as-is or normalized to ``1``, and eager mode and
+    :func:`torch.compile` may give different results. To convert values to
+    booleans, use :meth:`~Tensor.bool` (or ``self != 0``) instead.
+
 
 Args:
     dtype (:class:`torch.dtype`): the desired dtype
@@ -6569,8 +6627,9 @@ The allowed dtype of :attr:``grad`` for this tensor.
 
 :attr:``grad_dtype`` can be set to a specific dtype or ``None``. By default,
 ``t.grad_dtype == t.dtype``. When not None, the autograd engine casts
-incoming gradients to this dtype. This attribute is only accessible and
-settable for leaf tensors.
+incoming gradients to this dtype. This attribute is readable for both leaf and
+non-leaf tensors, but can only be set for leaf tensors. For a non-leaf tensor,
+it reports the gradient dtype declared by the Function that produced the tensor.
 
 .. warning::
     Use with caution. Diverging the dtypes of a tensor and its gradient may

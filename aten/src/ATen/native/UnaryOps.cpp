@@ -1,12 +1,9 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/core/Tensor.h>
 #include <ATen/ExpandUtils.h>
-#include <ATen/MemoryOverlap.h>
-#include <ATen/Parallel.h>
 #include <ATen/ScalarOps.h>
 #include <ATen/TensorIterator.h>
 #include <ATen/TensorOperators.h>
-#include <ATen/WrapDimUtils.h>
 
 #include <ATen/native/Resize.h>
 #include <ATen/native/UnaryOps.h>
@@ -459,7 +456,7 @@ static inline Tensor& unary_op_impl_with_complex_to_float_out(Tensor& result, co
 // otherwise it won't dispatch to out-of-source devices like XLA.
 // For example it must be at::bitwise_not_out instead of bitwise_not_out(which is at::native!).
 template <typename OutImpl>
-static inline Tensor unary_op_impl(const Tensor& self, OutImpl& out_impl) {
+[[maybe_unused]] static inline Tensor unary_op_impl(const Tensor& self, OutImpl& out_impl) {
   Tensor result = at::empty({0}, self.options());
   return out_impl(result, self);
 }
@@ -711,7 +708,7 @@ Tensor special_sinc(const Tensor& self) { return self.sinc(); }
 namespace {
 
 inline Tensor calc_ndtr(const Tensor& self) {
-  auto x_sqrt_2 = self * M_SQRT1_2;
+  auto x_sqrt_2 = self * c10::frac_sqrt_2<double>;
   return (1 + at::erf(x_sqrt_2)) * 0.5;
 }
 
