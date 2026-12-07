@@ -6237,7 +6237,11 @@ class SIMDScheduling(BaseScheduling):
         """The int32 and int64 versions of a combo kernel, per plan, and their
         sources. Both are built before the graph effects are applied, once: the
         sub-kernels of a combo kernel are independent, so they do not depend on each
-        other's effects."""
+        other's effects. Both use the tilings in node_schedule_map, picked from the
+        example's hints: the partition into combo kernels groups sub-kernels by their
+        tilings (their number of dimensions and, without
+        combo_kernel_allow_mixed_sizes, their y size), so the int64 version cannot
+        pick other ones."""
         versions = [(torch.int32, None), (torch.int64, plan.int64_hints)]
 
         def build(keep: list[OrderedSet[str] | None] | None) -> list[Any]:
