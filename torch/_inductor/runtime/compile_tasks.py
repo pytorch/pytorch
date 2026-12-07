@@ -18,6 +18,7 @@ from ..utils import apply_subprocess_env, clear_caches
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from torch._inductor.runtime.triton_compat import Config
     from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 
 
@@ -198,11 +199,8 @@ def _worker_compile_pycodecache_kernel(
     return key, path, elapsed_ns // 1000
 
 
-def _worker_compile_triton(
-    load_kernel: Callable[[], CachingAutotuner],
-    extra_env: dict[str, str | None],
-    extra_config: dict[str, Any],
-) -> tuple[CachingAutotuner, int]:
+def _apply_triton_worker_env(extra_env: dict[str, str | None]) -> None:
+    """Set up this compile worker's Triton env from the parent's `extra_env`."""
     _set_triton_ptxas_path()
     _apply_subprocess_env_and_clear_caches(extra_env)
     # Keep Triton's in-process knob in sync with the parent environment, including
@@ -214,6 +212,14 @@ def _worker_compile_triton(
             knobs.nvidia.libdevice_path = extra_env["TRITON_LIBDEVICE_PATH"]
         except ImportError:
             pass
+
+
+def _worker_compile_triton(
+    load_kernel: Callable[[], CachingAutotuner],
+    extra_env: dict[str, str | None],
+    extra_config: dict[str, Any],
+) -> tuple[CachingAutotuner, int]:
+    _apply_triton_worker_env(extra_env)
     from torch._inductor import config
     from torch._inductor.compile_worker import watchdog
     from torch._inductor.runtime import triton_helpers
@@ -238,6 +244,37 @@ def _worker_compile_triton(
             raise
         finally:
             log_triton_builds(fail=fail)
+
+
+def _worker_compile_triton_config(
+    kernel_path: str,
+    kernel_name: str,
+    triton_config: Config,
+    extra_env: dict[str, str | None],
+) -> None:
+    """Compile one config of the Inductor kernel `kernel_name`, defined in the module
+    at `kernel_path`. The parent's compile of the same config then loads the binary
+    from Triton's disk cache."""
+    _apply_triton_worker_env(extra_env)
+    from torch._inductor import config
+    from torch._inductor.compile_worker import watchdog
+    from torch._inductor.runtime import triton_helpers
+
+    try:
+        with triton_helpers.skip_gpu_driver_setup():
+            module = _reload_python_module(
+                Path(kernel_path).stem, kernel_path, set_sys_modules=False
+            )
+            watchdog.report_phase(watchdog.Phase.COMPILING)
+            # Only the binary is kept: the parent's compile of this config runs the
+            # post-compile hook and the static launcher check.
+            with config.patch(
+                use_static_triton_launcher=False, run_jit_post_compile_hook=False
+            ):
+                getattr(module, kernel_name)._precompile_config(triton_config)
+    finally:
+        # Free the reloaded module's source lines, also when the config fails to compile.
+        linecache.clearcache()
 
 
 def _worker_compile_triton_thread(

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import builtins
+import concurrent.futures
 import contextlib
 import contextvars
 import copy
@@ -2736,9 +2737,40 @@ class CachingAutotuner(KernelInterface):
             raise AssertionError(
                 "Coordinate descent tuner relies on the assumption that persistent reduction's triton config does not have R0_BLOCK"
             )
+
+        from torch._inductor.async_compile import AsyncCompile
+
+        # Compile the candidates in the subprocess workers, which load the kernel's own
+        # module (self.filename). Their binary matches ours only if this def is in that
+        # file: Triton's cache key has the def's line, and a wrapper run as a script
+        # defines its own copy of the kernel. Otherwise coordesc compiles in this process.
+        kernel_path = self.fn.fn.__code__.co_filename
+        precompile_configs: Callable[[list[Config]], None] | None = None
+        if (
+            kernel_path == self.filename
+            # With thread workers, compile here. Check it before use_process_pool(),
+            # which starts the process pool.
+            and not AsyncCompile.should_use_thread_workers()
+            and AsyncCompile.use_process_pool()
+        ):
+            # After the pool breaks, the rest of this tuning compiles in this process.
+            workers_usable = True
+
+            def precompile_in_workers(configs: list[Config]) -> None:
+                nonlocal workers_usable
+                if workers_usable:
+                    workers_usable = self._precompile_configs_in_workers(
+                        kernel_path, configs
+                    )
+
+            precompile_configs = precompile_in_workers
+
         start_time = time.time_ns()
         best_config = self.coordesc_tuner.autotune(
-            benchmark_one_config, launcher.config, None
+            benchmark_one_config,
+            launcher.config,
+            None,
+            precompile_configs=precompile_configs,
         )
         coordesc_time_taken_ns = time.time_ns() - start_time
         best_config.found_by_coordesc = True
@@ -2766,6 +2798,63 @@ class CachingAutotuner(KernelInterface):
         )
         log.debug("Function hash %s has best config %s", fn_hash, best_config)
         return winner
+
+    def _precompile_configs_in_workers(
+        self, kernel_path: str, configs: list[Config]
+    ) -> bool:
+        """Compile `configs` in parallel in the compile workers, and wait for all.
+        Return False if the pool is closed or broken.
+
+        Per config:
+            worker:        load kernel_path, _precompile_config -> Triton's disk cache
+            this process:  _precompile_config -> cache hit (fails again if it failed)
+        """
+        from torch._inductor.async_compile import _triton_compile_env, AsyncCompile
+
+        from .compile_tasks import _worker_compile_triton_config
+
+        extra_env = _triton_compile_env()
+        pool = AsyncCompile.process_pool()
+        futures: list[concurrent.futures.Future[None]] = []
+        pool_usable = True
+        try:
+            for config in configs:
+                futures.append(
+                    pool.submit(
+                        _worker_compile_triton_config,
+                        kernel_path,
+                        self.fn.__name__,
+                        config,
+                        extra_env,
+                    )
+                )
+        except (RuntimeError, OSError) as e:
+            # Closed or broken pool: BrokenProcessPool is a RuntimeError, and the pipe
+            # of a sidecar that just died raises BrokenPipeError, an OSError.
+            torch._logging.warning_once(
+                log,
+                "Compile workers unusable, coordesc compiles in this process: %s",
+                repr(e),
+            )
+            pool_usable = False
+        counters["inductor"]["coordesc_tuning_precompile"] += len(futures)
+
+        # Wait for every submitted job, so no worker compile overlaps a benchmark.
+        timeout = torch._inductor.config.compile_worker_wait_timeout or None
+        _, not_done = concurrent.futures.wait(futures, timeout=timeout)
+        if not_done:
+            raise RuntimeError(
+                f"{len(not_done)} of {len(futures)} coordesc compile-worker jobs for "
+                f"{self.fn.__name__} did not complete within {timeout}s. Override "
+                "with TORCHINDUCTOR_COMPILE_WORKER_WAIT_TIMEOUT=<seconds>."
+            )
+
+        # A failed job only loses its speedup: this process compiles the config again.
+        for future in futures:
+            if (error := future.exception()) is not None:
+                log.debug("Coordesc compile worker failed: %r", error)
+                break
+        return pool_usable
 
     def get_profiler_kwargs(self, stream, launcher):
         kernel_kwargs_str = ",".join(
