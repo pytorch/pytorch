@@ -342,3 +342,13 @@ irange
 VectorizedSveF32
 exp_u20_fast_path
 fexp_u20
+clamp
+clamp_max
+clamp_min
+convert
+fmadd
+fmsub
+fnmadd
+fnmsub
+maximum
+minimum
