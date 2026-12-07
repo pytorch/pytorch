@@ -100,6 +100,7 @@ from torch.testing._internal.common_fsdp import (
 from torch.testing._internal.common_utils import (
     device_sleep,
     get_cycles_per_ms,
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     requires_cuda_p2p_access,
@@ -132,6 +133,8 @@ device_module = torch.get_device_module(device)
 
 
 class TestFSDPCommContext(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_release_all_gather_state_for_comm_reuse_before_lazy_init(self):
         comm_ctx = FSDPCommContext()
         comm_ctx.all_gather_state = AllGatherState(MagicMock(), MagicMock())
@@ -340,6 +343,8 @@ class TestFSDPCommContext(TestCase):
 
 
 class TestFullyShardCustomAllReduceErrors(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_invalid_parameter_groups(self):
         cases = [
             ([], None),
@@ -738,6 +743,8 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
 
 
 class TestFullyShardChunkCatMixedDtype(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def test_numerics(self, device):
         bf16, fp16, fp32 = torch.bfloat16, torch.float16, torch.float32
         # Dim-0 sizes that need padding, multi-dim, and one large enough for
@@ -764,6 +771,46 @@ class TestFullyShardChunkCatMixedDtype(TestCase):
             self.assertEqual(out, expected, atol=0, rtol=0)
             # Autograd must see the in-place write to out
             self.assertGreater(out._version, version)
+
+    def test_numerics_with_leading_dims(self, device):
+        bf16, fp16, fp32 = torch.bfloat16, torch.float16, torch.float32
+        # Shard(1) and Shard(2) inputs next to a dim-0 input that needs padding
+        sizes = [(5, 3), (2, 8, 3), (3, 2, 4)]
+        num_leading_dims = [0, 1, 2]
+        # On CUDA: the fused kernel copying, casting bf16, casting fp16, then the
+        # composite fallback for two cast dtypes
+        for input_dtypes in (
+            (fp32, fp32, fp32),
+            (bf16, fp32, bf16),
+            (fp16, fp16, fp16),
+            (bf16, fp16, fp32),
+        ):
+            tensors = [
+                torch.randn(size, device=device, dtype=dtype)
+                for size, dtype in zip(sizes, input_dtypes)
+            ]
+            # FSDP2's default reorder: each Shard(i) input's chunks along dim 0
+            reordered = [
+                torch.cat(torch.chunk(t, 4, dim=dim), dim=0) if dim else t
+                for t, dim in zip(tensors, num_leading_dims)
+            ]
+            expected = torch._chunk_cat([t.to(fp32) for t in reordered], 0, 4)
+            out = torch.empty_like(expected)
+            version = out._version
+            torch.ops.fsdp.chunk_cat_mixed_dtype(
+                tensors, 0, 4, out=out, num_leading_dims=num_leading_dims
+            )
+            self.assertEqual(out, expected, atol=0, rtol=0)
+            self.assertGreater(out._version, version)
+
+
+instantiate_device_type_tests(
+    TestFullyShardChunkCatMixedDtype, globals(), allow_xpu=True
+)
+
+
+class TestFullyShardChunkCatMixedDtypeCUDA(TestCase):
+    hw_classification = HardwareClassification.CUDA
 
     @onlyCUDA
     def test_numerics_cast_alignments(self, device):
@@ -809,37 +856,6 @@ class TestFullyShardChunkCatMixedDtype(TestCase):
         torch.ops.fsdp.chunk_cat_mixed_dtype(tensors, 0, num_chunks, out=out)
         self.assertEqual(out, expected, atol=0, rtol=0)
 
-    def test_numerics_with_leading_dims(self, device):
-        bf16, fp16, fp32 = torch.bfloat16, torch.float16, torch.float32
-        # Shard(1) and Shard(2) inputs next to a dim-0 input that needs padding
-        sizes = [(5, 3), (2, 8, 3), (3, 2, 4)]
-        num_leading_dims = [0, 1, 2]
-        # On CUDA: the fused kernel copying, casting bf16, casting fp16, then the
-        # composite fallback for two cast dtypes
-        for input_dtypes in (
-            (fp32, fp32, fp32),
-            (bf16, fp32, bf16),
-            (fp16, fp16, fp16),
-            (bf16, fp16, fp32),
-        ):
-            tensors = [
-                torch.randn(size, device=device, dtype=dtype)
-                for size, dtype in zip(sizes, input_dtypes)
-            ]
-            # FSDP2's default reorder: each Shard(i) input's chunks along dim 0
-            reordered = [
-                torch.cat(torch.chunk(t, 4, dim=dim), dim=0) if dim else t
-                for t, dim in zip(tensors, num_leading_dims)
-            ]
-            expected = torch._chunk_cat([t.to(fp32) for t in reordered], 0, 4)
-            out = torch.empty_like(expected)
-            version = out._version
-            torch.ops.fsdp.chunk_cat_mixed_dtype(
-                tensors, 0, 4, out=out, num_leading_dims=num_leading_dims
-            )
-            self.assertEqual(out, expected, atol=0, rtol=0)
-            self.assertGreater(out._version, version)
-
     @onlyCUDA
     def test_kernels(self, device):
         bf16, fp32 = torch.bfloat16, torch.float32
@@ -863,11 +879,13 @@ class TestFullyShardChunkCatMixedDtype(TestCase):
 
 
 instantiate_device_type_tests(
-    TestFullyShardChunkCatMixedDtype, globals(), only_for=("cpu", "cuda", "xpu")
+    TestFullyShardChunkCatMixedDtypeCUDA, globals(), only_for="cuda"
 )
 
 
 class TestFullyShardNativeCollectiveCopy(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @parametrize("outer_size", [1, 2])
     def test_opcheck(self, device, outer_size):
         tensor = make_tensor((outer_size, 8, 3), device=device, dtype=torch.float32)
@@ -887,6 +905,15 @@ class TestFullyShardNativeCollectiveCopy(TestCase):
                 (inputs, 0, 4),
                 {"out": packed.repeat(1, 2), "num_leading_dims": num_leading_dims},
             )
+
+
+instantiate_device_type_tests(
+    TestFullyShardNativeCollectiveCopy, globals(), allow_xpu=True
+)
+
+
+class TestFullyShardNativeCollectiveCopyCUDA(TestCase):
+    hw_classification = HardwareClassification.CUDA
 
     @onlyCUDA
     def test_cuda_graph(self, device):
@@ -914,11 +941,13 @@ class TestFullyShardNativeCollectiveCopy(TestCase):
 
 
 instantiate_device_type_tests(
-    TestFullyShardNativeCollectiveCopy, globals(), only_for=("cpu", "cuda", "xpu")
+    TestFullyShardNativeCollectiveCopyCUDA, globals(), only_for="cuda"
 )
 
 
 class TestFullyShardPythonCustomOpRegistrations(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     # op -> the composite alias key its device-generic impl registers to
     OPS = {
         "fsdp::all_gather_copy_in": "CompositeExplicitAutogradNonFunctional",
@@ -972,6 +1001,8 @@ class TestFullyShardPythonCustomOpRegistrations(TestCase):
 
 
 class TestFullyShardDefaultAllGatherOutputFn(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     # Only uint8 buffers hold bytes, not those of other 1-byte dtypes such as int8
     @dtypes(torch.float32, torch.int8)
     @parametrize("byte_buffer", [False, True])
@@ -1029,11 +1060,13 @@ class TestFullyShardDefaultAllGatherOutputFn(TestCase):
 
 
 instantiate_device_type_tests(
-    TestFullyShardDefaultAllGatherOutputFn, globals(), only_for=("cpu", "cuda", "xpu")
+    TestFullyShardDefaultAllGatherOutputFn, globals(), allow_xpu=True
 )
 
 
 class TestFullyShardNativeReduceScatterInputFn(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def test_noncontiguous_grads_match_default(self, device):
         # Noncontiguous gradients sharded on a nonzero dim take the default reorder
         grads = [torch.randn(8, 4, device=device).t(), torch.randn(4, 6, device=device)]
@@ -1062,7 +1095,7 @@ class TestFullyShardNativeReduceScatterInputFn(TestCase):
 
 
 instantiate_device_type_tests(
-    TestFullyShardNativeReduceScatterInputFn, globals(), only_for=("cpu", "cuda", "xpu")
+    TestFullyShardNativeReduceScatterInputFn, globals(), allow_xpu=True
 )
 
 
