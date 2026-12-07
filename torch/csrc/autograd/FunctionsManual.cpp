@@ -312,7 +312,8 @@ Tensor _euclidean_dist_jvp(
     const Tensor& res) {
   auto num = (x1 * dx1).sum(-1, true) + (x2 * dx2).sum(-1).unsqueeze(-2) -
       dx1.matmul(x2.mT()) - x1.matmul(dx2.mT());
-  return (num / res).masked_fill(res == 0, 0);
+  auto is_zero = res == 0;
+  return num.masked_fill(is_zero, 0) / res.masked_fill(is_zero, 1);
 }
 
 // Double backward for _cdist_backward, whose first backward is
