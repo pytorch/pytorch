@@ -513,6 +513,7 @@ class TestStandaloneInductor(TestCase):
                 llvm_ir_path, os.path.join(tmp_dir, "kernel.hsaco"), "gfx90a"
             )
 
+        run.assert_called_once()
         # clang defaults to -O0; match the level Triton uses for single-arch kernels.
         self.assertIn("-O3", run.call_args.args[0])
 
