@@ -151,6 +151,12 @@ def xfail_if_tensor_descriptor(fn):
     return fn
 
 
+def _apply_descriptor_xfail(test, *, device_type):
+    if getattr(test, f"_expected_failure_{device_type}_tensor_descriptor", False):
+        return unittest.expectedFailure(test)
+    return test
+
+
 def _reduce(t: torch.Tensor, op: Callable[..., Any], dim: Any) -> torch.Tensor:
     return op(t) if dim is None else op(t, dim)
 
@@ -2373,6 +2379,15 @@ class TritonBlockPointerTest(BlockDescriptorTestBase):
         self.enterContext(config.patch("triton.use_block_ptr", True))
 
 
+test_torchinductor.instantiate_device_type_tests_from_templates(
+    TritonBlockPointerTest,
+    globals(),
+    templates=(CommonTemplate, _BlockPointerTemplate),
+    except_for=("cpu",),
+    allow_xpu=True,
+)
+
+
 @config.patch("triton.split_reductions_as_grid", True)
 @instantiate_parametrized_tests
 class GridSplitFeatureTest(InductorTestCase):
@@ -2929,6 +2944,24 @@ class _TensorDescriptorTemplate:
         self.assertIn("tl.make_tensor_descriptor", source)
 
 
+test_torchinductor.instantiate_device_type_tests_from_templates(
+    TritonTensorDescriptorTestCPU,
+    globals(),
+    templates=(CommonTemplate,),
+    test_decorator=functools.partial(_apply_descriptor_xfail, device_type="cpu"),
+    class_name_overrides={"cpu": "TritonTensorDescriptorTestCPU"},
+    only_for="cpu",
+)
+
+test_torchinductor.instantiate_device_type_tests_from_templates(
+    TritonTensorDescriptorTest,
+    globals(),
+    templates=(CommonTemplate, _TensorDescriptorTemplate),
+    test_decorator=functools.partial(_apply_descriptor_xfail, device_type="cuda"),
+    only_for="cuda",
+)
+
+
 class TestTilingExtra(InductorTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -3474,6 +3507,13 @@ class TestTilingExtra(InductorTestCase):
             )
 
 
+instantiate_device_type_tests(
+    TestTilingExtra,
+    globals(),
+    allow_xpu=True,
+)
+
+
 @unittest.skipUnless(
     platform_supports_tensor_descriptor(), "requires CUDA tensor descriptor support"
 )
@@ -3825,6 +3865,34 @@ _HOST_TMA_EXPECTED_FAILURES = (
 )
 
 
+# The (9, True) meta-test expects _run_and_compare to reject a wrong block pointer
+# count. Host-side TMA disables that count check, so skip the generated CUDA test.
+_host_tma_classes = test_torchinductor.instantiate_device_type_tests_from_templates(
+    TritonHostSideTMATest,
+    globals(),
+    templates=(CommonTemplate, _HostSideTMATemplate),
+    only_for="cuda",
+)
+for _host_tma_cls in _host_tma_classes:
+    for name in _HOST_TMA_EXPECTED_FAILURES:
+        method_name = f"{name}_cuda"
+        setattr(
+            _host_tma_cls,
+            method_name,
+            unittest.expectedFailure(getattr(_host_tma_cls, method_name)),
+        )
+    _host_tma_count_test = "test_expected_num_block_pointers_expected_num_block_pointers_9_raises_True_cuda"
+    setattr(
+        _host_tma_cls,
+        _host_tma_count_test,
+        unittest.skip("block pointer count check is disabled for host-side TMA")(
+            getattr(_host_tma_cls, _host_tma_count_test)
+        ),
+    )
+    del _host_tma_cls
+del _host_tma_classes
+
+
 @requires_triton()
 class TestNDPointwiseTiling(InductorTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
@@ -3945,6 +4013,14 @@ class TestNDPointwiseTiling(InductorTestCase):
         self.assertEqual(compiled(a, b), fn(a, b))
         self.assertEqual(counter.frame_count, 2)
         self.assertEqual(metrics.generated_kernel_count, kernel_count)
+
+
+instantiate_device_type_tests(
+    TestNDPointwiseTiling,
+    globals(),
+    except_for=("cpu",),
+    allow_xpu=True,
+)
 
 
 class HostTMAHelperTest(InductorTestCase):
@@ -4328,84 +4404,6 @@ class TritonTensorDescriptorAutotuneTestCUDA(InductorTestCase):
         FileCheck().check_count("@triton.jit", 1, exactly=True).run(code)
         FileCheck().check_not("async_compile.multi_kernel").run(code)
         self.assertEqual(metrics.generated_kernel_count, 1)
-
-
-test_torchinductor.instantiate_device_type_tests_from_templates(
-    TritonBlockPointerTest,
-    globals(),
-    templates=(CommonTemplate, _BlockPointerTemplate),
-    except_for=("cpu",),
-    allow_xpu=True,
-)
-
-test_torchinductor.instantiate_device_type_tests_from_templates(
-    TritonTensorDescriptorTestCPU,
-    globals(),
-    templates=(CommonTemplate,),
-    class_name_overrides={"cpu": "TritonTensorDescriptorTestCPU"},
-    only_for="cpu",
-)
-
-test_torchinductor.instantiate_device_type_tests_from_templates(
-    TritonTensorDescriptorTest,
-    globals(),
-    templates=(CommonTemplate, _TensorDescriptorTemplate),
-    only_for="cuda",
-)
-
-for class_name, device_type in (
-    ("TritonTensorDescriptorTestCPU", "cpu"),
-    ("TritonTensorDescriptorTestCUDA", "cuda"),
-):
-    descriptor_cls = globals().get(class_name)
-    if descriptor_cls is not None:
-        for name, method in list(vars(descriptor_cls).items()):
-            if name.startswith("test_") and getattr(
-                method, f"_expected_failure_{device_type}_tensor_descriptor", False
-            ):
-                setattr(descriptor_cls, name, unittest.expectedFailure(method))
-
-del descriptor_cls, class_name, device_type
-
-instantiate_device_type_tests(
-    TestTilingExtra,
-    globals(),
-    allow_xpu=True,
-)
-
-# The (9, True) meta-test expects _run_and_compare to reject a wrong block pointer
-# count. Host-side TMA disables that count check, so skip the generated CUDA test.
-_host_tma_classes = test_torchinductor.instantiate_device_type_tests_from_templates(
-    TritonHostSideTMATest,
-    globals(),
-    templates=(CommonTemplate, _HostSideTMATemplate),
-    only_for="cuda",
-)
-for _host_tma_cls in _host_tma_classes:
-    for name in _HOST_TMA_EXPECTED_FAILURES:
-        method_name = f"{name}_cuda"
-        setattr(
-            _host_tma_cls,
-            method_name,
-            unittest.expectedFailure(getattr(_host_tma_cls, method_name)),
-        )
-    _host_tma_count_test = "test_expected_num_block_pointers_expected_num_block_pointers_9_raises_True_cuda"
-    setattr(
-        _host_tma_cls,
-        _host_tma_count_test,
-        unittest.skip("block pointer count check is disabled for host-side TMA")(
-            getattr(_host_tma_cls, _host_tma_count_test)
-        ),
-    )
-    del _host_tma_cls
-del _host_tma_classes
-
-instantiate_device_type_tests(
-    TestNDPointwiseTiling,
-    globals(),
-    except_for=("cpu",),
-    allow_xpu=True,
-)
 
 
 if __name__ == "__main__":
