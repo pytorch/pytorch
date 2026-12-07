@@ -566,7 +566,17 @@ def convolution(
     ):
         return convert_1x1_conv_to_mm(x, weight, bias)
 
-    if bias is not None and device_type != "cpu":
+    if bias is not None and V.choices.should_peel_conv_bias(
+        x,
+        weight,
+        bias,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+        transposed=transposed,
+        output_padding=output_padding,
+        groups=groups,
+    ):
         # peel off the bias, cudnn is slower with it
         result = convolution(x, weight, None, **kwargs)
         if V.graph.sizevars.statically_known_equals(result.get_size()[1], 0):
@@ -635,7 +645,10 @@ def convolution(
         ]
 
     if (
-        torch._inductor.utils._use_conv_autotune_backend("TRITON")
+        # Triton conv templates and aten_conv1x1_via_mm only accept (x, weight)
+        # without bias.
+        bias is None
+        and torch._inductor.utils._use_conv_autotune_backend("TRITON")
         and use_triton_template(layout)
         # templates only support these:
         and is_ones(dilation)
@@ -732,7 +745,9 @@ def convolution(
     # https://github.com/pytorch/pytorch/issues/187081.
     disable_triton_conv_bwd = device_type == "cuda" and not torch.version.hip
     if (
-        torch._inductor.utils._use_conv_autotune_backend("TRITON")
+        # conv2d_bwd_input_template only accepts (x, weight) without bias.
+        bias is None
+        and torch._inductor.utils._use_conv_autotune_backend("TRITON")
         and use_triton_template(layout)
         and transposed
         and ndim == 2
