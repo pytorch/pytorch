@@ -535,12 +535,12 @@ struct CachingHostAllocatorImpl {
     // Round up the allocation to the nearest power of two to improve reuse.
     // These power of two sizes are also used to index into the free list.
     const auto roundSize = [&]() -> size_t {
-      if (size <= pinned_max_round_threshold() &&
-          size <= pinned_max_cached_size()) {
-        return c10::llvm::PowerOf2Ceil(size);
-      } else {
-        return size;
+      const auto max_cached_size = pinned_max_cached_size();
+      if (size <= pinned_max_round_threshold() && size <= max_cached_size) {
+        const auto rounded = c10::llvm::PowerOf2Ceil(size);
+        return rounded <= max_cached_size ? rounded : size;
       }
+      return size;
     }();
 
     // First, try to allocate from the free list of the chosen pool
