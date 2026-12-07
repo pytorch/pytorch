@@ -22364,6 +22364,32 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         w3 = torch.randn(64, 128, device=self.device)
         self.common(fn, (a, b, w1, w2, w3), check_lowp=False)
 
+    # Reductions of 3136, 1024 and 8 elements. Dynamic shapes because that is where MPS
+    # reliably applied the in-place running-stat update more than once.
+    @parametrize("shape", ((16, 512, 14, 14), (4, 512, 16, 16), (2, 64, 2, 2)))
+    @skip_if_halide  # Can only unroll for loops over a constant extent
+    @torch._dynamo.config.patch(assume_static_by_default=False)
+    def test_batch_norm_train_running_stats(self, shape):
+        def fn(x, running_mean, running_var, weight, bias):
+            out = F.batch_norm(
+                x, running_mean, running_var, weight, bias, training=True
+            )
+            return out, running_mean, running_var
+
+        c = shape[1]
+        self.common(
+            fn,
+            (
+                # Non-zero mean exposes duplicate EMA updates on running_mean
+                torch.randn(shape) + 1.0,
+                torch.zeros(c),
+                torch.ones(c),
+                torch.ones(c),
+                torch.zeros(c),
+            ),
+            check_lowp=False,
+        )
+
     # end of class CommonTemplate - add new tests here
 
 

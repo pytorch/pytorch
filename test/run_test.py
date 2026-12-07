@@ -318,12 +318,8 @@ XPU_BLOCKLIST = [
     "distributed/test_p2p_ipc",
     "distributed/test_shmem_triton",
     "distributed/test_token_switch",
-    "dynamo/test_cudagraphs",
-    "dynamo/test_cudagraphs_expandable_segments",
     "functorch/test_control_flow_cuda_initialization",
     "inductor/test_ck_backend",
-    "inductor/test_cudagraph_trees",
-    "inductor/test_cudagraph_trees_expandable_segments",
     "inductor/test_custom_op_autotune",
     "inductor/test_cutedsl_grouped_mm",
     "inductor/test_cutedsl_template",
@@ -465,6 +461,10 @@ if dist.is_available():
     if dist.is_nccl_available() and num_gpus > 0:
         DISTRIBUTED_TESTS_CONFIG["nccl"] = {
             "WORLD_SIZE": f"{num_gpus}",
+        }
+    if dist.is_xccl_available() and torch.xpu.device_count() > 0:
+        DISTRIBUTED_TESTS_CONFIG["xccl"] = {
+            "WORLD_SIZE": f"{torch.xpu.device_count()}",
         }
     if dist.is_gloo_available():
         DISTRIBUTED_TESTS_CONFIG["gloo"] = {
