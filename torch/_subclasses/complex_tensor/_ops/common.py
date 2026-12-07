@@ -364,9 +364,7 @@ def _inductor_impl(op: OpOverload) -> Callable[..., Any]:
         needs_grad = torch.is_grad_enabled() and any(
             isinstance(t, Tensor) and t.requires_grad for t in flat
         )
-        if needs_grad and any(
-            isinstance(t, ComplexTensor) for t in flat
-        ):
+        if needs_grad and any(isinstance(t, ComplexTensor) for t in flat):
             raise NotImplementedError(
                 f"`{op}` only supports `{InterleavedComplexTensor.__name__}` inputs "
                 "that require grad."
