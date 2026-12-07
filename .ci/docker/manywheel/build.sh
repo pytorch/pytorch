@@ -87,16 +87,17 @@ case ${image} in
         elif [[ "${ROCM_VERSION}" == "10.3" ]]; then
             # Release candidate; drop this branch once 10.3 is on the stable index.
             ROCM_VERSION="10.3.0rc0"
-            THEROCK_INDEX_URL="https://rc.repo.amd.com/rocm/whl-next/"
+            # The rc aggregated whl-next alias is missing gfx1170/gfx1171; use core/ for this rc.
+            THEROCK_INDEX_URL="https://rc.repo.amd.com/rocm/core/whl-next/"
         else
             THEROCK_INDEX_URL="https://stable.repo.amd.com/rocm/whl-next/"
         fi
-        # 10.3+ runtimes report gfx1250-strict, a separate offload target whose libraries
-        # ship in device-gfx1250. Once every ROCM_ARCHES entry (and the preview pin) is
-        # >= 10.3, drop this check and add it to the base PYTORCH_ROCM_ARCH list.
+        # 10.3+ adds the gfx117x iGPU targets and gfx1250-strict, a separate offload target
+        # whose libraries ship in device-gfx1250. Once every ROCM_ARCHES entry (and the
+        # preview pin) is >= 10.3, drop this check and fold them into the base list.
         IFS=. read -r ROCM_MAJOR ROCM_MINOR _ <<< "${ROCM_VERSION}"
         if (( ROCM_MAJOR * 100 + ROCM_MINOR >= 1003 )); then
-            PYTORCH_ROCM_ARCH="${PYTORCH_ROCM_ARCH};gfx1250-strict"
+            PYTORCH_ROCM_ARCH="${PYTORCH_ROCM_ARCH};gfx1170;gfx1171;gfx1250-strict"
         fi
         DOCKER_GPU_BUILD_ARG=""
         DOCKER_GPU_BUILD_ARGS=(

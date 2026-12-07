@@ -208,7 +208,8 @@ case "$tag" in
     ANACONDA_PYTHON_VERSION=3.11
     GCC_VERSION=13
     ROCM_VERSION=10.3.0rc0
-    THEROCK_INDEX_URL="https://rc.repo.amd.com/rocm/whl-next/"
+    # The rc aggregated whl-next alias is missing gfx1170/gfx1171; use core/ for this rc.
+    THEROCK_INDEX_URL="https://rc.repo.amd.com/rocm/core/whl-next/"
     TRITON=yes
     KATEX=yes
     if [[ $tag =~ "benchmarks" ]]; then
