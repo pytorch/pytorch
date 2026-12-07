@@ -29,8 +29,10 @@ from torch.testing._internal.common_utils import (
 )
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
+    DTensorContinuousTestBase,
     DTensorOpTestBase,
     DTensorTestBase,
+    LocalDTensorContinuousTestBase,
     LocalDTensorOpTestBase,
     map_local_for_rank,
     skip_unless_torch_gpu,
@@ -1815,6 +1817,128 @@ class DistPartialNaNInfTest(DTensorTestBase):
                 )
         if mismatches:
             self.fail("\n".join(mismatches))
+
+
+class DistPartialWriteTest(DTensorContinuousTestBase):
+    world_size = 4
+    _meshes: dict[tuple[object, int], DeviceMesh] = {}
+
+    def _partial_input(self, values, dtype, reduce_op, mesh_ndim):
+        mesh_shape = (self.world_size,) if mesh_ndim == 1 else (2, 2)
+        key = (torch.distributed.group.WORLD, mesh_ndim)
+        if key not in self._meshes:
+            self._meshes[key] = init_device_mesh(self.device_type, mesh_shape)
+        mesh = self._meshes[key]
+        placements = [Partial(reduce_op)]
+        if mesh_ndim == 2:
+            placements.append(Shard(0))
+        local = map_local_for_rank(
+            self.rank,
+            lambda rank: torch.full(
+                (5 if mesh_ndim == 1 else 3 if rank % 2 == 0 else 2,),
+                values[(rank if mesh_ndim == 1 else rank // 2) % 2],
+                dtype=dtype,
+                device=self.device_type,
+            ),
+        )
+        return DTensor.from_local(
+            local, mesh, placements, shape=torch.Size([5]), stride=(1,)
+        )
+
+    @with_comms
+    @parametrize("reduce_op", ["max", "min"])
+    @parametrize("mesh_ndim", [1, 2])
+    @parametrize("op", [torch.maximum, torch.minimum])
+    @parametrize(
+        "src_dtype,dst_dtype,values,expect_reduce",
+        [
+            (torch.int16, torch.int8, [125, 130], True),
+            (torch.int32, torch.int8, [-130, -125], True),
+            (torch.int8, torch.uint8, [-1, 0], True),
+            (torch.int32, torch.int32, [125, 130], False),
+            (torch.uint8, torch.int32, [125, 130], False),
+            (torch.int32, torch.int64, [125, 130], False),
+        ],
+    )
+    def test_out_partial_dtype_cast(
+        self, reduce_op, mesh_ndim, op, src_dtype, dst_dtype, values, expect_reduce
+    ):
+        if src_dtype == torch.int16 and not self.is_local_tensor_enabled:
+            self.skipTest("int16 reductions are covered with LocalTensor")
+        src = self._partial_input(values, src_dtype, reduce_op, mesh_ndim)
+        bound = min(values) if op is torch.maximum else max(values)
+        other = distribute_tensor(
+            torch.full(src.shape, bound, dtype=src_dtype, device=self.device_type),
+            src.device_mesh,
+            [Replicate()] * mesh_ndim,
+        )
+        dst = DTensor.from_local(
+            torch.zeros_like(src.to_local(), dtype=dst_dtype),
+            src.device_mesh,
+            src.placements,
+            shape=src.shape,
+            stride=src.stride(),
+        )
+        expected = op(src.full_tensor(), other.full_tensor()).to(dst_dtype)
+        original = src.to_local().clone()
+        comm_mode = CommDebugMode()
+        with comm_mode:
+            result = op(src, other, out=dst)
+        self.assertIs(result, dst)
+        self.assertEqual(dst.placements, src.placements)
+        self.assertEqual(dst.full_tensor(), expected)
+        self.assertEqual(comm_mode.get_total_counts(), int(expect_reduce))
+        self.assertEqual(src.to_local(), original)
+
+    @with_comms
+    @parametrize("reduce_op", ["max", "min"])
+    @parametrize("mesh_ndim", [1, 2])
+    @parametrize("op_name", ["copy_", "copy_to"])
+    @parametrize(
+        "src_dtype,dst_dtype,values,expect_reduce",
+        [
+            (torch.int32, torch.int8, [125, 130], True),
+            (torch.int8, torch.bool, [-1, 0], True),
+            (torch.float32, torch.int32, [-1.0, 1e20], True),
+            (torch.float32, torch.bool, [-1.0, 0.0], True),
+            (torch.int32, torch.int32, [125, 130], False),
+            (torch.uint8, torch.int32, [125, 130], False),
+            (torch.int32, torch.int64, [125, 130], False),
+        ],
+    )
+    def test_copy_partial_dtype_cast(
+        self, reduce_op, mesh_ndim, op_name, src_dtype, dst_dtype, values, expect_reduce
+    ):
+        src = self._partial_input(values, src_dtype, reduce_op, mesh_ndim)
+        dst = DTensor.from_local(
+            torch.zeros_like(src.to_local(), dtype=dst_dtype),
+            src.device_mesh,
+            src.placements,
+            shape=src.shape,
+            stride=src.stride(),
+        )
+        expected = src.full_tensor().to(dst_dtype)
+        original = src.to_local().clone()
+        comm_mode = CommDebugMode()
+        with comm_mode:
+            result = (
+                dst.copy_(src)
+                if op_name == "copy_"
+                else torch.ops.prims.copy_to.default(dst, src)
+            )
+        if op_name == "copy_":
+            self.assertIs(result, dst)
+        self.assertEqual(result.placements, src.placements)
+        self.assertEqual(dst.placements, src.placements)
+        self.assertEqual(dst.full_tensor(), expected)
+        self.assertEqual(comm_mode.get_total_counts(), int(expect_reduce))
+        self.assertEqual(src.to_local(), original)
+
+
+instantiate_parametrized_tests(DistPartialWriteTest)
+DistPartialWriteTestWithLocalTensor = create_local_tensor_test_class(
+    DistPartialWriteTest, base_class=LocalDTensorContinuousTestBase
+)
 
 
 if __name__ == "__main__":
