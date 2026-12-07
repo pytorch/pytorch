@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from itertools import pairwise
 from pathlib import Path
 
 
@@ -238,9 +239,8 @@ class TestRun(unittest.TestCase):
                     json.loads(line)
                     for line in Path(self.env["FAKE_CALLS"]).read_text().splitlines()
                 ]
-                invocation = next(args for args in calls if "--mode" in args)
-                flag = "--append-system-prompt"
-                actual = invocation[invocation.index(flag) + 1] if flag in invocation else None
+                pi_args = next(args for args in calls if "--mode" in args)
+                actual = dict(pairwise(pi_args)).get("--append-system-prompt")
                 self.assertEqual(actual, expected)
 
     def test_tool_arguments_cannot_run_workflow_commands(self) -> None:
