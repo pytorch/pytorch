@@ -5,6 +5,9 @@
 #include <torch/csrc/inductor/aoti_torch/c/shim_mps.h>
 
 #include <torch/csrc/stable/version.h>
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+#include <torch/csrc/stable/c/boxed_kernel.h>
+#endif
 
 // This header defines stable C API extensions for backward/forward
 // compatibility when calling ATen operations through the dispatcher.
@@ -671,20 +674,16 @@ AOTI_TORCH_EXPORT AOTITorchError torch_call_dispatcher_v2(
     uint64_t extension_build_version,
     uint64_t extension_target_version);
 
-// Registers fn for name, recording build and target for StableIValue
-// conversions. Target must be nonzero and <= build. The self handle is
-// borrowed; the callback function must remain callable for the registration
-// lifetime. The callback receives stack, input count, and output count (not
-// versions). It consumes owning input values and writes owning returns in the
-// same stack buffer; that buffer belongs to libtorch, not the callback.
-// SymInt schemas require stable::SymInt argument/return boxing for targets
-// >= 2.16, including list/optional elements. Lower targets use int64_t values;
-// raw torch_library_impl and aoti_torch_library_impl retain the integer
-// protocol.
+// Registers an inferred boxed callback. self and descriptor bytes are borrowed
+// for this call; the runtime copies counts and modes. Target must be nonzero and
+// <= build. Modes are inputs then outputs (0 concrete, 1 symbolic), recursively
+// applied through optional/list using the operator's scalar family. Only owning
+// SymInt is implemented today; callback types/shapes must conform to schema.
+// TORCH_BOX supplies this descriptor automatically for target >= 2.16.
 AOTI_TORCH_EXPORT AOTITorchError torch_library_impl_v2(
     TorchLibraryHandle self,
     const char* name,
-    void (*fn)(StableIValue*, uint64_t, uint64_t),
+    const TorchBoxedKernelDescriptor* fn,
     uint64_t extension_build_version,
     uint64_t extension_target_version);
 

@@ -122,24 +122,39 @@ static StableIValue from_ivalue(
     const c10::TypePtr& type,
     const c10::IValue& ivalue,
     uint64_t extension_build_version,
-    uint64_t extension_target_version) {
+    uint64_t extension_target_version,
+    std::optional<uint8_t> mode = std::nullopt) {
   switch (type->kind()) {
     case c10::TypeKind::TensorType: {
       AtenTensorHandle ath = torch::aot_inductor::new_tensor_handle(
           std::move(const_cast<at::Tensor&>(ivalue.toTensor())));
       return torch::stable::detail::_from(ath, extension_build_version);
     }
-    case c10::TypeKind::IntType: {
+    case c10::TypeKind::IntType:
+    case c10::TypeKind::SymIntType: {
+      const bool symbolic = mode.value_or(
+          type->kind() == c10::TypeKind::SymIntType &&
+                  extension_target_version >= TORCH_VERSION_2_16_0
+              ? TORCH_BOXED_SYMBOLIC : TORCH_BOXED_CONCRETE) == TORCH_BOXED_SYMBOLIC;
       return torch::stable::detail::_from(
-          ivalue.toInt(), extension_build_version);
+          symbolic ? symint_to_word(ivalue.toSymInt()) : ivalue.toInt(),
+          extension_build_version);
     }
-    case c10::TypeKind::FloatType: {
-      return torch::stable::detail::_from(
-          ivalue.toDouble(), extension_build_version);
+    case c10::TypeKind::FloatType:
+    case c10::TypeKind::SymFloatType: {
+      TORCH_CHECK(type->kind() == c10::TypeKind::FloatType || mode.has_value(),
+                  "canonical SymFloat transport is unsupported");
+      TORCH_CHECK(mode.value_or(TORCH_BOXED_CONCRETE) == TORCH_BOXED_CONCRETE,
+                  "owning SymFloat codec is not implemented");
+      return torch::stable::detail::_from(ivalue.toDouble(), extension_build_version);
     }
-    case c10::TypeKind::BoolType: {
-      return torch::stable::detail::_from(
-          ivalue.toBool(), extension_build_version);
+    case c10::TypeKind::BoolType:
+    case c10::TypeKind::SymBoolType: {
+      TORCH_CHECK(type->kind() == c10::TypeKind::BoolType || mode.has_value(),
+                  "canonical SymBool transport is unsupported");
+      TORCH_CHECK(mode.value_or(TORCH_BOXED_CONCRETE) == TORCH_BOXED_CONCRETE,
+                  "owning SymBool codec is not implemented");
+      return torch::stable::detail::_from(ivalue.toBool(), extension_build_version);
     }
     case c10::TypeKind::ScalarTypeType: {
       return torch::stable::detail::_from(
@@ -197,7 +212,8 @@ static StableIValue from_ivalue(
           inner_type,
           ivalue,
           extension_build_version,
-          extension_target_version);
+          extension_target_version,
+          mode);
       StableIValue* sivp = nullptr;
       TORCH_ERROR_CODE_CHECK(torch_new_stable_ivalue(&sivp));
       *sivp = value;
@@ -213,7 +229,8 @@ static StableIValue from_ivalue(
             inner_type,
             elem,
             extension_build_version,
-            extension_target_version));
+            extension_target_version,
+            mode));
       }
       return torch::stable::detail::_from(
           list_pointer_to_list_handle(stableivalue_list.release()),
@@ -222,16 +239,6 @@ static StableIValue from_ivalue(
     case c10::TypeKind::StringType: {
       return torch::stable::detail::_from(
           ivalue.toStringRef(), extension_build_version);
-    }
-    case c10::TypeKind::SymIntType: {
-      if (extension_target_version < TORCH_VERSION_2_16_0) {
-        return torch::stable::detail::_from(
-            ivalue.toInt(), extension_build_version);
-      }
-      // List elements can alias a native caller's storage; acquire a reference
-      // rather than consuming the borrowed IValue.
-      return torch::stable::detail::_from(
-          symint_to_word(ivalue.toSymInt()), extension_build_version);
     }
     default: {
       TORCH_CHECK(
@@ -246,7 +253,8 @@ static c10::IValue to_ivalue(
     const c10::TypePtr& type,
     const StableIValue stable_ivalue,
     uint64_t extension_build_version,
-    uint64_t extension_target_version) {
+    uint64_t extension_target_version,
+    std::optional<uint8_t> mode = std::nullopt) {
   switch (type->kind()) {
     case c10::TypeKind::TensorType: {
       // unique_ptr frees the owning handle; we move the Tensor into the IValue
@@ -257,17 +265,31 @@ static c10::IValue to_ivalue(
                   stable_ivalue, extension_build_version)));
       return c10::IValue(std::move(*tensor));
     }
-    case c10::TypeKind::IntType: {
-      return c10::IValue(torch::stable::detail::_to<int64_t>(
-          stable_ivalue, extension_build_version));
+    case c10::TypeKind::IntType:
+    case c10::TypeKind::SymIntType: {
+      const auto word = torch::stable::detail::_to<int64_t>(stable_ivalue, extension_build_version);
+      const bool symbolic = mode.value_or(
+          type->kind() == c10::TypeKind::SymIntType &&
+                  extension_target_version >= TORCH_VERSION_2_16_0
+              ? TORCH_BOXED_SYMBOLIC : TORCH_BOXED_CONCRETE) == TORCH_BOXED_SYMBOLIC;
+      // Adopt an owning word without guarding; native return finalization is later.
+      return symbolic ? c10::IValue(c10::SymInt(c10::SymInt::UNCHECKED, word)) : c10::IValue(word);
     }
-    case c10::TypeKind::FloatType: {
-      return c10::IValue(torch::stable::detail::_to<double>(
-          stable_ivalue, extension_build_version));
+    case c10::TypeKind::FloatType:
+    case c10::TypeKind::SymFloatType: {
+      TORCH_CHECK(type->kind() == c10::TypeKind::FloatType || mode.has_value(),
+                  "canonical SymFloat transport is unsupported");
+      TORCH_CHECK(mode.value_or(TORCH_BOXED_CONCRETE) == TORCH_BOXED_CONCRETE,
+                  "owning SymFloat codec is not implemented");
+      return c10::IValue(torch::stable::detail::_to<double>(stable_ivalue, extension_build_version));
     }
-    case c10::TypeKind::BoolType: {
-      return c10::IValue(torch::stable::detail::_to<bool>(
-          stable_ivalue, extension_build_version));
+    case c10::TypeKind::BoolType:
+    case c10::TypeKind::SymBoolType: {
+      TORCH_CHECK(type->kind() == c10::TypeKind::BoolType || mode.has_value(),
+                  "canonical SymBool transport is unsupported");
+      TORCH_CHECK(mode.value_or(TORCH_BOXED_CONCRETE) == TORCH_BOXED_CONCRETE,
+                  "owning SymBool codec is not implemented");
+      return c10::IValue(torch::stable::detail::_to<bool>(stable_ivalue, extension_build_version));
     }
     case c10::TypeKind::ScalarTypeType: {
       return c10::IValue(torch::stable::detail::_to<c10::ScalarType>(
@@ -333,7 +355,7 @@ static c10::IValue to_ivalue(
       StableIValue* sivp = torch::stable::detail::_to<StableIValue*>(
           stable_ivalue, extension_build_version);
       auto ival = to_ivalue(
-          inner_type, *sivp, extension_build_version, extension_target_version);
+          inner_type, *sivp, extension_build_version, extension_target_version, mode);
       TORCH_ERROR_CODE_CHECK(torch_delete_stable_ivalue(sivp));
       return ival;
     }
@@ -350,7 +372,8 @@ static c10::IValue to_ivalue(
             inner_type,
             elem,
             extension_build_version,
-            extension_target_version));
+            extension_target_version,
+            mode));
       }
       TORCH_ERROR_CODE_CHECK(torch_delete_list(list_handle));
       return ivalue_list;
@@ -358,16 +381,6 @@ static c10::IValue to_ivalue(
     case c10::TypeKind::StringType: {
       return c10::IValue(torch::stable::detail::_to<std::string>(
           stable_ivalue, extension_build_version));
-    }
-    case c10::TypeKind::SymIntType: {
-      auto word = torch::stable::detail::_to<int64_t>(
-          stable_ivalue, extension_build_version);
-      if (extension_target_version < TORCH_VERSION_2_16_0) {
-        // Numeric input, not an owning word. IValue's toSymInt uses the
-        // checked constructor, including for integers below -2^62.
-        return c10::IValue(word);
-      }
-      return c10::IValue(c10::SymInt(c10::SymInt::UNCHECKED, word));
     }
     default: {
       TORCH_CHECK(
@@ -382,56 +395,163 @@ class StableIValueBoxedKernel : public c10::OperatorKernel {
  public:
   StableIValueBoxedKernel(
       void (*fn)(StableIValue*, uint64_t, uint64_t),
-      uint64_t extension_build_version,
-      uint64_t extension_target_version)
-      : fn_(fn),
-        extension_build_version_(extension_build_version),
-        extension_target_version_(extension_target_version) {}
+      uint64_t build, uint64_t target)
+      : fn_(fn), extension_build_version_(build), extension_target_version_(target) {}
 
-  void operator()(
-      const c10::OperatorHandle& op,
-      c10::DispatchKeySet /*keyset*/,
-      torch::jit::Stack* stack) {
-    const auto& schema = op.schema();
-    const auto num_returns = schema.returns().size();
-    const auto num_arguments = schema.arguments().size();
-
-    auto ministack =
-        std::make_unique<StableIValue[]>(std::max(num_arguments, num_returns));
-
-    for (const auto idx : c10::irange(num_arguments)) {
-      const auto ministack_idx = num_arguments - idx - 1;
-      const c10::TypePtr& arg_type =
-          schema.arguments()[ministack_idx].real_type();
-      ministack[ministack_idx] = from_ivalue(
-          arg_type,
-          torch::jit::pop(stack),
-          extension_build_version_,
-          extension_target_version_);
-    }
-
-    // boxed function is going to take a stack of StableIValues, cast them to
-    // our schema values, and run the function and modify the StableIValue stack
-    fn_(ministack.get(), num_arguments, num_returns);
-
-    // read the output from the end of the stack and wrap that back into
-    // IValue from StableIValue
-    for (const auto idx : c10::irange(num_returns)) {
-      const c10::TypePtr& ret_type = schema.returns()[idx].real_type();
-      torch::jit::push(
-          stack,
-          to_ivalue(
-              ret_type,
-              ministack[idx],
-              extension_build_version_,
-              extension_target_version_));
+  StableIValueBoxedKernel(
+      const TorchBoxedKernelDescriptor* descriptor, uint64_t build, uint64_t target)
+      : extension_build_version_(build), extension_target_version_(target) {
+    TORCH_CHECK(descriptor && descriptor->fn, "null boxed kernel descriptor/callback");
+    fn_ = descriptor->fn;
+    num_inputs_ = descriptor->num_inputs;
+    num_outputs_ = descriptor->num_outputs;
+    TORCH_CHECK(num_inputs_ <= modes_.max_size() &&
+                    num_outputs_ <= modes_.max_size() - num_inputs_,
+                "boxed kernel counts too large");
+    const auto count = num_inputs_ + num_outputs_;
+    TORCH_CHECK(count == 0 || descriptor->modes, "null boxed kernel modes");
+    if (count) modes_.assign(descriptor->modes, descriptor->modes + count);
+    for (const auto mode : modes_) {
+      TORCH_CHECK(mode == TORCH_BOXED_CONCRETE || mode == TORCH_BOXED_SYMBOLIC,
+                  "invalid boxed scalar mode");
     }
   }
 
+  void operator()(const c10::OperatorHandle& op, c10::DispatchKeySet,
+                  torch::jit::Stack* stack) {
+    const auto& schema = op.schema();
+    const auto nargs = schema.arguments().size();
+    const auto nreturns = schema.returns().size();
+    const bool typed = extension_target_version_ != 0;
+    std::vector<std::optional<c10::IValue>> prepared;
+    if (typed) {
+      TORCH_CHECK(num_inputs_ == nargs && num_outputs_ == nreturns,
+                  "boxed kernel counts do not match schema");
+      TORCH_CHECK(stack->size() >= nargs, "boxed kernel stack underflow");
+      for (const auto i : c10::irange(nargs)) check_mode(schema.arguments()[i].real_type(), modes_[i]);
+      for (const auto i : c10::irange(nreturns)) check_mode(schema.returns()[i].real_type(), modes_[nargs + i]);
+      const auto offset = stack->size() - nargs;
+      // Guard before exporting owners; copy borrowed lists only when changed.
+      for (const auto idx : c10::irange(nargs)) {
+        const auto i = nargs - idx - 1;
+        if (modes_[i] == TORCH_BOXED_CONCRETE) {
+          if (auto value = prepare_concrete(schema.arguments()[i].real_type(), (*stack)[offset + i])) {
+            if (prepared.empty()) prepared.resize(nargs);
+            prepared[i] = std::move(*value);
+          }
+        }
+      }
+    }
+    auto wire = std::make_unique<StableIValue[]>(std::max(nargs, nreturns));
+    for (const auto idx : c10::irange(nargs)) {
+      const auto i = nargs - idx - 1;
+      auto value = torch::jit::pop(stack);
+      if (!prepared.empty() && prepared[i]) value = std::move(*prepared[i]);
+      wire[i] = from_ivalue(schema.arguments()[i].real_type(), value,
+                           extension_build_version_, extension_target_version_,
+                           typed ? std::make_optional(modes_[i]) : std::nullopt);
+    }
+    fn_(wire.get(), nargs, nreturns);
+    if (!typed) {
+      for (const auto i : c10::irange(nreturns)) {
+        torch::jit::push(stack, to_ivalue(schema.returns()[i].real_type(), wire[i],
+                                        extension_build_version_, extension_target_version_));
+      }
+      return;
+    }
+    // Adopt ALL wire owners before any numeric return guard or publication.
+    std::vector<c10::IValue> results;
+    results.reserve(nreturns);
+    for (const auto i : c10::irange(nreturns)) {
+      results.push_back(to_ivalue(schema.returns()[i].real_type(), wire[i],
+                                 extension_build_version_, extension_target_version_, modes_[nargs + i]));
+    }
+    for (const auto i : c10::irange(nreturns)) {
+      if (modes_[nargs + i] == TORCH_BOXED_SYMBOLIC) {
+        finalize_numeric(schema.returns()[i].real_type(), results[i]);
+      }
+    }
+    for (auto& value : results) torch::jit::push(stack, std::move(value));
+  }
+
  private:
+  void check_mode(c10::TypePtr type, uint8_t mode) const {
+    if (mode == TORCH_BOXED_CONCRETE) return;
+    while (type->kind() == c10::TypeKind::OptionalType ||
+           type->kind() == c10::TypeKind::ListType) type = type->containedType(0);
+    TORCH_CHECK(type->kind() == c10::TypeKind::IntType || type->kind() == c10::TypeKind::SymIntType,
+                "only the SymInt symbolic codec is implemented");
+    TORCH_CHECK(extension_target_version_ >= TORCH_VERSION_2_16_0,
+                "owning SymInt requires target >= 2.16");
+  }
+
+  static std::optional<c10::IValue> prepare_concrete(const c10::TypePtr& type, const c10::IValue& value) {
+    switch (type->kind()) {
+      case c10::TypeKind::IntType:
+      case c10::TypeKind::SymIntType:
+        if (value.isSymInt()) return c10::IValue(value.toInt());
+        break;
+      case c10::TypeKind::FloatType:
+      case c10::TypeKind::SymFloatType:
+        if (value.isSymFloat()) return c10::IValue(value.toDouble());
+        break;
+      case c10::TypeKind::BoolType:
+      case c10::TypeKind::SymBoolType:
+        if (value.isSymBool()) return c10::IValue(value.toBool());
+        break;
+      case c10::TypeKind::OptionalType:
+        if (!value.isNone()) return prepare_concrete(type->containedType(0), value);
+        break;
+      case c10::TypeKind::ListType: {
+        const auto source = value.toList();
+        std::optional<c10::impl::GenericList> result;
+        for (const auto i : c10::irange(source.size())) {
+          if (auto item = prepare_concrete(type->containedType(0), source.get(i))) {
+            if (!result) result = source.copy();
+            result->set(i, std::move(*item));
+          }
+        }
+        if (result) return c10::IValue(std::move(*result));
+        break;
+      }
+      default: break;
+    }
+    return std::nullopt;
+  }
+
+  static void finalize_numeric(const c10::TypePtr& type, c10::IValue& value) {
+    switch (type->kind()) {
+      case c10::TypeKind::IntType:
+        if (value.isSymInt()) value = c10::IValue(value.toInt());
+        break;
+      case c10::TypeKind::FloatType:
+        if (value.isSymFloat()) value = c10::IValue(value.toDouble());
+        break;
+      case c10::TypeKind::BoolType:
+        if (value.isSymBool()) value = c10::IValue(value.toBool());
+        break;
+      case c10::TypeKind::OptionalType:
+        if (!value.isNone()) finalize_numeric(type->containedType(0), value);
+        break;
+      case c10::TypeKind::ListType: {
+        // to_ivalue made this list: mutating it cannot affect caller aliases.
+        auto list = value.toList();
+        for (const auto i : c10::irange(list.size())) {
+          auto item = list.get(i);
+          finalize_numeric(type->containedType(0), item);
+          list.set(i, std::move(item));
+        }
+        break;
+      }
+      default: break;
+    }
+  }
+
   void (*fn_)(StableIValue*, uint64_t, uint64_t);
+  uint64_t num_inputs_ = 0, num_outputs_ = 0;
+  std::vector<uint8_t> modes_;
   uint64_t extension_build_version_;
-  // Zero denotes an original API without explicit target metadata.
+  // Zero is the released legacy entrypoint without explicit target metadata.
   uint64_t extension_target_version_;
 };
 
@@ -480,7 +600,7 @@ AOTI_TORCH_EXPORT AOTITorchError torch_library_impl(
 AOTI_TORCH_EXPORT AOTITorchError torch_library_impl_v2(
     TorchLibraryHandle self,
     const char* name,
-    void (*fn)(StableIValue*, uint64_t, uint64_t),
+    const TorchBoxedKernelDescriptor* fn,
     uint64_t extension_build_version,
     uint64_t extension_target_version) {
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
