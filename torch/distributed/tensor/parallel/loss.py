@@ -112,10 +112,10 @@ def loss_parallel():
         >>> ...
     """
     _enable_custom_loss_ops()
-
-    yield
-
-    _disable_custom_loss_ops()
+    try:
+        yield
+    finally:
+        _disable_custom_loss_ops()
 
 
 # Return the mesh_dim whose placement is Shard(dim). Exactly one such mesh dim
