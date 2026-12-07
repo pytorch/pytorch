@@ -1318,8 +1318,10 @@ conv_1x1_as_mm = False
 split_reductions = os.getenv("TORCHINDUCTOR_SPLIT_REDUCTIONS", "1") == "1"
 
 # A deterministic mode that skips any on device benchmarking in Inductor
-# if we know they affect numerics. False does not opt out when deterministic
-# algorithms are enabled for this thread. WARNING: Expect perf hit in this mode.
+# if we know they affect numerics, and by default turns off Triton's FMA
+# contraction (see triton.enable_fp_fusion). False does not opt out when
+# deterministic algorithms are enabled for this thread. WARNING: Expect perf hit
+# in this mode.
 deterministic = os.getenv("TORCHINDUCTOR_DETERMINISTIC") == "1"
 
 
@@ -2546,10 +2548,19 @@ class triton:
     autotune_pointwise = True
 
     # Let Triton contract multiply-adds in Inductor's generated kernels into FMAs.
-    # Which multiply-adds become FMAs can depend on the block size, so disable this
-    # for results that do not depend on the configs autotuning picks.
-    # emulate_precision_casts also disables it.
-    enable_fp_fusion = os.environ.get("TORCHINDUCTOR_ENABLE_FP_FUSION", "1") == "1"
+    # Which multiply-adds become FMAs can depend on the block size, so results can
+    # depend on the configs autotuning picks.
+    #   None (default): contract, except in deterministic and batch-invariant mode.
+    #   True: contract, even in deterministic and batch-invariant mode. For
+    #     workloads whose numerics baselines predate deterministic mode turning
+    #     contraction off.
+    #   False: never contract.
+    # emulate_precision_casts turns contraction off regardless. Explicit FMAs
+    # (tl.fma, e.g. in triton_helpers) are kept either way.
+    # fbcode defaults to True until internal deterministic-mode baselines move.
+    enable_fp_fusion: bool | None = get_tristate_env(
+        "TORCHINDUCTOR_ENABLE_FP_FUSION", True if is_fbcode() else None
+    )
 
     # max autotune gemm with cublasLt
     autotune_cublasLt = True
