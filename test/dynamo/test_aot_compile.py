@@ -38,12 +38,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.onnx.operators
 import torch.utils.cpp_extension
+from torch._dynamo._aot_guard_failures import _names_a_missing_global
+from torch._dynamo._aot_guard_scope import _GuardScope, _resolve_guard_scope
 from torch._dynamo.aot_compile import (
     _AOT_COMPILE_FORMAT_VERSION,
     _AOT_COMPILE_MAGIC,
-    _GuardScope,
-    _names_a_missing_global,
-    _resolve_guard_scope,
     _warn_dropped_module_dispatch,
     AOTCompiledFunction,
     AOTCompiledModel,
@@ -4484,12 +4483,7 @@ from user code:
         self.assertNotIn("instance's forward", message)
         self.assertIn("Add a ModelInput", message)
 
-    def test_no_match_message_when_a_failure_names_no_guard(self):
-        # A set index past the end of a shorter set answers
-        # GuardDebugInfo(false, 0): the call did NOT match, yet there is no
-        # verbose code part to quote, so an empty list cannot stand for "this tree
-        # passed" -- reason.result is what says that. Read as a pass, this call
-        # gets served a graph compiled for a set of another size.
+    def test_no_match_message_names_out_of_range_set_index(self):
         model = torch.compile(
             SetIterModule(),
             fullgraph=True,
@@ -4501,6 +4495,21 @@ from user code:
         model._aot_compile([ModelInput(args=(x, {one, two}), kwargs={}, contexts=[])])
         with self.assertRaises(RuntimeError) as ctx:
             model(x, {one})
+        message = str(ctx.exception)
+        self.assertIn("[0] IndexError on ___set_getitem(L['tags'], 1)", message)
+        self.assertIn("Add a ModelInput", message)
+
+    def test_no_match_message_when_a_failure_names_no_guard(self):
+        mod, x = ScaleModule(), torch.randn(3, 3)
+        result = aot_compile_forward(mod, make_scaling_forward(2), x)
+        compiled = AOTCompiledModel(mod, [result])
+        manager = result._live_guard_manager()
+        reason = torch._C._dynamo.guards.GuardDebugInfo(False, [], 0)
+        with (
+            patch.object(manager, "check_verbose", return_value=reason),
+            self.assertRaises(RuntimeError) as ctx,
+        ):
+            compiled(x.double())
         message = str(ctx.exception)
         self.assertIn("[0] <guard check failed without naming a guard>", message)
         self.assertIn("Add a ModelInput", message)
