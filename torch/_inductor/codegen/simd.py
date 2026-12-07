@@ -4003,10 +4003,11 @@ class SIMDScheduling(BaseScheduling):
             for subnode in node2_reductions:
                 if not self.scheduler:
                     raise AssertionError("expected self.scheduler to be set")
+                bufname = subnode.get_outputs()[0].node.get_name()
                 self.scheduler.removed_ops.add(
-                    subnode.split_second_stage_buffer().get_operation_name()
+                    V.graph.get_buffer(rename[bufname]).get_operation_name()
                 )
-                V.graph.removed_buffers.add(subnode.get_outputs()[0].node.get_name())
+                V.graph.removed_buffers.add(bufname)
 
         kernel_name = self.define_kernel(src_code, node_schedule, kernel)
         kernel.kernel_name = kernel_name
