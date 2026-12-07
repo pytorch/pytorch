@@ -43,7 +43,9 @@ from torch.testing._internal.common_utils import dtype_name, freeze_rng_state, r
     TEST_WITH_TORCHDYNAMO, HardwareClassification, serialTest, decorateIf, skipIfCppFakeTensor, \
     skipIfXpu
 from torch.testing._internal.common_cuda import TEST_CUDA, TEST_CUDNN, \
-    SM80OrLater, SM90OrLater, has_device_side_assert
+    SM80OrLater, has_device_side_assert
+from torch._native.ops.norm.rmsnorm_impl import _SUPPORTED_ARCHES as _CUTEDSL_RMSNORM_ARCHES
+from torch._native.utils.capability import _arch_ok as _cutedsl_arch_ok
 from torch.testing._internal.common_nn import NNTestCase, NewModuleTest, CriterionTest, \
     module_tests, criterion_tests, loss_reference_fns, _create_basic_net, \
     ctcloss_reference, get_new_module_tests, single_batch_reference_fn, _test_bfloat16_ops, _test_module_empty_input
@@ -3433,6 +3435,11 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""")
         test_pixel_shuffle_unshuffle_3D()
         test_pixel_shuffle_unshuffle_4D()
         test_pixel_shuffle_unshuffle_5D()
+
+    def test_pixel_unshuffle_empty_batch(self):
+        x = torch.empty(0, 2, 4, 4)
+        self.assertEqual(F.pixel_unshuffle(x, 2).shape, (0, 8, 2, 2))
+        self.assertEqual(F.pixel_shuffle(x.view(0, 8, 2, 2), 2).shape, (0, 2, 4, 4))
 
     def test_pixel_shuffle_unshuffle_non_positive_factor(self):
         """The meta and decomposition paths must reject a non-positive factor
@@ -11073,7 +11080,7 @@ class TestNNDeviceType(NNTestCase):
         pt_res = self._slow_masked_softmax(input, mask)
         self.assertEqual(pt_res, native_res, exact_dtype=True)
 
-    @dtypesIfCUDA(torch.half, torch.float)
+    @dtypesIfCUDA(torch.half, torch.bfloat16, torch.float)
     @dtypes(torch.float)
     def test_softmax_results(self, device, dtype):
         # Non-even sizes and non-zero shifts test fallback paths in vectorized kernel
@@ -11110,6 +11117,7 @@ class TestNNDeviceType(NNTestCase):
 
     @onlyAccelerator
     @dtypes(torch.half)
+    @dtypesIfCUDA(torch.half, torch.bfloat16)
     def test_softmax_half_to_float_matches_half(self, device, dtype):
         input = torch.randn((4, 1025), generator=torch.Generator().manual_seed(10), dtype=torch.float32)
         input = (input * 4).to(device=device, dtype=dtype)
@@ -13538,6 +13546,25 @@ class TestNNDeviceType(NNTestCase):
         self.assertTrue(torch.allclose(loss.cpu(), loss_cpu, rtol=rtol, atol=atol))
         if reduction != "none":
             self.assertTrue(torch.allclose(logits.grad.cpu(), logits_cpu.grad, rtol=rtol, atol=atol))
+
+    @onlyCUDA
+    @dtypes(torch.half, torch.bfloat16)
+    def test_cross_entropy_autocast_computes_in_float(self, device, dtype):
+        x = (torch.randn(64, 1000, device=device) * 4).to(dtype).requires_grad_()
+        index_target = torch.randint(0, 1000, (64,), device=device)
+        prob_target = torch.randn(64, 1000, device=device).softmax(1).to(dtype)
+        for target, kwargs in [(index_target, {}), (index_target, {"label_smoothing": 0.1}),
+                               (prob_target, {}), (prob_target, {"label_smoothing": 0.1})]:
+            with torch.autocast(device, dtype=dtype):
+                loss = F.cross_entropy(x, target, **kwargs)
+            grad, = torch.autograd.grad(loss, x)
+            x_float = x.detach().float().requires_grad_()
+            target_float = target.float() if target.is_floating_point() else target
+            ref = F.cross_entropy(x_float, target_float, **kwargs)
+            ref_grad, = torch.autograd.grad(ref, x_float)
+            self.assertEqual(loss.dtype, torch.float32)
+            self.assertEqual(loss, ref)
+            self.assertEqual(grad, ref_grad.to(dtype))
 
     def test_smoothl1loss_backward_zero_beta(self, device):
         input = torch.randn(300, 256, requires_grad=True, device=device)
@@ -19046,9 +19073,13 @@ def _make_misaligned_rmsnorm_input(
     return x
 
 
+_CUTEDSL_RMSNORM_ARCH_OK = TEST_CUDA and _cutedsl_arch_ok(torch.cuda.current_device(), _CUTEDSL_RMSNORM_ARCHES)
+_CUTEDSL_RMSNORM_SKIP = f"cutedsl rms_norm override requires SM major in {_CUTEDSL_RMSNORM_ARCHES}"
+
+
 @unittest.skipIf(not TEST_CUDA, "CUDA not available")
 @skipIfNoCuteDSL
-@unittest.skipIf(not SM90OrLater, "cutedsl rms_norm override requires SM90+")
+@unittest.skipIf(not _CUTEDSL_RMSNORM_ARCH_OK, _CUTEDSL_RMSNORM_SKIP)
 class TestFusedRMSNormOverrideRouting(TestCase):
     """Stage 1: verify the override's cond predicates return True/False as
     expected on the exact inputs stage 2 uses.
@@ -19343,7 +19374,7 @@ class TestFusedRMSNormOverrideRouting(TestCase):
 
 @unittest.skipIf(not TEST_CUDA, "CUDA not available")
 @skipIfNoCuteDSL
-@unittest.skipIf(not SM90OrLater, "cutedsl rms_norm override requires SM90+")
+@unittest.skipIf(not _CUTEDSL_RMSNORM_ARCH_OK, _CUTEDSL_RMSNORM_SKIP)
 class TestFusedRMSNormOverrideNumerics(TestCase):
     """Stage 2: numerical equivalence between the cutedsl override and aten.
 
