@@ -5,6 +5,8 @@
 #include <ATen/CPUGeneratorImpl.h>
 #include <ATen/core/PhiloxRNGEngine.h>
 #include <c10/util/irange.h>
+#include <array>
+#include <cstring>
 #include <thread>
 #include <limits>
 #include <random>
@@ -240,6 +242,110 @@ TEST(CPUGeneratorImpl, TestMT19937EngineReproducibility) {
   engine2 = std::mt19937(seed);
   for ([[maybe_unused]] const auto i : c10::irange(10000)) {
     ASSERT_EQ(engine1(), engine2());
+  }
+}
+
+TEST(CPUGeneratorImpl, TestMT19937EngineIsValid) {
+  auto make_engine = [](bool seeded, int left, uint32_t next) {
+    at::mt19937 engine(0);
+    auto data = engine.data();
+    data.seeded_ = seeded;
+    data.left_ = left;
+    data.next_ = next;
+    engine.set_data(data);
+    return engine;
+  };
+
+  // Valid boundary states: fresh (1, 0), drawn (sum == 625), and (624, 0).
+  constexpr std::array<std::pair<int, uint32_t>, 5> valid_cursors = {{
+      {1, 0},
+      {1, MERSENNE_STATE_N},
+      {2, MERSENNE_STATE_N - 1},
+      {MERSENNE_STATE_N, 1},
+      {MERSENNE_STATE_N, 0},
+  }};
+  for (const auto& [left, next] : valid_cursors) {
+    auto engine = make_engine(true, left, next);
+    EXPECT_TRUE(engine.is_valid()) << "left=" << left << " next=" << next;
+    for ([[maybe_unused]] const auto i : c10::irange(MERSENNE_STATE_N + 1)) {
+      (void)engine();
+    }
+  }
+
+  EXPECT_FALSE(make_engine(false, 1, 0).is_valid());
+  constexpr std::array<std::pair<int, uint32_t>, 7> invalid_cursors = {{
+      {0, 0},
+      {-1, 0},
+      {MERSENNE_STATE_N + 1, 0},
+      {1, MERSENNE_STATE_N + 1},
+      {2, MERSENNE_STATE_N},
+      {MERSENNE_STATE_N, 2},
+      {MERSENNE_STATE_N, MERSENNE_STATE_N},
+  }};
+  for (const auto& [left, next] : invalid_cursors) {
+    EXPECT_FALSE(make_engine(true, left, next).is_valid())
+        << "left=" << left << " next=" << next;
+  }
+}
+
+TEST(CPUGeneratorImpl, TestSetStateValidation) {
+  // Common initial prefix of detail::CPUGeneratorImplStateLegacy.
+  struct CPUGeneratorStateHeader {
+    uint64_t the_initial_seed;
+    int left;
+    int seeded;
+    uint64_t next;
+  };
+  auto patch_cursor = [](const Tensor& state, int left, uint64_t next) {
+    auto bytes = state.clone();
+    CPUGeneratorStateHeader hdr{};
+    std::memcpy(&hdr, bytes.data_ptr<uint8_t>(), sizeof(hdr));
+    hdr.left = left;
+    hdr.next = next;
+    std::memcpy(bytes.data_ptr<uint8_t>(), &hdr, sizeof(hdr));
+    return bytes;
+  };
+
+  auto gen = at::detail::createCPUGenerator(7);
+  auto* cpu_gen = check_generator<CPUGeneratorImpl>(gen);
+  auto next_u32 = [&]() {
+    // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.rand)
+    return cpu_gen->random();
+  };
+
+  // Freshly seeded state (left=1, next=0).
+  auto seeded_state = gen.get_state();
+  // After 1 draw (left=624, next=1, sum=625).
+  next_u32();
+  auto drawn_state = gen.get_state();
+  // After 624 draws total (left=1, next=624, sum=625).
+  for ([[maybe_unused]] const auto i : c10::irange(MERSENNE_STATE_N - 1)) {
+    next_u32();
+  }
+  auto boundary_state = gen.get_state();
+  auto expected_after_boundary = next_u32();
+
+  // All genuine serialized states restore cleanly.
+  gen.set_state(seeded_state);
+  next_u32();
+  EXPECT_TRUE(at::equal(gen.get_state(), drawn_state));
+  gen.set_state(boundary_state);
+  EXPECT_EQ(next_u32(), expected_after_boundary);
+
+  // Crafted states whose cursor would read past state_ are rejected without
+  // mutating the generator.
+  auto before = gen.get_state();
+  constexpr std::array<std::pair<int, uint64_t>, 4> bad_cursors = {{
+      {2, MERSENNE_STATE_N},
+      {MERSENNE_STATE_N, 2},
+      {MERSENNE_STATE_N, MERSENNE_STATE_N},
+      {1, uint64_t{1} << 32},
+  }};
+  for (const auto& [left, next] : bad_cursors) {
+    EXPECT_THROW(
+        gen.set_state(patch_cursor(before, left, next)), c10::Error)
+        << "left=" << left << " next=" << next;
+    EXPECT_TRUE(at::equal(gen.get_state(), before));
   }
 }
 
