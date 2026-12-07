@@ -1697,7 +1697,8 @@ class DeviceCachingAllocator {
   std::vector<OutOfMemoryObserver> oom_observers_;
   std::vector<OomRejectionObserver> oom_rejection_observers_;
 
-  AllocFailReclaimHook alloc_fail_reclaim_hook_;
+  std::shared_ptr<const AllocFailReclaimHook> alloc_fail_reclaim_hook_;
+  std::shared_ptr<const PreAllocReclaimHook> pre_alloc_reclaim_hook_;
 
   std::vector<AllocatorTraceTracker> trace_trackers_;
 
@@ -1714,6 +1715,7 @@ class DeviceCachingAllocator {
   // affects trace entries for all devices used by the calling thread. This is
   // intentional: metadata labels a region of source code, not a device.
   static thread_local std::string user_metadata;
+  static thread_local int reclaim_hook_depth_;
 
   // Tag recorded as internal_metadata_ on trace entries emitted while it is
   // set (see malloc_with_address). Guarded by mutex, which the setter holds
@@ -1831,9 +1833,34 @@ class DeviceCachingAllocator {
     oom_rejection_observers_.emplace_back(std::move(observer));
   }
 
-  void setAllocFailReclaimHook(AllocFailReclaimHook hook) {
-    std::lock_guard<std::recursive_mutex> lock(mutex);
-    alloc_fail_reclaim_hook_ = std::move(hook);
+  static bool isInReclaimHook() {
+    return reclaim_hook_depth_ > 0;
+  }
+
+  void setAllocFailReclaimHook(
+      std::shared_ptr<const AllocFailReclaimHook> hook) {
+    std::shared_ptr<const AllocFailReclaimHook> old_hook;
+    {
+      std::lock_guard<std::recursive_mutex> lock(mutex);
+      TORCH_CHECK(
+          reclaim_hook_depth_ == 0,
+          "Reclaim hook must not re-enter the caching allocator");
+      old_hook = std::move(alloc_fail_reclaim_hook_);
+      alloc_fail_reclaim_hook_ = std::move(hook);
+    }
+  }
+
+  void setPreAllocReclaimHook(
+      std::shared_ptr<const PreAllocReclaimHook> hook) {
+    std::shared_ptr<const PreAllocReclaimHook> old_hook;
+    {
+      std::lock_guard<std::recursive_mutex> lock(mutex);
+      TORCH_CHECK(
+          reclaim_hook_depth_ == 0,
+          "Reclaim hook must not re-enter the caching allocator");
+      old_hook = std::move(pre_alloc_reclaim_hook_);
+      pre_alloc_reclaim_hook_ = std::move(hook);
+    }
   }
 
   void attachAllocatorTraceTracker(AllocatorTraceTracker tracker) {
@@ -1917,6 +1944,9 @@ class DeviceCachingAllocator {
     // to have...
     auto context = maybeGatherContext(RecordContext::STATE);
     std::unique_lock<std::recursive_mutex> lock(mutex);
+    TORCH_CHECK(
+        reclaim_hook_depth_ == 0,
+        "Reclaim hook must not re-enter the caching allocator");
     // On exceptional exits, detach the pending queue while the mutex is still
     // held, then invoke the external frees after unlocking.
     auto deferred_free_cleanup = c10::make_scope_exit([&]() noexcept {
@@ -1971,20 +2001,34 @@ class DeviceCachingAllocator {
 
     // Can't reuse an existing block; try to get a new one.
     if (!block_found) {
-      // Do garbage collection if the flag is set. Not during graph capture:
-      // cudaFree invalidates it.
-      if (allowed_memory_maximum.has_value() &&
-          AcceleratorAllocatorConfig::garbage_collection_threshold() > 0.0 &&
-          !is_capture_context()) [[unlikely]] {
-        garbage_collect_cached_blocks(context);
-        drain_deferred_custom_frees_outside_lock(lock);
+      // Run pre-alloc reclaim (user hook overrides built-in GC threshold).
+      // Skip whenever any stream on this device is capturing a CUDA graph.
+      const bool has_user_pre_alloc_hook = pre_alloc_reclaim_hook_ != nullptr;
+      const double gc_threshold =
+          AcceleratorAllocatorConfig::garbage_collection_threshold();
+      if (C10_UNLIKELY(has_user_pre_alloc_hook || gc_threshold > 0.0) &&
+          C10_LIKELY(!capture_tracker_.hasActiveCaptures())) {
+        if (has_user_pre_alloc_hook) {
+          if (C10_UNLIKELY(gc_threshold > 0.0)) {
+            TORCH_WARN_ONCE(
+                "Pre-alloc reclaim hook overrides "
+                "garbage_collection_threshold.");
+          }
+          run_pre_alloc_reclaim_hook(params, gc_threshold, context, lock);
+        } else if (
+            allowed_memory_maximum.has_value() &&
+            total_allocated_memory >
+                static_cast<size_t>(
+                    gc_threshold *
+                    static_cast<double>(allowed_memory_maximum.value()))) {
+          run_pre_alloc_reclaim_hook(params, gc_threshold, context, lock);
+        }
       }
 
       // Attempt allocate
       // WARNING: alloc_block may release the allocator lock when calling
-      // cudaMalloc. So far this function has not modified allocator state, but
-      // keep in mind that any observed allocator state may change across calls
-      // to alloc_block since it may release the lock.
+      // cudaMalloc. Pre-alloc reclaim above may also have released cached
+      // blocks, so do not assume allocator state is unchanged across this call.
       block_found = alloc_block(params, false, context, lock);
 
       // If allocation was rejected by OOM policy, skip retry chain and fail
@@ -2784,6 +2828,9 @@ class DeviceCachingAllocator {
     std::shared_ptr<GatheredContext> context =
         maybeGatherContext(RecordContext::ALL);
     std::lock_guard<std::recursive_mutex> lock(mutex);
+    TORCH_CHECK(
+        reclaim_hook_depth_ == 0,
+        "Reclaim hook must not re-enter the caching allocator");
     free_locked(block, context);
   }
 
@@ -2898,6 +2945,9 @@ class DeviceCachingAllocator {
     std::vector<DeferredCustomFree> frees;
     try {
       std::lock_guard<std::recursive_mutex> lock(mutex);
+      TORCH_CHECK(
+          reclaim_hook_depth_ == 0,
+          "Reclaim hook must not re-enter the caching allocator");
       auto detach_deferred_frees = c10::make_scope_exit(
           [&]() { frees = std::exchange(deferred_custom_frees_, {}); });
       release_cached_blocks(context, mempool_id);
@@ -4369,68 +4419,6 @@ class DeviceCachingAllocator {
     return freed_memory;
   }
 
-  void garbage_collect_cached_blocks(
-      const std::shared_ptr<GatheredContext>& context) {
-    // Free unused cached blocks to reclaim GPU memory.
-    // Unlike release_cached_blocks(), this does not enforce synchronization and
-    // therefore should be of less overheads.
-
-    if (!allowed_memory_maximum.has_value()) {
-      return;
-    }
-    size_t gc_threshold = static_cast<size_t>(
-        AcceleratorAllocatorConfig::garbage_collection_threshold() *
-        static_cast<double>(allowed_memory_maximum.value()));
-    // No need to trigger GC yet
-    if (total_allocated_memory <= gc_threshold) {
-      return;
-    }
-    const auto target_size = total_allocated_memory - gc_threshold;
-    size_t gc_reclaimed = 0;
-
-    // Calculate the total age of the free-able blocks. We'll use it later to
-    // get "avg age" threshold.
-    size_t total_age = 0.0;
-    int freeable_block_count = 0;
-    for (auto& b : large_blocks.blocks) {
-      if (!b->is_split()) {
-        total_age += b->gc_count();
-        ++freeable_block_count;
-      }
-    }
-    // No free-able blocks?
-    if (freeable_block_count == 0) {
-      return;
-    }
-
-    // Repeat GC until we reach reclaim > target size.
-    bool block_freed = true;
-    while (gc_reclaimed < target_size && block_freed == true &&
-           freeable_block_count > 0) {
-      // Free blocks exceeding this age threshold first.
-      double age_threshold =
-          static_cast<double>(total_age) / freeable_block_count;
-      // Stop iteration if we can no longer free a block.
-      block_freed = false;
-
-      // Free blocks of > avg age. Don't stop upon reaching the target_size,
-      // we don't want this GC to be triggered frequently.
-      auto it = large_blocks.blocks.begin();
-      while (it != large_blocks.blocks.end()) {
-        Block* block = *it;
-        ++it;
-        if (!block->is_split() && !block->expandable_segment_ &&
-            static_cast<double>(block->gc_count()) >= age_threshold) {
-          block_freed = true;
-          gc_reclaimed += block->size;
-          total_age -= block->gc_count(); // Decrement the age
-          freeable_block_count--; // One less block that can be freed
-          release_block(block, context);
-        }
-      }
-    }
-  }
-
   // This function assumes that global lock has been taken while calling into
   // this function. We do cudaMalloc sync call in this function which
   // can be expensive while holding the lock. Hence, we pass-in the lock to the
@@ -4662,33 +4650,57 @@ class DeviceCachingAllocator {
     return true;
   }
 
+  ReclaimContext make_reclaim_context(const AllocParams& p) const {
+    return ReclaimContext{
+        device_id,
+        p.stream(),
+        p.size(),
+        p.alloc_size,
+        total_allocated_memory,
+        allowed_memory_maximum,
+        &stats};
+  }
+
   void collect_reclaim_candidates(
       BlockPool& pool,
       bool is_small_pool,
+      bool include_expandable,
+      bool include_non_expandable,
       std::vector<Block*>& blocks,
       std::vector<ReclaimCandidate>& candidates) {
-    for (Block* block : pool.blocks) {
-      const bool is_expandable = block->expandable_segment_ != nullptr;
-      size_t reclaimable = 0;
-      if (is_expandable) {
-        reclaimable = block->expandable_segment_->unmappableBytes(
-            SegmentRange{block->ptr, block->size});
-      } else if (!block->is_split()) {
-        reclaimable = block->size;
+    const size_t saved_size = blocks.size();
+    try {
+      for (Block* block : pool.blocks) {
+        const bool is_expandable = block->expandable_segment_ != nullptr;
+        if ((is_expandable && !include_expandable) ||
+            (!is_expandable && !include_non_expandable)) {
+          continue;
+        }
+        size_t reclaimable = 0;
+        if (is_expandable) {
+          reclaimable = block->expandable_segment_->unmappableBytes(
+              SegmentRange{block->ptr, block->size});
+        } else if (!block->is_split()) {
+          reclaimable = block->size;
+        }
+        if (reclaimable == 0) {
+          continue;
+        }
+        candidates.push_back(ReclaimCandidate{
+            blocks.size(),
+            block->stream,
+            block->size,
+            reclaimable,
+            block->gc_count(),
+            is_expandable,
+            is_small_pool,
+            covers_whole_segment(block)});
+        blocks.push_back(block);
       }
-      if (reclaimable == 0) {
-        continue;
-      }
-      candidates.push_back(ReclaimCandidate{
-          blocks.size(),
-          block->stream,
-          block->size,
-          reclaimable,
-          block->gc_count(),
-          is_expandable,
-          is_small_pool,
-          covers_whole_segment(block)});
-      blocks.push_back(block);
+    } catch (...) {
+      blocks.resize(saved_size);
+      candidates.resize(saved_size);
+      throw;
     }
   }
 
@@ -4714,11 +4726,75 @@ class DeviceCachingAllocator {
     return before - total_allocated_memory;
   }
 
+  // Built-in garbage_collection_threshold policy implemented on top of the
+  // PreAllocReclaimHook interface. Requests only non-expandable large blocks
+  // so legacy expandable_segments:True + garbage_collection_threshold configs
+  // skip expandable VMM calculations. Note: unlike the old loop, unsplit
+  // expandable blocks are excluded from the average-age denominator, and
+  // device-wide capture tracking gates execution.
+  // When rebasing onto a base whose ReclaimCandidate::age uses a different
+  // clock, keep built-in GC using Block::gc_count().
+  static std::vector<size_t> default_gc_reclaim_hook(
+      double gc_threshold_fraction,
+      const ReclaimContext& ctx,
+      const ReclaimCandidateGetter& get_candidates) {
+    if (!ctx.allowed_memory_maximum.has_value()) {
+      return {};
+    }
+    const size_t gc_threshold = static_cast<size_t>(
+        gc_threshold_fraction *
+        static_cast<double>(ctx.allowed_memory_maximum.value()));
+    if (ctx.total_reserved <= gc_threshold) {
+      return {};
+    }
+    const size_t target_size = ctx.total_reserved - gc_threshold;
+    const auto candidates = get_candidates(ReclaimCandidateOptions{
+        /*include_small_pool=*/false, /*include_expandable=*/false});
+    if (candidates.empty()) {
+      return {};
+    }
+
+    size_t total_age = 0;
+    for (const auto& c : candidates) {
+      total_age += c.age;
+    }
+
+    std::vector<bool> picked(candidates.size(), false);
+    std::vector<size_t> chosen;
+    size_t freeable_count = candidates.size();
+    size_t gc_reclaimed = 0;
+    bool block_freed = true;
+    while (gc_reclaimed < target_size && block_freed && freeable_count > 0) {
+      const double age_threshold =
+          static_cast<double>(total_age) / static_cast<double>(freeable_count);
+      block_freed = false;
+      for (const auto i : c10::irange(candidates.size())) {
+        if (picked[i]) {
+          continue;
+        }
+        const auto& c = candidates[i];
+        if (static_cast<double>(c.age) >= age_threshold) {
+          picked[i] = true;
+          block_freed = true;
+          chosen.push_back(c.id);
+          gc_reclaimed += c.size;
+          total_age -= c.age;
+          --freeable_count;
+        }
+      }
+    }
+    return chosen;
+  }
+
   std::vector<size_t> call_alloc_fail_reclaim_hook(
+      const std::shared_ptr<const AllocFailReclaimHook>& hook,
       const ReclaimContext& reclaim_context,
       c10::ArrayRef<ReclaimCandidate> candidates) {
+    ++reclaim_hook_depth_;
+    auto reset_flag =
+        c10::make_scope_exit([&]() noexcept { --reclaim_hook_depth_; });
     try {
-      return alloc_fail_reclaim_hook_(reclaim_context, candidates);
+      return (*hook)(reclaim_context, candidates);
     } catch (const std::exception& e) {
       TORCH_WARN_ONCE(
           "Alloc-fail reclaim hook threw; falling back to the full cache "
@@ -4732,38 +4808,157 @@ class DeviceCachingAllocator {
     return {};
   }
 
+  std::vector<size_t> call_pre_alloc_reclaim_hook(
+      const std::shared_ptr<const PreAllocReclaimHook>& hook,
+      const ReclaimContext& reclaim_context,
+      const ReclaimCandidateGetter& get_candidates) {
+    ++reclaim_hook_depth_;
+    auto reset_flag =
+        c10::make_scope_exit([&]() noexcept { --reclaim_hook_depth_; });
+    try {
+      return (*hook)(reclaim_context, get_candidates);
+    } catch (const std::exception& e) {
+      TORCH_WARN_ONCE(
+          "Pre-alloc reclaim hook threw; ignoring its selection: ", e.what());
+    } catch (...) {
+      TORCH_WARN_ONCE("Pre-alloc reclaim hook threw; ignoring its selection.");
+    }
+    return {};
+  }
+
+  size_t release_chosen_candidates(
+      c10::ArrayRef<size_t> chosen,
+      const std::vector<Block*>& blocks,
+      const std::shared_ptr<GatheredContext>& context) {
+    if (chosen.empty() || blocks.empty()) {
+      return 0;
+    }
+    ska::flat_hash_set<Block*> released_blocks;
+    released_blocks.reserve(chosen.size());
+    size_t freed = 0;
+    for (const size_t id : chosen) {
+      if (id >= blocks.size()) {
+        continue;
+      }
+      Block* block = blocks[id];
+      if (!released_blocks.insert(block).second) {
+        continue;
+      }
+      freed += release_reclaim_candidate(block, context);
+    }
+    return freed;
+  }
+
+  bool run_pre_alloc_reclaim_hook(
+      const AllocParams& p,
+      double gc_threshold,
+      const std::shared_ptr<GatheredContext>& context,
+      std::unique_lock<std::recursive_mutex>& lock) {
+    const ReclaimContext reclaim_context = make_reclaim_context(p);
+    // Keep a local refcount on the active hook while running; vectors are
+    // pre-reserved on first materialization so widening calls never reallocate
+    // and invalidate earlier ArrayRef views.
+    const auto hook = pre_alloc_reclaim_hook_;
+    std::vector<Block*> blocks;
+    std::vector<ReclaimCandidate> candidates;
+    std::vector<ReclaimCandidate> non_expandable_with_small;
+    bool reserved = false;
+    bool large_non_exp_collected = false;
+    bool large_exp_collected = false;
+    bool small_collected = false;
+    size_t large_non_exp_end = 0;
+    size_t large_all_end = 0;
+
+    auto ensure_reserved = [&]() {
+      if (!reserved) {
+        const size_t cap = large_blocks.blocks.size() + small_blocks.blocks.size();
+        blocks.reserve(cap);
+        candidates.reserve(cap);
+        reserved = true;
+      }
+    };
+
+    auto getter_fn =
+        [&](ReclaimCandidateOptions opts) -> c10::ArrayRef<ReclaimCandidate> {
+      ensure_reserved();
+      if (!large_non_exp_collected) {
+        collect_reclaim_candidates(
+            large_blocks, false, false, true, blocks, candidates);
+        large_non_exp_end = candidates.size();
+        large_non_exp_collected = true;
+      }
+      if (!opts.include_small_pool && !opts.include_expandable) {
+        return c10::ArrayRef<ReclaimCandidate>(
+            candidates.data(), large_non_exp_end);
+      }
+      if (!large_exp_collected) {
+        collect_reclaim_candidates(
+            large_blocks, false, true, false, blocks, candidates);
+        large_all_end = candidates.size();
+        large_exp_collected = true;
+      }
+      if (!opts.include_small_pool) {
+        return c10::ArrayRef<ReclaimCandidate>(
+            candidates.data(), large_all_end);
+      }
+      if (!small_collected) {
+        collect_reclaim_candidates(
+            small_blocks, true, true, true, blocks, candidates);
+        small_collected = true;
+      }
+      if (opts.include_expandable) {
+        return c10::ArrayRef<ReclaimCandidate>(candidates);
+      }
+      if (non_expandable_with_small.empty()) {
+        non_expandable_with_small.reserve(candidates.size());
+        for (const auto& c : candidates) {
+          if (!c.is_expandable) {
+            non_expandable_with_small.push_back(c);
+          }
+        }
+      }
+      return c10::ArrayRef<ReclaimCandidate>(non_expandable_with_small);
+    };
+    const ReclaimCandidateGetter get_candidates(getter_fn);
+
+    const std::vector<size_t> chosen = hook
+        ? call_pre_alloc_reclaim_hook(hook, reclaim_context, get_candidates)
+        : default_gc_reclaim_hook(
+              gc_threshold, reclaim_context, get_candidates);
+    if (chosen.empty() || blocks.empty()) {
+      return false;
+    }
+    auto drain_deferred_frees = c10::make_scope_exit(
+        [&]() { drain_deferred_custom_frees_outside_lock(lock); });
+    return release_chosen_candidates(chosen, blocks, context) > 0;
+  }
+
   bool run_alloc_fail_reclaim_hook(
       const AllocParams& p,
       const std::shared_ptr<GatheredContext>& context,
       std::unique_lock<std::recursive_mutex>& lock) {
+    const auto hook = alloc_fail_reclaim_hook_;
+    if (!hook) {
+      return false;
+    }
     auto drain_deferred_frees = c10::make_scope_exit(
         [&]() { drain_deferred_custom_frees_outside_lock(lock); });
     std::vector<Block*> blocks;
     std::vector<ReclaimCandidate> candidates;
-    collect_reclaim_candidates(large_blocks, false, blocks, candidates);
-    collect_reclaim_candidates(small_blocks, true, blocks, candidates);
+    const size_t cap = large_blocks.blocks.size() + small_blocks.blocks.size();
+    blocks.reserve(cap);
+    candidates.reserve(cap);
+    collect_reclaim_candidates(
+        large_blocks, false, true, true, blocks, candidates);
+    collect_reclaim_candidates(
+        small_blocks, true, true, true, blocks, candidates);
     if (candidates.empty()) {
       return false;
     }
-    const ReclaimContext reclaim_context{
-        device_id,
-        p.stream(),
-        p.size(),
-        p.alloc_size,
-        total_allocated_memory,
-        allowed_memory_maximum};
+    const ReclaimContext reclaim_context = make_reclaim_context(p);
     const std::vector<size_t> chosen =
-        call_alloc_fail_reclaim_hook(reclaim_context, candidates);
-    std::vector<bool> released(blocks.size(), false);
-    size_t freed = 0;
-    for (const size_t id : chosen) {
-      if (id >= blocks.size() || released[id]) {
-        continue;
-      }
-      released[id] = true;
-      freed += release_reclaim_candidate(blocks[id], context);
-    }
-    return freed > 0;
+        call_alloc_fail_reclaim_hook(hook, reclaim_context, candidates);
+    return release_chosen_candidates(chosen, blocks, context) > 0;
   }
 
   /**
@@ -5245,6 +5440,7 @@ static void local_raw_delete(void* ptr);
 // NOLINTBEGIN(misc-use-internal-linkage)
 thread_local std::stack<std::string> DeviceCachingAllocator::compile_context;
 thread_local std::string DeviceCachingAllocator::user_metadata;
+thread_local int DeviceCachingAllocator::reclaim_hook_depth_ = 0;
 // NOLINTEND(misc-use-internal-linkage)
 
 class NativeCachingAllocator : public CUDAAllocator {
@@ -5252,7 +5448,9 @@ class NativeCachingAllocator : public CUDAAllocator {
   // allows this allocator to be turned on and off programmatically
   bool enable_ = true;
 
-  AllocFailReclaimHook alloc_fail_reclaim_hook_;
+  std::mutex reclaim_hooks_mutex_;
+  std::shared_ptr<const AllocFailReclaimHook> alloc_fail_reclaim_hook_;
+  std::shared_ptr<const PreAllocReclaimHook> pre_alloc_reclaim_hook_;
 
   // Shard allocation region to have independent mutexes to reduce contention.
   static constexpr size_t kNumMutexShard = 67;
@@ -5301,16 +5499,20 @@ class NativeCachingAllocator : public CUDAAllocator {
   }
 
   void init(int device_count) override {
+    std::lock_guard<std::mutex> hooks_lock(reclaim_hooks_mutex_);
     const auto size = static_cast<int64_t>(device_allocator.size());
     if (size < device_count) {
-      device_allocator.resize(device_count);
+      device_allocator.reserve(device_count);
       for (const auto i : c10::irange(size, device_count)) {
-        device_allocator[i] = std::make_unique<DeviceCachingAllocator>(
+        auto da = std::make_unique<DeviceCachingAllocator>(
             static_cast<c10::DeviceIndex>(i));
         if (alloc_fail_reclaim_hook_) {
-          device_allocator[i]->setAllocFailReclaimHook(
-              alloc_fail_reclaim_hook_);
+          da->setAllocFailReclaimHook(alloc_fail_reclaim_hook_);
         }
+        if (pre_alloc_reclaim_hook_) {
+          da->setPreAllocReclaimHook(pre_alloc_reclaim_hook_);
+        }
+        device_allocator.push_back(std::move(da));
       }
     }
   }
@@ -5408,6 +5610,9 @@ class NativeCachingAllocator : public CUDAAllocator {
     if (!ptr) {
       return;
     }
+    TORCH_CHECK(
+        !DeviceCachingAllocator::isInReclaimHook(),
+        "Reclaim hook must not re-enter the caching allocator");
     Block* block = get_allocated_block(ptr, true /* remove */);
     if (!block) {
       TORCH_CHECK(false, "invalid device pointer: ", ptr);
@@ -5564,9 +5769,48 @@ class NativeCachingAllocator : public CUDAAllocator {
   }
 
   void setAllocFailReclaimHook(AllocFailReclaimHook hook) override {
-    alloc_fail_reclaim_hook_ = hook;
-    for (auto& allocator : device_allocator) {
-      allocator->setAllocFailReclaimHook(hook);
+    TORCH_CHECK(
+        !DeviceCachingAllocator::isInReclaimHook(),
+        "Reclaim hook must not re-enter the caching allocator");
+    auto wrapped = hook
+        ? std::make_shared<const AllocFailReclaimHook>(std::move(hook))
+        : nullptr;
+    std::shared_ptr<const AllocFailReclaimHook> old_hook;
+    std::vector<DeviceCachingAllocator*> allocators;
+    {
+      std::lock_guard<std::mutex> hooks_lock(reclaim_hooks_mutex_);
+      old_hook = std::move(alloc_fail_reclaim_hook_);
+      alloc_fail_reclaim_hook_ = wrapped;
+      allocators.reserve(device_allocator.size());
+      for (auto& allocator : device_allocator) {
+        allocators.push_back(allocator.get());
+      }
+    }
+    for (auto* allocator : allocators) {
+      allocator->setAllocFailReclaimHook(wrapped);
+    }
+  }
+
+  void setPreAllocReclaimHook(PreAllocReclaimHook hook) override {
+    TORCH_CHECK(
+        !DeviceCachingAllocator::isInReclaimHook(),
+        "Reclaim hook must not re-enter the caching allocator");
+    auto wrapped = hook
+        ? std::make_shared<const PreAllocReclaimHook>(std::move(hook))
+        : nullptr;
+    std::shared_ptr<const PreAllocReclaimHook> old_hook;
+    std::vector<DeviceCachingAllocator*> allocators;
+    {
+      std::lock_guard<std::mutex> hooks_lock(reclaim_hooks_mutex_);
+      old_hook = std::move(pre_alloc_reclaim_hook_);
+      pre_alloc_reclaim_hook_ = wrapped;
+      allocators.reserve(device_allocator.size());
+      for (auto& allocator : device_allocator) {
+        allocators.push_back(allocator.get());
+      }
+    }
+    for (auto* allocator : allocators) {
+      allocator->setPreAllocReclaimHook(wrapped);
     }
   }
 
@@ -5577,6 +5821,9 @@ class NativeCachingAllocator : public CUDAAllocator {
   }
 
   void emptyCache(MempoolId_t mempool_id) override {
+    TORCH_CHECK(
+        !DeviceCachingAllocator::isInReclaimHook(),
+        "Reclaim hook must not re-enter the caching allocator");
     for (auto& da : device_allocator)
       da->emptyCache(mempool_id);
   }
