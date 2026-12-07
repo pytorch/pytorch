@@ -3768,6 +3768,30 @@ class GraphModule(torch.nn.Module):
                 self.assertEqual(f(x, other), f_compile(x, other))
                 self.assertTrue(called)
 
+    @torch._functorch.config.patch("donated_buffer", True)
+    @requires_gpu_and_triton
+    def test_reused_subgraph_square_backward(self, device):
+        @nested_compile_region
+        def region(x, weight):
+            return x / torch.sqrt(x.square().mean(dim=-1, keepdim=True) + 1e-5) * weight
+
+        def fn(x, weight1, weight2):
+            return region(x, weight1).sum() + region(x, weight2).sum()
+
+        inputs = (
+            torch.randn(4, 8, device=device, requires_grad=True),
+            torch.randn(1, 8, device=device, requires_grad=True),
+            torch.randn(1, 8, device=device, requires_grad=True),
+        )
+        compiled_inputs = tuple(
+            value.detach().clone().requires_grad_(True) for value in inputs
+        )
+
+        fn(*inputs).backward()
+        torch.compile(fn, fullgraph=True)(*compiled_inputs).backward()
+
+        self.assertEqual(inputs[0].grad, compiled_inputs[0].grad)
+
 
 @skipIfTorchDynamo("Not a torch._dynamo test")
 @torch._dynamo.config.patch(canonicalize_output_graph_node_order=True)
@@ -3807,30 +3831,6 @@ class TestInvokeSubgraphCompileCUDA(TestCase):
 
         res = opt_fn(q, k, v)
         res.sum().backward()
-
-    @torch._functorch.config.patch("donated_buffer", True)
-    @requires_cuda_and_triton
-    def test_reused_subgraph_square_backward(self):
-        @nested_compile_region
-        def region(x, weight):
-            return x / torch.sqrt(x.square().mean(dim=-1, keepdim=True) + 1e-5) * weight
-
-        def fn(x, weight1, weight2):
-            return region(x, weight1).sum() + region(x, weight2).sum()
-
-        inputs = (
-            torch.randn(4, 8, device="cuda", requires_grad=True),
-            torch.randn(1, 8, device="cuda", requires_grad=True),
-            torch.randn(1, 8, device="cuda", requires_grad=True),
-        )
-        compiled_inputs = tuple(
-            value.detach().clone().requires_grad_(True) for value in inputs
-        )
-
-        fn(*inputs).backward()
-        torch.compile(fn, fullgraph=True)(*compiled_inputs).backward()
-
-        self.assertEqual(inputs[0].grad, compiled_inputs[0].grad)
 
 
 @skipIfTorchDynamo("Not a torch._dynamo test")
@@ -6349,8 +6349,10 @@ class TestInvokeSubgraphReuseHashFn(TestCase):
     def test_reuse_hash_fn_tensor_shape(self):
         """Hash fn that uses tensor shape to differentiate inputs."""
 
+        lookup = False
+
         def hash_fn(x):
-            return _shape_bucket(x.shape[0])
+            return _shape_bucket(x.shape[0]) if lookup else x.shape[0]
 
         @nested_compile_region(reuse_hash_fn=hash_fn)
         def gn(x):
@@ -6371,6 +6373,7 @@ class TestInvokeSubgraphReuseHashFn(TestCase):
         with self._count_speculate_calls() as count:
             res = torch.compile(fn, backend="aot_eager", fullgraph=True)(x4, x8a, x8b)
 
+        lookup = True
         session = precompile_capture(fn, backend="eager")
         with session as call, self._count_speculate_calls() as captured:
             self.assertEqual(call(x4, x8a, x8b), ref)

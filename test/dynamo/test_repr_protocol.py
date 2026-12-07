@@ -697,6 +697,29 @@ class TpReprTests(TestCase):
         self.assertTrue(same)
         self.assertTrue(distinct)
 
+    @parametrize("singleton", [lambda x: x.dtype, lambda x: ()])
+    def test_singleton_id_strings_compare_and_hash(self, singleton):
+        def fn(x):
+            first, second = str(id(singleton(x))), str(id(singleton(x)))
+            other = str(id(x.layout))
+            return x + len({first, second, other}), first, second, first == second
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x), fn(x))
+        self.assertEqual(compiled(x), fn(x))
+
+    def test_literal_id_strings_compare_and_hash(self):
+        def first():
+            return 1001
+
+        def fn(x):
+            a, b = str(id(first())), str(id(1002))
+            return x + len({a, b}), a == b
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_escaping_str_of_id_of_compile_time_object(self):
         class Obj:
             pass
