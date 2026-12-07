@@ -13,7 +13,6 @@ Tests the _utils.py metadata infrastructure and microbatch DTensor operations:
 5. Microbatch DTensor operations: _split_tensor, merge_chunks
 """
 
-import functools
 import warnings
 
 import torch
@@ -42,13 +41,11 @@ from torch.distributed.pipelining.microbatch import (
 from torch.distributed.pipelining.stage import PipelineStage
 from torch.distributed.tensor import distribute_tensor, DTensor, Replicate, Shard
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import MultiProcContinuousTest
-from torch.testing._internal.common_utils import (
-    HardwareClassification,
-    run_tests,
-    skip_but_pass_in_sandcastle_if,
-    TEST_MULTIACCELERATOR,
+from torch.testing._internal.common_distributed import (
+    MultiProcContinuousTest,
+    skip_if_lt_x_gpu,
 )
+from torch.testing._internal.common_utils import HardwareClassification, run_tests
 
 
 # =============================================================================
@@ -59,15 +56,6 @@ d_hid = 256
 batch_size = 64
 n_microbatches = 4
 microbatch_size = batch_size // n_microbatches
-
-
-def _requires_multi_gpu(fn):
-    @skip_but_pass_in_sandcastle_if(not TEST_MULTIACCELERATOR, "Test requires 4+ GPUs")
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        return fn(*args, **kwargs)
-
-    return wrapper
 
 
 # =============================================================================
@@ -144,7 +132,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
     # Category 1: Metadata Classes (_TensorMeta, _DTensorMeta, _MeshCache)
     # -----------------------------------------------------------------
 
-    @_requires_multi_gpu
+    @skip_if_lt_x_gpu(2)
     def test_tensor_meta_extraction_roundtrip_and_errors(self, device):
         """Test _TensorMeta: extraction, roundtrip, DTensor rejection."""
         rank_device = self._rank_device(device)
@@ -178,7 +166,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
             _TensorMeta.from_tensor(dt)
         self.assertIn("DTensor", str(ctx.exception))
 
-    @_requires_multi_gpu
+    @skip_if_lt_x_gpu(2)
     def test_tensor_meta_non_float_requires_grad_guard(self, device):
         """Test that to_tensor/to_dtensor don't set requires_grad on non-float dtypes."""
         rank_device = self._rank_device(device)
@@ -224,7 +212,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
             self.assertEqual(dt.dtype, dtype)
             self.assertFalse(dt.requires_grad)
 
-    @_requires_multi_gpu
+    @skip_if_lt_x_gpu(2)
     def test_dtensor_meta_extraction_and_roundtrip(self, device):
         """Test _DTensorMeta: extraction and roundtrip for Shard/Replicate."""
         rank_device = self._rank_device(device)
@@ -245,7 +233,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
             reconstructed_meta = _DTensorMeta.from_dtensor(reconstructed)
             self.assertEqual(meta.get_diff(reconstructed_meta), [])
 
-    @_requires_multi_gpu
+    @skip_if_lt_x_gpu(2)
     def test_get_diff_detects_mismatches(self, device):
         """Test get_diff() detects shape/dtype/placement/cross-type differences."""
         rank_device = self._rank_device(device)
@@ -272,7 +260,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
         diffs = dm1.get_diff(m1)
         self.assertTrue(any("type" in d.lower() or "_TensorMeta" in d for d in diffs))
 
-    @_requires_multi_gpu
+    @skip_if_lt_x_gpu(2)
     def test_mesh_cache_operations(self, device):
         """Test _MeshCache: __contains__/put/get_mesh/callback/update_from_tensors."""
         rank_device = self._rank_device(device)
@@ -329,7 +317,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
     # Category 2: InferenceMode Decision Logic
     # -----------------------------------------------------------------
 
-    @_requires_multi_gpu
+    @skip_if_lt_x_gpu(2)
     def test_needs_dynamic_all_cases(self, device):
         """Test all 8 cases of the needs_dynamic() decision matrix."""
         rank_device = self._rank_device(device)
@@ -385,7 +373,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
                     lambda msg: f"{msg}\nCase {i} failed",
                 )
 
-    @_requires_multi_gpu
+    @skip_if_lt_x_gpu(2)
     def test_NoneGrad_dtensor_grad_metadata_not_derived(self, device):
         rank_device = self._rank_device(device)
         self.init_pg(rank_device)
@@ -404,7 +392,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
         self.assertIsNotNone(plain_grad_meta)
         self.assertIsNone(dtensor_grad_meta)
 
-    @_requires_multi_gpu
+    @skip_if_lt_x_gpu(2)
     def test_NoneGrad_dtensor_runtime_send_contract(self, device):
         rank_device = self._rank_device(device)
         self.init_pg(rank_device)
@@ -446,7 +434,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
     # Category 3: Validation Functions
     # -----------------------------------------------------------------
 
-    @_requires_multi_gpu
+    @skip_if_lt_x_gpu(2)
     def test_validate_metadata(self, device):
         """Test validate_metadata: match, raise, warn, type mismatch."""
         rank_device = self._rank_device(device)
@@ -475,7 +463,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
         diffs = validate_metadata("test", meta, plain)
         self.assertTrue(any("type" in d for d in diffs))
 
-    @_requires_multi_gpu
+    @skip_if_lt_x_gpu(2)
     def test_validate_tensors_metadata(self, device):
         """Test validate_tensors_metadata: batch validation, length mismatch, None handling."""
         rank_device = self._rank_device(device)
@@ -511,7 +499,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
         with self.assertRaises(PipeliningMetadataError):
             validate_tensors_metadata("test", (meta,), (None,))
 
-    @_requires_multi_gpu
+    @skip_if_lt_x_gpu(2)
     def test_validate_static_arg_grad_correspondence(self, device):
         """Test DTensor↔grad correspondence: all valid/invalid combos."""
         rank_device = self._rank_device(device)
@@ -559,7 +547,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
     # Category 4: Helper Functions
     # -----------------------------------------------------------------
 
-    @_requires_multi_gpu
+    @skip_if_lt_x_gpu(2)
     def test_extract_tensor_metas(self, device):
         """Test extract_tensor_metas: plain, DTensor, None handling."""
         rank_device = self._rank_device(device)
@@ -589,7 +577,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
         with self.assertRaises(PipeliningMetadataError):
             extract_tensor_metas((dt, None))  # type: ignore[arg-type]
 
-    @_requires_multi_gpu
+    @skip_if_lt_x_gpu(2)
     def test_to_local_if_dtensor(self, device):
         """Test to_local_if_dtensor: DTensor→local, plain passthrough, detach."""
         rank_device = self._rank_device(device)
@@ -615,7 +603,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
         self.assertNotIsInstance(local_detached, DTensor)
         self.assertFalse(local_detached.requires_grad)
 
-    @_requires_multi_gpu
+    @skip_if_lt_x_gpu(2)
     def test_validate_and_normalize_to_tuple(self, device):
         """Test validate_and_normalize_to_tuple: single, tuple, list, None, errors."""
         rank_device = self._rank_device(device)
@@ -659,7 +647,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
     # Category 5: Microbatch DTensor Split & Merge
     # -----------------------------------------------------------------
 
-    @_requires_multi_gpu
+    @skip_if_lt_x_gpu(2)
     def test_split_tensor_dtensor_preserves_placements(self, device):
         """Test _split_tensor splits a DTensor into chunks that are still DTensors
         with the same placements, correct local shapes, and matching data."""
@@ -703,7 +691,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
                 "Split chunks do not reconstruct the original local tensor",
             )
 
-    @_requires_multi_gpu
+    @skip_if_lt_x_gpu(2)
     def test_merge_chunks_dtensor_roundtrip(self, device):
         """Test that split → merge is a roundtrip: merge_chunks reconstructs
         the original DTensor data and preserves placements."""
@@ -742,7 +730,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
             )
             self.assertEqual(merged_dt.shape, dt.shape)
 
-    @_requires_multi_gpu
+    @skip_if_lt_x_gpu(2)
     def test_merge_chunks_dtensor_placement_mismatch_raises(self, device):
         """Test that merge_chunks raises when chunk placements don't match."""
         rank_device = self._rank_device(device)
@@ -763,7 +751,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
             )
         self.assertIn("placement mismatch", str(ctx.exception))
 
-    @_requires_multi_gpu
+    @skip_if_lt_x_gpu(2)
     def test_merge_chunks_dtensor_mixed_types_raises(self, device):
         """Test that merge_chunks raises when mixing DTensors and plain tensors."""
         rank_device = self._rank_device(device)
@@ -782,7 +770,7 @@ class TestDTensorPPUnitTests(MultiProcContinuousTest):
             )
         self.assertIn("mix", str(ctx.exception))
 
-    @_requires_multi_gpu
+    @skip_if_lt_x_gpu(2)
     def test_split_target_preserves_dtensor_placements(self, device):
         """Regression test: schedules' target-split path must split DTensor
         targets via _split_tensor (not torch.tensor_split) so that Shard
