@@ -110,7 +110,10 @@ class _ConvolutionRedistributeMixin:
         conv = (F.conv1d, F.conv2d, F.conv3d)[x.ndim - 3]
         if transposed:
             conv = F.conv_transpose1d
-        b = torch.randn(w.shape[int(transposed)], device=self.device_type)
+        # Integer values keep every fp32 sum exact, so gradients reduced from
+        # per-rank Partial values match the reference in any summation order.
+        x, w = x.round(), w.round()
+        b = torch.randn(w.shape[int(transposed)], device=self.device_type).round()
         refs = [t.detach().clone().requires_grad_() for t in (x, w, b)]
         ref_out = conv(*refs, **kw)
 
@@ -128,7 +131,7 @@ class _ConvolutionRedistributeMixin:
         self.assertEqual(out.placements, tuple(out_placements))
         self._check_dtensor(out, ref_out)
 
-        grad = torch.randn_like(ref_out)
+        grad = torch.randn_like(ref_out).round()
         grad_dt = distribute_tensor(grad, mesh, out.placements)
         with CommDebugMode() as comm_mode:
             out.backward(grad_dt)
