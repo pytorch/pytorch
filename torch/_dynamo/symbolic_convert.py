@@ -6661,7 +6661,10 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
             return None
         if obj is not cls:
             return None
-        if getattr(getattr(cls, "__new__", None), "__globals__", None) is not self.f_globals:
+        if (
+            getattr(getattr(cls, "__new__", None), "__globals__", None)
+            is not self.f_globals
+        ):
             return None
         src: Source = self.import_source(mod_name, mod)
         return self.output.get_chained_attr_source(

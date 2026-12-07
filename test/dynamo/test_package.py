@@ -290,6 +290,7 @@ class PkgRecordHolder:
     def __init__(self, cls):
         self.cls = cls
 
+
 PKG_LOG_SCOPE = {"log": []}
 exec("def scale(self, x):\n    log.append(1)\n    return x * 3\n", PKG_LOG_SCOPE)
 
@@ -1534,7 +1535,11 @@ print(eval(f"bbmod.{name}.{path}") is code)
         if case == "local_arg":
             fn, record_cls, extra_args = local_arg_fn, PkgRecord, (PkgRecord,)
         elif case == "attr":
-            fn, record_cls, extra_args = attr_fn, PkgRecord, (PkgRecordHolder(PkgRecord),)
+            fn, record_cls, extra_args = (
+                attr_fn,
+                PkgRecord,
+                (PkgRecordHolder(PkgRecord),),
+            )
         elif case == "closure":
             fn, record_cls, extra_args = make_closure_fn(PkgRecord), PkgRecord, ()
         else:
