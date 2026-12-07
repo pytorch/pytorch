@@ -3,6 +3,7 @@
 #include <c10/util/ArrayRef.h>
 #include <c10/util/Exception.h>
 
+#include <optional>
 #include <vector>
 
 namespace at::native {
@@ -15,7 +16,7 @@ std::vector<Tensor> _quantize_tensor_cuda(
     int64_t /*scaling_algorithm*/,
     int64_t /*swizzle_type*/,
     bool /*scaling_type_use_square_block_size*/,
-    at::TensorList /*precalculated_scale*/) {
+    std::optional<at::TensorList> /*precalculated_scale*/) {
   TORCH_CHECK(
       false,
       "torch._quantize_tensor requires an NVIDIA GPU with CUDA compute "
@@ -31,8 +32,8 @@ std::vector<Tensor> _quantize_tensor_dual_cuda(
     int64_t /*scaling_algorithm*/,
     int64_t /*swizzle_type*/,
     bool /*scaling_type_use_square_block_size*/,
-    at::TensorList /*precalculated_scale0*/,
-    at::TensorList /*precalculated_scale1*/) {
+    std::optional<at::TensorList> /*precalculated_scale0*/,
+    std::optional<at::TensorList> /*precalculated_scale1*/) {
   TORCH_CHECK(
       false,
       "torch._quantize_tensor_dual requires an NVIDIA GPU with CUDA compute "

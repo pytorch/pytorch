@@ -283,6 +283,7 @@ struct TORCH_PYTHON_API PythonArgs {
   inline at::Scalar scalarWithDefault(int i, const at::Scalar& default_scalar);
   inline std::vector<at::Scalar> scalarlist(int i);
   inline std::vector<at::Tensor> tensorlist(int i);
+  inline c10::OptionalArray<at::Tensor> tensorlistOptional(int i);
   inline torch::List<std::optional<at::Tensor>> list_of_optional_tensors(int i);
   template <int N>
   inline std::array<at::Tensor, N> tensorlist_n(int i);
@@ -444,6 +445,13 @@ inline std::optional<at::Scalar> PythonArgs::scalarOptional(int i) {
   if (!args[i])
     return std::nullopt;
   return scalar_slow(i);
+}
+
+inline c10::OptionalArray<at::Tensor> PythonArgs::tensorlistOptional(int i) {
+  if (!args[i]) {
+    return {};
+  }
+  return tensorlist(i);
 }
 
 inline std::vector<at::Tensor> PythonArgs::tensorlist(int i) {

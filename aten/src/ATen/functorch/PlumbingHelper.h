@@ -46,6 +46,11 @@ TORCH_API bool isBatchedAtLevel(const c10::List<std::optional<Tensor>>& maybe_te
 TORCH_API bool isBatchedAtLevel(const Tensor& tensor, int64_t level);
 TORCH_API bool isBatchedAtLevel(const std::optional<Tensor>& maybe_tensor, int64_t level);
 
+template <typename T>
+bool isBatchedAtLevel(const std::optional<T>& maybe_tensor, int64_t level) {
+  return maybe_tensor.has_value() && isBatchedAtLevel(*maybe_tensor, level);
+}
+
 // Convenience helper. Returns true if any tensor is batched at level
 TORCH_API bool areAnyBatchedAtLevel(ArrayRef<std::optional<Tensor>> maybe_tensors, int64_t level);
 
