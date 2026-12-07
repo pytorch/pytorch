@@ -3764,11 +3764,11 @@ std::tuple<Tensor, Tensor, Tensor> linalg_svd_jvp(
 
   // E = Esum * Ediff can overflow or underflow even when the result does not,
   // so we divide by one factor at a time. S / Esum lies in [0, 1] off the
-  // diagonal, so we form it first
+  // diagonal, so we form it first. Esum itself can still overflow when two
+  // singular values add up past the largest finite value; we accept that
   auto Esum = S.unsqueeze(-2) + S.unsqueeze(-1);
   auto Ediff = S.unsqueeze(-2) - S.unsqueeze(-1);
-  // Any number a != 0 would, as we are just going to use it to compute 0 / a
-  // later on
+  // A diagonal of 1 leaves the diagonal of the result as it was with E
   Esum.diagonal(0, -2, -1).fill_(1);
   Ediff.diagonal(0, -2, -1).fill_(1);
 
@@ -3992,11 +3992,12 @@ Tensor svd_backward(
     auto ret = [&] {
       // E = Esum * Ediff can overflow or underflow even when the result does
       // not, so we divide by one factor at a time. S / Esum lies in [0, 1] off
-      // the diagonal, so we form it first
+      // the diagonal, so we form it first. Esum itself can still overflow when
+      // two singular values add up past the largest finite value; we accept
+      // that
       auto Esum = S.unsqueeze(-2) + S.unsqueeze(-1);
       auto Ediff = S.unsqueeze(-2) - S.unsqueeze(-1);
-      // Any number a != 0 would, as we are just going to use it to compute 0
-      // / a later on
+      // A diagonal of 1 leaves the diagonal of the result as it was with E
       Esum.diagonal(0, -2, -1).fill_(1);
       Ediff.diagonal(0, -2, -1).fill_(1);
 
