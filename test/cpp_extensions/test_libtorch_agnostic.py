@@ -272,7 +272,7 @@ class TestLibtorchAgnostic(TestCase):
     @onlyCPU
     @skipIfTorchVersionLessThan(2, 16)
     @skipIfTorchDynamo("Checks the ShapeEnv guard recorded by the eager shim")
-    def test_symint_guard_int_backed(self, device):
+    def test_symint_backed_extraction(self, device):
         import libtorch_agn_2_16 as libtorch_agnostic
         import sympy
 

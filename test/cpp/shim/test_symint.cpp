@@ -186,24 +186,34 @@ TEST(TorchSymInt, Ownership) {
   EXPECT_EQ(node.use_count(), 1);
 }
 
-TEST(TorchSymInt, GuardIntPreservesOwnership) {
+TEST(TorchSymInt, IntQueriesPreserveOwnership) {
   for (const auto hint :
        {std::optional<int64_t>{7}, std::optional<int64_t>{}}) {
     auto node = c10::make_intrusive<SymbolicIntNode>(hint);
     {
       auto stable = stable_from_native(c10::SymInt(c10::SymNode(node)));
+      const auto refcount_after_query = [&] {
+        const auto refcount = node.use_count();
+        if (refcount == 1) {
+          // Do not decref a second time if the shim consumed our reference.
+          static_cast<void>(stable.release());
+        }
+        return refcount;
+      };
+
+      std::optional<int64_t> value;
+      EXPECT_NO_THROW(value = stable.maybe_as_int());
+      ASSERT_EQ(refcount_after_query(), 2);
+      EXPECT_EQ(value, std::nullopt);
+      EXPECT_EQ(node->guards, 0);
+
       if (hint) {
         EXPECT_EQ(stable.guard_int(__FILE__, __LINE__), *hint);
       } else {
         EXPECT_THROW(stable.guard_int(__FILE__, __LINE__), std::runtime_error);
       }
-      const auto refcount = node.use_count();
-      if (refcount == 1) {
-        // Do not decref a second time if the shim consumed our reference.
-        static_cast<void>(stable.release());
-      }
       EXPECT_EQ(node->guards, 1);
-      EXPECT_EQ(refcount, 2);
+      EXPECT_EQ(refcount_after_query(), 2);
     }
     EXPECT_EQ(node.use_count(), 1);
   }

@@ -20,10 +20,11 @@ HIDDEN_NAMESPACE_BEGIN(torch, stable)
 /// Minimum compatible version: PyTorch 2.16.
 /// Build time minimum version: PyTorch 2.16.
 ///
-/// Use guard_int(__FILE__, __LINE__) to extract a concrete value explicitly.
-/// raw_word() returns raw encoded bits borrowing the owned reference, not an
-/// integer value. release() transfers ownership of the encoded word to the
-/// caller.
+/// Use maybe_as_int() to retrieve a concrete value without adding a guard.
+/// Use guard_int(__FILE__, __LINE__) to explicitly materialize a symbolic
+/// value. raw_word() returns raw encoded bits borrowing the owned reference,
+/// not an integer value. release() transfers ownership of the encoded word to
+/// the caller.
 ///
 /// Box with from(sym), not from(sym.raw_word()): boxing borrowed bits as an
 /// integer does not acquire a reference. SymInt(other.raw_word()) also
