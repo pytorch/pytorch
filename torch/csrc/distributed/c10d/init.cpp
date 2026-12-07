@@ -4179,6 +4179,11 @@ Args:
               &::c10d::Backend::setGroupUid,
               py::arg("pg_uid"),
               py::call_guard<py::gil_scoped_release>())
+          .def(
+              "_set_group_desc",
+              &::c10d::Backend::setGroupDesc,
+              py::arg("desc"),
+              py::call_guard<py::gil_scoped_release>())
           .def_property(
               "bound_device_id",
               &::c10d::Backend::getBoundDeviceId,
