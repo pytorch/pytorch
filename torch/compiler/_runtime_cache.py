@@ -375,16 +375,20 @@ class _UnresolvedTritonExport(RuntimeError):
 
 
 def _incrementally_tuning(kernel: CachingAutotuner) -> bool:
-    """Whether a plugin, such as incremental autotuning, still holds this
-    kernel's candidates.
+    """Whether a plugin, such as incremental autotuning, has yet to choose
+    among this kernel's candidates.
 
     The plugin empties ``launchers`` while it times candidates on real
-    launches, so such a kernel has every static candidate but no launcher.
+    launches, so such a kernel has every static candidate but no launcher. A
+    kernel no captured call launched still has a launcher per candidate, and
+    counts when a plugin would tune them in the serving process.
     """
-    return (
-        not kernel.launchers
-        and kernel.is_statically_launchable()
-        and any(plugin.holds_candidates(kernel) for plugin in kernel._plugins)
+    if not kernel.is_statically_launchable():
+        return False
+    if not kernel.launchers:
+        return any(plugin.holds_candidates(kernel) for plugin in kernel._plugins)
+    return len(kernel.launchers) > 1 and any(
+        plugin.tunes_prebuilt_launchers(kernel) for plugin in kernel._plugins
     )
 
 

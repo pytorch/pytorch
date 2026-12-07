@@ -5146,6 +5146,41 @@ class TestPrecompileDynamoCapture(TestCase):
             with self.assertRaisesRegex(PrecompileError, "always compiles with"):
                 self._capture(single, tracer=make_fx, options={key: value})
 
+    @parametrize("incremental", (True, False))
+    @parametrize("plugin", (True, False))
+    def test_incremental_autotune_leaves_kernel_tuning_to_replay(
+        self, incremental, plugin
+    ):
+        from torch._dynamo import _capture_patches
+        from torch._dynamo.exc import PackageError
+        from torch._inductor.runtime import triton_heuristics
+
+        untuned = {"triton.autotune_at_compile_time": False}
+        check = _capture_patches._check_capture_options
+        cls = triton_heuristics.CachingAutotunerPlugin if plugin else None
+        with (
+            torch._inductor.config.patch(
+                {"incremental_autotune": incremental, **untuned}
+            ),
+            torch.compiler.config.patch(force_disable_caches=False),
+            mock.patch.object(
+                triton_heuristics, "incremental_autotune_plugin", return_value=cls
+            ),
+        ):
+            # Only a build with the plugin can tune at replay.
+            replay_tunes = incremental and plugin
+            with _capture_patches._capture_config(lowers_kernels=True):
+                tuned = torch._inductor.config.triton.autotune_at_compile_time
+                self.assertEqual(tuned, not replay_tunes)
+            if replay_tunes:
+                check(untuned)
+            else:
+                with self.assertRaisesRegex(PackageError, "always compiles with"):
+                    check(untuned)
+            # A multi-kernel is refused either way.
+            with self.assertRaisesRegex(PackageError, "always compiles with"):
+                check({"triton.multi_kernel": 1})
+
     @parametrize("how", ["options", "mode"])
     @parametrize("tracer", ["make_fx", "dynamo"])
     def test_options_reach_the_inductor_compile(self, tracer, how):
@@ -8354,6 +8389,42 @@ class TestPrecompileRuntimeCache(TestCase):
         self.assertEqual([result.config.kwargs["XBLOCK"] for result in results], [256])
         self.assertFalse(sibling_tuning)
         # A plugin that does not hold the candidates leaves the kernel refused.
+        kernel._plugins = [CachingAutotunerPlugin()]
+        with self.assertRaises(RuntimeError) as cm:
+            _freeze_triton_kernel("source", [kernel])
+        (instance,) = cm.exception.sources[0]["instances"]
+        self.assertEqual(instance["reason"], "launcher_count_not_one")
+
+    @unittest.skipUnless(HAS_TRITON, "requires Triton")
+    def test_static_export_keeps_unlaunched_candidates(self):
+        from torch._inductor.runtime.triton_heuristics import CachingAutotunerPlugin
+        from torch.compiler._runtime_cache import _freeze_triton_kernel
+
+        class Tuning(CachingAutotunerPlugin):
+            def tunes_prebuilt_launchers(self, autotuner):
+                return True
+
+        kernel = _static_runtime_kernel(32)
+        kernel.compile_results = [
+            _static_runtime_kernel(block).compile_results[0] for block in (32, 64, 128)
+        ]
+        # As precompile leaves a kernel no captured call launched.
+        launchers = kernel.launchers = [
+            types.SimpleNamespace(config=result.config, _compile_result=result)
+            for result in kernel.compile_results
+        ]
+        kernel._cached_launcher = None
+        kernel._plugins = [Tuning()]
+        kernel.inductor_meta["coordinate_descent_tuning"] = True
+        payload, tuning = _freeze_triton_kernel("source", [kernel])
+        saved = pickle.loads(payload).kernel
+        blocks = [result.config.kwargs["XBLOCK"] for result in saved.compile_results]
+        self.assertEqual(blocks, [32, 64, 128])
+        self.assertTrue(tuning)
+        self.assertFalse(saved.inductor_meta["coordinate_descent_tuning"])
+        self.assertIs(kernel.launchers, launchers)
+        self.assertEqual(len(launchers), 3)
+        # Without a plugin to tune them in the serving process, it stays refused.
         kernel._plugins = [CachingAutotunerPlugin()]
         with self.assertRaises(RuntimeError) as cm:
             _freeze_triton_kernel("source", [kernel])
