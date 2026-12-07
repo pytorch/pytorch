@@ -274,6 +274,26 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
                 self.assertEqual(actual, x * expected)
             self.assertEqual(counter.frame_count, len(cases))
 
+    @parametrize("field", ["_forward_hooks", "_forward_hooks_with_kwargs"])
+    def test_module_call_hook_truth_callbacks(self, field):
+        class Hooks(dict):
+            def __bool__(self):
+                self.calls.append(1)
+                return True
+
+        def fn(x, module):
+            return module(x) + 1
+
+        module = torch.nn.Identity()
+        hooks = Hooks()
+        setattr(module, field, hooks)
+        compiled, _ = self.compile_counted(fn)
+        x = torch.ones(1)
+        for call in (fn, compiled, compiled):
+            hooks.calls = []
+            self.assertEqual(call(x, module), x + 1)
+            self.assertEqual(hooks.calls, [1, 1] if field == "_forward_hooks" else [])
+
     def test_hook_subclass_union_with_foreign_new_result(self):
         class Hooks(OrderedDict):
             __new__ = staticmethod(lambda cls, *args, **kwargs: [])
