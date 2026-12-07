@@ -671,20 +671,16 @@ AOTI_TORCH_EXPORT AOTITorchError torch_call_dispatcher_v2(
     uint64_t extension_build_version,
     uint64_t extension_target_version);
 
-// Registers fn for name, recording build and target for StableIValue
-// conversions. Target must be nonzero and <= build. The self handle is
-// borrowed; the callback function must remain callable for the registration
-// lifetime. The callback receives stack, input count, and output count (not
-// versions). It consumes owning input values and writes owning returns in the
-// same stack buffer; that buffer belongs to libtorch, not the callback.
-// SymInt schemas require stable::SymInt argument/return boxing for targets
-// >= 2.16, including list/optional elements. Lower targets use int64_t values;
-// raw torch_library_impl and aoti_torch_library_impl retain the integer
-// protocol.
+// Registers fn4 with build/target, which must be nonzero and <= build. self is
+// borrowed. The callback consumes canonical input owners and writes canonical
+// outputs in libtorch's stack. Its final array is borrowed for the call, length
+// inputs + outputs, inputs first: 0 normal/concrete, 1 owning symbolic family.
+// Family/container conformance is the C++ caller's contract. Only SymInt has
+// owning symbolic transport today; no schema/type/descriptor payload is passed.
 AOTI_TORCH_EXPORT AOTITorchError torch_library_impl_v2(
     TorchLibraryHandle self,
     const char* name,
-    void (*fn)(StableIValue*, uint64_t, uint64_t),
+    void (*fn)(StableIValue*, uint64_t, uint64_t, const uint8_t*),
     uint64_t extension_build_version,
     uint64_t extension_target_version);
 
@@ -699,6 +695,10 @@ AOTI_TORCH_EXPORT AOTITorchError torch_symint_incref(int64_t word);
 
 // Releases one owned reference; no-op for inline integers.
 AOTI_TORCH_EXPORT AOTITorchError torch_symint_decref(int64_t word);
+
+// Borrow the encoded owner and guard its native value; no reference is
+// acquired/consumed on success or exceptions.
+AOTI_TORCH_EXPORT AOTITorchError torch_symint_to_int(int64_t word, int64_t* ret_value);
 
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 

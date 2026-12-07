@@ -60,7 +60,13 @@ AOTITorchError register_integer_kernel(
       return torch_library_impl(handle, name, fn, TORCH_ABI_VERSION);
     case IntegerAPI::LowerTarget:
       return torch_library_impl_v2(
-          handle, name, fn, TORCH_ABI_VERSION, TORCH_VERSION_2_14_0);
+          handle, name,
+          +[](StableIValue* stack, uint64_t nargs, uint64_t nreturns, const uint8_t*) {
+            EXPECT_EQ(nargs, 1);
+            EXPECT_EQ(nreturns, 1);
+            stack[0] = from(to<int64_t>(stack[0]));
+          },
+          TORCH_ABI_VERSION, TORCH_VERSION_2_14_0);
   }
   return AOTI_TORCH_FAILURE;
 }
@@ -340,7 +346,7 @@ TEST(TorchSymInt, RegisteredIntegerCallbacks) {
 TEST(TorchSymInt, RegisteredOwnership) {
   auto library = MAKE_TORCH_LIBRARY(test_stable_symint_owning_callback);
   library.def("identity(SymInt value) -> SymInt");
-  auto fn = +[](StableIValue* stack, uint64_t, uint64_t) {
+  auto fn = +[](StableIValue* stack, uint64_t, uint64_t, const uint8_t*) {
     stack[0] = from(to<SymInt>(stack[0]));
   };
   ASSERT_EQ(
@@ -368,7 +374,7 @@ TEST(TorchSymInt, RegisteredOwnership) {
 TEST(TorchSymInt, RegisteredSharedListOwnership) {
   auto library = MAKE_TORCH_LIBRARY(test_stable_symint_shared_list);
   library.def("consume(SymInt[] left, SymInt[] right) -> ()");
-  auto fn = +[](StableIValue* stack, uint64_t nargs, uint64_t nreturns) {
+  auto fn = +[](StableIValue* stack, uint64_t nargs, uint64_t nreturns, const uint8_t*) {
     EXPECT_EQ(nargs, 2);
     EXPECT_EQ(nreturns, 0);
     auto left = to<std::vector<SymInt>>(stack[0]);
