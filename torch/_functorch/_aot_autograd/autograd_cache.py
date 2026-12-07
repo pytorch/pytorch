@@ -93,6 +93,7 @@ from .schemas import (
     CacheableAOTConfig,
     ViewAndMutationMeta,
 )
+from .utils import resolve_compiled_graph_wrapper
 
 
 _CanonicalSetMetadata = collections.namedtuple(
@@ -557,6 +558,36 @@ def _get_custom_estimator_solver_uuids(
     return runtime_estimator_uuid, solver_uuid
 
 
+def _collect_aliased_input_storage_offsets(
+    example_inputs: Sequence[Any],
+) -> tuple[tuple[tuple[int, int], ...], ...]:
+    from torch.multiprocessing.reductions import StorageWeakRef
+    from torch.utils._python_dispatch import is_traceable_wrapper_subclass
+
+    storage_ref_to_idx: dict[StorageWeakRef, list[int]] = collections.defaultdict(list)
+    for i, inp in enumerate(example_inputs):
+        if (
+            not isinstance(inp, torch.Tensor)
+            or is_traceable_wrapper_subclass(inp)
+            or not torch._C._has_storage(inp)
+        ):
+            continue
+        storage_ref_to_idx[StorageWeakRef(inp.untyped_storage())].append(i)
+
+    aliased_offsets: list[tuple[tuple[int, int], ...]] = []
+    for indices in storage_ref_to_idx.values():
+        if len(indices) <= 1:
+            continue
+        group_offsets = tuple(
+            (idx, offset)
+            for idx in indices
+            if isinstance(offset := example_inputs[idx].storage_offset(), int)
+        )
+        if group_offsets:
+            aliased_offsets.append(group_offsets)
+    return tuple(aliased_offsets)
+
+
 class AOTAutogradCacheDetails(FxGraphHashDetails):
     """
     Object to capture all the details for a dynamo graph module relevant to computing
@@ -580,7 +611,7 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
     def get_triton_source_codes_from_gm(
         self,
         gm: torch.fx.GraphModule,
-    ) -> list[str]:
+    ) -> list[tuple[str, tuple[int, ...], tuple[int, ...]]]:
         if not has_triton_package():
             raise AssertionError("Triton is not available")
 
@@ -591,6 +622,7 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
 
         triton_kernel_source_codes = []
         from torch._inductor.codegen.wrapper import (
+            user_defined_triton_kernel_specialization,
             user_defined_triton_kernel_transitive_closure_source_code,
         )
 
@@ -600,10 +632,15 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
             if isinstance(kernel, Autotuner):
                 # Grab the Inner JITFunction
                 kernel = kernel.fn
-            source_codes = user_defined_triton_kernel_transitive_closure_source_code(
+            source_code = user_defined_triton_kernel_transitive_closure_source_code(
                 kernel
             )
-            triton_kernel_source_codes.append(source_codes)
+            do_not_specialize, alignment_exclusions = (
+                user_defined_triton_kernel_specialization(kernel)
+            )
+            triton_kernel_source_codes.append(
+                (source_code, do_not_specialize, alignment_exclusions)
+            )
 
         return triton_kernel_source_codes
 
@@ -644,6 +681,12 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
         # _save_config_ignore) since they're not serializable. We must access the
         # config module directly to get the patched runtime values.
         self.custom_estimator_solver_uuids = _get_custom_estimator_solver_uuids(config)
+        # extract_tensor_metadata_for_cache_key zeroes storage_offset, which is
+        # safe for non-aliased inputs, but AOTSyntheticBaseWrapper bakes concrete
+        # storage offsets into synthetic-base views when inputs share storage.
+        self.aliased_input_storage_offsets = _collect_aliased_input_storage_offsets(
+            example_inputs
+        )
         self._init_fx_graph_hash_details(gm, example_inputs, fx_config)
 
     def _record_runtime_state(self, gm: torch.fx.GraphModule) -> None:
@@ -1247,9 +1290,14 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
             cache_key, debug_lines = autograd_cache_key(
                 mod, args, aot_config, compiler_config_extra, act_input_paths
             )
-            result = AOTAutogradCache._lookup(
-                cache_key, local, remote, args, cache_info, aot_config
-            )
+            if resolve_compiled_graph_wrapper() is None:
+                result = AOTAutogradCache._lookup(
+                    cache_key, local, remote, args, cache_info, aot_config
+                )
+            else:
+                cache_info["cache_status_detailed"] = (
+                    "skipped: compiled_graph_wrapper is set"
+                )
         except Exception as e:
             record_bypass(e)
 
@@ -1265,6 +1313,8 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
             (entry, pickled_content) = result
             try:
                 fx_config = create_fx_config(compiler_config_extra, compile_region_name)
+                if compiler_config_extra is not None:
+                    fx_config["graph_id"] = compiler_config_extra.graph_id
                 compiled_fn = entry.wrap_post_compile(args, aot_config, fx_config)
                 # Make the compiled_fn serializable, where the serialize function just
                 # makes a copy of the original entry before post compile via the pickled content
