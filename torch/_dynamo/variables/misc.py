@@ -684,7 +684,8 @@ class CellVariable(VariableTracker):  # noqa: RVT001
             )
         else:
             contents = self.pre_existing_contents
-        if contents is None or isinstance(contents, DeletedVariable):
+        # __instancecheck__ to avoid realizing lazy vts
+        if contents is None or type.__instancecheck__(DeletedVariable, contents):
             return None
         return contents
 
