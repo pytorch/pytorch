@@ -1,7 +1,9 @@
+import builtins
 import collections
 import contextlib
 import functools
 import logging
+import math
 import operator
 from collections.abc import Callable, Iterator
 from typing import Any, ParamSpec, TypeVar
@@ -11,12 +13,156 @@ _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
 import torch
+from torch._library.fake_class_registry import FakeScriptObject
 from torch.fx._compatibility import compatibility
+from torch.fx.graph_module import _get_attr
 
 
 logger = logging.getLogger(__name__)
 
 __all__ = ["regional_inductor"]
+
+
+@functools.cache
+def _pure_python_targets() -> frozenset[Callable[..., Any]]:
+    """Python callables with no side effects that traced graphs call: getitem and SymInt math."""
+    from torch.fx.experimental.sym_node import METHOD_TO_OPERATOR
+
+    return frozenset(
+        (
+            operator.getitem,
+            *METHOD_TO_OPERATOR.values(),
+            *(
+                fn
+                for name, fn in vars(math).items()
+                if callable(fn) and not name.startswith("_")
+            ),
+            torch.sym_int,
+            torch.sym_sqrt,
+            torch.sym_sum,
+            builtins.abs,
+            builtins.bool,
+            builtins.float,
+            builtins.int,
+            builtins.max,
+            builtins.min,
+        )
+    )
+
+
+def _can_canonicalize_submod(
+    submod: torch.fx.GraphModule, fake_inputs: list[Any]
+) -> bool:
+    """Return True if `submod` is functional, so renaming its nodes cannot merge two different regions.
+
+    aten.add.Tensor, operator.getitem, operator.floordiv, torch.sym_max    OK
+    torch.cond and other HOPs (uncacheable ones bypass the cache later)  OK
+    aten.add_.Tensor, aten.add.out, c10d.allreduce_                       skip: mutation
+    triton_kernel_wrapper_mutation                                       skip: mutation
+    aten.add_ (OpOverloadPacket), call_method, call_module, torch.fill_   skip: not allowlisted
+    input with requires_grad, a fake constant or a ScriptObject          skip
+    """
+    for inp in fake_inputs:
+        if isinstance(inp, (torch._C.ScriptObject, FakeScriptObject)):
+            return False
+
+        if isinstance(inp, torch.Tensor) and (
+            inp.requires_grad
+            or getattr(inp, "constant", None) is not None
+            or getattr(inp, "item_memo", None) is not None
+        ):
+            return False
+
+    for sub_node in submod.graph.nodes:
+        if sub_node.op in ("placeholder", "output"):
+            continue
+
+        if sub_node.op == "get_attr":
+            attr = _get_attr(submod, str(sub_node.target))
+            if isinstance(attr, (torch._C.ScriptObject, FakeScriptObject)):
+                return False
+            continue
+
+        if sub_node.op != "call_function":
+            return False
+
+        target = sub_node.target
+        if isinstance(target, torch._ops.OpOverload):
+            # c10d schemas do not mark their in-place tensor args as mutated.
+            is_functional = (
+                target.namespace != "c10d"
+                and "out" not in sub_node.kwargs
+                and not target._schema.is_mutable
+            )
+        elif isinstance(target, torch._ops.HigherOrderOperator):
+            is_functional = target.name() != "triton_kernel_wrapper_mutation"
+        else:
+            is_functional = target in _pure_python_targets()
+        if not is_functional:
+            return False
+
+    return True
+
+
+def _canonicalize_submod_for_cache(submod: torch.fx.GraphModule) -> None:
+    """Rename nodes and reset region ids in place, so identical regions share one `autograd_cache_key`.
+
+    Example:
+
+        layer 0: primals_2, primals_3 -> _fused_rms_norm      compile_with_inductor: 0
+        layer 1: add, primals_4       -> _fused_rms_norm_1    compile_with_inductor: 1
+        both:    arg_0, arg_1         -> n_0                  compile_with_inductor: 0
+    """
+
+    # Keep SymInt placeholder names intact so AOTAutogradCache's
+    # graph_symint_names lookup matches instead of baking concrete hints.
+    def _is_symint_placeholder(node: torch.fx.Node) -> bool:
+        return node.op == "placeholder" and (
+            node.type is torch.SymInt or isinstance(node.meta.get("val"), torch.SymInt)
+        )
+
+    kept_names = {
+        sub_node.name
+        for sub_node in submod.graph.nodes
+        if sub_node.op == "output" or _is_symint_placeholder(sub_node)
+    }
+    namespace = submod.graph._graph_namespace
+    namespace._used_names = set(kept_names)
+    namespace._base_count = {}
+
+    arg_idx = 0
+    node_idx = 0
+    for sub_node in submod.graph.nodes:
+        if sub_node.name not in kept_names:
+            if sub_node.op == "placeholder":
+                new_name = f"arg_{arg_idx}"
+                arg_idx += 1
+            else:
+                new_name = f"n_{node_idx}"
+                node_idx += 1
+
+            # `_rename` to the current name does not reserve it, so reserve it here.
+            if sub_node.name == new_name:
+                namespace._used_names.add(new_name)
+            else:
+                sub_node._rename(new_name)
+            if sub_node.op == "placeholder":
+                sub_node.target = sub_node.name
+
+        custom = sub_node.meta.get("custom")
+        if isinstance(custom, dict) and "compile_with_inductor" in custom:
+            if sub_node.op == "placeholder":
+                # A placeholder copies this key from the region that produces it.
+                custom = {
+                    k: v for k, v in custom.items() if k != "compile_with_inductor"
+                }
+            else:
+                # selective_decompose and fallback_by_default still read this key
+                # on each compiled node, so give every layer the same value.
+                custom = {**custom, "compile_with_inductor": 0}
+            sub_node.meta["custom"] = custom
+
+    submod.recompile()
 
 
 # standalone_inductor returns a callable class object - this does not sit well
@@ -42,7 +188,21 @@ def _disable_remat_for_regional_subcompile() -> Iterator[None]:
 
 
 def _compile_submod(gm: torch.fx.GraphModule, prefix: str) -> torch.fx.GraphModule:
-    from torch._inductor.standalone_compile import AOTCompiledArtifact
+    from torch._functorch._aot_autograd.autograd_cache import BypassAOTAutogradCache
+    from torch._inductor.codecache import BypassFxGraphCache
+    from torch._inductor.standalone_compile import (
+        AOTCompiledArtifact,
+        autograd_cache_key,
+    )
+
+    # Deduplicate structurally identical submodules within a single pass
+    # (e.g., repeated transformer layers) by canonicalizing per-site node names
+    # and keying on AOTAutogradCache's own cache key. Reused call sites emit no
+    # structured-trace records of their own; the records carry the first site's
+    # subgraph_name. Note: GraphPickler serialization still visits each call site.
+    compiled_cache: dict[
+        tuple[str, tuple[str, ...]], tuple[str, Callable[..., Any]]
+    ] = {}
 
     for node in gm.graph.nodes:
         if node.op == "call_module" and node.target.startswith(prefix):
@@ -73,13 +233,6 @@ def _compile_submod(gm: torch.fx.GraphModule, prefix: str) -> torch.fx.GraphModu
                             inductor_options = compile_value["inductor_configs"]
                             break
 
-            # Log the options being used
-            logger.info(
-                "Compiling submodule %s with inductor options: %s",
-                node.target,
-                inductor_options,
-            )
-
             # Apply config patches before compilation
             import torch._inductor.config as inductor_config
 
@@ -91,24 +244,92 @@ def _compile_submod(gm: torch.fx.GraphModule, prefix: str) -> torch.fx.GraphModu
                         f"Available config keys can be found in torch._inductor.config"
                     )
 
+            eligible_for_dedup = _can_canonicalize_submod(submod, fake_inputs)
+            if eligible_for_dedup:
+                _canonicalize_submod_for_cache(submod)
+
             with (
                 inductor_config.patch(inductor_options),
                 _disable_remat_for_regional_subcompile(),
-                torch.fx.traceback._set_regional_inductor_subgraph_name(node.target),
             ):
-                compiled_fn = torch._inductor.standalone_compile(
-                    submod,
-                    fake_inputs,
-                    dynamic_shapes="from_tracing_context",
-                    aot=True,
-                    donate_graph_module=True,
+                # autograd_cache_key raises on cpp_wrapper, fx_wrapper and nested
+                # container inputs. A non-tree CUDAGraph callable reuses static
+                # buffers, so one shared callable would alias outputs across sites.
+                can_share_in_process = (
+                    eligible_for_dedup
+                    and not inductor_config.cpp_wrapper
+                    and not inductor_config.fx_wrapper
+                    and not any(
+                        isinstance(inp, (list, tuple, dict)) for inp in fake_inputs
+                    )
+                    and not (
+                        inductor_config.triton.cudagraphs
+                        and not inductor_config.triton.cudagraph_trees
+                    )
                 )
-            if not isinstance(compiled_fn, AOTCompiledArtifact):
-                raise AssertionError(
-                    f"Expected AOTCompiledArtifact, got {type(compiled_fn)}"
+
+                cache_key: tuple[str, tuple[str, ...]] | None = None
+                if can_share_in_process:
+                    # Include exact symbolic identities of fake_inputs in the
+                    # in-process key so distinct symbols (s0 vs s1) miss here
+                    # and fall through to AOTAutogradCache._check_guards replay,
+                    # while repeated layers sharing s0 hit in O(1).
+                    try:
+                        aot_key, _ = autograd_cache_key(
+                            submod,
+                            fake_inputs,
+                            dynamic_shapes="from_tracing_context",
+                            aot=True,
+                        )
+                        sym_sig = tuple(
+                            repr(inp.shape) + repr(inp.stride())
+                            if isinstance(inp, torch.Tensor)
+                            else repr(inp)
+                            for inp in fake_inputs
+                        )
+                        cache_key = (aot_key, sym_sig)
+                    except (BypassAOTAutogradCache, BypassFxGraphCache) as exc:
+                        logger.debug(
+                            "Skipping in-process dedup for submodule %s: %s",
+                            node.target,
+                            exc,
+                        )
+                        cache_key = None
+
+                cached = (
+                    compiled_cache.get(cache_key) if cache_key is not None else None
                 )
-            # _dummy_wrapper is to make call_function happy
-            compiled_submod = _dummy_wrapper(compiled_fn)
+                if cached is not None:
+                    first_target, compiled_submod = cached
+                    logger.info(
+                        "Reusing compiled artifact from %s for submodule %s",
+                        first_target,
+                        node.target,
+                    )
+                else:
+                    logger.info(
+                        "Compiling submodule %s with inductor options: %s",
+                        node.target,
+                        inductor_options,
+                    )
+                    with torch.fx.traceback._set_regional_inductor_subgraph_name(
+                        node.target
+                    ):
+                        compiled_fn = torch._inductor.standalone_compile(
+                            submod,
+                            fake_inputs,
+                            dynamic_shapes="from_tracing_context",
+                            aot=True,
+                            donate_graph_module=True,
+                        )
+                    if not isinstance(compiled_fn, AOTCompiledArtifact):
+                        raise AssertionError(
+                            f"Expected AOTCompiledArtifact, got {type(compiled_fn)}"
+                        )
+                    # _dummy_wrapper is to make call_function happy
+                    compiled_submod = _dummy_wrapper(compiled_fn)
+                    if cache_key is not None:
+                        compiled_cache[cache_key] = (node.target, compiled_submod)
             with gm.graph.inserting_after(node):
                 new_node = gm.graph.call_function(
                     compiled_submod, args=node.args, kwargs=node.kwargs
