@@ -871,13 +871,12 @@ static Tensor& addbmm_or_baddbmm_out_mps_impl(const Tensor& input,
 
   @autoreleasepool {
     std::string key;
-    fmt::format_to(
-        std::back_inserter(key),
-        "{}{}:{}:{}",
-        opType == ADDBMM_OP_TYPE ? "addbmm_out_mps_impl" : "baddbmm_out_mps_impl",
-        getTensorsStringKey({batch1, batch2, input}),
-        is_beta_zero ? "b_0" : (is_beta_one ? "b_1" : "b_not_0_or_1"),
-        is_alpha_one ? "a_1" : "a_not_1");
+    fmt::format_to(std::back_inserter(key),
+                   "{}{}:{}:{}",
+                   opType == ADDBMM_OP_TYPE ? "addbmm_out_mps_impl" : "baddbmm_out_mps_impl",
+                   getTensorsStringKey({batch1, batch2, input}),
+                   is_beta_zero ? "b_0" : (is_beta_one ? "b_1" : "b_not_0_or_1"),
+                   is_alpha_one ? "a_1" : "a_not_1");
 
     auto cachedGraph = LookUpOrCreateCachedGraph<CachedGraph>(key, [&](auto mpsGraph, auto newCachedGraph) {
       MPSGraphTensor* batch1Tensor = mps::mpsGraphRankedPlaceHolder(mpsGraph, batch1);
@@ -1032,12 +1031,11 @@ static Tensor& addmm_out_mps_impl(const Tensor& bias,
   @autoreleasepool {
     auto stream = getCurrentMPSStream();
     std::string key;
-    fmt::format_to(
-        std::back_inserter(key),
-        "addmm_out_mps_impl{}:{}:{}",
-        getTensorsStringKey({self, other, *bias_}),
-        is_beta_zero ? "b_0" : (is_beta_one ? "b_1" : "b_not_0_or_1"),
-        is_alpha_one ? "a_1" : "a_not_1");
+    fmt::format_to(std::back_inserter(key),
+                   "addmm_out_mps_impl{}:{}:{}",
+                   getTensorsStringKey({self, other, *bias_}),
+                   is_beta_zero ? "b_0" : (is_beta_one ? "b_1" : "b_not_0_or_1"),
+                   is_alpha_one ? "a_1" : "a_not_1");
     auto cachedGraph = LookUpOrCreateCachedGraph<CachedGraph>(key, [&](auto mpsGraph, auto newCachedGraph) {
       auto [selfTensor, otherTensor, productTensor] = do_mm(mpsGraph, self, other);
 
