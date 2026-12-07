@@ -3243,6 +3243,16 @@ def _xpu_bmm_descriptor_operands_compatible(matrices: Sequence[IRNode]) -> bool:
         )
         conditions.append(sympy.Eq(inner, 1))
         itemsize = mat.get_dtype().itemsize
+        # Xe2 2D block loads require a 4-byte aligned surface width along the
+        # contiguous dim; a sliced tensor can have a 16-byte aligned outer
+        # stride while its logical inner dim (e.g. odd K for bf16/fp16) is not.
+        inner_size = mat.get_size()[2] if row_major else mat.get_size()[1]
+        inner_bytes = inner_size * itemsize
+        if not _bytes_aligned(
+            sizevars.replace_backed_symbols_with_hints(inner_bytes), alignment=4
+        ):
+            return False
+        conditions.append(sympy.Eq(Mod(inner_bytes, 4), 0))
         # The batch stride moves each batch's descriptor base, which must stay
         # 16-byte aligned like the row pitch and the offset.
         for nbytes in (
