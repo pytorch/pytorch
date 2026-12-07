@@ -64,6 +64,12 @@ from torch.utils._ordered_set import OrderedSet
 from torch.utils._triton import has_triton_stable_tma_api
 
 
+try:
+    from . import test_torchinductor
+except ImportError:
+    import test_torchinductor
+
+
 skip_windows_ci(__name__, __file__)
 
 importlib.import_module("filelock")
@@ -507,14 +513,8 @@ class BlockDescriptorTestBase(InductorTestCase):
         return result, code
 
 
-class TritonBlockPointerTest(BlockDescriptorTestBase):
+class CommonTemplate:
     hw_classification = HardwareClassification.ACCELERATOR
-
-    @unittest.skipIf(not HAS_TRITON, "requires triton GPU backend")
-    @requires_block_ptr
-    def setUp(self):
-        super().setUp()
-        self.enterContext(config.patch("triton.use_block_ptr", True))
 
     @parametrize(
         "expected_num_block_pointers,raises",
@@ -2277,6 +2277,10 @@ class TritonBlockPointerTest(BlockDescriptorTestBase):
             rtol=1e-2,
         )
 
+
+class _BlockPointerTemplate:
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @_grid_split_reduction_test
     def test_grid_split_reduction_with_pointwise_output(self, device):
         class SplitThirteen(InductorChoices):
@@ -2357,6 +2361,16 @@ class TritonBlockPointerTest(BlockDescriptorTestBase):
             self.assertIn("rsplit_start", "\n".join(code))
         else:
             self._assert_grid_split_reduction(code, shape[dim])
+
+
+class TritonBlockPointerTest(BlockDescriptorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @unittest.skipIf(not HAS_TRITON, "requires triton GPU backend")
+    @requires_block_ptr
+    def setUp(self):
+        super().setUp()
+        self.enterContext(config.patch("triton.use_block_ptr", True))
 
 
 @config.patch("triton.split_reductions_as_grid", True)
@@ -2719,6 +2733,10 @@ class TritonTensorDescriptorTest(BlockDescriptorTestBase):
         )
 
     block_descriptor_constructor_str = "tl.make_tensor_descriptor"
+
+
+class _TensorDescriptorTemplate:
+    hw_classification = HardwareClassification.CUDA
 
     def test_3d_reduction_descriptor_respects_tensor_rank_limit(self, device):
         def reduce_3d(x):
@@ -3495,6 +3513,10 @@ class TritonHostSideTMATest(BlockDescriptorTestBase):
             f"{reduction_extent} not in {shape}",
         )
         self.assertIn("in_ptr0.load([", stage1)
+
+
+class _HostSideTMATemplate:
+    hw_classification = HardwareClassification.CUDA
 
     def test_host_tma_codegen_markers(self, device):
         # Host-side TMA builds descriptors in the launcher, not the kernel: the
@@ -4308,31 +4330,31 @@ class TritonTensorDescriptorAutotuneTestCUDA(InductorTestCase):
         self.assertEqual(metrics.generated_kernel_count, 1)
 
 
-CommonTemplate = TritonBlockPointerTest
+test_torchinductor.instantiate_device_type_tests_from_templates(
+    TritonBlockPointerTest,
+    globals(),
+    templates=(CommonTemplate, _BlockPointerTemplate),
+    except_for=("cpu",),
+    allow_xpu=True,
+)
 
-for descriptor_cls in (
+test_torchinductor.instantiate_device_type_tests_from_templates(
     TritonTensorDescriptorTestCPU,
+    globals(),
+    templates=(CommonTemplate,),
+    class_name_overrides={"cpu": "TritonTensorDescriptorTestCPU"},
+    only_for="cpu",
+)
+
+test_torchinductor.instantiate_device_type_tests_from_templates(
     TritonTensorDescriptorTest,
-    TritonHostSideTMATest,
-):
-    for name, method in CommonTemplate.__dict__.items():
-        if name.startswith("test_") and name not in (
-            "test_grid_split_reduction_with_pointwise_output",
-            "test_grid_split_reduction_survives_choices_override",
-            "test_grid_split_reduction_default_tiling_config",
-        ):
-            if hasattr(descriptor_cls, name):
-                raise AssertionError(f"duplicate test method: {name}")
-            setattr(descriptor_cls, name, method)
-
-del descriptor_cls, name, method
-
-instantiate_device_type_tests(TritonTensorDescriptorTestCPU, globals(), only_for="cpu")
-instantiate_device_type_tests(TritonTensorDescriptorTest, globals(), only_for="cuda")
-instantiate_device_type_tests(TritonHostSideTMATest, globals(), only_for="cuda")
+    globals(),
+    templates=(CommonTemplate, _TensorDescriptorTemplate),
+    only_for="cuda",
+)
 
 for class_name, device_type in (
-    ("TritonTensorDescriptorTestCPUCPU", "cpu"),
+    ("TritonTensorDescriptorTestCPU", "cpu"),
     ("TritonTensorDescriptorTestCUDA", "cuda"),
 ):
     descriptor_cls = globals().get(class_name)
@@ -4344,10 +4366,6 @@ for class_name, device_type in (
                 setattr(descriptor_cls, name, unittest.expectedFailure(method))
 
 del descriptor_cls, class_name, device_type
-if "TritonTensorDescriptorTestCPUCPU" in globals():
-    TritonTensorDescriptorTestCPU = globals().pop("TritonTensorDescriptorTestCPUCPU")
-    TritonTensorDescriptorTestCPU.__name__ = "TritonTensorDescriptorTestCPU"
-    TritonTensorDescriptorTestCPU.__qualname__ = "TritonTensorDescriptorTestCPU"
 
 instantiate_device_type_tests(
     TestTilingExtra,
@@ -4357,8 +4375,13 @@ instantiate_device_type_tests(
 
 # The (9, True) meta-test expects _run_and_compare to reject a wrong block pointer
 # count. Host-side TMA disables that count check, so skip the generated CUDA test.
-_host_tma_cls = globals().get("TritonHostSideTMATestCUDA")
-if _host_tma_cls is not None:
+_host_tma_classes = test_torchinductor.instantiate_device_type_tests_from_templates(
+    TritonHostSideTMATest,
+    globals(),
+    templates=(CommonTemplate, _HostSideTMATemplate),
+    only_for="cuda",
+)
+for _host_tma_cls in _host_tma_classes:
     for name in _HOST_TMA_EXPECTED_FAILURES:
         method_name = f"{name}_cuda"
         setattr(
@@ -4374,15 +4397,8 @@ if _host_tma_cls is not None:
             getattr(_host_tma_cls, _host_tma_count_test)
         ),
     )
-del _host_tma_cls
-del CommonTemplate
-
-instantiate_device_type_tests(
-    TritonBlockPointerTest,
-    globals(),
-    except_for=("cpu",),
-    allow_xpu=True,
-)
+    del _host_tma_cls
+del _host_tma_classes
 
 instantiate_device_type_tests(
     TestNDPointwiseTiling,
