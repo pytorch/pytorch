@@ -231,13 +231,15 @@ class ReplicateTestNoXPU(MultiProcContinuousTest):
         # DDP instance is attached in first pre forward
         model(torch.randn(2, 2, device=torch.device(device).type))
         replicate_ddp_weakref = replicate.state(model)._ddp_weakref()
-        # device_id is an int matching current device, so DDP keeps device_ids=[0]
-        self.assertEqual([0], replicate_ddp_weakref.device_ids)
+        # device_id is an int matching the current device, which is the rank
+        # device after the set_device above
+        self.assertEqual([self.rank], replicate_ddp_weakref.device_ids)
 
         replicate(model_replica1, device_id=torch.device(device))
         # DDP instance is attached in first pre forward
         model_replica1(torch.randn(2, 2, device=torch.device(device).type))
         replicate_ddp_weakref = replicate.state(model_replica1)._ddp_weakref()
+        # device_id is an explicit device object pinned to index 0
         self.assertEqual([0], replicate_ddp_weakref.device_ids)
         # Pass in int as device_id
         replicate(
@@ -246,7 +248,7 @@ class ReplicateTestNoXPU(MultiProcContinuousTest):
         # DDP instance is attached in first pre forward
         model_replica2(torch.randn(2, 2, device=torch.device(device).type))
         replicate_ddp_weakref = replicate.state(model_replica2)._ddp_weakref()
-        self.assertEqual([0], replicate_ddp_weakref.device_ids)
+        self.assertEqual([self.rank], replicate_ddp_weakref.device_ids)
 
 
 class ReplicateFullyShardInit(ReplicateTest):
