@@ -33,10 +33,7 @@ from torch.distributed.fsdp.wrap import (
 from torch.nn import TransformerDecoderLayer, TransformerEncoderLayer
 from torch.nn.modules.batchnorm import _BatchNorm
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import (
-    MultiProcContinuousTest,
-    skip_if_lt_x_gpu,
-)
+from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
     DEVICE_TYPE as FSDP_DEVICE_TYPE,
     DEVICEInitMode,
@@ -161,31 +158,6 @@ class TestFSDPWrap(FSDPTestContinuous):
     """
 
     hw_classification = HardwareClassification.ACCELERATOR
-
-    world_size = MultiProcContinuousTest.world_size
-
-    @classmethod
-    def backend_str(cls, device):
-        return torch.distributed.get_default_backend_for_device(device)
-
-    @classmethod
-    def _init_pg(cls, rank, world_size, rdvz_file):
-        device_type = cls.device_type
-        if isinstance(device_type, property):
-            device_type = device_type.fget(cls)
-        if device_type == FSDP_DEVICE_TYPE:
-            return super()._init_pg(rank, world_size, rdvz_file)
-        os.environ["TORCH_NCCL_DESYNC_DEBUG"] = "0"
-        torch.get_device_module(device_type).set_device(rank)
-        # The FSDP fixture would rebind the process-wide default accelerator.
-        super(FSDPTestContinuous, cls)._init_pg(rank, world_size, rdvz_file)
-
-    def setUp(self) -> None:
-        method = getattr(self, self._testMethodName)
-        required = getattr(method, "_min_gpus_required", 1)
-        if torch.get_device_module(self.device_type).device_count() < required:
-            self.skipTest(f"requires at least {required} {self.device_type} devices")
-        super().setUp()
 
     @staticmethod
     def _get_linear(device):
@@ -515,7 +487,7 @@ class TestAutoWrap(TestCase):
         Test to ensure that if `always_wrap_policy` is
         passed into FSDP, all submodules are wrapped.
         """
-        seq = NestedSequentialModel.get_model(device=torch.device(device).type)
+        seq = NestedSequentialModel.get_model(device=device)
         model = FSDP(
             seq, process_group=self.process_group, auto_wrap_policy=always_wrap_policy
         )
@@ -790,14 +762,18 @@ class TestAutoWrap(TestCase):
         self, device, device_init_mode, cpu_offload, use_device_id
     ):
         # CPU offload and CUDA after don't work together as expected.
-        if (
-            cpu_offload.offload_params
-            and device_init_mode == DEVICEInitMode.DEVICE_AFTER
-        ):
+        device_after_init = device_init_mode == DEVICEInitMode.DEVICE_AFTER
+        if cpu_offload.offload_params and device_after_init:
             return
 
-        device_type = torch.device(device).type
-        torch.accelerator.set_device_index(device)
+        device = torch.device(device)
+        if device_after_init and not use_device_id and device.type != FSDP_DEVICE_TYPE:
+            self.skipTest(
+                "CPU-initialized FSDP without device_id uses the default accelerator"
+            )
+        device_module = torch.get_device_module(device)
+        self.addCleanup(device_module.set_device, device_module.current_device())
+        device_module.set_device(device.index)
         device_id = device if use_device_id else None
 
         # Random port in case the next test run quickly, same port would cause conflict.
@@ -807,7 +783,7 @@ class TestAutoWrap(TestCase):
         with tempfile.NamedTemporaryFile(delete=False) as f:
             file_name = f.name
             torch.distributed.init_process_group(
-                backend=torch.distributed.get_default_backend_for_device(device_type),
+                backend=torch.distributed.get_default_backend_for_device(device),
                 init_method=f"{FILE_SCHEMA}_{file_name}",
                 rank=0,
                 world_size=1,
@@ -815,7 +791,6 @@ class TestAutoWrap(TestCase):
 
         # NOTE: We move model to GPU after init with FSDP to simulate real use
         # cases where full model cannot be loaded onto GPU, but their shards can.
-        device_after_init = device_init_mode == DEVICEInitMode.DEVICE_AFTER
         try:
             sequential = NestedSequentialModel.get_model(
                 device=None if device_after_init else device
@@ -934,10 +909,10 @@ class TestAutoWrap(TestCase):
                 lambda_wrap_policy_nonuniform,
             ],
         ):
-            self._test_frozen_params(torch.device(device).type, use_orig_params, policy)
+            self._test_frozen_params(device, use_orig_params, policy)
 
-    def _test_frozen_params(self, device_type, use_orig_params: bool, policy: _Policy):
-        model = LoraModel().to(device=device_type)
+    def _test_frozen_params(self, device, use_orig_params: bool, policy: _Policy):
+        model = LoraModel().to(device=device)
         msg = "layers.0.attn has both parameters with requires_grad=True and False. "
         if use_orig_params:
             msg += "We do not recommend wrapping such modules"
