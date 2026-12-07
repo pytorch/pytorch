@@ -2864,9 +2864,8 @@ class triton:
         == "1"
     )
 
-    # In mix-order kernels, load values that repeat over runs of reduction
-    # elements once per run. Off by default: measured on A100, H100 and B200
-    # only. See Note [Reduction run loads] in codegen/triton.py.
+    # Load values that repeat over runs of reduction elements once per run in
+    # mix-order kernels. See Note [Reduction run loads] in codegen/triton.py.
     mix_order_reduction_run_loads = (
         os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_RUN_LOADS", "0") == "1"
     )

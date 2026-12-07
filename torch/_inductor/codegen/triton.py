@@ -410,22 +410,21 @@ def _reduction_start_offset() -> sympy.Expr:
 
 
 # Note [Reduction run loads]
-# In a persistent mix-order kernel, a load whose address is constant over runs
-# of consecutive reduction elements, e.g. scale[x, r0 // 128], reads one lane
-# per run and expands the value to the gather's shape, so consumers are
-# unchanged. Masks and dependencies still come from the original
-# IndexingOptions. Addresses that indexing() already broadcast keep the gather.
+# In a persistent mix-order kernel, a load like scale[x, r0 // 128] has the same
+# address for each run of 128 reduction elements. Instead of the full-width load
+# (the gather), we load one value per run and expand it to the gather's shape,
+# so consumers are unchanged. Masks and dependencies come from the original
+# IndexingOptions. Loads that indexing() already broadcast keep the gather.
 #
-# Triton keeps every lane of the gather and stages it through a full-tile
-# shared-memory buffer. It leaves this narrowing to code generators; a pass for
-# loads invariant along a whole dimension (triton-lang/triton#11530) was declined.
+# Triton does not narrow these loads itself: it loads every lane and stages the
+# tile through shared memory (see triton-lang/triton#11530).
 #
-# Enabled from SM80, the oldest NVIDIA GPU measured (A100). Limits tuned on B200.
+# Enabled from SM80 (A100, the oldest GPU measured). Limits were tuned on B200.
 _RUN_LOAD_MIN_CC = 80
-# Wider expanded tiles increased spills or slowed some kernels.
+# Wider rows caused register spills and slowdowns.
 _RUN_LOAD_MAX_WIDTH = 8192
-# Shortest run worth loading once. Values expanded in a type narrower than 32
-# bits need longer runs; BF16 and FP16 upcast to FP32 need shorter ones.
+# Minimum run length: 2 for 32-bit values, 8 for BF16/FP16 upcast to FP32, and
+# 16 for other types narrower than 32 bits, which are expanded in their own type.
 _RUN_LOAD_MIN_RUN = 2
 _RUN_LOAD_MIN_RUN_16BIT_FLOAT = 8
 _RUN_LOAD_MIN_RUN_NARROW = 16
@@ -436,7 +435,7 @@ class ReductionRunLoad:
     index_str: str
     load_shape: Sequence[int | str]
     run_length: int
-    # the gather's shape, which expand() produces
+    # shape of the original load, which expand() produces
     shape: Sequence[int | str]
 
     def expand(self, value: str) -> str:
@@ -5241,8 +5240,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     def _reduction_run_index(
         self, indexing: IndexingOptions, *, dtype: torch.dtype
     ) -> ReductionRunLoad | None:
-        """Narrow an unmasked reduction axis to one load lane per repeated address
-        run. Emits the run index into self.body only when it returns a run load."""
+        """Return a run load for this load if it qualifies, else None. Emits the
+        run index into self.body only when it returns a run load."""
         index = indexing.index
         if (
             not config.triton.mix_order_reduction_run_loads
@@ -5257,7 +5256,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             or free_symbol_is_type(index, SymT.TMP)
         ):
             return None
-        # NVIDIA only, from SM80; XPU and ROCm keep the gather until measured.
+        # NVIDIA SM80+ only. XPU and ROCm keep the gather until measured.
         device = V.graph.current_device
         if (
             device is None
@@ -5317,8 +5316,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         )
         if free_symbol_is_type(index, TritonSymbols.reduction_types):
             return None
-        # The run axis is the last (reduction) axis. expand() splits only that
-        # dim, so the other dims, set by the free symbols, must match the gather's.
+        # expand() only splits the last (reduction) dim, so the other dims must
+        # match the original load's shape.
         ndim = self.triton_tensor_ndim()
         other_symbols = [s for s in index.free_symbols if s != run_id]
         lead = TritonSymbols.get_block_shape(sympy.Add(*other_symbols))[:-1]
