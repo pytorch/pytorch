@@ -8183,6 +8183,7 @@ class Scheduler:
             node1, node2
         ) and NestedReduction.can_fuse(node1, node2)
         # Generic benchmark codegen cannot represent mix-order reductions either.
+        # TODO: benchmark mix-order fusions with their own codegen instead.
         mix_order = (
             isinstance(node1, FusedMixOrderReductions)
             or isinstance(node2, FusedMixOrderReductions)
