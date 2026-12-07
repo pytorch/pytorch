@@ -46,7 +46,7 @@ A shell orchestrator drives them and threads environment forward through an
 |----------|-------------|----------|--------|
 | Linux   | `linux/build_all.sh` -> `linux/build.sh` | one runner loops over `DESIRED_PYTHONS`; `libtorch_cpu` is reused across Pythons via `SKIP_SETUP_CLEAN` | patchelf |
 | macOS   | `mac/build_all_macos_wheels.sh` -> `mac/build.sh` | one runner loops (`uv python install`), a venv per Python | delocate |
-| Windows | `.ci/pytorch/binary_windows_build.sh` (**outside this tree**) | CI matrix -- one Python per job, no loop | none |
+| Windows | `.ci/pytorch/binary_windows_build.sh` (**outside this tree**) -> `windows/build_all.sh` -> `windows/build.sh` | one runner loops over `DESIRED_PYTHONS` (a python.org install per minor, a venv per Python); `libtorch_cpu`/`libtorch_cuda` are reused via `SKIP_SETUP_CLEAN`. arm64 keeps a per-Python matrix (`windows/arm64/*.bat`) | none |
 
 `build.sh` also routes on `GPU_ARCH_TYPE` (cpu / cuda / rocm / xpu).
 
@@ -155,9 +155,11 @@ by their chosen tag.
   `python .github/scripts/generate_ci_workflows.py`. The generated
   `.github/workflows/generated-*-binary-*-nightly.yml` files are the callers.
 - **Windows workspace `.ci/pytorch/windows/`.** The Windows pipeline is
-  launched by `.ci/pytorch/binary_windows_build.sh` and treats
+  launched by `.ci/pytorch/binary_windows_build.sh` (which runs
+  `windows/build_all.sh` when `DESIRED_PYTHONS` is set, `windows/build.sh`
+  otherwise) and treats
   `.ci/pytorch/windows/` as its runtime workspace (`WIN_CI_DIR`): the Python
-  install, `tmp_bin/`, magma, libuv, and the shared `internal/*.bat`
+  installs (`Python<minor>`), `tmp_bin/`, magma, libuv, and the shared `internal/*.bat`
   installers (`cuda_install`, `xpu_install`, `vc_install_helper`,
   `install_python`, ...) live there, as does the separate `arm64/` build
   path. These stay outside this tree because non-CD Windows CI shares them.

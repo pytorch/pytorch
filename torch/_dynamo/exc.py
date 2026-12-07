@@ -68,7 +68,7 @@ from typing import Any, NoReturn, TYPE_CHECKING
 import torch._guards
 from torch._utils_internal import get_file_path_2
 
-from . import config, graph_break_hints
+from . import config
 from .utils import counters, format_source_range
 
 
@@ -820,7 +820,8 @@ def unimplemented(
         preserve_skip_frame_after_inline: Keep skip_frame=True if this graph break
                  is raised from an inlined function and bubbles to the parent frame.
         apply_to_code: Cache the resulting frame execution strategy on the code object.
-        cache_eager: Run the original frame under its traced guards, subject to cache limits.
+        cache_eager: Run the whole frame eagerly under its traced guards, including after
+                 inlining. Chaining a GuardedFrameFallback preserves this per-input fallback.
     """
 
     msg = format_graph_break_message(gb_type, context, explanation, hints)
@@ -852,16 +853,12 @@ def unimplemented(
     raise error(msg, gb_type, skip_frame, **options)
 
 
-def unimplemented_identity(
-    context: str, *, cache_eager: bool = False, prebound_method: bool = False
-) -> NoReturn:
+def unimplemented_identity(context: str, *, cache_eager: bool = False) -> NoReturn:
     unimplemented(
         gb_type="Operation requires stable Python identity",
         context=context,
         explanation="Dynamo cannot preserve the object identity required by this operation.",
-        hints=[*graph_break_hints.PREBOUND_METHOD]
-        if prebound_method
-        else ["Pass the computed result as an input to the compiled function."],
+        hints=["Pass the computed result as an input to the compiled function."],
         cache_eager=cache_eager,
     )
 

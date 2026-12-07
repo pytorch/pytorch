@@ -47,6 +47,7 @@ import torch._inductor.test_operators
 import torch.distributed
 import torch.utils._content_store
 from torch._environment import is_fbcode
+from torch._utils import normalize_path_separator
 from torch.utils import _config_module
 
 from . import config, polyfills
@@ -216,6 +217,12 @@ manual_torch_name_rule_map: dict[
     "torch._C._to_dlpack": SkipFunctionVariable,
     "torch._C._group_tensors_by_device_and_dtype": TorchInGraphFunctionVariable,
     "torch.to_dlpack": SkipFunctionVariable,
+    # Graph break on these deterministic-policy accessors (see
+    # torch.deterministic_policy). GlobalStateGuard guards on the resolved
+    # policy, so code around a scope can still compile.
+    "torch._C._get_deterministic_algorithms_default": SkipFunctionVariable,
+    "torch._C._get_deterministic_algorithms_override": SkipFunctionVariable,
+    "torch._C._set_deterministic_algorithms_override": SkipFunctionVariable,
     "torch._check": TorchInGraphFunctionVariable,
     "torch._check_with": TorchInGraphFunctionVariable,
     "torch._check_index": TorchInGraphFunctionVariable,
@@ -4161,6 +4168,7 @@ def get_ngb_suppress_module_paths() -> set[str]:
 
 @functools.cache
 def is_ngb_suppressed_module(filename: str) -> bool:
+    filename = normalize_path_separator(filename)
     return filename.startswith(tuple(get_ngb_suppress_module_paths()))
 
 
@@ -4305,6 +4313,7 @@ def _lookup_inner(
                 reasons.add("get_torch_obj_rule_map")
             return rule
     elif name is not None and filename is not None and not is_direct_call:
+        filename = normalize_path_separator(filename)
         if name.startswith(TORCH_DYNAMO_RESUME_IN_PREFIX):
             rule = get_torch_obj_rule_map().get(
                 filename + "#" + TORCH_DYNAMO_RESUME_IN_PREFIX, None

@@ -36,9 +36,12 @@ void THP_PyThreadState_PopFrame(
 extern "C" {
 #endif
 
+PyObject* THP_PyDict_LookupLayout(PyObject* self, PyObject* obj);
+
 extern const uint8_t* THP_PyOpcode_Caches;
 extern int THP_PyOpcode_Caches_size;
 void init_THPCaches();
+PyObject* THP_PyDict_SplitKeys(PyObject* self, PyObject* obj);
 
 #ifdef __cplusplus
 } // extern "C"

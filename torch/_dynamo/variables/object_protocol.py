@@ -21,6 +21,7 @@ import typing
 from collections.abc import Callable, Generator
 from functools import lru_cache, partial
 from typing import cast, NoReturn, TYPE_CHECKING
+from typing_extensions import TypeIs
 
 import torch
 from torch._C._dynamo import (
@@ -89,7 +90,14 @@ from .constant import ConstantVariable
 
 
 if TYPE_CHECKING:
-    from ..symbolic_convert import InstructionTranslatorBase
+    from ..symbolic_convert import (
+        ExceptionTypes,
+        ExceptionVals,
+        InstructionTranslatorBase,
+    )
+    from .dicts import ConstDictVariable, FrozenDictVariable
+    from .lists import SliceVariable
+    from .sets import BaseSetVariable, SetVariable
 
 
 def _nested_region_identity(
@@ -272,6 +280,8 @@ def type_implements_mp_slot(obj_type: type, slot: int) -> bool:
 
 
 # Flag Include/object.h
+Py_TPFLAGS_SEQUENCE = 1 << 5
+Py_TPFLAGS_MAPPING = 1 << 6
 Py_TPFLAGS_DISALLOW_INSTANTIATION = 1 << 7
 Py_TPFLAGS_IMMUTABLETYPE = 1 << 8
 Py_TPFLAGS_HEAPTYPE = 1 << 9
@@ -283,6 +293,25 @@ def type_is_immutable(obj_type: type, /) -> bool:
         type.__dict__["__flags__"].__get__(obj_type, type(obj_type))
         & Py_TPFLAGS_IMMUTABLETYPE
     )
+
+
+def guarded_type_name(
+    tx: "InstructionTranslatorBase", cls: type, source: Source | None
+) -> str:
+    """Read the raw ``tp_name``, including a traced write to ``__name__``."""
+    effects = tx.output.side_effects
+    if cls in effects and effects.has_pending_mutation_of_attr(
+        effects[cls], "__name__"
+    ):
+        written = effects.load_attr(effects[cls], "__name__")
+        return str.__str__(written.guard_as_python_constant())
+    name = get_type_tp_name(cls)
+    if not type_is_immutable(cls):
+        if source is None or is_constant_source(source):
+            source = GlobalSource(tx.output.install_global_by_id("type", cls))
+        guard = partial(GuardBuilder.TYPE_NAME_MATCH, name=name)
+        install_guard(source.make_guard(guard))
+    return name
 
 
 def type_disallows_instantiation(obj_type: type) -> bool:
@@ -469,6 +498,110 @@ def pysequence_check(obj_type: type) -> bool:
     if issubclass(obj_type, dict):
         return False
     return type_implements_sq_item(obj_type)
+
+
+def pymapping_check(obj: VariableTracker) -> bool:
+    """Implements PyMapping_Check semantics for VariableTracker objects."""
+    # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c (PyMapping_Check)
+    return obj.tp_as_mapping.mp_subscript is not None
+
+
+def pylist_check(obj: VariableTracker) -> bool:
+    """Implements PyList_Check semantics for VariableTracker objects."""
+    return issubclass(obj.python_type(), list)
+
+
+def pytuple_check(obj: VariableTracker) -> bool:
+    """Implements PyTuple_Check semantics for VariableTracker objects."""
+    return issubclass(obj.python_type(), tuple)
+
+
+def pytuple_checkexact(obj: VariableTracker) -> bool:
+    return obj.python_type() is tuple
+
+
+def pylist_checkexact(obj: VariableTracker) -> bool:
+    return obj.python_type() is list
+
+
+def pyslice_check(obj: VariableTracker) -> TypeIs["SliceVariable"]:
+    # ref: https://github.com/python/cpython/blob/v3.13.0/Include/sliceobject.h (PySlice_Check)
+    return obj.python_type() is slice
+
+
+def pydict_check(obj: VariableTracker) -> TypeIs["ConstDictVariable"]:
+    # This is a simplified version of the CPython's PyDict_Check function:
+    return issubclass(obj.python_type(), dict)
+
+
+def pydict_checkexact(obj: VariableTracker) -> TypeIs["ConstDictVariable"]:
+    return obj.python_type() is dict
+
+
+# Mirror the frozen/any-dict Check and CheckExact macros in Include/cpython/dictobject.h.
+def pyfrozendict_check(obj: VariableTracker) -> TypeIs["FrozenDictVariable"]:
+    return torch._has_frozendict and issubclass(obj.python_type(), torch._frozendict)
+
+
+def pyfrozendict_checkexact(obj: VariableTracker) -> TypeIs["FrozenDictVariable"]:
+    return torch._has_frozendict and obj.python_type() is torch._frozendict
+
+
+def pyanydict_check(
+    obj: VariableTracker,
+) -> TypeIs["ConstDictVariable | FrozenDictVariable"]:
+    return pydict_check(obj) or pyfrozendict_check(obj)
+
+
+def pyanydict_checkexact(
+    obj: VariableTracker,
+) -> TypeIs["ConstDictVariable | FrozenDictVariable"]:
+    return pydict_checkexact(obj) or pyfrozendict_checkexact(obj)
+
+
+# Mirror PyODict_CheckExact in Include/cpython/odictobject.h.
+def pyodict_checkexact(obj: VariableTracker) -> TypeIs["variables.OrderedDictVariable"]:
+    return obj.python_type() is collections.OrderedDict
+
+
+def pyanyset_check(obj: VariableTracker) -> TypeIs["BaseSetVariable"]:
+    return issubclass(obj.python_type(), (set, frozenset))
+
+
+def pyanyset_checkexact(obj: VariableTracker) -> TypeIs["BaseSetVariable"]:
+    # ref: https://github.com/python/cpython/blob/v3.13.0/Include/setobject.h#L28-L29
+    return obj.python_type() in (set, frozenset)
+
+
+def pyset_check(obj: VariableTracker) -> TypeIs["SetVariable"]:
+    # ref: https://github.com/python/cpython/blob/v3.13.0/Include/setobject.h#L36-L38
+    return issubclass(obj.python_type(), set)
+
+
+def pyexception_class_check(val: VariableTracker) -> TypeIs["ExceptionTypes"]:
+    # Mirror's CPython PyExceptionClass_Check: PyType_Check(x) && PyType_FastSubclass(x, ...)
+    # https://github.com/python/cpython/blob/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Include/pyerrors.h#L60-L62
+    if not issubclass(maybe_get_python_type(val), type):
+        return False
+    return issubclass(val.as_python_constant(), BaseException)
+
+
+def pyexception_instance_check(val: VariableTracker) -> TypeIs["ExceptionVals"]:
+    # Mirror's CPython PyExceptionInstance_Check: PyType_FastSubclass(Py_TYPE(x), ...)
+    # https://github.com/python/cpython/blob/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Include/pyerrors.h#L64-L65
+    return issubclass(maybe_get_python_type(val), BaseException)
+
+
+def mappingproxy_check_mapping(
+    tx: "InstructionTranslatorBase", mapping: VariableTracker
+) -> None:
+    # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/descrobject.c (mappingproxy_check_mapping)
+    if not pymapping_check(mapping) or pylist_check(mapping) or pytuple_check(mapping):
+        raise_type_error(
+            tx,
+            "mappingproxy() argument must be a mapping, not "
+            f"{mapping.python_type_name()}",
+        )
 
 
 def pylong_check(obj_type: type) -> bool:
@@ -804,7 +937,7 @@ def pysequence_delitem(
         raise_type_error(tx, f"'{s.python_type_name()}' is not a sequence")
 
     raise_type_error(
-        tx, f"'{s.python_type_name()}' object does not support item deletion"
+        tx, f"'{s.python_type_name()}' object doesn't support item deletion"
     )
 
 
@@ -819,16 +952,22 @@ def generic_delitem(
     if mp_ass_subscript is not None:
         return o.mp_ass_subscript_impl(tx, key, None)
 
-    key_type = maybe_get_python_type(key)
-    if pyindex_check(key_type):
-        key_value = key.nb_index_impl(tx)
-        return pysequence_delitem(tx, o, key_value)
-    elif o.tp_as_sequence.sq_ass_item is not None:
-        raise_type_error(
-            tx, f"sequence index must be integer, not {key.python_type_name()}"
-        )
+    # Heap types always get a tp_as_sequence struct; static types only when
+    # they fill one of its slots (int, float, object have none).
+    o_type = maybe_get_python_type(o)
+    is_heap_type = o_type.__flags__ & Py_TPFLAGS_HEAPTYPE
+    if is_heap_type or any(slot is not None for slot in o.tp_as_sequence):
+        if pyindex_check(maybe_get_python_type(key)):
+            key_value = key.nb_index_impl(tx)
+            return pysequence_delitem(tx, o, key_value)
+        elif o.tp_as_sequence.sq_ass_item is not None:
+            raise_type_error(
+                tx, f"sequence index must be integer, not '{key.python_type_name()}'"
+            )
 
-    raise_type_error(tx, f"'{o.python_type_name()}' does not support item deletion")
+    raise_type_error(
+        tx, f"'{o.python_type_name()}' object does not support item deletion"
+    )
 
 
 def pynumber_int(
@@ -1122,6 +1261,11 @@ def pynumber_index(
             err_msg = f"__index__ returned non-int (type {result.python_type_name()})"
         raise_type_error(tx, err_msg)
 
+    if result.python_type() is not int:
+        # PyNumber_Index copies strict int subclasses without calling their numeric slots.
+        return ConstantVariable.create(
+            operator.index(result.guard_as_python_constant())
+        )
     return result
 
 
@@ -2893,6 +3037,8 @@ def generic_getattr(
     obj: VariableTracker,
     name: str,
     default: "VariableTracker | object" = _NO_DEFAULT,
+    *,
+    _attach_error_context: bool = True,
 ) -> VariableTracker:
     """Dynamo's PyObject_GetAttr: attribute access dispatch.
 
@@ -2949,12 +3095,15 @@ def generic_getattr(
     # A user descriptor must run once; hasattr followed by getattr runs it twice.
     namespace = user_obj.lookup_class_mro_attr("__dict__") if user_obj else None
     if (
-        namespace is NO_SUCH_SUBOBJ
-        or isinstance(namespace, types.GetSetDescriptorType)
-        or (default is not _NO_DEFAULT and isinstance(obj, variables.NNModuleVariable))
-    ):
+        user_obj is not None
+        and (
+            namespace is NO_SUCH_SUBOBJ
+            or isinstance(namespace, types.GetSetDescriptorType)
+            or is_data_descriptor(user_obj.lookup_class_mro_attr(name))
+        )
+    ) or (default is not _NO_DEFAULT and isinstance(obj, variables.NNModuleVariable)):
         try:
-            result = generic_getattr(tx, obj, name)
+            result = generic_getattr(tx, obj, name, _attach_error_context=False)
         except ObservedAttributeError:
             handle_observed_exception(tx)
             if user_obj and (
@@ -3002,6 +3151,12 @@ def generic_getattr(
     source = obj.source and AttrSource(obj.source, name)
     try:
         return obj.tp_getattro_impl(tx, name)
+    except ObservedAttributeError:
+        if _attach_error_context and default is _NO_DEFAULT:
+            error = tx.exn_vt_stack.get_raised_exception()
+            if isinstance(error, variables.AttributeErrorVariable):
+                error.set_attribute_error_context(name, obj)
+        raise
     except AsPythonConstantNotImplementedError:
         raise
     except NotImplementedError:
@@ -3050,7 +3205,7 @@ def generic_hasattr_str(
         # deferred read and no evidence, so fall through to the graph break.
         # A lazy VT wraps a real value, and realizing it would install guards
         # on a value hasattr never reads.
-        value = generic_getattr(tx, obj, name)
+        value = generic_getattr(tx, obj, name, _attach_error_context=False)
         if (
             isinstance(value, variables.LazyVariableTracker)
             or not isinstance(value, variables.GetAttrVariable)
