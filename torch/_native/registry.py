@@ -1,7 +1,8 @@
 import logging
+import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from functools import cache
+from functools import cache, wraps
 from typing import Any, ParamSpec, TypeVar
 
 import torch.library
@@ -1250,7 +1251,6 @@ def _register_overrides_from_graph(
                 return native_impl(*args, **kwargs)
         return _NO_MATCH
 
-    @torch._disable_dynamo
     def eager_router(
         keyset: "torch._C.DispatchKeySet",
         *args: Any,
@@ -1284,6 +1284,26 @@ def _register_overrides_from_graph(
             return result
         return _cast_to_weak_dtype(result, cast_dtype)
 
+    disabled_eager_router = torch._disable_dynamo(eager_router)
+    eval_frame = torch._C._dynamo.eval_frame
+
+    @wraps(eager_router)
+    def lazy_eager_router(*args: Any, **kwargs: Any) -> Any:
+        if (
+            "torch._dynamo" not in sys.modules
+            and eval_frame.get_eval_frame_callback() is None
+        ):
+            return eager_router(*args, **kwargs)
+        return disabled_eager_router(*args, **kwargs)
+
+    # Preserve the callback that the wrapper inspects and the disabled call restores.
+    eval_frame.set_code_exec_strategy(
+        lazy_eager_router.__code__,
+        eval_frame._FrameExecStrategy(
+            eval_frame._FrameAction.SKIP, eval_frame._FrameAction.DEFAULT
+        ),
+    )
+
     def compile_router(*args: Any, **kwargs: Any) -> Any:
         cast_dtype = None
         if _coerce_scalars is not None:
@@ -1304,7 +1324,7 @@ def _register_overrides_from_graph(
         return _cast_to_weak_dtype(result, cast_dtype)
 
     # Eager path: install a fresh override for this (lib, op, key).
-    _install_override(lib_symbol, op_symbol, dispatch_key, eager_router)
+    _install_override(lib_symbol, op_symbol, dispatch_key, lazy_eager_router)
 
     # Only callers using native_decomp_table() opt into this compile router.
     if overload is not None:
