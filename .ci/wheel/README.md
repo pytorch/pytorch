@@ -10,7 +10,7 @@ helpers live in a single `_common.py`.
   _common.py     shared helpers (see "Shared code")
   linux/         manylinux (x86_64, aarch64) -- patchelf repair
   mac/           macOS arm64 -- delocate repair
-  windows/       Windows (amd64) -- no repair (DLLs resolved via PATH)
+  windows/       Windows (amd64, arm64) -- no repair (DLLs resolved via PATH)
 ```
 
 ## Stage sequence
@@ -46,7 +46,7 @@ A shell orchestrator drives them and threads environment forward through an
 |----------|-------------|----------|--------|
 | Linux   | `linux/build_all.sh` -> `linux/build.sh` | one runner loops over `DESIRED_PYTHONS`; `libtorch_cpu` is reused across Pythons via `SKIP_SETUP_CLEAN` | patchelf |
 | macOS   | `mac/build_all_macos_wheels.sh` -> `mac/build.sh` | one runner loops (`uv python install`), a venv per Python | delocate |
-| Windows | `.ci/pytorch/binary_windows_build.sh` (**outside this tree**) -> `windows/build_all.sh` -> `windows/build.sh` | one runner loops over `DESIRED_PYTHONS` (a python.org install per minor, a venv per Python); `libtorch_cpu`/`libtorch_cuda` are reused via `SKIP_SETUP_CLEAN`. arm64 keeps a per-Python matrix (`windows/arm64/*.bat`) | none |
+| Windows | `.ci/pytorch/binary_windows_build.sh` (**outside this tree**) -> `windows/build_all.sh` -> `windows/build.sh` | one runner loops over `DESIRED_PYTHONS` (a python.org install per minor, a venv per Python); `libtorch_cpu`/`libtorch_cuda` are reused via `SKIP_SETUP_CLEAN`. arm64 runs the same loop with `windows/build_arm64.sh` -> `.ci/pytorch/windows/arm64/build_pytorch.bat` per Python | none |
 
 `build.sh` also routes on `GPU_ARCH_TYPE` (cpu / cuda / rocm / xpu).
 
