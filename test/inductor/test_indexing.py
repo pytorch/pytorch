@@ -35,6 +35,7 @@ from torch.testing._internal.common_utils import (
     IS_MACOS,
     IS_WINDOWS,
     parametrize,
+    subtest,
 )
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
@@ -616,6 +617,80 @@ class TestIndexingSimplification(InductorTestCase):
         numel = 2 * x.numel()
         if V.choices.use_modular_indexing(GPU_TYPE, numel=numel, kind="view_pass"):
             self.assertEqual(2, triton_code.count("tl.load(in_ptr0 + (x2 // 2),"))
+
+    @unittest.skipUnless(HAS_GPU, "Need GPU for this test")
+    @parametrize("dynamic", [False, True])
+    def test_interleaved_pair_index_merges_dims(self, dynamic):
+        # Interleaved RoPE reads the pair x[..., 2*i], x[..., 2*i + 1] in the
+        # forward (stack) and in the backward (two select_backward + add). The
+        # cast after flatten makes both kernels iterate the flat last dim.
+        def rope(x, cos, sin):
+            even, odd = x.float().unflatten(-1, (-1, 2)).unbind(-1)
+            out = torch.stack([even * cos - odd * sin, even * sin + odd * cos], -1)
+            return out.flatten(-2).to(x.dtype)
+
+        # rope_swap reads x[..., 2*i + 1 - j] for output j: the pair, swapped.
+        def rope_swap(x, cos, sin):
+            pairs = x.float().unflatten(-1, (-1, 2))
+            sign = torch.tensor([-1.0, 1.0], device=x.device)
+            out = pairs * cos[..., None] + pairs.flip(-1) * sin[..., None] * sign
+            return out.flatten(-2).to(x.dtype)
+
+        x = torch.randn(
+            4, 8, 64, device=GPU_TYPE, dtype=torch.bfloat16, requires_grad=True
+        )
+        cos, sin = torch.randn(2, 8, 32, device=GPU_TYPE).unbind(0)
+        grad = torch.randn(4, 8, 64, device=GPU_TYPE, dtype=torch.bfloat16)
+        if dynamic:
+            # Batch and sequence are dynamic; the split head dim stays static.
+            torch._dynamo.mark_dynamic(x, 0)
+            torch._dynamo.mark_dynamic(x, 1)
+            torch._dynamo.mark_dynamic(cos, 0)
+            torch._dynamo.mark_dynamic(sin, 0)
+
+        def forward_backward(fn):
+            out = fn(x, cos, sin)
+            return out, torch.autograd.grad(out, x, grad)[0]
+
+        for fn in (rope, rope_swap):
+            torch._dynamo.reset()
+            actual, codes = run_and_get_code(forward_backward, torch.compile(fn))
+            self.assertEqual(actual, forward_backward(fn))
+            # Forward and backward load the pair from 2*(xindex // 2): x0 // 2 of
+            # the head dim x0 = xindex % 64 merges with the outer dims.
+            self.assertEqual(len(codes), 2)
+            for code in codes:
+                self.assertIn("xindex // 2", code)
+                self.assertNotRegex(code, r"2\*\(x\d+ // 2\)")
+
+    @unittest.skipUnless(HAS_GPU, "Need GPU for this test")
+    def test_quad_transpose_index(self):
+        # The load reads x0 // 4, (x0 // 2) % 2 and x0 % 2 of one var x0. Splitting
+        # x0 at 4 alone would leave x0 next to its own high part in the index.
+        def fn(x):
+            quads = x.float().unflatten(-1, (-1, 2, 2)).transpose(-1, -2)
+            return (quads.flatten(-3) * 2).to(x.dtype)
+
+        x = torch.randn(4, 8, 64, device=GPU_TYPE, dtype=torch.bfloat16)
+        self.assertEqual(torch.compile(fn)(x), fn(x))
+
+    @unittest.skipUnless(HAS_GPU, "Need GPU for this test")
+    @parametrize(
+        "make_index",
+        [
+            # The load reads x0 next to its own high part x0 // 2.
+            subtest(lambda i: (i // 2) * (i % 4), name="product"),
+            # 3 does not divide the length 8 of x0.
+            subtest(lambda i: 2 * (i // 3), name="non_divisible"),
+        ],
+    )
+    def test_floor_div_gather_index(self, make_index):
+        def gather(x):
+            i = torch.arange(8, device=x.device)
+            return x[:, make_index(i)] * 2
+
+        x = torch.randn(4, 64, device=GPU_TYPE)
+        self.assertEqual(torch.compile(gather)(x), gather(x))
 
     @unittest.skipUnless(HAS_GPU, "Need GPU for this test")
     def test_floordiv_div_sympy_is_integer_bug(self):
