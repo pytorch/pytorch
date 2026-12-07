@@ -20,7 +20,11 @@ from trusted_config import load_codepath_owners, MAX_OWNERSHIP_BYTES, OWNERSHIP_
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "codeowners"))
-from generate_codeowners import load_ownership, render_codeowners  # noqa: E402
+from generate_codeowners import (  # noqa: E402
+    GITHUB_LABELS,
+    load_ownership,
+    render_codeowners,
+)
 
 
 COMMIT_SHA = "a" * 40
@@ -198,7 +202,7 @@ def ownership_yaml(*paths: str) -> bytes:
 
     entries = "".join(f"      - {path}\n" for path in paths)
     return (
-        'planned_labels: []\nsections: [core]\nsection_notes: {}\nownership:\n'
+        "planned_labels: []\nlabel_parents: {}\nsections: [core]\nsection_notes: {}\nownership:\n"
         '  - name: core\n    labels: ["module: core"]\n    owners: [chillee]\n'
         f"    section: core\n    paths:\n{entries}"
     ).encode()
@@ -210,6 +214,8 @@ class PolicyLoadingTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
         (root / OWNERSHIP_PATH).write_bytes(content)
+        (root / GITHUB_LABELS).parent.mkdir(parents=True)
+        (root / GITHUB_LABELS).write_text('["module: core"]')
         return load_codepath_owners(
             repository_root=root, repo="pytorch/pytorch", ref=COMMIT_SHA
         )
@@ -237,11 +243,16 @@ class PolicyLoadingTest(unittest.TestCase):
         snapshot = load_codepath_owners(
             repository_root=repository_root, repo="pytorch/pytorch", ref=COMMIT_SHA
         )
-        generated = render_codeowners(load_ownership(repository_root / OWNERSHIP_PATH))
+        github_labels = set(json.loads((repository_root / GITHUB_LABELS).read_text()))
+        ownership = load_ownership(repository_root / OWNERSHIP_PATH, github_labels)
+        generated = render_codeowners(ownership)
         self.assertTrue(snapshot["rules"])
         self.assertEqual(
             [(rule["pattern"], rule["owners"]) for rule in snapshot["rules"]],
-            [(rule["pattern"], rule["owners"]) for rule in parse_rules(contents=generated)],
+            [
+                (rule["pattern"], rule["owners"])
+                for rule in parse_rules(contents=generated)
+            ],
         )
 
     def test_skips_quiet_paths_and_normalizes_handle_casing(self) -> None:

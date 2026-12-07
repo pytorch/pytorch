@@ -88,7 +88,7 @@ def load_codepath_owners(
     # Imported here because it needs PyYAML, which only jobs that load ownership
     # install; the apply job imports this module for team rosters alone.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "codeowners"))
-    from generate_codeowners import ordered_groups, parse_ownership
+    from generate_codeowners import GITHUB_LABELS, ordered_groups, parse_ownership
 
     text, source = _load_document(
         repository_root=repository_root,
@@ -97,8 +97,18 @@ def load_codepath_owners(
         path=OWNERSHIP_PATH,
         max_bytes=MAX_OWNERSHIP_BYTES,
     )
+    # OWNERSHIP.yaml is validated as the lint validates it, which checks its
+    # label_parents against the labels on GitHub.
+    labels, _ = _load_document(
+        repository_root=repository_root,
+        repo=repo,
+        ref=ref,
+        path=GITHUB_LABELS,
+        max_bytes=MAX_CONFIG_BYTES,
+    )
     try:
-        sections = ordered_groups(parse_ownership(text))
+        github_labels = set(json.loads(labels))
+        sections = ordered_groups(parse_ownership(text, github_labels=github_labels))
     except ValueError as exc:
         raise RuntimeError(f"{OWNERSHIP_PATH} is invalid: {exc}") from exc
     rules = [
