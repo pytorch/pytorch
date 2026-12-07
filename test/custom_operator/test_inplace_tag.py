@@ -170,6 +170,25 @@ class TestInplaceTag(TestCase):
         self.assertEqual(x_compiled, expected)
 
     @parametrize("backend", ("aot_eager", "inductor"))
+    @parametrize("use_view", (False, True))
+    def test_compile_inplace_return_mutation(self, backend, use_view):
+        def fn(x, y):
+            destination = x[1:3] if use_view else x
+            result = torch.ops._TestInplaceTag.add_(destination, y)
+            result.mul_(2)
+            return result
+
+        x = torch.randn(4, 4)
+        y = torch.randn(2 if use_view else 4, 4)
+        expected_input = x.clone()
+        expected_result = fn(expected_input, y)
+
+        result = torch.compile(fn, backend=backend, fullgraph=True)(x, y)
+
+        self.assertEqual(result, expected_result)
+        self.assertEqual(x, expected_input)
+
+    @parametrize("backend", ("aot_eager", "inductor"))
     def test_compile_inplace_duplicated_base(self, backend):
         # add_(x, x): self and other are the same tensor.
         def fn(x):
