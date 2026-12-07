@@ -547,10 +547,14 @@ def to_nvfp4(
     )
     scales = (
         ((blocks.abs().amax(-1) / 6) * reciprocal_outer)
-        .clamp(0.015625, 448)
+        .clamp(max=448)
         .to(torch.float8_e4m3fn)
     )
-    values = blocks * (reciprocal_outer / scales.float()).unsqueeze(-1)
+    reciprocal = (reciprocal_outer / scales.float()).clamp(
+        max=torch.finfo(torch.float32).max
+    )
+    reciprocal = torch.where(precalculated_scale == 0, 0.0, reciprocal)
+    values = blocks * reciprocal.unsqueeze(-1)
     qdata = _float32_to_float4_e2m1fn_x2(values.reshape(shape))
     if swizzle_type == SwizzleType.SWIZZLE_32_4_4:
         if data_hp.ndim != 2:
