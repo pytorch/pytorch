@@ -1743,6 +1743,7 @@ class ReductionRunLoadTest(TestBase):
         self.assertRegex(
             code, rf"tl\.load\(in_ptr\d+ \+ \([^\n]*\br0_\w*\s*//\s*{run}\b"
         )
+        self.assertNotRegex(code, r"tmp\d+ = tl\.arange\(")
 
     def test_index_forms(self):
         # r0 // 512 and (r0 // 128) % 2
