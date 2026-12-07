@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,7 +30,9 @@ elif args == ["update", "--models"]:
     Path(os.environ["FAKE_REFRESHED"]).touch()
 elif "--mode" in args:
     if os.environ["FAKE_RESULT"] == "true" and os.environ.get("PI_RESULT_FILE"):
-        Path(os.environ["PI_RESULT_FILE"]).write_text('{"verdict":"ready"}')
+        source = os.environ.get("FAKE_RESULT_SOURCE")
+        result = Path(source).read_text() if source else '{"verdict":"ready"}'
+        Path(os.environ["PI_RESULT_FILE"]).write_text(result)
     sys.stdout.write(Path(os.environ["FAKE_EVENTS"]).read_text())
     sys.stdout.flush()
     print("fake pi diagnostic", file=sys.stderr)
@@ -239,6 +242,40 @@ class TestRun(unittest.TestCase):
                 flag = "--append-system-prompt"
                 actual = invocation[invocation.index(flag) + 1] if flag in invocation else None
                 self.assertEqual(actual, expected)
+
+    def test_tool_arguments_cannot_run_workflow_commands(self) -> None:
+        start = {
+            "type": "tool_execution_start",
+            "toolName": "read\n::warning::name",
+            "args": {"path": "##[set-output name=x;]y ::error::z"},
+        }
+        run = self.run_action(json.dumps(start) + "\n" + events())
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        line = next(line for line in run.stdout.splitlines() if "set-output" in line)
+        self.assertTrue(line.startswith("→ read "), line)
+        self.assertNotIn("::", line)
+        self.assertNotIn("##[", line)
+        self.assertIn(r"\u0023\u0023[set-output", line)
+
+    def test_oversized_result_reaches_execution_file(self) -> None:
+        # Larger than the kernel's 128 KiB limit on a single argument.
+        result = {"verdict": "x" * 200_000}
+        source = self.root / "large-result.json"
+        source.write_text(json.dumps(result))
+        run = self.run_action(events(), FAKE_RESULT_SOURCE=str(source))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        execution = json.loads((self.out / "execution.json").read_text())
+        self.assertEqual(execution[-1]["structured_output"], result)
+
+    def test_execution_conversion_failure_fails(self) -> None:
+        action = self.root / "action"
+        shutil.copytree(ACTION, action, ignore=shutil.ignore_patterns("node_modules"))
+        (action / "claude-execution.jq").write_text("not a jq program (\n")
+        run = self.run_action(events(), PI_ACTION_PATH=str(action))
+        self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("could not convert pi events to execution.json", run.stdout)
+        self.assertFalse((self.out / "execution.json").exists())
+        self.assertNotIn("execution-file=", (self.root / "output").read_text())
 
     def test_malformed_events_fail_with_diagnostics_and_raw_stream(self) -> None:
         for malformed in ["not JSON\n", '{"type":\n', "42\n"]:

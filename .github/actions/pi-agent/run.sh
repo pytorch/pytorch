@@ -79,7 +79,11 @@ pi --mode json "${isolation[@]}" "${extensions[@]}" ${skills[@]+"${skills[@]}"} 
   --session-dir "$out/session" --provider amazon-bedrock --model "$PI_MODEL" \
   --thinking "$PI_THINKING" --tools "$tools" "@$out/prompt.md" 2> "$out/stderr.log" \
   | tee "$out/events.jsonl" \
-  | jq --unbuffered -Rr 'fromjson? | objects | select(.type == "tool_execution_start") | "→ \(.toolName) \(.args | tostring | .[0:240])"'
+  | jq --unbuffered -Rr 'fromjson? | objects | select(.type == "tool_execution_start")
+      | "→ \(.toolName) \(.args | tostring | .[0:240])"
+      # Tool calls can quote PR text. Keep each on one line, since the runner
+      # parses `::command::` at the start of a line and `##[command]` anywhere.
+      | gsub("[\\r\\n]"; " ") | gsub("::"; "\\u003a\\u003a") | gsub("##\\["; "\\u0023\\u0023[")'
 rc=${PIPESTATUS[0]}
 set -e
 duration_ms=$((($(date +%s) - started) * 1000))
@@ -133,12 +137,16 @@ elif [[ -n "$PI_RESULT_SCHEMA" && ! -s "$out/result.json" ]]; then
 fi
 
 # Claude-compatible logs must reflect the action's final outcome, not just pi's.
-structured_output=null
-[[ -n "$error" || ! -s "$out/result.json" ]] || structured_output=$(jq -c . "$out/result.json")
-jq -s --arg version "$(pi --version)" --arg model "$PI_MODEL" --argjson duration_ms "$duration_ms" \
-  --arg error "$error" --argjson structured_output "$structured_output" \
-  -f "$PI_ACTION_PATH/claude-execution.jq" "$events" > "$out/execution.json" \
-  || rm -f "$out/execution.json"
+# The result is read from a file: as one argument it can exceed the kernel's
+# per-argument limit.
+result_file=/dev/null
+[[ -n "$error" || ! -s "$out/result.json" ]] || result_file="$out/result.json"
+if ! jq -s --arg version "$(pi --version)" --arg model "$PI_MODEL" --argjson duration_ms "$duration_ms" \
+  --arg error "$error" --slurpfile results "$result_file" \
+  -f "$PI_ACTION_PATH/claude-execution.jq" "$events" > "$out/execution.json"; then
+  rm -f "$out/execution.json"
+  error="${error:-could not convert pi events to execution.json}"
+fi
 
 {
   if [[ -z "$error" ]]; then
