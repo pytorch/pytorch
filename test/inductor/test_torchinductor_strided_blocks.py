@@ -2702,7 +2702,6 @@ class TritonTensorDescriptorTestCPU(BlockDescriptorTestBase):
         )
 
     block_descriptor_constructor_str = "tl.make_tensor_descriptor"
-    device = "cpu"
 
 
 @unittest.skipUnless(
@@ -4106,7 +4105,7 @@ class TritonHostSideTMAConfigTest(InductorTestCase):
         def fn(x):
             return x + 1
 
-        x = torch.randn(1024, device="cuda")
+        x = torch.randn(1024, device=GPU_TYPE)
         with self.assertWarnsRegex(UserWarning, "host-side TMA will be skipped"):
             result, code_list = run_and_get_code(torch.compile(fn), x)
         self.assertTrue(torch.allclose(result, fn(x)))
@@ -4309,96 +4308,88 @@ class TritonTensorDescriptorAutotuneTestCUDA(InductorTestCase):
         self.assertEqual(metrics.generated_kernel_count, 1)
 
 
-# Collection needs device bases, not Dynamo class-fixture state.
-with mock.patch.object(InductorTestCase, "setUpClass", classmethod(lambda cls: None)):
-    CommonTemplate = TritonBlockPointerTest
+CommonTemplate = TritonBlockPointerTest
 
-    for descriptor_cls in (
-        TritonTensorDescriptorTestCPU,
-        TritonTensorDescriptorTest,
-        TritonHostSideTMATest,
-    ):
-        for name, method in CommonTemplate.__dict__.items():
-            if name.startswith("test_") and name not in (
-                "test_grid_split_reduction_with_pointwise_output",
-                "test_grid_split_reduction_survives_choices_override",
-                "test_grid_split_reduction_default_tiling_config",
+for descriptor_cls in (
+    TritonTensorDescriptorTestCPU,
+    TritonTensorDescriptorTest,
+    TritonHostSideTMATest,
+):
+    for name, method in CommonTemplate.__dict__.items():
+        if name.startswith("test_") and name not in (
+            "test_grid_split_reduction_with_pointwise_output",
+            "test_grid_split_reduction_survives_choices_override",
+            "test_grid_split_reduction_default_tiling_config",
+        ):
+            if hasattr(descriptor_cls, name):
+                raise AssertionError(f"duplicate test method: {name}")
+            setattr(descriptor_cls, name, method)
+
+del descriptor_cls, name, method
+
+instantiate_device_type_tests(TritonTensorDescriptorTestCPU, globals(), only_for="cpu")
+instantiate_device_type_tests(TritonTensorDescriptorTest, globals(), only_for="cuda")
+instantiate_device_type_tests(TritonHostSideTMATest, globals(), only_for="cuda")
+
+for class_name, device_type in (
+    ("TritonTensorDescriptorTestCPUCPU", "cpu"),
+    ("TritonTensorDescriptorTestCUDA", "cuda"),
+):
+    descriptor_cls = globals().get(class_name)
+    if descriptor_cls is not None:
+        for name, method in list(vars(descriptor_cls).items()):
+            if name.startswith("test_") and getattr(
+                method, f"_expected_failure_{device_type}_tensor_descriptor", False
             ):
-                if hasattr(descriptor_cls, name):
-                    raise AssertionError(f"duplicate test method: {name}")
-                setattr(descriptor_cls, name, method)
+                setattr(descriptor_cls, name, unittest.expectedFailure(method))
 
-    del descriptor_cls, name, method
+del descriptor_cls, class_name, device_type
+if "TritonTensorDescriptorTestCPUCPU" in globals():
+    TritonTensorDescriptorTestCPU = globals().pop("TritonTensorDescriptorTestCPUCPU")
+    TritonTensorDescriptorTestCPU.__name__ = "TritonTensorDescriptorTestCPU"
+    TritonTensorDescriptorTestCPU.__qualname__ = "TritonTensorDescriptorTestCPU"
 
-    instantiate_device_type_tests(
-        TritonTensorDescriptorTestCPU, globals(), only_for="cpu"
-    )
-    instantiate_device_type_tests(
-        TritonTensorDescriptorTest, globals(), only_for="cuda"
-    )
-    instantiate_device_type_tests(TritonHostSideTMATest, globals(), only_for="cuda")
+instantiate_device_type_tests(
+    TestTilingExtra,
+    globals(),
+    allow_xpu=True,
+)
 
-    for class_name, device_type in (
-        ("TritonTensorDescriptorTestCPUCPU", "cpu"),
-        ("TritonTensorDescriptorTestCUDA", "cuda"),
-    ):
-        descriptor_cls = globals().get(class_name)
-        if descriptor_cls is not None:
-            for name, method in list(vars(descriptor_cls).items()):
-                if name.startswith("test_") and getattr(
-                    method, f"_expected_failure_{device_type}_tensor_descriptor", False
-                ):
-                    setattr(descriptor_cls, name, unittest.expectedFailure(method))
-
-    del descriptor_cls, class_name, device_type
-    if "TritonTensorDescriptorTestCPUCPU" in globals():
-        TritonTensorDescriptorTestCPU = globals().pop(
-            "TritonTensorDescriptorTestCPUCPU"
-        )
-        TritonTensorDescriptorTestCPU.__name__ = "TritonTensorDescriptorTestCPU"
-        TritonTensorDescriptorTestCPU.__qualname__ = "TritonTensorDescriptorTestCPU"
-
-    instantiate_device_type_tests(
-        TestTilingExtra,
-        globals(),
-        allow_xpu=True,
-    )
-
-    # The (9, True) meta-test expects _run_and_compare to reject a wrong block pointer
-    # count. Host-side TMA disables that count check, so skip the generated CUDA test.
-    _host_tma_cls = globals().get("TritonHostSideTMATestCUDA")
-    if _host_tma_cls is not None:
-        for name in _HOST_TMA_EXPECTED_FAILURES:
-            method_name = f"{name}_cuda"
-            setattr(
-                _host_tma_cls,
-                method_name,
-                unittest.expectedFailure(getattr(_host_tma_cls, method_name)),
-            )
-        _host_tma_count_test = "test_expected_num_block_pointers_expected_num_block_pointers_9_raises_True_cuda"
+# The (9, True) meta-test expects _run_and_compare to reject a wrong block pointer
+# count. Host-side TMA disables that count check, so skip the generated CUDA test.
+_host_tma_cls = globals().get("TritonHostSideTMATestCUDA")
+if _host_tma_cls is not None:
+    for name in _HOST_TMA_EXPECTED_FAILURES:
+        method_name = f"{name}_cuda"
         setattr(
             _host_tma_cls,
-            _host_tma_count_test,
-            unittest.skip("block pointer count check is disabled for host-side TMA")(
-                getattr(_host_tma_cls, _host_tma_count_test)
-            ),
+            method_name,
+            unittest.expectedFailure(getattr(_host_tma_cls, method_name)),
         )
-    del _host_tma_cls
-    del CommonTemplate
-
-    instantiate_device_type_tests(
-        TritonBlockPointerTest,
-        globals(),
-        except_for=("cpu",),
-        allow_xpu=True,
+    _host_tma_count_test = "test_expected_num_block_pointers_expected_num_block_pointers_9_raises_True_cuda"
+    setattr(
+        _host_tma_cls,
+        _host_tma_count_test,
+        unittest.skip("block pointer count check is disabled for host-side TMA")(
+            getattr(_host_tma_cls, _host_tma_count_test)
+        ),
     )
+del _host_tma_cls
+del CommonTemplate
 
-    instantiate_device_type_tests(
-        TestNDPointwiseTiling,
-        globals(),
-        except_for=("cpu",),
-        allow_xpu=True,
-    )
+instantiate_device_type_tests(
+    TritonBlockPointerTest,
+    globals(),
+    except_for=("cpu",),
+    allow_xpu=True,
+)
+
+instantiate_device_type_tests(
+    TestNDPointwiseTiling,
+    globals(),
+    except_for=("cpu",),
+    allow_xpu=True,
+)
 
 
 if __name__ == "__main__":
