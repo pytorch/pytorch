@@ -418,7 +418,8 @@ def _reduction_start_offset() -> sympy.Expr:
 # already broadcast keep the gather.
 #
 # Triton does not narrow these loads itself: it loads every lane and stages the
-# tile through shared memory (see triton-lang/triton#11530).
+# tile through shared memory. The closed triton-lang/triton#11530 proposed
+# narrowing loads that are invariant along a whole dimension, which excludes runs.
 #
 # A100 (SM80) is the oldest GPU measured. The limits below were tuned on B200.
 _RUN_LOAD_MIN_CC = 80
@@ -484,8 +485,8 @@ class IndexingOptions:
 
     def block_shape(self) -> Sequence[int | str]:
         """Return the block shape of tl.load(ptr + index_str)."""
-        # Prefer the shape indexing() broadcast to. If it set none, infer the shape
-        # from the index's variables, since a constant mask can hide it.
+        # Use expand_shape when indexing() set it. Otherwise infer the shape from
+        # the index's variables, since a constant mask can hide it.
         return self.expand_shape or TritonSymbols.get_block_shape(self.index)
 
     def has_rmask(self) -> bool:
