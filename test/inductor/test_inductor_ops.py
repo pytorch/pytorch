@@ -3,11 +3,14 @@
 from contextlib import contextmanager
 from unittest import mock
 
+import sympy
+
 import torch
 from torch._inductor import ir
 from torch._inductor.decomposition import _foreach_lerp_scalar
 from torch._inductor.graph import GraphLowering
 from torch._inductor.lowering import lowerings, promote_constants
+from torch._inductor.ops_handler import MockHandler, OpCounterCSE
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.virtualized import V
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -58,6 +61,29 @@ class TestInductorOps(TestCase):
         view = torch.ops.inductor._reinterpret_tensor(x, [2, 4], [4, 1], 4)
         x_storage._swap_data_ptr_(y_storage)
         self.assertEqual(view, y_data[1:3])
+
+    def test_op_counter_lowp_rounding(self):
+        bf16, fp16, fp32 = torch.bfloat16, torch.float16, torch.float32
+        # name: ([(dtype, src_dtype, use_compute_types), ...], ops when rounding is free)
+        cases = {
+            "rounding_bf16": ([(bf16, None, False), (bf16, None, True)], 0),
+            "rounding_fp16": ([(fp16, None, False), (fp16, None, True)], 0),
+            "explicit_downcast": ([(bf16, fp32, False), (bf16, None, True)], 1),
+            "explicit_upcast": ([(bf16, None, False), (bf16, fp32, True)], 1),
+            "unrounded_upcast": ([(bf16, None, True)], 1),
+            "fp32_cast": ([(fp32, None, True)], 1),
+        }
+        for name, (casts, free_rounding_ops) in cases.items():
+            for count_lowp_rounding in (True, False):
+                counter = OpCounterCSE(
+                    MockHandler(), count_lowp_rounding=count_lowp_rounding
+                )
+                value = counter.load("buf0", sympy.S.Zero)
+                for dtype, src_dtype, use_compute_types in casts:
+                    value = counter.to_dtype(value, dtype, src_dtype, use_compute_types)
+                expected = len(casts) if count_lowp_rounding else free_rounding_ops
+                # num_ops - 1: the load is one op.
+                self.assertEqual(counter.getvalue().num_ops - 1, expected, msg=name)
 
 
 _SCALAR_ROUNDING_CASES = (
