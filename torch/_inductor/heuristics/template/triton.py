@@ -4020,9 +4020,7 @@ class CUDAMMTemplateConfigHeuristic(MMTemplateConfigMixin, CUDAConfigHeuristic):
             BLOCK_K=block_k,
         )
         yield DictKernelTemplateParams(
-            self._convert_config_to_template_kwargs(
-                tile, m, n, k, kernel_inputs.out_dtype()
-            )
+            self._convert_config_to_template_kwargs(tile, m, n, k, dtype)
         )
 
 
