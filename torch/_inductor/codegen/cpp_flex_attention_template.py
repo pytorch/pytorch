@@ -1487,14 +1487,13 @@ class CppFlexAttentionTemplate(CppTemplate):
         # thus we've represented them by symbols.
         # We change the symbol strings back to "cur_qSplitSize" and "cur_kvSplitSize"
         # in the generated code thus they'll be filled with the real value during runtime.
-        if var_q_symbol in kernel_group.args.sizevars:
-            output_code = output_code.replace(
-                kernel_group.args.sizevars[var_q_symbol], "cur_qSplitSize"
-            )
-        if var_kv_symbol in kernel_group.args.sizevars:
-            output_code = output_code.replace(
-                kernel_group.args.sizevars[var_kv_symbol], "cur_kvSplitSize"
-            )
+        sizevars = kernel_group.args.sizevars
+        for var, name in (
+            (var_q_symbol, "cur_qSplitSize"),
+            (var_kv_symbol, "cur_kvSplitSize"),
+        ):
+            if var in sizevars:
+                output_code = re.sub(rf"\b{sizevars[var]}\b", name, output_code)
 
         return output_code
 

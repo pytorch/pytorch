@@ -8104,6 +8104,22 @@ class GraphModule(torch.nn.Module):
         torch.testing.assert_close(compiled_out, eager_out, rtol=1e-4, atol=1e-4)
 
     @supported_platform
+    def test_score_mod_sizevar_name_prefix(self, device):
+        q = torch.randn(1, 1, 1, 16, device=device)
+        k = torch.randn(1, 1, 64, 16, device=device)
+        v = torch.randn(1, 1, 64, 16, device=device)
+        bias = torch.randn(7, device=device)
+        torch._dynamo.mark_dynamic(bias, 0)
+
+        def f(q, k, v, bias):
+            def score_mod(score, b, h, q_idx, kv_idx):
+                return score + bias[kv_idx % bias.shape[0]]
+
+            return flex_attention(q, k, v, score_mod=score_mod)
+
+        self.assertEqual(torch.compile(f)(q, k, v, bias), f(q, k, v, bias))
+
+    @supported_platform
     @skip_on_cuda
     @skip_on_xpu
     @skip_on_mps  # asserts on the CPU C++ template's generated code
