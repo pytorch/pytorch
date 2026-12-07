@@ -3134,7 +3134,9 @@ class GeneratedCodeCache:
         tma_load_for_template_epilogue: bool,
         transpose_discontiguous_tensor_descriptors_override: bool | None,
         subgraphs: list[ir.Buffer] | None,  # has to be none to cache
-        workspace_arg: WorkspaceArg | Sequence[WorkspaceArg] | None,  # has to be none/empty to cache
+        workspace_args: WorkspaceArg
+        | Sequence[WorkspaceArg]
+        | None,  # has to be none/empty to cache
         layout: ir.Layout,
         num_consumer_groups: int,
         num_buffers_warp_spec: int,
@@ -3174,7 +3176,7 @@ class GeneratedCodeCache:
         if (
             has_flexible_layout()
             or subgraphs is not None
-            or bool(workspace_arg)
+            or bool(workspace_args)
             or epilogue_fn_hash is None
         ):
             return None

@@ -705,6 +705,9 @@ class TestMaxAutotune(TestCase):
     @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
     def test_max_autotune_xpu_addmm_split_k_shared_workspace(self):
+        from torch._inductor.heuristics.template.triton import (
+            XPUNonPersistentMMTemplateConfigHeuristic,
+        )
         from torch.xpu._utils import XPUArch
 
         # Two split-K kernels share only the fixed 1 KiB counter workspace
@@ -728,6 +731,13 @@ class TestMaxAutotune(TestCase):
             mock.patch(
                 "torch.xpu._utils.get_xpu_arch",
                 return_value=XPUArch.Xe2,
+            ),
+            # Enable descriptor_store on the heuristic so check_not below
+            # actually exercises the SPLIT_K == 1 descriptor-store gate.
+            mock.patch.object(
+                XPUNonPersistentMMTemplateConfigHeuristic,
+                "descriptor_store",
+                True,
             ),
             config.patch(
                 {
@@ -770,7 +780,8 @@ class TestMaxAutotune(TestCase):
 
     @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
     @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
-    def test_max_autotune_xpu_addmm_unbacked_descriptor_store(self):
+    @parametrize("cpp_wrapper", (False, True))
+    def test_max_autotune_xpu_addmm_unbacked_descriptor_store(self, cpp_wrapper: bool):
         from torch.xpu._utils import XPUArch
 
         # When M contains an unbacked symbol (381 + u0 from nonzero + cat) and
@@ -798,6 +809,7 @@ class TestMaxAutotune(TestCase):
             ),
             config.patch(
                 {
+                    "cpp_wrapper": cpp_wrapper,
                     "max_autotune_gemm": True,
                     "max_autotune_gemm_backends": "TRITON",
                     "triton.native_matmul": False,
@@ -813,8 +825,10 @@ class TestMaxAutotune(TestCase):
         FileCheck().check("triton_tem_fused_").check("make_tensor_descriptor").check(
             ".store(["
         ).run(code[0])
-        FileCheck().check_not("ps0 =").run(code[0])
-        FileCheck().check_not("int64_t ps0").run(code[0])
+        if cpp_wrapper:
+            FileCheck().check_not("int64_t ps0").run(code[0])
+        else:
+            FileCheck().check_not("ps0 =").run(code[0])
         torch.testing.assert_close(
             actual, fn(mask, a, pool, w, bias), atol=2e-2, rtol=2e-2
         )
@@ -4059,7 +4073,7 @@ class TestMaxAutotune(TestCase):
                 tma_load_for_template_epilogue=False,
                 transpose_discontiguous_tensor_descriptors_override=None,
                 subgraphs=None,
-                workspace_arg=None,
+                workspace_args=(),
                 layout=make_layout(),
                 num_consumer_groups=0,
                 num_buffers_warp_spec=0,
@@ -4101,6 +4115,11 @@ class TestMaxAutotune(TestCase):
             offset=0,
         )
 
+        # Pre-fill allocated workspaces with a non-zero sentinel so the zero_fill
+        # assertions cannot pass by accident on freshly zeroed OS pages.
+        def dirty_empty(shape, *, dtype=None, device=None, **kwargs):
+            return torch.full(shape, 0x5A, dtype=dtype, device=device)
+
         # Multi-workspace path: one zero-filled, one uninitialized.
         bmreq = TritonCPUBenchmarkRequest(
             kernel_name="fake_kernel",
@@ -4120,9 +4139,12 @@ class TestMaxAutotune(TestCase):
             num_warps=4,
             workspace_specs=((64, True), (256, False)),
         )
-        with patch(
-            "torch._inductor.autotune_process.PyCodeCache.load_by_key_path",
-            return_value=fake_mod,
+        with (
+            patch(
+                "torch._inductor.autotune_process.PyCodeCache.load_by_key_path",
+                return_value=fake_mod,
+            ),
+            patch("torch._inductor.autotune_process.torch.empty", side_effect=dirty_empty),
         ):
             run_fn = bmreq.make_run_fn(out, out=out)
             run_fn()
@@ -4136,6 +4158,7 @@ class TestMaxAutotune(TestCase):
         self.assertTrue(torch.all(ws0 == 0))
         self.assertEqual(ws1.shape, (256,))
         self.assertEqual(ws1.dtype, torch.uint8)
+        self.assertTrue(torch.all(ws1 == 0x5A))
 
         # Legacy single-workspace kwargs still work unchanged.
         captured_args.clear()
@@ -4151,9 +4174,12 @@ class TestMaxAutotune(TestCase):
             workspace_size=32,
             workspace_zero_fill=True,
         )
-        with patch(
-            "torch._inductor.autotune_process.PyCodeCache.load_by_key_path",
-            return_value=fake_mod,
+        with (
+            patch(
+                "torch._inductor.autotune_process.PyCodeCache.load_by_key_path",
+                return_value=fake_mod,
+            ),
+            patch("torch._inductor.autotune_process.torch.empty", side_effect=dirty_empty),
         ):
             legacy_bmreq.make_run_fn(out, out=out)()
 
@@ -4205,29 +4231,33 @@ class TestMaxAutotune(TestCase):
         self.assertEqual(partials.inner_name, "partials_ptr")
         self.assertIn(m_sym, partials.count.free_symbols)
 
-        # GeneratedCodeCache.make_key must refuse to cache when workspace_args is non-empty.
+        # GeneratedCodeCache.make_key must refuse to cache when workspace_args
+        # is non-empty, and stay cacheable when workspace_args is empty ().
         layout = FixedLayout(torch.device("cpu"), torch.float32, [8, 8], [8, 1])
         a = Buffer(name="buf_a", layout=layout)
+        cache_key_kwargs = dict(
+            input_nodes=(a,),
+            num_stages=1,
+            num_warps=4,
+            call_sizes=[8, 8],
+            prefix_args=0,
+            suffix_args=0,
+            epilogue_fn=identity,
+            epilogue_fn_hash=None,
+            tma_store=False,
+            tma_load_for_template_epilogue=False,
+            transpose_discontiguous_tensor_descriptors_override=None,
+            subgraphs=None,
+            layout=layout,
+            num_consumer_groups=0,
+            num_buffers_warp_spec=0,
+            kwargs={},
+        )
         self.assertIsNone(
-            GeneratedCodeCache().make_key(
-                input_nodes=(a,),
-                num_stages=1,
-                num_warps=4,
-                call_sizes=[8, 8],
-                prefix_args=0,
-                suffix_args=0,
-                epilogue_fn=identity,
-                epilogue_fn_hash=None,
-                tma_store=False,
-                tma_load_for_template_epilogue=False,
-                transpose_discontiguous_tensor_descriptors_override=None,
-                subgraphs=None,
-                workspace_arg=ws_args,
-                layout=layout,
-                num_consumer_groups=0,
-                num_buffers_warp_spec=0,
-                kwargs={},
-            )
+            GeneratedCodeCache().make_key(workspace_args=ws_args, **cache_key_kwargs)
+        )
+        self.assertIsNotNone(
+            GeneratedCodeCache().make_key(workspace_args=(), **cache_key_kwargs)
         )
 
     @unittest.skipUnless(HAS_CUDA_AND_TRITON, "requires CUDA and Triton")
