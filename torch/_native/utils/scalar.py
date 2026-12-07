@@ -36,18 +36,27 @@ def f32(value: int | float) -> float:
 
 
 def round_float(value: int | float, dtype: torch.dtype) -> float:
-    r"""Match scalar conversion through FP32 for narrow floating dtypes."""
+    r"""Match native scalar rounding, preserving integer-to-FP32 conversion."""
     if math.isfinite(value) and abs(value) > torch.finfo(dtype).max:
         raise OverflowError(f"scalar {value} overflows {dtype}")
     if dtype is torch.float64:
         return float(value)
-    value = f32(value)
-    if dtype is torch.float32:
-        return value
-    if dtype is torch.float16:
+    if dtype is torch.float16 and isinstance(value, float):
         return struct.unpack("e", struct.pack("e", value))[0]
+    rounded = f32(value)
+    if dtype is torch.float32:
+        return rounded
+    if dtype is torch.float16:
+        return struct.unpack("e", struct.pack("e", rounded))[0]
     if dtype is torch.bfloat16:
-        bits = struct.unpack("I", struct.pack("f", value))[0]
+        bits = struct.unpack("I", struct.pack("f", rounded))[0]
+        if (
+            isinstance(value, float)
+            and rounded != value
+            and value == value
+            and not bits & 1
+        ):
+            bits += 1 if abs(rounded) < abs(value) else -1
         if bits & 0x7FFFFFFF > 0x7F800000:
             bits |= 0x00400000
         else:
