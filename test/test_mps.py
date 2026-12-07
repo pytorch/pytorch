@@ -49,6 +49,7 @@ import torch.utils._pytree as pytree
 from torch._subclasses.fake_tensor import FakeTensorMode
 from itertools import product
 from torch.testing._internal.common_utils import (
+    get_cycles_per_ms,
     IS_MACOS,
 )
 
@@ -1379,6 +1380,60 @@ class TestMPS(TestCaseMPS):
         # Double check that the waiter thread reported that it successfully
         # completed waiting on the events.
         self.assertTrue(finished_waiting.is_set())
+
+    @parametrize("stream", ["default", "pool"])
+    def test_stream_commit(self, stream):
+        s = self._get_stream_by_name(stream)
+        s_init = torch.mps.Stream()
+        while s_init.stream_id == s.stream_id:
+            s_init = torch.mps.Stream()
+        with torch.mps.stream(s_init):
+            t = torch.zeros(500, device="mps", dtype=torch.float32)
+        s_init.synchronize()
+        s.synchronize()
+        torch.mps.empty_cache()
+
+        with torch.mps.stream(s):
+            tmp = t + 1
+        t.record_stream(s)
+
+        started, finished = threading.Event(), threading.Event()
+        ptr = t.data_ptr()
+
+        def waiter():
+            started.set()
+            torch._C._mps_allocator_waitForEvents([ptr])
+            finished.set()
+
+        thread = threading.Thread(target=waiter)
+        thread.start()
+        try:
+            started.wait()
+            self.assertFalse(finished.wait(0.25))
+            s.commit()
+            self.assertTrue(finished.wait(5))
+        finally:
+            s.synchronize()
+            thread.join()
+        self.assertEqual(tmp.cpu(), torch.ones(500, dtype=torch.float32))
+
+    @parametrize("stream", ["default", "pool"])
+    def test_stream_commit_nonblocking(self, stream):
+        s = self._get_stream_by_name(stream)
+        cycles = int(200 * get_cycles_per_ms("mps"))
+        with torch.mps.stream(s):
+            torch.mps._sleep(cycles)
+        s.commit()
+        # Checks that commit() returns before GPU completion and that redundant
+        # commits are no-ops (test_stream_commit checks submission itself): the
+        # first query() encodes a signal behind the sleep, so 100 empty commits
+        # would stall past Metal's 64-buffer cap and make the second query True.
+        self.assertFalse(s.query())
+        for _ in range(100):
+            s.commit()
+        self.assertFalse(s.query())
+        s.synchronize()
+        self.assertTrue(s.query())
 
     def test_multithreaded_arange(self):
         # arange used to take the command encoder outside the stream's serial

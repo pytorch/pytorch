@@ -109,15 +109,21 @@ class TORCH_API MPSStream {
 
   bool query();
 
+  // Submits pending work on the current command buffer without waiting for
+  // completion. Takes queue() itself; must not be called on queue() (on
+  // queue(), synchronize(SyncType::COMMIT) commits unconditionally).
+  void commit();
+
   // If work was encoded since the last query signal, encodes a new one and
   // returns true, and the caller must commit it. Otherwise, the query signal is
   // not encoded and returns false, and the caller does not need to commit.
   bool encodeQuerySignalIfNeeded();
 
   // Any caller that encodes work into `commandBuffer` must call this function
-  // so that `query` detects the newly encoded work.
+  // so that `query` and `commit` detect the newly encoded work.
   void markWorkEncoded() {
     _hasWorkSinceQuerySignal = true;
+    _hasUncommittedWork = true;
   }
 
   /// Get the MPS device index that this stream is associated with.
@@ -154,6 +160,9 @@ class TORCH_API MPSStream {
   uint64_t _querySignalCounter = 0;
   // Whether work may have been encoded since the last query signal or full sync
   bool _hasWorkSinceQuerySignal = false;
+  // Whether work or a completion handler is pending on the current command
+  // buffer
+  bool _hasUncommittedWork = false;
 
   // CommitAndContinue is enabled by default
   bool _enableCommitAndContinue = true;
@@ -171,8 +180,9 @@ class TORCH_API MPSStream {
   std::mutex _commandBufferErrorMutex;
   std::optional<CommandBufferError> _commandBufferError;
 
-  // use synchronize() to access any of these commit functions outside MPSStream
-  void commit();
+  // Outside MPSStream, use synchronize() on queue() (or commit() off queue()
+  // for a conditional commit).
+  void commitLocked();
   void commitAndWait();
   void commitAndContinue();
   void flush();
