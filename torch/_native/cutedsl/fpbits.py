@@ -2,7 +2,7 @@
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import const_expr, Float32, Float64, Int16, Int32, Int64, Uint32
+from cutlass import const_expr, Float32, Float64, Int16, Int32, Int64
 from cutlass._mlir.dialects import arith
 from cutlass._mlir.extras import types as T
 
@@ -11,7 +11,7 @@ from .types import Scalar, ScalarResult
 
 @cute.jit
 def signbit(x: Scalar, dtype: cutlass.Constexpr = None) -> ScalarResult:
-    r"""Match native CUDA signbit, including Half NaN behavior."""
+    r"""Read the sign bit, including signed zero and NaNs."""
     dt = type(x) if dtype is None else dtype
     if const_expr(dt is Float32):
         return Int32(arith.bitcast(T.i32(), x.ir_value())) < Int32(0)
@@ -19,10 +19,6 @@ def signbit(x: Scalar, dtype: cutlass.Constexpr = None) -> ScalarResult:
         return Int64(arith.bitcast(T.i64(), x.ir_value())) < Int64(0)
     if const_expr(dt in (cutlass.Float16, cutlass.BFloat16)):
         bits = arith.bitcast(T.i16(), x.ir_value())
-        if const_expr(dt is cutlass.Float16):
-            # The unsigned range excludes positive values and all Half NaNs.
-            raw = Uint32(arith.extui(T.i32(), bits))
-            return raw - Uint32(0x8000) <= Uint32(0x7C00)
         return Int16(bits) < Int16(0)
     if const_expr(dt is cutlass.Boolean):
         return cutlass.Boolean(False)
